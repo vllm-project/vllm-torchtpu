@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import jax.numpy as jnp
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
@@ -27,6 +30,7 @@ from vllm_torchtpu.roofline import (
     Parallel,
     SpecShape,
     StepShape,
+    count_hosts,
     from_hf_config,
     pass_costs,
     spec_cycle_floor,
@@ -544,3 +548,107 @@ def test_tpu7x_chip_catalog_exposes_provenance_brackets() -> None:
     )
     assert cat["fp8_flops"]["bracket"] == rf_constants.TPU7X_FP8_FLOPS_PER_CORE_BRACKET
     assert cat["d2d_bw"]["bracket"] == rf_constants.D2D_BW_BRACKET
+
+
+def test_tpu7x_matmul_capabilities_from_jax_tpu_info() -> None:
+    """Verify JAX TpuInfo matmul capability gating and override preservation."""
+    tpu7x_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    v6e_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V6E, 1)
+    fp8_dtypes = (jnp.float8_e4m3fn, jnp.float8_e5m2, jnp.float8_e4m3b11fnuz)
+
+    tpu7x = CHIPS["tpu7x"]
+    assert tpu7x.supports_fp8_matmul is any(
+        tpu7x_info.is_matmul_supported(dtype, dtype) for dtype in fp8_dtypes
+    )
+    assert tpu7x.supports_int8_matmul is bool(
+        tpu7x_info.is_matmul_supported(jnp.int8, jnp.int8)
+    )
+    assert tpu7x.supports_int4_matmul is bool(
+        tpu7x_info.is_matmul_supported(jnp.int4, jnp.int4)
+    )
+    assert tpu7x.supports_fp8_matmul is True
+    assert tpu7x.supports_int8_matmul is False
+    assert tpu7x.supports_int4_matmul is False
+    assert tpu7x.fp8_flops > 0.0
+    assert tpu7x.int8_flops == 0.0
+    assert tpu7x.int4_flops == 0.0
+    tpu7x_int8_override = chips_mod.from_jax(
+        "tpu7x_int8_override",
+        pltpu.ChipVersion.TPU_7X,
+        chips_mod.ChipOverrides(supports_int8_matmul=True),
+    )
+    assert tpu7x_int8_override.supports_int8_matmul is True
+    assert tpu7x_int8_override.int8_flops == float(tpu7x_info.int8_ops_per_second)
+
+    v6e = chips_mod.from_jax("v6e_probe", pltpu.ChipVersion.TPU_V6E)
+    assert v6e.supports_fp8_matmul is any(
+        v6e_info.is_matmul_supported(dtype, dtype) for dtype in fp8_dtypes
+    )
+    assert v6e.supports_fp8_matmul is True
+    assert v6e.supports_int8_matmul is True
+    assert v6e.supports_int4_matmul is True
+    assert v6e.int8_flops > 0.0
+    assert v6e.int4_flops > 0.0
+
+    # Manual dataclasses.replace FLOP overrides must still route without support flags.
+    overridden = replace(tpu7x, int8_flops=_SYNTH_FP4_FLOPS)
+    assert overridden.matmul_peak_kind(
+        rf_constants.FP8_BYTES, "a8", weight_dtype="int8"
+    ) == ("int8", _SYNTH_FP4_FLOPS, False)
+
+    # Declarative spec loading zeros FLOPs when supports_*_matmul is False.
+    gated_payload = _make_base_spec_payload(name="gated_int8_chip")
+    gated_payload["int8_flops"] = _SYNTH_FP4_FLOPS
+    gated_payload["supports_int8_matmul"] = False
+    gated_chip, _ = rf.load_chip_spec(gated_payload)
+    assert gated_chip.supports_int8_matmul is False
+    assert gated_chip.int8_flops == 0.0
+
+    catalog = tpu7x.catalog()
+    for cap_key in (
+        "supports_fp8_matmul",
+        "supports_int8_matmul",
+        "supports_int4_matmul",
+    ):
+        assert cap_key in catalog
+        assert catalog[cap_key]["kind"] == "fact"
+
+
+@pytest.mark.parametrize(
+    ("chips_per_host", "cases"),
+    [
+        (None, ((0, 1), (4, 1), (5, 2), (8, 2), (9, 3))),
+        (1, ((0, 1), (1, 1), (2, 2), (5, 5))),
+        (8, ((0, 1), (4, 1), (8, 1), (9, 2), (16, 2))),
+    ],
+)
+def test_count_hosts_rounds_up_partial_hosts(
+    chips_per_host: int | None,
+    cases: tuple[tuple[int, int], ...],
+) -> None:
+    """Round positive chip counts up to physical hosts using ceiling division."""
+    for num_chips, expected_hosts in cases:
+        if chips_per_host is None:
+            assert count_hosts(num_chips) == expected_hosts
+        else:
+            assert (
+                count_hosts(num_chips, chips_per_host=chips_per_host) == expected_hosts
+            )
+
+
+def test_solver_assumptions_match_defaults_and_chip_spec() -> None:
+    """Solver assumptions match real defaults, CLI flags, and active chip spec."""
+    default_rows = {row["name"]: row for row in rf.get_solver_assumptions()}
+    assert default_rows["collective_latency_us"]["value"] == 0.0
+    assert default_rows["prefill_chunk_tokens"]["flag"] == "--max-num-batched-tokens"
+    assert (
+        default_rows["ep_uniform_routing"]["value"] == rf.ExpertActivationModel().regime
+    )
+    assert default_rows["ici_hop_latency_us"]["value"] == pytest.approx(
+        CHIPS["tpu7x"].ici_hop_latency_s / 1e-6
+    )
+
+    custom_chip = replace(CHIPS["tpu7x"], name="custom_hop", ici_hop_latency_s=2.5e-6)
+    custom_rows = {row["name"]: row for row in rf.get_solver_assumptions(custom_chip)}
+    assert custom_rows["ici_hop_latency_us"]["value"] == pytest.approx(2.5)
+    assert custom_rows["collective_latency_us"]["value"] == 0.0

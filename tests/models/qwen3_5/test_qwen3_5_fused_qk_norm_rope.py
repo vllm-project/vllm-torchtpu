@@ -41,7 +41,7 @@ from vllm.config import (
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
-from vllm_torchtpu import rope_in_graph_flag, rope_patch
+from vllm_torchtpu import rope_in_graph_flag, rope_patch, tpu_info
 from vllm_torchtpu.layers.adapter.rotary_embedding import (
     TPU_MROPE_CLASSES,
     TpuRotaryEmbedding,
@@ -384,7 +384,11 @@ SHAPE_35B = {"num_experts": 256, "hidden_size": 2048, "num_hidden_layers": 40}
 
 def _model_config(architectures, shape=None):
     text = SimpleNamespace(**(shape or {}))
-    return SimpleNamespace(architectures=architectures, hf_text_config=text)
+    return SimpleNamespace(
+        architecture=architectures[0],
+        architectures=architectures,
+        hf_text_config=text,
+    )
 
 
 @pytest.mark.parametrize(
@@ -426,7 +430,7 @@ def test_main_ci_model_computes_mains_projection_bit_for_bit(
     """On main's CI model (Qwen3.5-35B-A3B), whose engine the rule leaves off,
     a layer keeps vLLM's own projection, so its outputs equal main's
     exactly."""
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "tpu7x-8")
     original_project = Qwen3NextAttention._project_qkv_gate
     assert (
         hooks.maybe_install_fused_qk_norm_rope(_model_config(QWEN35, SHAPE_35B)) is None
@@ -479,7 +483,7 @@ def test_prebuild_follows_the_engines_rule(
     monkeypatch, setting, kv_role, tp, dcp, arms
 ):
     """A layer reads the rule from the engine config it is built under."""
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "tpu7x-8")
     config = _vllm_config(16, 0, setting=setting)
     config.kv_transfer_config = (
         None if kv_role is None else SimpleNamespace(kv_role=kv_role)

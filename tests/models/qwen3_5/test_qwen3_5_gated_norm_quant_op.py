@@ -38,6 +38,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.model_loader import base_loader
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 from vllm_torchtpu.layers.adapter import linear_common
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
@@ -487,7 +488,9 @@ SHAPE_35B = {"num_experts": 256, "hidden_size": 2048, "num_hidden_layers": 40}
 
 def _model_config(architectures, shape):
     return SimpleNamespace(
-        architectures=architectures, hf_text_config=SimpleNamespace(**shape)
+        architecture=architectures[0],
+        architectures=architectures,
+        hf_text_config=SimpleNamespace(**shape),
     )
 
 
@@ -564,7 +567,7 @@ def test_a_lora_engine_keeps_rmsnormgated_and_out_proj(
     """On an entry's decode leg the loaded GDN layer is routed; with LoRA it
     keeps RMSNormGated + out_proj, because the LoRA layer vLLM wraps around
     out_proj after loading cannot read the fused gated norm's FP8 rows."""
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "tpu7x-8")
     attention = _loaded_gdn(make_gdn_attention, host_ops)
     engine = _entry_decode_leg(lora)
     monkeypatch.setattr(gated_norm_quant_op, "get_current_vllm_config", lambda: engine)
@@ -612,7 +615,7 @@ def test_an_explicit_setting_refuses_a_gdn_layer_the_kernel_cannot_serve(
     serve (here a BF16 out_proj) raises at load, naming the layer and the
     reason; with the setting unset (the default turns the kernel on at an
     entry's leg) the same layer keeps RMSNormGated + out_proj."""
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "tpu7x-8")
     attention = _loaded_gdn(make_gdn_attention, host_ops, quantization="bf16")
     model = torch.nn.ModuleList([attention])
     explicit = _entry_decode_leg(lora=False, setting=True)
@@ -661,7 +664,6 @@ def test_the_config_hook_refuses_the_gdn_setting_with_lora_at_engine_start(
         "verify_and_update_config",
         staticmethod(lambda vllm_config: None),
     )
-    monkeypatch.setattr(hooks, "apply_serving_defaults", lambda vllm_config: None)
     engine = _entry_decode_leg(lora=lora, setting=setting)
     if refused:
         with pytest.raises(ValueError, match="LoRA"):

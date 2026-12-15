@@ -48,9 +48,12 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs, model_features, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
-from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+from vllm_torchtpu.compilation.graph_fingerprint import (
+    _graph_fingerprint,
+    graph_is_rank_dependent,
+)
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
@@ -294,9 +297,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
     # The small-collective bridge, whose kernels sit behind torch custom-op
-    # boundaries.
+    # boundaries, and the helper it builds its ops with.
     "vllm_torchtpu/layers/adapter/small_all_reduce_op.py",
-    # And the helper it builds its ops with.
     "vllm_torchtpu/distributed/sharded_jax_op.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
     # torch custom-op boundary Dynamo cannot see through, and the kernel they
@@ -308,6 +310,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the fused MoE decode op (`pallas::fused_moe_decode`), whose kernel
     # body this module builds with `jax_op`.
     "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
+    # And the routing MoE op (`pallas::routing_moe`), whose body this module
+    # builds with `jax_op` around tokamax's kernel.
+    "vllm_torchtpu/layers/adapter/routing_moe.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -343,17 +348,6 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
-)
-
-# vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
-# workers never compile through TpuCompilerAdaptor (OmniTpuPlatform does not
-# support torch inductor and vLLM-Omni skips torch.compile), and nothing
-# outside these paths imports their kernels, so they cannot change a cached
-# executable; hashing them would only invalidate LLM compile caches.
-_RUNTIME_CACHE_KEY_EXCLUDED_PATHS = (
-    "vllm_torchtpu/kernels/diffusion_attention",
-    "vllm_torchtpu/omni/attention.py",
-    "vllm_torchtpu/omni/rope.py",
 )
 
 # Model directories may hold copy-on-write specializations of the reference
@@ -490,17 +484,6 @@ def _iter_runtime_cache_key_files(repo_root: Path) -> list[Path]:
             continue
         logger.warning("[TpuCompilerAdaptor] Cache key source path missing: %s", path)
 
-    excluded_files = set(_RUNTIME_CACHE_KEY_EXCLUDED_PATHS)
-    excluded_dirs = tuple(
-        f"{rel_path}/" for rel_path in _RUNTIME_CACHE_KEY_EXCLUDED_PATHS
-    )
-    for relpath in [
-        key
-        for key in files_by_relpath
-        if key in excluded_files or key.startswith(excluded_dirs)
-    ]:
-        del files_by_relpath[relpath]
-
     if envs.TPU_KERNEL_ITER_MODE:
         for relpath in _reloadable_kernel_relpaths(repo_root):
             files_by_relpath.pop(relpath, None)
@@ -583,6 +566,8 @@ def compute_tpu_compilation_hash(
         "jax": importlib_metadata.version("jax"),
         "jaxlib": importlib_metadata.version("jaxlib"),
         "libtpu": get_libtpu_cache_key(),
+        # routing_moe.py exports tokamax's routing MoE kernel into the program.
+        "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
         "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
         # vLLM env vars that pick a different TPU program without changing
@@ -620,6 +605,11 @@ def compute_tpu_compilation_hash(
             else None,
         },
     }
+    # Shared features a model directory turned on (model_features) can change
+    # a graph without changing the config; with none on the key is unchanged.
+    features = model_features.non_default()
+    if features:
+        factors["model_features"] = features
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
@@ -651,7 +641,7 @@ def compute_tpu_compilation_hash(
     return hash_obj.hexdigest()[:10]
 
 
-# TODO(geyuhao): Switch this cache-key hashing to upstream vllm.ir.util.hash_source
+# TODO: Switch this cache-key hashing to upstream vllm.ir.util.hash_source
 # once our local vLLM checkout exposes that helper.
 def _ensure_tuple_output(graph: fx.GraphModule) -> tuple[fx.GraphModule, bool]:
     """Wrap a graph module to return a tuple if it returns a single tensor.
@@ -697,15 +687,33 @@ def _inline_int_placeholders(graph: fx.GraphModule, example_inputs: list[Any]) -
     and graph_signature are unchanged; only their uses see the constant.
     """
     inlined = False
-    for node, value in zip(shape_variants.placeholder_nodes(graph), example_inputs):
+    for node, value in zip(graph.graph.find_nodes(op="placeholder"), example_inputs):
         if type(value) is int and node.users:
             # torch.fx annotates replace_with as a Node, but any argument
             # value is substituted into the users' args; here it is the int.
-            # pyrefly: ignore[bad-argument-type]
             node.replace_all_uses_with(value)
             inlined = True
     if inlined:
         graph.recompile()
+
+
+def _backend_graph(
+    graph: fx.GraphModule, example_inputs: list[Any], size: int | None
+) -> tuple[fx.GraphModule, bool]:
+    """The copy of `graph` that TpuBackend compiles, and whether its output
+    was wrapped in a tuple.
+
+    aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied first
+    because _ensure_tuple_output rewrites the output node in place, a
+    single-size compile (`size` set) gets its int placeholders' concrete values
+    inlined into their uses, and vLLM keeps its own reference to `graph`.
+    Neither rewrite adds, drops or reorders a placeholder, so the placeholder
+    signature is unaffected.
+    """
+    graph = copy.deepcopy(graph)
+    if size is not None:
+        _inline_int_placeholders(graph, example_inputs)
+    return _ensure_tuple_output(graph)
 
 
 def artifact_store_enabled(vllm_config: VllmConfig) -> bool:
@@ -1016,7 +1024,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
-        size: int | None = None,
+        size: int | None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
 
@@ -1024,8 +1032,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         its runnable, so no caller frame keeps the CompileAndLoad executable
         alive while `_reload_compiled` (or `_replay`) loads the replacement.
         `orig_graph` is the caller's untouched graph, copied again only if a
-        fallback recompile is needed; `size` inlines a single-size compile's
-        ints into that copy, as `graph` has them.
+        fallback recompile is needed; `size` shapes that copy as `graph` was
+        (see `_backend_graph`).
         """
         with executable_reload.track_compilation() as compile_tracker:
             compiled_fn, entry = self._run_backend(graph, example_inputs)
@@ -1108,10 +1116,7 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
-        fallback_graph = copy.deepcopy(orig_graph)
-        if size is not None:
-            _inline_int_placeholders(fallback_graph, example_inputs)
-        fallback_graph, _ = _ensure_tuple_output(fallback_graph)
+        fallback_graph, _ = _backend_graph(orig_graph, example_inputs, size)
         compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
         if saved:
             assert save_path is not None
@@ -1534,20 +1539,11 @@ class TpuCompilerAdaptor(CompilerInterface):
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set.
 
-        `size` is the token count of a single-size compile, whose int inputs
-        are inlined into the compiled copy (None for every other compile).
+        `size` is the bucket of a single-size compile, None for a size range
+        (see `_backend_graph`).
         """
-        # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
-        # first because _ensure_tuple_output rewrites the output node in place,
-        # a single-size compile's int placeholders get their concrete values
-        # inlined into their uses, and vLLM keeps its own reference to `graph`.
-        # Neither rewrite adds, drops or reorders a placeholder, so the
-        # placeholder signature is unaffected.
         orig_graph = graph
-        graph = copy.deepcopy(orig_graph)
-        if size is not None:
-            _inline_int_placeholders(graph, example_inputs)
-        graph, was_wrapped = _ensure_tuple_output(graph)
+        graph, was_wrapped = _backend_graph(orig_graph, example_inputs, size)
 
         compiled_fn: Callable[..., Any] | None = None
         handle: tuple[str, str, bool] | None = None
@@ -1570,12 +1566,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         # a bucket another rank compiled, through the store. With both off,
         # nothing replays another rank's artifact and none records a
         # fingerprint: `load` replays a rank's own artifact without one, and a
-        # peer with replay on refuses it.
+        # peer with replay on refuses it. A rank-dependent graph always
+        # records its rank-salted fingerprint (so its store key differs per
+        # rank too): `load` checks it (see there).
+        caching = compiled_fn is None and save_path is not None
+        peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
+        rank_dependent = caching and graph_is_rank_dependent(graph)
         fingerprint = (
             _graph_fingerprint(graph)
-            if compiled_fn is None
-            and save_path is not None
-            and (envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled)
+            if peer_replay or rank_dependent or (caching and self._store_enabled)
             else None
         )
         store_path = (
@@ -1591,10 +1590,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 stored = self._replay(store_path, graph, was_wrapped, fingerprint)
                 if stored is not None:
                     peer = (stored, store_path)
+            # A rank-dependent graph never matches a peer's artifact (each
+            # peer's fingerprint carries that peer's rank salt): skip the
+            # lookup, which would only log a mismatch per peer.
             if (
                 peer is None
+                and peer_replay
+                and not rank_dependent
                 and fingerprint is not None
-                and envs.TPU_PRECOMPILE_PEER_REPLAY
             ):
                 peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
             if peer is not None:
@@ -1646,7 +1649,8 @@ class TpuCompilerAdaptor(CompilerInterface):
 
             # Under peer replay, other ranks of the host may be waiting for this
             # artifact: say so when it will not come, so they compile it now.
-            if fingerprint is not None and envs.TPU_PRECOMPILE_PEER_REPLAY:
+            # No peer waits for a rank-dependent graph's artifact.
+            if peer_replay and not rank_dependent and fingerprint is not None:
                 assert key is not None
                 if handle is None:
                     self._mark_failed(key, fingerprint)
@@ -1693,21 +1697,34 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         logger.info("[TpuCompilerAdaptor] Loading compiled artifact from %s", path)
 
-        # Same deepcopy, int inlining and output-tuple rewrite as `compile`, so
-        # the graph the artifact is checked against is shaped the way it was
-        # when saved, and the fallback compile below sees static sizes too.
+        # Shaped as `compile` shapes it, so the graph the artifact is checked
+        # against is the one it was saved from, and the fallback compile below
+        # sees static sizes too.
         orig_graph = graph
-        graph = copy.deepcopy(orig_graph)
-        if size is not None:
-            _inline_int_placeholders(graph, example_inputs)
-        graph, was_wrapped = _ensure_tuple_output(graph)
+        graph, was_wrapped = _backend_graph(orig_graph, example_inputs, size)
 
-        compiled_fn = self._replay(path, graph, was_wrapped)
+        # A rank-dependent graph's artifact must carry this rank's salted
+        # fingerprint. Caches written before the salt existed may hold a
+        # peer's artifact hard-linked into this rank's dir (an earlier peer
+        # replay), which would compute the peer's shard: such an artifact, or
+        # one with no fingerprint, is recompiled once and overwritten below.
+        # A graph with no fingerprint at all (`_graph_fingerprint` is None:
+        # e.g. a rooted collective) is never peer-replayed or stored, so the
+        # artifact in this rank's dir is its own: replay it as any other.
+        rank_fingerprint = None
+        rank_dependent = graph_is_rank_dependent(graph)
+        if rank_dependent:
+            rank_fingerprint = _graph_fingerprint(graph)
+        compiled_fn = self._replay(path, graph, was_wrapped, rank_fingerprint)
         if compiled_fn is None:
             fingerprint = (
-                _graph_fingerprint(graph)
-                if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
-                else None
+                rank_fingerprint
+                if rank_dependent
+                else (
+                    _graph_fingerprint(graph)
+                    if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
+                    else None
+                )
             )
             # Self-heal: overwrite the artifact vLLM will hand us again next
             # run. Without this a single stale entry recompiles forever.
@@ -1788,3 +1805,29 @@ def tpu_compilation_cache_subdir(
     ]
     digest = hashlib.sha256(str(factors).encode()).hexdigest()[:10]
     return os.path.join(base_dir, kind, digest)
+
+
+def agree_all_ranks(ok: bool) -> bool:
+    """True only if every rank that compiles the same graphs passes `ok` (a
+    MIN all-reduce on a CPU group). Lets the ranks fail a rank-dependent
+    compile together.
+
+    That is the world group, or under pipeline parallelism this stage's TP
+    group: the stages compile different graphs (the drafter lives on the last
+    stage only), but every rank of a TP group compiles the same ones."""
+    import torch.distributed as dist
+    from vllm.distributed.parallel_state import (
+        get_pp_group,
+        get_tp_group,
+        get_world_group,
+    )
+
+    if (
+        not (dist.is_available() and dist.is_initialized())
+        or dist.get_world_size() == 1
+    ):
+        return ok
+    group = get_tp_group() if get_pp_group().world_size > 1 else get_world_group()
+    if group.world_size == 1:
+        return ok
+    return bool(utils.min_over_group(int(ok), group.cpu_group))
