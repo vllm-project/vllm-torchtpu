@@ -31,11 +31,14 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pytest
 from tpu_release import wait_for_tpu_release
 from vllm import LLM, SamplingParams
+from vllm.assets.image import ImageAsset
 from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.multimodal.image import convert_image_mode
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.metrics.reader import Counter
 
@@ -395,7 +398,7 @@ class _InProcessEngine:
         self._llm = llm
 
     def generate(
-        self, prompts: list[str], sampling_config: SamplingParams
+        self, prompts: list[Any], sampling_config: SamplingParams
     ) -> list[str]:
         outputs = self._llm.generate(prompts, sampling_config)
         return [output.outputs[0].text for output in outputs]
@@ -785,6 +788,94 @@ def test_qwen35_mtp_correctness_greedy_multi_step(
         async_scheduling=False,
         extra_kwargs=QWEN35_KWARGS,
     )
+
+
+def _build_qwen_vl_prompt(question: str) -> str:
+    return (
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+        f"{question}<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "async_scheduling",
+    [
+        pytest.param(False, id="sync"),
+        pytest.param(True, id="async"),
+    ],
+)
+def test_qwen3_vl_eagle3_multimodal_correctness_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+    async_scheduling: bool,
+):
+    """Multimodal image inputs under Eagle3 must match no-spec greedy output.
+
+    Pairs an external Eagle3 draft (aux hidden states, M-RoPE, and
+    draft_vocab_size != vocab_size) with a Qwen3-VL target, covering [3, N]
+    M-RoPE positions through the draft loop and, with async_scheduling, the
+    on-device rejected-token position correction. Uses 5 identical prompts so
+    ``_assert_no_spec_divergence`` has a strict majority even if a TPU batch row
+    hits a bf16 near-tie argmax flip.
+    """
+    model_name = "Qwen/Qwen3-VL-8B-Instruct"
+    speculative_config = {
+        "method": "eagle3",
+        "model": "taobao-mnn/Qwen3-VL-8B-Instruct-Eagle3",
+        "num_speculative_tokens": 3,
+        "draft_tensor_parallel_size": 1,
+    }
+    image = convert_image_mode(ImageAsset("cherry_blossom").pil_image, "RGB")
+    prompt_texts = [_build_qwen_vl_prompt("What is the content of this image?")] * 5
+    mm_inputs = [
+        {
+            "prompt": prompt,
+            "multi_modal_data": {"image": image},
+            "multi_modal_uuids": {"image": f"mm-eagle3-{i}"},
+        }
+        for i, prompt in enumerate(prompt_texts)
+    ]
+    sampling = _make_sampling_config(temperature=0, max_tokens=64)
+    kwargs = {
+        "max_model_len": 2048,
+        "max_num_batched_tokens": 2048,
+        "max_num_seqs": 8,
+        "tensor_parallel_size": _get_tensor_parallel_size(),
+        "gpu_memory_utilization": 0.6,
+        "enable_prefix_caching": False,
+        "async_scheduling": async_scheduling,
+        "limit_mm_per_prompt": {"image": 1},
+        "mm_processor_kwargs": {
+            "size": {"longest_edge": 262144, "shortest_edge": 3136},
+            "fps": 1,
+        },
+        "compilation_config": {
+            "cudagraph_mm_encoder": True,
+            "cudagraph_capture_sizes": [],
+        },
+        "disable_log_stats": False,
+    }
+
+    with monkeypatch.context():
+        with _engine(model_name, None, kwargs) as ref_engine:
+            ref_texts = ref_engine.generate(mm_inputs, sampling)
+
+        with _engine(model_name, speculative_config, kwargs) as spec_engine:
+            spec_texts = spec_engine.generate(mm_inputs, sampling)
+            num_draft_tokens, num_accepted_tokens, _ = spec_engine.spec_counters()
+
+    print(f"mm+eagle3: accepted={num_accepted_tokens} drafted={num_draft_tokens}")
+    assert num_draft_tokens > 0, "no draft tokens proposed"
+    assert num_accepted_tokens > 0, "no draft tokens accepted"
+    for text in spec_texts:
+        assert text.strip(), "spec decode produced empty output"
+    assert any(
+        kw in spec_texts[0].lower()
+        for kw in ("cherry", "blossom", "flower", "tree", "tower", "pink", "sky")
+    ), f"output does not appear to describe the image: {spec_texts[0]!r}"
+    _assert_no_spec_divergence(prompt_texts, ref_texts, spec_texts)
 
 
 def _generated_logprobs(output) -> list[tuple[int, float, int]]:
