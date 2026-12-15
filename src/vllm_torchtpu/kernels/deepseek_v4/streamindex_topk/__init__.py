@@ -40,6 +40,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.kv_cache_utils import (
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
     DCP_AXIS_NAME,
+    DECODE_REQ_BATCH_SIZE,
     DEFAULT_VMEM_LIMIT_BYTES,
     convert_cache_to_seq_along_lane,
     cp_global_to_local,
@@ -64,6 +65,7 @@ __all__ = [
     "DEFAULT_BUFFER_COUNT",
     "DEFAULT_VMEM_LIMIT_BYTES",
     "DCP_AXIS_NAME",
+    "DECODE_REQ_BATCH_SIZE",
     "cache_page_size",
     "check_scatter_rows_supported",
     "coalesced_kv_append",

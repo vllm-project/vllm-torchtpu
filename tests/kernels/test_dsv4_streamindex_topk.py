@@ -1749,6 +1749,68 @@ def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
         err_msg="shared_meta changed scores")
 
 
+# fmt: off
+@pytest.mark.parametrize(
+    "T_list,S_list,cp_size,cp_rank",
+    [
+        # MTP decode (every row q_len 4): the MIXED pass ran either way.
+        pytest.param((4,), (9001,), 1, 0, id="b1_mtp"),
+        pytest.param((4, 4, 4), (8 * 9000 + 3, 8 * 2047 + 1, 260), 8, 3,
+                     id="b3_mtp_dcp8_rank3"),
+        # q_len-1 rows (at most 3, as with max_num_seqs < 4): DECODE pass off.
+        pytest.param((1, 4), (5000, 9001), 1, 0, id="decode_row"),
+        pytest.param((1, 1, 1, 4), (5000, 777, 8 * 4000, 9001), 8, 5,
+                     id="decode_rows_dcp8_rank5"),
+    ],
+)
+# fmt: on
+def test_decode_as_mixed(T_list, S_list, cp_size, cp_rank):
+    """`decode_as_mixed` scores q_len-1 rows in the MIXED pass, with no DECODE
+    pass and no skip-empty cond in the program (the positive control).
+
+    Rows of q_len > 1 are bitwise unchanged. A q_len-1 row's head sum runs
+    in another order, so its scores match to f32 rounding and its top-k to
+    near-ties only."""
+    B = len(T_list)
+    inputs = _chunk_inputs(T_list, _fragmented_pages(B, 40), 256, 32, 128)
+    kwargs = _chunk_call_kwargs(
+        inputs, T_list, S_list, 2048, 1, (1, 128, 4), (2, 2, 16), _SAL, None,
+        return_scores=True,
+    )
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array(kwargs["distribution"], jnp.int32)
+    kwargs.update(skip_empty_decode=True, decode_pack=True, decode_ring=6,
+                  shared_meta=True)
+    if cp_size > 1:
+        kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
+    off_hlo = streamindex_topk.lower(**kwargs).as_text()
+    on_hlo = streamindex_topk.lower(**kwargs, decode_as_mixed=True).as_text()
+    n_off, n_on = off_hlo.count("stablehlo.case"), on_hlo.count("stablehlo.case")
+    # The skip-empty cond goes, and with it the conds inside its DECODE branch.
+    assert n_on < n_off, f"skip-empty cond not dropped ({n_off} -> {n_on})"
+    assert "StreamIdxTC-d" in off_hlo and "StreamIdxTC-d" not in on_hlo
+
+    off_idx, off_scores = (np.array(x) for x in streamindex_topk(**kwargs))
+    on_idx, on_scores = (
+        np.array(x) for x in streamindex_topk(**kwargs, decode_as_mixed=True)
+    )
+    n_tok = sum(T_list)
+    assert (off_idx[:n_tok] >= 0).any(), "vacuous: no index selected"
+    rows = np.repeat(np.array(T_list) > 1, T_list)
+    np.testing.assert_array_equal(on_idx[:n_tok][rows], off_idx[:n_tok][rows])
+    np.testing.assert_array_equal(
+        on_scores[:n_tok][rows].view(np.int32), off_scores[:n_tok][rows].view(np.int32)
+    )
+    # q_len-1 rows: the same scores up to rounding, row by row (sorted, since
+    # a near-tie may swap which slot holds which index).
+    np.testing.assert_allclose(
+        np.sort(on_scores[:n_tok][~rows], axis=-1),
+        np.sort(off_scores[:n_tok][~rows], axis=-1),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
 # =====================================================================
 # overlap_fn (TPU_INDEXER_QB_OVERLAP without DCP): the MLA q_b projection
 # under the last chunk's SparseCore top-k, exact.

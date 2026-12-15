@@ -59,6 +59,7 @@ from vllm_torchtpu.distributed.dcp import (
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
+    DECODE_REQ_BATCH_SIZE,
     KVLayout,
     coalesced_kv_append,
     coalesced_kv_append_dcp,
@@ -718,6 +719,25 @@ STREAMIDX_DECODE_RING_SLOTS = 6
 def _streamidx_decode_ring() -> int:
     """KV ring depth of the packed decode manual pipeline; 0 keeps emit_pipeline."""
     return STREAMIDX_DECODE_RING_SLOTS if envs.TPU_STREAMIDX_DECODE_RING else 0
+
+
+def _streamidx_decode_as_mixed() -> bool:
+    """TPU_STREAMIDX_DECODE_AS_MIXED: the scheduler never batches
+    `DECODE_REQ_BATCH_SIZE` sequences, so StreamIndex top-k's DECODE
+    passes could only run their unbatched remainder pass."""
+    sched = getattr(get_current_vllm_config_or_none(), "scheduler_config", None)
+    on = bool(
+        envs.TPU_STREAMIDX_DECODE_AS_MIXED
+        and sched is not None
+        and sched.max_num_seqs < DECODE_REQ_BATCH_SIZE
+    )
+    if on:
+        logger.info_once(
+            "StreamIndex top-k: q_len-1 rows scored in the MIXED pass "
+            "(max_num_seqs=%d)",
+            sched.max_num_seqs,
+        )
+    return on
 
 
 def _min_bkv_pages_for_smem(
@@ -1541,6 +1561,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         )
         skip_empty_decode = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE
         skip_empty_decode_chunked = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED
+        decode_as_mixed = _streamidx_decode_as_mixed()
         mixed_bkvp = envs.TPU_STREAMIDX_MIXED_KV_PAGES
         mixed_bq = envs.TPU_STREAMIDX_MIXED_BQ
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
@@ -1636,6 +1657,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 num_queries_per_block=queries_per_block,
                 skip_empty_decode=skip_empty_decode,
                 skip_empty_decode_chunked=skip_empty_decode_chunked,
+                decode_as_mixed=decode_as_mixed,
                 enable_early_exit=STREAMIDX_ENABLE_EARLY_EXIT,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
@@ -1729,6 +1751,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 *small_bucket,
                 skip_empty_decode,
                 skip_empty_decode_chunked,
+                decode_as_mixed,
                 mixed_bkvp,
                 mixed_bq,
                 decode_pack,
@@ -1804,6 +1827,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         )
         skip_empty_decode = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE
         skip_empty_decode_chunked = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED
+        decode_as_mixed = _streamidx_decode_as_mixed()
         mixed_bkvp = envs.TPU_STREAMIDX_MIXED_KV_PAGES
         mixed_bq = envs.TPU_STREAMIDX_MIXED_BQ
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
@@ -1932,6 +1956,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 kv_layout=kv_layout,
                 skip_empty_decode=skip_empty_decode,
                 skip_empty_decode_chunked=skip_empty_decode_chunked,
+                decode_as_mixed=decode_as_mixed,
                 chunk_tokens=chunk_tokens,
                 a2a_merge=large and a2a_merge and not hist_merge,
                 hist_merge=large and hist_merge,
@@ -2275,6 +2300,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         )
         skip_empty_decode = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE
         skip_empty_decode_chunked = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED
+        decode_as_mixed = _streamidx_decode_as_mixed()
         mixed_bkvp = envs.TPU_STREAMIDX_MIXED_KV_PAGES
         mixed_bq = envs.TPU_STREAMIDX_MIXED_BQ
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
@@ -2426,6 +2452,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 kv_layout=kv_layout,
                 skip_empty_decode=skip_empty_decode,
                 skip_empty_decode_chunked=skip_empty_decode_chunked,
+                decode_as_mixed=decode_as_mixed,
                 chunk_tokens=chunk_tokens,
                 a2a_merge=large and a2a_merge and not hist_merge,
                 hist_merge=large and hist_merge,

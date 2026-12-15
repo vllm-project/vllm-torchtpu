@@ -247,6 +247,7 @@ if TYPE_CHECKING:
     VLLM_TPU_INDEXER_KV_CACHE_MODE: str = "sal"
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
     TPU_STREAMIDX_SKIP_EMPTY_DECODE: bool = True
+    TPU_STREAMIDX_DECODE_AS_MIXED: bool = True
     TPU_STREAMIDX_DECODE_PACK: bool = True
     TPU_STREAMIDX_DECODE_RING: bool = False
     TPU_STREAMIDX_SHARED_META: bool = True
@@ -2282,6 +2283,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where they launch over an empty range. Unchunked calls only. Exact.
     "TPU_STREAMIDX_SKIP_EMPTY_DECODE": env_bool(
         "TPU_STREAMIDX_SKIP_EMPTY_DECODE", default=True
+    ),
+    # When the scheduler's max_num_seqs is below StreamIndex top-k's decode
+    # batch (so its DECODE passes could only run the unbatched remainder),
+    # score q_len-1 sequences in the MIXED pass and drop the DECODE passes and
+    # the skip-empty branch around them. Rows of q_len > 1 are unchanged; a
+    # q_len-1 row's scores may differ in rounding (head-sum order).
+    "TPU_STREAMIDX_DECODE_AS_MIXED": env_bool(
+        "TPU_STREAMIDX_DECODE_AS_MIXED", default=True
     ),
     # Chunked StreamIndex top-k: drop the two DECODE (q_len 1) passes from
     # every chunk that starts at or past `max_num_seqs` tokens (decode rows sit

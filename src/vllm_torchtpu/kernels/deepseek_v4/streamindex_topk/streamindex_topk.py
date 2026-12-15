@@ -65,6 +65,8 @@ KVLayout = config.KVLayout
 DEFAULT_BUFFER_COUNT = config.DEFAULT_BUFFER_COUNT
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 DCP_AXIS_NAME = "dcp"
+# Default `decode_req_batch_size`: one-token sequences per batched DECODE step.
+DECODE_REQ_BATCH_SIZE = 4
 # Packed decode body options (TPU_STREAMIDX_DECODE_PACK). interior_skip: blocks
 # every row sees whole skip the valid/causal mask (it would select everything).
 # buffer_count: KV ring depth of a packed pass (at least); the packed body is
@@ -1447,6 +1449,7 @@ def _effective_row_lengths(
         "return_scores",
         "skip_empty_decode",
         "skip_empty_decode_chunked",
+        "decode_as_mixed",
         "decode_pack",
         "decode_page_major",
         "decode_ring",
@@ -1474,7 +1477,7 @@ def streamindex_topk(
     num_queries_per_block: tuple[int, int, int] | int | None = None,
     buffer_count: tuple[int, int, int] | int | None = DEFAULT_BUFFER_COUNT,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
-    decode_req_batch_size: int = 4,
+    decode_req_batch_size: int = DECODE_REQ_BATCH_SIZE,
     enable_early_exit: bool = False,
     kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_tokens: int | None = None,
@@ -1485,6 +1488,7 @@ def streamindex_topk(
     return_scores: bool = False,
     skip_empty_decode: bool = False,
     skip_empty_decode_chunked: bool = False,
+    decode_as_mixed: bool = False,
     final_sc_tie: tuple = (),
     decode_pack: bool = False,
     decode_page_major: bool | None = None,
@@ -1568,6 +1572,13 @@ def streamindex_topk(
         starting at or past `max_num_seqs` drops them statically, and chunk 0
         branches around them at runtime as `skip_empty_decode` does. Exact
         for the same reason.
+      decode_as_mixed: score q_len-1 sequences in the MIXED pass too, and build
+        no DECODE pass and no branch around one. For callers whose batch never
+        holds `decode_req_batch_size` sequences, where the DECODE passes could
+        only ever run their unbatched remainder pass, which the MIXED pass
+        outscores. Rows of q_len > 1 get the same scores bit for bit; a q_len-1
+        row's may differ in rounding (the DECODE body sums the heads in one
+        reduction, the MIXED bodies one head at a time).
       final_sc_tie: arrays to tie, with an `optimization_barrier`, to the
         scores the last chunk's SparseCore top-k reads; returned last (as a
         tuple) so work on them cannot be scheduled before those scores exist.
@@ -1700,6 +1711,8 @@ def streamindex_topk(
     distribution = jnp.stack(
         [jnp.minimum(distribution[0], num_one_token), num_one_token, distribution[2]]
     ).astype(jnp.int32)
+    if decode_as_mixed:
+        distribution = distribution.at[:2].set(0)
 
     original_dtype = q.dtype
     actual_head_dim = q.shape[-1]
@@ -1932,6 +1945,18 @@ def streamindex_topk(
 
     def _pass_specs(decode_batch_end):
         """`run_scores_kernel` kwargs for the passes over the batch."""
+        mixed = dict(
+            num_kv_pages_per_block=num_kv_pages_per_blocks[2],
+            num_queries_per_block=num_queries_per_blocks[2],
+            buffer_count=buffer_counts[2],
+            start_seq_idx=distribution[1],
+            end_seq_idx=distribution[2],
+            static_q_len=None,
+            seq_batch_size=1,
+            case=MlaCase.MIXED,
+        )
+        if decode_as_mixed:
+            return (mixed,)
         decode_cfg = dict(
             num_kv_pages_per_block=num_kv_pages_per_blocks[0],
             num_queries_per_block=num_queries_per_blocks[0],
@@ -1960,16 +1985,7 @@ def streamindex_topk(
                 seq_batch_size=1,
                 **decode_cfg,
             ),
-            dict(
-                num_kv_pages_per_block=num_kv_pages_per_blocks[2],
-                num_queries_per_block=num_queries_per_blocks[2],
-                buffer_count=buffer_counts[2],
-                start_seq_idx=distribution[1],
-                end_seq_idx=distribution[2],
-                static_q_len=None,
-                seq_batch_size=1,
-                case=MlaCase.MIXED,
-            ),
+            mixed,
         )
 
     def _pass_metadata(spec, chunk_starts, chunk_tokens):
@@ -2163,8 +2179,9 @@ def streamindex_topk(
                 # No DECODE row can sit in this chunk: they are the first
                 # distribution[1] <= max_num_seqs tokens.
                 scores = scores_for(mixed_only)
-            elif (skip_empty_decode and num_chunks == 1) or (
-                skip_empty_decode_chunked and num_chunks > 1 and m == 0
+            elif not decode_as_mixed and (
+                (skip_empty_decode and num_chunks == 1)
+                or (skip_empty_decode_chunked and num_chunks > 1 and m == 0)
             ):
                 # The DECODE passes cover [0, distribution[1]); with it empty,
                 # the MIXED pass alone allocates the buffer and writes every row
@@ -2317,6 +2334,7 @@ SMALL_AG_MAX_TOKENS = 8
         "hist_merge",
         "skip_empty_decode",
         "skip_empty_decode_chunked",
+        "decode_as_mixed",
         "global_scheduling_group_id",
         "overlap_fn",
         "merge_overlap_fn",
@@ -2354,7 +2372,7 @@ def streamindex_topk_dcp(
     num_queries_per_block: tuple[int, int, int] | int | None = None,
     buffer_count: tuple[int, int, int] | int | None = DEFAULT_BUFFER_COUNT,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
-    decode_req_batch_size: int = 4,
+    decode_req_batch_size: int = DECODE_REQ_BATCH_SIZE,
     kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_tokens: int | None = None,
     dcp_axis_name: str = DCP_AXIS_NAME,
@@ -2362,6 +2380,7 @@ def streamindex_topk_dcp(
     hist_merge: bool = False,
     skip_empty_decode: bool = False,
     skip_empty_decode_chunked: bool = False,
+    decode_as_mixed: bool = False,
     global_scheduling_group_id: int | None = None,
     dcp_rank_ids: jax.Array | None = None,
     dcp_lane_ids: jax.Array | None = None,
@@ -2463,6 +2482,7 @@ def streamindex_topk_dcp(
         how ties at the k-th score are split.
       skip_empty_decode: forwarded to `streamindex_topk`; see there.
       skip_empty_decode_chunked: forwarded to `streamindex_topk`; see there.
+      decode_as_mixed: forwarded to `streamindex_topk`; see there.
       decode_pack: forwarded to `streamindex_topk`; see there. Same result.
       decode_ring: forwarded to `streamindex_topk`; see there. Same result.
       shared_meta: forwarded to `streamindex_topk`; see there. Same result.
@@ -2717,6 +2737,7 @@ def streamindex_topk_dcp(
             return_scores=not hist_merge,
             skip_empty_decode=skip_empty_decode,
             skip_empty_decode_chunked=skip_empty_decode_chunked,
+            decode_as_mixed=decode_as_mixed,
             final_sc_tie=tuple(ov_args[:1]) if pin else (),
             decode_pack=decode_pack,
             decode_ring=decode_ring,
