@@ -293,6 +293,30 @@ def test_the_tier_builds_its_vllm_config(checkpoint):
     assert config.engram_config is None
 
 
+@pytest.mark.parametrize("arch", _ARCHS)
+def test_register_layers_keeps_core_until_a_model_plan(arch):
+    # Plugin load runs the listed directories' register(): the core model
+    # stays registered and the tier's config hook decides per config.
+    from vllm_torchtpu.layers import register_layers
+    from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+        Qwen4ExpForCausalLM as Tier,
+    )
+    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM as Core
+
+    with (
+        mock.patch.dict(ModelRegistry.models),
+        mock.patch.dict(MODELS_CONFIG_MAP),
+        mock.patch.dict(model_adapters._FACTORIES),
+        mock.patch.dict(model_adapters._SETUPS),
+    ):
+        register_layers()
+        assert ModelRegistry.models[arch].load_model_cls() is Core
+        assert MODELS_CONFIG_MAP[arch].__name__ == "TPUQwen4ExpConfigHook"
+        with mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"):
+            MODELS_CONFIG_MAP[arch].verify_and_update_config(_config(arch, _WITH_PLAN))
+        assert ModelRegistry.models[arch].load_model_cls() is Tier
+
+
 def test_shared_features_is_empty_for_other_models():
     with mock.patch(f"{_EXP}.plan.shared_features") as plan_features:
         for arch in ("OtherModel", *_CORE_ARCHS):
