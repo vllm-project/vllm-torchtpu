@@ -17,25 +17,6 @@ from unittest import mock
 
 import pytest
 
-# TODO(DRZDONG): drop this guard once #2608, #4212, #3221, #3380, #3566 are on main.
-# Until then the shared code this module needs is missing there and the module is
-# skipped.
-try:
-    from vllm_torchtpu.compilation.graph_fingerprint import (
-        mark_rank_dependent,  # noqa: F401
-    )
-    from vllm_torchtpu.compilation.tpu_compiler import (
-        register_compile_cache_key,  # noqa: F401
-    )
-    from vllm_torchtpu.runner.model_adapters import ModelHooks  # noqa: F401
-    from vllm_torchtpu.spec_decode import proposer_registry  # noqa: F401
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608, #4212, #3221, #3380, #3566 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from vllm_torchtpu.models.qwen4_exp.experimental import hooks
 
 
@@ -45,9 +26,6 @@ def test_register_runtime_registers_runner_extensions():
             "vllm_torchtpu.compilation.tpu_compiler.register_compile_cache_key"
         ) as cache_key,
         mock.patch(
-            "vllm_torchtpu.spec_decode.proposer_registry.register_draft_proposer"
-        ) as draft_proposer,
-        mock.patch(
             "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata."
             "_install_block_table_version"
         ) as block_table_version,
@@ -55,9 +33,6 @@ def test_register_runtime_registers_runner_extensions():
         hooks.register_runtime()
     owners = {c.args[0]: c.kwargs for c in cache_key.call_args_list}
     assert set(owners) == {"qwen4_exp"}
-    draft_archs, make_draft = draft_proposer.call_args.args
-    assert tuple(draft_archs) == ("Qwen4ExpMTP",)
-    assert make_draft is hooks._make_draft_proposer
     block_table_version.assert_called_once_with()
     # The registry calls env_factors(vllm_config).
     factors = owners["qwen4_exp"]["env_factors"](None)

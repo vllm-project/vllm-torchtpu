@@ -41,23 +41,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
-
-# TODO(DRZDONG): drop this guard once #2608, #4212, #3566 are on main. Until then
-# the shared code this module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.compilation.graph_fingerprint import (
-        mark_rank_dependent,  # noqa: F401
-    )
-    from vllm_torchtpu.runner.model_adapters import ModelHooks  # noqa: F401
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608, #4212, #3566 (not on main yet)",
-        allow_module_level=True,
-    )
+from vllm import SamplingParams
 
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import candidate_sampling as cs
 from vllm_torchtpu.models.qwen4_exp.experimental.sample import rejection_sampler as rs
+from vllm_torchtpu.runner.min_tokens import MinTokensTracker
 
 K = 3
 
@@ -466,6 +454,10 @@ def test_candidate_sampling_arms_on_the_qwen4_exp_lm_head(monkeypatch):
         ("no_top_k", False),
         ("top_k_above_max", False),
         ("logprobs", False),
+        ("token_id_logprobs", False),  # logprob_token_ids without logprobs
+        ("min_tokens", False),  # the candidate path applies no min_tokens mask
+        ("min_tokens_elsewhere", True),  # a min_tokens request outside the batch
+        ("thinking_budget", False),  # nor the thinking-budget processor
         ("structured", False),
     ],
 )
@@ -487,11 +479,28 @@ def test_candidates_only_when_every_request_keeps_few_tokens(change, expected):
         top_k[2] = 151936
     elif change == "top_k_above_max":
         top_k[2] = MAX_TOP_K + 1
+    req_id_to_index = {"a": 0, "b": 1, "c": 2}
+    min_toks = MinTokensTracker()
+    if change in ("min_tokens", "min_tokens_elsewhere"):
+        min_toks.add(
+            "b" if change == "min_tokens" else "gone",
+            SamplingParams(min_tokens=8, stop_token_ids=[7]),
+        )
     runner = types.SimpleNamespace(
         _candidate_bounds=None if change == "no_bounds" else torch.tensor([0, 64]),
+        _min_tokens=min_toks,
+        # The runner's ThinkingBudgetTracker: `requests` maps each request
+        # with an active budget to it.
+        _thinking_budget=types.SimpleNamespace(
+            requests={"c": 16} if change == "thinking_budget" else {}
+        ),
         input_batch=types.SimpleNamespace(
             all_greedy=change == "all_greedy",
             max_num_logprobs=5 if change == "logprobs" else None,
+            logprob_token_ids=(
+                {"a": [3, 4]} if change == "token_id_logprobs" else {"a": []}
+            ),
+            req_id_to_index=req_id_to_index,
             num_reqs=3,
             temperature_cpu=temps.numpy(),  # InputBatch's numpy views
             top_k_cpu=top_k.numpy(),
@@ -1072,7 +1081,10 @@ def test_candidate_sampling_params_pad_top_k_one(monkeypatch):
         top_p_cpu_tensor=torch.from_numpy(top_p),
     )
     runner = types.SimpleNamespace(
-        input_batch=batch, vocab_size=100, device=torch.device("cpu")
+        input_batch=batch,
+        vocab_size=100,
+        device=torch.device("cpu"),
+        _unfenced_h2d_sources=[],
     )
     steps = types.SimpleNamespace(runner=runner)
     cpu = torch.device("cpu")
@@ -1082,9 +1094,14 @@ def test_candidate_sampling_params_pad_top_k_one(monkeypatch):
             "_current",
             main_features.SharedFeatures(sampling_params_memo=memo),
         )
+        runner._unfenced_h2d_sources.clear()
         t, k, p = RunnerSteps._candidate_sampling_params(
             steps, 0, 2, 4, torch.float32, cpu
         )
+        # The runner holds each host source until its staging fence: the
+        # non-blocking copies may still read them after the call returns.
+        held = [host for host, _ in runner._unfenced_h2d_sources]
+        assert [h.tolist() for h in held] == [t.tolist(), k.tolist(), p.tolist()]
         assert t.squeeze(1).tolist() == pytest.approx([0.5, 0.7, 1.0, 1.0])
         assert k.squeeze(1).tolist() == [5, 0, 1, 1]
         assert p.squeeze(1).tolist() == pytest.approx([0.9, 1.0, 1.0, 1.0])
@@ -1092,3 +1109,121 @@ def test_candidate_sampling_params_pad_top_k_one(monkeypatch):
             steps, 0, 2, 4, torch.float32, cpu
         )
         assert (again[1] is k) is memo
+        assert len(runner._unfenced_h2d_sources) == (3 if memo else 6)
+
+
+@pytest.mark.parametrize("synthetic", [False, True])
+@pytest.mark.parametrize("fold", [None, "read_offsets", "hidden_rows", "seed"])
+def test_sample_spec_verify_candidates_assembles_the_program_call(
+    monkeypatch, fold, synthetic
+):
+    """`RunnerSteps._sample_spec_verify_candidates` hands the candidate
+    program the verify operands in its parameter order, one flat uniform
+    draw of `_candidate_uniforms_count` values, and, on the fused program,
+    the read-offset, LM head and drafter-seed arguments in their slots."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import candidate as tr
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
+        candidate_width,
+    )
+
+    calls = []
+
+    def program(kind):
+        def build(vocab_size, synth):
+            def run(*args):
+                calls.append((kind, vocab_size, synth, args))
+                return "tokens"
+
+            return run
+
+        return build
+
+    monkeypatch.setattr(tr, "_candidate_verify_program", program("plain"))
+    monkeypatch.setattr(tr, "_candidate_verify_fused_program", program("fused"))
+    num_reqs, k, tp = 3, 2, 2
+    rates = torch.rand(k)
+    params = (torch.ones(num_reqs, 1), torch.ones(num_reqs, 1), torch.ones(1))
+    head = types.SimpleNamespace(tp_size=tp, org_vocab_size=100)
+    steps = types.SimpleNamespace(
+        rejection_sampler=types.SimpleNamespace(
+            synthetic_mode=synthetic, synthetic_conditional_rates=rates
+        ),
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=k),
+        _candidate_bounds=torch.tensor([0, 50], dtype=torch.int32),
+        _candidate_head=head,
+        _candidate_sampling_params=lambda *a: params,
+        _num_reqs_tensor=lambda n: torch.tensor(n),
+    )
+    steps.runner = steps
+    md = types.SimpleNamespace(
+        draft_token_ids=torch.zeros(num_reqs * k, dtype=torch.int32),
+        draft_lengths=torch.full((num_reqs,), k, dtype=torch.int32),
+        bonus_logits_indices=torch.arange(num_reqs),
+        target_logits_indices=torch.arange(num_reqs * k),
+        segment_ids=torch.arange(num_reqs).repeat_interleave(k),
+        group_indices=torch.arange(k).repeat(num_reqs),
+    )
+    local = torch.zeros(num_reqs * (k + 1), 50, dtype=torch.bfloat16)
+    hidden = torch.zeros(num_reqs * (k + 1), 8, dtype=torch.bfloat16)
+    indices = torch.arange(num_reqs * (k + 1), dtype=torch.int32)
+    buffer, groups = torch.zeros(8, dtype=torch.int32), (torch.zeros(4),)
+    seed = (md.draft_lengths, *(object() for _ in range(6)))
+    kwargs = {
+        None: {},
+        "read_offsets": {"read_offsets": (buffer, groups, num_reqs)},
+        "hidden_rows": {"hidden_rows": (hidden, indices)},
+        "seed": {"seed_args": seed},
+    }[fold]
+    logits = None if fold == "hidden_rows" else local
+    out = RunnerSteps._sample_spec_verify_candidates(
+        steps, logits, md, 0, num_reqs, torch.Generator().manual_seed(0), **kwargs
+    )
+    assert out == "tokens"
+    ((kind, vocab, synth, args),) = calls
+    assert (kind, vocab, synth) == (
+        "plain" if fold is None else "fused",
+        100,
+        synthetic,
+    )
+    width = candidate_width(tp)
+    verify_args = args[-15:]
+    assert verify_args[0] is logits
+    for got, want in zip(
+        verify_args[1:12],
+        (
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            steps._candidate_bounds,
+            md.draft_token_ids,
+            md.draft_lengths,
+            *params,
+            md.segment_ids,
+            md.group_indices,
+            rates if synthetic else None,
+        ),
+    ):
+        assert got is want
+    u = verify_args[12]
+    assert u.dtype == torch.float32 and u.shape == (
+        tr._candidate_uniforms_count(num_reqs, num_reqs * k, num_reqs * k, width),
+    )
+    assert verify_args[13:] == (width, k)
+    if fold is None:
+        assert len(args) == 15
+        return
+    ro, logits_args, seed_args = args[:3], args[3:6], args[6:12]
+    if fold == "read_offsets":
+        assert ro[0] is buffer and ro[1] == list(groups) and int(ro[2]) == num_reqs
+    else:
+        assert ro == (None, None, None)
+    if fold == "hidden_rows":
+        assert logits_args[0] is head
+        assert logits_args[1] is hidden and logits_args[2] is indices
+    else:
+        assert logits_args == (None, None, None)
+    # The drafter's seed reads the verify's draft lengths: seed_args[0] is
+    # not passed twice.
+    assert seed_args == (seed[1:] if fold == "seed" else (None,) * 6)

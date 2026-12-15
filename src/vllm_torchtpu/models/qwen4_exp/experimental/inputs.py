@@ -52,12 +52,7 @@ from .runner.metadata import build_attention_metadata
 if TYPE_CHECKING:
     from .pooled_cache import Qwen4ExpPooledCache
 
-# Not set by any served agentx config: the reference default.
-VLLM_TPU_QWEN4_FUSED_PREP_CHECK = ""
-
 logger = init_logger(__name__)
-# VLLM_TPU_QWEN4_FUSED_PREP_CHECK logs its running counts every this many checks.
-FUSED_CHECK_LOG_EVERY = 500
 
 
 def _ngram_window() -> bool:
@@ -184,7 +179,6 @@ def fused_step_inputs(
     eos_token_id: int,
     ngram_size: int,
     functional: bool = False,
-    substitution: tuple | None = None,
 ):
     """``Qwen4ExpAdapter.prepare_inputs``'s device work as one function, so it
     compiles to one program (VLLM_TPU_QWEN4_FUSED_PREP) instead of ~20 eager
@@ -202,21 +196,7 @@ def fused_step_inputs(
     (VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL) ``current`` is left alone and its
     updated record is returned as a fifth item instead: input mutations cost a
     per-tensor eager copy-back after the program.
-
-    ``substitution`` (VLLM_TPU_SUBST_IN_STEP_INPUTS) = (source, logits
-    indices, target logits indices): ``ids`` only gives the step's token
-    count and dtype, and the program first runs the runner's steady-decode
-    substitution (``spec_step_glue.subst_prefix_extract_impl``: the ids are
-    the source's first tokens, the verified drafts their gather), then
-    appends the ids and the drafts to its outputs.
     """
-    if substitution is not None:
-        from vllm_torchtpu.runner.spec_step_glue import subst_prefix_extract_impl
-
-        source, logits_indices, target_indices = substitution
-        ids, drafts = subst_prefix_extract_impl(
-            source, ids.shape[0], ids.dtype, logits_indices, target_indices
-        )
     rows = starts.shape[0] - 1
     index_dtype = scalars.dtype
     row_start = scalars[0]
@@ -262,8 +242,6 @@ def fused_step_inputs(
     out = (context.to(torch.int64), history.to(torch.int64), slots, valid_tokens)
     if functional:
         out += (record if spec_window else None,)
-    if substitution is not None:
-        out += (ids, drafts)
     return out
 
 
@@ -298,8 +276,6 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
         self._recent: list[torch.Tensor] = []
         self._previous_rows: dict[str, int] = {}
         self._current_rows: dict[str, int] = {}
-        # The previous fused call's device n-gram window (see `_steady_window`).
-        self._window_prev: torch.Tensor | None = None
 
     def build_attention_metadata(self, ctx, num_reqs_padded):
         """The runner's attention metadata walk, from this directory's copy
@@ -396,9 +372,11 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             # Windowed n-gram context: prepare_inputs copies only the rows' windows.
             self.token_store = batch.token_ids_cpu_tensor
         else:
-            self.token_store = batch.token_ids_cpu_tensor.to(
-                self.runner.device, non_blocking=True
-            )
+            # Blocking: the runner rewrites this host buffer (request updates,
+            # reordering) before the next step's input-staging fence, so a
+            # non-blocking copy could still be reading it. No served profile
+            # takes this path (they all set VLLM_TPU_QWEN4_NGRAM_WINDOW).
+            self.token_store = batch.token_ids_cpu_tensor.to(self.runner.device)
         if self.spec_window:
             self._previous_rows, self._current_rows = self._current_rows, {}
             self._recent.reverse()
@@ -462,24 +440,9 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
     def prepare_inputs(self, snapshot):
         if plan.value("VLLM_TPU_QWEN4_FUSED_PREP"):
             return self._prepare_inputs_fused(snapshot)
-        assert getattr(snapshot, "substitution", None) is None
         return self._prepare_inputs_eager(snapshot)
 
-    def accepts_substitution(self) -> bool:
-        """VLLM_TPU_SUBST_IN_STEP_INPUTS: `prepare_inputs` can run the
-        runner's steady-decode substitution in its input program (the fused
-        path without its eager cross-check). It then returns the substituted
-        ids and the verified drafts under `substituted_input_ids` /
-        `verified_draft_token_ids`, for the runner to take out of the model
-        kwargs."""
-        return bool(
-            plan.value("VLLM_TPU_SUBST_IN_STEP_INPUTS")
-            and plan.value("VLLM_TPU_QWEN4_FUSED_PREP")
-            and plan.value("VLLM_TPU_QWEN4_NGRAM_WINDOW") != "check"
-            and not VLLM_TPU_QWEN4_FUSED_PREP_CHECK
-        )
-
-    def _prepare_inputs_eager(self, snapshot, current_override=None):
+    def _prepare_inputs_eager(self, snapshot):
         runner = self.runner
         ctx = runner._attn_metadata_builder_ctx
         starts = ctx.query_start_loc
@@ -593,37 +556,26 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             previous = current = None
         window = _ngram_window()
         if window:
-            store = self._steady_window(snapshot, ctx, rows, scalars)
-            if store is None:
-                width = max(self.spec_window - 1, 0) + self.config.ngram_size - 1
-                store = self._host_upload(
-                    ngram_window_from_host(
-                        runner.input_batch.token_ids_cpu_tensor.numpy(),
-                        runner.input_batch.num_computed_tokens_cpu,
-                        snapshot.row_start,
-                        snapshot.num_requests,
-                        rows,
-                        width,
-                        self.config.eos_token_id,
-                        dtype=np.int32,
-                    )
+            width = max(self.spec_window - 1, 0) + self.config.ngram_size - 1
+            store = self._host_upload(
+                ngram_window_from_host(
+                    runner.input_batch.token_ids_cpu_tensor.numpy(),
+                    runner.input_batch.num_computed_tokens_cpu,
+                    snapshot.row_start,
+                    snapshot.num_requests,
+                    rows,
+                    width,
+                    self.config.eos_token_id,
+                    dtype=np.int32,
                 )
-            self._window_prev = store
+            )
         else:
             store = snapshot.token_store
         state_indices = starts if self.pooled else ctx.mamba_state_indices
-        check = VLLM_TPU_QWEN4_FUSED_PREP_CHECK
-        reference = None
-        if check and snapshot.num_requests:
-            # Reference first, on copies of this step's record: the eager path
-            # as it would run without the flag.
-            clones = current.clone() if current is not None else None
-            reference = (self._prepare_inputs_eager(snapshot, clones), clones)
-        seq_lens = ctx.seq_lens - 1 if check == "fault" else ctx.seq_lens
         functional = bool(plan.value("VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL"))
         out = self._fused_fn()(
             starts,
-            seq_lens,
+            ctx.seq_lens,
             state_indices,
             store,
             self._scalars_upload(scalars),
@@ -636,24 +588,10 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             eos_token_id=self.config.eos_token_id,
             ngram_size=self.config.ngram_size,
             functional=functional,
-            substitution=getattr(snapshot, "substitution", None),
         )
         context, history, slots, valid_tokens = out[:4]
         if functional and current is not None:
-            current = self._recent[1] = out[4]
-        substituted = (
-            out[-2:] if getattr(snapshot, "substitution", None) is not None else None
-        )
-        if reference is not None:
-            self._check_fused(
-                snapshot.num_requests,
-                reference,
-                current,
-                context,
-                history,
-                slots,
-                valid_tokens,
-            )
+            self._recent[1] = out[4]
         tables = self._block_tables(snapshot, rows)
         kwargs = dict(
             query_start_loc=starts,
@@ -664,84 +602,7 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             main_block_table=tables[0],
             compressed_block_table=tables[1],
         )
-        if substituted is not None:
-            kwargs["substituted_input_ids"], kwargs["verified_draft_token_ids"] = (
-                substituted
-            )
         return kwargs
-
-    def _steady_window(self, snapshot, ctx, rows, scalars):
-        """The previous call's device n-gram window, when this step's live
-        rows read none of its values; None when the window must be built.
-
-        On a steady-decode step (the previous step ran the same requests with
-        the same token counts) where every live row ran in the previous step
-        and both steps verify ``spec_window`` tokens per row, a row's context
-        ``c`` is ``base + 1 + accepted``, with ``base`` the previous step's
-        context. `merge_recent_ngram_context` then replaces every context
-        position ``[c - ngram_size + 1, c - 1]`` that is >= 0 from the
-        previous step's record (it covers ``[base - ngram_size + 1,
-        base + spec_window)``), and positions < 0 read eos either way. Padded
-        rows read the zeros the original upload of the same shape held.
-        The previous step's counts come from the runner: its steady cache
-        (`_steady_decode_lookup`) holds one entry, keyed on the request ids and
-        per-request token counts, so a hit means the previous step ran these
-        rows with the counts checked here.
-        """
-        import numpy as np
-
-        prev = self._window_prev
-        n = snapshot.num_requests
-        if (
-            prev is None
-            or prev.shape[0] != rows
-            or not getattr(ctx, "steady_hit", False)
-            or not self.spec_window
-            or not n
-            or (scalars[2 : 2 + n] < 0).any()
-        ):
-            return None
-        starts = self.runner.query_start_loc_np[: n + 1]
-        if (np.diff(starts) != self.spec_window).any():
-            return None
-        return prev
-
-    def _check_fused(
-        self, n, reference, current, context, history, slots, valid_tokens
-    ):
-        """VLLM_TPU_QWEN4_FUSED_PREP_CHECK=check (``fault``: the fused program
-        reads context - 1, its positive control): on every step with live
-        requests compare the fused outputs and this step's speculative record
-        with the eager path's. Counts stay on device; one host read every
-        ``FUSED_CHECK_LOG_EVERY`` checks logs them."""
-        ref, ref_current = reference
-        bad = (history[:n] != ref["ngram_context"][:n]).any(dim=1).sum()
-        bad = bad + (context[:n] != ref["context_lens"][:n]).sum()
-        bad = bad + (slots[:n] != ref["state_slots"][:n]).sum()
-        bad = bad + (valid_tokens != ref["valid_tokens"]).sum()
-        if current is not None:
-            bad = bad + (current != ref_current).any(dim=1).sum()
-        if getattr(self, "_fused_check_bad", None) is None:
-            self._fused_check_bad = torch.zeros(
-                (), dtype=torch.int64, device=bad.device
-            )
-            self._fused_check_steps = self._fused_check_rows = 0
-            self._fused_check_multi = self._fused_check_max_rows = 0
-        self._fused_check_bad += bad
-        self._fused_check_steps += 1
-        self._fused_check_rows += n
-        self._fused_check_multi += n > 1
-        self._fused_check_max_rows = max(self._fused_check_max_rows, n)
-        if self._fused_check_steps % FUSED_CHECK_LOG_EVERY == 1:
-            logger.info(
-                "qwen4 fused prep check: %d mismatches in %d checked steps (%d rows, "
-                "%d steps with >1 row, max %d rows)",
-                int(self._fused_check_bad.item()),
-                self._fused_check_steps,
-                self._fused_check_rows,
-                self._fused_check_multi,
-                self._fused_check_max_rows,
-            )
 
     def _fused_fn(self):
         fn = getattr(self, "_fused", None)
@@ -749,20 +610,12 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             fn = self._fused = tpu_compile(fused_step_inputs)
         return fn
 
-    def precompile_fused_inputs(
-        self, num_tokens_paddings, rows_options, substitution_sources=()
-    ):
+    def precompile_fused_inputs(self, num_tokens_paddings, rows_options):
         """Compile ``fused_step_inputs`` for every (rows, num_tokens) bucket a
-        step can reach, under no_grad like execute_model, before serving; with
-        ``substitution_sources`` ((length, dtype) of the runner's steady-decode
-        substitution sources) also the substitution variant at every bucket a
-        source covers (VLLM_TPU_SUBST_IN_STEP_INPUTS)."""
+        step can reach, under no_grad like execute_model, before serving."""
         if not plan.value("VLLM_TPU_QWEN4_FUSED_PREP"):
             return
         runner = self.runner
-        # The shared capture passes none: take the runner's.
-        if not substitution_sources and hasattr(runner, "_step_substitution_sources"):
-            substitution_sources = runner._step_substitution_sources()
         device = runner.device
         window = _ngram_window()
         store_rows = runner.input_batch.token_ids_cpu_tensor.shape[0]
@@ -792,35 +645,25 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
                     previous = current = None
                 for num_tokens in num_tokens_paddings:
                     ids = torch.zeros(num_tokens, dtype=torch.int32, device=device)
-                    # Steady verify: both index vectors are the padded logits
-                    # length, = num_tokens (as the runner's substitution warmup).
-                    idx = torch.zeros(num_tokens, dtype=torch.int32, device=device)
-                    substitutions = [None] + [
-                        (torch.zeros(n, dtype=dtype, device=device), idx, idx)
-                        for n, dtype in substitution_sources
-                        if n >= num_tokens and self.accepts_substitution()
-                    ]
-                    for substitution in substitutions:
-                        out = self._fused_fn()(
-                            starts,
-                            seq_lens,
-                            starts if self.pooled else state,
-                            store,
-                            scalars,
-                            previous,
-                            current,
-                            ids,
-                            window=window,
-                            pooled=self.pooled,
-                            spec_window=self.spec_window,
-                            eos_token_id=self.config.eos_token_id,
-                            ngram_size=self.config.ngram_size,
-                            functional=bool(
-                                plan.value("VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL")
-                            ),
-                            substitution=substitution,
-                        )
-                        synchronize_tensors(out[:4])
+                    out = self._fused_fn()(
+                        starts,
+                        seq_lens,
+                        starts if self.pooled else state,
+                        store,
+                        scalars,
+                        previous,
+                        current,
+                        ids,
+                        window=window,
+                        pooled=self.pooled,
+                        spec_window=self.spec_window,
+                        eos_token_id=self.config.eos_token_id,
+                        ngram_size=self.config.ngram_size,
+                        functional=bool(
+                            plan.value("VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL")
+                        ),
+                    )
+                    synchronize_tensors(out[:4])
         logger.info(
             "Compiled fused qwen4 step inputs for rows %s x %d token buckets",
             sorted({r for r in rows_options if r}),

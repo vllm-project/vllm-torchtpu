@@ -29,7 +29,9 @@ class SharedFeatures:
     """The `vllm_torchtpu.model_features.SharedFeatures` fields the runner
     steps read, each at its default (off)."""
 
-    # The post-verify read offsets in one program (#2605).
+    # The post-verify read offsets in one program (#2605). Its three branches
+    # in steps.py also call the runner's `_num_reqs_tensor`, which #2609 adds:
+    # this stays False until both are on main.
     fused_read_offset_update: bool = False
     # Reuse unchanged sampling-parameter uploads (#2609).
     sampling_params_reuse: bool = False

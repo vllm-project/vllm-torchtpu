@@ -23,10 +23,10 @@ import math
 import torch
 
 from vllm_torchtpu.compilation.decorators import tpu_compile as _tpu_compile
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
-    SAMPLING_EPS,
-    apply_top_k_top_p,
-)
+
+# The runner's sampler (`TPUModelRunner.sample_from_logits`) as a plain
+# function; tests/experimental/export/test_sampler_parity.py ties the two.
+from vllm_torchtpu.experimental.export.random_sample import sample_from_logits
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import (
     _random_rejection_sample_impl,
 )
@@ -45,35 +45,6 @@ def _flat_mamba_groups(groups: list[torch.Tensor]) -> list[torch.Tensor]:
     if not any(g.ndim == 2 for g in groups):
         return groups
     return [r for g in groups for r in (g.unbind(0) if g.ndim == 2 else (g,))]
-
-
-def _apply_temperature_impl(
-    logits: torch.Tensor, temperatures: torch.Tensor
-) -> torch.Tensor:
-    safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
-    return logits / safe_temperatures
-
-
-def _sample_from_logits_impl(
-    logits: torch.Tensor,
-    temperatures: torch.Tensor,
-    u: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
-    topk_candidates: int = 0,
-) -> torch.Tensor:
-    """Non-greedy body of `TPUModelRunner.sample_from_logits`: temperature,
-    top-k/top-p, then the Gumbel-max draw on the caller's uniforms `u`."""
-    is_greedy = temperatures <= SAMPLING_EPS
-    scaled_logits = _apply_temperature_impl(logits, temperatures)
-    masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
-    u_clamped = torch.clamp(
-        u, min=torch.finfo(u.dtype).tiny, max=1.0 - torch.finfo(u.dtype).eps
-    )
-    gumbel_noise = -torch.log(-torch.log(u_clamped))
-    noisy_logits = masked_logits + gumbel_noise
-    final_logits = torch.where(is_greedy, logits, noisy_logits)
-    return torch.argmax(final_logits, dim=-1, keepdim=True)
 
 
 def _verify_fused_impl(
@@ -105,8 +76,13 @@ def _verify_fused_impl(
     order and shapes, so the random stream is unchanged."""
     bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
     target_logits = torch.index_select(logits, 0, target_logits_indices)
-    bonus_token_ids = _sample_from_logits_impl(
-        bonus_logits, temperatures, bonus_u, top_k, top_p, topk_candidates
+    bonus_token_ids = sample_from_logits(
+        bonus_logits,
+        temperatures,
+        bonus_u,
+        top_k,
+        top_p,
+        topk_candidates=topk_candidates,
     ).view(-1)
     next_tokens = _random_rejection_sample_impl(
         draft_token_ids,

@@ -43,6 +43,7 @@ from vllm_torchtpu.compilation import decorators
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
+from vllm_torchtpu.layers.core.attention_metadata import retain_h2d_source
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
     MegakernelConfigError,
@@ -62,6 +63,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling impor
 )
 from vllm_torchtpu.runner import (
     greedy_top_tokens,
+    token_id_logprobs,
 )
 from vllm_torchtpu.runner.model_adapters import ForwardInputs, ModelHooks, VerifyChunk
 from vllm_torchtpu.runner.tpu_runner import (
@@ -227,9 +229,11 @@ class RunnerSteps(ModelHooks):
         self._fused_row_offsets: torch.Tensor | None = None
         # (scheduler output, whether its verify chunks sample candidates).
         self._candidates_step: tuple = (None, False)
-        # VLLM_TPU_MEGAKERNEL: the Qwen3.8 megakernel driver (on_load); read
-        # by the driver and the drafter on the runner.
-        self.runner._megakernel = None
+        # VLLM_TPU_MEGAKERNEL: the Qwen3.8 megakernel driver (on_load). The
+        # adapter owns it: `runner._megakernel` is the shared megakernel
+        # adapter's slot, which the runner and worker call with that
+        # adapter's interface.
+        self._megakernel = None
         # Set once capture_model has warmed every program (after_warmup);
         # read by the megakernel's check modes and self-checks.
         self.runner.warmup_done = False
@@ -250,7 +254,9 @@ class RunnerSteps(ModelHooks):
             runtime as megakernel_runtime,
         )
 
-        runner._megakernel = megakernel_runtime.maybe_create(runner)
+        self._megakernel = megakernel_runtime.maybe_create(runner)
+        # This directory's driver replaces the shared megakernel adapter's.
+        runner._megakernel = None
         # #2651: the padding mask skips its upload when its rows are unchanged
         # (same mask tensor, so whatever captured it still reads it).
         state = runner._token_padding_state
@@ -262,15 +268,16 @@ class RunnerSteps(ModelHooks):
             runner._token_padding_state = SkipUnchangedTokenPaddingState(
                 local_padding_mask=state.local_padding_mask,
                 local_valid_tokens=state.local_valid_tokens,
+                sequence_parallel_rank=state.sequence_parallel_rank,
+                sequence_parallel_size=state.sequence_parallel_size,
             )
             token_padding.set_padding_state(runner._token_padding_state)
 
     def before_capture(self, runner) -> None:
         # The megakernel binds to the KV pools and compiles its programs
         # before the stock precompile, once the token buckets are final.
-        megakernel = getattr(runner, "_megakernel", None)
-        if megakernel is not None:
-            megakernel.bind_and_warmup(runner)
+        if self._megakernel is not None:
+            self._megakernel.bind_and_warmup(runner)
 
     def after_warmup(self, runner) -> None:
         # Warmup (dummy runs, spec-decode warmup requests) is over: steps from
@@ -278,7 +285,7 @@ class RunnerSteps(ModelHooks):
         runner.warmup_done = True
 
     def try_forward(self, runner, inputs: ForwardInputs) -> tuple | None:
-        megakernel = getattr(runner, "_megakernel", None)
+        megakernel = self._megakernel
         if megakernel is None:
             return None
         extra = (
@@ -655,13 +662,23 @@ class RunnerSteps(ModelHooks):
     def _samples_candidates(self, scheduler_output: "SchedulerOutput") -> bool:
         """Whether this step's non-greedy verify chunks sample from per-shard
         candidates: not all greedy, every request greedy or keeping at most
-        MAX_TOP_K tokens, and nothing reads the full logits (logprobs,
-        grammar)."""
+        MAX_TOP_K tokens, and nothing needs the full logits: logprobs
+        (top-n or token-id), grammar, min_tokens masking or a thinking
+        budget (the candidate path applies neither)."""
+        runner = self.runner
+        batch = runner.input_batch
+        thinking = runner._thinking_budget
         if (
             self._candidate_bounds is None
-            or self.runner.input_batch.all_greedy
-            or self.runner.input_batch.max_num_logprobs is not None
+            or batch.all_greedy
+            or batch.max_num_logprobs is not None
+            or token_id_logprobs.has_active(batch.logprob_token_ids)
             or scheduler_output.has_structured_output_requests
+            or runner._min_tokens.any_in(batch.req_id_to_index)
+            or (
+                thinking is not None
+                and any(r in batch.req_id_to_index for r in thinking.requests)
+            )
         ):
             return False
         n = self.runner.input_batch.num_reqs
@@ -964,10 +981,18 @@ class RunnerSteps(ModelHooks):
                 ),
             )
         else:
-            out = (
-                temps_cpu.unsqueeze(1).to(device, non_blocking=True),
-                top_k_cpu.unsqueeze(1).to(device, non_blocking=True),
-                top_p_cpu.unsqueeze(1).to(device, non_blocking=True),
+            hosts = (
+                temps_cpu.unsqueeze(1),
+                top_k_cpu.unsqueeze(1),
+                top_p_cpu.unsqueeze(1),
+            )
+            # The runner keeps each host source until a staging fence covers
+            # its non-blocking copy (these locals go out of scope on return).
+            for host in hosts:
+                retain_h2d_source(runner, host)
+            out = cast(
+                "tuple[torch.Tensor, torch.Tensor, torch.Tensor]",
+                tuple(host.to(device, non_blocking=True) for host in hosts),
             )
         if memo is not None:
             if len(memo) > 16:

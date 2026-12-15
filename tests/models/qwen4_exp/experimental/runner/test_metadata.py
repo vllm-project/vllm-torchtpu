@@ -136,12 +136,16 @@ class TestStagedMetadataCopy:
         runner.attn_groups = groups
         return groups
 
-    def test_unchanged_tables_skip_repacking(self):
+    @pytest.mark.parametrize("steady", [False, True])
+    def test_unchanged_tables_skip_repacking(self, monkeypatch, steady):
         """With no BlockTable mutation since the last walk and the same walk
         geometry, staging reuses the previous upload without reading the CPU
-        tables; a mutation or a different window re-packs."""
+        tables; a mutation or a different window re-packs. With
+        VLLM_TPU_STEADY_METADATA_REUSE (the served c1-c16 profiles) the
+        geometry and stage key memo must not keep a stale key either."""
         from vllm_torchtpu.models.qwen4_exp.experimental.runner import metadata as am
 
+        set_features(monkeypatch, VLLM_TPU_STEADY_METADATA_REUSE=steady)
         runner = self._make_runner_mock(num_groups=2)
         runner._block_table_stage_cpu = None
         builders = [
@@ -171,12 +175,27 @@ class TestStagedMetadataCopy:
         for gid in (0, 1):
             assert torch.equal(c1.staged_block_tables[gid], c2.staged_block_tables[gid])
 
-        am._BLOCK_TABLE_VERSION[0] += 1  # any BlockTable mutation
-        stage_block_table_uploads(runner, ctx(), 4)
-        assert source.call_count == calls + 1
+        assert ("_stage_geom_memo" in runner.__dict__) is steady
 
-        stage_block_table_uploads(runner, ctx(num_reqs=1), 4)  # new window
+        def expected(gid, num_reqs):
+            table = runner.input_batch.block_table[gid].get_cpu_tensor.return_value
+            want = torch.zeros(4, 4, dtype=table.dtype)
+            want[:num_reqs] = table[:num_reqs]
+            return want.flatten()
+
+        bt = runner.input_batch.block_table[0]
+        bt.get_cpu_tensor.return_value = bt.get_cpu_tensor.return_value + 1000
+        am._BLOCK_TABLE_VERSION[0] += 1  # any BlockTable mutation
+        c3 = ctx()
+        stage_block_table_uploads(runner, c3, 4)
+        assert source.call_count == calls + 1
+        assert torch.equal(c3.staged_block_tables[0].flatten(), expected(0, 2))
+
+        c4 = ctx(num_reqs=1)
+        stage_block_table_uploads(runner, c4, 4)  # new window
         assert source.call_count == calls + 2
+        for gid in (0, 1):
+            assert torch.equal(c4.staged_block_tables[gid].flatten(), expected(gid, 1))
 
     def test_upload_reuse_off_repacks_every_walk(self, monkeypatch):
         """VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE off: every walk re-reads the CPU
@@ -204,9 +223,17 @@ class TestStagedMetadataCopy:
             assert source.call_count == i + 1
         assert "_block_table_stage_prev" not in runner.__dict__
 
-    def test_reused_upload_reuses_tables_and_rederives_mamba_indices(self):
+    @pytest.mark.parametrize("steady", [False, True])
+    def test_reused_upload_reuses_tables_and_rederives_mamba_indices(
+        self, monkeypatch, steady
+    ):
         """A reused upload keeps the previous walk's table outputs and
-        re-derives mamba state and checkpoint indices."""
+        re-derives mamba state and checkpoint indices; with
+        VLLM_TPU_STEADY_METADATA_REUSE the walk geometry memo gives the same
+        products, also across a table version bump."""
+        from vllm_torchtpu.models.qwen4_exp.experimental.runner import metadata as am
+
+        set_features(monkeypatch, VLLM_TPU_STEADY_METADATA_REUSE=steady)
         window = 3
         runner = self._make_runner_mock(num_groups=3, max_num_blocks_per_req=6)
         runner._unified_kv_layout = True
@@ -251,6 +278,21 @@ class TestStagedMetadataCopy:
         assert ctx2.staged_block_tables is ctx1.staged_block_tables
         _, plain2 = walk([0, 18, 49, 33], staged=False)
         for a, b in zip(metas2, plain2):
+            assert torch.equal(a.block_tables, b.block_tables)
+            if b.mamba_state_indices is not None:
+                assert torch.equal(a.mamba_state_indices, b.mamba_state_indices)
+                assert torch.equal(a.mamba_ckpt_indices, b.mamba_ckpt_indices)
+        assert ("_walk_geom_memo" in runner.__dict__) is steady
+
+        # A table changed: the walk re-packs, and the memoized geometry still
+        # gives the plain walk's tables and indices.
+        for bt in runner.input_batch.block_table:
+            bt.get_cpu_tensor.return_value = bt.get_cpu_tensor.return_value.flip(0)
+        am._BLOCK_TABLE_VERSION[0] += 1
+        ctx3, metas3 = walk([0, 18, 49, 33], staged=True)
+        assert ctx3.staged_block_tables is not ctx1.staged_block_tables
+        _, plain3 = walk([0, 18, 49, 33], staged=False)
+        for a, b in zip(metas3, plain3):
             assert torch.equal(a.block_tables, b.block_tables)
             if b.mamba_state_indices is not None:
                 assert torch.equal(a.mamba_state_indices, b.mamba_state_indices)
@@ -548,6 +590,95 @@ class TestStagedMetadataCopy:
             c_no_prod.staged_mamba_products = None
             assert _build_attention_metadata_staged(runner, c_no_prod) is None
             assert c_no_prod.unified_mamba_state_indices == []
+
+    @pytest.mark.parametrize("class_gather", [False, True])
+    def test_prefill_checkpoints_match_across_walks(self, monkeypatch, class_gather):
+        """VLLM_TPU_MAMBA_TAIL_FOLD (served c1-c32): with prefill checkpoint
+        offsets, the staged walk (class-batched or per-group gathers), the
+        inlined staged build and the plain per-group build give bit-identical
+        checkpoint ids and offsets; a Mamba group without checkpoint blocks
+        gets neither. Same tables and offsets as the shared
+        `TestPrefillCheckpointIds`."""
+        set_features(monkeypatch, VLLM_TPU_STAGED_WALK_CLASS_GATHER=class_gather)
+        num_reqs, padded, declares = 5, 6, [True, False, True]
+        offsets = torch.tensor([8, 16, 0, 4, 32, 0], dtype=torch.int32)
+
+        def mamba(runner, gid, has_ckpt):
+            spec = MambaSpec(
+                block_size=16,
+                shapes=[(4, 128), (8, 64, 32)],
+                dtypes=[torch.bfloat16, torch.float32],
+                page_size_padded=16384,
+                mamba_cache_mode="align",
+                num_prefill_checkpoint_blocks=1 if has_ckpt else 0,
+                prefill_checkpoint_alignment=64 if has_ckpt else None,
+            )
+            return AttentionMetadataBuilder(
+                kv_cache_spec=spec,
+                layer_names=[f"gdn.{gid}"],
+                vllm_config=MagicMock(),
+                device=runner.device,
+                runner=runner,
+                kv_cache_group_id=gid,
+            )
+
+        def walk(kind):
+            runner = self._make_runner_mock(
+                num_groups=4, max_num_blocks_per_req=6, max_num_reqs=padded
+            )
+            runner._unified_kv_layout = True
+            runner._block_table_stage_cpu = None
+            builders = [self._make_builder(runner, kv_cache_group_id=0)] + [
+                mamba(runner, gid, has) for gid, has in enumerate(declares, start=1)
+            ]
+            groups = self._make_attn_groups(runner, builders)
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=num_reqs,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([17, 40, 40, 10, 96, 64], dtype=torch.int32),
+                query_start_loc=torch.arange(padded + 1, dtype=torch.int32),
+                request_distribution=torch.tensor([0, 0, 5], dtype=torch.int32),
+                mamba_prefill_ckpt_offsets=offsets,
+                unified_mamba_state_indices=[],
+            )
+            runner._attn_metadata_builder_ctx = ctx
+            if kind != "plain":
+                stage_block_table_uploads(runner, ctx, padded)
+                assert ctx.staged_mamba_products is not None
+            if kind == "fast":
+                fast = _build_attention_metadata_staged(runner, ctx)
+                assert fast is not None
+                return [fast[group.layer_names[0]] for (group,) in groups]
+            return [
+                _build_group(
+                    b, common_prefix_len=0, common_attn_metadata=self._make_cm(padded)
+                )
+                for b in builders
+            ]
+
+        plain = walk("plain")
+        for kind in ("staged", "fast"):
+            for gid, (got, want) in enumerate(zip(walk(kind), plain)):
+                if gid in (0, 2):
+                    # Attention, and the Mamba group without checkpoint blocks.
+                    assert got.mamba_prefill_ckpt_indices is None, (kind, gid)
+                    assert got.mamba_prefill_ckpt_offsets is None, (kind, gid)
+                    continue
+                assert torch.equal(
+                    got.mamba_prefill_ckpt_indices, want.mamba_prefill_ckpt_indices
+                ), (kind, gid)
+                assert got.mamba_prefill_ckpt_offsets is offsets, (kind, gid)
+                assert torch.equal(got.mamba_state_indices, want.mamba_state_indices)
+        # Row r's table is r * 6 + col + 100 * gid: column 0 of row 0 for 8
+        # tokens, column 1 of row 1 for 16; no checkpoint at offset 0 (rows 2
+        # and padded row 5) or below one block (row 3).
+        assert plain[1].mamba_prefill_ckpt_indices.tolist() == [
+            100, 107, -1, -1, 128, -1,
+        ]  # fmt: skip
+        assert plain[3].mamba_prefill_ckpt_indices.tolist() == [
+            300, 307, -1, -1, 328, -1,
+        ]  # fmt: skip
 
 
 def test_build_dispatch_keeps_a_custom_builder_build():

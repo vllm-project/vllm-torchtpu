@@ -48,14 +48,6 @@ def setup_runner(vllm_config) -> None:
     register_runtime()
 
 
-def _make_draft_proposer(runner, vllm_config):
-    # Deferred: the proposer copy imports the shared spec decode stack, which
-    # only a runner on the last pipeline stage needs.
-    from .spec_decode.eagle3 import Eagle3Proposer
-
-    return Eagle3Proposer(runner, vllm_config)
-
-
 def register_runtime() -> None:
     """Register the runner-side extensions of the experimental model.
 
@@ -72,10 +64,9 @@ def register_runtime() -> None:
 
     _install_block_table_version()
 
-    # The MTP draft runs on this directory's copy of the EAGLE/MTP proposer.
-    from vllm_torchtpu.spec_decode.proposer_registry import register_draft_proposer
-
-    register_draft_proposer(("Qwen4ExpMTP",), _make_draft_proposer)
+    # The MTP draft keeps the shared Eagle3Proposer here: registering this
+    # directory's copy needs the draft proposer hook (#3380), and #3218 adds
+    # that registration on top of it.
 
     # kernels/ and ops/ are hashed by the shared rule; the pooled cache layout
     # changes graph argument extents, and the model plan (every feature,

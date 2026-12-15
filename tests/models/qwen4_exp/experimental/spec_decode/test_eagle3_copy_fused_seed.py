@@ -21,25 +21,6 @@ seed, scatter and pad programs.
 import pytest
 import torch
 
-# TODO(DRZDONG): drop this guard once #2608, #4212, #3221, #3380, #3566 are on main.
-# Until then the shared code this module needs is missing there and the module is
-# skipped.
-try:
-    from vllm_torchtpu.compilation.graph_fingerprint import (
-        mark_rank_dependent,  # noqa: F401
-    )
-    from vllm_torchtpu.compilation.tpu_compiler import (
-        register_compile_cache_key,  # noqa: F401
-    )
-    from vllm_torchtpu.runner.model_adapters import ModelHooks  # noqa: F401
-    from vllm_torchtpu.spec_decode import proposer_registry  # noqa: F401
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608, #4212, #3221, #3380, #3566 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_proposer,
 )
@@ -143,7 +124,6 @@ def test_draft_seed_fused_compiled_matches_separate_tpu(tpu_device):
 
 def test_copy_is_a_drop_in_for_the_shared_proposer():
     """The runner type-checks its drafter against the shared class."""
-    from vllm_torchtpu.models.qwen4_exp.experimental import hooks
     from vllm_torchtpu.spec_decode import eagle3 as shared
 
     proposer = make_proposer()
@@ -151,8 +131,6 @@ def test_copy_is_a_drop_in_for_the_shared_proposer():
     assert type(proposer).__module__.startswith(
         "vllm_torchtpu.models.qwen4_exp.experimental."
     )
-    built = hooks._make_draft_proposer(proposer.runner, proposer.vllm_config)
-    assert type(built) is type(proposer)
 
 
 @pytest.mark.parametrize("rows", [[], [0], [1], [2], [0, 2]])
