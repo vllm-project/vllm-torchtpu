@@ -84,6 +84,17 @@ _BUFFERS = (
 )
 
 _OPS: dict[tuple, Any] = {}
+# TPU_GLMMK_S5A_PREFETCH_QKVA: layer L's MoE kernel DMAs the first S5A_SLABS
+# K-slabs of layer L+1's fused qkv_a weight into VMEM, and the same op runs layer
+# L+1's fused_norm_qkva on them. That op lives under its own attribute and cache,
+# so the plain op's names and keys are unchanged. The prefetch runs at kernel
+# row counts up to S5A_MAX_KERNEL_M (above it, the op runs the plain kernel and
+# fused_norm_qkva on HBM weights).
+_OP_NEXT_QKVA_ATTR = "_moe_tp_decode_nvfp4_op_next_qkva"
+_OPS_NEXT_QKVA: dict[tuple, Any] = {}
+S5A_MAX_KERNEL_M = 16
+S5A_SLABS = 3
+_S5A_LOGGED: set = set()
 
 
 def _prefill_kernel() -> types.ModuleType:
@@ -508,7 +519,12 @@ def _prefill_chain(
     )
 
 
-def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
+def _op_body(
+    statics: _OpStatics,
+    n_ranks: int,
+    axis: str,
+    qkva_statics: dict[str, Any] | None = None,
+):
     """Per-rank body under ``shard_map`` over ``axis``."""
     row_buckets = _row_buckets(statics.rows_above_64)
 
@@ -643,7 +659,14 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             x, scores, bias, *weights
         )
 
-    def _decode(x, scores, bias, n_valid, rank, *weights_and_e0):
+    def _decode(
+        x, scores, bias, n_valid, rank, *weights_and_e0, qkva_next=None, pf_slabs=0
+    ):
+        # TPU_GLMMK_S5A_PREFETCH_QKVA: with `qkva_next` (layer L+1's canonical
+        # [hidden, n_out] qkv_a weight) the return is (y, w_res | None, why):
+        # the dense schedule up to S5A_MAX_KERNEL_M kernel rows also prefetches
+        # the weight's first `pf_slabs` K-slabs into VMEM; every other call is
+        # the plain kernel call with w_res None. Without it, today's array.
         # TPU_MOE_TP_DECODE_NVFP4_COMPACT: a static choice per traced row count;
         # the dense schedule where it is not enabled at this row count or not
         # admitted (one expert per slot, VMEM).
@@ -667,6 +690,47 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             schedule["compact"] = True
             if statics.compact_rows != 32:
                 schedule["compact_rows"] = statics.compact_rows
+        if qkva_next is not None:
+            call_kw = dict(
+                routed_scale=statics.routed_scale,
+                topk=statics.topk,
+                n_ranks=n_ranks,
+                fast=statics.fast,
+                hbm_operands=statics.hbm_operands,
+                split_meta=statics.split_meta,
+                w2_n_chunk=w2_nc,
+                ag_pairs=statics.ag_pairs,
+                exchange_pieces=statics.exchange_pieces,
+                **schedule,
+            )
+            if compact:
+                why = "compact"
+            elif m > S5A_MAX_KERNEL_M:
+                why = f"kernel_m > {S5A_MAX_KERNEL_M}"
+            else:
+                outs = kernel.moe_tp_decode_nvfp4(
+                    x,
+                    scores,
+                    bias,
+                    n_valid,
+                    rank,
+                    *weights_and_e0,
+                    **call_kw,
+                    qkva_next=qkva_next,
+                    pf_qkva_slabs=int(pf_slabs),
+                )
+                if isinstance(outs, tuple):
+                    y, w_res = outs
+                    return y, w_res, f"prefetching {int(w_res.shape[0])} slabs"
+                info = kernel.kernel.last_pfq_plan_info.get("tag", "pfq_off=?")
+                return outs, None, f"0 slabs fit ({info})"
+            return (
+                kernel.moe_tp_decode_nvfp4(
+                    x, scores, bias, n_valid, rank, *weights_and_e0, **call_kw
+                ),
+                None,
+                why,
+            )
         return kernel.moe_tp_decode_nvfp4(
             x,
             scores,
@@ -686,6 +750,18 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             **schedule,
         )
 
+    if qkva_statics is not None:
+        # TPU_GLMMK_S5A_PREFETCH_QKVA: built only by arm_next_qkva_op.
+        return _make_op_body_next_qkva(
+            statics,
+            n_ranks,
+            axis,
+            row_buckets=row_buckets,
+            can_use_fn=_admissible,
+            decode_fn=_decode,
+            above_fn=_above,
+            qkva_statics=qkva_statics,
+        )
     return fp8_decode._make_op_body(
         statics,
         n_ranks,
@@ -898,7 +974,7 @@ def should_arm() -> bool:
 
 def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> int:
     """Arm every admitted NVFP4 MoE layer of ``model`` and ``draft_model``."""
-    return fp8_decode._arm_layers(
+    n = fp8_decode._arm_layers(
         model,
         draft_model,
         is_already_armed=lambda qm: (
@@ -912,6 +988,131 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         log_tag="moe_tp_decode_nvfp4",
         log_obj=logger,
     )
+    # TPU_GLMMK_S5A_PREFETCH_QKVA: target model only; returns 0 at once unless
+    # the flag is set. Runs after arm_norm_qkva (tpu_runner arms it earlier)
+    # and the arm above.
+    from vllm_torchtpu.layers.adapter.rmsnorm import arm_next_qkva
+
+    arm_next_qkva(model)
+    return n
+
+
+def _make_op_body_next_qkva(
+    statics: Any,
+    n_ranks: int,
+    axis: str,
+    *,
+    row_buckets: tuple[int, ...],
+    can_use_fn: Any,
+    decode_fn: Any,
+    above_fn: Any,
+    qkva_statics: dict[str, Any],
+):
+    """``fp8_decode._make_op_body`` plus layer L+1's fused_norm_qkva on the MoE
+    output. Returns ``(moe_out, new_residual, [y], q_c, kv_c_normed, k_pe)``
+    at n rows. When ``decode_fn`` returns a VMEM ``w_res`` (the prefetch ran),
+    fused_norm_qkva reads its first slabs from it inside this same jax
+    function; every other branch runs the same call on HBM weights."""
+    from vllm_torchtpu.kernels import fused_norm_qkva as _fnq
+
+    emit_y = bool(qkva_statics["emit_y"])
+    eps, q_eps, kv_eps = qkva_statics["eps"]
+    q_rank, kv_rank, _rope = qkva_statics["ranks"]
+    pf_slabs = int(qkva_statics["slabs"])
+
+    def tail(y, res, lnw, wq, ws, qa, kva, w_res=None):
+        rw_kw = {} if w_res is None else {"w_resident": w_res}
+        outs = _fnq.fused_norm_qkva(
+            y, res, lnw, wq, ws, qa, kva,
+            eps=float(eps), q_eps=float(q_eps), kv_eps=float(kv_eps),
+            q_rank=q_rank, kv_rank=kv_rank,
+            emit_q8=False, emit_y=emit_y, emit_qc=True,
+            **rw_kw,
+        )  # fmt: skip
+        # fused_norm_qkva order (y | None, new_res, q_c, kv_c, k_pe) -> the
+        # op's (new_res, [y], q_c, kv_c, k_pe).
+        head = (outs[1], outs[0]) if emit_y else (outs[1],)
+        return (y, *head, *outs[2:5])
+
+    def log_once(n, m, w_res, why):
+        # Once per traced bucket (trace time only).
+        if (n, m, why) not in _S5A_LOGGED:
+            _S5A_LOGGED.add((n, m, why))
+            logger.info(
+                "TPU_GLMMK_S5A_PREFETCH_QKVA %s at m=%d (kernel_m=%d): %s",
+                "on" if w_res is not None else "off", n, m, why,
+            )  # fmt: skip
+
+    def body(x, scores, bias, pad_mask, w13, w2, s13, s2, sw13, ss13, sw2, ss2,
+             rank, e0, res, lnw, wq, ws, qa, kva):  # fmt: skip
+        n = x.shape[0]
+        is_pad = pad_mask[:n]
+        n_valid = n - jnp.sum(is_pad.astype(jnp.int32))
+        weights = (w13, w2, s13, s2, sw13, ss13, sw2, ss2)
+        nq = (lnw, wq, ws, qa, kva)
+        m = fp8_decode._kernel_rows(n, statics.pad_rows, row_buckets)
+        if m != n:
+            xp = jnp.pad(x, ((0, m - n), (0, 0)))
+            sp = jnp.pad(scores, ((0, m - n), (0, 0)))
+            if can_use_fn(xp, sp, bias, *weights):
+                out, w_res, why = decode_fn(
+                    xp, sp, bias, n_valid, rank.reshape(()), *weights,
+                    e0.reshape(()), qkva_next=wq, pf_slabs=pf_slabs,
+                )  # fmt: skip
+                log_once(n, m, w_res, why)
+                return tail(out[:n], res, *nq, w_res=w_res)
+        if can_use_fn(x, scores, bias, *weights):
+            out, w_res, why = decode_fn(
+                x, scores, bias, n_valid, rank.reshape(()), *weights,
+                e0.reshape(()), qkva_next=wq, pf_slabs=pf_slabs,
+            )  # fmt: skip
+            log_once(n, n, w_res, why)
+            return tail(out, res, *nq, w_res=w_res)
+        log_once(n, m, None, "no kernel schedule")
+        if (
+            above_fn is not None
+            and statics.prefill_above is not None
+            and n > statics.prefill_above
+        ):
+            out = above_fn(
+                x, scores, bias, is_pad, *weights, statics=statics, axis=axis,
+                e0=e0, prequant=(),
+            ).astype(x.dtype)  # fmt: skip
+            return tail(out, res, *nq)
+        partial = fp8_decode._tp_chain(
+            x, scores, bias, is_pad, *weights, statics, e0.reshape(())
+        )
+        return tail(jax.lax.psum(partial, axis), res, *nq)
+
+    return body
+
+
+def arm_next_qkva_op(layer: Any, qkva_statics: dict[str, Any]) -> bool:
+    """TPU_GLMMK_S5A_PREFETCH_QKVA: build (at load, outside Dynamo) the op that
+    runs an armed layer's MoE with the next layer's qkv_a K-slab prefetch and
+    then that layer's fused_norm_qkva, under ``_OP_NEXT_QKVA_ATTR``. Refuses
+    the prequant / split variants."""
+    if not envs.TPU_GLMMK_S5A_PREFETCH_QKVA or not qkva_statics.get("slabs"):
+        return False
+    op = getattr(layer.quant_method, _OP_ATTR, None)
+    if op is None:
+        return False
+    entry = next(((k, v) for k, v in _OPS.items() if v is op), None)
+    if entry is None:
+        return False
+    (mesh, statics, prequant, split, *_), _ = entry
+    if prequant or split:
+        return False
+    op_nq = fp8_decode._build_jax_op_next_qkva(
+        _OPS_NEXT_QKVA,
+        mesh,
+        statics,
+        op_prefix="pallas::moe_tp_decode_nvfp4_pfq",
+        make_body=lambda st, n_ranks, axis: _op_body(st, n_ranks, axis, qkva_statics),
+        qkva_statics=qkva_statics,
+    )
+    setattr(layer.quant_method, _OP_NEXT_QKVA_ATTR, op_nq)
+    return True
 
 
 def arm_prequant_op(layer: Any) -> int | None:
@@ -998,4 +1199,5 @@ def moe_tp_decode_nvfp4_forward(
         op_prequant_attr=_OP_PREQUANT_ATTR,
         op_split_attr=_OP_SPLIT_ATTR,
         op_split_prequant_attr=_OP_SPLIT_PREQUANT_ATTR,
+        op_next_qkva_attr=_OP_NEXT_QKVA_ATTR,
     )

@@ -97,6 +97,18 @@ def _quant_rows(v, q_max, q_dtype):
     return jnp.clip(v / scale, -q_max, q_max).astype(q_dtype), scale
 
 
+# `w_resident` (TPU_GLMMK_S5A_PREFETCH_QKVA): the first S weight slabs come
+# from a VMEM-resident input instead of the HBM stream, as the `w_resident` form
+# of quantized_matmul/fp8_oproj_all_reduce.py. `w_resident` is [S, n_out, t] in
+# the weight's dtype: slab j == _n_major(w_q)[:, j*t:(j+1)*t], exactly what
+# w_copy(j) puts in ring slot j % nbuf. Slabs j < S are read from it (no DMA, no
+# wait); slabs j >= S stream as before. Same slab order, dots, f32 accumulators,
+# dtypes, nbuf and ring scratch. With w_resident None every branch is
+# Python-level, so the traced program is unchanged.
+# Trace-time record of the last w_resident decision (Python only).
+LAST_RESIDENT_PLAN: dict = {}
+
+
 def _kernel(
     *all_refs,
     eps,
@@ -112,9 +124,16 @@ def _kernel(
     emit_y=True,
     emit_qc=True,
     qs_cols=1,
+    rw=0,
 ):
     x_hbm, r_hbm, lnw_ref, ws_ref, qaw_ref, kvaw_ref, w_hbm = all_refs[:7]
     idx = 7
+    if rw:
+        # w_resident: the VMEM-resident slabs [rw, n_out, t] follow the weight.
+        w_res = all_refs[idx]
+        idx += 1
+    else:
+        w_res = None
     if emit_y:
         y_hbm = all_refs[idx]
         idx += 1
@@ -154,6 +173,8 @@ def _kernel(
         )
 
     for j in range(min(nbuf, n_tiles)):
+        if j < rw:
+            continue  # w_resident: slab j is VMEM-resident, no DMA.
         w_copy(j).start()
 
     x_in.wait()
@@ -190,13 +211,18 @@ def _kernel(
     dn = (((1,), (1,)), ((), ()))
     kv_end = q_rank + kv_rank
     for j in range(n_tiles):
-        w_copy(j).wait()
-        slot = j % nbuf
+        if j < rw:
+            # w_resident: slab j from the resident input; same [n_out, t] tile.
+            assert w_res is not None  # rw > 0 only with the resident input
+            wsrc, slot = w_res, j
+        else:
+            w_copy(j).wait()
+            wsrc, slot = wbuf, j % nbuf
         xt = xq_v[:, pl.ds(j * t, t)]
         parts = (
-            (acc_q, wbuf[slot, pl.ds(0, q_rank), :]),
-            (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
-            (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
+            (acc_q, wsrc[slot, pl.ds(0, q_rank), :]),
+            (acc_kv, wsrc[slot, pl.ds(q_rank, kv_rank), :]),
+            (acc_pe, wsrc[slot, pl.ds(kv_end, rope), :]),
         )
         for acc, w in parts:
             p = jax.lax.dot_general(xt, w, dn, preferred_element_type=jnp.float32)
@@ -204,7 +230,8 @@ def _kernel(
                 acc[...] = p
             else:
                 acc[...] += p
-        if j + nbuf < n_tiles:
+        # A refill whose slab is resident is skipped (rw 0: never).
+        if j + nbuf < n_tiles and j + nbuf >= rw:
             w_copy(j + nbuf).start()
 
     # Dequant + latent norms in 16-row slices (bit-for-bit identical per row,
@@ -259,6 +286,7 @@ def _build(
     emit_qc=True,
     qs_cols=1,
     interpret=False,
+    rw=0,
 ):
     if hidden % t or t % 128:
         raise ValueError(f"slab rows {t} must divide hidden {hidden} in lane multiples")
@@ -276,6 +304,15 @@ def _build(
     ring_bytes = nbuf * t * (-(-n_out // 128) * 128)
     vmem = 3 * act_bytes + ring_bytes + rows * (n_out + 384) * 4 * 2
     vmem_limit = min(64 * 1024 * 1024, max(32 * 1024 * 1024, 2 * vmem))
+    if rw:
+        # The rw resident slabs are a VMEM operand of this call (rw x t x n_out
+        # lane-padded, 2,752,512 B each at GLM-5.2's [2624, 1024]) on top of the
+        # unchanged ring: the plain estimate plus the slabs plus 8 MiB of
+        # headroom, never below the plain limit.
+        rw_bytes = rw * t * (-(-n_out // 128) * 128)
+        vmem_limit = min(
+            64 * 1024 * 1024, max(vmem_limit, vmem + rw_bytes + 8 * 1024 * 1024)
+        )
     kern = functools.partial(
         _kernel,
         eps=eps,
@@ -291,7 +328,10 @@ def _build(
         emit_y=emit_y,
         emit_qc=emit_qc,
         qs_cols=qs_cols,
+        **({"rw": rw} if rw else {}),
     )
+    # w_resident: the resident slabs' in-spec (VMEM, whole array), rw > 0 only.
+    rw_spec = [pl.BlockSpec(memory_space=pltpu.VMEM)] if rw else []
     y_spec = [any_spec] if emit_y else []
     y_shape = [jax.ShapeDtypeStruct((rows, hidden), dtype)] if emit_y else []
     qc_spec = [out_block(q_rank)] if emit_qc else []
@@ -316,6 +356,7 @@ def _build(
             row_block(q_rank),  # q_a_layernorm weight
             row_block(kv_rank),  # kv_a_layernorm weight
             any_spec,  # fp8 weight [hidden, n_out], streamed
+            *rw_spec,  # resident slabs [rw, n_out, t] (rw > 0)
         ],
         out_specs=[
             *y_spec,  # y (when emit_y)
@@ -351,7 +392,8 @@ def _build(
         ),
         name=f"fused_norm_qkva_m{rows}_k{hidden}_n{n_out}_t{t}_b{nbuf}"
         f"{'_q8' if emit_q8 else ''}{'' if emit_y else '_noy'}"
-        f"{'' if emit_qc else '_noqc'}{f'_qs{qs_cols}' if qs_cols > 1 else ''}",
+        f"{'' if emit_qc else '_noqc'}{f'_qs{qs_cols}' if qs_cols > 1 else ''}"
+        f"{f'_rw{rw}' if rw else ''}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )
 
@@ -363,6 +405,13 @@ def _call_hbm_pinned(call, x, residual, ln_w, w_s, qa_w, kva_w, w_q):
     # stage the 16 MB weight into VMEM with a copy ahead of the call.
     w_q = pltpu.with_memory_space_constraint(w_q, pltpu.HBM)
     return call(x, residual, ln_w, w_s, qa_w, kva_w, w_q)
+
+
+def _call_hbm_pinned_rw(call, x, residual, ln_w, w_s, qa_w, kva_w, w_q, w_res):
+    # w_resident: the weight is pinned to HBM as above; the resident slabs are
+    # the producer call's VMEM output, left where they are.
+    w_q = pltpu.with_memory_space_constraint(w_q, pltpu.HBM)
+    return call(x, residual, ln_w, w_s, qa_w, kva_w, w_q, w_res)
 
 
 def _n_major(w_q: jax.Array) -> jax.Array:
@@ -393,11 +442,18 @@ def fused_norm_qkva(
     q_scale_lanes: bool = False,
     hbm_pin: bool = True,
     interpret: bool = False,
+    w_resident: jax.Array | None = None,
 ):
     """Returns ``(y, new_residual, q_c, kv_c_normed, k_pe)``, then with
     ``emit_q8`` ``(q_c_fp8 [rows, q_rank], q_c_scale f32 [rows, 1|128])``, bit for
     bit ``quantize_tensor(q_c, fp8)`` (q_b_proj's prequantized input). When
     ``emit_qc=False``, ``q_c`` is ``None`` in the returned tuple (no HBM write).
+
+    ``w_resident`` [S, n_out, tile_k] (w_q's dtype, VMEM), slab j
+    == ``_n_major(w_q)[:, j*tile_k:(j+1)*tile_k]``, supplies weight slabs
+    0..S-1; slabs S.. stream from HBM. Same outputs. A shape / dtype / tile
+    mismatch never raises: the resident input is ignored (S 0, every slab
+    streams) and ``LAST_RESIDENT_PLAN`` records why. None: no resident slabs.
     """
     rows, hidden = x.shape
     n_out = w_q.shape[1]
@@ -409,6 +465,28 @@ def fused_norm_qkva(
     tile_k = TILE_K
     nbuf = min(NBUF_FULL, hidden // tile_k) if rows <= 128 else NBUF
     qs_cols = Q_SCALE_LANES if (emit_q8 and q_scale_lanes) else 1
+    # w_resident: S (static, from the resident input's shape), Python only.
+    rw = 0
+    if w_resident is not None:
+        rw_want = int(w_resident.shape[0]) if w_resident.ndim == 3 else -1
+        if tuple(w_resident.shape[1:]) != (n_out, tile_k):
+            why = f"shape {tuple(w_resident.shape)} != (S, {n_out}, {tile_k})"
+        elif w_resident.dtype != w_q.dtype:
+            why = f"dtype {w_resident.dtype} != weight dtype {w_q.dtype}"
+        elif not 0 < rw_want <= hidden // tile_k:
+            why = f"S {rw_want} outside 1..{hidden // tile_k}"
+        else:
+            rw, why = rw_want, "resident"
+        LAST_RESIDENT_PLAN.clear()
+        LAST_RESIDENT_PLAN.update(
+            path="plain",
+            rows=rows,
+            rw_requested=rw_want,
+            rw=rw,
+            nbuf=nbuf,
+            tile_k=tile_k,
+            reason=why,
+        )
     call = _build(
         rows,
         hidden,
@@ -428,6 +506,7 @@ def fused_norm_qkva(
         bool(emit_qc),
         qs_cols,
         bool(interpret),
+        **({"rw": rw} if rw else {}),
     )
     args = (
         x,
@@ -438,7 +517,14 @@ def fused_norm_qkva(
         kva_w.reshape(1, kv_rank),
         _n_major(w_q),
     )
-    raw = tuple(_call_hbm_pinned(call, *args) if hbm_pin else call(*args))
+    if rw:
+        raw = tuple(
+            _call_hbm_pinned_rw(call, *args, w_resident)
+            if hbm_pin
+            else call(*args, w_resident)
+        )
+    else:
+        raw = tuple(_call_hbm_pinned(call, *args) if hbm_pin else call(*args))
     pos = 0
     y_val = raw[pos] if emit_y else None
     if emit_y:

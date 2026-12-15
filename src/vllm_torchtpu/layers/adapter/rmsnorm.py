@@ -886,6 +886,103 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
     return n
 
 
+def arm_next_qkva(model: torch.nn.Module) -> int:
+    """TPU_GLMMK_S5A_PREFETCH_QKVA (default off): MoE layer L also runs layer
+    L+1's fused_norm_qkva, its kernel prefetching the first
+    ``moe_tp_decode_nvfp4.S5A_SLABS`` K-slabs of layer L+1's qkv_a weight into
+    VMEM during its all-reduce epilogue. Target model only, after arm_norm_qkva
+    and the NVFP4 MoE arm. Above ``S5A_MAX_KERNEL_M`` kernel rows the hand-off
+    is not taken and layer L+1 runs its own norm_qkva. Returns the hand-offs
+    (74 on GLM-5.2: MoE layers 3..76 -> layers 4..77)."""
+    if not envs.TPU_GLMMK_S5A_PREFETCH_QKVA:
+        return 0
+    from vllm_torchtpu.kernels import fused_norm_qkva
+    from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4 as nvfp4
+    from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+        VllmTPUMultiHeadLatentAttentionWrapper,
+    )
+
+    layers = getattr(getattr(model, "model", model), "layers", None)
+    if layers is None:
+        return 0
+    n = 0
+    for i in range(len(layers) - 1):
+        lay, nxt = layers[i], layers[i + 1]
+        post_ln = getattr(lay, "post_attention_layernorm", None)
+        ln_in1 = getattr(nxt, "input_layernorm", None)
+        mlp, attn1 = getattr(lay, "mlp", None), getattr(nxt, "self_attn", None)
+        if (
+            not isinstance(post_ln, TpuRMSNorm)
+            or not isinstance(ln_in1, TpuRMSNorm)
+            or ln_in1._nq_slot is None
+            or mlp is None
+            or attn1 is None
+        ):
+            continue
+        experts = [
+            m
+            for m in mlp.modules()
+            if getattr(getattr(m, "quant_method", None), nvfp4._OP_ATTR, None)
+            is not None
+        ]
+        wrappers = [
+            m
+            for m in attn1.modules()
+            if isinstance(m, VllmTPUMultiHeadLatentAttentionWrapper)
+        ]
+        if len(experts) != 1 or len(wrappers) != 1:
+            continue
+        ex, w = experts[0], wrappers[0]
+        qkva_statics = {
+            "eps": (
+                float(ln_in1.variance_epsilon),
+                float(cast(float, w.q_a_layernorm.variance_epsilon)),
+                float(cast(float, w.kv_a_layernorm.variance_epsilon)),
+            ),
+            "ranks": (
+                int(cast(int, w.q_lora_rank)),
+                int(w.kv_lora_rank),
+                int(w.qk_rope_head_dim),
+            ),
+            "tile_k": int(fused_norm_qkva.TILE_K),
+            "emit_y": bool(getattr(ln_in1, "_nq_emit_y", True)),
+            "slabs": int(nvfp4.S5A_SLABS),
+        }
+        if not nvfp4.arm_next_qkva_op(ex, qkva_statics):
+            continue
+        # Aliases (same storage), never module references (PrequantSlot rule).
+        for name, t in (
+            ("_next_qkva_lnw", ln_in1._nq_lnw),
+            ("_next_qkva_w", ln_in1._nq_w),
+            ("_next_qkva_ws", ln_in1._nq_ws),
+            ("_next_qkva_qa", ln_in1._nq_qa),
+            ("_next_qkva_kva", ln_in1._nq_kva),
+        ):
+            ex.register_buffer(name, cast(torch.Tensor, t), persistent=False)
+        # Above the prefetch's kernel row bound the MoE takes its plain op
+        # (moe_tp_decode._forward_armed) and layer L+1 runs its own norm_qkva.
+        ex._next_qkva_max_rows = min(int(ln_in1._nq_max_rows), nvfp4.S5A_MAX_KERNEL_M)
+        ex._next_qkva_q8_max = (
+            fp8_skinny.MAX_M if (True, False) in ln_in1._nq_ops else None
+        )
+        ex._next_qkva_slot = ln_in1._nq_slot
+        resid_slot = PrequantSlot()
+        ex._next_qkva_resid_slot = resid_slot
+        ln_in1._next_qkva_resid_slot = resid_slot
+        rin_slot = PrequantSlot()
+        ex._next_qkva_rin_slot = rin_slot
+        post_ln._next_qkva_rin_slot = rin_slot
+        n += 1
+    logger.info(
+        "TPU_GLMMK_S5A_PREFETCH_QKVA: %d MoE -> next-layer norm_qkva hand-offs, "
+        "%d slabs prefetched up to %d kernel rows",
+        n,
+        nvfp4.S5A_SLABS,
+        nvfp4.S5A_MAX_KERNEL_M,
+    )
+    return n
+
+
 def keep_upstream_path(model: torch.nn.Module) -> int:
     """Pin every TpuRMSNorm in ``model`` to the upstream path; returns the count.
 
@@ -956,6 +1053,12 @@ class TpuRMSNorm(RMSNorm):
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         out = self._forward(x, residual)
+        # TPU_GLMMK_S5A_PREFETCH_QKVA: layer L's post_attention_layernorm hands
+        # residual_L to its MoE (the attribute exists only when arm_next_qkva
+        # armed this norm).
+        rin = getattr(self, "_next_qkva_rin_slot", None)
+        if rin is not None and residual is not None:
+            rin.value = out[1]
         if self._router_slot is not None and self._router_slot.value is None:
             y = out if residual is None else out[0]
             self._router_slot.value = torch.nn.functional.linear(
@@ -989,6 +1092,26 @@ class TpuRMSNorm(RMSNorm):
         )
 
     def _forward(self, x: torch.Tensor, residual: torch.Tensor | None):
+        # TPU_GLMMK_S5A_PREFETCH_QKVA: layer L's MoE already ran this norm's
+        # fused_norm_qkva and filled `_nq_slot`; the attribute exists only when
+        # armed.
+        hand_off = getattr(self, "_next_qkva_resid_slot", None)
+        if hand_off is not None and hand_off.value is not None:
+            y1, resid1 = hand_off.value
+            hand_off.value = None
+            if self._norm_qkva_applies(x, residual) and not (
+                (True, False) in self._nq_ops and x.shape[0] > fp8_skinny.MAX_M
+            ):
+                # Both sides of the rows branch lift the same buffers.
+                assert _retain_buffers is not None
+                bufs = (self.weight, *self._nq_buffers())
+                if getattr(self, "_nq_emit_y", True):
+                    return _retain_buffers(y1, *bufs), resid1
+                return resid1, _retain_buffers(resid1, *bufs)
+            # This norm would not take the plain op: drop the hand-off and run
+            # its own path (same bits; only time is lost).
+            assert self._nq_slot is not None
+            self._nq_slot.value = None
         if self._nq_slot is not None:
             if self._norm_qkva_applies(x, residual):
                 assert residual is not None

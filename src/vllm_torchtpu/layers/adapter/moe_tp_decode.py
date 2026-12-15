@@ -1354,6 +1354,110 @@ def _admit_runner(
     return admit_fn(runner, int(topo.mesh.size))
 
 
+def _build_jax_op_next_qkva(
+    cache: dict[tuple, Any],
+    mesh: Any,
+    statics: _OpStatics,
+    *,
+    op_prefix: str,
+    make_body: Callable[[Any, int, str], Any],
+    qkva_statics: dict[str, Any],
+):
+    """``_build_jax_op`` for a body that also runs layer L+1's fused_norm_qkva
+    on the MoE output (no prequant / split variants): today's 14 inputs, then
+    layer L's residual (per rank, like x) and layer L+1's five qkv_a tensors
+    (replicated). Returns ``(moe_out, new_residual, [y], q_c, kv_c_normed,
+    k_pe)``, every output per rank like x."""
+    key = (mesh, statics, tuple(sorted(qkva_statics.items())))
+    op = cache.get(key)
+    if op is not None:
+        return op
+    axis = mesh.axis_names[0]
+    specs = (P(axis), P(axis), P(), P()) + (P(axis),) * 11 + (P(),) * 5
+    emit_y = bool(qkva_statics["emit_y"])
+    q_rank, kv_rank, rope = qkva_statics["ranks"]
+    n_out = 5 + (1 if emit_y else 0)
+    out_specs = (P(axis),) * n_out
+    body = make_body(statics, int(mesh.size), axis)
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=out_specs, check_vma=False
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(
+        x: jax.Array,
+        scores: jax.Array,
+        bias: jax.Array,
+        pad_mask: jax.Array,
+        w13: jax.Array,
+        w2: jax.Array,
+        s13: jax.Array,
+        s2: jax.Array,
+        sw13: jax.Array,
+        ss13: jax.Array,
+        sw2: jax.Array,
+        ss2: jax.Array,
+        rank: jax.Array,
+        e0: jax.Array,
+        residual: jax.Array,
+        ln_w: jax.Array,
+        w_q: jax.Array,
+        w_s: jax.Array,
+        qa_w: jax.Array,
+        kva_w: jax.Array,
+    ):
+        args = (x, scores, bias, pad_mask, w13, w2, s13, s2, sw13, ss13, sw2, ss2,
+                rank, e0, residual, ln_w, w_q, w_s, qa_w, kva_w)  # fmt: skip
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    # jax_op takes a fixed-length tuple return (as rmsnorm._get_norm_qkva_op).
+    # pyrefly: ignore[not-a-type]
+    fn.__annotations__["return"] = tuple[(jax.Array,) * n_out]
+
+    def fake(x, *args, **kwargs):
+        rows = x.shape[0]
+        outs = [torch.empty_like(x), torch.empty_like(x)]
+        if emit_y:
+            outs.append(torch.empty_like(x))
+        outs += [
+            x.new_empty((rows, q_rank)),
+            x.new_empty((rows, kv_rank)),
+            x.new_empty((rows, rope)),
+        ]
+        return tuple(outs)
+
+    name = op_prefix + "_nq" + ("y" if emit_y else "") + f"_{len(cache)}"
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_specs,
+    )
+    op.register_fake(fake)
+    cache[key] = op
+    return op
+
+
+def _next_qkva_rows_ok(layer: Any, n: int) -> bool:
+    """Producer side of layer L+1's rows rule (TpuRMSNorm._forward): the plain
+    (emit_q8=False, skip_qc=False) fused_norm_qkva op. The consumer re-checks."""
+    q8_max = getattr(layer, "_next_qkva_q8_max", None)
+    return n <= layer._next_qkva_max_rows and (q8_max is None or n <= q8_max)
+
+
+_NEXT_QKVA_BUFS = (
+    "_next_qkva_lnw",
+    "_next_qkva_w",
+    "_next_qkva_ws",
+    "_next_qkva_qa",
+    "_next_qkva_kva",
+)
+
+
 def _arm_layers(
     model: torch.nn.Module,
     draft_model: torch.nn.Module | None,
@@ -1568,10 +1672,13 @@ def _forward_armed(
     op_prequant_attr: str | None = None,
     op_split_attr: str | None = None,
     op_split_prequant_attr: str | None = None,
+    op_next_qkva_attr: str | None = None,
 ) -> torch.Tensor:
     """Forward of a layer armed by a TP decode MoE adapter. `op_split_attr` /
     `op_split_prequant_attr`: the attributes of the TPU_PREFILL_SEQ_PARALLEL
-    variants over this core's rows, when the adapter arms them."""
+    variants over this core's rows, when the adapter arms them.
+    `op_next_qkva_attr`: the attribute of the op that also runs layer L+1's
+    fused_norm_qkva (TPU_GLMMK_S5A_PREFETCH_QKVA)."""
     padding = token_padding._padding_state
     assert padding is not None, f"{log_tag} needs the token-padding mask"
     sw13, ss13, sw2, ss2, bias, rank, e0 = (getattr(layer, n) for n in buffers)
@@ -1606,6 +1713,63 @@ def _forward_armed(
             op = getattr(quant_method, target_attr)
             extra = tuple(prequant)
     s13_attr, s2_attr = scale_attrs
+    # TPU_GLMMK_S5A_PREFETCH_QKVA: `_next_qkva_rin_slot` exists only on layers
+    # whose op also runs layer L+1's fused_norm_qkva (rmsnorm.arm_next_qkva).
+    rin = getattr(layer, "_next_qkva_rin_slot", None)
+    if rin is not None:
+        from vllm_torchtpu.layers.adapter.attention import _retain_buffers
+
+        residual_l = rin.value
+        rin.value = None
+        op_nq = (
+            None
+            if op_next_qkva_attr is None
+            else getattr(quant_method, op_next_qkva_attr, None)
+        )
+        nq_bufs = tuple(getattr(layer, b) for b in _NEXT_QKVA_BUFS)
+        if (
+            residual_l is not None
+            and op_nq is not None
+            and not split
+            and not extra
+            and _next_qkva_rows_ok(layer, x.shape[0])
+        ):
+            lnw, w_q, w_s, qa_w, kva_w = nq_bufs
+            outs = op_nq(
+                x, scores, bias, padding.local_padding_mask,
+                layer.w13_weight, layer.w2_weight,
+                getattr(layer, s13_attr), getattr(layer, s2_attr),
+                sw13, ss13, sw2, ss2, rank, e0,
+                residual_l, lnw, w_q, w_s, qa_w, kva_w,
+            )  # fmt: skip
+            y1 = outs[2] if len(outs) == 6 else None
+            # Layer L+1's `_nq_slot` (its MLA wrapper reads it) and its norm's
+            # slot: (y, new_residual) in fused_norm_qkva's own order.
+            layer._next_qkva_slot.value = tuple(outs[-3:])
+            layer._next_qkva_resid_slot.value = (y1, outs[1])
+            return outs[0]
+        # Armed but not taken (rows / prequant / split): lift the same buffers
+        # so every rows branch lifts the same buffer set (rmsnorm retain rule).
+        return _retain_buffers(
+            op(
+                x,
+                scores,
+                bias,
+                padding.local_padding_mask,
+                layer.w13_weight,
+                layer.w2_weight,
+                getattr(layer, s13_attr),
+                getattr(layer, s2_attr),
+                sw13,
+                ss13,
+                sw2,
+                ss2,
+                rank,
+                e0,
+                *extra,
+            ),  # fmt: skip
+            *nq_bufs,
+        )
     return op(
         x,
         scores,
