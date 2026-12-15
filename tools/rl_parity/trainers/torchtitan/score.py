@@ -15,7 +15,7 @@
 
 Launch one process per TPU core, as TorchTitan's TPU trainer does:
 
-    torchrun --nproc_per_node=8 -m tools.rl_parity.backends.trainer_torchtitan \
+    torchrun --nproc_per_node=8 -m tools.rl_parity.trainers.torchtitan.score \
         --recipe run/recipes/trainer.json --dataset ds.jsonl --out-dir run
 
 Recipe keys:
@@ -53,7 +53,7 @@ from typing import Any
 
 import numpy as np
 
-from tools.rl_parity.schema import (
+from tools.rl_parity.core.schema import (
     HiddenFile,
     ScoreFile,
     hidden_file_name,

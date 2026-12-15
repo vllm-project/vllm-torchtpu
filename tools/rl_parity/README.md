@@ -1,169 +1,160 @@
-# RL logprob parity harness
+# RL Logprob Parity Harness
 
-Measures how far the RL **sampler** (vLLM-TorchTPU) and **trainer** (TorchTitan or
-MaxText) disagree on the log-probabilities of the same tokens. Both
-sides score a fixed dataset of token-id trajectories, teacher-forced; the
-harness reports per-token and per-sequence metrics against a control run and
-writes a self-contained HTML report that shows which token is off by how much.
+Measures how far the RL **sampler** (`vllm-torchtpu`) and **trainer**
+(`torchtitan`, `maxtext`, or future trainer backends) disagree on the
+log-probabilities and residual streams of the same tokens. Both sides score a
+fixed dataset of token-id trajectories, teacher-forced; the harness reports
+per-token, per-sequence, routing, and per-layer hidden-state metrics and builds
+a run-agnostic interactive HTML report.
 
+```text
+dataset.jsonl ─► sampler (vllm-torchtpu) ──► sampler_<mode>.npz ─────────┐
+              └─► trainer (torchtitan/maxtext) ─► trainer_teacher_forced.npz ─┼─► analysis ─► metrics.json ─► ui/report.html
 ```
-dataset.jsonl ─► sampler backend ─► sampler_prefill.npz ─┐
-             └─► trainer backend ─► trainer_teacher_forced.npz ─┼─► compare ─► metrics.json ─► report.html
-                                         manifest.json ─┘
-```
 
-Each backend runs in its own process (and may use its own Python
+Each scoring stage runs in its own process (and may use its own Python
 environment), so vLLM and the trainer never share the TPU or a dependency set.
 
-## Run
+## Package layout
 
-```bash
-python -m tools.rl_parity.run \
-  --sampler tools/rl_parity/recipes/sampler/qwen3_5_35b_fp8_moe_bf16_shared.yaml \
-  --trainer tools/rl_parity/recipes/trainer/qwen3_5_35b_torchtitan_bf16.yaml \
-  --dataset /data/rl_parity/v0/dataset.jsonl \
-  --out runs/fp8_moe_bf16_shared \
-  --control runs/bf16 \
-  --gate "prefill.output.abs_p999<=2x" \
-  --trainer-python /opt/torchtitan-venv/bin/python
+```text
+tools/rl_parity/
+├── cli.py / __main__.py        # Unified CLI: `python -m tools.rl_parity <cmd>`
+├── run.py                      # End-to-end stage runner
+├── core/
+│   ├── schema.py               # Dataset, ScoreFile, HiddenFile dataclasses & IO
+│   ├── config.py               # Recipe loading, --set overrides, manifest
+│   └── store.py                # Local & gs:// run/reference store (RL_PARITY_STORE)
+├── datasets/
+│   ├── registry.yaml           # Canonical prompt suites & frozen dataset registry
+│   ├── registry.py             # Name/URI resolution & SHA-256 verification
+│   ├── suites/                 # Checked-in prompt suites (e.g. aime_hmmt_3turn_v1.jsonl)
+│   ├── builder.py              # On-policy multi-turn trajectory sampler
+│   └── atif.py                 # ATIF multi-turn rollout converter
+├── sampler/
+│   ├── score.py                # vLLM-TorchTPU scorer (prefill, decode, replay)
+│   └── hidden_capture.py       # Worker extension for residual-stream capture
+├── trainers/
+│   ├── torchtitan/score.py     # TorchTitan TPU teacher-forced scorer + hidden hooks
+│   └── maxtext/score.py        # MaxText JAX teacher-forced scorer
+├── analysis/
+│   ├── metrics.py              # Single source of truth for all metric definitions
+│   └── compare.py              # Run comparison & regression gate evaluation
+├── ui/
+│   ├── build.py                # Static HTML report bundler
+│   └── assets/                 # index.html, styles.css, app.js
+└── recipes/
+    ├── sampler/
+    └── trainer/
 ```
 
-- `--set side.dotted.key=value` edits a recipe for one run, e.g.
-  `--set sampler.engine_args.kv_cache_dtype=fp8` or
-  `--set trainer.overrides=[--training.dtype=float32]`. Values are parsed as
-  YAML.
-- `--stages sampler,trainer,compare,report` reruns only some stages; the
-  stages hand off through files in `--out`.
-- `--control` names an earlier run on the same dataset (normally the bf16
-  sampler). Gates ending in `x` scale the control's value.
-- `--reference <run dir>` reuses that run's trainer scores: score the trainer
-  once, then compare any number of sampler recipes against it.
-- `--top-k K`: when rollouts sample with top-k, also compare the top-k
-  renormalized distributions (each side truncated to its own k most likely
-  tokens). These appear as `<mode>_top<K>`; a token outside a side's top-k
-  has logprob -inf there and is counted, not averaged. Needs `scoring.top_k`
-  >= K on both sides.
+## Canonical datasets & prompt suites
 
-Reports above 8 MiB of data write it next to the page as `<out>.bin`; serve
-the directory over HTTP (`python -m http.server`) to open them.
-
-Re-render a report, optionally comparing several runs side by side:
+Checked-in prompt suites live under `datasets/suites/` and are indexed in
+`datasets/registry.yaml` with pinned SHA-256 hashes so everyone can reference
+the exact same prompts:
 
 ```bash
-python -m tools.rl_parity.report --dataset ds.jsonl \
-  --run runs/fp8_moe --run runs/fp8_moe_bf16_shared --out report.html
-```
+# List available prompt suites, registered datasets, and stored runs
+python -m tools.rl_parity list [--store gs://<bucket>/rl_parity]
 
-The report opens on an overview with one card per run (share of sequences
-seq-mask-TIS rejects, |delta| tail, top-1 flips, router agreement) compared
-to the bf16 baseline. The toolbar switches every tab between the top-k and
-full-softmax distributions and between OUTPUT and prompt/env tokens. Other
-tabs: per-token error breakdowns, per-sequence ratios, routing per layer, a
-token explorer, the worst tokens, every metric, and a glossary.
-
-## Recipes
-
-A recipe is a YAML file with a `backend` key. Everything else goes to that
-framework's own config mechanism:
-
-| Backend | Keys |
-|---|---|
-| `vllm_torchtpu` | `weights.path`; `engine_args` (passed to `vllm.LLM` unchanged); `env` (exported before vLLM is imported); `scoring` (`modes`, `top_k` ≤ 20, `routed_experts`, `batch_size`, `hidden_states`) |
-| `torchtitan` | `weights.path` (local HF dir); `module`, `config` (config registry entry); `overrides` (TorchTitan CLI flags, parsed by its `ConfigManager`); `nproc_per_node`; `scoring` (`top_k`, `logits_dtype`, `logits_chunk`, `routed_experts`, `hidden_states`) |
-| `maxtext` | `weights.path` (MaxText checkpoint); `config` (base yml); `overrides` (`key=value`, parsed by MaxText's `pyconfig`); `row_length`, `rows_per_step`; `env`; `scoring` (`top_k`, `logits_chunk`, `routed_experts`) |
-
-To add a precision recipe, copy the closest file under `recipes/` and change
-one thing. FP8 recipes quantize on load from the bf16 checkpoint with
-`QUANTIZE_ON_LOAD_PREFIXES` (dot-bounded module prefixes: `experts` = routed
-experts, `shared_expert` = the shared expert), which is what the sampler sees
-after an RL weight sync.
-
-## Dataset
-
-`dataset.jsonl` starts with a header line (`schema_version`, `tokenizer`),
-then one trajectory per line: `id`, `token_ids`, `loss_mask` (1 = generated by
-the policy, scored as OUTPUT; 0 = prompt or environment), `source`,
-`turn_spans`. Scores and reports are tied to the dataset's sha256, so a
-dataset is frozen once built.
-
-Build one by sampling with a sampler recipe (normally bf16) at temperature 1:
-
-```bash
-python -m tools.rl_parity.dataset \
+# Generate an on-policy 3-turn self-correction dataset from the canonical suite
+python -m tools.rl_parity dataset \
+  --prompts aime_hmmt_3turn_v1 \
   --recipe tools/rl_parity/recipes/sampler/qwen3_5_35b_bf16.yaml \
-  --prompts prompts.jsonl --out dataset.jsonl --max-tokens 8192
+  --out dataset.jsonl
+
+# Or convert recorded multi-turn ATIF rollouts directly (no retokenization)
+python -m tools.rl_parity atif \
+  --store /path/to/atif_store --num 32 --max-tokens 61440 \
+  --max-policy-version 0 --tokenizer Qwen/Qwen3.5-35B-A3B --out dataset.jsonl
 ```
 
-Prompt records take `messages`, `text` or `prompt_token_ids`, plus optional
-`truncate_to`, `max_tokens` and `followups` (user turns appended after each
-end of turn, for multi-turn trajectories).
+Teams can overlay private/shared frozen datasets via `RL_PARITY_REGISTRY=/path/to/registry.yaml`
+or `--registry`, referencing `${RL_PARITY_STORE}/datasets/...`, `gs://...`, or `https://...`
+without committing internal bucket paths to git.
 
-Or convert recorded multi-turn agent rollouts (ATIF trajectory stores: one
-`step_*.json` per turn with the sampled and environment token ids), keeping
-the longest on-policy ones:
+## Run & compare
 
 ```bash
-python -m tools.rl_parity.atif_dataset --store /data/store --num 32 \
-  --max-tokens 61440 --max-policy-version 0 \
-  --tokenizer Qwen/Qwen3.5-35B-A3B --out dataset.jsonl
+# Score trainer once (reference), then compare any number of sampler recipes against it
+python -m tools.rl_parity run \
+  --stages trainer \
+  --trainer tools/rl_parity/recipes/trainer/qwen3_5_35b_torchtitan_bf16.yaml \
+  --dataset dataset.jsonl --out runs/trainer_ref \
+  --trainer-python /opt/torchtitan-venv/bin/python
+
+python -m tools.rl_parity run \
+  --stages sampler,compare,report \
+  --sampler tools/rl_parity/recipes/sampler/qwen3_5_35b_fp8_routed.yaml \
+  --reference runs/trainer_ref \
+  --dataset dataset.jsonl --out runs/fp8_routed \
+  --top-k 20 --control runs/bf16 --gate "prefill.output.abs_p999<=2x"
 ```
+
+Key flags:
+- `--set side.dotted.key=value`: overrides any recipe field (parsed as YAML),
+  e.g. `--set sampler.scoring.modes=[prefill,decode,replay]` or
+  `--set sampler.env.FUSED_MOE_DECODE_KERNEL=1`.
+- `--reference <dir>`: reuses trainer scores (and hidden states if present).
+- `--top-k K`: also computes top-k renormalized distributions (`<mode>_top<K>`).
+- `--control <dir>` + `--gate mode.section.metric<=value[x]`: CI regression gates.
+
+## Shared run store (local or GCS)
+
+Runs and `.npz` artifacts are never checked into git. Use `RunStore`
+(`--store /path/to/store` or `RL_PARITY_STORE=gs://<bucket>/rl_parity`) to
+share datasets, trainer references, and sampler runs keyed by `dataset_sha256`:
+
+```text
+<store>/
+├── datasets/<dataset_sha256>/dataset.jsonl
+├── references/<dataset_sha256>/<ref_id>/
+└── runs/<dataset_sha256>/<run_id>/
+```
+
+Build a multi-run comparison report from local run dirs or directly from a store:
+
+```bash
+python -m tools.rl_parity report --dataset dataset.jsonl \
+  --run runs/bf16 --run runs/fp8_routed --run runs/fp8_full --out report.html
+
+# Or pull every run for a dataset from a shared store:
+python -m tools.rl_parity report --dataset dataset.jsonl \
+  --store "$RL_PARITY_STORE" --all-runs --out report.html
+```
+
+Reports over 8 MiB write a sidecar `<out>.bin` next to the HTML; serve the
+directory over HTTP (`python -m http.server`) to open them.
 
 ## Metrics
 
-`delta = logp_sampler - logp_trainer`. For OUTPUT and PROMPT tokens
-separately: |delta| mean / p50 / p99 / p99.9 / max, the fraction of tokens
-whose ratio leaves the band, top-1 flip rate, top-k overlap and non-finite
-count. Per sequence (OUTPUT tokens), the seq-mask-TIS ratio
-`exp(mean(logp_trainer - logp_sampler))` against `[0.999, 1.002]`, giving
-`is_oob_ratio` overall and by length. Also delta by relative position and by
-sampler confidence, and per-layer agreement of the routed expert sets when
-both sides capture them.
+All metrics are documented and implemented in `analysis/metrics.py` (`METRIC_DEFINITIONS`):
+- **Per-token** (`delta = logp_sampler - logp_trainer`): `abs_mean`, `abs_p50`,
+  `abs_p99`, `abs_p999`, `mean_signed`, `top1_flip_rate`, `topk_overlap`,
+  entropy & relative-position buckets.
+- **Sequence-level (seq-mask-TIS)**: `g = exp(mean(logp_trainer - logp_sampler))`
+  over OUTPUT tokens; `is_oob_ratio` outside `[0.999, 1.002]`.
+- **MoE routing**: per-layer exact expert-set agreement and overlap.
+- **Hidden states**: per-layer and per-sublayer residual-stream relative L2,
+  cosine similarity, and increment relative L2 (`delta_rel_l2_median`).
 
-## Hidden states
+## Recipes
 
-To find where a mismatch starts, both sides can capture the residual stream
-in the same scoring pass, at a subset of positions:
+| Side / Backend | Key fields |
+|---|---|
+| `sampler` (`vllm_torchtpu`) | `weights.path`, `engine_args`, `env`, `scoring` (`modes`, `top_k` ≤ 20, `routed_experts`, `batch_size`, `decode_batch_size`, `hidden_states`) |
+| `trainers/torchtitan` | `weights.path` (local HF dir), `module`, `config`, `overrides`, `nproc_per_node`, `scoring` (`top_k`, `logits_dtype`, `logits_chunk`, `routed_experts`, `hidden_states`) |
+| `trainers/maxtext` | `weights.path` (MaxText ckpt), `config`, `overrides`, `row_length`, `rows_per_step`, `env`, `scoring` (`top_k`, `logits_chunk`, `routed_experts`) |
+
+FP8 sampler recipes quantize on load from the bf16 checkpoint via
+`QUANTIZE_ON_LOAD_PREFIXES`:
+- `experts` — FP8 routed experts only (shared expert + attention stay bf16)
+- `experts,shared_expert` — FP8 MoE (routed + shared)
+- `self_attn,in_proj_qkvz,out_proj,experts,shared_expert` — full FP8
+
+## Unit tests
 
 ```bash
---set 'sampler.scoring.hidden_states={trajectories: [0, 1], positions: output, max_tokens: 1024, sublayers: true}' \
---set 'trainer.scoring.hidden_states={trajectories: [0, 1], positions: output, max_tokens: 1024, sublayers: true}'
+pytest --noconftest tests/tools/rl_parity -p no:cacheprovider
 ```
-
-`trajectories` are ids or indices, `positions` is `output`, `prompt` or
-`all`, and `max_tokens` positions per trajectory are spread evenly over them.
-Capture points: `embed`, `layer<i>.attn` (stream after the attention or
-GatedDeltaNet residual add, with `sublayers`), `layer<i>` (after the block)
-and `final_norm` (lm_head input). Each side writes `<side>_hidden.npz`
-(`schema.HiddenFile`, bf16 kept exact as bit patterns, about
-`points x hidden x 2` bytes per position), and `compare` adds
-`hidden_states` to `metrics.json`: per point the relative L2 error
-`||h_s - h_t|| / ||h_t||`, cosine, max |diff|, the error of the point's
-increment over the previous point, by position bucket and trajectory, and
-the first point whose median relative error crosses 0.01 / 0.03 / 0.1. The
-report shows them under "Hidden states".
-
-- vLLM: the backbone returns the stream through vLLM's EAGLE-3 auxiliary
-  hidden states (already TP-reduced); `backends/vllm_hidden_capture.py` is a
-  `worker_extension_cls` that registers every layer before the forward is
-  compiled and copies the wanted rows on the first TP rank. Captured
-  trajectories are scored one per `generate`; their scores come from that
-  pass. Needs a model with `aux_hidden_state_layers` (EAGLE-3 support).
-- TorchTitan: forward hooks on `tok_embeddings`, each `layers.<i>` and (for
-  sublayers) a pre-hook on its `ffn_norm`.
-
-## Status
-
-- Sampler: prefill scoring. Decode-mode (forced-token) scoring is not
-  implemented yet.
-- Trainer: TorchTitan, run with `torchrun --nproc_per_node=<cores>`; one
-  trajectory per FSDP rank and step, logits from the model's own `lm_head`.
-- Trainer: MaxText, one JAX process per host (`--trainer-python` of a JAX
-  environment with MaxText); one trajectory per packed row, scored as
-  Tunix's RL trainer does (`TunixMaxTextAdapter`, hidden states, then the
-  fp32 head in `logits_chunk`-token chunks). Routed experts are the top-k of
-  each MoE gate's fp32 softmax.
-
-## Tests
-
-`tests/tools/rl_parity/` covers the schemas, metrics, gates, recipe overrides
-and report packing on CPU with synthetic scores.

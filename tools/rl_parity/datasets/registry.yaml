@@ -1,0 +1,24 @@
+# Canonical prompt suites and frozen trajectory datasets for RL logprob parity.
+#
+# Prompt suites live in git under `suites/` and are tiny, versioned JSONL files
+# so everyone can generate on-policy trajectories from the exact same prompts.
+#
+# Frozen trajectory datasets (`datasets:`) point to external URIs (local paths,
+# `${RL_PARITY_STORE}/datasets/...`, `gs://...`, or `https://...`) and pin a
+# `sha256` verified on load. Teams can also pass `--registry custom.yaml` or set
+# `RL_PARITY_REGISTRY` to add private/team-specific frozen datasets without
+# committing internal bucket paths to this repository.
+
+suites:
+  aime_hmmt_3turn_v1:
+    path: suites/aime_hmmt_3turn_v1.jsonl
+    sha256: 7728af67d3c2e87f35a5b823b3a648d4e6e216c0265c0b479c55bd4870d7adaa
+    description: >-
+      16 hard math problems (5 AIME 2024, 6 AIME 2025, 5 HMMT Feb 2025) with
+      3 self-correction turns ([8192, 6144, 6144] token caps).
+    defaults:
+      followup_template: chatml-thinking
+      followup_on_length: true
+      temperature: 1.0
+
+datasets: {}

@@ -11,36 +11,85 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Sampler-vs-trainer logprob metrics, gates and the control comparison.
+"""Metric definitions and computations for RL sampler-vs-trainer parity.
 
-Sign convention: delta = logp_sampler - logp_trainer. The importance ratio
-the RL loss uses is pi_trainer / pi_sampler = exp(-delta). Sequence metrics
-follow the seq-mask-TIS definition: per trajectory, over OUTPUT tokens,
-g = exp(mean(logp_trainer - logp_sampler)) with non-finite deltas zeroed, and
-the sequence is rejected when g leaves [ratio_min, ratio_max].
+Every parity metric in the harness is documented and computed here so the
+CLI, regression gates, and HTML report share one source of truth.
+
+Sign convention
+---------------
+For every token position `j` with target token `t_j`:
+
+    delta_j = log p_sampler(t_j | t_<j) - log p_trainer(t_j | t_<j)
+
+The importance-sampling ratio seen by the RL loss is:
+
+    r_j = pi_trainer(t_j | t_<j) / pi_sampler(t_j | t_<j) = exp(-delta_j)
+
+Metric families
+---------------
+1. Per-token logprob error (`token_metrics`):
+   - `mean_signed`: mean(delta_j). Systematic bias (> 0 means sampler assigns
+     higher probability than trainer; < 0 means sampler is less confident).
+   - `abs_mean`, `abs_p50`, `abs_p99`, `abs_p999`, `abs_max`: magnitude
+     distribution of |delta_j| in nats. Tail quantiles (p99, p99.9) drive
+     importance-ratio spikes in RL.
+   - `frac_abs_gt_1`, `frac_abs_gt_10`: fraction of scored tokens with
+     |delta_j| > 1 nat (~2.7x prob ratio) or > 10 nats (~22,000x).
+   - `per_token_oob`: fraction of scored tokens whose single-token ratio
+     exp(-delta_j) falls outside `[ratio_min, ratio_max]`.
+   - `top1_flip_rate`: fraction of scored positions where the argmax token
+     differs between sampler and trainer.
+   - `topk_overlap`: mean Jaccard/set overlap of the top-k token IDs.
+   - `entropy_diff_mean`: mean(H_sampler - H_trainer) in nats.
+   - `num_outside_topk_sampler` / `num_outside_topk_trainer`: under top-k
+     renormalization (`topk_renormalize`), count of tokens whose logprob is
+     -inf because the token fell outside that side's top-k truncation.
+
+2. Sequence-level importance ratio / seq-mask-TIS (`sequence_metrics`):
+   - For each trajectory, over OUTPUT tokens (`loss_mask == 1`), with
+     non-finite deltas zeroed:
+         log_ratio = mean(log p_trainer - log p_sampler) = -mean(delta)
+         g = exp(log_ratio)
+   - A sequence is rejected (OOB) when `g < ratio_min` or `g > ratio_max`
+     (default band `[0.999, 1.002]`).
+   - `is_oob_ratio`: fraction of sequences rejected; broken down by
+     `num_below`, `num_above`, and sequence-length buckets (`LENGTH_EDGES`).
+
+3. Diagnostic buckets (`diagnostic_buckets`):
+   - `position`: 8 equal-count relative-position bins across each
+     trajectory's OUTPUT tokens (head -> torso -> tail drift).
+   - `confidence`: OUTPUT tokens binned by `log p_sampler`
+     (`CONFIDENCE_EDGES = (-1.0, -0.1, -0.01)`).
+   - `entropy`: OUTPUT tokens binned by trainer next-token entropy H in nats
+     (`ENTROPY_EDGES = (0.1, 0.5, 1.5)`) to isolate uncertain tokens.
+
+4. MoE router agreement (`router_metrics`):
+   - `per_layer_exact`: per MoE layer, fraction of tokens whose sorted set of
+     routed top-k experts matches exactly between sampler and trainer.
+   - `per_layer_overlap`: per MoE layer, mean fraction of shared experts.
+   - `mean_exact`: mean of `per_layer_exact` across all MoE layers.
+
+5. Per-layer residual-stream alignment (`hidden_metrics`):
+   - At each capture point (e.g. `embed`, `layer{i}.attn`, `layer{i}`,
+     `final_norm`):
+     - `rel_l2_median`, `rel_l2_mean`, `rel_l2_p90`: ||h_s - h_t||_2 / ||h_t||_2
+     - `cosine_mean`, `cosine_min`: cosine similarity between h_s and h_t
+     - `delta_rel_l2_median`: rel L2 of the sublayer/layer increment
+       `(h_s - prev_h_s) - (h_t - prev_h_t)` normalized by `||h_t - prev_h_t||`,
+       separating newly introduced error from carried error.
+   - `first_exceeding`: first depth point whose median rel L2 exceeds each
+     threshold in `HIDDEN_THRESHOLDS = (0.01, 0.03, 0.1)`.
+   - `largest_growth`: top-5 depth points by single-step increase in median
+     rel L2.
 """
 
-import argparse
 import dataclasses
-import json
-import operator
-import pathlib
-import re
-import sys
 
 import numpy as np
 
-from tools.rl_parity.schema import (
-    Dataset,
-    HiddenFile,
-    ScoreFile,
-    hidden_file_name,
-    load_dataset,
-    score_file_name,
-)
+from tools.rl_parity.core.schema import Dataset, HiddenFile, ScoreFile
 
-SAMPLER_MODES = ("prefill", "decode", "replay")
-TRAINER_MODE = "teacher_forced"
 NUM_POSITION_BUCKETS = 8
 # Sampler-confidence buckets on logp_sampler: < -1, < -0.1, < -0.01, >= -0.01.
 CONFIDENCE_EDGES = (-1.0, -0.1, -0.01)
@@ -58,8 +107,137 @@ _CHUNK = 1 << 16
 
 @dataclasses.dataclass(frozen=True)
 class Band:
+    """Acceptance band for the sequence-level geometric-mean importance ratio."""
+
     ratio_min: float = 0.999
     ratio_max: float = 1.002
+
+
+@dataclasses.dataclass(frozen=True)
+class MetricDef:
+    """Machine-readable documentation for one parity metric."""
+
+    id: str
+    group: str
+    name: str
+    formula: str
+    unit: str
+    lower_is_better: bool | None
+    description: str
+
+
+METRIC_DEFINITIONS: tuple[MetricDef, ...] = (
+    MetricDef(
+        id="sequence.is_oob_ratio",
+        group="sequence",
+        name="Seq-mask-TIS OOB rate",
+        formula=(
+            "frac(exp(mean(logp_trainer - logp_sampler)) not in [ratio_min, ratio_max])"
+        ),
+        unit="fraction",
+        lower_is_better=True,
+        description=(
+            "Share of trajectories dropped by sequence-level importance-ratio masking."
+        ),
+    ),
+    MetricDef(
+        id="output.abs_mean",
+        group="token",
+        name="Mean |delta|",
+        formula="mean(|logp_sampler - logp_trainer|)",
+        unit="nats",
+        lower_is_better=True,
+        description="Average absolute log-probability gap over OUTPUT tokens.",
+    ),
+    MetricDef(
+        id="output.abs_p99",
+        group="token",
+        name="p99 |delta|",
+        formula="quantile_0.99(|logp_sampler - logp_trainer|)",
+        unit="nats",
+        lower_is_better=True,
+        description="99th-percentile absolute log-probability gap over OUTPUT tokens.",
+    ),
+    MetricDef(
+        id="output.abs_p999",
+        group="token",
+        name="p99.9 |delta|",
+        formula="quantile_0.999(|logp_sampler - logp_trainer|)",
+        unit="nats",
+        lower_is_better=True,
+        description=(
+            "99.9th-percentile tail log-probability gap; "
+            "sensitive to rare outlier spikes."
+        ),
+    ),
+    MetricDef(
+        id="output.mean_signed",
+        group="token",
+        name="Mean signed delta",
+        formula="mean(logp_sampler - logp_trainer)",
+        unit="nats",
+        lower_is_better=None,
+        description=(
+            "Directional bias (+ means sampler is more confident than trainer)."
+        ),
+    ),
+    MetricDef(
+        id="output.top1_flip_rate",
+        group="token",
+        name="Top-1 flip rate",
+        formula="frac(argmax(p_sampler) != argmax(p_trainer))",
+        unit="fraction",
+        lower_is_better=True,
+        description=(
+            "Share of positions where sampler and trainer disagree on top-1 token."
+        ),
+    ),
+    MetricDef(
+        id="output.topk_overlap",
+        group="token",
+        name="Top-k overlap",
+        formula="mean(|topk_sampler intersect topk_trainer| / k)",
+        unit="fraction",
+        lower_is_better=False,
+        description=(
+            "Average fraction of shared tokens between sampler and trainer top-k sets."
+        ),
+    ),
+    MetricDef(
+        id="router.mean_exact",
+        group="router",
+        name="MoE router exact match",
+        formula="mean_layer(frac(sort(experts_sampler) == sort(experts_trainer)))",
+        unit="fraction",
+        lower_is_better=False,
+        description=(
+            "Fraction of tokens routed to the exact same expert set across MoE layers."
+        ),
+    ),
+    MetricDef(
+        id="hidden_states.final_norm.rel_l2_median",
+        group="hidden",
+        name="Final hidden rel L2",
+        formula="median(||h_sampler - h_trainer||_2 / ||h_trainer||_2)",
+        unit="ratio",
+        lower_is_better=True,
+        description=(
+            "Relative L2 residual-stream divergence at final_norm before the LM head."
+        ),
+    ),
+    MetricDef(
+        id="hidden_states.delta_rel_l2_median",
+        group="hidden",
+        name="Sublayer increment rel L2",
+        formula="median(||(dh_s) - (dh_t)||_2 / ||dh_t||_2)",
+        unit="ratio",
+        lower_is_better=True,
+        description=(
+            "Relative L2 error of what a single sublayer/layer added "
+            "(isolates error origin)."
+        ),
+    ),
+)
 
 
 def _quantile(x: np.ndarray, q: float) -> float:
@@ -78,11 +256,11 @@ def _topk_overlap(ids_a: np.ndarray, ids_b: np.ndarray) -> np.ndarray:
 
 
 def topk_renormalize(score: ScoreFile, token_ids: np.ndarray, k: int) -> ScoreFile:
-    """The scores under top-k sampling: each position's distribution truncated
-    to its own k most likely tokens and renormalized.
+    """Scores under top-k sampling: each position's distribution truncated to
+    its own k most likely tokens and renormalized.
 
     A token outside the top-k could not have been sampled; its logprob is
-    -inf. Needs k <= the number of top-k entries the scorer stored.
+    -inf. Requires k <= the number of top-k entries the scorer stored.
     """
     if k > score.topk_ids.shape[1]:
         raise ValueError(
@@ -223,6 +401,7 @@ def diagnostic_buckets(
 def sequence_metrics(
     dataset: Dataset, sampler: ScoreFile, trainer: ScoreFile, band: Band
 ) -> dict:
+    """Seq-mask-TIS importance-ratio metrics over OUTPUT tokens per sequence."""
     delta = sampler.token_logprob - trainer.token_logprob
     delta = np.where(np.isfinite(delta), delta, 0.0)
     out_mask = dataset.loss_mask.astype(bool)
@@ -303,48 +482,6 @@ def router_metrics(sampler: ScoreFile, trainer: ScoreFile) -> dict | None:
         "per_layer_exact": (exact / count).tolist(),
         "per_layer_overlap": (overlap / count).tolist(),
         "mean_exact": float((exact / count).mean()),
-    }
-
-
-def compare(
-    dataset: Dataset,
-    samplers: dict[str, ScoreFile],
-    trainer: ScoreFile,
-    band: Band,
-    top_k: int | None = None,
-) -> dict:
-    for score in (*samplers.values(), trainer):
-        if score.dataset_sha256 != dataset.sha256:
-            raise ValueError(
-                f"{score.backend}/{score.mode} was scored on dataset "
-                f"{score.dataset_sha256[:12]}, not {dataset.sha256[:12]}; "
-                "rescore it on this dataset."
-            )
-        if not np.array_equal(score.offsets, dataset.offsets):
-            raise ValueError(
-                f"{score.backend}/{score.mode} offsets differ from the "
-                "dataset's: the scorer dropped or truncated trajectories."
-            )
-    out_mask = dataset.loss_mask.astype(bool)
-    first = np.zeros(out_mask.shape, dtype=bool)
-    first[dataset.offsets[:-1]] = True
-    prompt_mask = ~out_mask & ~first
-    modes = {}
-    variants = distribution_variants(dataset, samplers, trainer, top_k)
-    for mode, (s_score, t_score) in variants.items():
-        with np.errstate(invalid="ignore"):  # -inf - -inf outside both top-ks
-            modes[mode] = {
-                "output": token_metrics(s_score, t_score, out_mask, band),
-                "prompt": token_metrics(s_score, t_score, prompt_mask, band),
-                "sequence": sequence_metrics(dataset, s_score, t_score, band),
-                "buckets": diagnostic_buckets(dataset, s_score, t_score),
-                "router": router_metrics(s_score, t_score),
-            }
-    return {
-        "dataset_sha256": dataset.sha256,
-        "band": dataclasses.asdict(band),
-        "top_k": top_k,
-        "modes": modes,
     }
 
 
@@ -434,118 +571,3 @@ def hidden_metrics(dataset: Dataset, sampler: HiddenFile, trainer: HiddenFile) -
         "trajectories": [dataset.trajectories[j].id for j in trajs],
         "by_trajectory": by_traj.tolist(),
     }
-
-
-def load_hidden(run_dir: pathlib.Path) -> tuple[HiddenFile, HiddenFile] | None:
-    paths = [run_dir / hidden_file_name(side) for side in ("sampler", "trainer")]
-    if not all(p.exists() for p in paths):
-        return None
-    return HiddenFile.load(paths[0]), HiddenFile.load(paths[1])
-
-
-_GATE = re.compile(r"^(\w+)\.(\w+)\.(\w+)\s*(<=|>=)\s*([0-9.eE+-]+)(x?)$")
-_OPS = {"<=": operator.le, ">=": operator.ge}
-
-
-def _lookup(metrics: dict, mode: str, section: str, metric: str) -> float:
-    return float(metrics["modes"][mode][section][metric])
-
-
-def evaluate_gates(metrics: dict, gates: list[str], control: dict | None) -> list[dict]:
-    """Evaluates `mode.section.metric<=value[x]`; `x` scales the control's value.
-
-    Example: `prefill.output.abs_p999<=2x` passes when this run's p99.9 |delta|
-    is at most twice the control run's.
-    """
-    results = []
-    for gate in gates:
-        m = _GATE.match(gate.replace(" ", ""))
-        if not m:
-            raise ValueError(
-                f"gate {gate!r}: expected mode.section.metric<=value or "
-                "<=valuex, e.g. prefill.output.abs_p999<=2x."
-            )
-        mode, section, metric, op, value, relative = m.groups()
-        actual = _lookup(metrics, mode, section, metric)
-        threshold = float(value)
-        if relative:
-            if control is None:
-                raise ValueError(f"gate {gate!r} is relative; pass --control.")
-            threshold *= _lookup(control, mode, section, metric)
-        results.append(
-            {
-                "gate": gate,
-                "actual": actual,
-                "threshold": threshold,
-                "passed": bool(_OPS[op](actual, threshold)),
-            }
-        )
-    return results
-
-
-def load_scores(
-    run_dir: pathlib.Path,
-) -> tuple[dict[str, ScoreFile], ScoreFile]:
-    samplers = {
-        mode: ScoreFile.load(run_dir / score_file_name("sampler", mode))
-        for mode in SAMPLER_MODES
-        if (run_dir / score_file_name("sampler", mode)).exists()
-    }
-    if not samplers:
-        raise FileNotFoundError(
-            f"{run_dir}: no sampler_<mode>.npz; run the sampler stage first."
-        )
-    trainer = ScoreFile.load(run_dir / score_file_name("trainer", TRAINER_MODE))
-    return samplers, trainer
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=pathlib.Path, required=True)
-    parser.add_argument("--run-dir", type=pathlib.Path, required=True)
-    parser.add_argument(
-        "--control",
-        type=pathlib.Path,
-        help="Run dir of the control (bf16 sampler) run, for relative gates.",
-    )
-    parser.add_argument("--gate", action="append", default=[])
-    parser.add_argument("--ratio-min", type=float, default=Band.ratio_min)
-    parser.add_argument("--ratio-max", type=float, default=Band.ratio_max)
-    parser.add_argument(
-        "--top-k",
-        type=int,
-        help="Rollouts sample with top-k: also compare the top-k renormalized "
-        "distributions (modes named <mode>_top<k>).",
-    )
-    args = parser.parse_args(argv)
-
-    dataset = load_dataset(args.dataset)
-    samplers, trainer = load_scores(args.run_dir)
-    metrics = compare(
-        dataset, samplers, trainer, Band(args.ratio_min, args.ratio_max), args.top_k
-    )
-    control = (
-        json.loads((args.control / "metrics.json").read_text())
-        if args.control
-        else None
-    )
-    if control is not None and control["dataset_sha256"] != dataset.sha256:
-        raise ValueError(
-            f"control {args.control} was run on another dataset; controls "
-            "must share the dataset to be comparable."
-        )
-    hidden = load_hidden(args.run_dir)
-    if hidden is not None:
-        metrics["hidden_states"] = hidden_metrics(dataset, *hidden)
-    metrics["control_run"] = str(args.control) if args.control else None
-    metrics["gates"] = evaluate_gates(metrics, args.gate, control)
-    (args.run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
-    failed = [g for g in metrics["gates"] if not g["passed"]]
-    for g in metrics["gates"]:
-        status = "PASS" if g["passed"] else "FAIL"
-        print(f"{status} {g['gate']}: {g['actual']:.4g} vs {g['threshold']:.4g}")
-    return 1 if failed else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

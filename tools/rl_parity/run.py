@@ -36,9 +36,20 @@ import signal
 import subprocess
 import sys
 
-from tools.rl_parity import compare, report
-from tools.rl_parity.config import SIDES, apply_overrides, load_recipe, write_manifest
-from tools.rl_parity.schema import hidden_file_name, load_dataset, score_file_name
+from tools.rl_parity.analysis import compare
+from tools.rl_parity.core.config import (
+    SIDES,
+    apply_overrides,
+    load_recipe,
+    write_manifest,
+)
+from tools.rl_parity.core.schema import (
+    hidden_file_name,
+    load_dataset,
+    score_file_name,
+)
+from tools.rl_parity.datasets.registry import resolve_dataset
+from tools.rl_parity.ui import build as report
 
 STAGES = ("sampler", "trainer", "compare", "report")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -47,7 +58,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 def _command(side: str, recipe: dict, python: str) -> list[str]:
     backend = recipe["backend"]
     if backend == "vllm_torchtpu":
-        return [python, "-m", "tools.rl_parity.backends.sampler_vllm_torchtpu"]
+        return [python, "-m", "tools.rl_parity.sampler.score"]
     if backend == "torchtitan":
         nproc = str(recipe.get("nproc_per_node", 8))
         return [
@@ -56,10 +67,10 @@ def _command(side: str, recipe: dict, python: str) -> list[str]:
             "torch.distributed.run",
             f"--nproc_per_node={nproc}",
             "-m",
-            "tools.rl_parity.backends.trainer_torchtitan",
+            "tools.rl_parity.trainers.torchtitan.score",
         ]
     if backend == "maxtext":
-        return [python, "-m", "tools.rl_parity.backends.trainer_maxtext"]
+        return [python, "-m", "tools.rl_parity.trainers.maxtext.score"]
     raise NotImplementedError(f"{side} backend {backend!r} is not implemented yet.")
 
 
@@ -133,7 +144,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--sampler", type=pathlib.Path)
     parser.add_argument("--trainer", type=pathlib.Path)
-    parser.add_argument("--dataset", type=pathlib.Path, required=True)
+    parser.add_argument(
+        "--dataset",
+        required=True,
+        help="Dataset JSONL path, gs:// URI, or registered name.",
+    )
+    parser.add_argument("--registry", type=pathlib.Path)
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--control", type=pathlib.Path)
     parser.add_argument(
@@ -171,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest = json.loads((args.reference / "manifest.json").read_text())
         recipes["trainer"] = manifest["recipes"]["trainer"]
     recipes = apply_overrides(recipes, args.overrides)
+    args.dataset = resolve_dataset(args.dataset, registry_path=args.registry)
     dataset = load_dataset(args.dataset)
     write_manifest(args.out, recipes, str(args.dataset), dataset.sha256, sys.argv)
     pythons = {"sampler": args.sampler_python, "trainer": args.trainer_python}

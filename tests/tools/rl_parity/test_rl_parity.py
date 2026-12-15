@@ -25,9 +25,9 @@ import struct
 import numpy as np
 import pytest
 
-from tools.rl_parity import compare, config, report
-from tools.rl_parity.backends import sampler_vllm_torchtpu as sampler_backend
-from tools.rl_parity.schema import (
+from tools.rl_parity.analysis import compare
+from tools.rl_parity.core import config
+from tools.rl_parity.core.schema import (
     HiddenFile,
     ScoreFile,
     Trajectory,
@@ -40,6 +40,8 @@ from tools.rl_parity.schema import (
     select_hidden_positions,
     to_bf16_bits,
 )
+from tools.rl_parity.sampler import score as sampler_backend
+from tools.rl_parity.ui import build as report
 
 TOP_K = 4
 NUM_LAYERS = 3
@@ -358,7 +360,7 @@ def test_compare_adds_topk_modes(tmp_path):
 
 
 def test_maxtext_rows_and_steps():
-    from tools.rl_parity.backends import trainer_maxtext as tm
+    from tools.rl_parity.trainers.maxtext import score as tm
 
     assert tm.row_length([10, 4097], {}) == 2 * tm.PAD_MULTIPLE
     assert tm.row_length([10, 4097], {"row_length": 65536}) == 65536
@@ -372,7 +374,7 @@ def test_maxtext_rows_and_steps():
 
 
 def test_maxtext_pyconfig_argv_rejects_derived_keys():
-    from tools.rl_parity.backends import trainer_maxtext as tm
+    from tools.rl_parity.trainers.maxtext import score as tm
 
     recipe = {"weights": {"path": "/ckpt"}, "overrides": ["scan_layers=false"]}
     argv = tm.pyconfig_argv(recipe, "base.yml", 8192, 4, 8, "/out")
@@ -386,7 +388,7 @@ def test_maxtext_pyconfig_argv_rejects_derived_keys():
 
 
 def test_maxtext_merge_shifts_rows_by_one(tmp_path):
-    from tools.rl_parity.backends import trainer_maxtext as tm
+    from tools.rl_parity.trainers.maxtext import score as tm
 
     dataset = _dataset(tmp_path, lengths=(5, 7), prompt_len=2)
     results = {}
@@ -598,3 +600,79 @@ def test_cache_summary():
     ]
     total = sampler_backend.cache_summary(log)["total"]
     assert total["prompt_tokens"] == 400 and total["cached_tokens"] == 256
+
+
+def test_metric_definitions_documented():
+    from tools.rl_parity.analysis.metrics import METRIC_DEFINITIONS
+
+    ids = [m.id for m in METRIC_DEFINITIONS]
+    assert "sequence.is_oob_ratio" in ids
+    assert "output.abs_p999" in ids
+    assert "hidden_states.final_norm.rel_l2_median" in ids
+    assert len(ids) == len(set(ids))
+
+
+def test_registry_resolves_canonical_suite_and_verifies_sha(tmp_path):
+    from tools.rl_parity.datasets.registry import (
+        file_sha256,
+        resolve_dataset,
+        resolve_suite,
+    )
+
+    path, defaults = resolve_suite("aime_hmmt_3turn_v1")
+    assert path.exists()
+    assert defaults["followup_template"] == "chatml-thinking"
+    assert defaults["followup_on_length"] is True
+
+    ds_path = tmp_path / "ds.jsonl"
+    ds_path.write_text('{"schema_version": 1}\n')
+    sha = file_sha256(ds_path)
+    reg = tmp_path / "reg.yaml"
+    reg.write_text(f"datasets:\n  demo_v1:\n    uri: {ds_path}\n    sha256: '{sha}'\n")
+    resolved = resolve_dataset("demo_v1", registry_path=reg, cache_dir=tmp_path / "c")
+    assert resolved.read_text() == ds_path.read_text()
+
+    bad_reg = tmp_path / "bad.yaml"
+    bad_reg.write_text(
+        f"datasets:\n  demo_v1:\n    uri: {ds_path}\n    sha256: '{'0' * 64}'\n"
+    )
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        resolve_dataset("demo_v1", registry_path=bad_reg, cache_dir=tmp_path / "c2")
+
+
+def test_run_store_roundtrip_and_cli_list(tmp_path, capsys):
+    from tools.rl_parity import cli
+    from tools.rl_parity.core.store import RunStore
+
+    ds = _dataset(tmp_path)
+    ds_path = tmp_path / "ds.jsonl"
+    store = RunStore(tmp_path / "store")
+    sha = store.register_dataset(ds_path)
+    assert sha == ds.sha256
+    assert store.get_dataset(sha).exists()
+
+    ref_src = tmp_path / "ref_src"
+    ref_src.mkdir()
+    _scores(
+        ds, "teacher_forced", np.zeros(int(ds.offsets[-1])), backend="torchtitan"
+    ).save(ref_src / "trainer_teacher_forced.npz")
+    ref_dir = store.put_reference(sha, "torchtitan_bf16", ref_src)
+    assert (ref_dir / "trainer_teacher_forced.npz").exists()
+
+    run_src = tmp_path / "run_src"
+    run_src.mkdir()
+    _scores(ds, "prefill", np.zeros(int(ds.offsets[-1])), backend="vllm_torchtpu").save(
+        run_src / "sampler_prefill.npz"
+    )
+    run_dir = store.put_run(sha, "bf16_v1", run_src)
+    store.link_reference(run_dir, store.get_reference(sha, "torchtitan_bf16"))
+    assert (run_dir / "trainer_teacher_forced.npz").exists()
+
+    assert len(store.list_references(sha)) == 1
+    assert [r["run_id"] for r in store.list_runs(sha)] == ["bf16_v1"]
+
+    rc = cli.main(["list", "--store", str(tmp_path / "store")])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "aime_hmmt_3turn_v1" in out
+    assert "bf16_v1" in out

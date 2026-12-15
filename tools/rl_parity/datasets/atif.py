@@ -34,7 +34,7 @@ import json
 import pathlib
 import sys
 
-from tools.rl_parity.schema import Trajectory, save_dataset
+from tools.rl_parity.core.schema import Trajectory, save_dataset
 
 EXT = "_tunix_extensions"
 

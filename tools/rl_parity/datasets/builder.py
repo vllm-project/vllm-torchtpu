@@ -35,9 +35,10 @@ import sys
 
 import yaml
 
-from tools.rl_parity.backends.sampler_vllm_torchtpu import build_llm
-from tools.rl_parity.config import apply_overrides
-from tools.rl_parity.schema import Trajectory, save_dataset
+from tools.rl_parity.core.config import apply_overrides
+from tools.rl_parity.core.schema import Trajectory, save_dataset
+from tools.rl_parity.datasets.registry import resolve_suite
+from tools.rl_parity.sampler.score import build_llm
 
 CHATML_FOLLOWUP = "\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
 # Qwen3 / Qwen3.5 thinking models open every assistant turn with "<think>\n".
@@ -148,28 +149,46 @@ def build(llm, records: list[dict], args) -> list[Trajectory]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recipe", type=pathlib.Path, required=True)
-    parser.add_argument("--prompts", type=pathlib.Path, required=True)
+    parser.add_argument(
+        "--prompts",
+        required=True,
+        help="Prompt JSONL path or registered suite name (e.g. aime_hmmt_3turn_v1).",
+    )
+    parser.add_argument(
+        "--registry",
+        type=pathlib.Path,
+        help="Optional extra registry YAML overlay.",
+    )
     parser.add_argument("--out", type=pathlib.Path, required=True)
-    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument(
         "--followup-template",
-        default="chatml",
+        default=None,
         help=f"One of {sorted(FOLLOWUP_TEMPLATES)} or a format string with {{text}}.",
     )
     parser.add_argument(
         "--followup-on-length",
         action="store_true",
+        default=None,
         help="Continue injecting follow-up turns even when a turn hits max_tokens.",
     )
     parser.add_argument("--set", action="append", default=[], dest="overrides")
     args = parser.parse_args(argv)
 
+    prompts_path, defaults = resolve_suite(args.prompts, registry_path=args.registry)
+    if args.temperature is None:
+        args.temperature = float(defaults.get("temperature", 1.0))
+    if args.followup_template is None:
+        args.followup_template = str(defaults.get("followup_template", "chatml"))
+    if args.followup_on_length is None:
+        args.followup_on_length = bool(defaults.get("followup_on_length", False))
+
     recipe = yaml.safe_load(args.recipe.read_text())
     recipe = apply_overrides({"sampler": recipe}, args.overrides)["sampler"]
     records = [
         json.loads(line)
-        for line in args.prompts.read_text().splitlines()
+        for line in prompts_path.read_text().splitlines()
         if line.strip()
     ]
     llm = build_llm(recipe, routed_experts=False, max_logprobs=1)

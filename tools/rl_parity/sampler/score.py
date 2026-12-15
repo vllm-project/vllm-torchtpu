@@ -61,7 +61,7 @@ from typing import Any
 
 import numpy as np
 
-from tools.rl_parity.schema import (
+from tools.rl_parity.core.schema import (
     Dataset,
     HiddenFile,
     ScoreFile,
@@ -94,14 +94,14 @@ def build_llm(
     if routed_experts:
         engine_args["enable_return_routed_experts"] = True
     if hidden is not None:
-        from tools.rl_parity.backends import vllm_hidden_capture
+        from tools.rl_parity.sampler import hidden_capture
 
         # Read by the workers, which inherit this environment.
-        os.environ[vllm_hidden_capture.SUBLAYERS_ENV] = str(
+        os.environ[hidden_capture.SUBLAYERS_ENV] = str(
             int(bool(hidden.get("sublayers", False)))
         )
         engine_args["worker_extension_cls"] = (
-            f"{vllm_hidden_capture.__name__}.HiddenCaptureExtension"
+            f"{hidden_capture.__name__}.HiddenCaptureExtension"
         )
     if trace:
         engine_args["enable_trace_replay"] = True

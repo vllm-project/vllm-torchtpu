@@ -17,7 +17,7 @@ scores its packed rows.
 Runs in its own JAX environment (MaxText is not a vllm-torchtpu dependency),
 one process per host:
 
-    python -m tools.rl_parity.backends.trainer_maxtext \\
+    python -m tools.rl_parity.trainers.maxtext.score \\
         --recipe run/recipes/trainer.json --dataset ds.jsonl --out-dir run
 
 Recipe keys:
@@ -56,7 +56,12 @@ from typing import Any
 
 import numpy as np
 
-from tools.rl_parity.schema import Dataset, ScoreFile, load_dataset, score_file_name
+from tools.rl_parity.core.schema import (
+    Dataset,
+    ScoreFile,
+    load_dataset,
+    score_file_name,
+)
 
 PAD_MULTIPLE = 4096  # Largest splash attention KV block of the MLPerf recipe.
 # Set by this backend from the dataset and the recipe; a recipe override of

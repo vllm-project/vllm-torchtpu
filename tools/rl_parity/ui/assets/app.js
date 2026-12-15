@@ -1,227 +1,11 @@
-<!DOCTYPE html>
-<!--
-Copyright 2026 Google LLC
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
--->
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RL logprob parity report</title>
-<style>
-  :root {
-    --bg:#f5f6f8; --surface:#fff; --surface2:#f0f2f5; --fg:#1c2230; --muted:#5b6676; --faint:#8b95a4;
-    --border:#e2e6eb; --grid:rgba(28,34,48,.07); --axis:rgba(28,34,48,.38);
-    --accent:#2f6fde; --accent-soft:rgba(47,111,222,.08);
-    --good:#1d8348; --warn:#b06d12; --bad:#c43a2f;
-    --good-soft:rgba(29,131,72,.11); --warn-soft:rgba(176,109,18,.13); --bad-soft:rgba(196,58,47,.11);
-    --pos:47,111,222; --neg:204,58,47; --ent:124,77,214; --band:rgba(29,131,72,.10);
-    --shadow:0 1px 2px rgba(16,24,40,.04), 0 1px 3px rgba(16,24,40,.06);
-    color-scheme:light;
-  }
-  :root[data-theme="dark"] {
-    --bg:#0e1117; --surface:#161b22; --surface2:#1e242d; --fg:#e3e7ed; --muted:#9aa4b1; --faint:#6c7684;
-    --border:#2a313b; --grid:rgba(227,231,237,.07); --axis:rgba(227,231,237,.38);
-    --accent:#5b8ff0; --accent-soft:rgba(91,143,240,.12);
-    --good:#43b97a; --warn:#e0a43a; --bad:#ef6a5e;
-    --good-soft:rgba(67,185,122,.14); --warn-soft:rgba(224,164,58,.15); --bad-soft:rgba(239,106,94,.14);
-    --pos:96,145,240; --neg:239,106,94; --ent:170,130,245; --band:rgba(67,185,122,.13);
-    --shadow:none; color-scheme:dark;
-  }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg);
-         font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
-  table, .num { font-variant-numeric:tabular-nums; }
-  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-  header.top { position:sticky; top:0; z-index:5; background:var(--surface); border-bottom:1px solid var(--border);
-               padding:14px 28px 0; }
-  .titlebar { display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
-  h1 { font-size:18px; margin:0; font-weight:650; letter-spacing:-.01em; }
-  .sub { color:var(--muted); font-size:12.5px; }
-  .toolbar { display:flex; gap:22px; align-items:center; flex-wrap:wrap; margin:10px 0 8px; }
-  .ctl { display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--muted); }
-  .ctl[hidden] { display:none; }
-  .seg { display:inline-flex; border:1px solid var(--border); border-radius:8px; overflow:hidden; background:var(--surface2); }
-  .seg button { border:0; background:transparent; color:var(--muted); padding:4px 12px; font:inherit; font-size:12.5px; cursor:pointer; }
-  .seg button + button { border-left:1px solid var(--border); }
-  .seg button:hover { color:var(--fg); }
-  .seg button.on { background:var(--accent); color:#fff; font-weight:600; }
-  select, input[type=number] { font:inherit; font-size:12.5px; background:var(--surface); color:var(--fg);
-                               border:1px solid var(--border); border-radius:6px; padding:3px 6px; }
-  button.ghost { font:inherit; font-size:12.5px; background:var(--surface); color:var(--fg); border:1px solid var(--border);
-                 border-radius:6px; padding:3px 10px; cursor:pointer; }
-  button.ghost:hover { background:var(--surface2); }
-  button.ghost:disabled { opacity:.4; cursor:default; }
-  .spacer { flex:1; }
-  nav.tabs { display:flex; gap:2px; overflow-x:auto; margin:0 -6px; }
-  nav.tabs button { background:none; border:0; border-bottom:2px solid transparent; color:var(--muted); padding:8px 12px;
-                    font:inherit; font-size:13.5px; cursor:pointer; white-space:nowrap; }
-  nav.tabs button:hover { color:var(--fg); }
-  nav.tabs button.on { color:var(--fg); border-bottom-color:var(--accent); font-weight:600; }
-  main { padding:18px 28px 64px; max-width:1560px; margin:0 auto; }
-  section.tab { display:none; } section.tab.on { display:block; }
-  .note { background:var(--accent-soft); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:8px;
-          padding:9px 14px; margin-bottom:16px; font-size:13px; color:var(--fg); }
-  .note:empty { display:none; }
-  .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; box-shadow:var(--shadow);
-          padding:16px 18px; margin-bottom:16px; min-width:0; }
-  .card h2 { font-size:15px; margin:0 0 2px; font-weight:620; }
-  .card h3 { font-size:13.5px; margin:0 0 2px; font-weight:620; }
-  .desc { color:var(--muted); font-size:12.5px; margin:0 0 12px; max-width:980px; }
-  .card-head { display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap; }
-  .card-head > div:first-child { flex:1; min-width:260px; }
-  .grid { display:grid; gap:16px; }
-  .cols2 { grid-template-columns:repeat(auto-fit, minmax(440px, 1fr)); }
-  .cols3 { grid-template-columns:repeat(auto-fit, minmax(360px, 1fr)); }
-  .runcards { grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); margin-bottom:16px; }
-  .runcard { border-top:3px solid var(--rc); margin:0; }
-  .runcard .name { font-weight:650; font-size:15px; display:flex; align-items:center; gap:8px; }
-  .runcard .meta { color:var(--muted); font-size:12px; margin-top:2px; }
-  .hero { margin:14px 0 12px; padding-bottom:12px; border-bottom:1px solid var(--border); }
-  .hero .lab { font-size:12px; color:var(--muted); }
-  .hero .big { font-size:30px; font-weight:650; letter-spacing:-.02em; line-height:1.15; }
-  .hero .row { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
-  .hero .small { font-size:12.5px; color:var(--muted); }
-  .kv { display:grid; grid-template-columns:1fr auto auto; gap:6px 12px; align-items:center; font-size:13px; }
-  .kv .k { color:var(--muted); }
-  .kv .v { text-align:right; font-weight:600; }
-  .kv .sect { grid-column:1 / -1; font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--faint); margin-top:4px; }
-  .chip { display:inline-block; font-size:11px; font-weight:600; padding:1px 8px; border-radius:999px; white-space:nowrap;
-          background:var(--surface2); color:var(--muted); }
-  .chip.good { background:var(--good-soft); color:var(--good); }
-  .chip.warn { background:var(--warn-soft); color:var(--warn); }
-  .chip.bad { background:var(--bad-soft); color:var(--bad); }
-  .chip.base { background:var(--accent-soft); color:var(--accent); }
-  .takeaway { background:var(--surface); border:1px solid var(--border); border-left:4px solid var(--accent); border-radius:10px;
-              padding:14px 18px; margin-bottom:16px; font-size:14px; box-shadow:var(--shadow); }
-  .takeaway .h { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--accent); font-weight:700; margin-bottom:4px; }
-  .takeaway p { margin:4px 0; }
-  .legend { display:flex; gap:16px; flex-wrap:wrap; font-size:12px; color:var(--muted); margin:2px 0 8px; align-items:center; }
-  .legend .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:-1px; }
-  .legend .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; vertical-align:-1px; }
-  .grad { display:inline-block; width:150px; height:10px; border-radius:2px; vertical-align:-1px; margin:0 6px; }
-  canvas.chart { display:block; width:100%; }
-  table.t { border-collapse:separate; border-spacing:0; width:100%; font-size:12.5px; }
-  table.t th { text-align:right; color:var(--muted); font-weight:600; padding:7px 10px; border-bottom:1px solid var(--border);
-               background:var(--surface); position:sticky; top:0; white-space:nowrap; }
-  table.t td { text-align:right; padding:5px 10px; border-bottom:1px solid var(--border); white-space:nowrap; }
-  table.t .l { text-align:left; }
-  table.t tr.grp td { background:var(--surface2); font-weight:650; font-size:11.5px; text-transform:uppercase;
-                      letter-spacing:.04em; color:var(--muted); text-align:left; }
-  table.t tbody tr:not(.grp):hover td { background:var(--surface2); }
-  table.t tr.click { cursor:pointer; }
-  table.t td.wrap { white-space:pre-wrap; word-break:break-all; text-align:left; font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
-  table.t td.ctx { max-width:520px; min-width:260px; }
-  table.t td.tops { min-width:150px; }
-  .tscroll { overflow:auto; max-height:72vh; border:1px solid var(--border); border-radius:8px; }
-  .tscroll table.t tr:last-child td { border-bottom:0; }
-  .tscroll.full { max-height:none; }
-  .good-t { color:var(--good); } .bad-t { color:var(--bad); } .warn-t { color:var(--warn); } .muted { color:var(--muted); }
-  .i { display:inline-flex; width:15px; height:15px; border-radius:50%; border:1px solid var(--faint); color:var(--faint);
-       font-size:10px; font-style:normal; font-weight:700; align-items:center; justify-content:center; cursor:help;
-       margin-left:5px; vertical-align:1px; }
-  details.mode { border:1px solid var(--border); border-radius:10px; background:var(--surface); margin-bottom:12px; }
-  details.mode > summary { cursor:pointer; padding:11px 16px; font-weight:620; list-style:none; display:flex; gap:10px; align-items:center; }
-  details.mode > summary::before { content:"▸"; color:var(--muted); }
-  details.mode[open] > summary::before { content:"▾"; }
-  details.mode > div { padding:0 16px 16px; }
-  .xctl { display:flex; flex-wrap:wrap; gap:10px 18px; align-items:center; margin-bottom:12px; font-size:12.5px; color:var(--muted); }
-  .xctl label { display:flex; align-items:center; gap:6px; }
-  .lanes { display:grid; gap:12px; grid-template-columns:1fr; }
-  .lanes.two { grid-template-columns:1fr 1fr; }
-  .lane-title { font-weight:620; font-size:13px; margin:0 0 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  .tokens { white-space:pre-wrap; word-break:break-all; font:12px/1.75 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-            background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:10px 12px; height:62vh; overflow:auto; }
-  .tokens span { border-radius:2px; }
-  .tokens span.nf { outline:1px dashed #d63aa8; }
-  .tokens span.hl { outline:2px solid var(--accent); outline-offset:1px; }
-  .tokens span.ctx { opacity:.42; }
-  .pager { display:flex; gap:8px; align-items:center; margin:10px 0; font-size:12.5px; color:var(--muted); }
-  #tip { position:fixed; pointer-events:none; background:var(--surface); color:var(--fg); border:1px solid var(--border);
-         padding:8px 10px; border-radius:8px; font-size:12px; line-height:1.45; display:none; z-index:20; max-width:460px;
-         box-shadow:0 6px 20px rgba(0,0,0,.18); }
-  #tip table { border-collapse:collapse; margin-top:4px; }
-  #tip td, #tip th { padding:1px 6px; text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
-  #tip th { color:var(--muted); font-weight:600; }
-  #tip .l { text-align:left; }
-  dl.gloss { display:grid; grid-template-columns:minmax(180px, 260px) 1fr; gap:10px 22px; margin:0; font-size:13px; }
-  dl.gloss dt { font-weight:620; } dl.gloss dd { margin:0; color:var(--muted); }
-  ol.how { margin:6px 0 0; padding-left:20px; color:var(--muted); font-size:13px; } ol.how li { margin:3px 0; }
-  ol.how b { color:var(--fg); }
-  .empty { color:var(--muted); font-size:13px; padding:20px 0; text-align:center; }
-  #loading { padding:60px; text-align:center; color:var(--muted); }
-</style>
-</head>
-<body>
-<header class="top">
-  <div class="titlebar">
-    <h1>RL logprob parity · sampler vs trainer</h1>
-    <span class="sub" id="sub">Loading…</span>
-  </div>
-  <div class="toolbar">
-    <div class="ctl" id="ctlDist" hidden><span>Distribution<i class="i" data-tip="Rollouts sample with top-k: the sampler only ever draws from each position's k most likely tokens, renormalized. 'Top-k' compares those truncated, renormalized distributions (what the RL importance ratio sees); 'Full softmax' compares the untruncated distributions.">?</i></span><div class="seg" id="segDist"></div></div>
-    <div class="ctl"><span>Tokens<i class="i" data-tip="OUTPUT: tokens the policy generated (trained on, loss_mask = 1). PROMPT / env: prompt, tool and environment tokens (not trained on, but they condition the policy). Sequence metrics and error breakdowns always use OUTPUT tokens.">?</i></span><div class="seg" id="segTokens"></div></div>
-    <div class="ctl" id="ctlBase" hidden><span>Sampler scoring</span><div class="seg" id="segBase"></div></div>
-    <div class="ctl"><span>Baseline<i class="i" data-tip="Reference run for the green / amber / red cues: green ≤ 1.25× the baseline, amber ≤ 2×, red > 2×. Defaults to the bf16 sampler run.">?</i></span><select id="baselineSel"></select></div>
-    <div class="spacer"></div>
-    <button class="ghost" id="themeBtn" title="Toggle light / dark">◐ Theme</button>
-  </div>
-  <nav class="tabs" id="nav"></nav>
-</header>
-<main>
-  <div id="loading">Loading report data…</div>
-  <div class="note" id="distNote"></div>
-  <section class="tab" id="overview"></section>
-  <section class="tab" id="tokens"></section>
-  <section class="tab" id="sequences"></section>
-  <section class="tab" id="routing"></section>
-  <section class="tab" id="hidden"></section>
-  <section class="tab" id="explorer">
-    <div class="card">
-      <div class="card-head"><div>
-        <h2>Token explorer</h2>
-        <p class="desc">Every token of one trajectory, colored by how much the sampler and trainer disagree on it. Hover a token for its
-          logprobs; click the strip plot to jump. Pick a second run to compare side by side.</p>
-      </div></div>
-      <div class="xctl">
-        <label>Run A <select id="runA"></select></label>
-        <label>Run B <select id="runB"></select></label>
-        <label>Trajectory <select id="traj" style="max-width:460px"></select></label>
-        <label>Color by <select id="colorBy"></select></label>
-        <label id="clipWrap">Clip ± <input id="clip" type="number" value="0.5" step="0.05" min="0.01" style="width:64px"> nats</label>
-        <label><input id="dimPrompt" type="checkbox" checked> Dim prompt / env tokens</label>
-      </div>
-      <div class="legend" id="xLegend"></div>
-      <canvas id="posPlot" class="chart"></canvas>
-      <div class="pager"><button class="ghost" id="prev">◀ Prev</button><span id="pageInfo" class="num"></span><button class="ghost" id="next">Next ▶</button></div>
-      <div id="lanes" class="lanes"></div>
-    </div>
-  </section>
-  <section class="tab" id="worst"></section>
-  <section class="tab" id="metrics"></section>
-  <section class="tab" id="glossary"></section>
-</main>
-<div id="tip"></div>
-<script id="payload" type="application/octet-stream" data-src="__PAYLOAD_SRC__">__PAYLOAD__</script>
-<script>
 "use strict";
 const PAGE = 1500;
 const CTORS = { int32: Int32Array, uint8: Uint8Array, float32: Float32Array, float64: Float64Array };
 const RUN_COLORS = ["#4C78A8", "#F58518", "#B279A2", "#54A24B", "#E45756", "#72B7B2", "#9D755D", "#79706E"];
 const TABS = [["overview", "Overview"], ["tokens", "Per-token error"], ["sequences", "Sequences"], ["routing", "Expert routing"], ["hidden", "Hidden states"],
   ["explorer", "Token explorer"], ["worst", "Worst tokens"], ["metrics", "All metrics"], ["glossary", "Glossary"]];
-const S = { dist: "full", tokens: "output", base: null, baseline: 0, tab: "overview", page: 0, highlight: -1,
+const S = { dist: "full", tokens: "output", base: null, baseline: -1, tab: "overview", page: 0, highlight: -1,
+  hiddenRuns: new Set(), sortCol: "oob", sortDir: -1,
   histView: "ccdf", bucketStat: "abs_mean", routerStat: "per_layer_exact", hiddenStat: "rel_l2_median", hiddenSub: "all", hiddenRun: "0", hiddenRows: "bucket", worstRun: 0, worstKind: "output" };
 let H, A, PROMPT_MASK, BASES = [];
 const dirty = new Set(), cache = new Map();
@@ -266,11 +50,17 @@ const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).
 const info = t => `<i class="i" data-tip="${esc(t)}">?</i>`;
 
 // ---------- data access ----------
-const runK = r => H.runs[r].metrics.top_k || null;
+const runK = r => (H.runs[r] && H.runs[r].metrics.top_k) || null;
 const anyTopK = () => H.runs.some((_, r) => runK(r));
+const firstK = () => { for (let r = 0; r < H.runs.length; r++) if (runK(r)) return runK(r); return null; };
 const runName = r => H.runs[r].name;
-const runColor = r => RUN_COLORS[r % RUN_COLORS.length];
-const runIdx = () => H.runs.map((_, r) => r);
+const runColor = r => r < RUN_COLORS.length ? RUN_COLORS[r] : `hsl(${Math.round((r * 137.508) % 360)}, 58%, 48%)`;
+const allRunIdx = () => H.runs.map((_, r) => r);
+const runIdx = () => {
+  const vis = allRunIdx().filter(r => !S.hiddenRuns.has(r) && (!S.base || H.runs[r].metrics.modes[S.base]));
+  return vis.length ? vis : allRunIdx().filter(r => !S.base || H.runs[r].metrics.modes[S.base]);
+};
+const hasBase = () => S.baseline >= 0 && runIdx().includes(S.baseline);
 function modeOf(r, dist = S.dist) {
   const k = runK(r), m = `${S.base}_top${k}`;
   return dist === "topk" && k && H.runs[r].modes[m] ? m : S.base;
@@ -444,12 +234,37 @@ function setupControls() {
   }
   makeSeg($("#segTokens"), "tokens", [["output", "Output (policy)"], ["prompt", "Prompt / env"]]);
   if (BASES.length > 1) { $("#ctlBase").hidden = false; makeSeg($("#segBase"), "base", BASES.map(b => [b, b])); }
-  const bi = H.runs.findIndex(r => /bf16/i.test(r.name));
-  S.baseline = bi >= 0 ? bi : 0;
   const sel = $("#baselineSel");
-  sel.innerHTML = runIdx().map(r => `<option value="${r}">${esc(runName(r))}</option>`).join("");
-  sel.value = String(S.baseline);
-  sel.onchange = () => { S.baseline = +sel.value; changed(); };
+  if (H.runs.length > 1) {
+    $("#ctlBaseline").hidden = false;
+    const bi = H.runs.findIndex(r => /bf16/i.test(r.name));
+    S.baseline = bi >= 0 ? bi : -1;
+    sel.innerHTML = `<option value="-1">None (absolute)</option>` +
+      allRunIdx().map(r => `<option value="${r}">${esc(runName(r))}</option>`).join("");
+    sel.value = String(S.baseline);
+    sel.onchange = () => { S.baseline = +sel.value; changed(); };
+    const bar = $("#runBar");
+    bar.hidden = false;
+    const drawBar = () => {
+      bar.innerHTML = `<span class="rlab">Runs (${runIdx().length}/${H.runs.length}):</span>` +
+        allRunIdx().map(r => {
+          const off = S.hiddenRuns.has(r);
+          return `<button class="rpill${off ? " off" : ""}" data-r="${r}" style="--rc:${runColor(r)}"><span class="sw"></span>${esc(runName(r))}</button>`;
+        }).join("");
+    };
+    bar.onclick = ev => {
+      const b = ev.target.closest("button[data-r]");
+      if (!b) return;
+      const r = +b.dataset.r;
+      if (S.hiddenRuns.has(r)) S.hiddenRuns.delete(r);
+      else if (H.runs.length - S.hiddenRuns.size > 1) S.hiddenRuns.add(r);
+      drawBar();
+      changed(false);
+    };
+    drawBar();
+  } else {
+    S.baseline = -1;
+  }
   $("#themeBtn").onclick = () => {
     const root = document.documentElement;
     root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
@@ -471,7 +286,7 @@ function renderNote() {
         const o = MM(r)[S.tokens];
         return `<b>${esc(runName(r))}</b> ${int(o.num_outside_topk_sampler)} / ${int(o.num_outside_topk_trainer)}`;
       }).join(" · ");
-      h = `Showing <b>top-${runK(S.baseline) || "k"} renormalized</b> distributions. Rollouts sample from each position's k most likely tokens,
+      h = `Showing <b>top-${firstK() || "k"} renormalized</b> distributions. Rollouts sample from each position's k most likely tokens,
         so the RL importance ratio compares these truncated, renormalized distributions.
         ${tokenLabel()} outside top-k (sampler / trainer): ${counts}. Those tokens have an undefined Δ: they are left out of token
         statistics and count as 0 in sequence ratios.`;
@@ -488,10 +303,13 @@ function renderNote() {
 
 function setupNav() {
   const nav = $("#nav");
-  nav.innerHTML = TABS.map(([id, label]) => `<button data-tab="${id}">${label}</button>`).join("");
+  const hasRouter = H.runs.some(r => Object.values(r.metrics.modes).some(m => m.router));
+  const hasHidden = H.runs.some(r => r.metrics.hidden_states);
+  const visibleTabs = TABS.filter(([id]) => (id !== "routing" || hasRouter) && (id !== "hidden" || hasHidden));
+  nav.innerHTML = visibleTabs.map(([id, label]) => `<button data-tab="${id}">${label}</button>`).join("");
   nav.onclick = ev => { const b = ev.target.closest("button"); if (b) showTab(b.dataset.tab); };
   const want = location.hash.slice(1);
-  showTab(TABS.some(([id]) => id === want) ? want : "overview");
+  showTab(visibleTabs.some(([id]) => id === want) ? want : "overview");
 }
 function showTab(id) {
   S.tab = id;
@@ -510,61 +328,91 @@ function render(id) {
 
 // ---------- overview ----------
 function runCard(r) {
-  const b = S.baseline, m = MM(r), mb = MM(b), o = m[S.tokens], ob = mb[S.tokens], s = m.sequence, sb = mb.sequence;
-  const isB = r === b, c = (v, w, hb) => isB ? "" : chip(cue(v, w, hb));
+  const hb = hasBase(), b = hb ? S.baseline : -1, m = MM(r), mb = hb ? MM(b) : null;
+  const o = m[S.tokens], ob = mb ? mb[S.tokens] : null, s = m.sequence, sb = mb ? mb.sequence : null;
+  const isB = hb && r === b;
+  const c = (v, w, higher) => (!hb || isB) ? "" : chip(cue(v, w, higher));
   const rej = s.num_below + s.num_above;
   const row = (k, tip, v, cueHTML) => `<span class="k">${k}${info(tip)}</span><span class="v num">${v}</span><span>${cueHTML}</span>`;
   let kv = `<span class="sect">Per token · ${tokenLabel()}</span>`;
-  kv += row("Mean |Δ|", "Average absolute logprob difference |logp_sampler − logp_trainer| per token (nats).", fmt(o.abs_mean), c(o.abs_mean, ob.abs_mean));
-  kv += row("p99.9 |Δ|", "99.9th percentile of |Δ|: the size of the worst 1-in-1000 token mismatch.", fmt(o.abs_p999), c(o.abs_p999, ob.abs_p999));
-  kv += row("Top-1 flip rate", "Share of positions where sampler and trainer disagree on the most likely next token.", pct(o.top1_flip_rate), c(o.top1_flip_rate, ob.top1_flip_rate));
-  kv += row("Tokens outside band", "Share of tokens whose own ratio exp(−Δ) is outside the TIS band. Much stricter than the sequence test, so usually large.", pct(o.per_token_oob), c(o.per_token_oob, ob.per_token_oob));
+  kv += row("Mean |Δ|", "Average absolute logprob difference |logp_sampler − logp_trainer| per token (nats).", fmt(o.abs_mean), c(o.abs_mean, ob && ob.abs_mean));
+  kv += row("p99.9 |Δ|", "99.9th percentile of |Δ|: the size of the worst 1-in-1000 token mismatch.", fmt(o.abs_p999), c(o.abs_p999, ob && ob.abs_p999));
+  kv += row("Top-1 flip rate", "Share of positions where sampler and trainer disagree on the most likely next token.", pct(o.top1_flip_rate), c(o.top1_flip_rate, ob && ob.top1_flip_rate));
+  kv += row("Tokens outside band", "Share of tokens whose own ratio exp(−Δ) is outside the TIS band. Much stricter than the sequence test, so usually large.", pct(o.per_token_oob), c(o.per_token_oob, ob && ob.per_token_oob));
   if (isTop(modeOf(r)))
     kv += row("Outside top-k (s / t)", "Tokens in the trajectory that are not among the sampler's / trainer's top-k at their position; under top-k sampling they could not have been sampled.",
       `${int(o.num_outside_topk_sampler)} / ${int(o.num_outside_topk_trainer)}`, "");
   if (m.router) {
     kv += `<span class="sect">MoE routing</span>`;
     kv += row("Expert set agreement", "Share of (token, MoE layer) pairs where sampler and trainer route to exactly the same set of experts.",
-      pct(m.router.mean_exact), c(m.router.mean_exact, mb.router && mb.router.mean_exact, true));
+      pct(m.router.mean_exact), c(m.router.mean_exact, mb && mb.router && mb.router.mean_exact, true));
   }
+  const heroColor = rej ? ((!hb || isB) ? "var(--bad)" : `var(--${(cue(s.is_oob_ratio, sb && sb.is_oob_ratio) || { cls: "fg" }).cls})`) : "var(--good)";
   return `<div class="card runcard" style="--rc:${runColor(r)}">
     <div class="name">${esc(runName(r))}${isB ? `<span class="chip base">baseline</span>` : ""}</div>
     <div class="meta">sampler <span class="mono">${esc(H.runs[r].sampler)}</span> · trainer <span class="mono">${esc(H.runs[r].trainer)}</span> · ${distWord(r)}</div>
     <div class="hero">
       <div class="lab">Sequences rejected by seq-mask-TIS${info("Share of trajectories whose sequence importance ratio g = exp(mean over OUTPUT tokens of logp_trainer − logp_sampler) falls outside the band; the RL loss masks them out. The most direct measure of training impact.")}</div>
-      <div class="row"><span class="big num" style="color:${rej ? (isB ? "var(--fg)" : `var(--${(cue(s.is_oob_ratio, sb.is_oob_ratio) || { cls: "fg" }).cls})`) : "var(--good)"}">${pct(s.is_oob_ratio)}</span>
-        <span class="small num">${rej} of ${s.num_sequences} · ${s.num_below} below, ${s.num_above} above</span>${c(s.is_oob_ratio, sb.is_oob_ratio)}</div>
+      <div class="row"><span class="big num" style="color:${heroColor}">${pct(s.is_oob_ratio)}</span>
+        <span class="small num">${rej} of ${s.num_sequences} · ${s.num_below} below, ${s.num_above} above</span>${c(s.is_oob_ratio, sb && sb.is_oob_ratio)}</div>
     </div>
     <div class="kv">${kv}</div></div>`;
 }
-function takeaway() {
-  const b = S.baseline, nb = esc(runName(b)), band = BAND(), sb = MM(b).sequence, ob = MM(b).output;
-  const lines = [];
-  const how = S.dist === "topk" && isTop(modeOf(b))
-    ? `top-${runK(b)} renormalized distributions, i.e. what the RL importance ratio sees since rollouts sample with top-k`
-    : "full-softmax distributions";
-  lines.push(`Comparing ${how}. The baseline <b>${nb}</b> has <b>${pct(sb.is_oob_ratio)}</b> of sequences
-    (${sb.num_below + sb.num_above} of ${sb.num_sequences}) outside the seq-mask-TIS band [${band.ratio_min}, ${band.ratio_max}].`);
-  let worst = null;
-  for (const r of runIdx()) {
-    if (r === b) continue;
-    const s = MM(r).sequence, o = MM(r).output, cq = cue(s.is_oob_ratio, sb.is_oob_ratio), ct = cue(o.abs_p999, ob.abs_p999);
-    const rel = cq && isNum(cq.f) ? ` (${fmtF(cq.f)} the baseline)` : "";
-    lines.push(`<b>${esc(runName(r))}</b> rejects <span class="${cq ? cq.cls + "-t" : ""}"><b>${pct(s.is_oob_ratio)}</b>${rel}</span>;
-      its p99.9 |Δ| on OUTPUT tokens is <span class="${ct ? ct.cls + "-t" : ""}"><b>${ct && isNum(ct.f) ? fmtF(ct.f) : fmt(o.abs_p999)}</b></span>${ct && isNum(ct.f) ? " the baseline's" : ""}.`);
-    if (!worst || s.is_oob_ratio > MM(worst).sequence.is_oob_ratio) worst = r;
-  }
-  if (worst !== null) {
-    const cq = cue(MM(worst).sequence.is_oob_ratio, sb.is_oob_ratio);
-    lines.push(cq && cq.cls !== "good"
-      ? `The largest gap to the baseline is <b>${esc(runName(worst))}</b>; open <i>Sequences</i> and <i>Worst tokens</i> to see where it comes from.`
-      : `All runs reject within 1.25× of the baseline's share of sequences.`);
-  }
-  if (anyTopK() && runK(b)) {
-    const other = S.dist === "topk" ? "full" : "topk", so = MM(b, modeOf(b, other)).sequence;
-    lines.push(`<span class="muted">With the ${other === "full" ? "full softmax" : `top-${runK(b)} distributions`} the baseline would reject ${pct(so.is_oob_ratio)}.</span>`);
-  }
-  return `<div class="takeaway"><div class="h">Takeaway</div>${lines.map(l => `<p>${l}</p>`).join("")}</div>`;
+function hiddenFinalRelL2(r) {
+  const h = H.runs[r].metrics.hidden_states;
+  if (!h || !h.points || !h.points.length) return NaN;
+  const fin = h.points.find(p => p.point === "final_norm") || h.points[h.points.length - 1];
+  return fin ? fin.rel_l2_median : NaN;
+}
+function summaryMatrix() {
+  const rs = runIdx(), hb = hasBase(), b = hb ? S.baseline : -1, mb = hb ? MM(b) : null;
+  const anyRouter = rs.some(r => MM(r).router);
+  const anyHidden = rs.some(r => isNum(hiddenFinalRelL2(r)));
+  const cols = [
+    ["name", "Run", true, r => runName(r)],
+    ["oob", "TIS OOB", false, r => MM(r).sequence.is_oob_ratio],
+    ["mean", "Mean |Δ|", false, r => MM(r)[S.tokens].abs_mean],
+    ["p99", "p99 |Δ|", false, r => MM(r)[S.tokens].abs_p99],
+    ["p999", "p99.9 |Δ|", false, r => MM(r)[S.tokens].abs_p999],
+    ["flip", "Top-1 flip", false, r => MM(r)[S.tokens].top1_flip_rate],
+    ...(anyRouter ? [["router", "Router exact", false, r => (MM(r).router || {}).mean_exact]] : []),
+    ...(anyHidden ? [["hidden", "Final hidden rel L2", false, r => hiddenFinalRelL2(r)]] : []),
+  ];
+  const sortDef = cols.find(c => c[0] === S.sortCol) || cols[1];
+  const sorted = [...rs].sort((ra, rb) => {
+    const va = sortDef[3](ra), vb = sortDef[3](rb);
+    if (typeof va === "string") return S.sortDir * va.localeCompare(vb);
+    const na = isNum(va) ? va : -Infinity, nb = isNum(vb) ? vb : -Infinity;
+    return S.sortDir * (na - nb);
+  });
+  const relBadge = (r, v, bv, higher = false) => {
+    if (!hb || r === b) return "";
+    const cq = cue(v, bv, higher);
+    return cq && isNum(cq.f) ? ` <span class="chip ${cq.cls}">${fmtF(cq.f)}</span>` : "";
+  };
+  const th = ([id, lab, left]) => {
+    const on = S.sortCol === id, arrow = on ? (S.sortDir > 0 ? " ▲" : " ▼") : "";
+    return `<th class="${left ? "l " : ""}sort${on ? " on" : ""}" data-sort="${id}">${lab}${arrow}</th>`;
+  };
+  const body = sorted.map(r => {
+    const m = MM(r), o = m[S.tokens], s = m.sequence, rej = s.num_below + s.num_above;
+    const isB = hb && r === b;
+    const hVal = hiddenFinalRelL2(r), hBase = hb ? hiddenFinalRelL2(b) : NaN;
+    return `<tr>
+      <td class="l"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${runColor(r)};margin-right:7px"></span><b>${esc(runName(r))}</b>${isB ? ` <span class="chip base">baseline</span>` : ""}<span class="matrix-sub">${esc(H.runs[r].sampler)} · ${esc(H.runs[r].trainer)} · ${distWord(r)}</span></td>
+      <td class="num"><b style="color:${rej ? "var(--bad)" : "var(--good)"}">${pct(s.is_oob_ratio)}</b> <span class="muted">(${rej}/${s.num_sequences})</span>${relBadge(r, s.is_oob_ratio, mb && mb.sequence.is_oob_ratio)}</td>
+      <td class="num">${fmt(o.abs_mean)}${relBadge(r, o.abs_mean, mb && mb[S.tokens].abs_mean)}</td>
+      <td class="num">${fmt(o.abs_p99)}${relBadge(r, o.abs_p99, mb && mb[S.tokens].abs_p99)}</td>
+      <td class="num">${fmt(o.abs_p999)}${relBadge(r, o.abs_p999, mb && mb[S.tokens].abs_p999)}</td>
+      <td class="num">${pct(o.top1_flip_rate)}${relBadge(r, o.top1_flip_rate, mb && mb[S.tokens].top1_flip_rate)}</td>
+      ${anyRouter ? `<td class="num">${m.router ? pct(m.router.mean_exact) : "–"}${relBadge(r, m.router && m.router.mean_exact, mb && mb.router && mb.router.mean_exact, true)}</td>` : ""}
+      ${anyHidden ? `<td class="num">${fmt(hVal)}${relBadge(r, hVal, hBase)}</td>` : ""}
+    </tr>`;
+  }).join("");
+  const band = BAND();
+  return `<div class="card"><h2>Run comparison</h2>
+    <p class="desc">${tokenLabel()} · seq-mask-TIS band [${band.ratio_min}, ${band.ratio_max}]${hb ? ` · multipliers relative to <b>${esc(runName(b))}</b>` : " · absolute metrics (pick a Baseline above for relative multipliers)"}. Click any column header to sort.</p>
+    <div class="tscroll full"><table class="t" id="ovMatrix"><thead><tr>${cols.map(th).join("")}</tr></thead><tbody>${body}</tbody></table></div></div>`;
 }
 function gatesTable() {
   const gates = H.runs.flatMap((r, i) => (r.metrics.gates || []).map(g => [i, g]));
@@ -577,22 +425,24 @@ function gatesTable() {
     `</tbody></table></div></div>`;
 }
 RENDER.overview = () => {
-  const band = BAND();
-  $("#overview").innerHTML = takeaway() +
-    `<div class="grid runcards">${runIdx().map(runCard).join("")}</div>
-    <div class="card"><h2>Per-sequence importance ratio</h2>
+  const band = BAND(), rs = runIdx();
+  $("#overview").innerHTML = summaryMatrix() +
+    (rs.length <= 4 ? `<div class="grid runcards">${rs.map(runCard).join("")}</div>` : "") +
+    `<div class="card"><h2>Per-sequence importance ratio</h2>
       <p class="desc">One dot per trajectory: the log of its sequence importance ratio g, averaged over OUTPUT tokens. Dots inside the shaded
         band [${band.ratio_min}, ${band.ratio_max}] are kept by seq-mask-TIS; red dots are masked out of the loss. Click a dot to open the trajectory.</p>
       ${legendHTML([["kept (run color)", css("--faint"), "dot"], ["rejected (outside band)", css("--bad"), "dot"], ["TIS band", css("--band")]])}
-      <canvas id="ovStrip" class="chart"></canvas></div>` + gatesTable() +
-    `<div class="card"><h2>How to read this report</h2><ol class="how">
-      <li>Every trajectory is scored twice on exactly the same tokens: by the rollout <b>sampler</b> (inference engine) and by the RL <b>trainer</b> (teacher forcing).</li>
-      <li>For each token, <b>Δ = logp<sub>sampler</sub> − logp<sub>trainer</sub></b>. Perfect parity is Δ = 0; the per-token importance ratio is exp(−Δ).</li>
-      <li>The RL loss weighs a sequence by <b>g = exp(mean(logp<sub>trainer</sub> − logp<sub>sampler</sub>))</b> over its OUTPUT tokens and masks it out when g leaves
-        [${band.ratio_min}, ${band.ratio_max}] (seq-mask-TIS). The share masked, <b>sequences rejected</b>, is the most direct measure of training impact.</li>
-      <li>Colored chips compare each run to the baseline: <span class="chip good">≤ 1.25×</span> <span class="chip warn">≤ 2×</span> <span class="chip bad">&gt; 2×</span>.</li>
-      <li>Use the toolbar to switch between top-k and full-softmax distributions and between OUTPUT and PROMPT / env tokens; every tab follows it. See <i>Glossary</i> for all terms.</li>
-    </ol></div>`;
+      <canvas id="ovStrip" class="chart"></canvas></div>` + gatesTable();
+  const mat = $("#ovMatrix");
+  if (mat) mat.querySelector("thead").onclick = ev => {
+    const th = ev.target.closest("th[data-sort]");
+    if (!th) return;
+    const col = th.dataset.sort;
+    if (S.sortCol === col) S.sortDir *= -1;
+    else { S.sortCol = col; S.sortDir = col === "name" ? 1 : -1; }
+    dirty.add("overview");
+    render("overview");
+  };
   drawStrip($("#ovStrip"));
 };
 
@@ -637,8 +487,8 @@ function drawStrip(cv) {
 }
 const lengthLabels = edges => [`< ${int(edges[0])}`, ...edges.slice(1).map((e, i) => `${int(edges[i])}–${int(e)}`), `≥ ${int(edges[edges.length - 1])}`];
 RENDER.sequences = () => {
-  const rs = runIdx(), band = BAND(), b = S.baseline;
-  const edges = MM(0).sequence.length_edges, labels = lengthLabels(edges);
+  const rs = runIdx(), band = BAND(), refR = hasBase() ? S.baseline : rs[0];
+  const edges = MM(refR).sequence.length_edges, labels = lengthLabels(edges);
   let h = `<div class="card"><h2>Per-sequence importance ratio</h2>
     <p class="desc">Each dot is one trajectory's log g (mean of logp<sub>trainer</sub> − logp<sub>sampler</sub> over its OUTPUT tokens; tokens with
     undefined Δ count as 0). seq-mask-TIS keeps a trajectory when g ∈ [${band.ratio_min}, ${band.ratio_max}] (shaded). Dots left of the band mean
@@ -664,11 +514,11 @@ RENDER.sequences = () => {
     }).join("") + `</tbody></table></div></div>`;
   $("#sequences").innerHTML = h;
   drawStrip($("#seqStrip"));
-  barChart($("#lenBars"), { cats: labels, sub: MM(b).sequence.by_length.map(x => `n = ${x.count}`), yLabel: "share rejected", fmtV: pct,
+  barChart($("#lenBars"), { cats: labels, sub: MM(refR).sequence.by_length.map(x => `n = ${x.count}`), yLabel: "share rejected", fmtV: pct,
     xLabel: "OUTPUT tokens per trajectory",
     series: rs.map(r => ({ name: runName(r), color: runColor(r), values: MM(r).sequence.by_length.map(x => x.is_oob_ratio),
       extra: MM(r).sequence.by_length.map(x => `<br>${x.count} trajectories`) })) });
-  $("#sequences").querySelectorAll("tr.click").forEach(tr => tr.onclick = () => openTraj(S.baseline, +tr.dataset.traj, -1));
+  $("#sequences").querySelectorAll("tr.click").forEach(tr => tr.onclick = () => openTraj(refR, +tr.dataset.traj, -1));
 };
 
 // ---------- per-token error ----------
@@ -878,12 +728,14 @@ function drawHiddenHeat(m) {
 // ---------- token explorer ----------
 const xr = () => ({ a: +$("#runA").value || 0, b: +$("#runB").value });
 function setupExplorer() {
-  const opts = runIdx().map(r => `<option value="${r}">${esc(runName(r))}</option>`).join("");
+  const rs = allRunIdx();
+  const opts = rs.map(r => `<option value="${r}">${esc(runName(r))}</option>`).join("");
   $("#runA").innerHTML = opts;
   $("#runB").innerHTML = `<option value="-1">(none)</option>` + opts;
-  const others = runIdx().filter(r => r !== S.baseline);
-  const worst = others.length ? others.reduce((x, y) => MM(y).sequence.is_oob_ratio > MM(x).sequence.is_oob_ratio ? y : x) : S.baseline;
-  $("#runA").value = String(worst); $("#runB").value = String(worst === S.baseline ? -1 : S.baseline);
+  const refR = hasBase() ? S.baseline : -1;
+  const others = rs.filter(r => r !== refR);
+  const worst = others.length ? others.reduce((x, y) => MM(y).sequence.is_oob_ratio > MM(x).sequence.is_oob_ratio ? y : x) : rs[0];
+  $("#runA").value = String(worst); $("#runB").value = String(worst === refR ? -1 : refR);
   const hasEnt = H.runs.some(r => Object.values(r.modes).some(m => m.has_entropy));
   const hasRouter = H.runs.some(r => Object.values(r.modes).some(m => m.has_router));
   $("#colorBy").innerHTML = `<option value="delta">Δ logprob</option>` + (hasEnt ? `<option value="entropy">trainer entropy</option>` : "") +
@@ -1022,7 +874,8 @@ const lpFmt = v => v === -Infinity ? "outside top-k" : fmt(v);
 function openTraj(r, traj, pos) {
   if (traj < 0) return;
   $("#runA").value = String(r);
-  if (+$("#runB").value === r) $("#runB").value = String(r === S.baseline ? -1 : S.baseline);
+  const refR = hasBase() ? S.baseline : -1;
+  if (+$("#runB").value === r) $("#runB").value = String(r === refR ? -1 : refR);
   explorerTrajOptions();
   $("#traj").value = String(traj);
   S.highlight = pos; S.page = pos >= 0 ? Math.floor(pos / PAGE) : 0;
@@ -1124,7 +977,7 @@ RENDER.metrics = () => {
     metaRow("TIS band", r => `[${H.runs[r].metrics.band.ratio_min}, ${H.runs[r].metrics.band.ratio_max}]`) +
     metaRow("Control run", r => esc(H.runs[r].metrics.control_run ?? "–")) +
     `</tbody></table></div></div>` + gatesTable();
-  const cur = modeOf(S.baseline);
+  const cur = rs.length ? modeOf(rs[0]) : S.base;
   for (const mode of sorted) {
     const get = sec => r => { const m = H.runs[r].metrics.modes[mode]; return m && m[sec]; };
     const pos = () => Array.from({ length: 8 }, (_, i) => `${i * 12.5 | 0}–${(i + 1) * 12.5 | 0}%`);
@@ -1155,7 +1008,7 @@ RENDER.metrics = () => {
 
 // ---------- glossary ----------
 RENDER.glossary = () => {
-  const band = BAND(), k = runK(S.baseline) || "k";
+  const band = BAND(), k = firstK() || "k";
   const items = [
     ["Sampler", "The inference engine that generated the rollouts (here prefill-scored on the recorded trajectories)."],
     ["Trainer", "The RL training model, scoring the same trajectories with teacher forcing. Parity means both assign the same probabilities."],
@@ -1212,6 +1065,3 @@ window.addEventListener("resize", () => {
   renderNote();
   setupNav();
 })();
-</script>
-</body>
-</html>

@@ -34,10 +34,16 @@ import sys
 
 import numpy as np
 
-from tools.rl_parity.compare import ROUTER_ABSENT, distribution_variants, load_scores
-from tools.rl_parity.schema import Dataset, ScoreFile, load_dataset
+from tools.rl_parity.analysis.compare import (
+    ROUTER_ABSENT,
+    distribution_variants,
+    load_scores,
+)
+from tools.rl_parity.core.schema import Dataset, ScoreFile, load_dataset
+from tools.rl_parity.core.store import RunStore
+from tools.rl_parity.datasets.registry import resolve_dataset
 
-TEMPLATE = pathlib.Path(__file__).with_name("report_template.html")
+ASSETS = pathlib.Path(__file__).with_name("assets")
 NUM_WORST = 200
 WORST_CONTEXT = 32
 TOP_SHOWN = 5
@@ -220,14 +226,32 @@ def build_payload(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=pathlib.Path, required=True)
+    parser.add_argument(
+        "--dataset",
+        required=True,
+        help="Dataset JSONL path, gs:// URI, or registered name.",
+    )
     parser.add_argument(
         "--run",
         type=pathlib.Path,
         action="append",
-        required=True,
+        default=[],
         help="Run dir with metrics.json; repeat to compare runs side by side.",
     )
+    parser.add_argument(
+        "--store",
+        help="Run store directory or gs:// URI (used with --run-ids or --all-runs).",
+    )
+    parser.add_argument(
+        "--run-ids",
+        help="Comma-separated run IDs to pull from --store for this dataset.",
+    )
+    parser.add_argument(
+        "--all-runs",
+        action="store_true",
+        help="Include every run in --store that matches this dataset's sha256.",
+    )
+    parser.add_argument("--registry", type=pathlib.Path)
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument(
         "--tokenizer",
@@ -239,9 +263,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Show token ids instead of strings (no transformers needed).",
     )
     args = parser.parse_args(argv)
-    dataset = load_dataset(args.dataset)
+    dataset_path = resolve_dataset(
+        args.dataset, registry_path=args.registry, store=args.store
+    )
+    dataset = load_dataset(dataset_path)
+    run_dirs = list(args.run)
+    if args.run_ids or args.all_runs:
+        store = RunStore(args.store)
+        ids = (
+            [r["run_id"] for r in store.list_runs(dataset.sha256)]
+            if args.all_runs
+            else [x.strip() for x in args.run_ids.split(",") if x.strip()]
+        )
+        run_dirs.extend(store.get_run(dataset.sha256, rid) for rid in ids)
+    if not run_dirs:
+        raise SystemExit(
+            "pass at least one --run, or --store with --run-ids/--all-runs."
+        )
     tokenizer = None if args.no_tokenizer else (args.tokenizer or dataset.tokenizer)
-    payload = build_payload(dataset, args.run, tokenizer)
+    payload = build_payload(dataset, run_dirs, tokenizer)
     if len(payload) <= INLINE_LIMIT:
         inline, src = base64.b64encode(payload).decode("ascii"), ""
     else:
@@ -253,7 +293,10 @@ def main(argv: list[str] | None = None) -> int:
         sidecar.write_bytes(payload)
         inline, src = "", sidecar.name
     html = (
-        TEMPLATE.read_text()
+        (ASSETS / "index.html")
+        .read_text()
+        .replace("__STYLES__", (ASSETS / "styles.css").read_text())
+        .replace("__SCRIPT__", (ASSETS / "app.js").read_text())
         .replace("__PAYLOAD_SRC__", src)
         .replace("__PAYLOAD__", inline)
     )
