@@ -317,8 +317,9 @@ def _ragged_paged_attention_kernel_loop(
     sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
     # [2 * num_bq_bufs] (seq_idx of each bo buffer, then bo_idx of each)
     bo_ids_ref,
-    # [4 * num_bkv_bufs] (seq_idx, offset, size and first page of the block of each
-    #     bkv buffer's pending KV cache update, one field after the other)
+    # [5 * num_bkv_bufs] (seq_idx, offset, size and first page of the block of each
+    #     bkv buffer's pending KV cache update, then the tokens its last decode
+    #     block holds, one field after the other)
     bkv_update_ids_ref,
     # Input
     # [actual_num_kv_heads, max_num_tokens, num_q_heads_per_kv_head // q_packing,
@@ -1185,24 +1186,41 @@ def _ragged_paged_attention_kernel_loop(
     def start_fetch_decode_bkv(s, b, bkv_sem_idx):
         _fetch_bkv(s, b, bkv_sem_idx, kv_p_start=decode_first_page(s) + b * bkv_p)
 
-    def decode_prologue():
-        # Keys past kv_len in a block are masked to probability exactly 0, so V
-        # needs no mask there as long as the buffer holds finite values. Zero the
-        # buffers once: after that, anything past kv_len in a block is KV fetched
-        # (from within some row's kv_len) or a new token copied earlier in this
-        # call, finite whenever the KV cache is. A non-finite value in one row's
-        # KV (which already makes that row's output non-finite) can therefore
-        # reach the other rows of the call: 0 * NaN is NaN.
-        rows = bkv_sz * bkv_stride
-        zero_rows = math.gcd(rows, 512)
-        for i in range(num_bkv_bufs):
-            buf = bkv_x2_ref.bitcast(jnp.uint32).at[i].reshape(rows, head_dim)
+    # bkv_update_ids_ref field: the tokens a bkv buffer's last decode block holds.
+    bkv_live_ids = 4 * num_bkv_bufs
 
-            @pl.loop(0, rows // zero_rows)
-            def _(r):
-                buf[pl.ds(r * zero_rows, zero_rows)] = jnp.zeros(
-                    (zero_rows, head_dim), jnp.uint32
-                )
+    def clear_stale_kv(bkv_sem_idx, live):
+        # Keys past kv_len in a block are masked to probability exactly 0, so V
+        # needs no mask there if those rows are zero: a NaN would survive 0 * NaN.
+        # The fetch writes the block's first `live` tokens; zero what an earlier
+        # use of the buffer left past them, tracked per buffer as its live count.
+        stale_end = bkv_update_ids_ref[bkv_live_ids + bkv_sem_idx]
+        bkv_update_ids_ref[bkv_live_ids + bkv_sem_idx] = live
+        page_rows = page_size * bkv_stride
+        buf = (
+            bkv_x2_ref.bitcast(jnp.uint32)
+            .at[bkv_sem_idx]
+            .reshape(bkv_sz * bkv_stride, head_dim)
+        )
+        live_pages = cdiv(live, page_size)
+        tail = live % page_size
+
+        @pl.when(jnp.logical_and(tail > 0, stale_end > live))
+        def _():
+            start = pl.multiple_of((live_pages - 1) * page_rows, page_rows)
+            tile = buf[pl.ds(start, page_rows)]
+            token = lax.broadcasted_iota(jnp.int32, tile.shape, 0) // bkv_stride
+            buf[pl.ds(start, page_rows)] = jnp.where(token < tail, tile, 0)
+
+        @pl.loop(live_pages, cdiv(stale_end, page_size))
+        def _(p):
+            start = pl.multiple_of(p * page_rows, page_rows)
+            buf[pl.ds(start, page_rows)] = jnp.zeros((page_rows, head_dim), jnp.uint32)
+
+    def decode_prologue():
+        # Every buffer may hold anything at first (see clear_stale_kv).
+        for i in range(num_bkv_bufs):
+            bkv_update_ids_ref[bkv_live_ids + i] = bkv_sz
 
         for i in range(q_lookahead):
 
@@ -1257,6 +1275,9 @@ def _ragged_paged_attention_kernel_loop(
             block_p_start = first_p + bkv_idx * bkv_p
             offset, update_sz = _fetch_bkv(
                 seq_idx, bkv_idx, bkv_sem_idx, wait=True, kv_p_start=block_p_start
+            )
+            clear_stale_kv(
+                bkv_sem_idx, jnp.minimum(kv_len - block_p_start * page_size, bkv_sz)
             )
 
             @pl.when(update_sz > 0)
@@ -2084,8 +2105,8 @@ def ragged_paged_attention(
         # The seq and bo index each bo buffer was last sent for.
         init_bo_ids = jnp.full((2 * num_bq_bufs,), -1, jnp.int32)
         # The seq, offset, size and block start page of each bkv buffer's pending
-        # KV cache update.
-        init_bkv_update_ids = jnp.full((4 * num_bkv_bufs,), -1, jnp.int32)
+        # KV cache update, and the tokens its last decode block holds.
+        init_bkv_update_ids = jnp.full((5 * num_bkv_bufs,), -1, jnp.int32)
         scalar_prefetches = (
             kv_lens,
             # TODO: can we use ragged page_indices to save some smem?
