@@ -6,6 +6,12 @@ from dataclasses import replace
 
 K = 1024
 DECODE_BUCKETS = (96, 192, 288, 2048)
+
+
+def extra_buckets():
+    """Compile sizes added by DSV41_EXTRA_COMPILE_SIZES (server and summary agree)."""
+    extra = os.environ.get("DSV41_EXTRA_COMPILE_SIZES", "")
+    return {int(size) for size in extra.split(",") if size.strip()}
 DP16_INPUT_SHA256 = "46f347d3d836a580c5e75cd696e3e8bc3ce0b6969eaddc79cde87a5c6bdf8e57"
 
 # (prefix tokens, new tokens, global concurrency)

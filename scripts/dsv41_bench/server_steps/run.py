@@ -26,7 +26,7 @@ from bench_cached_extend import (
     summarize_startup,
 )
 from server_step_worker import SCENARIOS
-from sweep.cases import DECODE_BUCKETS, DP16_INPUT_SHA256, case_plan
+from sweep.cases import DECODE_BUCKETS, DP16_INPUT_SHA256, case_plan, extra_buckets
 
 # DeepSeek-V4.1 production serving limit (1M tokens).
 PRODUCTION_MAX_MODEL_LEN = 1048576
@@ -172,7 +172,8 @@ def main() -> None:
         parser.error("The integrated launcher requires at least one formal window")
     if args.scenario == "encoder_extend":
         load_frozen_input(args.input)
-    elif multihost and not worker and args.suite != "anchor":
+    elif multihost and not worker and args.suite != "anchor" and scenario.prefix_tokens == 98304:
+        # DP16_INPUT_SHA256 pins the 96K corpus; other prefixes run unchecked.
         load_frozen_input(args.input, DP16_INPUT_SHA256)
 
     shutdown_requested = False
@@ -238,8 +239,7 @@ def main() -> None:
         buckets = list(DECODE_BUCKETS)
     # A bucket the steady verify rows fit (e.g. 160: 8 x 160 rows are a
     # vocab-parallel head slice size, which 240 and 256 are not).
-    extra = os.environ.get("DSV41_EXTRA_COMPILE_SIZES", "")
-    buckets = sorted({*buckets, *(int(s) for s in extra.split(",") if s.strip())})
+    buckets = sorted({*buckets, *extra_buckets()})
     env.update(
         TP="1",
         DP=str(scenario.dp_size),

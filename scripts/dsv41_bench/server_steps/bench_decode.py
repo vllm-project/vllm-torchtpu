@@ -20,7 +20,7 @@ from pathlib import Path
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from server_step_worker import SCENARIOS
-from sweep.cases import DECODE, DECODE_BUCKETS, case_scenario
+from sweep.cases import DECODE, DECODE_BUCKETS, case_scenario, extra_buckets
 
 # Hold accepted tokens constant so the primary metric compares step cadence.
 _FIXED_ACCEPTED_TOKENS_PER_REQUEST_STEP = 3.47
@@ -412,7 +412,9 @@ def summarize(results: list, scenario_name: str, case: str | None = None) -> dic
     )
     target_rows = scenario.local_concurrency * (scenario.dspark_tokens + 1)
     target_bucket = (
-        next(size for size in DECODE_BUCKETS if size >= target_rows) if case else None
+        min(size for size in {*DECODE_BUCKETS, *extra_buckets()} if size >= target_rows)
+        if case
+        else None
     )
     ranks = sorted(rank_results(results), key=lambda r: r["rank"])
     if [r["rank"] for r in ranks] != list(range(scenario.dp_size)):
