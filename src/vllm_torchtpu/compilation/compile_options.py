@@ -39,6 +39,10 @@ class CompileOptions:
     """Call those functions' compiled code directly when one of their cached
     entries' guards accepts the arguments, instead of going through Dynamo's
     frame evaluation on every call (``fast_dispatch``)."""
+    lean_aot_forward: bool = False
+    """Replace the Dynamo-transformed forward of the AOT-compiled model with a
+    copy that resolves its module tree once (``lean_forward``), after the
+    model is compiled."""
 
 
 def parse(raw: Any) -> CompileOptions:
