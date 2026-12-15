@@ -124,6 +124,24 @@ def test_default_mk_env_enables_dcp2_and_xreq_prefetch() -> None:
     assert env["VLLM_TPU_MK_QSA_XREQ_PREFETCH"] == "2"
 
 
+def test_default_mk_env_enables_c32_decode_and_dcp_kernel_knobs() -> None:
+    env = qwen4_exp_adapter._DEFAULT_MK_ENV
+    for key, expected in (
+        ("VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE", "1"),
+        ("VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE", "1"),
+        ("VLLM_TPU_QSA_DECODE_FAST_FETCH", "1"),
+        ("VLLM_TPU_QSA_DECODE_RPA_BKV", "512"),
+        ("VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", "1024"),
+        ("VLLM_TPU_QSA_DCP_HEAD_EXCHANGE", "1"),
+        ("VLLM_TPU_QSA_DCP_FINE_PREFIX", "1"),
+        ("VLLM_TPU_MAMBA_TAIL_FOLD_DCP", "1"),
+        ("VLLM_TPU_GDN_V3_SINGLE_LAUNCH", "1"),
+        ("VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", "128"),
+        ("VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD", "1"),
+    ):
+        assert env[key] == expected, f"{key} mismatch: {env.get(key)!r}"
+
+
 def test_pool_layout_dcp2_preserves_physical_bytes_and_unified_mtp_tables() -> None:
     lay = Qwen4ExpPoolLayout(block_tokens=512, n_qsa=12, n_gdn=36, main_kv_dcp=2)
     assert lay.logical_block_tokens == 1024
