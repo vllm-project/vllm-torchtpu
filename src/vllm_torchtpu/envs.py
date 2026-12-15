@@ -563,7 +563,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
     # Comma-separated peer-resolvable hostnames of every host in the slice, in
-    # TPU_WORKER_ID order, set by the TPU runtime or orchestrator
+    # TPU_WORKER_ID order, set by the TPU runtime or orchestrator. Declared for
+    # the registry and compile-cache checks; it is read raw (not via envs) by
+    # the stdlib-only probe in distributed/slicebuilder_hosts.py.
     "TPU_WORKER_HOSTNAMES": env_str("TPU_WORKER_HOSTNAMES", ""),
     # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
     "TPU_VISIBLE_DEVICE_PATHS": env_str("TPU_VISIBLE_DEVICE_PATHS", ""),

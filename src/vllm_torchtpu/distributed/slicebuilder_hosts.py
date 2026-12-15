@@ -196,9 +196,12 @@ def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
         # order; prefer this host's entry over its local FQDN, which may only
         # resolve on this host.
         hostnames = _os.getenv("TPU_WORKER_HOSTNAMES", "").split(",")
-        raw_worker_id = (_os.getenv("TPU_WORKER_ID") or "").strip()
-        if raw_worker_id.isdigit() and int(raw_worker_id) < len(hostnames):
-            candidate = hostnames[int(raw_worker_id)].strip()
+        try:
+            worker_id = int((_os.getenv("TPU_WORKER_ID") or "").strip())
+        except ValueError:
+            worker_id = -1
+        if 0 <= worker_id < len(hostnames):
+            candidate = hostnames[worker_id].strip()
             if candidate and _resolves(candidate):
                 return worker_idx, candidate
 

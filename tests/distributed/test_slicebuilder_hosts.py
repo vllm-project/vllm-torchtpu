@@ -178,8 +178,11 @@ def test_resolve_local_slicebuilder_host_lws_before_tpu_worker_hostnames(
     [
         ("slice-host-0,slice-host-1", None),  # no TPU_WORKER_ID
         ("slice-host-0,slice-host-1", "2"),  # TPU_WORKER_ID out of range
+        ("slice-host-0,slice-host-1", "-1"),  # TPU_WORKER_ID negative
         ("slice-host-0,slice-host-1", "x"),  # TPU_WORKER_ID not an index
+        ("slice-host-0,slice-host-1", "\u00b2"),  # isdigit() but not int()
         ("slice-host-0,", "1"),  # empty entry
+        ("slice-host-0,localhost", "1"),  # loopback entry
         ("slice-host-0,unresolvable-1", "1"),  # entry does not resolve
     ],
 )
@@ -212,18 +215,6 @@ def test_resolve_local_slicebuilder_host_raises_when_unresolvable(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="Failed to resolve local IPv6"):
         sb.resolve_local_slicebuilder_host("2001:db8::dead")
-
-
-def _fake_dns(monkeypatch, dns_map):
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda host, *a, **kw: (
-            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (dns_map[host], 0, 0, 0))]
-            if host in dns_map
-            else (_ for _ in ()).throw(socket.gaierror(f"unknown {host}"))
-        ),
-    )
 
 
 def test_validate_slicebuilder_hosts_accepts_distinct_and_rejects_duplicates(
