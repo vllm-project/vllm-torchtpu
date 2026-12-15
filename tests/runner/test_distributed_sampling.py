@@ -848,6 +848,7 @@ def test_runner_distributed_sampling_step_gating():
     runner.vocab_size = 100000
     runner._min_tokens = SimpleNamespace(any_in=lambda _idx: False)
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
+    runner._output_penalties = SimpleNamespace(active=lambda _ib: False)
     runner._thinking_budget = None
 
     ib_ok, reqs_ok = _make_batch(SamplingParams(temperature=1.0, top_k=32, top_p=0.95))
@@ -867,6 +868,10 @@ def test_runner_distributed_sampling_step_gating():
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: True)
     assert not runner._distributed_sampling_step_eligible()
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
+
+    runner._output_penalties = SimpleNamespace(active=lambda _ib: True)
+    assert not runner._distributed_sampling_step_eligible()
+    runner._output_penalties = SimpleNamespace(active=lambda _ib: False)
 
     runner._min_tokens = SimpleNamespace(any_in=lambda _idx: True)
     assert not runner._distributed_sampling_step_eligible()
@@ -1010,6 +1015,9 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(
+            active=lambda _ib: False, begin_step=lambda _ib: False
+        ),
+        _output_penalties=SimpleNamespace(
             active=lambda _ib: False, begin_step=lambda _ib: False
         ),
         vllm_config=SimpleNamespace(),
