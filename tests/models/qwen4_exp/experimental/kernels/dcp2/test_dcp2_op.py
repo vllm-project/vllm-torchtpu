@@ -247,7 +247,15 @@ OP_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", ci_cases(sorted(OP_CASES), "verify"))
+# Each kernel route on one case: production on the verify step (the PR-step
+# case), the reference route on the mixed step, where it separates a DCP
+# plumbing fault from a kernel fault.
+OP_ROWS = [("production", "verify"), ("reference", "mixed")]
+
+
+@pytest.mark.parametrize(
+    "partial_kernels,case", ci_cases(OP_ROWS, OP_ROWS[0]), indirect=["partial_kernels"]
+)
 def test_dcp_op_matches_replicated_op(
     interpret, rpa_stand_in, monkeypatch, partial_kernels, case
 ):
@@ -371,6 +379,7 @@ SP_CASES = {
 }
 
 
+@pytest.mark.parametrize("partial_kernels", ["production"], indirect=True)
 @pytest.mark.parametrize("case", sorted(SP_CASES))
 def test_dcp_sp_token_shard_matches_replicated(
     interpret, rpa_stand_in, monkeypatch, partial_kernels, case

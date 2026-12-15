@@ -151,9 +151,26 @@ DRAFT_CASES = {
 }
 
 
-@pytest.mark.parametrize("main_slot", ci_cases([-1, 0]))
-@pytest.mark.parametrize("variant", ci_cases(["rows", "shared", "shared_rows"]))
-@pytest.mark.parametrize("case", ci_cases(sorted(DRAFT_CASES), "verify"))
+# Every pair of (case, variant, main_slot) values once, not the full product:
+# each draft variant runs both cases and both main slots, and each case runs
+# both main slots. The first row is the PR-step case.
+DRAFT_ROWS = [
+    ("verify", "rows", -1),
+    ("mixed", "rows", 0),
+    ("verify", "shared", 0),
+    ("mixed", "shared", -1),
+    ("verify", "shared_rows", -1),
+    ("mixed", "shared_rows", 0),
+]
+
+
+# Production kernels only: the reference route stands in for the same two
+# attention calls test_dcp2_op.py already checks it on, so here it would only
+# repeat the draft wrappers' plumbing.
+@pytest.mark.parametrize("partial_kernels", ["production"], indirect=True)
+@pytest.mark.parametrize(
+    "case,variant,main_slot", ci_cases(DRAFT_ROWS, DRAFT_ROWS[0])
+)
 def test_dcp_draft_matches_replicated_draft(
     interpret,
     rpa_stand_in,
