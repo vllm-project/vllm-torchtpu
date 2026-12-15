@@ -260,11 +260,10 @@ def maybe_share_embeddings(
         else target_model
     )
     target_lm_model = getattr(target_lm, "model", None)
-    target_embed = (
-        getattr(target_lm_model, "embed_tokens", None)
-        if target_lm_model is not None
-        else None
-    )
+    target_embed = getattr(target_lm_model, "embed_tokens", None)
+    if target_embed is None:
+        # gpt-oss names its input embedding `model.embedding`.
+        target_embed = getattr(target_lm_model, "embedding", None)
 
     if isinstance(target_embed, PPMissingLayer):
         # DeepseekV2-style targets build embed_tokens only on the first PP stage, so
@@ -298,7 +297,8 @@ def maybe_share_embeddings(
     if share_embed:
         if target_embed is None:
             raise RuntimeError(
-                "Draft embedding sharing requires target_lm.model.embed_tokens"
+                "Draft embedding sharing requires target_lm.model.embed_tokens "
+                "(or target_lm.model.embedding)"
             )
         if tp_layout_matches:
             logger.info(
