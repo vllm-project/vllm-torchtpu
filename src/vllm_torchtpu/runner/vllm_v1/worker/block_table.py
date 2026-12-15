@@ -71,6 +71,7 @@ class BlockTable:
         device: torch.device,
         cp_kv_cache_interleave_size: int,
         slot_mapping_mode: SlotMappingMode = SlotMappingMode.TOKEN_TO_KV_SLOT,
+        dcp_sharded: bool = True,
     ):
         """Args:
         block_size: Block size used for KV cache memory allocation
@@ -107,11 +108,16 @@ class BlockTable:
             # PCP might not be initialized in testing
             self.pcp_world_size = 1
             self.pcp_rank = 0
-        try:
-            self.dcp_world_size = get_dcp_group().world_size
-            self.dcp_rank = get_dcp_group().rank_in_group
-        except AssertionError:
-            # DCP might not be initialized in testing
+        self.dcp_sharded = dcp_sharded
+        if dcp_sharded:
+            try:
+                self.dcp_world_size = get_dcp_group().world_size
+                self.dcp_rank = get_dcp_group().rank_in_group
+            except AssertionError:
+                # DCP might not be initialized in testing
+                self.dcp_world_size = 1
+                self.dcp_rank = 0
+        else:
             self.dcp_world_size = 1
             self.dcp_rank = 0
         self.cp_kv_cache_interleave_size = cp_kv_cache_interleave_size
@@ -232,12 +238,21 @@ class MultiGroupBlockTable:
         max_num_blocks: list[int],
         cp_kv_cache_interleave_size: int = 1,
         slot_mapping_modes: list[SlotMappingMode] | None = None,
+        dcp_sharded: list[bool] | None = None,
     ) -> None:
         if slot_mapping_modes is None:
             slot_mapping_modes = [SlotMappingMode.TOKEN_TO_KV_SLOT] * len(block_sizes)
         if len(slot_mapping_modes) != len(block_sizes):
             raise ValueError(
                 f"slot_mapping_modes length ({len(slot_mapping_modes)}) "
+                f"must match block_sizes length ({len(block_sizes)})"
+            )
+
+        if dcp_sharded is None:
+            dcp_sharded = [True] * len(block_sizes)
+        if len(dcp_sharded) != len(block_sizes):
+            raise ValueError(
+                f"dcp_sharded length ({len(dcp_sharded)}) "
                 f"must match block_sizes length ({len(block_sizes)})"
             )
 
@@ -268,10 +283,14 @@ class MultiGroupBlockTable:
                 device,
                 cp_kv_cache_interleave_size,
                 slot_mapping_mode=slot_mapping_mode,
+                dcp_sharded=is_dcp_sharded,
             )
-            for block_size, max_num_blocks_per_req, slot_mapping_mode in zip(
-                block_sizes, max_num_blocks, slot_mapping_modes
-            )
+            for (
+                block_size,
+                max_num_blocks_per_req,
+                slot_mapping_mode,
+                is_dcp_sharded,
+            ) in zip(block_sizes, max_num_blocks, slot_mapping_modes, dcp_sharded)
         ]
 
     def append_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:

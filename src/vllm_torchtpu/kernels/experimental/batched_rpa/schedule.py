@@ -513,11 +513,14 @@ def flush_to_hbm(
         _mask_out_steps(step, b_idx=b_idx, schedule_smem=schedule)
 
     _compute_waits(schedule, 0, last_step // cfgs.batch_size, cfgs=cfgs)
+    # Copy only filled steps (clamped to >= 1 so DMAs stay non-empty);
+    # bref_override._step_guard prevents reads past actual_steps.
+    num_write_steps = jnp.clip(last_step // cfgs.batch_size, 1, cfgs.max_steps_ub)
     _write_schedule_to_hbm(
         schedule,
         schedule_hbm_ref,
         hbm_offset,
-        cfgs.max_steps_ub,
+        num_write_steps,
         dma_sem,
         cfgs=cfgs,
     )

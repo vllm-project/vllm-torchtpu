@@ -189,6 +189,71 @@ def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
         assert true_prims.count("dma_start") > 1
         assert true_prims.count("dma_wait") == true_prims.count("dma_start")
 
+        # Non-empty flushes DMA only the filled steps (dynamic slice size), not
+        # the full static max_steps_ub buffer.
+        non_scalar_dmas = [
+            e
+            for e in true_branch.jaxpr.eqns
+            if e.primitive.name == "dma_start" and e.invars[0].aval.shape[0] > 1
+        ]
+        assert non_scalar_dmas
+        for dma_eqn in non_scalar_dmas:
+            src_ref, dst_ref, *_ = jax.tree_util.tree_unflatten(
+                dma_eqn.params["tree"], dma_eqn.invars
+            )
+            src_size = src_ref.transforms[0].indices[0].size
+            dst_size = dst_ref.transforms[0].indices[0].size
+            assert isinstance(src_size, jax_core.Var)
+            assert dst_size is src_size
+
+
+@pytest.mark.parametrize("mode", [configs.RpaCase.DECODE, configs.RpaCase.MIXED])
+def test_trimmed_schedule_lowers_for_tpu7x(mode: configs.RpaCase):
+    """Dynamic-size schedule flush lowers cleanly to TPU v7x Mosaic."""
+    model = configs.ModelConfigs(
+        num_q_heads=8, num_kv_heads=1, head_dim=128, mask_value=-1e30
+    )
+    serve = configs.ServingConfigs(
+        num_seqs=8,
+        num_page_indices=64,
+        total_q_tokens=128,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        page_size=256,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=9,
+    )
+    vmem = int(_TPU_7X_INFO.vmem_capacity_bytes)
+    device = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+        dec, pre = wrapper.calculate_block_sizes(model, serve, vmem, 9)
+        cfgs = configs.RpaConfigs(
+            block=dec if mode == configs.RpaCase.DECODE else pre,
+            model=model,
+            serve=serve,
+            vmem_limit_bytes=vmem,
+            mode=mode,
+        )
+        n = serve.num_seqs
+        args = (
+            jnp.zeros(n + 1, jnp.int32),
+            jnp.zeros(n, jnp.int32),
+            jnp.zeros(n, jnp.int32),
+            jnp.zeros(n, jnp.int32),
+            jnp.zeros(3, jnp.int32),
+            jnp.zeros(serve.num_page_indices, jnp.int32),
+        )
+        lowered = (
+            jax.jit(lambda *a: schedule.generate_rpa_metadata(*a, cfgs))
+            .trace(*args)
+            .lower(lowering_platforms=("tpu",))
+        )
+    assert "rpa_metadata_schedule" in lowered.as_text()
+
 
 @pytest.mark.tpu_test
 def test_tpu_schedule_exact_chunk_boundary_matches_closed_form():

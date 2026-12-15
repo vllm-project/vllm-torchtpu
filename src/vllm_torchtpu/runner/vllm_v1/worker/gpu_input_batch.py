@@ -119,6 +119,7 @@ class InputBatch:
         cp_kv_cache_interleave_size: int = 1,
         use_replayssm: bool = False,
         slot_mapping_modes: list[SlotMappingMode] | None = None,
+        dcp_sharded: list[bool] | None = None,
     ):
         self.is_pooling_model = is_pooling_model
         self.max_num_reqs = max_num_reqs
@@ -195,6 +196,7 @@ class InputBatch:
             max_num_blocks=max_num_blocks_per_req,
             cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
             slot_mapping_modes=slot_mapping_modes,
+            dcp_sharded=dcp_sharded,
         )
 
         # Sampling-related.

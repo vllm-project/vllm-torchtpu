@@ -157,15 +157,24 @@ def test_load_model_wires_draft_layers_under_dcp(cpu_vllm_config, monkeypatch, d
     assert [impl.kv_replicated_over_dcp for impl in impls] == [dcp > 1] * 2
 
 
-@pytest.mark.parametrize("replicated", [False, True])
+@pytest.mark.parametrize(
+    ("sliding_window", "replicated", "expected"),
+    [
+        (None, False, ["dcp"]),
+        (None, True, ["plain"]),
+        (64, False, ["plain"]),
+    ],
+)
 def test_initialize_kernel_skips_dcp_kernels_for_whole_draft_kv(
-    cpu_vllm_config, monkeypatch, replicated
+    cpu_vllm_config, monkeypatch, sliding_window, replicated, expected
 ):
-    """A layer kept whole on every DCP rank builds the plain kernel (which
-    applies its causal flag), not the DCP kernels."""
+    """A layer kept whole on every DCP rank (replicated draft or sliding
+    window) builds the plain kernel (which applies its causal flag), not the
+    DCP kernels."""
     from vllm_torchtpu.layers.adapter import attention as attention_module
 
     impl = _impl()
+    impl.sliding_window = sliding_window
     impl.kv_replicated_over_dcp = replicated
     built = []
     monkeypatch.setattr(
@@ -193,7 +202,7 @@ def test_initialize_kernel_skips_dcp_kernels_for_whole_draft_kv(
         mesh=SimpleNamespace(), vllm_config=vllm_config
     ):
         impl.initialize_kernel(_layer())
-    assert built == (["plain"] if replicated else ["dcp"])
+    assert built == expected
 
 
 def _batched_impl(head_size: int) -> PallasBatchedRPAAttentionBackendImpl:
