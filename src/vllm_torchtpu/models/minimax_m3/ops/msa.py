@@ -1251,10 +1251,6 @@ def _get_msa_dcp_fp4_op(
                 "the packed DCP collectives (TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS"
                 " / TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS)",
             ),
-            (
-                bool(index_split_max_tokens()),
-                "the split index scoring (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS)",
-            ),
         ):
             if refused:
                 _kv_stack_refuse(what)
@@ -1375,6 +1371,28 @@ def _get_msa_dcp_fp4_op(
             block_tables, query_start_loc, request_distribution, dcp_rank, q,
             return_scores=True,
         )
+
+    def _score_rot_stk_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        kv_stack_layer: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        # `_score_rot_jax` on the layer-stacked caches (row kv_stack_layer).
+        return _score_body(
+            k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, request_distribution, dcp_rank, None,
+            layer_t=kv_stack_layer,
+        )  # fmt: skip
 
     def _score_stk_jax(
         k: jax.Array,
@@ -1756,7 +1774,8 @@ def _get_msa_dcp_fp4_op(
     split_score_op = split_merge_op = split_merge_mine_op = None
     if split_max:
         split_score_op, split_merge_op, split_merge_mine_op = _get_msa_dcp_split_ops(
-            topk, init_blocks, local_blocks, dcp, kv_heads, suffix, scale_row0=scale_row0
+            topk, init_blocks, local_blocks, dcp, kv_heads, suffix, scale_row0=scale_row0,
+            kv_stack=kv_stack, scale_share=scale_share,
         )
         logger.info_once(
             "MiniMax M3 DCP decode: steps of <= %d tokens score the index keys "
@@ -1817,7 +1836,7 @@ def _get_msa_dcp_fp4_op(
             qrot_min = max(qrot_req, split_max + 1, msa_dcp_fused.MAX_TOKENS + 1)
             score_rot_op = pallas.jax_op(
                 f"pallas::minimax_m3_msa_dcp_fp4_score_rot_{suffix}",
-                _score_rot_jax,
+                _score_rot_stk_jax if kv_stack else _score_rot_jax,
                 donate_argnums=(
                     _SHARD_KV_CACHE_ARG,
                     _SHARD_INDEX_CACHE_ARG,
@@ -2027,6 +2046,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.request_distribution,
                 dcp_rank,
                 dcp_lane,
+                *lay,
                 q.contiguous(),
             )
             mine = None
@@ -2176,8 +2196,6 @@ def _get_msa_dcp_fp4_op(
                 if cs_step:
                     score = score_cs_op
             if q_rotated:
-                if lay:
-                    _kv_stack_refuse("the rotated-q scoring op (qk norm + rope kernel)")
                 if score is not score_op:
                     raise RuntimeError(
                         f"a {k.shape[0]}-token step with q rotated by the qk "
@@ -2198,6 +2216,7 @@ def _get_msa_dcp_fp4_op(
                         metadata.query_start_loc,
                         metadata.request_distribution,
                         dcp_rank,
+                        *lay,
                     )
                 )
                 scored_rotated = True
@@ -2346,6 +2365,8 @@ def _get_msa_dcp_split_ops(
     kv_heads: int,
     suffix: str,
     scale_row0: int = 0,
+    kv_stack: bool = False,
+    scale_share: int = 1,
 ) -> tuple[Callable[..., Any], Callable[..., Any]]:
     """TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS (`msa_dcp.split_candidates`):
     ``(score_op, merge_op)``. The score op writes this rank's tokens (4-bit
@@ -2369,7 +2390,9 @@ def _get_msa_dcp_split_ops(
         dcp_rank: jax.Array,
         dcp_lane: jax.Array,
         q: jax.Array,
+        layer: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        stk = {"layer": layer, "scale_share": scale_share} if layer is not None else {}
         kv_cache, index_cache, scale_cache = msa_dcp.msa_write_dcp(
             k,
             v,
@@ -2382,6 +2405,7 @@ def _get_msa_dcp_split_ops(
             rank=dcp_rank,
             dcp=dcp,
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
+            **stk,
         )
         parts = msa_dcp.split_candidates(
             index_q,
@@ -2399,6 +2423,7 @@ def _get_msa_dcp_split_ops(
             dcp=dcp,
             cache_heads=kv_heads,
             scale_cache=scale_cache,
+            **stk,
         )
         return (
             kv_cache,
@@ -2407,6 +2432,12 @@ def _get_msa_dcp_split_ops(
             parts,
             msa_fp4.rotate_queries(q),
         )
+
+    def _score_stk_jax(k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens, block_tables,
+                       query_start_loc, request_distribution, dcp_rank, dcp_lane, kv_stack_layer, q):
+        # the layer-stacked caches (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): the layer operand before q
+        return _score_jax(k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens, block_tables,
+                          query_start_loc, request_distribution, dcp_rank, dcp_lane, q, layer=kv_stack_layer)
 
     def _merge_jax(
         parts: jax.Array, dcp_rank: jax.Array, dcp_lane: jax.Array
@@ -2421,7 +2452,7 @@ def _get_msa_dcp_split_ops(
 
     score_op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_fp4_split_score_{suffix}",
-        _score_jax,
+        _score_stk_jax if kv_stack else _score_jax,
         donate_argnums=(
             _SHARD_KV_CACHE_ARG,
             _SHARD_INDEX_CACHE_ARG,

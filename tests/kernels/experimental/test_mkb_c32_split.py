@@ -506,3 +506,49 @@ def test_c32_split_layer_async_smem_prefetches_only_me(monkeypatch):
     on = traced()
     assert off[0] == 15 and on[0] == 1, (off, on)
     assert on[1] - off[1] == 14, (off, on)
+
+
+def _mkb_stacked(cfg, mesh, case, ops, layer=5, rows=6, share=4):
+    """mkb_attn_split with the caches as layer-major stacks (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): kv / idx rows =
+    layers (row `layer` is the case's cache, the others filler), the scale stack one row per `share` layers."""
+    from jax import lax
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer as L
+
+    sn = C._scale_name(cfg, 0)
+    names = case.names()
+    orig = L.c32_split_layer
+
+    def stacked_call(plan, meta, qkv, cs, qkt, kv, idx, sc, *a, **kw):
+        fill = lambda x, i: jnp.roll(x, i + 1, axis=0) ^ jnp.asarray(0x5A, x.dtype) if x.dtype == jnp.uint8 \
+            else jnp.roll(x, i + 1, axis=0)  # noqa: E731
+        kvs = jnp.stack([kv if i == layer else fill(kv, i) for i in range(rows)])
+        idxs = jnp.stack([idx if i == layer else fill(idx, i) for i in range(rows)])
+        nsc = -(-rows // share)
+        scs = jnp.stack([sc if i == layer // share else fill(sc, i) for i in range(nsc)])
+        xa, kvs, idxs, scs, *dbg = orig(plan, meta, qkv, cs, qkt, kvs, idxs, scs, *a,
+                                        kv_layer=jnp.full((1,), layer, jnp.int32), sc_share=share, **kw)
+        return (xa, kvs[layer], idxs[layer], scs[layer // share], *dbg)
+
+    def body(*arrs):
+        L.c32_split_layer = stacked_call
+        try:
+            out = M.mkb_attn_split(dict(zip(names, arrs)), cfg, debug=True)
+        finally:
+            L.c32_split_layer = orig
+        return (out["xa"], out["kv_00"], out["idx_00"], out[sn], out["cand"][None], out["attn"][None])
+
+    f = jax.shard_map(body, mesh=mesh, in_specs=tuple(harness.specs(case)), out_specs=(P("x"),) * 6,
+                      check_vma=False)
+    xa, kv, idx, sc, cand, attn = jax.jit(f)(*[ops[n] for n in names])
+    return dict(xa=xa.reshape(N, -1, xa.shape[-1]), kv_00=kv, idx_00=idx, sc=sc, cand=cand, attn=attn)
+
+
+@pytest.mark.parametrize("t", [32, 64])
+def test_c32_split_layer_kv_stack_bitwise(served_interp, t):
+    """KV_STACK: the c32 split layer on layer-major stacks (row 5 of 6, scale row 5 // 4) gives the per-layer call's
+    bits for every output and the written rows."""
+    cfg, mesh, case, ops = _setup(t)
+    want = _mkb(cfg, mesh, case, ops)
+    got = _mkb_stacked(cfg, mesh, case, ops)
+    for k in ("xa", "kv_00", "idx_00", "sc", "cand", "attn"):
+        assert (_bits(np.asarray(got[k])) == _bits(np.asarray(want[k]))).all(), k

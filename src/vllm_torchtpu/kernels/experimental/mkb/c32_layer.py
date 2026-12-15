@@ -112,7 +112,7 @@ def hbm_caches(caches, alias):
 
 
 def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
-                    interpret=False, alias_caches=None, debug=False, tail=None):
+                    interpret=False, alias_caches=None, debug=False, tail=None, kv_layer=None, sc_share=4):
     """One c32 attention layer + o_proj per rank: (plan: c32_prologue.C32Plan, meta: (seq_lens, block_tables,
     cu_q_lens) for the stage parts' statics, qkv [T, nq] bf16, cos_sin [T, 64] bf16, qk_tab [11, D] f32, the
     layer's kv / index / scale caches, o_w e4m3 [Hl D, H], o_s f32 [1, H], s_table f32 [1, 768]
@@ -120,6 +120,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     (xa bf16 [T, H], kv, idx, sc[, *DEBUG_OUTPUTS]). With write-through caches (alias_caches False, the TPU
     default) the returned caches are the inputs, written in place: tie later readers to xa
     (optimization_barrier).
+    kv_layer (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): i32[1], kv / idx / sc are the layer-major stacks ([L, ...], the
+    scale stack one row per sc_share layers); the body reads row kv_layer (scale row kv_layer // sc_share) in place.
     tail (c32 Tier B, mkb.c32_ep_layer.EpTail): a stage after the in-kernel o_proj (the EP MoE block); the call then
     returns (*tail.out_shapes, kv, idx, sc) instead of xa: tail.operands are extra ANY inputs, tail.scratch extra
     persistent scratch, tail.start(ins, scr) runs at entry (weight prefetch under attention), tail.run(xa_v, ins,
@@ -131,6 +133,10 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     assert plan.num_tokens == t and plan.num_heads == lanes, (plan.num_tokens, plan.num_heads, t, lanes)
     alias = interpret if alias_caches is None else alias_caches
     sl, bt, cu = meta
+    stacked = kv_layer is not None
+    kv_st, idx_st, sc_st = kv, idx, sc  # the call's cache operands (the stacks when stacked)
+    if stacked:  # the stage parts are built from one layer's abstract value (row 0; unused as operands)
+        kv, idx, sc = kv[0], idx[0], sc[0]
     page = msa.page_size(kv)
     topk = g.topk
 
@@ -175,7 +181,10 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     t_scr = list(tail.scratch) if tail is not None else []
     t_outs = list(tail.out_shapes) if tail is not None else []
 
-    smem_ops = [me.reshape(1).astype(I32), plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages,
+    me_op = me.reshape(1).astype(I32)
+    if stacked:  # the layer row rides in `me` (scalar-prefetched in every form): me_s[1]
+        me_op = jnp.concatenate([me_op, kv_layer.reshape(1).astype(I32)])
+    smem_ops = [me_op, plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages,
                 plan.nwork, plan.col_rows, *plan.fsp]
     # TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM: only `me` is scalar-prefetched; the other step tables go in as HBM refs
     # copied to SMEM scratch all at once at the body's entry and waited right before their first reader (the
@@ -188,7 +197,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(d, g.rotary))
     staged = [qkv, cos_sin, partner, factors, qk_tab.astype(F32), plan.fold_src, plan.cand_pos, plan.local_page,
               plan.local_limit, plan.base, plan.hadamard]
-    any_ops = [*late_ops, *staged, plan.itable, plan.atable, *hbm_caches((kv, idx, sc), alias), o_w,
+    any_ops = [*late_ops, *staged, plan.itable, plan.atable, *hbm_caches((kv_st, idx_st, sc_st), alias), o_w,
                o_s.reshape(1, -1).astype(F32), s_table, *t_ops]
     n_sp, n_staged = len(smem_ops), len(staged)
     cache_at = n_sp + len(late_ops) + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
@@ -214,6 +223,9 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         else:
             tail_out = take(len(t_outs))
         kv_r, idx_r, sc_r = take(3) if alias else (kv_in, idx_in, sc_in)
+        if stacked:
+            lay = me_s[1]
+            kv_r, idx_r, sc_r = kv_r.at[lay], idx_r.at[lay], sc_r.at[lay // sc_share]
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         # persistent scratch
         (qkv_v, cs_v, pa_v, fa_v, qt_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v, ssem) = take(n_staged + 1)
@@ -416,7 +428,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     t_out = [jax.ShapeDtypeStruct((t, g.h) if in_kernel else (t, hl * d), BF16)] if tail is None else list(t_outs)
     cache_out = len(t_out)  # the caches' output indices (alias): right after the data outputs
     if alias:
-        t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
+        t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv_st, idx_st, sc_st)]
     if debug:
         t_out += [jax.ShapeDtypeStruct((nrows + plan.q_pad, d), F32), jax.ShapeDtypeStruct((lanes, t, 2 * topk), F32),
                   jax.ShapeDtypeStruct((t, hl * d), BF16)]
@@ -436,12 +448,12 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     res = call(*smem_ops, *any_ops)
     if tail is not None:
         no = len(t_outs)
-        caches = list(res[no:no + 3]) if alias else [kv, idx, sc]
+        caches = list(res[no:no + 3]) if alias else [kv_st, idx_st, sc_st]
         return (*res[:no], *caches)
     xa, rest = res[0], list(res[1:])
     if not in_kernel:  # served "widen" o_proj (x @ bf16(w) * w_scale) as the served XLA op
         xa = oproj_stage.served_oproj_at(xa, o_w, o_s, form=oform, interpret=interpret)
-    caches = rest[:3] if alias else [kv, idx, sc]
+    caches = rest[:3] if alias else [kv_st, idx_st, sc_st]
     dbg = rest[3:] if alias else rest
     return (xa, *caches, *dbg)
 
@@ -620,7 +632,8 @@ def c32_fallback_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
 
 
 def c32_split_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
-                          interpret=False, alias_caches=None, debug=False, static_small=False):
+                          interpret=False, alias_caches=None, debug=False, static_small=False, kv_layer=None,
+                          sc_share=4):
     """lax.cond(plan.small_ok, c32_split_layer, c32_fallback_layer): the in-op large-class decision (small_ok is
     the same on every rank: it derives from cu_q_lens / distribution only, so every rank takes the same branch and
     the branches' collectives pair up). meta: (seq_lens, block_tables, cu_q_lens, distribution). Returns
@@ -632,12 +645,16 @@ def c32_split_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     def mkb(ops):
         q_, kv_, idx_, sc_ = ops
         xa, *rest = c32_split_layer(plan, meta[:3], q_, cos_sin, qk_tab, kv_, idx_, sc_, o_w, o_s2, s_table, me,
-                                    row0=row0, geom=geom, interpret=interpret, alias_caches=alias, debug=debug)
+                                    row0=row0, geom=geom, interpret=interpret, alias_caches=alias, debug=debug,
+                                    kv_layer=kv_layer, sc_share=sc_share)
         if debug:
             return (xa, *rest[:3], rest[3 + DEBUG_OUTPUTS.index("attn")])
         return (xa, *rest) if alias else xa
 
     def fallback(ops):
+        if kv_layer is not None:  # the served composition takes per-layer caches (ROUTE_LARGE keeps it untraced)
+            raise NotImplementedError("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the c32 in-op fallback (set "
+                                      "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE=1)")
         q_, kv_, idx_, sc_ = ops
         xa, *rest = c32_fallback_layer(plan, meta, q_, cos_sin, qk_tab, kv_, idx_, sc_, o_w, o_s, me, row0=row0,
                                        geom=geom, interpret=interpret, alias_caches=alias, debug=debug)

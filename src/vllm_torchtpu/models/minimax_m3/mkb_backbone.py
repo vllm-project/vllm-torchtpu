@@ -1645,6 +1645,10 @@ class C32Cfg:
     row0: int
     interpret: bool = False
     debug: bool = False  # c32_layer_core + the attention output (CPU interpreter tests)
+    # TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: kv / idx / sc are the layer-major stacks; the op takes one more operand
+    # ("lay", the attention's kv_stack_layer_t int32[1]) and reads row lay (scale row lay // sc_share) in the kernel
+    kv_stack: bool = False
+    sc_share: int = 4
 
     @property
     def lanes(self) -> int:
@@ -1658,6 +1662,8 @@ def _c32_plan_fn(lanes: int, dcp: int, topk: int, decode_rows: int, q_heads: int
     def fn(seq_lens, block_tables, query_start_loc, request_distribution, positions, dcp_rank, dcp_lane,
            cos_sin_cache, hadamard, kv0, idx0, sc0):
         t = positions.shape[0]
+        if kv0.ndim == 5:  # KV_STACK: one layer's value for the statics (shapes only; the slices are dead)
+            kv0, idx0, sc0 = kv0[0], idx0[0], sc0[0]
         plan = c32_prologue.c32_prologue(
             seq_lens, block_tables, query_start_loc, request_distribution, hadamard, num_tokens=t, dcp_rank=dcp_rank,
             lane=dcp_lane, lanes=lanes, kv_cache=kv0, index_cache=idx0, scale_cache=sc0, dcp=dcp, topk=topk,
@@ -1761,6 +1767,7 @@ def c32_layer_core(c: C32Cfg, tail_fn=None):
     tail_fn (C32_EP_ONECALL): the body takes extra operands after C32_LAYER_ARGS and returns
     tail_fn(plan, meta3, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s2, s_table, me, geom, extra) instead (the MKB
     branch only: the runner routes large-class steps off the bucket, ROUTE_LARGE)."""
+    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import c32_layer
     from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
 
@@ -1771,16 +1778,19 @@ def c32_layer_core(c: C32Cfg, tail_fn=None):
         p = {nm: next(it) for nm in C32_PLAN_OUT}
         qkv, sl, bt, cu, dist = (next(it) for _ in range(5))
         per = {nm: next(it) for nm in C32_PER}
+        lay = next(it) if c.kv_stack else None
         extra = tuple(it)
         t = qkv.shape[0]
         kv, idx, sc = per["kv"], per["idx"], per["sc"]
+        # KV_STACK: the plan's statics from one layer's abstract value
+        kv1, idx1, sc1 = (stacked_ops.layer_view(x) for x in (kv, idx, sc)) if c.kv_stack else (kv, idx, sc)
         # the prologue op pads its outputs to T = MAX_TOKENS shapes: back to this step's (and the plan's statics)
         sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)  # noqa: E731
         cs_real, plan_real = jax.eval_shape(plan_fn, sds(sl), sds(bt), sds(cu), jax.ShapeDtypeStruct((3,), I32),
                                             jax.ShapeDtypeStruct((t,), I32), jax.ShapeDtypeStruct((1,), I32),
                                             jax.ShapeDtypeStruct((1,), I32),
                                             jax.ShapeDtypeStruct((1, p["cos_sin"].shape[1]), p["cos_sin"].dtype),
-                                            sds(p["had"]), sds(kv), sds(idx), sds(sc))
+                                            sds(p["had"]), sds(kv1), sds(idx1), sds(sc1))
         cut = lambda x, r: x[tuple(slice(0, d) for d in r.shape)]  # noqa: E731
         leaves, tree = jax.tree_util.tree_flatten(plan_real)
         vals = [cut(p[nm], r) for nm, r in zip(C32_PLAN_OUT[1:-1], leaves[:-1])]
@@ -1795,25 +1805,27 @@ def c32_layer_core(c: C32Cfg, tail_fn=None):
         # instruction is not supported for SPMD partitioning", c32 arms at the first MKB bucket)
         me = plan.vrank.reshape(1).astype(I32)
         if tail_fn is not None:
+            if c.kv_stack:
+                raise NotImplementedError("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the C32_EP one-call op")
             return tail_fn(plan, (sl, bt, cu), qkv, cos_sin, per["qk_tab"], kv, idx, sc, o_w,
                            per["o_s"].reshape(1, -1).astype(F32), _s_table(c.interpret), me, geom, extra)
         # small_ok: the MKB layer; else (a request in the indexer's large class) the served composition
         return c32_layer.c32_split_or_fallback(
             plan, (sl, bt, cu, dist), qkv, cos_sin, per["qk_tab"], kv, idx, sc, o_w, per["o_s"],
             _s_table(c.interpret), me, row0=c.row0, geom=geom, interpret=c.interpret, alias_caches=c.interpret,
-            debug=c.debug, static_small=route_large())
+            debug=c.debug, static_small=route_large(), kv_layer=lay, sc_share=c.sc_share)
 
     return body
 
 
 def build_c32_layer_op(mesh, c: C32Cfg, name: str):
-    iq, iw = C32_LAYER_ARGS.index("qkv"), C32_LAYER_ARGS.index("o_w")
+    args = C32_LAYER_ARGS + (("lay",) if c.kv_stack else ())
+    iq, iw = args.index("qkv"), args.index("o_w")
 
     def fake(*a):
         return a[iq].new_empty((a[iq].shape[0], a[iw].shape[1]), dtype=torch.bfloat16)
 
-    return _jax_op(name, mesh, c32_layer_body(c), C32_LAYER_ARGS, tuple(P(c.axis) for _ in C32_LAYER_ARGS),
-                   P(c.axis), fake, over={})
+    return _jax_op(name, mesh, c32_layer_body(c), args, tuple(P(c.axis) for _ in args), P(c.axis), fake, over={})
 
 
 def _c32_step_refusals(n: int, kind: str = "c32split") -> list[str]:
@@ -1954,8 +1966,10 @@ def _arm_attn_c32(inner: Any, layers: list, armed: Any, n: int, t0: float) -> in
 def _c32_cfg(plan: Plan, s: LayerSite) -> C32Cfg:
     attn = s.layer.self_attn
     st = _c32_statics(attn, plan.n)
+    kvs = _kv_rows(attn, attn.layer_id, attn.layer_id)  # () unless KV_STACK (checks the stacks' rows)
     return C32Cfg(axis=plan.axis, n=plan.n, dcp=st["dcp"], hq=st["q_heads"], d=int(attn.head_dim), topk=st["topk"],
-                  decode_rows=st["decode_rows"], eps=float(attn.q_norm.variance_epsilon), row0=s.row0)
+                  decode_rows=st["decode_rows"], eps=float(attn.q_norm.variance_epsilon), row0=s.row0,
+                  kv_stack=bool(kvs), sc_share=kvs[2][1][2] if kvs else 4)
 
 
 def _c32_begin_step(plan: Plan, positions: torch.Tensor, like: torch.Tensor) -> dict:
@@ -1991,7 +2005,8 @@ def _c32_attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
     out_names = NS_PLAN_OUT if ns else C32_PLAN_OUT
     xa = op(*[p[nm] for nm in out_names], qkv, md.seq_lens, md.block_tables, md.query_start_loc,
             md.request_distribution, *((plan.tp_rank,) if ns else ()), norm_hoist._stacked(attn, norm_hoist.QK_TABLE), attn.kv_cache.kv_cache, attn.index_cache.kv_cache,
-            attn.scale_cache.kv_cache, attn.o_proj.weight, _f32(attn.o_proj, "weight_scale"))
+            attn.scale_cache.kv_cache, attn.o_proj.weight, _f32(attn.o_proj, "weight_scale"),
+            *((attn.kv_stack_layer_t,) if envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK else ()))
     if attn.o_proj.reduce_results:
         xa = tensor_model_parallel_all_reduce(xa)
     return xa

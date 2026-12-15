@@ -321,15 +321,54 @@ def test_c32_decode_pair_fused_stacked(c32, monkeypatch, layer, q_lens):
     _check_chain(monkeypatch, x, layer, "score", "fused")
 
 
-def test_c32_unsupported_with_kv_stack(c32, monkeypatch):
-    """The c32 items the stacked ops cannot take: "pes" is unknown in this
-    tree, and the split index scoring (c32: MIN 1 / MAX 224) is refused."""
-    with pytest.raises(ValueError, match="pes"):
-        msa_dcp_fused.fused_opt(C32_OPT + "+pes")
-    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", "1")
-    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "224")
-    with pytest.raises(NotImplementedError, match="split index scoring"):
-        _bodies(monkeypatch, 2, True)
+def test_c32_pes_known(c32):
+    """The c32 dash fused option set (with pes) parses in this tree."""
+    msa_dcp_fused.fused_opt(C32_OPT + "+pes")
+
+
+def _split_bodies(monkeypatch, row0, stacked):
+    recs = {}
+
+    def jax_op(name, fn, **kw):
+        recs[name] = _Rec(fn, kw)
+        return recs[name]
+
+    monkeypatch.setattr(ops, "pallas", types.SimpleNamespace(jax_op=jax_op))
+    stk = {"kv_stack": True, "scale_share": SHARE} if stacked else {}
+    suffix = "t" + ("_kvs4" if stacked else "")
+    ops._get_msa_dcp_split_ops(TOPK, 0, 1, DCP, 1, suffix, scale_row0=row0, **stk)
+    (name,) = [n for n in recs if "_split_score_" in n]
+    return recs[name]
+
+
+@pytest.mark.parametrize("layer", [1, 6])
+def test_c32_split_score_stacked(c32, monkeypatch, layer):
+    """The c32 split index scoring (MSA_INDEX_SPLIT, c32 MIN 1 / MAX 224) on the layer-stacked caches: every lane's
+    parts, the rotated q and the written rows equal the per-layer op; the other rows are untouched."""
+    for name in ("msa_write_dcp", "split_candidates"):
+        monkeypatch.setattr(msa_dcp, name, functools.partial(getattr(msa_dcp, name), interpret=True))
+    x = _case([900, 40, 300, 1500], [8, 8, 8, 8], seed=40 + layer)
+    lanes = 4
+    rng = np.random.default_rng(7 + layer)
+    iq = jnp.asarray(rng.standard_normal((x["k"].shape[0], lanes, D))).astype(jnp.bfloat16)
+    row0 = 2 * (layer % SHARE)
+    off, on = _split_bodies(monkeypatch, row0, False), _split_bodies(monkeypatch, row0, True)
+    for r in range(DCP):
+        rank = jnp.asarray([r], jnp.int32)
+        for lane in range(lanes):
+            ln = jnp.asarray([lane], jnp.int32)
+            per = (x["kv"][r][layer], x["idx"][r][layer], x["scale"][r][layer // SHARE])
+            w = jax.jit(off.fn)(x["k"], x["v"], iq, x["ik"], *per, *x["meta"], x["dist"], rank, ln, x["q"][r])
+            g = jax.jit(on.fn)(x["k"], x["v"], iq, x["ik"], x["kv"][r], x["idx"][r], x["scale"][r], *x["meta"],
+                               x["dist"], rank, ln, _lay(layer), x["q"][r])
+            for i in (3, 4):
+                np.testing.assert_array_equal(_u(g[i]), _u(w[i]), err_msg=f"r{r} lane{lane} out{i}")
+            for i, (stack, row) in enumerate(((x["kv"][r], layer), (x["idx"][r], layer),
+                                               (x["scale"][r], layer // SHARE))):
+                gs, orig = _u(g[i]), _u(stack)
+                np.testing.assert_array_equal(gs[row], _u(w[i]), err_msg=f"r{r} lane{lane} cache{i}")
+                others = [j for j in range(orig.shape[0]) if j != row]
+                np.testing.assert_array_equal(gs[others], orig[others])
 
 
 @pytest.mark.parametrize("opt", ["c4", "c32"])
