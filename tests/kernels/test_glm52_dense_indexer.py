@@ -95,23 +95,42 @@ def test_default_env_flag_enabled():
     assert envs.TPU_GLM_DENSE_INDEXER_V2 is True
 
 
+@pytest.mark.parametrize("active", [0, 7, 8])
+def test_decode_row_lengths_match_gather(active):
+    # Empty requests, long and clipped rows, uneven query counts and idle slots.
+    lengths = jnp.array([1, 2049, 0, 2047, 89984, 262144, 5, 1040000], jnp.int32)
+    offsets = jnp.array([0, 1, 7, 7, 10, 16, 24, 29, 35], jnp.int32)
+    distribution = jnp.array([0, 0, active], jnp.int32)
+    for rank in (0, 1):
+        expected = _effective_row_lengths(
+            lengths, offsets, distribution, 48, 65536, 1, rank, 2, 4
+        )
+        actual = glm52_dense._decode_row_lengths(
+            lengths, offsets, distribution, 48, 65536, rank, 2, 4
+        )
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(actual[int(offsets[active]) :], 0)
+
+
 def test_resolve_chunk_rows_glm52_buckets():
-    # DCP2 decode (512K width): decode buckets stay unchunked; T=1024 chunks to 256.
+    # DCP2 decode (512K width): decode buckets stay unchunked; T=1024 chunks to 128.
     for t in (8, 16, 32, 48, 64, 128):
         assert glm52_dense._resolve_chunk_rows(t, 524288, None) == t
-    assert glm52_dense._resolve_chunk_rows(512, 524288, None) == 256
-    assert glm52_dense._resolve_chunk_rows(1024, 524288, None) == 256
+    assert glm52_dense._resolve_chunk_rows(512, 524288, None) == 128
+    assert glm52_dense._resolve_chunk_rows(1024, 524288, None) == 128
 
     # DCP1 prefill (1M width): always chunks into >= 2 tiles for TC/SC overlap
     # while keeping each score tile <= 1 GiB.
     assert glm52_dense._resolve_chunk_rows(256, 1048576, None) == 128
-    assert glm52_dense._resolve_chunk_rows(512, 1048576, None) == 256
-    assert glm52_dense._resolve_chunk_rows(1024, 1048576, None) == 256
+    assert glm52_dense._resolve_chunk_rows(512, 1048576, None) == 128
+    assert glm52_dense._resolve_chunk_rows(1024, 1048576, None) == 128
     # DCP1 short prefill window (64K width): also chunks into >= 2 tiles so
     # dense_logits_v2 and block_topk overlap on TC/SC.
     assert glm52_dense._resolve_chunk_rows(256, 65536, None) == 128
-    assert glm52_dense._resolve_chunk_rows(512, 65536, None) == 256
-    assert glm52_dense._resolve_chunk_rows(1024, 65536, None) == 256
+    assert glm52_dense._resolve_chunk_rows(512, 65536, None) == 128
+    assert glm52_dense._resolve_chunk_rows(1024, 65536, None) == 128
+    # Explicit 256-row tiles remain available.
+    assert glm52_dense._resolve_chunk_rows(1024, 1048576, 256) == 256
 
     # Explicit chunk_rows is respected when it divides tokens.
     assert glm52_dense._resolve_chunk_rows(1024, 1048576, 128) == 128
@@ -367,6 +386,47 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
 
 
 @pytest.mark.tpu_test
+def test_block_topk_compact_scores_preserves_ties_and_padding():
+    _require_v7_sparsecore()
+    # Mix rows that fit the score arena with rows fetched from HBM.
+    width, block = 131072, 8
+    lengths = np.array(
+        [0, TOPK - 1, TOPK + 1, 44989, 44992, 44992, width - 1, width], np.int32
+    )
+    scores = np.random.default_rng(407).standard_normal(
+        (len(lengths), width), dtype=np.float32
+    )
+    scores[2] = -np.inf
+    scores[4] = 1.0
+    scores[5] = np.round(scores[5])
+    scores[6] = -np.abs(scores[6])
+    scores[np.arange(width) >= lengths[:, None]] = -np.inf
+    maxima = scores.reshape(len(lengths), -1, block).max(axis=-1)
+
+    def select(values, limits, peaks):
+        return block_topk.block_topk(
+            values,
+            limits,
+            k=TOPK,
+            block_size=block,
+            maxima=peaks,
+            return_scores=True,
+        )
+
+    ids, score_bits = map(np.asarray, jax.jit(select)(scores, lengths, maxima))
+    for i, row in enumerate(scores):
+        live = np.flatnonzero(row > -np.inf)
+        winners = np.sort(live[np.argsort(-row[live], kind="stable")[:TOPK]])
+        n = winners.size
+        np.testing.assert_array_equal(ids[i, :n], winners)
+        np.testing.assert_array_equal(score_bits[i, :n], row[winners].view(np.int32))
+        np.testing.assert_array_equal(ids[i, n:], -1)
+        np.testing.assert_array_equal(
+            score_bits[i, n:], np.float32(-np.inf).view(np.int32)
+        )
+
+
+@pytest.mark.tpu_test
 def test_glm52_sal_raw_scores_and_block_topk_return_scores():
     _require_v7_sparsecore()
     num_pages = 64
@@ -396,8 +456,8 @@ def test_glm52_sal_raw_scores_and_block_topk_return_scores():
     row_lengths = _effective_row_lengths(seq_lens, cu_q_lens, distribution, T, width, 1)
     offsets = cu_q_lens.at[-1].set(T)
 
-    scores, maxima = jax.jit(
-        lambda: dense_logits_v2.fp8_paged_mqa_logits(
+    def score(visible_only):
+        return dense_logits_v2.fp8_paged_mqa_logits(
             q,
             cache,
             weights,
@@ -409,10 +469,18 @@ def test_glm52_sal_raw_scores_and_block_topk_return_scores():
             query_size=6,
             cache_layout=layout,
             block_maxima=8,
-            visible_only=False,
+            visible_only=visible_only,
             ue8m0_scale=True,
         )
-    )()
+
+    # Packed decode can prefetch the next tile while scoring the aligned
+    # prefix. Compare each visible tail and partial block to the full writer.
+    scores, maxima = jax.jit(lambda: score(False))()
+    short, peaks = jax.jit(lambda: score(True))()
+    for lhs, rhs, divisor in ((short, scores, 1), (peaks, maxima, 8)):
+        valid = np.arange(lhs.shape[1]) * divisor < np.asarray(row_lengths)[:, None]
+        np.testing.assert_array_equal(np.asarray(lhs)[valid], np.asarray(rhs)[valid])
+
     ids, score_bits = jax.jit(
         lambda: block_topk.block_topk(
             scores,

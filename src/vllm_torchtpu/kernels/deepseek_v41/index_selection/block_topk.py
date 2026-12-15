@@ -34,7 +34,9 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streaming_topk import (
+    ORDERED_NEG_INF,
     RADIX_BUCKETS,
+    _ordered_bits,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.publication import Radix
 
@@ -267,10 +269,20 @@ def block_topk(
     if fine and capacity + fine_slots >= block_width + 2 * staged:
         fold_chunk = staged
         score_words = 2 * staged
+    compact = False
     if cache_live_scores:
         # Reserve the same spill allowance as the SparseCore radix window.
         arena_size = max(block_width + score_words, capacity + fine_slots)
         storage = dict(arena=pltpu.VMEM((arena_size,), jnp.float32))
+        # After block selection the arena can hold streamed scores, freeing
+        # fetched for compacted IDs. A forced block would invalidate the bound.
+        compact = (
+            return_scores
+            and not publish
+            and not fine
+            and block_size > 1
+            and arena_size >= candidates
+        )
     else:
         storage = dict(
             score_buffers=pltpu.VMEM((score_words,), jnp.float32),
@@ -549,6 +561,11 @@ def block_topk(
                     publish_copy = publish_ids(maxima, block_chunks, row_id)
 
                 parents = keys.at[pl.ds(0, blocks)] if fine else block_ids
+                if compact:
+                    cutoff = radix.threshold(maxima, block_chunks, blocks)
+                    radix.emit(maxima, block_chunks, blocks, cutoff, block_ids)
+                    total, _, threshold, _, _ = cutoff
+                    return jnp.minimum(total, blocks), threshold
                 chosen_blocks = radix.select(maxima, block_chunks, parents)
                 if fine:
                     chosen_blocks = select_and_publish_fine(
@@ -593,20 +610,30 @@ def block_topk(
                 publish_copy = (
                     publish_ids(staged_max, chunks, row_id) if publish else None
                 )
-                chosen = radix.select(
-                    staged_max, chunks, block_ids.at[pl.ds(0, fetch_limit)]
-                )
+                destination = block_ids.at[pl.ds(0, fetch_limit)]
+                if compact:
+                    cutoff = radix.threshold(staged_max, chunks, fetch_limit)
+                    radix.emit(staged_max, chunks, fetch_limit, cutoff, destination)
+                    total, _, threshold, _, _ = cutoff
+                    chosen = (jnp.minimum(total, fetch_limit), threshold)
+                else:
+                    chosen = radix.select(staged_max, chunks, destination)
                 if publish_copy is not None:
                     publish_copy.wait()
                 pl.when(tokens > 0)(read.wait)
                 return chosen
 
             fits = tokens <= capacity
-            chosen_blocks = (
-                jax.lax.cond(fits, shortlist_resident, shortlist_blocks)
-                if cache_live_scores
-                else shortlist_blocks()
-            )
+            if compact:
+                chosen_blocks, gate = jax.lax.cond(
+                    fits,
+                    shortlist_resident,
+                    shortlist_blocks,
+                )
+            elif cache_live_scores:
+                chosen_blocks = jax.lax.cond(fits, shortlist_resident, shortlist_blocks)
+            else:
+                chosen_blocks = shortlist_blocks()
 
             # Stage 2: the chosen blocks' keys, from the resident row or HBM.
             def owners(i):
@@ -618,7 +645,7 @@ def block_topk(
                 read_blocks(
                     score_ref,
                     row_id,
-                    fetched,
+                    arena if compact else fetched,
                     chosen_blocks,
                     fetch_block,
                     fetch_sem,
@@ -647,7 +674,50 @@ def block_topk(
                 vals = plsc.load_gather(arena, [fine_slots + jnp.where(valid, ids, 0)])
                 return jnp.where(valid, vals, -jnp.inf)
 
-            if cache_live_scores:
+            def candidate_ids(i):
+                if compact:
+                    return fetched[pl.ds(i * lanes, lanes)].view(jnp.int32)
+                return owners(i)[1]
+
+            if compact:
+                # Each retained block has a key >= gate. With fewer than k
+                # blocks, gate admits every finite key.
+                # Preserve original order and every tie for the final radix.
+                assert arena is not None
+                radix.clear()
+
+                @plsc.parallel_loop(0, key_chunks, carry=jnp.int32(0), unroll=4)
+                def compact_keys(i, offset):
+                    owner, ids = owners(i)
+                    valid = (owner >= 0) & (ids < tokens)
+                    index = jnp.where(
+                        fits, fine_slots + jnp.where(valid, ids, 0), radix.positions(i)
+                    )
+                    bits = _ordered_bits(plsc.load_gather(arena, [index]))
+                    match = valid & (bits >= gate)
+                    window = pl.ds(offset, lanes)
+                    plsc.store_compressed(
+                        keys.at[window], bits.view(jnp.int32), mask=match
+                    )
+                    plsc.store_compressed(
+                        fetched.at[window], ids.view(jnp.float32), mask=match
+                    )
+                    radix.add(jnp.where(match, bits, jnp.uint32(ORDERED_NEG_INF)))
+                    return offset + plsc.all_reduce_population_count(match)[0]
+
+                key_chunks = pl.cdiv(compact_keys, lanes)
+
+                @pl.when(compact_keys % lanes != 0)
+                def pad():
+                    start = compact_keys // lanes * lanes
+                    window = pl.ds(start, lanes)
+                    keys[window] = jnp.where(
+                        start + radix.lane_ids < compact_keys,
+                        keys[window],
+                        jnp.int32(ORDERED_NEG_INF),
+                    )
+
+            elif cache_live_scores:
                 jax.lax.cond(
                     fits,
                     lambda: radix.prepare(keys, key_chunks, resident_values),
@@ -678,7 +748,7 @@ def block_topk(
                 k,
                 selection,
                 output,
-                lambda i: owners(i)[1],
+                candidate_ids,
                 score_dst=output_scores if score_out_ref is not None else None,
             )
             pltpu.async_copy(output, out_ref.at[row_id], output_sem)

@@ -15,9 +15,10 @@
 
 Reads GLM-5.2's existing SEQ_ALONG_LANE (SAL) FP8 index cache
 (`uint8[num_pages, 33, 4, page_size]`, UE8M0 scale in field 32 byte 0) with zero
-cache copy or relayout, scores with DSV4.1's `dense_logits_v2` (6-row packed
-multi-fragment scoring + optional fused block maxima + length-aware tail split),
-and selects top-k indices via:
+cache copy or relayout, scores with DSV4.1's `dense_logits_v2` (8-row unpacked
+MXU tiles for prefill, 6-row packed multi-fragment scoring + optional fused
+block maxima + length-aware tail split for decode), and selects top-k indices
+via:
   - `block_topk` with fused `block_maxima=8` (DCP2 decode & prefill-in-decode up
     to 512K/rank, and DCP1 widths that fit SparseCore VMEM), or
   - `streaming_topk` with bounded TC/SC chunk pipelining (DCP1 1M prefill).
@@ -60,7 +61,11 @@ from .fp8.tuned import topk_reconstruction_threshold
 
 # Cap live FP32 score buffer per chunk to 1 GiB (256M f32 elements).
 _MAX_SCORE_BUFFER_ELEMENTS = 1 << 28
+_MAX_CHUNK_ROWS = 128
 _DEFAULT_QUERY_SIZE = 6
+# Prefill tiles score 8-row query blocks: 8 x 32 heads fill the 256 MXU rows with
+# a K=128 contraction instead of the 6-row packed plan's zero-padded K=256.
+_PREFILL_QUERY_SIZE = 8
 _DEFAULT_BLOCK_SIZE = 8
 # v7x dense_logits_v2 requires key_tile % (4 * mxu_column_size) == 0 -> 1024.
 _MIN_PAGE_SIZE = 1024
@@ -79,12 +84,18 @@ def _resolve_chunk_rows(
     # lookahead stays intact and all 32 SparseCore subcores stay fed.
     if tokens <= 128 and tokens * score_width <= _MAX_SCORE_BUFFER_ELEMENTS:
         return tokens
-    # Prefill buckets (> 128 rows) always split into >= 2 tiles (up to 256 rows
+    # Prefill buckets (> 128 rows) always split into >= 2 tiles (up to 128 rows
     # per tile, capped to <= 1 GiB score buffer) so TensorCore scoring and
     # SparseCore top-k overlap across both narrow (64K) and wide (1M) branches.
+    # 128-row tiles halve the exposed final-tile top-k at the cost of a small
+    # per-tile scoring overhead.
     cap = max(
         1,
-        min(256, tokens // 2, _MAX_SCORE_BUFFER_ELEMENTS // max(score_width, 1)),
+        min(
+            _MAX_CHUNK_ROWS,
+            tokens // 2,
+            _MAX_SCORE_BUFFER_ELEMENTS // max(score_width, 1),
+        ),
     )
     for cand in range(min(tokens, cap), 0, -1):
         if tokens % cand == 0:
@@ -223,6 +234,33 @@ def supports_glm52_dense_indexer(
     )
 
 
+def _decode_row_lengths(
+    seq_lens: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    num_tokens: int,
+    num_positions: int,
+    cp_rank: jax.Array | int,
+    cp_size: int,
+    interleave_size: int,
+) -> jax.Array:
+    """Compute visible lengths without per-token sequence gathers."""
+    tokens = jnp.arange(num_tokens, dtype=jnp.int32)
+    requests = seq_lens.shape[0]
+    start = cu_q_lens[:requests, None]
+    stop = cu_q_lens[1 : requests + 1, None]
+    active = jnp.arange(requests)[:, None] < distribution[2]
+    member = active & (tokens >= start) & (tokens < stop)
+    # The unique owner contributes seq_len - (stop - token - 1).
+    # Padding has no owner and contributes zero.
+    lengths = seq_lens[:, None] - stop + tokens + 1
+    visible = jnp.sum(jnp.where(member, lengths, 0), axis=0)
+    local = streamidx_metadata.cp_local_length(
+        visible, cp_rank, cp_size, interleave_size
+    )
+    return jnp.minimum(local, num_positions)
+
+
 def glm52_dense_indexer_local(
     q: jax.Array,
     indexer_weights: jax.Array,
@@ -236,7 +274,7 @@ def glm52_dense_indexer_local(
     cp_rank: jax.Array | int = 0,
     cp_size: int = 1,
     interleave_size: int = 1,
-    query_size: int = _DEFAULT_QUERY_SIZE,
+    query_size: int | None = None,
     chunk_rows: int | None = None,
     selector: str = "auto",
     block_size: int = _DEFAULT_BLOCK_SIZE,
@@ -255,17 +293,34 @@ def glm52_dense_indexer_local(
     score_width = local_page_table.shape[1] * page_size
     layout = PackedFP8Layout(num_pages, page_size=page_size)
 
-    row_lengths = _effective_row_lengths(
-        seq_lens=seq_lens,
-        cu_q_lens=cu_q_lens,
-        distribution=distribution,
-        num_tokens=tokens,
-        num_positions=score_width,
-        compression_ratio=1,
-        cp_rank=cp_rank,
-        cp_size=cp_size,
-        interleave_c=interleave_size,
-    )
+    # Limit the membership reduction to one vector tile.
+    if (
+        return_scores
+        and seq_lens.shape[0] <= pltpu.get_tpu_info().num_sublanes
+        and tokens <= pltpu.get_tpu_info().num_lanes
+    ):
+        row_lengths = _decode_row_lengths(
+            seq_lens,
+            cu_q_lens,
+            distribution,
+            tokens,
+            score_width,
+            cp_rank,
+            cp_size,
+            interleave_size,
+        )
+    else:
+        row_lengths = _effective_row_lengths(
+            seq_lens=seq_lens,
+            cu_q_lens=cu_q_lens,
+            distribution=distribution,
+            num_tokens=tokens,
+            num_positions=score_width,
+            compression_ratio=1,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            interleave_c=interleave_size,
+        )
     active_tokens = cu_q_lens[distribution[2]].astype(jnp.int32)
     offsets = jnp.minimum(cu_q_lens.astype(jnp.int32), active_tokens)
     offsets = jnp.minimum(offsets, tokens)
@@ -276,6 +331,8 @@ def glm52_dense_indexer_local(
 
     tile_rows = _resolve_chunk_rows(tokens, score_width, chunk_rows)
     num_tiles = tokens // tile_rows
+    if query_size is None:
+        query_size = _PREFILL_QUERY_SIZE if num_tiles > 1 else _DEFAULT_QUERY_SIZE
 
     if selector == "auto":
         resolved_selector = _choose_selector(
@@ -314,6 +371,7 @@ def glm52_dense_indexer_local(
             visible_only=True,
             ue8m0_scale=True,
             issue_depth=issue_depth,
+            mxu_heads=num_tiles > 1,
         )
         with jax.named_scope("glm52_dense_score"):
             out = raw_scorer(
@@ -402,7 +460,7 @@ def glm52_dense_indexer(
     distribution: jax.Array,
     *,
     k: int = 2048,
-    query_size: int = _DEFAULT_QUERY_SIZE,
+    query_size: int | None = None,
     chunk_rows: int | None = None,
     selector: str = "auto",
     block_size: int = _DEFAULT_BLOCK_SIZE,
@@ -446,7 +504,7 @@ def glm52_dense_indexer_dcp(
     k: int = 2048,
     dcp_size: int = 2,
     interleave_size: int = 4,
-    query_size: int = _DEFAULT_QUERY_SIZE,
+    query_size: int | None = None,
     chunk_rows: int | None = None,
     selector: str = "auto",
     block_size: int = _DEFAULT_BLOCK_SIZE,
