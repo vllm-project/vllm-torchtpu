@@ -862,9 +862,6 @@ def _routed_mlp_col_blocks(
     (``n_block``): each block is ready for its consumer while the next is
     computed. Same bits as the one down call."""
     group_offset = jnp.array([0], dtype=jnp.int32)
-    if w2_scale is not None and scale_pairs.is_packed(w2_scale):
-        # Once for every block (gmm_v2 would unpack per call).
-        w2_scale = scale_pairs.unpack_experts(w2_scale)
     h = gmm_v2(
         x,
         w1,

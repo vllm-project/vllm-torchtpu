@@ -75,6 +75,15 @@ def widen_into(words_ref, out_ref) -> None:
     out[..., h:] = words & jnp.int32(-65536)
 
 
+def widen_half_into(words_ref, out_ref, high: bool) -> None:
+    """Stores unpack_half(words_ref[...], high) into the f32 ref out_ref of
+    the same shape, through an int32 view of it (as widen_into)."""
+    assert out_ref.shape == words_ref.shape, (words_ref.shape, out_ref.shape)
+    words = words_ref[...]
+    bits = words & jnp.int32(-65536) if high else lax.shift_left(words, jnp.int32(16))
+    out_ref.bitcast(PACKED_DTYPE)[...] = bits
+
+
 def unpack(packed: jax.Array) -> jax.Array:
     """[..., B, 1, N / 2] int32 -> [..., B, 1, N] f32."""
     return jnp.concatenate([unpack_half(packed, False), unpack_half(packed, True)], -1)
