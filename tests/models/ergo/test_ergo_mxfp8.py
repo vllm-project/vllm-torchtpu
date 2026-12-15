@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import TileSizes, calculate_tiling
 from vllm_torchtpu.models.ergo.kernels import mxfp8
@@ -62,10 +63,33 @@ def test_relu2_chunk_matches_fp32_relu2_quant_dequant(seed):
 
 def test_fits():
     assert mxfp8.fits(jnp.zeros((8192, 8192), jnp.bfloat16))
-    assert not mxfp8.fits(jnp.zeros((32, 8192), jnp.bfloat16))
+    assert mxfp8.fits(jnp.zeros((32, 8192), jnp.bfloat16))
+    assert not mxfp8.fits(jnp.zeros((256, 8192), jnp.bfloat16))
     assert not mxfp8.fits(jnp.zeros((8192, 8192), jnp.float32))
     assert mxfp8.relu2_fits(jnp.zeros((65536, 4096), jnp.bfloat16))
+    assert mxfp8.relu2_fits(jnp.zeros((256, 4096), jnp.bfloat16))
     assert not mxfp8.relu2_fits(jnp.zeros((65536, 8192), jnp.bfloat16))
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+def test_decode_quant_matches_xla_quant_dequant(rows):
+    x = jnp.concatenate([_wide_range_rows(rows, seed) for seed in range(64)], axis=1)
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+        got = mxfp8.mxfp8_quant_dequant(x)
+    np.testing.assert_array_equal(_bits(got), _bits(jax_experts.mxfp8_quant_dequant(x)))
+
+
+@pytest.mark.parametrize("num_rows", [0, 21, 64, 256])
+def test_decode_relu2_rows_match_fp32_relu2_quant_dequant(num_rows):
+    x = jnp.concatenate([_wide_range_rows(256, seed) for seed in range(8)], axis=1)
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+        got = mxfp8.relu2_quant_dequant_rows(x, jnp.int32(num_rows))
+    squared = jnp.square(jnp.maximum(x.astype(jnp.float32), 0.0))
+    expected = jax_experts.mxfp8_quant_dequant(squared).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(_bits(got)[:num_rows], _bits(expected)[:num_rows])
+    # Blocks past the computed rows keep their contents.
+    if num_rows <= 32:
+        np.testing.assert_array_equal(_bits(got)[32:], _bits(x)[32:])
 
 
 @pytest.mark.parametrize(

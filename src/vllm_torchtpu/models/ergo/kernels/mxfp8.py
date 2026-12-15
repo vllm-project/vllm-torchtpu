@@ -22,6 +22,8 @@ and set each chunk's critical path, so the chunk loops are unrolled to
 overlap neighbouring chunks.
 """
 
+import math
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -31,7 +33,7 @@ MXFP8_BLOCK = 32
 _LANES = 128
 BLOCK_ROWS = 1024
 BLOCK_COLS = 1024
-# Chunks per unrolled loop step (4 measured fastest of 1, 2, 4 on tpu7x).
+# Chunk-loop steps per unrolled iteration (4 measured fastest of 1, 2, 4 on tpu7x).
 _UNROLL = 4
 
 
@@ -65,22 +67,58 @@ def _chunk(x: jax.Array, out_dtype: jnp.dtype, *, relu2: bool = False) -> jax.Ar
     return out.reshape(_LANES, rows).T
 
 
-def _kernel(x_ref, o_ref):
+def _quantize_rows(x_ref, o_ref, *, relu2: bool = False) -> None:
+    """`_chunk` over every 128-lane chunk of `x_ref`, into `o_ref`.
+
+    Fewer than 128 rows would leave the transposed chunk lane-sparse, so
+    `128 // rows` chunks are stacked into one [128, 128] transpose.
+    """
+    rows, cols = x_ref.shape
+    group = max(1, _LANES // rows)
+    width = group * _LANES
+
     def body(c, carry):
-        cols = pl.ds(pl.multiple_of(c * _LANES, _LANES), _LANES)
-        o_ref[:, cols] = _chunk(x_ref[:, cols], o_ref.dtype)
+        base = pl.multiple_of(c * width, width)
+        lanes = [pl.ds(base + j * _LANES, _LANES) for j in range(group)]
+        x = jnp.concatenate([x_ref[:, cs] for cs in lanes], axis=0)
+        out = _chunk(x, o_ref.dtype, relu2=relu2)
+        for j, cs in enumerate(lanes):
+            o_ref[:, cs] = out[j * rows : (j + 1) * rows]
         return carry
 
-    jax.lax.fori_loop(0, x_ref.shape[1] // _LANES, body, 0, unroll=_UNROLL)
+    steps = cols // width
+    jax.lax.fori_loop(0, steps, body, 0, unroll=math.gcd(steps, _UNROLL))
+
+
+def _kernel(x_ref, o_ref):
+    _quantize_rows(x_ref, o_ref)
+
+
+# Sublanes of a BF16 tile.
+_BF16_ROWS = 16
+
+
+def _block_shape(rows: int, cols: int) -> tuple[int, int] | None:
+    """The kernel's block for a BF16 [rows, cols] array, or None if it does not
+    tile. A decode bucket (rows dividing 128) is one block, so the call is a
+    single grid step."""
+    if cols % BLOCK_COLS:
+        return None
+    if rows % BLOCK_ROWS == 0:
+        return BLOCK_ROWS, BLOCK_COLS
+    if (
+        rows % _BF16_ROWS == 0
+        and _LANES % rows == 0
+        and rows * cols <= BLOCK_ROWS * BLOCK_COLS
+    ):
+        return rows, cols
+    return None
 
 
 def fits(x: jax.Array) -> bool:
     """Whether `mxfp8_quant_dequant` takes `x`."""
     return (
-        x.ndim == 2
-        and x.dtype == jnp.bfloat16
-        and x.shape[0] % BLOCK_ROWS == 0
-        and x.shape[1] % BLOCK_COLS == 0
+        x.ndim == 2 and x.dtype == jnp.bfloat16 and _block_shape(*x.shape) is not None
     )
 
 
@@ -88,11 +126,12 @@ def fits(x: jax.Array) -> bool:
 def mxfp8_quant_dequant(x: jax.Array) -> jax.Array:
     """`routed_experts.mxfp8_quant_dequant` of a BF16 [R, C] array that `fits`."""
     assert fits(x), (x.dtype, x.shape)
-    spec = pl.BlockSpec((BLOCK_ROWS, BLOCK_COLS), lambda i, j: (i, j))
+    block_rows, block_cols = _block_shape(*x.shape)
+    spec = pl.BlockSpec((block_rows, block_cols), lambda i, j: (i, j))
     return pl.pallas_call(
         _kernel,
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
-        grid=(x.shape[0] // BLOCK_ROWS, x.shape[1] // BLOCK_COLS),
+        grid=(x.shape[0] // block_rows, x.shape[1] // block_cols),
         in_specs=[spec],
         out_specs=spec,
         name="ergo_mxfp8_qdq",
@@ -108,17 +147,41 @@ _RELU2_BLOCK_COLS = 4096
 def _relu2_kernel(num_rows_ref, x_ref, o_ref):
     @pl.when(pl.program_id(0) * x_ref.shape[0] < num_rows_ref[0])
     def _():
-        def body(c, carry):
-            cols = pl.ds(pl.multiple_of(c * _LANES, _LANES), _LANES)
-            o_ref[:, cols] = _chunk(x_ref[:, cols], o_ref.dtype, relu2=True)
-            return carry
+        _quantize_rows(x_ref, o_ref, relu2=True)
 
-        jax.lax.fori_loop(0, x_ref.shape[1] // _LANES, body, 0, unroll=_UNROLL)
+
+# A decode bucket has a few hundred sorted rows, of which a rank computes a
+# few dozen: those are copied through VMEM in blocks of this many rows.
+_RELU2_SMALL_BLOCK_ROWS = 32
+
+
+def _relu2_small_kernel(num_rows_ref, x_hbm, o_hbm, buf):
+    del x_hbm  # aliased to o_hbm
+    block_rows = buf.shape[0]
+
+    def body(b, carry):
+        rows = pl.ds(pl.multiple_of(b * block_rows, block_rows), block_rows)
+        pltpu.sync_copy(o_hbm.at[rows], buf)
+        _quantize_rows(buf, buf, relu2=True)
+        pltpu.sync_copy(buf, o_hbm.at[rows])
+        return carry
+
+    jax.lax.fori_loop(0, pl.cdiv(num_rows_ref[0], block_rows), body, 0)
+
+
+def _relu2_small_fits(x: jax.Array) -> bool:
+    return x.shape[0] < BLOCK_ROWS and x.shape[0] % _RELU2_SMALL_BLOCK_ROWS == 0
 
 
 def relu2_fits(x: jax.Array) -> bool:
     """Whether `relu2_quant_dequant_rows` takes `x`."""
-    return fits(x) and x.shape[1] <= _RELU2_BLOCK_COLS
+    return (
+        x.ndim == 2
+        and x.dtype == jnp.bfloat16
+        and x.shape[1] <= _RELU2_BLOCK_COLS
+        and x.shape[1] % BLOCK_COLS == 0
+        and (x.shape[0] % BLOCK_ROWS == 0 or _relu2_small_fits(x))
+    )
 
 
 @jax.jit
@@ -127,6 +190,20 @@ def relu2_quant_dequant_rows(x: jax.Array, num_rows: jax.Array) -> jax.Array:
     hold its leading `num_rows` (0-d int32) rows, in place; the rows after
     them keep their contents."""
     assert relu2_fits(x), (x.dtype, x.shape)
+    num_rows = jnp.reshape(num_rows, (1,)).astype(jnp.int32)
+    if _relu2_small_fits(x):
+        return pl.pallas_call(
+            _relu2_small_kernel,
+            out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=[pltpu.VMEM((_RELU2_SMALL_BLOCK_ROWS, x.shape[1]), x.dtype)],
+            input_output_aliases={1: 0},
+            name="ergo_relu2_mxfp8_qdq_rows",
+        )(num_rows, pltpu.with_memory_space_constraint(x, pltpu.HBM))
 
     def index_map(i, num_rows_ref):
         # Past the last computed block, stay on it: no fetch, no new write.
@@ -145,4 +222,4 @@ def relu2_quant_dequant_rows(x: jax.Array, num_rows: jax.Array) -> jax.Array:
         ),
         input_output_aliases={1: 0},
         name="ergo_relu2_mxfp8_qdq",
-    )(jnp.reshape(num_rows, (1,)).astype(jnp.int32), x)
+    )(num_rows, x)

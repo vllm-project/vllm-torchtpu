@@ -188,7 +188,7 @@ def routed_experts(
         local_ids = topk_ids - experts_start
         owned = (local_ids >= 0) & (local_ids < num_experts)
         topk_ids = jnp.where(owned, local_ids, -1)
-    if mxfp8.fits(hidden_states):  # the prefill buckets; decode keeps the XLA op
+    if mxfp8.fits(hidden_states):
         x_quant = mxfp8.mxfp8_quant_dequant(hidden_states)
     else:
         x_quant = mxfp8_quant_dequant(hidden_states)
