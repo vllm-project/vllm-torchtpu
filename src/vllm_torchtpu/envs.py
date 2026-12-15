@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
+    MOE_FUSED_EP_PUSH_V2_MIN_TOKENS: int = 0
     MOE_FUSED_EP_PREPROCESS_BACKEND: str = "native"
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_V2_PLAN_KERNEL: bool = False
@@ -1084,6 +1085,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # arming everything. Below the threshold the grouped-matmul path serves.
     "MOE_FUSED_EP_KERNEL_MIN_TOKENS": lambda: int(
         os.getenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1024")
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push: from this many tokens per shard up, a MoE
+    # call runs fused EP v2 instead (faster at prefill sizes); push keeps the
+    # smaller, decode-sized calls. The token count is a static shape per
+    # compiled bucket, so each bucket is built with one kernel. 0 = push only.
+    # Needs a layout without replica slots (v2 has none).
+    "MOE_FUSED_EP_PUSH_V2_MIN_TOKENS": lambda: int(
+        os.getenv("MOE_FUSED_EP_PUSH_V2_MIN_TOKENS", "0")
     ),
     # Build each rank's two consumed routing-plan slices instead of
     # replicating the full T * topk * experts plan arithmetic on every rank.

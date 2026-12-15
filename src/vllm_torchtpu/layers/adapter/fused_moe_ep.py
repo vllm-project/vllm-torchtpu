@@ -42,6 +42,7 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
+import functools
 from enum import StrEnum
 from typing import Any
 
@@ -312,6 +313,7 @@ def _build_op(
         has_expert_load,
         row_score_bias,
         envs.MOE_FUSED_EP_KERNEL_IMPL,
+        envs.MOE_FUSED_EP_PUSH_V2_MIN_TOKENS,
         tuple(sorted(impl_kw.items())),
         has_expert_slot,
         shared_limit,
@@ -336,7 +338,68 @@ def _build_op(
         raise ValueError("shared_output_scale needs the shared expert in the op")
     returns_shared = shared_limit is not None and shared_output_scale is None
 
+    def _call_v2_prefill(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
+        # A prefill-sized call under push runs fused EP v2 (same operands and
+        # admission). v2 has no in-op shared expert, so it runs here on the
+        # same rows, and the op's outputs keep push's layout: (routed, [load],
+        # [shared]) or, with a shared_output_scale, the one folded sum.
+        shared_w = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS) if shared_limit is not None else ()
+        out = fused_ep_moe_v2(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            gating.astype(jnp.float32),
+            rank=rank,
+            topk=topk,
+            renormalize=renormalize,
+            mesh=mesh,
+            preprocess_topology=preprocess_topology,
+            capacity=_TILE_M,
+            block=None,
+            ragged_stride=None,
+            weight_format=WeightFormat(weight_format),
+            rhs_qb=rhs_qb,
+            act_fn=activation,
+            mesh_ep_ranks=mesh_expert_order,
+            sharded_plan=sharded_plan,
+            token_replica_groups=token_replica_groups,
+            logical_intermediate_size=logical_intermediate_size,
+            plan_kernel=envs.MOE_FUSED_EP_V2_PLAN_KERNEL,
+            **bias_kw,
+            **routing_kw,
+        )
+        if shared_limit is None:
+            return out
+        from vllm_torchtpu.kernels.quantized_matmul.shared_expert import fp8_swiglu_mlp
+
+        routed, rest = (out[0], tuple(out[1:])) if isinstance(out, tuple) else (out, ())
+        (ax,) = mesh.axis_names
+        shared = jax.shard_map(
+            functools.partial(fp8_swiglu_mlp, limit=shared_limit),
+            mesh=mesh,
+            in_specs=(PartitionSpec(ax),) + (PartitionSpec(),) * 4,
+            out_specs=PartitionSpec(ax),
+            check_vma=False,
+        )(x, *shared_w).astype(routed.dtype)
+        if shared_output_scale is not None:
+            folded = (
+                shared.astype(jnp.float32)
+                + routed.astype(jnp.float32) * shared_output_scale
+            ).astype(routed.dtype)
+            return (folded, *rest) if rest else folded
+        return (routed, *rest, shared)
+
+    v2_min_tokens = (
+        envs.MOE_FUSED_EP_PUSH_V2_MIN_TOKENS
+        if envs.MOE_FUSED_EP_KERNEL_IMPL == "push"
+        else 0
+    )
+
     def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
+        if v2_min_tokens and x.shape[0] >= v2_min_tokens * mesh.size:
+            return _call_v2_prefill(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw)
         if shared_limit is not None:
             bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
             bias_kw["shared_limit"] = shared_limit
