@@ -46,7 +46,7 @@ with log_path.open("a", encoding="utf-8") as fh:
 
 _AGENT_BODY = """
 if args[:3] == ["meta-data", "get", "VLLM_COMMIT_HASH"]:
-    print("vllmsha123")
+    print({vllm_commit!r})
 elif args[:3] == ["meta-data", "get", "TORCHTPU_NIGHTLY_LEG"]:
     meta_leg = {meta_leg!r}
     if meta_leg:
@@ -57,6 +57,14 @@ _DOCKER_BODY = """
 # Simulate cleanup_docker.sh / manifest inspect / pull / build / push / rmi.
 if args[:1] == ["manifest"]:
     sys.exit({manifest_rc})
+if args[:3] == ["buildx", "imagetools", "inspect"]:
+    fmt = args[args.index("--format") + 1]
+    if "json .Manifest" in fmt:
+        if not {base_digest!r}:
+            sys.exit(1)
+        print(json.dumps({{"digest": {base_digest!r}}}))
+    elif "revision" in fmt:
+        print({base_revision!r})
 sys.exit(0)
 """
 
@@ -114,6 +122,19 @@ def _curl_urls(calls: list[dict[str, object]]) -> list[str]:
     ]
 
 
+# The vLLM ref pinned in pyproject.toml, which an LKG image of this commit has.
+_PINNED_VLLM = subprocess.run(
+    [
+        sys.executable,
+        str(_REPO_ROOT / ".buildkite" / "scripts" / "bootstrap.py"),
+        "vllm-pin",
+    ],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout.strip()
+
+
 class TestSetupDockerEnv(unittest.TestCase):
     """Verify non-canary reuse and single-leg canary overrides."""
 
@@ -124,15 +145,28 @@ class TestSetupDockerEnv(unittest.TestCase):
         meta_leg: str = "",
         manifest_rc: int = 1,
         extra_env: dict[str, str] | None = None,
+        base_digest: str = "",
+        base_revision: str = "deadbeef",
+        vllm_commit: str = "vllmsha123",
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
             _write_stub(
-                bin_dir, "buildkite-agent", _AGENT_BODY.format(meta_leg=meta_leg)
+                bin_dir,
+                "buildkite-agent",
+                _AGENT_BODY.format(meta_leg=meta_leg, vllm_commit=vllm_commit),
             )
-            _write_stub(bin_dir, "docker", _DOCKER_BODY.format(manifest_rc=manifest_rc))
+            _write_stub(
+                bin_dir,
+                "docker",
+                _DOCKER_BODY.format(
+                    manifest_rc=manifest_rc,
+                    base_digest=base_digest,
+                    base_revision=base_revision,
+                ),
+            )
             _write_stub(bin_dir, "curl", _CURL_BODY)
 
             log_path = tmp_path / "calls.jsonl"
@@ -379,6 +413,166 @@ class TestSetupDockerEnv(unittest.TestCase):
                 )
                 self.assertEqual(_docker_calls(calls, "build"), [])
                 self.assertEqual(_meta_sets(calls), [])
+
+    def test_base_image_override_layers_the_wheel_over_the_lkg_image(self) -> None:
+        lkg_repo = (
+            "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/"
+            "vllm-torchtpu/vllm-torchtpu-dev"
+        )
+        digest = "sha256:" + "ab12" * 16
+        delta = f"{_IMAGE_REPO}:base-ab12ab12ab12-torch-tpu_0.2.0.dev20261122_abc"
+        for label, override, pinned in (
+            ("tag", f"{lkg_repo}:lkg", f"{lkg_repo}@{digest}"),
+            ("digest", f"{lkg_repo}@{digest}", f"{lkg_repo}@{digest}"),
+            # A registry port is not a tag.
+            ("port_no_tag", "localhost:5000/img", f"localhost:5000/img@{digest}"),
+            ("port_and_tag", "localhost:5000/img:lkg", f"localhost:5000/img@{digest}"),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self._run(
+                    meta_leg="torch-tpu",
+                    manifest_rc=0,
+                    extra_env={"BASE_IMAGE_OVERRIDE": override},
+                    base_digest=digest,
+                    vllm_commit=_PINNED_VLLM,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                # Even a digest reference is resolved, so a missing one fails;
+                # the commit label is then read from the pinned digest, never
+                # the mutable tag.
+                self.assertEqual(
+                    [c[:4] for c in _docker_calls(calls, "buildx")],
+                    [
+                        ["buildx", "imagetools", "inspect", override],
+                        ["buildx", "imagetools", "inspect", pinned],
+                    ],
+                )
+                # The per-commit base is neither pulled nor built.
+                self.assertEqual(_docker_calls(calls, "pull"), [])
+                [build] = _docker_calls(calls, "build")
+                self.assertIn(f"BASE_IMAGE={pinned}", build)
+                self.assertEqual(
+                    [args[1] for args in _docker_calls(calls, "push")], [delta]
+                )
+                self.assertEqual(
+                    _meta_sets(calls),
+                    [
+                        ("CI_IMAGE_TAG", delta),
+                        ("TORCH_TPU_VERSION", "0.2.0.dev20261122+abc"),
+                    ],
+                )
+                notes = [
+                    c["args"][-1]
+                    for c in calls
+                    if c["cmd"] == "buildkite-agent"
+                    and c["args"][:1] == ["annotate"]
+                    and "canary-base-image" in c["args"]
+                ]
+                self.assertEqual(len(notes), 1)
+                self.assertIn(pinned, notes[0])
+
+    def test_base_image_override_fails_fast(self) -> None:
+        for label, target, meta_leg, digest, err_substr in (
+            ("no_leg", "dev", "", "sha256:" + "0" * 64, "not a torch-tpu or tpu-sync"),
+            ("missing_image", "dev", "tpu-sync", "", "Could not resolve"),
+            ("bad_digest", "dev", "tpu-sync", "latest", "not a sha256 digest"),
+            ("with_ci_image", "dev", "tpu-sync", "sha256:" + "0" * 64, "not both"),
+            # A misconfigured -prod or -omni build stops too, rather than
+            # ignoring the override and building in full.
+            ("prod_no_leg", "prod", "", "sha256:" + "0" * 64, "not a torch-tpu"),
+            (
+                "prod_with_ci_image",
+                "prod",
+                "tpu-sync",
+                "sha256:" + "0" * 64,
+                "not both",
+            ),
+            ("omni_no_leg", "omni", "", "sha256:" + "0" * 64, "not a torch-tpu"),
+        ):
+            with self.subTest(case=label):
+                extra_env = {"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"}
+                if label.endswith("with_ci_image"):
+                    extra_env["CI_IMAGE"] = "example.com/ci:tag"
+                proc, calls = self._run(
+                    target=target,
+                    meta_leg=meta_leg,
+                    manifest_rc=0,
+                    extra_env=extra_env,
+                    base_digest=digest,
+                    vllm_commit=_PINNED_VLLM,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(err_substr, proc.stderr)
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_docker_calls(calls, "push"), [])
+
+    def test_base_image_override_needs_the_images_commit(self) -> None:
+        # The build has to be of the commit the base image was built from, so
+        # its pipeline files and the image's code agree.
+        for revision, why in (
+            ("0ldc0mmit", "was built from commit '0ldc0mmit'"),
+            ("", "<no org.opencontainers.image.revision label>"),
+        ):
+            with self.subTest(revision=revision):
+                proc, calls = self._run(
+                    meta_leg="torch-tpu",
+                    manifest_rc=0,
+                    extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+                    base_digest="sha256:" + "0" * 64,
+                    base_revision=revision,
+                    vllm_commit=_PINNED_VLLM,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(why, proc.stderr)
+                self.assertIn("Run the canary at the image's commit", proc.stderr)
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_docker_calls(calls, "push"), [])
+
+    def test_base_image_override_needs_the_pinned_vllm(self) -> None:
+        # The image has this commit's pinned vLLM; a build asking for another
+        # (VLLM_COMMIT_HASH_OVERRIDE) would credit the pinned one's results to
+        # it. Every target stops, so a NIGHTLY=1 -prod build doesn't run in full.
+        for target in ("dev", "prod", "omni"):
+            with self.subTest(target=target):
+                proc, calls = self._run(
+                    target=target,
+                    meta_leg="torch-tpu",
+                    manifest_rc=0,
+                    extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+                    base_digest="sha256:" + "0" * 64,
+                    vllm_commit="0123456789abcdef0123456789abcdef01234567",
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(f"has the pinned vLLM {_PINNED_VLLM}", proc.stderr)
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_docker_calls(calls, "push"), [])
+
+    def test_base_image_override_keeps_prod_and_omni_per_commit(self) -> None:
+        # A canary's -prod (NIGHTLY=1) and -omni builds ignore the override and
+        # layer over this commit's own image.
+        for target in ("prod", "omni"):
+            with self.subTest(target=target):
+                base = f"{_IMAGE_REPO}:deadbeef-{_PINNED_VLLM}-{target}"
+                delta = f"{base}-torch-tpu_0.2.0.dev20261122_abc"
+                proc, calls = self._run(
+                    target=target,
+                    meta_leg="torch-tpu",
+                    manifest_rc=0,
+                    extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+                    base_digest="sha256:" + "0" * 64,
+                    vllm_commit=_PINNED_VLLM,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(_docker_calls(calls, "buildx"), [])
+                [build] = _docker_calls(calls, "build")
+                self.assertIn(f"BASE_IMAGE={base}", build)
+                self.assertEqual(
+                    _meta_sets(calls),
+                    [
+                        (f"CI_IMAGE_TAG-{target}", delta),
+                        ("TORCH_TPU_VERSION", "0.2.0.dev20261122+abc"),
+                    ],
+                )
 
 
 if __name__ == "__main__":
