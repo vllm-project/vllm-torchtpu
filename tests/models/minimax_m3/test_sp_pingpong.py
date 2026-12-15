@@ -571,13 +571,55 @@ def _e4m3_rs(tp):
     return reduce_scatter
 
 
-@pytest.mark.skip(
-    reason="the G1 e4m3-payload qar_reduce_scatter kernel is not in this tree "
-    "(f8db328997: envs.SP_QRS_PAYLOADS_IMPLEMENTED == (), SP_QRS fails closed); "
-    "test_pingpong_g1_emulated covers the per-microbatch routing"
-)
-def test_pingpong_g1_kernel():
-    pass
+def _ring_e4m3_rs(tp):
+    """A G1 reduce-scatter with the qar_reduce_scatter e4m3 payload's wire
+    numerics (its `quantize_e4m3` / `dequantize`: e4m3 values, one bf16
+    scale per QROWS rows and lane): each destination's chunk accumulated
+    along a ring of the other ranks in f32, requantized at every hop, then
+    its own chunk added. Logged as "qrs"."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.kernels.collectives import qar_reduce_scatter as qrs
+
+    def hop(acc):
+        rows = acc.shape[0]
+        pad = -rows % qrs.QROWS
+        a = jnp.asarray(np.pad(acc.numpy(), ((0, pad), (0, 0))))
+        q, sc = qrs.quantize_e4m3(a)
+        return torch.from_numpy(np.asarray(qrs.dequantize(q, sc)))[:rows]
+
+    def reduce_scatter(ranks, x):
+        assert list(ranks) == list(range(tp.n)) and x.dim() == 2
+        if tp.rank == 0:
+            tp.calls.append("qrs")
+        parts = tp._exchange(list(x.float().chunk(tp.n, 0)))
+        me = tp.rank
+        acc = parts[(me + 1) % tp.n][me]
+        for step in range(2, tp.n):
+            acc = hop(acc) + parts[(me + step) % tp.n][me]
+        return (hop(acc) + parts[me][me]).to(x.dtype)
+
+    return reduce_scatter
+
+
+def test_pingpong_g1_kernel(tp, monkeypatch):
+    """SP_QRS on with the real e4m3 payload (SP_QRS_PAYLOADS_IMPLEMENTED):
+    every per-microbatch reduce-scatter goes through the armed op, and two
+    microbatches stay within the e4m3 bound (0.05 rel) of one, with the
+    kernel's wire quantization and per-hop requantization."""
+    assert "e4m3" in envs.SP_QRS_PAYLOADS_IMPLEMENTED
+    monkeypatch.setattr(pallas_all_reduce, "reduce_scatter", _ring_e4m3_rs(tp))
+    reqs = _CASES["several"][0]
+    cfg = dict(_TARGET, TPU_MINIMAX_M3_SP_QRS=True)
+    want, _ = _run(tp, monkeypatch, reqs, **cfg)
+    assert tp.calls.count("qrs") == 4 and "rs" not in tp.calls
+    outs, _ = _run(tp, monkeypatch, reqs, **_on(**cfg))
+    assert tp.calls.count("qrs") == 8 and "rs" not in tp.calls
+    for got, ref in zip(outs, want):
+        assert base._rel(got[0], ref[0]) < 0.05, base._rel(got[0], ref[0])
+        for a, b in zip(got[1], ref[1]):
+            assert base._rel(a, b) < 0.05
 
 
 def test_pingpong_g1_emulated(tp, monkeypatch):
