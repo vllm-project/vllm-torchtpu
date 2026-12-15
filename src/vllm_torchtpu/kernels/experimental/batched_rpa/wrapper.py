@@ -13,6 +13,8 @@
 # limitations under the License.
 """Wrapper for RPA kernel to match expected interface."""
 
+import dataclasses
+import math
 from typing import cast
 
 import jax
@@ -223,17 +225,17 @@ def _is_sfs(tpu_info) -> bool:
     )
 
 
-def calculate_block_sizes(
+def vmem_usage_bytes(
     model_cfgs: configs.ModelConfigs,
     serve_cfgs: configs.ServingConfigs,
-    vmem_limit_bytes: int,
-    decode_query_size: int = 1,
-) -> tuple[configs.BlockSizes, configs.BlockSizes]:
-    """Calculate optimal block size for decode and prefill."""
+    batch_size: int,
+    bq_sz: int,
+    bkv_sz: int,
+) -> int:
+    """VMEM the kernel uses at these block sizes, by this module's estimate."""
 
     tpu_info = pltpu.get_tpu_info()
     num_lanes = tpu_info.num_lanes
-    mxu_column_size = tpu_info.mxu_column_size
 
     # Calculate aligned model dimensions.
     aligned_head_dim = utils.align_to(model_cfgs.head_dim, num_lanes)
@@ -269,93 +271,134 @@ def calculate_block_sizes(
     else:
         aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
 
+    # Step 1: Calculate buffer sizes.
+
+    # Calculate size bq & bkv arrays for a single buffer.
+    bq_array_size = bq_sz * aligned_num_q_heads * aligned_head_dim
+    vmem_bkv_sz = bkv_sz
+    if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        # Allocate extra buffer to perform lane stitching. Must match
+        # RpaConfigs.kv_vmem_lanes.
+        vmem_bkv_sz += 2 * num_lanes
+    bkv_array_size = vmem_bkv_sz * aligned_num_kv_heads_x2 * aligned_kv_head_dim_val
+
+    # Get output buffer size as well - which has same size as query size.
+    bo_array_size = bq_array_size
+
+    # Convert to bytes.
+    bq_bytes = bq_array_size * q_bytes
+    bkv_bytes = bkv_array_size * kv_bytes
+    bo_bytes = bo_array_size * out_bytes
+
+    # Account for multiple buffers. These counts are fixed by the pipeline; see
+    # `configs.NUM_INPUT_SLOTS` / `configs.NUM_OUTPUT_SLOTS`.
+    bq_bytes *= configs.NUM_INPUT_SLOTS
+    bkv_bytes *= configs.NUM_INPUT_SLOTS
+    bo_bytes *= configs.NUM_OUTPUT_SLOTS
+
+    # Sum up all buffer memory usage (scales are co-located inside bkv_bytes).
+    buffer_bytes = bq_bytes + bkv_bytes + bo_bytes
+
+    if serve_cfgs.return_lse:
+        lse_array_size = bq_sz * aligned_num_q_heads * num_lanes
+        lse_bytes = lse_array_size * out_bytes * 2
+        buffer_bytes += lse_bytes
+
+    # Step 2: Calculate worst case memory usage during computation.
+
+    # Calculate the size of loaded bq and bkv size.
+    loaded_bq_size = bq_sz * model_cfgs.num_q_heads * aligned_head_dim
+    loaded_bkv_size = bkv_sz * model_cfgs.num_kv_heads * aligned_head_dim
+
+    # Calculate peak memory requirement of otuput - which is attention weight.
+    qk_size = bq_sz * bkv_sz * model_cfgs.num_q_heads
+
+    # Convert to bytes.
+    loaded_bq_bytes = loaded_bq_size * q_bytes
+    compute_kv_bytes = kv_bytes
+    loaded_bkv_bytes = loaded_bkv_size * compute_kv_bytes
+    qk_bytes = qk_size * out_bytes
+
+    # Calculate VMEM contribution of active unpacked scale arrays during
+    # compute. Note: since flash_attention consumes quantized k/v directly
+    # along with our active k_scale and v_scale tensors (no upfront dequantized
+    # intermediate copy), we only need to account for unpacked k_scale + v_scale
+    # during compute.
+    loaded_scale_bytes = 0
+    if serve_cfgs.per_token_scale:
+        assert serve_cfgs.per_token_scale_dtype is not None
+        scale_bits = jax.dtypes.itemsize_bits(serve_cfgs.per_token_scale_dtype)
+        scale_bytes = scale_bits // 8
+        # Active k_scale and v_scale each have shape (num_kv_heads, bkv_sz)
+        loaded_scale_bytes = 2 * bkv_sz * model_cfgs.num_kv_heads * scale_bytes
+
+    # Sum up all compute memory usage.
+    compute_bytes = loaded_bq_bytes + loaded_bkv_bytes + qk_bytes + loaded_scale_bytes
+
+    # Step 3: Sum up all memory usage.
+    total_bytes = buffer_bytes + compute_bytes
+
+    # Account for batch size.
+    total_bytes *= batch_size
+
+    # Online-softmax scratch (m, l, and the output accumulator)
+    lm_array_size = model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
+    acc_array_size = model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
+    # m and l scratches share the same shape.
+    scratch_bytes = (2 * lm_array_size + acc_array_size) * out_bytes
+    total_bytes += scratch_bytes
+
+    return total_bytes
+
+
+# Share of the VMEM limit the block-size search lets the estimate fill.
+_BLOCK_VMEM_BUDGET_FRACTION = 0.8
+# Headroom over the VMEM estimate for Mosaic's own scratch when the estimate is small.
+_SCOPED_VMEM_RESERVE_BYTES = 8 << 20
+
+
+def decode_vmem_limit_bytes(cfgs: configs.RpaConfigs) -> int:
+    """Scoped VMEM a DECODE call asks the compiler for at its block sizes.
+
+    The block estimate plus the m, l and acc scratch at their allocated
+    shapes, raised so the estimate's share stays within
+    _BLOCK_VMEM_BUDGET_FRACTION (the budget find_best_block_sizes sizes blocks
+    against) and by at least _SCOPED_VMEM_RESERVE_BYTES, capped at
+    cfgs.vmem_limit_bytes. XLA keeps no buffer in VMEM across a call that takes
+    all of it, so the rest is left for the program's operands and prefetches.
+    """
+    block = cfgs.block
+    usage = int(
+        vmem_usage_bytes(
+            cfgs.model, cfgs.serve, block.batch_size, block.bq_sz, block.bkv_sz
+        )
+    )
+    scratch_elems = 2 * math.prod(cfgs.lm_scratch_shape) + math.prod(
+        cfgs.acc_scratch_shape
+    )
+    need = usage + scratch_elems * jnp.dtype(cfgs.serve.dtype_out).itemsize
+    return min(
+        cfgs.vmem_limit_bytes,
+        max(
+            int(need / _BLOCK_VMEM_BUDGET_FRACTION),
+            need + _SCOPED_VMEM_RESERVE_BYTES,
+        ),
+    )
+
+
+def calculate_block_sizes(
+    model_cfgs: configs.ModelConfigs,
+    serve_cfgs: configs.ServingConfigs,
+    vmem_limit_bytes: int,
+    decode_query_size: int = 1,
+) -> tuple[configs.BlockSizes, configs.BlockSizes]:
+    """Calculate optimal block size for decode and prefill."""
+
+    tpu_info = pltpu.get_tpu_info()
+    mxu_column_size = tpu_info.mxu_column_size
+
     def calculate_vmem_usage(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
-        """Given tile size, calculate VMEM usage of the kernel."""
-
-        # Step 1: Calculate buffer sizes.
-
-        # Calculate size bq & bkv arrays for a single buffer.
-        bq_array_size = bq_sz * aligned_num_q_heads * aligned_head_dim
-        vmem_bkv_sz = bkv_sz
-        if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-            # Allocate extra buffer to perform lane stitching. Must match
-            # RpaConfigs.kv_vmem_lanes.
-            vmem_bkv_sz += 2 * num_lanes
-        bkv_array_size = vmem_bkv_sz * aligned_num_kv_heads_x2 * aligned_kv_head_dim_val
-
-        # Get output buffer size as well - which has same size as query size.
-        bo_array_size = bq_array_size
-
-        # Convert to bytes.
-        bq_bytes = bq_array_size * q_bytes
-        bkv_bytes = bkv_array_size * kv_bytes
-        bo_bytes = bo_array_size * out_bytes
-
-        # Account for multiple buffers. These counts are fixed by the pipeline; see
-        # `configs.NUM_INPUT_SLOTS` / `configs.NUM_OUTPUT_SLOTS`.
-        bq_bytes *= configs.NUM_INPUT_SLOTS
-        bkv_bytes *= configs.NUM_INPUT_SLOTS
-        bo_bytes *= configs.NUM_OUTPUT_SLOTS
-
-        # Sum up all buffer memory usage (scales are co-located inside bkv_bytes).
-        buffer_bytes = bq_bytes + bkv_bytes + bo_bytes
-
-        if serve_cfgs.return_lse:
-            lse_array_size = bq_sz * aligned_num_q_heads * num_lanes
-            lse_bytes = lse_array_size * out_bytes * 2
-            buffer_bytes += lse_bytes
-
-        # Step 2: Calculate worst case memory usage during computation.
-
-        # Calculate the size of loaded bq and bkv size.
-        loaded_bq_size = bq_sz * model_cfgs.num_q_heads * aligned_head_dim
-        loaded_bkv_size = bkv_sz * model_cfgs.num_kv_heads * aligned_head_dim
-
-        # Calculate peak memory requirement of otuput - which is attention weight.
-        qk_size = bq_sz * bkv_sz * model_cfgs.num_q_heads
-
-        # Convert to bytes.
-        loaded_bq_bytes = loaded_bq_size * q_bytes
-        compute_kv_bytes = kv_bytes
-        loaded_bkv_bytes = loaded_bkv_size * compute_kv_bytes
-        qk_bytes = qk_size * out_bytes
-
-        # Calculate VMEM contribution of active unpacked scale arrays during
-        # compute. Note: since flash_attention consumes quantized k/v directly
-        # along with our active k_scale and v_scale tensors (no upfront dequantized
-        # intermediate copy), we only need to account for unpacked k_scale + v_scale
-        # during compute.
-        loaded_scale_bytes = 0
-        if serve_cfgs.per_token_scale:
-            assert serve_cfgs.per_token_scale_dtype is not None
-            scale_bits = jax.dtypes.itemsize_bits(serve_cfgs.per_token_scale_dtype)
-            scale_bytes = scale_bits // 8
-            # Active k_scale and v_scale each have shape (num_kv_heads, bkv_sz)
-            loaded_scale_bytes = 2 * bkv_sz * model_cfgs.num_kv_heads * scale_bytes
-
-        # Sum up all compute memory usage.
-        compute_bytes = (
-            loaded_bq_bytes + loaded_bkv_bytes + qk_bytes + loaded_scale_bytes
-        )
-
-        # Step 3: Sum up all memory usage.
-        total_bytes = buffer_bytes + compute_bytes
-
-        # Account for batch size.
-        total_bytes *= batch_size
-
-        # Online-softmax scratch (m, l, and the output accumulator)
-        lm_array_size = (
-            model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
-        )
-        acc_array_size = (
-            model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
-        )
-        # m and l scratches share the same shape.
-        scratch_bytes = (2 * lm_array_size + acc_array_size) * out_bytes
-        total_bytes += scratch_bytes
-
-        return total_bytes
+        return vmem_usage_bytes(model_cfgs, serve_cfgs, batch_size, bq_sz, bkv_sz)
 
     def calculate_compute_buffer_time(
         batch_size: int, bq_c_sz: int, bkv_sz: int
@@ -378,7 +421,7 @@ def calculate_block_sizes(
 
         # Even if we loose some potential performance, we want to avoid OOM at all
         # costs. Therefore, we conservatively only use 80% of the VMEM budget.
-        capped_vmem_limit_bytes = vmem_limit_bytes * 0.8
+        capped_vmem_limit_bytes = vmem_limit_bytes * _BLOCK_VMEM_BUDGET_FRACTION
 
         # To maximize MXU, we want bkv_sz to be at least MXU size, and always a
         # multiple of page_size so k_idx * bkv_sz aligns with k_idx * bkv_p.
@@ -860,6 +903,10 @@ def ragged_paged_attention(
             vmem_limit_bytes=vmem_limit_bytes,
             mode=mode,
         )
+        if mode == configs.RpaCase.DECODE:
+            cfgs = dataclasses.replace(
+                cfgs, vmem_limit_bytes=decode_vmem_limit_bytes(cfgs)
+            )
         cfgs.validate_inputs(
             q=queries,
             k=keys,

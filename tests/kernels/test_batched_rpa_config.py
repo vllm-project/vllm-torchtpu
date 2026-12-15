@@ -14,6 +14,7 @@
 """Tests for batched RPA config and block size calculations across TPU generations."""
 
 import dataclasses
+import math
 from unittest.mock import MagicMock, patch
 
 import jax.numpy as jnp
@@ -246,3 +247,62 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads,head_dim,kv_layout,dtype_kv",
+    [
+        (4, 1, 256, configs.KVLayout.SEQ_ALONG_LANE, jnp.float8_e4m3fn),
+        (64, 8, 128, configs.KVLayout.HEAD_ALONG_SUBLANE, jnp.bfloat16),
+    ],
+)
+def test_decode_vmem_limit_covers_blocks_and_scratch(
+    num_q_heads, num_kv_heads, head_dim, kv_layout, dtype_kv
+):
+    """A DECODE call's compiler limit covers the block estimate plus the m, l
+    and acc scratch at their allocated shapes, with the reserve, and never
+    exceeds the limit the blocks were sized against."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        mask_value=-1e9,
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=16,
+        page_size=128,
+        total_q_tokens=16,
+        num_page_indices=16 * 14,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=dtype_kv,
+        dtype_out=jnp.bfloat16,
+        kv_layout=kv_layout,
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        decode_blocks, _ = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit
+        )
+        cfgs = configs.RpaConfigs(
+            block=decode_blocks,
+            model=model_cfg,
+            serve=serve_cfg,
+            mode=configs.RpaCase.DECODE,
+            vmem_limit_bytes=vmem_limit,
+        )
+        usage = wrapper.vmem_usage_bytes(
+            model_cfg,
+            serve_cfg,
+            decode_blocks.batch_size,
+            decode_blocks.bq_sz,
+            decode_blocks.bkv_sz,
+        )
+        scratch = (
+            2 * math.prod(cfgs.lm_scratch_shape) + math.prod(cfgs.acc_scratch_shape)
+        ) * jnp.dtype(serve_cfg.dtype_out).itemsize
+        limit = wrapper.decode_vmem_limit_bytes(cfgs)
+    assert limit >= usage + scratch + wrapper._SCOPED_VMEM_RESERVE_BYTES
+    assert limit < vmem_limit  # 14-page sequences leave VMEM to the program
