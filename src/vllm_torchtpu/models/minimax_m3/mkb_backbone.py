@@ -499,9 +499,10 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     if not _on(env, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1 (the q/k table)")
     if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK"):
-        offload = env.get("KV_OFFLOADING", "none").strip().lower() not in ("", "none") or (
-            args is not None and re.search(r"kv[-_]transfer[-_]config|OffloadingConnector", args))
-        if offload:
+        # recipes spell it KV_OFFLOADING=<kind> or KV_OFFLOAD=true
+        offload = env.get("KV_OFFLOADING", "none").strip().lower() not in ("", "none") or _on(env, "KV_OFFLOAD") or (
+            args is not None and re.search(r"kv[-_]transfer[-_]config|OffloadingConnector|KV_OFFLOAD=true", args))
+        if offload and not _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD"):
             out.append("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK refuses KV offloading (KV_OFFLOADING != none / a KV "
                        "transfer connector) until a Raiden save / restore TPU bitwise smoke of the per-row stack "
                        "registration exists")
@@ -587,7 +588,7 @@ def arm(model: Any, vllm_config: Any = None) -> int:
 
             vllm_config = get_current_vllm_config_or_none()
         ktc = getattr(vllm_config, "kv_transfer_config", None)
-        if ktc is not None and getattr(ktc, "kv_connector", None):
+        if ktc is not None and getattr(ktc, "kv_connector", None) and not envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD:
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: refuses the KV connector {ktc.kv_connector} "
                                "until a Raiden save / restore TPU bitwise smoke of the per-row stack registration")
     inner = next((m for m in model.modules() if isinstance(m, MiniMaxM3Model)), None)

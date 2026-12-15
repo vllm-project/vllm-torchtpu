@@ -474,6 +474,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
     TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: str = "all"
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
@@ -3454,6 +3455,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Step D: the MiniMax-M3 KV caches are layer-major stacks (kv / index [L, ...] row = decoder layer, scale
     # [L / share, ...]); the MSA ops and the MKB calls index them by layer (no per-layer cache operands).
+    # With TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: allow KV offloading (the Raiden per-row registration of the
+    # layer-major stacks, 3997c660e3) instead of refusing it; for the TPU save / restore smoke of that registration.
+    "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD", default=False
+    ),
     "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK", default=False
     ),

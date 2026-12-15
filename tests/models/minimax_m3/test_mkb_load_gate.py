@@ -225,3 +225,7 @@ def test_env_gate_kv_stack_refuses_offloading():
     assert env_gate.check(_C4_DESC, ok) == []
     bad = env_gate.check(_C4_DESC, ok + ("KV_OFFLOADING=raiden",))
     assert any("refuses KV offloading" in b for b in bad), bad
+    bad = env_gate.check(_C4_DESC, ok + ("KV_OFFLOAD=true",))  # the recipes' spelling
+    assert any("refuses KV offloading" in b for b in bad), bad
+    smoke = ok + ("KV_OFFLOAD=true", "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD=1")
+    assert not any("refuses KV offloading" in b for b in env_gate.check(_C4_DESC, smoke))
