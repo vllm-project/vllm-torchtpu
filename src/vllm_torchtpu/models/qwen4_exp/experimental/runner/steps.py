@@ -61,6 +61,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling impor
     VocabShardLogits,
     candidate_width,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
+    Eagle3Proposer as FolderEagle3Proposer,
+)
 from vllm_torchtpu.runner import (
     greedy_top_tokens,
     token_id_logprobs,
@@ -1105,6 +1108,18 @@ class RunnerSteps(ModelHooks):
             head.org_vocab_size, synthetic
         )(*ro_args, *logits_args, *(seed_args or (None,) * 7)[1:], *args)
 
+    def _folder_async_drafter(self) -> FolderEagle3Proposer | None:
+        """The async drafter when it is this folder's EAGLE/MTP proposer, the
+        only one with a seed the verify program can fold
+        (`verify_seed_args`, `async_seed_warm_args`, `stash_verify_seed`);
+        None for core's proposers. The folder proposer becomes the
+        registered drafter with #3218 (on #3380); until then this is None and
+        the drafter runs its own seed."""
+        if not self.runner._is_async_drafter:
+            return None
+        drafter = self.runner._async_drafter
+        return drafter if isinstance(drafter, FolderEagle3Proposer) else None
+
     def _candidate_seed_args(
         self, md: "SpecDecodeMetadata", scheduler_output: "SchedulerOutput"
     ) -> tuple | None:
@@ -1118,10 +1133,8 @@ class RunnerSteps(ModelHooks):
         chunk = self._verify_seed_chunk
         if not plan.value("VLLM_TPU_CANDIDATE_VERIFY_SEED") or chunk is None:
             return None
-        if not self.runner._is_async_drafter:
-            return None
-        drafter = self.runner._async_drafter
-        if not hasattr(drafter, "verify_seed_args"):
+        drafter = self._folder_async_drafter()
+        if drafter is None:
             return None
         return drafter.verify_seed_args(
             chunk,
@@ -1251,6 +1264,7 @@ class RunnerSteps(ModelHooks):
             self._fused_row_offsets = rest.pop(0)
             self._fused_read_offsets_applied = True
         if seed_args is not None:
+            # seed_args come from the folder proposer (_candidate_seed_args).
             self.runner._async_drafter.stash_verify_seed(
                 self._verify_seed_chunk, out, tuple(rest)
             )
@@ -1337,15 +1351,15 @@ class RunnerSteps(ModelHooks):
         # The folded async seed rides on the folded projection only, at the
         # seed keys a verify chunk of this bucket reaches.
         seeds: list = [None]
+        drafter = self._folder_async_drafter()
         if (
             plan.value("VLLM_TPU_CANDIDATE_VERIFY_SEED")
             and plan.value("VLLM_TPU_CANDIDATE_VERIFY_LOGITS")
-            and self.runner._is_async_drafter
-            and hasattr(self.runner._async_drafter, "async_seed_warm_args")
+            and drafter is not None
         ):
             seeds += [
                 (warm_md.draft_lengths, *args[1:])
-                for args in self.runner._async_drafter.async_seed_warm_args(
+                for args in drafter.async_seed_warm_args(
                     num_tokens, bonus_logits_indices.shape[0]
                 )
             ]

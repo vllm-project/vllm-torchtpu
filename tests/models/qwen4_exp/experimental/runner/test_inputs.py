@@ -174,8 +174,8 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, 
 
     from vllm_torchtpu.models.qwen4_exp.experimental import inputs
 
-    # This fixture supplies native owners; pooled dummy ownership is covered
-    # by test_qwen4_exp_pool with the real pooled-cache adapter.
+    # This fixture supplies native owners; the pooled scratch sizing is
+    # covered by test_pooled_dummy_run_sizes_the_scratch_pool_for_the_prefix.
     monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
     captured = {}
     logits = Mock(return_value=torch.zeros((8, 1)))
@@ -486,3 +486,207 @@ def test_fused_prepare_inputs_matches_eager(
         if spec:
             for got, ref in zip(a_fused._recent[1], a_eager._recent[1]):
                 assert torch.equal(got, ref), step
+
+
+def _bare_adapter(monkeypatch, *, pooled, spec=0, **runner_attrs):
+    """A Qwen4ExpAdapter on a stub runner; `pooled` set after construction."""
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+    runner = NS(
+        device="cpu",
+        model_config=NS(hf_text_config=q4exp_text_config()),
+        cache_config=NS(block_size=128),
+        vllm_config=NS(
+            speculative_config=NS(num_speculative_tokens=spec) if spec else None
+        ),
+        **runner_attrs,
+    )
+    adapter = Qwen4ExpAdapter(runner)
+    adapter.pooled = pooled
+    return adapter
+
+
+def test_kv_cache_memory_budget_is_the_pool_budget_only_under_hbm_sizing(
+    monkeypatch,
+):
+    native = _bare_adapter(monkeypatch, pooled=False)
+    native.cache = NS(hbm_sizing=True, memory_budget=lambda: 123)
+    assert native.kv_cache_memory_budget() is None
+    pooled = _bare_adapter(monkeypatch, pooled=True)
+    assert pooled.kv_cache_memory_budget() is None  # before bind_model
+    pooled.cache = NS(hbm_sizing=False, memory_budget=lambda: 123)
+    assert pooled.kv_cache_memory_budget() is None
+    pooled.cache = NS(hbm_sizing=True, memory_budget=lambda: 123)
+    assert pooled.kv_cache_memory_budget() == 123
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("padding_mask", [False, True])
+def test_bind_model_builds_the_cache_and_arms_the_fused_decode(
+    monkeypatch, _plan_off, pooled, padding_mask
+):
+    from vllm_torchtpu.models.qwen4_exp.experimental import (
+        inputs,
+        moe_decode,
+        pooled_cache,
+    )
+
+    _plan_off["FUSED_MOE_DECODE_KERNEL_PADDING_MASK"] = padding_mask
+    built, armed = [], []
+    monkeypatch.setattr(
+        inputs, "Qwen4ExpCache", lambda r, m: built.append(("native", r, m)) or "N"
+    )
+    monkeypatch.setattr(
+        pooled_cache,
+        "Qwen4ExpPooledCache",
+        lambda r, m: built.append(("pooled", r, m)) or "P",
+    )
+    monkeypatch.setattr(
+        moe_decode, "arm_model", lambda m, what, **kw: armed.append((m, what, kw))
+    )
+    adapter = _bare_adapter(monkeypatch, pooled=pooled)
+    model = object()
+    adapter.bind_model(model)
+    kind = "pooled" if pooled else "native"
+    assert built == [(kind, adapter.runner, model)]
+    assert adapter.cache == ("P" if pooled else "N")
+    assert armed == [(model, "target model", {"padding_mask": padding_mask})]
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_bind_draft_names_the_mtp_qsa_groups_and_arms_the_draft(monkeypatch, pooled):
+    from vllm_torchtpu.models.qwen4_exp.experimental import inputs, moe_decode
+
+    armed, bound = [], []
+    monkeypatch.setattr(
+        moe_decode, "arm_model", lambda m, what, **kw: armed.append((m, what))
+    )
+    monkeypatch.setattr(
+        inputs, "mtp_layer_prefixes", lambda cfg: ["model.mtp.0", "model.mtp.1"]
+    )
+    adapter = _bare_adapter(monkeypatch, pooled=pooled)
+    adapter.cache = NS(
+        layout=NS(compressed_owner=lambda a: ("model.layers.3.self_attn", 7)),
+        bind_draft=lambda: bound.append(True),
+    )
+    draft = torch.nn.Linear(2, 2)
+    names = {"model.mtp.0.self_attn"}
+    adapter.bind_draft(NS(_draft_attn_layer_names=names, draft_model=draft))
+    # Only the MTP layer the proposer found gets its QSA groups; packed pools
+    # name the compressed keys' owner group.
+    owner = (
+        "model.layers.3.self_attn" if pooled else "model.mtp.0.self_attn.compressed_k"
+    )
+    assert names == {
+        "model.mtp.0.self_attn",
+        "model.mtp.0.self_attn.raw_ring",
+        owner,
+    }
+    assert bound == ([True] if pooled else [])
+    assert armed == [(draft, "draft model")]
+    # A drafter without attention names or a module draft is left alone.
+    armed.clear()
+    adapter.bind_draft(NS(draft_model=None))
+    assert armed == []
+
+
+@pytest.mark.parametrize("window", [False, True])
+@pytest.mark.parametrize("spec", [0, 3])
+def test_precompile_fused_inputs_sweeps_rows_and_token_buckets(
+    monkeypatch, _plan_off, window, spec
+):
+    from vllm_torchtpu.models.qwen4_exp.experimental import inputs
+
+    _plan_off["VLLM_TPU_QWEN4_FUSED_PREP"] = False
+    monkeypatch.setattr(inputs, "_ngram_window", lambda: window)
+    monkeypatch.setattr(inputs, "synchronize_tensors", lambda out: None)
+    adapter = _bare_adapter(
+        monkeypatch,
+        pooled=False,
+        spec=spec,
+        max_num_reqs=4,
+        input_batch=NS(token_ids_cpu_tensor=torch.zeros((6, 64), dtype=torch.int32)),
+    )
+    calls = []
+
+    def fused(starts, seq_lens, slots, store, scalars, prev, cur, ids, **kw):
+        assert torch.is_grad_enabled() is False
+        calls.append(
+            (
+                starts.shape[0] - 1,
+                ids.shape[0],
+                tuple(store.shape),
+                scalars.tolist()[:2],
+                tuple(scalars.shape),
+                prev is None,
+                kw["window"],
+                kw["spec_window"],
+            )
+        )
+        return (ids,) * 4
+
+    adapter._fused = fused
+    adapter.precompile_fused_inputs([8, 16], [0, 2, 2, 1])
+    assert calls == []  # VLLM_TPU_QWEN4_FUSED_PREP off: nothing compiles
+    _plan_off["VLLM_TPU_QWEN4_FUSED_PREP"] = True
+    adapter.precompile_fused_inputs([8, 16], [0, 2, 2, 1])
+    ngram = adapter.config.ngram_size
+    want = []
+    for rows in (1, 2):
+        store = (rows, max(spec, 0) + ngram) if window else (6, 64)
+        scalars = (2 + (rows if spec else 0),)
+        for n in (8, 16):
+            want.append(
+                (
+                    rows,
+                    n,
+                    store,
+                    [0, 0],
+                    scalars,
+                    not spec,
+                    window,
+                    spec + 1 if spec else 0,
+                )
+            )
+    assert calls == want
+
+
+@pytest.mark.parametrize("prefix", [None, 300])
+def test_pooled_dummy_run_sizes_the_scratch_pool_for_the_prefix(monkeypatch, prefix):
+    allocated, dummy_pages, forwards = [], [], []
+    adapter = _bare_adapter(
+        monkeypatch,
+        pooled=True,
+        scheduler_config=NS(max_num_seqs=2),
+        input_batch=NS(
+            num_reqs=0, token_ids_cpu_tensor=torch.zeros((4, 1024), dtype=torch.int32)
+        ),
+        max_model_len=1024,
+    )
+    adapter.cache = NS(
+        dummy_pages=lambda seq_lens, active: dummy_pages.append((seq_lens, active))
+        or 2,
+        allocate=lambda n: allocated.append(n),
+        pages=64,
+    )
+    adapter._dummy_forward = lambda ids, positions, kwargs, md, n, pre, **kw: (
+        forwards.append((positions, kwargs, pre, kw))
+    )
+    adapter.dummy_run(256, 4, profile_prefix=prefix)
+    # The first row carries the profiling prefix; the pool is the larger of
+    # the cache's own count and one page per 128 tokens of each row plus the
+    # null page.
+    lengths = dummy_query_lengths(256, 4, 2)
+    assert sum(q > 0 for q in lengths) == 2
+    seq_lens = [lengths[0] + (prefix or 0), *lengths[1:]]
+    first = seq_lens[0]
+    assert dummy_pages == [(seq_lens, 2)]
+    pages = 1 + sum(-(-n // 128) for n in seq_lens)
+    assert pages > 2
+    assert allocated == [pages]
+    positions, kwargs, pre, kw = forwards[0]
+    assert pre == prefix and kw == {"active_rows": 2}
+    assert kwargs["context_lens"].tolist() == [prefix or 0, 0, 0, 0]
+    assert positions[0].item() == (prefix or 0) and positions.shape == (256,)
+    assert kwargs["main_block_table"][0].count_nonzero().item() == -(-first // 128)
+    with pytest.raises(ValueError, match="exceeds admitted"):
+        adapter.dummy_run(256, 4, profile_prefix=1024)

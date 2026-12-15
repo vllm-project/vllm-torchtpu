@@ -649,6 +649,8 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
         want_offsets = tr._update_read_offsets_impl(want, groups, next_tokens, num_reqs)
         assert torch.equal(got, want)
         assert torch.equal(offsets, want_offsets)
+        # Rows 0 and 1 keep 2 and 1 tokens; rows past num_reqs take 0.
+        assert offsets.tolist() == [1, 0, 0, 0]
         assert got.tolist() == [0, 0, 0, 1, 9, 9, 1, 9]
         local = torch.ones(3, 3)
         none3 = (None,) * 3
@@ -678,6 +680,32 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
     finally:
         tr._candidate_verify_fn.cache_clear()
         tr._candidate_verify_fused_program.cache_clear()
+
+
+def test_update_read_offsets_impl_truncates_rows_and_clamps_empty_rows():
+    """`_update_read_offsets_impl` with more sampler rows than slots (rows
+    past the width are dropped) and an active row with no valid token (its
+    offset clamps to 0), over two slot groups."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import candidate as tr
+
+    next_tokens = torch.tensor([[-1, -1, -1], [4, 5, -1], [7, 8, 9]], dtype=torch.int32)
+    groups = [
+        torch.tensor([5, 3], dtype=torch.int32),
+        torch.tensor([1, 0], dtype=torch.int32),
+    ]
+    read_offsets = torch.full((6,), 9, dtype=torch.int32)
+    offsets = tr._update_read_offsets_impl(
+        read_offsets, groups, next_tokens, torch.tensor(2)
+    )
+    assert offsets.tolist() == [0, 1]
+    assert read_offsets.tolist() == [1, 0, 9, 1, 9, 0]
+    # num_reqs 1: the second slot takes offset 0.
+    read_offsets.fill_(9)
+    offsets = tr._update_read_offsets_impl(
+        read_offsets, groups, next_tokens, torch.tensor(1)
+    )
+    assert offsets.tolist() == [0, 0]
+    assert read_offsets.tolist() == [0, 0, 9, 0, 9, 0]
 
 
 def _bind_candidate_chunk(runner, runner_cls):
@@ -766,6 +794,7 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
             mamba_slot_read_offsets=buffer,
             _fused_read_offsets=(groups, 2),
             _fused_read_offsets_applied=False,
+            _fused_row_offsets=None,
         )
         runner._candidate_read_offsets = functools.partial(
             TPUModelRunner._candidate_read_offsets, runner
@@ -781,6 +810,10 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
         assert out == "tokens"
         assert passed[-1] == expected
         assert runner._fused_read_offsets_applied is (expected is not None)
+        # The boundary state copies read the program's per-row offsets.
+        assert runner._fused_row_offsets == (
+            "offsets" if expected is not None else None
+        )
 
 
 def test_candidate_chunk_hands_hidden_rows_when_logits_deferred():
@@ -893,10 +926,15 @@ def test_tpu_projection_in_verify_program_is_bitwise(rows):
         assert a.dtype == b.dtype and torch.equal(a.cpu(), b.cpu())
 
 
-def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(monkeypatch):
+@pytest.mark.parametrize("read_offsets", [None, ("ro",)])
+def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(
+    monkeypatch, read_offsets
+):
     """With seed arguments the verify returns (tokens, *seed outputs); the
     chunk returns the tokens and hands the seed to the drafter for the chunk
-    whose draft inputs sample_tokens named."""
+    whose draft inputs sample_tokens named. With the read-offset fold too the
+    per-row offsets come first: they go to the boundary state copies, not to
+    the drafter."""
     from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
         RunnerSteps as TPUModelRunner,
     )
@@ -907,14 +945,22 @@ def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(monkeypatch):
     stashed = []
     chunk = object()
     runner = types.SimpleNamespace(
-        _candidate_read_offsets=lambda: None,
+        _candidate_read_offsets=lambda: read_offsets,
         _candidate_seed_args=lambda md, so: ("seed args",),
         _verify_seed_chunk=chunk,
+        _fused_row_offsets=None,
+        _fused_read_offsets_applied=False,
         _async_drafter=types.SimpleNamespace(
             stash_verify_seed=lambda *a: stashed.append(a)
         ),
     )
-    runner._sample_spec_verify_candidates = lambda *a: ("tokens", "ids", "gather")
+    offsets = () if read_offsets is None else ("offsets",)
+    runner._sample_spec_verify_candidates = lambda *a: (
+        "tokens",
+        *offsets,
+        "ids",
+        "gather",
+    )
     _bind_candidate_chunk(runner, TPUModelRunner)
     md = types.SimpleNamespace(draft_token_ids=object())
     out = _verify_chunk(
@@ -930,6 +976,8 @@ def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(monkeypatch):
     )
     assert out == "tokens"
     assert stashed == [(chunk, "tokens", ("ids", "gather"))]
+    assert runner._fused_row_offsets == (None if read_offsets is None else "offsets")
+    assert runner._fused_read_offsets_applied is (read_offsets is not None)
 
 
 @pytest.mark.parametrize(

@@ -36,6 +36,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
     VocabShardLogits,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
+    Eagle3Proposer as FolderEagle3Proposer,
+)
 from vllm_torchtpu.runner import model_adapters
 from vllm_torchtpu.runner.model_adapters import ForwardInputs, VerifyChunk
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -45,6 +48,14 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 def _served_padding_flags(monkeypatch):
     """The served c1-c32 token padding switch the padding tests follow."""
     set_features(monkeypatch, VLLM_TPU_TOKEN_PADDING_REUSE=True)
+
+
+class _FolderDrafter(FolderEagle3Proposer):
+    """The folder's EAGLE/MTP proposer with only the given methods stubbed
+    (no __init__: the steps check its class, not its state)."""
+
+    def __init__(self, **methods):
+        self.__dict__.update(methods)
 
 
 def _steps(**runner_attrs):
@@ -154,7 +165,7 @@ def test_candidate_seed_args_read_the_chunk_sample_verify_chunk_set(monkeypatch)
     of its own in the drafter."""
     set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_SEED=True)
     calls = []
-    drafter = SimpleNamespace(
+    drafter = _FolderDrafter(
         verify_seed_args=lambda chunk, width, partial, so: (
             calls.append((chunk, width, partial, so)) or ("seed", chunk)
         )
@@ -176,6 +187,15 @@ def test_candidate_seed_args_read_the_chunk_sample_verify_chunk_set(monkeypatch)
     assert seen == [("seed", "d")]
     assert calls == [("d", 3, [], None)]
     # Outside a verify chunk there is no drafter chunk to seed.
+    assert s._candidate_seed_args(md, None) is None
+    # Core's proposers (any drafter that is not the folder's class, even
+    # with the same method names) keep their own seed.
+    s.runner._async_drafter = SimpleNamespace(verify_seed_args=drafter.verify_seed_args)
+    s._verify_seed_chunk = "d"
+    assert s._candidate_seed_args(md, None) is None
+    s.runner._async_drafter = drafter
+    assert s._candidate_seed_args(md, None) == ("seed", "d")
+    s.runner._is_async_drafter = False
     assert s._candidate_seed_args(md, None) is None
 
 
@@ -359,7 +379,7 @@ def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds)
         device=torch.device("cpu"),
         mamba_slot_read_offsets=_TpuOffsets(),
         _is_async_drafter=True,
-        _async_drafter=SimpleNamespace(
+        _async_drafter=_FolderDrafter(
             async_seed_warm_args=lambda n, r: seed_keys if (n, r) == (16, 4) else []
         ),
         _get_sampling_generator=lambda: None,
