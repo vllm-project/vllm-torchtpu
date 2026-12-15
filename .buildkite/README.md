@@ -49,8 +49,8 @@ label), so the pipeline files and the image's code agree; otherwise it fails
 before building anything. A tag is pinned to its digest first, and the build is
 annotated with the pinned image. It refuses a build with no wheel leg, one that
 also sets `CI_IMAGE`, or one that asks for a vLLM other than the image's pinned
-one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` and `-omni` images (a
-`NIGHTLY=1` canary builds `-prod`) stay per-commit.
+one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` image (a `NIGHTLY=1` canary
+builds it) stays per-commit.
 
 **Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
 (aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
