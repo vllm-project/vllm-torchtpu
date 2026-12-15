@@ -41,7 +41,6 @@ from vllm_torchtpu import (
     rope_in_graph_flag,
 )
 from vllm_torchtpu.compilation import compile_options
-from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
     kv_connector_names,
@@ -72,6 +71,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
+from vllm_torchtpu.spec_decode.methods import use_eagle
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
@@ -280,7 +280,7 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
     pipeline parallelism under async scheduling with a PP-specific remedy.
     """
     spec = vllm_config.speculative_config
-    if spec is not None and not spec.use_eagle():
+    if spec is not None and not use_eagle(spec):
         return f"{spec.method}-based speculative decoding"
     # Imported here: the structured_decoding package imports vllm.config,
     # which needs the platform this module defines.
@@ -1244,9 +1244,6 @@ class TpuPlatform(Platform):
         )
         _register_tpu_kv_connectors()
         _register_tpu_weight_transfer_engines()
-        # Apply before VllmConfig is pickled so EngineCore and all workers see
-        # the same setting.
-        apply_eagle_block_drop_override(vllm_config)
 
         if vllm_envs.VLLM_TPU_USING_PATHWAYS:
             raise NotImplementedError(

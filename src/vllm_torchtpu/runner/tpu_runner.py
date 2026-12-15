@@ -270,6 +270,7 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
 )
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+from vllm_torchtpu.spec_decode.methods import use_eagle
 from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
@@ -903,10 +904,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         if not self.speculative_config or not self._pp_is_last:
             return False
-        return (
-            self.speculative_config.use_eagle()
-            or self.speculative_config.method == "dflash"
-        )
+        return use_eagle(self.speculative_config)
 
     @property
     def _fence_spec_kv_under_token_copy(self) -> bool:
@@ -1722,7 +1720,7 @@ class TPUModelRunner(GPUModelRunner):
                 self.drafter = _dflash_proposer_cls(archs)(self, self.vllm_config)
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
-            elif self.speculative_config.use_eagle():
+            elif use_eagle(self.speculative_config):
                 # A model directory may supply its own proposer for its draft
                 # architecture; none registered builds the shared one.
                 self.drafter = build_draft_proposer(self, self.vllm_config)
@@ -2257,9 +2255,8 @@ class TPUModelRunner(GPUModelRunner):
 
         They must match the engine core's: the hash block and cache-hit
         alignment it resolved into kv_cache_config, the Mamba block at the
-        column stride the metadata builder reads the block table with, the eagle
-        bit including the TPU override, and the lookahead block hashes, which
-        replace the eagle drop.
+        column stride the metadata builder reads the block table with, and the
+        lookahead block hashes.
         """
         self._prefill_ckpt_units = None
         self._prefill_ckpt_offsets_cpu = None
@@ -2297,20 +2294,13 @@ class TPUModelRunner(GPUModelRunner):
                 f"kv_cache_config; got {hash_block_size=} "
                 f"{cache_hit_alignment_tokens=}."
             )
-        speculative_config = self.vllm_config.speculative_config
-        num_hash_lookahead_tokens = self.vllm_config.num_hash_lookahead_tokens
         units = PrefillCheckpointUnits(
             hash_block_size=hash_block_size,
             cache_hit_alignment_tokens=cache_hit_alignment_tokens,
             mamba_block_size=group_block_size(ckpt_groups[0])
             * get_pcp_group().world_size,
             alignment=alignment,
-            drop_eagle_block=(
-                speculative_config is not None
-                and speculative_config.use_eagle_block_drop()
-                and not num_hash_lookahead_tokens
-            ),
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
         )
         self._prefill_ckpt_units = units
         self._prefill_ckpt_offsets_cpu = torch.zeros(
@@ -2319,12 +2309,11 @@ class TPUModelRunner(GPUModelRunner):
         logger.info(
             "GDN internal prefill checkpoints enabled: hash_block_size=%d "
             "cache_hit_alignment_tokens=%d mamba_block_size=%d alignment=%d "
-            "drop_eagle_block=%s num_hash_lookahead_tokens=%d",
+            "num_hash_lookahead_tokens=%d",
             units.hash_block_size,
             units.cache_hit_alignment_tokens,
             units.mamba_block_size,
             units.alignment,
-            units.drop_eagle_block,
             units.num_hash_lookahead_tokens,
         )
 
