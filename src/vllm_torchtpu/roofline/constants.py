@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from jax.experimental.pallas import tpu as pltpu
 
@@ -141,11 +141,6 @@ LAYER_TYPE_MAP: dict[str, str] = {
     "indexed_attention": "gqa",
 }
 
-NON_FULL_ATTN_TOKENS: frozenset[str] = frozenset(
-    LINEAR_ATTENTION_LAYER_TOKENS
-    | {layer_tok for layer_tok, fam in LAYER_TYPE_MAP.items() if fam == "swa"}
-    | {"ffn_only"}
-)
 
 # Unit scales and math constants.
 ACTIVATION_BYTES_BF16: float = 2.0
@@ -234,7 +229,6 @@ DEFAULT_MAX_INSTANCES: int = 16
 DEFAULT_HBM_RESERVE_GB: float = 0.0
 DEFAULT_PREFILL_CHUNK: int = 2048
 EP_PAIR_RANKS: int = 2
-MIN_INSTANCES: int = 1
 MIN_DISAGG_INSTANCES: int = 2
 
 EXAMPLE_CONCURRENCIES: tuple[int, ...] = (1, 4, 8, 16, 32, 64, 128, 256)
@@ -245,21 +239,25 @@ EXAMPLE_SLO_TIERS: dict[str, tuple[float | None, float | None]] = {
 }
 
 # Versioned solve JSON payload and top-K diversity selection constants.
+type SloVerdict = Literal["ruled_out", "estimate_meets", "undecided"]
+
+SLO_VERDICT_RULED_OUT: SloVerdict = "ruled_out"
+SLO_VERDICT_UNDECIDED: SloVerdict = "undecided"
+SLO_VERDICT_ESTIMATE_MEETS: SloVerdict = "estimate_meets"
+SLO_VERDICT_RANK: dict[str, int] = {
+    SLO_VERDICT_RULED_OUT: 0,
+    SLO_VERDICT_UNDECIDED: 1,
+    SLO_VERDICT_ESTIMATE_MEETS: 2,
+}
+FRONTIER_2D_TIE_TOLERANCE: float = 1e-9
+
 SOLVE_SCHEMA: str = "vllm_torchtpu.roofline.solve/v2"
 CHIP_SPEC_SCHEMA: str = "vllm_torchtpu.roofline.chip_spec/v1"
 VALID_CHIP_PROVENANCE: frozenset[str] = frozenset(
     {"public_spec", "jax_tpu_info", "measured_microbench", "projected"}
 )
-MIN_TOP_LAYOUTS_FOR_FASTEST: int = 2
-MIN_TOP_LAYOUTS_FOR_BOUND_BEST: int = 3
 DEFAULT_TOP_K: int = 5
-MIN_TOP_K: int = 1
 
-# Self-contained HTML report constants.
-MAX_EMBEDDED_CANDIDATES: int = 200
-MAX_SVG_BG_POINTS: int = 1200
-SVG_GRID_CELL_PX: float = 4.0
-MIN_FRONTIER_POINTS_FOR_POLYLINE: int = 2
 PREFIX_RANGE_PAIR_LEN: int = 2
 
 
@@ -386,10 +384,18 @@ STEP_FLOOR_CACHE_MAXSIZE: int = 32768
 UNIT_COLL_CACHE_MAXSIZE: int = 32768
 BLOCK_PARALLEL_ENABLED: int = 2
 
-# Informational warning emitted when closed-loop think_time_s is zero.
-ZERO_THINK_TIME_WARNING: str = (
-    "Closed-loop scenario evaluated with zero think time: decode residency "
-    "matches concurrency up to the HBM capacity limit without client request pauses."
+UNDECIDED_SLO_WARNING: str = (
+    "Recommended layout is UNDECIDED: physical lower bounds meet SLOs, "
+    "but the uncalibrated serial estimate exceeds at least one SLO."
+)
+
+# Informational warning emitted when closed-loop think_time_s is omitted or zero.
+UNKNOWN_THINK_TIME_WARNING: str = (
+    "Think time omitted: closed-loop concurrency throttling is not applied."
+)
+
+NO_FEASIBLE_LAYOUT_WARNING: str = (
+    "No feasible layout met memory and latency constraints."
 )
 
 ACTIVATION_HULL_SCHEMA: str = "vllm_torchtpu.roofline.moe_activation_hull/v1"
@@ -399,3 +405,108 @@ HULL_CONCAVITY_SLOPE_TOLERANCE: float = 1e-9
 # Absorbs 6-decimal JSON rounding (0.5e-6 half-ULP with 2x margin,
 # unit: experts) when comparing exported knots to the Bernoulli cap.
 HULL_BERNOULLI_CAP_TOLERANCE: float = 1e-6
+
+_SOLVER_ASSUMPTION_ROWS: tuple[tuple[str, str, str, object, str, str, str], ...] = (
+    (
+        "bound_ttft_envelope_formula",
+        "",
+        "assumption",
+        "hit-rate-adjusted padded prefill step_floor",
+        "formula",
+        (
+            "TTFT bounds evaluate padded prefill via step_floor at scenario "
+            "prefix hit rate."
+        ),
+        "solver",
+    ),
+    (
+        "bound_tpot_residency",
+        "",
+        "assumption",
+        "batch=1 open-loop; fixed-point closed-loop dual-SLO",
+        "formula",
+        (
+            "TPOT bounds use batch=1 for open-loop or single-SLO workloads and "
+            "fixed-point residency for closed-loop dual-SLO."
+        ),
+        "solver",
+    ),
+    (
+        "bound_capacity_ceiling",
+        "",
+        "assumption",
+        "continuous unpadded linear work-conservation",
+        "req/s",
+        (
+            "pool_capacity_bound divides continuous unpadded HBM, matmul, vector, "
+            "and per-link-axis cuts at (1 - h) * isl / pcp."
+        ),
+        "solver",
+    ),
+    (
+        "eff_prefill_rounding",
+        "",
+        "assumption",
+        (
+            "continuous (1 - h) * isl / pcp for capacity bounds; "
+            "ceil(...) for padded step_floor/estimates"
+        ),
+        "tokens",
+        (
+            "Unpadded pool_capacity_bound uses continuous (1 - h) * isl / pcp; "
+            "padded bound_ttft_ms and estimates use ceil rounding."
+        ),
+        "modules",
+    ),
+    (
+        "hbm_reserve_gb",
+        "--hbm-reserve-gb",
+        "constraint",
+        DEFAULT_HBM_RESERVE_GB,
+        "GB",
+        "Optional HBM reserve subtracted from physical per-core memory.",
+        "cli",
+    ),
+    (
+        "prefill_chunk_tokens",
+        "--max-num-batched-tokens",
+        "constraint",
+        DEFAULT_PREFILL_CHUNK,
+        "tokens",
+        "Default chunk size for chunked prefill under mixed concurrency "
+        "(overridable via --max-num-batched-tokens).",
+        "cli",
+    ),
+    (
+        "collective_latency_us",
+        "--collective-latency-us",
+        "calibration",
+        0.0,
+        "us",
+        "Optional per-hop ICI calibration latency added only to estimates "
+        "(0 means none added).",
+        "cli",
+    ),
+    (
+        "ep_uniform_routing",
+        "--moe-activation",
+        "constraint",
+        "bernoulli",
+        "mode",
+        "Default routed MoE activation unless a supplied hull is active.",
+        "occupancy",
+    ),
+)
+
+SOLVER_ASSUMPTIONS: tuple[dict[str, object], ...] = tuple(
+    {
+        "name": name,
+        "flag": flag,
+        "kind": kind,
+        "value": value,
+        "unit": unit,
+        "description": desc,
+        "source": src,
+    }
+    for name, flag, kind, value, unit, desc, src in _SOLVER_ASSUMPTION_ROWS
+)

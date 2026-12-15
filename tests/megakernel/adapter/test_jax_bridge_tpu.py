@@ -38,7 +38,8 @@ from vllm_torchtpu.megakernel.adapter.jax_bridge import build_jax_step_op
 def _tpu_mesh() -> jax.sharding.Mesh:
     """A one-device `("tp",)` mesh over this process's first TPU device: the
     world-sized mesh of a single-process run, which needs no process group."""
-    pytest.importorskip("torch_tpu")
+    import torch_tpu  # noqa: F401  (the TPU lane installs it)
+
     tpu = jax.devices("tpu")
     return jax.sharding.Mesh(np.asarray(tpu[:1]), ("tp",))
 
