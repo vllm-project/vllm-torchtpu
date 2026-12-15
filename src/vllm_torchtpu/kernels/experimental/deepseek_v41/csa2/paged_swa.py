@@ -115,9 +115,13 @@ def _publish_swa_sc(raw, records, values, page_size, shift=0, adjacent=False):
         decode_preparation as prep,
     )
 
+    problem = prep.first_problem(
+        (page_size == 64, f"SWA page size {page_size}, kernel 64"),
+        ((version := prep.tpu_version_problem()) is None, version or ""),
+    )
     if prep.admit(
         "swa_pack",
-        None if page_size == 64 else f"SWA page size {page_size}, kernel 64",
+        problem,
         tokens=records.shape[0],
         buckets=prep.SWA_PACK_TOKENS,
     ):

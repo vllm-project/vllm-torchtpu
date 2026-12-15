@@ -204,18 +204,27 @@ def test_compressor_layout_guard_compiles_fullgraph(state_capacity):
     torch.testing.assert_close(compiled(x), expected)
 
 
-def _compressor_inputs(tokens=96, requests=16, columns=8, seed=0):
+def _compressor_inputs(tokens=96, requests=16, columns=8, seed=0, main_columns=None):
     """Random decode batch: some empty requests, padded tail tokens."""
     rng = np.random.default_rng(seed)
     lengths = rng.integers(0, 2 * tokens // requests, requests)
     lengths[0] = 0  # an empty request
+    if main_columns is not None and main_columns > 128:
+        lengths[1:4] = np.maximum(lengths[1:4], 2)
     while lengths.sum() > tokens - 3:
         lengths[np.argmax(lengths)] -= 1
     starts = np.r_[0, np.cumsum(lengths)].astype(np.int32)
     positions = np.zeros(tokens, np.int32)
     minimum = np.zeros(requests, np.int32)
     for r in range(requests):
-        base = rng.integers(0, 500)
+        if main_columns is not None and main_columns > 128 and r == 1:
+            base = 2 * 128 * 128 + 3  # main col 128 (second 128-lane chunk)
+        elif main_columns is not None and main_columns > 128 and r == 2:
+            base = 2 * 128 * (main_columns - 1)  # last valid main col
+        elif main_columns is not None and main_columns > 128 and r == 3:
+            base = 2 * 128 * (main_columns + 2)  # past table width (clamp)
+        else:
+            base = int(rng.integers(0, 500))
         positions[starts[r] : starts[r + 1]] = base + np.arange(lengths[r])
         if r % 3 == 1 and lengths[r]:
             minimum[r] = max(base - 5, 1)  # bounded replay window hits
@@ -266,7 +275,7 @@ def _reference_slots(kv_starts, positions, table, capacity, requests):
 @pytest.mark.parametrize("tokens,requests", [(96, 16), (288, 48)])
 @pytest.mark.parametrize("main_columns", [8, 130])  # crosses a 128-lane chunk
 def test_compressor_addresses_match_reference(tokens, requests, main_columns):
-    inputs = _compressor_inputs(tokens, requests)
+    inputs = _compressor_inputs(tokens, requests, main_columns=main_columns)
     rng = np.random.default_rng(1)
     main = rng.integers(0, 1000, (requests, main_columns)).astype(np.int32)
     main[::3, ::2] = -1  # exercise negative page-table entries
@@ -304,7 +313,7 @@ def test_compressor_packed_kernels_tpu(tokens, requests):
     """Run real Mosaic-lowered compressor state & address kernels on TPU."""
     if jax.default_backend() != "tpu":
         pytest.skip("Mosaic-lowered decode preparation kernels require TPU")
-    inputs = _compressor_inputs(tokens, requests)
+    inputs = _compressor_inputs(tokens, requests, main_columns=130)
     rng = np.random.default_rng(tokens + 11)
     main = rng.integers(0, 1000, (requests, 130)).astype(np.int32)
     main[::3, ::2] = -1
