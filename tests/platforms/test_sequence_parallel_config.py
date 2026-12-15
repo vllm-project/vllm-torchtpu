@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 
 @pytest.fixture(scope="module")
@@ -315,6 +316,9 @@ def test_dense_sp_platform_rejects_unsupported_configs(
         validate_dense_sp(_gemma4_vllm_config(**overrides))
 
 
+_TP_SHARDED = (NotImplementedError, "TP-sharded vision tower")
+
+
 @pytest.mark.parametrize(
     ("feature", "overrides", "exc_type", "match"),
     [
@@ -342,6 +346,31 @@ def test_dense_sp_platform_rejects_unsupported_configs(
         ),
         ("prefill", {"weight_transfer_config": object()}, NotImplementedError, "stale"),
         ("prefill", {"quantization": "fp8"}, NotImplementedError, "'fp8'"),
+        ("vision", {"architecture": "Qwen3VLMoeForConditionalGeneration"}, None, None),
+        (
+            "vision",
+            {"architecture": "Gemma4ForConditionalGeneration"},
+            NotImplementedError,
+            "Gemma4ForConditionalGeneration",
+        ),
+        ("vision", {"tensor_parallel_size": 1}, *_TP_SHARDED),
+        ("vision", {"pipeline_parallel_size": 2}, *_TP_SHARDED),
+        ("vision", {"mm_encoder_tp_mode": "data"}, *_TP_SHARDED),
+        (
+            "vision",
+            {"multimodal": {"language_model_only": True}},
+            ValueError,
+            "unbuilt",
+        ),
+        (
+            "vision",
+            {"multimodal": {"limit_per_prompt": {"image": 0, "video": 0}}},
+            ValueError,
+            "unbuilt",
+        ),
+        # Video alone still builds the tower.
+        ("vision", {"multimodal": {"limit_per_prompt": {"image": 0}}}, None, None),
+        ("vision", {"weight_transfer_config": object()}, NotImplementedError, "stale"),
     ],
 )
 def test_sp_qwen3_vl_platform_validation(
@@ -352,6 +381,8 @@ def test_sp_qwen3_vl_platform_validation(
     match: str | None,
 ) -> None:
     del configure_sp_moe
+    from vllm.config import MultiModalConfig
+
     from vllm_torchtpu import additional_config_flags
     from vllm_torchtpu.models.qwen3_vl.config import TPUQwen3VLConfig
     from vllm_torchtpu.platforms import tpu_platform
@@ -359,12 +390,18 @@ def test_sp_qwen3_vl_platform_validation(
     overrides = {
         "architecture": "Qwen3VLForConditionalGeneration",
         "compile_sizes": [16, 512, 1024, 2048],
+        "mm_encoder_tp_mode": "weights",
+        "multimodal": {},
         "weight_transfer_config": None,
         "quantization": None,
         **overrides,
     }
     architecture = overrides.pop("architecture")
     quantization = overrides.pop("quantization")
+    multimodal = MultiModalConfig(
+        mm_encoder_tp_mode=overrides.pop("mm_encoder_tp_mode"),
+        **overrides.pop("multimodal"),
+    )
     cfg = _gemma4_vllm_config(
         enabled=False,
         additional_config={f"tpu_sequence_parallel_{feature}": True},
@@ -375,11 +412,12 @@ def test_sp_qwen3_vl_platform_validation(
     )
     cfg.model_config.architecture = architecture
     cfg.model_config.quantization = quantization
+    cfg.model_config.multimodal_config = multimodal
 
     def validate() -> None:
         # As vLLM runs them: the config hook of a registered architecture,
         # then the platform.
-        registered = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES
+        registered = additional_config_flags.SEQUENCE_PARALLEL_VISION_ARCHITECTURES
         if architecture in registered:
             TPUQwen3VLConfig.verify_and_update_config(cfg)
         getattr(tpu_platform, f"_validate_sequence_parallel_{feature}")(cfg)
@@ -392,7 +430,10 @@ def test_sp_qwen3_vl_platform_validation(
 
 
 # Per feature: the upstream class whose forward it swaps, and its forward.
-_SP_PATCHES = {"prefill": ("Qwen3LLMModel", "_backbone_forward")}
+_SP_PATCHES = {
+    "prefill": ("Qwen3LLMModel", "_backbone_forward"),
+    "vision": ("Qwen3_VisionTransformer", "_tower_forward"),
+}
 
 
 @pytest.mark.parametrize("feature", _SP_PATCHES)
@@ -438,6 +479,14 @@ _NOT_QWEN3_VL = "Gemma4ForConditionalGeneration"
         ("Qwen3VLForConditionalGeneration", (), None),
         ("Qwen3VLForConditionalGeneration", ("prefill",), ("prefill",)),
         ("Cosmos3ForConditionalGeneration", ("prefill",), ("prefill",)),
+        ("Qwen3VLForConditionalGeneration", ("vision",), ("vision",)),
+        (
+            "Qwen3VLForConditionalGeneration",
+            ("prefill", "vision"),
+            ("prefill", "vision"),
+        ),
+        # Vision serves Qwen3-VL-MoE, prefill does not.
+        ("Qwen3VLMoeForConditionalGeneration", ("vision",), ("vision",)),
         (_NOT_QWEN3_VL, ("prefill",), None),
     ],
 )
@@ -485,6 +534,23 @@ def test_sp_qwen3_vl_hooks_install_the_enabled_features(
     assert hooks is not None
     hooks.on_load(runner)
     assert installed == [(f, runner.model) for f in installs]
+
+
+def test_sp_vision_tower_falls_through_unless_installed(
+    configure_sp_moe, monkeypatch
+) -> None:
+    del configure_sp_moe
+    from vllm_torchtpu.models.qwen3_vl import sequence_parallel_vision as spv
+
+    calls = []
+    upstream = lambda *a, **kw: calls.append((a, kw))  # noqa: E731
+    monkeypatch.setattr(spv, "_UPSTREAM_FORWARD", upstream)
+    tower, x, metadata = SimpleNamespace(), torch.zeros(4, 8), {}
+    spv._tower_forward(tower, x, [[1, 2, 2]], encoder_metadata=metadata)
+    assert calls == [((tower, x, [[1, 2, 2]]), {"encoder_metadata": metadata})]
+    # E.g. every modality limited to 0 per prompt: the model has no tower.
+    with pytest.raises(ValueError, match="one vision tower"):
+        spv.install(torch.nn.Linear(2, 2))
 
 
 @pytest.fixture(scope="module")

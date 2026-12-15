@@ -28,7 +28,8 @@ def register() -> None:
     from vllm_torchtpu.models.qwen3_vl.config import TPUQwen3VLConfig
     from vllm_torchtpu.runner.model_adapters import register_model_adapter
 
-    architectures = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES
+    # A superset of the prefill architectures.
+    architectures = additional_config_flags.SEQUENCE_PARALLEL_VISION_ARCHITECTURES
     for architecture in architectures:
         MODELS_CONFIG_MAP[architecture] = TPUQwen3VLConfig
     register_model_adapter(architectures, _hooks)
