@@ -16,11 +16,11 @@
 # Shared by the vllm-torchtpu-release steps and the CI image scripts
 # (publish_nightly_images.sh, setup_docker_env.sh). Sourced, not run.
 
-# Where the staged images go before anyone approves, and where approved images
-# are copied to. GAR is internal; Docker Hub is what users pull.
 # Our GAR. Assigned, not read from the environment, so a triggering build
 # can't rename it; the overridable settings below default to it.
 VLLM_TORCHTPU_GAR="us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu"
+# Where the staged images go before anyone approves, and where approved images
+# are copied to. GAR is internal; Docker Hub is what users pull.
 RELEASE_GAR="${RELEASE_GAR:-${VLLM_TORCHTPU_GAR}}"
 RELEASE_DOCKERHUB_REPO="${RELEASE_DOCKERHUB_REPO:-vllm/vllm-torchtpu}"
 RELEASE_DOCKERHUB_USERNAME="${RELEASE_DOCKERHUB_USERNAME:-vllm}"

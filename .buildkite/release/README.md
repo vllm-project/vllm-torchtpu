@@ -149,7 +149,8 @@ one.
 
 1. Add the `main` nightly schedule to vllm-torchtpu-release.
 2. Once its nightlies match the old pipeline's, disable the old pipeline's
-   `main` schedule. Before the rename, move its `glm-agentx` schedule to a
+   `main` schedule (re-enable it at 02:00 PT when the pipeline is renamed to
+   `vllm-torchtpu-nightly`). Before the rename, move its `glm-agentx` schedule to a
    pipeline that uploads `pipeline_nightly_image.yml` (that branch has its own
    copy of the nightly script, which pushes to GAR only), or drop it: the
    renamed pipeline uploads only on `main`, so the schedule would start empty
