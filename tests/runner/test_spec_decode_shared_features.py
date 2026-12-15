@@ -715,6 +715,14 @@ def test_pinned_buffer_ring(monkeypatch):
     seen = [async_output._pinned_buffer(like) for _ in range(10)]
     assert len({id(b) for b in seen}) == async_output._PINNED_RING
     assert seen[8] is seen[0] and seen[9] is seen[1]
+    # Another bucket (shape) and another dtype each get a ring of their own.
+    others = [torch.zeros(8, dtype=torch.int32), torch.zeros(4, dtype=torch.int64)]
+    for other in others:
+        buf = async_output._pinned_buffer(other)
+        assert buf.shape == other.shape and buf.dtype == other.dtype
+        assert all(buf is not b for b in seen)
+    assert len(async_output._pinned) == 3
+    assert async_output._pinned_buffer(like) is seen[2]
 
 
 @pytest.mark.parametrize("num_chunks", [1, 9])
@@ -741,9 +749,11 @@ def test_pinned_ring_only_for_one_chunk_steps(monkeypatch, num_chunks):
 
 
 def test_pinned_ring_reuse_keeps_waited_tokens(monkeypatch):
-    """Async scheduling waits on each step's copy before the step that is
-    `_PINNED_RING` steps later reuses its buffer: the tokens a waited state
-    returns stay intact after the ring wraps around."""
+    """With async scheduling, step N+1's copy into the ring is issued before
+    step N's tokens are read (`_modify_prev_results` / `get_output`). The test
+    keeps that overlap: each step is read only after the next one is issued
+    (on CPU a copy lands when issued), so a one-buffer ring would overwrite
+    the tokens before they are read."""
     _features(monkeypatch, pinned_token_copy=True)
     monkeypatch.setattr(async_output, "_pinned", {})
     monkeypatch.setattr(
@@ -756,12 +766,22 @@ def test_pinned_ring_reuse_keeps_waited_tokens(monkeypatch):
         torch, "tpu", SimpleNamespace(Event=lambda: event), raising=False
     )
     steps = 2 * async_output._PINNED_RING + 1
+    pending = []
     waited = []
+
+    def read_oldest():
+        state = pending.pop(0)
+        state.wait()
+        waited.append(state.sampled_token_ids_cpu)
+
     for step in range(steps):
         state = AsyncTPUCopyState.from_device_chunks([torch.full((2, 1), step)], [2])
         assert state.pinned
-        state.wait()
-        waited.append(state.sampled_token_ids_cpu)
+        pending.append(state)
+        if len(pending) == 2:  # step N+1 issued: read step N
+            read_oldest()
+    while pending:
+        read_oldest()
     assert len(async_output._pinned) == 1
     assert [t[:, 0].tolist() for t in waited] == [[s, s] for s in range(steps)]
 
