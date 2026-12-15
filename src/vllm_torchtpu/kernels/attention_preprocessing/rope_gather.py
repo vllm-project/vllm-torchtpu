@@ -7,11 +7,15 @@ Every layer of one forward step uses the same positions, so the caller gathers
 the ``[tokens, rotary_dim]`` rows once per step (``gather_rows``) and every
 kernel reads them as an ordinary tiled input. An in-kernel DMA gather was
 measured slower: about 0.1 us per contiguous run, so decode batches and
-non-contiguous positions cost up to 2-3x the kernel itself.
+non-contiguous positions cost up to 2-3x the kernel itself. A standalone DMA
+gather (`gather_paired_rows_dma`) pays off only for 1024-token batches, whose
+rows are mostly a prefill chunk's contiguous run.
 """
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 _LANE = 128
 
@@ -116,6 +120,153 @@ def gather_paired_rows_sc(pairs: jax.Array, positions: jax.Array) -> jax.Array:
         jnp.full((1,), positions.shape[0], jnp.int32),
     )
     return _select_half(rows, clamped)
+
+
+# `gather_paired_rows_by_size` takes the DMA path from this many tokens. On
+# tpu7x (anvil, 2026-12) the XLA gather of a prefill chunk's rows costs 6.0 us
+# at 512 and 14.0 us at 1024 rows; the DMA path 5.0 and 6.0 us.
+DMA_GATHER_MIN_TOKENS = 1024
+# The kernel holds the batch in VMEM in one grid step (~3 KB per token); sizes
+# above this are not compiled or timed.
+DMA_GATHER_MAX_TOKENS = 1024
+# Output rows per tile: one window DMA per contiguous tile.
+_DMA_TILE = 64
+
+
+def _dma_rows_kernel(
+    runs_ref, rows_ref, odd_ref, pairs_ref, out_ref, pair_rows, win, sem
+):
+    tiles = runs_ref.shape[0]
+    rows_per_tile = pair_rows.shape[0] // tiles
+    half_rows = rows_per_tile // 2
+    window = win.shape[1]
+
+    def first_row(t):
+        return rows_ref[t * rows_per_tile] >> 1
+
+    def window_start(t):
+        # Kept inside the table: a run ending at its last row starts the
+        # window up to two rows before the run's first pair row.
+        return jnp.minimum(first_row(t), pairs_ref.shape[0] - window)
+
+    def window_copy(t):
+        return pltpu.make_async_copy(
+            pairs_ref.at[pl.ds(window_start(t), window)], win.at[t], sem
+        )
+
+    def row_copies(t, action):
+        # A 0/1-trip loop branches; a `pl.when` around DMAs is predicated.
+        def body(_, carry):
+            def one(j, c):
+                row = t * rows_per_tile + j
+                action(
+                    pltpu.make_async_copy(
+                        pairs_ref.at[pl.ds(rows_ref[row] >> 1, 1)],
+                        pair_rows.at[pl.ds(row, 1)],
+                        sem,
+                    )
+                )
+                return c
+
+            return jax.lax.fori_loop(0, rows_per_tile, one, carry)
+
+        jax.lax.fori_loop(0, 1 - runs_ref[t], body, 0)
+
+    def contiguous(t, action):
+        jax.lax.fori_loop(
+            0, runs_ref[t], lambda _, c: (action(window_copy(t)), c)[1], 0
+        )
+
+    def issue(t, carry):
+        contiguous(t, lambda c: c.start())
+        row_copies(t, lambda c: c.start())
+        return carry
+
+    def wait(t, carry):
+        contiguous(t, lambda c: c.wait())
+        row_copies(t, lambda c: c.wait())
+        return carry
+
+    jax.lax.fori_loop(0, tiles, issue, 0)
+    jax.lax.fori_loop(0, tiles, wait, 0)
+
+    def spread(t, carry):
+        # A run of positions p, p + 1, ...: output row 2k takes pair row
+        # (p >> 1) + k, row 2k + 1 pair row (p >> 1) + k + (p & 1).
+        def body(_, c):
+            base = pl.multiple_of(t * rows_per_tile, 8)
+            stage = win[t]
+            even = first_row(t) - window_start(t)
+            odd = even + (rows_ref[t * rows_per_tile] & 1)
+            for offset in range(window - half_rows + 1):
+                rows = stage[offset : offset + half_rows]
+
+                @pl.when(even == offset)
+                def _(*, rows=rows):
+                    pair_rows[pl.ds(base, half_rows, stride=2), :] = rows
+
+                @pl.when(odd == offset)
+                def _(*, rows=rows):
+                    pair_rows[pl.ds(base + 1, half_rows, stride=2), :] = rows
+
+            return c
+
+        return jax.lax.fori_loop(0, runs_ref[t], body, carry)
+
+    jax.lax.fori_loop(0, tiles, spread, 0)
+    rows = pair_rows[...]
+    half = out_ref.shape[1]
+    odd = jnp.broadcast_to(odd_ref[...], rows.shape) == 1
+    out_ref[...] = jnp.where(odd, pltpu.roll(rows, half, 1), rows)[:, :half]
+
+
+def gather_paired_rows_dma(pairs: jax.Array, positions: jax.Array) -> jax.Array:
+    """``gather_paired_rows`` by DMA from the table in HBM. Bit-exact.
+
+    A tile of positions that runs ``p, p + 1, ...`` (a prefill chunk) is one
+    DMA of its pair rows, spread to output rows in VMEM; any other tile is one
+    DMA per row. XLA's gather costs 8-16 ns per row at a 1024-row step
+    whatever the positions.
+    """
+    tokens = positions.shape[0]
+    tile = _DMA_TILE
+    if tokens % tile or pairs.shape[0] < tile // 2 + 2:
+        raise ValueError(f"{tokens=} or a {pairs.shape[0]}-row table unsupported")
+    clamped = _clamp_paired(pairs, positions)
+    tiles = clamped.reshape(-1, tile)
+    runs = jnp.all(tiles[:, 1:] - tiles[:, :-1] == 1, axis=1).astype(jnp.int32)
+    lanes = pairs.shape[1]
+    return pl.pallas_call(
+        _dma_rows_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(1,),
+            in_specs=[
+                pl.BlockSpec((tokens, 1), lambda i, *_: (0, 0)),
+                pl.BlockSpec(memory_space=pl.ANY),
+            ],
+            out_specs=pl.BlockSpec((tokens, lanes // 2), lambda i, *_: (0, 0)),
+            scratch_shapes=[
+                pltpu.VMEM((tokens, lanes), pairs.dtype),
+                pltpu.VMEM((tokens // tile, tile // 2 + 2, lanes), pairs.dtype),
+                pltpu.SemaphoreType.DMA,
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct((tokens, lanes // 2), pairs.dtype),
+        name="rope_rows_dma",
+    )(runs, clamped, (clamped & 1).reshape(-1, 1), pairs)
+
+
+def gather_paired_rows_by_size(pairs: jax.Array, positions: jax.Array) -> jax.Array:
+    """``gather_paired_rows``, by DMA for batches the DMA path takes. Bit-exact."""
+    tokens = positions.shape[0]
+    if (
+        DMA_GATHER_MIN_TOKENS <= tokens <= DMA_GATHER_MAX_TOKENS
+        and tokens % _DMA_TILE == 0
+        and pairs.shape[0] >= _DMA_TILE // 2 + 2
+    ):
+        return gather_paired_rows_dma(pairs, positions)
+    return gather_paired_rows(pairs, positions)
 
 
 def _clamp_paired(pairs: jax.Array, positions: jax.Array) -> jax.Array:

@@ -104,11 +104,15 @@ def rope_rows() -> Any:
 
 def rope_paired_rows() -> Any:
     """``(pairs, positions) -> [T, rotary_dim]`` rows of a two-row-packed table,
-    fetched on the TensorCore."""
+    fetched on the TensorCore (by DMA for large batches, see
+    `rope_gather.gather_paired_rows_by_size`)."""
+    dma = envs.TPU_DEEPSEEK_V41_DMA_ROPE_GATHER
     return _get(
-        "rope_paired_rows",
+        "rope_paired_rows_dma" if dma else "rope_paired_rows",
         lambda: (
-            rope_gather.gather_paired_rows,
+            rope_gather.gather_paired_rows_by_size
+            if dma
+            else rope_gather.gather_paired_rows,
             lambda pairs, pos: pairs.new_empty((pos.shape[0], pairs.shape[1] // 2)),
         ),
     )
