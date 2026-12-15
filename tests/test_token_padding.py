@@ -33,6 +33,26 @@ def test_local_suffix_update():
     assert mask.get_local_padding_mask(8).sum().item() == 0
 
 
+def test_unchanged_update_skips_the_copies():
+    state = TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool),
+        local_valid_tokens=torch.zeros(1, dtype=torch.int32),
+    )
+    state.update(3, 6)
+    # A repeated (valid, padded) pair writes nothing: a marker survives it.
+    state.local_padding_mask[7] = True
+    state.local_valid_tokens.fill_(-1)
+    state.update(3, 6)
+    assert state.local_padding_mask[7].item()
+    assert state.local_valid_tokens.item() == -1
+    state.update(2, 6)
+    assert (
+        state.get_local_padding_mask(8).tolist()
+        == [False] * 2 + [True] * 4 + [False] * 2
+    )
+    assert state.local_valid_tokens.item() == 2
+
+
 def test_dummy_batch_is_all_padding():
     state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
     state.update(0, 6)
