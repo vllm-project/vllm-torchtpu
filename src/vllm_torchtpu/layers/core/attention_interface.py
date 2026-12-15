@@ -93,6 +93,23 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
     return {"gather_and_attention_chunk_size": chunk}
 
 
+def _matches_glm52_mla_bucket(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    topk_indices: jax.Array,
+    *,
+    tokens: int,
+) -> bool:
+    """Match the per-device shape shared by the tuned prefill and verify paths."""
+    return (
+        topk_indices.shape == (tokens, 2048)
+        and ql_nope.shape == (tokens, 64, 512)
+        and q_pe.shape == (tokens, 64, 64)
+        and ql_nope.dtype == q_pe.dtype == jnp.bfloat16
+        and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+    )
+
+
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
     """Whether to pass `q_pe` separately to `sparse_ragged_paged_attention`."""
     if not envs.TPU_MLA_SPARSE_SPLIT_Q:
@@ -1145,11 +1162,7 @@ def sparse_mla_attention(
         and sparsecore_gather_ring
         and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
         and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
-        and topk_indices.shape == (1024, 2048)
-        and ql_nope.shape == (1024, 64, 512)
-        and q_pe.shape == (1024, 64, 64)
-        and ql_nope.dtype == q_pe.dtype == jnp.bfloat16
-        and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+        and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_indices, tokens=1024)
     ):
         chunk_kwargs["gather_and_attention_chunk_size"] = 128
         split_q = True
@@ -1411,11 +1424,7 @@ def sparse_mla_attention_dcp(
             and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
             and dcp_size == 2
             and interleave_size == 4
-            and topk_idx.shape == (48, 2048)
-            and ql_nope.shape == (48, 64, 512)
-            and q_pe.shape == (48, 64, 64)
-            and ql_nope.dtype == q_pe.dtype == jnp.bfloat16
-            and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+            and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_idx, tokens=48)
         )
         if split_q or tune_decode:
             q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
