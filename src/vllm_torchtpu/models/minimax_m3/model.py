@@ -749,8 +749,12 @@ def _ordered_after(t: torch.Tensor, after: torch.Tensor) -> torch.Tensor:
     barrier = _PAIR_BARRIER[0]
     if barrier is None:
         raise RuntimeError("the ping-pong ops are built at model init")
-    out, _ = barrier(t.contiguous(), after.contiguous())
-    return out
+    out, done = barrier(t.contiguous(), after.contiguous())
+    # Consume the barrier's other output too (an unused output of an XLA
+    # optimization barrier may be pruned, and the ordering with it): add
+    # zero times one of its elements.
+    zero = done.reshape(-1)[:1].float() * 0
+    return out + zero.to(out.dtype)
 
 
 class _CacheWrites:
