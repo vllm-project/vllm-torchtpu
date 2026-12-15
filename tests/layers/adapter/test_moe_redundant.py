@@ -114,6 +114,16 @@ def test_explicit_placement_and_fitted_builtin():
         assert len(set(plan.rep_logical)) == 64, key
 
 
+@pytest.mark.parametrize("slots", [2, 3, 4])
+def test_perm_r5_builtin_tables(slots):
+    """The perm_r5 copy tables load for every MoE layer at their slot count."""
+    table = rx._load_source(f"builtin:minimax_m31_agentx_perm_r5_rx{slots}")
+    assert sorted(table) == sorted(f"L{i}" for i in range(3, 60))
+    for key, value in table.items():
+        plan = rx.explicit_placement(128, 8, slots, value["rep"])
+        assert len(set(plan.rep_logical)) == 8 * slots, key
+
+
 # --------------------------------------------------------------------------
 # Router remap
 # --------------------------------------------------------------------------
