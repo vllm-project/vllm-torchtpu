@@ -314,6 +314,68 @@ def test_prefill_leg_passes_the_block_size_this_tree_runs(path):
     assert platform_block_size(**leg, block_size=2176, ssm_dtype="float32") == 4352
 
 
+# What the runner compiles for each point's prefill leg at startup (the
+# validation README, "Record tree and main: the GDN state"): the record's
+# compile sizes plus the pipeline chunk sizes, for the 2304-token block of the
+# bf16 SSM state and the 4352-token block of the float32 state.
+CHUNK_SIZES_ADDED = {2304: [2304, 4608, 6912], 4352: []}
+PREFILL_COMPILE_SIZES = {
+    (1, 2304): 20,
+    (8, 2304): 7,
+    (1, 4352): 17,
+    (8, 4352): 4,
+}
+
+
+@pytest.mark.parametrize("block_size", [2304, 4352], ids=["bf16", "float32"])
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_prefill_legs_compile_the_record_sizes_and_the_chunk_sizes(path, block_size):
+    """Each prefill leg keeps the record run's compile sizes, which hold the
+    multiples of the record's 2176-token block below the 8192-token step and
+    the step itself. At startup the runner adds a size at every multiple of
+    the leg's block below the step, the pipeline chunk scheduler's chunk
+    sizes: 2304, 4608 and 6912 with the bf16 SSM state, none with the float32
+    state."""
+    from unittest.mock import MagicMock
+
+    from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    entry = _load(path)
+    args = entry["legs"]["prefill"]["serve_args"]
+    record = json.loads(_arg(args, "--compilation-config"))["compile_sizes"]
+    assert record == sorted(record)
+    assert {2176, 4352, 6528, 8192} <= set(record)
+    assert record[-1] == int(_arg(args, "--max-num-batched-tokens")) == 8192
+    # The runner as it stands once the KV block size is final: the record's
+    # sizes as its token buckets, no chunk granule yet, the platform's
+    # pipeline chunk scheduler on this PP > 1 leg, which names none.
+    assert "--scheduler-cls" not in args
+    runner = MagicMock(spec=TPUModelRunner)
+    runner._pcp_enabled = False
+    runner.num_tokens_paddings = list(record)
+    runner.max_num_tokens = record[-1]
+    runner._pp_chunk_granularity = None
+    runner.drafter = None
+    runner.kv_cache_config = SimpleNamespace(has_mamba_layers=True)
+    runner.cache_config = SimpleNamespace(
+        block_size=block_size, mamba_cache_mode=_arg(args, "--mamba-cache-mode")
+    )
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=int(_arg(args, "--pipeline-parallel-size"))
+        ),
+        scheduler_config=SimpleNamespace(scheduler_cls=SCHEDULER_CLS),
+        compilation_config=SimpleNamespace(compile_sizes=list(record)),
+    )
+    TPUModelRunner._add_pipeline_chunk_buckets(runner)
+    compiled = runner.vllm_config.compilation_config.compile_sizes
+    assert runner._pp_chunk_granularity == block_size
+    assert compiled == sorted(set(record) | set(CHUNK_SIZES_ADDED[block_size]))
+    base = entry.get("base_point", entry["point"])
+    assert len(compiled) == PREFILL_COMPILE_SIZES[base, block_size]
+
+
 @pytest.mark.parametrize("path", GATES, ids=lambda p: p.stem)
 def test_gates_run_the_bf16_ssm_state_as_a_trade_off(path):
     """tradeoffs_on runs the points' bf16 SSM state; tradeoffs_off sets main's
