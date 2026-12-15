@@ -1773,6 +1773,17 @@ _MM3_TAG_ORDER = {
 }
 
 
+def without_minimax_m3_draft(named_kv_caches: Mapping[str, Any]) -> dict[str, Any]:
+    """``named_kv_caches`` minus the DSpark draft caches (5-D, see
+    `_classify_minimax_m3_layer`)."""
+    return {
+        name: cache
+        for name, cache in named_kv_caches.items()
+        if isinstance(cache, (list, tuple))
+        or _classify_minimax_m3_layer(name, cache) != TAG_MM3_DRAFT
+    }
+
+
 def _classify_minimax_m3_layer(layer_name: str, tensor: Any) -> str:
     shape = tuple(int(dim) for dim in tensor.shape)
     if layer_name.endswith(".index_cache"):
@@ -1971,11 +1982,29 @@ def build_minimax_m3_pool_manifest(
         )
 
     manifest = PoolManifest(binding=binding, storages=storages.storages, pools=pools)
-    block_counts = {pool.num_blocks for pool in manifest.pools}
-    if len(block_counts) != 1:
+    # Target pools (kv/idx/scale) share one block-id space. Under decode DP
+    # attention (kv_rank_partitions = P) they hold num_blocks // P owner-local
+    # pages while the DSpark draft pool keeps every engine block id, so a
+    # draft pool may hold a whole multiple of the target count.
+    block_counts = {
+        pool.num_blocks for pool in manifest.pools if not pool.tag.startswith(TAG_MM3_DRAFT)
+    }
+    draft_counts = {
+        pool.num_blocks for pool in manifest.pools if pool.tag.startswith(TAG_MM3_DRAFT)
+    }
+    if len(block_counts) > 1 or (not block_counts and len(draft_counts) != 1):
         raise ManifestError(
-            f"MiniMax M3 pools disagree on num_blocks: {sorted(block_counts)}"
+            f"MiniMax M3 pools disagree on num_blocks: "
+            f"{sorted(block_counts | draft_counts)}"
         )
+    if block_counts:
+        (target,) = block_counts
+        bad = sorted(n for n in draft_counts if n % target != 0)
+        if bad:
+            raise ManifestError(
+                f"MiniMax M3 draft pools num_blocks {bad} are not a multiple "
+                f"of the target pools' {target}"
+            )
     manifest.geometry_by_tag()
     return manifest
 

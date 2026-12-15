@@ -657,6 +657,183 @@ def lower_symmetric_identity_spans(
     )
 
 
+def lower_request_owned_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    dcp_size: int,
+    transfer_rank: int,
+    owner_unit: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+) -> PoolSpanRegistration:
+    """Lower one DCP producer rank's whole pages to a request-owned destination.
+
+    The producer runs DCP ``dcp_size``: its rank ``transfer_rank`` holds the
+    request's 128-token pages ``c`` with ``c % dcp_size == transfer_rank``, its
+    local page ``j`` being page ``c = j * dcp_size + transfer_rank``. The
+    destination keeps every page of the request on one unit, ``owner_unit``
+    (MiniMax-M3 decode_dp_attention: one scheduler block per page), so page
+    ``c`` lands at offset ``c * live_bytes_per_block`` of the owner's
+    request-global byte space (``dst_space_version=1``); the other units get
+    no span of this request.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0 or page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("num_tokens, page_tokens, live_bytes_per_block must be positive")
+    if dcp_size <= 0 or not 0 <= transfer_rank < dcp_size:
+        raise ValueError(f"transfer_rank={transfer_rank} outside dcp_size={dcp_size}")
+    if owner_unit < 0:
+        raise ValueError(f"owner_unit must be >= 0, got {owner_unit}")
+    pages = (num_tokens + page_tokens - 1) // page_tokens
+    local_pages = (pages - transfer_rank + dcp_size - 1) // dcp_size
+    scheduler_blocks = (num_tokens + page_tokens * dcp_size - 1) // (page_tokens * dcp_size)
+    if len(block_ids) != scheduler_blocks:
+        raise ValueError(
+            "block_ids must cover the producer's scheduler blocks: got "
+            f"{len(block_ids)}, expected {scheduler_blocks}"
+        )
+    spans = tuple(
+        PoolByteSpan(
+            src_block_ordinal=j,
+            src_offset_bytes=0,
+            dst_block_index=0,
+            dst_offset_bytes=(j * dcp_size + transfer_rank) * live_bytes_per_block,
+            size_bytes=live_bytes_per_block,
+            dst_unit_ordinal=owner_unit,
+        )
+        for j in range(local_pages)
+    )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(b) for b in block_ids),
+        spans=spans,
+        declared_bytes=local_pages * live_bytes_per_block,
+        dst_space_version=1,
+    )
+
+
+def lower_request_owned_draft_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    src_dcp_size: int,
+    transfer_rank: int,
+    head_ranks: int,
+    split: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+    unit_base: int,
+) -> PoolSpanRegistration:
+    """Lower a DCP producer rank's DSpark draft pages (`cp_draft_attention`)
+    to a request-owned decode's tensor-parallel split draft KV.
+
+    Producer: DCP ``src_dcp_size``, ``head_ranks`` ranks per draft KV head;
+    rank ``h * head_ranks + j`` holds head ``h`` of the 128-token blocks
+    ``b`` with ``b % head_ranks == j``, block ``b`` at slot
+    ``(b % dcp) // head_ranks`` of the page of scheduler block ``b // dcp``
+    (each slot one block of one head, token-heads in position order).
+
+    Decode (`dflash.draft_kv_tp_split`, DCP 1): every rank keeps every engine
+    block id; engine block ``b`` is ``split`` sub-blocks of
+    ``page_tokens // split`` tokens, sub-block ``k`` of head ``h`` on rank
+    ``h * head_ranks + k % head_ranks`` at slot ``k // head_ranks`` of that
+    rank's page ``b``. So each source block slot ships as ``split`` chunks
+    to absolute head units ``unit_base + h * head_ranks + k % head_ranks``
+    at offset ``b * dst_page + (k // head_ranks) * chunk`` of the unit's
+    request-global byte space (``dst_space_version=1``; the destination
+    pages are the engine block ids, ``dst_page = chunk * split //
+    head_ranks``). As elsewhere, slots past the last token ship whole.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0 or page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("num_tokens, page_tokens, live_bytes_per_block must be positive")
+    if head_ranks <= 0 or src_dcp_size % head_ranks:
+        raise ValueError(
+            f"head_ranks={head_ranks} must divide src_dcp_size={src_dcp_size}"
+        )
+    if not 0 <= transfer_rank < src_dcp_size:
+        raise ValueError(
+            f"transfer_rank={transfer_rank} outside src_dcp_size={src_dcp_size}"
+        )
+    if split <= 0 or split % head_ranks or page_tokens % split:
+        raise ValueError(
+            f"split={split} must be a multiple of head_ranks={head_ranks} "
+            f"dividing page_tokens={page_tokens}"
+        )
+    if unit_base < 0:
+        raise ValueError(f"unit_base must be >= 0, got {unit_base}")
+    slots = src_dcp_size // head_ranks
+    if live_bytes_per_block % (slots * split):
+        raise ValueError(
+            f"a {live_bytes_per_block}-byte draft page is not {slots} slots of "
+            f"{split} chunks"
+        )
+    slot_bytes = live_bytes_per_block // slots
+    chunk = slot_bytes // split
+    dst_page = chunk * (split // head_ranks)
+    pages = (num_tokens + page_tokens - 1) // page_tokens
+    scheduler_blocks = (num_tokens + page_tokens * src_dcp_size - 1) // (
+        page_tokens * src_dcp_size
+    )
+    if len(block_ids) != scheduler_blocks:
+        raise ValueError(
+            "block_ids must cover the producer's scheduler blocks: got "
+            f"{len(block_ids)}, expected {scheduler_blocks}"
+        )
+    head, parity = divmod(transfer_rank, head_ranks)
+    spans = []
+    for ordinal in range(scheduler_blocks):
+        for slot in range(slots):
+            block = ordinal * src_dcp_size + slot * head_ranks + parity
+            if block >= pages:
+                continue
+            for k in range(split):
+                spans.append(
+                    PoolByteSpan(
+                        src_block_ordinal=ordinal,
+                        src_offset_bytes=slot * slot_bytes + k * chunk,
+                        dst_block_index=0,
+                        dst_offset_bytes=block * dst_page + k // head_ranks * chunk,
+                        size_bytes=chunk,
+                        dst_unit_ordinal=unit_base + head * head_ranks + k % head_ranks,
+                    )
+                )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(b) for b in block_ids),
+        spans=tuple(spans),
+        declared_bytes=len(spans) * chunk,
+        dst_space_version=1,
+    )
+
+
+def request_owned_destination(
+    block_ids: Sequence[int], pages_per_rank: int
+) -> tuple[int, list[int]]:
+    """Owner unit and owner-local page ids of a request-owned destination's
+    blocks (`kv_rank_partitions`, core/partitioned_block_pool.py): engine
+    block ``b`` lives on rank ``b // pages_per_rank`` at local page
+    ``b % pages_per_rank``, and every block of a request is on one rank."""
+    if pages_per_rank <= 0:
+        raise ValueError(f"pages_per_rank must be positive, got {pages_per_rank}")
+    if not block_ids:
+        raise ValueError("a request-owned load needs at least one block")
+    owner = int(block_ids[0]) // pages_per_rank
+    base = owner * pages_per_rank
+    local = [int(b) - base for b in block_ids]
+    if any(not 0 <= page < pages_per_rank for page in local):
+        raise ValueError(
+            f"request blocks span several kv_rank_partitions (owner {owner}, "
+            f"{pages_per_rank} pages per rank): {list(block_ids)}"
+        )
+    return owner, local
+
+
 def tag_page_skip_bytes(
     *,
     tag_geometry: Mapping[str, tuple[int, int]],

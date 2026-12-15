@@ -784,6 +784,155 @@ def supports_dspark_pd_producer_without_unified_pool(
     return bool(vllm_config.scheduler_config.disable_hybrid_kv_cache_manager)
 
 
+def _raiden_dst_kv_rank_partitions(vllm_config: VllmConfig) -> int:
+    """Producer side of the request-owned destination (default 0 = off):
+    ``kv_connector_extra_config.destination_kv_rank_partitions``, the
+    decode's ``kv_rank_partitions`` (its ranks each hold whole requests,
+    MiniMax-M3 decode_dp_attention at DCP 1). Each producer rank then ships
+    its pages of a request to the request's owner unit only
+    (`lower_request_owned_spans`)."""
+    raw = _get_extra_config(vllm_config).get("destination_kv_rank_partitions", 0)
+    parts = _as_int(raw if raw is not None else 0)
+    if parts is None or parts < 0:
+        raise ValueError(
+            f"destination_kv_rank_partitions must be an integer >= 0, got {raw!r}"
+        )
+    return 0 if parts <= 1 else parts
+
+
+def _kv_rank_partitions(vllm_config: VllmConfig) -> int:
+    """Decode side of the request-owned destination:
+    ``additional_config["kv_rank_partitions"]`` (as
+    `worker.tpu_worker._kv_rank_partitions`); 0 when off (0 / 1)."""
+    extra = getattr(vllm_config, "additional_config", None) or {}
+    if not isinstance(extra, Mapping):
+        return 0
+    parts = int(extra.get("kv_rank_partitions", 0) or 0)
+    return 0 if parts <= 1 else parts
+
+
+def _stage3_request_owned(vllm_config: VllmConfig) -> int:
+    """Partition count of a MiniMax M3 request-owned Stage-3 transfer seen
+    from this peer (producer: destination_kv_rank_partitions; consumer:
+    kv_rank_partitions), 0 when off."""
+    if not _use_raiden_minimax_admission():
+        return 0
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None and transfer.is_kv_producer:
+        return _raiden_dst_kv_rank_partitions(vllm_config)
+    return _kv_rank_partitions(vllm_config)
+
+
+def _diag_skip_draft_step_bench_only(vllm_config: VllmConfig) -> bool:
+    """``kv_connector_extra_config.diag_skip_draft_step_bench_only`` (both
+    peers, default off). DIAGNOSTIC ONLY, in the banned skip_draft_kv family:
+    never in an e2e, gate or published run. A request-owned transfer leaves
+    the DSpark draft pools out of the Raiden manifest, so only kv / idx /
+    scale move and every pool holds the same owner-local block count (the
+    native engine needs one block-id space). The decode then has no draft
+    context for prefilled tokens; valid only for D-only step benches
+    (recipe DSWEEP=1) with synthetic acceptance."""
+    return bool(
+        _get_extra_config(vllm_config).get("diag_skip_draft_step_bench_only", False)
+    )
+
+
+def _check_request_owned_pools(manifest: Any, vllm_config: VllmConfig) -> int:
+    """Validate a request-owned (kv_rank_partitions) peer's raw pools and
+    return the decode's pages per rank (0 on the producer). The target
+    caches (kv / idx / scale) are request-owned; the DSpark draft pools are
+    not (see `_request_owned_draft_geometry`)."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+    from vllm_torchtpu.distributed.kv_transfer.raiden.tags import split_layer_tag
+
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None and transfer.is_kv_producer:
+        return 0
+    kv_blocks = {
+        int(pool.num_blocks)
+        for pool in manifest.pools
+        if split_layer_tag(pool.tag)[0] == rpm.TAG_MM3_KV
+    }
+    if len(kv_blocks) != 1:
+        raise RuntimeError(
+            f"request-owned decode needs one KV page count per rank, got {kv_blocks}"
+        )
+    return kv_blocks.pop()
+
+
+@dataclasses.dataclass(frozen=True)
+class _RequestOwnedDraft:
+    """DSpark draft KV geometry of a request-owned transfer: ``head_ranks``
+    ranks per draft KV head on both peers, the decode's block ``split``
+    (`dflash.draft_kv_tp_split`) and this peer's token-heads per draft page
+    (for the layout fingerprint)."""
+
+    head_ranks: int
+    split: int
+    page_token_heads: int
+
+
+def _request_owned_draft_geometry(
+    manifest: Any, vllm_config: VllmConfig
+) -> "_RequestOwnedDraft | None":
+    """The DSpark draft under a request-owned transfer, or None without
+    draft pools.
+
+    The decode keeps the draft tensor parallel at engine block ids on every
+    rank, each draft KV head's tokens split over its ``tp // heads`` ranks
+    in ``split`` sub-blocks per engine block (`dflash.draft_kv_tp_split`);
+    the producer holds it as `cp_draft_attention` over its DCP group with
+    ``dcp // heads`` ranks per head. Both group sizes are the destination's
+    unit count (admission topology), so the head ranks match; the draft
+    ships to absolute head units (`lower_request_owned_draft_spans`)."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+    from vllm_torchtpu.distributed.kv_transfer.raiden.tags import split_layer_tag
+
+    draft = [
+        pool
+        for pool in manifest.pools
+        if split_layer_tag(pool.tag)[0] == rpm.TAG_MM3_DRAFT
+    ]
+    if not draft:
+        return None
+    spec = getattr(vllm_config, "speculative_config", None)
+    draft_config = getattr(spec, "draft_model_config", None)
+    if draft_config is None:
+        raise ValueError(
+            "request-owned transfer of DSpark draft pools needs the "
+            "speculative_config's draft model (draft KV heads)"
+        )
+    heads = int(draft_config.get_total_num_kv_heads())
+    parallel = vllm_config.parallel_config
+    transfer = vllm_config.kv_transfer_config
+    producer = transfer is not None and transfer.is_kv_producer
+    group = int(
+        parallel.decode_context_parallel_size
+        if producer
+        else parallel.tensor_parallel_size
+    )
+    if heads <= 0 or group % heads:
+        raise ValueError(
+            f"{heads} DSpark draft KV heads must divide the "
+            f"{'producer DCP' if producer else 'decode TP'} size {group}"
+        )
+    head_ranks = group // heads
+    itemsize = int(manifest.storages[draft[0].storage_index].element_size())
+    packing = max(1, 4 // itemsize)
+    split = head_ranks * max(1, packing // 2)
+    page_tokens = int(vllm_config.cache_config.block_size)
+    if page_tokens % split:
+        raise ValueError(
+            f"draft split {split} does not divide the {page_tokens}-token block"
+        )
+    dcp = group if producer else 1
+    return _RequestOwnedDraft(
+        head_ranks=head_ranks,
+        split=split,
+        page_token_heads=page_tokens * dcp // head_ranks,
+    )
+
+
 def _is_minimax_m3(vllm_config: VllmConfig) -> bool:
     model_config = vllm_config.model_config
     return (
@@ -1812,6 +1961,19 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     f"engine tp={tp_size}, dcp={dcp_size}, "
                     f"interleave={interleave_size}"
                 )
+        if minimax and (
+            (_as_int(params.get("dst_kv_rank_partitions", 0)) or 0)
+            != _stage3_request_owned(self.vllm_config)
+        ):
+            # The producer lowers request-owned spans (owner at unit 0) only
+            # for a destination of the same kv_rank_partitions.
+            return (
+                "Stage-3 MiniMax M3 metadata requires the producer's "
+                "destination_kv_rank_partitions to match this engine's "
+                "kv_rank_partitions: "
+                f"dst_kv_rank_partitions={params.get('dst_kv_rank_partitions')!r}, "
+                f"engine={_stage3_request_owned(self.vllm_config)}"
+            )
         bound_req_id = self._stage3_active_source_req_ids.get(source_req_id)
         if bound_req_id is not None and bound_req_id != request.request_id:
             return (
@@ -2695,6 +2857,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             params["dst_interleave_size"] = _raiden_dst_interleave_tokens(
                 self.vllm_config
             )
+        owned = _stage3_request_owned(self.vllm_config)
+        if owned:
+            params["dst_kv_rank_partitions"] = owned
         self._stage3_finished_sends[request.request_id] = (
             uuid,
             normalized_ids,
@@ -2838,6 +3003,13 @@ class TPURaidenConnectorWorker:
         # while the leader is between registration retries. Only the leader
         # owns submit tasks, retry clocks and controller RPC deadlines.
         self._stage3_tp_submits: set[str] = set()
+        # Request-owned decode (kv_rank_partitions): pages per rank, and the
+        # loads whose owner is another rank. Such a rank gets no bytes and
+        # no native terminal: it reports the receive done once the leader's
+        # submission is accepted (the owner's terminal decides the request).
+        self._stage3_owned_pages_per_rank = 0
+        self._stage3_owned_draft: _RequestOwnedDraft | None = None
+        self._stage3_nonowner_loads: set[str] = set()
         # Stage-3 coordination runs on background submit threads so the
         # multi-hop source-controller RPC never blocks a model-runner step.
         # The model-runner thread stages every scheduler-visible table before
@@ -3473,12 +3645,28 @@ class TPURaidenConnectorWorker:
                 "register_kv_caches() before register_runner()"
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
+        if _stage3_request_owned(self.vllm_config) and _diag_skip_draft_step_bench_only(
+            self.vllm_config
+        ):
+            named_kv_caches = rpm.without_minimax_m3_draft(named_kv_caches)
+            logger.warning(
+                "DIAGNOSTIC diag_skip_draft_step_bench_only: the DSpark draft "
+                "pools are left out of P->D transfer; D-only step bench only, "
+                "never an e2e / gate / published run"
+            )
 
         raw_manifest = rpm.build_minimax_m3_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
         )
+        if _stage3_request_owned(self.vllm_config):
+            self._stage3_owned_pages_per_rank = _check_request_owned_pools(
+                raw_manifest, self.vllm_config
+            )
+            self._stage3_owned_draft = _request_owned_draft_geometry(
+                raw_manifest, self.vllm_config
+            )
         rpm.verify_storage_binding(
             manifest=raw_manifest,
             named_kv_caches=named_kv_caches,
@@ -3632,6 +3820,11 @@ class TPURaidenConnectorWorker:
                 "Raiden MiniMax M3 admission requires PCP=1 and PP=1; got "
                 f"pcp={pcp_size}, pp={pp_size}"
             )
+        owned = _stage3_request_owned(self.vllm_config)
+        if owned:
+            return self._raiden_minimax_request_owned_topology(
+                owned, tp_size, dp_size, dcp_size
+            )
         if self.is_producer:
             dst_shards = _raiden_dst_shards()
             dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
@@ -3652,6 +3845,60 @@ class TPURaidenConnectorWorker:
                     )
             return f"tp{tp_size}dp{dp_size}dcp{dcp_size}_prefill"
         return f"tp{tp_size}dp{dp_size}dcp{dcp_size}_decode"
+
+    def _raiden_minimax_request_owned_topology(
+        self, parts: int, tp_size: int, dp_size: int, dcp_size: int
+    ) -> str:
+        """Validate a request-owned MiniMax M3 transfer (default off).
+
+        The decode runs TP ``parts`` at DCP 1 with ``kv_rank_partitions =
+        parts`` (decode_dp_attention): each rank holds whole requests, every
+        KV head of each page. The producer runs TP = DCP > 1 with whole-page
+        interleave, so its rank ``r`` holds every KV head of the request's
+        pages ``c % dcp == r``, the page layout of a decode rank; it ships
+        them to the request's owner (`lower_request_owned_spans`, owner at
+        destination unit ordinal 0, `_stage3_owned_dst_units`); a DSpark
+        draft ships to absolute head units (`_request_owned_draft_geometry`).
+        Packed staging is not supported (every decode rank would
+        unpack the same rows): set packed_staging_rows=0 on both peers."""
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        if pd_staging_rows(self.vllm_config) > 0:
+            raise ValueError(
+                "Raiden MiniMax M3 request-owned transfer (kv_rank_partitions) "
+                "does not support packed staging; set packed_staging_rows=0 "
+                "(PACKED_STAGING=0) on both peers"
+            )
+        if self.is_producer:
+            dst_shards = _raiden_dst_shards()
+            dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+            interleave = int(
+                self.vllm_config.parallel_config.cp_kv_cache_interleave_size or 0
+            )
+            if (
+                dst_shards != parts
+                or dst_dcp_size != 1
+                or dcp_size <= 1
+                or tp_size != dcp_size
+                or interleave != page_tokens
+            ):
+                raise ValueError(
+                    "Raiden MiniMax M3 producer for a request-owned destination "
+                    f"(destination_kv_rank_partitions={parts}) requires "
+                    f"TPU_RAIDEN_DST_SHARDS={parts}, "
+                    "destination_decode_context_parallel_size=1, "
+                    "tensor_parallel_size == decode_context_parallel_size > 1 "
+                    f"and cp_kv_cache_interleave_size={page_tokens}; got "
+                    f"dst_shards={dst_shards}, dst_dcp={dst_dcp_size}, "
+                    f"tp={tp_size}, dcp={dcp_size}, interleave={interleave}"
+                )
+            return f"tp{tp_size}dp{dp_size}dcp{dcp_size}_prefill_kvrp{parts}"
+        if dcp_size != 1 or tp_size != parts:
+            raise ValueError(
+                f"Raiden MiniMax M3 request-owned consumer (kv_rank_partitions="
+                f"{parts}) requires decode_context_parallel_size=1 and "
+                f"tensor_parallel_size={parts}; got dcp={dcp_size}, tp={tp_size}"
+            )
+        return f"tp{tp_size}dp{dp_size}dcp1_decode_kvrp{parts}"
 
     def _admit_raiden_dsv4_kv_cache(self, runner: "TPUModelRunner") -> None:
         """Constructs the Raiden engine over DeepSeek-V4's cache classes.
@@ -3932,6 +4179,14 @@ class TPURaidenConnectorWorker:
                     tp_size=int(self.tp_size),
                     dcp_size=dcp_size,
                     interleave_size=interleave_size,
+                    # A DCP producer and a request-owned (kv_rank_partitions)
+                    # decode pair by page layout, not TP / DCP.
+                    request_owned=bool(_stage3_request_owned(self.vllm_config)),
+                    draft_page_token_heads=(
+                        self._stage3_owned_draft.page_token_heads
+                        if self._stage3_owned_draft is not None
+                        else 0
+                    ),
                 )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():
@@ -4974,12 +5229,16 @@ class TPURaidenConnectorWorker:
         Kimi reuses the GLM lowering for its replicated MLA cache and adds
         one complete source fragment for each KDA state group.
         """
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
             lower_glm_dcp_identity_spans,
             lower_glm_dcp_row_spans,
             lower_glm_row_spans,
+            lower_request_owned_draft_spans,
+            lower_request_owned_spans,
             lower_symmetric_identity_spans,
         )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import split_layer_tag
 
         facade, _ = self._require_stage3_controller()
         if self._raiden_work_unit is None:
@@ -5042,7 +5301,52 @@ class TPURaidenConnectorWorker:
                 int(block_id) for block_id in req_meta.local_block_ids
             )
             transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
-            if _use_raiden_minimax_admission():
+            if _use_raiden_minimax_admission() and _stage3_request_owned(
+                self.vllm_config
+            ):
+                # Request-owned decode (destination_kv_rank_partitions): this
+                # rank's pages c = j * dcp + rank go whole to the request's
+                # owner, the decode's destination unit ordinal 0, at page c
+                # of its request-global byte space (the owner's local page
+                # ids, `_submit_stage3_loads`). The DSpark draft is not
+                # request-owned: its chunks go to absolute head units, the
+                # decode's unit ordinals 1 + rank (`_stage3_owned_dst_units`).
+                draft = self._stage3_owned_draft
+                pool_spans = []
+                for tag in transfer_tags:
+                    if split_layer_tag(tag)[0] != rpm.TAG_MM3_DRAFT:
+                        pool_spans.append(
+                            lower_request_owned_spans(
+                                tag=tag,
+                                num_tokens=num_tokens,
+                                page_tokens=page_tokens,
+                                dcp_size=src_dcp_size,
+                                transfer_rank=transfer_rank,
+                                owner_unit=0,
+                                live_bytes_per_block=tag_geometry[tag][0],
+                                block_ids=list(scheduler_ids),
+                            )
+                        )
+                        continue
+                    if draft is None:
+                        raise RuntimeError(
+                            "request-owned draft tag without draft geometry"
+                        )
+                    pool_spans.append(
+                        lower_request_owned_draft_spans(
+                            tag=tag,
+                            num_tokens=num_tokens,
+                            page_tokens=page_tokens,
+                            src_dcp_size=src_dcp_size,
+                            transfer_rank=transfer_rank,
+                            head_ranks=draft.head_ranks,
+                            split=draft.split,
+                            live_bytes_per_block=tag_geometry[tag][0],
+                            block_ids=list(scheduler_ids),
+                            unit_base=1,
+                        )
+                    )
+            elif _use_raiden_minimax_admission():
                 pool_spans = [
                     lower_symmetric_identity_spans(
                         tag=tag,
@@ -6314,13 +6618,44 @@ class TPURaidenConnectorWorker:
                             destination_req_id, req_meta, synchronous=synchronous
                         )
                 continue
+            dst_transfer_blocks = local_blocks
+            dst_units = None
+            if self._stage3_owned_pages_per_rank:
+                # Request-owned decode (kv_rank_partitions): the whole request
+                # lands on its owner at the owner's local page ids; the
+                # producer's spans name the owner as destination unit 0.
+                try:
+                    owner, dst_transfer_blocks = self._stage3_request_owner(
+                        local_blocks
+                    )
+                except ValueError as exc:
+                    logger.error(
+                        "Stage-3 request-owned load rejected req_id=%s "
+                        "destination_req_id=%s uuid=%d: %s",
+                        source_req_id,
+                        destination_req_id,
+                        uuid,
+                        exc,
+                    )
+                    self._record_stage3_load_failure(destination_req_id, local_blocks)
+                    if tp_group is None or self.tp_rank == 0:
+                        self._stage3_release_producer_registration(
+                            destination_req_id, req_meta, synchronous=synchronous
+                        )
+                    continue
+                dst_units = self._stage3_owned_dst_units(owner)
+                if owner != self.tp_rank and self._stage3_owned_draft is None:
+                    # With a draft every rank receives its draft chunks and
+                    # gets a native terminal.
+                    self._stage3_nonowner_loads.add(destination_req_id)
             self._dispatch_one_stage3_load(
                 destination_req_id=destination_req_id,
                 req_meta=req_meta,
-                dst_transfer_blocks=local_blocks,
+                dst_transfer_blocks=dst_transfer_blocks,
                 dst_controller_address=dst_controller_address,
                 tp_group=tp_group,
                 synchronous=synchronous,
+                dst_units=dst_units,
             )
 
         if self._stage3_packed is not None:
@@ -6357,7 +6692,10 @@ class TPURaidenConnectorWorker:
         dst_controller_address: str,
         tp_group: Any,
         synchronous: bool,
+        dst_units: list | None = None,
     ) -> None:
+        """``dst_units`` overrides the destination unit list (request-owned
+        decode: the owner's unit only)."""
         uuid = int(req_meta.uuid)
         num_tokens = int(req_meta.num_tokens)
         source_req_id = req_meta.source_req_id
@@ -6380,7 +6718,11 @@ class TPURaidenConnectorWorker:
                     num_tokens=num_tokens,
                     local_blocks=dst_transfer_blocks,
                     dst_controller_address=dst_controller_address,
-                    dst_units=self._raiden_destination_work_units(),
+                    dst_units=(
+                        dst_units
+                        if dst_units is not None
+                        else self._raiden_destination_work_units()
+                    ),
                 )
             if tp_group is not None:
                 outcome = tp_group.broadcast_object(outcome, src=0)
@@ -6474,7 +6816,9 @@ class TPURaidenConnectorWorker:
             local_blocks=local_blocks,
             dst_controller_address=dst_controller_address,
             dst_units=(
-                self._raiden_destination_work_units()
+                dst_units
+                if dst_units is not None
+                else self._raiden_destination_work_units()
                 if tp_group is not None
                 else [self._raiden_work_unit]
             ),
@@ -6581,8 +6925,9 @@ class TPURaidenConnectorWorker:
                     if pending.transfer_blocks is not None
                     else local_blocks
                 )
-                dst_blocks = list(transfer_blocks) * len(transfer_tags)
-                dst_counts = [len(transfer_blocks)] * len(transfer_tags)
+                dst_blocks, dst_counts = self._stage3_tag_dst_blocks(
+                    transfer_tags, transfer_blocks, local_blocks
+                )
             fa_tag_count = len(transfer_tags)
             mamba_state_block_ids = req_meta.mamba_state_block_ids
             if self._stage3_state_group_count:
@@ -7040,6 +7385,75 @@ class TPURaidenConnectorWorker:
             del self._stage3_pending_submits[destination_req_id]
             self._dispatch_stage3_load_submit(pending)
 
+    def _stage3_owned_dst_units(self, owner: int) -> list:
+        """Destination units of a request-owned load: the owner first
+        (ordinal 0, the target caches' spans), then, with a DSpark draft,
+        every rank in tp_rank order (ordinal 1 + rank, the draft's absolute
+        head units, `lower_request_owned_draft_spans`), so the owner's unit
+        is listed twice."""
+        units = self._raiden_destination_work_units()
+        if self._stage3_owned_draft is None:
+            return [units[owner]]
+        return [units[owner], *units]
+
+    def _stage3_tag_dst_blocks(
+        self,
+        transfer_tags: Sequence[str],
+        transfer_blocks: Sequence[int],
+        engine_blocks: Sequence[int],
+    ) -> tuple[list[int], list[int]]:
+        """Per-tag destination pages: ``transfer_blocks`` for every tag but,
+        on a request-owned decode, the DSpark draft's, which keeps the
+        engine block ids on every rank."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import split_layer_tag
+
+        dst_blocks: list[int] = []
+        dst_counts: list[int] = []
+        for tag in transfer_tags:
+            pages = (
+                engine_blocks
+                if self._stage3_owned_pages_per_rank
+                and split_layer_tag(tag)[0] == rpm.TAG_MM3_DRAFT
+                else transfer_blocks
+            )
+            dst_blocks.extend(int(b) for b in pages)
+            dst_counts.append(len(pages))
+        return dst_blocks, dst_counts
+
+    def _stage3_nonowner_terminals(self) -> list[str]:
+        """Request-owned loads this rank does not own whose submission is
+        resolved: accepted (or uncertain: the owner's terminal or timeout
+        decides) report done here; a recorded failure needs nothing more.
+        The scheduler finishes a receive only when every rank reported, so
+        the owner's terminal still gates the request."""
+        done = []
+        for req_id in list(self._stage3_nonowner_loads):
+            if req_id in self._stage3_inflight_submits:
+                continue
+            if req_id in self._stage3_terminal_loads:
+                self._stage3_nonowner_loads.discard(req_id)
+            elif req_id in self._stage3_controller_accepted:
+                self._stage3_nonowner_loads.discard(req_id)
+                done.append(req_id)
+        return done
+
+    def _stage3_request_owner(self, block_ids: list[int]) -> tuple[int, list[int]]:
+        """Owner rank and its local page ids of a request-owned load
+        (`byte_spans.request_owned_destination`)."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            request_owned_destination,
+        )
+
+        owner, local = request_owned_destination(
+            block_ids, self._stage3_owned_pages_per_rank
+        )
+        if owner >= int(self.tp_size):
+            raise ValueError(
+                f"request owner {owner} outside the decode's {self.tp_size} ranks"
+            )
+        return owner, local
+
     def _raiden_destination_work_units(self) -> list:
         """Every TP worker of this decode engine, in tp_rank order (the
         sibling RaidenIds differ only in transfer_rank = tp_rank)."""
@@ -7125,8 +7539,11 @@ class TPURaidenConnectorWorker:
                 else self._stage3_fa_registration_tags()
             )
             fa_tag_count = len(transfer_tags)
-            dst_blocks = list(local_blocks) * len(transfer_tags)
-            dst_counts = [len(local_blocks)] * len(transfer_tags)
+            dst_blocks, dst_counts = self._stage3_tag_dst_blocks(
+                transfer_tags,
+                local_blocks,
+                self._load_block_ids.get(destination_req_id, local_blocks),
+            )
             mamba_state_block_ids = getattr(req_meta, "mamba_state_block_ids", None)
             if self._stage3_state_group_count:
                 if (
@@ -7310,6 +7727,7 @@ class TPURaidenConnectorWorker:
             self._stage3_pending_controller_failures.pop(req_id, None)
             self._stage3_pending_submits.pop(req_id, None)
             self._stage3_tp_submits.discard(req_id)
+            self._stage3_nonowner_loads.discard(req_id)
             self._stage3_deferred_native_failures.pop(req_id, None)
             self._stage3_terminal_loads.discard(req_id)
             self._stage3_finished_loads_pending_cleanup.discard(req_id)
@@ -7431,6 +7849,8 @@ class TPURaidenConnectorWorker:
                 if req_id in self._stage3_controller_accepted
                 and req_id not in self._stage3_inflight_submits
             ]
+            if self._stage3_nonowner_loads:
+                done_recving.extend(self._stage3_nonowner_terminals())
             terminal_recvs = set(done_recving) | set(failed_recving)
             for req_id in terminal_recvs:
                 self._stage3_pending_controller_failures.pop(req_id, None)

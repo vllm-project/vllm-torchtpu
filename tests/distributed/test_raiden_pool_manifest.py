@@ -22,6 +22,7 @@ cache spec.
 import types
 
 import pytest
+import torch
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
@@ -1364,6 +1365,56 @@ def test_kimi_manifest_rejects_a_pool_it_cannot_describe(shape, itemsize, dtype,
 
 
 class TestMiniMaxM3PoolManifest:
+    @pytest.mark.parametrize(("draft_blocks", "ok"), [(32, True), (10, False)])
+    def test_draft_pools_may_hold_a_multiple_of_the_target_blocks(
+        self, draft_blocks, ok
+    ):
+        # kv_rank_partitions: target pools hold num_blocks // P owner-local
+        # pages, the DSpark draft pool keeps every engine block id.
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=4, num_layers=2, num_draft_layers=2, int4=True
+        )
+        draft = {
+            name: torch.zeros((draft_blocks, *t.shape[1:]), dtype=t.dtype)
+            for name, t in caches.items()
+            if t.dim() == 5
+        }
+        assert draft
+        caches.update(draft)
+        build = lambda: rpm.build_minimax_m3_pool_manifest(  # noqa: E731
+            named_kv_caches=caches, raw_tensors=(), block_size_tokens=128
+        )
+        if ok:
+            manifest = build()
+            counts = {p.tag: p.num_blocks for p in manifest.pools}
+            assert counts[rpm.TAG_MM3_KV] == 4
+            assert counts[rpm.TAG_MM3_DRAFT] == draft_blocks
+        else:
+            with pytest.raises(rpm.ManifestError, match="not a multiple"):
+                build()
+
+    def test_without_draft_drops_only_the_dspark_pools(self):
+        # diag_skip_draft_step_bench_only: a request-owned D-only step bench leaves the
+        # draft pools (more blocks than the target) out of the manifest.
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=4, num_layers=2, num_draft_layers=2, int4=True
+        )
+        caches.update(
+            {
+                name: torch.zeros((32, *t.shape[1:]), dtype=t.dtype)
+                for name, t in caches.items()
+                if t.dim() == 5
+            }
+        )
+        kept = rpm.without_minimax_m3_draft(caches)
+        assert set(caches) - set(kept)
+        assert all(t.dim() != 5 for t in kept.values())
+        manifest = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=kept, raw_tensors=(), block_size_tokens=128
+        )
+        assert {p.num_blocks for p in manifest.pools} == {4}
+        assert not any(p.tag.startswith(rpm.TAG_MM3_DRAFT) for p in manifest.pools)
+
     def test_int4_with_dspark_and_shared_scales(self):
         caches = minimax_m3_named_kv_caches(
             num_blocks=8, num_layers=4, num_draft_layers=2, int4=True, shared_scales=2

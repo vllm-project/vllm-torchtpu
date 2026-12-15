@@ -484,12 +484,27 @@ def measured_minimax_m3_layout_fingerprint(
     interleave_size: int,
     layout_getter: Callable[[Any], Any] | None = None,
     package_version: Callable[[str], str] | None = None,
+    request_owned: bool = False,
+    draft_page_token_heads: int = 0,
 ) -> tuple[str, dict[str, Any]]:
     """Measure every MiniMax M3 pool's physical TPU layout and hash it.
 
     Fails closed if any pool has unexpected physical tiling, padding, or
     dimension order, or if producer and consumer differ in TP/DCP/interleave,
     cache dtype, shared-scale grouping, or DSpark presence.
+
+    ``request_owned`` (destination ``kv_rank_partitions``): a TP / DCP
+    producer feeding a DCP 1 decode whose ranks each hold whole requests
+    (MiniMax-M3 decode_dp_attention). Both hold every KV head per page, so
+    each class's per-page layout must match while TP / DCP / interleave
+    differ: the hash keeps the layouts (and pool counts: both hold every
+    layer), leaves out the parallel geometry (validated by the admission
+    topology) and marks the mode, so a peer outside it refuses to pair.
+    The DSpark draft class differs in page shape (the producer's DCP page
+    holds ``dcp // head_ranks`` 128-token blocks of a head, the decode's
+    split page ``page_tokens // head_ranks`` token-heads), so its entry
+    keeps the dtype, the pool count and the bytes per token-head, the page
+    stride over ``draft_page_token_heads`` (token-heads per draft page).
     """
     if not isinstance(manifest, PoolManifest):
         raise TypeError("manifest must be a PoolManifest")
@@ -546,6 +561,29 @@ def measured_minimax_m3_layout_fingerprint(
         per_tag[tag]["pool_count"] = count
 
     version = package_version or importlib.metadata.version
+    if request_owned:
+        draft = per_tag.get(TAG_MM3_DRAFT)
+        if draft is not None:
+            stride = int(draft["block_stride_bytes"])
+            if draft_page_token_heads <= 0 or stride % draft_page_token_heads:
+                raise ValueError(
+                    f"draft page of {stride} bytes is not "
+                    f"{draft_page_token_heads} token-heads"
+                )
+            per_tag[TAG_MM3_DRAFT] = {
+                "dtype_tag": draft["dtype_tag"],
+                "pool_count": draft["pool_count"],
+                "token_head_bytes": stride // draft_page_token_heads,
+            }
+        owned_payload: dict[str, Any] = {
+            "schema": MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA,
+            "torch_tpu": version("torch_tpu"),
+            "libtpu": libtpu_key(package_version),
+            "page_tokens": page_tokens,
+            "request_owned": True,
+            "layouts": per_tag,
+        }
+        return canonical_layout_fingerprint(owned_payload), owned_payload
     payload: dict[str, Any] = {
         "schema": MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA,
         "torch_tpu": version("torch_tpu"),
