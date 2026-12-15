@@ -4113,16 +4113,14 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     per_layer_shape = (block_size, 4, 1, 128)
     per_layer_bytes = 16384
     layer_names = ["attn.0", "attn.1"]
-    attn_spec = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=2,
         head_size=128,
         dtype=torch.bfloat16,
         page_size_padded=per_layer_bytes,
     )
-    kv_cache_groups = [
-        KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=attn_spec)
-    ]
+    kv_cache_groups = [_kv_group(layer_names, attn_spec)]
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
