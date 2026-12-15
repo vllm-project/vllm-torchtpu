@@ -71,7 +71,9 @@ _NORM_CLASSES = frozenset(
     {
         "RMSNorm",
         "GemmaRMSNorm",
+        "TpuGemmaRMSNorm",
         "RMSNormGated",
+        "TpuRMSNormGated",
         "LayerNorm",
     }
 )
