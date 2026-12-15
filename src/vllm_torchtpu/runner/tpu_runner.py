@@ -87,7 +87,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -191,6 +191,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
+    spec_seed_rows,
     thinking_budget_tracker,
     token_id_logprobs,
 )
@@ -249,6 +250,11 @@ from vllm_torchtpu.spec_decode.adaptive_verification import (
     StepCostTable,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
+from vllm_torchtpu.spec_decode.dflash2_architectures import (
+    CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+    DFLASH2_DRAFT_ARCHITECTURES,
+)
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
@@ -359,6 +365,7 @@ def _rollback_offsets_migrate_impl(
 _reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
 _rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
+_spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
 
 
 def _reset_read_offsets(
@@ -766,6 +773,23 @@ def _group_uses_rpa_smem_page_table(
         getattr(layer.get_attn_backend(), "uses_rpa_smem_page_table", True)
         for layer in resolved
     )
+
+
+def _dflash_proposer_cls(
+    architectures: list[str] | None,
+) -> type[DFlashProposer]:
+    """Select the proposer class for ``method == 'dflash'`` by architecture."""
+    archs = set(architectures or ())
+    if archs and archs <= DFLASH2_DRAFT_ARCHITECTURES:
+        return DFlash2Proposer
+    if archs & CANDIDATE_HEAD_DRAFT_ARCHITECTURES:
+        raise NotImplementedError(
+            "Unsupported DFlash2/candidate-head draft architectures on TPU: "
+            f"{sorted(archs)}; pass only architectures from "
+            f"{sorted(DFLASH2_DRAFT_ARCHITECTURES)} or run without "
+            "--speculative-config."
+        )
+    return DFlashProposer
 
 
 # Recompilation-avoidance contract:
@@ -1631,7 +1655,9 @@ class TPUModelRunner(GPUModelRunner):
             if self.speculative_config.method == "ngram":
                 self.drafter = NgramProposer(self.vllm_config)
             elif self.speculative_config.method == "dflash":
-                self.drafter = DFlashProposer(self, self.vllm_config)
+                draft_cfg = self.speculative_config.draft_model_config
+                archs = draft_cfg.architectures if draft_cfg is not None else None
+                self.drafter = _dflash_proposer_cls(archs)(self, self.vllm_config)
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
             elif self.speculative_config.use_eagle():
@@ -2143,6 +2169,16 @@ class TPUModelRunner(GPUModelRunner):
                 self.vllm_config, self.model, kv_cache_config
             )
 
+    @property
+    def has_pending_kv_connector_caches(self) -> bool:
+        return self.kv_cache_manager.has_pending_kv_connector_caches
+
+    def register_kv_connector_caches(self) -> None:
+        with set_current_vllm_config(self.vllm_config):
+            registered = self.kv_cache_manager.register_kv_connector_caches()
+        if registered:
+            self._update_num_xla_graphs("register_kv_connector_caches")
+
     def close_routed_experts(self) -> None:
         """Closes the routed-experts connector at shutdown, as vLLM's runner
         does."""
@@ -2459,7 +2495,7 @@ class TPUModelRunner(GPUModelRunner):
         # checkpoint the request is about to resume from — which becomes
         # checkpoint 0 of the new group, so the read offset resets to 0.
         # That index lives in the device-resident read-offset buffer, hence
-        # the device-side gather in `_spec_seed_sources`.
+        # the device-side gather in `_spec_seed_sources` / `_spec_seed_copies`.
         window = self._mamba_ckpt_window
         spec_seed = self.mamba_slot_read_offsets is not None and window > 1
 
@@ -2467,6 +2503,14 @@ class TPUModelRunner(GPUModelRunner):
         # the same buffers are seeded by one program.
         per_raw: dict[
             tuple[int, ...], tuple[list[torch.Tensor], list[int], list[int]]
+        ] = {}
+        # SharedFeatures.spec_seed_rows_compiled: speculative crossings of
+        # every group on the same buffers, as `spec_seed_rows.spec_row` rows: one
+        # upload and one program per buffer set. Off: each group's sources
+        # are selected eagerly (`_spec_seed_sources`) and concatenated.
+        fused_seed = spec_seed and model_features.current().spec_seed_rows_compiled
+        per_raw_spec: dict[
+            tuple[int, ...], tuple[list[torch.Tensor], list[list[int]]]
         ] = {}
         per_raw_dev: dict[
             tuple[int, ...],
@@ -2481,6 +2525,7 @@ class TPUModelRunner(GPUModelRunner):
             bt = self.input_batch.block_table[gid].get_cpu_tensor()
             row_width = bt.shape[1]
             pairs: list[tuple[int, int]] = []
+            spec_rows: list[list[int]] = []
             state_srcs: list[int] = []
             new_owners: list[bool] = []
             ckpt_rows: list[list[int]] = []
@@ -2491,8 +2536,7 @@ class TPUModelRunner(GPUModelRunner):
                     continue
                 pairs.append((src, dst))
                 if spec_seed:
-                    state_srcs.append(src)
-                    new_owners.append(req_ids[row] not in self._mamba_offset_seeded)
+                    new_owner = req_ids[row] not in self._mamba_offset_seeded
                     # The pre-crossing group's checkpoint blocks. A column
                     # the manager has not filled reads past the row or lands
                     # on the null block; either way fall back to the state
@@ -2504,8 +2548,20 @@ class TPUModelRunner(GPUModelRunner):
                         col = prev + t
                         ckpt = int(bt[row, col]) if col < row_width else 0
                         row_ckpts.append(ckpt if ckpt != 0 else src)
-                    ckpt_rows.append(row_ckpts)
+                    if fused_seed:
+                        spec_rows.append(
+                            spec_seed_rows.spec_row(src, new_owner, dst, row_ckpts)
+                        )
+                    else:
+                        state_srcs.append(src)
+                        new_owners.append(new_owner)
+                        ckpt_rows.append(row_ckpts)
             if not pairs:
+                continue
+            if fused_seed:
+                spec_dsts.extend(d for _, d in pairs)
+                key = tuple(id(raw) for raw in raws)
+                per_raw_spec.setdefault(key, (raws, []))[1].extend(spec_rows)
                 continue
             if spec_seed:
                 dsts_g = [d for _, d in pairs]
@@ -2531,6 +2587,13 @@ class TPUModelRunner(GPUModelRunner):
             entry = per_raw.setdefault(key, (raws, [], []))
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
+
+        # Select the sources before `_rollback_offsets_seed` zeroes the
+        # destinations' offsets, as the eager path does above: a destination
+        # block can be another crossing's state block.
+        for raws, rows in per_raw_spec.values():
+            src_t, dst_t = self._spec_seed_copies(rows, window)
+            self._pending_mamba_state_copies.append((raws, src_t, dst_t))
 
         if spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
@@ -2640,6 +2703,25 @@ class TPUModelRunner(GPUModelRunner):
         new_owner_t = stage_h2d_upload(self, torch.tensor(new_owners, dtype=torch.bool))
         off = torch.where(new_owner_t, 0, off)
         return ckpt_t.gather(1, off.unsqueeze(1)).squeeze(1)
+
+    def _spec_seed_copies(
+        self, rows: list[list[int]], window: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Seed-copy (src, dst) for speculative crossings in one upload and one
+        program (SharedFeatures.spec_seed_rows_compiled, `spec_seed_rows`)."""
+        offsets = self.mamba_slot_read_offsets
+        assert offsets is not None
+        split = self._pool_block_split
+        out_len = self._bucket_len(len(rows) * split)
+        packed = stage_h2d_upload(
+            self, spec_seed_rows.pack_rows(rows, out_len, split, window)
+        )
+        fn = (
+            _spec_seed_rows_compiled
+            if packed.device.type == "tpu"
+            else spec_seed_rows.spec_seed_rows_impl
+        )
+        return fn(offsets, packed, split, out_len)
 
     def _mamba_column_stride(self) -> int:
         """Logical (whole-sequence) tokens per mamba block-table column, the
@@ -6994,6 +7076,11 @@ class TPUModelRunner(GPUModelRunner):
                 ),
             ),
             megakernel=self.megakernel_hbm_reserve_bytes(),
+            draft_step=(
+                self.drafter.draft_step_hbm_bytes()
+                if isinstance(self.drafter, DFlash2Proposer)
+                else 0
+            ),
         )
 
     def megakernel_hbm_reserve_bytes(self) -> int:
@@ -9033,35 +9120,13 @@ class TPUModelRunner(GPUModelRunner):
                 "before deferred compiles finish, writing an empty artifact. "
                 "Set VLLM_USE_MEGA_AOT_ARTIFACT=0 (the TPU default)."
             )
-        with shape_variants.warmup() as buckets:
-            with (
-                shape_variants.trace_only() if trace_first else contextlib.nullcontext()
-            ) as deferred:
-                for num_tokens in self._backbone_token_paddings():
-                    logger.info("  -- num_tokens: %d", num_tokens)
-                    if buckets.needs_retrace(num_tokens):
-                        shape_variants.retrace(self.model, self.vllm_config, num_tokens)
-                    self._backbone_dummy_runs(num_tokens)
-                if buckets.refused:
-                    # A refusal that no trace picked up leaves a raising
-                    # closure in the live graph, which would surface as a
-                    # failed request. Fail the start instead, where it can be
-                    # read.
-                    raise shape_variants.ShapeSpecializationError(
-                        "warmup left token buckets uncompiled: "
-                        f"{sorted(buckets.refused)}"
-                    )
-            if deferred is not None:
-                started = time.perf_counter()
-                deferred.compile()
-                logger.info(
-                    "Deferred precompile of %d traces took %.1f s",
-                    buckets.traces + 1,
-                    time.perf_counter() - started,
-                )
-        if trace_first:
-            for num_tokens in self._backbone_token_paddings():
-                self._backbone_dummy_runs(num_tokens)
+        shape_variants.warmup_pass(
+            self.model,
+            self.vllm_config,
+            self._backbone_token_paddings(),
+            self._backbone_dummy_runs,
+            trace_first=trace_first,
+        )
         if self._pp_handoff is not None:
             self._warmup_handoff_forwards()
 
@@ -9230,6 +9295,20 @@ class TPUModelRunner(GPUModelRunner):
                 _rollback_offsets_seed_compiled(offsets, dst)
                 _rollback_offsets_migrate_compiled(offsets, src, dst)
                 n *= 4
+            window = self._mamba_ckpt_window
+            if (
+                window > 1
+                and self._mamba_copy_plan
+                and model_features.current().spec_seed_rows_compiled
+            ):
+                split = self._pool_block_split
+                spec_limit = self._bucket_len(num_groups * self.max_num_reqs * split)
+                out_len = 8
+                while out_len <= spec_limit:
+                    shape = spec_seed_rows.packed_shape(out_len, split, window)
+                    packed = torch.zeros(shape, dtype=torch.long).to(offsets.device)
+                    _spec_seed_rows_compiled(offsets, packed, split, out_len)
+                    out_len *= 4
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape
