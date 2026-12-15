@@ -161,6 +161,45 @@ def uses_query_replication(impl, q_dcp_replicated, topk_indices) -> bool:
     )
 
 
+def _uv_before_merge_partial(
+    partial: torch.Tensor,
+    layer,
+    *,
+    uv_first: bool,
+    oproj_all_reduce: bool,
+    is_backbone: bool,
+    wire_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The DCP merge's input on a W_UV-before-merge step (`uv_first`): the
+    latent partial and the group's W_UV for the online combine to project under
+    its exchange where `online_uv_combine_applies`, else the partial projected
+    here (`project_uv_heads`) and no W_UV. Without `uv_first`, the partial as is.
+    Decided at trace time."""
+    uv_in_combine = (
+        uv_first
+        and not oproj_all_reduce
+        and _cp_mla_attention.online_uv_combine_applies(
+            partial.shape[0],
+            is_backbone,
+            num_heads=partial.shape[1],
+            partial_dtype=partial.dtype,
+            w_uv=layer.W_UV_dcp_qrep,
+            w_uv_scale=layer.W_UV_dcp_qrep_scale,
+            wire_dtype=wire_dtype,
+        )
+    )
+    if uv_first and not uv_in_combine:
+        # A narrowed merge rounds to the wire dtype anyway.
+        narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
+        partial = project_uv_heads(
+            partial,
+            layer.W_UV_dcp_qrep,
+            layer.W_UV_dcp_qrep_scale,
+            out_dtype=wire_dtype if narrow else torch.float32,
+        )
+    return partial, (layer.W_UV_dcp_qrep if uv_in_combine else None)
+
+
 def uv_before_merge_runs(layer, num_tokens: int, use_qrep: bool) -> bool:
     """Whether the backend applies W_UV ahead of the DCP merge on this bucket
     (TPU_DCP_MLA_UV_BEFORE_MERGE under query replication), and so returns the
@@ -3268,15 +3307,14 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             )
                         )
                     else:
-                        if uv_first:
-                            # A narrowed merge rounds to the wire dtype anyway.
-                            narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
-                            partial = project_uv_heads(
-                                partial,
-                                layer.W_UV_dcp_qrep,
-                                layer.W_UV_dcp_qrep_scale,
-                                out_dtype=wire_dtype if narrow else torch.float32,
-                            )
+                        partial, combine_w_uv = _uv_before_merge_partial(
+                            partial,
+                            layer,
+                            uv_first=uv_first,
+                            oproj_all_reduce=oproj_all_reduce,
+                            is_backbone=is_backbone,
+                            wire_dtype=wire_dtype,
+                        )
                         if oproj_all_reduce:
                             # Every group head, unsummed and quantized by token
                             # chunk: the wrapper's o_proj all-reduce sums the
@@ -3307,6 +3345,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 is_backbone=is_backbone,
                                 wire_dtype=wire_dtype,
                                 query_start_loc=attn_metadata.query_start_loc,
+                                w_uv=combine_w_uv,
                             )
             else:
                 if not hasattr(layer, "sparse_mla_op") or layer.sparse_mla_op is None:

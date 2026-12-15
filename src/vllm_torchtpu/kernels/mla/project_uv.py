@@ -42,6 +42,47 @@ from jax.experimental.pallas import tpu as pltpu
 HEAD_BLOCK = 8
 LANE_ALIGN = 128
 MAX_TOKEN_BLOCK = 256
+# fused_project_uv_vmem: heads per W_UV block (one bf16 sublane tile), and the
+# largest bucket it takes (the decode buckets whose partial the DCP sparse MLA
+# keeps in VMEM; the partial, the output and two W_UV blocks are ~18 MiB at 96).
+VMEM_HEAD_BLOCK = 16
+VMEM_MAX_TOKENS = 128
+# Its footprint cap and scoped-VMEM limit, from the core's VMEM: 3/8 of it for
+# the operands and W_UV buffers (24 MiB on a v7x core's 64 MiB), and twice the
+# footprint for the transposed head blocks, at most 7/8 of the core.
+_VMEM_FALLBACK_BYTES = 64 * 1024 * 1024  # no TPU (CPU tests, interpret mode)
+
+
+def _vmem_capacity_bytes() -> int:
+    try:
+        return int(pltpu.get_tpu_info().vmem_capacity_bytes)
+    except Exception:  # no TPU backend
+        return _VMEM_FALLBACK_BYTES
+
+
+def vmem_max_bytes() -> int:
+    """``fused_project_uv_vmem``'s footprint cap on this chip."""
+    return _vmem_capacity_bytes() * 3 // 8
+
+
+def _vmem_limit_bytes(footprint: int) -> int:
+    return min(2 * footprint, _vmem_capacity_bytes() * 7 // 8)
+
+
+def _vmem_footprint(
+    tokens: int,
+    heads: int,
+    latent_dim: int,
+    v_head_dim: int,
+    out_itemsize: int,
+    w_itemsize: int,
+) -> int:
+    """The partial, the output and two W_UV head blocks, in bytes."""
+    return (
+        tokens * heads * latent_dim * 2
+        + tokens * heads * v_head_dim * out_itemsize
+        + 2 * VMEM_HEAD_BLOCK * latent_dim * v_head_dim * w_itemsize
+    )
 
 
 def _choose_token_block(tokens: int) -> int:
@@ -78,6 +119,122 @@ def can_use_fused_project_uv(
     ):
         return False
     return _choose_token_block(tokens) > 0
+
+
+def can_use_fused_project_uv_vmem(
+    tokens: int,
+    heads: int,
+    latent_dim: int,
+    v_head_dim: int,
+    out_itemsize: int = 2,
+    w_itemsize: int = 2,
+) -> bool:
+    """Whether ``fused_project_uv_vmem`` takes ``[tokens, heads, latent_dim]``
+    x ``[heads, latent_dim, v_head_dim]`` (``tokens`` compared only at the
+    ``VMEM_MAX_TOKENS`` bucket edge) within ``vmem_max_bytes()``."""
+    return (
+        tokens <= VMEM_MAX_TOKENS
+        and can_use_fused_project_uv(tokens, heads, latent_dim, v_head_dim)
+        and heads % VMEM_HEAD_BLOCK == 0
+        and _vmem_footprint(
+            tokens, heads, latent_dim, v_head_dim, out_itemsize, w_itemsize
+        )
+        <= vmem_max_bytes()
+    )
+
+
+def fused_project_uv_vmem(
+    partial: jax.Array,
+    w_uv: jax.Array,
+    w_uv_scale: jax.Array | None = None,
+    *,
+    out_dtype: jnp.dtype = jnp.bfloat16,
+    interpret: bool | pltpu.InterpretParams = False,
+) -> jax.Array:
+    """``fused_project_uv`` for decode buckets, with the partial and the output
+    whole in VMEM and W_UV streamed from HBM in double-buffered head blocks.
+
+    The DCP sparse MLA leaves a decode bucket's partial in VMEM, and
+    ``dcp_online_lse_combine`` reads its partial from VMEM: taking both ends
+    there drops the HBM copy of the partial, its read back, and the output's
+    write and read, leaving the W_UV stream as the kernel's HBM traffic."""
+    out_dtype = jnp.dtype(out_dtype)
+    tokens, heads, latent_dim = partial.shape
+    _, _, v_head_dim = w_uv.shape
+    if not can_use_fused_project_uv_vmem(
+        tokens, heads, latent_dim, v_head_dim, out_dtype.itemsize, w_uv.dtype.itemsize
+    ):
+        raise ValueError(
+            f"Unsupported fused_project_uv_vmem shape: partial={partial.shape}, "
+            f"w_uv={w_uv.shape}"
+        )
+    hb = VMEM_HEAD_BLOCK
+    n_blocks = heads // hb
+    scaled = w_uv_scale is not None
+
+    def kernel(*refs):
+        if scaled:
+            p_ref, w_hbm, s_ref, o_ref, w_buf, sem = refs
+        else:
+            p_ref, w_hbm, o_ref, w_buf, sem = refs
+            s_ref = None
+
+        def w_copy(b: int, slot: int):
+            return pltpu.make_async_copy(
+                w_hbm.at[pl.ds(b * hb, hb)], w_buf.at[slot], sem.at[slot]
+            )
+
+        w_copy(0, 0).start()
+        for b in range(n_blocks):
+            slot = b % 2
+            if b + 1 < n_blocks:
+                w_copy(b + 1, 1 - slot).start()
+            w_copy(b, slot).wait()
+            p_htc = jnp.swapaxes(p_ref[:, pl.ds(b * hb, hb), :], 0, 1)
+            outs = []
+            for sub in range(hb):
+                acc = jnp.dot(
+                    p_htc[sub], w_buf[slot, sub], preferred_element_type=jnp.float32
+                )
+                if s_ref is not None:
+                    acc = acc * s_ref[pl.ds(b * hb + sub, 1), :]
+                outs.append(acc.astype(out_dtype))
+            o_ref[:, pl.ds(b * hb, hb), :] = jnp.swapaxes(jnp.stack(outs, axis=0), 0, 1)
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    operands = [
+        partial if partial.dtype == jnp.bfloat16 else partial.astype(jnp.bfloat16),
+        w_uv,
+    ]
+    in_specs = [vmem, pl.BlockSpec(memory_space=pl.ANY)]
+    if scaled:
+        operands.append(w_uv_scale.astype(jnp.float32).reshape(heads, v_head_dim))
+        in_specs.append(vmem)
+    # Operands and W_UV buffers, doubled for the transposed head blocks.
+    vmem_bytes = _vmem_footprint(
+        tokens,
+        heads,
+        latent_dim,
+        v_head_dim,
+        out_dtype.itemsize,
+        w_uv.dtype.itemsize,
+    )
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((tokens, heads, v_head_dim), out_dtype),
+        in_specs=in_specs,
+        out_specs=vmem,
+        scratch_shapes=[
+            pltpu.VMEM((2, hb, latent_dim, v_head_dim), w_uv.dtype),
+            pltpu.SemaphoreType.DMA((2,)),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=_vmem_limit_bytes(vmem_bytes)
+        ),
+        interpret=interpret,
+        name=f"fused_project_uv_vmem_t{tokens}_h{heads}_v{v_head_dim}"
+        + ("" if scaled else "_unscaled"),
+    )(*operands)
 
 
 def fused_project_uv(

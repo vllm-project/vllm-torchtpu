@@ -27,6 +27,7 @@ import numpy as np
 import pytest
 import torch
 from jax.sharding import Mesh
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed import dcp
@@ -45,8 +46,9 @@ class _FakeGroup:
 
 
 @pytest.mark.parametrize("use_live", [False, True])
+@pytest.mark.parametrize("uv", [False, True])
 def test_online_lse_combine_sharded_jax_op_registration_and_dynamo(
-    monkeypatch, use_live
+    monkeypatch, use_live, uv
 ):
     devs = jax.devices()
     if len(devs) < 8:
@@ -67,7 +69,7 @@ def test_online_lse_combine_sharded_jax_op_registration_and_dynamo(
     monkeypatch.setattr(cp_mla_attention, "get_dcp_group", lambda: fake_group)
 
     op = cp_mla_attention._ensure_online_lse_combine_op(
-        world, use_live=use_live, group=fake_group
+        world, use_live=use_live, group=fake_group, uv=uv
     )
 
     t, h, d = 16, 64, 512
@@ -75,14 +77,18 @@ def test_online_lse_combine_sharded_jax_op_registration_and_dynamo(
     lse = torch.zeros(t, h, dtype=torch.float32)
     rank = torch.zeros(1, dtype=torch.int32)
     live = torch.tensor([t], dtype=torch.int32)
+    # uv: `o` is the latent partial and W_UV the group's `[H, 512, 256]`.
+    w_uv = torch.zeros(h, d, 256, dtype=torch.bfloat16)
+    mid = (w_uv,) if uv else ()
+    tail = (live, rank) if use_live else (rank,)
     torch._dynamo.mark_dynamic(o, 0)
     torch._dynamo.mark_dynamic(lse, 0)
 
-    if use_live:
-        exported = torch._dynamo.export(lambda a, b: op(a, b, live, rank))(o, lse)
-    else:
-        exported = torch._dynamo.export(lambda a, b: op(a, b, rank))(o, lse)
+    exported = torch._dynamo.export(lambda a, b: op(a, b, *mid, *tail))(o, lse)
     assert exported is not None
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        out = op(o, lse, *mid, *tail)
+    assert tuple(out.shape) == (t, h // world, 256 if uv else d)
 
 
 @pytest.mark.parametrize("qb_mode", ["pallas", "pallas_hbm", "prequant", "xla"])

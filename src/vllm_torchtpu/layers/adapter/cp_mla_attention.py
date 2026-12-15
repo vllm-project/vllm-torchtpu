@@ -47,7 +47,9 @@ from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.lse_rescale import lse_rescale_quantize
 from vllm_torchtpu.kernels.mla.project_uv import (
     can_use_fused_project_uv,
+    can_use_fused_project_uv_vmem,
     fused_project_uv,
+    fused_project_uv_vmem,
 )
 from vllm_torchtpu.layers.core.quantization import quantize_tensor
 from vllm_torchtpu.logger import init_logger
@@ -95,17 +97,18 @@ def all_gather_q_nope_pe_heads(
     )
 
 
-_PROJECT_UV_OPS: dict[tuple[torch.dtype, bool], Any] = {}
+_PROJECT_UV_OPS: dict[tuple[torch.dtype, bool, bool], Any] = {}
 
 
-def _register_project_uv_op(out_name: str, scaled: bool) -> None:
+def _register_project_uv_op(out_name: str, scaled: bool, vmem: bool) -> None:
     j_dtype = jnp.dtype(out_name)
     t_dtype = getattr(torch, out_name)
+    kernel = fused_project_uv_vmem if vmem else fused_project_uv
 
     if scaled:
 
         def fn(partial: jax.Array, w_uv: jax.Array, w_uv_scale: jax.Array) -> jax.Array:
-            return fused_project_uv(partial, w_uv, w_uv_scale, out_dtype=j_dtype)
+            return kernel(partial, w_uv, w_uv_scale, out_dtype=j_dtype)
 
         def fake(
             partial: torch.Tensor, w_uv: torch.Tensor, w_uv_scale: torch.Tensor
@@ -119,7 +122,7 @@ def _register_project_uv_op(out_name: str, scaled: bool) -> None:
     else:
 
         def fn(partial: jax.Array, w_uv: jax.Array) -> jax.Array:
-            return fused_project_uv(partial, w_uv, None, out_dtype=j_dtype)
+            return kernel(partial, w_uv, None, out_dtype=j_dtype)
 
         def fake(partial: torch.Tensor, w_uv: torch.Tensor) -> torch.Tensor:
             t, h, _ = partial.shape
@@ -127,15 +130,20 @@ def _register_project_uv_op(out_name: str, scaled: bool) -> None:
                 (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
             )
 
-    op_name = f"pallas::mla_project_uv_{out_name}" + ("_scaled" if scaled else "")
+    op_name = (
+        f"pallas::mla_project_uv_{out_name}"
+        + ("_scaled" if scaled else "")
+        + ("_vmem" if vmem else "")
+    )
     op = pallas.jax_op(op_name, fn)
     op.register_fake(fake)
-    _PROJECT_UV_OPS[(t_dtype, scaled)] = op
+    _PROJECT_UV_OPS[(t_dtype, scaled, vmem)] = op
 
 
 for _uv_out_name in ("bfloat16", "float32"):
     for _uv_scaled in (False, True):
-        _register_project_uv_op(_uv_out_name, _uv_scaled)
+        for _uv_vmem in (False, True):
+            _register_project_uv_op(_uv_out_name, _uv_scaled, _uv_vmem)
 
 
 def project_uv_heads(
@@ -165,7 +173,16 @@ def project_uv_heads(
             w_uv.shape[2],
         )
     ):
-        op = _PROJECT_UV_OPS[(out_dtype, w_uv_scale is not None)]
+        # Decode buckets keep the partial and the projection in VMEM.
+        vmem = envs.TPU_FUSED_PROJECT_UV_VMEM and can_use_fused_project_uv_vmem(
+            partial.shape[0],
+            partial.shape[1],
+            partial.shape[2],
+            w_uv.shape[2],
+            out_dtype.itemsize,
+            w_uv.dtype.itemsize,
+        )
+        op = _PROJECT_UV_OPS[(out_dtype, w_uv_scale is not None, vmem)]
         p_c = partial if partial.is_contiguous() else partial.contiguous()
         w_c = w_uv if w_uv.is_contiguous() else w_uv.contiguous()
         if w_uv_scale is None:
@@ -191,6 +208,7 @@ def merge_lse_partials_scatter_heads(
     is_backbone: bool = True,
     wire_dtype: torch.dtype | None = None,
     query_start_loc: torch.Tensor | None = None,
+    w_uv: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Combine this rank's partial attention output with its peers'.
 
@@ -229,6 +247,10 @@ def merge_lse_partials_scatter_heads(
         the real token count (so its last entry is that count). With
         TPU_DCP_LSE_MERGE_A2A_REAL_ROWS the packed all-to-all sends only the
         real tokens' rows; None keeps every padded row.
+      w_uv: the group's W_UV `[heads, kv_lora_rank, v_head_dim]`, on steps
+        where `online_uv_combine_applies`: `output` is then the latent
+        partial and the online combine projects it per head before the
+        exchange, returning `[num_tokens, tp_local_num_heads, v_head_dim]`.
 
     Returns:
       `[num_tokens, tp_local_num_heads, kv_lora_rank]` in `output.dtype` --
@@ -248,6 +270,22 @@ def merge_lse_partials_scatter_heads(
     # A W_UV-projected f32 partial still crosses in the attention dtype.
     narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
     combine_dtype = (wire_dtype or output.dtype) if narrow else output.dtype
+    if w_uv is not None:
+        if not online_uv_combine_applies(
+            output.shape[0],
+            is_backbone,
+            num_heads=output.shape[1],
+            partial_dtype=output.dtype,
+            w_uv=w_uv,
+            w_uv_scale=None,
+            wire_dtype=wire_dtype,
+        ):
+            raise ValueError("w_uv is taken only where online_uv_combine_applies")
+        return _retain_rank(
+            merge_lse_partials_online_combine(
+                output, lse, group, query_start_loc=query_start_loc, w_uv=w_uv
+            )
+        )
     if online_lse_combine_applies(
         output.shape[0],
         is_backbone,
@@ -2190,7 +2228,7 @@ def prebuild_sized_merge(world: int) -> None:
     _SIZED_MERGE_OPS[world] = merge
 
 
-_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool, int, bool], Any] = {}
+_ONLINE_COMBINE_OPS: dict[tuple, Any] = {}
 _DCP_CHIP_PAIRS_CACHE: dict[tuple, bool] = {}
 
 
@@ -2265,6 +2303,47 @@ def online_lse_combine_applies(
     heads = int(num_heads) if num_heads is not None else 4 * world
     check_mode = "pairs" if req == "pairs" else "flat"
     return online_lse_combine_geometry_supported(heads, world, vdim, mode=check_mode)
+
+
+def online_uv_combine_applies(
+    num_tokens: int,
+    is_backbone: bool,
+    *,
+    num_heads: int,
+    partial_dtype: torch.dtype,
+    w_uv: torch.Tensor,
+    w_uv_scale: torch.Tensor | None,
+    wire_dtype: torch.dtype | None,
+) -> bool:
+    """Whether a W_UV-before-merge step (TPU_DCP_MLA_UV_BEFORE_MERGE) hands
+    the latent partial and W_UV to the online combine, which projects it per
+    head before the exchange (`merge_lse_partials_scatter_heads(w_uv=...)`),
+    instead of projecting it in a kernel of its own. Exactly where the
+    projected bf16 partial would take the online combine: the merge narrowed
+    to a bf16 wire, an unscaled W_UV. Fixed at trace time."""
+    narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
+    return (
+        envs.TPU_DCP_ONLINE_LSE_COMBINE_UV
+        and narrow
+        # The shapes the combine cannot fuse project first with the fused
+        # projection kernel, as `project_uv_heads` would.
+        and envs.TPU_FUSED_PROJECT_UV
+        and can_use_fused_project_uv(
+            num_tokens, num_heads, w_uv.shape[1], w_uv.shape[2]
+        )
+        and wire_dtype == torch.bfloat16
+        and partial_dtype == torch.bfloat16
+        # The dtypes `project_uv_heads` and the in-combine projection take.
+        and w_uv.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+        and w_uv_scale is None
+        and online_lse_combine_applies(
+            num_tokens,
+            is_backbone,
+            num_heads=num_heads,
+            vdim=w_uv.shape[2],
+            combine_dtype=torch.bfloat16,
+        )
+    )
 
 
 def _dcp_chip_pairs_ok(mesh: Any, group: Any | None = None) -> bool:
@@ -2348,6 +2427,7 @@ def _ensure_online_lse_combine_op(
     use_live: bool,
     out_vmem: bool = True,
     group: Any | None = None,
+    uv: bool = False,
 ):
     global _DCP_RANK
     from jax.sharding import PartitionSpec as P
@@ -2363,6 +2443,7 @@ def _ensure_online_lse_combine_op(
         MAX_SINGLE_PASS_TOKENS,
         dcp_online_lse_combine,
         online_lse_combine_supported,
+        online_lse_combine_uv_supported,
     )
 
     if group is None:
@@ -2390,14 +2471,54 @@ def _ensure_online_lse_combine_op(
     if _DCP_RANK is None:
         _DCP_RANK = dcp_rank_operand(torch.device("tpu"))
 
-    key = (world, mode, use_live, out_vmem, max_single_pass_tokens, fast_pairs)
+    key = (world, mode, use_live, out_vmem, max_single_pass_tokens, fast_pairs, uv)
     cached = _ONLINE_COMBINE_OPS.get(key)
     if cached is not None:
         return cached
 
     spec = P(DCP_AXIS_NAME)
 
-    def _run_combine(o, lse_in, rank, lane=None, live=None):
+    def _run_combine(o, lse_in, rank, lane=None, live=None, w=None):
+        if w is not None:
+            # uv: `o` is the latent partial and `w` the group's W_UV. The kernel
+            # projects it under the exchange where its schedule can (one call,
+            # the bf16 pairs fast path), else the projection runs first.
+            tokens, heads, latent = o.shape
+            if online_lse_combine_uv_supported(
+                tokens,
+                heads,
+                world,
+                latent,
+                w.shape[2],
+                mode=mode,
+                max_single_pass_tokens=max_single_pass_tokens,
+                fast_pairs=fast_pairs,
+                w_itemsize=w.dtype.itemsize,
+            ):
+                return dcp_online_lse_combine(
+                    o,
+                    lse_in.astype(jnp.float32),
+                    num_cores=world,
+                    axis=DCP_AXIS_NAME,
+                    mode=mode,
+                    rank=jnp.reshape(rank, (1,)),
+                    lane_axis=lane_axis if lane_axis in mesh.axis_names else None,
+                    lane=None if lane is None else jnp.reshape(lane, (1,)),
+                    live_tokens=None if live is None else jnp.reshape(live, (1,)),
+                    out_vmem=out_vmem,
+                    max_single_pass_tokens=max_single_pass_tokens,
+                    fast_pairs=fast_pairs,
+                    w_uv=w,
+                )
+            project = (
+                fused_project_uv_vmem
+                if envs.TPU_FUSED_PROJECT_UV_VMEM
+                and can_use_fused_project_uv_vmem(
+                    tokens, heads, latent, w.shape[2], w_itemsize=w.dtype.itemsize
+                )
+                else fused_project_uv
+            )
+            o = project(o, w, None, out_dtype=jnp.bfloat16)
         tokens, heads, vdim = o.shape
         lse_f32 = lse_in.astype(jnp.float32)
         if not online_lse_combine_supported(
@@ -2440,17 +2561,65 @@ def _ensure_online_lse_combine_op(
             fast_pairs=fast_pairs,
         )
 
-    def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
-        tokens, heads, vdim = output.shape
-        return output.new_empty((tokens, heads // world, vdim))
-
     op_tag = (
         f"pallas::dcp_online_lse_combine_{mode}_{world}"
         + ("_fp" if fast_pairs else "")
         + ("_live" if use_live else "")
         + ("_ov" if out_vmem else "")
+        + ("_uv" if uv else "")
     )
-    if use_live:
+    if uv and use_live:
+        in_specs = (spec, spec, spec, P(), spec)
+
+        def fn(
+            o: jax.Array,
+            lse_in: jax.Array,
+            w_uv: jax.Array,
+            live: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, w, lv, rk: _run_combine(a, b, rk, live=lv, w=w),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, w_uv, live, rank)
+
+        def fake(
+            output: torch.Tensor,
+            lse: torch.Tensor,
+            w_uv: torch.Tensor,
+            live: torch.Tensor,
+            rank: torch.Tensor,
+        ) -> torch.Tensor:
+            tokens, heads, _ = output.shape
+            return output.new_empty((tokens, heads // world, w_uv.shape[2]))
+
+    elif uv:
+        in_specs = (spec, spec, spec, spec)
+
+        def fn(
+            o: jax.Array, lse_in: jax.Array, w_uv: jax.Array, rank: jax.Array
+        ) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, w, rk: _run_combine(a, b, rk, w=w),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, w_uv, rank)
+
+        def fake(
+            output: torch.Tensor,
+            lse: torch.Tensor,
+            w_uv: torch.Tensor,
+            rank: torch.Tensor,
+        ) -> torch.Tensor:
+            tokens, heads, _ = output.shape
+            return output.new_empty((tokens, heads // world, w_uv.shape[2]))
+
+    elif use_live:
         in_specs = (spec, spec, P(), spec)
 
         def fn(
@@ -2467,6 +2636,10 @@ def _ensure_online_lse_combine_op(
                 check_vma=False,
             )(o, lse_in, live, rank)
 
+        def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
+            tokens, heads, vdim = output.shape
+            return output.new_empty((tokens, heads // world, vdim))
+
     else:
         in_specs = (spec, spec, spec)
 
@@ -2478,6 +2651,10 @@ def _ensure_online_lse_combine_op(
                 out_specs=spec,
                 check_vma=False,
             )(o, lse_in, rank)
+
+        def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
+            tokens, heads, vdim = output.shape
+            return output.new_empty((tokens, heads // world, vdim))
 
     op = sharded_jax_op(
         op_tag,
@@ -2497,6 +2674,8 @@ def prebuild_online_lse_combine(world: int) -> None:
     if world <= 1 or not online_lse_combine_mode_requested():
         return
     _ensure_online_lse_combine_op(world, use_live=True)
+    if envs.TPU_DCP_MLA_UV_BEFORE_MERGE:
+        _ensure_online_lse_combine_op(world, use_live=True, uv=True)
 
 
 def merge_lse_partials_online_combine(
@@ -2505,17 +2684,24 @@ def merge_lse_partials_online_combine(
     group: Any,
     *,
     query_start_loc: torch.Tensor | None = None,
+    w_uv: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Merge ``output`` ``[T, H, D]`` bf16 and ``lse`` ``[T, H]`` f32 across
-    ``group`` into ``[T, H // world, D]`` bf16 via ``dcp_online_lse_combine``."""
+    ``group`` into ``[T, H // world, D]`` bf16 via ``dcp_online_lse_combine``.
+    With ``w_uv`` ``[H, D, V]``, ``output`` is the latent partial, projected
+    per head before the exchange: ``[T, H // world, V]``."""
     world = int(group.world_size)
     use_live = query_start_loc is not None
-    op = _ensure_online_lse_combine_op(world, use_live=use_live, group=group)
+    op = _ensure_online_lse_combine_op(
+        world, use_live=use_live, group=group, uv=w_uv is not None
+    )
     part = output.contiguous()
     lse_f32 = (
         lse if lse.dtype == torch.float32 else lse.to(torch.float32)
     ).contiguous()
     args: list[Any] = [part, lse_f32]
+    if w_uv is not None:
+        args.append(w_uv.contiguous())
     if use_live:
         assert query_start_loc is not None
         args.append(query_start_loc[-1:].to(torch.int32))
