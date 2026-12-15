@@ -16,6 +16,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/../release/lib.sh"
 echo "--- Cleaning up old Docker images and cache"
 bash "${SCRIPT_DIR}/cleanup_docker.sh"
 
@@ -76,15 +78,41 @@ if [ -z "${CANARY_LEG}" ]; then
   fi
 fi
 
+# Nightly and release builds bypass BuildKit layer cache (and registry reuse)
+# so published/gated builds pick up fresh upstream base/package updates, while
+# PR builds reuse the local BuildKit cache retained by cleanup_docker.sh.
+# RELEASE_BRANCH_REGEX comes from release/lib.sh; keep RELEASE_TAG_REGEX in
+# sync with _RELEASE_TAG_RE in bootstrap.py.
+RELEASE_TAG_REGEX='^v?[0-9]+(\.[a-zA-Z0-9]+)*([a-zA-Z]+[0-9]*)?$'
+USE_NO_CACHE=false
+IS_PR_OR_MQ=false
+if [[ "${BUILDKITE_PULL_REQUEST:-false}" != "false" || -n "${BUILDKITE_MERGE_QUEUE_BASE_BRANCH:-}" ]]; then
+  IS_PR_OR_MQ=true
+fi
+if [[ "${NIGHTLY:-0}" == "1" ]]; then
+  USE_NO_CACHE=true
+elif [[ "${IS_PR_OR_MQ}" == false ]] && {
+  [[ "${BUILDKITE_BRANCH:-}" =~ ${RELEASE_BRANCH_REGEX} ]] ||
+    [[ "${BUILDKITE_TAG:-}" =~ ${RELEASE_TAG_REGEX} ]]
+}; then
+  USE_NO_CACHE=true
+fi
+
+BUILD_IMAGE_ARGS=(--target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}")
+if [[ "${USE_NO_CACHE}" == true ]]; then
+  BUILD_IMAGE_ARGS+=(--no-cache)
+fi
+
 # A rerun of a commit - a retried build, or a second build of the same commit -
 # finds its image in the registry already: publish it and skip the build, as
 # build_k3_engine_image.sh does for the engine image. The tag names this commit
 # and the vLLM ref the image is built from, and the steps pull it by that tag
 # either way. Skipping also keeps the rerun off the builder's disk and off the
 # package registries, either of which can fail a build with nothing new to
-# build. CI_IMAGE_REBUILD=1 builds anyway. The nightly canary below layers
-# fresh wheels over the base image, so it always builds.
-if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
+# build. CI_IMAGE_REBUILD=1 builds anyway. Nightly and release builds
+# (USE_NO_CACHE=true) always rebuild fresh instead of reusing a cached PR/main
+# image, and the nightly canary below layers fresh wheels over the base image.
+if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" && "${USE_NO_CACHE}" == false ]] \
     && docker manifest inspect "${BASE_IMAGE_TAG}" >/dev/null 2>&1; then
   echo "--- ${BASE_IMAGE_TAG} is already in the registry; reusing it"
   buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
@@ -95,7 +123,7 @@ fi
 if [ -z "${CANARY_LEG}" ]; then
   echo "--- Building Docker Image: ${BASE_IMAGE_TAG} (target: ${TARGET})"
   # Run build_image.sh and pass VLLM_COMMIT_HASH directly as a build argument
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
+  ./docker/build_image.sh "${BUILD_IMAGE_ARGS[@]}"
 
   # Publish image tag metadata for downstream test steps
   buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
@@ -147,7 +175,7 @@ esac
 echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
 if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then
   echo "Base image not found in registry. Building base image: ${BASE_IMAGE_TAG}"
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
+  ./docker/build_image.sh "${BUILD_IMAGE_ARGS[@]}"
   echo "Pushing base image to registry..."
   docker push "${BASE_IMAGE_TAG}"
 else

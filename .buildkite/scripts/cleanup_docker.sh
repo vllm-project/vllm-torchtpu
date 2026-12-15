@@ -62,7 +62,18 @@ for IMG in "${TARGET_IMAGES[@]}"; do
 done
 
 echo "========================================"
-echo "Pruning old Docker build cache..."
-docker builder prune -f >/dev/null 2>&1 || true
+echo "Pruning old Docker build cache (evicting entries older than 48h, capping at 80GB)..."
+# Retain recent BuildKit layers across PR builds so unchanged stages
+# (router-build, deps-builder, base, ci) stay cached while keeping builder disk
+# bounded:
+# 1. Evict cache records unused for more than 48h.
+docker builder prune -f --filter "until=48h" >/dev/null 2>&1 || true
+# 2. Enforce an 80GB LRU cap on remaining cache. Prefer Buildx >=0.17 flags
+#    (--reserved-space + --max-used-space) and fall back to legacy
+#    --keep-storage on older Docker/Buildx CLIs. Never fall back to an
+#    unconditional full wipe if neither flag is supported.
+if ! docker builder prune -f --reserved-space=80GB --max-used-space=80GB >/dev/null 2>&1; then
+  docker builder prune -f --keep-storage=80GB >/dev/null 2>&1 || true
+fi
 
 echo "=== Cleanup complete ==="

@@ -30,6 +30,7 @@ Options:
                            LOCATION (https:// or a public gs:// path) holding
                            rvllm and its metadata.json; checked against its sha256
       --label KEY=VALUE    Label to set on the image; repeat for several
+      --no-cache           Do not use cache when building the image
   -h, --help               Show this help and exit
 
 Examples:
@@ -53,6 +54,7 @@ BUILD_VLLM_RS="false"
 WITH_EXPERIMENTAL_RVLLM="false"
 EXPERIMENTAL_RVLLM_DOWNLOAD_URL=""
 LABELS=()
+NO_CACHE="false"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -89,6 +91,10 @@ while [[ $# -gt 0 ]]; do
       fi
       LABELS+=("$2")
       shift 2
+      ;;
+    --no-cache)
+      NO_CACHE="true"
+      shift
       ;;
     -h|--help)
       usage
@@ -173,6 +179,7 @@ fi
 echo "Build Target: $TARGET"
 echo "Compile vllm-rs: $BUILD_VLLM_RS"
 echo "Include rvllm: $WITH_EXPERIMENTAL_RVLLM"
+echo "No cache: $NO_CACHE"
 DOCKER_ARGS=(
   --pull \
   --progress=plain \
@@ -189,6 +196,9 @@ DOCKER_ARGS=(
 for LABEL in "${LABELS[@]}"; do
   DOCKER_ARGS+=(--label "${LABEL}")
 done
+if [ "$NO_CACHE" = "true" ]; then
+  DOCKER_ARGS+=(--no-cache)
+fi
 
 # Run docker build
 DOCKER_BUILDKIT=1 docker build "${DOCKER_ARGS[@]}" "${REPO_ROOT}"
