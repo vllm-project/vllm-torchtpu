@@ -394,6 +394,15 @@ class PrefillOpt(NamedTuple):
     # Query tiles of one request scored per grid step on the fp8 tiles of
     # folded 4-bit pages (0: `_FP8_TILES_PER_STEP`).
     tiles: int = 0
+    # A body per count of scored chunks (not powers of two only) on every
+    # prefill tile, not the fp8 ones only: a group's last chunks past the
+    # request's pages are not scored; only the all-chunks body keeps its
+    # full-group copy variant (`_kernel_v3` full_last_only).
+    every: bool = False
+    # Each tile scores only the pages its last query row sees. Always on for
+    # the DCP prefill tiles here (`_class_scores` visible_lens); accepted
+    # for the stack14 spelling, no effect.
+    causal: bool = False
 
 
 _PREFILL_OPT_LOGGED = False
@@ -402,7 +411,7 @@ _PREFILL_OPT_LOGGED = False
 def prefill_opt() -> PrefillOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_PREFILL_OPT` (read through envs, at
     trace time): ``unpair``, ``chunk<N>`` (N in 2, 4, ..., 64), ``tiles<N>``
-    (N in 1, 2, 4), separated by commas or ``+``."""
+    (N in 1, 2, 4), ``every``, ``causal``, separated by commas or ``+``."""
     global _PREFILL_OPT_LOGGED
     from vllm_torchtpu import envs
 
@@ -415,6 +424,8 @@ def prefill_opt() -> PrefillOpt:
             opt = opt._replace(chunk=int(item[5:]))
         elif item.startswith("tiles") and item[5:] in ("1", "2", "4"):
             opt = opt._replace(tiles=int(item[5:]))
+        elif item in ("every", "causal"):
+            opt = opt._replace(**{item: True})
         else:
             raise ValueError(
                 f"TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: unknown item {item!r} in {spec!r}"
@@ -423,11 +434,13 @@ def prefill_opt() -> PrefillOpt:
         _PREFILL_OPT_LOGGED = True
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT=%s on: MSA indexer prefill tiles run "
-            "unpair=%s chunk=%d tiles=%d.",
+            "unpair=%s chunk=%d tiles=%d every=%s causal=%s.",
             spec,
             opt.unpair,
             opt.chunk,
             opt.tiles,
+            opt.every,
+            opt.causal,
         )
     return opt
 
@@ -1081,6 +1094,7 @@ def _kernel_v3(
     ring_ahead=0,
     pair_joint=(),
     q_heads=0,
+    full_last_only=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -1728,7 +1742,11 @@ def _kernel_v3(
                             functools.partial(body, slot, n)
                         )
                         continue
-                    if not full_bodies:
+                    # full_last_only (PrefillOpt.every): only the all-chunks body
+                    # has a full-group copy variant (the common case mid-request); a
+                    # body per partial count x 2 grew the kernel past what its grid
+                    # steps keep resident.
+                    if not full_bodies or (full_last_only and n != num_chunks):
                         pl.when(cond)(functools.partial(body, slot, n))
                         continue
                     pl.when(cond & next_is_full)(functools.partial(body, slot, n, True))
@@ -2515,7 +2533,7 @@ def _class_scores(
             tail=dopt.tail,
             # fp8 prefill tiles: a body per scored chunk count, so a group's
             # last chunks past its live pages are not scored.
-            every_count=dopt.every_count or v3_fp8_q,
+            every_count=dopt.every_count or v3_fp8_q or popt.every,
             even_counts=dopt.even_counts,
             token_scores=dopt.token_scores,
             defer=dopt.defer,
@@ -2542,6 +2560,9 @@ def _class_scores(
             pages_per_tile=pages_per_tile,
             max_num_seqs=max_num_seqs,
         )
+        if popt.every:
+            # Only when on: the default kernel's options stay as they were.
+            v3_options["full_last_only"] = True
         ring_scratch = [
             pltpu.VMEM(
                 (dopt.slots, pages_per_step, rows_per_page, head_dim), jnp.uint32
