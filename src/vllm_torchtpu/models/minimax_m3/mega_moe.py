@@ -76,6 +76,8 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
 
     if not getattr(layer, "is_moe_layer", False):
         return "dense layer"
+    if getattr(layer.self_attn, "dp", False):
+        return "decode DP attention (kv_rank_partitions)"
     moe, runner, routed, shared = _layer_parts(layer)
     if not moe_tp_dense.active(routed):
         return "no TP-dense copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS)"

@@ -51,6 +51,7 @@ from vllm_torchtpu.layers.adapter import moe_permutation, token_padding
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import (
+    dp_plan,
     mega_moe,
     norm_hoist,
     quant,
@@ -59,8 +60,10 @@ from vllm_torchtpu.models.minimax_m3 import (
     sp_o_proj,
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
+from vllm_torchtpu.models.minimax_m3.index_reuse import is_decode_step
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
 from vllm_torchtpu.models.minimax_m3.moe import GatherRoute, MiniMaxM3MLP, MiniMaxM3MoE
+from vllm_torchtpu.models.minimax_m3.ops import msa_dp as msa_dp_ops
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import (
     get_add_norm_quant_op,
     get_fp4_words_op,
@@ -275,6 +278,33 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(normed), residual, entry
+
+    def forward_dp(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        index_reuse: dict | None,
+        dp: dict,
+        row_mask: Callable[[torch.Tensor], torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode DP attention layer over this rank's owner-major rows
+        (``hidden_states``/``residual`` ``[cap, H]``): attention on the rank
+        alone, then the FFN over every rank's rows (all-gather) with its
+        partial sums reduce-scattered back (`_layer_owned_reductions`).
+        ``row_mask`` maps the step's padding mask to the gathered rows'."""
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        attn = self.self_attn(positions, hidden_states, index_reuse, dp=dp)
+        hidden_states, residual = self.post_attention_layernorm(attn, residual)
+        gathered = tensor_model_parallel_all_gather(hidden_states, 0)
+        ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
+        with self._layer_owned_reductions(), token_padding.padding_of_rows(row_mask):
+            out = ffn(gathered)
+        return tensor_model_parallel_reduce_scatter(out, 0), residual
 
     def forward_residual_ar(
         self,
@@ -1213,6 +1243,91 @@ class MiniMaxM3Model(nn.Module):
         self.residual_ar_armed = False
         # Set by ar_norm.arm: layers add + normalize in their TP all-reduces.
         self.ar_norm_armed = False
+        # Decode DP attention (additional_config kv_rank_partitions = TP,
+        # `dp_plan.decode_dp_attention`): owner-major rows on every step (the
+        # KV is request-owned, so no step can take the TP path).
+        self.dp_attention = self.tp_size > 1 and any(
+            layer.self_attn.dp for layer in self.layers
+        )
+        # Built here, eagerly (see `msa_dp.get_dp_plan_op`).
+        self._dp_plan_op = (
+            msa_dp_ops.get_dp_plan_op(self.tp_size) if self.dp_attention else None
+        )
+        if self.dp_attention:
+            dp_plan.check_envs()
+            if self.sp_mode != "off":
+                logger.warning(
+                    "MiniMax-M3 decode DP attention: sequence parallelism "
+                    "(TPU_MINIMAX_M3_SP_MODE=%s) is off; every step runs "
+                    "owner-major rows.",
+                    self.sp_mode,
+                )
+                self.sp_mode = "off"
+            logger.info(
+                "MiniMax-M3 decode DP attention: request-owned KV over %d "
+                "ranks, replicated qkv / o_proj, FFN over all-gathered rows.",
+                self.tp_size,
+            )
+
+    def _forward_dp(
+        self, positions: torch.Tensor, inputs_embeds: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """The decode DP attention step: step rows -> this rank's owner-major rows
+        (`dp_plan`), the layers, then every rank's final rows gathered back
+        into step order (the LM head and sampler see the plain step)."""
+        attn0 = self.layers[0].self_attn
+        metadata = get_forward_context().attn_metadata
+        tokens = inputs_embeds.shape[0]
+        cap = tokens // self.tp_size
+        rank = attn0.dcp_rank
+        if isinstance(metadata, dict) and attn0.kv_cache.kv_cache.numel():
+            meta = metadata[attn0.kv_cache.prefix]
+            ppr = attn0.kv_cache.kv_cache.shape[0]
+            dp = self._dp_plan_op(positions, meta, ppr)
+        else:
+            # Memory profiling / unbound caches: contiguous row shards, the
+            # attention's no-cache path (dp None).
+            ar = torch.arange(tokens, dtype=torch.int32, device=positions.device)
+            dp = {"row_src": ar, "row_dst": ar}
+        src, dst = dp["row_src"], dp["row_dst"]
+        mine = torch.index_select(
+            src.view(self.tp_size, cap), 0, rank.to(torch.int64)
+        ).view(cap)
+        if "seq_lens" not in dp:
+            dp = None
+
+        def own(x: torch.Tensor) -> torch.Tensor:
+            pad = torch.cat([x, x.new_zeros((1,) + x.shape[1:])])
+            return pad[torch.clamp(mine, max=tokens).to(torch.int64)]
+
+        def back(gathered: torch.Tensor) -> torch.Tensor:
+            pad = torch.cat([gathered, gathered.new_zeros((1,) + gathered.shape[1:])])
+            return pad[torch.clamp(dst, max=gathered.shape[0]).to(torch.int64)]
+
+        def row_mask(mask: torch.Tensor) -> torch.Tensor:
+            pad = torch.cat([mask[:tokens], mask.new_ones((1,))])
+            return pad[torch.clamp(src, max=tokens).to(torch.int64)]
+
+        # MSA index reuse on decode-sized steps only (as the TP path's
+        # `index_reuse.is_decode_step`); other steps score in every layer.
+        index_reuse = (
+            {}
+            if getattr(self, "index_reuse", False)
+            and dp is not None
+            and is_decode_step(tokens, meta.seq_lens.shape[0], attn0.decode_rows)
+            else None
+        )
+        pos = own(positions)
+        hidden, residual = own(inputs_embeds), None
+        aux = []
+        for idx, layer in enumerate(self.layers):
+            hidden, residual = layer.forward_dp(
+                pos, hidden, residual, index_reuse, dp, row_mask
+            )
+            if idx + 1 in self.aux_hidden_state_layers:
+                aux.append(back(tensor_model_parallel_all_gather(hidden + residual, 0)))
+        hidden, _ = self.norm(hidden, residual)
+        return back(tensor_model_parallel_all_gather(hidden, 0)), aux
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1297,6 +1412,9 @@ class MiniMaxM3Model(nn.Module):
             hidden_states = self.norm(shard)
             if not self.final_rows_sharded:
                 hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
+        elif getattr(self, "dp_attention", False):
+            hidden_states, aux = self._forward_dp(positions, inputs_embeds)
+            aux_hidden_states.extend(aux)
         elif getattr(self, "residual_ar_armed", False) and not sp_step:
             # TPU_MINIMAX_M3_FUSED_RESIDUAL_AR (residual_ar.arm).
             index_reuse = {} if getattr(self, "index_reuse", False) else None

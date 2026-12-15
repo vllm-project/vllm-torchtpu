@@ -2410,7 +2410,13 @@ def _merged_store_rows(block_q: int, num_heads: int, dtype) -> int:
     # (E2003, offset not provably a multiple of 16; T 48 / 96, served boot
     # j-c0f4b6f9): merged as well. Same values; off, the same kernel.
     fold = os.environ.get("TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS", "0").strip()
-    merge_all = fold not in ("", "0")
+    # Decode DP attention (`dp_plan.active`, 16 query heads per KV head on
+    # one rank): the prefill tiles' 16-head 8-row stores hit the same E2003
+    # (seen on a TP 1 local-heads stage, `minimax_m3_msa_sparse_attention_lse`):
+    # merged as well.
+    from vllm_torchtpu.models.minimax_m3 import dp_plan
+
+    merge_all = fold not in ("", "0") or dp_plan.active()
     return rows if block_q % rows and (num_heads % rows or block_q < 8 or merge_all) else 1
 
 

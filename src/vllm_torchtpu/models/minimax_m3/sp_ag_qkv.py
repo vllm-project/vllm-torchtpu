@@ -228,7 +228,9 @@ def arm(model: nn.Module) -> int:
     layers = [
         m
         for m in model.modules()
-        if isinstance(m, MiniMaxM3SparseAttention) and _e4m3_linear(m.qkv_proj)
+        if isinstance(m, MiniMaxM3SparseAttention)
+        and not m.dp  # decode DP attention: no sequence-parallel steps
+        and _e4m3_linear(m.qkv_proj)
     ]
     tp = get_tp_group()
     armed = pallas_all_reduce.armed_for(tp.ranks)

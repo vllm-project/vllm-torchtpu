@@ -346,6 +346,8 @@ def arm(model: torch.nn.Module, max_rows: int) -> int:
         refusal = f"{len(models)} MiniMaxM3Model modules"
     elif armed is None or armed.mesh is None or tp.world_size == 1:
         refusal = "the Pallas all-reduce is not armed for the TP group"
+    elif getattr(models[0], "dp_attention", False):
+        refusal = "decode DP attention (kv_rank_partitions) reduces no layer output"
     layers = (
         []
         if refusal

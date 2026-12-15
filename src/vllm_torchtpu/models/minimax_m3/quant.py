@@ -200,6 +200,10 @@ def _planned_op(plan: str):
     return _PLANNED_OPS[plan]
 
 
+# Module attribute (set outside parameters) marking a linear replicated on
+# every TP rank by decode DP attention (`attention.MiniMaxM3SparseAttention`):
+# per-linear row plans tuned for TP-sharded weights do not apply to it.
+DP_REPLICATED_ATTR = "_minimax_m3_dp_replicated"
 # Module attribute (set outside parameters) holding a linear's widening plan:
 # (row ranges as ``lo-hi;...``, smallest lo, largest hi).
 _WIDEN_ATTR = "_minimax_m3_widen_plan"
@@ -216,6 +220,12 @@ def _widen_plan(layer: torch.nn.Module) -> tuple[str, int, int] | None:
     are matched inside the op (`widen_planned_matmul`), as in
     `_kernel_plan`; `apply` compares the traced row count with the hull."""
     prefix = layer.__dict__.get("prefix", "")
+    if layer.__dict__.get(DP_REPLICATED_ATTR) and envs.TPU_MINIMAX_M3_FP8_WIDEN_LINEARS:
+        logger.info_once(
+            "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: not applied to the qkv_proj / "
+            "o_proj that decode DP attention replicates."
+        )
+        return None
     spans = [
         (lo, min(hi, _UPCAST_MIN_ROWS - 1))
         for name, lo, hi in _linear_ranges(envs.TPU_MINIMAX_M3_FP8_WIDEN_LINEARS)

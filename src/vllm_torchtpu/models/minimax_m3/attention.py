@@ -29,6 +29,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     MinimaxM3QKVParallelLinearWithIndexer,
     RowParallelLinear,
 )
@@ -45,15 +46,22 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import index_reuse as msa_index_reuse
 from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_fp4
+from vllm_torchtpu.models.minimax_m3 import dp_plan
 from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
+    get_msa_local_heads_op,
     get_msa_op,
     get_msa_sharded_op,
     kv_first_step,
 )
 from vllm_torchtpu.models.minimax_m3 import norm_hoist
 from vllm_torchtpu.models.minimax_m3.ops.qk_norm_rope import get_qk_norm_rope_op
-from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod, NormedRows
+from vllm_torchtpu.models.minimax_m3.ops.msa_dp import get_msa_dp_op
+from vllm_torchtpu.models.minimax_m3.quant import (
+    DP_REPLICATED_ATTR,
+    MiniMaxM3Mxfp8LinearMethod,
+    NormedRows,
+)
 
 logger = init_logger(__name__)
 
@@ -339,6 +347,56 @@ def _step_rows(pieces: list[torch.Tensor]) -> torch.Tensor:
     return x.view(n, tp, rows // tp, -1).transpose(0, 1).reshape(n * rows, -1)
 
 
+class ReplicatedMinimaxM3QKVWithIndexer(MinimaxM3QKVParallelLinearWithIndexer):
+    """`MinimaxM3QKVParallelLinearWithIndexer` with every head on every rank
+    (decode DP attention, `dp_plan.decode_dp_attention`): ``[q (all heads) | k | v
+    | index_q (all KV heads) | index_k]``, the checkpoint's own layout, as a
+    TP-disabled column linear (tp rank 0 of 1)."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        head_size: int,
+        total_num_heads: int,
+        total_num_kv_heads: int,
+        total_num_index_heads: int,
+        index_head_size: int,
+        bias: bool = False,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        assert total_num_index_heads == total_num_kv_heads
+        self.hidden_size = hidden_size
+        self.head_size = head_size
+        self.v_head_size = head_size
+        self.total_num_heads = total_num_heads
+        self.total_num_kv_heads = total_num_kv_heads
+        self.total_num_index_heads = total_num_index_heads
+        self.index_head_size = index_head_size
+        self.num_heads = total_num_heads
+        self.num_kv_heads = total_num_kv_heads
+        self.num_kv_head_replicas = 1
+        self.num_index_heads = total_num_kv_heads
+        h = head_size
+        self.output_sizes = [
+            total_num_heads * h,
+            total_num_kv_heads * h,
+            total_num_kv_heads * h,
+            total_num_kv_heads * index_head_size,
+            index_head_size,
+        ]
+        ColumnParallelLinear.__init__(
+            self,
+            input_size=hidden_size,
+            output_size=sum(self.output_sizes),
+            bias=bias,
+            gather_output=False,
+            quant_config=quant_config,
+            prefix=prefix,
+            disable_tp=True,
+        )
+
+
 class MiniMaxM3SparseAttention(nn.Module):
     """GQA attention over the KV blocks the lightning indexer selects.
 
@@ -357,6 +415,15 @@ class MiniMaxM3SparseAttention(nn.Module):
     ) -> None:
         super().__init__()
         tp_size = get_tensor_model_parallel_world_size()
+        # Decode DP attention (additional_config kv_rank_partitions = TP,
+        # `dp_plan.decode_dp_attention`): every head of this rank's own
+        # requests (their whole KV on this rank); qkv / o_proj replicated.
+        self.dp = layer_id is not None and dp_plan.decode_dp_attention(
+            get_current_vllm_config()
+        )
+        if self.dp:
+            tp_size = 1
+            dp_plan.set_active()
         sparse_cfg = config.sparse_attention_config
         self.total_num_heads = config.num_attention_heads
         self.num_heads = self.total_num_heads // tp_size
@@ -370,7 +437,12 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         scaling = self.head_dim**-0.5
 
-        self.qkv_proj = MinimaxM3QKVParallelLinearWithIndexer(
+        qkv_cls = (
+            ReplicatedMinimaxM3QKVWithIndexer
+            if self.dp
+            else MinimaxM3QKVParallelLinearWithIndexer
+        )
+        self.qkv_proj = qkv_cls(
             config.hidden_size,
             self.head_dim,
             self.total_num_heads,
@@ -387,8 +459,15 @@ class MiniMaxM3SparseAttention(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            **({"disable_tp": True, "reduce_results": False} if self.dp else {}),
         )
-        sp_o_proj.mark(self.o_proj)
+        if self.dp:
+            # Replicated linears: no TP-sharded per-linear plans
+            # (`quant.DP_REPLICATED_ATTR`), no SP o_proj exchange.
+            self.qkv_proj.__dict__[DP_REPLICATED_ATTR] = True
+            self.o_proj.__dict__[DP_REPLICATED_ATTR] = True
+        else:
+            sp_o_proj.mark(self.o_proj)
         eps = config.rms_norm_eps
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=eps)
@@ -425,9 +504,24 @@ class MiniMaxM3SparseAttention(nn.Module):
         # heads, and each rank stores all of their rows for its blocks.
         self.kv_head_replicas = max(1, tp_size // config.num_key_value_heads)
         self.dcp_kv_heads = max(1, self.dcp_size // self.kv_head_replicas)
+        if self.dp and self.dcp_size != 1:
+            raise NotImplementedError(
+                "decode DP attention keeps each request's KV on one rank: run "
+                "the decode engine with --decode-context-parallel-size 1."
+            )
+        # A rank holding several KV heads (decode DP attention: all of them)
+        # keeps their K/V rows in one cache row, as a wide DCP rank does
+        # (`kernels.msa_local_heads`).
+        self.local_kv_heads = self.num_kv_heads if self.dcp_size == 1 else 1
+        if self.num_kv_heads > 1 and self.dcp_size > 1:
+            raise NotImplementedError(
+                "MiniMax M3 with several KV heads per rank does not combine "
+                "with --decode-context-parallel-size."
+            )
+        stored_kv_heads = max(self.dcp_kv_heads, self.local_kv_heads)
         dtype = cache_dtype(cache_config)
         self.kv_cache = MiniMaxM3Cache(
-            2 * self.head_dim * self.dcp_kv_heads, dtype, prefix=f"{prefix}.attn"
+            2 * self.head_dim * stored_kv_heads, dtype, prefix=f"{prefix}.attn"
         )
         self.index_cache = MiniMaxM3Cache(
             self.index_head_dim,
@@ -467,7 +561,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 self.scale_row0 = (layer_id - owner) * 2 * self.dcp_kv_heads
             else:
                 self.scale_cache = MiniMaxM3ScaleCache(
-                    self.dcp_kv_heads, prefix=f"{prefix}.attn.scale_cache"
+                    stored_kv_heads, prefix=f"{prefix}.attn.scale_cache"
                 )
         msa_config = (
             scaling,
@@ -482,7 +576,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             if layer_id is not None
             else None
         )
-        if plan is not None and self.dcp_size == 1:
+        if plan is not None and self.dcp_size == 1 and not self.dp:
             logger.warning_once(
                 "%s: MSA index reuse needs --decode-context-parallel-size > 1; "
                 "refused, every layer stays Full.",
@@ -498,7 +592,23 @@ class MiniMaxM3SparseAttention(nn.Module):
         # The most query rows of a decode request (`index_reuse.is_decode_step`).
         self.decode_rows = 1 + (spec.num_speculative_tokens if spec else 0)
         self.layer_id = layer_id
-        if self.dcp_size > 1:
+        if self.dp:
+            if not self.fp4:
+                raise NotImplementedError(
+                "decode DP attention needs 4-bit caches "
+                "(--kv-cache-dtype int4_per_token_head)"
+            )
+            self.msa_dp_ops = tuple(
+                get_msa_dp_op(*msa_config, shared) for shared in (False, True)
+            )
+            self.register_buffer(
+                "dcp_rank",
+                _dcp_rank_tensor(
+                    get_tensor_model_parallel_rank(), str(torch.get_default_device())
+                ),
+                persistent=False,
+            )
+        elif self.dcp_size > 1:
             from vllm_torchtpu.distributed.dcp import get_dcp_rank, get_dcp_world_size
 
             if get_dcp_world_size() != self.dcp_size:
@@ -552,6 +662,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         elif self.index_shards > 1:
             self.msa_op = get_msa_sharded_op(
                 *msa_config, get_tensor_model_parallel_rank(), self.index_shards
+            )
+        elif self.local_kv_heads > 1:
+            self.msa_op = get_msa_local_heads_op(
+                *msa_config, self.local_kv_heads, fp4=self.fp4
             )
         else:
             self.msa_op = get_msa_op(*msa_config, fp4=self.fp4)
@@ -714,6 +828,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         qkv: torch.Tensor | None = None,
         row_amax: bool = False,
         microbatch: "_Microbatch | None" = None,
+        dp: dict | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """``index_reuse`` (MSA index reuse on) is a dict the step's layers
         share: on a decode step a Full layer leaves its selection in it for
@@ -733,7 +848,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         layer to the metadata of this call's microbatch of rows, and the
         step's ``positions`` to its rows (``positions_of``); each is applied
         where the unsplit step first reads it (the MSA op, the rope), so the
-        trace takes its inputs in the unsplit trace's order."""
+        trace takes its inputs in the unsplit trace's order. ``dp`` (decode DP
+        attention): the step's `dp_plan.plan`; this rank's rows are then
+        owner-major."""
         rows = None if microbatch is None else microbatch.positions_of
         ag_split = False
         if isinstance(hidden_states, sp_ag_qkv.ShardRows):
@@ -779,6 +896,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         metadata = get_forward_context().attn_metadata
         kv_cache = self.kv_cache.kv_cache
         amax = None
+        if self.dp and dp is not None and kv_cache.numel():
+            out = self._forward_dp(q, k, v, index_q, index_k, index_reuse, dp, project)
+            return (out, None) if row_amax and not project else out
         if not isinstance(metadata, dict) or kv_cache.numel() == 0:
             # Memory profiling runs before the caches are bound (q may be
             # e4m3, `get_qk_norm_rope_op`).
@@ -859,5 +979,39 @@ class MiniMaxM3SparseAttention(nn.Module):
             attn_output = attn_output.reshape(num_tokens, self.q_size)
         if not project:
             return (attn_output, amax) if row_amax else attn_output
+        output, _ = self.o_proj(attn_output)
+        return output
+
+    def _forward_dp(self, q, k, v, index_q, index_k, index_reuse, dp, project):
+        """Decode DP attention: this rank's owner-major rows (``dp``: the
+        step's `dp_plan.plan`), all heads, local pages; o_proj without a
+        reduction (the layer reduce-scatters the FFN instead)."""
+        rows = q.shape[0]
+        g, d = self.num_kv_heads, self.head_dim
+        shared = (
+            index_reuse is not None
+            and self.index_reuse_full is not None
+            and not self.index_reuse_full
+            and "dp_candidates" in index_reuse
+        )
+        op = self.msa_dp_ops[1 if shared else 0]
+        out, cand = op(
+            q,
+            k.view(rows, g, d),
+            v.view(rows, g, d),
+            index_q.view(rows, g, self.index_head_dim),
+            index_k,
+            self.kv_cache.kv_cache,
+            self.index_cache.kv_cache,
+            self.scale_cache.kv_cache,
+            self.dcp_rank,
+            dp,
+            index_reuse["dp_candidates"] if shared else None,
+        )
+        if index_reuse is not None and self.index_reuse_full:
+            index_reuse["dp_candidates"] = cand
+        attn_output = out.reshape(rows, self.q_size)
+        if not project:
+            return attn_output
         output, _ = self.o_proj(attn_output)
         return output

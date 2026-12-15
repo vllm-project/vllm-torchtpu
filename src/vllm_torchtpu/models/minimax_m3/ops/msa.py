@@ -309,6 +309,140 @@ def _get_msa_fp4_op(
 
 
 @functools.cache
+def get_msa_local_heads_op(
+    sm_scale: float,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    kv_heads: int,
+    fp4: bool = False,
+) -> Callable[..., torch.Tensor]:
+    """`get_msa_op` for a rank holding ``kv_heads`` > 1 KV heads (TP below
+    the KV head count; `msa_local_heads.msa_forward_local_heads`). Same call
+    as `get_msa_op`: ``q [T, kv_heads * Hg, D]``, ``k``/``v``/``index_q [T, kv_heads, D]``,
+    cache rows ``[K_0 | V_0 | ...]`` of every head, and with `fp4` the
+    layer's ``scale_cache``."""
+    from vllm_torchtpu.models.minimax_m3.kernels import (
+        msa_local_heads,
+    )
+
+    common = dict(
+        sm_scale=sm_scale, topk=topk, init_blocks=init_blocks, local_blocks=local_blocks
+    )
+
+    def _msa_plain_jax(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return msa_local_heads.msa_forward_local_heads(
+            q,
+            k,
+            v,
+            index_q,
+            index_k,
+            kv_cache,
+            index_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            **common,
+        )
+
+    def _msa_fp4_jax(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return msa_local_heads.msa_forward_local_heads(
+            q,
+            k,
+            v,
+            index_q,
+            index_k,
+            kv_cache,
+            index_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            scale_cache=scale_cache,
+            **common,
+        )
+
+    if fp4:
+        body = _msa_fp4_jax
+        donate = (_KV_CACHE_ARG, _INDEX_CACHE_ARG, _SCALE_CACHE_ARG)
+    else:
+        body, donate = _msa_plain_jax, (_KV_CACHE_ARG, _INDEX_CACHE_ARG)
+    op_name = (
+        f"pallas::minimax_m3_msa_local{kv_heads}{'_fp4' if fp4 else ''}"
+        f"_t{topk}_i{init_blocks}_l{local_blocks}_s{sm_scale:.8f}"
+    ).replace(".", "p")
+    jax_op = pallas.jax_op(op_name, body, donate_argnums=donate)
+
+    def _fake(q, k, v, index_q, index_k, kv_cache, index_cache, *args):
+        caches = [torch.empty_like(kv_cache), torch.empty_like(index_cache)]
+        if fp4:
+            caches.append(torch.empty_like(args[0]))
+        return (*caches, torch.empty_like(q))
+
+    jax_op.register_fake(_fake)
+
+    def op(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        index_q: torch.Tensor,
+        index_k: torch.Tensor,
+        kv_cache: torch.Tensor,
+        index_cache: torch.Tensor,
+        metadata: AttentionMetadata,
+        *,
+        scale_cache: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        meta = (
+            metadata.seq_lens,
+            metadata.block_tables,
+            metadata.query_start_loc,
+            metadata.request_distribution,
+        )
+        if fp4:
+            assert scale_cache is not None
+            new_kv, new_index, new_scale, out = jax_op(
+                q, k, v, index_q, index_k, kv_cache, index_cache, scale_cache, *meta
+            )
+            scale_cache.copy_(new_scale)
+        else:
+            new_kv, new_index, out = jax_op(
+                q, k, v, index_q, index_k, kv_cache, index_cache, *meta
+            )
+        kv_cache.copy_(new_kv)
+        index_cache.copy_(new_index)
+        return out
+
+    return op
+
+
+@functools.cache
 def get_msa_sharded_op(
     sm_scale: float,
     topk: int,

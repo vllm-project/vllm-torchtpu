@@ -436,6 +436,8 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
         refusal = "the Pallas all-reduce is not armed for the TP group"
     elif models[0].residual_ar_armed:
         refusal = "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR is armed"
+    elif getattr(models[0], "dp_attention", False):
+        refusal = "decode DP attention (kv_rank_partitions) reduces no layer output"
     elif envs.TPU_MINIMAX_M3_FP8_CAST_NORM:
         refusal = "TPU_MINIMAX_M3_FP8_CAST_NORM normalizes in its own kernel"
     else:

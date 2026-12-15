@@ -701,6 +701,11 @@ def decode_glue_k25() -> frozenset:
     from vllm_torchtpu import envs
 
     opt = envs.TPU_MINIMAX_M3_DECODE_GLUE_K25
+    from vllm_torchtpu.models.minimax_m3 import dp_plan
+
+    if dp_plan.active():
+        # A DCP decode lever; decode DP attention ignores it (`dp_plan`).
+        return frozenset()
     if opt and opt != _k25_logged:
         _k25_logged = opt
         init_logger(__name__).warning("TPU_MINIMAX_M3_DECODE_GLUE_K25=%s", opt)

@@ -92,6 +92,7 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
             )
         if parallel_config.decode_context_parallel_size > 1:
             _verify_dcp(vllm_config, block_size)
+        _verify_decode_dp_attention(vllm_config)
         if vllm_config.speculative_config is not None:
             from vllm_torchtpu.models.minimax_m3.dspark import (
                 configure_dspark_draft,
@@ -157,4 +158,31 @@ def _verify_dcp(vllm_config: "VllmConfig", block_size: int) -> None:
         raise NotImplementedError(
             "MiniMax M3 DSpark with --decode-context-parallel-size needs "
             "--disable-hybrid-kv-cache-manager."
+        )
+
+
+def _verify_decode_dp_attention(vllm_config: "VllmConfig") -> None:
+    """Decode DP attention (additional_config ``kv_rank_partitions`` > 1,
+    `dp_plan.decode_dp_attention`): one rank holds every KV head of the
+    requests it owns (`kernels.msa_local_heads`), so it needs
+    ``kv_rank_partitions`` == TP, DCP 1, PP 1, 4-bit caches and, with the
+    DSpark draft, the unified KV cache group (the draft's KV keeps every
+    block id on every rank, `TPUWorker._kv_rank_full_layers`)."""
+    from vllm_torchtpu.models.minimax_m3 import dp_plan
+
+    if not dp_plan.decode_dp_attention(vllm_config):
+        return
+    if vllm_config.cache_config.cache_dtype != "int4_per_token_head":
+        raise NotImplementedError(
+            "MiniMax M3 decode DP attention (kv_rank_partitions) needs "
+            "--kv-cache-dtype int4_per_token_head, got "
+            f"{vllm_config.cache_config.cache_dtype!r}."
+        )
+    if (
+        vllm_config.speculative_config is not None
+        and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager is False
+    ):
+        raise NotImplementedError(
+            "MiniMax M3 DSpark with decode DP attention (kv_rank_partitions) "
+            "needs --disable-hybrid-kv-cache-manager."
         )
