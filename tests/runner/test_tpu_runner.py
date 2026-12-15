@@ -4798,6 +4798,7 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
         max_num_reqs=8,
         device=torch.device("cpu"),
         _fast_token_substitution=False,
+        _subst_index_upload=None,
         _update_num_xla_graphs=lambda _name: None,
     )
     runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)

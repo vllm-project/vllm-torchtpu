@@ -1307,8 +1307,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES": env_nonnegative_int_or_auto(
         "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES"
     ),
-    # Enables steady-state fast path token substitution (direct device slicing
-    # and persistent index caching) in TPUModelRunner._apply_async_token_substitution.
+    # Enables steady-state shortcuts: direct device slicing of the previous
+    # step's tokens in TPUModelRunner._apply_async_token_substitution and the
+    # cached mamba request-distribution upload in _prepare_inputs.
     "VLLM_TPU_FAST_TOKEN_SUBSTITUTION": env_bool("VLLM_TPU_FAST_TOKEN_SUBSTITUTION"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
