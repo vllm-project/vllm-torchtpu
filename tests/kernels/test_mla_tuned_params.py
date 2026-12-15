@@ -102,7 +102,7 @@ def _mla_8_heads_decode_key(max_num_tokens: int) -> TuningKey:
     )
 
 
-@pytest.mark.parametrize("max_num_tokens", [16, 32, 8192])
+@pytest.mark.parametrize("max_num_tokens", [16, 32, 6144, 8192])
 def test_mla_8_heads_batched_decode_tuned_params(max_num_tokens: int) -> None:
     tuned = get_tuned_params(_mla_8_heads_decode_key(max_num_tokens))
 
@@ -135,3 +135,30 @@ def test_k3_mixed_tuned_params_require_matching_geometry(
     assert tuned.num_kv_pages_per_block == 1
     assert tuned.num_queries_per_block == 16
     assert tuned.q_split == 1
+
+
+@pytest.mark.parametrize("max_num_tokens", tuned_params._MLA_8_HEADS_BUCKETS)
+def test_mla_8_heads_mixed_tuned_params_cover_every_bucket(max_num_tokens: int) -> None:
+    # The key mla_attention builds for Mistral Large 3 at TP16 prefill, at power-of-two
+    # and TPU_TOKEN_BUCKET_EXTRA buckets alike.
+    key = TuningKey(
+        case="mixed",
+        max_num_tokens=max_num_tokens,
+        actual_num_q_heads=8,
+        actual_lkv_dim=512,
+        actual_r_dim=64,
+        q_dtype="bfloat16",
+        kv_dtype="float8_e4m3fn",
+        page_size_per_kv_packing=32,
+        kv_packing=4,
+        max_num_seqs=32,
+        pages_per_seq=1024,
+    )
+
+    tuned = get_tuned_params(key)
+
+    assert tuned.num_kv_pages_per_block == 8
+    assert tuned.num_queries_per_block == 512
+    assert tuned.q_split == 4
+    decode = get_tuned_params(_mla_8_heads_decode_key(max_num_tokens))
+    assert decode.decode_batch_size == 2

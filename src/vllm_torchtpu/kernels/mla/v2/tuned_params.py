@@ -65,6 +65,13 @@ class TuningKey:
     p_same_dtype_as_v: bool = True
 
 
+# Token buckets of 1024 and up that the 8-local-head MLA entries below cover: the
+# power-of-two paddings and the TPU_TOKEN_BUCKET_EXTRA sizes a 1024-token grid
+# allows, up to an 8192-token budget. A bucket without an entry runs the fallback
+# tiles (16 queries x 1 page for prefill, about 10x slower at these shapes).
+_MLA_8_HEADS_BUCKETS = tuple(range(1024, 8192 + 1, 1024))
+
+
 @dataclass
 class TunableParams:
     # Number of KV pages to process per block. Range from 1 to as high as possible
@@ -453,7 +460,7 @@ tuned_params_mapping: dict[TuningKey, TunableParams] = {
             num_queries_per_block=1,
             vmem_limit_bytes=62914560,
         )
-        for max_num_tokens in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+        for max_num_tokens in (16, 32, 64, 128, 256, 512, *_MLA_8_HEADS_BUCKETS)
     },
     # Kimi 2.6 batched_decode. (TPU v7-8)
     TuningKey(
@@ -1364,44 +1371,30 @@ tuned_params_mapping: dict[TuningKey, TunableParams] = {
         decode_batch_size=1,
         q_split=2,
     ),
-    # Mistral Large 3 TP16 4096-token prefill: 8 local heads, 128-token pages.
-    TuningKey(
-        case="mixed",
-        max_num_tokens=4096,
-        actual_num_q_heads=8,
-        actual_lkv_dim=512,
-        actual_r_dim=64,
-        kv_dtype="float8_e4m3fn",
-        q_dtype="bfloat16",
-        page_size_per_kv_packing=32,
-        kv_packing=4,
-        max_num_seqs=32,
-        pages_per_seq=1024,
-    ): TunableParams(
-        num_kv_pages_per_block=8,
-        num_queries_per_block=512,
-        vmem_limit_bytes=62914560,
-        q_split=4,
-    ),
-    # Mistral Large 3 TP16 8192-token prefill: 8 local heads, 128-token pages.
-    TuningKey(
-        case="mixed",
-        max_num_tokens=8192,
-        actual_num_q_heads=8,
-        actual_lkv_dim=512,
-        actual_r_dim=64,
-        kv_dtype="float8_e4m3fn",
-        q_dtype="bfloat16",
-        page_size_per_kv_packing=32,
-        kv_packing=4,
-        max_num_seqs=32,
-        pages_per_seq=1024,
-    ): TunableParams(
-        num_kv_pages_per_block=8,
-        num_queries_per_block=512,
-        vmem_limit_bytes=62914560,
-        q_split=4,
-    ),
+    # Mistral Large 3 TP16 prefill: 8 local heads, 128-token pages. The tiles' VMEM
+    # use does not depend on the token bucket, so one entry serves every bucket a
+    # mixed step can pad to (see _MLA_8_HEADS_BUCKETS).
+    **{
+        TuningKey(
+            case="mixed",
+            max_num_tokens=max_num_tokens,
+            actual_num_q_heads=8,
+            actual_lkv_dim=512,
+            actual_r_dim=64,
+            kv_dtype="float8_e4m3fn",
+            q_dtype="bfloat16",
+            page_size_per_kv_packing=32,
+            kv_packing=4,
+            max_num_seqs=32,
+            pages_per_seq=1024,
+        ): TunableParams(
+            num_kv_pages_per_block=8,
+            num_queries_per_block=512,
+            vmem_limit_bytes=62914560,
+            q_split=4,
+        )
+        for max_num_tokens in _MLA_8_HEADS_BUCKETS
+    },
 }
 
 
