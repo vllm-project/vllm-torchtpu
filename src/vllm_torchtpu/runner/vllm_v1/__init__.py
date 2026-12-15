@@ -37,6 +37,10 @@ _make_sampling_metadata also refreshes the device sampling buffers with
 runner/sampling_copies.py copy_slice_whole when
 SharedFeatures.sampling_copies_whole is on (default off): a TPU fix for the
 slice-write program TorchTPU compiles once per live request count, mid-serving.
+Its refresh_metadata keeps the previous sampling_metadata when
+SharedFeatures.skip_device_sampling_metadata is on (default off): the TPU
+samplers read the CPU sampling tensors, so the rebuild uploads device copies
+TPU does not read.
 
 TPUModelRunner applies no custom logits processors, so config-time
 logits_processors are rejected (platforms/tpu_platform.py
