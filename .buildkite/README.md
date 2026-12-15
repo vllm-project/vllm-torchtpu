@@ -227,7 +227,7 @@ publishes `main` to Buildkite meta-data (`CI_IMAGE_MARKER_PREFIX`), mirroring
 `TORCHTPU_NIGHTLY_LEG`. In `vllm-torchtpu-ci`,
 `.buildkite/scripts/setup_docker_env.sh` reads `CI_IMAGE_MARKER_PREFIX` and
 aliases the pushed or reused base CI image (`<commit>-<vllm><suffix>`, where
-`<suffix>` is empty for `dev`, `-omni` for `omni`, or `-prod` for `prod`) to
+`<suffix>` is empty for `dev` or `-prod` for `prod`) to
 `main-<commit>-<vllm><suffix>` on `main` builds (non-PR, non-`/ci`,
 non-merge-queue, non-tag, non-canary, full 40-character lowercase hex commit
 SHA matching `org.opencontainers.image.revision` and verified as an ancestor of
