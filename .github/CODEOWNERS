@@ -250,5 +250,5 @@
 /tests/roofline/ @brianseung-google @annyan09023 @bigeye @guowei-dev @benliangw
 
 # RL Weight Conversion & Sync
-/src/vllm_torchtpu/weight_sync/ @wenxindongwork @pv97
-/tests/weight_sync/ @wenxindongwork @pv97
+/src/vllm_torchtpu/weight_sync/ @wenxindongwork @pv97 @sierraisland
+/tests/weight_sync/ @wenxindongwork @pv97 @sierraisland
