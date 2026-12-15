@@ -285,12 +285,17 @@ class DSparkDeepseekV41Model(nn.Module):
             main_x = self.combine_hidden_states(target_hidden_states)
         else:
             main_x = target_hidden_states
-        for i, layer in enumerate(cast(Iterable[DeepseekV41DecoderLayer], self.layers)):
-            attn = layer.attn
-            layer_md = None if metadata is None else metadata[i]
-            _insert_context_kv(
-                attn, _context_kv(attn, main_x, positions), positions, layer_md
-            )
+        # Draft layers share positions and block tables: compute their RoPE
+        # rows and cache slots once, as a target stage does.
+        with stage_attention_cache_scope():
+            for i, layer in enumerate(
+                cast(Iterable[DeepseekV41DecoderLayer], self.layers)
+            ):
+                attn = layer.attn
+                layer_md = None if metadata is None else metadata[i]
+                _insert_context_kv(
+                    attn, _context_kv(attn, main_x, positions), positions, layer_md
+                )
         return main_x
 
     def forward(
