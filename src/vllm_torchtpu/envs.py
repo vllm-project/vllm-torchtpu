@@ -260,6 +260,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     TPU_SHAPE_VARIANTS_STRICT_KEY: bool = False
+    TPU_SHAPE_VARIANTS_DUMP: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY: bool = False
@@ -2329,6 +2330,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SHAPE_VARIANTS_STRICT_KEY": env_bool(
         "TPU_SHAPE_VARIANTS_STRICT_KEY", default=False
     ),
+    # Debug: log every warmup trace's input list (placeholder -> parameter or
+    # Dynamo source, dtype, shape) per bucket, rank 0 only. Off: no log.
+    "TPU_SHAPE_VARIANTS_DUMP": env_bool("TPU_SHAPE_VARIANTS_DUMP", default=False),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each
     # chunk's SparseCore top-k overlap the next chunk's TensorCore scoring.

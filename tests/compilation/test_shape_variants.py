@@ -841,3 +841,78 @@ def test_strict_signature_sees_order_aliasing_and_parameters():
     assert sig(graph_of(a, w1)) == sig(graph_of(torch.ones(4), w1))
     message = shape_variants.first_difference(sig(graph_of(a, b)), sig(graph_of(b, a)))
     assert message.startswith("input 0 of 2 vs 2:") and "torch.bool" in message
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class GuardedFlipModel(nn.Module):
+    """Branches on the token count (a guard: each trace serves only its own
+    side), and every trace after the first reads `bias` before `scale`. So
+    the second trace can neither compile the first's buckets nor take them
+    over as is: only with its inputs reordered."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.register_buffer("scale", torch.full((HIDDEN,), 2.0))
+        self.register_buffer("bias", torch.full((1, HIDDEN), 3.0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if FLIP["first"]:
+            y = x * self.scale + self.bias
+        else:
+            b = self.bias + 0.0
+            y = x * self.scale + b
+        if x.shape[0] >= 2048:
+            return WAVE(y)
+        return WAVE(WAVE(y))
+
+
+def _strict_reorders_a_handed_over_bucket(cache_root):
+    os.environ["TPU_SHAPE_VARIANTS_STRICT_KEY"] = "1"
+    config, backend = prepare(cache_root)
+
+    def shapes(args):
+        return [tuple(a.shape) if isinstance(a, torch.Tensor) else "int" for a in args]
+
+    built, ran = {}, {}
+    compile_ = FakeTpuBackend.__call__
+    call = FakeExecutable.__call__
+
+    def compiling(self, graph, example_inputs):
+        exe = compile_(self, graph, example_inputs)
+        built[exe.rows] = shapes(example_inputs)
+        return exe
+
+    def calling(self, *args):
+        ran[self.rows] = shapes(args)
+        return call(self, *args)
+
+    FakeTpuBackend.__call__ = compiling
+    FakeExecutable.__call__ = calling
+    model = build(GuardedFlipModel, config)
+    assert warm_flip(model, config) == 1
+    # Each bucket compiled once: the second trace takes the first's 16.
+    assert sorted(n for n, _ in backend.compiled) == [16, 2048, 4096]
+    ran.clear()
+    for num_tokens in BUCKETS:
+        assert run(model, config, num_tokens).shape == (num_tokens, HIDDEN)
+    # The live (second) trace reads bias before scale; the 16 executable,
+    # built by the first, still gets its inputs in its own order.
+    assert ran[16] == built[16], (ran[16], built[16])
+    assert ran[2048] == built[2048]
+
+
+def test_strict_key_hands_over_a_bucket_with_inputs_reordered(tmp_path):
+    """A trace that cannot compile a bucket takes over the earlier trace's
+    executable when it reads the same inputs in another order, matched by
+    name (never two same-shaped inputs swapped)."""
+    in_child(partial(_strict_reorders_a_handed_over_bucket, str(tmp_path)))
+
+
+def test_input_permutation_needs_the_same_named_inputs():
+    a, b, c = ("a", "Tensor"), ("b", "Tensor"), ("c", "Tensor")
+    perm = shape_variants.input_permutation
+    assert perm([a, b, c], [b, c, a]) == [2, 0, 1]
+    assert perm([a, b], [a, c]) is None
+    assert perm([a, a], [a, a]) is None
+    assert perm([a, b], [a, b, c]) is None
+    assert perm(None, [a]) is None
