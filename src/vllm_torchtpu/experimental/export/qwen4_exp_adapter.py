@@ -78,7 +78,7 @@ QWEN4_EXP_LIBTPU_INIT_ARGS: tuple[str, ...] = (
 _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MEGAKERNEL": (
         "whole=1,wholeshard=1,wholeunion=1,wholeloop=1,wholerows=64,"
-        "wholecap=262144,wholekeylanes=128,wholekeyslots=auto,wholephys=1,"
+        "wholecap=262144,wholekeylanes=128,wholekeyslots=2,wholephys=1,"
         "mtp=1,mtpgreedy=1"
     ),
     "VLLM_TPU_MK_WHOLE_L45": "1",
