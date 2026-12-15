@@ -386,12 +386,13 @@ def _topp_vmem_applies(probs: torch.Tensor) -> bool:
     ``[rows, vocab]`` COARSE search whose XLA reduce order is known."""
     if _topp_vmem_op is None:
         return False
-    from vllm_torchtpu.layers.adapter.sample.topp_vmem import window_tiles
+    from vllm_torchtpu.layers.adapter.sample.topp_vmem import SERVE_ROWS, window_tiles
 
     return (
         probs.device.type == "tpu"
         and probs.dim() == 2
         and _bf16_low_bits(probs) == 16
+        and probs.shape[0] in SERVE_ROWS
         and window_tiles(probs.shape[0], probs.shape[1]) is not None
     )
 

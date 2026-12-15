@@ -370,11 +370,14 @@ def _params(probs, block_rows, win):
 
 # Served defaults per row count (exos timing, vmemk/NOTES.md).
 _DEFAULTS = {
-    8: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=True, chunk=8, native=False),
-    16: dict(block_rows=16, depth=1, unroll=8, f32=False, skip=True, chunk=8, native=False),
-    24: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=True, chunk=8, native=False),
-    32: dict(block_rows=16, depth=1, unroll=8, f32=False, skip=True, chunk=8, native=False),
+    8: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
+    16: dict(block_rows=16, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
+    24: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
+    32: dict(block_rows=16, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
 }
+# Row counts the served op takes (faster than XLA's 17 calls on exos; 24
+# rows is slower and is not a request bucket).
+SERVE_ROWS = (8, 16, 32)
 
 
 def vmem_mass(probs, thr, *, block_rows=8, unroll=8, win=None, native=False, interpret=False):
