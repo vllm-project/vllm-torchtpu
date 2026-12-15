@@ -156,28 +156,34 @@ class PrefixTokenCache:
 
     # --------------------------------------------------------------- encode
     def encode(self, text: str) -> list[int]:
-        if self.disabled:
+        with self._lock:
+            if self.disabled:
+                entries = None
+            else:
+                self.calls += 1
+                # The prefix scan below reads this snapshot without the lock,
+                # so other threads can look up and insert while it runs.
+                entries = tuple(self._entries.values())
+        if entries is None:
             return self._encode(text)
         t0 = time.perf_counter()
-        self.calls += 1
 
         # Incremental multi-turn fast path: if `text` starts with a cached
         # entry's prefix up to its last `<|im_start|>` boundary, reuse its
         # UTF-8 boundary offsets and blake2b prefix keys and only encode/hash
         # the new suffix turns.
         matched_entry: _Entry | None = None
-        with self._lock:
-            for e in reversed(self._entries.values()):
-                cpos0 = len(e.prefix_str)
-                if (
-                    cpos0 > 0
-                    and e.prefix_hash is not None
-                    and len(text) > cpos0
-                    and text.startswith(BOUNDARY, cpos0)
-                    and text.startswith(e.prefix_str)
-                ):
-                    matched_entry = e
-                    break
+        for e in reversed(entries):
+            cpos0 = len(e.prefix_str)
+            if (
+                cpos0 > 0
+                and e.prefix_hash is not None
+                and len(text) > cpos0
+                and text.startswith(BOUNDARY, cpos0)
+                and text.startswith(e.prefix_str)
+            ):
+                matched_entry = e
+                break
 
         b: bytes | None = None
         # Read below only when matched_entry is set, which also sets them.
@@ -266,14 +272,19 @@ class PrefixTokenCache:
             # boundary token offsets: reuse the entry's slice for the shared prefix
             bounds = e.bounds[:bi]
             bounds.extend((bpos[bi + j], tok_idx + bt[j]) for j in range(nb_suffix))
-            self.hits += 1
-            self.tokens_reused += tok_idx
-            self.tokens_encoded += len(suf_ids)
-            if self.verified < self._verify_first or (
-                self._verify_every and self.hits % self._verify_every == 0
-            ):
+            with self._lock:
+                self.hits += 1
+                self.tokens_reused += tok_idx
+                self.tokens_encoded += len(suf_ids)
+                # The slot is taken under the lock, so each of the first
+                # verify_first hits is checked once, whatever the threads do.
+                verify = self.verified < self._verify_first or bool(
+                    self._verify_every and self.hits % self._verify_every == 0
+                )
+                if verify:
+                    self.verified += 1
+            if verify:
                 full = self._encode(text)
-                self.verified += 1
                 if full != ids:
                     self._disable()
                     logger.error(
@@ -284,7 +295,8 @@ class PrefixTokenCache:
                         len(ids),
                     )
                     return full
-            self.time_hit_s += time.perf_counter() - t0
+            with self._lock:
+                self.time_hit_s += time.perf_counter() - t0
         else:
             if b is None:
                 b = text.encode("utf-8", "surrogatepass")
@@ -306,10 +318,11 @@ class PrefixTokenCache:
                     pass
             except ValueError:
                 bounds = None
-            self.misses += 1
-            self.miss_tokens += len(ids)
-            self.tokens_encoded += len(ids)
-            self.time_miss_s += time.perf_counter() - t0
+            with self._lock:
+                self.misses += 1
+                self.miss_tokens += len(ids)
+                self.tokens_encoded += len(ids)
+                self.time_miss_s += time.perf_counter() - t0
             if bounds is None:
                 return ids
 
@@ -387,6 +400,10 @@ class PrefixTokenCache:
             self._total_tokens = 0
 
     def stats(self) -> dict:
+        with self._lock:
+            return self._stats_locked()
+
+    def _stats_locked(self) -> dict:
         ns_per_tok = (
             (self.time_miss_s / self.miss_tokens * 1e9) if self.miss_tokens else 0.0
         )
@@ -409,9 +426,12 @@ class PrefixTokenCache:
 
     def _maybe_log(self):
         now = time.monotonic()
-        if now - self._last_log >= self._log_period:
+        with self._lock:
+            if now - self._last_log < self._log_period:
+                return
             self._last_log = now
-            logger.debug("%s stats %s", _LOG_PREFIX, self.stats())
+            stats = self._stats_locked()
+        logger.debug("%s stats %s", _LOG_PREFIX, stats)
 
 
 _INSTALLED = False

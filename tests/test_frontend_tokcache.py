@@ -13,8 +13,10 @@
 # limitations under the License.
 import gc
 import sys
+import threading
 import unittest
 import weakref
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -303,6 +305,98 @@ def test_a_branch_keeps_the_entry_that_still_owns_a_prefix():
     assert own not in longer_entry.keys and branch_entry.refs == 1
     assert all(cache._index[k][0] == longer_eid for k in longer_entry.keys)
     assert cache._total_tokens == branch_entry.ntok + longer_entry.ntok
+
+
+def test_the_prefix_scan_runs_without_the_cache_lock():
+    """The scan for a cached prefix that the prompt continues compares
+    strings up to the whole prompt's length with each cached entry; it reads
+    a snapshot without the cache's lock, so other threads' lookups and
+    inserts do not wait for it."""
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1)
+    cache.encode(_conversation("a"))
+    (entry,) = cache._entries.values()
+    held = []
+
+    class _Probe(str):
+        def __len__(self):
+            held.append(cache._lock.locked())
+            return str.__len__(self)
+
+    entry.prefix_str = _Probe(entry.prefix_str)
+    prompt = _conversation("b")
+    assert cache.encode(prompt) == _encode(prompt)
+    assert held and not any(held)
+
+
+@pytest.mark.parametrize("read", ["stats", "_maybe_log"])
+def test_stats_and_the_periodic_log_read_under_the_cache_lock(read):
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1, log_period_s=0.0)
+    cache.encode(_conversation("a"))
+    held = []
+
+    class _Probe(OrderedDict):
+        def __len__(self):
+            held.append(cache._lock.locked())
+            return super().__len__()
+
+    cache._entries = _Probe(cache._entries)
+    getattr(cache, read)()
+    assert held == [True]
+
+
+def test_a_hit_during_another_hits_verification_is_not_verified_again():
+    """Each of the first verify_first hits is checked against a full encode
+    once: a hit that arrives while another hit's check runs, as from another
+    thread, finds the check slot taken."""
+    first, a, b = _chat(2), _chat(3), _chat(2, final="other")
+    checks = []
+
+    def encode(s):
+        if s in (a, b):  # only a hit's check encodes a or b in full
+            checks.append(s)
+            if s == a:
+                assert cache.encode(b) == _encode(b)
+        return _encode(s)
+
+    cache = tokcache_mod.PrefixTokenCache(encode, BID, min_tokens=1, verify_first=1)
+    assert cache.encode(first) == _encode(first)
+    assert cache.encode(a) == _encode(a)
+    assert checks == [a] and cache.verified == 1 and cache.hits == 2
+
+
+def test_concurrent_conversations_get_exact_tokens_and_consistent_counts():
+    """Eight threads each run a 12-turn conversation through one cache: every
+    prompt gets the full encode's tokens, the counters add up, and the cache
+    ends with one entry per conversation."""
+    cache = tokcache_mod.PrefixTokenCache(
+        _encode, BID, min_tokens=1, verify_first=10**6
+    )
+    errors = []
+    start = threading.Barrier(8)
+
+    def run(name):
+        try:
+            start.wait(timeout=60)
+            for turns in range(1, 13):
+                prompt = _conversation(name, turns)
+                if cache.encode(prompt) != _encode(prompt):
+                    errors.append((name, turns))
+        except Exception as e:
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=run, args=(str(i),)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    assert not any(t.is_alive() for t in threads) and errors == []
+    st = cache.stats()
+    assert st["calls"] == 8 * 12 and (st["hits"], st["misses"]) == (8 * 11, 8)
+    assert st["verified"] == st["hits"] and not st["disabled"]
+    assert st["entries"] == 8
+    assert st["cached_tokens"] == sum(
+        len(_encode(_conversation(str(i), 12))) for i in range(8)
+    )
 
 
 def _toy_hf_tokenizer():
