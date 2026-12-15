@@ -46,20 +46,34 @@ def _ren(o, l):
     return dataclasses.replace(o, name=f"{o.name[:-3]}_{l:02d}")
 
 
-def _layer_ops(t, cfg, base_ops, l):
-    """Layer l's per-layer operands (attention + EP block + its qkvn weights)."""
+TP_F = 384  # TP-only expert slice per rank (F 3072 / 8)
+
+
+def tp_operands(cfg):
+    """Kernel A's block operands (as ep32) + the TP-only expert slices of one layer (ws_moe_tp layout, wide w13)."""
+    h, e, f = cfg.h, B.E32, TP_F
+    ops = [o for o in B.ep32_operands(cfg) if not o.name.startswith("ep_")]
+    ops += [C.Operand("tw1_00", (e, 2 * f, h), C.FP4, True, C.normal(2.0), weight=True),
+            C.Operand("ts1_00", (e, 2 * f // 128, 1, h), F32, True, C.uniform(0.002, 0.008), weight=True),
+            C.Operand("tw2_00", (e, f, h), C.FP4, True, C.normal(2.0), weight=True),
+            C.Operand("ts2_00", (e, f // 128, 1, h), F32, True, C.uniform(0.002, 0.008), weight=True)]
+    return ops
+
+
+def _layer_ops(t, cfg, base_ops, l, moe="ep"):
+    """Layer l's per-layer operands (attention + MoE block + its qkvn weights)."""
     nq = (M.HQ + 4) * M.D
     att = [_ren(o, l) for o in base_ops if o.name in ("qkt_00", "wo_00", "so_00", "kv_00", "idx_00")]
-    ep = [_ren(o, l) for o in B.ep32_operands(cfg)]
+    ep = [_ren(o, l) for o in (tp_operands(cfg) if moe == "tp" else B.ep32_operands(cfg))]
     nxt = [C.Operand(f"nxt_nw2_{l:02d}", (cfg.h,), F32, False, C.normal(0.1, 1.0)),
            C.Operand(f"nxt_wq_{l:02d}", (cfg.h, nq), C.E4M3, True, C.normal(64.0), weight=True),
            C.Operand(f"nxt_sq_{l:02d}", (nq,), F32, True, C.const(2.0 ** -12))]
     return att + ep + nxt
 
 
-def _operands(t, cfg, nl, stacked):
+def _operands(t, cfg, nl, stacked, moe="ep"):
     base, pages = M._operands(t, cfg)
-    per = [_layer_ops(t, cfg, base, l) for l in range(nl)]
+    per = [_layer_ops(t, cfg, base, l, moe) for l in range(nl)]
     shared = [o for o in base if o.name not in ("qkt_00", "wo_00", "so_00", "kv_00", "idx_00")]
     if not stacked:
         return shared + [o for p in per for o in p], pages
@@ -84,8 +98,8 @@ def _ep_kw(t):
                 slots=SLOTS.get(t, 3), chunk=min(1536, B.F_EP))
 
 
-def ws_seq_fn(o, cfg, nl):
-    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, ep_layer
+def ws_seq_fn(o, cfg, nl, moe="ep"):
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, ep_layer, ws_tp_tail
     sn = C._scale_name(cfg, 0)
     plan, meta, me, s_table, geom, _ = B._plan({**o, "kv_00": o["kv_00"], "idx_00": o["idx_00"]}, cfg)
     t = o["qkv"].shape[0]
@@ -99,11 +113,18 @@ def ws_seq_fn(o, cfg, nl):
             plan, meta, qkv, o["cos_sin"], w("qkt"), w("kv"), w("idx"), sc, w("wo"),
             w("so").reshape(1, -1).astype(F32), s_table, me, row0=M._row0(cfg, l), geom=geom,
             interpret=cfg.interpret, alias_caches=alias)
-        qkv, res = ep_layer.ep_moe(
-            xa, res, w("norm_w"), w("gate_w"), w("bias"), w("sh_w1"), w("sh_s1"), w("sh_w2"), w("sh_s2"),
-            w("ep_w13")[None], w("ep_s13")[None], w("ep_w2")[None], w("ep_s2")[None], w("ep_rx_moves"),
-            jnp.zeros((), I32), n=cfg.n, rank_axis="x", qkv_next=(w("nxt_nw2"), w("nxt_wq"), w("nxt_sq")),
-            ar=ar, ar_tab=tab, interpret=cfg.interpret, **_ep_kw(t))
+        nxt = (w("nxt_nw2"), w("nxt_wq"), w("nxt_sq"))
+        if moe == "tp":
+            qkv, res = ws_tp_tail.tp_moe(
+                xa, res, w("norm_w"), w("gate_w"), w("bias"), w("sh_w1"), w("sh_s1"), w("sh_w2"), w("sh_s2"),
+                w("tw1")[None], w("ts1")[None], w("tw2")[None], w("ts2")[None], jnp.zeros((), I32), n=cfg.n,
+                rank_axis="x", qkv_next=nxt, ar=ar, ar_tab=tab, interpret=cfg.interpret)
+        else:
+            qkv, res = ep_layer.ep_moe(
+                xa, res, w("norm_w"), w("gate_w"), w("bias"), w("sh_w1"), w("sh_s1"), w("sh_w2"), w("sh_s2"),
+                w("ep_w13")[None], w("ep_s13")[None], w("ep_w2")[None], w("ep_s2")[None], w("ep_rx_moves"),
+                jnp.zeros((), I32), n=cfg.n, rank_axis="x", qkv_next=nxt, ar=ar, ar_tab=tab,
+                interpret=cfg.interpret, **_ep_kw(t))
         kvs.append(kv)
         idxs.append(idx)
     out = {"qkv": qkv, "residual": res, sn: sc}
@@ -114,8 +135,8 @@ def ws_seq_fn(o, cfg, nl):
     return out
 
 
-def ws_period_fn(o, cfg, nl):
-    from vllm_torchtpu.kernels.experimental.mkb import ep_layer, ws_period
+def ws_period_fn(o, cfg, nl, moe="ep"):
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer, ws_period, ws_tp_tail
     sn = C._scale_name(cfg, 0)
     kv, idx, sc = o["kv_stk"], o["idx_stk"], o[f"{sn}_stk"]
     plan, meta, me, s_table, geom, _ = B._plan({**o, "kv_00": kv[0], "idx_00": idx[0], sn: sc[0]}, cfg)
@@ -124,16 +145,33 @@ def ws_period_fn(o, cfg, nl):
     ar, tab = _form(t, cfg)
     form = None if ar in (None, "flat") else (ar[5:] if ar.startswith("hier_") else ar)
     gate = o["gate_w_stk"]
-    ep = ep_layer.ep_stage(n=cfg.n, t=t, h=h, f=o["ep_w2_stk"].shape[2], e=gate.shape[1],
+    r = lambda nm, n: o[f"{nm}_stk"].reshape(nl, 1, n).astype(F32)  # noqa: E731
+    small = dict(nw=r("norm_w", h), bias=r("bias", gate.shape[1]), s1=r("sh_s1", o["sh_s1_stk"].shape[1]),
+                 s2=r("sh_s2", h), gate=gate, w1s=o["sh_w1_stk"], w2s=o["sh_w2_stk"])
+    if moe == "tp":
+        ep = ws_tp_tail.tp_stage(n=cfg.n, t=t, h=h, e=gate.shape[1], is2=o["sh_w1_stk"].shape[2],
+                                 f=o["tw2_stk"].shape[2], rank_axis="x", nq=nq, gate_dtype=gate.dtype,
+                                 sw_dtype=o["sh_w1_stk"].dtype, hier=form, interpret=cfg.interpret)
+        ep_ops = dict(small, tw1=o["tw1_stk"], ts1=o["ts1_stk"], tw2=o["tw2_stk"], ts2=o["ts2_stk"])
+    else:
+        ep = _ep_stage(o, cfg, t, h, nq, gate, form)
+        ep_ops = dict(small, w13=o["ep_w13_stk"], s13=o["ep_s13_stk"], w2=o["ep_w2_stk"], s2e=o["ep_s2_stk"],
+                      moves=o["ep_rx_moves_stk"])
+    return _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq)
+
+
+def _ep_stage(o, cfg, t, h, nq, gate, form):
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    return ep_layer.ep_stage(n=cfg.n, t=t, h=h, f=o["ep_w2_stk"].shape[2], e=gate.shape[1],
                            is2=o["sh_w1_stk"].shape[2], num_experts=B.E32, local=B.LOCAL32, groups=B.G32,
                            num_moves=o["ep_rx_moves_stk"].shape[1] // 2, rank_axis="x", gate_dtype=gate.dtype,
                            sw_dtype=o["sh_w1_stk"].dtype, nq=nq, scale_pairs=o["ep_s13_stk"].dtype == I32,
                            refine=1, skip_padded=True, slots=SLOTS.get(t, 3), chunk=min(1536, B.F_EP), hier=form,
                            interpret=cfg.interpret)
-    r = lambda nm, n: o[f"{nm}_stk"].reshape(nl, 1, n).astype(F32)  # noqa: E731
-    ep_ops = dict(nw=r("norm_w", h), bias=r("bias", gate.shape[1]), s1=r("sh_s1", o["sh_s1_stk"].shape[1]),
-                  s2=r("sh_s2", h), gate=gate, w1s=o["sh_w1_stk"], w2s=o["sh_w2_stk"], w13=o["ep_w13_stk"],
-                  s13=o["ep_s13_stk"], w2=o["ep_w2_stk"], s2e=o["ep_s2_stk"], moves=o["ep_rx_moves_stk"])
+
+
+def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq):
+    from vllm_torchtpu.kernels.experimental.mkb import ws_period
     nxt_ops = dict(nw2=r("nxt_nw2", h), wq=o["nxt_wq_stk"], sq=r("nxt_sq", nq))
     period = ws_period.Period(nl=4, n=nl // 4, rows0=tuple(M._row0(cfg, j) for j in range(4)))
     qkv, res, kv, idx, sc = ws_period.ws_period_call(
@@ -151,21 +189,31 @@ def _cfg(cfg):
     return dataclasses.replace(cfg, first_layer=FIRST)
 
 
-def ws_seq(t, cfg, nl=None):
+def ws_seq(t, cfg, nl=None, moe="ep"):
     cfg, nl = _cfg(cfg), nl or NL
-    ops, pages = _operands(t, cfg, nl, stacked=False)
+    ops, pages = _operands(t, cfg, nl, stacked=False, moe=moe)
     sn = C._scale_name(cfg, 0)
     outs = ("qkv", "residual", sn, *[f"kv_{l:02d}" for l in range(nl)], *[f"idx_{l:02d}" for l in range(nl)])
     carry = {k: k for k in outs}
-    return C.Case("ws_seq", t, cfg, ops, functools.partial(ws_seq_fn, cfg=cfg, nl=nl), outs, carry,
+    return C.Case("ws_seq" + ("_tp" if moe == "tp" else ""), t, cfg, ops,
+                  functools.partial(ws_seq_fn, cfg=cfg, nl=nl, moe=moe), outs, carry,
                   compare=("qkv", "residual"), family="ws", meta=dict(pages=pages, layers=nl))
 
 
-def ws_period(t, cfg, nl=None):
+def ws_period(t, cfg, nl=None, moe="ep"):
     cfg, nl = _cfg(cfg), nl or NL
-    ops, pages = _operands(t, cfg, nl, stacked=True)
+    ops, pages = _operands(t, cfg, nl, stacked=True, moe=moe)
     sn = C._scale_name(cfg, 0)
     outs = ("qkv", "residual", "kv_stk", "idx_stk", f"{sn}_stk")
     carry = {k: k for k in outs}
-    return C.Case("ws_period", t, cfg, ops, functools.partial(ws_period_fn, cfg=cfg, nl=nl), outs, carry,
+    return C.Case("ws_period" + ("_tp" if moe == "tp" else ""), t, cfg, ops,
+                  functools.partial(ws_period_fn, cfg=cfg, nl=nl, moe=moe), outs, carry,
                   compare=("qkv", "residual"), family="ws", meta=dict(pages=pages, layers=nl))
+
+
+def ws_seq_tp(t, cfg, nl=None):
+    return ws_seq(t, cfg, nl, moe="tp")
+
+
+def ws_period_tp(t, cfg, nl=None):
+    return ws_period(t, cfg, nl, moe="tp")

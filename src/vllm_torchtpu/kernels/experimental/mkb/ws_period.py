@@ -42,6 +42,8 @@ _bytes = c32_layer._bytes
 
 # EP operand names, in WsMoe stack order
 EP_NAMES = ("nw", "bias", "s1", "s2", "gate", "w1s", "w2s", "w13", "s13", "w2", "s2e", "moves")
+# TP-only MoE (ws_tp_tail.TpMoe): the expert stacks are ws_moe_tp's [L, E, ...] (the stream indexes the layer itself)
+TP_NAMES = ("nw", "bias", "s1", "s2", "gate", "w1s", "w2s", "tw1", "ts1", "tw2", "ts2")
 NXT_NAMES = ("nw2", "wq", "sq")
 
 
@@ -111,6 +113,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
     oscale = oproj_stage.kernel_scale(oform)
     assert oscale is not None, f"ws: T{t} has no in-kernel o_proj form ({oform})"
+    from vllm_torchtpu.kernels.experimental.mkb import ws_moe_tp, ws_tp_tail
+    tp = isinstance(ep, ws_tp_tail.TpMoe)
+    names = TP_NAMES if tp else EP_NAMES
     parts = ep.ka_parts
     hbm_kind = [s is not None and getattr(s, "memory_space", None) in (pltpu.HBM, pl.ANY) for s in parts.in_specs]
     ovl = epr.overlap_knobs(ovl, t)
@@ -124,7 +129,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
               plan.base, plan.hadamard, res0, jnp.ones((t, 1), F32)]
     n_staged = len(staged)
     tab_ops = [jnp.asarray(ar_tab, I32)] if has_tab else []
-    ep_list = [ep_ops[k] for k in EP_NAMES]
+    ep_list = [ep_ops[k] for k in names]
     nxt_list = [nxt_ops[k] for k in NXT_NAMES]
     any_ops = [*smem_tabs, *staged, *tab_ops, plan.itable, plan.atable,
                *c32_layer.hbm_caches((kv_st, idx_st, sc_st), alias), qk_tab.astype(F32), o_w, o_s.astype(F32),
@@ -139,7 +144,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         staged_h = take(n_staged)
         tab_h = take(len(tab_ops))
         itab, atab, kv_in, idx_in, sc_in, qt_h, ow_h, os_h, st_h = take(9)
-        ep_h = dict(zip(EP_NAMES, take(len(EP_NAMES))))
+        ep_h = dict(zip(names, take(len(names))))
         nx_h = dict(zip(NXT_NAMES, take(len(NXT_NAMES))))
         qkv_out, res_out = take(2)
         kv_r0, idx_r0, sc_r0 = take(3) if alias else (kv_in, idx_in, sc_in)
@@ -238,8 +243,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
             e = ep_h
-            hook = ep_layer.routed_hook(ep, e["w13"].at[lay], e["s13"].at[lay], e["w2"].at[lay], e["s2e"].at[lay],
-                                        e["moves"].at[lay], ovl=ovl)
+            if tp:
+                hook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), lay)
+            else:
+                hook = ep_layer.routed_hook(ep, e["w13"].at[lay], e["s13"].at[lay], e["w2"].at[lay],
+                                            e["s2e"].at[lay], e["moves"].at[lay], ovl=ovl)
             kern = functools.partial(parts.kern, routed=hook)
             vm = [xa_v, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
             hb = [None, None, e["nw"].at[lay], e["bias"].at[lay], None, e["s1"].at[lay], e["s2"].at[lay],
@@ -297,7 +305,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     scratch = staged_scratch + persist + list(fused_bufs)
     persist_bytes = _bytes(staged) + _bytes(persist)
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
-    ka_bytes = parts.vmem_used + ep.sparts["vmem_bytes"]
+    ka_bytes = ep.vmem_scoped if tp else parts.vmem_used + ep.sparts["vmem_bytes"]
     vmem = persist_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"], ka_bytes) + (8 << 20)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
