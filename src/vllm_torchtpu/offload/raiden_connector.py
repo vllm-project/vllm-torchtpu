@@ -80,6 +80,7 @@ Core mechanisms:
 
 from __future__ import annotations
 
+import gc
 import os
 import time
 from collections import Counter
@@ -465,6 +466,73 @@ class _FlushTiming:
 
 # First lookups remembered per request id, oldest dropped past this count.
 _TIER_COUNTERS_MAX_SEEN = 65536
+# A build_connector_meta call at least this long logs one spike line.
+_GC_PROBE_SPIKE_S = 0.2
+
+
+class _GcProbe:
+    """Log-only CPython collection timing, kept with the tier counters.
+
+    A `gc.callbacks` hook times every collection by generation, and the part
+    that lands inside build_connector_meta, so the counters can tell whether
+    the engine thread's build_meta spikes are collections. It takes no lock,
+    adds no sync and changes nothing collected or scheduled: the callback
+    only reads perf_counter and adds floats (a racing thread can at worst
+    misattribute one collection in the log).
+    """
+
+    def __init__(self) -> None:
+        self.n = [0, 0, 0]
+        self.s = [0.0, 0.0, 0.0]
+        self.max_s = [0.0, 0.0, 0.0]
+        self.in_bcm = False
+        self.bcm_n = [0, 0, 0]
+        self.bcm_s = 0.0
+        # Collection time inside the current build_connector_meta call.
+        self.call_s = 0.0
+        self.call_gen = -1
+        self._t0 = 0.0
+        gc.callbacks.append(self._callback)
+
+    def _callback(self, phase: str, info: dict) -> None:
+        if phase == "start":
+            self._t0 = time.perf_counter()
+            return
+        dt = time.perf_counter() - self._t0
+        gen = min(int(info.get("generation", 0)), 2)
+        self.n[gen] += 1
+        self.s[gen] += dt
+        if dt > self.max_s[gen]:
+            self.max_s[gen] = dt
+        if self.in_bcm:
+            self.bcm_n[gen] += 1
+            self.bcm_s += dt
+            self.call_s += dt
+            self.call_gen = max(self.call_gen, gen)
+
+    def begin_call(self) -> None:
+        self.call_s = 0.0
+        self.call_gen = -1
+        self.in_bcm = True
+
+    def end_call(self) -> None:
+        self.in_bcm = False
+
+    def line(self) -> str:
+        out = "gc " + " ".join(
+            f"g{g} n={self.n[g]} sum={self.s[g] * 1e3:.1f}ms max={self.max_s[g] * 1e3:.1f}ms"
+            for g in range(3)
+        ) + (
+            f" | in_build_meta g0={self.bcm_n[0]} g1={self.bcm_n[1]} "
+            f"g2={self.bcm_n[2]} sum={self.bcm_s * 1e3:.1f}ms | frozen="
+            f"{gc.get_freeze_count()}"
+        )
+        self.n = [0, 0, 0]
+        self.s = [0.0, 0.0, 0.0]
+        self.max_s = [0.0, 0.0, 0.0]
+        self.bcm_n = [0, 0, 0]
+        self.bcm_s = 0.0
+        return out
 
 
 @dataclass
@@ -518,6 +586,7 @@ class _TierCounters:
     bcm_base_s: float = 0.0
     poll_s: float = 0.0
     poll_max_s: float = 0.0
+    gc_probe: _GcProbe | None = None
     # Host cost of the emits so far (perf_counter seconds), for the tests.
     emit_s: float = 0.0
     emits: int = 0
@@ -527,7 +596,9 @@ class _TierCounters:
         interval_s = tpu_envs.TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S
         if interval_s <= 0:
             return None
-        return cls(interval_s=interval_s, start=time.perf_counter())
+        return cls(
+            interval_s=interval_s, start=time.perf_counter(), gc_probe=_GcProbe()
+        )
 
     def note_lookup(self, request: Any, num_computed_tokens: int, matched: Any) -> None:
         counts = self.counts
@@ -558,7 +629,22 @@ class _TierCounters:
         self.drain_s += seconds
         self.drain_max_s = max(self.drain_max_s, seconds)
 
-    def note_build_meta(self, seconds: float, base_seconds: float) -> None:
+    def note_build_meta(
+        self, seconds: float, base_seconds: float, scan_seconds: float = 0.0
+    ) -> None:
+        probe = self.gc_probe
+        if probe is not None:
+            probe.end_call()
+            if seconds >= _GC_PROBE_SPIKE_S:
+                logger.info(
+                    "TPURaidenOffloadingConnector: build_meta spike | total=%.1fms "
+                    "base=%.1fms scan=%.1fms gc=%.1fms gc_max_gen=%d",
+                    seconds * 1e3,
+                    base_seconds * 1e3,
+                    scan_seconds * 1e3,
+                    probe.call_s * 1e3,
+                    probe.call_gen,
+                )
         self.counts["bcm_calls"] += 1
         self.bcm_s += seconds
         self.bcm_max_s = max(self.bcm_max_s, seconds)
@@ -659,6 +745,10 @@ class _TierCounters:
             load_dma * all_bpb / 1e6,
             load_dma * max_bpb / 1e6,
         )
+        if self.gc_probe is not None:
+            logger.info(
+                "TPURaidenOffloadingConnector: tier gc probe | %s", self.gc_probe.line()
+            )
         counts.clear()
         self.first_delay_s = self.scan_s = self.scan_max_s = 0.0
         self.drain_s = self.drain_max_s = 0.0
@@ -1394,6 +1484,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> KVConnectorMetadata:
         tier = self._tier_counters
         t_call = time.perf_counter() if tier is not None else 0.0
+        if tier is not None and tier.gc_probe is not None:
+            tier.gc_probe.begin_call()
+        scan_s = 0.0
         if self._lazy is not None and self._lazy.incremental is not None:
             # vLLM clears this set inside build_connector_meta.
             self._lazy.incremental.note_allocations(
@@ -1534,7 +1627,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 lookup_keys0 = manager.store_lookup_keys
                 t_scan = time.perf_counter()
                 lazy_ids = self._schedule_lazy_stores()
-                tier.note_scan(time.perf_counter() - t_scan)
+                scan_s = time.perf_counter() - t_scan
+                tier.note_scan(scan_s)
                 tier.counts["scan_lookups"] += manager.store_lookups - lookups0
                 tier.counts["scan_lookup_keys"] += (
                     manager.store_lookup_keys - lookup_keys0
@@ -1546,7 +1640,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             new_fence_ids.update(lazy_ids)
             self._maybe_log_lazy_stats()
         if tier is not None:
-            tier.note_build_meta(time.perf_counter() - t_call, base_s)
+            tier.note_build_meta(time.perf_counter() - t_call, base_s, scan_s)
             tier.maybe_emit(manager, lazy)
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.

@@ -741,6 +741,7 @@ class ExpertParamStager:
         self.written_early: set[int] = set()
         self.flushed = 0
         self.early_requanted = 0
+        self.early_kept_fp8 = 0
 
     def staging(self, param: torch.nn.Parameter) -> bool:
         """Whether writes to ``param`` still go through a stand-in.
@@ -913,6 +914,9 @@ def patch_moe_expert_write_staging() -> None:
             and _maybe_requantize_completed_moe_layer(self)
         ):
             stager.early_requanted += 1
+            record = getattr(self, "_tpu_moe_weights_requanted", None)
+            if record is not None and len(record) > 3 and record[3]:
+                stager.early_kept_fp8 += 1
         calls[0] += 1
         if calls[0] % 1000 == 0:
             logger.debug(
@@ -934,6 +938,12 @@ def patch_moe_expert_write_staging() -> None:
             during_load,
             early_req,
             stager.flushed - during_load,
+        )
+        logger.info(
+            "MoE requant summary: %d MoE layers requantized to low precision, "
+            "%d MoE layers kept FP8 (MTP drafter).",
+            early_req - stager.early_kept_fp8,
+            stager.early_kept_fp8,
         )
         return orig_process(model, model_config, target_device)
 

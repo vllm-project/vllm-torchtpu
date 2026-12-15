@@ -323,6 +323,7 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS: int = 64
     TPU_PREFIX_AWARE_MAX_WAIT_S: float = 0.0
     TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
+    TPU_PREFIX_AWARE_FILL_CHUNK_MIN: int = 0
     TPU_PREFIX_AWARE_LONG_TOKENS: int = 8192
     TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
@@ -351,6 +352,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_KV_ALLOC_RUN_WINDOW: float = 0.0
     VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
     TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
     TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: bool = False
@@ -924,10 +926,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefetches it may run under the call). The kernel's scratch is ~13 MiB
     # at T = 64; 32 is the pinned fused small all-to-all calls' limit.
     "TPU_DCP_MLA_OUT_VMEM_MIB": env_int("TPU_DCP_MLA_OUT_VMEM_MIB", 32),
-    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: leave `q` and `q_pe` unpinned
-    # (instead of forcing them to HBM) on single-chunk decode calls up to this
-    # many tokens so VMEM producers like `fused_qb_absorb` feed attention
-    # directly from VMEM without a VMEM->HBM->VMEM round-trip. 0 = off.
+    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: on single-chunk decode calls up to
+    # this many tokens `q` and `q_pe` are VMEM operands (instead of forced to
+    # HBM), so VMEM producers like `fused_qb_absorb` feed attention without a
+    # VMEM->HBM->VMEM round-trip, and the kernel reads them and writes its
+    # output rows in place (3-D q, no send layout). 0 = off.
     "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS": env_nonnegative_int(
         "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS", 0
     ),
@@ -2320,9 +2323,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MTP -- with the packed body: the query block goes to the MXU as a
     # block-diagonal [8H, 2D] matrix against the KV block's two halves stacked
     # on the contraction, so each head's scores fill whole f32 tiles (half the
-    # head-reduction vector ops, no odd-head relayout), interior KV blocks skip
-    # the mask, scores leave by strided stores, and the KV block is gathered
-    # page-major (one contiguous copy per page) with a 6-deep ring.
+    # head-reduction vector ops, no odd-head relayout), positions past a row's
+    # top-k row length stay unmasked, scores leave by strided stores, and the
+    # KV block is gathered page-major (one contiguous copy per page) with a
+    # 6-deep ring.
     # Bit-identical indices and scores. SEQ_ALONG_LANE index cache only; other
     # passes are unchanged. Pairs with TPU_STREAMIDX_SMALL_BUCKET_BKVP=32
     # (GLM-5.2 DCP8, 9k-67k keys per rank: -10...-48 % per call).
@@ -2620,6 +2624,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": env_nonnegative_int(
         "TPU_PREFIX_AWARE_MAX_LONG_RUNNING", 0
     ),
+    # PrefixAwareScheduler, pipeline parallelism: pipeline-filling prefill chunk.
+    # With N > 0, when the prompt tokens still to compute (running prefills plus
+    # waiting requests' uncached tokens) are fewer than pipeline stages x step
+    # budget, a step chunks each request at ceil(pending / (stages x requests)),
+    # rounded down to the block size, between N and long_prefill_token_threshold:
+    # the remaining work spreads over the stages instead of a few batches, so a
+    # nearly idle pipeline fills (few requests) and a busy one drains in full
+    # batches. At or above that much work the configured threshold applies. 0 = off.
+    "TPU_PREFIX_AWARE_FILL_CHUNK_MIN": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_FILL_CHUNK_MIN", 0
+    ),
     # PrefixAwareScheduler: HBM-uncached prompt-token threshold above which an
     # admitted prefill counts toward TPU_PREFIX_AWARE_MAX_LONG_RUNNING.
     "TPU_PREFIX_AWARE_LONG_TOKENS": env_nonnegative_int(
@@ -2729,6 +2744,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
     ),
+    # Engine core: a request taking >= 32 new KV blocks from a pool the Raiden
+    # scheduler did not bind picks them among the ceil(W x n) oldest free
+    # blocks, longest consecutive-id runs first, by ascending id (0 = off,
+    # else >= 1; offload/contiguous_alloc.py, implies VLLM_TPU_KV_ALLOC_ASCENDING).
+    # Evicts no more cached blocks than the oldest n would. Host-only.
+    "VLLM_TPU_KV_ALLOC_RUN_WINDOW": env_float("VLLM_TPU_KV_ALLOC_RUN_WINDOW", 0.0),
     # Lazy KV offloading: also store a partly filled cached HBM block under
     # the hash of its valid tokens, and load it as a request's partial tail.
     # Needs TPU_OFFLOAD_KEEP_EAGLE_TAIL. Host-only.

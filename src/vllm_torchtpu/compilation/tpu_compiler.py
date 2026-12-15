@@ -333,6 +333,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Scheduler prefix-cache hit length only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
+    # Which free KV block ids a request is given, and their order, only.
+    "VLLM_TPU_KV_ALLOC_RUN_WINDOW",
     # Load-time MoE requantization timing only; weights and graphs are identical.
     "VLLM_TPU_MOE_EARLY_REQUANT",
     # Order of a request's newly allocated KV block ids only.
