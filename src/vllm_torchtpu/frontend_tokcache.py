@@ -335,6 +335,10 @@ class PrefixTokenCache:
         prefix_str: str = "",
         prefix_hash=None,
     ):
+        if len(ids) > self._max_tokens or self._max_entries <= 0:
+            # It cannot fit: inserting it first would evict every cached
+            # prompt and then the prompt itself.
+            return
         with self._lock:
             if self.disabled:
                 return

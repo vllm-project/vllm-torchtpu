@@ -253,6 +253,19 @@ def test_eviction_keeps_a_shared_prefix_key_the_newer_entry_owns():
     assert len(cache._index) == len(entry.keys)
 
 
+def test_a_prompt_over_the_token_limit_leaves_the_cache_as_it_is():
+    """A prompt with more tokens than the limit is not cached, and the cached
+    prompts stay."""
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1, max_tokens=100)
+    small, big = _conversation("small"), _conversation("big", turns=10)
+    assert len(_encode(small)) <= 100 < len(_encode(big))
+    assert cache.encode(small) == _encode(small)
+    assert cache.encode(big) == _encode(big)
+    ((_, entry),) = cache._entries.items()
+    assert entry.ids == _encode(small) and cache._total_tokens == entry.ntok
+    assert set(cache._index) == set(entry.keys)
+
+
 def test_a_conversations_earlier_turns_leave_the_cache():
     """Each turn's prompt takes over every prefix key of the turn before it,
     so the earlier turn's entry is dropped at once: after 20 turns the cache
