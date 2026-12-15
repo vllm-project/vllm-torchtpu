@@ -1673,6 +1673,11 @@ class TPUModelRunner(GPUModelRunner):
         self._static_verify_q_len: int | None = static_verify_q_len(self.vllm_config)
         self._num_static_verify_reqs = 0
         self._num_reqs_device: dict[int, torch.Tensor] = {}
+        # sampling_params_memo: the last padded sampling-parameter uploads per
+        # chunk slot (`_padded_sampling_params`) and the last top-k candidate
+        # count with its key (`_sampler_topk_candidates`).
+        self._sampling_params_memo: dict[tuple, tuple[tuple, tuple]] = {}
+        self._topk_candidates_memo: tuple[tuple[int, bytes], int] | None = None
         # Drafting and verification happen where sampling happens, on the
         # last pipeline stage; the other stages keep the config for the KV
         # cache spec and the scheduler, and nothing else.
@@ -10627,7 +10632,7 @@ class TPUModelRunner(GPUModelRunner):
                 ib.top_k_cpu[s:e].tobytes(),
                 ib.top_p_cpu[s:e].tobytes(),
             )
-            memo = self.__dict__.setdefault("_sampling_params_memo", {})
+            memo = self._sampling_params_memo
             hit = memo.get(slot)
             if hit is not None and hit[0] == values:
                 return hit[1]
@@ -10743,7 +10748,7 @@ class TPUModelRunner(GPUModelRunner):
                 return 0
             raw = self.input_batch.top_k_cpu[cur_start_idx:cur_end_idx]
             key = (num_blocks, raw.tobytes())
-            hit = self.__dict__.get("_topk_candidates_memo")
+            hit = self._topk_candidates_memo
             if hit is not None and hit[0] == key:
                 return hit[1]
             result = select_topk_candidates(

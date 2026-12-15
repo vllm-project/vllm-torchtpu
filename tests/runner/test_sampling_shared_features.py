@@ -47,6 +47,8 @@ def _sampling_runner():
     )
     runner = SimpleNamespace(
         _h2d_reuse={},
+        _sampling_params_memo={},
+        _topk_candidates_memo=None,
         device=torch.device("cpu"),
         vocab_size=512,
         input_batch=input_batch,
@@ -80,7 +82,7 @@ def test_padded_sampling_params_default_has_no_memo(monkeypatch):
     first = runner._padded_sampling_params(0, 2, 4, torch.float32, runner.device)
     again = runner._padded_sampling_params(0, 2, 4, torch.float32, runner.device)
     assert all(a is not b for a, b in zip(first, again))
-    assert "_sampling_params_memo" not in runner.__dict__
+    assert runner._sampling_params_memo == {}
 
 
 def test_padded_sampling_params_memo_hits_until_values_change(monkeypatch):
@@ -133,5 +135,5 @@ def test_topk_candidates_memo_matches_shared_rule(monkeypatch, top_k, expected):
         results.append(runner._sampler_topk_candidates(0, 3, None))
         # A grammar mask never takes candidates.
         assert runner._sampler_topk_candidates(0, 3, object()) == 0
-        assert ("_topk_candidates_memo" in runner.__dict__) == memo
+        assert (runner._topk_candidates_memo is not None) == memo
     assert results == [expected] * 4
