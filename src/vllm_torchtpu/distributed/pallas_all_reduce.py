@@ -29,8 +29,9 @@ every rank gets the same bits.
 
 With TPU_MINIMAX_M3_SP_QRS (and a rank-ordered mesh), `arm` also builds a row
 reduce-scatter op for the sequence-parallel steps (`reduce_scatter`): steps of
->= TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS rows run qar_reduce_scatter (int8 ICI
-payload), smaller ones XLA's reduce-scatter (psum_scatter) over the same mesh.
+>= TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS rows run qar_reduce_scatter (ICI payload
+TPU_MINIMAX_M3_SP_QRS_PAYLOAD, which must be set: int8 or e4m3), smaller ones
+XLA's reduce-scatter (psum_scatter) over the same mesh.
 """
 
 import dataclasses
@@ -81,6 +82,9 @@ class _Armed:
     # (kernels that fold that reduce-scatter in, `qrs_armed_for`).
     qrs_tab: np.ndarray | None = None
     qrs_min_rows: int = 0
+    # Its ring payload ("int8" or "e4m3", TPU_MINIMAX_M3_SP_QRS_PAYLOAD). Kernels
+    # that fold the reduce-scatter in implement only int8 (`qrs_armed_for`).
+    qrs_payload: str = "int8"
     # Small 32- or 16-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
     gather_op: Any = None
     # Its group forms over the DCP groups' lanes (`tp_group_exchange`): the
@@ -384,21 +388,47 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
     return op
 
 
+# Self-test bound on the max rel L2 per payload: int8 hops ~0.8%, e4m3 hops
+# ~2.9% on random partials.
+QRS_SELFTEST_TOL = {"int8": 0.03, "e4m3": 0.05}
+
+
+def sp_qrs_payload() -> str:
+    """TPU_MINIMAX_M3_SP_QRS_PAYLOAD, fail-closed: with TPU_MINIMAX_M3_SP_QRS
+    on it must name the ring payload (int8 or e4m3); unset or empty raises.
+    The fused combine reduce-scatter (TPU_MINIMAX_M3_COMBINE_RS) is int8 only,
+    so it must be off with e4m3. With TPU_MINIMAX_M3_SP_QRS off: "int8"
+    (unused)."""
+    if not envs.TPU_MINIMAX_M3_SP_QRS:
+        return "int8"
+    payload = (os.environ.get("TPU_MINIMAX_M3_SP_QRS_PAYLOAD") or "").strip()
+    if payload not in qrs.PAYLOADS:
+        raise ValueError(
+            "TPU_MINIMAX_M3_SP_QRS=1 needs TPU_MINIMAX_M3_SP_QRS_PAYLOAD set to one of"
+            f" {qrs.PAYLOADS} (got {payload!r}); no default")
+    if payload != "int8" and envs.TPU_MINIMAX_M3_COMBINE_RS:
+        raise ValueError(
+            f"TPU_MINIMAX_M3_SP_QRS_PAYLOAD={payload} needs TPU_MINIMAX_M3_COMBINE_RS=0"
+            " (the fused combine reduce-scatter sends int8)")
+    return payload
+
+
 def qrs_applies(rows: int, hidden: int, min_rows: int) -> bool:
     """Whether a [rows, hidden] row reduce-scatter runs qar_reduce_scatter."""
     return 0 < min_rows <= rows and rows % 8 == 0 and hidden % 512 == 0
 
 
-def _rs_body(axis: str, min_rows: int, tab: np.ndarray):
+def _rs_body(axis: str, min_rows: int, tab: np.ndarray, payload: str = "int8"):
     def body(x, rank):
         rows, hidden = x.shape
         # Static per bucket: decided at trace time inside the op.
         if qrs_applies(rows, hidden, min_rows):
             if rows not in _QRS_TRACED:
                 _QRS_TRACED.add(rows)
-                logger.warning("tp_reduce_scatter: qar_reduce_scatter lowered for [%d, %d]",
-                               rows, hidden)
-            return qrs.reduce_scatter(x, rank, tab, parts=envs.TPU_MINIMAX_M3_SP_QRS_PARTS)
+                logger.warning("tp_reduce_scatter: qar_reduce_scatter lowered for [%d, %d]"
+                               " payload=%s", rows, hidden, payload)
+            return qrs.reduce_scatter(x, rank, tab, parts=envs.TPU_MINIMAX_M3_SP_QRS_PARTS,
+                                      payload=payload)
         return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
 
     return body
@@ -471,9 +501,11 @@ def _pair_rs_body(n: int, min_bytes: int, axis: str, table, wire: str):
     return body
 
 
-def _make_rs_op(mesh, min_rows: int, hier: bool = False, pair_wire: str | None = None):
-    """The row reduce-scatter op: qar_reduce_scatter, hierrs_tc (`hier`), or
-    with `pair_wire` the chip-pairs-first kernel from `min_rows` bytes."""
+def _make_rs_op(mesh, min_rows: int, hier: bool = False, pair_wire: str | None = None,
+                payload: str = "int8"):
+    """The row reduce-scatter op: qar_reduce_scatter (ring `payload`, int8 or
+    e4m3), hierrs_tc (`hier`), or with `pair_wire` the chip-pairs-first kernel
+    from `min_rows` bytes."""
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     if pair_wire is not None:
@@ -484,8 +516,8 @@ def _make_rs_op(mesh, min_rows: int, hier: bool = False, pair_wire: str | None =
         body = _hier_rs_body(axis, min_rows, _chip_perm(_qar_devices(mesh)))
         name = "pallas::tp_hier_reduce_scatter"
     else:
-        body = _rs_body(axis, min_rows, qrs.layout_table(_qar_devices(mesh)))
-        name = "pallas::tp_qar_reduce_scatter"
+        body = _rs_body(axis, min_rows, qrs.layout_table(_qar_devices(mesh)), payload)
+        name = "pallas::tp_qar_reduce_scatter" + ("" if payload == "int8" else f"_{payload}")
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
         body,
@@ -903,6 +935,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         )
     rs_op = None
     qrs_tab, qrs_min_rows = None, 0
+    qrs_payload = sp_qrs_payload()
     if envs.TPU_MINIMAX_M3_SP_QRS:
         rs_min = envs.TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS
         test_rows = max(-(-rs_min // 8) * 8, 8 * qrs.TILE)
@@ -913,15 +946,17 @@ def arm(hidden: int, device: torch.device) -> bool:
             logger.warning("tp_reduce_scatter: qar_reduce_scatter not armed: %d ranks,"
                            " hidden %d, min rows %d", n, hidden, rs_min)
         else:
-            rs_op = _make_rs_op(mesh, rs_min)
+            rs_op = _make_rs_op(mesh, rs_min, payload=qrs_payload)
             seen = _gather(_qrs_selftest(rs_op, rank, n, hidden, device, test_rows))
-            if max(r["rel"] for r in seen) >= 0.03:
-                raise RuntimeError(f"qar_reduce_scatter: self-test failed: {seen}")
+            if max(r["rel"] for r in seen) >= QRS_SELFTEST_TOL[qrs_payload]:
+                raise RuntimeError(
+                    f"qar_reduce_scatter payload={qrs_payload}: self-test failed: {seen}")
             qrs_tab, qrs_min_rows = qrs.layout_table(_qar_devices(mesh)), rs_min
             logger.info(
-                "tp_reduce_scatter: qar_reduce_scatter (int8 ICI payload) on SP row"
-                " reduce-scatters of >= %d rows (TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS);"
-                " self-test passed: %s", rs_min, [round(r["rel"], 4) for r in seen],
+                "tp_reduce_scatter: qar_reduce_scatter payload=%s (%s ICI payload) on SP"
+                " row reduce-scatters of >= %d rows (TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS);"
+                " self-test passed: %s", qrs_payload, qrs_payload, rs_min,
+                [round(r["rel"], 4) for r in seen],
             )
     if envs.TPU_MINIMAX_M3_SP_HIER_RS:
         rs_min = envs.TPU_MINIMAX_M3_SP_HIER_RS_MIN_TOKENS
@@ -1013,6 +1048,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         rs_op=rs_op,
         qrs_tab=qrs_tab,
         qrs_min_rows=qrs_min_rows,
+        qrs_payload=qrs_payload if qrs_tab is not None else "int8",
         gather_op=gather_op,
         group_stride=group_stride,
         group_ops=group_ops,
@@ -1265,6 +1301,10 @@ def qrs_armed_for(ranks, rows: int, hidden: int) -> _Armed | None:
     reduce-scatter in and must give the same rows."""
     armed = armed_for(ranks)
     if armed is None or armed.qrs_tab is None:
+        return None
+    if armed.qrs_payload != "int8":
+        # The folding kernels (combine_reduce_scatter) send int8 only: an
+        # e4m3 reduce-scatter keeps them off rather than mixing payloads.
         return None
     if not qrs_applies(rows, hidden, armed.qrs_min_rows):
         return None

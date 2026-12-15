@@ -331,3 +331,155 @@ def test_rs_op_dynamo_meta(hier):
     torch._dynamo.reset()
     out = torch.compile(lambda x, r: op(x, r) + 1, backend="eager", fullgraph=True)(x, r)
     assert tuple(out.shape) == (512, 512) and out.dtype == torch.bfloat16
+
+
+# ---- payload="e4m3" (float8 ring wire, TPU_MINIMAX_M3_SP_QRS_PAYLOAD=e4m3)
+
+
+def _ref_body_e4m3(tab):
+    return lambda x, r: qrs.reduce_scatter_ref(x, r[0], tab, qar.ppermute_exchange("x", tab),
+                                               payload="e4m3")
+
+
+@pytest.mark.parametrize("rows,h", [(4096, 512), (1024, 1536)])
+def test_e4m3_reference_error_and_placement(rows, h):
+    """e4m3 hops: larger error than int8 (3 mantissa bits), ~2.9% rel L2
+    against the f64 sum; every chunk in place."""
+    tab = qrs.layout_table(_devices())
+    x, exact = _inputs(rows, h)
+    got = _run(_ref_body_e4m3(tab), x)
+    rel_i8 = _rel(_run(_ref_body(tab), x), exact)
+    rel = _rel(got, exact)
+    print(f"e4m3 rel {rel:.4f} int8 rel {rel_i8:.4f}")
+    assert got.shape == (rows, h)
+    assert rel_i8 < rel < 3.5e-2, (rel, rel_i8)
+    c = rows // 8
+    for r in range(8):
+        assert _rel(got[r * c:(r + 1) * c], exact[r * c:(r + 1) * c]) < 4e-2, r
+
+
+def test_e4m3_quantize_scales_bf16_and_in_range():
+    """e4m3 wire scales are bf16 values (pack losslessly like int8's) and
+    the payload stays within +-448 after their rounding."""
+    rng = np.random.default_rng(2)
+    a = jnp.asarray(rng.standard_normal((256, 512)) * np.exp(rng.standard_normal((256, 1))),
+                    jnp.float32)
+    q, s = qrs.quantize_e4m3(a)
+    assert q.dtype == jnp.float8_e4m3fn
+    np.testing.assert_array_equal(np.asarray(s), np.asarray(s.astype(jnp.bfloat16).astype(jnp.float32)))
+    np.testing.assert_array_equal(np.asarray(qrs._unpack(qrs._pack(s))), np.asarray(s))
+    qf = np.asarray(q.astype(jnp.float32))
+    assert np.isfinite(qf).all() and np.abs(qf).max() <= 448.0
+    rel = float(jnp.linalg.norm(qrs.dequantize(q, s) - a) / jnp.linalg.norm(a))
+    assert rel < 4e-2, rel
+
+
+@pytest.mark.parametrize(
+    "rows,h,parts", [(4096, 512, 2), (2048, 6144, 2), (8192, 512, 4), (1024, 1536, 2)])
+def test_e4m3_fused_interpret_matches_reference_bitwise(tpu7x, rows, h, parts):
+    tab = qrs.layout_table(_devices())
+    x, exact = _inputs(rows, h, seed=rows + h)
+    ref = _run(_ref_body_e4m3(tab), x)
+    ip = pltpu.InterpretParams()
+    got = _run(lambda x, r: qrs.reduce_scatter(x, r[0], tab, interpret=ip, parts=parts,
+                                               payload="e4m3"), x)
+    np.testing.assert_array_equal(got, ref)
+    assert _rel(got, exact) < 3.5e-2
+
+
+def test_payload_rejected():
+    tab = qrs.layout_table(_devices())
+    with pytest.raises(ValueError):
+        qrs.reduce_scatter(jnp.zeros((2048, 512), jnp.bfloat16), jnp.zeros((), jnp.int32), tab,
+                           payload="int4")
+    with pytest.raises(ValueError):
+        qrs.reduce_scatter_ref(jnp.zeros((2048, 512), jnp.bfloat16), jnp.zeros((), jnp.int32),
+                               tab, None, payload="bf16")
+
+
+def test_op_body_passes_payload(monkeypatch):
+    from vllm_torchtpu.distributed import pallas_all_reduce as par
+
+    seen = []
+    monkeypatch.setattr(par.qrs, "reduce_scatter",
+                        lambda x, r, t, **k: seen.append(k.get("payload")) or x[:8])
+    par._rs_body("x", 4096, object(), "e4m3")(jnp.zeros((8192, 6144), jnp.bfloat16),
+                                              jnp.zeros((1,), jnp.int32))
+    par._rs_body("x", 4096, object())(jnp.zeros((8192, 6144), jnp.bfloat16),
+                                      jnp.zeros((1,), jnp.int32))
+    assert seen == ["e4m3", "int8"]
+
+
+@pytest.mark.parametrize(
+    "env,want",
+    [
+        ({"TPU_MINIMAX_M3_SP_QRS": "0"}, "int8"),
+        ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": "e4m3",
+          "TPU_MINIMAX_M3_COMBINE_RS": "0"}, "e4m3"),
+        ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": " e4m3 ",
+          "TPU_MINIMAX_M3_COMBINE_RS": "0"}, "e4m3"),
+        ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": "int8",
+          "TPU_MINIMAX_M3_COMBINE_RS": "1"}, "int8"),
+        ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_COMBINE_RS": "0"}, ValueError),
+        ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": "",
+          "TPU_MINIMAX_M3_COMBINE_RS": "0"}, ValueError),
+        ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": "fp8",
+          "TPU_MINIMAX_M3_COMBINE_RS": "0"}, ValueError),
+        # e4m3 refuses the int8-only fused combine reduce-scatter.
+        ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": "e4m3",
+          "TPU_MINIMAX_M3_COMBINE_RS": "1"}, ValueError),
+    ],
+)
+def test_sp_qrs_payload_fail_closed(monkeypatch, env, want):
+    """TPU_MINIMAX_M3_SP_QRS=1 without TPU_MINIMAX_M3_SP_QRS_PAYLOAD (or with an
+    unknown one) raises; e4m3 needs TPU_MINIMAX_M3_COMBINE_RS=0."""
+    from vllm_torchtpu.distributed import pallas_all_reduce as par
+
+    for k in ("TPU_MINIMAX_M3_SP_QRS", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD",
+              "TPU_MINIMAX_M3_COMBINE_RS"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    if want is ValueError:
+        with pytest.raises(ValueError):
+            par.sp_qrs_payload()
+    else:
+        assert par.sp_qrs_payload() == want
+
+
+def test_qrs_armed_for_skips_e4m3(monkeypatch):
+    """Kernels that fold the reduce-scatter in (int8 only) see no record when
+    the armed ring payload is e4m3."""
+    from vllm_torchtpu.distributed import pallas_all_reduce as par
+
+    tab = qrs.layout_table(_devices())
+    for payload, want in (("int8", True), ("e4m3", False)):
+        armed = par._Armed(ranks=tuple(range(8)), op=None, rank=None, rank_ordered=True,
+                           qrs_tab=tab, qrs_min_rows=4096, qrs_payload=payload)
+        monkeypatch.setattr(par, "_ARMED", armed)
+        got = par.qrs_armed_for(tuple(range(8)), 8192, 6144)
+        assert (got is not None) == want, payload
+
+
+@pytest.mark.parametrize("rows,parts", [(8192, 4), (8192, 2), (2048, 2)])
+def test_e4m3_compiles_for_tpu7x(rows, parts):
+    """Mosaic lowers the e4m3-payload fused call (deviceless tpu7x 2x2x1, the
+    serving shard_map, hidden 6144; t8192 per rank = the P SP bucket)."""
+    from jax.experimental import topologies
+    from jax.sharding import NamedSharding
+
+    try:
+        topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+    devs = topo.devices
+    tab = qrs.layout_table(devs)
+    mesh = Mesh(np.array(devs), ("x",))
+    f = jax.jit(jax.shard_map(
+        lambda x, r: qrs.reduce_scatter(x, r[0], tab, parts=parts, payload="e4m3"), mesh=mesh,
+        in_specs=(P("x"), P("x")), out_specs=P("x"), check_vma=False))
+    sh = NamedSharding(mesh, P("x"))
+    x = jax.ShapeDtypeStruct((8 * rows, 6144), jnp.bfloat16, sharding=sh)
+    r = jax.ShapeDtypeStruct((8, 1), jnp.int32, sharding=sh)
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        f.lower(x, r).compile()

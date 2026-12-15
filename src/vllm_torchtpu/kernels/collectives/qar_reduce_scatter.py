@@ -42,6 +42,12 @@ and the last part's steps 2 and 3 run per column tile, which shortens the
 ring's fill and its tail.
 Error: ~0.5% rel L2 per call against an f64 sum (bf16: ~0.2%); the bf16
 scales add ~1% of that (0.759% -> 0.765% on the tests' heavy-tailed rows).
+
+payload="e4m3": the ring steps send float8_e4m3fn with one absmax / 448
+scale per (32 rows, lane), the scale rounded to bf16 and packed as for int8
+(same bytes, same steps; partial sums stay in f32). A floating-point
+payload with 3 mantissa bits: ~2.9% rel L2 per call, against ~0.8% for
+int8. Not an integer reduce-scatter.
 """
 
 import functools
@@ -57,6 +63,9 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 
 BF16, F32, I8, U32 = jnp.bfloat16, jnp.float32, jnp.int8, jnp.uint32
+E4M3 = jnp.float8_e4m3fn
+E4M3_MAX = 448.0
+PAYLOADS = ("int8", "e4m3")
 COLLECTIVE_ID = qar.COLLECTIVE_ID
 QROWS = qar.QROWS
 TILE = 256  # rows per pipeline tile (8 f32 scale rows)
@@ -121,6 +130,35 @@ def quantize(a: jax.Array, rows: int = QROWS) -> tuple[jax.Array, jax.Array]:
     return q.reshape(t, w), s
 
 
+def _bf16_round(s: jax.Array) -> jax.Array:
+    """f32 -> the nearest bf16 value (ties to even), kept in f32."""
+    u = lax.bitcast_convert_type(s, U32)
+    u = (u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) & _HI
+    return lax.bitcast_convert_type(u, F32)
+
+
+def quantize_e4m3(a: jax.Array, rows: int = QROWS) -> tuple[jax.Array, jax.Array]:
+    """f32 [T, W] -> e4m3 [T, W], scales [T / rows, W]: absmax / 448 rounded
+    to the nearest bf16 (kept in f32, packed like the int8 scales), q =
+    e4m3(clip(a / s, +-448)) (the clip covers a scale rounded down)."""
+    t, w = a.shape
+    b = a.reshape(t // rows, rows, w)
+    s = jnp.max(jnp.abs(b), axis=1) / E4M3_MAX
+    s = jnp.where(s == 0, 1.0, s)
+    s = _bf16_round(s)
+    q = jnp.clip(b / s[:, None, :], -E4M3_MAX, E4M3_MAX).astype(E4M3)
+    return q.reshape(t, w), s
+
+
+def _quantizer(payload: str):
+    """The quantize function and wire dtype of a ring payload."""
+    if payload == "int8":
+        return quantize, I8
+    if payload == "e4m3":
+        return quantize_e4m3, E4M3
+    raise ValueError(f"qar_reduce_scatter payload {payload!r} not in {PAYLOADS}")
+
+
 def dequantize(q: jax.Array, s: jax.Array, rows: int = QROWS) -> jax.Array:
     t, w = q.shape
     return (q.reshape(t // rows, rows, w).astype(F32) * s[:, None, :]).reshape(t, w)
@@ -139,12 +177,14 @@ def _unpack(p: jax.Array) -> jax.Array:
                             lax.bitcast_convert_type(p << np.uint32(16), F32)], axis=1)
 
 
-def _quant_tile(a):
-    q, s = quantize(a)
+def _quant_tile(a, payload: str = "int8"):
+    q, s = _quantizer(payload)[0](a)
     return q, _pack(s)
 
 
-def _step_body(with_prev: bool, final: bool):
+def _step_body(with_prev: bool, final: bool, payload: str = "int8"):
+    _quantizer(payload)
+
     def body(*refs):
         x_cw, r_cw, x_cc, r_cc = refs[:4]
         rest = refs[4:]
@@ -161,15 +201,17 @@ def _step_body(with_prev: bool, final: bool):
             o_cc[...] = a_cc.astype(o_cc.dtype)
         else:
             q_cw, s_cw, q_cc, s_cc = rest
-            q_cw[...], s_cw[...] = _quant_tile(a_cw)
-            q_cc[...], s_cc[...] = _quant_tile(a_cc)
+            q_cw[...], s_cw[...] = _quant_tile(a_cw, payload)
+            q_cc[...], s_cc[...] = _quant_tile(a_cc, payload)
 
     return body
 
 
 @functools.cache
-def _fused_call(cr: int, h: int, nh: int, interpret=None):
-    """x [8 cr, h] bf16 -> this rank's reduced chunk [cr, h] (first output)."""
+def _fused_call(cr: int, h: int, nh: int, interpret=None, payload: str = "int8"):
+    """x [8 cr, h] bf16 -> this rank's reduced chunk [cr, h] (first output);
+    the ring steps send `payload` (PAYLOADS)."""
+    wire = _quantizer(payload)[1]
     if h % (2 * 256):
         raise ValueError(f"hidden {h} must split into 2 halves of 256-lane tiles")
     if cr % (nh * TILE):
@@ -283,7 +325,7 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
                 else:
                     out_specs = [tile(hf * nt, c0), tile(hf * nt, nc + c0)]
                     outs = [out, out]
-                pltpu.emit_pipeline(_step_body(i > 0, i == 3), grid=(nt, nb),
+                pltpu.emit_pipeline(_step_body(i > 0, i == 3, payload), grid=(nt, nb),
                                     in_specs=in_specs, out_specs=out_specs)(*args, *outs)
                 if i < 3:
                     for d in range(2):
@@ -306,9 +348,9 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
     outs = (
         jax.ShapeDtypeStruct((cr, h), BF16),                     # out
         jax.ShapeDtypeStruct((4 * cr, h), BF16),                 # recv (d2d)
-        jax.ShapeDtypeStruct((nbuf * th, w), I8),                # sq
+        jax.ShapeDtypeStruct((nbuf * th, w), wire),              # sq
         jax.ShapeDtypeStruct((nbuf * th // QROWS, w // 2), U32),  # ss (packed)
-        jax.ShapeDtypeStruct((nbuf * th, w), I8),                # rq
+        jax.ShapeDtypeStruct((nbuf * th, w), wire),              # rq
         jax.ShapeDtypeStruct((nbuf * th // QROWS, w // 2), U32),  # rs (packed)
     )
     kw = {} if interpret is None else dict(interpret=interpret)
@@ -330,7 +372,7 @@ def _fused_call(cr: int, h: int, nh: int, interpret=None):
         # the SPMD partitioner refuses a side-effecting custom call without a
         # sharding; the used output keeps the call alive (as qar_all_reduce).
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
-        name=f"qrs_fused-cr_{cr}-h_{h}-nh_{nh}",
+        name=f"qrs_fused-cr_{cr}-h_{h}-nh_{nh}" + ("" if payload == "int8" else f"-{payload}"),
         **kw,
     )
 
@@ -356,11 +398,13 @@ def halves(crp: int, want: int = 2) -> int:
 
 
 def reduce_scatter(x: jax.Array, me: jax.Array, tab: np.ndarray, interpret=None,
-                   parts: int = 2) -> jax.Array:
+                   parts: int = 2, payload: str = "int8") -> jax.Array:
     """Row reduce-scatter (TPU; `interpret` for CPU tests): bf16 x [rows, h]
     per rank -> rank me's chunk [rows / 8, h] of the sum. Call under
     shard_map over the 1-D mesh whose order `tab` (layout_table) describes.
-    `parts`: row parts interleaved per chunk (`halves`); same bits for any."""
+    `parts`: row parts interleaved per chunk (`halves`); same bits for any.
+    `payload`: the ring steps' wire format, "int8" or "e4m3" (PAYLOADS)."""
+    _quantizer(payload)
     rows, h = x.shape
     if rows % _N:
         raise ValueError(f"rows {rows} must be a multiple of {_N}")
@@ -369,16 +413,19 @@ def reduce_scatter(x: jax.Array, me: jax.Array, tab: np.ndarray, interpret=None,
     nh = halves(crp, parts)
     x = _pad_chunks(x.astype(BF16), cr, crp)
     rank = me.reshape(1).astype(jnp.int32)
-    out = _fused_call(crp, h, nh, interpret)(rank, jnp.asarray(tab), x)[0]
+    out = _fused_call(crp, h, nh, interpret, payload)(rank, jnp.asarray(tab), x)[0]
     return out[:cr]
 
 
 def reduce_scatter_ref(
-    x: jax.Array, me: jax.Array, tab: np.ndarray, exchange, scale_rows: int = QROWS
+    x: jax.Array, me: jax.Array, tab: np.ndarray, exchange, scale_rows: int = QROWS,
+    payload: str = "int8",
 ) -> jax.Array:
     """The same steps and rounding over `exchange` (qar.ppermute_exchange on
     CPU), with one ring scale per (scale_rows rows, lane): the reference for
-    the fused call (and for combine_reduce_scatter at its SCALE_ROWS)."""
+    the fused call (and for combine_reduce_scatter at its SCALE_ROWS).
+    `payload`: as `reduce_scatter`."""
+    quant = _quantizer(payload)[0]
     rows, h = x.shape
     cr = rows // _N
     crp = chunk_rows(rows)
@@ -403,6 +450,6 @@ def reduce_scatter_ref(
             a_cc = a_cc + dequantize(prev[2], prev[3], scale_rows)
         if i == 3:
             return jnp.concatenate([a_cw, a_cc], axis=1).astype(BF16)[:cr]
-        q_cw, s_cw = quantize(a_cw, scale_rows)
-        q_cc, s_cc = quantize(a_cc, scale_rows)
+        q_cw, s_cw = quant(a_cw, scale_rows)
+        q_cc, s_cc = quant(a_cc, scale_rows)
         prev = exchange([q_cw, s_cw, q_cc, s_cc], [CW_NEXT, CW_NEXT, CW_PREV, CW_PREV])
