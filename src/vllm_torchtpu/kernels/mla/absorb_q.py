@@ -839,7 +839,7 @@ def _qb_pairs_kernel(
             qq_ref,
             qs_ref,
             wqb_hbm,
-            sqb_ref,
+            sqb_hbm,
             wuk_hbm,
             o_ref,
             pe_ref,
@@ -851,13 +851,15 @@ def _qb_pairs_kernel(
             recv_buf,
             send_sem,
             recv_sem,
+            sqb_buf,
+            sqb_sem,
         ) = refs
         qc_ref = xq_v = xs_v = None
     else:
         (
             qc_ref,
             wqb_hbm,
-            sqb_ref,
+            sqb_hbm,
             wuk_hbm,
             o_ref,
             pe_ref,
@@ -869,6 +871,8 @@ def _qb_pairs_kernel(
             recv_buf,
             send_sem,
             recv_sem,
+            sqb_buf,
+            sqb_sem,
             xq_v,
             xs_v,
         ) = refs
@@ -936,6 +940,14 @@ def _qb_pairs_kernel(
             wuk_buf.at[slot], wuk_buf.at[slot], wuk_sem.at[slot]
         ).wait()
 
+    # This core's half of the q_b scale, fetched under the weight stream: an
+    # XLA copy into VMEM issued right before the call waited exposed.
+    sqb_copy = pltpu.make_async_copy(
+        sqb_hbm.at[:, pl.ds(parity * (n_chunks * grp_cols), n_chunks * grp_cols)],
+        sqb_buf,
+        sqb_sem,
+    )
+    sqb_copy.start()
     # Prime double-buffered weight rings and mate-only entry barrier (0 ICI).
     start_wqb(0)
     start_wuk(0)
@@ -981,11 +993,9 @@ def _qb_pairs_kernel(
             )
         if c + 2 < n_chunks:
             start_wqb(c + 2)
-        s_g = jnp.where(
-            parity == 0,
-            sqb_ref[:, pl.ds(c * grp_cols, grp_cols)],
-            sqb_ref[:, pl.ds((c + n_chunks) * grp_cols, grp_cols)],
-        )
+        if c == 0:
+            sqb_copy.wait()
+        s_g = sqb_buf[:, pl.ds(c * grp_cols, grp_cols)]
         q_g = (q_f32 * q_s * s_g).astype(bf16)
         wait_wuk(c)
         out_g = [
@@ -1088,11 +1098,13 @@ def _build_qb_pairs(
         pltpu.VMEM((n_chunks, tokens, grp, rank + pe_lanes), bf16),
         pltpu.SemaphoreType.DMA,
         pltpu.SemaphoreType.DMA((n_chunks,)),
+        pltpu.VMEM((1, n_chunks * grp * head_dim), jnp.float32),
+        pltpu.SemaphoreType.DMA,
     ]
     if prequant:
-        in_specs = [vmem, vmem, hbm, vmem, hbm]
+        in_specs = [vmem, vmem, hbm, hbm, hbm]
     else:
-        in_specs = [vmem, hbm, vmem, hbm]
+        in_specs = [vmem, hbm, hbm, hbm]
         scratch += [
             pltpu.VMEM((tokens, k_dim), bf16),
             pltpu.VMEM((tokens, 1), jnp.float32),
@@ -1136,7 +1148,7 @@ def _call_qb_pairs_pq(call, rank, q_q, q_s_b, w_qb, s_qb_2d, w_uk_t):
         q_q,
         q_s_b,
         pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
-        s_qb_2d,
+        pltpu.with_memory_space_constraint(s_qb_2d, pltpu.HBM),
         pltpu.with_memory_space_constraint(w_uk_t, pltpu.HBM),
     )
 
@@ -1147,7 +1159,7 @@ def _call_qb_pairs_bf16(call, rank, q_c, w_qb, s_qb_2d, w_uk_t):
         rank,
         q_c,
         pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
-        s_qb_2d,
+        pltpu.with_memory_space_constraint(s_qb_2d, pltpu.HBM),
         pltpu.with_memory_space_constraint(w_uk_t, pltpu.HBM),
     )
 
