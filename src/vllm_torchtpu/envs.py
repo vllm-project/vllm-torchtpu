@@ -177,6 +177,8 @@ if TYPE_CHECKING:
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
     TPU_MOE_TC_COMBINE_PIECES: int = 1
+    TPU_MOE_COMBINE_COL_BLOCKS: int = 4
+    TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS: int = 1024
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     TPU_MOE_TC_COMBINE_MIN_TOKENS: int = 0
     TPU_MOE_V3_PAYLOAD_SORT: bool = False
@@ -1727,6 +1729,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # piece's reduce-scatter, TPU_MINIMAX_M3_SP_FFN_PIECES) can start while
     # the next is combined. Per-token math unchanged: same bits. 1 = off.
     "TPU_MOE_TC_COMBINE_PIECES": env_nonnegative_int("TPU_MOE_TC_COMBINE_PIECES", 1),
+    # The shared-in-combine TensorCore combine on steps of at least
+    # TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS tokens: one call per block of the
+    # hidden columns, and MiniMax M3's SP reduce-scatter of the MoE output per
+    # column block, so a block's reduce-scatter (SparseCore) runs under the
+    # next block's combine. Same bits. 1 = one call.
+    "TPU_MOE_COMBINE_COL_BLOCKS": env_nonnegative_int("TPU_MOE_COMBINE_COL_BLOCKS", 4),
+    "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS", 1024
+    ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.

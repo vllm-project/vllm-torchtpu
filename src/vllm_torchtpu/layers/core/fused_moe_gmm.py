@@ -1104,6 +1104,27 @@ def moe_gmm(
                     routed_scale=routed_scale,
                     parts=spec.parts,
                 ).astype(out_dtype)
+            col_blocks = combine_col_blocks(num_tokens, gmm2_res.shape[-1])
+            if shared is not None and col_blocks > 1:
+                act, ws, wscale, routed_scale = shared
+                blocks = [
+                    tc_combine_mod.tc_combine_shared(
+                        gmm2_res,
+                        argsort_revert_indices,
+                        topk_weights_flat,
+                        valid_mask_flat,
+                        combine_sizes,
+                        act,
+                        ws,
+                        wscale,
+                        topk=topk,
+                        routed_scale=routed_scale,
+                        fallback=False,
+                        col_block=(j, col_blocks),
+                    ).astype(out_dtype)
+                    for j in range(col_blocks)
+                ]
+                return jnp.concatenate(blocks, axis=1)
             pieces = _combine_pieces(num_tokens, tc_args)
             per = num_tokens // pieces
             out = []
@@ -1179,6 +1200,21 @@ def moe_gmm(
     token_topk_hidden = jnp.where(valid_mask[:, :, None], token_topk_hidden, 0)
     # FP32 top-k weights can promote BF16 outputs; keep the custom-op dtype.
     return token_topk_hidden.sum(axis=1).astype(out_dtype)
+
+
+def combine_col_blocks(num_tokens: int, hidden: int) -> int:
+    """Hidden-column blocks of the shared-in-combine TensorCore combine
+    (TPU_MOE_COMBINE_COL_BLOCKS on steps of at least
+    TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS tokens), one kernel call each;
+    1 = one call."""
+    blocks = envs.TPU_MOE_COMBINE_COL_BLOCKS
+    if (
+        blocks <= 1
+        or num_tokens < envs.TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS
+        or hidden % (blocks * tc_combine_mod.SHARED_N_CHUNK)
+    ):
+        return 1
+    return blocks
 
 
 # Mixed / prefill-sized steps only: decode and drafter buckets keep one
