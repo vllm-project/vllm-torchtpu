@@ -183,6 +183,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         res_c = (res_a, res_b)
 
         def layer(lay, j):
+            sc = msa_dcp_fused._Scopes(c32_layer._SCOPES and not interpret)
+            sc.enter("mk_s00_layer_entry")
             r0 = P.rows0[j]
             wp, fp = wps[r0], fps[r0]
             kv_r, idx_r, sc_r = kv_r0.at[lay], idx_r0.at[lay], sc_r0.at[lay // P.sc_share]
@@ -190,16 +192,21 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             pf = ow_copy(lay)
             pf[2].wait()
             # 1. qk_norm_rope
+            sc.enter("mk_s01_rope")
             stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
             # 2. index q gather
+            sc.enter("mk_s02_gather_start")
             with barrier(tar, bar.at[0]):
                 gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
             # 3. fp4 KV / index write (write-through)
+            sc.enter("mk_s03_write")
             stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
                       lead=tuple(runs_s))
             # 4.
+            sc.enter("mk_s04_gather_finish")
             gpart.finish(me_s, gat_v, grecv, gsends)
             # 5. indexer q rows
+            sc.enter("mk_s05_qrows")
             rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
             onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
             qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
@@ -214,23 +221,30 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                     return carry
                 lax.fori_loop(0, nrows, row, 0)
+            sc.enter("mk_s06_indexer")
             pl.run_scoped(idx_region, idx_out, *idx_scratch)
             # 8. candidates
+            sc.enter("mk_s08_candidates")
             stage.run(cp["kern"], [cpos_v, scores_v], [cand_v], cp["scratch"], lead=(vrank_s,))
             # 9. parts all-to-all
+            sc.enter("mk_s09_a2a_start")
             for a in range(lanes):
                 a2a_in[a] = cand_v[pl.ds(a * t, t), :]
             with barrier(tar, bar.at[1]):
                 asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
             # 10. q rotation under the exchange
+            sc.enter("mk_s10_qrot")
             for i in range(hl):
                 qrot_v[i] = rotate_stage.rotate_rows(q_v[i], hmat)
             # 11.
+            sc.enter("mk_s11_a2a_finish")
             apart.finish(me_s, a2a_out, arecv, asends)
             # 12. fused DCP attention
+            sc.enter("mk_s12_fused")
             with barrier(msa_dcp_fused, bar.at[2]):
                 stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
                           fp.scratch, lead=tuple(fsp), bufs=fbufs)
+            sc.enter("mk_s13_oproj")
             # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
             pf[0].wait()
             pf[1].wait()
@@ -241,6 +255,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 for c in ow_copy(lay + 1):
                     c.start()
 
+            sc.enter("mk_s14_moe_block")
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
             e = ep_h
             if tp:
@@ -264,6 +279,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     ops.append(None)
             with barrier(mk, bar.at[3]):
                 stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], parts.scratch, lead=(None, tab_s))
+            sc.close()
 
         def period_body(p, carry):
             for j in range(P.nl):
