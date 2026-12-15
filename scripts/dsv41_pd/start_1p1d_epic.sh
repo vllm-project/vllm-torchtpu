@@ -62,6 +62,10 @@ export RUNAI_STREAMER_MEMORY_LIMIT=34359738368 TPU_SHARDED_LOAD_SYNC_EVERY=512
 export VLLM_ENGINE_READY_TIMEOUT_S=7200 TORCHINDUCTOR_AUTOGRAD_CACHE=0 TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false
 # DVFS_P_STATE：TPU 的 DVFS 性能档位（--xla_tpu_dvfs_p_state，默认 7，与 serve_cached_prefill.sh 一致）。
 export LIBTPU_INIT_ARGS="--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=0 --xla_tpu_dvfs_p_state=${DVFS_P_STATE:-7}"
+# Extra compiler flags, comma-separated as in serve_cached_prefill.sh (the colocated recipe's set).
+if [[ -n "${DSV41_EXTRA_LIBTPU_ARGS:-}" ]]; then
+  export LIBTPU_INIT_ARGS="$LIBTPU_INIT_ARGS ${DSV41_EXTRA_LIBTPU_ARGS//,/ }"
+fi
 export MOE_FUSED_EP_PREPROCESS_BACKEND="${MOE_FUSED_EP_PREPROCESS_BACKEND:-native}"
 export VLLM_SERVER_DEV_MODE=1
 # 新 DP wave 开始时等几毫秒再走第一步，让几乎同时到达其他 rank 的请求（4P）赶上同一步，

@@ -26,6 +26,7 @@
 #                         coordinated steps of the live load on every rank (server_step_worker
 #                         step_profile_arm); needs DSV41_PROFILE=1 (the server's --profiler-config).
 #                         Traces land in the run's profile/ dir, per-step shapes in <level>/trace/.
+#   AGENTX_RPC_URL        the server that takes /collective_rpc when the client URL is a proxy.
 #
 # The client and flags are InferenceX's own (GB200 c256 job, 2026-11-19): agentx-harness
 # 1.0.14, `agentx profile` with no --scenario, so its 'agentx' scenario sets the rest
@@ -53,7 +54,7 @@ out=${AGENTX_OUT:?cannot find the results dir}/agentx
 mkdir -p "$out"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$out/sweep.log"; }
 rpc() {
-  curl -sf -X POST "$url/collective_rpc" -H 'Content-Type: application/json' \
+  curl -sf -X POST "${AGENTX_RPC_URL:-$url}/collective_rpc" -H 'Content-Type: application/json' \
     -d "{\"method\": \"$1\", \"kwargs\": ${2:-{\}}, \"timeout\": 180}"
 }
 trace() {
