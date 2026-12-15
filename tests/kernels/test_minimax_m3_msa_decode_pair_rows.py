@@ -367,6 +367,40 @@ def test_pair_tail_unsorted_same_bits(served):
     _same(ref, got)
 
 
+def _run_one_call(served, args, reqs, rows, ids, **patch):
+    for name, value in patch.items():
+        served.setattr(msa_attention_lse, name, value)
+    served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
+    jax.clear_caches()
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    q, kv, sel, local, limit, table, sc = args
+    kw = {}
+    if ids:
+        kw = dict(
+            token_base=jnp.asarray((np.arange(reqs * 8) // 8) * rows, jnp.int32),
+            row_words=rows,
+        )
+    return msa_attention_lse.msa_sparse_attention_lse_heads(
+        q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+        scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+        step_widths=msa_dcp.DECODE_PAIR_STEP_WIDTHS, **kw,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("reqs", [4, 12, 16, 22])
+def test_qk_ahead_same_bits(served, reqs):
+    """Paired sets issue each tile's QK dot `_DECODE_QK_AHEAD` tiles ahead of
+    its softmax and p @ v: the bits of one tile at a time."""
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 17), 4, 16, reqs, rows, 12)
+    ref = _run_one_call(served, args, reqs, rows, True, _DECODE_QK_AHEAD=0)
+    for ahead in (1, 3):
+        _same(ref, _run_one_call(
+            served, args, reqs, rows, True, _DECODE_QK_AHEAD=ahead
+        ))  # fmt: skip
+
+
 # 4-bit max-free decode calls run p @ v as a chain of per-page dots
 # (`msa_attention_lse.DECODE_PRECISION`): every decode call takes the lever,
 # paired and unpaired calls keep each other's bits, and the output stays
