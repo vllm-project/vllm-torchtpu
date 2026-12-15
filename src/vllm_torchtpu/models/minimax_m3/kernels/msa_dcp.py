@@ -2466,6 +2466,7 @@ def _attend_pairs(
                 interpret=interpret,
                 q_peer=q.peer,
                 rank=q.rank,
+                **_stk(layer, scale_share),
             )
         q = _joined_heads(q)
     q_per_head = q.shape[0 if q_head_major else 1] // num_heads

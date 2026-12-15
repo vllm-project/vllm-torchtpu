@@ -725,3 +725,32 @@ def test_split_queries_stacked_layer(prefill_config):
         got = _pairs_call(stacked, own, q_head_major=True, q_peer=peer, rank=r, layer=jnp.int32(l))
         for g, w in zip(got, want):
             np.testing.assert_array_equal(g, w)
+
+
+@pytest.mark.parametrize("mode", ["cond", "static"])
+def test_split_queries_attend_selected_stacked(prefill_config, mode):
+    """`msa_attend_selected_dcp` over `_PairHeads` with layer=l on [L, ...] kv / scale stacks (KV_STACK + PAIRS_SPLIT_Q,
+    the c32 prefill path) == the per-layer call, bitwise: the pair branch forwards the layer (it once dropped it and
+    the kernel saw the whole stack)."""
+    rank = 1
+    xs = [_inputs(1, 300, seed=90 + l) for l in range(2)]
+    x = xs[0]
+    own, peer = _split(x["q"].transpose(1, 0, 2), rank)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "0.001")
+    if mode == "static":
+        prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC", "1")
+    kv, sc = jnp.stack([y["kv"] for y in xs]), jnp.stack([y["sc"] for y in xs])
+
+    def attend(kv_cache, scale_cache, **kw):
+        out, lse = msa_dcp.msa_attend_selected_dcp(
+            msa_dcp._PairHeads(own, peer, jnp.asarray(rank, jnp.int32)), kv_cache, x["sel"], x["seq_lens"],
+            x["block_tables"], x["cu_q_lens"], sm_scale=D**-0.5, rank=rank, dcp=2, scale_cache=scale_cache,
+            q_head_major=True, interpret=True, **kw)
+        return np.asarray(out.astype(jnp.float32)), np.asarray(lse)
+
+    jax.clear_caches()
+    for l in range(2):
+        want = attend(xs[l]["kv"], xs[l]["sc"])
+        got = attend(kv, sc, layer=jnp.int32(l))
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(g, w)
