@@ -391,6 +391,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     TPU_SAMPLER_TOPP_CANDIDATES: str = ""
     TPU_SAMPLER_TOPP_BF16_COARSE: bool = False
+    TPU_SAMPLER_TOPP_VMEM_KERNEL: bool = False
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -2911,6 +2912,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # low bits in one step: 17 reductions over the vocabulary instead of 32,
     # same threshold for every input (see top_k_top_p._bf16_low_bits).
     "TPU_SAMPLER_TOPP_BF16_COARSE": env_bool("TPU_SAMPLER_TOPP_BF16_COARSE", default=False),
+    # With TPU_SAMPLER_TOPP_BF16_COARSE, the bf16 top-p search (the keyed
+    # verify's bonus sampler) runs all 17 steps in one Pallas call with the
+    # probabilities in VMEM, each mass summed in XLA TPU's reduce order: the
+    # same threshold bit for bit (layers/adapter/sample/topp_vmem.py). Row
+    # counts without a checked XLA order keep the XLA search.
+    "TPU_SAMPLER_TOPP_VMEM_KERNEL": env_bool("TPU_SAMPLER_TOPP_VMEM_KERNEL", default=False),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
     # Not exact: logits carry the e4m3 rounding of the weight.

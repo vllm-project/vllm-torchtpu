@@ -7602,6 +7602,13 @@ class TPUModelRunner(GPUModelRunner):
 
             arm_topp_kernel()
 
+        if envs.TPU_SAMPLER_TOPP_VMEM_KERNEL:
+            from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+                arm_topp_vmem_kernel,
+            )
+
+            arm_topp_vmem_kernel()
+
         if envs.TPU_SAMPLER_TOP_P_KERNEL:
             from vllm_torchtpu.layers.adapter.sample import top_p_sample
 
