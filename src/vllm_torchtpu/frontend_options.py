@@ -24,8 +24,9 @@ key (``HASH_IGNORED_ADDITIONAL_CONFIG_KEYS``).
 Each patch has an installer registered in ``patch_registry.PATCHES`` for the
 ``platform_activation`` stage, which ``check_and_update_config`` applies with
 the engine config in every process that builds it, including each API server.
-The detokenizer patch only applies in the API server processes; the
-tokenization cache is only reached through vLLM's renderer.
+Both patch vLLM classes that only a process serving requests uses (its
+renderer and its incremental detokenizer), so another process that builds the
+engine config installs them without ever reaching them.
 """
 
 from collections.abc import Callable
@@ -56,16 +57,11 @@ class FrontendOptions:
     mismatch disables the cache."""
 
     tokenize_prefix_cache_max_tokens: int = 256_000_000
-    """Most token ids the tokenization cache keeps per API server; the least
-    recently used prompts are evicted first. Read only with
-    ``tokenize_prefix_cache``. This trades API-server host memory for
-    tokenization CPU time. A cached token id holds about 15 bytes when
-    conversations reuse their earlier turns (measured with the Qwen3.5
-    tokenizer on multi-turn chats) and up to about 40 bytes with little
-    prefix reuse, so the default allows about 4 to 10 GB per API server, and
-    each DP API server has its own cache. A smaller limit evicts more
-    conversations, whose next turn is then encoded in full (the token ids are
-    the same either way). Lower it to bound an API server's host memory."""
+    """Most token ids the tokenization cache keeps per API server (each DP API
+    server has its own); the least recently used prompts are evicted first.
+    Read only with ``tokenize_prefix_cache``. A cached id holds about 38
+    bytes, so a full cache takes about 10 GB at the default. A smaller limit
+    bounds host memory and encodes more turns in full, with the same ids."""
 
     def __post_init__(self) -> None:
         if self.tokenize_prefix_cache_max_tokens <= 0:
