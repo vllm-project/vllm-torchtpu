@@ -190,7 +190,7 @@ def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: in
 # TensorCore has 64 MiB).
 RH_EXT_VMEM_BYTES = 48 << 20
 # Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows.
-RH_EXT_BF16_MAX_ROWS = 384
+RH_EXT_BF16_MAX_ROWS = 512
 # The int8 modes also take the decode buckets that are multiples of 32 but not
 # 64 rows from this many rows (288, 352, 480: 32-row scale groups), which ran
 # mode bf16 or qar_all_reduce; smaller ones (96) keep mode bf16.
@@ -850,10 +850,10 @@ def arm(hidden: int, device: torch.device) -> bool:
                                            envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
                 logger.warning(
                     "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
-                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to 384"
+                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to %d"
                     " rows, VMEM <= %d B)",
                     envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_Q_GROUP_MIN_ROWS,
-                    RH_EXT_VMEM_BYTES)
+                    RH_EXT_BF16_MAX_ROWS, RH_EXT_VMEM_BYTES)
             elif ext > 0:
                 seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
                 ext_bound = 0.03 if quantized else 0.01
