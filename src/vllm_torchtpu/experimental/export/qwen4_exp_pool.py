@@ -57,12 +57,20 @@ class Qwen4ExpPoolLayout:
     n_gdn: int = 36
     comp_pack: int = 8
     ple_rows: int = PLE_CONV_ROWS
+    main_kv_dcp: int = 1
 
     def __post_init__(self) -> None:
         if self.block_tokens % KB != 0:
             raise ValueError(
                 f"block_tokens ({self.block_tokens}) must be a multiple of {KB}"
             )
+        if self.main_kv_dcp not in (1, 2):
+            raise ValueError(f"main_kv_dcp must be 1 or 2, got {self.main_kv_dcp}")
+
+    @property
+    def logical_block_tokens(self) -> int:
+        """Logical tokens per block-table entry (``block_tokens * main_kv_dcp``)."""
+        return self.block_tokens * self.main_kv_dcp
 
     @property
     def nb(self) -> int:
@@ -269,6 +277,32 @@ class Qwen4ExpPoolLayout:
             state_indices.to(torch.int32) if state_indices is not None else bt[:, 0]
         )
         ring = (ring_blocks * kpb + 2 * self.nb).unsqueeze(1)
+        return ring, main, comp
+
+    def unified_mtp_tables(
+        self,
+        block_tables: torch.Tensor,
+        state_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(ring_ids, main_table, comp_table)`` of 512-row manager blocks for MTP.
+
+        When ``nb == MANAGER_BLOCKS`` (512 physical rows per rank per page),
+        ``mtp_pool`` has shape ``(num_blocks, 12, 128, 1, 4, 256)`` whose
+        ``manager_view`` is ``(num_blocks * 3, 512, 1, 4, 256)``: manager block
+        0 is main KV, 1 is compressed K, and 2 is the raw-key ring.
+        """
+        if self.nb != MANAGER_BLOCKS:
+            raise ValueError(
+                f"unified_mtp_tables requires nb == {MANAGER_BLOCKS} "
+                f"(512 physical rows per page), got nb={self.nb}"
+            )
+        bt = block_tables.to(torch.int32)
+        main = bt * 3
+        comp = bt * 3 + 1
+        ring_blocks = (
+            state_indices.to(torch.int32) if state_indices is not None else bt[:, 0]
+        )
+        ring = (ring_blocks * 3 + 2).unsqueeze(1)
         return ring, main, comp
 
 

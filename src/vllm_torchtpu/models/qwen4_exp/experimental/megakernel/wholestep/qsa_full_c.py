@@ -1131,11 +1131,13 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         npr = self._shard_rows(ex)[0] if self.shard_index else nreq
         paired = self._paired(ex)
         c_off = jax.lax.rem(ctx.me, self.dcp) * (NC // self.dcp) if cdcp else 0
-        if cdcp:  # the first swap's credit (when the pair has a request this layer)
+        n_loop = self._n_live(ctx) if self.skip_idle else nreq
+        n_active = n_loop if self.loop_requests else nreq
+        if cdcp:  # the first swap's credit (when the pair has a live request this layer)
             if self.shard_index:
-                pl.when(self._run(ctx) * npr < nreq)(lambda: self._cdcp_credit(ctx))
+                pl.when(self._run(ctx) * npr < n_active)(lambda: self._cdcp_credit(ctx))
             else:
-                self._cdcp_credit(ctx)
+                pl.when(n_active > 0)(lambda: self._cdcp_credit(ctx))
 
         def score_merge(
             q: Any, qr: Any, ck: Any, gc: Any, first: Any, last: Any, issued: Any = False
@@ -1189,7 +1191,6 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 else:
                     pl.when(jnp.logical_not(last))(lambda: self._cdcp_credit(ctx))
 
-        n_loop = self._n_live(ctx) if self.skip_idle else nreq
         if self.loop_requests:
             for q in range(nreq):  # static stores into the request-major copies
                 scr["qc_irq"][q] = raw[q * T : (q + 1) * T]

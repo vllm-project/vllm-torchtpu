@@ -605,14 +605,26 @@ def run_export_from_args(
     )
     debug_taps = [p for p in args.debug_taps.split(",") if p]
     exporter.export(exportable, args.output_dir, debug_taps=debug_taps)
+    export_cfg = exportable.export_config
     if weights is not None:
+        # Release the live model wrapper and JAX lowering caches before
+        # materializing the CPU checkpoint tree to reduce peak host RAM.
+        del exportable
+        if loaded_on_device:
+            del model
+        import gc
+
+        import jax
+
+        jax.clear_caches()
+        gc.collect()
         checkpoint.save_model_checkpoint(
             weights,
             args.output_dir,
             args.checkpoint_data_dir
             or os.path.join(args.output_dir, checkpoint.CHECKPOINT_DATA_DIR),
         )
-    return exportable.export_config
+    return export_cfg
 
 
 # vllm_torchtpu.envs switch of the unified KV block pool.
