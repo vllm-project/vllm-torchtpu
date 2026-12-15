@@ -275,6 +275,27 @@ def test_precompile_subst_fresh_ids_warms_the_parked_length(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_placeholder_warmup_calls_subst_fresh_ids_warmup_only_when_on(
+    monkeypatch, enabled
+):
+    """`TPUModelRunner._precompile_substitute_placeholder_token` is the
+    caller of `precompile_subst_fresh_ids`: with the field on it calls the
+    warm-up once, with it off it does not."""
+    _features(monkeypatch, subst_fresh_ids=enabled)
+    calls = []
+    monkeypatch.setattr(spec_step_glue, "precompile_subst_fresh_ids", calls.append)
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        num_reqs_paddings=[],
+        num_tokens_paddings=[],
+        _is_async_drafter=False,
+        _precompile_timed=lambda name: nullcontext(),
+    )
+    TPUModelRunner._precompile_substitute_placeholder_token(runner)
+    assert calls == ([runner] if enabled else [])
+
+
 def test_identity_substitution_rule():
     """The one 1:1 test both substitution paths use."""
     ident = np.arange(4, dtype=np.int32)
