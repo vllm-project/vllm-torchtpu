@@ -130,9 +130,11 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0, estimate: bool = False):
+          rh_max_rows: int = 0, estimate: bool = False, rh_estimate: bool = False):
     """``estimate``: the flat and RH kernel calls state their duration to XLA
-    (`kernel.cost_estimate`; the two-level kernel always does)."""
+    (`kernel.cost_estimate`; the two-level kernel always does).
+    ``rh_estimate``: the RH kernel calls only, in every RH mode
+    (TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE)."""
 
     def body(x, rank):
         rows, hidden = x.shape
@@ -161,8 +163,8 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                                rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate,
-                                   RH_Q_GROUP_MIN_ROWS)
+            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts,
+                                   estimate or rh_estimate, RH_Q_GROUP_MIN_ROWS)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if (hier_tab is not None and rows >= hier_min_rows
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
@@ -349,7 +351,9 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
              rh_tab: np.ndarray | None = None,
              rh_mode: str | None = None, estimate: bool = False):
     """The op's per-device body over (x, rank) (`_make_op`'s arguments).
-    `rh_mode` overrides TPU_TP_PALLAS_ALL_REDUCE_RH_MODE (the draft op)."""
+    `rh_mode` overrides TPU_TP_PALLAS_ALL_REDUCE_RH_MODE (the draft op). Its
+    RH calls state their duration with TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE
+    (`_rh_estimate`)."""
     axis = mesh.axis_names[0]
     qar_tab = qar.layout_table(_qar_devices(mesh)) if qar_min_rows else None
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
@@ -361,7 +365,12 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
                  _rh_max_rows(rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE),
-                 estimate)
+                 estimate, _rh_estimate(rh_tab))
+
+
+def _rh_estimate(rh_tab: np.ndarray | None) -> bool:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE with the RH kernel armed."""
+    return bool(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE) and rh_tab is not None
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
@@ -399,6 +408,7 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
         + (f"_rh_{rh_mode}" if rh_tab is not None else "")
         + ("_est" if estimate else "")
+        + ("_rhest" if _rh_estimate(rh_tab) and not estimate else "")
         + tag,
         fn,
         mesh=mesh,

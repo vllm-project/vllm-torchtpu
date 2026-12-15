@@ -1218,7 +1218,8 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
     Modes i8 / i8rs need q_supported(rows, q_group_min_rows) too; other rows
-    run mode bf16. estimate: give the bf16 / f32 call `tp_all_reduce.cost_estimate`."""
+    run mode bf16. estimate: give the call `tp_all_reduce.cost_estimate`
+    (scheduling metadata only; the quantized modes too)."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
@@ -1227,7 +1228,7 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
     if mode in Q_MODES:
         if q_supported(rows, q_group_min_rows):
-            return _call_q(rows, hidden, parts, mode == "i8")(*args)
+            return _call_q(rows, hidden, parts, mode == "i8", estimate=estimate)(*args)
         mode = "bf16"
     return _call(rows, hidden, mode, parts, False, 0.0, estimate)(*args)
 

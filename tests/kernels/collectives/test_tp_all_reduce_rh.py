@@ -910,3 +910,59 @@ def test_rh_bf16_rows_knob_routing(monkeypatch, knob, rows, want):
                      rh_mode="bf16", rh_max_rows=par._rh_max_rows("bf16"))
     body(np.zeros((rows, H), np.float32), None)
     assert calls == [want]
+
+
+def _pallas_eqn(call, rows):
+    jaxpr = jax.make_jaxpr(call)(
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        jax.ShapeDtypeStruct((rh._TAB_ROWS, N), jnp.int32),
+        jax.ShapeDtypeStruct((rows, H), jnp.bfloat16),
+    )
+    (eqn,) = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
+    return eqn
+
+
+@pytest.mark.parametrize("kind", ["bf16", "i8"])
+def test_rh_estimate_changes_only_the_cost(kind):
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE: the kernel call states the
+    bf16 all-reduce's cost and is otherwise the same call (same bits)."""
+    rows = 128
+
+    def call(est):
+        if kind == "bf16":
+            return rh._call(rows, H, "bf16", 2, False, 0.0, est)
+        return rh._call_q(rows, H, 2, True, estimate=est)
+
+    plain, est = _pallas_eqn(call(False), rows), _pallas_eqn(call(True), rows)
+    assert plain.params["cost_estimate"] is None
+    assert est.params["cost_estimate"].flops == flat.cost_estimate(rows * H * 2).flops
+    for k in plain.params:
+        if k != "cost_estimate":
+            assert str(plain.params[k]) == str(est.params[k]), k
+
+
+@pytest.mark.parametrize("knob", [False, True])
+def test_rh_estimate_knob_routes_to_rh_kernel(monkeypatch, knob):
+    """The knob reaches the target op body's RH call (not the flat one)."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE", "1" if knob else "0")
+    seen = []
+    monkeypatch.setattr(par.rh_ar, "all_reduce",
+                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        seen.append(("rh", e)) or x)
+    monkeypatch.setattr(par.kernel, "all_reduce",
+                        lambda x, r, n, d=0, e=False: seen.append(("flat", e)) or x)
+    tab = rh.layout_table(_devices(range(N)))
+    assert par._rh_estimate(tab) == knob and not par._rh_estimate(None)
+    body = par._body(N, 589824, "x", direct_rows=16, rh_tab=tab, rh_min_rows=64,
+                     rh_mode="bf16", rh_estimate=par._rh_estimate(tab))
+    body(np.zeros((128, H), np.float32), None)
+    body(np.zeros((32, H), np.float32), None)
+    assert seen == [("rh", knob), ("flat", False)]
+
+
+def test_rh_estimate_default_off(monkeypatch):
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE", raising=False)
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE is False
+    assert not par._rh_estimate(rh.layout_table(_devices(range(N))))

@@ -161,6 +161,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES: int = 0
     TPU_TP_PALLAS_SMALL_ALL_GATHER: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE: bool = False
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 0
@@ -1695,6 +1696,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # under them instead of streaming them from HBM after. Same bits.
     "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE": env_bool(
         "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE", default=False
+    ),
+    # The recursive-halving kernel calls (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS)
+    # of every Pallas all-reduce op, the target model's included, state their
+    # duration to XLA as a cost estimate (every RH mode), as the draft op's do
+    # with TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE, so memory-space
+    # assignment does not hang the next layer's weight prefetch on the call.
+    # Scheduling metadata only: same kernel, same bits. Default off.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE", default=False
     ),
     # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
     # [rows, hidden] tensors of at least this many bytes per rank take the
