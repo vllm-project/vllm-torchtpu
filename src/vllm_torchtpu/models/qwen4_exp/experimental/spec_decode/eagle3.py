@@ -58,6 +58,7 @@ from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer as _SharedEagle3Prop
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
+    disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
     iter_mtp_shared_heads,
     maybe_share_embeddings,
@@ -72,7 +73,6 @@ from .shard_argmax import attach_fp8_head, greedy_draft_token
 # Not set by any served agentx config: the reference default.
 VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX = False
 VLLM_TPU_FUSED_ASYNC_DRAFT_SEED = True
-VLLM_TPU_MK_ALLOW_FALLBACK = False
 
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
@@ -314,11 +314,8 @@ logger = init_logger(__name__)
 def _mk_program(fn, what: str):
     """`fn` with its failures (compile or run) raised as `MegakernelSetupError`:
     an MK draft program that fails must stop the server, not be swallowed by the
-    spec-decode warmup and served as dead (exos a TPU run: partitionId compile
-    error in qwen38_mk_draft_t1, warmup "continuing", every request failed).
-    VLLM_TPU_MK_ALLOW_FALLBACK=1 keeps the original exception."""
-    if VLLM_TPU_MK_ALLOW_FALLBACK:
-        return fn
+    spec-decode warmup and served as dead (seen on TPU: a partitionId compile
+    error in qwen38_mk_draft_t1, warmup "continuing", every request failed)."""
 
     def call(*args, **kwargs):
         try:
@@ -327,8 +324,7 @@ def _mk_program(fn, what: str):
             raise
         except Exception as exc:
             raise MegakernelSetupError(
-                f"Qwen3.8 MK draft: {what} failed ({type(exc).__name__}: {exc}) "
-                "(set VLLM_TPU_MK_ALLOW_FALLBACK=1 to fall back to the stock path)"
+                f"Qwen3.8 MK draft: {what} failed ({type(exc).__name__}: {exc})"
             ) from exc
 
     return call
@@ -472,14 +468,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # >= 2 swap the seq_lens field on the cached objects instead of
         # recomputing it or paying the full upstream builder walk.
         self._draft_md_cache: dict[int, tuple[dict, torch.Tensor, int]] = {}
-        self._seed_checks_done = 0
         self._seed_extras: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         # VLLM_TPU_CANDIDATE_VERIFY_SEED: chunk id -> (chunk, verify output,
         # the fused async seed's outputs) computed by the verify program.
         self._verify_seeds: dict[int, tuple] = {}
-        self._carry_checks_done = 0
-        self._carry_mismatches: torch.Tensor | None = None
-        self._seed_mismatches: torch.Tensor | None = None
         # DSA MTP IndexShare (GLM-5.2 / DeepSeek-V3.2). Resolved in load_model.
         self._share_mtp_indices = False
         # The distinct topk_indices_buffer tensors of the draft's MTP layers.
@@ -901,7 +893,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
     def _build_mtp_fused_loop(self) -> None:
         """Compile an MTP draft's loop steps 1..K-1 as one program, so the
         host dispatches once per propose for them instead of twice per step.
-        Opt-in with `VLLM_TPU_FUSED_DRAFT_LOOP=1`; off, the per-step loop runs.
+        Only when the plan sets `VLLM_TPU_FUSED_DRAFT_LOOP` (every served
+        agentx profile does); off, the per-step loop runs.
 
         Only for the plain case: IndexShare restores top-k rows between steps
         on the host, a draft->target id map would need its gather in the
@@ -911,7 +904,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         """
         draft_model = self.draft_model
         if (
-            draft_model is None
+            not plan.value("VLLM_TPU_FUSED_DRAFT_LOOP")
+            or draft_model is None
             or self.speculative_config.method != "mtp"
             or self._share_mtp_indices
             or not self.advance_draft_positions
@@ -1131,7 +1125,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # The compile wrapper takes its backend (and so its compile sizes) from the
             # current config at construction: it must be the MK config, or the step-0
             # program is built at every stock size up to max_num_batched_tokens
-            # (za9j a TPU run: draft kernel at 3072 rows, VMEM 678 MiB, warmup hang).
+            # (seen on TPU: draft kernel at 3072 rows, VMEM 678 MiB, warmup hang).
             with (
                 set_model_tag("eagle_head"),
                 set_vllm_model_wrapper_context(
@@ -1566,6 +1560,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             _force_draft_tp1() if self._draft_replicated else contextlib.nullcontext()
         )
         self.draft_vllm_config = copy.copy(self.vllm_config)
+        if self._draft_replicated and not self._draft_tp_matches_target:
+            disable_ep_weight_filter_for_replicated_draft(self.draft_vllm_config)
         draft_model_config = copy.copy(self.speculative_config.draft_model_config)
         draft_model_config.runner_type = "draft"
         draft_compilation_config = copy.copy(self.vllm_config.compilation_config)
@@ -2218,14 +2214,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     positions_carry, fused_token0 = self._draft_rows_carry_and_token(
                         positions, last_token_indices, last_hidden
                     )
-                if self._carry_checks_done < 0:
-                    self._check_carry_fused(
-                        positions,
-                        last_token_indices,
-                        last_hidden,
-                        positions_carry,
-                        fused_token0,
-                    )
             elif self._draft_rows:
                 # The draft already returned one row per last token.
                 hidden_carry, last_hidden_carry = hidden, last_hidden
@@ -2539,17 +2527,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 draft_input_ids, gather_indices, num_rejected_out = seed_out[:3]
                 if num_rows:
                     self._seed_extras[id(chunk)] = (seed_out[3], seed_out[4])
-                if self._seed_checks_done < 0:
-                    self._check_seed_fused(
-                        nt,
-                        num_draft,
-                        chunk,
-                        num_reqs,
-                        draft_input_ids,
-                        gather_indices,
-                        num_rejected_out,
-                        self._seed_extras.get(id(chunk)),
-                    )
                 draft_input_ids, gather_indices = (
                     chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
                         draft_input_ids,
@@ -2846,112 +2823,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             assert int(token) >= 0, (i, token)
             ov_np[i] = int(token)
         return torch.from_numpy(ov_np).to(self.runner.device)
-
-    def _check_seed_fused(
-        self,
-        nt: torch.Tensor,
-        num_draft: torch.Tensor,
-        chunk: DraftChunkInputs,
-        num_reqs: int,
-        draft_input_ids: torch.Tensor,
-        gather_indices: torch.Tensor,
-        num_rejected: torch.Tensor,
-        extras: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> None:
-        """VLLM_TPU_VERIFY_FUSED_CHECK for the fused draft seed: rerun the
-        separate seed, scatter and pad on the same inputs and count mismatching
-        entries on device (first VLLM_TPU_VERIFY_FUSED_CHECK_FAULT checks
-        perturbed, as a positive control)."""
-        n_dev = self._device_constant(
-            ("num_reqs", num_reqs), lambda: torch.tensor(num_reqs, dtype=torch.int64)
-        )
-        lti, nti, nrej = _async_draft_seed_compiled(
-            nt, num_draft, chunk.attn_ctx.query_start_loc, n_dev
-        )
-        ref_ids = self._draft_seed_input_ids(chunk.input_ids, lti, nti)
-        p = self._loop_bucket(num_reqs)
-        ref_g = _maybe_pad_dim0(lti[:p], p)
-        faulted = self._seed_checks_done < 0
-        cmp_ids = draft_input_ids
-        if faulted:
-            cmp_ids = draft_input_ids.clone()
-            cmp_ids[0] = cmp_ids[0] + 1
-        mism = (
-            (cmp_ids != ref_ids).sum()
-            + (gather_indices != ref_g).sum()
-            + (num_rejected != nrej).sum()
-        ).to(torch.int64)
-        if extras is not None:
-            num_rows = self._draft_rows_len(chunk)
-            ref_rows = self._padded_draft_rows(ref_g, num_rows)
-            ref_rej = _maybe_pad_dim0(nrej[:num_rows], num_rows)
-            mism = mism + (
-                (extras[0] != ref_rows).sum() + (extras[1] != ref_rej).sum()
-            ).to(torch.int64)
-        delta = torch.stack(
-            [
-                mism * (0 if faulted else 1),
-                (mism > 0).to(torch.int64) * (1 if faulted else 0),
-            ]
-        )
-        self._seed_mismatches = (
-            delta if self._seed_mismatches is None else self._seed_mismatches + delta
-        )
-        self._seed_checks_done += 1
-        if self._seed_checks_done % 500 == 0 or self._seed_checks_done == 0:
-            clean, caught = self._seed_mismatches.tolist()
-            logger.info(
-                "DRAFT_SEED_FUSED_CHECK checks=%d clean_mismatched=%d "
-                "faulted_checks=%d faulted_caught=%d",
-                self._seed_checks_done,
-                clean,
-                min(self._seed_checks_done, 0),
-                caught,
-            )
-
-    def _check_carry_fused(
-        self,
-        positions: torch.Tensor,
-        indices: torch.Tensor,
-        last_hidden: torch.Tensor,
-        positions_carry: torch.Tensor,
-        token0: torch.Tensor,
-    ) -> None:
-        """VLLM_TPU_VERIFY_FUSED_CHECK for the fused carry + first token:
-        rerun the separate programs and count mismatches on device (first
-        VLLM_TPU_VERIFY_FUSED_CHECK_FAULT checks perturbed as a positive
-        control)."""
-        ref_pos = self._draft_gather_positions(positions, indices)
-        with set_model_tag("eagle_head"):
-            ref_tok = self._draft_propose_token(last_hidden)
-        faulted = self._carry_checks_done < 0
-        cmp_tok = token0
-        if faulted:
-            cmp_tok = token0.clone()
-            cmp_tok[0] = cmp_tok[0] + 1
-        mism = ((positions_carry != ref_pos).sum() + (cmp_tok != ref_tok).sum()).to(
-            torch.int64
-        )
-        delta = torch.stack(
-            [
-                mism * (0 if faulted else 1),
-                (mism > 0).to(torch.int64) * (1 if faulted else 0),
-            ]
-        )
-        self._carry_mismatches = (
-            delta if self._carry_mismatches is None else self._carry_mismatches + delta
-        )
-        self._carry_checks_done += 1
-        if self._carry_checks_done % 500 == 0 or self._carry_checks_done == 0:
-            clean, caught = self._carry_mismatches.tolist()
-            logger.info(
-                "DRAFT_CARRY_FUSED_CHECK checks=%d clean_mismatched=%d "
-                "faulted_checks=%d faulted_caught=%d",
-                self._carry_checks_done,
-                clean,
-                min(self._carry_checks_done, 0),
-                caught,
-            )
 
     def _target_draft_attn_metadata(
         self, chunk: DraftChunkInputs

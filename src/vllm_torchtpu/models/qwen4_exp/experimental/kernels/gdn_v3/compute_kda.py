@@ -140,7 +140,7 @@ def chunked_kda_per_seq(
     # validates: the activated gate is <= 0, i.e. `gate_lower_bound` is
     # negative when given.
     #
-    # TODO(alynie): a bounded gate could take the factored path on the
+    # TODO: a bounded gate could take the factored path on the
     # diagonal too, collapsing the rank-4 [H, BC, BC, K] VPU contraction into
     # one more GEMM. The largest exponent that produces is the spread of
     # g_cumsum across one sub-block, |lower_bound| * (block_size - 1): 75 at

@@ -32,7 +32,7 @@ import re
 
 import pytest
 
-# TODO(DRZDONG): drop this guard once #2608, #4212 are on main. Until then the shared
+# TODO: drop this guard once #2608, #4212 are on main. Until then the shared
 # code this module needs is missing there and the module is skipped.
 try:
     from vllm_torchtpu.compilation.graph_fingerprint import (
