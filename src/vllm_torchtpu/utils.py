@@ -383,6 +383,8 @@ def synchronize_device() -> None:
     - Use this for stream barriers, Dynamo resets, or device-level synchronization after
       a computation.
     """
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        return
     torch.accelerator.synchronize()
 
 
@@ -404,6 +406,8 @@ def synchronize_tensors(
       `synchronize_device()` when synchronizing immediately after a computation or
       across the entire device.
     """
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        return
     from torch_tpu._internal import sync
 
     sync.synchronize(tensors=tensors, wait=wait)

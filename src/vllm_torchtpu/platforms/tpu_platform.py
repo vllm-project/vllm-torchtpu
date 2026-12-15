@@ -498,6 +498,32 @@ def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> Non
         )
 
 
+def _validate_compile_only_config(vllm_config: "VllmConfig") -> None:
+    """Validate requirements for CPU-only precompilation (VLLM_TPU_COMPILE_ONLY=1)."""
+    if not envs.VLLM_TPU_COMPILE_ONLY:
+        return
+    if vllm_envs.VLLM_DISABLE_COMPILE_CACHE:
+        raise ValueError(
+            "VLLM_TPU_COMPILE_ONLY=1 requires vLLM's compile cache to be enabled. "
+            "Unset VLLM_DISABLE_COMPILE_CACHE."
+        )
+    cache_cfg = vllm_config.cache_config
+    if (
+        cache_cfg.kv_cache_memory_bytes is None
+        and cache_cfg.num_gpu_blocks_override is None
+    ):
+        raise ValueError(
+            "VLLM_TPU_COMPILE_ONLY=1 requires explicit KV cache sizing "
+            "(--kv-cache-memory-bytes or --num-gpu-blocks-override) because "
+            "TPU HBM cannot be queried on a CPU-only host."
+        )
+    if not envs.TPU_ACCELERATOR_TYPE:
+        raise ValueError(
+            "VLLM_TPU_COMPILE_ONLY=1 requires TPU_ACCELERATOR_TYPE to be set "
+            "(e.g. 'v6e-8' or 'tpu7x-8') so target chip geometry is explicit."
+        )
+
+
 def _validate_artifact_store_config(vllm_config: "VllmConfig") -> None:
     """Fail fast on `additional_config["tpu_artifact_store"]` with vLLM's
     compile cache off, as for peer replay.
@@ -987,6 +1013,8 @@ class TpuPlatform(Platform):
         match the actual number of workers. A single TPU does not need the
         distributed PjRt bootstrap.
         """
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            return
         os.environ.setdefault("TORCH_TPU_XPROF_SESSION_ID", str(time.time_ns()))
 
         if world_size == 1:
@@ -1744,6 +1772,7 @@ class TpuPlatform(Platform):
                     "on hybrid attention+Mamba models requires the unified "
                     "block pool; set TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1"
                 )
+        _validate_compile_only_config(vllm_config)
 
     @classmethod
     def _find_non_ssm_backend(

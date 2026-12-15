@@ -213,6 +213,16 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_COMPILE_ONLY: bool = False
+    VLLM_TPU_COMPILE_ONLY_AOT: bool = True
+    VLLM_TPU_COMPILE_ONLY_SKIP_MLIR: bool = False
+    VLLM_TPU_COMPILE_ONLY_XLA_CONCURRENCY: int = 2
+    VLLM_TPU_COMPILE_ONLY_PEER_REPLAY: bool = True
+    VLLM_TPU_COMPILE_ONLY_SAVE_AOT: bool = True
+    TPU_TOPOLOGY: str = ""
+    TPU_CHIPS_PER_HOST_BOUNDS: str = ""
+    TORCH_TPU_INTERNAL_XLA_OPTIONS: str = ""
+    XLA_FLAGS: str = ""
 
 
 def env_with_choices(
@@ -1376,6 +1386,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Trace and populate the compile cache on a CPU-only host without claiming
+    # physical TPU chips. Requires explicit KV sizing and TPU_ACCELERATOR_TYPE.
+    "VLLM_TPU_COMPILE_ONLY": env_bool("VLLM_TPU_COMPILE_ONLY", default=False),
+    # Run full CPU AOT compilation (emitting PJRT executable bytes) under
+    # VLLM_TPU_COMPILE_ONLY=1. Set to 0 to fall back to MLIR-only export.
+    "VLLM_TPU_COMPILE_ONLY_AOT": env_bool("VLLM_TPU_COMPILE_ONLY_AOT", default=True),
+    # Under VLLM_TPU_COMPILE_ONLY=1, emit lightweight placeholder entries
+    # without lowering to MLIR or invoking XLA (FX cache warmup only).
+    "VLLM_TPU_COMPILE_ONLY_SKIP_MLIR": env_bool(
+        "VLLM_TPU_COMPILE_ONLY_SKIP_MLIR", default=False
+    ),
+    # Max concurrent CPU XLA compilations across spawned DP precompile workers
+    # (0 disables throttling).
+    "VLLM_TPU_COMPILE_ONLY_XLA_CONCURRENCY": env_int(
+        "VLLM_TPU_COMPILE_ONLY_XLA_CONCURRENCY", 2
+    ),
+    # Enable cross-rank peer replay during CPU precompile when PP=1 so only one
+    # DP rank compiles each unique graph shape.
+    "VLLM_TPU_COMPILE_ONLY_PEER_REPLAY": env_bool(
+        "VLLM_TPU_COMPILE_ONLY_PEER_REPLAY", default=True
+    ),
+    # Save torch_aot_compile entries during CPU precompile via tpu_artifact_store.
+    "VLLM_TPU_COMPILE_ONLY_SAVE_AOT": env_bool(
+        "VLLM_TPU_COMPILE_ONLY_SAVE_AOT", default=True
+    ),
+    # Target TPU slice topology shape (e.g. "2x2x1") for CPU-only compilation.
+    "TPU_TOPOLOGY": env_str("TPU_TOPOLOGY", ""),
+    # Target TPU chips-per-host bounds (e.g. "2,2,1") for CPU-only compilation.
+    "TPU_CHIPS_PER_HOST_BOUNDS": env_str("TPU_CHIPS_PER_HOST_BOUNDS", ""),
+    # Space-separated key=value XLA internal options forwarded to XLA compiler.
+    "TORCH_TPU_INTERNAL_XLA_OPTIONS": env_str("TORCH_TPU_INTERNAL_XLA_OPTIONS", ""),
+    # Native XLA flags string (normalized when hashing compile caches).
+    "XLA_FLAGS": env_str("XLA_FLAGS", ""),
 }
 
 
