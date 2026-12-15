@@ -782,6 +782,13 @@ class _PingPongMetadata:
         return out
 
 
+def _first_element(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s first element as a 0-d view (no copy of ``t``)."""
+    while t.dim() > 0:
+        t = t.select(0, 0)
+    return t
+
+
 def _microbatch_metadata(
     metadata: AttentionMetadata,
     index: int,
@@ -794,11 +801,13 @@ def _microbatch_metadata(
     order (the DCP rank, the caches, seq_lens, block_tables,
     query_start_loc, request_distribution): the trace lifts them in the
     unsplit order. The reads add zero to ``request_distribution``."""
-    # ``first`` before any read of a step tensor (even a None check).
+    # ``first`` before any read of a step tensor (even a None check). Each is
+    # read as its first element through views (select): a flatten of a
+    # cache would relayout (copy) all of it on TPU.
     zero = 0
     for t in first:
         if isinstance(t, torch.Tensor):
-            zero = zero + t.reshape(-1)[:1].to(torch.int32).sum() * 0
+            zero = zero + _first_element(t).to(torch.int32) * 0
     seq_lens = metadata.seq_lens
     block_tables = metadata.block_tables
     qsl = metadata.query_start_loc
@@ -809,7 +818,7 @@ def _microbatch_metadata(
             "seq_lens / block_tables / query_start_loc / request_distribution"
         )
     for t in (seq_lens, block_tables, qsl, dist):
-        zero = zero + t.reshape(-1)[:1].to(torch.int32).sum() * 0
+        zero = zero + _first_element(t).to(torch.int32) * 0
     seqs = seq_lens.shape[0]
     starts, ends = qsl[:seqs], qsl[1 : seqs + 1]
     req = torch.arange(seqs, dtype=qsl.dtype, device=qsl.device)
