@@ -47,7 +47,9 @@ LOW_BITS = 16
 
 
 def xla_mass(probs: jax.Array, thr: jax.Array) -> jax.Array:
-    """The served predicate's fusion: bf16 ``[rows]`` mass of ``probs >= thr``."""
+    """The served predicate's fusion: bf16 ``[rows]`` mass of ``probs >= thr``.
+    Matches the served (torch_tpu) numerics only when compiled with
+    ``XLA_FLAGS=--xla_allow_excess_precision=false`` (torch_tpu's default)."""
     keep = probs.astype(jnp.float32) >= thr[:, None]
     w = jnp.where(keep, probs, jnp.zeros_like(probs))
     return lax.reduce(w, np.array(0, dtype=probs.dtype), lax.add, (1,))
@@ -96,9 +98,10 @@ def served_threshold(probs: jax.Array, p: jax.Array) -> jax.Array:
 
 # --------------------------------------------------------------------------
 # XLA TPU's order for the fusion's reduce bf16[R, 200064] -> bf16[R]
-# (learned on v7x with a +2^30 / -2^30 / +1 triplet oracle and checked
-# bit for bit; vmemk/NOTES.md). Every add is float32, one bfloat16 rounding
-# at the end:
+# (learned on v7x with a +2^30 / -2^30 / +1 triplet oracle on the
+# torch_tpu-compiled predicate and checked bit for bit; vmemk/NOTES.md).
+# torch_tpu compiles with XLA's allow_excess_precision off, so every add is a
+# bfloat16 add (float32 add of the two bf16 values, rounded to bf16):
 #   * per (row, lane): the 128-wide vocab tiles are cut into windows of
 #     ``_WINDOW_TILES[R]`` tiles (XLA's fusion iteration windows); inside a
 #     window the tiles are summed in ascending order from a fresh
@@ -120,17 +123,23 @@ def window_tiles(rows: int, vocab: int) -> int | None:
     return _WINDOW_TILES.get(rows)
 
 
+def _rb(v):
+    """Round f32 to bf16 (RNE), kept as f32."""
+    return v.astype(jnp.bfloat16).astype(jnp.float32)
+
+
 def _lane_reduce(acc):
-    """XLA's cross-lane order on f32 ``[rb, 128]``; the row sums in lane 0."""
+    """XLA's cross-lane order (bf16 adds) on ``[rb, 128]`` bf16 values held
+    in f32; the row sums in lane 0."""
     c = acc
     for q in range(1, 16):
-        c = c + pltpu.roll(acc, VOCAB_TILE - 8 * q, 1)
+        c = _rb(c + pltpu.roll(acc, VOCAB_TILE - 8 * q, 1))
     for s in (4, 2, 1):
-        c = c + pltpu.roll(c, VOCAB_TILE - s, 1)
+        c = _rb(c + pltpu.roll(c, VOCAB_TILE - s, 1))
     return c
 
 
-def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8):
+def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8, native=False):
     """bf16-rounded masses (f32, lane-replicated ``[rb, 128]``) of the rows'
     values ``>= thr`` for each ``thr`` in ``thrs``, in XLA's order. One pass
     over the tiles: the windows' (and thresholds') independent accumulation
@@ -150,15 +159,25 @@ def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8):
         start = pl.multiple_of(c * VOCAB_TILE, VOCAB_TILE)
         return x_ref[:, pl.ds(start, VOCAB_TILE)].astype(jnp.float32)
 
-    def sel(x, t):
-        return jnp.where(x >= t, x, 0.0)
+    if native:  # bf16 accumulators, native bf16 adds
+        def sel(x, t):
+            return jnp.where(x >= t, x, 0.0).astype(jnp.bfloat16)
+
+        def add(a, b):
+            return a + b
+    else:  # f32 add of two bf16 values, rounded to bf16
+        def sel(x, t):
+            return jnp.where(x >= t, x, 0.0)
+
+        def add(a, b):
+            return _rb(a + b)
 
     def add_tile(accs, ws, i):
         accs = list(accs)
         for w in ws:
             x = load(starts[w] + i)
             for t in range(nt):
-                accs[w * nt + t] = accs[w * nt + t] + sel(x, thrs[t])
+                accs[w * nt + t] = add(accs[w * nt + t], sel(x, thrs[t]))
         return tuple(accs)
 
     def step(ws):
@@ -195,11 +214,10 @@ def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8):
         accs = lax.fori_loop(short, max(lens), step(longer), accs, unroll=unroll)
     out = []
     for t in range(nt):
-        total = accs[t]
+        total = accs[t].astype(jnp.float32)
         for w in range(1, nw):
-            total = total + accs[w * nt + t]
+            total = _rb(total + accs[w * nt + t].astype(jnp.float32))
         m = _lane_reduce(total)[:, :1]
-        m = m.astype(jnp.bfloat16).astype(jnp.float32)
         out.append(jnp.broadcast_to(m, (rb, VOCAB_TILE)))
     return out
 
@@ -285,7 +303,7 @@ def spec_search(rows_shape, masses_lt_p, depth: int):
     return lax.bitcast_convert_type(_key_to_bits(cur), jnp.float32)
 
 
-def _kernel(p_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, **kw):
+def _kernel(p_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, native, **kw):
     rb = x_ref.shape[0]
     src = x_ref
     scratch = list(scratch)
@@ -307,23 +325,26 @@ def _kernel(p_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, **kw):
     p = p_ref[...]
     o_ref[...] = spec_search(
         (rb, VOCAB_TILE),
-        lambda thrs: [m < p for m in _masses(src, thrs, cmax=cmax, chunk=chunk, **kw)],
+        lambda thrs: [
+            m < p for m in _masses(src, thrs, cmax=cmax, chunk=chunk, native=native, **kw)
+        ],
         depth,
     )
 
 
-def _mass_kernel(t_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, **kw):
-    o_ref[...] = _masses(x_ref, [t_ref[...]], **kw)[0]
+def _mass_kernel(t_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, native, **kw):
+    o_ref[...] = _masses(x_ref, [t_ref[...]], native=native, **kw)[0]
 
 
-def _call(kernel, vec, probs, block_rows, interpret, f32=False, skip=False, chunk=8, **kw):
+def _call(kernel, vec, probs, block_rows, interpret, f32=False, skip=False, chunk=8,
+          native=False, **kw):
     rows, vocab = probs.shape
     scratch = [pltpu.VMEM((block_rows, vocab), jnp.float32)] if f32 else []
     if skip:
         scratch.append(pltpu.SMEM((vocab // VOCAB_TILE // chunk + 1,), jnp.float32))
     v2 = jnp.broadcast_to(vec.astype(jnp.float32)[:, None], (rows, VOCAB_TILE))
     return pl.pallas_call(
-        functools.partial(kernel, f32=f32, skip=skip, chunk=chunk, **kw),
+        functools.partial(kernel, f32=f32, skip=skip, chunk=chunk, native=native, **kw),
         grid=(rows // block_rows,),
         in_specs=[
             pl.BlockSpec((block_rows, VOCAB_TILE), lambda i: (i, 0)),
@@ -349,51 +370,59 @@ def _params(probs, block_rows, win):
 
 # Served defaults per row count (exos timing, vmemk/NOTES.md).
 _DEFAULTS = {
-    8: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=True, chunk=8),
-    16: dict(block_rows=16, depth=1, unroll=8, f32=False, skip=True, chunk=8),
-    24: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=True, chunk=8),
-    32: dict(block_rows=16, depth=1, unroll=8, f32=False, skip=True, chunk=8),
+    8: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=True, chunk=8, native=False),
+    16: dict(block_rows=16, depth=1, unroll=8, f32=False, skip=True, chunk=8, native=False),
+    24: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=True, chunk=8, native=False),
+    32: dict(block_rows=16, depth=1, unroll=8, f32=False, skip=True, chunk=8, native=False),
 }
 
 
-def vmem_mass(probs, thr, *, block_rows=8, unroll=8, win=None, interpret=False):
+def vmem_mass(probs, thr, *, block_rows=8, unroll=8, win=None, native=False, interpret=False):
     """One mass per row (f32 holding the bf16 value): the probe/test hook."""
     kw = _params(probs, block_rows, win)
-    return _call(_mass_kernel, thr, probs, block_rows, interpret, unroll=unroll, depth=1, **kw)
+    return _call(_mass_kernel, thr, probs, block_rows, interpret, unroll=unroll, depth=1,
+                 native=native, **kw)
 
 
 def vmem_threshold(
     probs: jax.Array, p: jax.Array, *, block_rows: int | None = None,
     unroll: int | None = None, depth: int | None = None, f32: bool | None = None,
-    skip: bool | None = None, chunk: int | None = None,
+    skip: bool | None = None, chunk: int | None = None, native: bool | None = None,
     win: int | None = None, interpret: bool = False,
 ) -> jax.Array:
     """`served_threshold` in one Pallas call: f32 ``[rows]``."""
     d = dict(_DEFAULTS.get(probs.shape[0], _DEFAULTS[8]))
     for k, v in dict(block_rows=block_rows, unroll=unroll, depth=depth, f32=f32,
-                     skip=skip, chunk=chunk).items():
+                     skip=skip, chunk=chunk, native=native).items():
         if v is not None:
             d[k] = v
     kw = _params(probs, d["block_rows"], win)
     return _call(_kernel, p, probs, d["block_rows"], interpret, f32=d["f32"],
-                 skip=d["skip"], chunk=d["chunk"], unroll=d["unroll"], depth=d["depth"], **kw)
+                 skip=d["skip"], chunk=d["chunk"], native=d["native"], unroll=d["unroll"],
+                 depth=d["depth"], **kw)
+
+
+def _rb_np(x):
+    b = np.asarray(x, np.float32).view(np.uint32).astype(np.uint64)
+    r = ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).astype(np.uint32) << 16
+    return r.astype(np.uint32).view(np.float32)
 
 
 def model_mass_np(w: np.ndarray, win: int) -> np.ndarray:
-    """numpy float32 model of the order above (before bf16 rounding), ``w``
-    the selected values ``[n, 200064]``."""
+    """numpy model of the order above (bf16 adds; returns the bf16 mass as
+    f32), ``w`` the selected bf16 values ``[n, 200064]``."""
     n = w.shape[0]
-    t = w.astype(np.float32).reshape(n, -1, VOCAB_TILE)
+    t = _rb_np(w).reshape(n, -1, VOCAB_TILE)
     total = None
     for s in range(0, t.shape[1], win):
         acc = t[:, s].copy()
         for c in range(s + 1, min(s + win, t.shape[1])):
-            acc = acc + t[:, c]
-        total = acc if total is None else total + acc
+            acc = _rb_np(acc + t[:, c])
+        total = acc if total is None else _rb_np(total + acc)
     g = total.reshape(n, 16, 8)
     ch = g[:, 0]
     for q in range(1, 16):
-        ch = ch + g[:, q]
+        ch = _rb_np(ch + g[:, q])
     for s in (4, 2, 1):
-        ch = ch[:, :s] + ch[:, s : 2 * s]
+        ch = _rb_np(ch[:, :s] + ch[:, s : 2 * s])
     return ch[:, 0]
