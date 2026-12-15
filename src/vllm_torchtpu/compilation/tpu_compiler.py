@@ -213,6 +213,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "USE_PHASED_PROFILER",
     # Raiden KV-transfer orchestration/identity only; consumed at serving time
     # by the KV connector and never affect the compiled graph.
+    # The pod IP (set per pod by the recipe): keyed, it made every new pod
+    # miss the compile cache. The port bases are wiring like the ports below.
+    "TPU_RAIDEN_ADVERTISE_HOST",
+    "TPU_RAIDEN_RESHARD_PORT_BASE",
+    "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     "TPU_RAIDEN_CONTROLLER_ADDRESS",
     "TPU_RAIDEN_ENGINE_ID",
     "TPU_RAIDEN_JOB_NAME",
