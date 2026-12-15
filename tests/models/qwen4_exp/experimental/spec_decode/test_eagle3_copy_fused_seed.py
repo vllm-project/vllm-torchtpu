@@ -252,14 +252,13 @@ def test_async_seed_matches_the_shared_proposer(monkeypatch, width, discard, fus
             and not overrides
         ),
     )
-    # The shared proposer's seed scatter is a tpu_compile program; run its
-    # body (the folder's `_draft_seed_input_ids_impl` is the same function).
+    # The shared proposer's seed scatter is a tpu_compile program; run this
+    # file's own eager scatter instead, so the reference does not reuse the
+    # folder's `_draft_seed_input_ids_impl` (the code under test).
     monkeypatch.setattr(
         shared.Eagle3Proposer,
         "_draft_seed_input_ids",
-        lambda self, ids, lti, nti: folder.Eagle3Proposer._draft_seed_input_ids_impl(
-            self, ids, lti, nti
-        ),
+        lambda self, ids, lti, nti: _seed_scatter_impl(ids, lti, nti),
     )
     device = torch.device("cpu")
     # Request 0 accepts 2 of 3 drafts, request 1 none, request 2 all three;
