@@ -258,29 +258,59 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
         seed_p,
         seed_num_rows,
         seed_override,
-        *args,
+        local_logits: torch.Tensor | None,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        bounds: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        synthetic_conditional_rates: torch.Tensor | None,
+        u: torch.Tensor,
+        width: int,
+        max_draft_tokens: int,
     ):
+        # Explicit parameters (not `*args`): `tpu_compile`'s direct dispatch
+        # needs a plain signature.
         if head is not None:
             selected = torch.index_select(hidden, 0, indices)
-            local = head.quant_method.apply(head, selected, bias=None)
-            args = (local, *args[1:])
-        out = verify(*args)
+            local_logits = head.quant_method.apply(head, selected, bias=None)
+        out = verify(
+            local_logits,
+            bonus_logits_indices,
+            target_logits_indices,
+            bounds,
+            draft_token_ids,
+            draft_lengths,
+            temperatures,
+            top_k,
+            top_p,
+            segment_ids,
+            group_indices,
+            synthetic_conditional_rates,
+            u,
+            width,
+            max_draft_tokens,
+        )
         outs: tuple = (out,)
         if read_offsets is not None:
             # This directory's scatter also returns the per-row offsets.
             outs += (_update_read_offsets_impl(read_offsets, groups, out, ro_num_reqs),)
         if seed_input_ids is not None:
-            seed_extra = () if seed_override is None else (seed_override,)
             outs += tuple(
                 _async_seed_inputs_impl(
                     out,
-                    args[5],  # the draft lengths the verify reads
-                    seed_query_start_loc,
-                    seed_num_reqs,
-                    seed_input_ids,
-                    seed_p,
-                    seed_num_rows,
-                    *seed_extra,
+                    num_draft=draft_lengths,  # the draft lengths the verify reads
+                    query_start_loc=seed_query_start_loc,
+                    num_reqs=seed_num_reqs,
+                    input_ids=seed_input_ids,
+                    p=seed_p,
+                    num_rows=seed_num_rows,
+                    seed_override=seed_override,
                 )
             )
         return outs[0] if len(outs) == 1 else outs

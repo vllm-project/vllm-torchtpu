@@ -702,6 +702,90 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
         tr._candidate_verify_fused_program.cache_clear()
 
 
+def test_candidate_verify_fused_program_has_a_plain_signature(monkeypatch):
+    """The fused program takes `_candidate_verify_fn`'s parameters by name (no
+    `*args`), so `tpu_compile`'s direct dispatch stays enabled for it, and it
+    hands every verify argument to the same op and output stages, in the same
+    positions, as the plain verify program; the seed reads the verify's
+    `draft_lengths` and the seed override."""
+    import inspect
+
+    from vllm_torchtpu.compilation import fast_dispatch
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import candidate as tr
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
+        _async_seed_inputs_impl,
+    )
+
+    next_tokens = torch.tensor(
+        [[5, 6, -1, -1], [7, -1, -1, -1], [1, 2, 3, 4]], dtype=torch.int32
+    )
+    compiled, op_args, token_args = [], [], []
+
+    def compile_stub(fn):
+        compiled.append(fn)
+        return fn
+
+    def tokens(outs, *rest):
+        token_args.append(rest)
+        return next_tokens
+
+    monkeypatch.setattr(tr, "_tpu_compile", compile_stub)
+    monkeypatch.setattr(tr, "candidate_verify_op", lambda *a: lambda *ops: ops)
+    monkeypatch.setattr(
+        tr, "_candidate_verify_operands", lambda *a: op_args.append(a) or ()
+    )
+    monkeypatch.setattr(tr, "_candidate_verify_tokens", tokens)
+    tr._candidate_verify_fn.cache_clear()
+    tr._candidate_verify_fused_program.cache_clear()
+    try:
+        program = tr._candidate_verify_fused_program(100, False)
+        fn = compiled[-1]
+        flags = fn.__code__.co_flags
+        assert not flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+        state = fast_dispatch.wrap(
+            types.SimpleNamespace(_isolate_recompiles_id=0), fn
+        )._fast_dispatch_state
+        assert state["disabled"] is False
+        verify = tr._candidate_verify_fn(100, False)
+        verify_params = list(inspect.signature(verify).parameters)
+        assert list(inspect.signature(fn).parameters)[12:] == verify_params
+
+        # One distinct object per verify argument.
+        args = tuple(torch.tensor([i]) for i in range(13)) + (2, 3)
+        none3 = (None,) * 3
+        no_seed = (None,) * 6
+        assert program(*none3, *none3, *no_seed, *args) is next_tokens
+        assert verify(*args) is next_tokens
+        fused_ops, plain_ops = op_args[-2:]
+        fused_tokens, plain_tokens = token_args[-2:]
+        assert len(fused_ops) == len(plain_ops) == 13
+        assert all(a is b for a, b in zip(fused_ops, plain_ops))
+        assert len(fused_tokens) == len(plain_tokens) == 5
+        assert all(a is b for a, b in zip(fused_tokens, plain_tokens))
+        assert fused_tokens[1] is args[5]  # draft_lengths
+
+        draft_lengths = torch.tensor([3, 3, 3], dtype=torch.int32)
+        seed = (
+            torch.tensor([0, 4, 8, 12], dtype=torch.int32),
+            torch.tensor(2),
+            torch.arange(12, dtype=torch.int32),
+            4,
+            3,
+            torch.tensor([-1, 42, -1], dtype=torch.int32),
+        )
+        verify_args = (*args[:5], draft_lengths, *args[6:])
+        out = program(*none3, *none3, *seed, *verify_args)
+        want_seed = _async_seed_inputs_impl(next_tokens, draft_lengths, *seed)
+        assert out[0] is next_tokens and len(out) == 1 + len(want_seed) == 6
+        for a, b in zip(out[1:], want_seed):
+            assert torch.equal(a, b)
+        no_override = _async_seed_inputs_impl(next_tokens, draft_lengths, *seed[:5])
+        assert not torch.equal(out[1], no_override[0])
+    finally:
+        tr._candidate_verify_fn.cache_clear()
+        tr._candidate_verify_fused_program.cache_clear()
+
+
 def test_update_read_offsets_impl_truncates_rows_and_clamps_empty_rows():
     """`_update_read_offsets_impl` with more sampler rows than slots (rows
     past the width are dropped) and an active row with no valid token (its
