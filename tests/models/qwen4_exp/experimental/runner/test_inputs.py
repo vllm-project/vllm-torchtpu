@@ -589,19 +589,26 @@ def test_bind_draft_names_the_mtp_qsa_groups_and_arms_the_draft(monkeypatch, poo
     assert armed == []
 
 
+@pytest.mark.parametrize(
+    "pooled, functional", [(False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize("window", [False, True])
 @pytest.mark.parametrize("spec", [0, 3])
 def test_precompile_fused_inputs_sweeps_rows_and_token_buckets(
-    monkeypatch, _plan_off, window, spec
+    monkeypatch, _plan_off, window, spec, pooled, functional
 ):
+    """Warmup calls the program with the operands and static args that
+    `prepare_inputs` passes: pooled steps send `starts` (rows + 1) as the
+    state slots, and `pooled` / `functional` match the served step."""
     from vllm_torchtpu.models.qwen4_exp.experimental import inputs
 
     _plan_off["VLLM_TPU_QWEN4_FUSED_PREP"] = False
+    _plan_off["VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL"] = functional
     monkeypatch.setattr(inputs, "_ngram_window", lambda: window)
     monkeypatch.setattr(inputs, "synchronize_tensors", lambda out: None)
     adapter = _bare_adapter(
         monkeypatch,
-        pooled=False,
+        pooled=pooled,
         spec=spec,
         max_num_reqs=4,
         input_batch=NS(token_ids_cpu_tensor=torch.zeros((6, 64), dtype=torch.int32)),
@@ -620,6 +627,10 @@ def test_precompile_fused_inputs_sweeps_rows_and_token_buckets(
                 prev is None,
                 kw["window"],
                 kw["spec_window"],
+                tuple(slots.shape),
+                slots is starts,
+                kw["pooled"],
+                kw["functional"],
             )
         )
         return (ids,) * 4
@@ -645,6 +656,10 @@ def test_precompile_fused_inputs_sweeps_rows_and_token_buckets(
                     not spec,
                     window,
                     spec + 1 if spec else 0,
+                    (rows + 1,) if pooled else (rows,),
+                    pooled,
+                    pooled,
+                    functional,
                 )
             )
     assert calls == want
