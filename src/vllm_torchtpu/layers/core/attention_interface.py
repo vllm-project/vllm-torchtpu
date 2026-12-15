@@ -853,6 +853,7 @@ def mla_attention(
             else "bfloat16"
         )
 
+        _, page_size_per_kv_packing, kv_packing, _ = cache.shape
         decode_key = TuningKey(
             case="batched_decode",
             max_num_tokens=max_num_tokens,
@@ -860,10 +861,11 @@ def mla_attention(
             actual_lkv_dim=qk_nope_head_dim,
             actual_r_dim=actual_r_dim,
             kv_dtype=kv_dtype_str,
+            page_size_per_kv_packing=page_size_per_kv_packing,
+            kv_packing=kv_packing,
         )
         decode_tuned = get_tuned_params(decode_key)
 
-        _, page_size_per_kv_packing, kv_packing, _ = cache.shape
         max_num_seqs = seq_lens.shape[0]
         mixed_key = TuningKey(
             case="mixed",

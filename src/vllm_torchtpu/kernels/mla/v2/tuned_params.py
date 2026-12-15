@@ -433,6 +433,28 @@ tuned_params_mapping: dict[TuningKey, TunableParams] = {
         num_queries_per_block=1,
         vmem_limit_bytes=62914560,
     ),
+    # Batched decode at 8 local q heads, qk_nope_head_dim 128, fp8 KV cache and
+    # 128-token pages on TPU v7x, tuned on Mistral-Large-3 at TP16. The same key
+    # matches any DeepSeek-V3-shaped MLA model at 8 local heads (e.g. DeepSeek-V3 at
+    # TP16). mla_attention fills the decode key's page geometry; the other page
+    # fields keep their defaults.
+    **{
+        TuningKey(
+            case="batched_decode",
+            max_num_tokens=max_num_tokens,
+            actual_num_q_heads=8,
+            actual_lkv_dim=128,
+            actual_r_dim=64,
+            page_size_per_kv_packing=32,
+            kv_packing=4,
+        ): TunableParams(
+            decode_batch_size=2,
+            num_kv_pages_per_block=24,
+            num_queries_per_block=1,
+            vmem_limit_bytes=62914560,
+        )
+        for max_num_tokens in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+    },
     # Kimi 2.6 batched_decode. (TPU v7-8)
     TuningKey(
         case="batched_decode",

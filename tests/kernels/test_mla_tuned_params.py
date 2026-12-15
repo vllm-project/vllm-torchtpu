@@ -87,6 +87,43 @@ def test_k3_tp32_fp8_8k_page256_mixed_tuned_params() -> None:
     assert tuned.vmem_limit_bytes == 52 * 1024 * 1024
 
 
+def _mla_8_heads_decode_key(max_num_tokens: int) -> TuningKey:
+    # The key mla_attention builds for 8 local heads (qk_nope_head_dim 128) over an fp8
+    # cache of 128-token pages.
+    return TuningKey(
+        case="batched_decode",
+        max_num_tokens=max_num_tokens,
+        actual_num_q_heads=8,
+        actual_lkv_dim=128,
+        actual_r_dim=64,
+        kv_dtype="float8_e4m3fn",
+        page_size_per_kv_packing=32,
+        kv_packing=4,
+    )
+
+
+@pytest.mark.parametrize("max_num_tokens", [16, 32, 8192])
+def test_mla_8_heads_batched_decode_tuned_params(max_num_tokens: int) -> None:
+    tuned = get_tuned_params(_mla_8_heads_decode_key(max_num_tokens))
+
+    assert tuned.decode_batch_size == 2
+    assert tuned.num_kv_pages_per_block == 24
+    assert tuned.num_queries_per_block == 1
+
+
+def test_mla_8_heads_batched_decode_tuned_params_require_matching_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 24 pages of 1024 tokens would not fit the VMEM limit: keep the fallback tiles.
+    monkeypatch.setattr(tuned_params, "logger", MagicMock())
+    key = replace(_mla_8_heads_decode_key(32), page_size_per_kv_packing=256)
+
+    tuned = get_tuned_params(key)
+
+    assert tuned.decode_batch_size == 4
+    assert tuned.num_kv_pages_per_block == 3
+
+
 def test_k3_mixed_tuned_params_require_matching_geometry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
