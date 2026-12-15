@@ -151,6 +151,7 @@ _CHECKPOINT = "qwen/qwen4-exp"
 def _vllm_config_for_checks(
     text_config: Qwen4ExpTextConfig,
     *,
+    architecture: str = "Qwen4ExpForCausalLM",
     model: str = _CHECKPOINT,
     model_weights: str = "",
     quantization: str | None = None,
@@ -168,7 +169,7 @@ def _vllm_config_for_checks(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            architecture="Qwen4ExpForCausalLM",
+            architecture=architecture,
             model=model,
             model_weights=model_weights,
             quantization=quantization,
@@ -353,6 +354,7 @@ _MTP_HEAD: dict[str, object] = dict(
 
 def _mtp_spec_config(
     *,
+    draft_architecture: str = "Qwen4ExpMTP",
     draft_tp: int | None = 1,
     draft_quantization: str | None = None,
     index_share: bool = False,
@@ -365,6 +367,7 @@ def _mtp_spec_config(
         num_speculative_tokens=3,
         draft_tensor_parallel_size=draft_tp,
         draft_model_config=SimpleNamespace(
+            architecture=draft_architecture,
             model=draft_model,
             model_weights=draft_model_weights,
             quantization=draft_quantization,
@@ -462,6 +465,18 @@ def test_config_accepts_the_mtp_head_of_a_streamed_checkpoint() -> None:
             "enable-hc-sp",
         ),
         ({}, {}, {"kv_transfer_config": object()}, "KV transfer"),
+        (
+            {},
+            {"draft_architecture": "Qwen4MoeForCausalLM"},
+            {"architecture": "Qwen4MoeForCausalLM"},
+            "Qwen4ExpMTP",
+        ),
+        (
+            {},
+            {"draft_architecture": "Qwen4ExpForCausalLM"},
+            {},
+            "Qwen4ExpMTP",
+        ),
     ],
     ids=[
         "two_layers",
@@ -479,6 +494,8 @@ def test_config_accepts_the_mtp_head_of_a_streamed_checkpoint() -> None:
         "dp_ep_lockstep",
         "hc_sp",
         "kv_transfer",
+        "qwen4_moe_draft_arch",
+        "non_mtp_draft_arch",
     ],
 )
 def test_config_rejects_unsupported_mtp(
@@ -1849,8 +1866,22 @@ def test_mtp_draft_matches_reference_math() -> None:
     positions = torch.arange(input_ids.numel())
     target_streams = torch.randn(input_ids.numel(), HC * HIDDEN)
 
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 2, 2], dtype=torch.int32)
+    )
+    forward_context = create_forward_context(
+        {layer.self_attn.attn.layer_name: metadata},
+        SimpleNamespace(  # pyright: ignore[reportArgumentType]
+            compilation_config=SimpleNamespace(
+                fast_moe_cold_start=False, static_forward_context={}
+            )
+        ),
+    )
     with torch.no_grad():
-        mixed, streams = draft(input_ids, positions, target_streams, spec_step_idx=2)
+        with override_forward_context(forward_context):
+            mixed, streams = draft(
+                input_ids, positions, target_streams, spec_step_idx=2
+            )
         from_embeddings = draft(
             None,
             positions,
@@ -1882,6 +1913,9 @@ def test_mtp_draft_matches_reference_math() -> None:
     for actual, expected in zip(from_embeddings, (mixed, streams), strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert layer.self_attn.calls[0]["positions"] is positions
+    assert layer.mlp.calls[0]["num_valid_tokens"].tolist() == [2]
+    assert layer.mlp.calls[1]["num_valid_tokens"] is None
+    assert draft.uses_target_aux_hidden_states is True
     # The compile-cache folder the plugin's compile_prefix patch gives it.
     assert draft.prefix == "mtp"
 
@@ -1989,6 +2023,21 @@ def test_mtp_draft_loads_only_the_mtp_subtree(
     }
     with pytest.raises(ValueError, match=r"model\.fc_hidden\.weight"):
         draft.load_weights(iter(partial_weights.items()))
+
+
+def test_mtp_parameter_storage_key_distinguishes_zero_data_ptr_tensors() -> None:
+    """Unmaterialized meta tensors have data_ptr()==0 yet distinct storages."""
+    first = nn.Parameter(torch.empty((4, 4), device="meta"))
+    second = nn.Parameter(torch.empty((4, 4), device="meta"))
+    alias = nn.Parameter(first.data)
+    assert first.untyped_storage().data_ptr() == 0
+    assert second.untyped_storage().data_ptr() == 0
+    assert qwen4_mtp._parameter_storage_key(first) == qwen4_mtp._parameter_storage_key(
+        alias
+    )
+    assert qwen4_mtp._parameter_storage_key(first) != qwen4_mtp._parameter_storage_key(
+        second
+    )
 
 
 # The mtp. entries of the released Qwen3.8-Flash-Next quantization ignore list.

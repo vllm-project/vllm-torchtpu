@@ -13,17 +13,8 @@
 # limitations under the License.
 """Qwen4Exp MTP (Multi-Token Predictor) draft model for TPU.
 
-Follows upstream vllm/models/qwen4_exp/nvidia/mtp.py: one more QSA decoder
-layer that starts from the target's ``hc_count`` residual streams. The token
-embedding (``fc_embedding``) is added to every stream of the projected
-residual (``fc_hidden``), the layer runs without PLE, and the forward returns
-``(mixed [T, H], streams [T, hc_count * H])``: the mixed state feeds the LM
-head and the streams feed the next draft step.
-
-Unlike upstream, the draft takes its embeddings and LM head from the target,
-keeps the checkpoint's ``mtp.layers.0`` prefix so the checkpoint's
-quantization ignore list applies to it as written, and builds one MTP layer
-(TPUQwen4ExpConfig rejects checkpoints that declare another head shape).
+Runs one QSA decoder layer from the target's residual streams and returns
+``(mixed, streams)`` while sharing target embeddings and LM head.
 """
 
 from __future__ import annotations
@@ -47,10 +38,10 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.models.qwen4_exp.common.hyperconnection import GatedResidual
 
-from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
 from vllm_torchtpu.models.qwen4_exp.model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpForCausalLM,
+    drop_unused_indexer_mapper,
     hc_config,
 )
 
@@ -78,12 +69,14 @@ def _mtp_parameter_name(name: str) -> str | None:
 
 def _parameter_storage_key(
     param: torch.Tensor,
-) -> tuple[int, int, tuple[int, ...], torch.dtype]:
+) -> tuple[int, int, tuple[int, ...], tuple[int, ...], torch.dtype]:
     """Identifies a parameter's underlying tensor storage for alias dedup."""
     return (
-        param.untyped_storage().data_ptr(),
+        # _cdata stays unique even when data_ptr() is 0 for unmaterialized TPU tensors.
+        param.untyped_storage()._cdata,  # noqa: SLF001
         int(param.storage_offset()),
         tuple(param.shape),
+        tuple(param.stride()),
         param.dtype,
     )
 
@@ -167,12 +160,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         )
         # As upstream's hc_combine without an injection: add in fp32, then
         # cast back to the activation dtype.
-        streams = (
-            (streams.float() + embedding.float().unsqueeze(-2))
-            .to(streams.dtype)
-            .flatten(-2)
+        streams_fp32 = streams.float() + embedding.float().unsqueeze(-2)
+        streams = streams_fp32.to(streams.dtype).flatten(-2)
+        layer = cast("Qwen4ExpDecoderLayer", self.layers[0])
+        num_valid_tokens = layer.self_attn.num_valid_tokens()
+        streams = layer(
+            positions,
+            streams,
+            input_ids=None,
+            num_valid_tokens=num_valid_tokens,
         )
-        streams = self.layers[0](positions, streams, input_ids=None)
         mixed, _ = self.hyper_connection_mixer.mix(streams)
         return mixed, streams
 
@@ -188,20 +185,18 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 class Qwen4ExpMTP(nn.Module):
     """Qwen4Exp MTP draft model for TPU.
 
-    Has no class-level ``hf_to_vllm_mapper`` on purpose. The target and the
-    draft are loaded with one quantization config, and vLLM applies the
-    renames of a model class's mapper to that config's ignore list. A
-    ``mtp.`` to ``model.`` rename there would stop the list from matching the
-    draft's ``mtp.`` prefixed layers, and its BF16 projections would load as
-    FP8.
+    Omits a class-level ``hf_to_vllm_mapper`` so the shared quantization ignore
+    list keeps matching the draft's ``mtp.``-prefixed layers.
     """
 
     packed_modules_mapping: ClassVar[dict[str, list[str]]] = (
         Qwen4ExpForCausalLM.packed_modules_mapping
     )
-    # Eagle3Proposer shares the target's modules with the draft.
+    # Eagle3Proposer shares the target's modules with the draft and feeds it
+    # the target's single aux hidden state (pre-final-mixer residual streams).
     has_own_embed_tokens: ClassVar[bool] = False
     has_own_lm_head: ClassVar[bool] = False
+    uses_target_aux_hidden_states: ClassVar[bool] = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -258,20 +253,16 @@ class Qwen4ExpMTP(nn.Module):
         return _mtp_parameter_name(name) is None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        ignored: dict[str, str | None] = {
-            # Some checkpoints store block_inject_weight even with use_combine=False.
-            "hyper_connection_mixer.block_inject_weight": None,
-        }
-        has_indexer = any(
-            isinstance(module, Qwen4ExpAttention) and module.indexer is not None
-            for module in self.model.layers[0].modules()
-        )
-        if not has_indexer:
-            # Within dense_max_model_len QSA is dense attention (see
-            # Qwen4ExpAttention) and needs no indexer.
-            ignored[".self_attn.indexer."] = None
-        mapper = Qwen3_5Model.hf_to_vllm_mapper | WeightsMapper(
-            orig_to_new_substr=ignored
+        mapper = (
+            Qwen3_5Model.hf_to_vllm_mapper
+            | WeightsMapper(
+                orig_to_new_substr={
+                    # Some checkpoints store block_inject_weight even with
+                    # use_combine=False.
+                    "hyper_connection_mixer.block_inject_weight": None,
+                }
+            )
+            | drop_unused_indexer_mapper(self.model.layers[0])
         )
         loaded = AutoWeightsLoader(self).load_weights(
             (

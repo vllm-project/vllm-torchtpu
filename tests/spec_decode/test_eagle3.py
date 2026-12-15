@@ -859,15 +859,21 @@ def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(monkeypatch
 
 
 @pytest.mark.parametrize(
-    ("method", "num_aux"),
-    [("mtp", 0), ("mtp", 1), ("mtp", 2), ("mtp", 3), ("draft_model", 1)],
+    ("method", "uses_target_aux", "num_aux"),
+    [
+        ("mtp", True, 0),
+        ("mtp", True, 1),
+        ("mtp", True, 2),
+        ("mtp", False, 0),
+        ("mtp", False, 1),
+        ("draft_model", True, 1),
+    ],
 )
 def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(
-    method, num_aux
+    method, uses_target_aux, num_aux
 ):
-    """An MTP target returns no aux hidden state, or the one tensor its draft
-    starts from in place of the final hidden state. Under another method the
-    draft keeps the final hidden state."""
+    """An MTP draft declaring uses_target_aux_hidden_states requires exactly one
+    aux hidden state; other drafts keep the final hidden state."""
     device = torch.device("cpu")
     proposer = make_proposer(draft_tp=1, method=method)
     proposer.speculative_config.num_speculative_tokens = 1
@@ -896,7 +902,8 @@ def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(
     )
     proposer.draft_chunks = [chunk]
     proposer.draft_model = SimpleNamespace(
-        model=SimpleNamespace(use_aux_hidden_state=False)
+        model=SimpleNamespace(use_aux_hidden_state=False),
+        uses_target_aux_hidden_states=uses_target_aux,
     )
     proposer._prepare_draft_inputs = lambda *_args, **_kwargs: (
         torch.zeros(3, dtype=torch.int32, device=device),
@@ -926,13 +933,16 @@ def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(
             scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
         )
 
-    if num_aux > 1:
-        with pytest.raises(ValueError, match="MTP expects at most 1 aux hidden state"):
+    if method == "mtp" and uses_target_aux and num_aux != 1:
+        with pytest.raises(
+            ValueError,
+            match="uses_target_aux_hidden_states expects exactly 1 aux hidden state",
+        ):
             propose()
         return
     propose()
     assert len(draft_inputs) == 1
-    starts_from_aux = method == "mtp" and num_aux == 1
+    starts_from_aux = method == "mtp" and uses_target_aux
     assert draft_inputs[0] is (aux[0] if starts_from_aux else final_hidden)
 
 

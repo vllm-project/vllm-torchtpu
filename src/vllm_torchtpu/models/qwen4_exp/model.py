@@ -96,6 +96,16 @@ def hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
     )
 
 
+def drop_unused_indexer_mapper(module: nn.Module) -> WeightsMapper:
+    """Skips QSA indexer weights when no Qwen4ExpAttention builds an indexer."""
+    if any(
+        isinstance(sub, Qwen4ExpAttention) and sub.indexer is not None
+        for sub in module.modules()
+    ):
+        return WeightsMapper()
+    return WeightsMapper(orig_to_new_substr={".self_attn.indexer.": None})
+
+
 class Qwen4ExpDecoderLayer(nn.Module):
     """Attention and MoE sublayers, each wrapped by a gated hyper-connection.
 
@@ -114,9 +124,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
-        layer_index: int | None = None
+        layer_index = extract_layer_index(prefix)
         if layer_type is None:
-            layer_index = extract_layer_index(prefix)
             layer_types = config.layer_types
             assert layer_types is not None
             layer_type = layer_types[layer_index]
@@ -157,9 +166,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # its rank among them. Its state shares this layer's GDN state spec
         # (config.py admits PLE only on GDN layers).
         ple_layer_ids = config.ple_layer_ids or []
-        if enable_ple and ple_layer_ids and layer_index is None:
-            layer_index = extract_layer_index(prefix)
-        if enable_ple and layer_index is not None and layer_index + 1 in ple_layer_ids:
+        if enable_ple and layer_index + 1 in ple_layer_ids:
             self.ple: Qwen4ExpPLELayer | None = Qwen4ExpPLELayer(
                 config,
                 sorted(set(ple_layer_ids)).index(layer_index + 1),
@@ -452,21 +459,11 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        mapper = self.hf_to_vllm_mapper
-        modules = list(self.modules())
-        if not any(isinstance(module, Qwen4ExpPLELayer) for module in modules):
+        mapper = self.hf_to_vllm_mapper | drop_unused_indexer_mapper(self)
+        if not any(isinstance(module, Qwen4ExpPLELayer) for module in self.modules()):
             # The checkpoint keeps its PLE weights when ple_layer_ids is
             # overridden to [].
             mapper = mapper | WeightsMapper(orig_to_new_substr={".ple.": None})
-        if not any(
-            isinstance(module, Qwen4ExpAttention) and module.indexer is not None
-            for module in modules
-        ):
-            # Within dense_max_model_len QSA is dense attention (see
-            # Qwen4ExpAttention) and needs no indexer.
-            mapper = mapper | WeightsMapper(
-                orig_to_new_substr={".self_attn.indexer.": None}
-            )
         loaded = AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
         for module in self.modules():
             if isinstance(module, Qwen4ExpPLETable):

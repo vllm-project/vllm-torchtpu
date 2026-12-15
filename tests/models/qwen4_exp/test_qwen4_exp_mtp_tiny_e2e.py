@@ -11,24 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""End-to-end check that MTP leaves a tiny Qwen4Exp's output unchanged.
+"""TPU E2E check that K=3 MTP preserves tiny Qwen4Exp greedy outputs.
 
-The checkpoint is the tiny model of test_qwen4_exp_tiny_e2e.py plus an MTP
-head: a copy of the target's QSA layer and final mixer, with zero
-``fc_embedding`` and a least-squares ``fc_hidden`` that maps the target's
-residual streams to the next token's embedding for most of the vocabulary
-(and to a wrong successor for a fixed fraction so every acceptance count
-0..K occurs). Because ``fc_embedding`` is zero, the draft depends strictly on
-the target-to-draft residual streams handoff.
-
-The model is served without MTP once, then with K=3 drafts:
-
-- TP=1, async scheduling and the fused draft loop. Greedy tokens are the
-  same, and so are the logprobs of the prompts that stay inside one cache
-  block. Every acceptance count 0..K occurs, so every GDN and PLE checkpoint
-  slot is read back. A prefix-cache hit reproduces the miss.
-- TP=2. Greedy tokens are the same, the draft is accepted in part, and a
-  prefix-cache hit reproduces the miss.
+Zeroes ``mtp.fc_embedding`` and fits ``mtp.fc_hidden`` by least squares so
+draft acceptance depends strictly on the target-to-draft residual handoff.
 """
 
 from __future__ import annotations
@@ -48,8 +34,10 @@ from tests.models.qwen4_exp.test_qwen4_exp_tiny_e2e import (
     PROMPT_LENGTHS,
     _tiny_config,
 )
+from tests.tpu_release import wait_for_tpu_release
 from transformers import Qwen4ExpForCausalLM
 from vllm import LLM, SamplingParams
+from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
 
 if TYPE_CHECKING:
@@ -63,16 +51,9 @@ NUM_SPEC = 3
 # Fraction of vocabulary tokens fitted to a wrong successor in mtp.fc_hidden
 # so partial acceptance spans every count 0..K.
 DRAFT_MISS_FRACTION = 0.20
-# The prompts that stay inside one cache block with their continuation.
-# Serving with MTP raises the cache block size and takes 1 + K tokens per
-# running request out of each step's token budget, so a longer prompt is
-# prefilled in different chunks. The model's logprobs depend on where those
-# chunks end, with or without MTP: without MTP, moving the 1000-token
-# prompt's chunk ends to the ones MTP gives changed its logprobs by up to
-# 0.08.
+# Prompts fitting in one cache block with their continuation keep identical
+# prefill chunking with and without MTP, so their logprobs stay comparable.
 SAME_LOGPROB_PROMPTS = 3
-# On TPU the two runs agreed exactly on these prompts, and a PLE checkpoint
-# read from the wrong slot moved their logprobs by 0.1 or more.
 LOGPROB_ATOL = 1e-3
 
 
@@ -220,6 +201,8 @@ def _serve(
         try:
             if llm is not None:
                 llm.llm_engine.engine_core.shutdown()
+                cleanup_dist_env_and_memory()
+                wait_for_tpu_release()
         finally:
             for key, value in saved_env.items():
                 if value is None:

@@ -270,6 +270,11 @@ def _verify_mtp_runtime(
             f"got {draft_tp}."
         )
     draft_config = spec_config.draft_model_config
+    if draft_config.architecture != "Qwen4ExpMTP":
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU requires draft architecture 'Qwen4ExpMTP', "
+            f"got {draft_config.architecture!r}."
+        )
     # mtp.py builds the head from the target's model config, so its weights
     # must come from the target's checkpoint. model_weights names that
     # checkpoint when vLLM streams it and keeps a local copy of the config
@@ -379,9 +384,8 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         has_ple = bool(text_config.ple_layer_ids)
         spec_config = vllm_config.speculative_config
         # The MTP head is one more QSA layer (see _verify_mtp_head_shape).
-        # TODO: Adding the draft QSA specs shifts hybrid KV planning from 24
-        # to 37 raw tensors on the released checkpoint (~35% fewer KV tokens
-        # at K=3); revisit planner weighting in a follow-up.
+        # TODO(#4187): Adding the draft QSA specs triggers vLLM's hybrid KV
+        # group-size padding; recover the capacity with cost-based grouping.
         has_sparse_qsa = (
             text_config.indexer_budget is not None
             and model_config.max_model_len > text_config.indexer_budget
