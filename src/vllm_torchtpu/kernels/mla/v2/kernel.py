@@ -305,10 +305,10 @@ def static_validate_inputs(
 def _mla_ragged_paged_attention_kernel(
     # Prefetch
     kv_lens_ref,  # [max_num_seqs]
-    page_indices_ref,  # [max_num_seqs * pages_per_seq]
     cu_q_lens_ref,  # [max_num_seqs + 1]
     distribution_ref,  # [3], see mla_ragged_paged_attention
     # Input
+    page_indices_hbm_ref,  # [max_num_seqs * pages_per_seq]
     ql_nope_hbm_ref,  # [max_num_tokens, num_q_heads, lkv_dim]
     q_pe_hbm_ref,  # [max_num_tokens, num_q_heads, r_dim]
     # [max_num_tokens_per_kv_packing, kv_packing, lkv_dim]
@@ -356,6 +356,10 @@ def _mla_ragged_paged_attention_kernel(
     # [batch_size, 6] (bkv_sem_0_seq_idx, bkv_sem_1_seq_idx, bkv_sem_0_offset,
     #     bkv_sem_1_offset, bkv_sem_0_sz, bkv_sem_1_sz) * batch_size
     bkv_update_ids_ref,
+    # [2 * batch_size * pages_per_seq]: the page table rows of this grid step's and
+    # the next one's sequences, one half each, alternating.
+    page_table_ref,
+    page_table_sems,  # [2]
     *,
     seq_range: tuple[tuple[int | None, int], tuple[int | None, int]],
     static_q_len: int | None,
@@ -421,7 +425,7 @@ def _mla_ragged_paged_attention_kernel(
         bkpe_x2_ref = bkv_x2_ref.at[:, :, :, :, pl.ds(nope_dim, pe_dim)]
 
     max_num_seqs = kv_lens_ref.shape[0]
-    num_page_indices = page_indices_ref.shape[0]
+    num_page_indices = page_indices_hbm_ref.shape[0]
 
     assert num_page_indices % max_num_seqs == 0
     pages_per_seq = num_page_indices // max_num_seqs
@@ -442,6 +446,28 @@ def _mla_ragged_paged_attention_kernel(
     end_seq_idx = seq_bound(*seq_range[1])
     batch_start_seq_idx = start_seq_idx + pl.program_id(0) * batch_size
     batch_end_seq_idx = batch_start_seq_idx + batch_size - 1
+
+    # The page table is copied to SMEM a grid step's rows at a time (not prefetched
+    # whole before the grid), so a launch costs SMEM traffic for the sequences it
+    # runs only: none for an empty one.
+    def page_table_slot(seq_idx):
+        return lax.rem((seq_idx - start_seq_idx) // batch_size, 2)
+
+    def page_table_offset(seq_idx):
+        """Offset in page_table_ref of seq_idx's row."""
+        row = page_table_slot(seq_idx) * batch_size + lax.rem(
+            seq_idx - start_seq_idx, batch_size
+        )
+        return row * pages_per_seq
+
+    def page_table_copy(step_start_seq_idx):
+        slot = page_table_slot(step_start_seq_idx)
+        rows = batch_size * pages_per_seq
+        return pltpu.make_async_copy(
+            page_indices_hbm_ref.at[pl.ds(step_start_seq_idx * pages_per_seq, rows)],
+            page_table_ref.at[pl.ds(slot * rows, rows)],
+            page_table_sems.at[slot],
+        )
 
     def debug_print(msg, *args):
         if debug_mode:
@@ -793,7 +819,8 @@ def _mla_ragged_paged_attention_kernel(
             bkv_sz_frm_new = jnp.minimum(bkv_sz - bkv_sz_frm_cache, kv_left_frm_new)
             new_kv_start_idx = bkv_sz_frm_cache_aligned + 128
 
-            page_indices_offset = seq_idx * pages_per_seq + kv_p_start
+            page_indices_offset = page_table_offset(seq_idx) + kv_p_start
+            last_page_index = page_table_offset(seq_idx) + pages_per_seq - 1
 
             new_kv_len_start = q_end - kv_left_frm_new
             new_kv_len_end = new_kv_len_start + bkv_sz_frm_new
@@ -839,12 +866,10 @@ def _mla_ragged_paged_attention_kernel(
                     copy_len = align_to(copy_len, 128)
                     # If the page index is out of bound, we set page_idx to the last
                     # page. And there will be no copy since sz will be 0.
-                    page_idx = jnp.minimum(
-                        page_indices_offset + i, num_page_indices - 1
-                    )
+                    page_idx = jnp.minimum(page_indices_offset + i, last_page_index)
                     _async_copy(
                         cache_kv_hbm_ref.at[
-                            page_indices_ref[page_idx],
+                            page_table_ref[page_idx],
                             :nope_dim,
                             pl.ds(0, copy_len),
                         ],
@@ -854,7 +879,7 @@ def _mla_ragged_paged_attention_kernel(
                     )
                     _async_copy(
                         cache_kv_hbm_ref.at[
-                            page_indices_ref[page_idx],
+                            page_table_ref[page_idx],
                             nope_dim:,
                             pl.ds(0, copy_len),
                         ],
@@ -864,13 +889,13 @@ def _mla_ragged_paged_attention_kernel(
                     )
                     debug_print(
                         "[RPA debug] loop_body bkv_p={}, i={}, page_size_per_lane={},"
-                        " copy_len={}, page_idx={}, page_indices_ref[page_idx]={}",
+                        " copy_len={}, page_idx={}, page_table_ref[page_idx]={}",
                         bkv_p,
                         i,
                         page_size_per_lane,
                         copy_len,
                         page_idx,
-                        page_indices_ref[page_idx],
+                        page_table_ref[page_idx],
                     )
 
                 # Fetch new KVs by appending to the existing vmem buffers.
@@ -1009,7 +1034,8 @@ def _mla_ragged_paged_attention_kernel(
                 bkv_sz_frm_cache, kv_packing
             )
             bkv_sz_frm_new_per_kv_packing = unsigned_cdiv(bkv_sz_frm_new, kv_packing)
-            page_indices_offset = seq_idx * pages_per_seq + kv_p_start
+            page_indices_offset = page_table_offset(seq_idx) + kv_p_start
+            last_page_index = page_table_offset(seq_idx) + pages_per_seq - 1
 
             new_kv_len_start = q_end - kv_left_frm_new
             new_kv_len_start_per_kv_packing = unsigned_floor_div(
@@ -1063,13 +1089,11 @@ def _mla_ragged_paged_attention_kernel(
                     )
                     # If the page index is out of bound, we set page_idx to the last
                     # page. And there will be no copy since sz will be 0.
-                    page_idx = jnp.minimum(
-                        page_indices_offset + i, num_page_indices - 1
-                    )
+                    page_idx = jnp.minimum(page_indices_offset + i, last_page_index)
                     _async_copy(
                         reshaped_cache_hbm_ref.at[
                             pl.ds(
-                                page_indices_ref[page_idx] * page_size_per_kv_packing,
+                                page_table_ref[page_idx] * page_size_per_kv_packing,
                                 sz_per_kv_packing,
                             ),
                         ],
@@ -1085,13 +1109,13 @@ def _mla_ragged_paged_attention_kernel(
                     debug_print(
                         "[RPA debug] loop_body bkv_p={}, i={},"
                         " page_size_per_kv_packing={}, sz_per_kv_packing={},"
-                        " page_idx={}, page_indices_ref[page_idx]={}",
+                        " page_idx={}, page_table_ref[page_idx]={}",
                         bkv_p,
                         i,
                         page_size_per_kv_packing,
                         sz_per_kv_packing,
                         page_idx,
-                        page_indices_ref[page_idx],
+                        page_table_ref[page_idx],
                     )
 
                 # Fetch new KVs by appending to the existing vmem buffers.
@@ -1395,14 +1419,14 @@ def _mla_ragged_paged_attention_kernel(
             page_size_per_lane = unsigned_floor_div(page_size, 128)
             start_word_in_vmem = unsigned_floor_div(unsigned_mod(offset, bkv_sz), 128)
             words_to_transfer = update_lane_iters
-            page_indices_offset = seq_idx * pages_per_seq + kv_p_start
+            page_indices_offset = page_table_offset(seq_idx) + kv_p_start
 
             def loop_body(i, states):
                 curr_word_in_page, words_to_transfer, curr_word_in_vmem = states
                 sz_words = jnp.minimum(
                     page_size_per_lane - curr_word_in_page, words_to_transfer
                 )
-                page_idx = page_indices_ref[page_indices_offset + i]
+                page_idx = page_table_ref[page_indices_offset + i]
                 debug_print(
                     "[RPA debug] loop_idx={}, curr_word_in_page={}, "
                     "words_to_transfer={}, curr_word_in_vmem={}, "
@@ -1513,14 +1537,14 @@ def _mla_ragged_paged_attention_kernel(
                 unsigned_mod(offset, bkv_sz), kv_packing
             )
             words_to_transfer = update_kv_packing_iters
-            page_indices_offset = seq_idx * pages_per_seq + kv_p_start
+            page_indices_offset = page_table_offset(seq_idx) + kv_p_start
 
             def loop_body(i, states):
                 curr_word_in_page, words_to_transfer, curr_word_in_vmem = states
                 sz_words = jnp.minimum(
                     page_size_per_kv_packing - curr_word_in_page, words_to_transfer
                 )
-                page_idx = page_indices_ref[page_indices_offset + i]
+                page_idx = page_table_ref[page_indices_offset + i]
 
                 _async_copy(
                     # bkvc_vmem_ref shape:
@@ -1889,6 +1913,10 @@ def _mla_ragged_paged_attention_kernel(
                 # Prefetch next bkv
                 @pl.when(next_seq_idx < end_seq_idx)
                 def prefetch_next_bkv():
+                    @pl.when(next_seq_idx != batch_start_seq_idx)
+                    def wait_next_page_table():
+                        page_table_copy(next_seq_idx).wait()
+
                     sem_ids_ref[1] = next_bkv_sem_idx
                     start_fetch_bkv(next_seq_idx, next_bkv_idx, next_bkv_sem_idx)
 
@@ -2124,6 +2152,8 @@ def _mla_ragged_paged_attention_kernel(
     @pl.when(batch_start_seq_idx == start_seq_idx)
     def prologue():
         start_fetch_bq(start_seq_idx, 0, 0)
+        page_table_copy(start_seq_idx).start()
+        page_table_copy(start_seq_idx).wait()
 
         if not transpose_kv_cache:
             # Initialize bkvc_x2_ref and bkpe_x2_ref to zeros to avoid NaN issues from
@@ -2145,6 +2175,10 @@ def _mla_ragged_paged_attention_kernel(
             start_fetch_bkv(start_seq_idx, 0, 0)
             bkvc_x2_ref[1] = bkvc_zeros
             bkpe_x2_ref[1] = bkpe_zeros
+
+    @pl.when(batch_start_seq_idx + batch_size < end_seq_idx)
+    def fetch_next_page_table():
+        page_table_copy(batch_start_seq_idx + batch_size).start()
 
     process()
 
@@ -2573,6 +2607,7 @@ def mla_ragged_paged_attention(
         grid = ((seq_bound(*seq_range[1]) - seq_bound(*seq_range[0])) // batch_size,)
 
         in_specs = [
+            pl.BlockSpec(memory_space=pltpu.HBM),  # page_indices
             pl.BlockSpec(memory_space=pltpu.HBM),  # ql_nope
             pl.BlockSpec(memory_space=pltpu.HBM),  # q_pe
             pl.BlockSpec(memory_space=pltpu.HBM),  # new_kv_c
@@ -2659,9 +2694,13 @@ def mla_ragged_paged_attention(
             pltpu.SMEM((3,), jnp.int32),
             pltpu.SMEM((4,), jnp.int32),
             pltpu.SMEM((batch_size, 6), jnp.int32),
+            pltpu.SMEM(
+                (2 * batch_size * (num_page_indices // max_num_seqs),), jnp.int32
+            ),
+            pltpu.SemaphoreType.DMA((2,)),
         ]
 
-        scalar_prefetches = (kv_lens, page_indices, cu_q_lens, distribution)
+        scalar_prefetches = (kv_lens, cu_q_lens, distribution)
 
         scope_name = (
             f"MLA-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}-p_{page_size}-bsz_{batch_size}"
@@ -2721,7 +2760,14 @@ def mla_ragged_paged_attention(
             )
         )
         o, updated_cache_kv, lse = kernel(
-            *scalar_prefetches, ql_nope, q_pe, new_kv_c, new_k_pe, cache_kv, lse
+            *scalar_prefetches,
+            page_indices,
+            ql_nope,
+            q_pe,
+            new_kv_c,
+            new_k_pe,
+            cache_kv,
+            lse,
         )
         return o, updated_cache_kv, lse
 
