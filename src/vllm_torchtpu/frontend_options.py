@@ -24,8 +24,9 @@ key (``HASH_IGNORED_ADDITIONAL_CONFIG_KEYS``).
 Each patch has an installer registered in ``patch_registry.PATCHES`` for the
 ``platform_activation`` stage, which ``check_and_update_config`` applies with
 the engine config in every process that builds it, including each API server.
-The detokenizer patch only applies in the API server processes; the
-tokenization cache is only reached through vLLM's renderer.
+Both patch vLLM classes that only a process serving requests uses (its
+renderer and its incremental detokenizer), so another process that builds the
+engine config installs them without ever reaching them.
 """
 
 from collections.abc import Callable
