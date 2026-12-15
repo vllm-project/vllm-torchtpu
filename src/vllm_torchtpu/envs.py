@@ -212,6 +212,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_DECODE_K21: str = ""
     TPU_MINIMAX_M3_INDEXER_K20: str = ""
+    TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE: str = ""
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
     TPU_MOE_EXPERT_PERMUTATION: str = ""
@@ -2067,6 +2068,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ahead group start its page copies unpredicated. Use "ds+fb" ("fb"
     # alone multiplies the bodies and measured ~5x slower). Empty = off.
     "TPU_MINIMAX_M3_INDEXER_K20": env_str("TPU_MINIMAX_M3_INDEXER_K20", ""),
+    # kernels/msa_dcp.py, kernels/msa_dcp_heads.py `_own_selection`: MSA DCP
+    # indexer glue levers, "+"-separated, all bitwise. "peel": the large
+    # class's picks run their first column chunk outside the scan loop
+    # (`_candidates_kernel_t`, whole-chunk scans only). "rowmax":
+    # `local_candidates`' per-row-block last position reduces per 128-row
+    # group first (XLA laid wide-block reduces out badly). "lanes": the
+    # head-parallel candidate all-to-all and merge of plain lists (not
+    # candidate words) run with the candidates token-minor
+    # (`msa_dcp.merge_candidates_lanes`; steps whose token share is a
+    # multiple of 128). "f32fold": accepted, no effect (the prefill picks
+    # fold the index heads by a reshape). Empty = off.
+    "TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE": env_str(
+        "TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE", ""
+    ),
     # TPU_MOE_SKIP_PADDED_TOKENS drops padded rows from the grouped matmul only
     # in batches of at least this many routes (T * top_k); smaller batches run
     # them as with the skip off (bitwise for real rows). 0 = every size.

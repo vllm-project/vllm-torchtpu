@@ -44,6 +44,7 @@ queries of the group's heads along with the query heads.
 import contextlib
 import dataclasses
 import functools
+import math
 from typing import NamedTuple
 
 import jax
@@ -261,6 +262,7 @@ def _candidates_kernel_t(
     pretransposed,
     step=None,
     stream=False,
+    peel=False,
 ):
     """`_candidates_kernel` with the row block transposed in VMEM: columns
     on sublanes, rows on lanes (``pos_ref [1, rows]``, outputs ``[topk,
@@ -289,9 +291,15 @@ def _candidates_kernel_t(
 
     The masked scores go to `s_ref` while the first pick folds them; every
     later pick reads them back, drops the previous pick and folds again:
-    one pass per pick."""
+    one pass per pick.
+
+    `peel` (whole-chunk scans only, TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE
+    "peel"): the first chunk (every row block has one) runs outside the
+    loop, so a one-chunk row block runs no loop."""
     rank = rank_ref[0]
     step = chunk if step is None else step
+    if peel and step != chunk:
+        raise ValueError("peel needs whole-chunk scans")
     width = widths_ref[pl.program_id(0)]
     num_chunks = width // chunk
     num_steps = width % chunk // step
@@ -335,8 +343,11 @@ def _candidates_kernel_t(
 
     def scan(body, acc):
         # Whole chunks, then the tail in steps: columns in increasing order.
+        first = 0
+        if peel:
+            acc, first = body(0, chunk, acc), 1
         acc = jax.lax.fori_loop(
-            0,
+            first,
             num_chunks,
             lambda j, a: body(pl.multiple_of(j * chunk, chunk), chunk, a),
             acc,
@@ -844,6 +855,7 @@ class KeysTo(NamedTuple):
         "transposed_out",
         "score_bits",
         "keys_out",
+        "peel",
         "interpret",
     ),
 )
@@ -864,6 +876,7 @@ def local_candidates(
     score_bits: int | None = None,
     keys_out: bool = False,
     exchange: KeysExchange | None = None,
+    peel: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
@@ -886,6 +899,9 @@ def local_candidates(
     the picks have passed its rows (the transfer runs under the remaining
     picks instead of after them); None where the picks do not come out as
     keys or the picks' keys do not fit VMEM beside the streamed columns.
+    `peel` (pretransposed whole-chunk scans of `_candidates_kernel_t`;
+    TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE "peel"): the first chunk outside
+    the scan loop.
 
     ``scores [T, 1, P]`` are this rank's block scores (column ``c`` is global
     block ``c * dcp + rank``), or ``[P, T]`` transposed (the large tiles'
@@ -961,7 +977,17 @@ def local_candidates(
         if num_tokens > _MIN_CANDIDATE_TOKENS or (
             num_cols > _K21_CW_MIN_COLS and "cw" in msa_indexer.decode_k21()
         ):
-            last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
+            if prefill_glue("rowmax"):
+                # TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE "rowmax": per 128-row
+                # group first, XLA lays a wide-block reduce out badly (46 vs
+                # 16 us at 67584 rows, anvil bench). Same maxima.
+                group = math.gcd(block_rows, _TRANSPOSED_ROWS)
+                last_pos = jnp.max(
+                    jnp.max(p.reshape(-1, group), axis=1).reshape(num_blocks, -1),
+                    axis=1,
+                )
+            else:
+                last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
             needed = -(-(last_pos // block_size + 1) // dcp)
             row_widths = jnp.minimum(-(-needed // step) * step, num_cols)
         else:
@@ -1032,6 +1058,7 @@ def local_candidates(
                 pretransposed=pretransposed,
                 step=step,
                 stream=stream,
+                **({"peel": True} if peel and pretransposed and step == chunk else {}),
                 **params,
             )
             operands = (rank_array(rank), row_widths, s, p.T)
@@ -3126,6 +3153,61 @@ def merge_head_candidates(
     return out[:num_tokens].reshape(num_tokens, num_heads, topk)
 
 
+def _merge_kernel_lanes(c_ref, o_ref, *, topk: int):
+    """`_merge_kernel_t` of one head's candidates already token-minor:
+    ``c_ref [dcp, 2 * topk, Bt]``, ``o_ref [topk, Bt]``."""
+    dcp = c_ref.shape[0]
+    s = jnp.concatenate([c_ref[r, :topk] for r in range(dcp)], axis=0)
+    b = jnp.concatenate([c_ref[r, topk:] for r in range(dcp)], axis=0).astype(jnp.int32)
+    o_ref[...] = merge_lists_t(s, b, topk)
+
+
+def merge_candidates_lanes(
+    candidates: jax.Array, topk: int, interpret: bool = False
+) -> jax.Array:
+    """`merge_head_candidates` of one head per rank with the candidates
+    token-minor, ``[dcp, 2 * topk, T]`` (T a multiple of
+    `_TRANSPOSED_ROWS`) -> selection ``[topk, T]``
+    (TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE "lanes"): the transposed merge
+    without its in-kernel transposes, and an all-to-all operand that is lane
+    dense (``[.., T, 2 * topk]`` rows fill a quarter of each tile). Anvil
+    bench on [8, 4096, 32]: 28.1 -> 15.3 us."""
+    dcp, width, num_tokens = candidates.shape
+    block_t = next(
+        b for b in (_MERGE_BLOCK_TOKENS, _TRANSPOSED_ROWS) if num_tokens % b == 0
+    )
+    return pl.pallas_call(
+        functools.partial(_merge_kernel_lanes, topk=topk),
+        grid=(num_tokens // block_t,),
+        in_specs=[pl.BlockSpec((dcp, width, block_t), lambda i: (0, 0, i))],
+        out_specs=pl.BlockSpec((topk, block_t), lambda i: (0, i)),
+        out_shape=jax.ShapeDtypeStruct((topk, num_tokens), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_merge_lanes",
+    )(candidates)
+
+
+# TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE levers. "f32fold" folded the index
+# heads of the first-version prefill picks by an f32 row gather; the prefill
+# picks here fold them by a reshape (`_class_candidates`), so it is accepted
+# and changes nothing.
+_PREFILL_GLUE_LEVERS = ("f32fold", "peel", "rowmax", "lanes")
+
+
+def prefill_glue(lever: str) -> bool:
+    """TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE holds `lever` (read at trace
+    time; "+" or ","-separated)."""
+    spec = envs.TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE
+    items = [x.strip() for x in spec.replace(",", "+").split("+") if x.strip()]
+    for item in items:
+        if item not in _PREFILL_GLUE_LEVERS:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE: unknown item {item!r} in {spec!r}"
+            )
+    return lever in items
+
+
 def _class_picks(
     scored: msa_indexer.ClassScores,
     block_q: int,
@@ -3137,10 +3219,12 @@ def _class_picks(
     seq_lens: jax.Array,
     rows: jax.Array,
     seq_of_token: jax.Array,
+    peel: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """One tile class's packed picks ``[tiles * block_q, 2 * topk]``, picked
     in the layout it scored in, and each head's and token's row of them
-    ``[G, T]`` (``rows``: `msa.fold_index_heads`' folded rows)."""
+    ``[G, T]`` (``rows``: `msa.fold_index_heads`' folded rows). `peel`:
+    `local_candidates`' first-chunk peel."""
     lookup = msa_indexer.lookup
     # A column's query row sits at offset o of its request's folded rows,
     # token o mod q_len of it: position = len - q_len + o mod q_len.
@@ -3156,6 +3240,7 @@ def _class_picks(
         scored.scores if transposed else scored.scores[:, None, :],
         col_pos,
         live_rows=scored.num_tiles * block_q,
+        **({"peel": True} if peel else {}),
     )
     picks = pack_candidates(s, b)
     # Each head's and token's column in this class (`_class_scores`).
@@ -3314,7 +3399,10 @@ def _class_candidates(
             split, run, bits, keys_to.collective_id,
         )  # fmt: skip
 
-    def class_picks(scored, block_q, transposed, group, in_hbm, tail_rows=0, unpacked=False):
+    def class_picks(
+        scored, block_q, transposed, group, in_hbm, tail_rows=0, unpacked=False,
+        peel=False,
+    ):  # fmt: skip
         """A class's packed picks ``[R / G (+ tail_rows), G * 2 * topk]``
         (rows past its live tiles unset), each token's row in them and each
         request's offset of its tokens' rows (`first_row`). `unpacked`: where
@@ -3364,6 +3452,7 @@ def _class_candidates(
                 keys_out=keys_out,
                 exchange=exchange,
                 **_pick_rows(block_q, transposed, scores.shape[0], num_tokens),
+                **({"peel": True} if peel else {}),
             )
         sent = sent[0] if sent else None
         # A token's G rows are consecutive in every tile (tiles start at
@@ -3435,8 +3524,9 @@ def _class_candidates(
         # class; "nocat" scores it unconditionally.
         small_rows, small_col, _ = small_picks()
         large_rows, large_col, _ = class_picks(
-            large_scored, plan.large_block_q, True, scheduling_group_id, False
-        )
+            large_scored, plan.large_block_q, True, scheduling_group_id, False,
+            peel=prefill_glue("peel"),
+        )  # fmt: skip
         rows = jnp.where(large[:, None], large_rows[large_col], small_rows[small_col])
         return rows, keys
     # Most prefill steps hold no small request: the small class is scored,
@@ -3461,6 +3551,7 @@ def _class_candidates(
         False,
         tail_rows=num_small,
         unpacked=True,
+        peel=prefill_glue("peel"),
     )
     if isinstance(table, tuple):
         num_large = table[0].shape[1] // num_heads
@@ -4003,6 +4094,7 @@ def _tile_candidates(
             seq_lens=seq_lens,
             rows=rows,
             seq_of_token=seq_of_token,
+            peel=prefill_glue("peel"),
         )
         return _row_gather(lpicks, col.T.reshape(-1)).reshape(num_tokens, -1)
 

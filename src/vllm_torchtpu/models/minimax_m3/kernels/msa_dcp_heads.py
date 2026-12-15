@@ -1717,6 +1717,21 @@ def _exchange_pages(
     return recv, recv_sc
 
 
+def selection_send_lanes(candidates, *, dcp, replicas, topk):
+    """`_own_selection`'s all-to-all operand of plain lists token-minor
+    (TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE "lanes"): ``[dcp, 2 * topk, T /
+    split]``, destination ``d = h * replicas + j`` holding head ``h``'s
+    tokens of share ``j`` (every share, when the tokens do not split)."""
+    num_tokens = candidates.shape[0]
+    heads = dcp // replicas
+    split = replicas if num_tokens % replicas == 0 else 1
+    part = num_tokens // split
+    per_head = candidates.reshape(num_tokens, heads, 2 * topk).transpose(1, 2, 0)
+    send = per_head.reshape(heads, 2 * topk, split, part).transpose(0, 2, 1, 3)
+    send = jnp.repeat(send, replicas // split, axis=1)
+    return send.reshape(dcp, 2 * topk, part)
+
+
 def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_blocks):
     """The selection ``[T, topk]`` of this rank's KV head, from every rank's
     packed ``candidates [T, G * 2 * topk]``. Each replica of the head merges
@@ -1748,6 +1763,17 @@ def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_bloc
             send = send.reshape(dcp, width, part)
         own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, W, T / split]
         selected = msa_dcp.merge_candidate_words(own, topk, interpret)
+    elif (
+        msa_dcp.prefill_glue("lanes")
+        and part % msa_dcp._TRANSPOSED_ROWS == 0
+        and dcp * topk >= msa_dcp._KERNEL_MERGE_MIN_CANDIDATES
+    ):
+        # TPU_MINIMAX_M3_INDEXER_PREFILL_GLUE "lanes": the same exchange and
+        # merge with the candidates token-minor (lane-dense all-to-all, no
+        # relayouts around it, no transposes in the merge kernel).
+        send = selection_send_lanes(candidates, dcp=dcp, replicas=replicas, topk=topk)
+        own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, 2K, T / split]
+        selected = msa_dcp.merge_candidates_lanes(own, topk, interpret).T
     else:
         # Destination rank d = h * replicas + j as above.
         send = lists.transpose(1, 0, 2).reshape(heads, split, part, 2 * topk)
