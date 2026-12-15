@@ -1877,7 +1877,7 @@ def _kernel_v3_flat(
     page_size = _page_tokens(rows, cache_ref.dtype)
     pages_per_seq = page_table_lib.num_keys(table_ref) // seq_pages_ref.shape[0]
     step, num_steps = pl.program_id(0), pl.num_programs(0)
-    num_items, num_chunks = counts_ref[0], counts_ref[1]
+    num_chunks = counts_ref[1]
     num_pages = cache_ref.shape[0]
     words = cache_ref.bitcast(jnp.uint32).reshape(num_pages, rows, head_dim)
     run_words = -(-group // _TABLE_RUN_WORDS) * _TABLE_RUN_WORDS
@@ -1897,8 +1897,9 @@ def _kernel_v3_flat(
         live = item(w)[3]
         more = (k + 1) * _FLAT_CHUNK < live
         last = idx + 1 >= num_chunks
+        # (`where(last | more, ...)` instead measured +7% per call, T=128..512.)
         return (
-            jnp.where(last | more, w, w + 1),
+            jnp.where(last, w, jnp.where(more, w, w + 1)),
             jnp.where(last, k, jnp.where(more, k + 1, 0)),
         )
 
@@ -1949,6 +1950,7 @@ def _kernel_v3_flat(
             run_copy(0).wait()
             return carry
 
+        num_items = counts_ref[0]
         jax.lax.fori_loop(0, num_items, start_run, 0)
         # The first steps' pages from `first_pages_ref` while the runs land.
         for s in range(ahead):
