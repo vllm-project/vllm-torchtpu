@@ -435,13 +435,25 @@ def test_fit_num_blocks_to_hbm_budget_subtracts_runtime_reserve() -> None:
     block_bytes = 1024 * 1024  # 1 MiB per block
     reserve = 4 * 1024**3  # 4 GiB
 
-    fitted, updated = universal_adapter.fit_num_blocks_to_hbm_budget(
-        cfg,
-        state_bytes_fn=lambda n: n * block_bytes,
-        gpu_memory_utilization=0.9,
-        kv_cache_memory_bytes=reserve + 25 * block_bytes + 512,
-        rvllm_runtime_reserve_bytes=reserve,
-    )
+    def _fake_budget(available: int):
+        return types.SimpleNamespace(
+            available=available,
+            total_used=1024**3,
+            cap=available + 1024**3,
+            total_limit=available + 2 * 1024**3,
+        )
+
+    with mock.patch(
+        "vllm_torchtpu.utils.compute_hbm_budget",
+        return_value=_fake_budget(reserve + 25 * block_bytes + 512),
+    ):
+        fitted, updated = universal_adapter.fit_num_blocks_to_hbm_budget(
+            cfg,
+            state_bytes_fn=lambda n: n * block_bytes,
+            gpu_memory_utilization=0.9,
+            devices=[torch.device("cpu")],
+            rvllm_runtime_reserve_bytes=reserve,
+        )
     assert fitted == 25
     assert updated.num_blocks == 25
     assert updated.hbm_reserve_bytes_per_device == reserve
@@ -455,12 +467,18 @@ def test_fit_num_blocks_to_hbm_budget_subtracts_runtime_reserve() -> None:
             rvllm_runtime_reserve_bytes=-1,
         )
 
-    with pytest.raises(ValueError, match="runtime reserve"):
+    with (
+        mock.patch(
+            "vllm_torchtpu.utils.compute_hbm_budget",
+            return_value=_fake_budget(reserve),
+        ),
+        pytest.raises(ValueError, match="runtime reserve"),
+    ):
         universal_adapter.fit_num_blocks_to_hbm_budget(
             cfg,
             state_bytes_fn=lambda n: n * block_bytes,
             gpu_memory_utilization=0.9,
-            kv_cache_memory_bytes=reserve,
+            devices=[torch.device("cpu")],
             rvllm_runtime_reserve_bytes=reserve,
         )
 

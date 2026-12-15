@@ -335,9 +335,6 @@ class ExportableTextOnlyLLM(ExportableModel, Protocol):
         del bucket_size
         return None
 
-    def drafter_intermediates(
-        self, bucket_size: int
-    ) -> Mapping[str, ShapeDtypeStruct] | None:
-        """Optional override for draft intermediate tensor specs at `bucket_size`."""
-        del bucket_size
+    def drafter_intermediates(self) -> Sequence[str] | None:
+        """Optional override for draft intermediate tensor names."""
         return None

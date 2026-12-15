@@ -778,7 +778,8 @@ def _draft_intermediates(
     """The `forward` intermediates `draft_bucket{B}` takes, in order."""
     returned = _forward_intermediates(model, bucket_size)
     override_fn = getattr(model, "drafter_intermediates", None)
-    names = tuple(override_fn()) if callable(override_fn) else drafter.intermediates
+    override = override_fn() if callable(override_fn) else None
+    names = tuple(override) if override is not None else drafter.intermediates
     missing = [n for n in names if n not in returned]
     if missing:
         raise ValueError(

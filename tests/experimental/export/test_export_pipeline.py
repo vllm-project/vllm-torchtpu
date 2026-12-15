@@ -3542,7 +3542,22 @@ def test_parse_xla_flag_tokens_and_compile_options_hooks(tmp_path) -> None:
         "xla_tpu_flag": True,
     }
 
-    model = _TinyTorchExportableLLM()
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        target_tpu="v6e",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype="bfloat16",
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(4,),
+        req_buckets=(4,),
+        emit_byte_tokenizer=True,
+    )
+    model = _TinyTorchExportableLLM(cfg)
     model.compile_env = lambda: {"xla_tpu_env_flag": True}  # type: ignore[method-assign]
     model.libtpu_init_args = lambda: ["--xla_tpu_bar=7"]  # type: ignore[method-assign]
     model.device_assignment = lambda: [0, 1, 2, 3]  # type: ignore[method-assign]
@@ -3581,6 +3596,7 @@ def test_export_draft_case_variants_composes_branches(tmp_path) -> None:
     branch_b = object()
     model = SimpleNamespace(
         export_config=cfg,
+        mtp_abstract_states=lambda: [],
         mtp_draft=lambda *a, **kw: None,
         draft_case_variants=lambda b: (lambda *a: a[0], [branch_a, branch_b]),
     )
@@ -3605,11 +3621,14 @@ def test_export_draft_case_variants_composes_branches(tmp_path) -> None:
         variants = exporter._export_draft(
             model,  # type: ignore[arg-type]
             drafter,
-            lowered={},
+            params_map={},
+            layouts={},
+            weight_slots={},
+            target_dir=str(tmp_path),
+            subdir="subgraphs",
             draft_weight_names=[],
-            state_specs=[],
-            reshapes={},
-            output_dir=str(tmp_path),
+            first_state_index=1,
+            constants=frozenset(),
         )
     assert lowered_targets == [branch_a, branch_b]
     compose.assert_called_once()
