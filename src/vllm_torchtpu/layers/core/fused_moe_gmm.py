@@ -958,7 +958,7 @@ def moe_gmm(
         w1_bias,
         w2_bias,
         topk,
-        combine_experts or group_sizes.shape[0],
+        group_sizes[:combine_experts].shape[0],
         use_ep=use_ep and use_sparse_core,
         onehot=argsort_revert_indices.size <= onehot_moe_permute_threshold,
         shared=shared is not None and reduce_scatter is None,

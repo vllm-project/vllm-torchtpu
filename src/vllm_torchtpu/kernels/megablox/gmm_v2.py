@@ -2537,8 +2537,10 @@ def gmm_v2(
             output defaults to bf16.
         n_block: (j, n): only output columns [j N / n, (j + 1) N / n) (no
             fused activation), read from that column window of rhs, its
-            scale and bias in place; each element as the whole call computes
-            it. bf16-pair scales are unpacked to f32 first.
+            scale and bias in place. bf16-pair scales are unpacked to f32
+            first. Each element is computed as in the whole call while the
+            window tiles K as the whole call does (the K accumulation order
+            follows tile_k; tests/kernels/test_gmm_v2.py checks the bits).
 
     Returns:
         Output of shape [size_m, size_n].
