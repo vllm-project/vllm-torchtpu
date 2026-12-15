@@ -510,6 +510,48 @@ def test_duplicate_write_slots_checked_only_under_validate() -> None:
     assert pack(True, c_ok)[0].tolist() == [[3, 6], [4, 5]]
 
 
+@pytest.mark.parametrize("ops", [JaxStepMetaOps(), _TORCH_OPS], ids=["jax", "torch"])
+def test_validate_ignores_inactive_rows_and_rejects_non_positive_slots(
+    ops: StepMetaOps,
+) -> None:
+    """Eager `pack_step_meta(validate=True)` over either ops: an inactive or
+    padded sequence (its checkpoint row masked to `[0, 0]`) passes, and an
+    active sequence with a non-positive or repeated slot raises."""
+    if isinstance(ops, JaxStepMetaOps):
+
+        def arr(x: list) -> object:
+            return jnp.asarray(x, dtype=jnp.int32)
+    else:
+
+        def arr(x: list) -> object:
+            return torch.tensor(x, dtype=torch.int32)
+
+    def pack(s: list[int], c: list[list[int]], bucket_t: int = 4) -> list:
+        return np.asarray(
+            pack_step_meta(
+                arr(list(range(bucket_t))),
+                arr(list(range(bucket_t))),
+                arr([[7], [8]]),
+                ((arr(s), arr(c), arr([0, 0, 0, 0])),),
+                bucket_t=bucket_t,
+                tokens_per_seq=2,
+                max_pages_per_seq=1,
+                has_roff=True,
+                use_ckpt_2d=True,
+                ops=ops,
+                validate=True,
+            ).ckpt_b
+        ).tolist()
+
+    # Sequence 1 inactive (state slot 0): its row is masked to [0, 0].
+    assert pack([1, 0], [[3, 6], [4, 5]]) == [[[3, 6], [0, 0]]]
+    # bucket_t=6 pads a third sequence with a [0, 0] row.
+    assert pack([1, 2], [[3, 6], [4, 5]], bucket_t=6) == [[[3, 6], [4, 5], [0, 0]]]
+    for bad in ([[3, 0], [4, 5]], [[3, -1], [4, 5]], [[3, 3], [4, 5]]):
+        with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
+            pack([1, 2], bad)
+
+
 class _DeviceTensor:
     """A non-CPU tensor stand-in for `check_distinct_cols_2d`: reports a TPU
     device and hands back `host` when copied to the host."""

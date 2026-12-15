@@ -482,8 +482,12 @@ def test_pack_step_meta_jax():
     assert meta.ids_b.shape == (8,)
     assert meta.pos_b.shape == (8,)
     np.testing.assert_array_equal(np.asarray(meta.pos_b), [1, 2, 3, 4, 0, 0, 0, 0])
-    assert meta.pt_b.shape == (2, 2)
-    assert meta.ckpt_b.shape == (3, 2, 4)
+    # The 1-D block table reshapes to one row per sequence (s0 has 2 rows).
+    np.testing.assert_array_equal(np.asarray(meta.pt_b), [[100, 101], [200, 201]])
+    # Every group: sequence 0's 4 slots, sequence 1 (inactive) masked to 0.
+    np.testing.assert_array_equal(
+        np.asarray(meta.ckpt_b), [[[1, 2, 3, 4], [0, 0, 0, 0]]] * 3
+    )
     assert meta.roff_b.shape == (3, 2)
     np.testing.assert_array_equal(
         np.asarray(meta.ids_b), np.array([11, 12, 13, 14, 0, 0, 0, 0], dtype=np.int32)
