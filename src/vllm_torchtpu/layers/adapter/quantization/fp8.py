@@ -1972,7 +1972,14 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod, PrequantLinearMethod):
         per-channel scales, the form it was measured with. Any other weight
         (block scales from REQUANTIZE_BLOCK_SIZE, or an int8 or float8_e5m2
         weight from REQUANTIZE_WEIGHT_DTYPE) runs `apply` on the dequantized
-        rows instead, the path its plain forward takes."""
+        rows instead, the path its plain forward takes.
+
+        `apply` on a `QuantizedActivation` (`apply_prequantized`) runs the
+        same contraction on the uint8 bits of such rows. This method takes
+        the float8_e4m3fn rows of `linear_common.quantize_rows`, falls back to
+        `apply` instead of raising for a weight it does not serve, and also
+        serves a weight kept in vLLM's [n, k] layout, which
+        `apply_prequantized` refuses."""
         layer = cast("TpuLinear", layer)
         if not self.serves_prequant_rows(layer):
             rows = (x_q.to(torch.float32) * x_s).to(torch.bfloat16)
