@@ -1221,6 +1221,8 @@ class TpuPlatform(Platform):
                     scheduler_config.scheduler_cls,
                 )
 
+        _configure_request_owned_scheduler(vllm_config)
+
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
             _TPU_SUPPORTED_KV_CONNECTORS = {
@@ -1444,6 +1446,42 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
             len(paddings),
         )
     return paddings
+
+
+def _configure_request_owned_scheduler(vllm_config: VllmConfig) -> None:
+    """Request-owned KV (``additional_config["kv_rank_partitions"] = P > 1``)
+    needs the partitioned block pool, which only the prefix-aware scheduler
+    family installs. Without it a request's blocks span several partitions
+    and every Stage-3 load is rejected. Pick that scheduler when none is
+    configured; reject a scheduler that would not install the pool."""
+    from vllm_torchtpu.core import partitioned_block_pool
+
+    if partitioned_block_pool.partitions_from_config(vllm_config) <= 1:
+        return
+    scheduler_config = vllm_config.scheduler_config
+    cls = scheduler_config.scheduler_cls
+    if cls is None:
+        scheduler_config.scheduler_cls = (
+            "vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler"
+            if getattr(scheduler_config, "async_scheduling", False)
+            else "vllm_torchtpu.core.prefix_aware_scheduler.SyncPrefixAwareScheduler"
+        )
+        logger.info(
+            "kv_rank_partitions: scheduler %s (installs the partitioned block pool).",
+            scheduler_config.scheduler_cls,
+        )
+        return
+    if isinstance(cls, str):
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+
+        cls = resolve_obj_by_qualname(cls)
+    from vllm_torchtpu.core.prefix_aware_scheduler import _PrefixAwareMixin
+
+    if not (isinstance(cls, type) and issubclass(cls, _PrefixAwareMixin)):
+        raise ValueError(
+            "kv_rank_partitions needs a prefix-aware scheduler (it installs "
+            f"the partitioned block pool); got {scheduler_config.scheduler_cls}."
+        )
 
 
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:

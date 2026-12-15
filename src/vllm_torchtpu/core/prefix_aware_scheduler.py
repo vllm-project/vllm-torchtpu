@@ -77,6 +77,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core import partitioned_block_pool
 from vllm_torchtpu.core import reuse_aware_eviction
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
 from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
@@ -199,6 +200,17 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         # Before the connector sees the block pool: contiguous_alloc keeps a
         # reference to the free queue this replaces.
         kvm = getattr(self, "kv_cache_manager", None)
+        parts = partitioned_block_pool.partitions_from_config(self.vllm_config)
+        if kvm is not None and parts > 1:
+            # Request-owned KV (MiniMax-M3 decode_dp_attention).
+            partitioned_block_pool.install(
+                kvm, parts, self.scheduler_config.max_num_seqs // parts + 2
+            )
+            pool = partitioned_block_pool.pool_of(kvm)
+            pool.set_step_token_cap(
+                self.scheduler_config.max_num_batched_tokens,
+                1 + int(getattr(self, "num_spec_tokens", 0) or 0),
+            )
         if kvm is not None and reuse_aware_eviction.enabled():
             reuse_aware_eviction.install(kvm)
         connector = getattr(self, "connector", None)
@@ -534,7 +546,24 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
     def schedule(self, throttle_prefills: bool = False):
         self._promote_all_waiting()
+        pool = partitioned_block_pool.pool_of(getattr(self, "kv_cache_manager", None))
+        if pool is not None:
+            pool.begin_step()
         return super().schedule(throttle_prefills)
+
+    def _reserve_prefill_lookahead(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """The base hook every scheduled request's token count passes; with
+        request-owned KV it also caps each owner's rows per step
+        (`PartitionedBlockPool.take_step_tokens`)."""
+        num_new_tokens = super()._reserve_prefill_lookahead(
+            request, num_computed_tokens, num_new_tokens
+        )
+        pool = partitioned_block_pool.pool_of(getattr(self, "kv_cache_manager", None))
+        if pool is None:
+            return num_new_tokens
+        return pool.take_step_tokens(request.request_id, num_new_tokens)
 
     def _make_cached_request_data(
         self,

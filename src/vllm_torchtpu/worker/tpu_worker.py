@@ -577,7 +577,8 @@ class TPUWorker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            return kv_cache_memory_bytes
+            # Per-rank bytes: kv_rank_partitions scales them to the engine's.
+            return self._kv_rank_budget(kv_cache_memory_bytes)
 
         # VLLM directive of the percentage of HBM memory the model executor can use
         self.model_runner.profile_run(self.model_runner.max_num_tokens)
@@ -649,7 +650,33 @@ class TPUWorker(WorkerBase):
                 (available - cap) / utils.GBYTES,
             )
             available = cap
-        return available
+        return self._kv_rank_budget(available)
+
+    def _kv_rank_budget(self, available: int) -> int:
+        """The engine's KV budget for ``available`` bytes of this rank.
+
+        Request-owned KV (kv_rank_partitions): each rank holds 1/P of the
+        engine's blocks, so the engine budgets P times this rank's memory
+        (`initialize_from_config` allocates the rank's share). The draft
+        model's layers keep the engine's whole block range on every rank
+        (TP-sharded heads, not request-owned; see `_kv_rank_full_layers`), so
+        the budget covers them P times."""
+        parts = _kv_rank_partitions(self.vllm_config)
+        if parts <= 1:
+            return available
+        main, draft = _page_bytes_split(
+            self.model_runner.get_kv_cache_spec(), self._kv_rank_full_layers()
+        )
+        scale = parts * (main + draft) / max(1, main + parts * draft)
+        logger.info(
+            "kv_rank_partitions=%d: engine KV budget x%.3f (draft %d of %d "
+            "bytes per block)",
+            parts,
+            scale,
+            draft,
+            main + draft,
+        )
+        return int(available * scale)
 
     def _pooling_kv_cache_cap_bytes(self) -> int | None:
         """Deterministic KV budget for pure pooling models, or None.
@@ -987,7 +1014,22 @@ class TPUWorker(WorkerBase):
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-        self.model_runner.initialize_kv_cache(kv_cache_config)
+        parts = _kv_rank_partitions(self.vllm_config)
+        if parts > 1:
+            full = kv_cache_config.num_blocks // parts * parts
+            self.model_runner.kv_rank_full_blocks = dict.fromkeys(
+                self._kv_rank_full_layers(), full
+            )
+        self.model_runner.initialize_kv_cache(_rank_share(kv_cache_config, parts))
+
+    def _kv_rank_full_layers(self) -> set[str]:
+        """Layers outside the request-owned KV (kv_rank_partitions): the
+        draft model's attention, which runs tensor parallel over every
+        request, so each rank holds all block ids of its head shard (whole
+        tokens, or its share of each block's tokens with the default
+        `dflash.draft_kv_tp_split`)."""
+        drafter = getattr(self.model_runner, "drafter", None)
+        return set(getattr(drafter, "_draft_attn_layer_names", None) or ())
 
     def get_node_kv_ip_port(self) -> tuple[int, str, int]:
         node_id = dist_utils.get_node_id()
@@ -1021,3 +1063,41 @@ class TPUWorker(WorkerBase):
         if metadata is None:
             return None
         return {_get_kv_connector_handshake_metadata_key(metadata): metadata}
+
+
+def _kv_rank_partitions(vllm_config) -> int:
+    """``additional_config["kv_rank_partitions"]`` (request-owned KV, e.g.
+    MiniMax-M3 decode_dp_attention): block ``b`` lives on rank ``b //
+    (num_blocks / P)``. 0 / 1 = off."""
+    extra = getattr(vllm_config, "additional_config", None) or {}
+    return int(extra.get("kv_rank_partitions", 0) or 0) if isinstance(extra, dict) else 0
+
+
+def _page_bytes_split(specs: dict, full_layers: set[str]) -> tuple[int, int]:
+    """Per-block page bytes of the request-owned layers and of
+    `full_layers` (an upper bound on the engine's bytes per block)."""
+    main = draft = 0
+    for name, spec in specs.items():
+        nbytes = int(getattr(spec, "page_size_bytes", 0) or 0)
+        if name in full_layers:
+            draft += nbytes
+        else:
+            main += nbytes
+    return main, draft
+
+
+def _rank_share(kv_cache_config: KVCacheConfig, parts: int) -> KVCacheConfig:
+    """This rank's share of a request-owned KV config: 1/P of the blocks and
+    of every tensor (the engine's block ids span all P ranks)."""
+    if parts <= 1:
+        return kv_cache_config
+    import copy
+
+    share = copy.deepcopy(kv_cache_config)
+    total = kv_cache_config.num_blocks
+    # Ids at or past P * (total // P) stay unused (the partitioned pool never
+    # hands them out).
+    share.num_blocks = total // parts
+    for t in share.kv_cache_tensors:
+        t.size = t.size // total * share.num_blocks
+    return share

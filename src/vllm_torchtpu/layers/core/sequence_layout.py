@@ -308,6 +308,30 @@ def _all_padded_num_tokens(runner: Any, total_num_scheduled_tokens: int) -> int:
     return padded_num_tokens
 
 
+def _rank_owned_tokens(
+    runner: Any, start_index: int, num_scheduled_tokens_per_req: Any
+) -> int:
+    """Request-owned KV (``additional_config["kv_rank_partitions"] = P``):
+    the step rows a forward needs so the busiest owner fits its ``1/P`` of
+    the rows (MiniMax-M3 `dp_plan`): ``P * max(rows per owner)``, else 0."""
+    extra = getattr(runner.vllm_config, "additional_config", None) or {}
+    parts = int(extra.get("kv_rank_partitions", 0) or 0) if isinstance(extra, dict) else 0
+    if parts <= 1:
+        return 0
+    import numpy as np
+
+    rows = np.asarray(num_scheduled_tokens_per_req).reshape(-1)
+    if rows.size == 0:
+        return 0
+    table = runner.input_batch.block_table[0].get_numpy_array()
+    first = table[start_index : start_index + rows.size, 0]
+    total_blocks = int(runner.vllm_config.cache_config.num_gpu_blocks or 0)
+    per_rank = max(1, total_blocks // parts)
+    owners = np.minimum(first // per_rank, parts - 1)
+    per_owner = np.bincount(owners, weights=rows, minlength=parts)
+    return int(parts * per_owner.max())
+
+
 class AllSequenceLayoutPlanner:
     @property
     def requires_backend_preinit(self) -> bool:
@@ -342,15 +366,17 @@ class AllSequenceLayoutPlanner:
         # pyrefly: ignore[unsupported-delete]
         del (
             scheduler_output,
-            start_index,
             num_reqs,
-            num_scheduled_tokens_per_req,
             use_max_model_len,
             target_num_reqs,
             padded_num_reqs,
         )
         padded_num_tokens = _all_padded_num_tokens(
-            runner, int(total_num_scheduled_tokens)
+            runner,
+            max(
+                int(total_num_scheduled_tokens),
+                _rank_owned_tokens(runner, start_index, num_scheduled_tokens_per_req),
+            ),
         )
 
         return SequenceLayoutPlan(
@@ -372,8 +398,14 @@ class AllSequenceLayoutPlanner:
     ) -> int:
         """The ``local_padded_num_tokens`` of the plan ``prepare_real``
         builds for this chunk, computed without staging anything."""
-        del scheduler_output, start_index
-        return _all_padded_num_tokens(runner, int(num_scheduled_tokens_per_req.sum()))
+        del scheduler_output
+        return _all_padded_num_tokens(
+            runner,
+            max(
+                int(num_scheduled_tokens_per_req.sum()),
+                _rank_owned_tokens(runner, start_index, num_scheduled_tokens_per_req),
+            ),
+        )
 
     def prepare_dummy(
         self,

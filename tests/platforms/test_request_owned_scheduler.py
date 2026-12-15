@@ -1,0 +1,67 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""kv_rank_partitions picks a scheduler that installs the partitioned pool."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from vllm_torchtpu.platforms import tpu_platform
+
+PAW = "vllm_torchtpu.core.prefix_aware_scheduler"
+
+
+def _config(parts, cls=None, async_scheduling=True):
+    return SimpleNamespace(
+        additional_config={"kv_rank_partitions": parts} if parts else {},
+        scheduler_config=SimpleNamespace(
+            scheduler_cls=cls, async_scheduling=async_scheduling
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "async_scheduling,expected",
+    [(True, f"{PAW}.PrefixAwareScheduler"), (False, f"{PAW}.SyncPrefixAwareScheduler")],
+)
+def test_default_scheduler_becomes_prefix_aware(async_scheduling, expected):
+    config = _config(8, async_scheduling=async_scheduling)
+    tpu_platform._configure_request_owned_scheduler(config)
+    assert config.scheduler_config.scheduler_cls == expected
+
+
+@pytest.mark.parametrize("parts", [0, 1])
+def test_no_partitions_leaves_the_scheduler_alone(parts):
+    config = _config(parts)
+    tpu_platform._configure_request_owned_scheduler(config)
+    assert config.scheduler_config.scheduler_cls is None
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        f"{PAW}.PrefixAwareScheduler",
+        "vllm_torchtpu.core.prefill_spacing_scheduler.SyncPrefillSpacingScheduler",
+    ],
+)
+def test_prefix_aware_family_is_kept(cls):
+    config = _config(8, cls=cls)
+    tpu_platform._configure_request_owned_scheduler(config)
+    assert config.scheduler_config.scheduler_cls == cls
+
+
+def test_other_scheduler_is_rejected():
+    config = _config(8, cls="vllm.v1.core.sched.async_scheduler.AsyncScheduler")
+    with pytest.raises(ValueError, match="prefix-aware scheduler"):
+        tpu_platform._configure_request_owned_scheduler(config)

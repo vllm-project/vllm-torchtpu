@@ -166,6 +166,14 @@ def dcp_replicated_page_tokens(
     """
     dcp = vllm_config.parallel_config.decode_context_parallel_size
     impl = getattr(attn_module, "impl", None)
+    sharded_draft = getattr(impl, "sharded_draft_dcp", None)
+    if sharded_draft is not None:
+        # A DCP-sharded draft (`cp_draft_attention`): the logical block
+        # (block_size * dcp tokens) is split into its ``dcp`` blocks of one
+        # page each, block_size tokens under DCP. At DCP 1 with
+        # kv_rank_partitions the split is of the engine block itself
+        # (`spec_decode.dflash.draft_kv_tp_split`), pages of fewer tokens.
+        return block_size * dcp // int(sharded_draft["dcp"])
     if (
         dcp > 1
         and getattr(impl, "kv_replicated_over_dcp", False)
@@ -403,19 +411,34 @@ class KVCacheManager:
                         kv_heads = max(
                             1, sharded_draft["dcp"] // sharded_draft["kv_head_replicas"]
                         )
+                        # block_size tokens under DCP; a fraction of the
+                        # block at DCP 1 (kv_rank_partitions,
+                        # `dflash.draft_kv_tp_split`), where the spec's
+                        # per-(head, token) content is set so its unpadded
+                        # bytes equal the page's.
+                        page_tokens = dcp_replicated_page_tokens(
+                            attn_module, block_size, self.runner.vllm_config
+                        )
+                        page_bytes = cast(
+                            "type[_TpuKVCacheBackend]", backend_cls
+                        ).get_kv_cache_page_size_bytes(
+                            page_tokens,
+                            kv_heads,
+                            attn_module.head_size,
+                            self.runner.kv_cache_dtype,
+                        )
+                        split = {}
+                        if page_tokens != block_size:
+                            split["state_content_bytes"] = page_bytes // (
+                                kv_heads * block_size
+                            )
                         kv_cache_spec[layer_name] = FullAttentionSpec(
                             block_size=block_size,
                             num_kv_heads=kv_heads,
                             head_size=attn_module.head_size,
                             dtype=self.runner.kv_cache_dtype,
-                            page_size_padded=cast(
-                                "type[_TpuKVCacheBackend]", backend_cls
-                            ).get_kv_cache_page_size_bytes(
-                                block_size,
-                                kv_heads,
-                                attn_module.head_size,
-                                self.runner.kv_cache_dtype,
-                            ),
+                            page_size_padded=page_bytes,
+                            **split,
                             sliding_window=attn_module.sliding_window,
                         )
                         dcp_replicated_layers.add(layer_name)
@@ -1773,6 +1796,11 @@ class KVCacheManager:
                     math.prod(shape) * dtype.itemsize for shape, dtype in geometry
                 )
                 budget = kv_cache_config.num_blocks * region[1]
+                if getattr(self.runner, "kv_rank_full_blocks", None):
+                    # kv_rank_partitions: a region's layers hold different
+                    # block counts (1/P of them or all); the worker budgeted
+                    # the real bytes (`TPUWorker.determine_available_memory`).
+                    budget = allocated_bytes + required_bytes
                 assert allocated_bytes + required_bytes <= budget, (
                     "Native TPU attention arrays exceed the padded region "
                     f"budget: region={region}, allocated={allocated_bytes}, "
@@ -1843,8 +1871,11 @@ class KVCacheManager:
             # Each descriptor names layers within the whole backing allocation;
             # its size is not a per-layer budget. TPU's separate typed caches
             # use the scheduler's block count and the normalized page geometry.
-            num_blocks = kv_cache_config.num_blocks
+            full_blocks = getattr(self.runner, "kv_rank_full_blocks", None) or {}
             for layer_index, layer_name in enumerate(kv_cache_tensor.layers):
+                # kv_rank_partitions: the draft layers keep every block id
+                # (`TPUWorker._kv_rank_full_layers`).
+                num_blocks = full_blocks.get(layer_name, kv_cache_config.num_blocks)
                 kv_cache_spec = _per_layer_spec(layer_name)
                 region = (
                     kv_cache_tensor.offset + layer_index * kv_cache_tensor.layer_stride,
