@@ -376,3 +376,90 @@ def test_decode_qk8_close_to_bf16_queries(served):
     live = np.isfinite(lse_ref)
     assert np.max(np.abs(lse - lse_ref)[live]) <= 1e-2
     jax.clear_caches()
+
+
+@pytest.mark.parametrize(
+    "heads,hg,reqs,pages_per_seq,pool,pps,opt",
+    [
+        (2, 4, 8, 512, 12, 16, "pair+tcopy"),  # table 4096 words, 2 x 4-tile steps
+        (2, 16, 4, 640, 40, 32, "pair+tcopy"),  # served geometry: 2-group tiles
+        (2, 4, 16, 512, 12, 16, "pair+rows+tcopy"),  # 128 tokens: past rows
+        (2, 4, 18, 300, 6, 32, "pair+rows+tcopy"),  # 144 tokens, 2 sets of 8 + 2
+    ],
+)
+def test_pair_tcopy_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps, opt):
+    """``tcopy`` (the table's front copied into SMEM instead of the whole
+    table scalar-prefetched) reads the same pages into the same slots: the
+    served call's bits."""
+    args = _inputs(
+        np.random.default_rng(reqs * 100 + pool), heads, hg, reqs, pages_per_seq, pool
+    )
+    ref = _run(args, pps, served, "")
+    orig = msa_attention_lse._pair_loop
+    seen = []
+
+    def checked(*a, rows=None, table_copy=None, **k):
+        seen.append(table_copy is not None)
+        assert rows is None and table_copy is not None, "tcopy must copy the table"
+        return orig(*a, rows=rows, table_copy=table_copy, **k)
+
+    served.setattr(msa_attention_lse, "_pair_loop", checked)
+    _same(ref, _run(args, pps, served, opt))
+    assert seen and all(seen)
+
+
+def test_pair_tcopy_mutation_detected(served):
+    """A front copy one table row short misses the largest keys' pages."""
+    import inspect
+    import types
+
+    args = _inputs(np.random.default_rng(1612), 2, 4, 16, 512, 12)
+    ref = _run(args, 16, served, "")
+    src = inspect.getsource(msa_attention_lse)
+    old = "rows_n = (words + _TABLE_ROW - 1) // _TABLE_ROW"
+    assert src.count(old) == 1
+    mod = types.ModuleType(msa_attention_lse.__name__ + "_mutant")
+    mod.__package__ = msa_attention_lse.__package__
+    mod.__file__ = msa_attention_lse.__file__
+    new = "rows_n = jnp.maximum((words - 1) // _TABLE_ROW, 0)"
+    exec(compile(src.replace(old, new), mod.__file__, "exec"), mod.__dict__)
+    mod.MAX_FREE, mod.MXU_MASK = True, True  # the `served` levers
+    served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+tcopy")
+    jax.clear_caches()
+    q, kv, sel, local, limit, table, sc = args
+    got = mod.msa_sparse_attention_lse_heads(
+        q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+        scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+    )  # fmt: skip
+    assert any(
+        not np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(ref, got)
+    )
+    # The unmutated module under the same levers gives the served bits.
+    _same(ref, _run(args, 16, served, "pair+tcopy"))
+
+
+def test_pair_tcopy_parse_and_off_paths(served):
+    served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows+tcopy")
+    assert msa_attention_lse.decode_opt() == {"pair": True, "rows": True, "tcopy": True}
+    assert msa_attention_lse.decode_table_copy()
+    served.setenv(msa_attention_lse.DECODE_OPT_ENV, "tcopy")
+    assert not msa_attention_lse.decode_table_copy()
+    # Below `_PAIR_TABLE_MIN_TOKENS` with ``rows`` the rows stream (no tcopy);
+    # a work list that carries the pages (`token_base`) reads no table.
+    args = _inputs(np.random.default_rng(7), 2, 4, 8, 512, 12)
+    seen = []
+    orig = msa_attention_lse._pair_loop
+
+    def spy(*a, table_copy=None, **k):
+        seen.append(table_copy is not None)
+        return orig(*a, table_copy=table_copy, **k)
+
+    served.setattr(msa_attention_lse, "_pair_loop", spy)
+    _run(args, 16, served, "pair+rows+tcopy")
+    q, kv, sel, local, limit, table, sc = args
+    msa_attention_lse.msa_sparse_attention_lse_heads(
+        q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+        scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+        token_base=jnp.asarray((np.arange(64) // 8) * 512, jnp.int32), row_words=512,
+    )  # fmt: skip
+    assert seen == [False, False], seen

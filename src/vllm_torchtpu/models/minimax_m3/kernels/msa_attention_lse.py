@@ -732,6 +732,7 @@ def _kernel(
     lean: bool = False,
     q_ready=None,
     lse_heads: bool = False,
+    table_copy=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -2064,6 +2065,7 @@ def _kernel(
             if table_rows is None
             else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
         ),
+        table_copy=table_copy,
     )
 
 
@@ -2072,7 +2074,7 @@ def _pair_loop(
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
-    steps_per_head=0, lean=False, q_ready=None,
+    steps_per_head=0, lean=False, q_ready=None, table_copy=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2106,8 +2108,16 @@ def _pair_loop(
     (`start_set`), and waits for its own in each width body.
 
     `q_ready()` (`_attention_call` `q_manual`) waits for the grid step's
-    query block, after the call's first page copies start."""
+    query block, after the call's first page copies start.
+
+    With `table_copy` ``(table_ref, sems)`` (the table not scalar
+    prefetched; TPU_MINIMAX_M3_MSA_DECODE_OPT ``tcopy``), `page_table_ref` is
+    SMEM that the first grid step fills with the words of `table_ref` up to
+    the call's largest key (each union is sorted by key: its last), in whole
+    `_TABLE_ROW`s, one copy per set bit of their count: a call reads its
+    requests' rows, at the table's front, not the whole table."""
     assert not (packed_ids and rows is not None)
+    assert not (table_copy is not None and (packed_ids or rows is not None))
     if not lean:
         steps_per_head = 0
     ring = sem_ref.shape[0]
@@ -2136,6 +2146,45 @@ def _pair_loop(
     if table_rows:
         copy_rows, wait_rows, row_page, window_ref, row_slots = rows
         assert row_slots >= 2 * n_par, row_slots  # slot g + n_par is free once g starts
+
+    if table_copy is not None:
+        table_ref, table_sems = table_copy
+
+        @pl.when(b == 0)
+        def _table_prefix():
+            # The words up to the call's largest key: each union's last,
+            # _START_UNROLL groups an iteration (their load chains overlap).
+            def last_key(g, words):
+                count = work_count_ref[g]
+                base = msa_attention._slot(work_meta_ref[g], pages_per_step, 0)
+                last = work_page_ref[base + jnp.maximum(count - 1, 0)]
+                return jnp.where(count > 0, jnp.maximum(words, last + 1), words)
+
+            def last_keys(i, words):
+                for j in range(_START_UNROLL):
+                    words = last_key(_START_UNROLL * i + j, words)
+                return words
+
+            full = num_groups // _START_UNROLL
+            words = jax.lax.fori_loop(0, full, last_keys, 0)
+            words = jax.lax.fori_loop(full * _START_UNROLL, num_groups, last_key, words)
+            rows_n = (words + _TABLE_ROW - 1) // _TABLE_ROW
+            # One copy per set bit of the row count, largest first.
+            copies_ = []
+            for k in reversed(range(table_sems.shape[0])):
+                above = rows_n >> (k + 1) << (k + 1)  # rows of the larger copies
+                at = pl.multiple_of(above * _TABLE_ROW, _TABLE_ROW)
+                n = _TABLE_ROW << k
+                copy = pltpu.make_async_copy(
+                    table_ref.at[pl.ds(at, n)],
+                    page_table_ref.at[pl.ds(at, n)],
+                    table_sems.at[k],
+                )
+                copies_.append(((rows_n >> k & 1) != 0, copy))
+            for on, copy in copies_:
+                pl.when(on)(copy.start)
+            for on, copy in copies_:
+                pl.when(on)(copy.wait)
 
     def start_page(slot, base, kv_head, g, queue=0):
         """Slot `g` of the group whose union starts at `base`: its page's
@@ -2616,6 +2665,7 @@ def _attention_call(
     pair_ids=False,
     merge_to=None,
     merge_rank=None,
+    table_copy=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2642,6 +2692,10 @@ def _attention_call(
 
     `pair_ids` (`pair` calls): the work list's union slots carry their pages
     (`_packed_work_kernel` `table_rows`); the table is not read.
+
+    `table_copy` (TPU_MINIMAX_M3_MSA_DECODE_OPT ``tcopy``): a `pair` call that
+    would scalar-prefetch the whole table (no `pair_rows`, no `pair_ids`)
+    copies only its front into SMEM (`_pair_loop`).
 
     `merge_to` ``(axis, dcp, replicas, interpret)`` (`_one_call_heads` only,
     dcp_fused_comms): the call also sends every DCP rank its query heads'
@@ -2687,8 +2741,13 @@ def _attention_call(
         if table_rows:
             *refs, rows_ref, sems, window_ref = refs
             kwargs["table_rows"] = (rows_ref, sems, window_ref)
+        if table_copy:
+            *refs, smem_table, table_sems = refs
         if table_any:
             head_ref, offset_ref, *ins, table_ref = refs[:7]
+            if table_copy:
+                kwargs["table_copy"] = (table_ref, table_sems)
+                table_ref = smem_table
             refs = (table_ref, head_ref, offset_ref, *ins, *refs[7:])
         if q_manual:  # refs: (table, head, offset, q, ...)
             b, q_hbm = pl.program_id(0), refs[3]
@@ -2784,9 +2843,20 @@ def _attention_call(
         and not packed_short
     )
     assert not pair_ids or pair, "pair_ids: a pair call's work list"
+    # `table_copy` (TPU_MINIMAX_M3_MSA_DECODE_OPT ``tcopy``): a paired call
+    # that would scalar-prefetch the whole table copies only its front
+    # (`_pair_loop`).
+    table_copy = bool(
+        pair
+        and table_copy
+        and not table_rows
+        and not pair_ids
+        and not page_table_lib.is_packed(page_table)
+        and page_table.shape[0] % _TABLE_ROW == 0
+    )
     # The table stays in HBM (not scalar-prefetched) for row streaming, or
-    # unread with `pair_ids`.
-    table_any = table_rows or pair_ids
+    # unread with `pair_ids`, or its front copied with `table_copy`.
+    table_any = table_rows or pair_ids or table_copy
     row_slots = ring
     if table_rows and rows_short:
         page_table = jnp.pad(page_table, (0, _TABLE_ROW - rows_short))
@@ -2934,6 +3004,17 @@ def _attention_call(
                     pltpu.SMEM((2 * row_slots,), jnp.int32),
                 )
                 if table_rows
+                else ()
+            ),
+            *(
+                (
+                    pltpu.SMEM(page_table.shape, page_table.dtype),
+                    # One per bit of the table's row count (`_pair_loop`).
+                    pltpu.SemaphoreType.DMA(
+                        ((page_table.shape[0] // _TABLE_ROW).bit_length(),)
+                    ),
+                )
+                if table_copy
                 else ()
             ),
             *(
@@ -4317,7 +4398,11 @@ def decode_opt() -> dict:
     `_PAIR_TABLE_MIN_TOKENS` tokens keep the page table out of SMEM and copy
     each group's table rows into an SMEM ring, as streamed unpaired calls do
     (`_pair_loop`), instead of scalar-prefetching the whole table (~8.5 us a
-    call at 512 KiB). Empty = off (the defaults)."""
+    call at 512 KiB); ``tcopy`` (with ``pair``): paired calls that would
+    scalar-prefetch the whole table (no ``rows`` at their size and no packed
+    page ids in their work list) copy only its words up to their largest page
+    key into SMEM (`_pair_loop`): their requests' rows, at its front (DCP 8:
+    the whole table is 256 KiB, ~4 us a call). Empty = off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -4330,6 +4415,8 @@ def decode_opt() -> dict:
             opt["pair"] = True
         elif key == "rows" and not val:
             opt["rows"] = True
+        elif key == "tcopy" and not val:
+            opt["tcopy"] = True
         else:
             raise ValueError(f"{DECODE_OPT_ENV}: unknown item {item!r} in {spec!r}")
     if opt:
@@ -4350,6 +4437,11 @@ def decode_pair() -> bool:
 def decode_pair_rows() -> bool:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``."""
     return {"pair", "rows"} <= _decode_items()
+
+
+def decode_table_copy() -> bool:
+    """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``tcopy``."""
+    return {"pair", "tcopy"} <= _decode_items()
 
 
 # 4-bit prefill calls with a page cache pick their tiles per call from the
@@ -4816,12 +4908,21 @@ def _chunked_call(
         )
     if decode and decode_pair():
         rows = decode_pair_rows() and num_tokens < _PAIR_TABLE_MIN_TOKENS
+        tcopy = not rows and decode_table_copy()
         _proof(
             DECODE_OPT_ENV,
             f"MSA decode tiles run up to {_DECODE_TILES_PER_BODY} at a time"
-            + (", table rows streamed" if rows else ""),
+            + (
+                ", table rows streamed"
+                if rows
+                else ", unpacked tables' front copied"
+                if tcopy
+                else ""
+            ),
         )
         call = functools.partial(call, pair=_DECODE_TILES_PER_BODY, pair_rows=rows)
+        if tcopy:
+            call = functools.partial(call, table_copy=True)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         table_rows = None
