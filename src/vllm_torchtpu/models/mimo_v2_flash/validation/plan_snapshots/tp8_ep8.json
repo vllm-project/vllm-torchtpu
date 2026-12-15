@@ -1,0 +1,13 @@
+{
+  "plan": "tp8_ep8",
+  "accelerator": "tpu7x",
+  "topology": "2x2x1",
+  "tp": 8,
+  "dp": 1,
+  "ep": 8,
+  "pp": 1,
+  "enable_expert_parallel": true,
+  "kv_cache_dtype": "fp8",
+  "quantization": "fp8",
+  "variant": "default"
+}
