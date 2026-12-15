@@ -39,7 +39,7 @@ DECODE = {
         (96, (16, 17, 28, 30, 32, 33)),
         (300, (16, 32)),
         (800, (16,)),
-        (144, (6, 12, 24, 48)),  # AgentX 147K context, decode-only pool sizes
+        (144, (6, 12, 16, 24, 32, 48)),  # AgentX 147K context, decode-only pool sizes
     ]
     for n in counts
 }
