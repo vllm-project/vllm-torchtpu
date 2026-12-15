@@ -62,6 +62,7 @@ class _Entry:
         "ntok",
         "prefix_str",
         "prefix_hash",
+        "refs",
     )
 
     def __init__(
@@ -80,10 +81,16 @@ class _Entry:
         self.ntok = len(ids)
         self.prefix_str = prefix_str
         self.prefix_hash = prefix_hash
+        self.refs = 0  # index keys that point at this entry
 
 
 class PrefixTokenCache:
-    """Thread-safe LRU of tokenized prompts addressable by boundary prefixes."""
+    """Thread-safe LRU of tokenized prompts addressable by boundary prefixes.
+
+    A prompt's entry takes over every prefix key it shares with older
+    entries, and an entry left with no key is dropped at once: the next turn
+    of a conversation replaces the entry of the turn before it.
+    """
 
     def __init__(
         self,
@@ -345,7 +352,17 @@ class PrefixTokenCache:
             self._total_tokens += e.ntok
             idx = self._index
             for j, k in enumerate(keys):
+                prev = idx.get(k)
                 idx[k] = (eid, bounds[j][1])
+                e.refs += 1
+                if prev is not None:
+                    owner = self._entries[prev[0]]
+                    owner.refs -= 1
+                    if owner.refs == 0:
+                        # Its token ids can no longer be served: every hit
+                        # is found through the index.
+                        del self._entries[prev[0]]
+                        self._total_tokens -= owner.ntok
             while self._entries and (
                 len(self._entries) > self._max_entries
                 or self._total_tokens > self._max_tokens

@@ -229,16 +229,67 @@ def test_the_cache_evicts_the_least_recently_used_prompts_to_its_limits():
     assert by_tokens._total_tokens <= sizes[0] + sizes[1]
 
 
+def _branch(turns: int, name: str) -> str:
+    """The first ``turns`` turns of _chat, then a turn of its own."""
+    shared = "".join(f"{B}user\nturn {i} text!" for i in range(turns))
+    return shared + f"{B}user\n{name} text!{B}user\n"
+
+
 def test_eviction_keeps_a_shared_prefix_key_the_newer_entry_owns():
     """Two conversations that share their first turns share those prefix
-    keys; the index points them at the newer entry, and evicting the older
-    one leaves them in place."""
+    keys, and the index points them at the newer entry. The older one still
+    owns the key of its own later turn, so it stays until it is evicted, and
+    evicting it leaves the shared keys in place."""
     cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1, max_entries=1)
-    cache.encode(_chat(2, final="older"))
-    cache.encode(_chat(2, final="newer"))
+    older = _chat(3)
+    newer = _branch(2, "newer")
+    cache.encode(older)
+    cache.encode(newer)
     ((newer_eid, entry),) = cache._entries.items()
+    assert entry.ntok == len(_encode(newer))
     assert entry.keys and set(entry.keys) <= set(cache._index)
     assert all(cache._index[k][0] == newer_eid for k in entry.keys)
+    # The key only the evicted entry owned left the index with it.
+    assert len(cache._index) == len(entry.keys)
+
+
+def test_a_conversations_earlier_turns_leave_the_cache():
+    """Each turn's prompt takes over every prefix key of the turn before it,
+    so the earlier turn's entry is dropped at once: after 20 turns the cache
+    holds one entry and only its tokens."""
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1)
+    for turns in range(1, 21):
+        prompt = _chat(turns)
+        assert cache.encode(prompt) == _encode(prompt)
+    assert cache.misses == 1 and cache.hits == 19
+    ((eid, entry),) = cache._entries.items()
+    assert cache._total_tokens == entry.ntok == len(_encode(_chat(20)))
+    assert len(cache._index) == len(entry.keys) == 20
+    assert all(cache._index[k][0] == eid for k in entry.keys)
+
+
+def test_a_branch_keeps_the_entry_that_still_owns_a_prefix():
+    """An entry is dropped only when no prefix key points at it any more: a
+    branch takes over the shared turns' keys, the branched-from entry keeps
+    the keys of its own later turns and stays until its next turn takes
+    those."""
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1)
+    main, branch, longer = _chat(6), _branch(4, "branch"), _chat(7)
+    for prompt in (main, branch):
+        assert cache.encode(prompt) == _encode(prompt)
+    assert sorted(e.ntok for e in cache._entries.values()) == sorted(
+        len(_encode(p)) for p in (main, branch)
+    )
+    assert cache.encode(longer) == _encode(longer)
+    by_size = {e.ntok: (eid, e) for eid, e in cache._entries.items()}
+    assert sorted(by_size) == sorted(len(_encode(p)) for p in (branch, longer))
+    branch_eid, branch_entry = by_size[len(_encode(branch))]
+    longer_eid, longer_entry = by_size[len(_encode(longer))]
+    # The branch keeps only the key of its own turn; the rest are the newest's.
+    (own,) = (k for k in branch_entry.keys if cache._index[k][0] == branch_eid)
+    assert own not in longer_entry.keys and branch_entry.refs == 1
+    assert all(cache._index[k][0] == longer_eid for k in longer_entry.keys)
+    assert cache._total_tokens == branch_entry.ntok + longer_entry.ntok
 
 
 def _toy_hf_tokenizer():
