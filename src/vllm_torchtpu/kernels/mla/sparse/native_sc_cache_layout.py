@@ -160,6 +160,46 @@ def pack_selected_rope_for_tc(rope_u8: np.ndarray) -> np.ndarray:
     return swapped.view(np.uint32).reshape(-1, LANE_BYTES)
 
 
+def pack_selected_rope_for_tc_p64(rope_u8: np.ndarray) -> np.ndarray:
+    """Host oracle for 8-token-per-row packed 64B ROPE output (`p64_128w`).
+
+    Each returned 128-word row packs two four-token quads back-to-back:
+    lanes [0:64] hold tokens 0..3 and lanes [64:128] hold tokens 4..7.
+    """
+    rope_u8 = np.asarray(rope_u8, dtype=np.uint8).reshape(-1, NOPE_SUBROWS, 64)
+    if rope_u8.shape[0] % 2 != 0:
+        raise ValueError(
+            "p64 ROPE packing requires an even number of 4-token quads, "
+            f"got {rope_u8.shape[0]}"
+        )
+    swapped = np.ascontiguousarray(rope_u8.swapaxes(1, 2))
+    return swapped.view(np.uint32).reshape(-1, LANE_BYTES)
+
+
+def pack_unified_cache(
+    nope_u8: np.ndarray, rope_u8: np.ndarray, page_size: int = 256
+) -> np.ndarray:
+    """Pack NOPE (512B/token) and ROPE (64B/token) into a unified 576B SC cache.
+
+    Returns ``uint32[num_pages, page_size * 9 // 8, 128]``.
+    """
+    nope_u8 = np.asarray(nope_u8, dtype=np.uint8)
+    rope_u8 = np.asarray(rope_u8, dtype=np.uint8)
+    if nope_u8.ndim == 4:
+        num_pages, page_size = nope_u8.shape[0], nope_u8.shape[1]
+        nope_flat = pack_nope(nope_u8).reshape(-1, LANE_BYTES)
+    else:
+        nope_flat = pack_nope(nope_u8.reshape(-1, NOPE_SUBROWS, LANE_BYTES))
+        num_pages = nope_flat.shape[0] // page_size
+    rope_flat = pack_rope_packed(rope_u8.reshape(num_pages, page_size, 64)).reshape(
+        -1, 16
+    )
+    unified = np.concatenate([nope_flat, rope_flat], axis=1)
+    return np.ascontiguousarray(unified).reshape(
+        num_pages, page_size * 9 // 8, LANE_BYTES
+    )
+
+
 def flatten_nope_rows(nope_i32: np.ndarray) -> np.ndarray:
     nope_i32 = np.asarray(nope_i32)
     if nope_i32.dtype != np.uint32 or nope_i32.shape[-1] != LANE_BYTES:

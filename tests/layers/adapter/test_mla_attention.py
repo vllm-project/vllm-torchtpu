@@ -2086,6 +2086,21 @@ def test_sparse_page_size_packs_rope_by_default_on_sparsecore(monkeypatch):
     )
     assert padded == 640 * block_size
 
+    (unified,) = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        3, block_size, 576, fp8
+    )
+    assert unified.shape == (3, block_size * 9 // 8, 128)
+    assert unified.token_bytes == 576
+    assert unified.rope_dim == 64
+    assert (
+        PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+            block_size, 576, fp8
+        )
+        == 576 * block_size
+        == padded - 64 * block_size
+    )
+
+    monkeypatch.setenv("TPU_SPARSE_MLA_UNIFIED_CACHE", "0")
     nope, rope = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
         3, block_size, 576, fp8
     )
@@ -2100,6 +2115,7 @@ def test_sparse_page_size_packs_rope_by_default_on_sparsecore(monkeypatch):
         == 576 * block_size
         == padded - 64 * block_size
     )
+    monkeypatch.delenv("TPU_SPARSE_MLA_UNIFIED_CACHE", raising=False)
 
     monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
     monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")

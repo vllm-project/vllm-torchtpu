@@ -127,6 +127,7 @@ _STAGE3_REGISTRATION_CANCELLED_ERROR = "Request block registration was cancelled
 # (FA first = H2D order rank 0).
 _STAGE3_STATE_CLASS_TAGS = ("gdn.conv", "gdn.ssm")
 _STAGE3_GLM_TRANSFER_POOL_TAGS = ("mla.nope", "mla.rope", "dsa.idx")
+_STAGE3_GLM_UNIFIED_TRANSFER_POOL_TAGS = ("mla.kv", "dsa.idx")
 # Concurrent Stage-3 coordination RPCs per worker. The source controller
 # handles concurrent coordinations (plan claims are per request), so a small
 # pool keeps an admission burst from queueing behind one slow peer.
@@ -2623,9 +2624,17 @@ class TPURaidenConnectorWorker:
             )
         interleave = _raiden_dst_interleave_tokens(self.vllm_config)
         page_tokens = int(self.vllm_config.cache_config.block_size)
-        # SparseCore RoPE packs eight 64-byte tokens per 512-byte row;
+        # SparseCore RoPE packs eight 64-byte tokens per 512-byte row (and
+        # unified 576B SparseCore packs eight tokens into nine 512-byte rows);
         # TensorCore caches and the DSA indexer pack four tokens per row.
-        min_interleave = 8 if tpu_envs.TPU_SPARSE_MLA_ROPE_LAYOUT == "sparsecore" else 4
+        min_interleave = (
+            8
+            if (
+                tpu_envs.TPU_SPARSE_MLA_ROPE_LAYOUT == "sparsecore"
+                or tpu_envs.TPU_SPARSE_MLA_UNIFIED_CACHE
+            )
+            else 4
+        )
         if page_tokens % interleave or interleave % min_interleave:
             raise ValueError(
                 "destination_cp_kv_cache_interleave_size must be a multiple "
@@ -3751,7 +3760,12 @@ class TPURaidenConnectorWorker:
         manifest."""
         geometry = manifest.geometry_by_tag()
         result: dict[str, tuple[int, int]] = {}
-        for tag in _STAGE3_GLM_TRANSFER_POOL_TAGS:
+        expected_tags = (
+            _STAGE3_GLM_UNIFIED_TRANSFER_POOL_TAGS
+            if "mla.kv" in geometry
+            else _STAGE3_GLM_TRANSFER_POOL_TAGS
+        )
+        for tag in expected_tags:
             geo = geometry.get(tag)
             if not geo:
                 # Pipeline stage whose layers all reuse an earlier layer's top-k
