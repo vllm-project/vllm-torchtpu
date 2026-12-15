@@ -191,7 +191,9 @@ def substitute_fresh_ids(
 
 def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
     """Warm `subst_fresh_ids` for the bounded
-    stride-(1+K) source the async drafter parks, in the sampler's dtypes.
+    stride-(1+K) source the async drafter parks (`_park_async_spec_source`), in
+    the sampler's dtypes. Runs from `_precompile_substitute_placeholder_token`
+    (KV-cache initialization), next to the shared substitution's warm-up.
 
     `substitute_fresh_ids` runs only under fast token substitution (main's
     `VLLM_TPU_FAST_TOKEN_SUBSTITUTION`, whose eager slice it replaces) and
@@ -206,7 +208,11 @@ def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
     if not runner._is_async_drafter:
         return
     assert runner.speculative_config is not None
-    span = runner.max_num_reqs * (1 + runner.speculative_config.num_speculative_tokens)
+    # The length `_park_async_spec_source` pads the parked source to: more
+    # than max_num_reqs rows once a step can hold several chunks.
+    span = runner._async_spec_source_rows() * (
+        1 + runner.speculative_config.num_speculative_tokens
+    )
     with runner._precompile_timed("subst_fresh_ids"):
         for num_tokens in runner.num_tokens_paddings:
             if num_tokens > span:
