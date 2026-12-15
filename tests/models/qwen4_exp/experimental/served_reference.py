@@ -897,7 +897,6 @@ SERVED_ENV: dict[str, dict[str, str]] = {
         "VLLM_TPU_VERIFY_FUSED": "1",
         "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": "1",
         "VLLM_TPU_VERIFY_ONE_DRAW": "1",
-        "VLLM_TPU_WARM_SERVING_THREADS": "1",
         "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS": "1",
         "VLLM_TPU_ZERO_PADDED_SEQ_LENS": "1",
     },
@@ -1198,7 +1197,6 @@ PARSERS: dict[str, Any] = {
     "VLLM_TPU_VERIFY_FUSED": ("bool", False),
     "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": ("bool", False),
     "VLLM_TPU_VERIFY_ONE_DRAW": ("bool", False),
-    "VLLM_TPU_WARM_SERVING_THREADS": ("bool", False),
     "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS": ("bool", True),
     "VLLM_TPU_ZERO_PADDED_SEQ_LENS": ("bool", False),
 }
