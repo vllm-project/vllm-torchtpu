@@ -259,6 +259,12 @@ class StagingLayout:
     # TPU_RAIDEN_STAGING_DMA: rows of `[units, 4, 512]` int8 filled by page
     # DMAs (`dma_plan`); False: `(row_bytes // 128, 128)` by XLA programs.
     dma: bool = False
+    # Where each entry of `pools` lives: (base array index, row), row -1 = the
+    # base itself. Empty: every pool is its own base. A row of a layer-major
+    # stack [L, NB, ...] (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK) is a member
+    # whose geometry is the row's [NB, ...]; the programs take the bases.
+    members: tuple[tuple[int, int], ...] = ()
+    bases: tuple[PoolGeometry, ...] = ()
 
     def __post_init__(self) -> None:
         if self.rows <= 0:
@@ -271,6 +277,32 @@ class StagingLayout:
                     f"KV array of shape {pool.shape} does not hold whole "
                     f"blocks of {self.num_blocks}"
                 )
+        if bool(self.members) != bool(self.bases) or (
+            self.members and len(self.members) != len(self.pools)
+        ):
+            raise ValueError(
+                "staging members and bases go together, one member per pool"
+            )
+        for geom, (b, r) in zip(self.pools, self.members):
+            base = self.bases[b]
+            want = base.shape if r < 0 else base.shape[1:]
+            if (
+                r >= base.shape[0]
+                or tuple(want) != tuple(geom.shape)
+                or base.dtype != geom.dtype
+            ):
+                raise ValueError(
+                    f"staging member {(b, r)} {geom} is not in base {base}"
+                )
+
+    @property
+    def member_list(self) -> tuple[tuple[int, int], ...]:
+        """(base, row) per pool; row -1 = the whole base."""
+        return self.members or tuple((i, -1) for i in range(len(self.pools)))
+
+    @property
+    def base_list(self) -> tuple[PoolGeometry, ...]:
+        return self.bases or self.pools
 
     @functools.cached_property
     def page_bytes(self) -> tuple[int, ...]:
@@ -304,6 +336,8 @@ class StagingLayout:
         fields = (self.num_blocks, self.rows, [(p.shape, p.dtype) for p in self.pools])
         if self.dma:
             fields += ("dma",)
+        if self.members:
+            fields += (self.members, [(p.shape, p.dtype) for p in self.bases])
         material = repr(fields)
         return hashlib.sha256(material.encode()).hexdigest()[:12]
 
@@ -407,23 +441,27 @@ def plan_dma_copies(
     return tuple(copies)
 
 
-def _dma_windows(plan, pool_refs, staging_ref, block, row):
+def _dma_windows(plan, pool_refs, staging_ref, block, row, members=None, num_blocks=0):
     """(page window, row window) ref pairs of one block / row; `row` None:
-    `staging_ref` is one row image `[units, 4, 512]`."""
+    `staging_ref` is one row image `[units, 4, 512]`. `pool_refs` are the base
+    arrays; `members[c.pool]` = (base, stack row or -1) (None: pool i is base i)."""
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
 
     out = []
     stg_f32 = None
     for c in plan:
-        pool = pool_refs[c.pool]
+        b, r = members[c.pool] if members else (c.pool, -1)
+        pool = pool_refs[b]
         if c.view == "b1":
             if pool.dtype != jnp.int8:
                 pool = pool.bitcast(jnp.int8)
+            shape = pool_refs[b].shape if r < 0 else pool_refs[b].shape[1:]
+            page_rows = math.prod(shape[1:-2])
             if pool.ndim != 3:
                 pool = pool.reshape(-1, 4, pool.shape[-1])
-            page_rows = math.prod(pool_refs[c.pool].shape[1:-2])
-            src = pool.at[pl.ds(block * page_rows + c.src_row, c.units)]
+            first = block if r < 0 else r * num_blocks + block
+            src = pool.at[pl.ds(first * page_rows + c.src_row, c.units)]
             idx = (pl.ds(c.unit, c.units), slice(None), pl.ds(c.lane, c.width))
             dst = staging_ref.at[idx if row is None else (row, *idx)]
         else:
@@ -431,7 +469,8 @@ def _dma_windows(plan, pool_refs, staging_ref, block, row):
                 pool = pool.bitcast(jnp.float32)
             if stg_f32 is None:
                 stg_f32 = staging_ref.bitcast(jnp.float32)
-            src = pool.at[block, pl.ds(c.src_row, c.units)]
+            src = (pool.at[block, pl.ds(c.src_row, c.units)] if r < 0
+                   else pool.at[r, block, pl.ds(c.src_row, c.units)])
             idx = (pl.ds(c.unit, c.units), 0, pl.ds(c.lane, c.width))
             dst = stg_f32.at[idx if row is None else (row, *idx)]
         out.append((src, dst))
@@ -450,7 +489,9 @@ def make_dma_programs(layout: StagingLayout, interpret: bool = False):
 
     plan = layout.dma_plan
     assert plan is not None, "no DMA placement for this staging layout"
-    num_pools = len(layout.pools)
+    # The kernels take the base arrays (a stack once, not one slice per row).
+    members = layout.members or None
+    num_pools = len(layout.base_list)
 
     units = layout.row_bytes // _DMA_UNIT_BYTES
 
@@ -470,7 +511,10 @@ def make_dma_programs(layout: StagingLayout, interpret: bool = False):
 
             def pages(j):  # page <-> image DMAs of pair j (slot j % 2)
                 slot = j % 2
-                pairs = _dma_windows(plan, pools, image.at[slot], blocks_ref[j], None)
+                pairs = _dma_windows(
+                    plan, pools, image.at[slot], blocks_ref[j], None, members,
+                    layout.num_blocks,
+                )
                 sem = sem_a.at[slot] if pack else sem_b.at[slot]
                 return [
                     pltpu.make_async_copy(*((s, d) if pack else (d, s)), sem)
@@ -608,10 +652,13 @@ def make_pack_fn(layout: StagingLayout) -> Callable:
     staging buffer gets every page of block `blocks[i]`, in layout order."""
     import jax.numpy as jnp
 
+    members = layout.member_list
+
     def pack(staging, pools, blocks, rows):
         n = blocks.shape[0]
         parts = []
-        for pool, geom in zip(pools, layout.pools):
+        for (b, r), geom in zip(members, layout.pools):
+            pool = pools[b] if r < 0 else pools[b][r]
             split = geom.split(layout.num_blocks)
             parts.append(_to_bytes(pool[_expand(blocks, split)], n))
         pad = layout.row_bytes - layout.payload_bytes
@@ -627,16 +674,19 @@ def make_unpack_fn(layout: StagingLayout) -> Callable:
     """`(pools, staging, rows, blocks) -> pools'`: block `blocks[i]` of every
     array gets its page back from staging row `rows[i]`."""
 
+    members = layout.member_list
+
     def unpack(pools, staging, rows, blocks):
         n = rows.shape[0]
         data = staging[rows].reshape(n, layout.row_bytes)
-        out = []
-        for pool, geom, off, page in zip(
-            pools, layout.pools, layout.offsets, layout.page_bytes
+        out = list(pools)
+        for (b, r), geom, off, page in zip(
+            members, layout.pools, layout.offsets, layout.page_bytes
         ):
             split = geom.split(layout.num_blocks)
             vals = _from_bytes(data[:, off : off + page], n, geom, split)
-            out.append(pool.at[_expand(blocks, split)].set(vals))
+            idx = _expand(blocks, split)
+            out[b] = out[b].at[idx].set(vals) if r < 0 else out[b].at[r, idx].set(vals)
         return out
 
     return unpack
@@ -667,22 +717,68 @@ def _geometry_kinds(geoms, num_blocks: int) -> str:
     return ", ".join(f"{n} x {k}" for k, n in c.items())
 
 
+class StackRow:
+    """Row `row` of a layer-major KV stack `[L, NB, ...]` registered as one KV
+    array (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): the staging programs take the
+    stack itself and address the row inside it."""
+
+    __slots__ = ("stack", "row")
+
+    def __init__(self, stack: torch.Tensor, row: int):
+        assert 0 <= row < stack.shape[0], (row, tuple(stack.shape))
+        self.stack = stack
+        self.row = row
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(self.stack.shape[1:])
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.stack.dtype
+
+    def element_size(self) -> int:
+        return self.stack.element_size()
+
+
+def _geometry(t) -> PoolGeometry:
+    return PoolGeometry(
+        shape=tuple(int(d) for d in t.shape),
+        dtype=_torch_dtype_name(t.dtype),
+        itemsize=t.element_size(),
+    )
+
+
+def resolve_pools(pools: Sequence[Any]):
+    """(member geometries, members, base geometries, base tensors) of `pools`
+    (tensors and `StackRow`s). Without stack rows, members / bases are empty
+    and the base tensors are `pools` (the original one-array-per-pool form)."""
+    geoms = tuple(_geometry(p) for p in pools)
+    if not any(isinstance(p, StackRow) for p in pools):
+        return geoms, (), (), list(pools)
+    index: dict[int, int] = {}
+    bases: list = []
+    members = []
+    for p in pools:
+        base, row = (p.stack, p.row) if isinstance(p, StackRow) else (p, -1)
+        b = index.get(id(base))
+        if b is None:
+            b = index[id(base)] = len(bases)
+            bases.append(base)
+        members.append((b, row))
+    return geoms, tuple(members), tuple(_geometry(b) for b in bases), bases
+
+
 def layout_from_tensors(
-    pools: Sequence[torch.Tensor],
+    pools: Sequence[Any],
     num_blocks: int,
     rows: int,
     dma: bool | None = None,
 ) -> StagingLayout:
-    """The staging layout of `pools`; `dma` (default TPU_RAIDEN_STAGING_DMA)
-    falls back to the XLA layout when the arrays have no DMA placement."""
-    geoms = tuple(
-        PoolGeometry(
-            shape=tuple(int(d) for d in pool.shape),
-            dtype=_torch_dtype_name(pool.dtype),
-            itemsize=pool.element_size(),
-        )
-        for pool in pools
-    )
+    """The staging layout of `pools` (tensors, or `StackRow`s of KV stacks);
+    `dma` (default TPU_RAIDEN_STAGING_DMA) falls back to the XLA layout when
+    the arrays have no DMA placement."""
+    geoms, members, bases, _ = resolve_pools(pools)
     if dma is None:
         from vllm_torchtpu import envs
 
@@ -694,7 +790,10 @@ def layout_from_tensors(
             len(geoms), kinds,
         )
     else:
-        layout = StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms, dma=True)
+        layout = StagingLayout(
+            num_blocks=num_blocks, rows=rows, pools=geoms, dma=True,
+            members=members, bases=bases,
+        )
         plan = layout.dma_plan
         if plan is not None:
             units = max(c.unit + c.units for c in plan)
@@ -714,7 +813,9 @@ def layout_from_tensors(
             "(%s); %d KV arrays: %s",
             reason, len(geoms), kinds,
         )
-    return StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms)
+    return StagingLayout(
+        num_blocks=num_blocks, rows=rows, pools=geoms, members=members, bases=bases
+    )
 
 
 @functools.cache
@@ -768,14 +869,15 @@ class StagingBuffer:
     """Worker-side staging rows and the programs that fill and drain them.
 
     `pools` are the KV arrays in their native shape and dtype (one per
-    storage, in registration order); the programs take them as arguments,
-    never a reinterpreting view, so torch_tpu hands over the buffers
-    themselves.
+    storage, in registration order), or `StackRow`s of layer-major KV stacks;
+    the programs take the base arrays (each array, each stack once) as
+    arguments, never a reinterpreting view or a row slice, so torch_tpu hands
+    over the buffers themselves. `self.pools` are those base arrays.
     """
 
     def __init__(
         self,
-        pools: Sequence[torch.Tensor],
+        pools: Sequence[Any],
         *,
         num_blocks: int,
         rows: int,
@@ -785,7 +887,7 @@ class StagingBuffer:
         import torch
 
         self.layout = layout_from_tensors(pools, num_blocks, rows)
-        self.pools = list(pools)
+        self.pools = list(resolve_pools(pools)[3])
         self.device = device
         self.tensor = torch.zeros(
             self.layout.staging_shape, dtype=torch.int8, device=device
