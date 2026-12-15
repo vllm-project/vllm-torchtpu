@@ -1165,10 +1165,19 @@ def _ragged_paged_attention_kernel_loop(
             first_page = first_page // chunk_pages * chunk_pages
         return first_page
 
+    # A row's keys from its window's first page up to kv_len fit one block.
+    decode_one_block = (
+        sliding_window is not None
+        and not skip_kv_mask
+        and bkv_sz >= sliding_window + page_size - 1
+    )
+
     def decode_num_blocks(s):
         return cdiv(kv_lens_ref[s] - decode_first_page(s) * page_size, bkv_sz)
 
     def decode_next_block(s, b):
+        if decode_one_block:
+            return s + 1, 0
         # Rows past the last are never fetched; clamp so the reads stay in bounds.
         is_last = b + 1 >= decode_num_blocks(jnp.minimum(s, end_seq_idx - 1))
         return jnp.where(is_last, s + 1, s), jnp.where(is_last, 0, b + 1)
@@ -1225,7 +1234,6 @@ def _ragged_paged_attention_kernel_loop(
 
         wait_fetch_bq(seq_idx, 0, bq_sem_idx)
 
-        @pl.loop(0, decode_num_blocks(seq_idx), unroll=False)
         def compute_with_bkv(bkv_idx):
             bkv_sem_idx = sem_ids_ref[1]
             sem_ids_ref[1] = (bkv_sem_idx + 1) % num_bkv_bufs
@@ -1259,9 +1267,7 @@ def _ragged_paged_attention_kernel_loop(
                 return
 
             processed_kv_len = block_p_start * page_size
-            effective_bkv_sz = jnp.minimum(kv_len - processed_kv_len, bkv_sz)
 
-            @pl.loop(0, cdiv(effective_bkv_sz, bkv_csz), unroll=False)
             def attention_loop(idx):
                 attend_chunk(
                     bq_sem_idx,
@@ -1274,6 +1280,20 @@ def _ragged_paged_attention_kernel_loop(
                     effective_kv_len=kv_len,
                     mask_v=False,
                 )
+
+            if bkv_csz == bkv_sz:
+                # A block holds at least one live key, so it is one compute chunk.
+                attention_loop(0)
+            else:
+                effective_bkv_sz = jnp.minimum(kv_len - processed_kv_len, bkv_sz)
+                pl.loop(0, cdiv(effective_bkv_sz, bkv_csz), unroll=False)(
+                    attention_loop
+                )
+
+        if decode_one_block:
+            compute_with_bkv(0)
+        else:
+            pl.loop(0, decode_num_blocks(seq_idx), unroll=False)(compute_with_bkv)
 
         store_and_send_bo(0)
 
