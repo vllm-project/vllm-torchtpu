@@ -1665,10 +1665,23 @@ def _patch_vllm_piecewise_backend() -> None:
     if getattr(original_call, "_tpu_piecewise_backend_patch", False):
         return
 
+    def find_range_entry(self, runtime_shape: int):
+        # Called on every forward; the lookup builds a pydantic Range, so keep
+        # its answer per shape. The entries are created once, at __init__.
+        if type(runtime_shape) is not int:
+            return self._find_range_for_shape(runtime_shape)
+        by_shape = self.__dict__.setdefault("_tpu_range_entry_by_shape", {})
+        range_entry = by_shape.get(runtime_shape)
+        if range_entry is None:
+            range_entry = self._find_range_for_shape(runtime_shape)
+            if range_entry is not None:
+                by_shape[runtime_shape] = range_entry
+        return range_entry
+
     def patched_call(self, *args, **kwargs):
         if self.sym_shape_indices:
             runtime_shape = args[self.sym_shape_indices[0]]
-            range_entry = self._find_range_for_shape(runtime_shape)
+            range_entry = find_range_entry(self, runtime_shape)
             assert range_entry is not None, (
                 f"Shape: {runtime_shape} out of considered ranges: "
                 f"{self.compile_ranges}"
@@ -1680,7 +1693,7 @@ def _patch_vllm_piecewise_backend() -> None:
             first_tensor = next((x for x in args if isinstance(x, torch.Tensor)), None)
             if first_tensor is not None:
                 runtime_shape = first_tensor.shape[0]
-                range_entry = self._find_range_for_shape(runtime_shape)
+                range_entry = find_range_entry(self, runtime_shape)
                 assert range_entry is not None, (
                     f"Shape: {runtime_shape} out of considered ranges: "
                     f"{self.compile_ranges}"
