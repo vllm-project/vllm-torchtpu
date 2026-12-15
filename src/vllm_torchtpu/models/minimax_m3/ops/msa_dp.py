@@ -133,7 +133,7 @@ PLAN_KEYS = ("row_src", "row_dst", "seq_lens", "block_tables", "query_start_loc"
 
 
 @functools.cache
-def get_dp_plan_op(group: int) -> Callable[..., dict[str, torch.Tensor]]:
+def get_dp_plan_op(group: int, max_reqs: int = 0) -> Callable[..., dict[str, torch.Tensor]]:
     """Torch op over `dp_plan.plan`: the step's owner-major layout from the
     replicated metadata; ``positions`` gives the step's (padded) row count.
     ``pages_per_rank`` (the owner-local KV pool size, known only once the KV
@@ -153,15 +153,16 @@ def get_dp_plan_op(group: int) -> Callable[..., dict[str, torch.Tensor]]:
         p = dp_plan.plan(
             query_start_loc, seq_lens, block_tables, distribution,
             num_tokens=positions.shape[0], group=group, pages_per_rank=pages_per_rank[0],
+            max_reqs=max_reqs,
         )  # fmt: skip
         return tuple(p[k] for k in PLAN_KEYS)
 
-    jax_op = pallas.jax_op(f"pallas::minimax_m3_dp_plan_g{group}", body)
+    jax_op = pallas.jax_op(f"pallas::minimax_m3_dp_plan_g{group}_m{max_reqs}", body)
 
     def _fake(positions, cu, sl, bt, dist, ppr):
         t, s = positions.shape[0], sl.shape[0]
         cap = t // group
-        s_r = min(s, cap)
+        s_r = dp_plan.owner_slots(s, cap, max_reqs)
         width = bt.numel() // s
         i32 = dict(dtype=torch.int32, device=positions.device)
         return (

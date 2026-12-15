@@ -204,7 +204,9 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         if kvm is not None and parts > 1:
             # Request-owned KV (MiniMax-M3 decode_dp_attention).
             partitioned_block_pool.install(
-                kvm, parts, self.scheduler_config.max_num_seqs // parts + 2
+                kvm, parts, partitioned_block_pool.max_requests_per_partition(
+                    self.scheduler_config.max_num_seqs, parts
+                )
             )
             pool = partitioned_block_pool.pool_of(kvm)
             pool.set_step_token_cap(

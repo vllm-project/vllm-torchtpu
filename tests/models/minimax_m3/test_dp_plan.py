@@ -141,3 +141,36 @@ def test_glue_k25_inert_under_dp(monkeypatch):
     assert msa.decode_glue_k25() == {"fold", "merge"}
     monkeypatch.setattr(dp_plan, "_ACTIVE", True)
     assert msa.decode_glue_k25() == frozenset()
+
+
+def test_plan_max_reqs_bounds_owner_metadata():
+    # The partitioned pool caps each owner's requests; the per-owner metadata
+    # (and so the SMEM page table) then needs only that many slots.
+    rng = np.random.default_rng(5)
+    num_seqs, reqs, max_reqs, num_tokens = 32, 20, 3, 1024
+    cu, sl, bt, dist = _case(rng, num_seqs, reqs, 8, num_tokens)
+    owner = np.repeat(np.arange(GROUP), max_reqs)[:reqs]
+    rng.shuffle(owner)
+    bt[:reqs] = owner[:, None] * PPR + (bt[:reqs] % PPR)
+    args = tuple(jnp.asarray(a) for a in (cu, sl, bt, dist))
+    full = dp_plan.plan(*args, num_tokens=num_tokens, group=GROUP, pages_per_rank=PPR)
+    capped = dp_plan.plan(
+        *args, num_tokens=num_tokens, group=GROUP, pages_per_rank=PPR, max_reqs=max_reqs
+    )
+    ref = dp_plan.reference_plan(cu, sl, bt, dist, num_tokens, GROUP, PPR, max_reqs)
+    for k, v in ref.items():
+        np.testing.assert_array_equal(np.asarray(capped[k]), v, err_msg=k)
+    assert capped["seq_lens"].shape == (GROUP, max_reqs)
+    assert capped["block_tables"].shape == (GROUP, max_reqs * WIDTH)
+    for k in ("row_src", "row_dst", "distribution"):
+        np.testing.assert_array_equal(np.asarray(capped[k]), np.asarray(full[k]), err_msg=k)
+    np.testing.assert_array_equal(
+        np.asarray(capped["seq_lens"]), np.asarray(full["seq_lens"])[:, :max_reqs]
+    )
+
+
+def test_owner_slots():
+    assert dp_plan.owner_slots(64, 64) == 64
+    assert dp_plan.owner_slots(64, 64, 10) == 10
+    assert dp_plan.owner_slots(4, 64, 10) == 4
+    assert dp_plan.owner_slots(64, 8, 10) == 8

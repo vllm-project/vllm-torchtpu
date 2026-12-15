@@ -63,6 +63,7 @@ from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.index_reuse import is_decode_step
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
 from vllm_torchtpu.models.minimax_m3.moe import GatherRoute, MiniMaxM3MLP, MiniMaxM3MoE
+from vllm_torchtpu.core import partitioned_block_pool
 from vllm_torchtpu.models.minimax_m3.ops import msa_dp as msa_dp_ops
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import (
     get_add_norm_quant_op,
@@ -1251,7 +1252,14 @@ class MiniMaxM3Model(nn.Module):
         )
         # Built here, eagerly (see `msa_dp.get_dp_plan_op`).
         self._dp_plan_op = (
-            msa_dp_ops.get_dp_plan_op(self.tp_size) if self.dp_attention else None
+            msa_dp_ops.get_dp_plan_op(
+                self.tp_size,
+                partitioned_block_pool.max_requests_per_partition(
+                    vllm_config.scheduler_config.max_num_seqs, self.tp_size
+                ),
+            )
+            if self.dp_attention
+            else None
         )
         if self.dp_attention:
             dp_plan.check_envs()

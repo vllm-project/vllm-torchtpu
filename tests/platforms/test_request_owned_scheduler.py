@@ -65,3 +65,33 @@ def test_other_scheduler_is_rejected():
     config = _config(8, cls="vllm.v1.core.sched.async_scheduler.AsyncScheduler")
     with pytest.raises(ValueError, match="prefix-aware scheduler"):
         tpu_platform._configure_request_owned_scheduler(config)
+
+
+def _page_config(max_model_len, max_num_seqs=64, dcp=1, parts=0):
+    return SimpleNamespace(
+        additional_config={"kv_rank_partitions": parts} if parts else {},
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=dcp
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+    )
+
+
+@pytest.mark.parametrize(
+    "max_model_len,dcp,parts,expected",
+    [
+        (1 << 20, 8, 0, 32),  # TP/DCP 8 decode: 128k per rank
+        (1 << 20, 1, 0, 256),  # DCP 1 without partitions: over the MSA page
+        (1 << 20, 1, 8, 64),  # request-owned: a rank's table holds <= 10 requests
+        (1 << 19, 1, 8, 32),
+    ],
+)
+def test_min_page_size_uses_the_per_rank_request_cap(
+    monkeypatch, max_model_len, dcp, parts, expected
+):
+    from vllm_torchtpu.layers.adapter import attention
+
+    monkeypatch.setattr(attention, "page_table_entry_bytes", lambda _: 2)
+    config = _page_config(max_model_len, dcp=dcp, parts=parts)
+    assert attention.get_tpu_min_page_size(config) == expected

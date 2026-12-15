@@ -66,17 +66,19 @@ def _caches(mode, pages=40):
     )
 
 
-def test_dp_plan_op_fake():
+@pytest.mark.parametrize("max_reqs", [0, 3])
+def test_dp_plan_op_fake(max_reqs):
+    from vllm_torchtpu.models.minimax_m3 import dp_plan
     from vllm_torchtpu.models.minimax_m3.ops import msa_dp
 
-    op = msa_dp.get_dp_plan_op(GROUP)
+    op = msa_dp.get_dp_plan_op(GROUP, max_reqs)
     mode, seed = _mode_and_tokens()
     with mode:
         t = seed.shape[0]
         positions = torch.empty(t, dtype=I32)
         plan = op(positions, _metadata(mode, positions), 40)
     cap = TOKENS // GROUP
-    s_r = min(SEQS, cap)
+    s_r = dp_plan.owner_slots(SEQS, cap, max_reqs)
     assert set(plan) == set(msa_dp.PLAN_KEYS)
     assert isinstance(plan["row_dst"].shape[0], torch.SymInt)
     shapes = {k: tuple(int(d) for d in v.shape) for k, v in plan.items()}

@@ -215,12 +215,19 @@ def get_tpu_min_page_size(vllm_config: VllmConfig) -> int:
         # PCP streaming loads one request's page table into VMEM. The SMEM
         # bound below applies to the non-PCP batched attention page table.
         return 1
+    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+    # Request-owned KV (kv_rank_partitions = P): a rank's page table holds
+    # only its own requests, at most the partitioned pool's per-rank cap.
+    from vllm_torchtpu.core import partitioned_block_pool
+
+    partitions = partitioned_block_pool.partitions_from_config(vllm_config)
+    if partitions > 1:
+        max_num_seqs = min(
+            max_num_seqs,
+            partitioned_block_pool.max_requests_per_partition(max_num_seqs, partitions),
+        )
     max_num_page_per_req = (
-        1024
-        * 1024
-        // 2
-        // vllm_config.scheduler_config.max_num_seqs
-        // page_table_entry_bytes(vllm_config)
+        1024 * 1024 // 2 // max_num_seqs // page_table_entry_bytes(vllm_config)
     )
     # DCP partitions KV pages across ranks. Keep the SMEM page-table bound
     # using the maximum rank-local context length, rounded up for a tail.

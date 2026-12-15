@@ -177,6 +177,13 @@ def owners(
     return jnp.where(seq_lens > 0, first // pages_per_rank, -1).astype(jnp.int32)
 
 
+def owner_slots(num_seqs: int, cap: int, max_reqs: int = 0) -> int:
+    """Per-owner request slots of a step: at most the step's requests, its
+    row slots per owner, and (``max_reqs`` > 0) the per-rank request cap."""
+    s_r = min(num_seqs, cap)
+    return min(s_r, max_reqs) if max_reqs > 0 else s_r
+
+
 def plan(
     query_start_loc: jax.Array,
     seq_lens: jax.Array,
@@ -186,15 +193,18 @@ def plan(
     num_tokens: int,
     group: int,
     pages_per_rank: int,
+    max_reqs: int = 0,
 ) -> dict[str, jax.Array]:
     """The step's owner-major layout (module docstring). ``block_tables``
-    ``[S, P]`` (or flat ``[S * P]``), global block ids."""
+    ``[S, P]`` (or flat ``[S * P]``), global block ids. ``max_reqs`` (> 0):
+    the most requests an owner holds (the partitioned pool's per-rank cap),
+    which bounds the per-owner metadata and so the SMEM page table."""
     num_seqs = seq_lens.shape[0]
     block_tables = block_tables.reshape(num_seqs, -1)
     width = block_tables.shape[1]
     assert num_tokens % group == 0, (num_tokens, group)
     cap = num_tokens // group
-    s_r = min(num_seqs, cap)
+    s_r = owner_slots(num_seqs, cap, max_reqs)
     cu = query_start_loc.astype(jnp.int32)
     n_rows = cu[1:] - cu[:-1]
     owner = owners(block_tables, seq_lens, pages_per_rank)
@@ -272,14 +282,16 @@ def padded_rows(rows_per_owner: np.ndarray, group: int) -> int:
     return int(group * (int(np.max(rows_per_owner)) if len(rows_per_owner) else 0))
 
 
-def reference_plan(cu, seq_lens, block_tables, distribution, num_tokens, group, ppr):
+def reference_plan(
+    cu, seq_lens, block_tables, distribution, num_tokens, group, ppr, max_reqs=0
+):
     """NumPy reference of `plan` (tests)."""
     cu = np.asarray(cu)
     seq_lens = np.asarray(seq_lens)
     num_seqs = len(seq_lens)
     bt = np.asarray(block_tables).reshape(num_seqs, -1)
     cap = num_tokens // group
-    s_r = min(num_seqs, cap)
+    s_r = owner_slots(num_seqs, cap, max_reqs)
     owner = np.where(seq_lens > 0, bt[:, 0] // ppr, -1)
     src = np.full(group * cap, num_tokens)
     dst = np.full(num_tokens, group * cap)

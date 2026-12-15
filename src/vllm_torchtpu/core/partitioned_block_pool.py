@@ -44,6 +44,13 @@ from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
 CONFIG_KEY = "kv_rank_partitions"
 
 
+def max_requests_per_partition(max_num_seqs: int, partitions: int) -> int:
+    """The per-rank request cap: an even share of ``max_num_seqs`` plus 2 of
+    slack for an uneven mix. The model's per-owner step metadata and the SMEM
+    page-table bound use the same cap."""
+    return max_num_seqs // partitions + 2
+
+
 def partitions_from_config(vllm_config) -> int:
     extra = getattr(vllm_config, "additional_config", None) or {}
     return int(extra.get(CONFIG_KEY, 0) or 0)
