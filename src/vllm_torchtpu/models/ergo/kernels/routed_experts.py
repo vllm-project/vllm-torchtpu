@@ -195,7 +195,10 @@ def routed_experts(
     map_computed_rows = functools.partial(
         _map_computed_rows, num_computed=num_computed, use_ep=use_ep
     )
-    a = map_computed_rows(lambda _, rows: mxfp8_quant_dequant(relu2(rows)), h)
+    if use_ep and mxfp8.relu2_fits(h):
+        a = mxfp8.relu2_quant_dequant_rows(h, num_computed)
+    else:
+        a = map_computed_rows(lambda _, rows: mxfp8_quant_dequant(relu2(rows)), h)
     y = gmm(
         a, w2, rhs_scale=w2_scale, tile_info=_gmm_tiles(a.shape[0], *w2.shape[1:])
     )
