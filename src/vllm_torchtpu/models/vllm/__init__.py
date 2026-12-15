@@ -113,6 +113,14 @@ def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
+    from vllm_torchtpu.layers.adapter.quantization import register_tpu_quant_config
+    from vllm_torchtpu.models.inkling2_mini.hf_config import (
+        register_inkling2_loop_hf_config,
+    )
+    from vllm_torchtpu.models.inkling2_mini.quant import (
+        INKLING2_LOOP_QUANT_METHOD,
+        TPUInkling2LoopQuantConfig,
+    )
     from vllm_torchtpu.models.olmo35.config import (
         TPUOlmo35Config,
         register_olmo35_config,
@@ -154,6 +162,11 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"] = _TPUDeepseekV4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
     MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] = TPUOlmo35Config
+    # Inkling-2-Mini (models/inkling2_mini) registers its model in its own
+    # register(); its HF config needs transformers and its quant config JAX,
+    # which that register() may not import.
+    register_inkling2_loop_hf_config()
+    register_tpu_quant_config(INKLING2_LOOP_QUANT_METHOD, TPUInkling2LoopQuantConfig)
 
     for architecture, module in (
         ("MuseSparkForCausalLM", "model"),
