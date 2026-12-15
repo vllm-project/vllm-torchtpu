@@ -304,9 +304,20 @@ def norm_rope_inputs(
     return cos_sin, weight
 
 
+# An SP ping-pong microbatch i's MSA ops take layer id + i * this: their own
+# XLA scheduling groups (the head-parallel indexer's SparseCore page exchange
+# groups a layer's ops by layer id). Microbatch B's write waits for A's
+# attention (model.py `_CacheWrites`), so one group over both calls would
+# have a gap, which XLA refuses ("annotation groups with gaps").
+MICROBATCH_LAYER_IDS = 1024
+
+
 class _Microbatch(Protocol):
     """An SP ping-pong microbatch's maps (model.py `_PingPongMetadata`):
-    the step's metadata of a layer, and the step's positions, to its rows'."""
+    the step's metadata of a layer, and the step's positions, to its rows'.
+    ``index``: 0 = A, 1 = B."""
+
+    index: int
 
     def __call__(
         self, metadata: AttentionMetadata, *first: torch.Tensor | None
@@ -512,6 +523,8 @@ class MiniMaxM3SparseAttention(nn.Module):
                 plan = None  # refused by the op's paths (logged there)
             if self.fp4 and layer_id is not None:
                 self.msa_op.prepare_layer(layer_id)
+                if envs.TPU_MINIMAX_M3_SP_PINGPONG > 1:
+                    self.msa_op.prepare_layer(layer_id + MICROBATCH_LAYER_IDS)
             # A buffer, not a Python int, so the rank is a graph input and
             # every DCP rank compiles the same program (see get_msa_dcp_op).
             self.register_buffer(
@@ -814,6 +827,8 @@ class MiniMaxM3SparseAttention(nn.Module):
                 # The write waits for the previous MSA call's reads of the
                 # caches (model.py `_CacheWrites`).
                 index_k = microbatch.write_after(index_k)
+                if microbatch.index and extra.get("layer_id") is not None:
+                    extra["layer_id"] += MICROBATCH_LAYER_IDS * microbatch.index
             attn_output = self.msa_op(
                 q,
                 k.view(num_tokens, self.num_kv_heads, self.head_dim),
