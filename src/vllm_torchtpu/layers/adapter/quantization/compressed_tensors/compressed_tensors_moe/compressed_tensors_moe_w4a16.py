@@ -45,6 +45,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
     pipelined_fused_moe_gmm,
 )
+from vllm_torchtpu.layers.adapter.quantization import fp4_moe_requant
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.utils import (  # noqa: E501
     get_cpu_weight_loader_hook,
     release_memory_to_os,
@@ -334,8 +335,7 @@ class VllmCompressedTensorsW4A16MoEMethod(
             else None
         )
 
-        target_dtype_str = (envs.MOE_REQUANTIZE_WEIGHT_DTYPE or "").lower()
-        if target_dtype_str in ("fp4", "float4_e2m1fn", "mxfp4", "nvfp4", "float4"):
+        if fp4_moe_requant.resolve_fp4_dtype(envs.MOE_REQUANTIZE_WEIGHT_DTYPE):
             layer._rhs_quant_dtype = jnp.float4_e2m1fn
         else:
             layer._rhs_quant_dtype = jnp.int4

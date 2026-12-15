@@ -53,6 +53,7 @@ _COPIED_FILES = (
     "check_regression.py",
     "baseline_policy.py",
     "roofline_gate.py",
+    "agentx_gate.py",
     "publish_perf_dashboard.py",
 )
 # Data the flow's suites read: lm_eval task definitions, and the json_schema
@@ -2100,7 +2101,7 @@ def test_pipeline_perf_schedules_nightly_single_chip_structured_flat_json():
     ]
     assert len(matching) == 1
     step = matching[0]
-    assert step["if"] == 'build.env("NIGHTLY") == "1"'
+    assert step["if"] == 'build.env("HEAVY_PERF") == "1"'
     assert step["env"]["SHAPE"] == "${KUBE_SHAPE_SINGLE:-tpu7x-standard-1t/1x1x1}"
     assert step["env"]["TPU_ACCELERATOR_TYPE"] == "${TPU_ACCELERATOR_TYPE:-tpu7x}"
     command = " ".join(step["commands"])

@@ -46,9 +46,11 @@ CONFIG_PATH = ".buildkite/ci_paths.yaml"
 _CONFIG_KEYS = frozenset({"selectable_steps", "cpu_only", "integration_scripts"})
 
 # off: select nothing. shadow: record what would be skipped, skip nothing.
-# on: skip the steps the change does not need.
-MODES = ("off", "shadow", "on")
-DEFAULT_MODE = "shadow"
+# on: skip the steps the change does not need. split: the 50/50 trial, where
+# each PR gets on or shadow by its number (split_half).
+RESOLVED_MODES = ("off", "shadow", "on")
+MODES = (*RESOLVED_MODES, "split")
+DEFAULT_MODE = "split"
 
 # Buildkite rejects a pipeline whose skip reason is over 70 characters.
 SKIP_REASON = "Diff-aware selection: this PR's changes do not need it"
@@ -74,7 +76,7 @@ SPEC_DECODE_STEPS = frozenset(
 )
 _TEST_FILE_RE = re.compile(r"^(test_.*|.*_test)\.py$")
 # Where test files live; ImportIndex reads them all for imports of a test module.
-_TEST_DIRS = ("tests", "tests_omni")
+_TEST_DIRS = ("tests",)
 
 
 class ConfigError(ValueError):
@@ -225,13 +227,24 @@ def load_config(repo_root: pathlib.Path = REPO_ROOT) -> Config:
 
 
 def parse_mode(raw: str | None) -> str:
-    """Normalize CI_DIFF_AWARE_MODE. Unset or empty means shadow; any other
-    value that is not a mode means off, so a mistyped kill switch still stops
-    selection instead of running it."""
+    """Normalize CI_DIFF_AWARE_MODE. Unset or empty means the default (split);
+    any other value that is not a mode means off, so a mistyped kill switch
+    still stops selection instead of running it."""
     mode = (raw or "").strip().lower()
     if not mode:
         return DEFAULT_MODE
     return mode if mode in MODES else "off"
+
+
+def split_half(pull_request: str | None) -> str:
+    """The half of the 50/50 split a PR is in: `on` for an even PR number,
+    `shadow` for an odd one. A build with no PR number gets `shadow`, the safe
+    half. A PR's number never changes, so every build of it gets the same half.
+    """
+    number = (pull_request or "").strip()
+    if not (number.isascii() and number.isdigit()):
+        return "shadow"
+    return "on" if int(number) % 2 == 0 else "shadow"
 
 
 def matches(path: str, entry: str) -> bool:
@@ -283,10 +296,9 @@ def _imported_names(tree: ast.AST) -> set[str]:
 class ImportIndex:
     """Which test files import a module name.
 
-    Covers every file under `_TEST_DIRS`: tests_omni/ imports from the tests
-    package too. One instance serves a whole selection: it reads the files
-    once, when first asked, and parses only the ones whose text names the
-    module asked about, each at most once.
+    Covers every file under `_TEST_DIRS`. One instance serves a whole
+    selection: it reads the files once, when first asked, and parses only the
+    ones whose text names the module asked about, each at most once.
     """
 
     def __init__(self, repo_root: pathlib.Path = REPO_ROOT) -> None:
@@ -367,6 +379,8 @@ class Selection:
     full_build_file: str
     # Selectable steps the change needs; None means all of them.
     needed: frozenset[str] | None
+    # Whether `mode` (on or shadow) came from the 50/50 split.
+    split: bool = False
 
     @property
     def would_skip(self) -> tuple[str, ...]:
@@ -384,6 +398,7 @@ class Selection:
         """The build meta-data entry shadow-mode audits read."""
         return {
             "mode": self.mode,
+            "split": self.split,
             "files": self.files,
             "rules": list(self.rules),
             "full_build_file": self.full_build_file,
@@ -395,20 +410,23 @@ class Selection:
         total = len(self.selectable)
         if self.mode == "off":
             return "Diff-aware test selection is off: every PR TPU step runs."
+        where = f"50/50 split, {self.mode} half" if self.split else self.mode
         if self.full_build_file:
             return (
-                f"Diff-aware test selection ({self.mode}): every PR TPU step "
+                f"Diff-aware test selection ({where}): every PR TPU step "
                 f"runs; `{self.full_build_file}` needs the full build."
             )
         names = ", ".join(f"`{s}`" for s in self.would_skip) or "none"
         if self.mode == "shadow":
+            where = "50/50 split, shadow half" if self.split else "shadow mode"
             return (
-                "Diff-aware test selection (shadow mode, nothing skipped): this "
+                f"Diff-aware test selection ({where}, nothing skipped): this "
                 f"change would skip {len(self.would_skip)} of {total} PR TPU "
                 f"steps: {names}."
             )
+        where = " (50/50 split, on half)" if self.split else ""
         return (
-            f"Diff-aware test selection: skipped {len(self.skipped)} of "
+            f"Diff-aware test selection{where}: skipped {len(self.skipped)} of "
             f"{total} PR TPU steps: {names}."
         )
 
@@ -420,8 +438,15 @@ def select(
     mode: str,
     repo_root: pathlib.Path = REPO_ROOT,
     test_imports: ImportIndex | None = None,
+    split: bool = False,
 ) -> Selection:
-    """Take the union, over `changed_files`, of the steps each one needs."""
+    """Take the union, over `changed_files`, of the steps each one needs.
+
+    `mode` is off, shadow or on (a caller resolves split with split_half
+    first); `split` says it came from the 50/50 split, for the record.
+    """
+    if mode not in RESOLVED_MODES:
+        raise ValueError(f"select() takes one of {RESOLVED_MODES}, not {mode!r}")
     test_imports = test_imports or ImportIndex(repo_root)
     needed: set[str] = set()
     full_build_file = ""
@@ -443,6 +468,7 @@ def select(
         rules=tuple(sorted(rules)),
         full_build_file=full_build_file,
         needed=None if full_build_file else frozenset(needed),
+        split=split,
     )
 
 
