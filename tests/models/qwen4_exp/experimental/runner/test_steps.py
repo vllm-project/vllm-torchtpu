@@ -16,6 +16,7 @@ on the stock `TPUModelRunner`, and the shared features its profiles turn on.
 The shared features themselves are tested with the runner (tests/runner)."""
 
 import contextlib
+import dataclasses
 from types import SimpleNamespace
 from unittest import mock
 
@@ -28,7 +29,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental import plan
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
     MegakernelSetupError,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.runner import steps
+from vllm_torchtpu.models.qwen4_exp.experimental.runner import steps, verify
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
     RunnerSteps,
     SkipUnchangedTokenPaddingState,
@@ -237,6 +238,300 @@ def test_verify_chunk_leaves_cpu_and_greedy_chunks_to_the_runner(monkeypatch):
     set_features(monkeypatch, VLLM_TPU_VERIFY_FUSED=True)
     s = _steps()
     assert s.sample_verify_chunk(s.runner, _chunk(torch.zeros(4, 8))) is None
+
+
+class _TpuLogits:
+    """Logits on a TPU device (the guard reads only the device type)."""
+
+    device = SimpleNamespace(type="tpu")
+
+
+@pytest.mark.parametrize(
+    "case, taken",
+    [
+        ({}, True),
+        ({"min_toks": {5: 1}}, True),
+        ({"fused": False}, False),
+        ({"all_greedy": True}, False),
+        ({"top_tokens": True}, False),
+        ({"grammar_output": object()}, False),
+        ({"processors": (object(),)}, False),
+        ({"min_toks": {1: 1}}, False),
+    ],
+)
+def test_verify_chunk_takes_the_fused_program_only_without_an_exclusion(
+    monkeypatch, case, taken
+):
+    """VLLM_TPU_VERIFY_FUSED: a TPU chunk takes the fused program unless it is
+    all greedy, wants top tokens, has a grammar, chunk processors or a
+    min_tokens row inside the chunk (a min_tokens row outside it does not
+    count)."""
+    case = dict(case)
+    set_features(monkeypatch, VLLM_TPU_VERIFY_FUSED=case.pop("fused", True))
+    s = _steps()
+    calls = []
+    s._sample_spec_verify_fused = lambda *a: calls.append(a) or "tokens"
+    gen = torch.Generator()
+    chunk = dataclasses.replace(_chunk(_TpuLogits()), sampling_generator=gen, **case)
+    out = s.sample_verify_chunk(s.runner, chunk)
+    if not taken:
+        assert out is None and calls == []
+        return
+    assert out == "tokens"
+    assert calls == [(chunk.logits, chunk.md, 0, 2, gen)]
+
+
+class _TpuReadOffsets:
+    """A TPU-typed mamba_slot_read_offsets that records its scatters."""
+
+    device = SimpleNamespace(type="tpu")
+    dtype = torch.int32
+
+    def __init__(self):
+        self.puts = []
+
+    def index_put_(self, indices, values):
+        self.puts.append((indices[0].tolist(), values.tolist()))
+
+
+def _fused_verify_steps(monkeypatch, *, read_offsets=None, topk_candidates=0):
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import main_features
+
+    monkeypatch.setattr(
+        main_features,
+        "_current",
+        main_features.SharedFeatures(fused_read_offset_update=True),
+    )
+    params = []
+    s = _steps(
+        rejection_sampler=SimpleNamespace(
+            synthetic_conditional_rates="rates", synthetic_mode="mode"
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=2),
+        _build_padded_sampling_params=lambda start, end, bonus, temp_dtype: (
+            params.append((start, end, bonus, temp_dtype)) or ("t", "k", "p")
+        ),
+        _sampler_topk_candidates=lambda start, end, _: topk_candidates,
+        mamba_slot_read_offsets=read_offsets,
+        _num_reqs_tensor=lambda n: ("num_reqs", n),
+        device=torch.device("cpu"),
+        vocab_size=16,
+    )
+    calls = []
+
+    def program(name):
+        def fn(*args):
+            calls.append((name, args))
+            # With the read-offset fold (a trailing request count) the program
+            # also returns the rows' offsets (one past the 3-wide groups here).
+            if isinstance(args[-1], tuple):
+                return "out", torch.tensor([7, 8, 9, 10])
+            return "out"
+
+        return fn
+
+    monkeypatch.setattr(verify, "_verify_fused_compiled", program("three_draws"))
+    monkeypatch.setattr(verify, "_verify_fused_one_draw_compiled", program("one_draw"))
+    return s, calls, params
+
+
+def _fused_verify_md():
+    return SimpleNamespace(
+        bonus_logits_indices=torch.zeros(4, dtype=torch.int32),
+        target_logits_indices=torch.zeros(6, dtype=torch.int32),
+        draft_token_ids=torch.zeros(6, dtype=torch.int32),
+        draft_lengths="lengths",
+        segment_ids="segments",
+        group_indices="groups",
+    )
+
+
+@pytest.mark.parametrize("one_draw", [False, True])
+@pytest.mark.parametrize(
+    "topk_candidates, candidates_only, expect_only",
+    [(0, True, False), (2, False, False), (2, True, True)],
+)
+def test_fused_verify_passes_the_draws_and_candidate_switches(
+    monkeypatch, one_draw, topk_candidates, candidates_only, expect_only
+):
+    """`_sample_spec_verify_fused`: three uniform draws (bonus [rows, vocab],
+    accept [drafts], recover [targets, vocab]) for the three-draw program,
+    one flat draw of their total for VLLM_TPU_VERIFY_ONE_DRAW; the top-k
+    candidate count and VLLM_TPU_SAMPLER_CANDIDATES_ONLY (only with
+    candidates) reach the program."""
+    set_features(
+        monkeypatch,
+        VLLM_TPU_VERIFY_ONE_DRAW=one_draw,
+        VLLM_TPU_SAMPLER_CANDIDATES_ONLY=candidates_only,
+        VLLM_TPU_VERIFY_FUSED_READ_OFFSETS=False,
+    )
+    s, calls, params = _fused_verify_steps(monkeypatch, topk_candidates=topk_candidates)
+    md = _fused_verify_md()
+    logits = torch.zeros(6, 16, dtype=torch.bfloat16)
+    s._fused_read_offsets = (None, 0)
+    assert s._sample_spec_verify_fused(logits, md, 1, 3, torch.Generator()) == "out"
+    assert params == [(1, 3, md.bonus_logits_indices, torch.bfloat16)]
+    [(name, args)] = calls
+    assert args[0] is logits
+    assert args[1] is md.bonus_logits_indices and args[2] is md.target_logits_indices
+    assert args[3:6] == ("t", "k", "p")
+    if one_draw:
+        assert name == "one_draw"
+        [u] = args[6:7]
+        assert tuple(u.shape) == (4 * 16 + 6 + 6 * 16,) and u.dtype == torch.float32
+        rest = args[7:]
+    else:
+        assert name == "three_draws"
+        assert [tuple(u.shape) for u in args[6:9]] == [(4, 16), (6,), (6, 16)]
+        rest = args[9:]
+    assert rest[0] is md.draft_token_ids
+    assert rest[1:] == (
+        "lengths",
+        "segments",
+        "groups",
+        "rates",
+        2,
+        "mode",
+        topk_candidates,
+        expect_only,
+    )
+    assert s._fused_read_offsets_applied is False
+
+
+@pytest.mark.parametrize(
+    "groups, puts",
+    [
+        # One [width] group per mamba group: offsets cut to the width.
+        (
+            [torch.tensor([3, 5, 7]), torch.tensor([4, 6, 8])],
+            [([3, 5, 7, 4, 6, 8], [7, 8, 9, 7, 8, 9])],
+        ),
+        # A [G, width] stack (VLLM_TPU_STAGED_WALK_STACKED) is split in rows.
+        (
+            [torch.tensor([[3, 5, 7], [4, 6, 8]])],
+            [([3, 5, 7, 4, 6, 8], [7, 8, 9, 7, 8, 9])],
+        ),
+        # A single group scatters without a concat.
+        ([torch.tensor([3, 5, 7, 9, 11])], [([3, 5, 7, 9, 11], [7, 8, 9, 10, 0])]),
+    ],
+)
+def test_fused_verify_scatters_the_read_offsets_it_returns(monkeypatch, groups, puts):
+    """VLLM_TPU_VERIFY_FUSED_READ_OFFSETS: the program takes the request count
+    and returns the rows' read offsets, which are cut or zero-padded to the
+    slot groups' width and scattered into every group's slots."""
+    set_features(
+        monkeypatch,
+        VLLM_TPU_VERIFY_ONE_DRAW=False,
+        VLLM_TPU_VERIFY_FUSED_READ_OFFSETS=True,
+    )
+    offsets = _TpuReadOffsets()
+    s, calls, _ = _fused_verify_steps(monkeypatch, read_offsets=offsets)
+    s._fused_read_offsets = (groups, 3)
+    s._fused_read_offsets_applied = False
+    out = s._sample_spec_verify_fused(
+        torch.zeros(6, 16), _fused_verify_md(), 0, 3, None
+    )
+    assert out == "out"
+    [(_, args)] = calls
+    assert args[-1] == ("num_reqs", 3)
+    assert offsets.puts == puts
+    width = groups[0].shape[-1]
+    assert s._fused_row_offsets.tolist() == puts[0][1][:width]
+    assert s._fused_read_offsets_applied is True
+
+
+@pytest.mark.parametrize(
+    "case", ["no_groups", "feature_off", "no_offsets", "cpu_offsets"]
+)
+def test_fused_verify_leaves_the_read_offsets_without_the_fold(monkeypatch, case):
+    set_features(
+        monkeypatch,
+        VLLM_TPU_VERIFY_ONE_DRAW=False,
+        VLLM_TPU_VERIFY_FUSED_READ_OFFSETS=case != "feature_off",
+    )
+    offsets = {
+        "no_offsets": None,
+        "cpu_offsets": torch.zeros(16, dtype=torch.int32),
+    }.get(case, _TpuReadOffsets())
+    s, calls, _ = _fused_verify_steps(monkeypatch, read_offsets=offsets)
+    groups = [] if case == "no_groups" else [torch.tensor([3, 5, 7])]
+    s._fused_read_offsets = (groups, 3)
+    s._fused_read_offsets_applied = False
+    assert (
+        s._sample_spec_verify_fused(torch.zeros(6, 16), _fused_verify_md(), 0, 3, None)
+        == "out"
+    )
+    [(_, args)] = calls
+    assert args[-1] is False
+    assert s._fused_read_offsets_applied is False
+    if isinstance(offsets, _TpuReadOffsets):
+        assert offsets.puts == []
+
+
+@pytest.mark.parametrize("one_draw", [False, True])
+@pytest.mark.parametrize("blocks", [0, 2])
+@pytest.mark.parametrize("fold", [False, True])
+def test_fused_verify_warmup_runs_each_candidate_variant(
+    monkeypatch, one_draw, blocks, fold
+):
+    """`_precompile_verify_fused` at one bucket: the program `_sample_spec_
+    verify_fused` would pick (one or three draws, same shapes and dtypes),
+    without and (when the runner has top-k candidate blocks) with
+    candidates; with the read-offset fold only the request-count variant."""
+    set_features(
+        monkeypatch,
+        VLLM_TPU_VERIFY_ONE_DRAW=one_draw,
+        VLLM_TPU_SAMPLER_CANDIDATES_ONLY=True,
+        VLLM_TPU_VERIFY_FUSED_READ_OFFSETS=fold,
+    )
+    synced = []
+    monkeypatch.setattr(steps, "synchronize_tensors", synced.append)
+    s, calls, _ = _fused_verify_steps(monkeypatch, read_offsets=_TpuReadOffsets())
+    s.runner._topk_candidate_blocks = lambda: blocks
+    logits = torch.zeros(8, 16, dtype=torch.bfloat16)
+    bonus = torch.zeros(4, dtype=torch.int32)
+    target = torch.zeros(8, dtype=torch.int32)
+    draft = torch.zeros(8, dtype=torch.int32)
+    accept_u = torch.zeros(8)
+    recover_u = torch.zeros(8, 16)
+    s._precompile_verify_fused(
+        logits,
+        bonus,
+        target,
+        draft,
+        "lengths",
+        "segments",
+        "groups",
+        accept_u,
+        recover_u,
+    )
+    candidates = [0, blocks] if blocks else [0]
+    assert len(calls) == len(synced) == len(candidates)
+    for (name, args), topk in zip(calls, candidates):
+        assert name == ("one_draw" if one_draw else "three_draws")
+        temps, top_k, top_p = args[3:6]
+        assert (temps.dtype, tuple(temps.shape)) == (torch.bfloat16, (4, 1))
+        assert (top_k.dtype, tuple(top_k.shape)) == (torch.int32, (4, 1))
+        assert (top_p.dtype, tuple(top_p.shape)) == (torch.float32, (4, 1))
+        if one_draw:
+            assert tuple(args[6].shape) == (4 * 16 + 8 + 8 * 16,)
+            rest = args[7:]
+        else:
+            assert tuple(args[6].shape) == (4, 16)
+            assert args[7] is accept_u and args[8] is recover_u
+            rest = args[9:]
+        assert rest[0] is draft
+        assert rest[1:9] == (
+            "lengths",
+            "segments",
+            "groups",
+            "rates",
+            2,
+            "mode",
+            topk,
+            topk > 0,
+        )
+        assert rest[9:] == ((("num_reqs", 1),) if fold else ())
 
 
 def test_verify_logits_decides_once_per_step(monkeypatch):
