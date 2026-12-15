@@ -358,6 +358,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH: bool = False
     TPU_RAIDEN_LRU_REFRESH: int = 0
     TPU_HOST_HEAP_REPORT: int = 0
+    TPU_CPU_COLLECTIVE_DEVICE_SYNC: str = ""
     TPU_HOST_HEAP_USAGE_AFTER_S: int = 900
     TPU_RELEASE_JAX_CACHES: bool = False
     TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY: bool = False
@@ -2722,6 +2723,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compiled executables serving calls (logged TPU_HOST_HEAP_USAGE_AFTER_S
     # seconds after warm-up, then every 10 min). Host-only.
     "TPU_HOST_HEAP_REPORT": env_int("TPU_HOST_HEAP_REPORT", 0),
+    # Launch-barrier probe: wait for every outstanding TPU program on this rank
+    # before each gloo (CPU group) collective, and log the call site. "load":
+    # only during the worker's load_model (process_weights_after_loading and
+    # its gloo gathers); "all": for the life of the worker. Empty: off.
+    "TPU_CPU_COLLECTIVE_DEVICE_SYNC": env_str("TPU_CPU_COLLECTIVE_DEVICE_SYNC", ""),
     "TPU_HOST_HEAP_USAGE_AFTER_S": env_int("TPU_HOST_HEAP_USAGE_AFTER_S", 900),
     # Spec decode with synthetic acceptance (SYNTHETIC_ACCEPTANCE_LENGTH, perf
     # runs): warm only the synthetic one-row verify at each rejection-sampler
