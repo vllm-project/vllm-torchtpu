@@ -478,7 +478,6 @@ def test_in_scope_rotary_classes_match_upstream_cpu_table_and_table_forward(
         DynamicNTKAlphaRotaryEmbedding,
         LinearScalingRotaryEmbedding,
         Llama3RotaryEmbedding,
-        MRotaryEmbeddingInterleaved,
         NTKScalingRotaryEmbedding,
     )
     from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
@@ -649,7 +648,7 @@ def test_in_scope_rotary_classes_match_upstream_cpu_table_and_table_forward(
             )
         if case == "mrope_interleaved":
             return (
-                MRotaryEmbeddingInterleaved(
+                MRotaryEmbedding(
                     64,
                     64,
                     128,
@@ -657,6 +656,7 @@ def test_in_scope_rotary_classes_match_upstream_cpu_table_and_table_forward(
                     True,
                     torch.float32,
                     mrope_section=[11, 11, 10],
+                    mrope_interleaved=True,
                 ),
                 pos_3d,
                 None,
@@ -826,7 +826,6 @@ def test_dynamo_fullgraph_compile_across_tier1_and_tier2_paths():
         BailingMRotaryEmbedding,
         DeepseekScalingRotaryEmbedding,
         LinearScalingRotaryEmbedding,
-        MRotaryEmbeddingInterleaved,
     )
     from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
         DeepseekV4ScalingRotaryEmbedding,
@@ -873,8 +872,15 @@ def test_dynamo_fullgraph_compile_across_tier1_and_tier2_paths():
             mscale=1.0,
             mscale_all_dim=0.707,
         )
-        r_mint = MRotaryEmbeddingInterleaved(
-            64, 64, 128, 10000.0, True, torch.bfloat16, mrope_section=[11, 11, 10]
+        r_mint = MRotaryEmbedding(
+            64,
+            64,
+            128,
+            10000.0,
+            True,
+            torch.bfloat16,
+            mrope_section=[11, 11, 10],
+            mrope_interleaved=True,
         )
         r_ernie = Ernie4_5_VLRotaryEmbedding(
             64, 64, 128, 10000.0, False, torch.bfloat16, mrope_section=[10, 10, 12]
@@ -1111,10 +1117,7 @@ def test_mrope_section_none_matches_table_on_1d_and_rejects_2d():
 
 def test_mrope_2d_positions_wrong_leading_dim_raises():
     """2-D `[2, N]` positions raise ValueError instead of flattening to 2N tokens."""
-    from vllm.model_executor.layers.rotary_embedding import (
-        BailingMRotaryEmbedding,
-        MRotaryEmbeddingInterleaved,
-    )
+    from vllm.model_executor.layers.rotary_embedding import BailingMRotaryEmbedding
 
     get_current_vllm_config().additional_config[rope_in_graph_flag.KEY] = True
     pos_bad = torch.tensor([[0, 1, 2, 3], [0, 4, 5, 6]], dtype=torch.int64)
@@ -1127,11 +1130,8 @@ def test_mrope_2d_positions_wrong_leading_dim_raises():
     bailing = BailingMRotaryEmbedding(
         64, 64, 128, 10000.0, True, torch.float32, mrope_section=[12, 10, 10]
     )
-    interleaved_2d = MRotaryEmbeddingInterleaved(
-        64, 64, 128, 10000.0, True, torch.float32, mrope_section=[16, 16]
-    )
 
-    for mod in (mrope, bailing, interleaved_2d):
+    for mod in (mrope, bailing):
         with pytest.raises(ValueError, match="leading dimension 3"):
             mod(pos_bad, q.clone(), k.clone())
 
@@ -1162,12 +1162,9 @@ def test_mrope_plugin_alias_subclass_produces_spec(monkeypatch: pytest.MonkeyPat
     assert len(spec.dim_modalities) == 32
 
 
-def test_in_graph_mrope_requires_key_except_interleaved():
-    """In-graph M-RoPE raises for `key=None`, except `MRotaryEmbeddingInterleaved`."""
-    from vllm.model_executor.layers.rotary_embedding import (
-        BailingMRotaryEmbedding,
-        MRotaryEmbeddingInterleaved,
-    )
+def test_in_graph_mrope_requires_key():
+    """In-graph M-RoPE raises for `key=None`."""
+    from vllm.model_executor.layers.rotary_embedding import BailingMRotaryEmbedding
     from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
         Ernie4_5_VLRotaryEmbedding,
     )
@@ -1184,13 +1181,6 @@ def test_in_graph_mrope_requires_key_except_interleaved():
         mod = cls(64, 64, 128, 10000.0, True, torch.float32, mrope_section=section)
         with pytest.raises(ValueError, match="requires key states"):
             mod(pos, q.clone(), None)
-
-    interleaved = MRotaryEmbeddingInterleaved(
-        64, 64, 128, 10000.0, True, torch.float32, mrope_section=[11, 11, 10]
-    )
-    out_q, out_k = interleaved(pos, q.clone(), None)
-    assert out_q.shape == q.shape
-    assert out_k is None
 
 
 def test_tpu_mrope_table_forward_is_its_own_base_forward():
