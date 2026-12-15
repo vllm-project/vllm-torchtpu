@@ -304,6 +304,7 @@ def test_configure_kernels_hands_each_module_its_features(monkeypatch, unbound):
 # Reads that stay: the served recipe's --additional-config keys (no
 # environment, no shared env module).
 _ALLOWED = {
+    "__init__.py": "serves(): the model_plan key that opts a config in",
     "plan.py": "the model_plan profile and qwen4_exp.engram_config",
     "config.py": "tpu_cpu_pinning / KV budget pin additional_config defaults",
     "model.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
