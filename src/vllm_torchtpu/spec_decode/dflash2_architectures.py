@@ -25,3 +25,12 @@ UNSUPPORTED_DFLASH2_ARCHITECTURES = frozenset(
 CANDIDATE_HEAD_DRAFT_ARCHITECTURES = (
     DFLASH2_DRAFT_ARCHITECTURES | UNSUPPORTED_DFLASH2_ARCHITECTURES
 )
+
+# Candidate-head drafts with a TPU model registered (models/<dir>/ registers them),
+# mapped to the only target architecture they serve.
+SERVED_DFLASH2_DRAFT_TARGET_ARCHITECTURES: dict[str, str] = {
+    "DFlash2BeamDraftModel": "BeamForCausalLM",
+}
+SERVED_DFLASH2_DRAFT_ARCHITECTURES = frozenset(
+    SERVED_DFLASH2_DRAFT_TARGET_ARCHITECTURES
+)

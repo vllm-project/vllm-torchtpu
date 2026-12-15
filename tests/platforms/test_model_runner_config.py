@@ -151,15 +151,69 @@ def test_tpu_allows_dflash_only_draft_architectures_under_other_methods(arch):
     "arch",
     [
         "DFlash2DraftModel",
-        "DFlash2BeamDraftModel",
         "DFlash2RicursiveDraftModel",
         "LiLiCorrDraftModel",
     ],
 )
-def test_tpu_rejects_all_dflash2_draft_architectures(arch):
+def test_tpu_rejects_other_dflash2_draft_architectures(arch):
     config = _config(method="dflash")
     config.speculative_config.draft_model_config.architectures = [arch]
     with pytest.raises(ValueError, match="DFlash candidate-head drafts"):
+        _validate_tpu_runner_features(config)
+
+
+def _beam_dflash2_config(target_arch="BeamForCausalLM"):
+    config = _config(method="dflash")
+    config.model_config = _model_config(architecture=target_arch)
+    config.speculative_config.draft_model_config.architectures = [
+        "DFlash2BeamDraftModel"
+    ]
+    return config
+
+
+def test_tpu_runs_the_beam_dflash2_draft():
+    _validate_tpu_runner_features(_beam_dflash2_config())
+
+
+@pytest.mark.parametrize(
+    ("case", "target_arch", "reason"),
+    [
+        pytest.param(
+            "mixed_drafts",
+            "BeamForCausalLM",
+            "DFlash candidate-head drafts",
+            id="mixed_drafts",
+        ),
+        pytest.param(
+            "adaptive",
+            "BeamForCausalLM",
+            "adaptive draft verification",
+            id="adaptive",
+        ),
+        pytest.param(
+            "non_beam",
+            "Qwen3ForCausalLM",
+            "DFlash2BeamDraftModel with non-Beam targets",
+            id="non_beam",
+        ),
+        pytest.param(
+            "empty_target",
+            "",
+            "DFlash2BeamDraftModel with non-Beam targets",
+            id="empty_target",
+        ),
+    ],
+)
+def test_beam_dflash2_keeps_the_other_rejections(case, target_arch, reason):
+    """Only the Beam draft on a Beam target, without adaptive verification, passes."""
+    config = _beam_dflash2_config(target_arch=target_arch)
+    if case == "mixed_drafts":
+        config.speculative_config.draft_model_config.architectures.append(
+            "DFlash2DraftModel"
+        )
+    elif case == "adaptive":
+        config.speculative_config.enable_adaptive_verification = True
+    with pytest.raises(ValueError, match=reason):
         _validate_tpu_runner_features(config)
 
 

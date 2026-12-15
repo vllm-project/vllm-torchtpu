@@ -20,8 +20,10 @@ from typing import TYPE_CHECKING
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.spec_decode import dflash2_architectures
 
 if TYPE_CHECKING:
+    from transformers import PretrainedConfig
     from vllm.config import VllmConfig
 
 
@@ -43,6 +45,7 @@ class TPUBeamConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
         _check_features(vllm_config)
         _check_parallelism(vllm_config)
+        _check_speculative(vllm_config)
         _check_checkpoint(vllm_config)
         # Beam sets the window per layer from `layer_types` (None on the
         # full-attention layers); Attention.__init__ falls back to
@@ -60,11 +63,6 @@ def _check_features(vllm_config: VllmConfig) -> None:
         # The TPU GateLinear's fp32-accurate router needs bf16 activations.
         raise NotImplementedError(
             f"Beam on TPU runs in bfloat16, got {dtype}; serve with --dtype bfloat16."
-        )
-    if vllm_config.speculative_config is not None:
-        raise NotImplementedError(
-            "Beam on TPU does not support speculative decoding yet; run "
-            "without --speculative-config."
         )
     if vllm_config.lora_config is not None:
         raise NotImplementedError(
@@ -84,6 +82,132 @@ def _check_features(vllm_config: VllmConfig) -> None:
             "Beam on TPU does not support TPU_GREEDY_TOP_TOKENS=1: the runner "
             "refuses models with a TPU-specific compute_logits; unset "
             "TPU_GREEDY_TOP_TOKENS."
+        )
+
+
+def _check_speculative(vllm_config: VllmConfig) -> None:
+    """Admits only the Beam DFlash2 drafter, in the modes TPU implements."""
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return
+    draft_config = spec.draft_model_config
+    raw_archs = draft_config.architectures if draft_config is not None else None
+    if (
+        spec.method != "dflash"
+        or not raw_archs
+        or len(raw_archs) != 1
+        or dflash2_architectures.SERVED_DFLASH2_DRAFT_TARGET_ARCHITECTURES.get(
+            raw_archs[0]
+        )
+        != "BeamForCausalLM"
+    ):
+        raise NotImplementedError(
+            "Beam on TPU supports only the DFlash2 drafter "
+            "reflection/Beam-1.0-501B-A23B-DFlash2 (method 'dflash'), got method "
+            f"{spec.method!r} with draft architectures "
+            f"{raw_archs}; use that drafter or run without "
+            "--speculative-config."
+        )
+    assert draft_config is not None
+    num_target_layers = vllm_config.model_config.hf_config.num_hidden_layers
+    dflash_cfg = getattr(draft_config.hf_config, "dflash_config", None)
+    if not isinstance(dflash_cfg, dict) or not dflash_cfg.get("target_layer_ids"):
+        raise ValueError(
+            "The DFlash2 drafter config must define a non-empty "
+            f"dflash_config['target_layer_ids'], got {dflash_cfg!r}; "
+            "use the released drafter checkpoint "
+            "reflection/Beam-1.0-501B-A23B-DFlash2."
+        )
+    block_size = dflash_cfg.get("block_size")
+    if not isinstance(block_size, int) or block_size < 2:
+        raise ValueError(
+            "The DFlash2 drafter config must define integer "
+            f"dflash_config['block_size'] >= 2, got {block_size!r}; "
+            "use the released drafter checkpoint "
+            "reflection/Beam-1.0-501B-A23B-DFlash2."
+        )
+    max_drafts = block_size - 1
+    if spec.num_speculative_tokens > max_drafts:
+        raise NotImplementedError(
+            f"The Beam DFlash2 drafter drafts at most {max_drafts} tokens "
+            f"(dflash_config['block_size']={block_size}), got "
+            f"num_speculative_tokens={spec.num_speculative_tokens}; "
+            f"use {max_drafts} or fewer."
+        )
+    target_layer_ids = dflash_cfg["target_layer_ids"]
+    invalid = [i for i in target_layer_ids if not 0 <= i < num_target_layers]
+    if invalid:
+        raise ValueError(
+            f"The DFlash2 drafter reads target layers {invalid}, outside the "
+            f"target's {num_target_layers} layers; use a drafter trained for "
+            "this target."
+        )
+    # A drafter whose TP differs from the target (such as draft_tp=1 with a
+    # sharded target, which gets a host-gathered lm_head copy) is unvalidated.
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
+    if spec.draft_tensor_parallel_size not in (None, tp_size):
+        raise NotImplementedError(
+            "Beam DFlash2 on TPU requires draft_tensor_parallel_size to match "
+            f"tensor_parallel_size={tp_size}, got "
+            f"{spec.draft_tensor_parallel_size!r}; leave "
+            f"draft_tensor_parallel_size unset or set it to {tp_size}."
+        )
+    _check_drafter(draft_config.hf_config, tp_size)
+
+
+def _check_drafter(draft_hf_config: PretrainedConfig, tp_size: int) -> None:
+    """Rejects drafter checkpoints or TP layouts ``DFlash2BeamForCausalLM`` lacks."""
+    # TP shards whole KV heads (upstream's KV-head replication for TP above the
+    # KV head count is not ported); Q heads are a multiple of KV heads.
+    total_num_kv_heads = draft_hf_config.num_key_value_heads
+    total_num_heads = draft_hf_config.num_attention_heads
+    if total_num_kv_heads % tp_size != 0 or total_num_heads % tp_size != 0:
+        valid_tp_sizes = [
+            n
+            for n in range(1, total_num_kv_heads + 1)
+            if total_num_kv_heads % n == 0 and total_num_heads % n == 0
+        ]
+        raise NotImplementedError(
+            "DFlash2 Beam drafter on TPU requires tensor_parallel_size to divide "
+            f"num_key_value_heads ({total_num_kv_heads}) and num_attention_heads "
+            f"({total_num_heads}): use tensor_parallel_size in {valid_tp_sizes}, "
+            f"got {tp_size}."
+        )
+    is_causal = getattr(draft_hf_config, "is_causal", True)
+    if is_causal is not False:
+        raise ValueError(
+            "DFlash2 drafter attention must be non-causal, got "
+            f'is_causal={is_causal!r}; set "is_causal": false in the '
+            "drafter's config.json."
+        )
+    layer_types = getattr(draft_hf_config, "layer_types", None)
+    if not layer_types:
+        raise ValueError(
+            "The Beam DFlash2 drafter config must specify non-empty layer_types "
+            f"of 'sliding_attention', got {layer_types!r}; use a drafter whose "
+            'layer_types are all "sliding_attention".'
+        )
+    for layer_idx, layer_type in enumerate(layer_types):
+        if layer_type != "sliding_attention":
+            raise ValueError(
+                f"DFlash2 drafter layer {layer_idx} must be "
+                f"'sliding_attention', got {layer_type!r}; use a drafter whose "
+                'layer_types are all "sliding_attention".'
+            )
+    # Qwen3Config drops sliding_window unless use_sliding_window is set,
+    # which would silently turn every draft layer into full attention.
+    if draft_hf_config.sliding_window is None:
+        raise ValueError(
+            "The Beam DFlash2 drafter's layers are sliding-window, but its "
+            "config resolves sliding_window to None; set "
+            '"use_sliding_window": true in the drafter\'s config.json.'
+        )
+    rope_type = (draft_hf_config.rope_parameters or {}).get("rope_type", "default")
+    if rope_type != "default":
+        raise NotImplementedError(
+            "DFlash2 Beam drafter on TPU supports only default RoPE, got "
+            f"rope_type={rope_type!r}; sizing the cache to max_model_len is "
+            "exact only for unscaled RoPE."
         )
 
 
