@@ -13,7 +13,7 @@
 # limitations under the License.
 """Torch-based rejection sampler for speculative decoding on TPU."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -40,6 +40,10 @@ def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
 PLACEHOLDER_TOKEN_ID = -1
 # Keep temperature scaling defined for greedy rows in mixed batches.
 TEMPERATURE_EPS = 1e-9
+# Bounds for block-verification likelihood ratios p(x) / q(x); clamping keeps
+# subnormal q(x) from producing inf and triggering 0.0 * inf = NaN.
+_BLOCK_MIN_DRAFT_PROB = 1e-30
+_BLOCK_MAX_RATIO = 1e20
 
 
 class RejectionSampler:
@@ -63,6 +67,15 @@ class RejectionSampler:
                 device=device,
             )
         self.synthetic_mode = self.synthetic_conditional_rates is not None
+        self.block_verify_mode = (
+            speculative_config is not None
+            and speculative_config.rejection_sample_method == "block"
+        )
+        if self.block_verify_mode:
+            logger.info(
+                "RejectionSampler: exact joint block verification enabled "
+                "(active when draft_probs is provided)."
+            )
 
     def __call__(
         self,
@@ -193,6 +206,13 @@ class RejectionSampler:
                     "Synthetic rejection sampling ignores draft_probs for the "
                     "accept decision."
                 )
+            use_block = (
+                self.block_verify_mode
+                and draft_probs is not None
+                and not self.synthetic_mode
+                and draft_token_ids.shape[0] > 0
+                and max_draft_tokens > 0
+            )
             return _random_rejection_sample_with_segment(
                 draft_token_ids,
                 target_logits,
@@ -211,6 +231,7 @@ class RejectionSampler:
                 topk_candidates,
                 apply_topk_topp,
                 draft_probs,
+                use_block,
             )
         if draft_probs is not None:
             # As upstream, greedy verification is an argmax match; q plays no
@@ -474,6 +495,236 @@ def _greedy_rejection_sample(
     return selected_tokens[:batch_size]
 
 
+class _BlockVerifyState(NamedTuple):
+    """State shared between block verification's forward and backward passes."""
+
+    seg_indices: torch.Tensor
+    grp_indices: torch.Tensor
+    c_grid: torch.Tensor  # [B + 1, K + 1] clamped cumulative ratios
+    c_tok: torch.Tensor  # [T] prefix factor c_j per flattened token
+
+
+def _compute_valid_slot_mask(
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    batch_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(match_mask, valid_slot_mask)`` for declared draft slots."""
+    batch_indices = torch.arange(batch_size, device=segment_ids.device).unsqueeze(1)
+    match_mask = segment_ids.unsqueeze(0) == batch_indices
+    draft_limits = num_draft_tokens.to(group_indices.dtype).unsqueeze(1)
+    valid_slot_mask = torch.any(
+        match_mask & (group_indices.unsqueeze(0) < draft_limits), dim=0
+    )
+    return match_mask, valid_slot_mask
+
+
+def _scatter_indices_with_sink(
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    valid_slot_mask: torch.Tensor,
+    batch_size: int,
+    max_group_index: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return int64 ``(segment, group)`` indices with invalid slots routed to
+    sink row ``batch_size``."""
+    seg_i64 = segment_ids.to(torch.int64)
+    grp_i64 = group_indices.to(torch.int64)
+    if max_group_index is not None:
+        grp_i64 = grp_i64.clamp(0, max_group_index)
+    sink_seg = torch.where(
+        valid_slot_mask, seg_i64, torch.full_like(seg_i64, batch_size)
+    )
+    sink_grp = torch.where(valid_slot_mask, grp_i64, torch.zeros_like(grp_i64))
+    return sink_seg, sink_grp
+
+
+def _scatter_to_grid(
+    values: torch.Tensor,
+    seg_indices: torch.Tensor,
+    grp_indices: torch.Tensor,
+    shape: tuple[int, int],
+    fill_value: float | bool,
+) -> torch.Tensor:
+    """Scatter flat per-token ``values`` into a 2D ``[B + 1, W]`` grid."""
+    grid = torch.full(shape, fill_value, dtype=values.dtype, device=values.device)
+    grid[seg_indices, grp_indices] = values
+    return grid
+
+
+def _compute_residual_distribution(
+    target_probs: torch.Tensor,
+    draft_probs: torch.Tensor,
+    valid_draft_token_ids: torch.Tensor,
+    target_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute unnormalized recovery residual ``max(0, c * p - q)``.
+
+    Placeholder drafts (``~valid_draft_token_ids``) have no ``q`` mass to
+    subtract, so their residual remains the (optionally scaled) target
+    distribution ``c * p``. Passing ``target_scale=None`` skips the multiply
+    by 1 for standard verification.
+    """
+    scaled_target = (
+        target_probs
+        if target_scale is None
+        else target_scale.unsqueeze(-1) * target_probs
+    )
+    return torch.where(
+        valid_draft_token_ids.unsqueeze(-1),
+        torch.clamp(scaled_target - draft_probs.to(target_probs.dtype), min=0.0),
+        scaled_target,
+    )
+
+
+def _block_verify_forward(
+    target_token_probs: torch.Tensor,
+    draft_token_probs: torch.Tensor,
+    valid_draft_token_ids: torch.Tensor,
+    valid_slot_mask: torch.Tensor,
+    is_greedy: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    batch_size: int,
+    max_draft_tokens: int,
+) -> _BlockVerifyState:
+    """Forward pass of block verification (Sun et al., ICLR 2025, Algorithm 2).
+
+    Computes clamped cumulative likelihood ratios ``c_0 = 1``,
+    ``c_{i+1} = min(1, c_i * p_i(x_i) / q_i(x_i))`` on a ``[B + 1, K + 1]``
+    grid (extra sink row for invalid slots), and gathers the per-token prefix
+    factor ``c_j`` (forced to 1.0 for greedy and invalid slots).
+    """
+    dtype = target_token_probs.dtype
+    device = target_token_probs.device
+    seg_indices, grp_indices = _scatter_indices_with_sink(
+        segment_ids,
+        group_indices,
+        valid_slot_mask,
+        batch_size,
+        max_group_index=max_draft_tokens - 1,
+    )
+
+    # 1. Bounded per-token likelihood ratios r_i = p_i(x_i) / q_i(x_i).
+    draft_token_probs_f = draft_token_probs.to(dtype)
+    r_tok = torch.where(
+        valid_draft_token_ids & (draft_token_probs_f > 0.0),
+        torch.clamp(
+            target_token_probs / draft_token_probs_f.clamp(min=_BLOCK_MIN_DRAFT_PROB),
+            max=_BLOCK_MAX_RATIO,
+        ),
+        torch.zeros_like(target_token_probs),
+    )
+    ratios = _scatter_to_grid(
+        torch.where(valid_slot_mask, r_tok, torch.ones_like(r_tok)),
+        seg_indices,
+        grp_indices,
+        (batch_size + 1, max_draft_tokens),
+        fill_value=1.0,
+    )
+
+    # 2. Forward clamped cumulative product c_{i+1} = min(1, c_i * r_i).
+    c_cols = [torch.ones((batch_size + 1,), dtype=dtype, device=device)]
+    for pos in range(max_draft_tokens):
+        c_prev = c_cols[-1]
+        c_next = torch.where(
+            c_prev > 0.0,
+            torch.clamp(c_prev * ratios[:, pos], min=0.0, max=1.0),
+            torch.zeros_like(c_prev),
+        )
+        c_cols.append(c_next)
+    c_grid = torch.stack(c_cols, dim=1)
+
+    # 3. Gather per-token prefix factor c_j; keep greedy/invalid slots at 1.0.
+    c_tok = torch.where(
+        is_greedy | ~valid_slot_mask,
+        torch.ones_like(target_token_probs),
+        c_grid[seg_indices, grp_indices],
+    )
+    return _BlockVerifyState(seg_indices, grp_indices, c_grid, c_tok)
+
+
+def _compute_block_stopping_probs(
+    recovered_dist: torch.Tensor,
+    c_tok: torch.Tensor,
+) -> torch.Tensor:
+    """Compute backward stopping probability ``a_j = m_j / ((1 - c_j) + m_j)``."""
+    m_sum = recovered_dist.sum(dim=-1)
+    d_sum = torch.clamp(1.0 - c_tok, min=0.0) + m_sum
+    tiny_f = torch.finfo(recovered_dist.dtype).tiny
+    return torch.where(
+        d_sum > 0.0,
+        torch.clamp(m_sum / d_sum.clamp(min=tiny_f), 0.0, 1.0),
+        torch.zeros_like(m_sum),
+    )
+
+
+def _block_verify_backward(
+    state: _BlockVerifyState,
+    recovered_dist: torch.Tensor,
+    accept_u: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    is_greedy: torch.Tensor,
+    valid_slot_mask: torch.Tensor,
+    standard_first_rejection_idx: torch.Tensor,
+    large_value: int,
+) -> torch.Tensor:
+    """Backward pass of block verification (Sun et al., ICLR 2025, Algorithm 2).
+
+    Accepts the full block ``j == L_b`` with probability ``c_{L_b}``;
+    otherwise stops at the largest ``1 <= j < L_b`` passing
+    ``u_{j-1} < a_j``; otherwise rejects to ``j = 0``. Requests containing
+    greedy slots keep ``standard_first_rejection_idx``.
+    """
+    dtype = recovered_dist.dtype
+    device = recovered_dist.device
+    batch_size = num_draft_tokens.shape[0]
+    max_draft_tokens = state.c_grid.shape[1] - 1
+    seg_idx, grp_idx = state.seg_indices, state.grp_indices
+
+    # 1. Scatter per-slot stopping thresholds a_j and uniform draws u.
+    a_tok = _compute_block_stopping_probs(recovered_dist, state.c_tok)
+    a_grid = _scatter_to_grid(
+        a_tok, seg_idx, grp_idx, (batch_size + 1, max_draft_tokens + 1), fill_value=0.0
+    )
+    u_grid = _scatter_to_grid(
+        accept_u.to(dtype),
+        seg_idx,
+        grp_idx,
+        (batch_size + 1, max_draft_tokens),
+        fill_value=1.0,
+    )
+
+    # 2. Pick the largest j in 1..L_b whose threshold beats u_{j-1} (else 0).
+    pos_j = torch.arange(
+        1, max_draft_tokens + 1, dtype=torch.int32, device=device
+    ).unsqueeze(0)
+    num_draft_i32 = num_draft_tokens.to(torch.int32)
+    num_draft_col = num_draft_i32.unsqueeze(1)
+    prob_j = torch.where(
+        pos_j == num_draft_col, state.c_grid[:batch_size, 1:], a_grid[:batch_size, 1:]
+    )
+    hit_j = (pos_j <= num_draft_col) & (u_grid[:batch_size, :] < prob_j)
+    blk_acc_count = torch.where(hit_j, pos_j, torch.zeros_like(pos_j)).max(dim=1).values
+    block_first_rej = torch.where(
+        blk_acc_count == num_draft_i32,
+        torch.tensor(large_value, dtype=torch.int32, device=device),
+        blk_acc_count,
+    )
+
+    # 3. Preserve standard greedy argmax outcomes in mixed batches.
+    greedy_grid = _scatter_to_grid(
+        is_greedy & valid_slot_mask,
+        seg_idx,
+        grp_idx,
+        (batch_size + 1, max_draft_tokens),
+        fill_value=False,
+    )
+    req_is_greedy = greedy_grid[:batch_size].any(dim=1)
+    return torch.where(req_is_greedy, standard_first_rejection_idx, block_first_rej)
+
+
 @helper_compile("random_rejection_sample_with_segment")
 def _random_rejection_sample_with_segment(
     draft_token_ids: torch.Tensor,
@@ -493,6 +744,7 @@ def _random_rejection_sample_with_segment(
     topk_candidates: int = 0,
     apply_topk_topp: bool = True,
     draft_probs: torch.Tensor | None = None,
+    block_verify: bool = False,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -500,7 +752,11 @@ def _random_rejection_sample_with_segment(
     from) this is standard speculative sampling: accept iff u < p(x) / q(x),
     recover from the residual max(0, p - q). Without it the draft is treated
     as one-hot at x: accept iff u < p(x), recover from p with x removed.
-    Both are exact for the target distribution p.
+    When `block_verify` is True (caller ensures `draft_probs` is provided,
+    `synthetic_mode` is False, and both `total_tokens` and `max_draft_tokens`
+    are positive), runs exact joint block verification (Sun et al., ICLR 2025,
+    Algorithm 2) via `_block_verify_forward` and `_block_verify_backward`. All
+    three modes are exact for the target distribution p.
     """
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
@@ -534,6 +790,7 @@ def _random_rejection_sample_with_segment(
     target_token_probs = target_probs.gather(
         -1, safe_draft_token_ids.unsqueeze(-1)
     ).squeeze(-1)
+    draft_token_probs: torch.Tensor | None = None
     if draft_probs is not None:
         draft_token_probs = draft_probs.gather(
             -1, safe_draft_token_ids.unsqueeze(-1)
@@ -558,14 +815,37 @@ def _random_rejection_sample_with_segment(
         )
     accepted = accepted & valid_draft_token_ids
 
+    # Computed before recovery so block verification can mask padded slots
+    # when building c_tok for recovered_dist.
+    match_mask, valid_slot_mask = _compute_valid_slot_mask(
+        segment_ids, group_indices, num_draft_tokens, batch_size
+    )
+
+    block_state: _BlockVerifyState | None = None
+    if block_verify:
+        assert draft_token_probs is not None
+        block_state = _block_verify_forward(
+            target_token_probs,
+            draft_token_probs,
+            valid_draft_token_ids,
+            valid_slot_mask,
+            is_greedy,
+            segment_ids,
+            group_indices,
+            batch_size,
+            max_draft_tokens,
+        )
     # On rejection, resample from the residual max(0, p - q). Placeholder
     # drafts have no q mass to subtract, so their recovery distribution
     # remains the full target distribution.
     if draft_probs is not None:
-        recovered_dist = torch.where(
-            valid_draft_token_ids.unsqueeze(-1),
-            torch.clamp(target_probs - draft_probs.to(target_probs.dtype), min=0.0),
+        # In block mode, scaling by c_j also makes placeholder (-1) residuals
+        # equal to c_j * p_j, giving m_j = c_j, d_j = 1, and a_j = c_j.
+        recovered_dist = _compute_residual_distribution(
             target_probs,
+            draft_probs,
+            valid_draft_token_ids,
+            target_scale=block_state.c_tok if block_state is not None else None,
         )
     else:
         # With q a delta at x, subtracting q only touches entry x, so the
@@ -600,13 +880,6 @@ def _random_rejection_sample_with_segment(
         recovered_token_ids,
     )
 
-    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
-    match_mask = segment_ids.unsqueeze(0) == batch_indices
-    # Only declared draft slots may participate in rejection sampling.
-    draft_limits = num_draft_tokens.to(group_indices.dtype).unsqueeze(1)
-    valid_slot_mask = torch.any(
-        match_mask & (group_indices.unsqueeze(0) < draft_limits), dim=0
-    )
     large_value = total_tokens
 
     if total_tokens > 0:
@@ -623,6 +896,17 @@ def _random_rejection_sample_with_segment(
         first_rejection_idx_per_segment = torch.min(
             masked_rejection_indices, dim=1
         ).values
+        if block_state is not None:
+            first_rejection_idx_per_segment = _block_verify_backward(
+                block_state,
+                recovered_dist,
+                accept_u,
+                num_draft_tokens,
+                is_greedy,
+                valid_slot_mask,
+                first_rejection_idx_per_segment,
+                large_value,
+            )
     else:
         first_rejection_idx_per_segment = torch.full(
             (batch_size,),
@@ -667,15 +951,8 @@ def _random_rejection_sample_with_segment(
         device=device,
     )
 
-    segment_ids = segment_ids.to(torch.int64)
-    group_indices = group_indices.to(torch.int64)
-    scatter_segment_ids = torch.where(
-        valid_slot_mask,
-        segment_ids,
-        torch.full_like(segment_ids, batch_size),
-    )
-    scatter_group_indices = torch.where(
-        valid_slot_mask, group_indices, torch.zeros_like(group_indices)
+    scatter_segment_ids, scatter_group_indices = _scatter_indices_with_sink(
+        segment_ids, group_indices, valid_slot_mask, batch_size
     )
     selected_tokens[scatter_segment_ids, scatter_group_indices] = main_tokens
 
