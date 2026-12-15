@@ -122,6 +122,8 @@ def _require_tpu_v7x() -> None:
         (64, 16, 16, (1521, 1600, 3025), "normal", {"causal": False}),
         # Native IO + KV ring-buffer recovery replay (12 max KV tiles > 5 cached)
         (64, 16, 16, (1521, 1600, 3025), "forced", {"causal": False}),
+        # Overflow exp(score - first_tile_max) on tile two to trigger recovery.
+        (64, 16, 16, (512,), "normal", {"causal": False, "q_scale": 128.0}),
         # Qwen3-VL ViT (16 heads, head_dim=72, non-causal)
         (72, 16, 16, (63, 257, 1728), "normal", {"causal": False}),
         # Qwen2.5-VL ViT (16 heads, head_dim=80, non-causal)
