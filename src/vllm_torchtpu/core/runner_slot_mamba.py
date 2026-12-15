@@ -141,8 +141,16 @@ class RunnerSlotMambaManager(MambaManager):
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
     ) -> int:
-        # A request holds no blocks of this group, so startup memory checks and
-        # max-concurrency estimates must not charge blocks for it.
+        # A request holds no blocks of this group, so on hybrid models startup
+        # memory checks and max-concurrency estimates count attention blocks
+        # only. On attention-free models every group is a Mamba group, and 0
+        # across all of them makes vLLM's get_max_concurrency_for_kv_cache_config
+        # divide by zero; keep the stock count, as RunnerSlotMambaSpec does.
+        model_config = vllm_config.model_config
+        if model_config is not None and model_config.is_attention_free is True:
+            return super().max_allocated_blocks_per_request(
+                config, block_size, dcp_sharded, vllm_config
+            )
         return 0
 
     @classmethod
