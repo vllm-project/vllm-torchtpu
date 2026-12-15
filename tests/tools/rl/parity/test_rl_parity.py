@@ -24,6 +24,7 @@ import struct
 import numpy as np
 import pytest
 
+from tools.rl.parity.analysis import compare
 from tools.rl.parity.core import config
 from tools.rl.parity.core.schema import (
     HiddenFile,
@@ -96,6 +97,105 @@ def test_trajectory_rejects_scored_first_token():
         Trajectory(id="x", token_ids=[1, 2], loss_mask=[1, 1])
 
 
+def test_identical_scores_are_perfect(tmp_path):
+    dataset = _dataset(tmp_path)
+    lp = _base_logprob(dataset)
+    m = compare.compare(
+        dataset,
+        {"prefill": _scores(dataset, "prefill", lp)},
+        _scores(dataset, "teacher_forced", lp),
+        compare.Band(),
+    )["modes"]["prefill"]
+    assert m["output"]["abs_max"] == 0
+    assert m["output"]["per_token_oob"] == 0
+    assert m["output"]["top1_flip_rate"] == 0
+    assert m["output"]["topk_overlap"] == 1
+    assert m["sequence"]["is_oob_ratio"] == 0
+    assert m["output"]["num_tokens"] == sum(n - 16 for n in (40, 64, 100))
+    assert m["prompt"]["num_tokens"] == 3 * 15
+
+
+def test_constant_bias_rejects_every_sequence(tmp_path):
+    dataset = _dataset(tmp_path)
+    lp = _base_logprob(dataset)
+    bias = 0.01
+    m = compare.compare(
+        dataset,
+        {"prefill": _scores(dataset, "prefill", lp + bias)},
+        _scores(dataset, "teacher_forced", lp),
+        compare.Band(),
+    )["modes"]["prefill"]
+    assert m["output"]["mean_signed"] == pytest.approx(bias, rel=1e-4)
+    assert m["sequence"]["median_log_ratio"] == pytest.approx(-bias, rel=1e-4)
+    assert m["sequence"]["num_below"] == 3 and m["sequence"]["num_above"] == 0
+    assert m["sequence"]["is_oob_ratio"] == 1
+
+
+def test_nonfinite_counted_and_zeroed_in_sequence(tmp_path):
+    dataset = _dataset(tmp_path, lengths=(40,))
+    lp = _base_logprob(dataset)
+    sampler_lp = lp.copy()
+    sampler_lp[30] = np.nan
+    m = compare.compare(
+        dataset,
+        {"prefill": _scores(dataset, "prefill", sampler_lp)},
+        _scores(dataset, "teacher_forced", lp),
+        compare.Band(),
+    )["modes"]["prefill"]
+    assert m["output"]["num_nonfinite"] == 1
+    assert m["sequence"]["per_sequence"][0]["log_ratio"] == 0
+
+
+def test_router_agreement_per_layer(tmp_path):
+    dataset = _dataset(tmp_path)
+    total = int(dataset.offsets[-1])
+    routed = np.zeros((total, NUM_LAYERS, EXPERTS_PER_TOKEN), dtype=np.uint16)
+    routed[:, :, 1] = 1
+    other = routed.copy()
+    other[::2, 1, :] = [[1, 0]]  # same set, different order: still agrees
+    other[1::2, 2, 1] = 7  # half the tokens disagree on layer 2
+    lp = _base_logprob(dataset)
+    r = compare.compare(
+        dataset,
+        {"prefill": _scores(dataset, "prefill", lp, routed)},
+        _scores(dataset, "teacher_forced", lp, other),
+        compare.Band(),
+    )["modes"]["prefill"]["router"]
+    assert r["per_layer_exact"][:2] == [1.0, 1.0]
+    assert r["per_layer_exact"][2] == pytest.approx(0.5, abs=0.01)
+    assert r["per_layer_overlap"][2] == pytest.approx(0.75, abs=0.01)
+
+
+def test_rejects_scores_from_another_dataset(tmp_path):
+    dataset = _dataset(tmp_path)
+    lp = _base_logprob(dataset)
+    stale = _scores(dataset, "prefill", lp)
+    stale.dataset_sha256 = "0" * 64
+    with pytest.raises(ValueError, match="rescore"):
+        compare.compare(
+            dataset,
+            {"prefill": stale},
+            _scores(dataset, "teacher_forced", lp),
+            compare.Band(),
+        )
+
+
+def test_gates_absolute_and_relative():
+    metrics = {"modes": {"prefill": {"output": {"abs_p999": 0.3}}}}
+    control = {"modes": {"prefill": {"output": {"abs_p999": 0.2}}}}
+    results = compare.evaluate_gates(
+        metrics,
+        ["prefill.output.abs_p999<=0.5", "prefill.output.abs_p999<=1.2x"],
+        control,
+    )
+    assert [r["passed"] for r in results] == [True, False]
+    assert results[1]["threshold"] == pytest.approx(0.24)
+    with pytest.raises(ValueError, match="pass --control"):
+        compare.evaluate_gates(metrics, ["prefill.output.abs_p999<=2x"], None)
+    with pytest.raises(ValueError, match="expected"):
+        compare.evaluate_gates(metrics, ["abs_p999 < 2"], control)
+
+
 def test_overrides_parse_yaml_values():
     recipes = {"sampler": {"env": {"A": "0"}}, "trainer": {}}
     out = config.apply_overrides(
@@ -122,6 +222,27 @@ def test_load_recipe_checks_backend(tmp_path):
         config.load_recipe(path, "sampler")
 
 
+def _run_dir(tmp_path, dataset, name, bias):
+    run_dir = tmp_path / name
+    lp = _base_logprob(dataset)
+    total = int(dataset.offsets[-1])
+    routed = np.zeros((total, NUM_LAYERS, EXPERTS_PER_TOKEN), dtype=np.uint16)
+    for mode in ("prefill", "decode"):
+        _scores(dataset, mode, lp + bias, routed).save(
+            run_dir / score_file_name("sampler", mode)
+        )
+    _scores(dataset, "teacher_forced", lp, routed).save(
+        run_dir / score_file_name("trainer", "teacher_forced")
+    )
+    assert (
+        compare.main(
+            ["--dataset", str(dataset_path(tmp_path)), "--run-dir", str(run_dir)]
+        )
+        == 0
+    )
+    return run_dir
+
+
 def dataset_path(tmp_path):
     return tmp_path / "ds.jsonl"
 
@@ -131,6 +252,55 @@ def _unpack(payload: bytes):
     (hlen,) = struct.unpack("<I", raw[:4])
     header = json.loads(raw[4 : 4 + hlen])
     return header, raw[4 + hlen :]
+
+
+def test_entropy_buckets_split_output_tokens(tmp_path):
+    dataset = _dataset(tmp_path, lengths=(40,))
+    lp = _base_logprob(dataset)
+    sampler = _scores(dataset, "prefill", lp + 0.2)
+    trainer = _scores(dataset, "teacher_forced", lp)
+    trainer.entropy[:] = 0.05
+    trainer.entropy[30:] = 2.0  # uncertain tail: 10 of the 24 OUTPUT tokens
+    sampler.token_logprob[30:] = lp[30:] + 1.0
+    b = compare.compare(dataset, {"prefill": sampler}, trainer, compare.Band())
+    rows = b["modes"]["prefill"]["buckets"]["entropy"]
+    assert [r["count"] for r in rows] == [14, 0, 0, 10]
+    assert rows[0]["abs_mean"] == pytest.approx(0.2, rel=1e-4)
+    assert rows[3]["abs_mean"] == pytest.approx(1.0, rel=1e-4)
+
+
+def test_topk_renormalize_truncates_and_flags_tokens_outside(tmp_path):
+    dataset = _dataset(tmp_path, lengths=(20,), prompt_len=4)
+    lp = _base_logprob(dataset)
+    score = _scores(dataset, "prefill", lp)
+    token_ids = dataset.token_ids.copy()
+    token_ids[5] = 0  # top-1 token of every position in _scores
+    token_ids[6] = 3  # rank 4: outside the top-2
+    score.token_logprob[5] = score.topk_logprobs[5, 0]
+    k2 = compare.topk_renormalize(score, token_ids, 2)
+    top2 = score.topk_logprobs[5, :2].astype(np.float64)
+    lse = np.log(np.exp(top2).sum())
+    assert k2.token_logprob[5] == pytest.approx(top2[0] - lse, abs=1e-6)
+    assert np.isneginf(k2.token_logprob[6])
+    assert np.isnan(k2.token_logprob[0])
+    assert k2.mode == "prefill_top2"
+    with pytest.raises(ValueError, match="rescore"):
+        compare.topk_renormalize(score, token_ids, TOP_K + 1)
+
+
+def test_compare_adds_topk_modes(tmp_path):
+    dataset = _dataset(tmp_path)
+    lp = _base_logprob(dataset)
+    m = compare.compare(
+        dataset,
+        {"prefill": _scores(dataset, "prefill", lp)},
+        _scores(dataset, "teacher_forced", lp),
+        compare.Band(),
+        top_k=2,
+    )
+    assert set(m["modes"]) == {"prefill", "prefill_top2"} and m["top_k"] == 2
+    out = m["modes"]["prefill_top2"]["output"]
+    assert out["num_outside_topk_sampler"] == out["num_outside_topk_trainer"]
 
 
 def _hidden(dataset, positions, vectors, points):
@@ -161,6 +331,16 @@ def _traj(n, mask, turn_spans=()):
     return Trajectory(
         id="t", token_ids=list(range(n)), loss_mask=mask, turn_spans=list(turn_spans)
     )
+
+
+def test_metric_definitions_documented():
+    from tools.rl.parity.analysis.metrics import METRIC_DEFINITIONS
+
+    ids = [m.id for m in METRIC_DEFINITIONS]
+    assert "sequence.is_oob_ratio" in ids
+    assert "output.abs_p999" in ids
+    assert "hidden_states.final_norm.rel_l2_median" in ids
+    assert len(ids) == len(set(ids))
 
 
 def test_registry_resolves_canonical_suite_and_verifies_sha(tmp_path):
