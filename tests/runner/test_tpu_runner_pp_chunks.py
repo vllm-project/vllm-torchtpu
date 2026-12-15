@@ -150,7 +150,9 @@ def test_plain_dummy_run_keeps_the_decode_shape_and_returns_nothing(monkeypatch)
     assert seen["input_ids"].abs().sum() == 0
 
 
-def _bucket_runner(paddings, block_size, mamba_layers, mode, pp=8, cls=None, pcp=1):
+def _bucket_runner(
+    paddings, block_size, mamba_layers, prefix_caching, pp=8, cls=None, pcp=1
+):
     from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
 
     runner = MagicMock(spec=TPUModelRunner)
@@ -163,7 +165,9 @@ def _bucket_runner(paddings, block_size, mamba_layers, mode, pp=8, cls=None, pcp
     runner._pp_chunk_granularity = None
     runner.drafter = None
     runner.kv_cache_config = SimpleNamespace(has_mamba_layers=mamba_layers)
-    runner.cache_config = SimpleNamespace(block_size=block_size, mamba_cache_mode=mode)
+    runner.cache_config = SimpleNamespace(
+        block_size=block_size, enable_prefix_caching=prefix_caching
+    )
     runner.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
         scheduler_config=SimpleNamespace(
@@ -178,7 +182,7 @@ def _bucket_runner(paddings, block_size, mamba_layers, mode, pp=8, cls=None, pcp
 
 
 def test_chunk_buckets_follow_the_final_block_when_aligned():
-    runner = _bucket_runner([16, 4096, 8192, 16384], 4352, True, "align")
+    runner = _bucket_runner([16, 4096, 8192, 16384], 4352, True, True)
     runner._add_pipeline_chunk_buckets()
     assert runner._pp_chunk_granularity == 4352
     assert runner.num_tokens_paddings == [16, 4096, 4352, 8192, 8704, 13056, 16384]
@@ -193,20 +197,20 @@ def test_chunk_buckets_follow_the_final_block_when_aligned():
 def test_chunk_buckets_follow_the_block_without_a_mamba_slot_pool():
     # Under the unified block pool the runner keeps no mamba slot pool, but
     # the scheduler still clips chunks at mamba block boundaries.
-    runner = _bucket_runner([16, 4096, 8192, 16384], 2176, True, "align")
+    runner = _bucket_runner([16, 4096, 8192, 16384], 2176, True, True)
     runner._has_mamba_state = False
     runner._add_pipeline_chunk_buckets()
     assert runner._pp_chunk_granularity == 2176
 
 
 def test_chunk_buckets_use_an_eighth_step_without_mamba_layers():
-    runner = _bucket_runner([16, 4096, 8192, 16384], 2176, False, "align")
+    runner = _bucket_runner([16, 4096, 8192, 16384], 2176, False, True)
     runner._add_pipeline_chunk_buckets()
     assert runner._pp_chunk_granularity == 2048
 
 
-def test_chunk_buckets_use_an_eighth_step_without_alignment():
-    runner = _bucket_runner([16, 4096, 8192, 16384], 4352, True, "none")
+def test_chunk_buckets_use_an_eighth_step_without_prefix_caching():
+    runner = _bucket_runner([16, 4096, 8192, 16384], 4352, True, False)
     runner._add_pipeline_chunk_buckets()
     assert runner._pp_chunk_granularity == 2048
     assert runner.num_tokens_paddings == [
@@ -224,7 +228,7 @@ def test_chunk_buckets_use_an_eighth_step_without_alignment():
 
 def test_chunk_buckets_hold_whole_query_blocks_under_context_parallelism():
     # An eighth of a 2048-row step is 256 rows, half a query block.
-    runner = _bucket_runner([512, 1024, 2048], 4096, False, "none", pp=2, pcp=4)
+    runner = _bucket_runner([512, 1024, 2048], 4096, False, False, pp=2, pcp=4)
     runner._add_pipeline_chunk_buckets()
     assert runner._pp_chunk_granularity == 512
     assert runner.num_tokens_paddings == [512, 1024, 1536, 2048]
@@ -233,7 +237,7 @@ def test_chunk_buckets_hold_whole_query_blocks_under_context_parallelism():
 def test_chunk_buckets_reach_the_draft_compilation_config():
     from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
-    runner = _bucket_runner([512, 1024, 2048, 4096], 4096, False, "none", pp=4, pcp=8)
+    runner = _bucket_runner([512, 1024, 2048, 4096], 4096, False, False, pp=4, pcp=8)
     drafter = MagicMock(spec=Eagle3Proposer)
     drafter.draft_vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(compile_sizes=[512, 1024, 2048, 4096])
@@ -261,7 +265,7 @@ def test_chunk_buckets_reach_the_draft_compilation_config():
 def _draft_bucket_runner(draft_sizes):
     from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
-    runner = _bucket_runner([512, 1024, 2048, 4096], 4096, False, "none", pp=4, pcp=8)
+    runner = _bucket_runner([512, 1024, 2048, 4096], 4096, False, False, pp=4, pcp=8)
     drafter = MagicMock(spec=Eagle3Proposer)
     drafter.draft_vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(compile_sizes=list(draft_sizes))
@@ -313,7 +317,7 @@ def test_capture_model_checks_draft_buckets_after_the_mtp_warmup(monkeypatch):
 
 
 def test_chunk_buckets_are_skipped_without_dynamic_chunks():
-    runner = _bucket_runner([16, 16384], 4096, False, "none", cls="x.Y")
+    runner = _bucket_runner([16, 16384], 4096, False, False, cls="x.Y")
     runner._add_pipeline_chunk_buckets()
     assert runner._pp_chunk_granularity is None
     assert runner.num_tokens_paddings == [16, 16384]
