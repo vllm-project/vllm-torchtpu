@@ -1496,20 +1496,27 @@ def _diff_aware_selection(
     if raw_mode.strip() and raw_mode.strip().lower() != mode:
         print(
             f"WARNING: CI_DIFF_AWARE_MODE={raw_mode!r} is not a mode "
-            f"(off, shadow, on); using {mode}",
+            f"({', '.join(select_pr_tests.MODES)}); using {mode}",
             file=sys.stderr,
         )
     if mode == "off":
         return None
+    split = mode == "split"
     if ctx.ci_run_tpu:
         changed_files = _pr_changed_files(ctx, env=env)
     if not changed_files:
         return None
     print("--- :mag: Diff-aware test selection")
     try:
+        if split:
+            mode = select_pr_tests.split_half(ctx.pull_request)
+            print(
+                f"Diff-aware 50/50 split: PR {ctx.pull_request or '(none)'} is "
+                f"in the {mode} half"
+            )
         config = select_pr_tests.load_config(repo_root)
         selection = select_pr_tests.select(
-            changed_files, config, mode=mode, repo_root=repo_root
+            changed_files, config, mode=mode, repo_root=repo_root, split=split
         )
     except Exception as exc:  # never fail or narrow a build on a selector bug
         note = f"Diff-aware test selection failed; running every step: {exc}"
