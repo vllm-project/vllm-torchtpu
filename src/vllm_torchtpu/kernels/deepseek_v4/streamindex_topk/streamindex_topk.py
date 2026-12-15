@@ -40,6 +40,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     bref_override,
     config,
     dcp_sc_compact,
+    dcp_tc_bitmask,
     metadata,
 )
 from vllm_torchtpu.kernels.experimental.small_collectives import (
@@ -2317,6 +2318,7 @@ SMALL_AG_MAX_TOKENS = 8
         "decode_pack",
         "decode_ring",
         "shared_meta",
+        "tc_bitmask",
     ),
 )
 def streamindex_topk_dcp(
@@ -2363,6 +2365,7 @@ def streamindex_topk_dcp(
     decode_pack: bool = False,
     decode_ring: int = 0,
     shared_meta: bool = False,
+    tc_bitmask: bool = False,
     lane_split: bool = False,
     lane_local: bool = False,
     chunk_gather: bool = False,
@@ -2449,6 +2452,10 @@ def streamindex_topk_dcp(
       decode_pack: forwarded to `streamindex_topk`; see there. Same result.
       decode_ring: forwarded to `streamindex_topk`; see there. Same result.
       shared_meta: forwarded to `streamindex_topk`; see there. Same result.
+      tc_bitmask: TPU_DCP_INDEXER_BITMASK_TC. Build Stage 2's winner bitmasks
+        on the TensorCore (`dcp_tc_bitmask`) instead of the SparseCore, on
+        decode buckets `tc_bitmask_fits` admits, where no absorb_q overlap is
+        pinned under Stage 2 and no scheduling group is given. Same bitmasks.
       lane_split: each lane (the mesh axis beside `dcp_axis_name`, whose ranks
         hold replicas of the same shards) scores only its share of the tokens;
         an all-gather over the lanes restores the token axis. Needs
@@ -2798,17 +2805,37 @@ def streamindex_topk_dcp(
                 if merge_pinned and not merged_early:
                     _, ov = lax.optimization_barrier((scores_1d[:128], ov))
                 # Stage 2. Exact global top-k emitting 2048-bit lane-packed
-                # winner bitmasks per rank directly to HBM.
-                masks_1d = sparsecore_topk_dcp_bitmask(
-                    scores_1d,
-                    k,
-                    num_rows=tokens_per_core,
-                    dcp_size=dcp_size,
-                    slot_words=slot_words,
-                    scheduling_group_id=global_scheduling_group_id,
-                )
+                # winner bitmasks per rank directly to HBM. On the TensorCore
+                # only when no work is to be overlapped with this stage.
+                if (
+                    tc_bitmask
+                    and not (merge_pinned and not merged_early)
+                    # A scheduling group's TensorCore members join this stage
+                    # from outside (TPU_IDX_TOPK_SCHED_GROUPS): keep it on the
+                    # SparseCore so they overlap it.
+                    and global_scheduling_group_id is None
+                    and dcp_tc_bitmask.tc_bitmask_fits(
+                        tokens_per_core, dcp_size, k, slot_words
+                    )
+                ):
+                    masks_1d = dcp_tc_bitmask.tc_topk_dcp_bitmask(
+                        scores_1d,
+                        k,
+                        num_rows=tokens_per_core,
+                        dcp_size=dcp_size,
+                        slot_words=slot_words,
+                    )
+                else:
+                    masks_1d = sparsecore_topk_dcp_bitmask(
+                        scores_1d,
+                        k,
+                        num_rows=tokens_per_core,
+                        dcp_size=dcp_size,
+                        slot_words=slot_words,
+                        scheduling_group_id=global_scheduling_group_id,
+                    )
                 # For smaller decode buckets (T < 64, e.g. c16/c32), overlap
-                # absorb_q with Stage 2 SC top-k instead of hanging after Stage 3.
+                # absorb_q with Stage 2's top-k instead of hanging after Stage 3.
                 if merge_pinned and not merged_early:
                     ov = (
                         merge_overlap_fn(ov, *mov_args)

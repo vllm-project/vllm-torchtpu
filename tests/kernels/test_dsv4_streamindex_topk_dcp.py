@@ -1080,3 +1080,44 @@ def test_lane_split_chunk_gather_matches_the_unsplit_result(layout):
     assert (want >= 0).any()
     # Positive control: swapped lane ids put the chunks back in the wrong order.
     assert (run((1, 0), True, True) != want).any()
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("dcp", [2, 4, 8])
+def test_tc_bitmask_dispatch_matches_the_sparsecore_bitmask(dcp, monkeypatch):
+    """`tc_bitmask=True` (TPU_DCP_INDEXER_BITMASK_TC) moves Stage 2's winner
+    bitmasks to the TensorCore kernel on a decode bucket and returns the same
+    local top-k as the SparseCore bitmasks; a scheduling group keeps Stage 2 on
+    the SparseCore."""
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import dcp_tc_bitmask
+
+    _need_devices(dcp)
+    _require_sparsecore()
+    monkeypatch.setenv("TPU_DCP_INDEXER_BITMASK_A2A", "1")
+    calls = []
+    real = dcp_tc_bitmask.tc_topk_dcp_bitmask
+    monkeypatch.setattr(
+        dcp_tc_bitmask,
+        "tc_topk_dcp_bitmask",
+        lambda *a, **k: calls.append(k.get("num_rows")) or real(*a, **k),
+    )
+    _, args, kwargs = _dcp_case(dcp, 7, q_len=8 * dcp)
+    kwargs = dict(kwargs, a2a_merge=True)
+
+    jax.clear_caches()
+    want = np.asarray(streamindex_topk_dcp(*args, **kwargs))
+    assert not calls
+    got = np.asarray(streamindex_topk_dcp(*args, **kwargs, tc_bitmask=True))
+    assert calls, "the TensorCore bitmask kernel was not traced"
+    np.testing.assert_array_equal(got, want)
+    assert (want >= 0).any()
+
+    calls.clear()
+    jax.clear_caches()
+    grouped = np.asarray(
+        streamindex_topk_dcp(
+            *args, **kwargs, tc_bitmask=True, global_scheduling_group_id=0
+        )
+    )
+    assert not calls, "a scheduling group must keep Stage 2 on the SparseCore"
+    np.testing.assert_array_equal(grouped, want)

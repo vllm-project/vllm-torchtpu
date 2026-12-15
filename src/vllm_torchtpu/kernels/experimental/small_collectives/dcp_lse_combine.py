@@ -805,9 +805,11 @@ def _dcp_online_lse_combine_single(
 ) -> jax.Array:
     tokens, num_heads, vdim = partial.shape
     uv = w_uv is not None
+    # The partial's width: the latent one with w_uv, else already V.
+    latent_dim = vdim
     if uv:
         # The kernel projects the latent partial itself; the exchange is in V.
-        latent_dim, vdim = vdim, w_uv.shape[2]
+        vdim = w_uv.shape[2]
         if not _uv_kernel_supported(num_heads, num_cores, mode, fast_pairs):
             raise ValueError(
                 f"w_uv needs the fast_pairs pairs mode with 8-aligned local "
