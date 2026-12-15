@@ -1104,8 +1104,9 @@ def moe_gmm(
                     routed_scale=routed_scale,
                     parts=spec.parts,
                 ).astype(out_dtype)
+            pieces = _combine_pieces(num_tokens, tc_args)
             col_blocks = combine_col_blocks(num_tokens, gmm2_res.shape[-1])
-            if shared is not None and col_blocks > 1:
+            if shared is not None and pieces == 1 and col_blocks > 1:
                 act, ws, wscale, routed_scale = shared
                 blocks = [
                     tc_combine_mod.tc_combine_shared(
@@ -1125,7 +1126,6 @@ def moe_gmm(
                     for j in range(col_blocks)
                 ]
                 return jnp.concatenate(blocks, axis=1)
-            pieces = _combine_pieces(num_tokens, tc_args)
             per = num_tokens // pieces
             out = []
             for i in range(pieces):
@@ -1206,7 +1206,9 @@ def combine_col_blocks(num_tokens: int, hidden: int) -> int:
     """Hidden-column blocks of the shared-in-combine TensorCore combine
     (TPU_MOE_COMBINE_COL_BLOCKS on steps of at least
     TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS tokens), one kernel call each;
-    1 = one call."""
+    1 = one call. A combine split into row pieces (TPU_MOE_TC_COMBINE_PIECES)
+    stays in rows. The caller's reduce-scatter takes the same count from the
+    output's hidden size (`MiniMaxM3MoE.output_col_blocks`)."""
     blocks = envs.TPU_MOE_COMBINE_COL_BLOCKS
     if (
         blocks <= 1

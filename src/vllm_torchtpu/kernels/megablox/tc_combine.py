@@ -569,10 +569,8 @@ def tc_combine_shared(
         float(routed_scale),
         _SHARED_EARLY if early is None else bool(early),
     )
-    return _tc_combine(
-        x, pos, weights, valid, group_sizes, shared, topk, interpret, fallback,
-        col_block,
-    )
+    args = (x, pos, weights, valid, group_sizes, shared, topk, interpret)
+    return _tc_combine(*args, fallback, col_block)
 
 
 def _shared_epilogue(routed, shared):
