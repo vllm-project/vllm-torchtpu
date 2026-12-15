@@ -1138,6 +1138,12 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_finished(finished_req_ids)
 
+    def overlap_stage3_load_drain(self, finished_req_ids: set[str] | None) -> None:
+        """See TPURaidenConnectorWorker.overlap_stage3_load_drain."""
+        worker = self.connector_worker
+        if isinstance(worker, TPURaidenConnectorWorker):
+            worker.overlap_stage3_load_drain(finished_req_ids)
+
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
@@ -2868,6 +2874,9 @@ class TPURaidenConnectorWorker:
         # Model-agnostic 1-storage packed Stage-3 staging controller (active
         # when an admitted multi-pool model enables packed staging rows).
         self._stage3_packed: PackedStage3StagingController | None = None
+        # Set when overlap_stage3_load_drain() has drained the packed load
+        # queue in the current step, so get_finished() skips its own drain.
+        self._stage3_load_drained_this_step = False
         self._stage3_raw_manifest: Any = None
         kv_transfer_config = vllm_config.kv_transfer_config
         self._stage3_fail_uncertain_loads_early = (
@@ -4539,6 +4548,8 @@ class TPURaidenConnectorWorker:
             return
 
         if self._raiden_stage3_enabled():
+            # A new step starts here on every TP rank.
+            self._stage3_load_drained_this_step = False
             # Inline mode waits for the loads below, so the coordination RPCs
             # must have run before the wait loop starts polling.
             self._submit_stage3_loads(metadata, engine, synchronous=wait_for_completion)
@@ -5381,6 +5392,27 @@ class TPURaidenConnectorWorker:
             on_drop=_on_drop,
             on_dispatch=_on_dispatch,
         )
+
+    def overlap_stage3_load_drain(self, finished_req_ids: set[str] | None) -> None:
+        """Drains the packed Stage-3 load queue while the device runs.
+
+        Called by the runner after the step's forward is dispatched and
+        before it waits on the device, on every TP rank at the same point.
+        The drain runs TP collectives, so it stays on this thread; it only
+        moves to where the host would otherwise wait. get_finished() then
+        skips its drain for this step, so there is still exactly one drain
+        per step on every rank. ``finished_req_ids`` are this step's
+        scheduler-finished requests, the abort set get_finished() would use.
+        A no-op unless TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN is on.
+        """
+        if (
+            self.is_producer
+            or self._stage3_packed is None
+            or not dist_utils.get_stage3_overlap_load_drain_enabled()
+        ):
+            return
+        self._drain_stage3_packed_pending_loads(finished_req_ids=finished_req_ids)
+        self._stage3_load_drained_this_step = True
 
     def _stage3_dsv4_group_blocks(
         self, req_meta: Any, num_tokens: int
@@ -6292,7 +6324,13 @@ class TPURaidenConnectorWorker:
             )
 
         if self._stage3_packed is not None:
-            self._drain_stage3_packed_pending_loads()
+            # With the overlap drain on, queued loads are dispatched after the
+            # forward is issued (overlap_stage3_load_drain) or, in a step with
+            # no forward, by get_finished. Both run later in this same step,
+            # so this pre-forward drain is skipped. The knob is process-wide,
+            # so every TP rank skips it and the collectives stay in lockstep.
+            if synchronous or not dist_utils.get_stage3_overlap_load_drain_enabled():
+                self._drain_stage3_packed_pending_loads()
             while synchronous and self._stage3_packed.has_pending_loads:
                 if not self._stage3_packed.recv_rows:
                     raise RuntimeError(
@@ -7200,7 +7238,11 @@ class TPURaidenConnectorWorker:
                     )
         self._poll_finished(engine)
         if not self.is_producer and self._stage3_packed is not None:
-            self._drain_stage3_packed_pending_loads(finished_req_ids=finished_req_ids)
+            if not self._stage3_load_drained_this_step:
+                self._drain_stage3_packed_pending_loads(
+                    finished_req_ids=finished_req_ids
+                )
+            self._stage3_load_drained_this_step = False
         done_sending = self._done_sending
         if self.is_producer and self._raiden_stage3_enabled():
             done_sending = done_sending - self._stage3_reported_sends

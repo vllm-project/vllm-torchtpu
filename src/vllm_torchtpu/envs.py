@@ -314,6 +314,7 @@ if TYPE_CHECKING:
     TPU_P2P_WAIT_PULL_TIMEOUT: int = 120
     TPU_RAIDEN_STAGE3_STATUS_PROBE_S: float = 1.0
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
+    TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN: bool = False
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
@@ -2605,6 +2606,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # On by default; inline-load mode overrides it back to off.
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT": env_bool(
         "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT", default=True
+    ),
+    # Off by default: a packed Stage-3 decode consumer drains its pending
+    # loads once per step, after the forward is dispatched and before the
+    # runner waits on the device, instead of before the forward and again
+    # in get_finished.
+    "TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN": env_bool(
+        "TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN", default=False
     ),
     # On by default: a PCP, TP or DP Stage-3 producer registers a request's
     # KV blocks in the step that completes its prompt rather than in the step

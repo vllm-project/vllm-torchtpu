@@ -1539,6 +1539,24 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 wait_for_save_with_nan_check(connector, nan_check)
 
+    def maybe_overlap_kv_connector_drain(self, scheduler_output) -> None:
+        """Runs the Stage-3 packed load drain while the forward is in flight.
+
+        Off unless TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN is set. Every TP rank
+        reaches this call at the same point of the step, which the drain's
+        collectives need.
+        """
+        if (
+            not dist_utils.get_stage3_overlap_load_drain_enabled()
+            or not has_kv_transfer_group()
+        ):
+            return
+        connector = get_kv_transfer_group()
+        for child in (connector, *getattr(connector, "_connectors", ())):
+            drain = getattr(child, "overlap_stage3_load_drain", None)
+            if drain is not None:
+                drain(scheduler_output.finished_req_ids)
+
     def get_finished_kv_transfers(self, scheduler_output):
         if not has_kv_transfer_group():
             self._stage_timing.take_samples()
@@ -6376,6 +6394,9 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
         if self.scheduler_config.async_scheduling:
+            # The forward is in flight and the next line blocks on the
+            # device, so connector host work done here is hidden.
+            self.maybe_overlap_kv_connector_drain(scheduler_output)
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
