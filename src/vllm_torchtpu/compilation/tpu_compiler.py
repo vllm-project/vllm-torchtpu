@@ -223,6 +223,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Host-tier counter log interval: aggregate INFO lines from the offloading
     # scheduler, never read by the compiled graph or a kernel.
     "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S",
+    # Host-heap reclaim cadence during warmup: gc and allocator release
+    # between compiles, never part of a compiled graph.
+    "TPU_WARMUP_HOST_RECLAIM_EVERY",
     "TPU_RAIDEN_RESHARD_PORT_BASE",
     "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     # Raiden GLM pool-tag grouping and its stage partition: they only name
@@ -337,6 +340,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_MOE_EARLY_REQUANT",
     # Order of a request's newly allocated KV block ids only.
     "VLLM_TPU_KV_ALLOC_ASCENDING",
+    # Which free KV block ids a request is given, and their order, only.
+    "VLLM_TPU_KV_ALLOC_RUN_WINDOW",
     # Offloading tier entries and hit length only.
     "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
     # Order of the scheduler's waiting queue only.

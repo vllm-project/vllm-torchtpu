@@ -229,6 +229,7 @@ if TYPE_CHECKING:
     TPU_INDEXER_K_WRITE_COMPACT: bool = True
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
     TPU_PARALLEL_PRECOMPILE: bool = False
+    TPU_WARMUP_HOST_RECLAIM_EVERY: int = 0
     TPU_PRECOMPILE_BIGGEST_FIRST: bool = True
     TPU_PRECOMPILE_PEER_REPLAY: bool = True
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
@@ -357,6 +358,7 @@ if TYPE_CHECKING:
     TPU_OFFLOAD_HOST_ORDER_DMA: bool = False
     TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = 1
     VLLM_TPU_KV_ALLOC_ASCENDING: bool = False
+    VLLM_TPU_KV_ALLOC_RUN_WINDOW: float = 0.0
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -2187,6 +2189,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S": env_float(
         "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S", 0.0
     ),
+    # Reclaim host memory during warmup instead of only after it: at the end
+    # of every precompile pass, and every N shapes inside the spec-verify
+    # sweeps, drop the traced modules compiled forwards keep, collect, and
+    # return free allocator pages. A cold compile otherwise holds every
+    # pass's garbage until warmup ends (~85 GiB on a GLM-5.2 TP8 decode
+    # host). 0 (default) keeps the single reclaim after warmup.
+    "TPU_WARMUP_HOST_RECLAIM_EVERY": env_int("TPU_WARMUP_HOST_RECLAIM_EVERY", 0),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
@@ -2773,6 +2782,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_KV_ALLOC_ASCENDING": env_bool(
         "VLLM_TPU_KV_ALLOC_ASCENDING", default=False
     ),
+    # Engine core: an unbound block pool asked for >= 32 blocks takes them
+    # among the ceil(W * n) oldest free blocks, longest consecutive-id runs
+    # first, by ascending id (offload/contiguous_alloc.py; 0 = off, else >= 1;
+    # implies VLLM_TPU_KV_ALLOC_ASCENDING). Evicts no more cached blocks than
+    # the oldest n would. Block placement only; host-only.
+    "VLLM_TPU_KV_ALLOC_RUN_WINDOW": env_float("VLLM_TPU_KV_ALLOC_RUN_WINDOW", 0.0),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.
     "VLLM_TORCHTPU_IPC_KEY": lambda: os.getenv("VLLM_TORCHTPU_IPC_KEY", ""),
