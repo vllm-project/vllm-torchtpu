@@ -136,6 +136,7 @@ def test_head_fault_is_caught(monkeypatch):
 def test_head_traces_fullgraph_with_the_armed_gather(monkeypatch):
     """The head's row gather is the op `_arm_row_gather` built eagerly: Dynamo
     traces the body in one graph (it cannot build a jax_op while tracing)."""
+    pytest.importorskip("torch_tpu")
     tpu_runner._arm_row_gather()
     monkeypatch.setattr(tpu_runner, "_tp_all_to_all", lambda x: x)
     group = types.SimpleNamespace(world_size=TP)
