@@ -493,11 +493,10 @@ if TYPE_CHECKING:
 
 
 # qar_reduce_scatter payloads TPU_MINIMAX_M3_SP_QRS_PAYLOAD may name, and the
-# ones this build's kernel implements. Empty until the e4m3 payload lands in
-# kernels/collectives/qar_reduce_scatter.py: until then TPU_MINIMAX_M3_SP_QRS
-# cannot be turned on at all.
+# ones this build's kernel implements (kernels/collectives/qar_reduce_scatter.py
+# carries the e4m3 ring payload). The int8 ring can never be armed.
 SP_QRS_PAYLOAD_CHOICES: tuple[str, ...] = ("e4m3",)
-SP_QRS_PAYLOADS_IMPLEMENTED: tuple[str, ...] = ()
+SP_QRS_PAYLOADS_IMPLEMENTED: tuple[str, ...] = ("e4m3",)
 
 
 def _sp_qrs_payload() -> str | None:
