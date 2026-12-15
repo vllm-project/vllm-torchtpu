@@ -3892,8 +3892,25 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
+        cur_input_indices, pre_next_tokens_indices = (
+            self._prepare_async_token_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req
+            )
+        )
+        host_input_ids = self.input_ids_cpu[local_token_slice]
+        if len(cur_input_indices) > 0:
+            # These slots take the previous step's tokens on the device, so their
+            # host values are stale placeholders. Zeroed, a steady decode step
+            # uploads the bytes of the step before and reuses that upload.
+            host_input_ids.numpy()[cur_input_indices] = 0
+        # The substitution scatters the tokens into this device tensor, so it is
+        # reused only while the same slots take the same requests' tokens:
+        # every slot the last scatter wrote is overwritten, and a later chunk
+        # of the step (other requests) never takes over an earlier one's.
+        self.input_ids = self._upload_unless_unchanged(
+            "input_ids",
+            host_input_ids,
+            extra_key=cur_input_indices.tobytes() + pre_next_tokens_indices.tobytes(),
         )
         if self.uses_mrope:
             if zero_pad_tail:
@@ -4237,13 +4254,6 @@ class TPUModelRunner(GPUModelRunner):
                 set(self.input_batch.lora_id_to_lora_request.values()),
             )
 
-        # Prepare token substitution indices
-        cur_input_indices, pre_next_tokens_indices = (
-            self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req
-            )
-        )
-
         self._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
 
         return (
@@ -4288,7 +4298,12 @@ class TPUModelRunner(GPUModelRunner):
             self._fenced_h2d_sources.clear()
 
     def _upload_unless_unchanged(
-        self, slot: str, host: torch.Tensor, non_blocking: bool = True
+        self,
+        slot: str,
+        host: torch.Tensor,
+        non_blocking: bool = True,
+        *,
+        extra_key: bytes = b"",
     ) -> torch.Tensor:
         """`host.to(self.device)`, reusing `slot`'s previous upload when the
         values have not changed.
@@ -4299,9 +4314,10 @@ class TPUModelRunner(GPUModelRunner):
         The entry also holds `host`, so a temporary array stays alive while its
         non-blocking upload may still be reading it. Code that runs after the
         input-staging fence, such as `sample_tokens()`, passes
-        `non_blocking=False`.
+        `non_blocking=False`. `extra_key` holds whatever else the device
+        tensor's reuse depends on.
         """
-        key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
+        key = (host.dtype, tuple(host.shape), host.numpy().tobytes(), extra_key)
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
