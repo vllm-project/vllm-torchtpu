@@ -79,9 +79,17 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 ---
 
+### Pipeline over several slices (`additional_config`)
+
+`--additional-config '{"pp_slices": 2}'` (default `1`) spans a pipeline over that many TPU slices of equal size, and a list such as `[4, 2]` gives the stages of each slice in pipeline order (multi-host `mp` backend, `--nnodes`). It is part of the compile cache key, written as the stages of each slice, so `2` and `[4, 4]` share one. See [Multi-Host Serving](../user_guide/multihost.md#pipeline-over-several-slices).
+
 ### Worker CPU pinning
 
 `--additional-config '{"tpu_cpu_pinning": true}'` (default `false`) pins each worker's threads to the CPUs of its chip's NUMA node after warmup. A model directory can turn it on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` then turns it off. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
+
+### Deferred KV connector initialization
+
+`--additional-config '{"tpu_defer_kv_connector_init": false}'` (default `true`) controls whether KV connector cache and runner registration (`register_kv_caches`, `set_host_xfer_buffer_ops`, `register_runner`) is deferred from `initialize_from_config()` until after warmup compilation, traced-module cleanup, host heap release, and a world CPU-group barrier so connector host staging memory does not overlap with the compilation host DRAM peak. Setting `false` restores eager registration in `initialize_from_config()`; `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH` forces eager registration. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key.
 
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
@@ -142,8 +150,8 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VLLM_TPU_BLOCK_MAJOR_KV` | `False` | Selects the block-major KV cache memory layout for Ragged Paged Attention. |
-| `TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL` | `None` | Enables the unified KV cache block pool across hybrid attention layers (e.g., GDN + Full Attention or MLA). Unset: on for the pooled GDN / KDA architectures, off otherwise. Off on a hybrid model selects the per-layer layout: attention KV blocks plus `max_num_reqs + 1` compact mamba slots (or the uniform layout, which pads every block to the mamba page, when a KV connector other than DecodeBench is configured). On the compact layout `--num-gpu-blocks-override` sets the attention block count and the mamba slots stay compact. |
-| `TPU_SKIP_MAMBA_SCHEDULER_BLOCKS` | `True` | On the compact-mamba layout (`TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0`) with prefix caching off, GDN and KDA layers take no blocks from the attention pool: the runner keeps their state in its own per-request slots. Applies only to GDN and KDA layers without speculative decoding or a KV connector; elsewhere it has no effect. Set `0` to restore vLLM's stock accounting (one block per GDN or KDA group per request) for debugging. |
+| `TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL` | `None` | Enables the unified KV cache block pool across hybrid attention layers (e.g., GDN + Full Attention or MLA). Unset: on for the pooled GDN / KDA architectures, off otherwise. Off on a hybrid model selects the per-layer layout: attention KV blocks plus `max_num_reqs + 1` compact mamba slots (or the uniform layout, which pads every block to the mamba page, when a KV connector other than DecodeBench is configured). On hybrid compact layouts `--num-gpu-blocks-override` sets the attention block count and the mamba slots stay compact. Attention-free Mamba-2 / Mamba-3 models do not support the unified pool and always use the compact per-layer layout, where `--max-num-seqs` sets the number of state slots (and `--num-gpu-blocks-override` does not change the allocated Mamba slot count). |
+| `TPU_SKIP_MAMBA_SCHEDULER_BLOCKS` | `True` | On the compact-mamba layout (`TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0`) with prefix caching off, GDN, KDA, and Mamba-2/Mamba-3 layers take no scheduler blocks: the runner keeps their recurrent state in its own per-request slots (sized by `--max-num-seqs`). On hybrid models this avoids charging the attention pool; on attention-free models the runner still owns the compact state slots. Applies only to GDN, KDA, and Mamba-2/Mamba-3 layers without speculative decoding or a KV connector; elsewhere it has no effect. Set `0` to restore vLLM's stock accounting (one block per GDN, KDA, or Mamba group per request) for debugging. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `False` | Shards MLA latent projections across the 2 TensorCores of a single TPU v7x chip when `TP=1`. |
 | `TPU_MLA_MASKED_DENSE_ENABLED` | `False` | Enables the masked-dense MLA attention path for short KV lengths. |
 | `TPU_SPARSE_MLA_NOPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA non-positional (`nope`) KV cache (`"sparsecore"` or `"tc"`). |
