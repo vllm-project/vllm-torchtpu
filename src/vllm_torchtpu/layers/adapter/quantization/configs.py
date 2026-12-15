@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         _tpu_fused_w2_scale: torch.Tensor
         _rhs_quant_dtype: Any
         _tpu_moe_weights_requanted: tuple[str, int | None, str]
+        _tpu_online_fp8_processed: bool
 
     class TpuLinear(LinearBase):
         """Typing-only view of a LinearBase layer with the parameters and
