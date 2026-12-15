@@ -94,14 +94,17 @@ def _validate_dcp_rank_alignment(group: Any, dcp_size: int) -> None:
 _KV_HEAD_GROUPS: dict[int, Any] = {}
 
 
-def get_dcp_kv_head_group(head_ranks: int) -> Any | None:
+def get_dcp_kv_head_group(head_ranks: int, group: Any | None = None) -> Any | None:
     """The ``head_ranks`` consecutive ranks of this rank's DCP group holding
     its KV head, or None for one rank (the DCP group itself when it is one
-    head's). Built once per size and collectively: every rank must first call
-    this at the same point."""
+    head's). ``group``: split this group instead of the DCP group (the TP
+    group, for a draft whose KV is split over the TP ranks of each head at
+    DCP 1, `TPUWorker` kv_rank_partitions). Built once per size and
+    collectively: every rank must first call this at the same point."""
     if head_ranks == 1:
         return None
-    group = get_dcp_group()
+    if group is None:
+        group = get_dcp_group()
     assert group is not None and int(group.world_size) % head_ranks == 0
     if head_ranks == int(group.world_size):
         return group

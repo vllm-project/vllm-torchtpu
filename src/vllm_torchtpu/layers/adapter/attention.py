@@ -1191,11 +1191,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
         kv_head_replicas: int,
         max_query_len: int,
         uniform_blocks: bool = False,
+        rank_group: Any | None = None,
     ) -> None:
         """Keep this (drafter, sliding-window) layer's KV DCP-sharded like the
         target's (`cp_draft_attention`) instead of whole on every rank.
         ``uniform_blocks``: every forward holds ``max_query_len`` query rows
         per request (`cp_draft_attention.attend_cached`).
+        ``rank_group``: the group whose consecutive ranks hold one KV head
+        (default the DCP group). At DCP 1 under kv_rank_partitions it is the
+        TP group and ``dcp`` a split of the engine block
+        (`spec_decode.dflash.draft_kv_tp_split`).
 
         The rank is a buffer of `layer`, so every rank traces one program.
         """
@@ -1214,7 +1219,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.sharded_draft_dcp = dict(
             dcp=dcp,
             kv_head_replicas=kv_head_replicas,
-            head_group=get_dcp_kv_head_group(head_ranks),
+            head_group=get_dcp_kv_head_group(head_ranks, rank_group),
             k_scale=k_scale,
             v_scale=v_scale,
             # Built here, outside any compiled forward (see `build_ops`).
