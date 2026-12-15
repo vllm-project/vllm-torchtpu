@@ -526,13 +526,21 @@ def _substitute_placeholder_token(
 logger = init_logger(__name__)
 
 
-@functools.cache
+_SPEC_ROW_GATHER_OP = None
+
+
 def _spec_row_gather_op():
     """`spec_gather_bonus_and_target_logits` as one JAX op: ``logits[idx]``
     gathers with in-bounds indices (the padded rows use index 0). torch's
     index_select lowers to an out-of-bounds-filling gather that rebuilds the
     [rows, vocab] output in vocab chunks (pad + maximum): 30 -> 6 us at 8
-    rows, 54 -> 9 us at 48 (exos microbench, same values)."""
+    rows, 54 -> 9 us at 48 (exos microbench, same values).
+
+    Built once, eagerly, in load_model and kept in a module global: Dynamo
+    ignores functools.cache and would rebuild the jax_op while tracing."""
+    global _SPEC_ROW_GATHER_OP
+    if _SPEC_ROW_GATHER_OP is not None:
+        return _SPEC_ROW_GATHER_OP
     from torch_tpu._internal import pallas
 
     def _gather(
@@ -549,6 +557,7 @@ def _spec_row_gather_op():
         )
 
     op.register_fake(_fake)
+    _SPEC_ROW_GATHER_OP = op
     return op
 
 
@@ -11006,7 +11015,7 @@ class TPUModelRunner(GPUModelRunner):
         if envs.TPU_SPEC_GATHER_IN_BOUNDS:
             # One JAX op, in-bounds row gathers (TPU_SPEC_GATHER_IN_BOUNDS):
             # same rows, no out-of-bounds fill pass.
-            return _spec_row_gather_op()(
+            return _SPEC_ROW_GATHER_OP(
                 logits, bonus_logits_indices, target_logits_indices
             )
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
