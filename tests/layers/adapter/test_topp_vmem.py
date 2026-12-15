@@ -120,9 +120,10 @@ def test_kernel_matches_model_search(rows, seed):
     for probs in _cases(rng, rows):
         p = _ps(rng, probs)
         want = _model_threshold(probs, p, win)
-        for depth, f32 in ((1, False), (2, True), (3, False)):
+        for depth, f32, skip in ((1, False, False), (2, True, True), (3, False, True)):
             got = tv.vmem_threshold(
-                jnp.asarray(probs), jnp.asarray(p), depth=depth, f32=f32, interpret=True
+                jnp.asarray(probs), jnp.asarray(p), depth=depth, f32=f32, skip=skip,
+                interpret=True,
             )
             np.testing.assert_array_equal(
                 np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
