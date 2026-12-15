@@ -356,7 +356,7 @@ def _xla_router(logits, dtype):
     return tw.astype(dtype), ti
 
 
-@pytest.mark.parametrize("m", [8, 32, 128])
+@pytest.mark.parametrize("m", [8, 32, 128, 256])
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("ties", [False, True])
 def test_router_in_kernel_matches_xla_router(setup_n, m, ep, ties):
@@ -470,6 +470,25 @@ def test_vmem_bound_matches_build_limits():
     vmem_8 = vmem_bytes(256, 2048, 512, 512, 256, 8, F8)
     assert vmem_1 <= have
     assert vmem_8 - vmem_1 == 256 * (2 * 2048 + 2048 // 8) * 2
+
+
+@pytest.mark.tpu_test
+def test_scoped_vmem_limit_covers_declared_and_leaves_the_rest():
+    """The call's compiler limit covers what it declares plus the reserve, and
+    at Qwen3.5-35B-A3B EP4 decode sizes leaves VMEM to the program around it."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires a TPU")
+    from jax.experimental.pallas import tpu as pltpu
+
+    have = pltpu.get_tpu_info().vmem_capacity_bytes
+    for m in (16, 64, 128):
+        ib, nb = plan_weight_ring(m, 2048, 512, 128, 64, 4, F8)
+        w = 512 if ib is None else ib
+        limit = kernel_module._vmem_limit_bytes(m, 2048, w, nb, 128, 64, 4, 1, False)
+        declared = vmem_bytes(m, 2048, 512, 128, 64, 4, F8)
+        assert declared + kernel_module._VMEM_RESERVE <= limit < have
+        if m == 16:
+            assert limit < have // 2
 
 
 @pytest.mark.parametrize("m", [8, 32, 128])

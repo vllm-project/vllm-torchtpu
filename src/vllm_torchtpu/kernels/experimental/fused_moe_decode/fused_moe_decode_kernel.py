@@ -993,6 +993,20 @@ def plan_weight_ring(
     return ib, max(3, min(_NUM_BUFFERS, fit(ib)))
 
 
+def _vmem_limit_bytes(m, h, w, nb, i_s, experts, n_ranks, wt, scatter_rows):
+    """Scoped VMEM the call asks the compiler for: vmem_bytes' terms, both
+    first-matmul results in flight, and _VMEM_RESERVE for Mosaic's own scratch
+    and the small operands those terms leave out (fold-mode routes, f32 wire
+    buffers). XLA keeps no buffer in VMEM across a call that takes all of it,
+    so the rest is left for the program's operands and prefetches."""
+    declared = nb * _unit_bytes(h, w, wt) + _token_side_bytes(
+        m, h, i_s, experts, n_ranks, wt, scatter_rows
+    )
+    live = 2 * m * 2 * w * 4
+    capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+    return min(capacity, declared + live + _VMEM_RESERVE)
+
+
 def vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype):
     """VMEM the call declares for `tokens` rows: its VMEM operands, output and
     scratch (compiler temporaries excluded). The weight ring takes about half
@@ -1359,7 +1373,17 @@ def _fused_moe_decode(
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=0 if n_ranks > 1 else None,
-            vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
+            vmem_limit_bytes=_vmem_limit_bytes(
+                m,
+                h,
+                w,
+                nb,
+                i_s,
+                experts,
+                n_ranks,
+                jnp.dtype(weight_dtype).itemsize,
+                rows is not None,
+            ),
             # Every DMA index is bounded by construction (expert ids come from
             # the scan over [0, E), ring slots are taken mod nb, peers from
             # range(n_ranks)) and every semaphore is waited as often as it is
