@@ -1779,6 +1779,187 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         bad, _ = jax.block_until_ready(run(moved, 512))
         self.assertFalse(np.array_equal(bits(bad)[row], bits(ref)[row]))
 
+    @parameterized.parameters(
+        {"query_tokens": 96, "seq_q": (4,) * 24, "counts": "served"},
+        {"query_tokens": 96, "seq_q": (4,) * 24, "counts": "overflow"},
+        {"query_tokens": 64, "seq_q": (4, 4, 49), "counts": "served"},
+        {"query_tokens": 512, "seq_q": (4, 4, 300), "counts": "overflow"},
+    )
+    def test_gather_skip_dead_bit_identical(self, query_tokens, seq_q, counts):
+        """TPU_SPARSE_MLA_GATHER_SKIP_DEAD on the served config (fused prep,
+        4-deep ring, early DMA, live widths, decode body levers): the gather
+        skips each stream past its token's kv_len, and every real row's output
+        and lse match the full gather bit for bit. "served": a 16-token group
+        holds one long token (one request's newest chunk on this rank) beside
+        short ones; "overflow": the pool's rows past the 512 cap (W > 1)."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("SparseCore cache-layout attention requires a TPU")
+        rng = np.random.default_rng(20261211 + query_tokens)
+        problem, _, _, pool_counts, page_table, cu_q_lens, distribution = (
+            self._split_q_lse_case(query_tokens, seq_q, rng)
+        )
+        if counts == "served":
+            profile = np.array([460, 330, 270, 230, 200, 190, 190, 178])
+            share = profile[np.repeat(rng.integers(0, 8, query_tokens // 4 + 1), 4)]
+            pool_counts = share[:query_tokens] + rng.integers(-8, 9, query_tokens)
+            pool_counts[0] = 0
+        live = np.arange(2048)[None, :] < pool_counts[:, None]
+        topk_raw = jnp.where(jnp.asarray(live), problem["topk"], -1)
+        q_nope = problem["q"][..., :NOPE_DIM]
+        q_pe = problem["q"][..., NOPE_DIM:]
+        real_tokens = int(sum(seq_q))
+
+        def run(topk_in, mixed_fused_prep=True, buffers=4, **kw):
+            out, lse = sparse_mla.sparse_ragged_paged_attention(
+                q_nope,
+                problem["sparsecore_nope"],
+                problem["sparsecore_rope"],
+                topk_in,
+                page_table,
+                cu_q_lens,
+                distribution,
+                sm_scale=0.125,
+                k_scale=0.75,
+                return_lse=True,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                gather_and_attention_chunk_size=512,
+                topk_cap=512,
+                small_chunk_batch_size=4,
+                small_chunk_tokens=32,
+                q_pe=q_pe,
+                lse_lane_dense=True,
+                lse_mask_empty=True,
+                mixed_live_gather=True,
+                mixed_live_widths=(256, 384),
+                mixed_body_levers=sparse_mla.MIXED_BODY_DEFAULT,
+                mixed_body_small_levers=(
+                    "tr",
+                    "zu",
+                    "pv512",
+                    "noinf",
+                    "fxskip",
+                    "quad",
+                ),
+                mixed_body_small_max_tokens=128,
+                mixed_fused_prep=mixed_fused_prep,
+                sparsecore_gather_early_dma=True,
+                sparsecore_gather_buffers=buffers,
+                **kw,
+            )
+            return out[..., :NOPE_DIM], lse
+
+        def bits(x):
+            return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
+
+        ref, ref_lse = jax.block_until_ready(run(topk_raw))
+        # The test must take the skip: the fused prep marks dead streams and
+        # the gather runs with skip_dead.
+        marks, skips = [], []
+        real_prep = sparse_mla.prepare_capped_window_live_fused
+        real_gather = sparse_mla.native_sc_gather.dsa_gather_native_sc
+
+        def spy_prep(*a, **k):
+            marks.append(k.get("mark_dead_streams", False))
+            return real_prep(*a, **k)
+
+        def spy_gather(*a, **k):
+            skips.append(bool(k.get("skip_dead", False)))
+            return real_gather(*a, **k)
+
+        def traced(**kw):
+            marks.clear()
+            skips.clear()
+            jax.clear_caches()
+            with (
+                mock.patch.object(
+                    sparse_mla, "prepare_capped_window_live_fused", spy_prep
+                ),
+                mock.patch.object(
+                    sparse_mla.native_sc_gather, "dsa_gather_native_sc", spy_gather
+                ),
+            ):
+                return jax.block_until_ready(run(topk_raw, **kw))
+
+        out, lse = traced(sparsecore_gather_skip_dead=True)
+        self.assertIn(True, marks)
+        self.assertIn(True, skips)
+        # Without the fused prep no stream is marked dead, so the gather keeps
+        # its plain loop: skip_dead requested, not taken, same output.
+        off, off_lse = traced(sparsecore_gather_skip_dead=True, mixed_fused_prep=False)
+        self.assertNotIn(True, marks)
+        self.assertNotIn(True, skips)
+        np.testing.assert_array_equal(bits(off)[:real_tokens], bits(ref)[:real_tokens])
+        # A ring depth that does not divide the gather's atoms per batch: the
+        # gather keeps its double-buffered loop, so the fused prep must not
+        # mark streams either (the plain loop would read a mark as a row).
+        odd, odd_lse = traced(sparsecore_gather_skip_dead=True, buffers=3)
+        self.assertIn(False, marks)
+        self.assertNotIn(True, marks)
+        self.assertNotIn(True, skips)
+        np.testing.assert_array_equal(bits(odd)[:real_tokens], bits(ref)[:real_tokens])
+        np.testing.assert_array_equal(
+            np.asarray(odd_lse)[:real_tokens].view(np.uint32),
+            np.asarray(ref_lse)[:real_tokens].view(np.uint32),
+        )
+        np.testing.assert_array_equal(bits(out)[:real_tokens], bits(ref)[:real_tokens])
+        np.testing.assert_array_equal(
+            np.asarray(lse)[:real_tokens].view(np.uint32),
+            np.asarray(ref_lse)[:real_tokens].view(np.uint32),
+        )
+        # Positive control: one moved live entry of the longest row moves it.
+        row = int(np.argmax(pool_counts[:real_tokens]))
+        moved = topk_raw.at[row, 0].set((topk_raw[row, 0] + 1) % 8192)
+        bad, _ = jax.block_until_ready(run(moved, sparsecore_gather_skip_dead=True))
+        self.assertFalse(np.array_equal(bits(bad)[row], bits(ref)[row]))
+
+    @parameterized.parameters(False, True)
+    def test_capped_window_live_fused_marks_dead_streams(self, overflow):
+        """`mark_dead_streams`: within the gather's bound exactly the 16-slot
+        streams starting at or past their token's kv_len hold DEAD_STREAM
+        (window 0 in live-group order and, overflowing, the token-major later
+        windows); every other slot keeps its row."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("the window prep is a TPU Pallas kernel")
+        rng = np.random.default_rng(7 + overflow)
+        tokens, topk, cap, page = 96, 2048, 512, 256
+        counts = rng.integers(0, cap + 1, tokens)
+        counts[5:9] = (0, 512, 16, 17)
+        if overflow:
+            counts[9] = 700
+        live = np.arange(topk)[None, :] < counts[:, None]
+        topk_idx = np.where(live, rng.integers(0, 64 * page, (tokens, topk)), -1)
+        page_indices = np.concatenate([rng.permutation(64) for _ in range(24)])
+        cu_q_lens = np.arange(25, dtype=np.int32) * 4
+
+        def prep(mark):
+            return sparse_mla.prepare_capped_window_live_fused(
+                jnp.asarray(topk_idx, jnp.int32),
+                jnp.asarray(page_indices, jnp.int32),
+                jnp.asarray(cu_q_lens),
+                jnp.int32(tokens),
+                chunk_size=tokens,
+                kernel_batch_size=16,
+                topk_cap=cap,
+                page_size=page,
+                total_num_pages=64,
+                mark_dead_streams=mark,
+            )
+
+        ref_rows, ref_kv, _, ref_live = jax.block_until_ready(prep(False))
+        rows, kv, _, num_live = jax.block_until_ready(prep(True))
+        np.testing.assert_array_equal(np.asarray(kv), np.asarray(ref_kv))
+        np.testing.assert_array_equal(np.asarray(num_live), np.asarray(ref_live))
+        bound = int(num_live[0])
+        ref_flat = np.asarray(ref_rows[0]).reshape(-1)[:bound]
+        got_flat = np.asarray(rows[0]).reshape(-1)[:bound]
+        dead = got_flat == -1
+        np.testing.assert_array_equal(got_flat[~dead], ref_flat[~dead])
+        streams = dead.reshape(-1, 16)
+        self.assertTrue(np.all(streams.all(1) | ~streams.any(1)))  # whole streams
+        expected = (-(-np.minimum(counts, cap) // 16)).sum()
+        expected += (-(-np.maximum(counts - cap, 0) // 16)).sum()
+        self.assertEqual(int((~streams.any(1)).sum()), int(expected))
+
     def _merge_pieces_run(self, query_tokens, seq_q):
         """The served mixed config (fused prep, live gather, widths, levers,
         in-kernel mask) at `query_tokens`; returns (run, counts, real)."""

@@ -77,6 +77,11 @@ WINDOW_SKIP = -1
 WINDOW_META_ROWS = 8
 WINDOW_BUFFERS = 4
 
+# `skip_dead`: a 16-slot stream whose first index is this holds no live slot
+# (the window prep marks streams wholly past the token's kv_len); its rows are
+# not gathered and its output rows are left as they were.
+DEAD_STREAM = -1
+
 
 def _delta_swap(x, y, shift, mask):
     tmp = jnp.bitwise_and(jnp.bitwise_xor(jnp.right_shift(x, shift), y), mask)
@@ -187,21 +192,67 @@ def _kernel(
     rope_words: int = ROPE_WORDS,
     early_dma: bool = False,
     packed_out: bool = False,
+    ring_nope_ref: Any = None,
+    ring_rope_ref: Any = None,
+    in_buffers: int = 2,
+    ring_rope_out_ref: Any = None,
+    ring_in_sem: Any = None,
+    ring_out_sem: Any = None,
+    skip_dead: bool = False,
 ):
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
+    rope_out_rows = PACKED_OUT_ROWS if packed_out else QUADS_PER_ATOM
+    if ring_rope_out_ref is not None and not packed_out:
+        # The rope words past each quad's ROPE_PACKING bands stay zero: the
+        # attention reads them as the zero-padded rope tail.
+        zero = jnp.zeros((NUM_LANES,), jnp.uint32)
 
-    def index_copy(owner_batch, slot):
+        @plsc.parallel_loop(0, in_buffers * rope_out_rows, unroll=8)
+        def _zero_tail(i):
+            first = ROPE_PACKING * rope_words // NUM_LANES
+            for part in range(first, 128 // NUM_LANES):
+                ring_rope_out_ref[
+                    i // rope_out_rows,
+                    i % rope_out_rows,
+                    pl.ds(part * NUM_LANES, NUM_LANES),
+                ] = zero
+
+    def global_atom(owner_batch, atom):
+        # `skip_dead`: owner o serves atoms o, o + num_owners, ... so dead
+        # streams (clustered at the high atoms of each group) spread evenly.
+        return owner + num_owners * (owner_batch * atoms_per_batch + atom)
+
+    def index_copies(owner_batch, slot):
         block = index_vmem_ref.shape[1]
-        return pltpu.make_async_copy(
-            indices_hbm_ref.at[
-                pl.ds((owner + owner_batch * num_owners) * block, block)
-            ],
-            index_vmem_ref.at[slot],
-            index_sem_ref.at[slot],
-        )
+        if skip_dead:
+            return [
+                pltpu.make_async_copy(
+                    indices_hbm_ref.at[
+                        pl.ds(
+                            global_atom(owner_batch, a) * OCCURRENCES_PER_ATOM,
+                            OCCURRENCES_PER_ATOM,
+                        )
+                    ],
+                    index_vmem_ref.at[
+                        slot, pl.ds(a * OCCURRENCES_PER_ATOM, OCCURRENCES_PER_ATOM)
+                    ],
+                    index_sem_ref.at[slot],
+                )
+                for a in range(atoms_per_batch)
+            ]
+        return [
+            pltpu.make_async_copy(
+                indices_hbm_ref.at[
+                    pl.ds((owner + owner_batch * num_owners) * block, block)
+                ],
+                index_vmem_ref.at[slot],
+                index_sem_ref.at[slot],
+            )
+        ]
 
     if index_vmem_ref is not None:
-        index_copy(0, 0).start()
+        for cp in index_copies(0, 0):
+            cp.start()
     live_copy = None
     if live_hbm_ref is not None:
         # The live logical-batch count arrives as a broadcast i32[NUM_LANES]
@@ -236,7 +287,13 @@ def _kernel(
         # the per-owner trip count; only lane 0 of a vector is ever extracted.
         live_batches = live_vmem_ref[pl.ds(0, NUM_LANES)][0]
     if index_vmem_ref is not None:
-        index_copy(0, 0).wait()
+        for cp in index_copies(0, 0):
+            cp.wait()
+    live_atoms = None
+    if skip_dead:
+        live_atoms = (
+            batches_per_owner * num_owners if live_batches is None else live_batches
+        ) * atoms_per_batch
 
     def serve(owner_batch, indices_ref, row_atoms_ref=None):
         logical_batch = owner + owner_batch * num_owners
@@ -361,11 +418,188 @@ def _kernel(
                 rope_out_hbm_ref,
             )
 
+        def run_ring():
+            """The batch's atoms with `in_buffers - 1` atoms' row gathers in
+            flight ahead of the one being transposed and stored."""
+            nbuf = in_buffers
+
+            def live_mask(atom):
+                """`skip_dead`: bit s set when stream s of the batch's atom
+                `atom` is gathered; 0 past the batch or the live bound. Read
+                once per atom (each lane-0 read is a vector load and a move to
+                the scalar unit) and carried with the atom's ring slot."""
+                last = jnp.minimum(atom, atoms_per_batch - 1)
+                mask = jnp.int32(0)
+                for stream in range(ROPE_PACKING):
+                    live = values(last, stream)[0] != DEAD_STREAM
+                    mask = mask | jnp.where(live, jnp.int32(1 << stream), 0)
+                valid = (atom < atoms_per_batch) & (
+                    global_atom(owner_batch, last) < live_atoms
+                )
+                return jnp.where(valid, mask, 0)
+
+            def when(mask, bits, fn, *args):
+                # mask None (no `skip_dead`): unconditional.
+                if mask is None:
+                    fn(*args)
+                else:
+                    pl.when(mask & bits != 0)(lambda: fn(*args))
+
+            def start_all(copies):
+                for cp in copies:
+                    cp.start()
+
+            def wait_all(copies):
+                for cp in copies:
+                    cp.wait()
+
+            def reads(atom, slot):
+                """Per stream: (its mask bit, its nope and rope copies)."""
+                for stream in range(ROPE_PACKING):
+                    rows = values(atom, stream)
+                    lanes = pl.ds(stream * NUM_LANES, NUM_LANES)
+                    yield (
+                        1 << stream,
+                        (
+                            pltpu.make_async_copy(
+                                nope_hbm_ref.at[rows],
+                                ring_nope_ref.at[slot, lanes],
+                                ring_in_sem.at[slot],
+                            ),
+                            pltpu.make_async_copy(
+                                rope_hbm_ref.at[rows],
+                                ring_rope_ref.at[slot, lanes],
+                                ring_in_sem.at[slot],
+                            ),
+                        ),
+                    )
+
+            def start_reads(atom, slot, mask):
+                for bit, cps in reads(atom, slot):
+                    when(mask, bit, start_all, cps)
+
+            def wait_reads(atom, slot, mask):
+                for bit, cps in reads(atom, slot):
+                    when(mask, bit, wait_all, cps)
+
+            # An atom with no live stream gets no transpose and no output DMAs.
+            # Dead streams' output rows keep whatever they held (the ring
+            # slot's stale rows, or nothing); the attention masks every row
+            # past kv_len (`load_bkv`).
+            any_stream = (1 << ROPE_PACKING) - 1
+
+            def start_writes(atom, slot, mask):
+                when(mask, any_stream, start_all, writes(atom, slot))
+
+            def wait_writes(atom, slot, mask):
+                when(mask, any_stream, wait_all, writes(atom, slot))
+
+            def writes(atom, slot):
+                block = (
+                    global_atom(owner_batch, atom)
+                    if skip_dead
+                    else logical_batch * atoms_per_batch + atom
+                )
+                return (
+                    pltpu.make_async_copy(
+                        ring_nope_ref.at[slot],
+                        nope_out_hbm_ref.at[
+                            pl.ds(block * OCCURRENCES_PER_ATOM, OCCURRENCES_PER_ATOM)
+                        ],
+                        ring_out_sem.at[slot],
+                    ),
+                    pltpu.make_async_copy(
+                        ring_rope_out_ref.at[slot],
+                        rope_out_hbm_ref.at[
+                            pl.ds(block * rope_out_rows, rope_out_rows)
+                        ],
+                        ring_out_sem.at[slot],
+                    ),
+                )
+
+            def pack_rope(slot):
+                for row in range(QUADS_PER_ATOM):
+                    for off in range(0, rope_words, NUM_LANES):
+                        data = transpose_quad(
+                            [
+                                ring_rope_ref[
+                                    slot, row * ROPE_PACKING + t, pl.ds(off, NUM_LANES)
+                                ]
+                                for t in range(ROPE_PACKING)
+                            ]
+                        )
+                        if packed_out:
+                            out_row = row % PACKED_OUT_ROWS
+                            first_word = row // PACKED_OUT_ROWS * QUAD_ROPE_WORDS
+                            for band in range(QUAD_ROPE_WORDS // rope_words):
+                                ring_rope_out_ref[
+                                    slot,
+                                    out_row,
+                                    pl.ds(
+                                        first_word + band * rope_words + off,
+                                        NUM_LANES,
+                                    ),
+                                ] = data[band]
+                            continue
+                        for band in range(ROPE_PACKING):
+                            ring_rope_out_ref[
+                                slot, row, pl.ds(band * rope_words + off, NUM_LANES)
+                            ] = data[band]
+
+            # masks[slot]: the live mask of the atom in that ring slot (None:
+            # no `skip_dead`, every stream gathered).
+            masks = [live_mask(atom) if skip_dead else None for atom in range(nbuf - 1)]
+            masks.append(jnp.int32(0) if skip_dead else None)
+            for atom in range(nbuf - 1):
+                start_reads(atom, atom, masks[atom])
+
+            def group(g, carry):
+                # Live masks (jax values) under skip_dead, else None per slot.
+                masks: list[Any] = list(carry) if skip_dead else [None] * nbuf
+                for slot in range(nbuf):
+                    atom = g * nbuf + slot
+                    ahead = atom + nbuf - 1
+                    ahead_slot = (slot + nbuf - 1) % nbuf
+                    # The slot `ahead` refills last held atom ahead - nbuf.
+                    prev = masks[ahead_slot]
+
+                    @pl.when((ahead < atoms_per_batch) & (ahead >= nbuf))
+                    def _reuse(ahead=ahead, ahead_slot=ahead_slot, prev=prev):
+                        wait_writes(ahead - nbuf, ahead_slot, prev)
+
+                    if skip_dead:
+                        new = live_mask(ahead)  # 0 past the batch: no reads
+                        start_reads(
+                            jnp.minimum(ahead, atoms_per_batch - 1), ahead_slot, new
+                        )
+                        masks[ahead_slot] = jnp.where(
+                            ahead < atoms_per_batch, new, prev
+                        )
+                    else:
+                        pl.when(ahead < atoms_per_batch)(
+                            functools.partial(start_reads, ahead, ahead_slot, None)
+                        )
+
+                    wait_reads(atom, slot, masks[slot])
+                    when(masks[slot], any_stream, pack_rope, slot)
+                    start_writes(atom, slot, masks[slot])
+                return tuple(masks) if skip_dead else carry
+
+            init = tuple(masks) if skip_dead else 0
+            masks = lax.fori_loop(0, atoms_per_batch // nbuf, group, init)
+            for slot in range(nbuf):
+                wait_writes(
+                    atoms_per_batch - nbuf + slot,
+                    slot,
+                    masks[slot] if skip_dead else None,
+                )
+
+        run = run_inner if ring_nope_ref is None else run_ring
         pred = None
         if is_dcp_mode:
             # Skip a batch whose first index is the -1 pad.
             pred = values(0, 0)[0] >= 0
-        if live_batches is not None and guard_tail:
+        if live_batches is not None and guard_tail and not skip_dead:
             # Owners share a uniform traced grid of cdiv(live, num_owners);
             # the ragged last round is skipped per owner.
             tail_ok = logical_batch < live_batches
@@ -373,9 +607,9 @@ def _kernel(
         if row_atoms_ref is not None:
             pred = num_atoms > 0 if pred is None else (pred & (num_atoms > 0))
         if pred is None:
-            run_inner()
+            run()
         else:
-            pl.when(pred)(run_inner)
+            pl.when(pred)(run)
 
     def serve_batch(*refs):
         serve(pl.program_id(0), *refs)
@@ -412,10 +646,17 @@ def _kernel(
 
         def serve_prefetched(owner_batch, slot):
             next_slot = 1 - slot
-            pl.when(owner_batch + 1 < num_batches)(
-                lambda: index_copy(owner_batch + 1, next_slot).start()
-            )
-            pl.when(owner_batch > 0)(lambda: index_copy(owner_batch, slot).wait())
+
+            @pl.when(owner_batch + 1 < num_batches)
+            def _next():
+                for cp in index_copies(owner_batch + 1, next_slot):
+                    cp.start()
+
+            @pl.when(owner_batch > 0)
+            def _this():
+                for cp in index_copies(owner_batch, slot):
+                    cp.wait()
+
             serve(owner_batch, index_vmem_ref.at[slot])
             return next_slot
 
@@ -1126,6 +1367,8 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
         "packed_out",
         "window_cache",
         "ring_buffers",
+        "in_buffers",
+        "skip_dead",
     ),
 )
 def dsa_gather_native_sc(
@@ -1151,6 +1394,8 @@ def dsa_gather_native_sc(
     packed_out: bool = False,
     window_cache: bool = False,
     ring_buffers: int = 0,
+    in_buffers: int = 2,
+    skip_dead: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -1223,6 +1468,18 @@ def dsa_gather_native_sc(
     their own that starts from that block, instead of the batch pipeline.
     Same rows gathered, same writes, same fence.
 
+    ``in_buffers`` (TPU_SPARSE_MLA_GATHER_BUFFERS): atoms whose row gathers
+    each subcore keeps in flight (2 = double buffering). Above 2 it needs
+    128-word NOPE rows, no ``row_live_atoms`` and a divisor of
+    ``atoms_per_batch``; the ``window_cache`` gather has its own fill loop and
+    ignores it. Same rows gathered.
+
+    ``skip_dead`` (TPU_SPARSE_MLA_GATHER_SKIP_DEAD) skips every 16-slot stream
+    whose first index is `DEAD_STREAM`, leaving its output rows as they were,
+    and deals the atoms out one at a time (owner o takes atoms o, o + 32, ...)
+    instead of in whole batches, so the skipped work is spread evenly over the
+    subcores. Needs the ring (``in_buffers`` > 2) and ``linear_indices``.
+
     ``packed_out`` (TPU_SPARSE_MLA_GATHER_PACKED_ROPE) returns the gathered
     ROPE without its zero tail: u32[out_size // 8, 128], each atom's 16 quads
     in 8 rows, row p holding quad p's 64 words then quad p + 8's
@@ -1245,6 +1502,8 @@ def dsa_gather_native_sc(
     """
     if wait_mode not in ("overlap_rope", "before_rope"):
         raise ValueError(f"unknown {wait_mode=}")
+    if in_buffers < 2:
+        raise ValueError(f"in_buffers must be at least 2, got {in_buffers}")
     if nope_cache.dtype != jnp.uint32 or nope_cache.shape[-1] != 128:
         raise ValueError("native-SC NOPE must be explicit uint32[...,128]")
     if rope_cache.dtype != jnp.uint32 or rope_cache.shape[-1] != 128:
@@ -1462,7 +1721,33 @@ def dsa_gather_native_sc(
         scratch_types["write_dst_sem"] = pltpu.SemaphoreType.DMA((sems,))
         scratch_types["write_sem"] = pltpu.SemaphoreType.DMA((2 * sems,))
         write_tokens = padded
-    if early_dma and not row_kwargs:
+    if skip_dead and (
+        in_buffers <= 2 or not linear_indices or row_kwargs or is_dcp_mode
+    ):
+        raise ValueError(
+            "skip_dead needs in_buffers > 2 and linear_indices, without "
+            "row_live_atoms or is_dcp_mode"
+        )
+    if in_buffers > 2:
+        if row_kwargs or atoms_per_batch % in_buffers:
+            raise ValueError(
+                f"in_buffers={in_buffers} needs whole groups of atoms per batch "
+                f"(atoms_per_batch {atoms_per_batch}) and no "
+                "row_live_atoms"
+            )
+        ring_rope_rows = PACKED_OUT_ROWS if packed_out else QUADS_PER_ATOM
+        scratch_types["ring_nope_ref"] = pltpu.VMEM(
+            (in_buffers, OCCURRENCES_PER_ATOM, 128), jnp.uint32
+        )
+        scratch_types["ring_rope_ref"] = pltpu.VMEM(
+            (in_buffers, OCCURRENCES_PER_ATOM, rope_words), jnp.uint32
+        )
+        scratch_types["ring_rope_out_ref"] = pltpu.VMEM(
+            (in_buffers, ring_rope_rows, 128), jnp.uint32
+        )
+        scratch_types["ring_in_sem"] = pltpu.SemaphoreType.DMA((in_buffers,))
+        scratch_types["ring_out_sem"] = pltpu.SemaphoreType.DMA((in_buffers,))
+    if (early_dma or skip_dead) and not row_kwargs:
         scratch_types["index_vmem_ref"] = pltpu.VMEM(
             (2, occurrences_per_batch)
             if linear_indices
@@ -1488,6 +1773,8 @@ def dsa_gather_native_sc(
         rope_words=rope_words,
         early_dma=early_dma,
         packed_out=packed_out,
+        in_buffers=in_buffers,
+        skip_dead=skip_dead,
     )
 
     def body(*refs, write_dst_vmem=None, write_dst_sem=None, write_sem=None, **scr):
@@ -1531,6 +1818,8 @@ def dsa_gather_native_sc(
             f"{'_packedrope' if packed_rope else ''}"
             f"{'_early' if early_dma else ''}"
             f"{'_packedout' if packed_out else ''}"
+            f"{f'_buf{in_buffers}' if in_buffers != 2 else ''}"
+            f"{'_skipdead' if skip_dead else ''}"
         ),
     )(*operands)
     if kv_write is None:

@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     TPU_K3_SP_PREFILL: bool = False
     TPU_DCP_MLA_TOPK_CAP: int = -1
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 512
+    TPU_SPARSE_MLA_GATHER_BUFFERS: int = 2
+    TPU_SPARSE_MLA_GATHER_SKIP_DEAD: bool = False
     TPU_SPARSE_MLA_LIVE_GATHER: bool = True
     TPU_DCP_LSE_MERGE_A2A: bool = True
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 32
@@ -702,6 +704,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # are written. Default 512 (trial 6 served it; bit-identical to 256 on the
     # served mixed config).
     "TPU_DCP_MLA_TOPK_CAP_CHUNK": env_int("TPU_DCP_MLA_TOPK_CAP_CHUNK", 512),
+    # Live-group (mixed / prefill / >32-token decode) DCP sparse MLA chunks'
+    # native SparseCore gather: atoms whose indirect row gathers each subcore
+    # keeps in flight. 2 = double buffering: one atom's ~36 KB of rows in
+    # flight while the previous one is transposed and stored. Must divide the
+    # bucket's TPU_DCP_MLA_MIXED_GATHER_ATOMS; other gathers keep 2. Same rows
+    # gathered (0-ULP).
+    "TPU_SPARSE_MLA_GATHER_BUFFERS": env_int("TPU_SPARSE_MLA_GATHER_BUFFERS", 2),
+    # Live-group DCP sparse MLA chunks (not the window cache's): the fused
+    # window prep marks each 16-slot gather stream past its token's live top-k
+    # count and the native SparseCore gather skips it, dealing atoms out to the
+    # subcores one at a time so the skipped work spreads evenly. A 16-token
+    # group gathers A(g) = cdiv(max kv_len, 64) atoms for every token, so a
+    # group with one long token gathers mostly pad rows without it. Needs
+    # TPU_SPARSE_MLA_GATHER_BUFFERS > 2. Attention outputs unchanged (rows past
+    # kv_len are masked).
+    "TPU_SPARSE_MLA_GATHER_SKIP_DEAD": env_bool(
+        "TPU_SPARSE_MLA_GATHER_SKIP_DEAD", default=False
+    ),
     # Capped path: the native gather skips each window row's atoms past its live
     # top-k count (outputs unchanged). On by default.
     "TPU_SPARSE_MLA_LIVE_GATHER": env_bool("TPU_SPARSE_MLA_LIVE_GATHER", default=True),

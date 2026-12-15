@@ -28,6 +28,9 @@ from vllm_torchtpu.kernels.experimental.small_collectives import (
 )
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 TENSORCORE_CACHE_LAYOUT = "tensorcore"
@@ -896,6 +899,32 @@ def prepare_capped_window_live(
     )(jnp.reshape(live_windows, (1,)).astype(jnp.int32), tab, windows, topk_indices)
 
 
+def _ring_atoms(out_size: int, atoms_per_batch: int) -> int:
+    """Atoms per batch of a native-SC gather of `out_size` rows, after its
+    clamp (`native_sc_gather.live_vec_geometry`)."""
+    return native_sc_gather.live_vec_geometry(out_size, atoms_per_batch)[2]
+
+
+def _live_group_gather_ring(out_size: int, atoms_per_batch: int, buffers: int) -> bool:
+    """Whether a live-group chunk's native-SC gather runs the `buffers`-deep
+    ring (and so may skip dead streams): its atoms per batch, after the
+    gather's clamp, must split into whole ring groups. Otherwise it keeps the
+    double-buffered loop, logged once when a deeper ring was asked for."""
+    atoms = _ring_atoms(out_size, atoms_per_batch)
+    if atoms % buffers == 0:
+        return True
+    if buffers > 2:
+        logger.warning_once(
+            "TPU_SPARSE_MLA_GATHER_BUFFERS=%d does not divide this live-group "
+            "gather's %d atoms per batch (%d rows): it keeps the double-buffered "
+            "loop and does not skip dead streams.",
+            buffers,
+            atoms,
+            out_size,
+        )
+    return False
+
+
 def gather_window_cache_supported(page_size: int, gather_atoms: int) -> bool:
     """Whether the window cache serves a page size and gather batch: the
     window is whole pages of whole 64-row pieces."""
@@ -1048,6 +1077,7 @@ def _capped_window_live_fused_kernel(
     num_chunks: int,
     fault: str | None,
     window_cache: bool = False,
+    mark_dead_streams: bool = False,
 ):
     """kv_lens + `live_group_table` + `prepare_capped_window_live`, one chunk
     per grid step, reading the top-k in its 128-lane row form.
@@ -1067,6 +1097,10 @@ def _capped_window_live_fused_kernel(
        per-chunk slice copy of the [chunks * W * C * cap / 128, 128] array).
 
     Windows at or past W(c) stay unwritten; the gather never reads them.
+
+    With `mark_dead_streams` every 16-slot gather stream that starts at or past
+    its token's kv_len holds `native_sc_gather.DEAD_STREAM` instead of pad
+    rows, for `dsa_gather_native_sc(skip_dead=True)`.
 
     With `window_cache` every window's rows are in the window cache's
     encoding (`_window_stream_rows`) and each chunk's output ends with the
@@ -1209,6 +1243,9 @@ def _capped_window_live_fused_kernel(
             return _window_stream_rows(
                 idx, rows, first_row, page_rows, page_size=page_size
             )
+        if mark_dead_streams:
+            stream_start = col & -native_sc_gather.NUM_LANES
+            rows = jnp.where(stream_start >= kv_i, native_sc_gather.DEAD_STREAM, rows)
         return rows
 
     # 3a. Window 0 in live-group order (`_capped_window_live_kernel`); phys
@@ -1295,6 +1332,7 @@ def prepare_capped_window_live_fused(
     total_num_pages: int,
     _fault: str | None = None,
     window_cache: bool = False,
+    mark_dead_streams: bool = False,
 ) -> tuple[tuple[jax.Array, ...], jax.Array, jax.Array, jax.Array]:
     """kv_lens, `live_group_table` and `prepare_capped_window_live` in one call.
 
@@ -1315,10 +1353,17 @@ def prepare_capped_window_live_fused(
     `native_sc_gather.WINDOW_META_ROWS` meta rows, for
     `dsa_gather_native_sc(window_cache=True)`.
 
+    `mark_dead_streams` marks each gather stream with no live slot
+    `native_sc_gather.DEAD_STREAM` (`dsa_gather_native_sc(skip_dead=True)`).
+
     `_fault` is a test-only positive control ("kv", "off", "win1").
     """
     num_tokens, topk = topk_indices.shape
     bz = kernel_batch_size
+    if mark_dead_streams and window_cache:
+        raise ValueError(
+            "mark_dead_streams and window_cache encode streams differently"
+        )
     if not mixed_fused_prep_supported(num_tokens, topk, chunk_size, bz, topk_cap):
         raise ValueError(
             f"mixed fused prep unsupported: tokens {num_tokens}, topk {topk}, "
@@ -1353,6 +1398,7 @@ def prepare_capped_window_live_fused(
         num_chunks=num_chunks,
         fault=_fault,
         **({"window_cache": True} if window_cache else {}),
+        **({"mark_dead_streams": True} if mark_dead_streams else {}),
     )
     chunk_rows = num_windows * region_rows + (
         native_sc_gather.WINDOW_META_ROWS if window_cache else 0
@@ -4306,6 +4352,8 @@ def prepare_outputs(
         "sparsecore_gather_pipelined",
         "sparsecore_gather_early_dma",
         "sparsecore_gather_ring_buffers",
+        "sparsecore_gather_buffers",
+        "sparsecore_gather_skip_dead",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4367,6 +4415,8 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_early_dma: bool = False,
     sparsecore_gather_ring_buffers: int = 0,
+    sparsecore_gather_buffers: int = 2,
+    sparsecore_gather_skip_dead: bool = False,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4452,6 +4502,18 @@ def sparse_ragged_paged_attention(
         chunks that do not take the small-chunk live gather: atoms in flight
         per subcore (`dsa_gather_native_sc(ring_buffers=...)`) where the
         resolved atoms per batch allow it; 0 = the pipelined gather. Same rows.
+      sparsecore_gather_buffers: Live-group chunks' native SparseCore gather:
+        atoms whose row gathers each subcore keeps in flight
+        (`dsa_gather_native_sc(in_buffers=...)`; 2 = double buffering). A
+        chunk whose atoms per batch (after the gather's clamp) it does not
+        divide keeps 2, as do the other gathers.
+      sparsecore_gather_skip_dead: Live-group chunks' native SparseCore gather
+        (not the window cache's): the window prep marks each 16-slot stream
+        past its token's kv_len and the gather skips it, dealing atoms out
+        one at a time (`dsa_gather_native_sc(skip_dead=...)`). Only on chunks
+        that run the ring (`sparsecore_gather_buffers` > 2 dividing their
+        atoms per batch); the prep marks no stream elsewhere. Attention
+        outputs are unchanged.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -4863,6 +4925,9 @@ def sparse_ragged_paged_attention(
     linear_rows = False  # `physical_indices` in `prepare_physical_rows`' form
     chunk_window_rows = 0  # rows of `window_indices_all` per chunk
     window_cache = False
+    # Dead-stream skipping needs the marks only the fused prep writes; the
+    # other preps leave every stream live, so the gather keeps its plain loop.
+    skip_dead = False
     group_tab = None
     group_num_live = None
     eff_fused_prep_max = fused_prep_max_tokens(small_chunk_tokens)
@@ -4952,17 +5017,32 @@ def sparse_ragged_paged_attention(
         ):
             # The one-chunk buckets under 128 tokens keep the plain gather:
             # the window-cache layout is not tested at those sizes.
+            prep_small_chunk = _chunk_kernel_batch_size(
+                uniform_chunk,
+                attention_kernel_batch_size,
+                small_chunk_tokens,
+                small_chunk_batch_size,
+            )[0]
             window_cache = (
                 gather_window_cache
                 and uniform_chunk % 128 == 0
                 and kv_write is None
                 and gather_window_cache_supported(page_size, sparsecore_atoms_per_batch)
-                and not _chunk_kernel_batch_size(
-                    uniform_chunk,
-                    attention_kernel_batch_size,
-                    small_chunk_tokens,
-                    small_chunk_batch_size,
-                )[0]
+                and not prep_small_chunk
+            )
+            # Mark dead streams only where the gather will skip them: a chunk
+            # whose gather keeps the double-buffered loop would read a mark as
+            # a cache row.
+            skip_dead = (
+                sparsecore_gather_skip_dead
+                and not window_cache
+                and _live_group_gather_ring(
+                    uniform_chunk * topk,
+                    small_chunk_gather_atoms
+                    if prep_small_chunk and small_chunk_live_gather
+                    else sparsecore_atoms_per_batch,
+                    sparsecore_gather_buffers,
+                )
             )
             window_indices_all, kv_lens, group_tab, group_num_live = (
                 prepare_capped_window_live_fused(
@@ -4976,6 +5056,7 @@ def sparse_ragged_paged_attention(
                     page_size=page_size,
                     total_num_pages=cache_kv_nope.shape[0],
                     window_cache=window_cache,
+                    mark_dead_streams=skip_dead,
                 )
             )
         else:
@@ -5163,6 +5244,8 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_pipelined=sparsecore_gather_pipelined,
             sparsecore_gather_early_dma=sparsecore_gather_early_dma,
             sparsecore_gather_ring_buffers=sparsecore_gather_ring_buffers,
+            sparsecore_gather_buffers=sparsecore_gather_buffers,
+            sparsecore_gather_skip_dead=skip_dead,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
@@ -5415,6 +5498,8 @@ def sparse_attention_chunk(
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_early_dma: bool = False,
     sparsecore_gather_ring_buffers: int = 0,
+    sparsecore_gather_buffers: int = 2,
+    sparsecore_gather_skip_dead: bool = False,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -6278,6 +6363,12 @@ def sparse_attention_chunk(
                     .transpose(1, 0, 2)
                     .reshape(capped_windows * chunk_size, topk_cap)
                 )
+            # The live-group ring (`in_buffers`) and its dead-stream skip only
+            # where the gather's atoms per batch (after its clamp) split into
+            # whole ring groups; other chunks keep the double-buffered loop.
+            gather_ring = group_tab is not None and _live_group_gather_ring(
+                chunk_size * topk, gather_atoms, sparsecore_gather_buffers
+            )
             gathered = native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,
                 cache_kv_rope,
@@ -6287,6 +6378,12 @@ def sparse_attention_chunk(
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
                 early_dma=sparsecore_gather_early_dma,
+                in_buffers=sparsecore_gather_buffers if gather_ring else 2,
+                skip_dead=(
+                    sparsecore_gather_skip_dead
+                    and gather_ring
+                    and not gather_window_cache
+                ),
                 live_multiple=kernel_batch_size
                 * (GATHER_ATOM_ROWS if group_tab is not None else topk_cap),
                 kv_write=kv_write,
