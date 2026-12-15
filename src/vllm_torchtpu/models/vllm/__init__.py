@@ -117,6 +117,8 @@ def register_models() -> None:
         TPUOlmo35Config,
         register_olmo35_config,
     )
+    from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
+    from vllm_torchtpu.models.qwen3_5.settings import ARCHITECTURES as QWEN3_5_ARCHS
     from vllm_torchtpu.models.qwen4_exp.config import (
         QWEN4_MOE_ARCHITECTURES,
         TPUQwen4ExpConfig,
@@ -154,6 +156,9 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"] = _TPUDeepseekV4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
     MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] = TPUOlmo35Config
+    # vLLM's Qwen3.5 checks and the Qwen3.5 settings; see models/qwen3_5/hooks.py.
+    for arch in QWEN3_5_ARCHS:
+        MODELS_CONFIG_MAP[arch] = TPUQwen35MoeConfig
 
     for architecture, module in (
         ("MuseSparkForCausalLM", "model"),
