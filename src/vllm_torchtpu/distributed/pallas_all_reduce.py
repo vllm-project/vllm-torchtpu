@@ -213,10 +213,10 @@ def rh_plan(hidden: int) -> tuple[tuple[int, int, bool, int], ...]:
 def rh_transport(rows: int, hidden: int, parts: int,
                  mode: str = "bf16") -> tuple[bool, int]:
     """(xchg, parts) of the RH kernel's call of [rows, hidden] in ``mode``: the
-    plan's (`rh_plan`) for a bf16 / f32 call; rows outside it, and the int8
-    modes, run the default transport with ``parts``
+    plan's (`rh_plan`) for a bf16 / f32 call; rows outside it, and the payload
+    modes (i8 / i8rs / e4m3 / e4m3rs), run the default transport with ``parts``
     (TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS)."""
-    if mode in rh_ar.Q_MODES:
+    if mode in rh_ar.PAYLOAD_MODES:
         return False, parts
     return rh_ar.planned(rows, rh_plan(hidden)) or (False, parts)
 
@@ -255,11 +255,32 @@ def _rh_bf16_cap() -> int:
 
 
 def _rh_max_rows(rh_mode: str) -> int:
-    """TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS; in mode bf16 raised to
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS; in mode bf16 (and the e4m3 wire
+    that replaces it, `target_rh_mode`) raised to
     TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS (the int8 modes keep the env
     value)."""
     env_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
-    return max(env_rows, _rh_bf16_rows()) if rh_mode == "bf16" else env_rows
+    if rh_mode == "bf16" or rh_mode in rh_ar.F8_MODES:
+        return max(env_rows, _rh_bf16_rows())
+    return env_rows
+
+
+def target_rh_mode() -> str:
+    """The target op's RH mode: TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, or the
+    e4m3 wire (TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE) in place of mode bf16."""
+    mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    wire = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE
+    return wire if mode == "bf16" and wire in rh_ar.F8_MODES else mode
+
+
+def rh_selftest_bound(rh_mode: str) -> float:
+    """rel L2 bound of the RH arming self-test (`_qar_selftest`, 8 N(0, 1)
+    bf16 partials): bf16 / f32 0.01, the int8 modes 0.03 (qar's), the e4m3
+    modes 0.05 (3 mantissa bits: three roundings per element in e4m3, ~3.5%
+    on the host model)."""
+    if rh_mode in rh_ar.F8_MODES:
+        return 0.05
+    return 0.03 if rh_mode in rh_ar.Q_MODES else 0.01
 # The int8 modes also take the decode buckets that are multiples of 32 but not
 # 64 rows from this many rows (288, 352, 480: 32-row scale groups), which ran
 # mode bf16 or qar_all_reduce; smaller ones (96) keep mode bf16.
@@ -272,10 +293,13 @@ def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
     modes i8 / i8rs (rows a multiple of 64, or of 32 from RH_Q_GROUP_MIN_ROWS)
     and bf16 (at most `_rh_bf16_cap` rows), VMEM within RH_EXT_VMEM_BYTES;
     it may be above the byte cap. Such buckets take the RH kernel before qar
-    (TPU_TP_QAR_MIN_TOKENS)."""
-    if rh_mode in rh_ar.Q_MODES:
+    (TPU_TP_QAR_MIN_TOKENS). The e4m3 modes run mode bf16 on rows they do
+    not tile (`rh_ar.all_reduce`), so those rows take bf16's range."""
+    if rh_mode in rh_ar.F8_MODES and not rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS):
+        rh_mode = "bf16"
+    if rh_mode in rh_ar.PAYLOAD_MODES:
         ok = rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)
-        vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode == "i8")
+        vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode in ("i8", "e4m3"))
     elif rh_mode == "bf16":
         rh_max_rows = min(rh_max_rows, _rh_bf16_cap())
         ok = True
@@ -406,7 +430,7 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
              rh_tab: np.ndarray | None = None,
              rh_mode: str | None = None, estimate: bool = False):
     """The op's per-device body over (x, rank) (`_make_op`'s arguments).
-    `rh_mode` overrides TPU_TP_PALLAS_ALL_REDUCE_RH_MODE (the draft op). Its
+    `rh_mode` overrides `target_rh_mode` (the draft op). Its
     RH calls state their duration with TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE
     (`_rh_estimate`)."""
     axis = mesh.axis_names[0]
@@ -417,9 +441,9 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, rh_tab,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
-                 rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
+                 rh_mode or target_rh_mode(),
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-                 _rh_max_rows(rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE),
+                 _rh_max_rows(rh_mode or target_rh_mode()),
                  estimate, _rh_estimate(rh_tab))
 
 
@@ -434,7 +458,7 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              rh_tab: np.ndarray | None = None,
              rh_mode: str | None = None, tag: str = "", estimate: bool = False):
     axis = mesh.axis_names[0]
-    rh_mode = rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    rh_mode = rh_mode or target_rh_mode()
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
@@ -913,6 +937,7 @@ def arm(hidden: int, device: torch.device) -> bool:
             [round(r["rel"], 5) for r in seen],
         )
     if rh_tab is not None:
+        rh_mode = target_rh_mode()
         rh_rows = max(-(-envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS // 8) * 8, 8)
         hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
         # Test the RH kernel on the first rows `_body` gives it, past the
@@ -928,8 +953,8 @@ def arm(hidden: int, device: torch.device) -> bool:
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, rh_rows, hidden,
                 kernel.MAX_VIEW_BYTES)
         else:
-            # The int8 modes are not exact on integers (qar's 0.03 bound).
-            quantized = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE in rh_ar.Q_MODES
+            # The payload modes are not exact on integers (`rh_selftest_bound`).
+            quantized = rh_mode in rh_ar.PAYLOAD_MODES
             # A malformed TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN raises here.
             plan = rh_plan(hidden)
             # The first planned bucket too: the plan's transport and parts.
@@ -950,7 +975,7 @@ def arm(hidden: int, device: torch.device) -> bool:
             if quantized:  # a row count the int8 path takes
                 rh_rows = -(-rh_rows // (8 * rh_ar.QSCALE_ROWS)) * 8 * rh_ar.QSCALE_ROWS
             seen = _gather(_qar_selftest(op, rank, n, hidden, device, rh_rows))
-            bound = 0.03 if quantized else 0.01
+            bound = rh_selftest_bound(rh_mode)
             if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= bound:
                 raise RuntimeError(f"tp_all_reduce_rh: self-test failed: {seen}")
             # The smallest 32-row-group row count the int8 gate admits (160 rows,
@@ -967,41 +992,40 @@ def arm(hidden: int, device: torch.device) -> bool:
                 " on Pallas all-reduces of >= %d rows"
                 " (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to %d B); self-test at %d"
                 " rows passed: rel %s",
-                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
+                rh_mode,
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, plan,
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES,
                 rh_rows, [round(r["rel"], 5) for r in seen],
             )
-            ext = _rh_max_rows(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE)
-            if envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "bf16":
+            ext = _rh_max_rows(rh_mode)
+            if rh_mode == "bf16":
                 ext = min(ext, _rh_bf16_cap()) // 8 * 8
             else:
                 ext = ext // 64 * 64
             if ext > 0 and not rh_extended(ext, hidden, n, rh_rows, ext,
-                                           envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
+                                           rh_mode):
                 logger.warning(
                     "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
-                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to %d"
+                    " mode i8/i8rs/e4m3 on multiples of 64 (of 32 from %d) or bf16 up to %d"
                     " rows, VMEM <= %d B)",
                     envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_Q_GROUP_MIN_ROWS,
                     _rh_bf16_cap(), RH_EXT_VMEM_BYTES)
             elif ext > 0:
                 seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
-                ext_bound = 0.03 if quantized else 0.01
+                ext_bound = rh_selftest_bound(rh_mode)
                 if (len({r["digest"] for r in seen}) != 1
                         or max(r["rel"] for r in seen) >= ext_bound):
                     raise RuntimeError(f"tp_all_reduce_rh: extended self-test failed: {seen}")
                 logger.warning(
                     "tp_all_reduce_rh: mode %s on buckets up to %d rows (TPU_TP_PALLAS_ALL_REDUCE_"
                     "RH_MAX_ROWS, above the byte cap too), ahead of qar; self-test"
-                    " at %d rows passed: rel %s", envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, ext,
+                    " at %d rows passed: rel %s", rh_mode, ext,
                     ext, [round(r["rel"], 5) for r in seen])
                 # The top 32-row-group bucket the dispatcher admits (e.g. 480).
-                q32 = (envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS - 32) // 64 * 64 + 32
+                q32 = (_rh_max_rows(rh_mode) - 32) // 64 * 64 + 32
                 if quantized and q32 >= RH_Q_GROUP_MIN_ROWS and rh_extended(
-                        q32, hidden, n, rh_rows,
-                        envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS,
-                        envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
+                        q32, hidden, n, rh_rows, _rh_max_rows(rh_mode),
+                        rh_mode):
                     seen = _gather(_qar_selftest(op, rank, n, hidden, device, q32))
                     if (len({r["digest"] for r in seen}) != 1
                             or max(r["rel"] for r in seen) >= ext_bound):
@@ -1224,8 +1248,9 @@ def _arm_moe_pair_rs(
 
 
 def draft_rh_mode(rh_mode: str) -> str:
-    """The RH kernel mode of the draft op: bf16 in place of the int8 modes."""
-    return "bf16" if rh_mode in rh_ar.Q_MODES else rh_mode
+    """The RH kernel mode of the draft op: bf16 in place of the payload modes
+    (int8 and the e4m3 wire)."""
+    return "bf16" if rh_mode in rh_ar.PAYLOAD_MODES else rh_mode
 
 
 def draft_op_args(op_args: tuple) -> tuple:
@@ -1236,22 +1261,22 @@ def draft_op_args(op_args: tuple) -> tuple:
 
 
 def target_ar_quantized(op_args: tuple, rh_mode: str) -> bool:
-    """Whether the target op takes an int8 payload at some size: qdq, qar, or
-    an int8 RH mode with the RH kernel armed."""
+    """Whether the target op takes a quantized payload at some size: qdq, qar,
+    or an int8 / e4m3 RH mode with the RH kernel armed."""
     _mesh, _bytes, _direct, qdq_min_rows, qar_min_rows, _hier, rh_tab = op_args
     return bool(qdq_min_rows or qar_min_rows
-                or (rh_tab is not None and rh_mode in rh_ar.Q_MODES))
+                or (rh_tab is not None and rh_mode in rh_ar.PAYLOAD_MODES))
 
 
 def _make_draft_op(op, op_args: tuple, rank, mesh_index: int, n: int, hidden: int, device):
     """The draft model's all-reduce (`draft_scope`). InferenceX serves the
     draft at the precision it ships in, so it never takes the int8 payload
     modes the target may use (TPU_TP_QAR_MIN_TOKENS, TPU_TP_AR_QDQ_ROWS,
-    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8/i8rs): the same op with those off and
-    the RH kernel in bf16. With TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8/i8rs, TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE):
+    the same op with those off and the RH kernel in bf16. With TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE
     its kernel calls also state their duration (`_body` ``estimate``). The
     target op is unchanged."""
-    rh_mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    rh_mode = target_rh_mode()
     estimate = envs.TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE
     if not (estimate or target_ar_quantized(op_args, rh_mode)):
         logger.info("draft AR: %s (the target all-reduce has no int8 payload mode;"
@@ -1491,7 +1516,7 @@ def draft_reduce_body(armed: _Armed):
     modes, the RH kernel in `draft_rh_mode`, cost estimates as the draft op
     states them. The target op's body when the target has no int8 mode."""
     return _op_body(*draft_op_args(armed.op_args),
-                    rh_mode=draft_rh_mode(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE),
+                    rh_mode=draft_rh_mode(target_rh_mode()),
                     estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE)
 
 
@@ -1502,7 +1527,7 @@ def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
     an epilogue (models/minimax_m3/ar_norm.py). The int8 modes take only
     `rh_ar.q_supported` rows; other rows run mode bf16 (`rh_ar.all_reduce`)."""
     mesh, max_bytes, direct, qdq_min_rows, qar_min_rows, hier_tab, rh_tab = armed.op_args
-    mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    mode = target_rh_mode()
     if rh_tab is None or 0 < qdq_min_rows <= rows:
         return None
     n = int(mesh.size)
