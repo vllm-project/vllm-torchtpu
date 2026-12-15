@@ -649,15 +649,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": env_optional_bool(
         "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL"
     ),
-    # Debug escape hatch; 0 opts out. On the compact-mamba layout
-    # (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0) with prefix caching off, the
-    # scheduler stops charging GDN and KDA layers one block per group per
-    # request from the attention pool: the runner keeps their state in its own
-    # slot arrays and never reads those blocks. Applies only where that holds
-    # (GDN and KDA layers, no speculative decoding, no KV connector);
-    # everything else keeps vLLM's stock accounting either way. Read by the
-    # model runner; TpuPlatform.additional_env_vars carries it to Ray workers.
-    # See core/runner_slot_mamba.py.
+    # Debug escape hatch; 0 restores stock vLLM block accounting. On the
+    # compact-mamba layout (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0) with prefix
+    # caching, speculative decoding, and KV connectors off, the scheduler skips
+    # allocating blocks for runner-owned recurrent/mamba layers (see
+    # _RUNNER_SLOT_MAMBA_TYPES in core/runner_slot_mamba.py); the runner stores
+    # their state in its own max_num_reqs + 1 slot arrays. TpuPlatform carries
+    # this flag to Ray workers via additional_env_vars.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS": env_bool(
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", default=True
     ),
@@ -1069,12 +1067,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_STREAMIDX_SMALL_BUCKET_TOKENS", 64
     ),
     # Indexer K-cache writer and layout mode for GLM-5.2 / DSv4 StreamIndex:
-    #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE layout
-    #     (falls back to "has" when block_size < 128 or when Raiden GLM admission
-    #     is active with the default mode; an explicit "sal" with Raiden GLM
-    #     admission raises ValueError).
-    #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout.
-    #   "xla": XLA .at[].set scatter in HEAD_ALONG_SUBLANE layout.
+    #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE
+    #     layout (132 B/token at head_dim=128). Falls back to "has"
+    #     (HEAD_ALONG_SUBLANE, 256 B/token) when block_size is not a positive
+    #     multiple of 128, when prefill_context_parallel_size > 1, or when
+    #     Raiden GLM admission is active with the default mode; an explicit "sal"
+    #     with prefill_context_parallel_size > 1 or Raiden GLM admission raises
+    #     ValueError.
+    #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout
+    #     (256 B/token at head_dim=128).
+    #   "xla": XLA .at[].set scatter in HEAD_ALONG_SUBLANE layout (256 B/token
+    #     at head_dim=128).
     "VLLM_TPU_INDEXER_KV_CACHE_MODE": lambda: (
         env_with_choices(
             "VLLM_TPU_INDEXER_KV_CACHE_MODE",

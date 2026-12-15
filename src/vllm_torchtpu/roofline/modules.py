@@ -87,6 +87,7 @@ class Dtypes:
     act: Literal["a4", "a8", "a16"] = "a8"
     w_dense_source: Literal["quantization_config", "flag", "default"] = "default"
     w_expert_source: Literal["quantization_config", "flag", "default"] = "default"
+    w_aux_source: Literal["quantization_config", "flag", "default"] = "default"
     kv_source: Literal[
         "quantization_config", "tpu_serving_bound", "flag", "default"
     ] = "default"
@@ -495,7 +496,7 @@ class ModuleCost:
         )
 
 
-def experts_touched(num_experts: int, top_k: int, rows: int) -> float:
+def experts_touched(num_experts: int, top_k: int, rows: float) -> float:
     """Expected distinct routed experts touched under uniform routing."""
     return bernoulli_expected_experts(num_experts, top_k, rows)
 
@@ -570,7 +571,7 @@ def _route_matmul_flops(
 
 
 def _subchannel_scale_vector_flops(
-    rows: int,
+    rows: float,
     weight_elems: float,
     weight_bytes: float,
     weight_block_size: tuple[int, int] = (1, 1),
@@ -643,7 +644,7 @@ def _make_coll(
 
 
 def _embed_collectives(
-    rows: int, hidden: int, parallel: Parallel
+    rows: float, hidden: int, parallel: Parallel
 ) -> tuple[Collective, ...]:
     """Return TP collectives for embedding lookup (RS under SP, 1-phase AG else)."""
     if parallel.tp <= 1 or hidden <= 0:
@@ -667,9 +668,9 @@ def _repeat_colls(
 class _StepContext:
     """Internal evaluation context for one forward step."""
 
-    rows: int
+    rows: float
     decode_rows: int
-    eff_prefill: int
+    eff_prefill: int | float
     cached_prefix: int
     pp_scale: float
     context: int
@@ -684,6 +685,7 @@ class _StepContext:
     activation_model: ExpertActivationModel = field(
         default_factory=ExpertActivationModel
     )
+    unpadded_linear: bool = False
     chip: ChipSpec = field(default_factory=lambda: CHIPS["tpu7x"])
 
 
@@ -697,7 +699,7 @@ class _AttnCollSpec:
     num_q_heads: int
     head_dim: int
     is_full_attention: bool = True
-    extra_rows: int = 0
+    extra_rows: int | float = 0
     block_parallel: int = 1
     kv_bytes_per_tok: float = 0.0
     act_bytes: float = ACTIVATION_BYTES_BF16
@@ -710,13 +712,13 @@ class _AttnCollSpec:
 class _MoeLayerSpec:
     """Layer dimensions for MoE/MLP collective derivation."""
 
-    rows: int
+    rows: float
     hidden: int
     num_experts: int
     top_k: int
     block_parallel: int = 1
     decode_rows: int = 0
-    eff_prefill: int = 0
+    eff_prefill: int | float = 0
     dispatch_bytes: float = ACTIVATION_BYTES_BF16
     shared_inter: int = 0
     has_tp_latent_proj: bool = False
@@ -852,7 +854,7 @@ def _moe_ep_global_rows(
     spec: _MoeLayerSpec,
     parallel: Parallel,
     ep_ranks: int,
-) -> int:
+) -> float:
     """Return EP-group global token rows using exact pcp_per_ep and dp_per_ep."""
     pcp_per_ep, dp_per_ep = _ep_local_dims(parallel, ep_ranks)
     if parallel.moe != "ep" or parallel.ep <= 1:
@@ -1404,7 +1406,7 @@ def _compute_gqa_cost(
     )
 
 
-def _capped_causal_pairs(cached_prefix: int, prefill_global: int, cap: int) -> float:
+def _capped_causal_pairs(cached_prefix: int, prefill_global: float, cap: int) -> float:
     """Closed-form causal query-key pairs over [C + 1, C + P_g] capped by window."""
     if prefill_global <= 0:
         return 0.0
@@ -2314,8 +2316,8 @@ class _RoutedEnvelopeSpec:
 
     ep_shards: int
     decode_tokens: int
-    prefill_tokens: int
-    routed_rows: int
+    prefill_tokens: int | float
+    routed_rows: int | float
     routed_unit: float
     non_routed_weight_bytes: float
     routed_base_flops: float
@@ -2434,8 +2436,76 @@ class _RoutedMoeLayout:
     per_rank_moe_inter: float
     routed_act_elems: float
     routed_act_elems_min: float
-    routed_rows: int
-    sh_rows: int
+    routed_rows: int | float
+    sh_rows: int | float
+
+
+def _routed_moe_min_elems(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    n_m_eff: float,
+    *,
+    has_rows: bool,
+) -> tuple[float, float, float]:
+    """Compute (min_active_experts, routed_unit, routed_elems_min) for routed MoE."""
+    tp = parallel.tp
+    ep_ranks = (parallel.ep if parallel.ep > 1 else tp) if parallel.moe == "ep" else 1
+    if parallel.moe == "ep":
+        min_active_experts = (
+            float(math.ceil(min(geometry.num_experts, geometry.top_k) / ep_ranks))
+            if has_rows
+            else 0.0
+        )
+        tp_sub = max(1, tp // max(1, ep_ranks)) if ep_ranks < tp else 1
+        width_exact = float(geometry.moe_inter) / float(tp_sub)
+    else:
+        min_active_experts = (
+            float(min(geometry.num_experts, geometry.top_k)) if has_rows else 0.0
+        )
+        width_exact = float(geometry.moe_inter) / float(max(1, tp))
+    expert_hidden = (
+        geometry.routed_expert_hidden
+        if geometry.routed_expert_hidden > 0
+        else geometry.hidden
+    )
+    routed_unit = (
+        float(n_m_eff * geometry.ffn_num_matrices * expert_hidden) * width_exact
+    )
+    return min_active_experts, routed_unit, min_active_experts * routed_unit
+
+
+def routed_moe_min_unpack_vector_flops(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    dtypes: Dtypes,
+    *,
+    chip: ChipSpec | None = None,
+    active_rows: int = 1,
+) -> float:
+    """Return strict routed-MoE weight-unpack vector FLOPs from one shared formula."""
+    if dtypes.w_expert >= FP8_BYTES or geometry.num_experts <= 0 or active_rows <= 0:
+        return 0.0
+    num_moe_layers = layer_ffn_kinds(geometry).count("moe")
+    if num_moe_layers <= 0:
+        return 0.0
+    pp_s = (
+        float(math.ceil(geometry.num_layers / max(1, parallel.pp)))
+        / float(geometry.num_layers)
+        if geometry.num_layers > 0 and parallel.pp > 1
+        else 1.0
+    )
+    n_m_eff = float(num_moe_layers) * pp_s
+    _, _, routed_elems_min = _routed_moe_min_elems(
+        geometry, parallel, n_m_eff, has_rows=active_rows > 0
+    )
+    unpack_vector = _sub_byte_unpack_vector_flops(
+        routed_elems_min,
+        dtypes.w_expert,
+        chip=chip,
+        weight_dtype=dtypes.w_expert_dtype,
+        act=dtypes.act,
+    )
+    return _strict_sub_byte_unpack_vector_flops(unpack_vector)
 
 
 def _routed_moe_layout(
@@ -2460,21 +2530,11 @@ def _routed_moe_layout(
         active_experts = ep_busiest_experts(
             geometry.num_experts, geometry.top_k, global_rows, ep_ranks
         )
-        min_active_experts = (
-            float(math.ceil(min(geometry.num_experts, geometry.top_k) / ep_ranks))
-            if global_rows > 0
-            else 0.0
-        )
         tp_sub = max(1, tp // max(1, ep_ranks)) if ep_ranks < tp else 1
         width_exact = float(geometry.moe_inter) / float(tp_sub)
     else:
         active_experts = experts_touched(
             geometry.num_experts, geometry.top_k, eval_context.rows
-        )
-        min_active_experts = (
-            float(min(geometry.num_experts, geometry.top_k))
-            if eval_context.rows > 0
-            else 0.0
         )
         width_exact = float(geometry.moe_inter) / float(max(1, tp))
     width = math.ceil(width_exact)
@@ -2484,9 +2544,11 @@ def _routed_moe_layout(
         else geometry.hidden
     )
     ffn_mats = geometry.ffn_num_matrices
-    routed_unit = float(n_m_eff * ffn_mats * expert_hidden) * width_exact
+    has_rows = (global_rows > 0) if parallel.moe == "ep" else (eval_context.rows > 0)
+    min_active_experts, routed_unit, routed_elems_min = _routed_moe_min_elems(
+        geometry, parallel, n_m_eff, has_rows=has_rows
+    )
     routed_elems = active_experts * routed_unit
-    routed_elems_min = min_active_experts * routed_unit
     shared_tp_width = (
         max(1, geometry.shared_inter // tp) if geometry.shared_inter > 0 else 0
     )
@@ -2543,10 +2605,14 @@ def _routed_moe_layout(
         * (geometry.moe_inter / eff_moe_div)
     )
     routed_rows = global_rows if is_ep else eval_context.rows
-    sh_rows = (
-        math.ceil(eval_context.rows / tp)
-        if parallel.residual == "sp"
-        else eval_context.rows
+    sh_rows: int | float = (
+        float(eval_context.rows) / float(tp)
+        if (eval_context.unpadded_linear and parallel.residual == "sp")
+        else (
+            math.ceil(eval_context.rows / tp)
+            if parallel.residual == "sp"
+            else eval_context.rows
+        )
     )
     return _RoutedMoeLayout(
         tp=tp,
@@ -3116,7 +3182,7 @@ def _compute_lm_head_cost(
     sampled_rows = (
         eval_context.decode_rows
         if eval_context.decode_rows > 0
-        else max(1, eval_context.batch)
+        else (0 if eval_context.rows == 0 else max(1, eval_context.batch))
     )
     # Last pipeline stage holds lm_head whole (sharded only across TP).
     lm_elems = float(geometry.vocab * geometry.hidden // tp)
@@ -3163,6 +3229,7 @@ class PassCostOptions(TypedDict, total=False):
     mxu_lhs_rows_fp8: int | None
     fp8_to_bf16_ratio: float | None
     activation_model: ExpertActivationModel
+    unpadded_linear: bool
     chip: ChipSpec | None
 
 
@@ -3191,6 +3258,7 @@ def pass_costs(
     )
     fp8_to_bf16_ratio = default_fp8_ratio if raw_fp8_ratio is None else raw_fp8_ratio
     activation_model = options.get("activation_model", _DEFAULT_ACTIVATION_MODEL)
+    unpadded_linear = options.get("unpadded_linear", False)
     eff_ranks = (
         parallel.ranks_per_chip
         if parallel.ranks_per_chip is not None
@@ -3210,15 +3278,13 @@ def pass_costs(
         else 1.0
     )
     decode_rows = shape.batch * shape.rows_per_seq
+    raw_uncached = (
+        shape.prefill_tokens
+        * max(0.0, 1.0 - shape.prefix_hit_rate)
+        / max(1, eff_parallel.pcp)
+    )
     eff_prefill = (
-        max(
-            1,
-            math.ceil(
-                shape.prefill_tokens
-                * max(0.0, 1.0 - shape.prefix_hit_rate)
-                / max(1, eff_parallel.pcp)
-            ),
-        )
+        (raw_uncached if unpadded_linear else max(1, math.ceil(raw_uncached)))
         if shape.prefill_tokens > 0
         else 0
     )
@@ -3245,6 +3311,7 @@ def pass_costs(
         mxu_lhs_rows_fp8=mxu_lhs_rows_fp8,
         fp8_to_bf16_ratio=fp8_to_bf16_ratio,
         activation_model=activation_model,
+        unpadded_linear=unpadded_linear,
         chip=eff_chip,
     )
 
