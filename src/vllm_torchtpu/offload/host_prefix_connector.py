@@ -82,6 +82,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import VllmConfig
+from vllm.utils.math_utils import cdiv
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     DEFAULT_CPU_CAPACITY_BYTES,
@@ -161,6 +162,24 @@ class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         with _accept_uniform_full_attention():
             super().__init__(*args, **kwargs)
+        if self._lazy_mode:
+            self._target_free = lazy_window_blocks(self.vllm_config, self.kv_cache_config)
+
+    def _prepare_lazy_store_specs(self):
+        """Store the cacheable blocks among the next `_target_free` to be evicted.
+
+        Upstream walks `_target_free` free-queue nodes per step on from a
+        cursor, and sizes that window from the prefix-cacheable groups only.
+        Every KV cache group draws from the one device block pool, so the
+        allocator evicts every group's blocks, and a step that admits a host
+        hit allocates the whole prefix at once: on DeepSeek-V4.1 (one cacheable
+        group of eight) most cacheable blocks left HBM unstored (Probe BC P at
+        800 users: host hits 0.6% of queried tokens). Walking from the head
+        each step covers exactly the blocks next in line for eviction, so the
+        tier stays exclusive.
+        """
+        self._cursor = None
+        return super()._prepare_lazy_store_specs()
 
     def _process_store_completion(self, gpu_block_ids, cpu_block_ids, block_meta=None):
         """Register finished stores as hittable at once.
@@ -176,6 +195,23 @@ class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
         unwritten = self.cpu_block_pool.__dict__.get("_tpu_unwritten_block_ids")
         if unwritten:
             unwritten.difference_update(cpu_block_ids)
+
+
+def lazy_window_blocks(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> int:
+    """Device blocks one scheduler step can evict: those of one max-length request.
+
+    A step allocates at most one prefill chunk plus the host-hit prefixes it
+    admits, each at most `max_model_len` tokens; summed over every device
+    group, as vLLM's max-concurrency figure counts a request's blocks.
+    """
+    return sum(
+        cdiv(
+            g.kv_cache_spec.max_memory_usage_bytes(vllm_config),
+            g.kv_cache_spec.page_size_bytes,
+        )
+        for g in kv_cache_config.kv_cache_groups
+        if not g.host_resident
+    )
 
 
 def num_host_blocks(kv_cache_config: KVCacheConfig, cpu_capacity_bytes: int) -> int:

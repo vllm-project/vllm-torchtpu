@@ -122,7 +122,7 @@ def _kv_cache_config(num_blocks: int = NUM_GPU_BLOCKS) -> KVCacheConfig:
     )
 
 
-def _vllm_config(cpu_bytes: int) -> VllmConfig:
+def _vllm_config(cpu_bytes: int, lazy: bool = False) -> VllmConfig:
     config = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=8,
@@ -148,7 +148,7 @@ def _vllm_config(cpu_bytes: int) -> VllmConfig:
             kv_connector="TPUHostPrefixConnector",
             kv_connector_module_path="vllm_torchtpu.offload.host_prefix_connector",
             kv_role="kv_both",
-            kv_connector_extra_config={"cpu_bytes_to_use": cpu_bytes},
+            kv_connector_extra_config={"cpu_bytes_to_use": cpu_bytes, "lazy_offload": lazy},
         ),
     )
     config.cache_config.num_gpu_blocks = NUM_GPU_BLOCKS
@@ -158,12 +158,12 @@ def _vllm_config(cpu_bytes: int) -> VllmConfig:
 class _Harness:
     """A real scheduler and a worker that moves block content values."""
 
-    def __init__(self):
+    def __init__(self, lazy: bool = False):
         # The engine core hands the scheduler the worker configuration with
         # every `UniformTypeKVCacheSpecs` replaced by one of its leaves.
         kv_cache_config = generate_scheduler_kv_cache_config([_kv_cache_config()])
         cpu_bytes = HOST_BLOCKS * PAGE_BYTES
-        config = _vllm_config(cpu_bytes)
+        config = _vllm_config(cpu_bytes, lazy)
         register_all_kvcache_specs(config)
         # The engine core of a served instance runs with these patches; one of
         # them wraps vLLM's coordinator factory, which the host pool also uses.
@@ -332,6 +332,28 @@ def test_host_hit_restores_every_covered_block(harness):
             checked += 1
     # 12 main-KV blocks plus the window tail (2 blocks) of each SWA group.
     assert checked >= 12 + 2 + 2
+    harness.run_until_finished(req_b)
+
+
+def test_lazy_tier_keeps_a_prefix_the_device_evicted():
+    # Lazy (exclusive) mode stores a block only when it is next in line for
+    # eviction. Every group draws from the one device pool, so the store
+    # window must cover all groups' evictions, not only the cacheable ones.
+    harness = _Harness(lazy=True)
+    prompt_a = list(range(1000, 1200))
+    harness.run_until_finished(harness.request("a", prompt_a))
+    for i in range(6):  # 6 x 200 distinct tokens: well past the device pool
+        harness.run_until_finished(
+            harness.request(f"churn{i}", list(range(10_000 * (i + 1), 10_000 * (i + 1) + 200)))
+        )
+    assert not harness.loads
+    req_b = harness.request("b", prompt_a + list(range(5000, 5050)))
+    for _ in range(6):  # the load lands before B computes anything itself
+        harness.step()
+        if req_b.num_computed_tokens >= 192:
+            break
+    assert harness.loads, "the evicted prefix was not in the host tier"
+    assert req_b.num_computed_tokens >= 192  # A's replay boundary, as above
     harness.run_until_finished(req_b)
 
 
