@@ -3,10 +3,9 @@
 The production list of serving configurations that Qwen3.5 changes are
 validated against, for Qwen3.5-397B-A17B-FP8 served prefill/decode
 disaggregated. The tests in `tests/models/qwen3_5` check every entry against
-this tree (its `envs.py`, settings, `additional_config` readers, Raiden pool
-manifest and config hook); nothing in the tree renders an entry into
-commands, so a run is launched by hand or by a deployment
-([Launching an entry](#launching-an-entry)):
+this tree (its `envs.py`, settings, Raiden pool manifest and config hook);
+nothing in the tree renders an entry into commands, so a run is launched by
+hand or by a deployment ([Launching an entry](#launching-an-entry)):
 
 - `gate-*.yaml`: the 1P1D accuracy gates, one per decode layout. Each runs
   its `arms` back to back and reports the `suite`.
