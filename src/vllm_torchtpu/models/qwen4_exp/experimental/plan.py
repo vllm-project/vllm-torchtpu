@@ -320,7 +320,10 @@ SHARED_FEATURES: dict[str, str] = {}
 
 # Shared features every Qwen4Exp profile turns on, with their values; same
 # rule as `SHARED_FEATURES`.
-ALWAYS_SHARED_FEATURES: dict[str, Any] = {}
+ALWAYS_SHARED_FEATURES: dict[str, Any] = {
+    # Speculative seed-copy sources in one program (#2607).
+    "spec_seed_rows_compiled": True,
+}
 
 
 def shared_features(vllm_config: Any) -> dict[str, Any]:
