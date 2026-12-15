@@ -1649,7 +1649,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pallas TP all-reduces (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES) of at most
     # this many rows run the two-level kernel on a tpu7x 2x2x1 TP8 group
     # (kernels/collectives/tp_all_reduce_hier.py), which sends each chip's
-    # data over ICI once instead of once per core. 0 (default) = off.
+    # data over ICI once instead of once per core; also rows in the RH
+    # kernel's range (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS) when within the
+    # byte cap. 0 (default) = off.
     "TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", 0
     ),
@@ -1676,7 +1678,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # range is [this, the 4 MiB kernel cap] of [rows, 6144]-like shapes (rows
     # a multiple of 8, hidden a multiple of 1024), independent of
     # TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES (which needs > 0 to arm); qar
-    # (TPU_TP_QAR_MIN_TOKENS) still comes first. 0 (default) = off.
+    # (TPU_TP_QAR_MIN_TOKENS) still comes first, and so does the two-level
+    # kernel on the rows it takes (TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS within
+    # that byte cap). 0 (default) = off.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", 0
     ),

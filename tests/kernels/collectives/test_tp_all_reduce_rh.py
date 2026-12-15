@@ -728,8 +728,9 @@ def test_no_races(monkeypatch, kind, rows):
         (96, 589824, 64, "rh"),  # rh range does not depend on the byte cap
         (256, 589824, 64, "rh"),
         (32, 589824, 64, "hier"),  # below the rh minimum
-        (64, 589824, 64, "rh"),
-        (64, 4194304, 64, "rh"),  # rh before hier
+        (64, 589824, 64, "rh"),  # above the hier kernel's byte cap
+        (64, 4194304, 64, "hier"),  # hier before rh in both ranges
+        (72, 4194304, 64, "rh"),  # above HIER_ROWS
         (312, 589824, 64, "rh"),
         (320, 589824, 64, "qar"),  # qar first
         (100, 589824, 64, "psum"),  # rows not a multiple of 8

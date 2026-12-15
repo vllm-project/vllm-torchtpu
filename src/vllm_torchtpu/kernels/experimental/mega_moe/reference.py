@@ -91,7 +91,8 @@ def all_reduce(x, rank, n, direct_rows=8, rh=None, hier=None):
     """The served TP all-reduce: tp_all_reduce_rh when ``rh = (tab, mode, parts, min_rows)`` covers the rows
     (pallas_all_reduce.rh_applies without the byte-cap extension), else the two-level kernel when
     ``hier = (tab, mode, min_rows, max_rows)`` covers them (TPU_TP_PALLAS_ALL_REDUCE_HIER_{ROWS,MIN_ROWS,MODE};
-    c16 S10: 32..64 rows, full), else the flat kernel."""
+    c16 S10: 32..64 rows, full), else the flat kernel. pallas_all_reduce routes the two-level kernel first where both
+    ranges hold within its byte cap, which this reference does not model: pass ranges that do not overlap."""
     rows, hidden = x.shape
     if rh is not None:
         tab, mode, parts, min_rows = rh
