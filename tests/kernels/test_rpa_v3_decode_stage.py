@@ -97,3 +97,53 @@ def test_decode_stage_matches_reference(sliding_window, page_size, d_block_pages
     np.testing.assert_array_equal(
         np.asarray(new_cache, np.float32), np.asarray(ref_cache, np.float32)
     )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("sliding_window", [None, 512])
+def test_decode_stage_keeps_a_non_finite_kv_in_its_row(sliding_window):
+    """A NaN in one row's KV must not reach rows whose blocks reuse its buffer."""
+    _require_tpu()
+    # A long row first, then shorter rows: the KV buffer ring hands row 0's
+    # buffer to later rows whose blocks end well before row 0's poisoned token.
+    kv_lens = [1500, 63, 300, 64, 65, 1023, 513, 700, 1, 200, 100, 50]
+    rng = np.random.default_rng(1)
+    dtype = jnp.bfloat16
+    num_q_heads, num_kv_heads, head_dim, page_size = 8, 2, 128, 64
+    num_seqs = len(kv_lens)
+    pages_per_seq = -(-max(kv_lens) // page_size)
+    total_pages = num_seqs * pages_per_seq
+    cache_shape = K.get_kv_cache_shape(
+        total_pages, page_size, num_kv_heads, head_dim, dtype
+    )
+    cache = rng.standard_normal(cache_shape).astype(np.float32)
+    page_indices = rng.permutation(total_pages).astype(np.int32)
+    # Row 0's second-to-last token: in its window and its KV fetch.
+    row, pos = 0, kv_lens[0] - 2
+    poisoned = cache.copy()
+    poisoned[page_indices[row * pages_per_seq + pos // page_size], pos % page_size] = (
+        np.nan
+    )
+
+    def run(c):
+        out, _ = K.ragged_paged_attention(
+            jnp.asarray(rng_q, dtype),
+            jnp.asarray(rng_k, dtype),
+            jnp.asarray(rng_v, dtype),
+            jnp.asarray(c, dtype),
+            jnp.asarray(kv_lens, jnp.int32),
+            jnp.asarray(page_indices),
+            jnp.arange(num_seqs + 1, dtype=jnp.int32),
+            jnp.asarray([num_seqs] * 3, jnp.int32),
+            sm_scale=head_dim**-0.5,
+            sliding_window=sliding_window,
+        )
+        return np.asarray(out, np.float32)
+
+    rng_q = rng.standard_normal((num_seqs, num_q_heads, head_dim))
+    rng_k = rng.standard_normal((num_seqs, num_kv_heads, head_dim))
+    rng_v = rng.standard_normal((num_seqs, num_kv_heads, head_dim))
+    clean, dirty = run(cache), run(poisoned)
+    others = [r for r in range(num_seqs) if r != row]
+    np.testing.assert_array_equal(dirty[others], clean[others])
+    assert np.isnan(dirty[row]).any()
