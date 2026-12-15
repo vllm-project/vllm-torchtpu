@@ -466,3 +466,41 @@ def test_registry_resolves_canonical_suite_and_verifies_sha(tmp_path):
     )
     with pytest.raises(ValueError, match="sha256 mismatch"):
         resolve_dataset("demo_v1", registry_path=bad_reg, cache_dir=tmp_path / "c2")
+
+
+def test_run_store_roundtrip_and_cli_list(tmp_path, capsys):
+    from tools.rl.parity import cli
+    from tools.rl.parity.core.store import RunStore
+
+    ds = _dataset(tmp_path)
+    ds_path = tmp_path / "ds.jsonl"
+    store = RunStore(tmp_path / "store")
+    sha = store.register_dataset(ds_path)
+    assert sha == ds.sha256
+    assert store.get_dataset(sha).exists()
+
+    ref_src = tmp_path / "ref_src"
+    ref_src.mkdir()
+    _scores(
+        ds, "teacher_forced", np.zeros(int(ds.offsets[-1])), backend="torchtitan"
+    ).save(ref_src / "trainer_teacher_forced.npz")
+    ref_dir = store.put_reference(sha, "torchtitan_bf16", ref_src)
+    assert (ref_dir / "trainer_teacher_forced.npz").exists()
+
+    run_src = tmp_path / "run_src"
+    run_src.mkdir()
+    _scores(ds, "prefill", np.zeros(int(ds.offsets[-1])), backend="vllm_torchtpu").save(
+        run_src / "sampler_prefill.npz"
+    )
+    run_dir = store.put_run(sha, "bf16_v1", run_src)
+    store.link_reference(run_dir, store.get_reference(sha, "torchtitan_bf16"))
+    assert (run_dir / "trainer_teacher_forced.npz").exists()
+
+    assert len(store.list_references(sha)) == 1
+    assert [r["run_id"] for r in store.list_runs(sha)] == ["bf16_v1"]
+
+    rc = cli.main(["list", "--store", str(tmp_path / "store")])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "aime_hmmt_3turn_v1" in out
+    assert "bf16_v1" in out
