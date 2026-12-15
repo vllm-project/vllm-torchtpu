@@ -47,6 +47,7 @@ import contextlib
 import copy
 import dataclasses
 import fcntl
+import functools
 import gc
 import hashlib
 import inspect
@@ -62,6 +63,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.fx as fx
+import torch.utils._pytree as pytree
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -102,6 +104,7 @@ _KERNEL_LOCAL_MLIR_CACHE: dict[tuple[str, str], str] = {}
 _KERNEL_CACHE_LOCK = threading.Lock()
 _TOPOLOGY_CACHE: dict[tuple[str, tuple[int, ...]], Any] = {}
 _TOPOLOGY_LOCK = threading.Lock()
+_TRACE_LOCK = threading.RLock()
 _TPU_INFO_SHIM_SPEC: tuple[str, int] | None = None
 
 
@@ -1137,6 +1140,532 @@ def stitch_mlir_modules(
 
 
 # ---------------------------------------------------------------------------
+# Segmenting FX -> MLIR tracer (hooks tpu_torch_pallas & JaxCallable)
+# ---------------------------------------------------------------------------
+
+
+def _single_device_auto_abstract_mesh() -> Any:
+    import jax.sharding as js
+
+    device_kind, num_cores = target_tpu_device_spec()
+    return js.AbstractMesh(
+        (1,),
+        ("_tpu",),
+        axis_types=(js.AxisType.Auto,),
+        abstract_device=js.AbstractDevice(device_kind, num_cores, "tpu"),
+    )
+
+
+def _is_inplace_fx_node(node: fx.Node) -> bool:
+    if node.op == "call_method" and isinstance(node.target, str):
+        return node.target.endswith("_") and not node.target.endswith("__")
+    if node.op == "call_function":
+        target = node.target
+        schema = getattr(target, "_schema", None)
+        if schema is not None:
+            return any(
+                arg.alias_info is not None and arg.alias_info.is_write
+                for arg in schema.arguments
+            )
+        name = getattr(target, "__name__", "")
+        return isinstance(name, str) and name.endswith("_") and not name.endswith("__")
+    return False
+
+
+def _is_view_like_fx_node(node: fx.Node) -> bool:
+    name = str(getattr(node.target, "__name__", node.target))
+    for tok in (
+        "view",
+        "reshape",
+        "clone",
+        "contiguous",
+        "alias",
+        "detach",
+        "permute",
+        "transpose",
+        "squeeze",
+        "unsqueeze",
+        "expand",
+        "slice",
+        "select",
+        "as_strided",
+        "t",
+    ):
+        if tok in name:
+            return True
+    return False
+
+
+@dataclasses.dataclass
+class _TracedStitchedGraph:
+    mlir_text: str | None
+    reconstruct_fx_outputs_fn: Any
+    updates_default_generator_state: bool
+    is_noop: bool
+    dynamic_outputs: list[bool]
+    unique_output_indices: list[int]
+    device_assignment: list[int]
+    num_main_args: int
+    donated_main_args: list[int]
+    num_segments: int
+    num_jax_op_calls: int
+
+
+def _trace_and_stitch_fx_to_mlir(
+    graph_module: fx.GraphModule,
+    placeholder_args: Sequence[Any],
+    *,
+    dynamic_outputs: Sequence[bool] | None = None,
+    donated_inputs: Sequence[int] | None = None,
+    module_name: str | None = None,
+) -> _TracedStitchedGraph:
+    """Trace a post-autograd FX graph over TorchTPU placeholders and stitch MLIR."""
+    import jax.sharding as js
+    from torch_tpu._internal import execution_mode
+    from torch_tpu._internal.compile import tpu_torch_compile
+    from torch_tpu._internal.export import export as torch_tpu_export_impl
+    from torch_tpu._internal.pallas import tpu_torch_pallas
+    from torch_tpu._internal.pallas.pallas import JaxCallable
+
+    # Precompute node indices and last-use indices for live-variable flushing.
+    nodes_list = list(graph_module.graph.nodes)
+    node_idx: dict[fx.Node, int] = {n: i for i, n in enumerate(nodes_list)}
+    last_use: dict[fx.Node, int] = {}
+    for n in nodes_list:
+        last_use[n] = max((node_idx[u] for u in n.users), default=-1)
+
+    # Set up @main arguments (deduplicated base placeholders).
+    main_arg_tensors: list[torch.Tensor] = []
+    # Map base placeholder object id -> (placeholder_tensor, ssa_id, root_main_arg_idx)
+    base_placeholders: dict[int, tuple[torch.Tensor, int, int | None]] = {}
+    # Map tensor id (e.g. unmodified clone) -> (base_ph, ssa_id, root_arg_idx)
+    passthrough_map: dict[int, tuple[torch.Tensor, int, int | None]] = {}
+    # Map tensor id -> set of base placeholder object ids that feed into it
+    tensor_deps: dict[int, set[int]] = {}
+    # Map tensor id -> root @main arg index if tensor is an unmodified view/clone
+    tensor_root_arg: dict[int, int | None] = {}
+
+    next_ssa_id = 0
+
+    def _register_base_placeholder(
+        ph: torch.Tensor,
+        *,
+        ssa_id: int,
+        root_main_arg_idx: int | None,
+        clone_tensor: torch.Tensor | None = None,
+    ) -> None:
+        base_placeholders[id(ph)] = (ph, ssa_id, root_main_arg_idx)
+        passthrough_map[id(ph)] = (ph, ssa_id, root_main_arg_idx)
+        tensor_deps[id(ph)] = {id(ph)}
+        tensor_root_arg[id(ph)] = root_main_arg_idx
+        if clone_tensor is not None:
+            passthrough_map[id(clone_tensor)] = (ph, ssa_id, root_main_arg_idx)
+            tensor_deps[id(clone_tensor)] = {id(ph)}
+            tensor_root_arg[id(clone_tensor)] = root_main_arg_idx
+
+    mapped_args: list[Any] = []
+    for arg in placeholder_args:
+        if isinstance(arg, torch.Tensor):
+            arg_idx = len(main_arg_tensors)
+            ssa_id = next_ssa_id
+            next_ssa_id += 1
+            main_arg_tensors.append(arg)
+            cloned = arg.clone()
+            _register_base_placeholder(
+                arg,
+                ssa_id=ssa_id,
+                root_main_arg_idx=arg_idx,
+                clone_tensor=cloned,
+            )
+            mapped_args.append(cloned)
+        else:
+            mapped_args.append(arg)
+
+    steps: list[_StitchedCallStep] = []
+    donated_main_args: set[int] = set(int(i) for i in (donated_inputs or ()))
+    resolved_device_assignment: list[int] = []
+    seg_counter = 0
+    jax_op_call_count = 0
+
+    # Keep boundary placeholder tensors alive until all build_mlir calls finish.
+    keepalive_tensors: list[torch.Tensor] = list(main_arg_tensors)
+    current_node_ref: list[fx.Node | None] = [None]
+    interpreter_ref: list[Any] = [None]
+
+    def _flush_deferred_tensors(
+        tensors_to_flush: Sequence[torch.Tensor],
+    ) -> list[int]:
+        """Lower deferred TorchTPU tensors to a ``@seg_k`` MLIR call."""
+        nonlocal next_ssa_id, seg_counter
+
+        result_ssa_ids: list[int] = []
+        deferred_list: list[torch.Tensor] = []
+        deferred_positions: list[int] = []
+        seen_deferred_idx: dict[int, int] = {}
+
+        for t in tensors_to_flush:
+            pt = passthrough_map.get(id(t))
+            if pt is not None:
+                result_ssa_ids.append(pt[1])
+                continue
+            tid = id(t)
+            if tid in seen_deferred_idx:
+                result_ssa_ids.append(-1 - seen_deferred_idx[tid])
+                continue
+            pos = len(deferred_list)
+            seen_deferred_idx[tid] = pos
+            deferred_list.append(t)
+            deferred_positions.append(len(result_ssa_ids))
+            result_ssa_ids.append(-1 - pos)
+
+        if not deferred_list:
+            return result_ssa_ids
+
+        # Collect minimal base placeholders referenced by deferred_list.
+        dep_ids: set[int] = set()
+        for t in deferred_list:
+            d = tensor_deps.get(id(t))
+            if d:
+                dep_ids.update(d)
+
+        ordered_bases: list[tuple[torch.Tensor, int]] = [
+            (base_placeholders[bid][0], base_placeholders[bid][1])
+            for bid in dep_ids
+            if bid in base_placeholders
+        ]
+        # Deterministic ordering by SSA ID.
+        ordered_bases.sort(key=lambda pair: pair[1])
+        seg_input_tensors = [ph for ph, _ in ordered_bases]
+        seg_input_ssa_ids = [sid for _, sid in ordered_bases]
+
+        try:
+            ctx_mod = tpu_torch_compile.build_mlir(deferred_list, seg_input_tensors)
+        except Exception as first_err:
+            # Safety fallback: pass all currently active base placeholders in case
+            # an implicit mutation/alias hid a dependency from tensor_deps.
+            all_bases = sorted(
+                ((ph, sid) for ph, sid, _ in base_placeholders.values()),
+                key=lambda pair: pair[1],
+            )
+            seg_input_tensors = [ph for ph, _ in all_bases]
+            seg_input_ssa_ids = [sid for _, sid in all_bases]
+            logger.debug(
+                "[CpuAotCompiler] Retrying build_mlir with full base placeholder "
+                "set (%d args) after minimal set failed: %s",
+                len(seg_input_tensors),
+                first_err,
+            )
+            ctx_mod = tpu_torch_compile.build_mlir(deferred_list, seg_input_tensors)
+
+        seg_mlir = tpu_torch_compile.serialize_mlir_text(
+            ctx_mod, enable_debug_info=False
+        )
+        out_ssa_ids = []
+        for _ in deferred_list:
+            out_ssa_ids.append(next_ssa_id)
+            next_ssa_id += 1
+
+        sym_hint = f"seg_{seg_counter}"
+        seg_counter += 1
+        steps.append(
+            _StitchedCallStep(
+                kind="seg",
+                mlir_text=seg_mlir,
+                dedup_key=None,
+                sym_hint=sym_hint,
+                input_ids=seg_input_ssa_ids,
+                output_ids=out_ssa_ids,
+            )
+        )
+
+        # Resolve negative placeholders in result_ssa_ids.
+        final_ids = [out_ssa_ids[-1 - x] if x < 0 else x for x in result_ssa_ids]
+        return final_ids
+
+    def _flush_live_across_boundary(
+        boundary_inputs: Sequence[torch.Tensor],
+    ) -> list[int]:
+        """Flush ``boundary_inputs`` plus any live contiguous PyTorch intermediates."""
+        interp = interpreter_ref[0]
+        cur_node = current_node_ref[0]
+        live_nodes_and_tensors: list[tuple[fx.Node, torch.Tensor]] = []
+        live_boundary_nodes: list[tuple[fx.Node, torch.Tensor, int]] = []
+        extra_tensors: list[torch.Tensor] = []
+        boundary_id_to_pos = {id(t): idx for idx, t in enumerate(boundary_inputs)}
+
+        if interp is not None and cur_node is not None:
+            cur_i = node_idx.get(cur_node, -1)
+            for node, val in list(interp.env.items()):
+                if node.op == "placeholder":
+                    continue
+                if node_idx.get(node, cur_i) >= cur_i:
+                    continue
+                if last_use.get(node, -1) <= cur_i:
+                    continue
+                if (
+                    isinstance(val, torch.Tensor)
+                    and id(val) not in passthrough_map
+                    and val.is_contiguous()
+                    and not _is_view_like_fx_node(node)
+                ):
+                    b_pos = boundary_id_to_pos.get(id(val))
+                    if b_pos is not None:
+                        live_boundary_nodes.append((node, val, b_pos))
+                    else:
+                        live_nodes_and_tensors.append((node, val))
+                        extra_tensors.append(val)
+
+        all_to_flush = list(boundary_inputs) + extra_tensors
+        all_ssa_ids = _flush_deferred_tensors(all_to_flush)
+        n_inputs = len(boundary_inputs)
+        input_ssa_ids = all_ssa_ids[:n_inputs]
+        live_ssa_ids = all_ssa_ids[n_inputs:]
+
+        # Replace flushed live-across-boundary tensors in interpreter.env with fresh
+        # boundary placeholders so downstream ops reuse their SSA value (zero dupes).
+        to_replace: list[tuple[fx.Node, torch.Tensor, int]] = [
+            (node, orig_t, input_ssa_ids[b_pos])
+            for node, orig_t, b_pos in live_boundary_nodes
+        ]
+        to_replace.extend(
+            (node, orig_t, ssa_id)
+            for (node, orig_t), ssa_id in zip(live_nodes_and_tensors, live_ssa_ids)
+        )
+        for node, orig_t, ssa_id in to_replace:
+            b_ph = tpu_torch_compile.placeholder_like(orig_t, False)
+            b_clone = b_ph.clone()
+            keepalive_tensors.append(b_ph)
+            keepalive_tensors.append(b_clone)
+            _register_base_placeholder(
+                b_ph,
+                ssa_id=ssa_id,
+                root_main_arg_idx=None,
+                clone_tensor=b_clone,
+            )
+            interp.env[node] = b_clone
+
+        return input_ssa_ids
+
+    # Hook tpu_torch_pallas + JaxCallable.__call__ during the trace.
+    orig_register = tpu_torch_pallas.register_custom_kernel
+    orig_lookup = tpu_torch_pallas.lookup_custom_kernel
+    orig_call = tpu_torch_pallas.call_custom_kernel
+    orig_jax_call = JaxCallable.__call__
+
+    def _hook_register_custom_kernel(
+        name: str,
+        kernel_key: str,
+        *,
+        serialized_mlir_module: bytes | str,
+    ) -> None:
+        with _KERNEL_CACHE_LOCK:
+            _KERNEL_RAW_CACHE[(name, kernel_key)] = serialized_mlir_module
+
+    def _hook_lookup_custom_kernel(name: str, kernel_key: str) -> bool:
+        with _KERNEL_CACHE_LOCK:
+            return (name, kernel_key) in _KERNEL_RAW_CACHE
+
+    def _hook_call_custom_kernel(
+        name: str,
+        kernel_key: str,
+        *,
+        inputs: Sequence[torch.Tensor],
+        output_shapes: Sequence[torch.Tensor],
+        donate_argnums: Sequence[int] = (),
+        device_assignment: Sequence[int] = (),
+    ) -> list[torch.Tensor]:
+        nonlocal next_ssa_id, jax_op_call_count
+
+        if not output_shapes:
+            return []
+
+        if device_assignment:
+            da = [int(d) for d in device_assignment]
+            if not resolved_device_assignment:
+                resolved_device_assignment.extend(da)
+            elif resolved_device_assignment != da:
+                raise RuntimeError(
+                    "Conflicting Pallas device assignments in one graph: "
+                    f"{resolved_device_assignment} vs {da}"
+                )
+
+        # Record buffer donations back to @main arguments.
+        for d_idx in donate_argnums:
+            if 0 <= d_idx < len(inputs):
+                root_idx = tensor_root_arg.get(id(inputs[d_idx]))
+                if root_idx is not None:
+                    donated_main_args.add(root_idx)
+
+        input_ssa_ids = _flush_live_across_boundary(inputs)
+        local_mlir = _get_local_kernel_mlir(name, kernel_key)
+
+        out_ssa_ids: list[int] = []
+        result_clones: list[torch.Tensor] = []
+        for out_shape in output_shapes:
+            out_ssa = next_ssa_id
+            next_ssa_id += 1
+            out_ssa_ids.append(out_ssa)
+            b_ph = tpu_torch_compile.placeholder_like(out_shape, False)
+            b_clone = b_ph.clone()
+            keepalive_tensors.append(b_ph)
+            keepalive_tensors.append(b_clone)
+            _register_base_placeholder(
+                b_ph,
+                ssa_id=out_ssa,
+                root_main_arg_idx=None,
+                clone_tensor=b_clone,
+            )
+            result_clones.append(b_clone)
+
+        jax_op_call_count += 1
+        steps.append(
+            _StitchedCallStep(
+                kind="jax_op",
+                mlir_text=local_mlir,
+                dedup_key=(name, kernel_key),
+                sym_hint=f"jax_{name}_{kernel_key[:10]}",
+                input_ids=input_ssa_ids,
+                output_ids=out_ssa_ids,
+            )
+        )
+        return result_clones
+
+    def _hook_jax_callable_call(self_jc: Any, *args: Any, **kwargs: Any) -> Any:
+        install_compile_only_tpu_info_shim()
+        if self_jc.mesh is not None:
+            cur_mesh = js.get_abstract_mesh()
+            if cur_mesh.empty or cur_mesh.size == self_jc.mesh.abstract_mesh.size:
+                mesh_cm: Any = js.use_abstract_mesh(self_jc.mesh.abstract_mesh)
+            else:
+                mesh_cm = contextlib.nullcontext()
+        else:
+            # Keep context mesh empty for single-device @jax_op calls so
+            # kernels with internal 1-device shard_map (e.g. Mesh('model': 1))
+            # never hit a context-mesh mismatch; tpu_info shim provides chip info.
+            mesh_cm = contextlib.nullcontext()
+        with mesh_cm:
+            return orig_jax_call(self_jc, *args, **kwargs)
+
+    class _CpuAotFxInterpreter(torch_tpu_export_impl.EagerLikeFxInterpreter):
+        def run_node(self, node: fx.Node) -> Any:
+            current_node_ref[0] = node
+            # Collect input dependencies BEFORE executing (handles in-place mutation).
+            args, kwargs = self.fetch_args_kwargs_from_env(node)
+            in_tensors = [
+                x
+                for x in pytree.tree_flatten((args, kwargs))[0]
+                if isinstance(x, torch.Tensor)
+            ]
+            combined_deps: set[int] = set()
+            for t in in_tensors:
+                d = tensor_deps.get(id(t))
+                if d:
+                    combined_deps.update(d)
+
+            result = super().run_node(node)
+
+            # In-place ops mutate arg 0 in TorchTPU's Lazy IR: arg 0 is no longer
+            # an unmodified passthrough and now depends on all input deps.
+            if _is_inplace_fx_node(node) and in_tensors:
+                mut_t = in_tensors[0]
+                passthrough_map.pop(id(mut_t), None)
+                tensor_root_arg.pop(id(mut_t), None)
+                tensor_deps[id(mut_t)] = set(combined_deps)
+
+            # Track deps and root_main_arg for produced tensors.
+            out_tensors = [
+                x for x in pytree.tree_flatten(result)[0] if isinstance(x, torch.Tensor)
+            ]
+            is_single_view = (
+                len(in_tensors) == 1
+                and len(out_tensors) == 1
+                and _is_view_like_fx_node(node)
+            )
+            single_root = (
+                tensor_root_arg.get(id(in_tensors[0])) if is_single_view else None
+            )
+
+            for ot in out_tensors:
+                # Don't overwrite registrations already done by _hook_call_custom_kernel
+                # or initial placeholder setup!
+                if id(ot) not in passthrough_map:
+                    tensor_deps[id(ot)] = set(combined_deps)
+                    if (
+                        single_root is not None
+                        and ot.numel() * ot.element_size()
+                        == in_tensors[0].numel() * in_tensors[0].element_size()
+                    ):
+                        tensor_root_arg[id(ot)] = single_root
+                keepalive_tensors.append(ot)
+
+            return result
+
+    with _TRACE_LOCK:
+        tpu_torch_pallas.register_custom_kernel = _hook_register_custom_kernel
+        tpu_torch_pallas.lookup_custom_kernel = _hook_lookup_custom_kernel
+        tpu_torch_pallas.call_custom_kernel = _hook_call_custom_kernel
+        JaxCallable.__call__ = _hook_jax_callable_call
+        try:
+            with execution_mode.set_eager_mode(
+                execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+            ):
+                interp = _CpuAotFxInterpreter(graph_module)
+                interpreter_ref[0] = interp
+                fx_outputs = interp.run(*mapped_args)
+                (
+                    result_tensors,
+                    reconstruct_fx_outputs_fn,
+                    deduped_dynamic_outputs,
+                    unique_output_indices,
+                ) = torch_tpu_export_impl._process_fx_outputs(
+                    graph_module,
+                    fx_outputs,
+                    dynamic_outputs=dynamic_outputs,
+                )
+                if not result_tensors:
+                    return _TracedStitchedGraph(
+                        mlir_text=None,
+                        reconstruct_fx_outputs_fn=reconstruct_fx_outputs_fn,
+                        updates_default_generator_state=False,
+                        is_noop=True,
+                        dynamic_outputs=[],
+                        unique_output_indices=[],
+                        device_assignment=[],
+                        num_main_args=len(main_arg_tensors),
+                        donated_main_args=[],
+                        num_segments=0,
+                        num_jax_op_calls=0,
+                    )
+                main_output_ssa_ids = _flush_deferred_tensors(result_tensors)
+        finally:
+            tpu_torch_pallas.register_custom_kernel = orig_register
+            tpu_torch_pallas.lookup_custom_kernel = orig_lookup
+            tpu_torch_pallas.call_custom_kernel = orig_call
+            JaxCallable.__call__ = orig_jax_call
+
+    stitched_mlir = stitch_mlir_modules(
+        main_arg_tensors=main_arg_tensors,
+        steps=steps,
+        main_output_ids=main_output_ssa_ids,
+        donated_main_args=sorted(donated_main_args),
+        module_name=module_name,
+    )
+    return _TracedStitchedGraph(
+        mlir_text=stitched_mlir,
+        reconstruct_fx_outputs_fn=reconstruct_fx_outputs_fn,
+        updates_default_generator_state=False,
+        is_noop=False,
+        dynamic_outputs=deduped_dynamic_outputs,
+        unique_output_indices=unique_output_indices,
+        device_assignment=resolved_device_assignment,
+        num_main_args=len(main_arg_tensors),
+        donated_main_args=sorted(donated_main_args),
+        num_segments=seg_counter,
+        num_jax_op_calls=jax_op_call_count,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Cross-process CPU XLA compile concurrency slot limiter
 # ---------------------------------------------------------------------------
 
@@ -1244,3 +1773,152 @@ def compile_mlir_to_raw_pjrt_bytes(
         mem_stats,
     )
     return raw_pjrt_bytes, mem_stats
+
+
+# ---------------------------------------------------------------------------
+# Native TpuBackend / BundledAOTAutogradResult entry point
+# ---------------------------------------------------------------------------
+
+
+def _ensure_tpu_privateuse1_registered() -> None:
+    try:
+        torch.device("tpu")
+    except RuntimeError:
+        torch.utils.rename_privateuse1_backend("tpu")
+
+
+def compile_cpu_aot_bundle(
+    graph: fx.GraphModule,
+    example_inputs: list[Any],
+    *,
+    extra_xla_options: Mapping[str, str] | None = None,
+    module_name: str | None = None,
+) -> Any:
+    """Compile a Dynamo FX graph on CPU into a native ``BundledAOTAutogradResult``.
+
+    Runs the exact same pre-grad passes, ``aot_autograd`` decomposition,
+    ``_serialization_context``, and ``StaticCompiler`` post-grad passes as
+    ``torch_tpu``'s ``TpuBackend``, substituting only the final MLIR lowering
+    and XLA compilation with the PJRT-free CPU AOT pipeline.
+    """
+    _ensure_tpu_privateuse1_registered()
+
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._functorch.partitioners import min_cut_rematerialization_partition
+    from torch._subclasses.fake_tensor import unset_fake_temporarily
+    from torch_tpu._internal import env as torch_tpu_env
+    from torch_tpu._internal import execution_mode
+    from torch_tpu._internal.compile import _backend as torch_tpu_backend
+    from torch_tpu._internal.compile import compiler as torch_tpu_compiler
+    from torch_tpu._internal.compile.torch_tpu_compiled_executable import (
+        CompiledArtifact,
+        NoOpCompiledArtifact,
+    )
+
+    class _CpuAotStaticCompiler(torch_tpu_compiler.StaticCompiler):
+        def _compile(
+            self,
+            graph_module: fx.GraphModule,
+            ex_inputs: Sequence[Any],
+            is_fwd: bool = True,
+            bounds: Sequence[Any] | None = None,
+            argument_layouts: Sequence[Any] | None = None,
+            dynamic_outputs: Sequence[bool] | None = None,
+            donated_inputs: Sequence[int] | None = None,
+            module_name: str | None = None,
+        ) -> CompiledArtifact:
+            t0 = time.perf_counter()
+            with unset_fake_temporarily():
+                placeholder_args = (
+                    torch_tpu_compiler._create_storage_aware_placeholders(
+                        ex_inputs,
+                        bounds,
+                        enabled=torch_tpu_env.get_bool_env_once(
+                            "TORCH_TPU_INTERNAL_STORAGE_AWARE_PLACEHOLDERS",
+                            default_value=False,
+                        ),
+                    )
+                )
+                traced = _trace_and_stitch_fx_to_mlir(
+                    graph_module,
+                    placeholder_args,
+                    dynamic_outputs=dynamic_outputs,
+                    donated_inputs=donated_inputs,
+                    module_name=module_name,
+                )
+
+            if traced.is_noop or traced.mlir_text is None:
+                return NoOpCompiledArtifact(traced.reconstruct_fx_outputs_fn)
+
+            trace_s = time.perf_counter() - t0
+            logger.info(
+                "[CpuAotCompiler] Lowered & stitched FX->MLIR in %.2fs | "
+                "args=%d donated=%s segs=%d jax_ops=%d da=%s mlir=%.2f MiB",
+                trace_s,
+                traced.num_main_args,
+                traced.donated_main_args,
+                traced.num_segments,
+                traced.num_jax_op_calls,
+                traced.device_assignment,
+                len(traced.mlir_text) / (1024 * 1024),
+            )
+
+            raw_pjrt_bytes, _mem_stats = compile_mlir_to_raw_pjrt_bytes(
+                traced.mlir_text,
+                device_assignment=traced.device_assignment or None,
+                num_main_args=traced.num_main_args,
+                extra_xla_options=extra_xla_options,
+            )
+            return make_cpu_aot_compiled_artifact(
+                raw_pjrt_bytes,
+                traced.reconstruct_fx_outputs_fn,
+                updates_default_generator_state=traced.updates_default_generator_state,
+                dynamic_outputs=traced.dynamic_outputs,
+                unique_output_indices=traced.unique_output_indices,
+            )
+
+    compiler_instance = _CpuAotStaticCompiler()
+    install_compile_only_tpu_info_shim()
+    torch_tpu_backend._guard_input_storage_offsets(graph)
+    compiler_instance.execute_pre_grad_passes(graph)
+
+    compile_idx = [0]
+
+    def _compile_gm(
+        is_fwd: bool,
+        gm: fx.GraphModule,
+        ex_inputs: Sequence[Any],
+    ) -> CompiledArtifact:
+        torch_tpu_backend._mark_pinned_host_inputs(gm, ex_inputs)
+        idx = compile_idx[0]
+        compile_idx[0] += 1
+        mod_name = torch_tpu_backend._get_module_name(module_name, is_fwd, idx)
+        return compiler_instance(gm, ex_inputs, is_fwd, module_name=mod_name)
+
+    fw_compiler = torch_tpu_backend.SerializableAOTDispatchCompiler(
+        output_code_ty=CompiledArtifact,
+        compiler_fn=functools.partial(_compile_gm, True),
+    )
+    bw_compiler = functools.partial(_compile_gm, False)
+
+    with (
+        torch_tpu_backend._serialization_context(
+            example_inputs, enable=True
+        ) as captured_entry,
+        execution_mode.set_eager_mode(
+            execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+        ),
+    ):
+        aot_autograd(
+            fw_compiler=fw_compiler,
+            bw_compiler=bw_compiler,
+            partition_fn=min_cut_rematerialization_partition,
+            decompositions=torch_tpu_backend._TPU_DECOMPOSITIONS,
+            keep_inference_input_mutations=False,
+        )(graph, example_inputs)
+
+    if captured_entry is None or captured_entry[0] is None:
+        raise RuntimeError(
+            "[CpuAotCompiler] aot_autograd did not produce a BundledAOTAutogradResult"
+        )
+    return captured_entry[0]
