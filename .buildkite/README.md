@@ -124,7 +124,7 @@ checked (`runs_wheel_smoke_test` in `bootstrap.py`):
 - on a build that promotes the vLLM pin (the `vllm-canary` suite).
 
 No other PR, `/ci run` or merge-queue build runs it, and no build without TPU
-lanes or without this lane (the `perf` suite) does.
+lanes or without this lane does.
 
 vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the

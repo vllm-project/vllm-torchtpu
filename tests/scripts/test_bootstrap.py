@@ -2071,6 +2071,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 (),
                 True,
             ),
+            ("functional suite", {"CI_SUITE": "functional"}, (), True),
             (
                 "pr with run-full-ci",
                 {**pr, **author, **pr_labels("run-full-ci")},
