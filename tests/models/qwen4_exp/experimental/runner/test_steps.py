@@ -15,6 +15,7 @@
 on the stock `TPUModelRunner`, and the shared features its profiles turn on.
 The shared features themselves are tested with the runner (tests/runner)."""
 
+import contextlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -222,6 +223,209 @@ def test_verify_logits_takes_the_shared_hook_call():
         )
         is None
     )
+
+
+def test_verify_logits_selects_the_local_logits_without_the_folded_projection(
+    monkeypatch,
+):
+    """With the projection not folded into the verify program (here: CPU
+    hidden states, so `_verify_projects_logits` is False even with
+    VLLM_TPU_CANDIDATE_VERIFY_LOGITS on), verify_logits hands back this
+    rank's vocab-shard logits of the selected rows."""
+    set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_LOGITS=True)
+    weight = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    s = _steps()
+    s._candidate_head = SimpleNamespace(
+        quant_method=SimpleNamespace(apply=lambda head, x, bias: x @ weight.T)
+    )
+    # The program's Python function (tpu_compile compiles it for TPU).
+    fn = RunnerSteps.compute_selected_local_logits
+    s.compute_selected_local_logits = getattr(
+        fn, "_torchdynamo_orig_callable", fn
+    ).__get__(s)
+    s._samples_candidates = lambda so: True
+    hidden = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    indices = torch.tensor([4, 1], dtype=torch.int32)
+    out = s.verify_logits(s.runner, object(), hidden, indices)
+    assert isinstance(out, VocabShardLogits) and out.hidden is None
+    assert torch.equal(out.local, hidden[[4, 1]] @ weight.T)
+
+
+def _precompile_steps(monkeypatch, *, k=3, warm_lengths=False):
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import main_features
+
+    monkeypatch.setattr(
+        main_features,
+        "_current",
+        main_features.SharedFeatures(warm_spec_logits_lengths=warm_lengths),
+    )
+    monkeypatch.setattr(steps, "synchronize_tensors", lambda *a: None)
+    s = _steps(
+        num_tokens_paddings=[8, 16, 32, 64],
+        num_reqs_paddings=[4, 8],
+        max_num_reqs=8,
+        vocab_size=16,
+        speculative_config=SimpleNamespace(num_speculative_tokens=k),
+        model_config=SimpleNamespace(get_hidden_size=lambda: 8),
+        _hidden_states_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        _is_async_drafter=True,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+    )
+    s.runner._spec_verify_bucket_reachable = (
+        TPUModelRunner._spec_verify_bucket_reachable.__get__(s.runner)
+    )
+    return s
+
+
+@pytest.mark.parametrize("warm_lengths", [False, True])
+def test_precompile_sweeps_the_verify_buckets_and_local_logits(
+    monkeypatch, warm_lengths
+):
+    """`precompile` warms the fused and candidate verify programs at the
+    reachable (logits length, num_reqs) buckets up to max_num_reqs * (K + 1)
+    tokens, and the vocab-shard local logits at the gathered logits' shapes
+    (plus every verify logits length with warm_spec_logits_lengths)."""
+    set_features(monkeypatch, VLLM_TPU_VERIFY_FUSED=True)
+    s = _precompile_steps(monkeypatch, warm_lengths=warm_lengths)
+    s._candidate_bounds = torch.tensor([0, 16], dtype=torch.int32)
+    fused, candidate, local = [], [], []
+    s._precompile_verify_fused = lambda logits, bonus, *rest: fused.append(
+        (tuple(logits.shape), bonus.shape[0])
+    )
+    s._precompile_candidate_verify = lambda n, r, *rest: candidate.append((n, r))
+    s.compute_selected_local_logits = lambda h, i: local.append(
+        (tuple(h.shape), h.dtype, i.shape[0])
+    )
+    s.precompile(s.runner)
+    # K=3, 8 requests: logits lengths up to 32; (32, 4) is unreachable
+    # (4 requests give at most 16 positions).
+    buckets = [(8, 4), (8, 8), (16, 4), (16, 8), (32, 8)]
+    assert candidate == buckets
+    assert fused == [((n, 16), r) for n, r in buckets]
+    gathered = [(n, r) for n in (8, 16, 32, 64) for r in (4, 8)]
+    # Length 8 is a num_reqs bucket, already warmed; 64 is past 32.
+    lengths = [(16, 16), (32, 16), (64, 16), (32, 32), (64, 32)]
+    assert local == [
+        ((n, 8), torch.bfloat16, r)
+        for n, r in gathered + (lengths if warm_lengths else [])
+    ]
+
+
+@pytest.mark.parametrize("drafter, fused", [(False, True), (True, False)])
+def test_precompile_skips_without_an_async_drafter_or_a_verify_program(
+    monkeypatch, drafter, fused
+):
+    set_features(monkeypatch, VLLM_TPU_VERIFY_FUSED=fused)
+    s = _precompile_steps(monkeypatch)
+    s.runner._is_async_drafter = drafter
+    s._precompile_verify_fused = s._precompile_candidate_verify = (
+        s.compute_selected_local_logits
+    ) = lambda *a: pytest.fail("warmed")
+    s.precompile(s.runner)
+
+
+class _TpuOffsets:
+    device = SimpleNamespace(type="tpu")
+
+    def clone(self):
+        return "scratch"
+
+
+@pytest.mark.parametrize("folds", [False, True])
+def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds):
+    """`_precompile_candidate_verify` at one bucket: the plain program, and
+    with the folds on the folded projection (hidden rows) at every read-offset
+    slot-group set and every async seed key, plus the plain program with the
+    folded scatter."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import main_features
+
+    set_features(
+        monkeypatch,
+        VLLM_TPU_CANDIDATE_VERIFY_LOGITS=folds,
+        VLLM_TPU_CANDIDATE_VERIFY_RO=folds,
+        VLLM_TPU_CANDIDATE_VERIFY_SEED=folds,
+    )
+    monkeypatch.setattr(
+        main_features,
+        "_current",
+        main_features.SharedFeatures(fused_read_offset_update=True),
+    )
+    monkeypatch.setattr(steps, "synchronize_tensors", lambda *a: None)
+    seed_keys = [("ignored", "a"), ("ignored", "b")]
+    s = _steps(
+        model_config=SimpleNamespace(get_hidden_size=lambda: 8),
+        _hidden_states_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        mamba_slot_read_offsets=_TpuOffsets(),
+        _is_async_drafter=True,
+        _async_drafter=SimpleNamespace(
+            async_seed_warm_args=lambda n, r: seed_keys if (n, r) == (16, 4) else []
+        ),
+        _get_sampling_generator=lambda: None,
+    )
+    s._candidate_head = SimpleNamespace(num_embeddings_per_partition=32)
+    s._ro_slot_group_shapes = lambda: {((6,), (6,))}
+    calls = []
+
+    def sample(local, md, start, end, gen, ro, hidden_rows, seed):
+        calls.append(
+            (
+                None if local is None else tuple(local.shape),
+                None if ro is None else (ro[0], [tuple(g.shape) for g in ro[1]]),
+                None if hidden_rows is None else tuple(hidden_rows[0].shape),
+                None if seed is None else seed[1:],
+            )
+        )
+        assert tuple(md.draft_lengths.shape) == (4,)
+        if seed is not None:
+            assert seed[0] is md.draft_lengths
+        return torch.zeros(1)
+
+    s._sample_spec_verify_candidates = sample
+    z = torch.zeros(16, dtype=torch.int32)
+    s._precompile_candidate_verify(
+        16, 4, z, torch.zeros(4, dtype=torch.int32), z, torch.zeros(4), z, z
+    )
+    ro = ("scratch", [(6,), (6,)])
+    if not folds:
+        assert calls == [((16, 32), None, None, None)]
+        return
+    assert calls == [
+        ((16, 32), None, None, None),
+        ((16, 32), ro, None, None),
+        (None, ro, (16, 8), None),
+        (None, ro, (16, 8), ("a",)),
+        (None, ro, (16, 8), ("b",)),
+    ]
+
+
+def test_partial_request_indices_marks_short_rows_once_per_step():
+    """The batch rows a step leaves short of their tokens (a partial prefill
+    chunk); computed once per scheduler output and again for the next."""
+    reqs = {
+        "done": SimpleNamespace(num_computed_tokens=10, num_tokens=12),
+        "part": SimpleNamespace(num_computed_tokens=0, num_tokens=100),
+        "dec": SimpleNamespace(num_computed_tokens=50, num_tokens=51),
+        "idle": SimpleNamespace(num_computed_tokens=0, num_tokens=9),
+    }
+    s = _steps(
+        requests=reqs,
+        input_batch=SimpleNamespace(
+            req_ids=["done", "part", "dec", "idle"], num_reqs=3
+        ),
+    )
+    first = SimpleNamespace(num_scheduled_tokens={"done": 2, "part": 64, "dec": 1})
+    assert s._partial_request_indices(first) == [1]
+    assert s.runner._partial_requests == (first, [1])
+    # Same step: the cached rows, even if the inputs moved.
+    reqs["dec"].num_tokens = 99
+    assert s._partial_request_indices(first) == [1]
+    # The next step recomputes: "dec" is now short of its 99 tokens and "part"
+    # finishes.
+    second = SimpleNamespace(num_scheduled_tokens={"done": 2, "part": 100, "dec": 1})
+    assert s._partial_request_indices(second) == [2]
+    assert s.runner._partial_requests == (second, [2])
 
 
 def test_profiles_turn_on_the_shared_runner_features():
@@ -461,6 +665,65 @@ def test_tail_fold_places_the_checkpoints_with_the_engine_core_units(
     )
     offsets = s.runner._prefill_ckpt_offsets_cpu
     assert offsets.shape == (4,) and offsets.dtype == torch.int32
+
+
+def _shared_units(monkeypatch, config, lookahead):
+    """What the shared `TPUModelRunner._init_prefill_checkpoint_units` places
+    for `config` with its gate (`prefill_checkpoint_enabled`) open, or the
+    ValueError it raises."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    monkeypatch.setattr(tpu_runner, "prefill_checkpoint_enabled", lambda _c: True)
+    monkeypatch.setattr(
+        tpu_runner, "get_pcp_group", lambda: SimpleNamespace(world_size=2)
+    )
+    runner = SimpleNamespace(
+        max_num_reqs=4,
+        vllm_config=SimpleNamespace(
+            speculative_config=SimpleNamespace(use_eagle_block_drop=lambda: True),
+            num_hash_lookahead_tokens=lookahead,
+        ),
+    )
+    try:
+        TPUModelRunner._init_prefill_checkpoint_units(runner, config)
+    except ValueError as e:
+        return str(e)
+    return runner._prefill_ckpt_units, runner._prefill_ckpt_offsets_cpu
+
+
+@pytest.mark.parametrize("lookahead", [0, 4])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"alignments": (None, None)},
+        {"alignments": (64, 128)},
+        {"block_sizes": (256, 512)},
+        {"hash_block_size": None},
+    ],
+    ids=["placed", "no_blocks", "alignments", "block_sizes", "no_hash_block"],
+)
+def test_tail_fold_units_match_the_shared_method(monkeypatch, kwargs, lookahead):
+    """The tail fold places checkpoints with the shared method's body past its
+    gate (copied into the folder): for each config the two give the same
+    units and offsets buffer, or the same error. A change to the shared units
+    that the copy misses fails here."""
+    want = _shared_units(monkeypatch, _tail_fold_kv_cache_config(**kwargs), lookahead)
+    s = _tail_fold_steps(monkeypatch, lookahead=lookahead)
+    s.runner._prefill_ckpt_offsets_cpu = None
+    try:
+        s.on_kv_cache_config(s.runner, _tail_fold_kv_cache_config(**kwargs))
+    except ValueError as e:
+        assert str(e) == want
+        return
+    assert not isinstance(want, str), want
+    units, offsets = want
+    assert s.runner._prefill_ckpt_units == units
+    got = s.runner._prefill_ckpt_offsets_cpu
+    if offsets is None:
+        assert got is None
+    else:
+        assert (got.shape, got.dtype) == (offsets.shape, offsets.dtype)
 
 
 @pytest.mark.parametrize("case", ["off", "no_checkpoint_blocks", "already_set"])

@@ -142,11 +142,12 @@ class TestStagedMetadataCopy:
         geometry, staging reuses the previous upload without reading the CPU
         tables; a mutation or a different window re-packs. With
         VLLM_TPU_STEADY_METADATA_REUSE (the served c1-c16 profiles) the
-        geometry and stage key memo must not keep a stale key either."""
+        geometry and stage key memo must not keep a stale key either, also
+        when only the padded request count changes."""
         from vllm_torchtpu.models.qwen4_exp.experimental.runner import metadata as am
 
         set_features(monkeypatch, VLLM_TPU_STEADY_METADATA_REUSE=steady)
-        runner = self._make_runner_mock(num_groups=2)
+        runner = self._make_runner_mock(num_groups=2, max_num_reqs=8)
         runner._block_table_stage_cpu = None
         builders = [
             self._make_builder(runner, kv_cache_group_id=gid) for gid in range(2)
@@ -177,9 +178,9 @@ class TestStagedMetadataCopy:
 
         assert ("_stage_geom_memo" in runner.__dict__) is steady
 
-        def expected(gid, num_reqs):
+        def expected(gid, num_reqs, num_reqs_padded=4):
             table = runner.input_batch.block_table[gid].get_cpu_tensor.return_value
-            want = torch.zeros(4, 4, dtype=table.dtype)
+            want = torch.zeros(num_reqs_padded, 4, dtype=table.dtype)
             want[:num_reqs] = table[:num_reqs]
             return want.flatten()
 
@@ -196,6 +197,17 @@ class TestStagedMetadataCopy:
         assert source.call_count == calls + 2
         for gid in (0, 1):
             assert torch.equal(c4.staged_block_tables[gid].flatten(), expected(gid, 1))
+
+        # Same requests, padded to 8 rows: the geometry (each table's offset
+        # is num_reqs_padded * blocks) changes, so the walk re-packs and each
+        # table is zero-padded to 8 rows.
+        c5 = ctx(num_reqs=1)
+        stage_block_table_uploads(runner, c5, 8)
+        assert source.call_count == calls + 3
+        for gid in (0, 1):
+            assert torch.equal(
+                c5.staged_block_tables[gid].flatten(), expected(gid, 1, 8)
+            )
 
     def test_upload_reuse_off_repacks_every_walk(self, monkeypatch):
         """VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE off: every walk re-reads the CPU
@@ -297,6 +309,57 @@ class TestStagedMetadataCopy:
             if b.mamba_state_indices is not None:
                 assert torch.equal(a.mamba_state_indices, b.mamba_state_indices)
                 assert torch.equal(a.mamba_ckpt_indices, b.mamba_ckpt_indices)
+
+    @pytest.mark.parametrize("ro", [False, True])
+    def test_unified_walk_records_the_read_offset_group_shapes(self, monkeypatch, ro):
+        """VLLM_TPU_CANDIDATE_VERIFY_RO: a unified-pool walk records the shape
+        set of its per-group mamba state ids, keyed by their width, for the
+        candidate verify warmup (`RunnerSteps._ro_slot_group_shapes`); with
+        the feature off, or on the compact path, nothing is recorded."""
+        from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+            RunnerSteps,
+        )
+
+        set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_RO=ro)
+        runner = self._make_runner_mock(num_groups=3, max_num_blocks_per_req=6)
+        runner._unified_kv_layout = True
+        runner._block_table_stage_cpu = None
+        attn = self._make_builder(runner, kv_cache_group_id=0)
+        mambas = [
+            self._make_mamba_builder(runner, kv_cache_group_id=gid) for gid in (1, 2)
+        ]
+        self._make_attn_groups(runner, [attn] + mambas)
+
+        def walk(num_reqs_padded, unified):
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=4,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([0, 17, 33, 33], dtype=torch.int32),
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([4, 4, 4], dtype=torch.int32),
+                mamba_ckpt_window=1,
+                mamba_state_indices=None if unified else torch.arange(4),
+                unified_mamba_state_indices=[] if unified else None,
+            )
+            runner._attn_metadata_builder_ctx = ctx
+            stage_block_table_uploads(runner, ctx, num_reqs_padded)
+            return ctx
+
+        walk(4, unified=False)
+        assert "_ro_group_shapes" not in runner.__dict__
+        ctx = walk(4, unified=True)
+        widths = {p[0].shape for p in ctx.staged_mamba_products.values()}
+        assert len(ctx.staged_mamba_products) == 2 and len(widths) == 1
+        (width,) = widths
+        expected = {width[-1]: {(width, width)}} if ro else None
+        assert runner.__dict__.get("_ro_group_shapes") == expected
+        if ro:
+            steps = RunnerSteps()
+            steps.runner = SimpleNamespace(
+                _ro_group_shapes=runner._ro_group_shapes, _unified_kv_layout=False
+            )
+            assert steps._ro_slot_group_shapes() == {(width, width)}
 
     def test_delta_pack_recopies_only_changed_tables(self):
         """With upload reuse active, after a mutation only the changed table is

@@ -384,7 +384,10 @@ def test_fused_prepare_inputs_matches_eager(
     """VLLM_TPU_QWEN4_FUSED_PREP: the one-program input preparation returns the
     eager path's kwargs and leaves the same speculative records, step after step,
     as requests move rows and drop out (FUSED_PREP_FUNCTIONAL: by returning the
-    record instead of updating it in place)."""
+    record instead of updating it in place). The program runs as Dynamo traces
+    it (`fullgraph=True`, as `tpu_compile` compiles it), and the later steps'
+    chunks start past row 0 (`row_start` 2 and 1, an earlier chunk's requests
+    first)."""
     import numpy as np
 
     from vllm_torchtpu.models.qwen4_exp.experimental import inputs as inputs_mod
@@ -418,7 +421,13 @@ def test_fused_prepare_inputs_matches_eager(
         VLLM_TPU_QWEN4_NGRAM_WINDOW=window,
         VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL=functional,
     )
-    monkeypatch.setattr(a_fused, "_fused_fn", lambda: inputs_mod.fused_step_inputs)
+    # Each case traces afresh: the parametrized cases' shapes would pass
+    # Dynamo's per-function recompile limit.
+    torch._dynamo.reset()
+    traced = torch.compile(
+        inputs_mod.fused_step_inputs, backend="eager", fullgraph=True, dynamic=False
+    )
+    monkeypatch.setattr(a_fused, "_fused_fn", lambda: traced)
     attention = f"{a_eager.attention_prefix}.self_attn"
     main = torch.arange(rows * 3).reshape(rows, 3)
     compressed = torch.arange(rows * 2).reshape(rows, 2)
@@ -426,14 +435,15 @@ def test_fused_prepare_inputs_matches_eager(
         a_eager._main_owner(attention): NS(block_tables=main),
         a_eager._compressed_owner(attention): NS(block_tables=compressed),
     }
-    for step, (req_ids, lengths) in enumerate(
+    for step, (row_start, req_ids, lengths) in enumerate(
         [
-            (["a", "b", "c"], [4, 1, 4]),
-            (["c", "a"], [4, 4]),
-            (["c", "d", "a"], [1, 4, 4]),
+            (0, ["a", "b", "c"], [4, 1, 4]),
+            (2, ["c", "a"], [4, 4]),
+            (1, ["c", "d", "a"], [1, 4, 4]),
         ]
     ):
         n = len(req_ids)
+        batch_ids = ["p0", "p1"][:row_start] + req_ids
         ctx_lens = rng.integers(5, max_len - 8, n)
         starts = torch.zeros(rows + 1, dtype=torch.int32)
         starts[1 : n + 1] = torch.tensor(np.cumsum(lengths), dtype=torch.int32)
@@ -447,8 +457,10 @@ def test_fused_prepare_inputs_matches_eager(
             (r_fused, a_fused, True),
         ):
             features["VLLM_TPU_QWEN4_FUSED_PREP"] = fused
-            runner.input_batch.req_ids = req_ids
-            runner.input_batch.num_computed_tokens_cpu[:n] = ctx_lens
+            runner.input_batch.req_ids = batch_ids
+            runner.input_batch.num_computed_tokens_cpu[row_start : row_start + n] = (
+                ctx_lens
+            )
             runner._attn_metadata_builder_ctx = NS(
                 query_start_loc=starts,
                 seq_lens=seq_lens,
@@ -459,7 +471,7 @@ def test_fused_prepare_inputs_matches_eager(
                 adapter.prepare_inputs(
                     ModelInputSnapshot(
                         token_store=store,
-                        row_start=0,
+                        row_start=row_start,
                         num_requests=n,
                         num_tokens_padded=num_tokens,
                         attention_metadata=tables,
