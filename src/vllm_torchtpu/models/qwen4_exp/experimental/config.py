@@ -21,13 +21,11 @@ import math
 
 import torch
 from vllm.logger import init_logger
-from vllm.model_executor.models.config import (
-    Qwen4ExpForCausalLMConfig,
-    VerifyAndUpdateConfig,
-)
+from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
+from vllm_torchtpu.models.qwen4_exp.config import verify_and_update_text_config
 from vllm_torchtpu.worker import cpu_pinning
 
 from . import plan
@@ -310,7 +308,6 @@ def _apply_tail_fold_unit(
         not plan.value("VLLM_TPU_MAMBA_TAIL_FOLD")
         or plan.value("VLLM_TPU_MAMBA_TAIL_FOLD_UNIT") <= 0
         or not cache_config.enable_prefix_caching
-        or cache_config.mamba_cache_mode != "align"
     ):
         return
     if vllm_config is not None and not VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP:
@@ -343,18 +340,7 @@ def _apply_tail_fold_unit(
 class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config):
-        # Reuse upstream's text/config normalization, including removal of
-        # mrope even though this class truthfully does not support vision.
-        Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
-        # vLLM >= 0.34 ignores --mamba-cache-mode and picks 'align' for prefix
-        # caching in its hybrid-model hook, which runs after this one; resolve
-        # it the same way here so validation and the tail-fold unit see it.
-        cache_config = vllm_config.cache_config
-        if (
-            cache_config.enable_prefix_caching
-            and cache_config.mamba_cache_mode == "none"
-        ):
-            cache_config.mamba_cache_mode = "align"
+        verify_and_update_text_config(vllm_config)
         plan.bind(vllm_config)
         validate_config(vllm_config)
         # Served on every agentx config: each worker pinned to its chip's node
@@ -658,8 +644,6 @@ def validate_config(cfg):
         raise ValueError(
             "Qwen4Exp TPU takes no KV connector (no PD transfer, no KV offload)"
         )
-    if pooled and c.enable_prefix_caching and c.mamba_cache_mode != "align":
-        raise ValueError("Qwen4Exp unified pool requires mamba_cache_mode='align'")
     offload = bool(plan.value("PLE_CPU_OFFLOAD"))
     from .ple_geometry import ple_vocab_rows
 
@@ -740,5 +724,3 @@ def validate_mtp_config(cfg):
         )
     if p.data_parallel_size != 1:
         raise ValueError("Qwen4Exp TPU MTP currently requires data_parallel_size=1")
-    if getattr(cfg.cache_config, "mamba_cache_mode", "none") not in ("none", "align"):
-        raise ValueError("Qwen4Exp MTP requires mamba_cache_mode 'none' or 'align'")
