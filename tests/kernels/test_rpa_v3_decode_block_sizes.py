@@ -49,10 +49,7 @@ def _decode_blocks(
 
 def test_global_decode_blocks_are_capped():
     bs = _decode_blocks(pages_per_seq=1024)
-    assert (bs["bkv_sz"], bs["bkv_csz"]) == (
-        K._V7_DECODE_MAX_BKV_SZ,
-        K._V7_DECODE_MAX_BKV_CSZ,
-    )
+    assert bs["bkv_sz"] == bs["bkv_csz"] == K._V7_DECODE_MAX_BKV
 
 
 def test_sliding_decode_blocks_follow_the_window():
@@ -67,7 +64,9 @@ def test_sliding_decode_blocks_follow_the_window():
     "kv_dtype,num_kv_heads,page_size",
     [
         (jnp.float8_e4m3fn, 1, 128),
-        (jnp.bfloat16, 2, 16),  # min_bkv_sz_to_peak 8192: between the caps
+        (jnp.bfloat16, 2, 16),  # min_bkv_sz_to_peak 16384: above the cap
+        (jnp.bfloat16, 4, 128),  # min_bkv_sz_to_peak 8192: at the cap
+        (jnp.bfloat16, 8, 128),  # min_bkv_sz_to_peak 4096: below the cap
         (jnp.bfloat16, 1, 64),
     ],
 )
@@ -79,11 +78,11 @@ def test_decode_blocks_are_valid(
     )
     assert bs["bkv_sz"] % bs["bkv_csz"] == 0
     assert bs["bkv_sz"] % page_size == 0 and bs["bkv_csz"] % page_size == 0
-    assert bs["bkv_csz"] <= K._V7_DECODE_MAX_BKV_CSZ
+    assert bs["bkv_csz"] <= K._V7_DECODE_MAX_BKV
     assert bs["bkv_sz"] <= max(pages_per_seq * page_size, page_size)
 
 
 def test_many_kv_heads_keep_the_peak_block():
-    # 32 fp8 KV heads: min_bkv_sz_to_peak is 2048 tokens, below the caps.
+    # 32 fp8 KV heads: min_bkv_sz_to_peak is 2048 tokens, below the cap.
     bs = _decode_blocks(pages_per_seq=1024, num_kv_heads=32)
     assert bs["bkv_sz"] == bs["bkv_csz"] == 2048

@@ -1538,16 +1538,16 @@ def static_validate_inputs(
     del v_scale
 
 
-# TPU v7 decode block caps (tokens). A decode row costs about
+# TPU v7 decode block cap (tokens). A decode row costs about
 # n_blocks * (c0 + bkv_csz * k): a fixed cost c0 per compute block plus a cost k
 # per key computed, padding past kv_len included. A block-size sweep of the
 # decode kernel (4 q heads, 1 fp8 KV head, head_dim 128, page 128, 32 rows,
-# kv_len 1k-16k) put c0 at ~2900 keys' worth of work, so blocks of a few
-# thousand keys win. A sliding window of w keys spans two blocks of b with
-# probability ~w/b; (1 + w/b) * (c0 + b * k) is lowest near b = sqrt(w * c0 / k),
-# 2-3x the window here. Tuned on that one shape: other shapes may want others.
-_V7_DECODE_MAX_BKV_SZ = 8192
-_V7_DECODE_MAX_BKV_CSZ = 4096
+# kv_len 1k-64k) put c0 at ~2900 keys' worth of work, so blocks of several
+# thousand keys win; 8192 was best from 5k to 64k. A sliding window of w keys
+# spans two blocks of b with probability ~w/b; (1 + w/b) * (c0 + b * k) is
+# lowest near b = sqrt(w * c0 / k), 2-3x the window here. Tuned on that one
+# shape: other shapes may want other sizes.
+_V7_DECODE_MAX_BKV = 8192
 _V7_DECODE_SLIDING_BKV_PER_WINDOW = 3
 
 
@@ -1604,18 +1604,14 @@ def get_default_block_sizes(
                 # head) costs the same at any context. Cap the blocks; on
                 # sliding-window layers, size them to the window so the window
                 # start skip (quantised to bkv_sz) leaves one or two blocks.
-                if sliding_window is None:
-                    bkv_sz = min(min_bkv_sz_to_peak, max_kv, _V7_DECODE_MAX_BKV_SZ)
-                    bkv_csz = min(bkv_sz, _V7_DECODE_MAX_BKV_CSZ)
-                    bkv_sz -= bkv_sz % bkv_csz
-                else:
-                    bkv_sz = bkv_csz = min(
-                        min_bkv_sz_to_peak,
-                        max_kv,
-                        _V7_DECODE_MAX_BKV_CSZ,
+                bkv_sz = min(min_bkv_sz_to_peak, max_kv, _V7_DECODE_MAX_BKV)
+                if sliding_window is not None:
+                    bkv_sz = min(
+                        bkv_sz,
                         _V7_DECODE_SLIDING_BKV_PER_WINDOW
                         * align_to(sliding_window, page_size),
                     )
+                bkv_csz = bkv_sz
             else:
                 bq_sz = min(2048 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(2048, max_kv)
