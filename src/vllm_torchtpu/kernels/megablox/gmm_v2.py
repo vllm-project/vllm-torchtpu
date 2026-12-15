@@ -2601,19 +2601,21 @@ def gmm_v2(
         assert fuse_act is None, "column blocks of a fused activation"
         width = rhs.shape[-1] // num_blocks
         assert width * num_blocks == rhs.shape[-1] and 0 <= block < num_blocks
+        half = rhs.shape[-1] // 2
+        first, last = block * width // half, (block * width + width - 1) // half
         if rhs_scale is not None and scale_pairs.is_packed(rhs_scale):
-            half = rhs.shape[-1] // 2
-            scale_half = block * width // half
-            assert (block * width + width - 1) // half == scale_half, (
-                "a column block of bf16-pair scales must lie in one half"
-            )
+            # A block across the halfway column unpacks to f32 below.
+            scale_half = first if first == last else -1
     rhs_full, rhs_bias_full = rhs, rhs_bias
 
-    def n_window(x):
+    def n_window(x, pair_words: bool = False):
         if x is None or num_blocks == 1:
             return x
-        cols = width // 2 if scale_pairs.is_packed(x) else width
+        cols = width // 2 if pair_words else width
         return jax.ShapeDtypeStruct((*x.shape[:-1], cols), x.dtype)
+
+    def scale_window(scale):
+        return n_window(scale, scale is not None and scale_pairs.is_packed(scale))
 
     make_cfgs = functools.partial(
         make_gmm_configs,
@@ -2632,10 +2634,13 @@ def gmm_v2(
         rhs_quant_dtype=rhs_quant_dtype,
         lhs_row_scale=lhs_row_scale,
     )
+
     def windowed(cfgs):
         if num_blocks == 1:
             return cfgs
         cfgs = dataclasses.replace(cfgs, n_offset=block * width)
+        # Any fp8 x fp8 bucket forces every bucket onto the widened f32
+        # scale buffer (_k1_body_mode), which each step refills.
         if scale_half < 0 or not (cfgs.rhs_cfgs.packed_scale and _w8a8_buckets(cfgs)):
             return cfgs  # bf16-pair scales without fp8 x fp8 buckets: f32 below
         return dataclasses.replace(
@@ -2644,10 +2649,10 @@ def gmm_v2(
             scale_offset=block * width - scale_half * (rhs.shape[-1] // 2),
         )
 
-    cfgs = windowed(make_cfgs(rhs_scale=n_window(rhs_scale)))
+    cfgs = windowed(make_cfgs(rhs_scale=scale_window(rhs_scale)))
     if cfgs.rhs_cfgs.packed_scale and not _tiles_widen_packed_scale(cfgs):
         rhs_scale = _f32_scale(rhs_scale, rhs)
-        cfgs = windowed(make_cfgs(rhs_scale=n_window(rhs_scale)))
+        cfgs = windowed(make_cfgs(rhs_scale=scale_window(rhs_scale)))
     rhs, rhs_bias = rhs_full, rhs_bias_full
     dims = cfgs.dims
     if lhs_row_scale and _w8a8_buckets(cfgs) != cfgs.tiles.bucket_sizes:
