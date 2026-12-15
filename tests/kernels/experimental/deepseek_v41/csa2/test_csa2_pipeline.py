@@ -295,6 +295,8 @@ def test_publish_shared_word_pool(sparsecore_device, banked, shift, adjacent):
 @pytest.mark.parametrize("tokens", sorted(prep.SWA_PACK_TOKENS))
 def test_publish_word_pool_fused_pack_tpu(sparsecore_device, monkeypatch, tokens):
     """Exercise the fused swa_word_pool_pack Mosaic path on hardware."""
+    if problem := prep.tpu_version_problem():
+        pytest.skip(f"Fused swa_pack requires measured TPU version: {problem}")
     page_size, rows = 64, 16384
     rng = np.random.default_rng(tokens + 5)
     original = rng.integers(-(1 << 31), 1 << 31, (rows, 128), dtype=np.int32)
