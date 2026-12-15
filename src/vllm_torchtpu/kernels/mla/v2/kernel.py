@@ -307,13 +307,7 @@ def _mla_ragged_paged_attention_kernel(
     kv_lens_ref,  # [max_num_seqs]
     page_indices_ref,  # [max_num_seqs * pages_per_seq]
     cu_q_lens_ref,  # [max_num_seqs + 1]
-    start_end_seq_idx_ref,  # [2] (start_seq_idx, end_seq_idx)
-    sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
-    # [4] (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
-    bo_ids_ref,
-    # [batch_size, 6] (bkv_sem_0_seq_idx, bkv_sem_1_seq_idx, bkv_sem_0_offset,
-    #     bkv_sem_1_offset, bkv_sem_0_sz, bkv_sem_1_sz) * batch_size
-    bkv_update_ids_ref,
+    distribution_ref,  # [3], see mla_ragged_paged_attention
     # Input
     ql_nope_hbm_ref,  # [max_num_tokens, num_q_heads, lkv_dim]
     q_pe_hbm_ref,  # [max_num_tokens, num_q_heads, r_dim]
@@ -355,7 +349,15 @@ def _mla_ragged_paged_attention_kernel(
     acc_ref,  # [batch_size, bq_sz * num_q_heads, lkv_dim],
     # f32[2, batch_size, bq_sz, padded_num_q_heads, 128] with return_lse, else None
     blse_x2_ref,
+    # SMEM state carried across grid steps, initialized by the first one.
+    sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
+    # [4] (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
+    bo_ids_ref,
+    # [batch_size, 6] (bkv_sem_0_seq_idx, bkv_sem_1_seq_idx, bkv_sem_0_offset,
+    #     bkv_sem_1_offset, bkv_sem_0_sz, bkv_sem_1_sz) * batch_size
+    bkv_update_ids_ref,
     *,
+    seq_range: tuple[tuple[int | None, int], tuple[int | None, int]],
     static_q_len: int | None,
     sm_scale: float,
     mask_value: float,
@@ -424,8 +426,13 @@ def _mla_ragged_paged_attention_kernel(
     assert lkv_dim % 128 == 0
     assert r_dim % 128 == 0
 
-    start_seq_idx = start_end_seq_idx_ref[0]
-    end_seq_idx = start_end_seq_idx_ref[1]
+    def seq_bound(idx, align):
+        if idx is None:
+            return 0
+        return (distribution_ref[idx] // align) * align
+
+    start_seq_idx = seq_bound(*seq_range[0])
+    end_seq_idx = seq_bound(*seq_range[1])
     batch_start_seq_idx = start_seq_idx + pl.program_id(0) * batch_size
     batch_end_seq_idx = batch_start_seq_idx + batch_size - 1
 
@@ -2115,6 +2122,16 @@ def _mla_ragged_paged_attention_kernel(
     ### ------- Kernel start ------- ###
 
     @pl.when(batch_start_seq_idx == start_seq_idx)
+    def init_state():
+        for i in range(3):
+            sem_ids_ref[i] = 0
+        for i in range(4):
+            bo_ids_ref[i] = -1
+        for b in range(batch_size):
+            for i in range(6):
+                bkv_update_ids_ref[b, i] = -1
+
+    @pl.when(batch_start_seq_idx == start_seq_idx)
     def prologue():
         start_fetch_bq(start_seq_idx, 0, 0)
 
@@ -2526,8 +2543,10 @@ def mla_ragged_paged_attention(
         kv_lens: jax.Array,  # i32[max_num_seqs]
         page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
         cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
-        start_seq_idx: jax.Array,  # i32
-        end_seq_idx: jax.Array,  # i32
+        # (start, end) sequence of this launch, each (index into distribution,
+        # alignment) for `(distribution[index] // alignment) * alignment`, or
+        # (None, 1) for 0.
+        seq_range: tuple[tuple[int | None, int], tuple[int | None, int]],
         static_q_len: int | None,
         lse: jax.Array | None,  # f32[max_num_tokens, num_q_heads, 128] or None
         num_kv_pages_per_block: int,
@@ -2543,6 +2562,7 @@ def mla_ragged_paged_attention(
             bq_sz = min(num_queries_per_block, static_q_len)
         else:
             bq_sz = num_queries_per_block
+
         # Add 2 additional words of buffering to accommodate misaligned new KV.
         # We need two additional words because the beginning and end of the new KV may
         # both not be aligned to kv_packing boundaries.
@@ -2559,7 +2579,12 @@ def mla_ragged_paged_attention(
         #
         # We have 12 total tokens, so normally we would only allocate 12/4=3 words
         # But due to misalignment, we need to allocate 5 words.
-        grid = ((end_seq_idx - start_seq_idx) // batch_size,)
+        def seq_bound(idx, align):
+            if idx is None:
+                return 0
+            return (distribution[idx] // align) * align
+
+        grid = ((seq_bound(*seq_range[1]) - seq_bound(*seq_range[0])) // batch_size,)
 
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),  # ql_nope
@@ -2647,21 +2672,14 @@ def mla_ragged_paged_attention(
             pltpu.VMEM((2, batch_size, bq_sz, padded_num_q_heads, 128), jnp.float32)
             if return_lse
             else None,
+            # SMEM state carried across grid steps: semaphore, output and cache
+            # update ids, as documented in the kernel signature.
+            pltpu.SMEM((3,), jnp.int32),
+            pltpu.SMEM((4,), jnp.int32),
+            pltpu.SMEM((batch_size, 6), jnp.int32),
         ]
 
-        scalar_prefetches = (
-            kv_lens,
-            page_indices,
-            cu_q_lens,
-            jnp.array([start_seq_idx, end_seq_idx], jnp.int32),
-            # (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
-            jnp.zeros((3,), jnp.int32),
-            # (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
-            jnp.full((4,), -1, jnp.int32),
-            # (bkv_sem_0_seq_idx, bkv_sem_1_seq_idx, bkv_sem_0_offset, bkv_sem_1_offset,
-            #     bkv_sem_0_sz, bkv_sem_1_sz) * batch_size
-            jnp.full((batch_size, 6), -1, jnp.int32),
-        )
+        scalar_prefetches = (kv_lens, page_indices, cu_q_lens, distribution)
 
         scope_name = (
             f"MLA-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}-p_{page_size}-bsz_{batch_size}"
@@ -2671,6 +2689,7 @@ def mla_ragged_paged_attention(
             pl.pallas_call(
                 functools.partial(
                     _mla_ragged_paged_attention_kernel,
+                    seq_range=seq_range,
                     sm_scale=sm_scale,
                     sliding_window=sliding_window,
                     soft_cap=soft_cap,
@@ -2712,9 +2731,9 @@ def mla_ragged_paged_attention(
                 ],
                 # Operand indices count the scalar prefetches.
                 input_output_aliases={
-                    7: 0,  # Alias output activation with ql_nope
-                    11: 1,  # Aliasing cache_kv with updated_cache_kv
-                    **({12: 2} if return_lse else {}),  # lse in with lse out
+                    4: 0,  # Alias output activation with ql_nope
+                    8: 1,  # Aliasing cache_kv with updated_cache_kv
+                    **({9: 2} if return_lse else {}),  # lse in with lse out
                 },
                 name=scope_name,
             )
@@ -2724,7 +2743,6 @@ def mla_ragged_paged_attention(
         )
         return o, updated_cache_kv, lse
 
-    batch_distribution = (distribution[0] // decode_batch_size) * decode_batch_size
     # Aliased through the calls below; unwritten rows stay 0.
     lse = (
         jnp.zeros((ql_nope.shape[0], num_q_heads, 128), jnp.float32)
@@ -2744,8 +2762,7 @@ def mla_ragged_paged_attention(
         lse=lse,
         num_kv_pages_per_block=num_kv_pages_per_blocks[0],
         num_queries_per_block=num_queries_per_blocks[0],
-        start_seq_idx=jnp.array(0),
-        end_seq_idx=batch_distribution,
+        seq_range=((None, 1), (0, decode_batch_size)),
         static_q_len=1,
         batch_size=decode_batch_size,
         s_dtype=s_dtype,
@@ -2765,8 +2782,7 @@ def mla_ragged_paged_attention(
         lse=lse,
         num_kv_pages_per_block=num_kv_pages_per_blocks[0],
         num_queries_per_block=num_queries_per_blocks[0],
-        start_seq_idx=batch_distribution,
-        end_seq_idx=distribution[0],
+        seq_range=((0, decode_batch_size), (0, 1)),
         static_q_len=1,
         batch_size=1,
         s_dtype=s_dtype,
@@ -2788,8 +2804,7 @@ def mla_ragged_paged_attention(
             lse=lse,
             num_kv_pages_per_block=num_kv_pages_per_blocks[1],
             num_queries_per_block=num_queries_per_blocks[1],
-            start_seq_idx=distribution[0],
-            end_seq_idx=distribution[1],
+            seq_range=((0, 1), (1, 1)),
             static_q_len=chunk_prefill_size,
             batch_size=1,
             s_dtype=s_dtype,
@@ -2810,8 +2825,7 @@ def mla_ragged_paged_attention(
         lse=lse,
         num_kv_pages_per_block=num_kv_pages_per_blocks[2],
         num_queries_per_block=num_queries_per_blocks[2],
-        start_seq_idx=distribution[1],
-        end_seq_idx=distribution[2],
+        seq_range=((1, 1), (2, 1)),
         static_q_len=None,
         batch_size=1,
         q_split=mixed_q_split,
