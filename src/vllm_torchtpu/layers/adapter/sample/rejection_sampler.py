@@ -689,6 +689,7 @@ def _random_rejection_sample_with_segment_impl(
     row_split_rank: torch.Tensor | None = None,
     row_split_tp: int = 1,
     draft_probs_split: bool = False,
+    bonus_block: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -697,6 +698,10 @@ def _random_rejection_sample_with_segment_impl(
     recover from the residual max(0, p - q). Without it the draft is treated
     as one-hot at x: accept iff u < p(x), recover from p with x removed.
     Both are exact for the target distribution p.
+
+    ``bonus_block`` (TPU_MINIMAX_M3_SPEC_VERIFY_BONUS_ROWS, with the row
+    split): this rank's block of the bonus tokens ``[reqs / tp]`` (int32);
+    they ride the verify rows' all-gather and replace ``bonus_token_ids``.
     """
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
@@ -738,7 +743,13 @@ def _random_rejection_sample_with_segment_impl(
             apply_top_k,
             draft_probs,
             draft_probs_split,
+            # Only when set: the call is unchanged otherwise.
+            *((bonus_block,) if bonus_block is not None else ()),
         )
+        if bonus_block is not None:
+            *split_rows, bonus_token_ids = split_rows
+    elif bonus_block is not None:
+        raise ValueError("bonus_block needs the verify rows split")
     if synthetic_mode:
         # The schedule alone decides acceptance.
         if synthetic_conditional_rates is None:
@@ -1026,7 +1037,8 @@ def _split_verify_rows(
     apply_top_k: bool,
     draft_probs: torch.Tensor | None = None,
     draft_probs_split: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    bonus_block: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
     """Per verify row ``[rows]``: the target argmax (int32), the recovered
     token (int32), the target probability of the row's draft (f32) and, with
     ``draft_probs`` (q, ``[rows, vocab]``), q of the row's draft (f32; else
@@ -1040,7 +1052,11 @@ def _split_verify_rows(
     int32 words). Every row's result depends only on that row's inputs,
     which every rank holds, so each rank ends with the unsplit values while
     computing 1/tp of them and holding 1/tp of the ``[rows, vocab]`` f32
-    buffers."""
+    buffers.
+
+    With ``bonus_block`` (this rank's bonus tokens ``[reqs / tp]``) those
+    join the same all-gather and a fifth result holds every request's bonus
+    token ``[reqs]`` (int32, rank order)."""
     from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
 
     words = _verify_rows_block(
@@ -1058,12 +1074,38 @@ def _split_verify_rows(
         draft_probs,
         draft_probs_split,
     )
-    gathered = tp_all_gather(words, dim=0)  # [rows, 3 or 4], rows in rank order
-    return (
+    if bonus_block is None:
+        gathered = tp_all_gather(words, dim=0)  # [rows, 3 or 4], rank order
+    else:
+        gathered, bonus_token_ids = _gather_words_and_bonus(words, bonus_block)
+    out = (
         gathered[:, 0],
         gathered[:, 1],
         gathered[:, 2].contiguous().view(torch.float32),
         None if draft_probs is None else gathered[:, 3].contiguous().view(torch.float32),
+    )
+    return out if bonus_block is None else (*out, bonus_token_ids)
+
+
+def _gather_words_and_bonus(
+    words: torch.Tensor, bonus: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One `tp_all_gather` of this rank's int32 words ``[per_rank, cols]``
+    with its bonus tokens ``[per_bonus]`` appended as ``per_bonus`` extra
+    word rows (token in column 0). Returns the gathered words ``[tp *
+    per_rank, cols]`` and bonus tokens ``[tp * per_bonus]``, rank order."""
+    from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
+
+    per_rank, cols = words.shape
+    per_bonus = bonus.shape[0]
+    extra = torch.cat(
+        [bonus.view(-1, 1), bonus.new_zeros((per_bonus, cols - 1))], dim=1
+    )
+    gathered = tp_all_gather(torch.cat([words, extra], dim=0), dim=0)
+    gathered = gathered.view(-1, per_rank + per_bonus, cols)
+    return (
+        gathered[:, :per_rank].reshape(-1, cols),
+        gathered[:, per_rank:, 0].reshape(-1),
     )
 
 
@@ -1921,6 +1963,7 @@ def _random_rejection_sample_keyed_impl(
     apply_top_k: bool = True,
     row_split_rank: torch.Tensor | None = None,
     row_split_tp: int = 1,
+    bonus_rows_split: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The non-greedy verify of `tpu_runner._sample_spec_verify_chunk` --
     the bonus sample (`sample_bonus`) and `_random_rejection_sample_with_
@@ -1932,22 +1975,43 @@ def _random_rejection_sample_keyed_impl(
     ``row_split_rank``/``row_split_tp`` (TPU_SAMPLER_KEYED_ROW_SPLIT): the
     rejection sampler's TPU_SPEC_VERIFY_ROW_SPLIT, each rank on its block of
     the verify rows. The recover keys are per global row, so a block slices
-    exactly its rows' keys and the tokens equal the unsplit keyed verify's."""
+    exactly its rows' keys and the tokens equal the unsplit keyed verify's.
+
+    ``bonus_rows_split`` (TPU_MINIMAX_M3_SPEC_VERIFY_BONUS_ROWS, with the row
+    split): each rank samples only its block of the bonus rows, on the same
+    per-row keys, params and logits rows (`sample_bonus` is per row), and the
+    tokens join the verify rows' all-gather. Same tokens."""
     num_rows = draft_token_ids.shape[0]
-    bonus_u = keyed_uniform(
-        stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS),
-        bonus_logits.shape[-1],
-    )
-    bonus_token_ids = sample_bonus(
-        bonus_logits,
-        req_temperatures,
-        bonus_u,
-        req_top_k,
-        req_top_p,
-        topk_candidates,
-        apply_topk_topp,
-        apply_top_k,
-    ).view(-1)
+    bonus_block = None
+    if bonus_rows_split:
+        bonus_token_ids = None
+        bonus_block = _keyed_bonus_block(
+            bonus_logits,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            rng_counter,
+            row_split_rank,
+            row_split_tp,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
+    else:
+        bonus_u = keyed_uniform(
+            stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS),
+            bonus_logits.shape[-1],
+        )
+        bonus_token_ids = sample_bonus(
+            bonus_logits,
+            req_temperatures,
+            bonus_u,
+            req_top_k,
+            req_top_p,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        ).view(-1)
     accept_u = keyed_row_uniform(stream_keys(rng_counter, num_rows, STREAM_ACCEPT))
     recover_keys = stream_keys(rng_counter, num_rows, STREAM_RECOVER)
     row_temperatures, row_top_k, row_top_p = _segment_take(
@@ -1974,8 +2038,50 @@ def _random_rejection_sample_keyed_impl(
         apply_top_k,
         row_split_rank,
         row_split_tp,
+        # Only when set: the call is unchanged otherwise.
+        **({"bonus_block": bonus_block} if bonus_block is not None else {}),
     )
     return out, rng_counter + 1
+
+
+def _keyed_bonus_block(
+    bonus_logits: torch.Tensor,
+    req_temperatures: torch.Tensor,
+    req_top_k: torch.Tensor,
+    req_top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    rank: torch.Tensor | None,
+    tp: int,
+    topk_candidates: int,
+    apply_topk_topp: bool,
+    apply_top_k: bool,
+) -> torch.Tensor:
+    """int32 ``[reqs / tp]``: the bonus tokens of block ``rank`` of the bonus
+    rows. The keys are the block of the unsplit draw's keys (one per global
+    row), so each row gets the uniforms, params and logits the unsplit
+    `sample_bonus` gives it; every op of `sample_bonus` is per row."""
+    num_reqs = bonus_logits.shape[0]
+    if rank is None or num_reqs % tp != 0:
+        raise ValueError(
+            f"bonus_rows_split needs the row split and {num_reqs} bonus rows "
+            f"that divide over {tp} ranks"
+        )
+    per_rank = num_reqs // tp
+    keys = _rank_rows(stream_keys(rng_counter, num_reqs, STREAM_BONUS), rank, per_rank)
+    return (
+        sample_bonus(
+            _rank_vocab_rows(bonus_logits, rank, per_rank),
+            _rank_rows(req_temperatures, rank, per_rank),
+            keyed_uniform(keys, bonus_logits.shape[-1]),
+            _rank_rows(req_top_k, rank, per_rank),
+            _rank_rows(req_top_p, rank, per_rank),
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
+        .view(-1)
+        .to(torch.int32)
+    )
 
 
 random_rejection_sample_keyed = torch.compile(

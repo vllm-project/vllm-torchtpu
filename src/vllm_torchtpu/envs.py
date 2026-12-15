@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE: bool = False
     TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT: bool = False
     TPU_MINIMAX_M3_DSPARK_VP_Q: bool = False
+    TPU_MINIMAX_M3_SPEC_VERIFY_BONUS_ROWS: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
     TPU_DSPARK_DRAFT_AR_MLP: bool = True
@@ -1113,6 +1114,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # path; no full-vocab gather of the draft logits. Default off.
     "TPU_MINIMAX_M3_DSPARK_VP_Q": env_bool(
         "TPU_MINIMAX_M3_DSPARK_VP_Q", default=False
+    ),
+    # With TPU_SAMPLER_KEYED_ROW_SPLIT: the keyed verify program samples only
+    # this rank's block of the bonus rows (the target split's partition, keys
+    # of the same global rows) and the bonus tokens ride the verify rows'
+    # all-gather, instead of every rank sampling every bonus row over the
+    # full vocabulary. Same tokens. Bonus rows that do not divide over the
+    # ranks keep the old path. Default off.
+    "TPU_MINIMAX_M3_SPEC_VERIFY_BONUS_ROWS": env_bool(
+        "TPU_MINIMAX_M3_SPEC_VERIFY_BONUS_ROWS", default=False
     ),
     # A DCP-sharded draft attention layer whose KV head spans two ranks
     # merges the two partials in one Pallas exchange

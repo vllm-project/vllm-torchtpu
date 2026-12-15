@@ -6022,22 +6022,32 @@ class TPUModelRunner(GPUModelRunner):
             self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
             self._sampler_applies_topk_topp(),
             self._sampler_applies_top_k(),
-            *self._keyed_row_split_args(target_logits),
+            *self._keyed_row_split_args(target_logits, bonus_logits),
         )
         return out
 
     def _keyed_row_split_args(
-        self, target_logits: torch.Tensor
-    ) -> tuple[torch.Tensor, int] | tuple[()]:
+        self, target_logits: torch.Tensor, bonus_logits: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, int] | tuple[torch.Tensor, int, bool] | tuple[()]:
         """TPU_SAMPLER_KEYED_ROW_SPLIT: the rejection sampler's row split
         (`RejectionSampler._row_split_args`) for `random_rejection_sample_keyed`;
-        no extra arguments when off."""
+        no extra arguments when off. TPU_MINIMAX_M3_SPEC_VERIFY_BONUS_ROWS
+        adds ``bonus_rows_split`` when the verify splits and the bonus rows
+        divide over the ranks (each rank samples its block of them); else
+        the arguments are unchanged."""
         assert self.rejection_sampler is not None
         if not envs.TPU_SAMPLER_KEYED_ROW_SPLIT:
             return ()
         split = self.rejection_sampler._row_split_args(target_logits, None)
         if split:
             self._log_spec_glue_once("TPU_SAMPLER_KEYED_ROW_SPLIT")
+            if (
+                envs.TPU_MINIMAX_M3_SPEC_VERIFY_BONUS_ROWS
+                and bonus_logits is not None
+                and bonus_logits.shape[0] % int(split[1]) == 0
+            ):
+                self._log_spec_glue_once("TPU_MINIMAX_M3_SPEC_VERIFY_BONUS_ROWS")
+                return (*split, True)
         return split
 
     @_pp_step
@@ -8458,7 +8468,7 @@ class TPUModelRunner(GPUModelRunner):
                 topk_candidates,
                 apply_topk_topp,
                 apply_top_k,
-                *self._keyed_row_split_args(target_logits),
+                *self._keyed_row_split_args(target_logits, bonus_logits),
             )
             synchronize_tensors(out)
 
