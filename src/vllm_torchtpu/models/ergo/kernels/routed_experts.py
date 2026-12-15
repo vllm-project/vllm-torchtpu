@@ -33,7 +33,12 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    TileFn,
+    TileSizes,
+    calculate_tiling,
+    gmm_v2,
+)
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     prepare_routed_gmm_inputs,
     ragged_gather_reduce,
@@ -43,6 +48,10 @@ MXFP8_BLOCK = 32
 _E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 # Rows per step of the loops over the computed (this rank's) sorted rows.
 _ROW_BLOCK = 512
+# Sorted rows (tokens x topk) from which the GMMs take large-M tiles, and
+# the [K, N] expert shapes those tiles were measured on.
+_LARGE_M_ROWS = 32768
+_LARGE_M_SHAPES = ((8192, 4096), (4096, 8192))
 
 
 def mxfp8_quant_dequant(x: jax.Array) -> jax.Array:
@@ -96,6 +105,22 @@ def _map_computed_rows(
 
     num_blocks = (num_computed + _ROW_BLOCK - 1) // _ROW_BLOCK
     return jax.lax.fori_loop(0, num_blocks, body, x)
+
+
+def _gmm_tiles(num_rows: int, size_k: int, size_n: int) -> TileSizes | TileFn:
+    """GMM tiles for `num_rows` sorted rows of a [size_k, size_n] expert.
+
+    gmm_v2 dequantizes the [tile_k, tile_n] weight tile on every grid step.
+    For the published checkpoint (8192 x 4096 experts) `calculate_tiling`
+    picks 64-row tiles (64 x 2048 up, 64 x 4096 down: three weight buffers
+    fill VMEM), so on a large (prefill) call that dequant, not the MXU, sets
+    the time; 256 x 1024 tiles dequantize a quarter as often per row. Small
+    (decode) calls touch a few rows per expert and keep the default, as do
+    shapes these tiles were not measured on.
+    """
+    if num_rows < _LARGE_M_ROWS or (size_k, size_n) not in _LARGE_M_SHAPES:
+        return calculate_tiling
+    return TileSizes(tile_m=256, tile_k=size_k, tile_n=1024, bucket_base=64)
 
 
 def routed_experts(
@@ -156,14 +181,18 @@ def routed_experts(
         maybe_quantize_lhs=False,
         zero_initialize=False,
     )
-    h = gmm(x, w13, rhs_scale=w13_scale)
+    h = gmm(
+        x, w13, rhs_scale=w13_scale, tile_info=_gmm_tiles(x.shape[0], *w13.shape[1:])
+    )
     ends = jnp.cumsum(group_sizes)
     num_computed = ends[-1]
     map_computed_rows = functools.partial(
         _map_computed_rows, num_computed=num_computed, use_ep=use_ep
     )
     a = map_computed_rows(lambda _, rows: mxfp8_quant_dequant(relu2(rows)), h)
-    y = gmm(a, w2, rhs_scale=w2_scale)
+    y = gmm(
+        a, w2, rhs_scale=w2_scale, tile_info=_gmm_tiles(a.shape[0], *w2.shape[1:])
+    )
 
     def expert_norm(start: jax.Array | int, y_rows: jax.Array) -> jax.Array:
         # Sorted rows are grouped by local expert; rows past the groups were
