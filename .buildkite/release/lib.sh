@@ -13,7 +13,8 @@
 # limitations under the License.
 # shellcheck shell=bash
 
-# Shared by the vllm-torchtpu-release steps. Sourced, not run.
+# Shared by the vllm-torchtpu-release steps and the CI image scripts
+# (publish_nightly_images.sh, setup_docker_env.sh). Sourced, not run.
 
 # Where the staged images go before anyone approves, and where approved images
 # are copied to. GAR is internal; Docker Hub is what users pull.
@@ -185,4 +186,11 @@ dockerhub_login() {
 # The digest part of <repo>@sha256:<hex>.
 digest_of() {
     echo "${1##*@}"
+}
+
+# The manifest digest the registry serves for <ref>. {{json .Manifest}}, not
+# {{.Manifest.Digest}}, which older buildx prints as a table.
+registry_digest() {
+    docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])'
 }

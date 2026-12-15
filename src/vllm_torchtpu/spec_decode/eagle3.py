@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -45,7 +46,6 @@ from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
-    _static_shape_args,
     disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
     iter_mtp_shared_heads,
@@ -1162,7 +1162,7 @@ class Eagle3Proposer:
             indexer_names,
         )
 
-    @_static_shape_args
+    @static_shape_args_owned
     @tpu_compile
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
         # Draft lm-head + greedy argmax, wrapped in one tpu_compile region
@@ -1185,7 +1185,7 @@ class Eagle3Proposer:
         ).argmax(dim=-1)
         return (draft_id + d2t[draft_id]).to(torch.int32)
 
-    @_static_shape_args
+    @static_shape_args_owned
     @tpu_compile
     def _draft_gather_rows(
         self,
@@ -1211,7 +1211,7 @@ class Eagle3Proposer:
             torch.index_select(y, 0, indices),
         )
 
-    @_static_shape_args
+    @static_shape_args_owned
     @tpu_compile
     def _draft_combine_hidden_states(
         self, aux0: torch.Tensor, aux1: torch.Tensor, aux2: torch.Tensor
@@ -1228,7 +1228,7 @@ class Eagle3Proposer:
             torch.cat((aux0, aux1, aux2), dim=-1)
         )
 
-    @_static_shape_args
+    @static_shape_args_owned
     @tpu_compile
     def _draft_seed_input_ids(
         self,

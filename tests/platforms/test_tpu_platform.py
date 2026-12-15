@@ -43,6 +43,8 @@ import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
 from vllm_torchtpu.bounded_cache import BoundedCache
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
+from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.platforms.tpu_platform import (
     TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
@@ -61,18 +63,28 @@ from vllm_torchtpu.platforms.tpu_platform import (
 
 
 @pytest.mark.parametrize(
-    "hybrid,unified,resumable,blocked",
+    "hybrid,attention_free,unified,resumable,blocked",
     [
-        (True, False, True, True),
-        (True, False, False, False),
-        (True, True, True, False),
-        (False, False, True, False),
+        (True, False, False, True, True),
+        (True, False, False, False, False),
+        (True, False, True, True, False),
+        (False, True, False, True, True),
+        (False, True, False, False, False),
+        (False, True, True, True, False),
+        (False, False, False, True, False),
     ],
 )
 @pytest.mark.parametrize("positional", [False, True])
 @pytest.mark.parametrize("connector", [None, "DecodeBenchConnector", "RaidenConnector"])
 def test_compact_mamba_rejects_resumable_input_before_admission(
-    monkeypatch, hybrid, unified, resumable, blocked, positional, connector
+    monkeypatch,
+    hybrid,
+    attention_free,
+    unified,
+    resumable,
+    blocked,
+    positional,
+    connector,
 ):
     calls = []
 
@@ -91,7 +103,9 @@ def test_compact_mamba_rejects_resumable_input_before_admission(
     assert InputProcessor.process_inputs is wrapped
     processor = object.__new__(InputProcessor)
     processor.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(is_hybrid=hybrid),
+        model_config=SimpleNamespace(
+            is_hybrid=hybrid, is_attention_free=attention_free
+        ),
         kv_transfer_config=(
             SimpleNamespace(kv_connector=connector) if connector is not None else None
         ),
@@ -338,6 +352,39 @@ class TestTpuPlatform:
         return vllm_config
 
     @patch("vllm_torchtpu.patch_registry.apply")
+    # The engine patches a pipeline installs for the whole process.
+    @patch("vllm_torchtpu.core.pp_chunk_scheduler.patch_engine_core_for_pp_chunks")
+    @patch("vllm_torchtpu.distributed.pp_engine.patch_executor_for_pp_buffered")
+    @patch("vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_env")
+    def test_check_and_update_config_prepares_each_host_for_its_slice(
+        self,
+        mock_prepare_mp_env,
+        mock_patch_executor,
+        mock_patch_engine_core,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        # PP4 over two hosts as two slices of one host each.
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        parallel_config = vllm_config.parallel_config
+        parallel_config.pipeline_parallel_size = 4
+        parallel_config.nnodes = 2
+        parallel_config.world_size = 4
+        parallel_config.world_size_across_dp = 4
+        vllm_config.additional_config = {"pp_slices": 2}
+        # What the pipeline checks read; set in ModelConfig.__post_init__.
+        vllm_config.model_config.hf_text_config = SimpleNamespace(
+            layer_types=None, index_topk=None
+        )
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        mock_prepare_mp_env.assert_called_once_with(
+            parallel_config, PipelineSlices(ranks=(2, 2), stages=4, nnodes=2)
+        )
+
+    @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
     )
@@ -565,6 +612,24 @@ class TestTpuPlatform:
         with pytest.raises(ValueError, match=match):
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({}, "needs a speculative config"),
+            ("on", "must be a dict"),
+            ({"unknown": 1}, "Unknown additional_config"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_gaad_config_is_refused_at_startup(
+        self, _mock_apply_patches, vllm_config, section, match
+    ):
+        """GaaD config validation runs in check_and_update_config at startup."""
+        vllm_config.speculative_config = None
+        vllm_config.additional_config = {"gaad": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize("layout", ["HND", "NHD"])
     @pytest.mark.parametrize(
@@ -1429,7 +1494,7 @@ class TestTpuPlatform:
         assert get_tpu_multihost_topology(64, device_name="TPU v7x") == "2,4,4,2"
         assert get_tpu_multihost_topology(512, device_name="TPU v7") == "4,8,8,2"
 
-        # Test TPU v8i / BoardFly lookup.
+        # Test TPU v8i lookup.
         assert get_tpu_multihost_topology(4, device_name="TPU v8i") == "4,1,1"
         assert get_tpu_multihost_topology(8, device_name="TPU8i") == "4,2,1"
         assert get_tpu_multihost_topology(16, device_name="TPU v8i") == "4,4,1"
@@ -1450,7 +1515,7 @@ class TestTpuPlatform:
             for world_size, topo in topo_map.items():
                 dims = [int(d) for d in topo.split(",")]
                 # For 4D torus topologies, the trailing T dimension is cores per chip,
-                # never devices. For 3D topologies (2D Torus X,Y,T and TPU 8i C,B,G),
+                # never devices. For 3-tuple topologies (2D Torus X,Y,T and TPU v8i),
                 # total chips is the full product.
                 chips = math.prod(dims[:-1]) if len(dims) == 4 else math.prod(dims)
                 assert chips * devices_per_chip == world_size
@@ -1519,16 +1584,19 @@ class TestPhasedProfilingConfigValidation:
 
 
 class TestLoRAConfigValidation:
-    """LoRA runs on a single chip with a dense generative model and no
-    speculative decoding; any other setting is rejected at startup, by name."""
+    """LoRA runs on a dense generative model with no speculative decoding, on
+    one chip or with tensor parallelism; any other setting is rejected at
+    startup, by name."""
 
     @staticmethod
     def _config(
         *,
         is_moe=False,
+        is_hybrid=False,
         runner_type="generate",
         speculative_config=None,
         lora=None,
+        model=None,
         **parallel,
     ):
         # By the time the platform hook runs, verify_with_model_config has
@@ -1537,7 +1605,11 @@ class TestLoRAConfigValidation:
         return SimpleNamespace(
             lora_config=LoRAConfig(**lora),
             model_config=SimpleNamespace(
-                is_moe=is_moe, runner_type=runner_type, dtype=torch.bfloat16
+                is_moe=is_moe,
+                is_hybrid=is_hybrid,
+                runner_type=runner_type,
+                dtype=torch.bfloat16,
+                **(model or {}),
             ),
             parallel_config=ParallelConfig(**parallel),
             speculative_config=speculative_config,
@@ -1549,6 +1621,33 @@ class TestLoRAConfigValidation:
     def test_single_chip_dense_model_passes(self, lora):
         _validate_lora_config(self._config(lora=lora))
 
+    def test_tensor_parallel_dense_model_passes(self):
+        _validate_lora_config(self._config(tensor_parallel_size=4))
+
+    @pytest.mark.parametrize(("tp_size", "padded"), [(1, False), (4, False), (8, True)])
+    def test_padded_query_heads_are_rejected(self, tp_size, padded):
+        """Qwen2.5-7B has 28 query heads and 4 KV heads, which the model's
+        config hook pads at TP=8."""
+        config = self._config(
+            tensor_parallel_size=tp_size,
+            model={
+                "model_arch_config": SimpleNamespace(total_num_attention_heads=28),
+                "get_total_num_kv_heads": lambda: 4,
+            },
+        )
+        update_gqa_head_padding_config(config.model_config, config.parallel_config)
+
+        if not padded:
+            _validate_lora_config(config)
+            return
+        with pytest.raises(
+            ValueError, match="tensor_parallel_size that pads the query heads"
+        ):
+            _validate_lora_config(config)
+
+    def test_single_chip_hybrid_model_passes(self):
+        _validate_lora_config(self._config(is_hybrid=True))
+
     def test_without_lora_nothing_is_checked(self):
         config = self._config(tensor_parallel_size=2)
         config.lora_config = None
@@ -1558,7 +1657,6 @@ class TestLoRAConfigValidation:
     @pytest.mark.parametrize(
         "kwargs,setting",
         [
-            ({"tensor_parallel_size": 2}, "tensor_parallel_size > 1"),
             ({"data_parallel_size": 2}, "data_parallel_size > 1"),
             ({"pipeline_parallel_size": 2}, "pipeline_parallel_size > 1"),
             (
@@ -1571,6 +1669,10 @@ class TestLoRAConfigValidation:
                 "decode_context_parallel_size > 1",
             ),
             ({"speculative_config": object()}, "speculative decoding"),
+            (
+                {"tensor_parallel_size": 2, "is_hybrid": True},
+                "tensor_parallel_size > 1 on a hybrid model",
+            ),
             ({"is_moe": True}, "MoE models"),
             ({"runner_type": "pooling"}, "pooling models"),
             ({"lora": {"fully_sharded_loras": True}}, "fully_sharded_loras"),
@@ -1590,14 +1692,12 @@ class TestLoRAConfigValidation:
             _validate_lora_config(self._config(**kwargs))
 
     def test_every_unsupported_setting_is_listed(self):
-        config = self._config(
-            tensor_parallel_size=2, lora={"lora_dtype": torch.float16}
-        )
+        config = self._config(data_parallel_size=2, lora={"lora_dtype": torch.float16})
 
         with pytest.raises(ValueError) as excinfo:
             _validate_lora_config(config)
 
-        assert "tensor_parallel_size > 1" in str(excinfo.value)
+        assert "data_parallel_size > 1" in str(excinfo.value)
         assert "lora_dtype torch.float16" in str(excinfo.value)
 
 
@@ -1726,6 +1826,39 @@ def test_config_hook_registers_tpu_kv_connectors_by_name():
     ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
 
 
+def test_register_tpu_weight_transfer_engines_is_idempotent():
+    """Verify _register_tpu_weight_transfer_engines registers 'raiden' safely."""
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _register_tpu_weight_transfer_engines,
+    )
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RaidenWeightTransferEngine,
+    )
+
+    _register_tpu_weight_transfer_engines()
+    _register_tpu_weight_transfer_engines()
+
+    assert "raiden" in WeightTransferEngineFactory._registry
+    assert WeightTransferEngineFactory._registry["raiden"]() is (
+        RaidenWeightTransferEngine
+    )
+
+
+def test_check_and_update_config_rejects_invalid_raiden_sync_config():
+    """Bad tpu_raiden_rl_* values fail fast at startup before workers spawn."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RAIDEN_RL_PARALLELISM_KEY,
+    )
+
+    vllm_config = MagicMock()
+    vllm_config.additional_config = {RAIDEN_RL_PARALLELISM_KEY: 0}
+    with pytest.raises(ValueError, match=RAIDEN_RL_PARALLELISM_KEY):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
 def _device_left_unset():
     """Stop ``DeviceConfig`` building ``torch.device("tpu")`` off a TPU."""
     return patch.object(TpuPlatform, "uses_host_device_handling", return_value=True)
@@ -1743,6 +1876,28 @@ def test_check_and_update_config_accepts_a_config_without_a_model(
     assert vllm_config.parallel_config.is_moe_model is None
     # The hook reached its end rather than short-circuiting.
     assert vllm_config.compilation_config.splitting_ops == []
+
+
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_configures_features_before_activation(
+    mock_prepare_env, monkeypatch
+):
+    """model_features.configure gets this config before the activation
+    patches, so patches gated on a shared feature see it."""
+    calls = []
+    monkeypatch.setattr(
+        tpu_platform.model_features,
+        "configure",
+        lambda cfg: calls.append(("configure", cfg)),
+    )
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kw: calls.append(("apply", stage))
+    )
+    with _device_left_unset():
+        vllm_config = VllmConfig()
+    calls.clear()
+    TpuPlatform.check_and_update_config(vllm_config)
+    assert calls[:2] == [("configure", vllm_config), ("apply", "platform_activation")]
 
 
 @pytest.mark.parametrize("splitting_ops", [None, [], ["test::host_boundary"]])
@@ -1836,10 +1991,14 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
     for (target, name), original in zip(targets, originals):
         monkeypatch.setattr(target, name, original)
     other_model = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="llama"), model="llama"
+        hf_config=SimpleNamespace(model_type="llama"),
+        model="llama",
+        architecture="LlamaForCausalLM",
     )
     qwen_model = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="qwen3_vl"), model="Qwen/Qwen3-VL-4B"
+        hf_config=SimpleNamespace(model_type="qwen3_vl"),
+        model="Qwen/Qwen3-VL-4B",
+        architecture="Qwen3VLForConditionalGeneration",
     )
     reg.apply("platform_activation", model_config=other_model)
     assert [getattr(target, name) for target, name in targets] == originals
@@ -2165,6 +2324,33 @@ def test_peer_replay_requires_the_compile_cache(
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", disable_cache)
     if raises:
         with pytest.raises(ValueError, match="VLLM_DISABLE_COMPILE_CACHE"):
+            _validate_peer_replay_config()
+    else:
+        _validate_peer_replay_config()
+
+
+@pytest.mark.parametrize(
+    "parallel, peer_replay, mega_aot, raises",
+    [
+        ("1", "1", "1", True),
+        ("1", "1", "0", False),
+        ("1", "0", "1", False),
+        ("0", "1", "1", False),
+    ],
+)
+def test_peer_replay_rejects_the_mega_aot_artifact(
+    monkeypatch, parallel, peer_replay, mega_aot, raises
+):
+    """A rank warm-started from the mega AOT artifact builds its piecewise
+    backends without compile_all_ranges, so it would never join the
+    agreement a peer compiling a rank-dependent graph waits in: peer replay
+    with VLLM_USE_MEGA_AOT_ARTIFACT=1 fails at startup instead of hanging."""
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", parallel)
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", peer_replay)
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", mega_aot)
+    if raises:
+        with pytest.raises(ValueError, match="VLLM_USE_MEGA_AOT_ARTIFACT"):
             _validate_peer_replay_config()
     else:
         _validate_peer_replay_config()

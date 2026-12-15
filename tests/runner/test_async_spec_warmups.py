@@ -290,6 +290,8 @@ def test_the_async_drafter_warmup_pads_draft_free_chunks(monkeypatch):
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         _pp_handoff=None,
         enforce_eager=False,
+        _megakernel=None,
+        model_adapter=None,
         lora_config=None,
         maybe_setup_dummy_loras=lambda _config: contextlib.nullcontext(),
         _precompile_timed=lambda _label: contextlib.nullcontext(),
@@ -307,7 +309,7 @@ def test_the_async_drafter_warmup_pads_draft_free_chunks(monkeypatch):
         runner_mod, "maybe_create_mm_encoder_manager", lambda *_a, **_k: None
     )
     TPUModelRunner.capture_model(runner)
-    assert "_precompile_rejection_sampler" in calls
+    assert "_precompile_verify" in calls
     assert "_precompile_non_spec_chunk_padding" in calls
     assert "_precompile_async_spec_glue" in calls
 
