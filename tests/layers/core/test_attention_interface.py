@@ -40,6 +40,7 @@ import numpy as np
 import pytest
 from absl.testing import parameterized
 
+from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     KVCacheLayout,
     KVCacheType,
@@ -682,6 +683,150 @@ def test_sparsecore_gather_ring_plumbing(entry_point: str, ring: bool):
     expected = sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS if ring else 0
     assert ring_slots
     assert set(ring_slots) == {expected}
+
+
+@pytest.mark.parametrize(
+    "token_bytes, value_bytes", [(LKV_DIM, LKV_DIM), (64, ROPE_DIM), (128, ROPE_DIM)]
+)
+def test_pack_lane_dense_matches_pack_tokens(token_bytes, value_bytes):
+    """The 128-lane pack of the in-gather KV write holds `pack_tokens`' words,
+    then zeros: nope, packed 64 B rope and padded 128 B rope tokens."""
+    rng = np.random.default_rng(token_bytes)
+    values = jnp.asarray(rng.integers(0, 256, (20, value_bytes), np.uint8))
+    want = np.asarray(kv_cache_utils.pack_tokens(values, token_bytes))
+    got = np.asarray(attention_interface._pack_lane_dense(values, token_bytes))
+    assert got.shape == (20, 128)
+    np.testing.assert_array_equal(got[:, : want.shape[1]], want)
+    assert not got[:, want.shape[1] :].any()
+
+
+def test_pack_lane_dense_reads_multi_byte_values_as_bytes():
+    """A bf16 token is packed from its bytes, as `pack_tokens` packs it."""
+    rng = np.random.default_rng(7)
+    raw = jnp.asarray(rng.integers(0, 2**16, (20, 32), np.uint16))
+    values = jax.lax.bitcast_convert_type(raw, jnp.bfloat16)
+    want = np.asarray(kv_cache_utils.pack_tokens(values, 64))
+    got = np.asarray(attention_interface._pack_lane_dense(values, 64))
+    np.testing.assert_array_equal(got[:, : want.shape[1]], want)
+    assert not got[:, want.shape[1] :].any()
+
+
+def test_pack_lane_dense_rejects_a_token_wider_than_token_bytes():
+    """A 128-byte bf16 rope token against the 64-byte packed rope spec raises
+    an error. It is not cut to its first 64 bytes."""
+    with pytest.raises(AssertionError, match="more than the 64B"):
+        attention_interface._pack_lane_dense(jnp.zeros((4, 64), jnp.bfloat16), 64)
+
+
+def test_dcp_kv_write_runs_the_writer_input_checks():
+    """The in-gather KV write checks its inputs as the DCP cache writer does:
+    a bf16 `kv_c_normed` (the cache is fp8) raises an error."""
+    with pytest.raises(AssertionError, match="kv-cache-dtype fp8"):
+        attention_interface._dcp_kv_write(
+            jnp.zeros(NOPE_SC_SPEC.shape, NOPE_SC_SPEC.jax_dtype),
+            jnp.zeros(ROPE_SC_SPEC.shape, ROPE_SC_SPEC.jax_dtype),
+            jnp.zeros((4, LKV_DIM), jnp.bfloat16),
+            jnp.zeros((4, ROPE_DIM), jnp.float8_e4m3fn),
+            jnp.full((1,), 4, jnp.int32),
+            jnp.zeros((1, 4), jnp.int32),
+            jnp.array([0, 4], jnp.int32),
+            jnp.int32(0),
+            nope_spec=NOPE_SC_SPEC,
+            rope_spec=ROPE_SC_SPEC,
+            dcp_size=2,
+            interleave_size=4,
+        )
+
+
+@pytest.mark.parametrize(
+    "num_tokens, chunk_size, want",
+    [(1, 256, False), (2, 256, True), (32, 256, True), (33, 256, False)]
+    + [(16, 16, True), (32, 16, False)],
+)
+def test_fused_window_prep_applies(num_tokens, chunk_size, want):
+    """One chunk of 2 to 32 tokens. A 32-token bucket with a 16-token chunk is
+    two chunks, so the kernel does not fuse the prep."""
+    got = sparse_mla_kernel.fused_window_prep_applies(num_tokens, chunk_size)
+    assert got is want
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens, chunk", [(4, 256), (1, 256), (32, 16)])
+@pytest.mark.parametrize("kv_write_in_gather", [False, True])
+def test_dcp_kv_write_in_gather_plumbing(
+    kv_write_in_gather: bool, tokens: int, chunk: int
+):
+    """With TPU_DCP_MLA_KV_WRITE_IN_GATHER on a fused-prep decode bucket, the DCP
+    entry point skips the cache writer, hands the kernel this rank's packed
+    rows and returns the caches the kernel returns. Off, or on a bucket where
+    the kernel does not run the fused prep (1 token, or 32 tokens in 16-token
+    chunks, for which the kernel would raise an error on `kv_write`), the
+    writer runs and the kernel gets no `kv_write`."""
+    dcp_size, topk = 2, 1024
+    write_in_gather = kv_write_in_gather and 2 <= tokens <= chunk
+    devices = jax.local_devices()
+    if len(devices) < dcp_size:
+        pytest.skip(f"needs {dcp_size} local devices, got {len(devices)}")
+    mesh = jax.sharding.Mesh(np.array(devices[:dcp_size]), ("dcp",))
+    recorded = []
+
+    def fake_kernel(q, kv_nope, kv_rope, *args, **kwargs):
+        del args
+        recorded.append(kwargs["kv_write"])
+        lse = jnp.zeros((q.shape[0], q.shape[1]), jnp.float32)
+        if kwargs["kv_write"] is None:
+            return q, lse
+        return q, lse, kv_nope + 1, kv_rope + 1
+
+    writer = mock.Mock(side_effect=lambda nope, rope, *a, **kw: (nope, rope))
+    envs = attention_interface.envs
+    with (
+        mock.patch.object(envs, "TPU_DCP_MLA_TOPK_CAP", 512),
+        mock.patch.object(envs, "TPU_DCP_MLA_TOPK_CAP_CHUNK", chunk),
+        mock.patch.object(envs, "TPU_DCP_MLA_MASK_IN_KERNEL", True),
+        mock.patch.object(envs, "TPU_DCP_MLA_FUSED_PREP", True),
+        mock.patch.object(envs, "TPU_DCP_MLA_KV_WRITE_IN_GATHER", kv_write_in_gather),
+        mock.patch.object(
+            attention_interface.sparse_mla_kernel,
+            "sparse_ragged_paged_attention",
+            side_effect=fake_kernel,
+        ),
+        mock.patch.object(
+            attention_interface, "update_sparse_mla_kv_cache_dcp", writer
+        ),
+    ):
+        nope, rope, _, _ = attention_interface.sparse_mla_attention_dcp(
+            jnp.ones((tokens, 2, LKV_DIM), jnp.bfloat16),
+            jnp.ones((tokens, 2, ROPE_DIM), jnp.bfloat16),
+            jnp.zeros((tokens, LKV_DIM), jnp.float8_e4m3fn),
+            jnp.zeros((tokens, ROPE_DIM), jnp.float8_e4m3fn),
+            jnp.zeros(
+                (dcp_size * NOPE_SC_SPEC.shape[0], *NOPE_SC_SPEC.shape[1:]), jnp.uint32
+            ),
+            jnp.zeros(
+                (dcp_size * ROPE_SC_SPEC.shape[0], *ROPE_SC_SPEC.shape[1:]), jnp.uint32
+            ),
+            jnp.full((dcp_size * tokens, topk), -1, jnp.int32),
+            jnp.full((1,), tokens, jnp.int32),
+            jnp.zeros((4,), jnp.int32),
+            jnp.array([0, tokens], jnp.int32),
+            jnp.array([0, 0, 1], jnp.int32),
+            mesh,
+            NOPE_SC_SPEC,
+            ROPE_SC_SPEC,
+            dcp_axis_name="dcp",
+            dcp_size=dcp_size,
+            interleave_size=4,
+        )
+
+    assert writer.called != write_in_gather
+    (kv_write,) = recorded
+    if not write_in_gather:
+        assert kv_write is None
+        assert not np.asarray(nope).any()
+        return
+    assert kv_write.shape == (3 * 16, 128) and kv_write.dtype == jnp.uint32
+    assert (np.asarray(nope) == 1).all() and (np.asarray(rope) == 1).all()
 
 
 def _call_dcp_capped_gate(tokens: int, topk_width: int):

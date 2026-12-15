@@ -442,6 +442,84 @@ class SparseMLAScatterTest(parameterized.TestCase):
         # Ownership is a partition: every valid token on exactly one rank.
         self.assertEqual(written, inp["num_tokens"])
 
+    @parameterized.named_parameters(
+        dict(testcase_name=f"d{d}_i{i}", dcp_size=d, interleave_size=i)
+        for d, i in ((2, 4), (16, 4))
+    )
+    def test_dcp_kv_write_in_gather_matches_the_jnp_writer(
+        self, dcp_size, interleave_size
+    ):
+        """The in-gather KV write on every rank equals the DCP golden writer.
+
+        `attention_interface._dcp_kv_write` builds the operand from the inputs
+        of `update_sparse_mla_kv_cache_dcp`, and the SparseCore gather writes
+        it. Both caches must equal `update_sparse_mla_kv_cache_dcp_jax`. The
+        16 real tokens plus 4 padding tokens take two subcore rounds. The
+        gather has no live row, so only its write phase changes the caches.
+        """
+        from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
+        from vllm_torchtpu.layers.core import attention_interface
+
+        inp = self._generate_inputs(4, 4, 512, 64)
+        specs = {
+            "nope_spec": inp["specs"]["nope_sc"],
+            "rope_spec": inp["specs"]["rope_sc"],
+        }
+        num_pad = 4
+
+        def _pad(values):
+            # On the uint8 view: a float8 concatenate canonicalizes NaN bytes.
+            raw = jax.lax.bitcast_convert_type(values, jnp.uint8)
+            tail = jnp.full((num_pad, raw.shape[1]), 0xAB, jnp.uint8)
+            return jax.lax.bitcast_convert_type(
+                jnp.concatenate([raw, tail], axis=0), values.dtype
+            )
+
+        nope = jnp.zeros(specs["nope_spec"].shape, specs["nope_spec"].jax_dtype)
+        rope = jnp.zeros(specs["rope_spec"].shape, specs["rope_spec"].jax_dtype)
+        args = (
+            nope,
+            rope,
+            _pad(inp["kv_c_normed"]),
+            _pad(inp["k_pe"]),
+            inp["seq_lens"],
+            inp["block_tables"],
+            inp["query_start_loc"],
+        )
+        query_tokens, topk = 4, 2048
+        indices = jnp.zeros((query_tokens, topk), jnp.int32)
+        written = 0
+        for rank in range(dcp_size):
+            kwargs = dict(specs, dcp_size=dcp_size, interleave_size=interleave_size)
+            kv_write = attention_interface._dcp_kv_write(
+                *args, jnp.int32(rank), **kwargs
+            )
+            got = jax.block_until_ready(
+                native_sc_gather.dsa_gather_native_sc(
+                    nope,
+                    rope,
+                    indices,
+                    out_size=query_tokens * topk,
+                    atoms_per_batch=1,
+                    num_live_indices=jnp.int32(0),
+                    live_multiple=topk,
+                    kv_write=kv_write,
+                )
+            )[2:]
+            want = kv_cache_utils.update_sparse_mla_kv_cache_dcp_jax(
+                *args, jnp.int32(rank), **kwargs
+            )
+            for name, g, w in zip(("nope", "rope"), got, want):
+                np.testing.assert_array_equal(
+                    np.asarray(g),
+                    np.asarray(w),
+                    err_msg=f"rank {rank}: {name} cache differs from the jnp writer",
+                )
+            rows = _decode_rows(got[0], specs["nope_spec"])
+            written += int(rows.any(axis=1).sum())
+        # Ownership is a partition: every valid token on exactly one rank.
+        self.assertEqual(written, inp["num_tokens"])
+
 
 class ScatterContractTest(parameterized.TestCase):
     """Host-side argument checks; no device work, so these run anywhere."""

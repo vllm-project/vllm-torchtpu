@@ -47,6 +47,7 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     update_sparse_mla_kv_cache,
     update_sparse_mla_kv_cache_dcp,
 )
+from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
 from vllm_torchtpu.kernels.mla.v2.tuned_params import TuningKey, get_tuned_params
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
@@ -91,6 +92,85 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
             f"sparse MLA attention kernel batch size ({batch})."
         )
     return {"gather_and_attention_chunk_size": chunk}
+
+
+def _pack_lane_dense(values: jax.Array, token_bytes: int) -> jax.Array:
+    """`kv_cache_utils.pack_tokens` as u32[num_tokens, 128] rows.
+
+    Word `w` holds byte `w` of each of the token's `WORD_BYTES` bands, as in
+    `pack_tokens`, and words past the token are zero. The words are built from
+    lane slices of the bytes, so XLA emits one lane-dense fusion instead of the
+    relayout that `pack_tokens`' [T, 4, band] reshape costs at decode sizes.
+
+    Like `pack_tokens`, it raises an AssertionError when a token has more than
+    `token_bytes` bytes, instead of dropping the bytes past `token_bytes`.
+    """
+    assert token_bytes % kv_cache_utils.WORD_BYTES == 0, (
+        f"token_bytes ({token_bytes}) must be a multiple of {kv_cache_utils.WORD_BYTES}"
+    )
+    u8 = jax.lax.bitcast_convert_type(values, jnp.uint8).reshape(values.shape[0], -1)
+    assert u8.shape[-1] <= token_bytes, (
+        f"token is {u8.shape[-1]}B, more than the {token_bytes}B reserved for it"
+    )
+    band = token_bytes // kv_cache_utils.WORD_BYTES
+    words = None
+    for b in range(kv_cache_utils.WORD_BYTES):
+        if b * band >= u8.shape[-1]:
+            break
+        part = u8[:, b * band : (b + 1) * band].astype(jnp.uint32) << (8 * b)
+        words = part if words is None else words | part
+    assert words is not None
+    if words.shape[-1] < 128:
+        words = jnp.pad(words, ((0, 0), (0, 128 - words.shape[-1])))
+    return words
+
+
+def _dcp_kv_write(
+    kv_cache_nope: jax.Array,
+    kv_cache_rope: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    dcp_rank: jax.Array,
+    *,
+    nope_spec: SparseMLAKVCacheSpec,
+    rope_spec: SparseMLAKVCacheSpec,
+    dcp_size: int,
+    interleave_size: int,
+) -> jax.Array:
+    """Builds the in-gather KV write that replaces `update_sparse_mla_kv_cache_dcp`.
+
+    It takes the arguments of `update_sparse_mla_kv_cache_dcp` and runs the
+    same input checks. Instead of writing the caches, it returns this step's
+    rows packed by `native_sc_gather.pack_write_rows`. Passed as `kv_write` to
+    `sparse_ragged_paged_attention`, the SparseCore gather writes the same
+    bytes to the same rows of this rank's shards as that writer, and the
+    caches are read only for their checks here.
+
+    Returns:
+      u32[3 * Tp, 128], the `kv_write` operand of `pack_write_rows`. Tp is the
+      token count rounded up to a multiple of 16.
+    """
+    kv_cache_utils.check_inputs(
+        kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec
+    )
+    dst_rows = kv_cache_utils.get_dcp_dst_rows(
+        kv_c_normed.shape[0],
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        dcp_rank,
+        nope_spec=nope_spec,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+    )
+    return native_sc_gather.pack_write_rows(
+        dst_rows,
+        _pack_lane_dense(kv_c_normed, nope_spec.token_bytes),
+        _pack_lane_dense(k_pe, rope_spec.token_bytes),
+    )
 
 
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
@@ -1364,21 +1444,7 @@ def sparse_mla_attention_dcp(
         query_start_loc_,
         request_distribution_,
     ):
-        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
-            kv_cache_nope,
-            kv_cache_rope,
-            kv_c_normed,
-            k_pe,
-            seq_lens_,
-            block_tables_,
-            query_start_loc_,
-            nope_spec=nope_spec,
-            rope_spec=rope_spec,
-            dcp_size=dcp_size,
-            interleave_size=interleave_size,
-            dcp_axis_name=dcp_axis_name,
-        )
-
+        dcp_rank = streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size)
         # The capped path (and its chunk) applies only where the kernel takes
         # it: SparseCore caches and a top-k wider than the cap.
         topk_cap = envs.TPU_DCP_MLA_TOPK_CAP
@@ -1422,10 +1488,47 @@ def sparse_mla_attention_dcp(
             if topk_cap
             else sparse_mla_chunk_kwargs()
         )
+        # TPU_DCP_MLA_KV_WRITE_IN_GATHER on buckets where the kernel runs the
+        # fused prep: the SparseCore gather that feeds the kernel writes this
+        # step's tokens into both caches first, so only their rows and packed
+        # bytes are built here. The kernel raises an error for `kv_write`
+        # without the fused prep, so this uses the kernel's own size check.
+        # Other buckets (1 token, or more than one chunk) keep the separate
+        # writer.
+        kv_args = (
+            kv_cache_nope,
+            kv_cache_rope,
+            kv_c_normed,
+            k_pe,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            dcp_rank,
+        )
+        kv_kwargs = dict(
+            nope_spec=nope_spec,
+            rope_spec=rope_spec,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+        )
+        kv_write = None
+        if (
+            envs.TPU_DCP_MLA_KV_WRITE_IN_GATHER
+            and fused_prep
+            and sparse_mla_kernel.fused_window_prep_applies(
+                topk_idx.shape[0], chunk_kwargs["gather_and_attention_chunk_size"]
+            )
+        ):
+            kv_write = _dcp_kv_write(*kv_args, **kv_kwargs)
+        else:
+            kv_cache_nope, kv_cache_rope = update_sparse_mla_kv_cache_dcp(
+                *kv_args, **kv_kwargs
+            )
+
         # Virtual page ordinal -> physical block in this rank's own shard, the
         # same resolution the scatter above and `streamindex_topk_dcp` use.
         local_block_tables = jnp.mod(block_tables_, jnp.int32(nope_spec.num_pages))
-        output, lse = sparse_mla_kernel.sparse_ragged_paged_attention(
+        attn = sparse_mla_kernel.sparse_ragged_paged_attention(
             q,
             kv_cache_nope,
             kv_cache_rope,
@@ -1443,10 +1546,14 @@ def sparse_mla_attention_dcp(
             topk_cap=topk_cap,
             lse_mask_empty=mask_in_kernel,
             fused_window_prep=fused_prep,
+            kv_write=kv_write,
             **chunk_kwargs,
             **gather_kwargs,
             **split_kwargs,
         )
+        output, lse = attn[:2]
+        if kv_write is not None:
+            kv_cache_nope, kv_cache_rope = attn[2:]
         if owns is not None:
             lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).

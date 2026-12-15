@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
     TPU_DCP_MLA_MASK_IN_KERNEL: bool = False
     TPU_DCP_MLA_FUSED_PREP: bool = False
+    TPU_DCP_MLA_KV_WRITE_IN_GATHER: bool = False
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
     TPU_NAME: str | None = None
@@ -519,6 +520,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # capped window indices and the SparseCore gather's live bound in one
     # Pallas call. Same gathered rows. A 1-token bucket keeps the unfused prep.
     "TPU_DCP_MLA_FUSED_PREP": env_bool("TPU_DCP_MLA_FUSED_PREP", default=False),
+    # With TPU_DCP_MLA_FUSED_PREP, on the buckets where the fused prep runs
+    # (one chunk of 2 to 32 tokens): the SparseCore gather that feeds the
+    # attention kernel writes the step's KV rows into both caches before it
+    # gathers, instead of a separate cache writer. Same bytes. Other buckets
+    # keep the separate writer.
+    "TPU_DCP_MLA_KV_WRITE_IN_GATHER": env_bool(
+        "TPU_DCP_MLA_KV_WRITE_IN_GATHER", default=False
+    ),
     # QK pair-blocked GDN conv layout for Raiden transfers.  Not supported
     # with the unified GDN state pool: its kernel reads segment-major
     # [Q | K | V] conv rows, so the pool manifest rejects this flag.  Must
