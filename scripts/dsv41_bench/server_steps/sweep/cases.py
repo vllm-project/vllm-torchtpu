@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Serving workloads with rank-local frozen source slots and prompt lengths."""
 
+import os
 from dataclasses import replace
 
 K = 1024
@@ -32,6 +33,7 @@ DECODE = {
         (96, (16, 17, 28, 30, 32, 33)),
         (300, (16, 32)),
         (800, (16,)),
+        (144, (6, 12, 24, 48)),  # AgentX 147K context, decode-only pool sizes
     ]
     for n in counts
 }
@@ -70,6 +72,9 @@ def case_plan(scenario, suite):
             ]
     else:
         raise ValueError("Sweeps require encoder_extend or decode_dp16")
+    # DSV41_SWEEP_CASES picks cases by name for one-launch probes.
+    if names := os.environ.get("DSV41_SWEEP_CASES"):
+        cases = names.split(",")
     plan.extend((f"{i:02d}-{case}", case) for i, case in enumerate(cases, 1))
     if suite == "full":
         plan.append(("ci-end", None))
