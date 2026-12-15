@@ -189,7 +189,8 @@ vLLM takes the largest page that the legs' attention backend offers here,
 128 or 256 tokens, and that divides the leg's block, so on this tree:
 
 - p01 and `gate-dp4tp2-1p1d` pair as written: both legs take 256-token
-  pages, in both gate arms.
+  pages, in both gate arms. The decode leg's block is 2560 tokens, or 4608
+  with the float32 SSM state of the gate's `tradeoffs_off` arm.
 - p08, `gate-tp8-dcp4-1p1d` and the AgentX points p05, p10 and p12, which
   run p08's legs, do not pair as written. The prefill leg's block (2304
   tokens; 4352 with the float32 SSM state of the gate's `tradeoffs_off`
