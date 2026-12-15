@@ -860,6 +860,7 @@ class TPUWorker(WorkerBase):
 
         # From the post-profile budget, so the pool leaves room for activations.
         self.model_runner.kv_cache_manager.size_compact_mamba_kv_cache(available)
+        self.model_runner.kv_cache_manager.size_mixed_ds_v4_kv_cache(available)
 
         cap = self._pooling_kv_cache_cap_bytes()
         if cap is not None and cap < available:

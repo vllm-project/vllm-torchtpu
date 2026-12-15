@@ -1500,6 +1500,53 @@ class KVCacheManager:
         self.runner._mamba_num_blocks = sizing.mamba_num_blocks
         self._compact_mamba_sizing = sizing
 
+    def size_mixed_ds_v4_kv_cache(self, avail: int) -> None:
+        """Pin `cache_config.num_gpu_blocks_override` to the blocks that fit in
+        `avail` when DeepSeek-V4 caches share a model with other attention
+        caches (e.g. sparse MLA).
+
+        vLLM budgets the hybrid groups as aliasing one packed block, but the
+        TPU gives every layer beside DSv4's overlays arrays of its own, so a
+        block costs the sum of the layers' pages. DSv4's SWA and state
+        overlays are counted unshared, which only errs on the small side.
+        A no-op for pure DSv4 models or a user-pinned block count.
+        """
+        cache_config = self.runner.cache_config
+        if cache_config.num_gpu_blocks_override is not None:
+            return
+        context = self.runner.vllm_config.compilation_config.static_forward_context
+        specs = self.get_kv_cache_spec()
+        ds_v4 = {name for name in specs if is_cache_for_ds_v4(context[name])}
+        if not ds_v4 or ds_v4 == set(specs):
+            return
+        block_bytes = 0
+        for name, spec in specs.items():
+            if isinstance(context[name], DeepseekV32IndexerCache):
+                assert isinstance(spec, AttentionSpec)
+                shape = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(
+                    1, spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+                )
+                block_bytes += math.prod(shape) * spec.dtype.itemsize
+            else:
+                block_bytes += spec.page_size_bytes
+        num_blocks = avail // block_bytes
+        if num_blocks <= 0:
+            raise ValueError(
+                f"KV cache budget {avail / 2**30:.2f} GiB holds no block of "
+                f"{block_bytes} bytes across {len(specs)} cache layers; raise "
+                "--gpu-memory-utilization or lower --max-num-batched-tokens."
+            )
+        cache_config.num_gpu_blocks_override = num_blocks
+        logger.info(
+            "DeepSeek-V4 caches beside other attention caches: "
+            "num_gpu_blocks_override=%d (%d bytes per block over %d cache layers, "
+            "%.2f GiB available).",
+            num_blocks,
+            block_bytes,
+            len(specs),
+            avail / 2**30,
+        )
+
     def size_compact_mamba_kv_cache(self, avail: int) -> None:
         """Set `cache_config.num_gpu_blocks_override` to the compact-mamba
         block count that fits in `avail`.
@@ -2155,10 +2202,15 @@ class KVCacheManager:
         # `_initialize_ds_v4_kv_cache`, so the loop below stays DSv4-free.
         # TODO: replace per-model flags (`_unified_kv_layout`,
         # `_is_ds_v4`) with per-layout allocation dispatch around a shared tail.
-        _is_ds_v4 = any(
-            is_cache_for_ds_v4(module)
-            for module in self.runner.vllm_config.compilation_config.static_forward_context.values()  # noqa: E501
+        static_forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
         )
+        ds_v4_layer_names = {
+            name
+            for name, module in static_forward_context.items()
+            if is_cache_for_ds_v4(module)
+        }
+        _is_ds_v4 = bool(ds_v4_layer_names)
 
         # ---- Block-major KV Cache Initialization (VLLM_TPU_BLOCK_MAJOR_KV) ----
         # Bundles all attention layer fragments into a single contiguous array in HBM:
@@ -2264,13 +2316,19 @@ class KVCacheManager:
 
         if _is_ds_v4:
             self.ds_v4._initialize_ds_v4_kv_cache(
-                kv_cache_config, _per_layer_spec, kv_caches, kv_cache_config.num_blocks
+                kv_cache_config,
+                _per_layer_spec,
+                kv_caches,
+                kv_cache_config.num_blocks,
+                ds_v4_layer_names,
             )
 
         # Pure-attention HMA groups overlay native placement regions. The
         # non-unified Mamba path instead budgets separate typed arrays in
         # _update_mamba_page_size_padded and must keep those allocations.
-        share_attention_regions = not kv_cache_config.has_mamba_layers
+        # DSv4's packed slab is overlaid above; layers beside it (e.g. sparse
+        # MLA) get arrays of their own below.
+        share_attention_regions = not kv_cache_config.has_mamba_layers and not _is_ds_v4
         attention_regions: dict[
             tuple[int, int],
             dict[
@@ -2376,12 +2434,14 @@ class KVCacheManager:
                 )
             device_caches.extend(shared_attention_caches.values())
 
-        for kv_cache_tensor in [] if _is_ds_v4 else kv_cache_config.kv_cache_tensors:
+        for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             # Each descriptor names layers within the whole backing allocation;
             # its size is not a per-layer budget. TPU's separate typed caches
             # use the scheduler's block count and the normalized page geometry.
             num_blocks = kv_cache_config.num_blocks
             for layer_index, layer_name in enumerate(kv_cache_tensor.layers):
+                if layer_name in ds_v4_layer_names:
+                    continue
                 kv_cache_spec = _per_layer_spec(layer_name)
                 region = (
                     kv_cache_tensor.offset + layer_index * kv_cache_tensor.layer_stride,
