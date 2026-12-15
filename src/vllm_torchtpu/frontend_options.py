@@ -57,16 +57,11 @@ class FrontendOptions:
     mismatch disables the cache."""
 
     tokenize_prefix_cache_max_tokens: int = 256_000_000
-    """Most token ids the tokenization cache keeps per API server; the least
-    recently used prompts are evicted first. Read only with
-    ``tokenize_prefix_cache``. This trades API-server host memory for
-    tokenization CPU time. A cached token id holds about 15 bytes when
-    conversations reuse their earlier turns (measured with the Qwen3.5
-    tokenizer on multi-turn chats) and up to about 40 bytes with little
-    prefix reuse, so the default allows about 4 to 10 GB per API server, and
-    each DP API server has its own cache. A smaller limit evicts more
-    conversations, whose next turn is then encoded in full (the token ids are
-    the same either way). Lower it to bound an API server's host memory."""
+    """Most token ids the tokenization cache keeps per API server (each DP API
+    server has its own); the least recently used prompts are evicted first.
+    Read only with ``tokenize_prefix_cache``. A cached id holds about 38
+    bytes, so a full cache takes about 10 GB at the default. A smaller limit
+    bounds host memory and encodes more turns in full, with the same ids."""
 
     def __post_init__(self) -> None:
         if self.tokenize_prefix_cache_max_tokens <= 0:
