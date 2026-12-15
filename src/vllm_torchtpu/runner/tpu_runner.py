@@ -5693,9 +5693,14 @@ class TPUModelRunner(GPUModelRunner):
                 self._pp_topk_buffer.fill_(-1)
         if envs.TPU_ROPE_CACHE_TRUNCATE:
             self._truncate_rope_caches()
+        rope_copies = runner_utils.RowMajorCopies()
         if envs.TPU_ROPE_CACHE_ROW_MAJOR:
-            runner_utils.relayout_rope_caches(self.model)
-        runner_utils.relayout_rope_tables(self.model)
+            runner_utils.relayout_rope_caches(self.model, rope_copies)
+        runner_utils.relayout_rope_tables(self.model, rope_copies)
+        if envs.TPU_ROPE_CACHE_ROW_MAJOR:
+            # Every name of a replaced table now reaches its copy. Without the
+            # flag the rotary modules keep theirs, which a draft may share.
+            rope_copies.release_originals()
         if envs.TPU_MOE_HASH_TABLE_ROW_MAJOR:
             runner_utils.relayout_hash_tables(self.model)
 
@@ -5708,8 +5713,9 @@ class TPUModelRunner(GPUModelRunner):
                 # Draft layers own compact RoPE tables too; executables are
                 # compiled against row-major tables, so a {0,1} draft table
                 # fails at launch with RuntimeProgramInputMismatch.
-                runner_utils.relayout_rope_tables(draft_model)
+                runner_utils.relayout_rope_tables(draft_model, rope_copies)
                 self._init_draft_projection_pairs(draft_model)
+        del rope_copies
 
         # After the drafter: an MTP draft re-reads the target checkpoint.
         from vllm_torchtpu.model_loader_patches import evict_loaded_weights_page_cache

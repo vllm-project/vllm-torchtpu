@@ -49,6 +49,58 @@ def test_shared_tables_relaid_once_and_still_shared():
     assert torch.equal(first, shared) and torch.equal(third, other)
 
 
+class _Rotary(torch.nn.Module):
+    def __init__(self, table: torch.Tensor):
+        super().__init__()
+        self.register_buffer("cos_sin_cache", table, persistent=False)
+
+
+class _RotaryAttention(_Attention):
+    """An attention whose own table is its rotary module's cache, as
+    `compact_rope_caches` leaves it when max_model_len spans the cache."""
+
+    def __init__(self, rotary: _Rotary):
+        super().__init__(rotary.cos_sin_cache)
+        self.rotary_emb = rotary
+
+
+def test_a_table_reached_under_several_names_is_copied_once():
+    """The rotary cache, the target's own table, a draft layer on the same
+    rotary module and their paired rows: one row-major copy each."""
+    rotary = _Rotary(torch.randn(8, 64))
+    original = rotary.cos_sin_cache
+    target = torch.nn.ModuleList([_RotaryAttention(rotary), _RotaryAttention(rotary)])
+    seen: list[torch.Tensor] = []
+
+    def fake_row_major(tensor: torch.Tensor) -> torch.Tensor:
+        seen.append(tensor)
+        return tensor.clone()
+
+    with (
+        mock.patch.object(utils, "_to_row_major", side_effect=fake_row_major),
+        mock.patch.object(utils, "_install_entry_layout_pin"),
+        mock.patch.object(utils, "RotaryEmbeddingBase", _Rotary),
+        mock.patch.object(utils.envs, "TPU_ROPE_PAIRED_ROWS", True),
+    ):
+        copies = utils.RowMajorCopies()
+        utils.relayout_rope_caches(target, copies)
+        utils.relayout_rope_tables(target, copies)
+        copies.release_originals()
+        assert original not in copies
+        # A draft built after the relayout reads the rotary module's copy.
+        draft = torch.nn.ModuleList([_RotaryAttention(rotary)])
+        utils.relayout_rope_tables(draft, copies)
+
+    assert len(seen) == 2  # the cache, then its paired rows
+    assert seen[0] is original
+    copy = rotary.cos_sin_cache
+    assert copy is not original and torch.equal(copy, original)
+    for attention in (*target, *draft):
+        assert attention._tpu_rope_cache is copy
+        assert attention._tpu_rope_pairs is target[0]._tpu_rope_pairs
+    assert torch.equal(target[0]._tpu_rope_pairs, utils._pair_rows(original))
+
+
 def test_non_2d_or_missing_tables_are_skipped():
     attention = _Attention(torch.randn(8))
     model = torch.nn.ModuleList([attention, torch.nn.Linear(2, 2)])
@@ -133,5 +185,5 @@ def test_runner_load_model_relayouts_draft_model_rope_tables():
         drafter.load_model.assert_called_once_with(target_model)
         assert mock_relayout.call_count == 2
         mock_relayout.assert_has_calls(
-            [mock.call(target_model), mock.call(draft_model)]
+            [mock.call(target_model, mock.ANY), mock.call(draft_model, mock.ANY)]
         )

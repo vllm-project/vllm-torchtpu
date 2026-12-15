@@ -425,8 +425,47 @@ def _to_row_major(tensor: torch.Tensor) -> torch.Tensor:
     return device_tensor
 
 
-def relayout_rope_caches(model: torch.nn.Module):
+class RowMajorCopies:
+    """The row-major copies made at load, by the tensor each replaces.
+
+    One table reached under several names -- a rotary module's cache and the
+    attention's own `_tpu_rope_cache`, a draft layer sharing a target
+    rotary module -- gets one copy (and one paired copy), not one per name:
+    each copy of a [1048576, 64] FP32 table is 512 MiB with its 64 lanes
+    padded to 128. Holds each original so its id stays unique until
+    `release_originals`, and drop the map once loading is done.
+    """
+
+    def __init__(self) -> None:
+        self._copies: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._pairs: dict[int, torch.Tensor] = {}
+
+    def __contains__(self, tensor: torch.Tensor) -> bool:
+        return id(tensor) in self._copies
+
+    def row_major(self, tensor: torch.Tensor) -> torch.Tensor:
+        if id(tensor) not in self._copies:
+            copy = _to_row_major(tensor)
+            self._copies[id(tensor)] = (tensor, copy)
+            # A copy reached again (a module installed it) is its own.
+            self._copies[id(copy)] = (copy, copy)
+        return self._copies[id(tensor)][1]
+
+    def release_originals(self) -> None:
+        """Forget, and so free, the tables that were replaced; later passes
+        (a draft built on the same rotary modules) still find the copies."""
+        self._copies = {k: v for k, v in self._copies.items() if v[0] is v[1]}
+
+    def paired(self, row_major: torch.Tensor) -> torch.Tensor:
+        """The `_pair_rows` copy of a table `row_major` returned."""
+        if id(row_major) not in self._pairs:
+            self._pairs[id(row_major)] = _to_row_major(_pair_rows(row_major))
+        return self._pairs[id(row_major)]
+
+
+def relayout_rope_caches(model: torch.nn.Module, copies: RowMajorCopies | None = None):
     """Re-materialize every rope cache with a row-major device layout."""
+    copies = RowMajorCopies() if copies is None else copies
     num_changed = 0
     for name, module in model.named_modules():
         if not isinstance(module, RotaryEmbeddingBase):
@@ -442,7 +481,7 @@ def relayout_rope_caches(model: torch.nn.Module):
         if any(b.ndim != 2 for _, b in caches):
             continue
         for buf_name, buf in caches:
-            setattr(module, buf_name, _to_row_major(buf))
+            setattr(module, buf_name, copies.row_major(buf))
         num_changed += 1
         logger.info(
             "Relayouted rope cache %s to {1,0} (shape %s)",
@@ -455,38 +494,34 @@ def relayout_rope_caches(model: torch.nn.Module):
     logger.info("Row-major relayouted %d rope caches", num_changed)
 
 
-def relayout_rope_tables(model: torch.nn.Module):
+def relayout_rope_tables(model: torch.nn.Module, copies: RowMajorCopies | None = None):
     """Re-materialize model-owned RoPE tables (`_tpu_rope_cache`) row-major.
 
     DeepSeek V4.1 attentions own compact copies of their rotary tables
     (shared across layers), which `relayout_rope_caches` does not see. Left
     dim-0-minor, every step transposed each [103424, 64] table for the
     row-major Pallas RoPE kernels: 3 x 30 us per 40L 100k decode step.
-    Unlike the full rotary caches (up to [1048576, 64]), these tables only
-    span max_model_len rows, so the row-major padding stays small.
+    These tables span max_model_len rows; at a 1M-token max_model_len that
+    is the whole rotary cache, so `copies` shares the copy
+    `relayout_rope_caches` already made of it.
     """
-    # id(original) -> (original, row-major copy); holding the original keeps
-    # its id from being reused while the map is live.
-    relaid: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-    # id(original) -> two-row-packed copy (`_tpu_rope_pairs`), shared likewise.
-    paired: dict[int, torch.Tensor] = {}
+    copies = RowMajorCopies() if copies is None else copies
+    num_relaid = 0
     for name, module in model.named_modules():
         table = getattr(module, "_tpu_rope_cache", None)
         if not isinstance(table, torch.Tensor) or table.ndim != 2:
             continue
-        if id(table) not in relaid:
-            relaid[id(table)] = (table, _to_row_major(table))
+        if table not in copies:
             logger.info(
                 "Relayouted rope table %s._tpu_rope_cache to {1,0} (shape %s)",
                 name,
                 tuple(table.shape),
             )
-        module._tpu_rope_cache = relaid[id(table)][1]
+        module._tpu_rope_cache = copies.row_major(table)
+        num_relaid += 1
         if envs.TPU_ROPE_PAIRED_ROWS and 2 * table.shape[1] == 128:
-            if id(table) not in paired:
-                paired[id(table)] = _to_row_major(_pair_rows(table))
-            module._tpu_rope_pairs = paired[id(table)]
-    if relaid:
+            module._tpu_rope_pairs = copies.paired(module._tpu_rope_cache)
+    if num_relaid:
         _install_entry_layout_pin()
 
 
