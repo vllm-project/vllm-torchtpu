@@ -52,7 +52,7 @@ def test_forward_model_records_the_form_of_each_step(sp_on, monkeypatch, rows, s
         seen.append(sequence_parallel.is_active())
         return torch.zeros(rows, 4)
 
-    runner = SimpleNamespace(model=model)
+    runner = SimpleNamespace(model=model, _megakernel=None)
     positions = torch.arange(rows)
     out, aux = TPUModelRunner.forward_model(runner, positions, positions)
     assert seen == [sliced]
@@ -62,7 +62,9 @@ def test_forward_model_records_the_form_of_each_step(sp_on, monkeypatch, rows, s
 def test_forward_model_leaves_sequence_parallel_off_when_disabled(monkeypatch):
     monkeypatch.setattr(sequence_parallel, "enabled", lambda: False)
     monkeypatch.setattr(sequence_parallel, "_ACTIVE", True)
-    runner = SimpleNamespace(model=lambda **kwargs: torch.zeros(4096, 4))
+    runner = SimpleNamespace(
+        model=lambda **kwargs: torch.zeros(4096, 4), _megakernel=None
+    )
     positions = torch.arange(4096)
     TPUModelRunner.forward_model(runner, positions, positions)
     assert sequence_parallel.is_active() is False
