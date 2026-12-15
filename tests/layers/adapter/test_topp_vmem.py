@@ -19,6 +19,7 @@ so the kernel is checked against the numpy order model here and against
 XLA on TPU in the exos probe."""
 
 import jax
+from jax import lax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -119,10 +120,13 @@ def test_kernel_matches_model_search(rows, seed):
     for probs in _cases(rng, rows):
         p = _ps(rng, probs)
         want = _model_threshold(probs, p, win)
-        got = tv.vmem_threshold(jnp.asarray(probs), jnp.asarray(p), interpret=True)
-        np.testing.assert_array_equal(
-            np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
-        )
+        for depth, f32 in ((1, False), (2, True), (3, False)):
+            got = tv.vmem_threshold(
+                jnp.asarray(probs), jnp.asarray(p), depth=depth, f32=f32, interpret=True
+            )
+            np.testing.assert_array_equal(
+                np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
+            )
 
 
 def test_model_mutant_differs():
@@ -166,3 +170,19 @@ def test_mass_kernel_matches_model(rows):
                 tv.vmem_mass(jnp.asarray(x), jnp.asarray(thr), win=win - 1, interpret=True)
             )
             assert (bad.view(np.int32) != want.view(np.int32)).sum() >= rows // 4
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3, 4])
+def test_spec_search_equals_search_any_predicate(depth):
+    """Speculative passes take the bit-by-bit search's path even for a
+    non-monotonic predicate (pseudo-random in the key)."""
+    rng = np.random.default_rng(depth)
+    salt = jnp.asarray(rng.integers(1, 2**31 - 1, size=(8, 128)), jnp.int32)
+
+    def lt(thr):
+        h = lax.bitcast_convert_type(thr, jnp.int32) * jnp.int32(-1640531535) ^ salt
+        return (h >> 7) & 1 == 1
+
+    want = tv.search((8, 128), lt)
+    got = tv.spec_search((8, 128), lambda thrs: [lt(t) for t in thrs], depth)
+    np.testing.assert_array_equal(np.asarray(got).view(np.int32), np.asarray(want).view(np.int32))
