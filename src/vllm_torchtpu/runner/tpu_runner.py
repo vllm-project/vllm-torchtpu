@@ -99,6 +99,7 @@ from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -600,7 +601,7 @@ def _spec_logprob_row_tokens(
     return out[:num_rows, None]
 
 
-@_static_shape_args
+@static_shape_args_owned
 @helper_compile("fused_greedy_verify_from_top_tokens")
 def _fused_greedy_verify_from_top_tokens(
     tokens: torch.Tensor,
@@ -632,7 +633,7 @@ def _fused_greedy_verify_from_top_tokens(
     )
 
 
-@_static_shape_args
+@static_shape_args_owned
 @helper_compile("fused_greedy_verify_from_logits")
 def _fused_greedy_verify_from_logits(
     logits: torch.Tensor,
