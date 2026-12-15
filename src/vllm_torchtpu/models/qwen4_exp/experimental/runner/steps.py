@@ -1112,9 +1112,8 @@ class RunnerSteps(ModelHooks):
         """The async drafter when it is this folder's EAGLE/MTP proposer, the
         only one with a seed the verify program can fold
         (`verify_seed_args`, `async_seed_warm_args`, `stash_verify_seed`);
-        None for core's proposers. The folder proposer becomes the
-        registered drafter with #3218 (on #3380); until then this is None and
-        the drafter runs its own seed."""
+        None for core's proposers (`hooks.register_runtime` registers the
+        folder proposer for the MTP draft)."""
         if not self.runner._is_async_drafter:
             return None
         drafter = self.runner._async_drafter
