@@ -74,6 +74,7 @@ def _check_registered(arch):
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(architecture=arch),
         additional_config={"model_plan": {"profile": "agentx-c32"}},
+        speculative_config=None,
     )
     with mock.patch.object(TPUQwen4ExpConfig, "verify_and_update_config") as verify:
         MODELS_CONFIG_MAP[arch].verify_and_update_config(cfg)

@@ -64,9 +64,11 @@ def register_runtime() -> None:
 
     _install_block_table_version()
 
-    # The MTP draft keeps the shared Eagle3Proposer here: registering this
-    # directory's copy needs the draft proposer hook (#3380), and #3218 adds
-    # that registration on top of it.
+    # No draft proposer is registered here: registering this directory's
+    # copy needs the draft proposer hook (#3380), and #3218 adds that
+    # registration on top of it. Until then the config hook rejects
+    # speculative decoding for a model plan (the shared Eagle3Proposer does
+    # not feed the tier's MTP draft its hc_count * H wide hidden state).
 
     # kernels/ and ops/ are hashed by the shared rule; the pooled cache layout
     # changes graph argument extents, and the model plan (every feature,
