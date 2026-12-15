@@ -14,10 +14,12 @@
 from __future__ import annotations
 
 import functools
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import jax
+import numpy as np
 import torch
 from vllm.distributed import get_pcp_group
 from vllm.utils.math_utils import cdiv
@@ -205,6 +207,10 @@ class AttentionMetadataBuilderContext:
     query_start_loc: torch.Tensor
     request_distribution: torch.Tensor
     position_ids_override: torch.Tensor | None = None
+    # Host values of `seq_lens` when the device tensor is a plain upload of
+    # them; lets `stage_block_table_uploads` reuse an unchanged walk. None
+    # when the device values differ (async spec decode subtracts on device).
+    seq_lens_cpu: torch.Tensor | None = None
     host_schedule: HostScheduleSnapshot | None = None
     # Compact-mamba per-request recurrent-slot ids (device int32, length =
     # target_num_reqs). Only the mamba group's builder reads it; None when the
@@ -354,8 +360,9 @@ def _staged_walk_products_compiled(
     - Returns: tables + states + (ckpts if ckpt_window > 1) + (prefill_ckpts
       for declaring groups if prefill_ckpt_offsets is given).
 
-    Issued for every staged walk, dummy runs included, so warmup and lockstep
-    ranks dispatch the same program sequence.
+    Issued for every dummy walk, so warmup compiles it. A serving walk whose
+    inputs repeat the last walk of its layout reuses that walk's outputs and
+    issues nothing (`_reusable_walk`); the program has no collectives.
     """
     return _staged_walk_products(
         staged_dev,
@@ -391,6 +398,17 @@ def _noop_release() -> None:
     pass
 
 
+def release_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Return a buffer registered by `zeros_h2d_source` to the free pool as
+    its most recently used entry."""
+    key = (host.numel(), host.dtype)
+    free = runner._free_h2d_sources.pop(key, None)
+    if free is None:
+        free = []
+    free.append(host)
+    runner._free_h2d_sources[key] = free
+
+
 def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     """`host.to(runner.device, non_blocking=True)`, keeping `host` alive until
     the runner's next input-staging fence has been synchronized.
@@ -407,18 +425,101 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     assert host.is_contiguous()
     recycle = id(host) in runner._registered_h2d_sources
     if recycle:
-        key = (host.numel(), host.dtype)
 
         def release_cb() -> None:
-            free = runner._free_h2d_sources.pop(key, None)
-            if free is None:
-                free = []
-            free.append(host)
-            runner._free_h2d_sources[key] = free
+            release_h2d_source(runner, host)
     else:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
     return host.to(runner.device, non_blocking=True)
+
+
+# Walk layouts that keep their last staged upload and walk products (see
+# `_reusable_walk`), least recently used dropped first: a full walk and a
+# drafter's targeted walk, for up to two chunks.
+_WALK_REUSE_MAX = 4
+
+
+@dataclass
+class _StagedWalk:
+    """One walk's staged block-table upload and the products derived from it,
+    with the host inputs they were derived from."""
+
+    packed: np.ndarray
+    mamba_rows: bytes
+    prefill_ckpt_offsets: torch.Tensor | None
+    staged_block_tables: dict[int, torch.Tensor]
+    staged_mamba_products: (
+        dict[int, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] | None
+    )
+
+
+def _mamba_rows(
+    ctx: AttentionMetadataBuilderContext,
+    num_reqs_padded: int,
+    mamba_geom: list[tuple[int, int, int, int | None]],
+) -> bytes | None:
+    """The block-table column each row's mamba state and checkpoints are read
+    from (-1 for an empty row), per mamba group: with the staged tables, all
+    `_staged_walk_products` reads. None when the host cannot know them."""
+    if not mamba_geom:
+        return b""
+    if ctx.seq_lens_cpu is None:
+        return None
+    seq_lens = ctx.seq_lens_cpu[:num_reqs_padded].numpy().astype(np.int64)
+    cols = [
+        np.where(seq_lens > 0, np.clip((seq_lens - 1) // bs, 0, t - 1), -1)
+        for _, t, bs, _ in mamba_geom
+    ]
+    return np.concatenate(cols).tobytes()
+
+
+def _reusable_walk(
+    runner: Any,
+    ctx: AttentionMetadataBuilderContext,
+    key: tuple,
+    flat: torch.Tensor,
+    mamba_rows: bytes | None,
+) -> _StagedWalk | None:
+    """The walk `key` staged last, when it read exactly what this one would:
+    the same packed tables, mamba rows and prefill checkpoint offsets (one
+    device tensor while unchanged, `_upload_unless_unchanged`). Dummy walks
+    (`position_ids_override`) never reuse."""
+    if ctx.position_ids_override is not None or mamba_rows is None:
+        return None
+    cached = runner._staged_walks.get(key)
+    if (
+        cached is None
+        or cached.mamba_rows != mamba_rows
+        or cached.prefill_ckpt_offsets is not ctx.mamba_prefill_ckpt_offsets
+        or not np.array_equal(cached.packed, flat.numpy())
+    ):
+        return None
+    runner._staged_walks.move_to_end(key)
+    return cached
+
+
+def _remember_walk(
+    runner: Any,
+    ctx: AttentionMetadataBuilderContext,
+    key: tuple,
+    flat: torch.Tensor,
+    mamba_rows: bytes | None,
+) -> None:
+    if ctx.position_ids_override is not None or mamba_rows is None:
+        return
+    assert ctx.staged_block_tables is not None
+    walks: OrderedDict[tuple, _StagedWalk] = runner._staged_walks
+    walks.pop(key, None)
+    if len(walks) >= _WALK_REUSE_MAX:
+        walks.popitem(last=False)
+    walks[key] = _StagedWalk(
+        packed=flat.numpy().copy(),
+        mamba_rows=mamba_rows,
+        prefill_ckpt_offsets=ctx.mamba_prefill_ckpt_offsets,
+        staged_block_tables=ctx.staged_block_tables,
+        staged_mamba_products=ctx.staged_mamba_products,
+    )
 
 
 def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
@@ -756,8 +857,10 @@ def stage_block_table_uploads(
     walk, transfers once, and hands each group's build() a flat view of its
     region via `ctx.staged_block_tables` (instead of one small per-group H2D
     per build). `gids` limits staging to a subset of groups; None stages every
-    group. Dummy runs stage the same layout zero-filled so warmup dispatches
-    the program sequence serving will. Views die with the per-chunk context.
+    group. Dummy runs stage the same layout zero-filled and always walk, so
+    warmup compiles the walk program; a serving walk whose inputs repeat the
+    last walk of its layout reuses its tables and products instead
+    (`_reusable_walk`). Views die with the per-chunk context.
     """
     if not runner.attn_groups:
         # Pre-initialization dummy runs build metadata before the KV cache
@@ -803,8 +906,6 @@ def stage_block_table_uploads(
             offset += num_reqs_padded * target_num_blocks
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = stage_h2d_upload(runner, flat)
-
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices
     # (replaces one micro-program per group per step).
@@ -833,6 +934,29 @@ def stage_block_table_uploads(
                 )
                 mamba_entry_indices.append(i)
 
+    # Between block-boundary crossings and batch changes a decode step
+    # stages the same tables and reads the same mamba rows: reuse the last
+    # walk of this layout instead of uploading and walking again.
+    walk_key = (
+        tuple(gid for gid, _, _ in entries),
+        num_reqs_padded,
+        ctx.start_index,
+        tuple(table_geom),
+        tuple(mamba_geom),
+        ctx.mamba_ckpt_window,
+    )
+    mamba_rows = _mamba_rows(ctx, num_reqs_padded, mamba_geom)
+    reused = _reusable_walk(runner, ctx, walk_key, flat, mamba_rows)
+    if reused is not None:
+        if id(flat) in runner._registered_h2d_sources:
+            # Never uploaded: back to the pool now.
+            release_h2d_source(runner, flat)
+        ctx.staged_block_tables = reused.staged_block_tables
+        ctx.staged_mamba_products = reused.staged_mamba_products
+        return
+
+    staged_dev = stage_h2d_upload(runner, flat)
+
     if len(entries) == 1 and not mamba_geom:
         # Exactly one group with no mamba derivation: the flat upload is
         # already the complete table view; avoid launching an unnecessary
@@ -840,6 +964,7 @@ def stage_block_table_uploads(
         gid, _, target_num_blocks = entries[0]
         length = num_reqs_padded * target_num_blocks
         ctx.staged_block_tables = {gid: staged_dev[:length]}
+        _remember_walk(runner, ctx, walk_key, flat, mamba_rows)
         return
 
     walk = (
@@ -884,3 +1009,4 @@ def stage_block_table_uploads(
                 ckpts[j],
                 prefill_ckpt,
             )
+    _remember_walk(runner, ctx, walk_key, flat, mamba_rows)

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -55,6 +56,7 @@ class TestAttentionMetadataBuilderPlumbing:
         runner._unfenced_h2d_sources = []
         runner._free_h2d_sources = {}
         runner._registered_h2d_sources = set()
+        runner._staged_walks = OrderedDict()
         runner.attn_groups = []
         runner._unified_kv_layout = False
         runner.pcp_manager = None
@@ -547,6 +549,92 @@ class TestAttentionMetadataBuilderPlumbing:
         assert set(ctx.staged_block_tables) == {0}
         assert ctx.staged_mamba_products is None
         assert ctx.staged_block_tables[0].numel() == 4 * 4
+
+    @pytest.mark.parametrize("num_groups", [1, 3])
+    def test_unchanged_walk_reuses_its_block_table_upload(self, num_groups):
+        """A walk whose packed tables repeat the last upload of its layout
+        reuses that device copy and returns its buffer to the pool; a changed
+        block uploads again."""
+        runner = self._make_runner_mock(num_groups=num_groups)
+        self._make_attn_groups(
+            runner, [self._make_builder(runner, gid) for gid in range(num_groups)]
+        )
+
+        def walk():
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=2,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.ones(4, dtype=torch.int32),
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            )
+            stage_block_table_uploads(runner, ctx, 4)
+            return ctx.staged_block_tables
+
+        first = walk()
+        assert len(runner._unfenced_h2d_sources) == 1
+        again = walk()
+        assert len(runner._unfenced_h2d_sources) == 1
+        assert sum(len(v) for v in runner._free_h2d_sources.values()) == 1
+        for gid in first:
+            torch.testing.assert_close(again[gid], first[gid], rtol=0, atol=0)
+
+        runner.input_batch.block_table[0].get_cpu_tensor.return_value[1, 0] = 77
+        changed = walk()
+        assert len(runner._unfenced_h2d_sources) == 2
+        assert int(changed[0].view(4, 4)[1, 0]) == 77
+
+    def test_mamba_walk_reuse_follows_the_state_block(self):
+        """A unified-pool walk is reused only while every row reads its mamba
+        state from the same block-table column; crossing a block boundary
+        walks again and matches a fresh walk."""
+        runner = self._make_runner_mock(num_groups=3, max_num_blocks_per_req=6)
+        runner._unified_kv_layout = True
+        self._make_attn_groups(
+            runner,
+            [self._make_builder(runner, 0)]
+            + [self._make_mamba_builder(runner, gid) for gid in (1, 2)],
+        )
+
+        def walk(seq_lens, with_host=True):
+            seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=3,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=seq_lens,
+                seq_lens_cpu=seq_lens if with_host else None,
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
+            )
+            stage_block_table_uploads(runner, ctx, 4)
+            return ctx
+
+        first = walk([17, 33, 40, 0])
+        uploads = len(runner._unfenced_h2d_sources)
+        # Block size 16: every row stays in its state block.
+        same = walk([18, 34, 41, 0])
+        assert len(runner._unfenced_h2d_sources) == uploads
+        assert same.staged_mamba_products is first.staged_mamba_products
+        # Row 2 crosses into the next block.
+        crossed = walk([19, 35, 49, 0])
+        assert len(runner._unfenced_h2d_sources) == uploads + 1
+        runner._staged_walks.clear()
+        fresh = walk([19, 35, 49, 0])
+        for gid in (1, 2):
+            torch.testing.assert_close(
+                crossed.staged_mamba_products[gid][0],
+                fresh.staged_mamba_products[gid][0],
+                rtol=0,
+                atol=0,
+            )
+        assert not torch.equal(
+            crossed.staged_mamba_products[1][0], first.staged_mamba_products[1][0]
+        )
+        # Without host seq_lens the rows are unknown: always walk.
+        walk([19, 35, 49, 0], with_host=False)
+        assert len(runner._unfenced_h2d_sources) == uploads + 3
 
     @pytest.mark.parametrize("num_groups", [1, 3])
     def test_each_staged_walk_owns_its_host_buffer(self, num_groups):

@@ -23,6 +23,7 @@ import dataclasses
 import math
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -263,6 +264,8 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_device, synchronize_te
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+    from vllm_torchtpu.layers.core.attention_metadata import _StagedWalk
 
 
 @dataclass
@@ -1243,6 +1246,9 @@ class TPUModelRunner(GPUModelRunner):
         self._subst_index_upload: (
             tuple[tuple, tuple[torch.Tensor, ...], tuple[np.ndarray, ...]] | None
         ) = None
+        # Walk layout -> its last staged block-table upload and walk products,
+        # least recently used first; see `stage_block_table_uploads`.
+        self._staged_walks: OrderedDict[tuple, _StagedWalk] = OrderedDict()
 
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
@@ -4137,6 +4143,9 @@ class TPUModelRunner(GPUModelRunner):
             start_index=start_index,
             use_max_model_len=use_max_model_len,
             seq_lens=seq_lens,
+            seq_lens_cpu=(
+                None if subtract_rejected else self.seq_lens_cpu[:target_num_reqs]
+            ),
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             host_schedule=host_schedule,
