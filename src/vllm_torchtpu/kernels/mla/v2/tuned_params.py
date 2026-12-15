@@ -1342,6 +1342,44 @@ tuned_params_mapping: dict[TuningKey, TunableParams] = {
         decode_batch_size=1,
         q_split=2,
     ),
+    # Mistral Large 3 TP16 4096-token prefill: 8 local heads, 128-token pages.
+    TuningKey(
+        case="mixed",
+        max_num_tokens=4096,
+        actual_num_q_heads=8,
+        actual_lkv_dim=512,
+        actual_r_dim=64,
+        kv_dtype="float8_e4m3fn",
+        q_dtype="bfloat16",
+        page_size_per_kv_packing=32,
+        kv_packing=4,
+        max_num_seqs=32,
+        pages_per_seq=1024,
+    ): TunableParams(
+        num_kv_pages_per_block=8,
+        num_queries_per_block=512,
+        vmem_limit_bytes=62914560,
+        q_split=4,
+    ),
+    # Mistral Large 3 TP16 8192-token prefill: 8 local heads, 128-token pages.
+    TuningKey(
+        case="mixed",
+        max_num_tokens=8192,
+        actual_num_q_heads=8,
+        actual_lkv_dim=512,
+        actual_r_dim=64,
+        kv_dtype="float8_e4m3fn",
+        q_dtype="bfloat16",
+        page_size_per_kv_packing=32,
+        kv_packing=4,
+        max_num_seqs=32,
+        pages_per_seq=1024,
+    ): TunableParams(
+        num_kv_pages_per_block=8,
+        num_queries_per_block=512,
+        vmem_limit_bytes=62914560,
+        q_split=4,
+    ),
 }
 
 
