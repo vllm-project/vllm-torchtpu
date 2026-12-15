@@ -869,7 +869,7 @@ class RaidenWorkerSync:
             if delta_kwargs:
                 delta_map = delta_kwargs["delta_layers"]
                 patch_bytes = sum(
-                    math.prod(delta_map[int(info["weight_layer_idx"])]["sender_shards"])
+                    sum(int(s) for s in info["segments_per_shard"])
                     * int(info["segment_words"])
                     * 4
                     for info in self._sync.delta_patch_layers()
@@ -1294,14 +1294,8 @@ class RaidenWeightTransferEngine(
             # Keep the existing delta config when delta_layers is omitted.
             delta_layers = sync.delta_layers
         elif self._last_delta_layers is not None:
-            # Preserve the last bound delta config across a failed rebind retry.
-            delta_layers = {
-                k: {
-                    "capacity": v["capacity"],
-                    "trainer_shards": list(v["trainer_shards"]),
-                }
-                for k, v in self._last_delta_layers.items()
-            }
+            # Restore the last bound delta config across a failed rebind retry.
+            delta_layers = self._last_delta_layers
 
         if sync is not None and not sync.matches_binding(
             job_name=init_info.job_name,

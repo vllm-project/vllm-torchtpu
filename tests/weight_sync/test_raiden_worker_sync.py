@@ -673,11 +673,30 @@ def test_delta_on_resolves_exact_keys_and_publishes_patches() -> None:
             "trainer_shards": (2, 1),
         },
     }
-    with _patched_ws() as (ws_cls, ws_inst):
+    with (
+        _patched_ws() as (ws_cls, ws_inst),
+        patch.object(raiden_worker_sync.logger, "info") as mock_log_info,
+    ):
+        # Populate delta_patch_layers before bind() so the host patch-byte log
+        # runs against real segment counts (4*2/2=4 segments for QKV, 2*1/2=1
+        # for o_proj; segment_words=8+capacity).
+        ws_inst.delta_patch_layers.return_value = [
+            {"segment_words": 8 + 64, "segments_per_shard": [4]},
+            {"segment_words": 8 + 16, "segments_per_shard": [1]},
+        ]
         sync = raiden_worker_sync.RaidenWorkerSync(
             "rollout", coords=coords, delta_layers=delta_layers
         )
         sync.bind(model)
+        expected_patch_mib = (4 * (8 + 64) + 1 * (8 + 16)) * 4 / 2**20
+        patch_logs = [
+            call.args
+            for call in mock_log_info.call_args_list
+            if "host delta patch buffer" in str(call.args[0])
+        ]
+        assert len(patch_logs) == 1
+        assert patch_logs[0][-2] == 2
+        assert patch_logs[0][-1] == pytest.approx(expected_patch_mib)
         names = [v.name for v in sync.variables]
         native = ws_cls.call_args.kwargs["delta_layers"]
         by_name = {v.name: v for v in sync.variables}
@@ -709,17 +728,17 @@ def test_delta_on_resolves_exact_keys_and_publishes_patches() -> None:
         assert len(meta["variables"]) == len(names) + 2
 
         qkv = by_name[_QKV]
-        patch = by_name[_QKV + raiden_worker_sync.DELTA_PATCH_SUFFIX]
+        qkv_patch = by_name[_QKV + raiden_worker_sync.DELTA_PATCH_SUFFIX]
         assert qkv["mesh_shape"] == [1, 2]
-        assert patch["shape"] == [4, 2, 8 + 64]
-        assert patch["mesh_shape"] == [1, 2, 1]
-        assert patch["layout"] == [2, 1, 0]
-        assert patch["item_size"] == 4
-        assert patch["layer_idx"] == len(names) + sorted(native).index(
+        assert qkv_patch["shape"] == [4, 2, 8 + 64]
+        assert qkv_patch["mesh_shape"] == [1, 2, 1]
+        assert qkv_patch["layout"] == [2, 1, 0]
+        assert qkv_patch["item_size"] == 4
+        assert qkv_patch["layer_idx"] == len(names) + sorted(native).index(
             names.index(_QKV)
         )
-        assert patch["sharding_spec"] == ["", "tp", ""]
-        assert patch["global_shard_indices"] == qkv["global_shard_indices"] == [1]
+        assert qkv_patch["sharding_spec"] == ["", "tp", ""]
+        assert qkv_patch["global_shard_indices"] == qkv["global_shard_indices"] == [1]
 
         o_patch = by_name[_O_PROJ + raiden_worker_sync.DELTA_PATCH_SUFFIX]
         assert o_patch["shape"] == [2, 1, 8 + 16]
@@ -1079,6 +1098,18 @@ def test_engine_delta_layers_init_rebind_and_metrics() -> None:
         assert engine.metrics()["h2d_tail_ms"] == 1.25
         engine.shutdown()
         assert engine.last_checksums == {}
+        # shutdown() clears _last_delta_layers: a fresh init with
+        # delta_layers=None after a delta-ON session must stay delta-OFF.
+        engine.init_transfer_engine(
+            engine.parse_init_info(
+                {"job_name": "rollout", "delta_layers": {_QKV: _DELTA_SPEC}}
+            )
+        )
+        assert ws_cls.call_args.kwargs["delta_layers"] == expected_native
+        engine.shutdown()
+        engine.init_transfer_engine(engine.parse_init_info({"job_name": "rollout"}))
+        assert "delta_layers" not in ws_cls.call_args.kwargs
+        engine.shutdown()
 
 
 @pytest.mark.tpu_test
@@ -1168,12 +1199,15 @@ def test_raiden_worker_sync_real_tpu_delta_bind_and_rebind() -> None:
         assert by_name[patch_name]["layer_idx"] == 1
         assert by_name[patch_name]["shape"][:1] == [2]
 
-        # Pointer-only rebind with delta enabled preserves the binding.
+        # Pointer-only rebind with delta enabled preserves the binding and
+        # keeps publishing the #delta_patch variable.
         new_t = torch.ones(16, dtype=torch.bfloat16, device=torch.device("tpu"))
         synchronize_tensors([new_t], wait=True)
         model.norm.weight.data = new_t
         sync.bind(model)
         sync.check_bound_ptrs_unchanged()
+        meta_after = sync.metadata_dict()
+        assert patch_name in {v["name"] for v in meta_after["variables"]}
     finally:
         sync.shutdown()
     assert not sync.bound

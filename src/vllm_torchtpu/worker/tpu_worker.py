@@ -1255,7 +1255,7 @@ class TPUWorker(WorkerBase):
         return self._require_weight_transfer_engine().metadata_dict()
 
     def get_weight_transfer_metrics(self) -> dict[str, Any]:
-        """Return transfer metrics (including round timings) from the engine."""
+        """Return transfer metrics from the configured transfer engine."""
         return self._require_weight_transfer_engine().metrics()
 
     def get_weight_transfer_checksums(self) -> dict[str, float | int]:
