@@ -498,10 +498,11 @@ def test_rh_add_norm_linear_gate():
                                       jnp.zeros((1,), jnp.int32), tab, 1e-6, "i8")
 
 
-@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("mode", rh.PAYLOAD_MODES)
 @pytest.mark.parametrize("rows,nparts", [(64, 2), (160, 2), (128, 1)])
 def test_rh_int8_add_epilogues(interpret, mode, rows, nparts):
-    """The int8 modes' epilogues: r is bitwise res + the all-reduce on every
+    """The payload modes' epilogues (int8 and the e4m3 wire): r is bitwise
+    res + the all-reduce in the same mode on every
     core; the inverse RMS within f32 summation order of the XLA formula;
     normed within 1 bf16 ulp of it on the same r."""
     eps = 1e-6
@@ -555,7 +556,7 @@ def _widen_ref(a, wo, so):
     return jnp.concatenate(out, axis=1)
 
 
-@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("mode", rh.PAYLOAD_MODES)
 @pytest.mark.parametrize("rows,nparts,k_in",
                          [(128, 2, 1024), (192, 1, 256), (160, 2, 1024)])
 def test_rh_int8_proj_add_norm_is_unfused_bits(interpret, mode, rows, nparts, k_in):
@@ -591,6 +592,41 @@ def test_rh_int8_proj_add_norm_is_unfused_bits(interpret, mode, rows, nparts, k_
     for i in range(1, N):
         np.testing.assert_array_equal(r_got.reshape(N, rows, H)[i],
                                       r_got.reshape(N, rows, H)[0])
+
+
+@pytest.mark.parametrize("mode", rh.F8_MODES)
+@pytest.mark.parametrize("rows,nparts,k_in", [(64, 2, 384), (160, 2, 256)])
+def test_rh_e4m3_proj_add_stats_is_unfused_bits(interpret, mode, rows, nparts, k_in):
+    """The o_proj prologue with the stats epilogue: r is the bits of the XLA
+    projection (residual_ar's `reference_matmul`) followed by the unfused
+    e4m3 all-reduce and the add; the inverse RMS that of the stats epilogue
+    without the prologue."""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    a, wo, so = _proj_operands(rows, k_in, rows + k_in + 1)
+    rng = np.random.default_rng(rows + 2)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+    assert rh.proj_supported(rows, H, k_in, mode, qmin)
+
+    def fn(a_, wo_, so_, r, res_):
+        r_got, inv_got = rh.all_reduce_proj_add_stats(a_, wo_, so_, res_, r, tab, eps,
+                                                      mode, nparts, qmin)
+        x = (jnp.dot(a_, wo_.astype(jnp.bfloat16), preferred_element_type=jnp.float32)
+             .astype(jnp.bfloat16) * so_.reshape(1, -1))
+        y = rh.all_reduce(x, r, tab, mode, nparts, q_group_min_rows=qmin)
+        r_want = (res_.astype(jnp.float32) + y.astype(jnp.float32)).astype(jnp.bfloat16)
+        _, inv_want = rh.all_reduce_add_stats(x, res_, r, tab, eps, mode, nparts, qmin)
+        return r_got, inv_got, r_want, inv_want
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh, in_specs=(P("x"),) * 4 + (P(),),
+                              out_specs=(P("x"),) * 4, check_vma=False))
+    r_got, inv_got, r_want, inv_want = (np.asarray(v.astype(jnp.float32))
+                                        for v in f(a, wo, so, _ranks(), res))
+    np.testing.assert_array_equal(r_got, r_want)
+    np.testing.assert_array_equal(inv_got, inv_want)
+    assert np.abs(r_got - np.asarray(jnp.tile(res, (N, 1)).astype(jnp.float32))).max() > 0
 
 
 def test_rh_int8_proj_scale_mutation_is_caught(interpret):
@@ -1058,15 +1094,21 @@ def test_rh_e4m3_zero_and_other_rows(interpret):
                                   _run_rh(parts, ORDERS[1], "bf16", 2))
 
 
-def test_rh_e4m3_has_no_epilogue_kernels():
-    with pytest.raises(ValueError):
-        rh._call_q(64, H, 1, True, "norm", 1e-6, wire="e4m3")
+def test_rh_e4m3_epilogue_gates():
+    """The e4m3 wire takes the epilogue kernels (`_call_q` builds them); other
+    wires and rows the mode does not tile are refused; the int8-only callers
+    (models/minimax_m3/ar_norm.py, gated on Q_MODES) still exclude it."""
+    rh._call_q(64, H, 1, True, "norm", 1e-6, wire="e4m3")
+    rh._call_q(64, H, 1, False, "stats", 1e-6, k_in=384, wire="e4m3")
     with pytest.raises(ValueError):
         rh._call_q(64, H, 1, True, wire="i4")
-    x = jnp.zeros((64, H), jnp.bfloat16)
     with pytest.raises(ValueError):
-        rh.all_reduce_add_norm(x, x, jnp.ones((H,)), jnp.zeros((1,), jnp.int32),
-                               rh.layout_table(_devices(range(N))), 1e-6, "e4m3")
+        rh._call_q(64, H, 1, True, "stats", 1e-6, q_cols=256, k_in=384, wire="e4m3")
+    x = jnp.zeros((96, H), jnp.bfloat16)
+    with pytest.raises(ValueError):
+        rh.all_reduce_add_stats(x, x, jnp.zeros((1,), jnp.int32),
+                                rh.layout_table(_devices(range(N))), 1e-6, "e4m3", 2)
+    assert rh.proj_supported(64, H, 384, "e4m3") and not rh.proj_supported(64, H, 384, "bf16")
     assert "e4m3" not in rh.Q_MODES and set(rh.F8_MODES) <= set(rh.PAYLOAD_MODES)
 
 

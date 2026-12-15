@@ -1469,8 +1469,9 @@ def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
     qar, not qdq), else None: for kernels that run that same all-reduce with
     an epilogue (models/minimax_m3/ar_norm.py). The int8 modes take only
     `rh_ar.q_supported` rows; other rows run mode bf16 (`rh_ar.all_reduce`).
-    With the e4m3 wire the mode is e4m3 / e4m3rs, which the epilogue kernels
-    do not take (they keep the unfused math over this op's body)."""
+    With the e4m3 wire the mode is e4m3 / e4m3rs: models/minimax_m3/ar_norm.py
+    keeps the unfused math on it (int8 modes only); residual_ar.py's
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_RH_EPILOGUE takes it."""
     mesh, _max_bytes, _direct, qdq_min_rows, qar_min_rows, _hier, rh_tab = armed.op_args
     mode = target_rh_mode()
     if rh_tab is None or 0 < qdq_min_rows <= rows:

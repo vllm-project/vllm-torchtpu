@@ -46,8 +46,10 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.kernels.collectives import residual_ar as kernel
+from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import mega_moe, sp_o_proj
+from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
 
 logger = init_logger(__name__)
 
@@ -60,25 +62,87 @@ _SELFTEST_REL_TOL = 2**-6
 _SELFTEST_E4M3_REL_TOL = 2**-4
 
 A = jax.Array
+# The o_proj prologue's call keeps to the VMEM limit of the widening kernel
+# (models/minimax_m3/ar_norm.py's bound).
+_PROJ_VMEM_LIMIT = e4m3_dot.MAX_VMEM_LIMIT
+
+
+def rh_epilogue_args(
+    armed, rows: int, hidden: int, lo: int, hi: int, k_in: int = 0
+) -> dict | None:
+    """The RH kernel's arguments (`pallas_all_reduce.rh_args`) for the
+    stats epilogue (`rh.all_reduce_add_stats`; with k_in, the o_proj
+    prologue too, `rh.all_reduce_proj_add_stats`) on [rows, hidden], or None:
+    rows within [lo, hi] (TPU_MINIMAX_M3_AR_NORM_MIN_ROWS / _MAX_ROWS) that
+    the armed op reduces with the e4m3-wire RH kernel
+    (TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE=e4m3) on rows that mode tiles, within
+    the VMEM cap. Other rows (those the hierarchical or flat kernels take,
+    TPU_TP_PALLAS_ALL_REDUCE_HIER_*, or mode bf16) keep the unfused math."""
+    if not lo <= rows <= hi:
+        return None
+    args = pallas_all_reduce.rh_args(armed, rows, hidden)
+    if (
+        args is None
+        or args["mode"] not in rh.F8_MODES
+        or not rh.q_supported(rows, args["q_group_min_rows"])
+    ):
+        return None
+    if k_in and not rh.proj_supported(
+        rows, hidden, k_in, args["mode"], args["q_group_min_rows"]
+    ):
+        return None
+    vmem = rh.q_vmem_bytes(rows, hidden, args["mode"] == "e4m3", "stats", k_in)
+    cap = _PROJ_VMEM_LIMIT if k_in else pallas_all_reduce.RH_EXT_VMEM_BYTES
+    if vmem + (4 << 20) > cap:
+        return None
+    return args
 
 
 def _op_bodies(
-    n: int, max_rows: int, reduce, eps: float, e4m3: bool, qkv: bool, fold=False
+    n: int,
+    max_rows: int,
+    reduce,
+    eps: float,
+    e4m3: bool,
+    qkv: bool,
+    fold=False,
+    epilogue=None,
+    o_prologue: bool = False,
+    estimate: bool = False,
 ):
     """op_a / op_b's per-device bodies: the kernels up to max_rows, else the
     unfused math around `reduce` (the armed all-reduce op's). With `e4m3`,
     qkv_proj (and o_proj above the kernels' rows) contract e4m3 rows with
     per-row scales against the e4m3 weight (e4m3 x e4m3). With `qkv`, op_a's
-    kernel also runs qkv_proj, folded into its all-gather with `fold`."""
+    kernel also runs qkv_proj, folded into its all-gather with `fold`.
+
+    ``epilogue(rows, hidden, k_in)`` (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_RH_EPILOGUE):
+    the RH kernel's arguments above max_rows where that all-reduce also makes
+    the new residual r in its epilogue (`rh_epilogue_args`), else None. The
+    normalized rows are then `kernel.reference_norm(r)`, the unfused path's
+    expression on the same r: the same bits as the unfused path (the
+    kernel's own inverse RMS sums in another order and is not used). With
+    ``o_prologue`` (TPU_MINIMAX_M3_AR_NORM_O_PROJ, bf16 rows) the
+    attention-exit call also runs o_proj (the same per-element dot and
+    scale as `kernel.reference_matmul`)."""
 
     def proj(v, w, s):
         if e4m3:
             return kernel.e4m3_rows_matmul(*kernel.quantize_rows(v), w, s)
         return kernel.reference_matmul(v, w, s)
 
+    def epi_args(m, h, k_in=0):
+        return None if epilogue is None else epilogue(m, h, k_in)
+
     def body_a(x, residual, norm_w, w, s, rank):
         m, h = x.shape
         if not kernel.supported(m, h, n, max_rows):
+            args = epi_args(m, h)
+            if args is not None:
+                r, _ = rh.all_reduce_add_stats(
+                    x, residual, rank, eps=eps, estimate=estimate, **args
+                )
+                return proj(kernel.reference_norm(r, norm_w, eps), w, s), r
             normed, r = kernel.reference_add_norm(
                 reduce(x, rank), residual, norm_w, eps
             )
@@ -108,6 +172,19 @@ def _op_bodies(
         m, h = residual.shape
         if kernel.oproj_supported(m, h, n, max_rows, w.shape):
             return kernel.matmul_ar_norm(a, w, s, residual, norm_w, rank, n, eps)
+        if not e4m3 and o_prologue:
+            args = epi_args(m, h, a.shape[1])
+            if args is not None:
+                r, _ = rh.all_reduce_proj_add_stats(
+                    a, w, s, residual, rank, eps=eps, estimate=estimate, **args
+                )
+                return kernel.reference_norm(r, norm_w, eps), r
+        args = epi_args(m, h)
+        if args is not None:
+            r, _ = rh.all_reduce_add_stats(
+                proj(a, w, s), residual, rank, eps=eps, estimate=estimate, **args
+            )
+            return kernel.reference_norm(r, norm_w, eps), r
         return kernel.reference_add_norm(
             reduce(proj(a, w, s), rank), residual, norm_w, eps
         )
@@ -115,8 +192,25 @@ def _op_bodies(
     return body_a, body_b
 
 
-def _make_ops(armed, max_rows: int, eps: float):
-    """(op_a, op_b) as torch ops over the armed all-reduce's mesh."""
+def _epilogue(armed):
+    """`_op_bodies`' epilogue for the armed op, or None with
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_RH_EPILOGUE off."""
+    if not envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_RH_EPILOGUE:
+        return None
+    lo = envs.TPU_MINIMAX_M3_AR_NORM_MIN_ROWS
+    hi = envs.TPU_MINIMAX_M3_AR_NORM_MAX_ROWS
+
+    def epilogue(rows, hidden, k_in=0):
+        return rh_epilogue_args(armed, rows, hidden, lo, hi, k_in)
+
+    return epilogue
+
+
+def _make_ops(
+    armed, max_rows: int, eps: float, epilogue=None, o_prologue=False, tag=""
+):
+    """(op_a, op_b) as torch ops over the armed all-reduce's mesh (op names
+    suffixed with `tag`)."""
     mesh = armed.mesh
     axis = mesh.axis_names[0]
     n = int(mesh.size)
@@ -129,6 +223,9 @@ def _make_ops(armed, max_rows: int, eps: float):
         envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3,
         envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV,
         envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD,
+        epilogue,
+        o_prologue,
+        envs.TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE,
     )
     specs = (P(axis),) * 6
     out_specs = (P(axis), P(axis))
@@ -167,7 +264,7 @@ def _make_ops(armed, max_rows: int, eps: float):
     for name, fn, fake in (("a", fn_a, fake_a), ("b", fn_b, fake_b)):
         # pyrefly: ignore[no-matching-overload]
         op = pallas.jax_op(
-            f"pallas::minimax_m3_residual_ar_{name}",
+            f"pallas::minimax_m3_residual_ar_{name}{tag}",
             fn,
             mesh=mesh,
             input_partition_specs=specs,
@@ -330,6 +427,86 @@ def _selftest(layer, ops, rank, max_rows) -> bool:
     return ok
 
 
+def _epilogue_selftest(layer, ops, base_ops, rank, rows_list) -> bool:
+    """Whether ops give this rank the same bits as base_ops (the unfused
+    math) at rows_list: op_a's qkv and r, op_b's normed and r. Collective."""
+    w_a, s_a, nw_a, w_b, s_b, nw_b = residual_ar_operands(layer)
+    h = w_a.shape[0]
+    device = w_a.device
+    mine = torch.Generator().manual_seed(11 + get_tp_group().rank_in_group)
+    shared = torch.Generator().manual_seed(10)
+
+    def rnd(gen, *shape):
+        return torch.randn(*shape, generator=gen).to(torch.bfloat16).to(device)
+
+    results = []
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        for rows in rows_list:
+            x, res = rnd(mine, rows, h), rnd(shared, rows, h)
+            a = rnd(mine, rows, w_b.shape[0])
+            for name, got, want in (
+                ("a", ops[0](x, res, nw_a, w_a, s_a, rank),
+                 base_ops[0](x, res, nw_a, w_a, s_a, rank)),
+                ("b", ops[1](a, w_b, s_b, res, nw_b, rank),
+                 base_ops[1](a, w_b, s_b, res, nw_b, rank)),
+            ):
+                for i, (g, wnt) in enumerate(zip(got, want)):
+                    results.append(_check(f"epi.{name}{i}", rows, g, wnt, True))
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    ok = all(p for p, _ in results)
+    (logger.info if ok else logger.warning)(
+        "MiniMax-M3 RH epilogue self-test: %s", "; ".join(r for _, r in results)
+    )
+    return ok
+
+
+def _arm_epilogue(layer, armed, max_rows: int, eps: float, base_ops):
+    """TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_RH_EPILOGUE: (ops, log note). The ops
+    with the RH epilogue (and, with TPU_MINIMAX_M3_AR_NORM_O_PROJ, the o_proj
+    prologue) when they give the unfused bits on every rank at their first,
+    middle and last rows; else without the prologue; else base_ops."""
+    tp = get_tp_group()
+    epilogue = _epilogue(armed)
+    h = layer.self_attn.qkv_proj.weight.shape[0]
+    k_in = sp_o_proj.local_weight(layer.self_attn.o_proj).shape[0]
+    lo = envs.TPU_MINIMAX_M3_AR_NORM_MIN_ROWS
+    hi = envs.TPU_MINIMAX_M3_AR_NORM_MAX_ROWS
+    rows = [r for r in range(lo, hi + 1, 32) if r > max_rows and epilogue(r, h)]
+    if not rows:
+        logger.warning(
+            "MiniMax-M3 RH epilogue not armed: no rows in [%d, %d] above %d take"
+            " the e4m3-wire RH all-reduce (TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE)",
+            lo, hi, max_rows,
+        )
+        return base_ops, ""
+    proj_rows = [r for r in rows if epilogue(r, h, k_in)]
+    tries = []
+    if envs.TPU_MINIMAX_M3_AR_NORM_O_PROJ and proj_rows:
+        tries.append((True, "_rhp"))
+    tries.append((False, "_rh"))
+    seen = [None] * tp.world_size
+    for o_prologue, tag in tries:
+        ops = _make_ops(armed, max_rows, eps, epilogue, o_prologue, tag)
+        sel = proj_rows if o_prologue else rows
+        test_rows = sorted({sel[0], sel[len(sel) // 2], sel[-1]})
+        ok = _epilogue_selftest(layer, ops, base_ops, armed.rank, test_rows)
+        torch.distributed.all_gather_object(seen, ok, group=tp.cpu_group)
+        if all(seen):
+            return ops, (
+                f"; above that the e4m3 RH all-reduce makes the residual in its"
+                f" epilogue at {','.join(map(str, rows))} rows"
+                + (f", o_proj in its call at {','.join(map(str, proj_rows))}"
+                   if o_prologue else "")
+            )
+        logger.warning(
+            "MiniMax-M3 RH epilogue (o_proj prologue %s): self-test failed %s",
+            o_prologue, seen,
+        )
+    return base_ops, ""
+
+
 def arm(model: torch.nn.Module, max_rows: int) -> int:
     """Arm every MiniMax-M3 decoder layer of `model` (all or none); returns how
     many. Collective over the TP group."""
@@ -392,6 +569,9 @@ def arm(model: torch.nn.Module, max_rows: int) -> int:
             "MiniMax-M3 fused residual all-reduce: self-test failed %s", seen
         )
         return 0
+    epi_note = ""
+    if _epilogue(armed) is not None:
+        ops, epi_note = _arm_epilogue(layers[0], armed, max_rows, eps, ops)
     for layer in layers:
         layer._residual_ar_ops = ops
         layer.register_buffer("_mesh_rank", armed.rank, persistent=False)
@@ -401,9 +581,10 @@ def arm(model: torch.nn.Module, max_rows: int) -> int:
     models[0].residual_ar_armed = True
     logger.info(
         "MiniMax-M3: %d decoder layers fuse their TP all-reduces with o_proj "
-        "and the residual add + norm up to %d rows%s%s%s.",
+        "and the residual add + norm up to %d rows%s%s%s%s.",
         len(layers),
         max_rows,
+        epi_note,
         "; qkv_proj runs in the FFN-exit kernel"
         if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV
         else "",

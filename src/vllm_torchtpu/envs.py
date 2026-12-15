@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_RH_EPILOGUE: bool = False
     TPU_MINIMAX_M3_AR_NORM_MIN_ROWS: int = 64
     TPU_MINIMAX_M3_AR_NORM_MAX_ROWS: int = 512
     TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE: bool = True
@@ -1218,6 +1219,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same bits.
     "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD": env_bool(
         "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD", default=False
+    ),
+    # With it, steps above those rows within TPU_MINIMAX_M3_AR_NORM_MIN_ROWS
+    # .. _MAX_ROWS whose all-reduces run the e4m3-wire RH kernel
+    # (TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE=e4m3) make the new residual in that
+    # kernel's epilogue (rh.all_reduce_add_stats), and with
+    # TPU_MINIMAX_M3_AR_NORM_O_PROJ run o_proj in the attention-exit call;
+    # the norm stays the unfused expression on that residual. Same bits as
+    # without it (checked at arming; on a mismatch it stays off).
+    "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_RH_EPILOGUE": env_bool(
+        "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_RH_EPILOGUE", default=False
     ),
     # Decode steps of MIN..MAX rows (MAX 0: off) whose TP all-reduces run the
     # recursive-halving kernel (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS) run each

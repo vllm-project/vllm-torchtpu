@@ -57,7 +57,8 @@ Modes (numerics):
         scale absmax / 448 per scale group: the same ICI bytes as the int8
         modes, a floating payload (3 mantissa bits, relative rounding at any
         magnitude). Partial sums stay f32; nothing is summed in fp8. Not an
-        integer all-reduce. All-reduce only (no epilogue kernels).
+        integer all-reduce. The epilogue kernels take them as the int8 modes
+        do (y is the same bits as `all_reduce`'s in the same mode).
 
 Each chunk can be split in `parts` column parts so a part moves to the next
 stage while later parts are still in flight; chunks are sent in the order the
@@ -87,15 +88,27 @@ _N = 8
 _CHIPS = 4
 _LANES = 128
 MODES = ("f32", "bf16", "i8", "i8rs", "e4m3", "e4m3rs")
-# The int8 payload modes (the epilogue kernels take these only).
+# The int8 payload modes.
 Q_MODES = ("i8", "i8rs")
-# The float8_e4m3fn payload modes (`all_reduce` only).
+# The float8_e4m3fn payload modes.
 F8_MODES = ("e4m3", "e4m3rs")
-# Every mode with a scaled one-byte payload on the chip-to-chip legs.
+# Every mode with a scaled one-byte payload on the chip-to-chip legs (the
+# epilogue kernels of `_call_q` take these).
 PAYLOAD_MODES = Q_MODES + F8_MODES
 FP8 = jnp.float8_e4m3fn
 E4M3_MAX = 448.0
-# Residual-add epilogues of the int8 modes (`_call_q`).
+
+
+def _wire(mode: str) -> str:
+    """`_call_q`'s payload of a payload mode."""
+    return "e4m3" if mode in F8_MODES else "i8"
+
+
+def _q_ag(mode: str) -> bool:
+    """Whether a payload mode all-gathers the payload (i8 / e4m3) rather than
+    bf16 (i8rs / e4m3rs)."""
+    return mode in ("i8", "e4m3")
+# Residual-add epilogues of the payload modes (`_call_q`).
 EPILOGUES = ("stats", "norm")
 # Column block of the projection prologue (`all_reduce_proj_add_norm`): the
 # block of models/minimax_m3/kernels/e4m3_dot.py `widen_matmul`, so each output
@@ -868,7 +881,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     the chunks still in flight; "stats" returns (r, inverse RMS [m, 1]),
     "norm" (normed, r) with normed = bf16(f32(r) * inv * w).
 
-    ``k_in`` (with "norm"): x is [m, k_in] bf16 rows whose projection
+    ``k_in`` (with "norm" or "stats"): x is [m, k_in] bf16 rows whose projection
     bf16(x @ bf16(wo)) * so (e4m3 wo [k_in, h], bf16 column scales so) is
     the partial sum, computed here, all of it, before the entry barrier's
     wait (under its round trip), the sibling's chunks first.
@@ -883,15 +896,17 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     same row, before instead of after the inverse RMS): not bitwise with it.
 
     ``wire`` "e4m3" (modes e4m3 / e4m3rs): the same with a float8_e4m3fn
-    payload (`quantize(..., "e4m3")`) in place of int8; all-reduce only."""
+    payload (`quantize(..., "e4m3")`) in place of int8, epilogues included:
+    y is computed by the same code either way, so an epilogue's r is the
+    bits of the unfused e4m3 all-reduce followed by the add."""
     if wire not in ("i8", "e4m3"):
         raise ValueError(f"tp_all_reduce_rh: wire {wire!r} not in i8, e4m3")
-    if wire != "i8" and (epi or k_in or q_cols):
-        raise ValueError("tp_all_reduce_rh: the e4m3 wire has no epilogue kernels")
-    if k_in and epi != "norm":
-        raise ValueError("tp_all_reduce_rh: the projection prologue needs epi='norm'")
+    if k_in and epi not in EPILOGUES:
+        raise ValueError("tp_all_reduce_rh: the projection prologue needs an epilogue")
     if q_cols and epi != "stats":
         raise ValueError("tp_all_reduce_rh: the projection epilogue needs epi='stats'")
+    if k_in and q_cols:
+        raise ValueError("tp_all_reduce_rh: one projection per call (k_in or q_cols)")
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
@@ -901,8 +916,11 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
     def kernel(rank_ref, tab_ref, x_ref, *refs):
         res_ref = w_ref = n_out = r_out = inv_out = acc = None
-        if k_in:
+        if k_in and epi == "norm":
             (wo_ref, so_ref, res_ref, w_ref, n_out, r_out, xp_ref, y_ref, acc,
+             *refs) = refs
+        elif k_in:
+            (wo_ref, so_ref, res_ref, r_out, inv_out, xp_ref, y_ref, acc,
              *refs) = refs
         elif q_cols:
             (res_ref, g_ref, wq_hbm, sq_ref, r_out, q_out, y_ref, acc, qacc, wq_ref,
@@ -1259,8 +1277,8 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
     if mode in PAYLOAD_MODES:
         if q_supported(rows, q_group_min_rows):
-            return _call_q(rows, hidden, parts, mode in ("i8", "e4m3"), estimate=estimate,
-                           wire="e4m3" if mode in F8_MODES else "i8")(*args)
+            return _call_q(rows, hidden, parts, _q_ag(mode), estimate=estimate,
+                           wire=_wire(mode))(*args)
         mode = "bf16"
     return _call(rows, hidden, mode, parts, False, 0.0, estimate)(*args)
 
@@ -1270,18 +1288,18 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
                         parts: int = 1, q_group_min_rows: int | None = None,
                         estimate: bool = False) -> tuple[jax.Array, jax.Array]:
     """(normed, r): r = bf16(res + all_reduce(x)), normed = RMSNorm(r) * w
-    (f32 math, rounded to bf16), in one Pallas call. Modes i8 / i8rs run
-    `_call_q`'s "norm" epilogue where q_supported (else mode bf16), whose
-    call states its duration with ``estimate``."""
-    if mode not in MODES or mode in F8_MODES:
-        raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in {MODES}"
-                         " less the e4m3 modes")
+    (f32 math, rounded to bf16), in one Pallas call. The payload modes run
+    `_call_q`'s "norm" epilogue where q_supported (else mode bf16, as
+    `all_reduce` does), whose call states its duration with ``estimate``."""
+    if mode not in MODES:
+        raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
-    if mode in Q_MODES:
+    if mode in PAYLOAD_MODES:
         if q_supported(rows, q_group_min_rows):
-            return _call_q(rows, hidden, parts, mode == "i8", "norm", float(eps), estimate)(
+            return _call_q(rows, hidden, parts, _q_ag(mode), "norm", float(eps), estimate,
+                           wire=_wire(mode))(
                 rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
                 w.reshape(1, hidden).astype(F32))
         mode = "bf16"
@@ -1293,9 +1311,9 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
 def proj_supported(rows: int, hidden: int, k_in: int, mode: str,
                    q_group_min_rows: int | None = None) -> bool:
     """Whether `all_reduce_proj_add_norm` takes [rows, k_in] rows into
-    [rows, hidden]: an int8 mode on rows it takes, whole projection blocks per
-    column chunk."""
-    return (mode in Q_MODES and supported(rows, hidden)
+    [rows, hidden]: a payload mode on rows it takes, whole projection blocks
+    per column chunk."""
+    return (mode in PAYLOAD_MODES and supported(rows, hidden)
             and q_supported(rows, q_group_min_rows)
             and (hidden // _N) % PROJ_COLS == 0 and k_in % _LANES == 0)
 
@@ -1315,19 +1333,39 @@ def all_reduce_proj_add_norm(a: jax.Array, wo: jax.Array, so: jax.Array, res: ja
     if not proj_supported(rows, hidden, k_in, mode, q_group_min_rows):
         raise ValueError(f"tp_all_reduce_rh proj_add_norm: mode {mode!r}, "
                          f"rows {rows}, k_in {k_in}, hidden {hidden}")
-    call = _call_q(rows, hidden, parts, mode == "i8", "norm", float(eps), estimate,
-                   k_in)
+    call = _call_q(rows, hidden, parts, _q_ag(mode), "norm", float(eps), estimate,
+                   k_in, wire=_wire(mode))
     return call(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), a.astype(BF16), wo,
         so.reshape(1, hidden).astype(BF16), res.astype(BF16),
         w.reshape(1, hidden).astype(F32))
 
 
+def all_reduce_proj_add_stats(a: jax.Array, wo: jax.Array, so: jax.Array, res: jax.Array,
+                              rank: jax.Array, tab: np.ndarray, eps: float,
+                              mode: str = "e4m3", parts: int = 1,
+                              q_group_min_rows: int | None = None,
+                              estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+    """`all_reduce_add_stats` of x = bf16(a @ bf16(wo)) * so (the projection
+    of `all_reduce_proj_add_norm`, in the same Pallas call under the entry
+    barrier's round trip): (r, inv_rms [rows]). Needs proj_supported."""
+    rows, k_in = a.shape
+    hidden = wo.shape[1]
+    if not proj_supported(rows, hidden, k_in, mode, q_group_min_rows):
+        raise ValueError(f"tp_all_reduce_rh proj_add_stats: mode {mode!r}, "
+                         f"rows {rows}, k_in {k_in}, hidden {hidden}")
+    call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
+                   k_in, wire=_wire(mode))
+    r, inv = call(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), a.astype(BF16), wo,
+                  so.reshape(1, hidden).astype(BF16), res.astype(BF16))
+    return r, inv.reshape(rows)
+
+
 def stats_proj_supported(rows: int, hidden: int, n_out: int, mode: str,
                          q_group_min_rows: int | None = None) -> bool:
     """Whether `all_reduce_add_norm_proj` takes [rows, hidden] into an
     n_out-column projection: the stats epilogue's rows, whole output blocks."""
-    return (mode in Q_MODES and supported(rows, hidden)
+    return (mode in PAYLOAD_MODES and supported(rows, hidden)
             and q_supported(rows, q_group_min_rows) and n_out % PROJ_COLS == 0)
 
 
@@ -1348,8 +1386,8 @@ def all_reduce_add_norm_proj(x: jax.Array, res: jax.Array, g: jax.Array,
     if not stats_proj_supported(rows, hidden, n_out, mode, q_group_min_rows):
         raise ValueError(f"tp_all_reduce_rh add_norm_proj: mode {mode!r}, "
                          f"rows {rows}, hidden {hidden}, n {n_out}")
-    call = _call_q(rows, hidden, parts, mode == "i8", "stats", float(eps), estimate,
-                   q_cols=n_out)
+    call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
+                   q_cols=n_out, wire=_wire(mode))
     r, q = call(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x,
                 res.astype(BF16), g.reshape(1, hidden).astype(F32), wq,
                 sq.reshape(1, n_out).astype(BF16))
@@ -1362,13 +1400,14 @@ def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.
                          estimate: bool = False) -> tuple[jax.Array, jax.Array]:
     """(r, inv_rms): r = bf16(res + all_reduce(x)) and its rows' inverse RMS
     rsqrt(mean(f32(r)^2) + eps) [rows] (f32), in one Pallas call: what a
-    consumer that normalizes in its own kernel takes. Modes i8 / i8rs on
+    consumer that normalizes in its own kernel takes. The payload modes on
     q_supported rows only."""
     rows, hidden = x.shape
-    if mode not in Q_MODES or not supported(rows, hidden) or not q_supported(
+    if mode not in PAYLOAD_MODES or not supported(rows, hidden) or not q_supported(
             rows, q_group_min_rows):
         raise ValueError(f"tp_all_reduce_rh add_stats: mode {mode!r}, shape {x.shape}")
-    r, inv = _call_q(rows, hidden, parts, mode == "i8", "stats", float(eps), estimate)(
+    r, inv = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
+                     wire=_wire(mode))(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16))
     return r, inv.reshape(rows)
 
