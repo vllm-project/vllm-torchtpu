@@ -564,12 +564,11 @@ class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExpert
         expert_mapping = self._expert_params_mapping()
         loaded_params: set[str] = set()
         # Loaders write per expert / shard / TP-rank slices. On TPU, slice
-        # copy_() into a device tensor materializes fresh full-size buffers:
-        # measured on v7x, loading a 512 MiB / 1 GiB expert param slice by
-        # slice raised peak HBM by ~2x the param size (freed afterwards, no
-        # lasting growth). Stage every write on the host and flush each param
-        # with one whole-tensor copy_, which caps the peak at ~1x (see
-        # _HostStagedParams in deepseek_v4/model.py).
+        # copy_() into a device tensor materializes fresh full-size buffers,
+        # roughly doubling peak HBM while the param loads (freed afterwards).
+        # Stage every write on the host and flush each param with one
+        # whole-tensor copy_, which caps the extra peak at ~1x the param size
+        # (see _HostStagedParams in deepseek_v4/model.py).
         staged = _HostStagedParams()
         params_dict = _StagedParamsDict(dict(self.named_parameters()), staged)
         try:

@@ -128,9 +128,9 @@ class _DummyMoE(nn.Module):
     """Placeholder DeepSeek-V4.1 MoE block until full ``moe.py`` lands.
 
     Keeps the routing metadata ``populate_moe_parameters`` reads
-    (``n_routed_experts``, ``experts.top_k``) while
-    ``forward`` is a single dense ``[T, D] -> [T, D]`` projection with no
-    routing, so DSpark can run end to end on CPU and TPU. ``dummy_proj`` is
+    (``n_routed_experts``, ``experts.top_k``) while ``forward`` is a single
+    dense ``[T, D] -> [T, D]`` projection with no routing, so DSpark can run
+    end to end on CPU and TPU. ``dummy_proj`` is
     random-init (no checkpoint key loads it), so outputs are placeholders, not
     fail-fast errors: this dummy must never be registered or served.
     """

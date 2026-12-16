@@ -891,6 +891,39 @@ def test_dspark_rejects_unmapped_routed_expert(
         dspark.load_weights([(ckpt_name, torch.zeros(64, 16))])
 
 
+def test_dspark_routed_expert_owned_by_other_ep_rank_loads_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mapped expert whose loader reports False (another EP rank owns it)
+    must be skipped, not rejected: only a name with no mapping at all raises."""
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    routed = cast(
+        _StubDsparkMoE, cast(DeepseekV41DecoderLayer, dspark.model.layers[0]).ffn
+    ).experts.routed_experts
+    real = routed.w13_weight
+    with torch.no_grad():
+        real.zero_()
+    calls: list[int] = []
+
+    def _not_local(
+        param: nn.Parameter, *args: Any, expert_id: int, **kwargs: Any
+    ) -> bool:
+        del param, args, kwargs
+        calls.append(expert_id)
+        return False  # expert lives on another EP rank: nothing written
+
+    real.weight_loader = _not_local  # type: ignore[attr-defined]
+    loaded = dspark.load_weights(
+        [("mtp.0.ffn.experts.1.w1.weight", torch.full((32, 16), 3.0))]
+    )
+
+    assert calls == [1]
+    assert loaded == set()
+    assert int(torch.count_nonzero(real)) == 0
+
+
 @pytest.mark.parametrize(
     ("enable_confidence", "ckpt_name", "expected"),
     [
