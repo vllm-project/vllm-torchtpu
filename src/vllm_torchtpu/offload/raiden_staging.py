@@ -866,6 +866,9 @@ class _Part:
     # Store packed before the step's forward (late store of blocks this step
     # reallocates): its rows already hold the data, so a flush never cancels it.
     urgent: bool = False
+    # Loads only: peer/storage slices owned by this part's keys (None for legacy
+    # callers omitting `remote_slices`).
+    remote_slices: dict[OffloadKey, Mapping[bytes, object]] | None = None
 
 
 @dataclass
@@ -978,8 +981,32 @@ class StagedTransferScheduler:
         self._jobs: dict[int, _BaseJob] = {}
         self._load_queue: deque[int] = deque()
         self._store_queue: deque[int] = deque()
+        # Refcount of remote/storage sub-hashes currently waiting in `_load_queue`.
+        self._queued_remote_counts: Counter[bytes] = Counter()
         # Unpinned loads: failed by the manager at once, no rows needed.
         self._unpinned: list[_Part] = []
+
+    def is_remote_sub_hash_queued(self, sub_hash: bytes) -> bool:
+        """Whether `sub_hash` belongs to a queued remote/storage load part."""
+        return self._queued_remote_counts.get(sub_hash, 0) > 0
+
+    def _track_queued_remote(self, part: _Part) -> None:
+        if not part.remote_slices:
+            return
+        for sub_map in part.remote_slices.values():
+            for sub_hash in sub_map:
+                self._queued_remote_counts[sub_hash] += 1
+
+    def _untrack_queued_remote(self, part: _Part) -> None:
+        if not part.remote_slices:
+            return
+        for sub_map in part.remote_slices.values():
+            for sub_hash in sub_map:
+                remaining = self._queued_remote_counts.get(sub_hash, 0) - 1
+                if remaining > 0:
+                    self._queued_remote_counts[sub_hash] = remaining
+                else:
+                    self._queued_remote_counts.pop(sub_hash, None)
 
     # -- intake ------------------------------------------------------------
 
@@ -1058,6 +1085,7 @@ class StagedTransferScheduler:
         device_block_ids: list[int],
         req_id: str,
         pinned: bool = True,
+        remote_slices: Mapping[OffloadKey, Mapping[bytes, object]] | None = None,
     ) -> None:
         job = _BaseJob(job_id=job_id, is_store=False, req_id=req_id)
         self._jobs[job_id] = job
@@ -1082,6 +1110,11 @@ class StagedTransferScheduler:
         now = self._clock() if self._load_detail else 0.0
         for part in self._split(job_id, False, keys, device_block_ids):
             part.queued_at = now
+            if remote_slices is not None:
+                part.remote_slices = {
+                    k: remote_slices[k] for k in part.keys if k in remote_slices
+                }
+            self._track_queued_remote(part)
             job.outstanding.add(part.part_id)
             self._load_queue.append(part.part_id)
 
@@ -1436,6 +1469,7 @@ class StagedTransferScheduler:
             if rows is None:
                 return True
             self._load_queue.popleft()
+            self._untrack_queued_remote(part)
             part.rows = rows
             part.state = "launched"
             part.launched_at = self._clock()
@@ -1445,7 +1479,18 @@ class StagedTransferScheduler:
             self.stats["load_parts"] += 1
             self.stats["load_blocks"] += len(part.keys)
             job = self._jobs[part.base_job_id]
-            self._manager.submit_load_job(part.part_id, part.keys, rows, job.req_id)
+            if part.remote_slices is not None:
+                self._manager.submit_load_job(
+                    part.part_id,
+                    part.keys,
+                    rows,
+                    job.req_id,
+                    remote_slices=part.remote_slices,
+                )
+            else:
+                self._manager.submit_load_job(
+                    part.part_id, part.keys, rows, job.req_id
+                )
         return False
 
     def _on_part_finished(self, finished: Any, out: StagedStepOutput) -> None:
@@ -1485,9 +1530,15 @@ class StagedTransferScheduler:
             if part.state != "queued":
                 continue
             self._load_queue.remove(part_id)
+            self._untrack_queued_remote(part)
             job.outstanding.discard(part_id)
             del self._parts[part_id]
-            self._manager.abandon_load(part.keys)
+            if part.remote_slices is not None:
+                self._manager.abandon_load(
+                    part.keys, remote_slices=part.remote_slices
+                )
+            else:
+                self._manager.abandon_load(part.keys)
 
     def _maybe_finish(self, job: _BaseJob, out: StagedStepOutput) -> None:
         if job.outstanding:

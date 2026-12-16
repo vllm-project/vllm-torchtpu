@@ -81,6 +81,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
+    RequestOffloadState,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
@@ -339,6 +340,52 @@ def _prefix_hit_block_ids(scheduler_output: SchedulerOutput, config) -> set[int]
     return hits
 
 
+STORE_CHUNK_INDEX_RANGE_KEY = "store_chunk_index_range"
+
+
+def parse_store_chunk_index_range(
+    extra_config: Mapping[str, Any],
+) -> tuple[int, int | None]:
+    """``kv_connector_extra_config["store_chunk_index_range"]``: ``[min, max)``.
+
+    Restricts which 0-based prompt/sequence chunk indices this replica stores
+    into its host DRAM pool (for non-overlapping P/D peer DRAM partitioning).
+    Unset / None returns ``(0, None)`` (all chunks stored).
+    """
+    raw = extra_config.get(STORE_CHUNK_INDEX_RANGE_KEY)
+    if raw is None or raw == "":
+        return 0, None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ValueError(
+            f"{STORE_CHUNK_INDEX_RANGE_KEY} must be a 2-element [min, max] "
+            f"sequence, got {raw!r}"
+        )
+    raw_min, raw_max = raw
+    if raw_min is None:
+        min_idx = 0
+    elif isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 0:
+        raise ValueError(
+            f"{STORE_CHUNK_INDEX_RANGE_KEY} min must be a non-negative integer "
+            f"or null, got {raw_min!r}"
+        )
+    else:
+        min_idx = raw_min
+    if raw_max is None:
+        max_idx: int | None = None
+    elif (
+        isinstance(raw_max, bool)
+        or not isinstance(raw_max, int)
+        or raw_max <= min_idx
+    ):
+        raise ValueError(
+            f"{STORE_CHUNK_INDEX_RANGE_KEY} max must be an integer > min "
+            f"({min_idx}) or null, got {raw_max!r}"
+        )
+    else:
+        max_idx = raw_max
+    return min_idx, max_idx
+
+
 class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     """Scheduler for the store-backed offload path.
 
@@ -365,6 +412,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _wb_window_stale = True
     # Per-block write-back: blocks host loads took this step (`_wb_defer_load`).
     _wb_step_load_blocks = 0
+    # Optional [min, max) chunk-index partition for P/D peer DRAM deduplication.
+    _store_chunk_min: int = 0
+    _store_chunk_max: int | None = None
     # Unstaged unless the connector config asks for staging
     # (class default also covers instances built without __init__).
     _staged: StagedTransferScheduler | None = None
@@ -381,6 +431,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._fence_pending: dict[int, _ParkedStore] = {}
         extra_config = getattr(spec, "extra_config", None) or {}
         self._write_back = WriteBackPolicy.from_extra_config(extra_config)
+        self._store_chunk_min, self._store_chunk_max = parse_store_chunk_index_range(
+            extra_config
+        )
+        if self._has_store_chunk_range():
+            logger.info(
+                "TPURaidenOffloadingConnector: store_chunk_index_range=[%d, %s)",
+                self._store_chunk_min,
+                "inf" if self._store_chunk_max is None else str(self._store_chunk_max),
+            )
         # How deep into the oldest free blocks an allocation of n blocks may
         # look for consecutive ids (`contiguous_alloc`); <= 1 turns it off.
         self._contiguous_alloc_scan_factor = int(
@@ -451,6 +510,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 load_rows=spec.load_rows,
                 eager_load_refill=spec.eager_load_refill,
             )
+            if isinstance(self._raiden_manager, RaidenOffloadingManager):
+                self._raiden_manager.set_queued_remote_probe(
+                    self._staged.is_remote_sub_hash_queued
+                )
             logger.info(
                 "TPURaidenOffloadingConnector: staged offload on (scheduler): "
                 "%d staging rows of ~%d bytes per rank, parts of <= %d blocks; "
@@ -610,6 +673,31 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if not req_status.transfer_jobs:
             del self._req_status[req_id]
 
+    def _has_store_chunk_range(self) -> bool:
+        return self._store_chunk_min > 0 or self._store_chunk_max is not None
+
+    def _chunk_in_store_range(self, chunk_idx: int) -> bool:
+        return chunk_idx >= self._store_chunk_min and (
+            self._store_chunk_max is None or chunk_idx < self._store_chunk_max
+        )
+
+    def _in_range_keys_for_req(self, req_id: str) -> set | None:
+        """Keys of `req_id` inside `[store_chunk_min, store_chunk_max)` (read
+        lazily after `_update_req_states` refreshes `offload_keys`)."""
+        req_status = self._req_status.get(req_id)
+        if req_status is None:
+            return None
+        keys: set = set()
+        for gs in req_status.group_states:
+            end = (
+                len(gs.offload_keys)
+                if self._store_chunk_max is None
+                else min(len(gs.offload_keys), self._store_chunk_max)
+            )
+            if self._store_chunk_min < end:
+                keys.update(gs.offload_keys[self._store_chunk_min : end])
+        return keys
+
     def _wb_register(self, req_id: str) -> bool:
         """Hold a finished request for write-back; False if it has nothing
         left to store."""
@@ -627,24 +715,39 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         policy = self._write_back
         hold_all = policy is not None and policy.per_block and policy.hold_all_chunks
         blocks: set[int] = set()
+        range_skipped = 0
         for group_config, group_state in zip(
             self.config.kv_group_configs, req_status.group_states
         ):
             # Only blocks of keyed (full) chunks can be stored; the partial
             # tail block has no hash, so the pool reuses it first.
-            start = (
-                0 if hold_all else group_state.next_stored_chunk_idx * blocks_per_chunk
-            )
+            start_chunk = 0 if hold_all else group_state.next_stored_chunk_idx
             num_chunks = len(group_state.offload_keys)
             if prompt_only:
                 num_chunks = min(
                     num_chunks,
                     req_status.req.num_prompt_tokens // group_config.tokens_per_chunk,
                 )
+            orig_chunks = max(0, num_chunks - start_chunk)
+            if self._store_chunk_min > 0:
+                start_chunk = max(start_chunk, self._store_chunk_min)
+            if self._store_chunk_max is not None:
+                num_chunks = min(num_chunks, self._store_chunk_max)
+            kept_chunks = max(0, num_chunks - start_chunk)
+            range_skipped += orig_chunks - kept_chunks
+            if start_chunk >= num_chunks:
+                continue
+            start = start_chunk * blocks_per_chunk
             end = num_chunks * blocks_per_chunk
             blocks.update(b for b in group_state.block_ids[start:end] if b != 0)
         if not blocks:
             return False
+        if (
+            range_skipped
+            and self._has_store_chunk_range()
+            and isinstance(self._raiden_manager, RaidenOffloadingManager)
+        ):
+            self._raiden_manager.record_store_range_skipped(range_skipped)
         self._wb_window_stale = True
         self._wb_blocks[req_id] = blocks
         # Thousands of blocks per finished request: no throwaway set per block.
@@ -903,7 +1006,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 chunk_of = {
                     group_state.offload_keys[i // bpc]: i // bpc
                     for i, b in enumerate(block_ids)
-                    if b in bids and i // bpc < len(group_state.offload_keys)
+                    if b in bids
+                    and i // bpc < len(group_state.offload_keys)
+                    and self._chunk_in_store_range(i // bpc)
                 }
                 to_store = self._raiden_manager.keys_to_store(list(chunk_of))
                 for key, ci in chunk_of.items():
@@ -967,7 +1072,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             chunk_bids: set[int] = set()
             for group_state in req_status.group_states:
                 block_ids = group_state.block_ids
-                chunks = {i // bpc for i, b in enumerate(block_ids) if b in bids}
+                chunks = {
+                    i // bpc
+                    for i, b in enumerate(block_ids)
+                    if b in bids and self._chunk_in_store_range(i // bpc)
+                }
                 for ci in chunks:
                     if ci < len(group_state.offload_keys):
                         keys.add(group_state.offload_keys[ci])
@@ -1015,6 +1124,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 # allowed set alone decides what this holder stores.
                 for gs in req_status.group_states:
                     gs.next_stored_chunk_idx = 0
+        has_range = self._has_store_chunk_range()
         manager = self.manager
         prepare_store = manager.prepare_store
 
@@ -1022,6 +1132,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             only = by_ctx.get(id(req_context))
             if only is not None:
                 keys = [k for k in keys if k in only]
+            elif has_range:
+                in_range = self._in_range_keys_for_req(req_context.req_id)
+                if in_range is not None:
+                    filtered = [k for k in keys if k in in_range]
+                    skipped = len(keys) - len(filtered)
+                    if skipped and isinstance(
+                        self._raiden_manager, RaidenOffloadingManager
+                    ):
+                        self._raiden_manager.record_store_range_skipped(skipped)
+                    keys = filtered
             return prepare_store(keys, req_context)
 
         manager.prepare_store = limited
@@ -1037,6 +1157,30 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 self._wb_release(req_id)
         self._wb_to_release = set()
         return meta
+
+    def _build_meta_with_chunk_range(self, scheduler_output: SchedulerOutput):
+        """`super().build_connector_meta` with `prepare_store` filtered to
+        `[store_chunk_min, store_chunk_max)` (write-through / request write-back)."""
+        manager = self.manager
+        prepare_store = manager.prepare_store
+
+        def limited(keys, req_context):
+            in_range = self._in_range_keys_for_req(req_context.req_id)
+            if in_range is not None:
+                filtered = [k for k in keys if k in in_range]
+                skipped = len(keys) - len(filtered)
+                if skipped and isinstance(
+                    self._raiden_manager, RaidenOffloadingManager
+                ):
+                    self._raiden_manager.record_store_range_skipped(skipped)
+                keys = filtered
+            return prepare_store(keys, req_context)
+
+        manager.prepare_store = limited
+        try:
+            return super().build_connector_meta(scheduler_output)
+        finally:
+            manager.prepare_store = prepare_store
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -1055,7 +1199,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         else:
             if self._write_back is not None:
                 scheduler_output = self._write_back_output(scheduler_output)
-            meta = super().build_connector_meta(scheduler_output)
+            if self._has_store_chunk_range():
+                meta = self._build_meta_with_chunk_range(scheduler_output)
+            else:
+                meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
         urgent_reqs = getattr(self, "_wb_urgent", None) or set()
         self._wb_urgent = set()
@@ -1065,6 +1212,30 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
 
         manager = self._raiden_manager
+
+        # Submit load jobs before store jobs: destination HBM blocks are freshly
+        # allocated and safe to write into, and registering remote loads in
+        # `_hash_to_admission` first prevents an urgent late-store in the same
+        # step from colliding with a just-prepared remote load after
+        # `on_schedule_end` cleared `_step_prepared_remote`.
+        for job_id, job in meta.load_jobs.items():
+            src_spec, dst_spec = job.src_spec, job.dst_spec
+            assert isinstance(src_spec, RaidenLoadStoreSpec)
+            assert isinstance(dst_spec, GPULoadStoreSpec)
+            device_block_ids = dst_spec.block_ids.tolist()
+            assert len(device_block_ids) == len(src_spec.keys), (
+                len(device_block_ids),
+                len(src_spec.keys),
+            )
+            manager.submit_load_job(
+                job_id,
+                src_spec.keys,
+                device_block_ids,
+                job.req_id,
+                pinned=src_spec.pinned,
+                host_block_ids=src_spec.host_block_ids,
+                remote_slices=src_spec.remote_slices,
+            )
 
         # Park new store jobs: wait for all ranks to complete device fence.
         new_fence_ids: set[int] = set()
@@ -1088,26 +1259,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 keys=dst_spec.keys, device_block_ids=device_block_ids
             )
             new_fence_ids.add(job_id)
-
-        # Submit load jobs immediately: destination HBM blocks are freshly
-        # allocated and safe to write into.
-        for job_id, job in meta.load_jobs.items():
-            src_spec, dst_spec = job.src_spec, job.dst_spec
-            assert isinstance(src_spec, RaidenLoadStoreSpec)
-            assert isinstance(dst_spec, GPULoadStoreSpec)
-            device_block_ids = dst_spec.block_ids.tolist()
-            assert len(device_block_ids) == len(src_spec.keys), (
-                len(device_block_ids),
-                len(src_spec.keys),
-            )
-            manager.submit_load_job(
-                job_id,
-                src_spec.keys,
-                device_block_ids,
-                job.req_id,
-                pinned=src_spec.pinned,
-                host_block_ids=src_spec.host_block_ids,
-            )
 
         # Handle jobs_to_flush (source blocks are about to be recycled):
         # - Cancel fence-pending stores before they start.
@@ -1243,10 +1394,44 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return group_config.tokens_per_chunk, keys
         return None
 
-    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int, *args, **kwargs):
-        result = super().get_num_new_matched_tokens(
-            request, num_computed_tokens, *args, **kwargs
-        )
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int, *args, **kwargs
+    ):
+        prefetched = False
+        if (
+            isinstance(self._raiden_manager, RaidenOffloadingManager)
+            and self._raiden_manager.remote_reads_enabled
+            and not request.skip_reading_prefix_cache
+            and request.block_hashes
+        ):
+            arg_max = args[0] if args else kwargs.get("max_num_new_tokens")
+            req_status = self._req_status.get(request.request_id)
+            req_max = (
+                req_status.max_load_tokens
+                if isinstance(req_status, RequestOffloadState)
+                else None
+            )
+            max_caps = [c for c in (arg_max, req_max) if c is not None]
+            cap = min(max_caps) if max_caps else None
+            if (req_status is None or not req_status.transfer_jobs) and (
+                cap is None or cap > 0
+            ):
+                found = self._prefix_offload_keys(request, num_computed_tokens)
+                if found is not None and found[1]:
+                    tokens_per_chunk, keys = found
+                    if cap is not None:
+                        keys = keys[: cap // tokens_per_chunk]
+                    if keys:
+                        self._acquire_step()
+                        self._raiden_manager.prefetch_lookup_prefix(keys)
+                        prefetched = True
+        try:
+            result = super().get_num_new_matched_tokens(
+                request, num_computed_tokens, *args, **kwargs
+            )
+        finally:
+            if prefetched:
+                self._raiden_manager.clear_lookup_cache()
         if result[0] and self._wb_defer_load(result[0]):
             return None, False
         if self._offload_stats and result[0] is not None:
@@ -1370,7 +1555,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         ):
             if group_config.is_eagle_group or not group_state.offload_keys:
                 continue
-            self._raiden_manager.refresh_resident(group_state.offload_keys)
+            keys = (
+                group_state.offload_keys[self._store_chunk_min : self._store_chunk_max]
+                if self._has_store_chunk_range()
+                else group_state.offload_keys
+            )
+            if keys:
+                self._raiden_manager.refresh_resident(keys)
 
     def _touch_on_flush(self, req_id: str) -> None:
         """VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH in write-back mode: refresh a held
@@ -1464,6 +1655,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 dst_spec.block_ids.tolist(),
                 job.req_id,
                 pinned=src_spec.pinned,
+                remote_slices=src_spec.remote_slices,
             )
         staged.flush(set(meta.jobs_to_flush or ()), out, reallocated=reallocated)
         staged.step(out)
