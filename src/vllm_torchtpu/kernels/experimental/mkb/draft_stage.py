@@ -292,3 +292,130 @@ def seg_call(kind, *, rows, h, n, ar_mode, eps, swiglu, x_in, res=None, nw_post=
         compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20),
         name=f"ds_seg_{kind}-r{rows}-{ar_mode}{'-lmh' if next_trans else ''}",
     )(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab, jnp.int32), *ins)
+
+
+# ---- v1 segment kernel: one uniform ring over a pre-tiled weight stream ----
+#
+# A segment's weights are one HBM array [tiles, SLOT_K, SLOT_N] in consumer order (load-time layout). A matrix
+# [K, N] with K | SLOT_K is stored as tiles of SLOT_K // K column chunks [K, SLOT_N] stacked along rows; the lm_head
+# [vs, h] is stored transposed ([h, vs] column tiles). `depth` tiles are always in flight: when a tile is consumed
+# the tile `depth` places later is issued, so the next matrices' tiles land while an AR runs.
+
+SLOT_K, SLOT_N = 6144, 512
+
+
+def matrix_plan(k, n):
+    """Tiles of a [k, n] matrix: list of tiles, each a list of chunks (row0, k, col0, width)."""
+    cpt = SLOT_K // k
+    assert cpt * k == SLOT_K, (k, SLOT_K)
+    tiles, col = [], 0
+    while col < n:
+        chunks = []
+        for c in range(cpt):
+            if col >= n:
+                break
+            w = min(SLOT_N, n - col)
+            chunks.append((c * k, k, col, w))
+            col += w
+        tiles.append(chunks)
+    return tiles
+
+
+def seg_plan(kind, *, h, q, ff, nnext):
+    """[(matrix name, tiles)] in stream order."""
+    nx = [("next", matrix_plan(h, nnext))]
+    if kind == "pre":
+        return nx
+    return [("o", matrix_plan(q, h)), ("gu", matrix_plan(h, 2 * ff)), ("d", matrix_plan(ff, h))] + nx
+
+
+def seg_tiles(kind, *, h, q, ff, nnext):
+    return sum(len(t) for _, t in seg_plan(kind, h=h, q=q, ff=ff, nnext=nnext))
+
+
+class _Stream:
+    def __init__(self, src, buf, sems, total):
+        self.src, self.buf, self.sems, self.total = src, buf, sems, total
+        self.depth = buf.shape[0]
+
+    def _cp(self, j):
+        s = j % self.depth
+        return pltpu.make_async_copy(self.src.at[j], self.buf.at[s], self.sems.at[s])
+
+    def prime(self):
+        for j in range(min(self.depth, self.total)):
+            self._cp(j).start()
+
+    def dot(self, j0, tiles, x, out_ref):
+        for i, chunks in enumerate(tiles):
+            j = j0 + i
+            self._cp(j).wait()
+            s = j % self.depth
+            for r0, k, c0, w in chunks:
+                y = jnp.dot(x, self.buf[s, r0:r0 + k, :w], preferred_element_type=F32)
+                out_ref[:, pl.ds(c0, w)] = y.astype(out_ref.dtype)
+            if j + self.depth < self.total:
+                self._cp(j + self.depth).start()
+        return j0 + len(tiles)
+
+
+def _seg2_body(rank_ref, tab_ref, *refs, kind, arp, hier, eps, swiglu, plan, total):
+    from vllm_torchtpu.kernels.experimental.mkb import dense_stage, stage
+    if kind == "pre":
+        x_in, nw_in, wt, res_out, y_out, buf, sems, xa_v, s_v, gu_v, act_v = refs
+    else:
+        x_in, res_in, nw_post, nw_in, wt, res_out, y_out, buf, sems, xa_v, s_v, gu_v, act_v = refs
+    st = _Stream(wt, buf, sems, total)
+    st.prime()
+    lead = (rank_ref, tab_ref) if hier else (rank_ref,)
+    tl = dict(plan)
+
+    def ar(src, dst):
+        stage.run(arp.kern, [src], [dst], arp.scratch, lead=lead)
+
+    if kind == "pre":
+        ar(x_in, res_out)
+        st.dot(0, tl["next"], _norm_rows(res_out[...], nw_in[...], eps).astype(BF16), y_out)
+        return
+    j = st.dot(0, tl["o"], x_in[...], xa_v)
+    ar(xa_v, s_v)
+    r = (s_v[...].astype(F32) + res_in[...].astype(F32)).astype(BF16)
+    res_out[...] = r
+    j = st.dot(j, tl["gu"], _norm_rows(r, nw_post[...], eps).astype(BF16), gu_v)
+    act_v[...] = dense_stage.ref_act(gu_v[...], *swiglu).astype(BF16)
+    j = st.dot(j, tl["d"], act_v[...], xa_v)
+    ar(xa_v, s_v)
+    r = (s_v[...].astype(F32) + res_out[...].astype(F32)).astype(BF16)
+    res_out[...] = r
+    st.dot(j, tl["next"], _norm_rows(r, nw_in[...], eps).astype(BF16), y_out)
+
+
+def seg2_call(kind, *, rows, h, q, ff, nnext, n, ar_mode, eps, swiglu, x_in, wt, res=None, nw_post=None, nw_in,
+              rank, tab, depth=6, interpret=False):
+    """v1 segment per rank: wt [tiles, SLOT_K, SLOT_N] bf16 pre-tiled (seg_plan order). Returns (res, y [rows, nnext])."""
+    from vllm_torchtpu.kernels.experimental.mkb import dense_stage
+    plan = seg_plan(kind, h=h, q=q, ff=ff, nnext=nnext)
+    total = sum(len(t) for _, t in plan)
+    assert wt.shape == (total, SLOT_K, SLOT_N), (wt.shape, total)
+    arp = dense_stage.ar_parts(rows, h, n, ar_mode)
+    hier = ar_mode != "flat"
+    scratch = [pltpu.VMEM((depth, SLOT_K, SLOT_N), wt.dtype), pltpu.SemaphoreType.DMA((depth,)),
+               pltpu.VMEM((rows, h), BF16), pltpu.VMEM((rows, h), BF16),
+               pltpu.VMEM((rows, 2 * ff), BF16), pltpu.VMEM((rows, ff), BF16)]
+    vm, anyspec = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
+    f32row = lambda v: v.reshape(1, h).astype(F32)
+    if kind == "pre":
+        ins, specs = [x_in, f32row(nw_in), wt], [vm, vm, anyspec]
+    else:
+        ins, specs = [x_in, res, f32row(nw_post), f32row(nw_in), wt], [vm] * 4 + [anyspec]
+    extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+    return pl.pallas_call(
+        functools.partial(_seg2_body, kind=kind, arp=arp, hier=hier, eps=float(eps), swiglu=tuple(swiglu),
+                          plan=tuple((nm, tuple(tuple(c) for c in t)) for nm, t in plan), total=total),
+        **extra,
+        out_shape=(jax.ShapeDtypeStruct((rows, h), BF16), jax.ShapeDtypeStruct((rows, nnext), BF16)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=2, grid=(1,), in_specs=specs,
+                                               out_specs=(vm, vm), scratch_shapes=scratch),
+        compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20),
+        name=f"ds_seg2_{kind}-r{rows}-{ar_mode}-n{nnext}",
+    )(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab, jnp.int32), *ins)

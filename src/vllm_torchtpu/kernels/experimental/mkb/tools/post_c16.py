@@ -457,13 +457,15 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret, pk=frozenset())
         emb = jnp.concatenate([uniq[j:j + 1] for j in sel], 0)
         emb = jnp.pad(emb, ((0, t - rows), (0, 0))) + z.astype(BF16)
     with _scope("ar"):
-        res = emb if ("seg" in pk or "segT" in pk) else draft_all_reduce(emb, n, interpret)
+        res = emb if ("seg" in pk or "segT" in pk or "seg2" in pk) else draft_all_reduce(emb, n, interpret)
     with _scope("glue"):
         cs = rope_rows(o["rope"], jnp.minimum(base_pos[:, 0], g.max_pos - kq), kq, t)
     dcp_rank = r % g.dcp
     meta = jnp.stack([r ^ 1, dcp_rank]).reshape(1, 2)
     hsum = None
     new_caches = list(caches)
+    if "seg2" in pk:
+        return _draft_layers_seg2(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs)
     if "seg" in pk or "segT" in pk:
         return _draft_layers_seg(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs,
                                  pretiled="segT" in pk)
@@ -577,6 +579,46 @@ def _draft_layers_seg(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank
     return drafts, caches, logits
 
 
+def _seg_common(g, t):
+    mp = -(-t // 16) * 16
+    ar_mode = "flat" if t <= 16 else "hier_full"
+    try:
+        tab = _ar_args(g.n, g.h)[5]
+    except Exception:  # noqa: BLE001
+        tab = None
+    tab = np.zeros((16, g.n), np.int32) if tab is None else np.asarray(tab, np.int32)
+    return mp, ar_mode, tab
+
+
+def _draft_layers_seg2(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs):
+    """F1 v1: 1 + L draft_stage.seg2_call segments, each streaming its pre-tiled weights (operands dsw_*) through one
+    uniform VMEM ring; attention between segments as served. Weight values differ from the XLA draft's (random
+    pre-tiled copies): timing only."""
+    from vllm_torchtpu.kernels.collectives import markov_argmax
+    from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
+    mp, ar_mode, tab = _seg_common(g, t)
+    pad = lambda x: jnp.pad(x, ((0, mp - x.shape[0]), (0, 0))) if x.shape[0] != mp else x
+    r = _rank()
+    kw = dict(rows=mp, h=g.h, q=g.q, ff=g.ff, n=g.n, ar_mode=ar_mode, eps=EPS, swiglu=SWIGLU, rank=r, tab=tab)
+    with _scope("seg"):
+        res, qkv = DS.seg2_call("pre", nnext=g.qkv, x_in=pad(emb), nw_in=o["nw_in_0"], wt=o["dsw_pre"], **kw)
+    for i in range(g.layers):
+        a = _attn_block(o, caches[i], qkv[:t], cs, draft_seq_lens, meta, dcp_rank, g, t, i)
+        last = i == g.layers - 1
+        with _scope("seg"):
+            res, y = DS.seg2_call("mid", nnext=g.vs if last else g.qkv, x_in=pad(a), res=res,
+                                  nw_post=o[f"nw_post_{i}"], nw_in=o["nw_final"] if last else o[f"nw_in_{i + 1}"],
+                                  wt=o[f"dsw_{i}"], **kw)
+        if not last:
+            qkv = y
+    logits = y[:rows]
+    with _scope("markov"):
+        lg = logits.reshape(reqs, g.k, g.vs)
+        drafts = markov_argmax.markov_argmax(lg, anchor, o["mk_w1"], o["mk_w2p"], r.reshape(1),
+                                             (r * g.vs).reshape(1), g.n, g.vs, lanes=True)
+    return drafts, caches, logits
+
+
 def small_programs(o, nxt, drafts, g: Geom, t):
     """pad / idx / sub / strided: the next step's token handoff (copies of their few int ops)."""
     with _scope("glue"):
@@ -677,6 +719,15 @@ def _case(name, t, cfg, progs, barrier=True, pk=frozenset()):
     assert t % 8 == 0 and 8 <= t <= 64, t
     ops = operands(t, cfg, g)
     nl = g.layers
+    if "seg2" in pk:   # v1 pre-tiled segment streams [tiles, 6144, 512]
+        from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
+        sk, sn = DS.SLOT_K, DS.SLOT_N
+        ops.append(C.Operand("dsw_pre", (DS.seg_tiles("pre", h=g.h, q=g.q, ff=g.ff, nnext=g.qkv), sk, sn), BF16,
+                             True, C.normal(g.h ** -0.5), weight=True))
+        for i in range(nl):
+            nx = g.vs if i == nl - 1 else g.qkv
+            ops.append(C.Operand(f"dsw_{i}", (DS.seg_tiles("mid", h=g.h, q=g.q, ff=g.ff, nnext=nx), sk, sn), BF16,
+                                 True, C.normal(g.h ** -0.5), weight=True))
     if "segT" in pk:   # pre-tiled copies [N / tn, K, tn] of the layer weights (load-time layout of a served stage)
         tn = dict(wqkv=256, wo=1024, wgu=512, wd=1024)
         for op in list(ops):
@@ -796,3 +847,4 @@ post_c16_dpk_act16 = _dpk("act16")
 post_c16_dpk_all = _dpk("mm", "lmh", "norm", "qkn", "rope", "act")
 post_c16_dseg = _dpk("seg")
 post_c16_dsegT = _dpk("segT")
+post_c16_dseg2 = _dpk("seg2")
