@@ -571,3 +571,27 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
                                              disable_bounds_checks=True),
         name=f"ds_full-t{t}-{ar_mode}",
     )(*sc, *ins)
+
+
+def pretile(w, *, trans=False):
+    """[K, N] (or [N, K] with trans, e.g. the lm_head [vs, h]) -> matrix_plan tiles [tiles, SLOT_K, SLOT_N] (zero
+    padded): the load-time layout of the stream. XLA ops; a served loader would run this once."""
+    if trans:
+        w = w.T
+    k, n = w.shape
+    cpt = SLOT_K // k
+    span = cpt * SLOT_N
+    tiles = -(-n // span)
+    wp = jnp.pad(w, ((0, 0), (0, tiles * span - n)))
+    return wp.reshape(k, tiles, cpt, SLOT_N).transpose(1, 2, 0, 3).reshape(tiles, cpt * k, SLOT_N)
+
+
+def full_stream(wqkv, wo, wgu, wd, lm_head):
+    """The full_plan stream from per-layer weight lists (wqkv[i] [h, qkv], wo [q, h], wgu [h, 2ff], wd [ff, h]) and
+    the lm_head [vs, h]."""
+    layers = len(wo)
+    parts = [pretile(wqkv[0])]
+    for i in range(layers):
+        nx = pretile(lm_head, trans=True) if i == layers - 1 else pretile(wqkv[i + 1])
+        parts += [pretile(wo[i]), pretile(wgu[i]), pretile(wd[i]), nx]
+    return jnp.concatenate(parts, 0)

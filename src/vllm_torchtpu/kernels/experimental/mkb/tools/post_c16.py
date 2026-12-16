@@ -457,15 +457,16 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret, pk=frozenset())
         emb = jnp.concatenate([uniq[j:j + 1] for j in sel], 0)
         emb = jnp.pad(emb, ((0, t - rows), (0, 0))) + z.astype(BF16)
     with _scope("ar"):
-        res = emb if ("seg" in pk or "segT" in pk or "seg2" in pk or "full" in pk) else draft_all_reduce(emb, n, interpret)
+        res = emb if ("seg" in pk or "segT" in pk or "seg2" in pk or "full" in pk or "fullc" in pk) else draft_all_reduce(emb, n, interpret)
     with _scope("glue"):
         cs = rope_rows(o["rope"], jnp.minimum(base_pos[:, 0], g.max_pos - kq), kq, t)
     dcp_rank = r % g.dcp
     meta = jnp.stack([r ^ 1, dcp_rank]).reshape(1, 2)
     hsum = None
     new_caches = list(caches)
-    if "full" in pk:
-        return _draft_full(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs)
+    if "full" in pk or "fullc" in pk:
+        return _draft_full(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs,
+                           real="fullc" in pk)
     if "seg2" in pk:
         return _draft_layers_seg2(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs)
     if "seg" in pk or "segT" in pk:
@@ -621,7 +622,7 @@ def _draft_layers_seg2(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_ran
     return drafts, caches, logits
 
 
-def _draft_full(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs):
+def _draft_full(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs, real=False):
     """F1 v2: the draft layers + lm_head as ONE draft_stage.full_call (attention in-kernel), markov after. Weights =
     the pre-tiled step stream dsf (random): timing + composition only."""
     from vllm_torchtpu.kernels.collectives import markov_argmax
@@ -643,10 +644,15 @@ def _draft_full(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t
         nw_post = jnp.stack([o[f"nw_post_{i}"] for i in range(g.layers)])
         qn = jnp.stack([o[f"qn_{i}"] for i in range(g.layers)])
         kn = jnp.stack([o[f"kn_{i}"] for i in range(g.layers)])
+        L = range(g.layers)
+        # real: the stream pre-tiled from the case's weights in-program (numerics check vs post_c16_draft; the
+        # re-tiling costs time, so timing comes from "full")
+        wt = DS.full_stream([o[f"wqkv_{i}"] for i in L], [o[f"wo_{i}"] for i in L], [o[f"wgu_{i}"] for i in L],
+                            [o[f"wd_{i}"] for i in L], o["lm_head"]) if real else o["dsf"]
     with _scope("seg"):
         y = DS.full_call(t=t, rows=mp, h=g.h, hq=g.hq, d=g.d, ff=g.ff, vs=g.vs, n=g.n, layers=g.layers,
                          ar_mode=ar_mode, eps=EPS, swiglu=SWIGLU, rd=g.rope_dim, emb=pad(emb), cos2=c[:t], sin2=s_[:t],
-                         nw_in=nw_in, nw_post=nw_post, qn=qn, kn=kn, wt=o["dsf"], caches=caches, meta=meta,
+                         nw_in=nw_in, nw_post=nw_post, qn=qn, kn=kn, wt=wt, caches=caches, meta=meta,
                          scalars=scal, num_cols=ncol, window=g.window, sm_scale=g.d ** -0.5, rank=r, tab=tab)
     logits = y[:rows]
     with _scope("markov"):
@@ -890,3 +896,4 @@ post_c16_dseg = _dpk("seg")
 post_c16_dsegT = _dpk("segT")
 post_c16_dseg2 = _dpk("seg2")
 post_c16_dfull = _dpk("full")
+post_c16_dfullc = _dpk("fullc")
