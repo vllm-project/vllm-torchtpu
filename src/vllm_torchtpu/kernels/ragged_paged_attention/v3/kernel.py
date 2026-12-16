@@ -2060,6 +2060,7 @@ def ragged_paged_attention(
         "debug_mode",
         "disable_bounds_checks",
         "disable_semaphore_checks",
+        "kv_update_only",
     ),
     donate_argnames=("queries", "keys", "values", "kv_cache_bundle"),
 )
@@ -2093,6 +2094,11 @@ def ragged_paged_attention_bundled(
     buffer, ensuring in-place updates without emitting `dynamic_update_slice` or
     incurring intermediate HBM memory traffic.
     """
+    if kwargs.get("kv_update_only", False):
+        raise ValueError(
+            "kv_update_only is not supported by the bundled block-major entry; "
+            "call ragged_paged_attention on a per-layer cache instead"
+        )
     num_blocks = kv_cache_bundle.shape[0]
     num_layers = kv_cache_bundle.shape[1]
     flat_bundle = kv_cache_bundle.reshape(
