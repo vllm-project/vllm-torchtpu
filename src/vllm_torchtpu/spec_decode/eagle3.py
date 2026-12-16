@@ -302,9 +302,6 @@ class Eagle3Proposer:
         # >= 2 swap the seq_lens field on the cached objects instead of
         # recomputing it or paying the full upstream builder walk.
         self._draft_md_cache: dict[int, tuple[dict, torch.Tensor, int]] = {}
-        # Bucketed [p] pad-row index (clamped to num_reqs - 1) per
-        # (p, num_reqs, device), for the async / bootstrap seed prep.
-        self._async_pad_req_idx_cache: dict[tuple, torch.Tensor] = {}
         # Loop-step (query_start_loc, request_distribution) per
         # (kernel_num_reqs, num_reqs, device); both depend only on num_reqs.
         self._loop_qsl_reqdist_cache: dict[
@@ -2369,12 +2366,11 @@ class Eagle3Proposer:
                 draft_lengths_dev = stage_h2d_upload(
                     runner, torch.from_numpy(num_draft_np)
                 )
-            pad_key = (p, num_reqs, str(runner.device))
-            pad_req_idx = self._async_pad_req_idx_cache.get(pad_key)
-            if pad_req_idx is None:
-                pad_req_idx_np = np.minimum(np.arange(p, dtype=np.int64), num_reqs - 1)
-                pad_req_idx = torch.from_numpy(pad_req_idx_np).to(runner.device)
-                self._async_pad_req_idx_cache[pad_key] = pad_req_idx
+            # Uploaded every step, like the seed overrides below, so the
+            # step's ops do not depend on the request count.
+            pad_req_idx = torch.from_numpy(
+                np.minimum(np.arange(p, dtype=np.int64), num_reqs - 1)
+            ).to(runner.device)
             ov_tokens_dev = self._seed_overrides(
                 scheduler_output,
                 runner.input_batch.req_ids[start : start + num_reqs],
