@@ -183,7 +183,7 @@ class _StubECConnector(ECConnectorBase):
 def ec_vllm_config():
     """A config for which vLLM's EC helpers build a `_StubECConnector`. The
     connector is released after the test."""
-    config = MagicMock()
+    config = MagicMock(is_mm_encoder_only=False)
     config.ec_transfer_config = ECTransferConfig(
         ec_connector=_StubECConnector.__name__,
         ec_role="ec_consumer",
@@ -231,6 +231,7 @@ def _init_device_patches():
             return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
         ),
         patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
+        patch("vllm_torchtpu.worker.tpu_worker.TPUMMEncoderModelRunner"),
         patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
     ):
         yield init_distributed_environment
@@ -252,6 +253,7 @@ def _init_device(pc, *, rank=0, local_rank=0, vllm_config=None, model_runner_cls
 
     with _init_device_patches():
         worker.init_device()
+    return worker
 
 
 @pytest.mark.parametrize(
@@ -579,6 +581,27 @@ def test_init_device_builds_the_ec_connector_before_the_model_runner(
     assert isinstance(connector, _StubECConnector)
     assert connector.vllm_config is ec_vllm_config
     assert connector.role is ECConnectorRole.WORKER
+
+
+@pytest.mark.parametrize("is_mm_encoder_only", [True, False])
+def test_init_device_builds_the_encoder_only_runner_without_a_language_model(
+    monkeypatch, is_mm_encoder_only
+):
+    _unset_init_device_env(monkeypatch)
+    full_runner_cls = MagicMock()
+
+    # The helper replaces TPUMMEncoderModelRunner with a mock.
+    worker = _init_device(
+        ParallelConfig(tensor_parallel_size=1, numa_bind=False),
+        vllm_config=MagicMock(
+            is_mm_encoder_only=is_mm_encoder_only, ec_transfer_config=None
+        ),
+        model_runner_cls=full_runner_cls,
+    )
+
+    built_the_full_runner = worker.model_runner is full_runner_cls.return_value
+    assert built_the_full_runner == (not is_mm_encoder_only)
+    assert full_runner_cls.call_count == int(not is_mm_encoder_only)
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):

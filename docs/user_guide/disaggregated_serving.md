@@ -257,3 +257,31 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel (source rank transfer parallelism). Must be `1` when `TPU_RAIDEN_DSV4_ADMISSION=1` (validated at startup). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | KV resharding implementation (`controller` or `host`) when Prefill and Decode shardings differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
+
+---
+
+## 6. Encoder Disaggregation (Encoder-Cache Transfer)
+
+Encoder disaggregation runs the multimodal encoder on its own instance, so image-heavy prefill does not stall the language model. The encoder instance publishes each encoder output through an encoder-cache (EC) connector, and the Prefill/Decode instance loads it instead of running the encoder. Both sides use vLLM's `--ec-transfer-config`; vLLM's `examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py` routes each request through the encoder instance first.
+
+| Instance | `ec_role` | What it runs |
+| :--- | :--- | :--- |
+| Encoder | `ec_producer` | The multimodal encoder only: no language model and no KV cache. It publishes the encoder outputs. |
+| Prefill/Decode | `ec_consumer` | The language model. It loads the encoder outputs the connector holds, and logs a warning once if it has to run the encoder itself. |
+| Combined | `ec_both` | Both: it publishes the outputs it encodes and loads the ones the connector holds. |
+
+Launch an encoder instance on one chip:
+
+```bash
+vllm serve Qwen/Qwen2.5-VL-3B-Instruct --port 8101 \
+  --compilation-config '{"cudagraph_mm_encoder": true}' \
+  --ec-transfer-config '{"ec_connector": "ECExampleConnector", "ec_role": "ec_producer", "ec_connector_extra_config": {"shared_storage_path": "/dev/shm/ec"}}'
+```
+
+Set `cudagraph_mm_encoder` on the encoder instance: without it the vision encoder compiles for each new input size at request time, and the instance logs a warning at startup. `--mm-encoder-only` without `--ec-transfer-config` also starts an encoder-only instance, but it publishes nothing.
+
+Current limits, each rejected at startup:
+
+* **EC consumer connector**: an `ec_consumer` or `ec_both` instance needs an EC connector that stages encoder outputs in host memory. vLLM's `ECExampleConnector` can publish from TPU but cannot load onto it, and `ECCPUConnector` and `ECMooncakeConnector` are not supported. No such connector ships in `vllm-torchtpu` yet; pass an out-of-tree one with `ec_connector_module_path`.
+* **EC transfer**: no pipeline parallelism, no `--enable-expert-parallel`, no encoder-decoder or text-only models.
+* **Encoder instance**: one device (`TP=1`, `PP=1`, `PCP=1`, `DP=1`), no LoRA, and no EC consumer role (`ec_consumer`, `ec_both`).
