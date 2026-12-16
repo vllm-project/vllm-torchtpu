@@ -17,6 +17,7 @@ their first head pairs from an XLA-staged VMEM copy (``head``) instead of
 streaming them.
 """
 
+import dataclasses
 import functools
 
 import jax
@@ -47,6 +48,9 @@ _DOT_ROWS = 256
 # Headroom over the ``vmem_bytes`` estimate when the call asks only for what it
 # needs (as in qa_rope).
 _VMEM_MARGIN = 8 * 1024 * 1024
+# Register spill area of the unrolled pair pipeline, outside the estimate's
+# buffers (the compiler asked for 2.2 MiB more than them at 6144 tokens).
+_SPILL_BYTES = 4 * 1024 * 1024
 
 
 def _qb_rope_kernel(
@@ -329,7 +333,15 @@ def vmem_bytes(
     scales = heads * head_dim * 4
     pads = tb * (rank * 2 + _LANE * 4) if row_pads else 0
     return (
-        resident + weights + qr_tiles + products + out_slots + rope_rows + scales + pads
+        resident
+        + weights
+        + qr_tiles
+        + products
+        + out_slots
+        + rope_rows
+        + scales
+        + pads
+        + _SPILL_BYTES
     )
 
 
@@ -349,14 +361,22 @@ def default_config(tokens: int, rank: int, heads: int) -> QBRopeConfig:
     while hb > 4 and heads // hb * (tokens // tb) < 2:
         hb //= 2
     pairs_total = heads // 2 * (tokens // tb)
-    return QBRopeConfig(
+    config = QBRopeConfig(
         token_block=tb,
         head_block=hb,
-        # 2*pairs - 1 slots let a multi-tile call defer its output DMAs.
-        output_slots=min(hb - 1 if tokens > tb else 8, pairs_total),
+        output_slots=min(8, pairs_total),
         quant_fragment=quant_fragment,
         post_fragment=32,
     )
+    if tokens == tb:
+        return config
+    # 2*pairs - 1 slots let a multi-tile call defer its output DMAs, unless
+    # they cost a segment split (each segment streams the whole weight).
+    deferred = dataclasses.replace(config, output_slots=min(hb - 1, pairs_total))
+    segments = [
+        _segment_tokens(c, tokens, rank, heads, 512) for c in (config, deferred)
+    ]
+    return deferred if segments[0] == segments[1] else config
 
 
 def select_config(tokens: int, rank: int, width: int, heads: int) -> QBRopeConfig:
