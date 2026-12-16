@@ -111,13 +111,20 @@ def ragged_short_conv(
     use_state = active & (seq_lens > query_lens)
     channel_slice = slice(chan_offset, chan_offset + channels)
     slot = jnp.where(use_state, state_indices, 0)
-    # window[h]: [max_num_seqs, C], row h of each request's carried inputs.
-    # Row gathers of 2-D slices; a gather of [K - 1, C] slot windows from the
-    # 3-D pool lowers to a loop over requests on TPU.
-    window = [
-        jnp.where(use_state[:, None], pool[:, h, channel_slice][slot], 0)
-        for h in range(history)
-    ]
+    # Each request's carried rows, as one row gather from the pool's channels
+    # in (history row, slot) order: a gather of [K - 1, C] slot windows from
+    # the 3-D pool lowers to a loop over requests on TPU.
+    pool_rows = jnp.swapaxes(pool[:, :, channel_slice], 0, 1)
+    window = _split(
+        jnp.where(
+            jnp.tile(use_state, history)[:, None],
+            pool_rows.reshape(history * num_slots, channels)[
+                jnp.concatenate([h * num_slots + slot for h in range(history)])
+            ],
+            0,
+        ),
+        history,
+    )  # window[h]: [max_num_seqs, C], row h of each request's carried inputs
 
     static_taps = taps.astype(jnp.float32)
     if dyn_taps is not None:
@@ -125,11 +132,10 @@ def ragged_short_conv(
         if dyn_taps.shape != (num_tokens, heads, kernel_size) or channels % heads:
             raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
 
-    def tap_weights(rows: jax.Array | None) -> list[jax.Array]:
-        """Per-lag fp32 weights of the tokens ``rows`` (all tokens if None)."""
-        if dyn_taps is None:
+    def tap_weights(dyn: jax.Array | None) -> list[jax.Array]:
+        """Per-lag fp32 weights of the tokens whose dynamic taps are ``dyn``."""
+        if dyn is None:
             return [static_taps[lag] for lag in range(kernel_size)]
-        dyn = dyn_taps if rows is None else dyn_taps[rows]
         per_channel = jnp.repeat(dyn.astype(jnp.float32), channels // heads, 1)
         return [static_taps[lag] + per_channel[:, :, lag] for lag in range(kernel_size)]
 
@@ -146,15 +152,26 @@ def ragged_short_conv(
     y = conv(
         x,
         [jnp.pad(x, ((lag, 0), (0, 0)))[:num_tokens] for lag in range(kernel_size)],
-        tap_weights(None),
+        tap_weights(dyn_taps),
     )
     y = jnp.where((token < total_tokens)[:, None], y, 0).astype(x.dtype)
 
     # The first K - 1 tokens of each request ("heads", offset j) also read the
     # window: lag `lag` of head j is x row j - lag, or window row
     # K - 1 - lag + j while j < lag.
-    head_rows = [jnp.clip(starts + j, 0, num_tokens - 1) for j in range(history)]
-    x_head = [x[rows] for rows in head_rows]
+    # One row gather of x for the heads and for the new windows' last rows.
+    x_rows = jnp.concatenate(
+        [starts + j for j in range(history)]
+        + [starts + query_lens - history + h for h in range(history)]
+    )
+    x_rows = jnp.clip(x_rows, 0, num_tokens - 1)
+    x_split = _split(x[x_rows], 2 * history)
+    x_head, x_last = x_split[:history], x_split[history:]
+    dyn_head = (
+        [None] * history
+        if dyn_taps is None
+        else _split(dyn_taps[x_rows[: history * max_num_seqs]], history)
+    )
     head_y = []
     for j in range(history):
         shifted = [
@@ -162,7 +179,7 @@ def ragged_short_conv(
             for lag in range(kernel_size)
         ]
         head_y.append(
-            conv(x_head[j], shifted, tap_weights(head_rows[j])).astype(x.dtype)
+            conv(x_head[j], shifted, tap_weights(dyn_head[j])).astype(x.dtype)
         )
     head_valid = [
         (j < query_lens) & (starts + j < total_tokens) for j in range(history)
@@ -176,21 +193,30 @@ def ragged_short_conv(
     owner = keep[None, :] & (
         state_indices[None, :] == jnp.arange(num_slots, dtype=jnp.int32)[:, None]
     )
-    owned = owner.any(axis=1)[:, None]
+    owned = owner.any(axis=1)[:, None, None]
     first_owner = jnp.argmax(owner, axis=1)
+    new_rows = []
     for h in range(history):
         local = query_lens - history + h
-        from_x = x[jnp.clip(starts + local, 0, num_tokens - 1)]
         window_row = jnp.clip(query_lens + h, 0, history - 1)
         from_window = window[history - 1]
         for k in range(history - 1):
             from_window = jnp.where((window_row == k)[:, None], window[k], from_window)
-        new_row = jnp.where((local >= 0)[:, None], from_x, from_window)
-        updated = jnp.where(
-            owned, new_row[first_owner].astype(pool.dtype), pool[:, h, channel_slice]
-        )
-        pool = pool.at[:, h, channel_slice].set(updated)
+        new_rows.append(jnp.where((local >= 0)[:, None], x_last[h], from_window))
+    # Row h of slot s is new row h of its owner: one gather in (h, s) order.
+    owned_rows = jnp.concatenate(new_rows)[
+        jnp.concatenate([h * max_num_seqs + first_owner for h in range(history)])
+    ]
+    owned_rows = jnp.swapaxes(owned_rows.reshape(history, num_slots, channels), 0, 1)
+    updated = jnp.where(owned, owned_rows.astype(pool.dtype), pool[:, :, channel_slice])
+    pool = pool.at[:, :, channel_slice].set(updated)
     return y, pool
+
+
+def _split(rows: jax.Array, parts: int) -> list[jax.Array]:
+    """``rows`` cut into ``parts`` equal consecutive blocks."""
+    size = rows.shape[0] // parts
+    return [rows[i * size : (i + 1) * size] for i in range(parts)]
 
 
 def _merge_heads(
