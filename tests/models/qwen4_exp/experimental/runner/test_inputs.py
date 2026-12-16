@@ -570,6 +570,123 @@ def test_bind_model_builds_the_cache_and_arms_the_fused_decode(
     assert armed == [(model, "target model", {"padding_mask": padding_mask})]
 
 
+def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
+    """Through the real `TPUModelRunner.load_model` with the agentx-c32
+    profile: `bind_model` arms the target model before the
+    TPU_MOE_SKIP_PADDED_TOKENS padding state exists, so the fused decode
+    declines FUSED_MOE_DECODE_KERNEL_PADDING_MASK, as the served reference
+    does (its `arm_runner_models` also runs before `TokenPaddingState.create`).
+    """
+    import contextlib
+
+    from vllm_torchtpu import model_loader_patches, rope_in_graph_flag
+    from vllm_torchtpu.layers.adapter import (
+        dp_vocab_parallel,
+        expert_placement,
+        moe_skip_policy,
+        token_padding,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental import (
+        inputs,
+        moe_decode,
+        profiles,
+    )
+    from vllm_torchtpu.runner import distributed_sampling, tpu_runner
+
+    pin_plan(
+        monkeypatch,
+        {slot: picks[0] for slot, picks in profiles.PROFILES["agentx-c32"].items()},
+    )
+    assert moe_decode.plan.value("FUSED_MOE_DECODE_KERNEL_PADDING_MASK")
+    assert moe_decode.plan.value("TPU_MOE_SKIP_PADDED_TOKENS")
+    assert moe_decode.plan.value("FUSED_MOE_DECODE_KERNEL_FOLD") != "off"
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    model = torch.nn.Linear(1, 1)
+    armed = []
+
+    def arm_model(m, what, padding_mask=False):
+        state = token_padding._padding_state
+        armed.append((what, padding_mask, state, moe_decode._padding_mask_declined()))
+
+    monkeypatch.setattr(moe_decode, "arm_model", arm_model)
+    monkeypatch.setattr(inputs, "Qwen4ExpCache", lambda r, m: "cache")
+    adapter = _bare_adapter(monkeypatch, pooled=False)
+    adapter.on_load = lambda runner: None
+    nullctx = lambda *a, **k: contextlib.nullcontext()  # noqa: E731
+    real_device = torch.device
+    monkeypatch.setattr(
+        tpu_runner.torch,
+        "device",
+        lambda dev, *a, **k: real_device("cpu" if dev == "tpu" else dev, *a, **k),
+    )
+    monkeypatch.setattr(tpu_runner, "select_model_adapter", lambda runner: adapter)
+    monkeypatch.setattr(tpu_runner, "get_tpu_quantization_config", lambda cfg: None)
+    monkeypatch.setattr(tpu_runner, "set_vllm_model_wrapper_context", nullctx)
+    monkeypatch.setattr(tpu_runner, "set_current_vllm_config", nullctx)
+    monkeypatch.setattr(moe_skip_policy, "bf16_policy_scope", nullctx)
+    monkeypatch.setattr(expert_placement, "reset_model_state", lambda: None)
+    monkeypatch.setattr(expert_placement, "check_routers_permuted", lambda: None)
+    monkeypatch.setattr(
+        tpu_runner, "get_model_loader", lambda cfg: NS(load_model=lambda **kw: model)
+    )
+    monkeypatch.setattr(tpu_runner, "validate_online_fp8", lambda *a: None)
+    monkeypatch.setattr(
+        dp_vocab_parallel, "check_layers_sharded_over_dp", lambda m: False
+    )
+    monkeypatch.setattr(
+        distributed_sampling, "get_vocab_parallel_sampling_config", lambda c: None
+    )
+    monkeypatch.setattr(rope_in_graph_flag, "in_graph_enabled", lambda c: False)
+    monkeypatch.setattr(
+        model_loader_patches, "evict_loaded_weights_page_cache", lambda: None
+    )
+    for flag in (
+        "TPU_ROPE_CACHE_TRUNCATE",
+        "TPU_ROPE_CACHE_ROW_MAJOR",
+        "TPU_MOE_HASH_TABLE_ROW_MAJOR",
+        "FUSED_MOE_DECODE_KERNEL",
+        "USE_MOE_TP_DECODE_KERNEL",
+    ):
+        monkeypatch.setattr(tpu_runner.envs, flag, False)
+    # The served recipe sets it; the shared runner reads it for the state.
+    monkeypatch.setattr(tpu_runner.envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    runner = NS(
+        model_config=NS(architecture="Qwen4ExpForCausalLM", quantization=None),
+        kv_cache_manager=NS(),
+        device_config=NS(),
+        vllm_config=NS(parallel_config=NS(use_sequence_parallel_moe=False)),
+        load_config=None,
+        mesh=None,
+        lora_config=None,
+        parallel_config=NS(pipeline_parallel_size=1),
+        is_pooling_model=True,
+        max_num_tokens=8,
+        drafter=None,
+        _pp_is_last=True,
+        _is_async_drafter=False,
+        _check_model_adapter_support=lambda: None,
+        _resolve_bf16_moe_skip_policy=lambda: NS(enabled=False),
+        _prompt_logprobs_unsupported_reason=lambda: None,
+        _resolve_static_pooler=lambda: None,
+        _initialize_pallas_kernels=lambda: None,
+        _install_model_all_reduce=lambda: None,
+        _arm_hier_reduce_scatter=lambda: None,
+        _update_num_xla_graphs=lambda case: None,
+    )
+    tpu_runner.TPUModelRunner.load_model(runner)
+    assert adapter.cache == "cache"
+    assert armed == [
+        (
+            "target model",
+            True,
+            None,
+            "needs TPU_MOE_SKIP_PADDED_TOKENS=1 (the real-row count is its mask's)",
+        )
+    ]
+    # The state exists once load_model returns: it was created after arming.
+    assert token_padding._padding_state is runner._token_padding_state is not None
+
+
 @pytest.mark.parametrize("pooled", [False, True])
 def test_bind_draft_names_the_mtp_qsa_groups_and_arms_the_draft(monkeypatch, pooled):
     from vllm_torchtpu.models.qwen4_exp.experimental import inputs, moe_decode

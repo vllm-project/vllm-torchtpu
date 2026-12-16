@@ -291,6 +291,13 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
         else:
             self.cache = Qwen4ExpCache(self.runner, model)
         # Deferred: the fused decode adapter loads its kernel copy.
+        # `TPUModelRunner.load_model` creates the TPU_MOE_SKIP_PADDED_TOKENS
+        # padding state after this call, so `arm_model` declines
+        # FUSED_MOE_DECODE_KERNEL_PADDING_MASK here and the decoder layers keep
+        # masking padded rows outside the op. The served reference does the
+        # same: its `arm_runner_models` also runs before
+        # `TokenPaddingState.create`. Arming after the padding state would
+        # move the masks into the op, which changes the served programs.
         from .moe_decode import arm_model
 
         arm_model(
