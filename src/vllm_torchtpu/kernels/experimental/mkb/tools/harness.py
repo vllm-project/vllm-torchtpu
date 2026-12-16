@@ -102,10 +102,16 @@ class Pool:
     def __init__(self, mesh, seed=0):
         self.mesh, self.seed, self.arrays = mesh, seed, {}
 
+    def _key(self, case: Case, o):
+        # a stack / derived operand is keyed by its parts too: parts can differ per case (e.g. the served routing bias
+        # per T bucket) while the stack's own name / shape do not, so the first case's stack was reused for later T
+        parts = tuple(self._key(case, x) for x in (o.stack or (o.derive[1] if o.derive else ())))
+        return (o.name, global_shape(case, o), jnp.dtype(o.dtype).name,
+                zlib.crc32(o.init.tobytes()) if isinstance(o.init, np.ndarray) else None, parts)
+
     def get(self, case: Case, o):
         shp = global_shape(case, o)
-        key = (o.name, shp, jnp.dtype(o.dtype).name,
-               zlib.crc32(o.init.tobytes()) if isinstance(o.init, np.ndarray) else None)
+        key = self._key(case, o)
         if key in self.arrays:
             return self.arrays[key]
         sh = NamedSharding(self.mesh, P("x") if o.sharded else P())
