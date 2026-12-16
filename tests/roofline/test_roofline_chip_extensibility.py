@@ -634,3 +634,21 @@ def test_count_hosts_rounds_up_partial_hosts(
             assert (
                 count_hosts(num_chips, chips_per_host=chips_per_host) == expected_hosts
             )
+
+
+def test_solver_assumptions_match_defaults_and_chip_spec() -> None:
+    """Solver assumptions match real defaults, CLI flags, and active chip spec."""
+    default_rows = {row["name"]: row for row in rf.get_solver_assumptions()}
+    assert default_rows["collective_latency_us"]["value"] == 0.0
+    assert default_rows["prefill_chunk_tokens"]["flag"] == "--max-num-batched-tokens"
+    assert (
+        default_rows["ep_uniform_routing"]["value"] == rf.ExpertActivationModel().regime
+    )
+    assert default_rows["ici_hop_latency_us"]["value"] == pytest.approx(
+        CHIPS["tpu7x"].ici_hop_latency_s / 1e-6
+    )
+
+    custom_chip = replace(CHIPS["tpu7x"], name="custom_hop", ici_hop_latency_s=2.5e-6)
+    custom_rows = {row["name"]: row for row in rf.get_solver_assumptions(custom_chip)}
+    assert custom_rows["ici_hop_latency_us"]["value"] == pytest.approx(2.5)
+    assert custom_rows["collective_latency_us"]["value"] == 0.0

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -27,6 +28,7 @@ import pytest
 from tests.roofline.conftest import load_locked_bundle, load_locked_config, run_cli_json
 from vllm_torchtpu.roofline import (
     CHIPS,
+    EXAMPLE_SCENARIOS,
     TOPOLOGIES,
     CeilingRow,
     Dtypes,
@@ -34,9 +36,13 @@ from vllm_torchtpu.roofline import (
     ServingRequest,
     SolveOptions,
     TrafficScenario,
+    build_example_scenario,
+    build_solve_payload,
     cli,
+    dtypes_from_hf_config,
     format_parallelism,
     from_hf_config,
+    get_solver_assumptions,
     plan,
     solve_serving_plan,
 )
@@ -46,6 +52,7 @@ from vllm_torchtpu.roofline.constants import (
     CHIP_SPEC_SCHEMA,
     FP8_BYTES,
     UNIT_GIGA,
+    UNIT_MICRO,
 )
 from vllm_torchtpu.roofline.memory import _compute_w_mtp, compute_w_ffn
 from vllm_torchtpu.roofline.modules import resolve_mtp_dtypes
@@ -1352,7 +1359,7 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
     locked_config_path: Callable[[str], Path],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify solve and ceiling honor --chip-spec, dtype flags, and 19-field parity."""
+    """Verify solve and ceiling honor --chip-spec, dtype flags, and 25-field parity."""
     qwen35_path = locked_config_path("qwen3_5_397b_fp8.json")
     spec_path = tmp_path / "custom_chip.json"
     spec_path.write_text(
@@ -1419,7 +1426,9 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
             "output_throughput_per_slice": cand["output_throughput_per_slice"],
             "request_rate_qps": cand["request_rate_qps"],
             "est_ttft_ms": cand["est_ttft_ms"],
+            "bound_ttft_ms": cand["bound_ttft_ms"],
             "est_tpot_ms": cand["est_tpot_ms"],
+            "bound_tpot_ms": cand["bound_tpot_ms"],
             "concurrency": cand["concurrency"],
             "total_chips": cand["total_chips"],
             "decode_instances": cand["decode_pool"]["instances"],
@@ -1430,7 +1439,17 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
             ),
             "mode": cand["mode"],
             "binding_unit": cand["binding"],
+            "min_decode_seqs": cand["min_decode_seqs"],
+            "floor_throughput_per_chip": cand["floor_throughput_per_chip"],
+            "floor_output_throughput_per_chip": cand[
+                "floor_output_throughput_per_chip"
+            ],
+            "floor_output_throughput_per_slice": cand[
+                "floor_output_throughput_per_slice"
+            ],
+            "floor_request_rate_qps": cand["floor_request_rate_qps"],
             "slo_met": cand["slo_met"],
+            "slo_verdict": cand["slo_verdict"],
             "is_pareto": cand["is_pareto"],
             "decode_topology": cand["decode_pool"]["topology"],
             "decode_parallelism": format_parallelism(cand["decode_pool"]),
@@ -1450,3 +1469,361 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
 def test_parse_concurrencies_deduplicates_preserving_order() -> None:
     """Verify _parse_concurrencies removes duplicates while preserving order."""
     assert _parse_concurrencies("16,4,16,8,4") == (16, 4, 8)
+
+
+_USAGE_EXIT_CODE: int = 2
+
+
+def test_cli_moe_activation_and_ruled_out_reference_text(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --moe-activation flags, ruled-out summary line, and reference text."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+
+    rc_pig = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "1",
+            "--moe-activation",
+            "pigeonhole",
+            "--json",
+        ]
+    )
+    assert rc_pig == 0
+    pig_payload = json.loads(capsys.readouterr().out)
+    supplied = {
+        entry["name"]: entry["value"]
+        for entry in pig_payload["provenance"]["supplied_values"]
+    }
+    assert supplied["moe_activation"] == "pigeonhole"
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(
+            [
+                "solve",
+                "--config",
+                str(cfg_path),
+                "--example-scenario",
+                "chat-8k1k",
+                "--mode",
+                "mixed",
+                "--max-chips",
+                "4",
+                "--concurrency",
+                "1",
+                "--moe-activation",
+                "bogus",
+            ]
+        )
+    assert exc_info.value.code == _USAGE_EXIT_CODE
+    capsys.readouterr()
+
+    rc_ruled = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "1",
+            "--tpot-slo-ms",
+            "0.001",
+            "--reference-layout",
+            "TP8 x EP8",
+        ]
+    )
+    assert rc_ruled == 0
+    text_out = capsys.readouterr().out
+    assert "# Ruled out by SLO:" in text_out
+    assert "WARNING:" not in text_out
+    assert "enumerated, ruled out by SLO" in text_out
+
+
+def test_default_output_unchanged_without_supplied_values(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify default solve output and provenance when no supplied flags are set."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    config = load_locked_config("qwen3_5_397b_fp8.json")
+
+    rc_bare = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "8",
+            "--concurrency",
+            "1,8",
+            "--json",
+        ]
+    )
+    assert rc_bare == 0
+    payload_bare = json.loads(capsys.readouterr().out)
+
+    rc_zero = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "8",
+            "--concurrency",
+            "1,8",
+            "--hbm-reserve-gb",
+            "0",
+            "--collective-latency-us",
+            "0",
+            "--json",
+        ]
+    )
+    assert rc_zero == 0
+    payload_zero = json.loads(capsys.readouterr().out)
+
+    assert payload_bare["provenance"]["calibrated"] is False
+    assert payload_bare["provenance"]["supplied_values"] == []
+    assert payload_zero["provenance"]["calibrated"] is False
+    assert payload_zero["provenance"]["supplied_values"] == []
+    assert payload_bare["top_k"] == payload_zero["top_k"]
+    assert (
+        payload_bare["bound_families_by_concurrency"]
+        == payload_zero["bound_families_by_concurrency"]
+    )
+
+    geometry = from_hf_config(config)
+    dtypes = dtypes_from_hf_config(config)
+    chip = CHIPS["tpu7x"]
+    scenario = replace(EXAMPLE_SCENARIOS["chat-8k1k"], concurrencies=(1, 8))
+    direct_plan = solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=8),
+    )
+    direct_payload = build_solve_payload(
+        direct_plan, chip=chip, dtypes=dtypes, model=str(cfg_path)
+    )
+    direct_json = json.loads(json.dumps(direct_payload))
+    assert payload_bare["top_k"] == direct_json["top_k"]
+    assert payload_bare["provenance"] == direct_json["provenance"]
+
+
+_COLLECTIVE_LATENCY_US: float = 10.0
+
+
+def test_cli_collective_latency_us_sets_calibrated_provenance(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --collective-latency-us > 0 populates calibration provenance."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    config = load_locked_config("qwen3_5_397b_fp8.json")
+    rc = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "8",
+            "--concurrency",
+            "1,8",
+            "--collective-latency-us",
+            str(int(_COLLECTIVE_LATENCY_US)),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["provenance"]["calibrated"] is True
+    supplied = {
+        entry["name"]: entry for entry in payload["provenance"]["supplied_values"]
+    }
+    assert supplied["collective_latency_us"] == {
+        "name": "collective_latency_us",
+        "flag": "--collective-latency-us",
+        "kind": "calibration",
+        "value": _COLLECTIVE_LATENCY_US,
+        "unit": "us",
+    }
+
+    geometry = from_hf_config(config)
+    dtypes = dtypes_from_hf_config(config)
+    chip = CHIPS["tpu7x"]
+    scenario = replace(EXAMPLE_SCENARIOS["chat-8k1k"], concurrencies=(1, 8))
+    calibrated_plan = solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="mixed",
+            max_chips=8,
+            collective_latency_s=_COLLECTIVE_LATENCY_US * UNIT_MICRO,
+        ),
+    )
+    assert calibrated_plan.collective_latency_s > 0.0
+    assert calibrated_plan.collective_latency_s == pytest.approx(
+        _COLLECTIVE_LATENCY_US * UNIT_MICRO
+    )
+    direct_payload = build_solve_payload(
+        calibrated_plan, chip=chip, dtypes=dtypes, model=str(cfg_path)
+    )
+    direct_json = json.loads(json.dumps(direct_payload))
+    assert payload["provenance"] == direct_json["provenance"]
+    assert payload["top_k"] == direct_json["top_k"]
+
+
+_AGENTIC_64K_ISL: int = 65536
+_AGENTIC_64K_OSL: int = 1024
+_AGENTIC_64K_SPEC_TOKENS: int = 3
+
+
+def test_agentic_64k_preset_geometry_contract() -> None:
+    """Verify agentic-64k preset populates expected ISL, OSL, hit rate, and spec."""
+    scenario = build_example_scenario("agentic-64k")
+    assert scenario.isl == _AGENTIC_64K_ISL
+    assert scenario.osl == _AGENTIC_64K_OSL
+    assert scenario.prefix_hit_rate == pytest.approx(0.88)
+    assert scenario.spec_tokens == _AGENTIC_64K_SPEC_TOKENS
+
+
+_HBM_UTILIZATION_ACTIVE: float = 0.85
+_PREFILL_CHUNK_OVERRIDE: int = 1024
+_HBM_UTILIZATION_PCT_STR: str = "85.0%"
+
+
+def test_solve_json_and_html_report_active_solver_assumptions(
+    tmp_path: Path,
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --json and --html render active assumptions with --hbm-utilization."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    html_path = tmp_path / "active_assumptions.html"
+    rc = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "8",
+            "--concurrency",
+            "4",
+            "--max-num-batched-tokens",
+            str(_PREFILL_CHUNK_OVERRIDE),
+            "--hbm-utilization",
+            str(_HBM_UTILIZATION_ACTIVE),
+            "--html",
+            str(html_path),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["hbm_utilization"] == pytest.approx(_HBM_UTILIZATION_ACTIVE)
+    assumptions = {row["name"]: row for row in payload["solver_assumptions"]}
+    assert assumptions["prefill_chunk_tokens"]["value"] == _PREFILL_CHUNK_OVERRIDE
+    assert assumptions["hbm_reserve_gb"]["value"] == pytest.approx(
+        payload["hbm_reserve_gb"]
+    )
+    assert assumptions["hbm_utilization"]["value"] == pytest.approx(
+        _HBM_UTILIZATION_ACTIVE
+    )
+    assert assumptions["hbm_utilization"]["flag"] == "--hbm-utilization"
+    supplied = {row["name"]: row for row in payload["provenance"]["supplied_values"]}
+    assert supplied["hbm_utilization"]["value"] == pytest.approx(
+        _HBM_UTILIZATION_ACTIVE
+    )
+    assert "hbm_reserve_gb" not in supplied
+
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "<code>--hbm-utilization=0.85</code> ratio" in html_text
+    assert _HBM_UTILIZATION_PCT_STR in html_text
+    assert (
+        f"<code>--max-num-batched-tokens={_PREFILL_CHUNK_OVERRIDE}</code> tokens"
+        in html_text
+    )
+
+
+def test_assumptions_catalog_and_solver_rows_agree_on_ici_kind_and_bound_semantics(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Solver assumption rows accurately state ICI kind and bound/ceiling formulas."""
+    catalog_rows = {row["name"]: row for row in get_solver_assumptions(CHIPS["tpu7x"])}
+    assert catalog_rows["ici_hop_latency_us"]["kind"] == "assumed"
+
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    rc = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "1",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    rows = {row["name"]: row for row in payload["solver_assumptions"]}
+    assert rows["ici_hop_latency_us"]["kind"] == "assumed"
+
+    ttft_row = rows["bound_ttft_envelope_formula"]
+    assert (
+        "step_floor" in str(ttft_row["value"]).lower()
+        or "padded" in str(ttft_row["description"]).lower()
+    )
+    assert "unpadded prefill" not in str(ttft_row["description"]).lower()
+
+    residency_row = rows["bound_tpot_residency"]
+    residency_text = f"{residency_row['value']} {residency_row['description']}".lower()
+    assert "batch=1" in residency_text or "batch 1" in residency_text
+    assert "open-loop" in residency_text
+    assert "dual-slo" in residency_text or "closed-loop" in residency_text
+
+    rounding_row = rows["eff_prefill_rounding"]
+    rounding_text = f"{rounding_row['value']} {rounding_row['description']}".lower()
+    assert "floor(" not in rounding_text
+    assert "(1 - h) * isl" in rounding_text
+    assert "pcp" in rounding_text
+    assert "ceil" in rounding_text

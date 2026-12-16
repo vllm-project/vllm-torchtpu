@@ -44,6 +44,7 @@ import torch
 from jax.experimental.pallas import tpu as pltpu
 from runner_input_test_utils import _make_runner, _scheduler_output
 from vllm.compilation.piecewise_backend import PiecewiseBackend
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -54,7 +55,7 @@ from vllm.distributed import parallel_state
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
 from vllm_torchtpu import _patch_vllm_piecewise_backend
-from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation import bucket_filter, shape_variants
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 from vllm_torchtpu.layers.adapter import attention as attn_module
 from vllm_torchtpu.layers.adapter.attention import (
@@ -535,6 +536,17 @@ def test_piecewise_backend_init_registers_in_shape_variants_session(
         assert session.backends == [(0, None, inst)]
     assert recorded == [inst]
 
+    # Inside a bucket_filter.serving(module) call, register_backend records the
+    # routed compiled module so partial retraces stay scoped per module.
+    module = object.__new__(TorchCompileWithNoGuardsWrapper)
+    bucket_filter.assign(lambda _size: module, [module])
+    routed_inst = object.__new__(PiecewiseBackend)
+    with shape_variants.warmup() as routed_session:
+        with bucket_filter.serving(module):
+            PiecewiseBackend.__init__(routed_inst)
+        assert routed_session.backends == [(0, module, routed_inst)]
+    assert recorded == [inst, routed_inst]
+
 
 def test_attach_decode_only_runnables_survives_partial_retrace(
     monkeypatch: pytest.MonkeyPatch,
@@ -587,6 +599,54 @@ def test_attach_decode_only_runnables_survives_partial_retrace(
     assert shape_variants._decode_only_runnables.get(backend_a) == {16: fn_a}
     assert shape_variants._decode_only_runnables.get(backend_b_live) == {32: fn_b}
     assert backend_b_stale not in shape_variants._decode_only_runnables
+
+
+def test_attach_decode_only_runnables_rejects_mismatched_sig_and_unattached(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """attach_decode_only_runnables enforces both input-sig and full-attach guards."""
+    mixed_sig = (("x", (16, 4), torch.bfloat16),)
+    other_sig = (("x", (16, 8), torch.bfloat16),)
+    monkeypatch.setattr(shape_variants, "_signature", lambda _g: mixed_sig)
+    monkeypatch.setattr(
+        shape_variants, "_decode_only_runnables", weakref.WeakKeyDictionary()
+    )
+
+    class _StubBackend:
+        def __init__(self, prefix: str, size: int) -> None:
+            self.graph = object()
+            self.vllm_backend = SimpleNamespace(prefix=prefix)
+            self.piecewise_compile_index = 0
+            self.range_entries = {
+                size: SimpleNamespace(
+                    compile_range=SimpleNamespace(
+                        start=size, end=size, is_single_size=lambda: True
+                    ),
+                    compiled=True,
+                )
+            }
+
+    session = shape_variants.BucketExecutables()
+    session.backends = [(0, None, _StubBackend("mod", 16))]
+
+    def fn(*_a: Any, **_k: Any) -> str:
+        return "decode"
+
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError, match="mismatched inputs"
+    ):
+        shape_variants.attach_decode_only_runnables(
+            session, {("mod", 0, 16): (fn, other_sig)}
+        )
+
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError,
+        match="attached 1 decode-only entries out of 2",
+    ):
+        shape_variants.attach_decode_only_runnables(
+            session,
+            {("mod", 0, 16): (fn, mixed_sig), ("mod", 0, 32): (fn, mixed_sig)},
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -956,6 +1016,7 @@ def test_execute_model_rpa_decode_only_gate(
         "set_forward_context",
         lambda *_a, **_kw: contextlib.nullcontext(),
     )
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *_a, **_kw: None)
 
     sched = _scheduler_output(scheduled)
     sched.scheduled_encoder_inputs = {}
@@ -965,3 +1026,158 @@ def test_execute_model_rpa_decode_only_gate(
     assert recorded_local_mixed == [expect_local_mixed]
     assert runner._chunk_is_rpa_decode_only is expect_chunk_decode_only
     assert recorded_ctx_decode_only == [expect_ctx_decode_only]
+
+
+def test_precompile_backbone_with_decode_buckets_attaches_warms_and_rejects_empty(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """_precompile_backbone orchestrates decode overlay, attach, live warmup, and PP."""
+    monkeypatch.setenv("TPU_PRECOMPILE_TRACE_FIRST", "0")
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "0")
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
+
+    dummy_calls: list[tuple[int, bool]] = []
+    handoff_calls: list[list[int]] = []
+    overlay_calls: list[tuple[list[int], bool]] = []
+    attach_calls: list[tuple[object, object]] = []
+    mixed_session = shape_variants.BucketExecutables()
+    fake_runnables = {("p", 0, 16): (lambda: None, ())}
+
+    def _fake_overlay(*, model, vllm_config, decode_buckets, trace_first, run_bucket):
+        overlay_calls.append((list(decode_buckets), trace_first))
+        for n in decode_buckets:
+            run_bucket(n)
+        return fake_runnables
+
+    def _fake_warmup(model, vllm_config, paddings, run_bucket, *, trace_first=False):
+        for n in paddings:
+            run_bucket(n)
+        return mixed_session
+
+    def _fake_attach(session, runnables):
+        attach_calls.append((session, runnables))
+        return len(runnables)
+
+    monkeypatch.setattr(
+        rpa_decode_only_graph, "precompile_decode_only_overlay", _fake_overlay
+    )
+    monkeypatch.setattr(shape_variants, "warmup_pass", _fake_warmup)
+    monkeypatch.setattr(shape_variants, "attach_decode_only_runnables", _fake_attach)
+
+    runner = SimpleNamespace(
+        num_tokens_paddings=[16, 32, 64],
+        model=object(),
+        vllm_config=object(),
+        _pp_handoff=object(),
+        pcp_manager=None,
+        _has_rpa_decode_only_graph=False,
+        _rpa_decode_only_buckets=lambda: [16, 32],
+        _backbone_dummy_runs=lambda n, *, rpa_decode_only=False: dummy_calls.append(
+            (n, rpa_decode_only)
+        ),
+        _warmup_handoff_forwards=lambda *, decode_buckets=(): handoff_calls.append(
+            list(decode_buckets)
+        ),
+    )
+    runner._backbone_token_paddings = TPUModelRunner._backbone_token_paddings.__get__(
+        runner
+    )
+
+    TPUModelRunner._precompile_backbone(cast(Any, runner))
+
+    assert overlay_calls == [([16, 32], False)]
+    assert attach_calls == [(mixed_session, fake_runnables)]
+    assert runner._has_rpa_decode_only_graph is True
+    assert dummy_calls == [
+        (16, True),
+        (32, True),
+        (16, False),
+        (32, False),
+        (64, False),
+        (16, True),
+        (32, True),
+    ]
+    assert handoff_calls == [[16, 32]]
+
+    # Empty decode_runnables raises ShapeSpecializationError and leaves flag False.
+    monkeypatch.setattr(
+        rpa_decode_only_graph,
+        "precompile_decode_only_overlay",
+        lambda **_kw: {},
+    )
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError, match="collected no executables"
+    ):
+        TPUModelRunner._precompile_backbone(cast(Any, runner))
+    assert runner._has_rpa_decode_only_graph is False
+
+
+def test_backbone_dummy_runs_and_dummy_run_rpa_decode_only_context_and_guard(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """_backbone_dummy_runs forwards rpa_decode_only into real _dummy_run and asserts
+    pure-decode distribution when rpa_decode_only=True."""
+    seen_ctx: list[bool] = []
+    layout_desc = SimpleNamespace(kind=SimpleNamespace(value=0), protocol=0, version=0)
+
+    runner = SimpleNamespace(
+        model_adapter=None,
+        kv_cache_config=None,
+        device=torch.device("cpu"),
+        uses_mrope=False,
+        max_model_len=128,
+        most_model_len=64,
+        max_num_tokens=64,
+        num_reqs_max_model_len=4,
+        max_num_blocks_per_req=2,
+        num_reqs_most_model_len=8,
+        num_blocks_per_most_len_req=1,
+        _routed_experts=None,
+        pcp_manager=None,
+        sequence_layout_planner=SimpleNamespace(
+            prepare_dummy=lambda **_kw: SimpleNamespace(descriptor=layout_desc)
+        ),
+        _attn_layer_names=["attn.0"],
+        _wait_input_staging_fence=lambda: None,
+        _record_input_staging_fence=lambda: None,
+        _pp_handoff=None,
+        _pp_is_first=True,
+        _pp_is_last=True,
+        lora_config=None,
+        maybe_select_dummy_loras=lambda *_a: contextlib.nullcontext(),
+        vllm_config=None,
+        mesh=None,
+        _kv_cache_bundle=None,
+        _dp_num_tokens_across_dp=lambda _n: None,
+        supports_mm_inputs=False,
+        _megakernel=None,
+        _profile_input=lambda _k, shape, dtype: torch.zeros(shape, dtype=dtype),
+        forward_model=lambda **_kw: (
+            seen_ctx.append(is_rpa_decode_only_active()) or (torch.zeros(1), None)
+        ),
+    )
+    runner._dummy_run = TPUModelRunner._dummy_run.__get__(runner)
+
+    monkeypatch.setattr(
+        tpu_runner,
+        "set_forward_context",
+        lambda *_a, **_kw: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *_a, **_kw: None)
+
+    TPUModelRunner._backbone_dummy_runs(cast(Any, runner), 16, rpa_decode_only=True)
+    assert seen_ctx == [True, True]
+
+    seen_ctx.clear()
+    TPUModelRunner._backbone_dummy_runs(cast(Any, runner), 16, rpa_decode_only=False)
+    assert seen_ctx == [False, False]
+
+    with pytest.raises(AssertionError, match=r"distribution\[0\] == distribution\[2\]"):
+        TPUModelRunner._dummy_run(
+            cast(Any, runner),
+            16,
+            4,
+            2,
+            profile_prefix=0,
+            rpa_decode_only=True,
+        )

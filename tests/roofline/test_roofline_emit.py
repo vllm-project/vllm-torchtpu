@@ -50,7 +50,9 @@ from vllm_torchtpu.roofline.constants import (
     CHIP_SPEC_SCHEMA,
     DEFAULT_TOP_K,
     NO_FEASIBLE_LAYOUT_WARNING,
+    SLO_VERDICT_ESTIMATE_MEETS,
     SLO_VERDICT_RULED_OUT,
+    SLO_VERDICT_UNDECIDED,
     SOLVE_SCHEMA,
     UNKNOWN_THINK_TIME_WARNING,
 )
@@ -71,13 +73,21 @@ _CEILING_KEYS: tuple[str, ...] = (
     "request_rate_qps",
     "est_ttft_ms",
     "est_tpot_ms",
+    "bound_ttft_ms",
+    "bound_tpot_ms",
     "concurrency",
     "total_chips",
     "decode_instances",
     "prefill_instances",
     "mode",
     "binding_unit",
+    "min_decode_seqs",
+    "floor_throughput_per_chip",
+    "floor_output_throughput_per_chip",
+    "floor_output_throughput_per_slice",
+    "floor_request_rate_qps",
     "slo_met",
+    "slo_verdict",
     "is_pareto",
     "decode_topology",
     "decode_parallelism",
@@ -263,6 +273,12 @@ def test_emit_ceiling_rows_covers_every_candidate(
         )
         assert row["output_throughput_per_chip"] == pytest.approx(
             row["output_throughput_per_slice"] / row["total_chips"]
+        )
+        assert row["floor_output_throughput_per_slice"] == pytest.approx(
+            row["floor_request_rate_qps"] * scenario.osl
+        )
+        assert row["floor_output_throughput_per_chip"] == pytest.approx(
+            row["floor_output_throughput_per_slice"] / row["total_chips"]
         )
 
 
@@ -2096,6 +2112,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
         points_by_concurrency.setdefault(point.concurrency, []).append(point)
     synth_candidates: list[rf_pkg.ParetoPoint] = []
     synth_frontier: list[rf_pkg.ParetoPoint] = []
+    equal_bound_ms = 10.0
     for concurrency in (1, 16):
         concurrency_points = points_by_concurrency[concurrency]
         assert len(concurrency_points) >= _MIN_SYNTH_CANDIDATES
@@ -2104,6 +2121,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
             output_throughput_per_chip=500.0,
             token_throughput_per_chip=500.0,
             est_interactivity_tok_s=10.0,
+            bound_tpot_ms=equal_bound_ms,
             slo_met=True,
             slo_verdict="estimate_meets",
         )
@@ -2112,6 +2130,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
             output_throughput_per_chip=400.0,
             token_throughput_per_chip=400.0,
             est_interactivity_tok_s=20.0,
+            bound_tpot_ms=equal_bound_ms,
             slo_met=True,
             slo_verdict="estimate_meets",
         )
@@ -2120,6 +2139,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
             output_throughput_per_chip=200.0,
             token_throughput_per_chip=200.0,
             est_interactivity_tok_s=100.0,
+            bound_tpot_ms=equal_bound_ms,
             slo_met=True,
             slo_verdict="estimate_meets",
         )
@@ -2197,6 +2217,199 @@ def test_bound_family_binding_matches_members_zero_on_tpot_floor_ties() -> None:
     entry = families[0]
     assert entry["binding"] == entry["members"][0]["binding"]
     assert entry["binding"] == "vector"
+
+
+_TOP_K_FIVE: int = 5
+
+
+def test_top_layouts_bounded_top_k_preserves_fastest_and_min_bound_anchors() -> None:
+    """Bounded top_k keeps fastest at slot -1 and injects min_tpot_bound."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    base_plan = rf_pkg.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        rf_pkg.CHIPS["tpu7x"],
+        rf_pkg.TrafficScenario(
+            name="anchor-collision",
+            isl=2048,
+            osl=256,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(16,),
+            kv_working_set_turns=1.0,
+        ),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+    )
+    assert len(base_plan.candidates) >= _TOP_K_FIVE
+    base_pts = list(base_plan.candidates[:_TOP_K_FIVE])
+
+    # Case 1: fastest sits at ranked[top_k - 1] (index 2 for top_k=3),
+    # while index 4 has the lowest bound_tpot_ms -> min_tpot_bound replaces index 1.
+    p0 = replace(
+        base_pts[0],
+        output_throughput_per_chip=500.0,
+        token_throughput_per_chip=500.0,
+        est_interactivity_tok_s=50.0,
+        bound_tpot_ms=10.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    p1 = replace(
+        base_pts[1],
+        output_throughput_per_chip=400.0,
+        token_throughput_per_chip=400.0,
+        est_interactivity_tok_s=60.0,
+        bound_tpot_ms=9.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    p2_fastest = replace(
+        base_pts[2],
+        output_throughput_per_chip=300.0,
+        token_throughput_per_chip=300.0,
+        est_interactivity_tok_s=200.0,
+        bound_tpot_ms=8.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    p3 = replace(
+        base_pts[3],
+        output_throughput_per_chip=200.0,
+        token_throughput_per_chip=200.0,
+        est_interactivity_tok_s=70.0,
+        bound_tpot_ms=7.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    p4_min_bound = replace(
+        base_pts[4],
+        output_throughput_per_chip=100.0,
+        token_throughput_per_chip=100.0,
+        est_interactivity_tok_s=80.0,
+        bound_tpot_ms=2.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    syn_plan = replace(
+        base_plan,
+        candidates=(p0, p1, p2_fastest, p3, p4_min_bound),
+        frontier=(p0, p2_fastest),
+        sort_by="throughput",
+    )
+    top3 = rf_pkg.top_layouts(syn_plan, top_k=_TOP_K_THREE)
+    assert len(top3) == _TOP_K_THREE
+    assert [pt.output_throughput_per_chip for pt in top3] == [500.0, 400.0, 300.0]
+    assert top3 == rf_pkg.top_layouts(syn_plan, top_k=None)[:_TOP_K_THREE]
+    roles = {
+        pt.output_throughput_per_chip: role
+        for pt, role, _ in rf_pkg.top_layout_roles(
+            top3, syn_plan.frontier, sort_by="throughput"
+        )
+    }
+    assert roles[500.0] == "max_throughput"
+    assert roles[300.0] == "max_interactivity"
+
+    # Case 2: both fastest (index 3) and min_tpot_bound (index 4) stay outside
+    # the top-3 prefix rather than being injected out of rank order.
+    p2_mid = replace(p2_fastest, est_interactivity_tok_s=65.0)
+    p3_fastest = replace(p3, est_interactivity_tok_s=220.0)
+    syn_both = replace(
+        syn_plan,
+        candidates=(p0, p1, p2_mid, p3_fastest, p4_min_bound),
+        frontier=(p0, p3_fastest),
+    )
+    top3_both = rf_pkg.top_layouts(syn_both, top_k=_TOP_K_THREE)
+    assert [pt.output_throughput_per_chip for pt in top3_both] == [500.0, 400.0, 300.0]
+    assert top3_both == rf_pkg.top_layouts(syn_both, top_k=None)[:_TOP_K_THREE]
+
+
+_TIE_TPOT_BOUND_MS: float = 10.0
+_LOW_BOUND_TTFT_MS: float = 20.0
+_HIGH_BOUND_TTFT_MS: float = 80.0
+_LOW_EST_TTFT_MS: float = 100.0
+_HIGH_EST_TTFT_MS: float = 500.0
+_FALLBACK_EST_TTFT_MS: float = 15.0
+_SINGLE_FAMILY_COUNT: int = 1
+
+
+def test_bound_family_tie_breaks_best_point_on_ttft_floor() -> None:
+    """When TPOT floors tie, best_point picks lower bound_ttft_ms over est_ttft_ms."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    base_plan = rf_pkg.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        rf_pkg.CHIPS["tpu7x"],
+        rf_pkg.TrafficScenario(
+            name="ttft-tie-break",
+            isl=2048,
+            osl=256,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(16,),
+            kv_working_set_turns=1.0,
+        ),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+    )
+    assert base_plan.candidates
+    base_pt = base_plan.candidates[0]
+
+    pt_low_bound_ttft = replace(
+        base_pt,
+        bound_tpot_ms=_TIE_TPOT_BOUND_MS,
+        envelope_tpot_ms=0.0,
+        bound_ttft_ms=_LOW_BOUND_TTFT_MS,
+        est_ttft_ms=_HIGH_EST_TTFT_MS,
+        binding="hbm",
+        output_throughput_per_chip=100.0,
+        token_throughput_per_chip=100.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    pt_low_est_ttft = replace(
+        base_pt,
+        bound_tpot_ms=_TIE_TPOT_BOUND_MS,
+        envelope_tpot_ms=0.0,
+        bound_ttft_ms=_HIGH_BOUND_TTFT_MS,
+        est_ttft_ms=_LOW_EST_TTFT_MS,
+        binding="matmul",
+        output_throughput_per_chip=400.0,
+        token_throughput_per_chip=400.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    families = rf_pkg.build_bound_families_by_concurrency(
+        replace(
+            base_plan,
+            candidates=(pt_low_est_ttft, pt_low_bound_ttft),
+            frontier=(pt_low_est_ttft,),
+        )
+    )
+    conc_families = families["16"]
+    assert len(conc_families) == _SINGLE_FAMILY_COUNT
+    assert conc_families[0]["binding"] == "hbm"
+    assert conc_families[0]["min_bound_ttft_ms"] == pytest.approx(_LOW_BOUND_TTFT_MS)
+
+    pt_fallback = replace(
+        pt_low_est_ttft,
+        bound_ttft_ms=0.0,
+        est_ttft_ms=_FALLBACK_EST_TTFT_MS,
+        binding="vector",
+    )
+    fallback_families = rf_pkg.build_bound_families_by_concurrency(
+        replace(
+            base_plan,
+            candidates=(pt_low_bound_ttft, pt_fallback),
+            frontier=(pt_fallback,),
+        )
+    )
+    fallback_conc_families = fallback_families["16"]
+    assert len(fallback_conc_families) == _SINGLE_FAMILY_COUNT
+    assert fallback_conc_families[0]["binding"] == "vector"
+    assert fallback_conc_families[0]["min_bound_ttft_ms"] == pytest.approx(
+        _FALLBACK_EST_TTFT_MS
+    )
 
 
 def test_ceiling_cli_disagg_allows_max_instances_without_pairs(
@@ -2531,6 +2744,10 @@ def test_top_layouts_unbounded_preserves_opposite_frontier_anchor_and_chip_tiebr
 
     tied_inter = max(pt.est_interactivity_tok_s for pt in slo_pts) + 100.0
     tied_tput = rank0_hi_c.output_throughput_per_chip * 0.6
+    tied_floor_out = max(
+        other_pts[0].floor_output_throughput_per_chip,
+        other_pts[1].floor_output_throughput_per_chip,
+    )
     large_opp = replace(
         other_pts[0],
         total_chips=_BUDGET_EIGHT_CHIPS,
@@ -2538,6 +2755,7 @@ def test_top_layouts_unbounded_preserves_opposite_frontier_anchor_and_chip_tiebr
         est_interactivity_tok_s=tied_inter,
         output_throughput_per_chip=tied_tput,
         token_throughput_per_chip=tied_tput * 2.0,
+        floor_output_throughput_per_chip=tied_floor_out,
     )
     small_opp = replace(
         other_pts[1],
@@ -2545,6 +2763,7 @@ def test_top_layouts_unbounded_preserves_opposite_frontier_anchor_and_chip_tiebr
         est_interactivity_tok_s=tied_inter,
         output_throughput_per_chip=tied_tput,
         token_throughput_per_chip=tied_tput * 2.0,
+        floor_output_throughput_per_chip=tied_floor_out,
     )
     tie_plan = replace(
         base_plan,
@@ -2782,6 +3001,10 @@ def test_bound_family_ranks_are_order_and_sort_by_invariant_and_prefer_pareto() 
         sample_a,
         decode_pool=replace(sample_a.decode_pool, kv_split=1),
         decode_floor=replace(sample_a.decode_floor, hard_floor_ms=tied_floor_ms),
+        bound_tpot_ms=tied_floor_ms,
+        envelope_tpot_ms=tied_floor_ms,
+        bound_ttft_ms=tied_ttft_ms,
+        envelope_ttft_ms=tied_ttft_ms,
         est_ttft_ms=tied_ttft_ms,
         output_throughput_per_chip=200.0,
         est_interactivity_tok_s=100.0,
@@ -2794,6 +3017,10 @@ def test_bound_family_ranks_are_order_and_sort_by_invariant_and_prefer_pareto() 
         sample_a,
         decode_pool=replace(sample_a.decode_pool, kv_split=_KV_SPLIT_TWO),
         decode_floor=replace(sample_a.decode_floor, hard_floor_ms=tied_floor_ms),
+        bound_tpot_ms=tied_floor_ms,
+        envelope_tpot_ms=tied_floor_ms,
+        bound_ttft_ms=tied_ttft_ms,
+        envelope_ttft_ms=tied_ttft_ms,
         est_ttft_ms=tied_ttft_ms,
         output_throughput_per_chip=250.0,
         est_interactivity_tok_s=80.0,
@@ -2805,6 +3032,10 @@ def test_bound_family_ranks_are_order_and_sort_by_invariant_and_prefer_pareto() 
     fam_b_non_pareto = replace(
         sample_b,
         decode_floor=replace(sample_b.decode_floor, hard_floor_ms=tied_floor_ms),
+        bound_tpot_ms=tied_floor_ms,
+        envelope_tpot_ms=tied_floor_ms,
+        bound_ttft_ms=tied_ttft_ms,
+        envelope_ttft_ms=tied_ttft_ms,
         est_ttft_ms=tied_ttft_ms,
         output_throughput_per_chip=300.0,
         est_interactivity_tok_s=150.0,
@@ -2816,6 +3047,10 @@ def test_bound_family_ranks_are_order_and_sort_by_invariant_and_prefer_pareto() 
     fam_c_pareto = replace(
         sample_c,
         decode_floor=replace(sample_c.decode_floor, hard_floor_ms=tied_floor_ms),
+        bound_tpot_ms=tied_floor_ms,
+        envelope_tpot_ms=tied_floor_ms,
+        bound_ttft_ms=tied_ttft_ms,
+        envelope_ttft_ms=tied_ttft_ms,
         est_ttft_ms=tied_ttft_ms,
         output_throughput_per_chip=200.0,
         est_interactivity_tok_s=200.0,
@@ -3005,6 +3240,8 @@ def test_reference_layout_distinguishes_pd_ratios_and_instance_counts() -> None:
         total_chips=base_a.decode_pool.chips_per_instance,
         decode_pool=replace(base_a.decode_pool, instances=1),
         decode_floor=replace(base_a.decode_floor, hard_floor_ms=10.0),
+        bound_tpot_ms=10.0,
+        envelope_tpot_ms=10.0,
         output_throughput_per_chip=100.0,
         est_interactivity_tok_s=10.0,
         slo_met=True,
@@ -3015,14 +3252,18 @@ def test_reference_layout_distinguishes_pd_ratios_and_instance_counts() -> None:
         total_chips=4 * base_a.decode_pool.chips_per_instance,
         decode_pool=replace(base_a.decode_pool, instances=4),
         decode_floor=replace(base_a.decode_floor, hard_floor_ms=2.0),
+        bound_tpot_ms=2.0,
+        envelope_tpot_ms=2.0,
         output_throughput_per_chip=500.0,
         est_interactivity_tok_s=5.0,
         slo_met=False,
-        slo_verdict="estimate_meets",
+        slo_verdict=SLO_VERDICT_UNDECIDED,
     )
     peer = replace(
         base_b,
         decode_floor=replace(base_b.decode_floor, hard_floor_ms=5.0),
+        bound_tpot_ms=5.0,
+        envelope_tpot_ms=5.0,
         output_throughput_per_chip=200.0,
         est_interactivity_tok_s=8.0,
         slo_met=True,
@@ -3069,6 +3310,8 @@ def test_feasible_reference_layout_ranks_only_against_non_ruled_out_peers() -> N
     ref_cand = replace(
         pt_ref,
         decode_floor=replace(pt_ref.decode_floor, hard_floor_ms=5.0),
+        bound_tpot_ms=5.0,
+        envelope_tpot_ms=5.0,
         output_throughput_per_chip=150.0,
         slo_met=True,
         slo_verdict="estimate_meets",
@@ -3076,6 +3319,8 @@ def test_feasible_reference_layout_ranks_only_against_non_ruled_out_peers() -> N
     slower_ok_cand = replace(
         pt_slower_ok,
         decode_floor=replace(pt_slower_ok.decode_floor, hard_floor_ms=8.0),
+        bound_tpot_ms=8.0,
+        envelope_tpot_ms=8.0,
         output_throughput_per_chip=100.0,
         slo_met=True,
         slo_verdict="estimate_meets",
@@ -3083,6 +3328,8 @@ def test_feasible_reference_layout_ranks_only_against_non_ruled_out_peers() -> N
     ruled_out_cand = replace(
         pt_ruled_out,
         decode_floor=replace(pt_ruled_out.decode_floor, hard_floor_ms=2.0),
+        bound_tpot_ms=2.0,
+        envelope_tpot_ms=2.0,
         output_throughput_per_chip=400.0,
         slo_met=False,
         slo_verdict=SLO_VERDICT_RULED_OUT,
@@ -3109,6 +3356,177 @@ def test_feasible_reference_layout_ranks_only_against_non_ruled_out_peers() -> N
     assert ruled_report["candidates"] == _RANK_THREE
     assert ruled_report["rank_by_tpot_bound"] == 1
     assert ruled_report["rank_by_estimated_throughput"] == 1
+
+
+def test_provenance_records_aux_dtype_override(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Explicit --aux-dtype override sets w_aux_source='flag' and provenance entry."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    parser = cli.build_parser()
+    args = parser.parse_args(["solve", "--config", str(cfg_path), "--aux-dtype", "fp8"])
+    resolved = cli.resolve_dtypes_from_args(args, config, chip=CHIPS["tpu7x"])
+    assert resolved.w_aux_dtype == "fp8"
+    assert resolved.w_aux_source == "flag"
+
+    rc = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "1",
+            "--aux-dtype",
+            "fp8",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    supplied = {row["name"]: row for row in payload["provenance"]["supplied_values"]}
+    assert "aux_dtype" in supplied
+    assert supplied["aux_dtype"] == {
+        "name": "aux_dtype",
+        "flag": "--aux-dtype",
+        "kind": "constraint",
+        "value": "fp8",
+        "unit": "dtype",
+    }
+
+
+def test_concurrency_top_k_assigns_frontier_roles_when_all_surviving_are_undecided(
+    # Wrap parameter list so signature stays <= 88 columns.
+) -> None:
+    """Assign frontier roles in concurrency top_k when only undecided points survive."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = make_scenario(
+        name="conc-topk-undecided",
+        isl=_SORT_SCENARIO_ISL,
+        osl=_SORT_SCENARIO_OSL,
+        concurrencies=(8,),
+    )
+    base_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+    )
+    by_layout: dict[tuple[object, ...], ParetoPoint] = {}
+    for pt in base_plan.candidates:
+        key = (
+            pt.decode_pool.topology,
+            pt.decode_pool.tp,
+            pt.decode_pool.dp,
+            pt.decode_pool.ep,
+            pt.decode_pool.pp,
+            pt.decode_pool.pcp,
+            pt.decode_pool.kv_split,
+        )
+        by_layout.setdefault(key, pt)
+    assert len(by_layout) >= _MIN_SYNTH_CANDIDATES + 1
+    sample_pts = list(by_layout.values())[:4]
+    undecided_cands = tuple(
+        replace(pt, slo_met=False, slo_verdict=SLO_VERDICT_UNDECIDED)
+        for pt in sample_pts[:3]
+    )
+    ruled_cand = replace(
+        sample_pts[3], slo_met=False, slo_verdict=SLO_VERDICT_RULED_OUT
+    )
+    synth_plan = replace(
+        base_plan,
+        candidates=(*undecided_cands, ruled_cand),
+        frontier=undecided_cands,
+        recommended=undecided_cands[0],
+    )
+    payload = build_solve_payload(synth_plan, chip=chip, top_k=None)
+    entries = payload["concurrency_top_k"]["8"]
+    roles = [entry["frontier_role"] for entry in entries]
+    assert "undecided" not in roles
+    assert any(role.startswith("max_throughput") for role in roles)
+    assert SLO_VERDICT_RULED_OUT in roles
+
+
+def test_ceiling_rows_include_bound_ttft_and_slo_verdict() -> None:
+    """CeilingRow carries bound_ttft_ms and 3-valued slo_verdict for every candidate."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = make_scenario(
+        name="ceiling-verdict",
+        isl=_SORT_SCENARIO_ISL,
+        osl=_SORT_SCENARIO_OSL,
+        concurrencies=(8,),
+    )
+    plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+    )
+    assert len(plan.candidates) >= _MIN_SYNTH_CANDIDATES
+    sample = plan.candidates[:_MIN_SYNTH_CANDIDATES]
+    meets_pt = replace(sample[0], slo_met=True, slo_verdict=SLO_VERDICT_ESTIMATE_MEETS)
+    undecided_pt = replace(sample[1], slo_met=False, slo_verdict=SLO_VERDICT_UNDECIDED)
+    ruled_pt = replace(sample[2], slo_met=False, slo_verdict=SLO_VERDICT_RULED_OUT)
+    synth = replace(plan, candidates=(meets_pt, undecided_pt, ruled_pt))
+    rows = emit_ceiling_rows(synth)
+    assert len(rows) == _MIN_SYNTH_CANDIDATES
+    assert [row["slo_verdict"] for row in rows] == [
+        SLO_VERDICT_ESTIMATE_MEETS,
+        SLO_VERDICT_UNDECIDED,
+        SLO_VERDICT_RULED_OUT,
+    ]
+    assert [row["bound_ttft_ms"] for row in rows] == [
+        pytest.approx(pt.bound_ttft_ms, rel=1e-9) for pt in synth.candidates
+    ]
+    assert rows[1]["slo_met"] is False
+    assert rows[2]["slo_met"] is False
+
+
+def test_disagg_payload_omits_prefill_chunk_assumption() -> None:
+    """Disagg assumptions omit mixed prefill_chunk_tokens while mixed keeps it."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = make_scenario(
+        name="assump-mode",
+        isl=_SORT_SCENARIO_ISL,
+        osl=_SORT_SCENARIO_OSL,
+        concurrencies=(8,),
+    )
+    disagg_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="disagg", include_pairs=True, max_chips=_BUDGET_EIGHT_CHIPS),
+    )
+    mixed_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+    )
+    disagg_names = {
+        item["name"]
+        for item in build_solve_payload(disagg_plan, chip=chip)["solver_assumptions"]
+    }
+    mixed_names = {
+        item["name"]
+        for item in build_solve_payload(mixed_plan, chip=chip)["solver_assumptions"]
+    }
+    assert "prefill_chunk_tokens" not in disagg_names
+    assert "prefill_chunk_tokens" in mixed_names
 
 
 def test_top_k_preserves_frontier_roles_and_html_bounds() -> None:
