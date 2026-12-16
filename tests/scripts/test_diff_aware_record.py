@@ -20,6 +20,7 @@ when CI_DIFF_AWARE_RECORD=1.
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import pathlib
 import re
@@ -299,6 +300,32 @@ class RecorderTest(unittest.TestCase):
         body = self._record_body()
         self.assertIn(f"#tests\t{self.tests_dir}{os.sep}", body)
         self.assertIn(f"{self.tests_dir / 'helper_mod.py'}\thelper_fn\t1", body)
+
+    @unittest.skipUnless(
+        "fork" in multiprocessing.get_all_start_methods(), "needs the fork start method"
+    )
+    def test_forked_multiprocessing_child_marks_its_clean_exit(self) -> None:
+        # A multiprocessing child exits through os._exit() and clears the
+        # finalizers it inherited, so only hooks armed after that write #end;
+        # a record without #end reads as a killed process.
+        self._run(
+            "import multiprocessing, fakepkg\n"
+            "fakepkg.entered()\n"
+            "ctx = multiprocessing.get_context('fork')\n"
+            "child = ctx.Process(target=fakepkg.entered)\n"
+            "child.start()\n"
+            "child.join()\n"
+            "assert child.exitcode == 0, child.exitcode",
+            FNREC_PACKAGE="fakepkg",
+            FNREC_OUT=str(self.out),
+            FNREC_ROOT=str(self.pkg),
+        )
+        records = sorted(self.out.glob("fn.*.txt"))
+        self.assertEqual(len(records), 2, [p.name for p in records])
+        for record in records:
+            text = record.read_text(encoding="utf-8")
+            self.assertIn("\tentered\t1\n", text, record.name)
+            self.assertIn("\n#end\t", text, record.name)
 
     def test_stays_off_unless_out_and_root_are_both_set(self) -> None:
         # Every Python process of a recorded pod loads fnrec; with only one of

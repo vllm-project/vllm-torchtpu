@@ -19,6 +19,9 @@ buildkite/ci_selector/recorders/fnrec/fnrec.py at ec20a876f0b9. Changes:
     vllm-torchtpu sets it to `vllm_torchtpu`.
   * FNREC_TESTS_ROOT: the tests directory, for repos whose tests/ is not an
     importable package (upstream reads it off the `tests` module only).
+  * The fork hook opens the child's file without arming its exit hooks; the
+    child's first write arms them, after multiprocessing has cleared the
+    finalizers it inherited, so a forked multiprocessing child writes `#end`.
 Otherwise kept as upstream, so a few comments describe upstream's setup:
 here recording starts on the first FNREC_PACKAGE (vllm_torchtpu) import, and
 no test pins _LIBS to a handwritten list.
@@ -200,8 +203,11 @@ def _package_of(filename):
     return None
 
 
-def _out():
+def _out(arm_hooks=True):
     """Append-only descriptor for this process, created with a header.
+
+    The fork hook passes arm_hooks=False: multiprocessing drops a Finalize
+    registered there, so the child's first write arms the hooks instead.
 
     Written as each function is first seen, not batched. With DISABLE that is
     one write per function. Batching lost the teardown functions, which run
@@ -224,6 +230,7 @@ def _out():
         _fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
         _fd_pid = pid
         _write(_fd, _header(pid))
+    if arm_hooks:
         _arm_exit_hooks(pid)
     return _fd
 
@@ -548,7 +555,7 @@ def _after_in_child():
         sys.monitoring.restart_events()
     except Exception:
         pass
-    _out()
+    _out(arm_hooks=False)
 
 
 def _claim_tool_id():
