@@ -103,10 +103,8 @@ def _ineligible_reason(vllm_config: "VllmConfig") -> str | None:
         )
     if pc.pipeline_parallel_size > 1:
         return "pipeline parallelism is on"
-    if pc.prefill_context_parallel_size > 1 or pc.decode_context_parallel_size > 1:
-        return "context parallelism is on"
-    if vllm_config.speculative_config is not None:
-        return "speculative decoding is on (its logits batches exceed max_num_reqs)"
+    if pc.prefill_context_parallel_size > 1:
+        return "prefill context parallelism is on"
     if vllm_config.lora_config is not None:
         return "LoRA is on"
     if vllm_config.model_config.runner_type == "pooling":
@@ -118,8 +116,6 @@ def _ineligible_reason(vllm_config: "VllmConfig") -> str | None:
         # TODO: multimodal models embed outside the compiled forward, around
         # rank-local merges; enable once a multimodal DP + EP test covers it.
         return "multimodal models are not covered yet"
-    if envs.TPU_GREEDY_TOP_TOKENS:
-        return "TPU_GREEDY_TOP_TOKENS reads TP-sharded logits"
     return None
 
 
@@ -237,6 +233,115 @@ def get_logits(
     return logits[:, : processor.org_vocab_size]
 
 
+def get_top_tokens(
+    processor: "LogitsProcessor",
+    hidden_states: torch.Tensor,
+    lm_head: "VocabParallelEmbedding",
+    embedding_bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Greedy token id per row from an lm_head sharded over every DP x TP rank,
+    without all-to-all of full-vocab logits.
+
+    Each EP rank projects all DP engines' rows onto its 1 / (DP * TP) vocab
+    shard, takes the local (max_val, global_idx) pair, and exchanges only the
+    2-int32 pairs over the EP group (O(EP * rows) vs O(rows * vocab_size)).
+    Ties resolve to the lowest EP rank (lowest token id), matching
+    ``torch.argmax`` over the full logits.
+    """
+    if processor.scale <= 0.0 and processor.scale != 1.0:
+        raise ValueError(
+            "TPU_DP_VOCAB_PARALLEL local argmax does not support non-positive "
+            f"logit scale {processor.scale}."
+        )
+    group = lm_head.parallel_group
+    assert group is not None
+    dp, tp = _groups()
+    rows = hidden_states.shape[0]
+    gathered = dp.all_gather(hidden_states, dim=0)  # [dp * rows, hidden]
+    local = processor._apply_head(lm_head, gathered, embedding_bias)
+    if processor.soft_cap is not None:
+        local = torch.tanh(local / processor.soft_cap) * processor.soft_cap
+    if processor.scale != 1.0:
+        local = local * processor.scale
+
+    # Mask any padding columns beyond org_vocab_end_index using the registered
+    # shard-bound buffers so every rank compiles the identical XLA program.
+    shard_size = local.shape[-1]
+    vocab_start = getattr(
+        lm_head, "org_vocab_start_index", lm_head.shard_indices.org_vocab_start_index
+    )
+    vocab_end = getattr(
+        lm_head, "org_vocab_end_index", lm_head.shard_indices.org_vocab_end_index
+    )
+    col_ids = (
+        torch.arange(shard_size, device=local.device, dtype=torch.int64) + vocab_start
+    )
+    local = local.masked_fill(col_ids >= vocab_end, float("-inf"))
+
+    local_vals, local_idx = local.max(dim=-1)  # [dp * rows]
+    global_idx = (local_idx + vocab_start).to(torch.int32)
+    vals_bits = local_vals.to(torch.float32).contiguous().view(torch.int32)
+    # Pack (f32_bits, i32_idx) into one [EP, 2, rows] int32 all-to-all so each
+    # slice along dim=1 is contiguous for bitcasting back to float32.
+    pair = torch.stack(
+        [vals_bits.view(dp.world_size, rows), global_idx.view(dp.world_size, rows)],
+        dim=1,
+    )  # [dp, 2, rows]
+    send = (
+        pair.unsqueeze(1)
+        .expand(-1, tp.world_size, -1, -1)
+        .reshape(group.world_size, 2, rows)
+    )
+    recv = all_to_all(send, group)  # [EP, 2, rows]
+    recv_vals = recv[:, 0, :].contiguous().view(torch.float32)  # [EP, rows]
+    recv_idx = recv[:, 1, :]  # [EP, rows]
+    best_shard = recv_vals.argmax(dim=0, keepdim=True)  # [1, rows]
+    return recv_idx.gather(0, best_shard).squeeze(0)
+
+
+def draft_top_tokens(
+    draft_model: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    spec_step_idx: int = 0,
+) -> torch.Tensor | None:
+    """Return greedy ``[rows]`` int32 draft token ids via EP-sharded local
+    argmax when the draft's lm_head uses ``TPU_DP_VOCAB_PARALLEL``, else None."""
+    if getattr(draft_model, "draft_id_to_target_id", None) is not None:
+        return None
+    inner = getattr(draft_model, "model", None)
+    # DeepSeek / GLM-5.2 MTP: per-layer shared_head (RMSNorm + shared ParallelLMHead)
+    # and inner model.logits_processor.
+    layers = getattr(inner, "layers", None)
+    inner_lp = getattr(inner, "logits_processor", None)
+    if layers is not None and inner_lp is not None:
+        num_mtp = getattr(inner, "num_mtp_layers", None)
+        start_idx = getattr(inner, "mtp_start_layer_idx", None)
+        if num_mtp is not None and start_idx is not None:
+            layer_key = str(start_idx + (spec_step_idx % num_mtp))
+            mtp_layer = (
+                layers[layer_key]
+                if isinstance(layers, torch.nn.ModuleDict)
+                else layers[spec_step_idx % num_mtp]
+            )
+            shared_head = getattr(mtp_layer, "shared_head", None)
+            head = getattr(shared_head, "head", None)
+            if (
+                shared_head is not None
+                and head is not None
+                and getattr(head, DP_VOCAB_ATTR, False)
+            ):
+                normed = shared_head(hidden_states)
+                return get_top_tokens(
+                    inner_lp, normed, head, getattr(head, "bias", None)
+                )
+    # Generic top-level lm_head + logits_processor.
+    lp = getattr(draft_model, "logits_processor", None)
+    head = getattr(draft_model, "lm_head", None)
+    if lp is not None and head is not None and getattr(head, DP_VOCAB_ATTR, False):
+        return get_top_tokens(lp, hidden_states, head, getattr(head, "bias", None))
+    return None
+
+
 class TpuLogitsProcessor(LogitsProcessor):
     """LogitsProcessor whose lm_head may be sharded over every DP x TP rank.
 
@@ -261,6 +366,18 @@ class TpuLogitsProcessor(LogitsProcessor):
                 "TP-local logits to return (skip_gather)."
             )
         return get_logits(self, hidden_states, lm_head, embedding_bias)
+
+    def get_top_tokens(
+        self,
+        lm_head: "VocabParallelEmbedding",
+        hidden_states: torch.Tensor,
+        embedding_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not getattr(lm_head, DP_VOCAB_ATTR, False):
+            return super().get_top_tokens(lm_head, hidden_states, embedding_bias)
+        return get_top_tokens(self, hidden_states, lm_head, embedding_bias).to(
+            torch.int64
+        )
 
 
 def register_logits_processor() -> None:

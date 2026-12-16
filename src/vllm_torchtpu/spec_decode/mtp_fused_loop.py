@@ -108,9 +108,19 @@ class _MtpFusedLoop(nn.Module):
                 greedy = greedy_tokens(greedy_owner, last_hidden)
                 input_ids = greedy.view(-1).to(torch.int32)
             else:
-                input_ids = (
-                    self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
+                from vllm_torchtpu.layers.adapter import dp_vocab_parallel
+
+                top = dp_vocab_parallel.draft_top_tokens(
+                    self.mtp, last_hidden, spec_step_idx=i + 1
                 )
+                if top is not None:
+                    input_ids = top
+                else:
+                    input_ids = (
+                        self.mtp.compute_logits(last_hidden)
+                        .argmax(dim=-1)
+                        .to(torch.int32)
+                    )
             tokens.append(input_ids)
         return tuple(tokens)
 
