@@ -529,6 +529,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the count is exactly the budget), h / c / r (static score-row tiers for the
     # thresholds / row compaction / both), 2 (tiers S/2, S only). "1" = "ter2".
     "VLLM_TPU_MK_QSA_THR_FAST": env_str("VLLM_TPU_MK_QSA_THR_FAST", ""),
+    # Whole-step megakernel MoE: each rank also holds copies of N experts of the other
+    # ranks per layer (owner (r + 1 + k % (R - 1)) % R, `default_eplb_cores`), and every
+    # layer moves hit experts that have a copy from loaded to less loaded ranks (R - 1
+    # rounds of pairwise balancing, `MoETunables.copy_rounds`), so the busiest rank
+    # streams fewer expert weights. N x 4.9 MB per layer and rank, gathered at attach
+    # (after the KV pool). Not bit-identical: a moved expert's output joins another
+    # rank's BF16-rounded partial (tolerance-level change). 0: no copies; < E / R.
+    "VLLM_TPU_MK_EXPERT_COPIES": env_nonnegative_int("VLLM_TPU_MK_EXPERT_COPIES", 0),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -610,6 +618,7 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
         "VLLM_TPU_MK_QSA_XMERGE",
         "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
         "VLLM_TPU_MK_QSA_THR_FAST",
+        "VLLM_TPU_MK_EXPERT_COPIES",
         "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )

@@ -90,6 +90,12 @@ class MoEParams:
     ep_early_e2: bool = False
     # Small-batch (B <= 8) 0-ULP active-expert sparse DMA/routing overlap + VREG acc.
     small_batch_sparse: bool = False
+    # Copy slots (`EW - ER`) in their own operands (`e13x` / `e2x` / `esx`), so the
+    # rank's own experts stay views of the model's expert weights
+    # (`MoEModule(split_copies=True)`, with `ECOPY`).
+    SPLIT: bool = False
+    # Resolved `MoETunables.copy_rounds`: redundant copies placed by vector rounds.
+    copy_rounds: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,6 +135,11 @@ class MoETunables:
     ep_early_e2: bool = False
     # Small-batch (B <= 8) 0-ULP active-expert sparse DMA/routing overlap + VREG acc.
     small_batch_sparse: bool = False
+    # Redundant copies (`ECOPY`) placed in vector code: one count of the hit experts
+    # per (owner, copy-rank shift), R - 1 rounds of pairwise load balancing, and the
+    # picks marked with their slot for the scalar hit-list walk (no Po2C scalar
+    # passes; supersedes `route_vec` and `ecopy_opt`).
+    copy_rounds: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -150,6 +161,7 @@ class MoETunables:
         "rb_hoist": "exact",  # hoist gather_mat/rbpreT load outside K-tile loop
         "ep_early_e2": "exact",  # issue e2 matmul before e13 DMA wait (0-ULP)
         "small_batch_sparse": "exact",  # scheduling + 0-ULP VREG accumulators
+        "copy_rounds": "approx",  # vector copy placement (another policy)
     }
 
 
@@ -235,6 +247,7 @@ def derive_moe_params(
     sh13_scaled: bool = True,
     sh2_scaled: bool = True,
     fp4: bool = False,
+    split_copies: bool = False,
 ) -> MoEParams:
     """Resolve `MoEParams` from model geometry, `ExecSpec`, and `StreamPlan`."""
     tiles = ex.resolve_tiles(g)
@@ -327,6 +340,15 @@ def derive_moe_params(
                 ", ".join(failed_rvec),
                 *log_key,
             )
+    copy_rounds = bool(
+        tt.copy_rounds
+        and ecopy
+        and ex.R > 1
+        and 8 % ex.R == 0  # one owner per sublane of an [8, 128] array
+        and ew <= 128  # a pick's slot packs into 7 bits (`topk.SLOT_BIT`)
+        and g.E <= 512  # and its expert id into 9
+    )
+    route_vec = route_vec and not copy_rounds
     dedup_vec = bool(
         tt.dedup_vec
         and not ecopy  # `dedup_local` path (no redundant-expert placement)
@@ -402,4 +424,6 @@ def derive_moe_params(
         small_batch_sparse=bool(
             tt.small_batch_sparse and not fp4 and not ecopy and not moe_tp
         ),
+        SPLIT=bool(ecopy and split_copies),
+        copy_rounds=copy_rounds,
     )

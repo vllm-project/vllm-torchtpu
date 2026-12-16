@@ -58,6 +58,7 @@ from .qwen38_segment_call import T_VERIFY
 from .qwen38_wholestep_cache import QSALayerCache
 from .qwen38_wholestep_call import (
     expand_gdn_meta,
+    expert_slots,
     gdn_meta_shared,
     indexed_options,
     union_stats_on,
@@ -348,6 +349,8 @@ class Qwen38WholeStep(nn.Module):
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
                 hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,
                 hc_mixer_fused=bool(getattr(envs, "VLLM_TPU_MK_HC_MIXER_FUSED", False)),
+                # the main kernel only (a one-layer tail kernel keeps E / R slots)
+                **({"expert_slots": expert_slots(g, R)} if layers > 1 else {}),
             )
 
         spec = spec_for(self.L, n_att)

@@ -30,6 +30,27 @@ from ...ops import bswitch
 from .context import MoEEmit
 
 
+def _unit_start(m: MoEEmit, kind: str, ref, l_idx, w, t, bank):
+    """Start unit `t` of slot `w` into `bank` from `ref` (the layer's expert operand
+    `[ER or EW, T, tk, N]`), or with split copies (`MoEParams.SPLIT`) slots `w >= ER`
+    from the copy operand `W[kind + "x"]` `[L, EW - ER, K, N]`. Without `SPLIT` this is
+    the plain `stream.ecopy(kind, ref.at[w, t], bank).start()`."""
+    mp, stream = m.mp, m.stream
+    if not mp.SPLIT:
+        stream.ecopy(kind, ref.at[w, t], bank).start()
+        return
+    ER, tk = mp.ER, m.tk[kind]
+
+    @pl.when(w < ER)
+    def _():
+        stream.ecopy(kind, ref.at[w, t], bank).start()
+
+    @pl.when(w >= ER)
+    def _():
+        rows = pl.ds(pl.multiple_of(t * tk, tk), tk)
+        stream.ecopy(kind, m.W[kind + "x"].at[l_idx, w - ER, rows], bank).start()
+
+
 def fetch_e(m: MoEEmit, u, l_idx, t=None):
     """Issue routed expert unit `u` into dynamic bank `u % NBE`."""
     W, me, mp, scr, stream = m.W, m.me, m.mp, m.scr, m.stream
@@ -53,7 +74,7 @@ def fetch_e(m: MoEEmit, u, l_idx, t=None):
             bswitch(
                 l_idx,
                 [
-                    lambda r=r: stream.ecopy("e13", r.at[w, tt], bank).start()
+                    lambda r=r: _unit_start(m, "e13", r, l_idx, w, tt, bank)
                     for r in W["e13"]
                 ],
             )
@@ -65,7 +86,7 @@ def fetch_e(m: MoEEmit, u, l_idx, t=None):
             bswitch(
                 l_idx,
                 [
-                    lambda r=r: stream.ecopy("e2", r.at[w, tt], bank).start()
+                    lambda r=r: _unit_start(m, "e2", r, l_idx, w, tt, bank)
                     for r in W["e2"]
                 ],
             )
@@ -146,6 +167,14 @@ def _es_start(m: MoEEmit, i, w, l_idx):
         return
     NSS = mp.NSS
     s = lax.rem(i, jnp.int32(NSS)) if not isinstance(i, int) else i % NSS
+    if mp.SPLIT:  # slots `w >= ER`: the copy operand's scales (`esx`)
+
+        def go(src):
+            pltpu.make_async_copy(src, scr["es"].at[s], scr["es_sem"].at[s]).start()
+
+        pl.when(w < mp.ER)(lambda: go(W["es"].at[l_idx, w]))
+        pl.when(w >= mp.ER)(lambda: go(W["esx"].at[l_idx, w - mp.ER]))
+        return
     pltpu.make_async_copy(
         W["es"].at[l_idx, w], scr["es"].at[s], scr["es_sem"].at[s]
     ).start()
@@ -163,9 +192,13 @@ def _es_fp4_start(m: MoEEmit, i, w, l_idx):
         ).start()
 
 
-def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate):
+def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate, l_idx=None):
+    """`l_idx`: the layer (for split copies' operands, `MoEParams.SPLIT`)."""
     mp, stream = m.mp, m.stream
     T13 = mp.T13
+    if mp.SPLIT:
+        _arm_issue_split(m, r13, r2, w, bank, t, td, gate, l_idx)
+        return
 
     def g(p):
         return p if gate is None else jnp.logical_and(gate, p)
@@ -193,6 +226,36 @@ def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate):
         stream.ecopy("e2", r2.at[w, td - T13], bank).start()
 
 
+def _arm_issue_split(m: MoEEmit, r13, r2, w, bank, t, td, gate, l_idx):
+    """`_arm_issue` with split copies: every unit through `_unit_start`."""
+    T13 = m.mp.T13
+
+    def g(p):
+        return p if gate is None else jnp.logical_and(gate, p)
+
+    if t is not None:
+
+        def go():
+            if t < T13:
+                _unit_start(m, "e13", r13, l_idx, w, t, bank)
+            else:
+                _unit_start(m, "e2", r2, l_idx, w, t - T13, bank)
+
+        if gate is None:
+            go()
+        else:
+            pl.when(gate)(go)
+        return
+
+    @pl.when(g(td < T13))
+    def _():
+        _unit_start(m, "e13", r13, l_idx, w, td, bank)
+
+    @pl.when(g(td >= T13))
+    def _():
+        _unit_start(m, "e2", r2, l_idx, w, td - T13, bank)
+
+
 def egive_group(m: MoEEmit, items, l_idx):
     """Release a batch of expert units together under a single per-layer `bswitch`."""
     W, mp, scr = m.W, m.mp, m.scr
@@ -210,7 +273,7 @@ def egive_group(m: MoEEmit, items, l_idx):
 
     def arm(r13, r2):
         for _, w, bank, t, td, gate in metas:
-            _arm_issue(m, r13, r2, w, bank, t, td, gate)
+            _arm_issue(m, r13, r2, w, bank, t, td, gate, l_idx)
 
     bswitch(
         l_idx,
@@ -233,7 +296,7 @@ def fetch_loop(m: MoEEmit, nf, l_idx):
     def arm(r13, r2):
         def body(k, carry):
             i, w, bank, t, td = _unit_meta(m, k, None)
-            _arm_issue(m, r13, r2, w, bank, t, td, None)
+            _arm_issue(m, r13, r2, w, bank, t, td, None, l_idx)
             pl.when(td == 0)(lambda: _es_start(m, i, w, l_idx))
             return carry
 

@@ -23,6 +23,7 @@ has the HC(MoE) sublayer. `L = 48` is the full model; the prototype uses `L = 8`
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from typing import Any
 
@@ -58,6 +59,7 @@ def wholestep_spec(
     hc_moe_fused: bool = False,
     hc_mixer_fused: bool = False,
     gdn_prefetch: bool = False,
+    expert_slots: int = 0,
 ) -> ModelSpec:
     """`L` (a multiple of `att_every`) layers starting at a group boundary.
 
@@ -67,6 +69,10 @@ def wholestep_spec(
     `hc_mixer_fused`: paired FP8 up-projections on HC(GDN)/HC(QSA)
     (`VLLM_TPU_MK_HC_MIXER_FUSED`).
     `gdn_prefetch` (`pool_gdn`): `Qwen38PoolGDN(state_prefetch=True)`.
+    `expert_slots` (VLLM_TPU_MK_EXPERT_COPIES): routed-expert slots per rank
+    (`MoEModule` `e_slots`); above the rank's own `E / R` experts the extra slots hold
+    copies of other ranks' experts, in their own operands (`split_copies`), placed per
+    step by the MoE module (0: none, the spec is unchanged).
     `indexed`: `QSAFullIndexedBlock` options (`max_groups`, `pages_per_seq`).
     """
     assert L % g.att_every == 0 or (first == "qsa" and L % g.att_every == 1), (
@@ -125,14 +131,30 @@ def wholestep_spec(
         )
     from ... import hxsmall
 
-    moe = make_hc_sublayer(
-        Qwen38MoE(geometry=gi, moe_tp=False, weight_dtypes=moe_weight_dtypes()),
-        ar_slot=1,
-        emit_residual=True,
-        fused_up=bool(hc_moe_fused and hc_fp8),
-        ar0st=hxsmall.on("VLLM_TPU_HXS_AR0ST"),
-        **hcl,
-    )
+    if expert_slots:
+        gm = dataclasses.replace(gi, e_slots=expert_slots)
+        moe = make_hc_sublayer(
+            Qwen38MoE(
+                geometry=gm,
+                moe_tp=False,
+                weight_dtypes=moe_weight_dtypes(),
+                split_copies=True,
+            ),
+            ar_slot=1,
+            emit_residual=True,
+            fused_up=bool(hc_moe_fused and hc_fp8),
+            ar0st=hxsmall.on("VLLM_TPU_HXS_AR0ST"),
+            **dict(hcl, inner_geometry=gm),
+        )
+    else:
+        moe = make_hc_sublayer(
+            Qwen38MoE(geometry=gi, moe_tp=False, weight_dtypes=moe_weight_dtypes()),
+            ar_slot=1,
+            emit_residual=True,
+            fused_up=bool(hc_moe_fused and hc_fp8),
+            ar0st=hxsmall.on("VLLM_TPU_HXS_AR0ST"),
+            **hcl,
+        )
     slots: tuple = (mixer, moe)
     if (
         tail is not None

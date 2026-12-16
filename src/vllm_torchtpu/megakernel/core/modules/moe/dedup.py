@@ -327,3 +327,39 @@ def dedup_local_vec(m: MoEEmit) -> Any:
         for i in range(n_copy):
             scr["elist"][i] = scr["hits"][0, i]
     return n_hit
+
+
+def dedup_slots(m: MoEEmit) -> Any:
+    """`MoETunables.copy_rounds`: the hit list from `topk.place_copies`' marked picks
+    (expert, slot, first flag): each pick is stored into `elist` / `wlist` and counted
+    by its flag, with no `seen` stamps and no Po2C passes (`dedup_ecopy`)."""
+    from .topk import FIRST_BIT, SLOT_BIT
+
+    ctx, ex, mp, scr, sc = m.ctx, m.ex, m.mp, m.scr, m.sc
+    B, WIDE = ex.B, ex.WIDE
+    TOPK = mp.TOPK
+
+    def pick(b, k, n):
+        v = scr["hits"][b, k]
+        scr["elist"][n] = lax.bitwise_and(v, (1 << SLOT_BIT) - 1)
+        w = lax.shift_right_logical(v, SLOT_BIT)
+        scr["wlist"][n] = lax.bitwise_and(w, (1 << (FIRST_BIT - SLOT_BIT)) - 1)
+        return n + lax.shift_right_logical(v, FIRST_BIT)
+
+    n_hit = jnp.int32(0)
+    n_rows = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
+    with sc("route_dedup", 3):
+        if mp.skip_pad or WIDE:
+
+            def row(b, n):
+                return lax.fori_loop(
+                    0, TOPK, functools.partial(pick, b), n, unroll=True
+                )
+
+            n_hit = lax.fori_loop(0, n_rows, row, n_hit, unroll=1 if mp.skip_pad else 2)
+        else:
+            for b in range(B):
+                n_hit = lax.fori_loop(
+                    0, TOPK, functools.partial(pick, b), n_hit, unroll=True
+                )
+    return n_hit

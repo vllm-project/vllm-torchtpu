@@ -381,6 +381,23 @@ def indexed_options(B: int | None = None) -> dict[str, Any]:
     )
 
 
+def expert_slots(g: Any, R: int) -> int:
+    """Routed-expert slots per rank of the whole-step MoE: the rank's own `E / R`
+    plus VLLM_TPU_MK_EXPERT_COPIES copies of other ranks' experts (0: no copies, the
+    spec is unchanged). `default_eplb_cores` puts copy slot `k` on its owner's expert
+    `(layer + k) % (E / R)`: distinct only below `E / R` copies."""
+    copies = int(envs.VLLM_TPU_MK_EXPERT_COPIES)
+    if not copies:
+        return 0
+    er = g.E // R
+    if not 0 < copies < er:
+        raise ValueError(
+            f"VLLM_TPU_MK_EXPERT_COPIES={copies}: needs 0 < N < E / R = {er}"
+        )
+    _idx_log("ecopies", "q38 whole step: %d expert copies per layer and rank", copies)
+    return er + copies
+
+
 def main_call_options() -> dict[str, Any]:
     """The main whole-step call's QSA knobs ported from
     dongruizi/qwen3.8-flash-next-r10-setup: VLLM_TPU_MK_WHOLE_SKIP_IDLE (request loops
@@ -679,6 +696,10 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
         if not bool(getattr(envs, "VLLM_TPU_MK_KERN_ROUTE_VEC", False)):
             sparse_kw["dedup_vec"] = True
         t = with_moe_tunables(t, **sparse_kw)
+    # VLLM_TPU_MK_EXPERT_COPIES: the copies are placed in vector code
+    # (`MoETunables.copy_rounds`), not by scalar Po2C passes over the hit experts.
+    if envs.VLLM_TPU_MK_EXPERT_COPIES:
+        t = with_moe_tunables(t, copy_rounds=True)
     # VLLM_TPU_MK_BUCKET_TUNE: per-bucket core / module knobs (`BUCKET_TUNE`).
     t = bucket_tune(t, B)
     t = _vmem_cuts(t, B)
@@ -1025,6 +1046,8 @@ def build_wholestep_call(
             hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,
             hc_mixer_fused=bool(getattr(envs, "VLLM_TPU_MK_HC_MIXER_FUSED", False)),
             gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
+            # the main kernel only (a one-layer tail kernel keeps E / R slots)
+            **({"expert_slots": expert_slots(g, R)} if layers > 1 else {}),
         )
 
     spec = spec_for(L, n_att)

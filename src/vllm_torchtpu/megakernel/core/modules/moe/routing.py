@@ -23,7 +23,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from .context import MoEEmit
-from .dedup import dedup_ecopy, dedup_local, dedup_local_vec, dedup_vec
+from .dedup import dedup_ecopy, dedup_local, dedup_local_vec, dedup_slots, dedup_vec
 from .kern_route import (
     kern_route_list,
     kern_route_vec,
@@ -180,6 +180,8 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
         n_hit = kern_route_list(m)
     elif mp.dedup_vec:
         n_hit = dedup_local_vec(m)
+    elif mp.copy_rounds:  # copies placed by `place_copies` (vector code)
+        n_hit = dedup_slots(m)
     elif ECOPY:
         n_hit = dedup_ecopy(m, VEC, slot_ec, stamp, n_tot, n_hit, n_cp)
     else:

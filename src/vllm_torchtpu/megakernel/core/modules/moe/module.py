@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Mapping
 from typing import Any
@@ -127,7 +128,13 @@ class MoEModule(Module):
         moe_tp: bool | None = None,
         e_slots: int | None = None,
         weight_dtypes: Mapping[str, str] | None = None,
+        split_copies: bool = False,
     ) -> None:
+        """`split_copies`: the `e_slots - E / R` copy slots of other ranks' experts are
+        separate operands (`e13x`, `e2x`, `esx`); the rank's own experts keep
+        `[E / R, ...]` operands, so they can stay views of the model's weights. A
+        construction attribute, not a binding option (default off: no change)."""
+        self.split_copies = bool(split_copies)
         self._validate_options(
             {
                 "shared_gate": shared_gate,
@@ -316,6 +323,45 @@ class MoEModule(Module):
                     lead_dims=(ew,),
                 ),
             ]
+        copies: list[WeightDecl] = []
+        if self.split_copies and not moe_tp and ew > er:
+            # `split_copies`: the copy slots' units / scales come from these
+            # `[L, EW - ER, ...]` HBM operands (`ring._unit_start`).
+            if (
+                e_fp4
+                or pool_alias.fp4_decode_experts()
+                or self.weight_dtypes["e13"] != "fp8"
+                or ex.stack_e
+            ):
+                raise MegakernelConfigError(
+                    "MoEModule(split_copies=True) needs fp8 experts with per-expert "
+                    "`es` scales, per-layer expert operands (no stack_e)"
+                )
+            x = ew - er
+            copies = [
+                WeightDecl(
+                    "e13x",
+                    K=g.H,
+                    N=2 * ir,
+                    dtype=e13_dt,
+                    stream_ring="hbm",
+                    lead_dims=(x,),
+                ),
+                WeightDecl(
+                    "e2x", K=ir, N=g.H, dtype=e2_dt, stream_ring="hbm", lead_dims=(x,)
+                ),
+                WeightDecl(
+                    "esx",
+                    K=1,
+                    N=2 * ir + g.H,
+                    dtype=F32,
+                    stream_ring="hbm",
+                    lead_dims=(x,),
+                ),
+            ]
+            for i in (3, 4):  # e13, e2: the rank's own E / R experts only
+                w_list[i] = dataclasses.replace(w_list[i], lead_dims=(er,))
+            ew = er
         if self.weight_dtypes["e13"] == "fp8":
             w_list.append(
                 WeightDecl(
@@ -328,7 +374,7 @@ class MoEModule(Module):
                     fuse_from=("e13_s", "e2_s"),
                 )
             )
-        return w_list
+        return w_list + copies
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
         moe_tp, er, isr, _, ew = self._validated_dims(g, ex)
@@ -360,6 +406,7 @@ class MoEModule(Module):
             sh13_scaled=(self.weight_dtypes["sh13"] == "fp8"),
             sh2_scaled=(self.weight_dtypes["sh2"] == "fp8"),
             fp4=(self.weight_dtypes["e13"] == "fp4"),
+            split_copies=self.split_copies,
         )
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> dict[str, Any]:
