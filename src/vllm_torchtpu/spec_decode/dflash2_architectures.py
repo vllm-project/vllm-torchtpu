@@ -15,6 +15,10 @@
 
 DFLASH2_DRAFT_ARCHITECTURES = frozenset({"DFlash2DraftModel", "DFlash2BeamDraftModel"})
 
+# DFlash2 architectures whose end-to-end path consumes q; empty until
+# verification wires DraftProposal through to the rejection sampler.
+PROBABILISTIC_DFLASH2_DRAFT_ARCHITECTURES: frozenset[str] = frozenset()
+
 # Candidate-head architectures that share the DFlash method name but are not
 # supported by DFlash2Proposer (Ricursive needs a NoPE context-KV override;
 # LiLiCorr uses a different speculator). Never fall back to DFlashProposer.
