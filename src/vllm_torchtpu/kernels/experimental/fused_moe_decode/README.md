@@ -169,7 +169,10 @@ arms only with TP attention (DP 1).
   which suits latency-bound decode sizes. Up to 32 padded rows the all-gather
   is dropped too: each rank sends its whole partial to every peer and sums all
   n, in the same order, so the output is the two-hop form's to the bit with one
-  hop of latency less. With `scatter_rows` it is the
+  hop of latency less. With the router in the kernel, that one hop sends only
+  the rows up to the last row with finite logits (padded rows are NaN), in
+  buckets of a quarter or half of the padded rows refolded lane-dense, and
+  the padded rows past the bucket come out 0. With `scatter_rows` it is the
   all-to-all + local sum over token rows only. The cross-rank barrier is
   signalled at entry and waited only before the all-to-all, so the expert
   loop hides it.

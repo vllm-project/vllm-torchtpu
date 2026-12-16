@@ -81,6 +81,11 @@ Q_BLOCK = _Q_BLOCK
 # two-hop form sums each column chunk (same result). Above it the two hops'
 # smaller messages win on bytes.
 _ONE_SHOT_MAX_ROWS = 32
+# A one-hop all-reduce sends only the rows up to the last live (unpadded) row
+# when the prologue knows it: those rows, in buckets of a quarter or half of
+# the padded rows, are refolded lane-dense to [m, h * rows / m] before they go
+# on the wire, so the bytes per peer scale with the live rows (4 of 16 at c4).
+_ONE_SHOT_ROW_FRACTIONS = (4, 2)
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -142,7 +147,8 @@ def _kernel(
       active_ref [E] int32: 1 where at least one token routes to local expert e.
         With `prologue` (the folded call), None: prologue() returns an
         object indexed the same way, after it has written coeff_ref and
-        shared_gate_ref.
+        shared_gate_ref, and the live rows: 1 + the last row that is not
+        padding, an int32 scalar, or None when it cannot tell padding apart.
       rank_ref [1] int32: this rank's mesh index (the folded call: [2], then
         its first expert's global id).
     Inputs in VMEM:
@@ -219,8 +225,9 @@ def _kernel(
     ]
     for copy in shared_copies:
         copy.start()
+    live_rows = None
     if prologue is not None:
-        active_ref = prologue()
+        active_ref, live_rows = prologue()
 
     def compact(e, count):
         # Branch-free: slot `count` is overwritten until an active expert
@@ -411,21 +418,22 @@ def _kernel(
 
     acc_bf16, recv, red, a2a_send, a2a_recv, ag_send, ag_recv = collective_scratch
 
-    def all_to_all_sum(send_slice, dst):
+    def all_to_all_sum(send_slice, dst, slots=recv):
         """Reduce-scatter semantics by a direct all-to-all and a local sum,
         which both output modes end with. send_slice(d) is this rank's partial
         of the slice rank d keeps; one remote copy per peer sends it straight
-        to rank d's recv[me]. Each rank then sums the n slots it received in FP32
-        into dst. There is no ring and no per-hop reduction: a single hop of n
-        concurrent copies, where a ring needs n - 1 dependent steps for the
-        same bytes, which suits the latency-bound sizes of decode."""
+        to rank d's slots[me]. Each rank then sums the n slots it received in
+        FP32 and passes the sum to dst: a ref it is stored to, or a function
+        of the FP32 sum. There is no ring and no per-hop reduction: a single
+        hop of n concurrent copies, where a ring needs n - 1 dependent steps
+        for the same bytes, which suits the latency-bound sizes of decode."""
         # Every peer has entered this call, so its receive buffer is live.
         assert barrier is not None
         pl.semaphore_wait(barrier, n_ranks)
         copies = [
             pltpu.make_async_remote_copy(
                 send_slice(d),
-                recv.at[me],
+                slots.at[me],
                 a2a_send.at[d],
                 a2a_recv,
                 device_id=(jnp.int32(d),),
@@ -435,13 +443,39 @@ def _kernel(
         ]
         for copy in copies:
             copy.start()
-        pltpu.make_async_copy(recv, recv, a2a_recv).wait()
-        acc = recv[0].astype(jnp.float32)
+        pltpu.make_async_copy(slots, slots, a2a_recv).wait()
+        acc = slots[0].astype(jnp.float32)
         for s in range(1, n_ranks):
-            acc = acc + recv[s].astype(jnp.float32)
-        dst[...] = acc.astype(dst.dtype)
+            acc = acc + slots[s].astype(jnp.float32)
+        if callable(dst):
+            dst(acc)
+        else:
+            dst[...] = acc.astype(dst.dtype)
         for copy in copies:
             copy.wait_send()
+
+    def one_shot_live_rows(b):
+        """The one-hop all-reduce of rows [0, b) only (b static, the live rows
+        at most b): row r's column block j of width w = h * b / m travels as
+        row j * b + r of an [m, w] slab, and the sum is unfolded the same way.
+        Rows from b on are padding and come out 0. Each output element is the
+        sum of the same n values in the same order as in the full form."""
+        w = h * b // m
+        for j in range(m // b):
+            acc_bf16[j * b : (j + 1) * b, :w] = acc_ref[:b, j * w : (j + 1) * w].astype(
+                acc_bf16.dtype
+            )
+
+        def unfold(acc):
+            out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
+            for j in range(m // b):
+                out_ref[:b, j * w : (j + 1) * w] = acc[j * b : (j + 1) * b, :].astype(
+                    out_ref.dtype
+                )
+
+        all_to_all_sum(
+            lambda d: acc_bf16.at[:, pl.ds(0, w)], unfold, recv.at[:, :, pl.ds(0, w)]
+        )
 
     if rows is not None:
         # DP attention: all-to-all + local sum over token rows, no all-gather.
@@ -458,10 +492,24 @@ def _kernel(
     # TP attention, all-reduce: all-to-all + local sum over column chunks (rank
     # d keeps columns [d * chunk, (d + 1) * chunk) of every token), then an
     # all-gather of the reduced chunks.
-    acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
     if one_shot:
-        all_to_all_sum(lambda d: acc_bf16, out_ref)
+        buckets = _live_row_buckets(m, h) if live_rows is not None else ()
+        lo = None
+        for b in buckets:
+            live = live_rows <= b if lo is None else (live_rows > lo) & (live_rows <= b)
+            pl.when(live)(functools.partial(one_shot_live_rows, b))
+            lo = b
+
+        def full():
+            acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
+            all_to_all_sum(lambda d: acc_bf16, out_ref)
+
+        if lo is None:
+            full()
+        else:
+            pl.when(live_rows > lo)(full)
         return
+    acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
     all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
     col = pl.multiple_of(me * chunk, chunk)
     gather = [
@@ -543,6 +591,7 @@ def _folded_kernel(
     def prologue():
         epad = coeff_ref.shape[1]
         lanes = lax.broadcasted_iota(jnp.int32, (m, epad), 1)
+        live_rows = None
         if route is None:
             ids, w = ti_ref[...], tw_ref[...]
             weights = [w[:, r : r + 1] for r in range(w.shape[1])]
@@ -553,7 +602,7 @@ def _folded_kernel(
                 if logits_ref.dtype == jnp.bfloat16 and logits_ref.shape[1] <= 8192
                 else _routes_from_logits
             )
-            weights, ids = routes(logits_ref[...], *route, x_ref.dtype)
+            weights, ids, valid = routes(logits_ref[...], *route, x_ref.dtype)
         coeff = jnp.zeros((m, epad), f32)
         for w, e in zip(weights, ids):
             if expert_parallel:
@@ -588,7 +637,11 @@ def _folded_kernel(
             groups.append(
                 jnp.sum(jnp.where(inside, act * bit.astype(f32), 0.0)).astype(jnp.int32)
             )
-        return _ActiveBits(groups)
+        if route is not None and kwargs["one_shot"]:
+            # 1 + the last row with finite logits; padded rows are NaN.
+            row = lax.broadcasted_iota(jnp.int32, valid.shape, 0) + 1
+            live_rows = jnp.max(jnp.where(valid, row, 0).astype(f32)).astype(jnp.int32)
+        return _ActiveBits(groups), live_rows
 
     _kernel(
         None,
@@ -648,15 +701,16 @@ def _routes_from_bf16_logits(logits, topk, renormalize, dtype):
         weights = [v / total for v in weights]
     valid = top == top
     weights = [jnp.where(valid, v.astype(dtype).astype(f32), 0.0) for v in weights]
-    return weights, ids
+    return weights, ids, valid
 
 
 def _routes_from_logits(logits, topk, renormalize, dtype):
     """Softmax over the experts, top-k by repeated max-and-mask (ties to the
     lowest id), renormalized when asked and rounded to `dtype`: the router of
     moe_routing.select_experts with kernels/router_topk.py, over logits [m, n].
-    Returns k route weights [m, 1] f32 and k global expert ids [m, 1] int32.
-    A row of NaN logits (a padded row) routes with weight 0."""
+    Returns k route weights [m, 1] f32, k global expert ids [m, 1] int32 and
+    the rows' validity [m, 1] bool. A row of NaN logits (a padded row) is not
+    valid and routes with weight 0."""
     f32 = jnp.float32
     x = logits.astype(f32)
     n = x.shape[1]
@@ -679,7 +733,7 @@ def _routes_from_logits(logits, topk, renormalize, dtype):
     # row's NaN is dropped here, where the XLA router would carry it out.
     valid = top == top
     weights = [jnp.where(valid, v.astype(dtype).astype(f32), 0.0) for v in weights]
-    return weights, ids
+    return weights, ids, valid
 
 
 def _weight_ring_depth(h, i, weight_dtype):
@@ -706,6 +760,16 @@ def _unit_bytes(h, width, wt):
 def _one_shot(m, n_ranks, rows):
     """Whether the call's all-reduce is the one-hop form (_ONE_SHOT_MAX_ROWS)."""
     return n_ranks > 1 and rows is None and m <= _ONE_SHOT_MAX_ROWS
+
+
+def _live_row_buckets(m, h):
+    """Row counts, ascending, below m that the one-hop all-reduce can send
+    alone (_ONE_SHOT_ROW_FRACTIONS): the refolded slab must be whole lanes."""
+    return tuple(
+        m // f
+        for f in _ONE_SHOT_ROW_FRACTIONS
+        if m % f == 0 and (m // f) % 2 == 0 and (h * (m // f) // m) % 128 == 0
+    )
 
 
 def _token_side_bytes(m, h, i_s, experts, n_ranks, wt, scatter_rows=False):
