@@ -45,6 +45,7 @@ from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 from vllm_torchtpu.layers.core.attention_metadata import retain_h2d_source
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel import adapter as megakernel_adapter
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
     MegakernelConfigError,
     MegakernelSetupError,
@@ -290,6 +291,15 @@ class RunnerSteps(ModelHooks):
     def try_forward(self, runner, inputs: ForwardInputs) -> tuple | None:
         megakernel = self._megakernel
         if megakernel is None:
+            return None
+        if megakernel_adapter.is_suppressed(runner):
+            # Dummy, precompile and profile forwards (`TPUModelRunner._dummy_run`
+            # and the adapter's `_dummy_forward`) run the stock model, as the
+            # shared megakernel adapter does: the driver would otherwise read
+            # the last real step's verify state off the runner. Draft step 0
+            # takes the MK call only right after a whole-step target forward,
+            # which this forward is not.
+            runner._mk_whole_step = False
             return None
         extra = (
             {"model_kwargs": inputs.model_kwargs}

@@ -69,12 +69,6 @@ def test_mk_program_wraps_compile_failures(fallback):
     assert eagle3._mk_program(lambda a, b=0: a + b, "x")(1, b=2) == 3
 
 
-def test_mk_program_fallback_keeps_original(fallback):
-    fallback(True)
-    fn = _boom(NotImplementedError("x"))
-    assert eagle3._mk_program(fn, "fused draft loop") is fn
-
-
 def _runner(exc):
     r = TPUModelRunner.__new__(TPUModelRunner)
     r.model_hooks = RunnerSteps()
@@ -107,6 +101,22 @@ def test_warmup_reraises_mk_failure(fallback, exc):
 def test_warmup_mk_failure_continues_with_fallback(fallback):
     fallback(True)
     assert _runner(MegakernelSetupError("mk"))._warmup_one_spec_request(8, 0) is False
+
+
+def test_fallback_is_decided_by_the_warmup_not_by_mk_program(fallback):
+    """VLLM_TPU_MK_ALLOW_FALLBACK=1 does not change `_mk_program`: it still
+    raises `MegakernelSetupError`, and `RunnerSteps.warmup_failure_is_fatal`
+    alone turns that into "continue" in the warmup."""
+    fallback(True)
+    err = NotImplementedError("partitionId instruction is not supported")
+    wrapped = eagle3._mk_program(_boom(err), "fused draft loop")
+    with pytest.raises(MegakernelSetupError, match="fused draft loop failed") as info:
+        wrapped()
+    assert info.value.__cause__ is err
+    r = _runner(err)
+    r.execute_model = wrapped
+    assert r._warmup_one_spec_request(8, 0) is False
+    assert len(r.cleaned) == 1
 
 
 def test_warmup_other_failures_still_continue(fallback):

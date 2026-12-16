@@ -176,6 +176,7 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(
     from contextlib import nullcontext
     from types import MethodType
 
+    from vllm_torchtpu.megakernel.adapter import is_suppressed
     from vllm_torchtpu.models.qwen4_exp.experimental import inputs
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -192,6 +193,8 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(
 
     def forward(input_ids, positions, inputs_embeds, intermediate_tensors, kwargs):
         captured.update(input_ids=input_ids, positions=positions, model_kwargs=kwargs)
+        # Dummy and idle forwards run the stock model, never the megakernel.
+        captured.setdefault("suppressed", []).append(is_suppressed(runner))
         return torch.zeros((128, 2560)), None
 
     monkeypatch.setattr(inputs, "set_forward_context", context)
@@ -285,6 +288,8 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(
     ):
         assert not value.any()
     assert captured["context_kwargs"]["num_tokens_across_dp"].tolist() == [128] * 8
+    assert captured["suppressed"] == [True, True]
+    assert not is_suppressed(runner)
 
 
 def test_async_history_reads_committed_prefix_after_reorder_and_row_reuse():

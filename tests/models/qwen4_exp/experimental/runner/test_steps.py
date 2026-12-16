@@ -112,6 +112,32 @@ def test_try_forward_returns_the_megakernel_step(out):
     assert s.try_forward(s.runner, inputs) is None
 
 
+def test_try_forward_runs_the_stock_model_while_suppressed():
+    """Inside `megakernel_adapter.suppressed(runner)` (dummy, precompile and
+    profile forwards) the driver is not asked, and draft step 0 sees no
+    whole-step target forward; outside it the driver serves again."""
+    from vllm_torchtpu.megakernel import adapter as megakernel_adapter
+
+    s = _steps()
+    calls = []
+
+    def try_forward(runner, *args, **kwargs):
+        calls.append(args)
+        runner._mk_whole_step = True
+        return True, "h"
+
+    s._megakernel = SimpleNamespace(try_forward=try_forward)
+    inputs = ForwardInputs(input_ids="ids", positions="pos")
+    assert s.try_forward(s.runner, inputs) == ("h", None)
+    assert s.runner._mk_whole_step is True
+    with megakernel_adapter.suppressed(s.runner):
+        assert s.try_forward(s.runner, inputs) is None
+    assert len(calls) == 1
+    assert s.runner._mk_whole_step is False
+    assert s.try_forward(s.runner, inputs) == ("h", None)
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("takes_model_kwargs", [True, False])
 def test_try_forward_passes_model_kwargs_to_a_driver_that_takes_them(
     takes_model_kwargs,

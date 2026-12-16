@@ -32,6 +32,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     stage_h2d_upload,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel import adapter as megakernel_adapter
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import RunnerSteps
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -865,6 +866,10 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             set_vllm_model_wrapper_context(
                 mesh=runner.mesh, vllm_config=runner.vllm_config
             ),
+            # As in `TPUModelRunner._dummy_run`: dummy, profile and idle-DP
+            # forwards run (and so compile) the stock model, never the
+            # megakernel (`RunnerSteps.try_forward`).
+            megakernel_adapter.suppressed(runner),
         ):
             started = time.perf_counter()
             out, _ = runner._forward_model_with_kwargs(
