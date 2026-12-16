@@ -109,7 +109,7 @@ def _free_ep(layer: Any) -> int:
 _WIDE_OP = None
 
 
-def _wide_jax(w13, s13):
+def _wide_jax(w13: jax.Array, s13: jax.Array) -> tuple[jax.Array, jax.Array]:
     from vllm_torchtpu.kernels.experimental.moe_tp_stream import to_wide
 
     return to_wide(w13, s13)
@@ -194,14 +194,15 @@ def _get_op(activation: str, stacked: bool = False):
     from torch_tpu._internal import pallas
 
     if stacked:
-        def body(x, topk_weights, logical_ids, w1w, s1w, w2, s2, layer):
+        def body(x: jax.Array, topk_weights: jax.Array, logical_ids: jax.Array, w1w: jax.Array, s1w: jax.Array, w2: jax.Array, s2: jax.Array,
+                 layer: jax.Array) -> jax.Array:
             # [L, E, ...] stacks read in place at .at[layer, e] (v5 only: dual decode steps <= DUAL_MAX_ROWS)
             from vllm_torchtpu.kernels.experimental import moe_tp_stream as tps
 
             return tps.tp_stream_v5(x, logical_ids, topk_weights, w1w, s1w, w2, s2, fuse_act=activation,
                                     ahead=AHEAD, pair=PAIR, layer=layer)
     else:
-        def body(x, topk_weights, logical_ids, w1w, s1w, w2, s2):
+        def body(x: jax.Array, topk_weights: jax.Array, logical_ids: jax.Array, w1w: jax.Array, s1w: jax.Array, w2: jax.Array, s2: jax.Array) -> jax.Array:
             return decode_jax(x, topk_weights, logical_ids, w1w, s1w, w2, s2, activation=activation)
 
     op = pallas.jax_op(f"pallas::moe_tp_only_decode_{len(_OPS)}", body)
