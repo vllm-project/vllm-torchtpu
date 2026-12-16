@@ -169,6 +169,17 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             assert [(tuple(f.scratch[i].shape), str(f.scratch[i].dtype)) for i in fused_keep] == \
                 [(tuple(fp0.scratch[i].shape), str(fp0.scratch[i].dtype)) for i in fused_keep]
     fused_pers = [fp0.scratch[i] for i in fused_keep]
+    # Stress knobs (testing only, default off):
+    # TPU_MKB_WS_ATT_JITTER="<max_iters>:<seed>": per-rank pseudo-random scalar spin before the gather / all-to-all /
+    #   fused stages and after Kernel A (rank skew injection; numerics unchanged).
+    # TPU_MKB_WS_ATT_NEGCTL=1: a deliberately late reader (negative control): a2a_out is snapshotted after the fused
+    #   stage and compared after Kernel A, i.e. after this rank's AR2 contribution (breaks chain A). Any difference
+    #   perturbs row 0 of the residual; with barrier rounds it can never differ (the peers' next a2a sends wait for this
+    #   rank's next round), so the outputs equal the plain program; under ONEBAR + jitter a race must show up.
+    jit_spec = os.environ.get("TPU_MKB_WS_ATT_JITTER", "")
+    jit_max, jit_seed = (int(x) for x in jit_spec.split(":")) if jit_spec else (0, 0)
+    negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret
+    dbg_scr = ([pltpu.SMEM((1,), I32)] if jit_max else []) + ([pltpu.VMEM((lanes, t, 2 * topk), F32)] if negctl else [])
     v3 = plan.v3_kwargs()
     oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
     oscale = oproj_stage.kernel_scale(oform)
@@ -229,6 +240,20 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         fkeep = dict(zip(fused_keep, take(len(fused_pers))))
         ka_p = dict(zip(ka_idx, take(len(ka_idx))))  # after pre_scr (scratch order)
         ka_scr = [stage.Given(ka_p[i]) if i in ka_p else s_ for i, s_ in enumerate(parts.scratch)]
+        jit_s = take(1)[0] if jit_max else None
+        snap_v = take(1)[0] if negctl else None
+
+        def jitter(lay, site):
+            if not jit_max:
+                return
+            h = (me_s[0] * 1103515245 + lay * 12345 + site * 2654435 + jit_seed) & 0x7FFFFFFF
+            h = (h * 1103515245 + 12345) & 0x7FFFFFFF
+            n = jnp.where((h >> 20) & 1 == 1, (h >> 4) % jit_max, 0)
+
+            def spin(i, c):
+                jit_s[0] = jit_s[0] + 1
+                return c
+            lax.fori_loop(0, n, spin, 0)
 
         # ---- once per call: step tables (SMEM), staged operands, AR layout table ----
         cps = [pltpu.make_async_copy(h, v, ssem.at[i]) for i, (h, v) in
@@ -284,6 +309,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
             # 2. index q gather
             sc.enter("mk_s02_gather_start")
+            jitter(lay, 0)
             if onebar:
                 tar.BARRIER_SKIP[0] = True
                 try:
@@ -325,6 +351,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             sc.enter("mk_s09_a2a_start")
             for a in range(lanes):
                 a2a_in[a] = cand_v[pl.ds(a * t, t), :]
+            jitter(lay, 1)
             if onebar:
                 tar.BARRIER_SKIP[0] = True
                 try:
@@ -343,6 +370,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             apart.finish(me_s, a2a_out, arecv, asends)
             # 12. fused DCP attention
             sc.enter("mk_s12_fused")
+            jitter(lay, 2)
             msa_dcp_fused.BARRIER_SKIP[0] = onebar
             try:
                 with barrier(msa_dcp_fused, bar.at[2]):
@@ -351,6 +379,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                               fscr, lead=tuple(fsp), bufs=fbufs)
             finally:
                 msa_dcp_fused.BARRIER_SKIP[0] = False
+            if negctl:
+                snap_v[...] = a2a_out[...]
             sc.enter("mk_s13_oproj")
             # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
             pf[0].wait()
@@ -403,6 +433,12 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                               scope="mk_s20_ka_copyin")
             finally:
                 mk.BARRIER_SKIP[0] = False
+            jitter(lay, 3)
+            if negctl:
+                cnt = jnp.sum((a2a_out[...] != snap_v[...]).astype(I32))
+                rn = res_c[1 - j % 2]
+                row = rn[pl.ds(0, 1), :]
+                rn[pl.ds(0, 1), :] = jnp.where(cnt > 0, row + jnp.asarray(1, row.dtype), row)
             if borrow:  # the o_w buffer held v5's x_all until here
                 next_ow()
             for k, row in enumerate(aux_rows):  # the served aux hidden state after this layer (qkvn: the residual)
@@ -460,7 +496,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     ka_pers = [parts.scratch[i] for i in ka_idx]
     pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
                + [pltpu.SemaphoreType.DMA((len(KA_PRE),))]) if ka_pre else []
-    scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + fused_pers + ka_pers
+    scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + fused_pers + ka_pers + dbg_scr
     persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers) + _bytes(fused_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
