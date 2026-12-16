@@ -141,22 +141,31 @@ def _fake_dns(monkeypatch, dns_map):
     )
 
 
-def test_resolve_local_slicebuilder_host_prefers_tpu_worker_hostnames(monkeypatch):
+@pytest.mark.parametrize(
+    "worker_id,local_ip,expected_host",
+    [
+        ("0", "2001:db8::20", "slice-host-0"),  # 0 is a valid index, not "unset"
+        ("1", "2001:db8::21", "slice-host-1"),
+    ],
+)
+def test_resolve_local_slicebuilder_host_prefers_tpu_worker_hostnames(
+    monkeypatch, worker_id, local_ip, expected_host
+):
     # The local FQDN resolves to a non-loopback address on this host, but only
     # here (e.g. it lives in this host's /etc/hosts), so peers cannot resolve it.
     # TPU_WORKER_HOSTNAMES holds the names every host can resolve.
     monkeypatch.setattr(socket, "getfqdn", lambda: "pod-a1b2.local-only")
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "slice-host-0, slice-host-1")
-    monkeypatch.setenv("TPU_WORKER_ID", "1")
+    monkeypatch.setenv("TPU_WORKER_ID", worker_id)
     _fake_dns(
         monkeypatch,
         {
-            "pod-a1b2.local-only": "2001:db8::21",
+            "pod-a1b2.local-only": local_ip,
             "slice-host-0": "2001:db8::20",
             "slice-host-1": "2001:db8::21",
         },
     )
-    assert sb.resolve_local_slicebuilder_host("2001:db8::21") == "slice-host-1"
+    assert sb.resolve_local_slicebuilder_host(local_ip) == expected_host
 
 
 def test_resolve_local_slicebuilder_host_lws_before_tpu_worker_hostnames(
@@ -182,7 +191,8 @@ def test_resolve_local_slicebuilder_host_lws_before_tpu_worker_hostnames(
         ("slice-host-0,slice-host-1", "x"),  # TPU_WORKER_ID not an index
         ("slice-host-0,slice-host-1", "\u00b2"),  # isdigit() but not int()
         ("slice-host-0,", "1"),  # empty entry
-        ("slice-host-0,localhost", "1"),  # loopback entry
+        ("slice-host-0,localhost", "1"),  # loopback name
+        ("slice-host-0,loopback-1", "1"),  # name resolving to ::1
         ("slice-host-0,unresolvable-1", "1"),  # entry does not resolve
     ],
 )
@@ -193,9 +203,17 @@ def test_resolve_local_slicebuilder_host_tpu_worker_hostnames_falls_back(
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", hostnames)
     if worker_id is not None:
         monkeypatch.setenv("TPU_WORKER_ID", worker_id)
+    # Every listed name except "unresolvable-1" resolves, so a dropped range or
+    # loopback check would return that name instead of falling back.
     _fake_dns(
         monkeypatch,
-        {"slice-host-0": "2001:db8::20", "tpu-host-1.internal": "2001:db8::21"},
+        {
+            "slice-host-0": "2001:db8::20",
+            "slice-host-1": "2001:db8::22",
+            "localhost": "::1",
+            "loopback-1": "::1",
+            "tpu-host-1.internal": "2001:db8::21",
+        },
     )
     assert sb.resolve_local_slicebuilder_host("2001:db8::21") == "tpu-host-1.internal"
 
