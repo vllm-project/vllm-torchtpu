@@ -26,6 +26,7 @@ from vllm.v1.outputs import (
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.spec_decode.utils import fit_rows
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -508,20 +509,6 @@ def _compiled_pad_non_spec_next_tokens(
     return torch.nn.functional.pad(col0, (0, k), value=INVALID_TOKEN_ID)
 
 
-def _fit_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
-    """`t` cut or zero-padded along dim 0 to `rows` (a static shape)."""
-    if t.shape[0] < rows:
-        return torch.nn.functional.pad(t, (0, 0, 0, rows - t.shape[0]))
-    return t[:rows]
-
-
-def _fit_len(t: torch.Tensor, length: int) -> torch.Tensor:
-    """1-D `t` cut or zero-padded to `length` (a static shape)."""
-    if t.shape[0] < length:
-        return torch.nn.functional.pad(t, (0, length - t.shape[0]))
-    return t[:length]
-
-
 def _pad_to(t: torch.Tensor, length: int) -> torch.Tensor:
     """`t` zero-padded along dim 0 to `length` (never cut)."""
     if t.shape[0] < length:
@@ -547,8 +534,8 @@ def assemble_spec_source_and_rejected(
     chunk's rows.
     """
     b, k = next_tokens.shape[0], drafts.shape[1]
-    src = assemble_spec_next_tokens(next_tokens, _fit_rows(drafts, b))
-    num_rejected = compute_num_rejected(next_tokens, _fit_len(draft_lengths, b))
+    src = assemble_spec_next_tokens(next_tokens, fit_rows(drafts, b))
+    num_rejected = compute_num_rejected(next_tokens, fit_rows(draft_lengths, b))
     return _pad_to(src, rows * (1 + k)), _pad_to(num_rejected, rows)
 
 
@@ -567,14 +554,14 @@ def assemble_two_chunks_spec_source_and_rejected(
     k = drafts0.shape[1]
     src = torch.cat(
         [
-            assemble_spec_next_tokens(nt0, _fit_rows(drafts0, nt0.shape[0])),
-            assemble_spec_next_tokens(nt1, _fit_rows(drafts1, nt1.shape[0])),
+            assemble_spec_next_tokens(nt0, fit_rows(drafts0, nt0.shape[0])),
+            assemble_spec_next_tokens(nt1, fit_rows(drafts1, nt1.shape[0])),
         ]
     )
     num_rejected = torch.cat(
         [
-            compute_num_rejected(nt0, _fit_len(dl0, nt0.shape[0])),
-            compute_num_rejected(nt1, _fit_len(dl1, nt1.shape[0])),
+            compute_num_rejected(nt0, fit_rows(dl0, nt0.shape[0])),
+            compute_num_rejected(nt1, fit_rows(dl1, nt1.shape[0])),
         ]
     )
     return _pad_to(src, rows * (1 + k)), _pad_to(num_rejected, rows)
@@ -588,7 +575,7 @@ def assemble_prefill_bootstrap_source(
     padded to ``B`` rows), packed ``[token, draft_1..K]`` and padded to
     ``rows * (1+K)``."""
     b, k = selected_tokens.shape[0], drafts.shape[1]
-    drafts_b = _fit_rows(drafts, b)
+    drafts_b = fit_rows(drafts, b)
     src = torch.cat([selected_tokens.reshape(b, 1).to(drafts_b.dtype), drafts_b], 1)
     return _pad_to(src.reshape(-1), rows * (1 + k))
 

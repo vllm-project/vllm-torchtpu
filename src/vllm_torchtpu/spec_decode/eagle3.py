@@ -57,6 +57,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -455,12 +456,11 @@ class Eagle3Proposer:
     def _draft_valid_tokens(
         chunk: DraftChunkInputs, step_idx: int, num_tokens_padded: int
     ) -> int:
-        num_reqs = getattr(chunk, "num_reqs", 0) or 0
-        query_start_loc_np = getattr(chunk, "query_start_loc_np", None)
+        num_reqs = chunk.num_reqs
         if step_idx > 0:
             valid = int(num_reqs)
-        elif query_start_loc_np is not None and num_reqs > 0:
-            valid = int(query_start_loc_np[num_reqs])
+        elif num_reqs > 0:
+            valid = int(chunk.query_start_loc_np[num_reqs])
         else:
             valid = 0
         return max(0, min(valid, int(num_tokens_padded)))
@@ -569,8 +569,6 @@ class Eagle3Proposer:
             or getattr(draft_model, "draft_id_to_target_id", None) is not None
         ):
             return
-        from vllm_torchtpu.runner import greedy_top_tokens
-
         try:
             # Resolved as off EP-DP lockstep even under it: the draft's argmax
             # runs in _draft_propose_token on busy engines and in an idle
@@ -1608,12 +1606,10 @@ class Eagle3Proposer:
             owner = self._draft_greedy_head_owner
             if owner is not None:
                 # Greedy top tokens: the vocab-parallel argmax over the
-                # draft's BF16 head.
-                # torch's Module.__getattr__ stub types the owner's
-                # logits_processor submodule as Module | Tensor.
-                # pyrefly: ignore[missing-attribute]
-                tokens = owner.logits_processor.get_top_tokens(owner.lm_head, hidden)
-                return tokens.to(torch.int32)
+                # draft's BF16 head, with the runner's rule for the head's
+                # bias and a LoRA wrapper.
+                tokens = greedy_top_tokens.top_tokens(owner, hidden)
+                return tokens.view(-1).to(torch.int32)
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
@@ -1847,6 +1843,15 @@ class Eagle3Proposer:
                 step0_gather_indices,
             )
         return draft_input_ids, gather_indices, num_rejected_out
+
+    def _loop_seq_lens_deltas(self) -> tuple[int, ...]:
+        """Every `seq_lens_delta` a draft loop step passes: step `s` of K
+        moves seq_lens by `s` for a draft that appends a token per step, and
+        by 0 for one that re-reads the target's prefix."""
+        if not self.advance_draft_positions:
+            return (0,)
+        K = self.speculative_config.num_speculative_tokens
+        return tuple(range(1, max(K, 2)))
 
     @static_shape_args_owned
     @tpu_compile
@@ -3148,31 +3153,27 @@ class Eagle3Proposer:
             padding_ctx = token_padding.use_padding_state(loop_padding_state)
             force_small_ar = (
                 not rows_sliced
-                and hasattr(self.runner, "max_num_reqs")
                 and self._max_loop_bucket() <= small_all_reduce_op.MAX_ROWS
             )
         else:
-            if hasattr(self.runner, "_token_padding_update"):
-                # The runner writes the whole step's mask; the MoE layer reads
-                # its rank's rows of it, or all of them on a step recorded
-                # replicated above. The step-0 gather runs replicated, over
-                # the gathered rows.
-                if step0_gather_indices is not None:
-                    gather_tokens = int(step0_gather_indices.shape[0])
-                    gather_valid = max(
-                        0, min(int(getattr(chunk, "num_reqs", 0) or 0), gather_tokens)
-                    )
-                    self.runner._token_padding_update(
-                        gather_tokens,
-                        num_valid_tokens=gather_valid,
-                        rows_sliced=False,
-                    )
-                else:
-                    self.runner._token_padding_update(
-                        num_tokens,
-                        num_valid_tokens=num_valid_tokens,
-                        rows_sliced=rows_sliced,
-                    )
+            # The runner writes the whole step's mask; the MoE layer reads
+            # its rank's rows of it, or all of them on a step recorded
+            # replicated above. The step-0 gather runs replicated, over the
+            # gathered rows.
+            if step0_gather_indices is not None:
+                gather_tokens = int(step0_gather_indices.shape[0])
+                gather_valid = max(0, min(int(chunk.num_reqs), gather_tokens))
+                self.runner._token_padding_update(
+                    gather_tokens,
+                    num_valid_tokens=gather_valid,
+                    rows_sliced=False,
+                )
+            else:
+                self.runner._token_padding_update(
+                    num_tokens,
+                    num_valid_tokens=num_valid_tokens,
+                    rows_sliced=rows_sliced,
+                )
             padding_ctx = contextlib.nullcontext()
             # A replicated step takes the small all-reduce kernel; a sliced
             # step keeps main's collectives.
@@ -3320,9 +3321,7 @@ class Eagle3Proposer:
     def _padded_loop_bucket(self, num_reqs: int) -> int:
         """The loop bucket of num_reqs requests, without a step's DP bound."""
         runner = self.runner
-        req_paddings = getattr(runner, "num_reqs_paddings", None)
-        min_p = req_paddings[0] if req_paddings else 1
-        num_reqs = max(num_reqs, min_p)
+        num_reqs = max(num_reqs, runner.num_reqs_paddings[0])
         paddings = runner.num_tokens_paddings
         index = bisect.bisect_left(paddings, num_reqs)
         assert index < len(paddings)
@@ -3502,9 +3501,13 @@ class Eagle3Proposer:
             for knr in sorted(knr_buckets):
                 base_sl = torch.zeros(knr, dtype=torch.int32).to(runner.device)
                 rej_dev = torch.zeros(knr, dtype=torch.int32).to(runner.device)
-                sl_delta = 1 if self.advance_draft_positions else 0
-                out_sl = self._draft_loop_seq_lens(base_sl, rej_dev, sl_delta)
-                synchronize_tensors(out_sl)
+                # The delta is a static argument, one program per value, and a
+                # chunk whose loop metadata is not cached (an EP-DP padding
+                # chunk, or a hybrid model's rebuilt metadata) passes each
+                # step's own delta. Warm every one serving can pass.
+                for sl_delta in self._loop_seq_lens_deltas():
+                    out_sl = self._draft_loop_seq_lens(base_sl, rej_dev, sl_delta)
+                    synchronize_tensors(out_sl)
                 if self.advance_draft_positions and K >= 3:
                     out_sl_add = self._draft_add_delta(base_sl, 1)
                     synchronize_tensors(out_sl_add)

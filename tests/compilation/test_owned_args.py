@@ -56,6 +56,17 @@ OWNED_ARG_PROGRAMS = [
     ("runner.tpu_runner", "_fused_greedy_verify_from_logits"),
     ("runner.tpu_runner", "_fused_greedy_verify_from_top_tokens"),
     ("runner.tpu_runner_async_output", "_compiled_pad_non_spec_next_tokens"),
+    ("runner.tpu_runner_async_output", "_compiled_assemble_spec_and_rejected"),
+    (
+        "runner.tpu_runner_async_output",
+        "_compiled_assemble_two_chunks_spec_and_rejected",
+    ),
+    ("runner.tpu_runner_async_output", "_compiled_assemble_prefill_bootstrap"),
+    ("runner.tpu_runner", "_compiled_assemble_spec_rejected_and_read_offsets"),
+    (
+        "runner.tpu_runner",
+        "_compiled_assemble_two_chunks_spec_rejected_and_read_offsets",
+    ),
 ]
 
 

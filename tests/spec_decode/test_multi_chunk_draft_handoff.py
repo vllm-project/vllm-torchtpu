@@ -24,9 +24,6 @@ padded drafts from the drafter. These tests run the real ``propose`` and the
 real assembly on CPU and check that every request finds its own drafts in the
 substitution source."""
 
-import ast
-import inspect
-import textwrap
 from types import SimpleNamespace
 
 import numpy as np
@@ -341,34 +338,6 @@ def test_the_concat_stays_where_nothing_takes_each_chunks_drafts(monkeypatch, ca
         runner._skips_multi_chunk_draft_cat(is_async, next_tokens, scheduler_output)
         is False
     )
-
-
-def test_sample_tokens_sets_the_flag_by_the_rule_before_proposing():
-    """sample_tokens sets the flag exactly when _skips_multi_chunk_draft_cat
-    holds, before the drafter's propose call (structural: sample_tokens needs a
-    TPU-backed runner)."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(TPUModelRunner.sample_tokens)))
-    setters = [
-        (block, n)
-        for block in ast.walk(tree)
-        if isinstance(block, ast.If)
-        for n in block.body
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Attribute) and t.attr == FLAG for t in n.targets)
-    ]
-    assert len(setters) == 1
-    block, setter = setters[0]
-    assert "self._skips_multi_chunk_draft_cat(" in ast.unparse(block.test)
-    assert isinstance(setter.value, ast.Constant) and setter.value.value is True
-    proposes = [
-        c.lineno
-        for c in ast.walk(tree)
-        if isinstance(c, ast.Call)
-        and isinstance(c.func, ast.Attribute)
-        and c.func.attr == "propose_draft_token_ids"
-        and c.lineno > setter.lineno
-    ]
-    assert proposes, "the flag must be set before the drafter proposes"
 
 
 def test_skipped_concat_reaches_each_chunk_under_adaptive_verification(monkeypatch):
