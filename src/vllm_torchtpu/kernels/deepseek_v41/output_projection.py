@@ -11,13 +11,15 @@ Arithmetic and rounding match the two buffered kernels: wo_a quantizes each
 group row of 4096 to FP8 with a BF16 scale; wo_b quantizes each full row of
 8192 with an FP32 scale, whose amax the wo_a epilogues collect.
 
-One kernel step holds at most MAX_TILE tokens in VMEM. Longer inputs
-(prefill) run equal token tiles as grid steps of one kernel, then a shorter
-last tile as a second, static call, each writing its rows of one shared
-output. Every quantization is per row, so tiling does not change any bits.
+One kernel step holds at most MAX_TILE tokens in VMEM, or PREFILL_TILE with
+fewer wo_b windows in flight. Longer inputs (prefill) run equal token tiles as
+grid steps of one kernel, then a shorter last tile as a second, static call,
+each writing its rows of one shared output. Every quantization is per row, so
+tiling does not change any bits.
 """
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -28,32 +30,47 @@ from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import get_tpu_ver
 from vllm_torchtpu.layers.core.quantization import FP8_E4M3_MAX
 
 HEADS_PER_GROUP = 8
-# wo_a groups (x and weight slice) in flight.
-GROUP_DEPTH = 3
 # wo_b output columns per weight window.
 WINDOW = 1024
-# wo_b weight windows in flight. Window i + WINDOW_DEPTH refills after window
-# i's matmul, so each refill has WINDOW_DEPTH - 1 windows of compute to land.
-WINDOW_DEPTH = 3
+
+
+class Depths(NamedTuple):
+    # wo_a groups (x and weight slice) in flight.
+    group: int
+    # wo_b weight windows in flight. Window i + window refills after window
+    # i's matmul, so each refill has window - 1 windows of compute to land.
+    window: int
+    # wo_a loop iterations at which the first `window` wo_b windows start;
+    # the last iteration index means just before the final group's matmul.
+    b_issue: tuple[int, ...]
+
+
 # Rows per MXU accumulator and per quantize work item. fp8 matmul_acc_lhs
 # takes multiples of it, so the rows held in VMEM are padded up to one.
 QUANT_ROWS = 32
 # MXU RHS tile edge; the hand-scheduled matmuls work in these tiles.
 MXU_TILE = 256
-# wo_a loop iterations at which the first WINDOW_DEPTH wo_b windows start;
-# the last iteration index means just before the final group's matmul. v7
-# T288, 100 calls each: (5, 6, 7) 35.9 us, (4, 6, 7) 37.0 us, (4, 5, 6)
-# 37.2 us, (3, 4, 5) 40.2 us; earlier starts take bandwidth from wo_a groups.
-B_ISSUE = (5, 6, 7)
+# Tiles up to MAX_TILE. b_issue, v7 T288, 100 calls each: (5, 6, 7) 35.9 us,
+# (4, 6, 7) 37.0 us, (4, 5, 6) 37.2 us, (3, 4, 5) 40.2 us; earlier starts take
+# bandwidth from wo_a groups.
+DEPTHS = Depths(group=3, window=3, b_issue=(5, 6, 7))
 # Weight streams yield to activation and scale copies.
 WEIGHT_PRIORITY = 1
-# All of v7's VMEM. A 320-token tile fits; 384 exceeds it by 224 KiB.
+# All of v7's VMEM: it holds a MAX_TILE tile with DEPTHS, or a PREFILL_TILE
+# tile with PREFILL_DEPTHS.
 VMEM_LIMIT_BYTES = 64 * 1024**2
 MAX_TILE = 320
-# Just past MAX_TILE, two tiles each read the full weights, so the two-kernel
-# chain is faster until the chain's own cost catches up. v7, 50 calls each,
-# fused vs chain: T330 62.4 vs 58.0 us, T384 64.3 vs 63.3 us, T416 65.3 vs
-# 69.9 us. Token counts in (MAX_TILE, TWO_TILE_MIN) take the chain.
+# Every tile re-reads all 75.5 MB of weights, so a 4,096-row prefill chunk
+# takes 8 weight passes at PREFILL_TILE instead of 13 at MAX_TILE (v7, 4,096
+# rows: 445 -> 420 us). Above MAX_TILE, two wo_b windows in flight: each
+# window's matmul still outlasts the next window's weight copy, while two wo_a
+# groups in flight starve wo_a (526 us).
+PREFILL_TILE = 512
+PREFILL_DEPTHS = Depths(group=3, window=2, b_issue=(6, 7))
+# Token counts in (MAX_TILE, TWO_TILE_MIN) take the two-kernel chain, measured
+# when they ran as two fused tiles that each read the full weights (v7, 50
+# calls each, fused vs chain: T330 62.4 vs 58.0 us, T384 64.3 vs 63.3 us, T416
+# 65.3 vs 69.9 us). They now fit one PREFILL_TILE tile; not re-measured.
 TWO_TILE_MIN = 416
 # Row granule of the 2D output DMA: Mosaic rejects bf16 row slices that are
 # not whole (16, 128) tiles (v7: T = 1, 100, 300 failed to compile).
@@ -93,16 +110,32 @@ def _kernel(
     *refs,
     tokens: int,
     start: int | None,
+    b_issue: tuple[int, ...],
 ):
     # start None: grid step i covers rows i * tokens, found at run time, so
     # the full tiles share one body for any token count. A static start > 0
     # is the shorter remainder tile, which takes the full tiles' output as
     # an input aliased to its own; their rows pass through.
+    first = last = True
     if start is None:
-        start = pl.multiple_of(pl.program_id(0) * tokens, QUANT_ROWS)
+        step, steps = pl.program_id(0), pl.num_programs(0)
+        start = pl.multiple_of(step * tokens, QUANT_ROWS)
+        first, last = step == 0, step == steps - 1
     elif start:
         refs = refs[1:]
-    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens)
+    _tile(
+        x,
+        wa,
+        sa,
+        wb,
+        sb,
+        *refs,
+        start=start,
+        tokens=tokens,
+        b_issue=b_issue,
+        first=first,
+        last=last,
+    )
 
 
 def _tile(
@@ -114,15 +147,16 @@ def _tile(
     out,  # [T, 5120] bf16
     # VMEM scratch; P is tokens rounded up to QUANT_ROWS. Padding rows of xb
     # stay zero, so they quantize and project to zeros.
-    xb,  # [GROUP_DEPTH, P, 8, 512] bf16
-    wab,  # [GROUP_DEPTH, 4096, 1024] fp8
-    qa,  # [2, P, 4096] fp8, quantized wo_a input of groups g and g + 1
-    ia,  # [2, P, 1] f32, their BF16 inverse scales
+    xb,  # [group depth, P, 8, 512] bf16
+    wab,  # [group depth, 4096, 1024] fp8
+    # Quantized wo_a input of groups g and g + 1; once wo_a is done, the
+    # quantized wo_b input, columns slot * 4096 .. (slot + 1) * 4096.
+    qa,  # [2, P, 4096] fp8
+    ia,  # [2, P, 1] f32, wo_a's BF16 inverse scales
     y,  # [P, 8192] bf16, wo_a output
     ya,  # [P, 1] f32, running row amax of y
-    qb,  # [P, 8192] fp8, quantized wo_b input
-    xs,  # [P, 1] f32, its row scales
-    wbb,  # [WINDOW_DEPTH, 8192, WINDOW] fp8
+    xs,  # [P, 1] f32, wo_b's row scales
+    wbb,  # [window depth, 8192, WINDOW] fp8
     sav,  # [1, 8192] f32
     sbv,  # [5120] f32
     ob,  # [2, P, WINDOW] bf16
@@ -134,12 +168,20 @@ def _tile(
     *,
     start: int | jax.Array,
     tokens: int,
+    b_issue: tuple[int, ...],
+    first: bool | jax.Array,
+    last: bool | jax.Array,
 ):
+    # first / last: whether this is the call's first / last grid step. The
+    # scales load once per call, and each step but the last loads the next
+    # step's first wo_a groups behind its own wo_b weight windows, so the next
+    # step does not start on an empty pipeline (v7, 4,096 rows: 420 -> 410 us).
     rows_p = y.shape[0]
     groups = x.shape[1] // HEADS_PER_GROUP
     width = wa.shape[1] // groups
     windows = wb.shape[1] // WINDOW
     chunks = rows_p // QUANT_ROWS
+    half = qa.shape[2]
     group_depth, window_depth = xb.shape[0], wbb.shape[0]
 
     def succ(slot, depth):
@@ -149,9 +191,17 @@ def _tile(
             return (slot + 1) % depth
         return jnp.where(slot == depth - 1, 0, slot + 1)
 
-    def x_copy(g, slot):
+    def when(cond, body):
+        if isinstance(cond, bool):
+            if cond:
+                body()
+        else:
+            pl.when(cond)(body)
+
+    def x_copy(g, slot, at=None):
+        at = start if at is None else at
         return pltpu.make_async_copy(
-            x.at[pl.ds(start, tokens), pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)],
+            x.at[pl.ds(at, tokens), pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)],
             xb.at[slot, pl.ds(0, tokens)],
             xsem.at[slot],
         )
@@ -307,7 +357,7 @@ def _tile(
         )
 
     def issue_b(g):
-        for i, at in enumerate(B_ISSUE):
+        for i, at in enumerate(b_issue):
             if isinstance(g, int):
                 if g == at:
                     wb_copy(i, i).start(priority=WEIGHT_PRIORITY)
@@ -317,7 +367,7 @@ def _tile(
                 def _(i=i):
                     wb_copy(i, i).start(priority=WEIGHT_PRIORITY)
 
-    with jax.named_scope("op_start"):
+    def start_groups():
         sa_copy.start()
         # Group 0's matmul needs both x0 and wa0; queue wa0 right behind x0
         # instead of behind every activation copy.
@@ -328,6 +378,15 @@ def _tile(
         sb_copy.start()
         for g in range(1, group_depth):
             wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
+
+    def prefetch_group(g):
+        # Group g of the next step, queued behind this step's wo_b weight
+        # windows; its slot is free once wo_a is done.
+        x_copy(g, g, start + tokens).start(priority=WEIGHT_PRIORITY)
+        wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
+
+    with jax.named_scope("op_start"):
+        when(first, start_groups)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
         if rows_p > tokens:
             xb[:, tokens:] = jnp.zeros(
@@ -335,7 +394,7 @@ def _tile(
             )
         x_copy(0, 0).wait()
         quantize_a(0, 0)
-        sa_copy.wait()
+        when(first, sa_copy.wait)
 
     # Step g quantizes group g + 1 and multiplies group g; the two are
     # independent, so the quantize's row chunks run between the matmul's
@@ -398,10 +457,10 @@ def _tile(
         step(g, g % 2, g % group_depth)
 
     with jax.named_scope("op_a_last"):
-        last = groups - 1
-        issue_b(last)
-        wa_copy(last, last % group_depth).wait()
-        project_a(last, last % group_depth, last % 2)
+        g = groups - 1
+        issue_b(g)
+        wa_copy(g, g % group_depth).wait()
+        project_a(g, g % group_depth, g % 2)
 
     def project_b(i, slot):
         def epilogue(p, mx, m, z):
@@ -413,9 +472,9 @@ def _tile(
             )
 
         mxu_matmul(
-            lambda r, k: qb[r, k],
+            lambda r, k: qa[k.start // half, r, pl.ds(k.start % half, k.size)],
             lambda k, c: wbb[slot, k, c],
-            qb.shape[1] // MXU_TILE,
+            y.shape[1] // MXU_TILE,
             epilogue,
         )
 
@@ -434,14 +493,15 @@ def _tile(
         s = ya[...] * jnp.float32(1.0 / 448.0)
         xs[...] = jnp.where(s == 0, 1.0, s)
         wb_copy(0, 0).wait()
-        sb_copy.wait()
+        when(first, sb_copy.wait)
         for r in range(0, rows_p, QUANT_ROWS):
             rows = pl.ds(r, QUANT_ROWS)
             scale = xs[rows]
             for c in range(0, y.shape[1], width):
-                cols = pl.ds(c, width)
-                a = y[rows, cols].astype(jnp.float32)
-                qb[rows, cols] = jnp.clip(a / scale, -448.0, 448.0).astype(qb.dtype)
+                a = y[rows, pl.ds(c, width)].astype(jnp.float32)
+                qa[c // half, rows, pl.ds(c % half, width)] = jnp.clip(
+                    a / scale, -448.0, 448.0
+                ).astype(qa.dtype)
         project_b(0, 0)
     refill_and_store(0, 0)
 
@@ -458,6 +518,13 @@ def _tile(
             project_b(i, slot)
 
         refill_and_store(i, slot)
+        if not isinstance(last, bool):
+            # One next-step group behind each of the windows refilled so far.
+            for g in range(group_depth):
+                when(
+                    jnp.logical_and(i == g + 1, jnp.logical_not(last)),
+                    functools.partial(prefetch_group, g),
+                )
         return succ(slot, window_depth)
 
     jax.lax.fori_loop(1, windows, window, jnp.int32(1))
@@ -478,13 +545,14 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
     # STORE_ROWS-aligned rows; the caller's rows are sliced back out.
     padded = -(-total // STORE_ROWS) * STORE_ROWS
     rows = -(-tokens // QUANT_ROWS) * QUANT_ROWS
-    group_depth, window_depth = GROUP_DEPTH, WINDOW_DEPTH
+    depths = DEPTHS if rows <= MAX_TILE else PREFILL_DEPTHS
+    group_depth, window_depth = depths.group, depths.window
     hbm = pltpu.HBM
     inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8 = jnp.float32, wa.dtype
     return pl.pallas_call(
-        functools.partial(_kernel, tokens=tokens, start=start),
+        functools.partial(_kernel, tokens=tokens, start=start, b_issue=depths.b_issue),
         out_shape=jax.ShapeDtypeStruct((padded, n), x.dtype),
         grid=(count,),
         in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
@@ -496,7 +564,6 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
             pltpu.VMEM((2, rows, 1), f32),
             pltpu.VMEM((rows, features), x.dtype),
             pltpu.VMEM((rows, 1), f32),
-            pltpu.VMEM((rows, k), fp8),
             pltpu.VMEM((rows, 1), f32),
             pltpu.VMEM((window_depth, k, WINDOW), fp8),
             pltpu.VMEM((1, features), f32),
@@ -530,8 +597,12 @@ def fused_output_projection(
         raise ValueError("Fused output projection requires qualified v7 inputs")
     total = x.shape[0]
     groups = x.shape[1] // HEADS_PER_GROUP
-    assert len(B_ISSUE) == WINDOW_DEPTH and all(0 <= at < groups for at in B_ISSUE)
-    assert groups > GROUP_DEPTH
+    for depths in (DEPTHS, PREFILL_DEPTHS):
+        assert len(depths.b_issue) == depths.window
+        assert all(0 <= at < groups for at in depths.b_issue)
+        assert groups > depths.group
+        # A grid step prefetches the next step's group g behind window g + 1.
+        assert wb.shape[1] // WINDOW > depths.group
     # Ordinary JAX primitives cannot consume Pallas memory-space annotations.
     # Reshape before constraining the array at the custom-call boundary.
     sa = sa.reshape(1, wa.shape[1])
@@ -551,11 +622,11 @@ def fused_output_projection(
 
 def token_tiles(total: int) -> tuple[int, int, int]:
     """(count, tokens, rest): ``count`` full tiles of ``tokens`` rows, a
-    QUANT_ROWS multiple of at most MAX_TILE, then a shorter last tile of
-    ``rest`` rows (0 if none). One tile up to MAX_TILE is the whole input."""
-    if total <= MAX_TILE:
+    QUANT_ROWS multiple of at most PREFILL_TILE, then a shorter last tile of
+    ``rest`` rows (0 if none). One tile up to PREFILL_TILE is the whole input."""
+    if total <= PREFILL_TILE:
         return 0, 0, total
-    tiles = -(-total // MAX_TILE)
+    tiles = -(-total // PREFILL_TILE)
     tokens = -(-total // tiles // QUANT_ROWS) * QUANT_ROWS
     count = total // tokens
     return count, tokens, total - count * tokens
