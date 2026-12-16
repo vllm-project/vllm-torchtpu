@@ -176,7 +176,7 @@ on port ${PORT} ====="
 hpc_boot_server serve
 hpc_maybe_hold_server
 
-hpc_read_hit_block_size
+hpc_read_hit_block_size ""  # "" keeps the default message
 # The pool the workers actually allocated (leading dim of the MLA pages), so
 # the flood is sized from the engine's number and not from what was asked for.
 NUM_GPU_BLOCKS="$(grep -oE "attention shape=\([0-9]+" "${SERVER_LOG}" \
