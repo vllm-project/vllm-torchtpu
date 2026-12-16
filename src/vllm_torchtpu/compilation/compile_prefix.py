@@ -29,9 +29,7 @@ def infer_compile_prefix(module: torch.nn.Module) -> str | None:
         child_prefix = getattr(child, "prefix", None)
         suffix = f".{rel_path}"
         if not (
-            rel_path
-            and isinstance(child_prefix, str)
-            and child_prefix.endswith(suffix)
+            rel_path and isinstance(child_prefix, str) and child_prefix.endswith(suffix)
         ):
             continue
         if inferred := child_prefix.removesuffix(suffix):
