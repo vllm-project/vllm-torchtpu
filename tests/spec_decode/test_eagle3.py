@@ -4466,6 +4466,121 @@ def _seed_precompile_pairs(monkeypatch, *, lockstep, dp_step_max_reqs):
     return pairs
 
 
+class _OnTpu(torch.Tensor):
+    """A CPU tensor that reports a TPU device, so the draft loop takes its
+    compiled seq_lens program as it does on a TPU."""
+
+    @property
+    def device(self):  # pyrefly: ignore[bad-override]
+        return SimpleNamespace(type="tpu")
+
+
+@pytest.mark.parametrize("K", [2, 3, 4])
+def test_dp_padding_chunk_loop_steps_compile_nothing_after_the_seed_warmup(
+    monkeypatch, K
+):
+    """An EP-DP padding chunk has fixed positions, so its loop metadata is
+    rebuilt at every step, and step s passes seq_lens_delta=s to the compiled
+    seq_lens program. The delta is a static argument (dynamic=False), one
+    graph per value, so the seed warm-up must compile every step's delta:
+    otherwise the first lockstep step with a padding chunk compiles while
+    serving. The program here is the real function compiled with a counting
+    backend under the same options."""
+    import torch._dynamo.testing
+
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
+    counter = torch._dynamo.testing.CompileCounter()
+    raw = Eagle3Proposer._draft_loop_seq_lens.__wrapped__.__wrapped__
+
+    def seq_lens_fn(base, rejected, delta):
+        return raw(None, base, rejected, delta)
+
+    compiled = torch.compile(
+        seq_lens_fn, backend=counter, fullgraph=True, dynamic=False
+    )
+    calls = []
+
+    def loop_seq_lens(base, rejected, delta):
+        calls.append((base.shape[0], delta))
+        return compiled(base.as_subclass(torch.Tensor), rejected, delta)
+
+    proposer = make_proposer(draft_tp=2, target_tp=2, method="qwen3_next_mtp")
+    proposer.speculative_config.num_speculative_tokens = K
+    names = {"draft.attn"}
+    proposer._draft_attn_layer_names = names
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[2, 4, 8, 16, 32],
+        num_reqs_paddings=[2, 4, 8],
+        max_num_reqs=8,
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=None,
+        most_model_len=None,
+        uses_mrope=False,
+        device=torch.device("cpu"),
+        _dp_step_max_reqs=8,
+        _dp_target_bucket=16,
+        _hidden_states_dtype=torch.float32,
+        _dp_lockstep_enabled=lambda: True,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        # A hybrid model (Qwen3.5): rebuilt draft metadata is never cached.
+        _has_mamba_state=True,
+        _unified_kv_layout=False,
+        _build_mamba_state_indices=lambda *a: None,
+        _attn_metadata_builder_ctx=None,
+        empty_slot_mappings=None,
+        _build_attention_metadata=lambda **kw: (
+            {n: SimpleNamespace() for n in names},
+            None,
+        ),
+    )
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        model=SimpleNamespace(use_aux_hidden_state=False),
+    )
+    monkeypatch.setattr(proposer, "_dp_lockstep_sharded", lambda: True)
+    monkeypatch.setattr(proposer, "_draft_loop_seq_lens", loop_seq_lens)
+    for name in (
+        "_draft_async_prepare_inputs",
+        "_draft_seed_input_ids",
+        "_draft_add_delta",
+        "_draft_stack_tokens",
+    ):
+        monkeypatch.setattr(proposer, name, lambda *a, **k: ())
+
+    proposer._precompile_draft_seed()
+    warmed = counter.frame_count
+    assert warmed >= 1
+
+    def run_draft_model(*, input_ids, **_):
+        hidden = torch.zeros((input_ids.shape[0], 8))
+        return hidden, hidden
+
+    monkeypatch.setattr(proposer, "_run_draft_model", run_draft_model)
+    monkeypatch.setattr(
+        proposer,
+        "_draft_propose_token",
+        lambda h: torch.zeros(h.shape[0], dtype=torch.int32),
+    )
+    build_dummy = proposer._build_dp_dummy_draft
+
+    def build_dummy_on_tpu():
+        dummy = build_dummy()
+        ctx = dummy.chunk.attn_ctx
+        ctx.seq_lens = ctx.seq_lens.as_subclass(_OnTpu)
+        return dummy
+
+    monkeypatch.setattr(proposer, "_build_dp_dummy_draft", build_dummy_on_tpu)
+    calls.clear()
+    proposer.run_dp_dummy_draft(2)
+
+    # Every loop step of both padding chunks rebuilt its seq_lens with its
+    # own delta, and none of them compiled.
+    assert calls == [(8, step) for step in range(1, K) for _ in range(2)]
+    assert counter.frame_count == warmed
+
+
 @pytest.mark.parametrize("dp_step_max_reqs", [0, 1])
 def test_seed_precompile_under_lockstep_warms_every_reachable_loop_bucket(
     monkeypatch, dp_step_max_reqs

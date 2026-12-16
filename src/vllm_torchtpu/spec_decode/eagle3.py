@@ -1757,6 +1757,15 @@ class Eagle3Proposer:
             )
         return draft_input_ids, gather_indices, num_rejected_out
 
+    def _loop_seq_lens_deltas(self) -> tuple[int, ...]:
+        """Every `seq_lens_delta` a draft loop step passes: step `s` of K
+        moves seq_lens by `s` for a draft that appends a token per step, and
+        by 0 for one that re-reads the target's prefix."""
+        if not self.advance_draft_positions:
+            return (0,)
+        K = self.speculative_config.num_speculative_tokens
+        return tuple(range(1, max(K, 2)))
+
     @static_shape_args_owned
     @tpu_compile
     def _draft_loop_seq_lens(
@@ -3394,9 +3403,13 @@ class Eagle3Proposer:
             for knr in sorted(knr_buckets):
                 base_sl = torch.zeros(knr, dtype=torch.int32).to(runner.device)
                 rej_dev = torch.zeros(knr, dtype=torch.int32).to(runner.device)
-                sl_delta = 1 if self.advance_draft_positions else 0
-                out_sl = self._draft_loop_seq_lens(base_sl, rej_dev, sl_delta)
-                synchronize_tensors(out_sl)
+                # The delta is a static argument, one program per value, and a
+                # chunk whose loop metadata is not cached (an EP-DP padding
+                # chunk, or a hybrid model's rebuilt metadata) passes each
+                # step's own delta. Warm every one serving can pass.
+                for sl_delta in self._loop_seq_lens_deltas():
+                    out_sl = self._draft_loop_seq_lens(base_sl, rej_dev, sl_delta)
+                    synchronize_tensors(out_sl)
                 if self.advance_draft_positions and K >= 3:
                     out_sl_add = self._draft_add_delta(base_sl, 1)
                     synchronize_tensors(out_sl_add)
