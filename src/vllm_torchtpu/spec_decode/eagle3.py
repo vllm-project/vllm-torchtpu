@@ -688,7 +688,13 @@ class Eagle3Proposer:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        return _get_padded_token_len(runner.num_tokens_paddings, runner.max_num_reqs)
+        paddings = runner.num_tokens_paddings
+        if not paddings:
+            return _get_padded_token_len(paddings, runner.max_num_reqs)
+        # Interleaved PCP narrows num_tokens_paddings to the rank-local bound
+        # without clamping max_num_reqs; per-chunk request caps are already
+        # clamped to max_num_tokens (paddings[-1]).
+        return _get_padded_token_len(paddings, min(runner.max_num_reqs, paddings[-1]))
 
     def _chunk_loop_inputs(
         self,

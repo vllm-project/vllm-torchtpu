@@ -69,9 +69,11 @@ def _load_pcp_local_token_counts():
     return module.pcp_local_token_counts
 
 
-def _budget_config(sizes, batched, pcp=1, interleave=1, scheduled=None):
+def _budget_config(
+    sizes, batched, pcp=1, interleave=1, scheduled=None, *, use_mla: bool = False
+):
     return SimpleNamespace(
-        model_config=SimpleNamespace(use_mla=False),
+        model_config=SimpleNamespace(use_mla=use_mla),
         compilation_config=SimpleNamespace(compile_sizes=sizes),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=batched,
@@ -120,7 +122,7 @@ def test_budget_within_compile_sizes_is_accepted(
 
 
 @pytest.mark.parametrize(
-    "sizes,batched,pcp,interleave,scheduled,flag,limit,need",
+    "sizes,batched,pcp,interleave,scheduled,use_mla,flag,limit,need",
     [
         pytest.param(
             [16, 256],
@@ -128,6 +130,7 @@ def test_budget_within_compile_sizes_is_accepted(
             1,
             1,
             None,
+            False,
             "--max-num-batched-tokens (16384)",
             256,
             16384,
@@ -141,6 +144,7 @@ def test_budget_within_compile_sizes_is_accepted(
             1,
             1,
             16384,
+            False,
             "--max-num-batched-tokens (16384)",
             256,
             16384,
@@ -152,6 +156,7 @@ def test_budget_within_compile_sizes_is_accepted(
             1,
             1,
             1024,
+            False,
             "--max-num-scheduled-tokens (1024)",
             256,
             1024,
@@ -164,6 +169,7 @@ def test_budget_within_compile_sizes_is_accepted(
             4,
             1,
             None,
+            False,
             "--max-num-batched-tokens (32768)",
             16384,
             8192,
@@ -177,6 +183,7 @@ def test_budget_within_compile_sizes_is_accepted(
             4,
             1,
             None,
+            False,
             "--max-num-batched-tokens (16385)",
             16384,
             4608,
@@ -191,18 +198,61 @@ def test_budget_within_compile_sizes_is_accepted(
             4,
             256,
             None,
+            False,
             "--max-num-batched-tokens (10000)",
             8192,
             2560,
             id="pcp4-interleave256-uneven",
         ),
+        # Non-interleaved (MLA / HeadTail) PCP does not filter or round to 512:
+        # 4096 rows x 4 = 16384 is short of 16385, so the hint is exact 4097.
+        pytest.param(
+            [4096],
+            16385,
+            4,
+            1,
+            None,
+            True,
+            "--max-num-batched-tokens (16385)",
+            16384,
+            4097,
+            id="pcp4-mla-budget-not-divisible",
+        ),
+        # Non-interleaved (MLA / HeadTail) PCP with non-512 compile size:
+        # 2500 (9 full chunks + 196) fits 9 x 1024 + 196 = 9412 tokens.
+        pytest.param(
+            [2500],
+            10000,
+            4,
+            256,
+            None,
+            True,
+            "--max-num-batched-tokens (10000)",
+            9412,
+            2560,
+            id="pcp4-mla-interleave256-uneven",
+        ),
     ],
 )
 def test_budget_above_compile_sizes_raises(
-    check_budget, sizes, batched, pcp, interleave, scheduled, flag, limit, need
+    check_budget,
+    sizes,
+    batched,
+    pcp,
+    interleave,
+    scheduled,
+    use_mla,
+    flag,
+    limit,
+    need,
 ):
     cfg = _budget_config(
-        sizes, batched, pcp=pcp, interleave=interleave, scheduled=scheduled
+        sizes,
+        batched,
+        pcp=pcp,
+        interleave=interleave,
+        scheduled=scheduled,
+        use_mla=use_mla,
     )
     with pytest.raises(ValueError) as excinfo:
         check_budget(cfg)
@@ -223,29 +273,38 @@ def test_budget_above_compile_sizes_raises(
 
 
 @pytest.mark.parametrize(
-    "pcp,interleave,budget",
+    "pcp,interleave,budget,use_mla",
     [
-        (1, 1, 16385),
-        (4, 1, 16385),
-        (4, 256, 10000),
-        (4, 256, 16384),
-        (8, 128, 16383),
-        (8, 256, 32768 + 300),
+        (1, 1, 16385, False),
+        (4, 1, 16385, False),
+        (4, 256, 10000, False),
+        (4, 256, 16384, False),
+        (8, 128, 16383, False),
+        (8, 256, 32768 + 300, False),
+        (4, 1, 16385, True),
+        (4, 256, 9412, True),
+        (4, 256, 10000, True),
     ],
 )
 def test_hinted_compile_size_is_the_smallest_that_fits(
-    check_budget, pcp, interleave, budget
+    check_budget, pcp, interleave, budget, use_mla
 ):
     """The hint is the smallest valid largest-compile-size that passes."""
-    step = 512 if pcp > 1 else 1
-    cfg = _budget_config([step], budget, pcp=pcp, interleave=interleave)
+    step = 512 if pcp > 1 and not use_mla else 1
+    cfg = _budget_config(
+        [step], budget, pcp=pcp, interleave=interleave, use_mla=use_mla
+    )
     with pytest.raises(ValueError) as excinfo:
         check_budget(cfg)
     need = int(re.search(r"at least (\d+)\.", str(excinfo.value)).group(1))
-    check_budget(_budget_config([need], budget, pcp=pcp, interleave=interleave))
+    check_budget(
+        _budget_config([need], budget, pcp=pcp, interleave=interleave, use_mla=use_mla)
+    )
     with pytest.raises(ValueError):
         check_budget(
-            _budget_config([need - step], budget, pcp=pcp, interleave=interleave)
+            _budget_config(
+                [need - step], budget, pcp=pcp, interleave=interleave, use_mla=use_mla
+            )
         )
 
 
