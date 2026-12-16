@@ -1269,6 +1269,55 @@ def test_spec_warmup_builds_draft_buckets_only_batched_steps_reach(monkeypatch):
         draft(bucket)
 
 
+def test_spec_warmup_refuses_to_start_when_a_retraced_bucket_fails_twice(
+    monkeypatch,
+):
+    """A bucket the retrace re-armed whose step fails both attempts would be
+    left out of the refusals the retrace cleared, so the bucket check could not
+    see it; the start is refused there instead. A bucket that fails without a
+    retrace stays a logged warm-up failure."""
+    runner, draft = _sided_draft_runner(
+        monkeypatch,
+        [8, 16, 32, 64],
+        lambda n: n >= 32,
+        k=3,
+        max_model_len=4096,
+        max_num_seqs=4,
+    )
+    real = runner._warmup_one_spec_request.side_effect
+
+    def fails_at_32(P, idx, quiet=False, greedy=True):
+        return False if P == 32 else real(P, idx, quiet=quiet, greedy=greedy)
+
+    runner._warmup_one_spec_request = MagicMock(side_effect=fails_at_32)
+    with pytest.raises(RuntimeError, match="token bucket 32 after retracing"):
+        _run_spec_warmup(runner)
+    # Both attempts ran before the refusal.
+    attempts = [
+        c for c in runner._warmup_one_spec_request.call_args_list if c.args[0] == 32
+    ]
+    assert len(attempts) == 2
+
+
+def test_spec_warmup_logs_a_failed_bucket_it_did_not_retrace(monkeypatch):
+    runner, draft = _sided_draft_runner(
+        monkeypatch,
+        [8, 16, 32, 64],
+        lambda n: 0,
+        k=3,
+        max_model_len=4096,
+        max_num_seqs=4,
+    )
+    real = runner._warmup_one_spec_request.side_effect
+
+    def fails_at_16(P, idx, quiet=False, greedy=True):
+        return False if P == 16 else real(P, idx, quiet=quiet, greedy=greedy)
+
+    runner._warmup_one_spec_request = MagicMock(side_effect=fails_at_16)
+    _run_spec_warmup(runner)
+    assert draft.traced_at == [8]
+
+
 def test_spec_warmup_refuses_to_start_when_a_first_pass_fails(monkeypatch):
     """A first pass that cannot run (too few KV blocks, or an error it catches
     and logs) comes after the retrace has dropped the refusals and the draft's

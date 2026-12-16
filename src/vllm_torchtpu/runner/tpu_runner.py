@@ -11418,21 +11418,33 @@ class TPUModelRunner(GPUModelRunner):
                                     "side's graph"
                                 )
                         continue
-                    if buckets.needs_retrace(P):
+                    retraced = buckets.needs_retrace(P)
+                    if retraced:
                         self._retrace_eagle_draft()
                     # Greedy and non-greedy (do_sampling=True) verify+sample are
                     # DISTINCT fused programs, so sweep both at every prompt bucket.
                     for greedy in (True, False):
-                        if not self._warmup_one_spec_request(
+                        # The first attempt cold-compiles the draft forward; a
+                        # SymInt from that cold compile can leak into the
+                        # dynamic=False gather wrapper on the first bucket, so
+                        # it is retried once (the retry logs loudly if it also
+                        # fails).
+                        if self._warmup_one_spec_request(
                             P, idx=i, quiet=True, greedy=greedy
-                        ):
-                            # First attempt cold-compiles the draft forward; a
-                            # SymInt from that cold compile can leak into the
-                            # dynamic=False gather wrapper on the first bucket. Retry
-                            # once now that the forward is compiled and returns
-                            # concrete-shaped tensors (this attempt logs loudly if it
-                            # also fails).
-                            self._warmup_one_spec_request(P, idx=i, greedy=greedy)
+                        ) or self._warmup_one_spec_request(P, idx=i, greedy=greedy):
+                            continue
+                        if retraced:
+                            # The retrace dropped the bucket's refusal, so
+                            # _check_draft_buckets_built cannot see it: the
+                            # draft would serve it with one trace for every
+                            # bucket.
+                            raise RuntimeError(
+                                "spec-decode warmup could not run the MTP draft "
+                                f"at token bucket {P} after retracing the draft "
+                                "(see the warning or error above); refusing to "
+                                "start a server whose draft would serve that "
+                                "bucket with the other side's graph"
+                            )
                 self._check_draft_buckets_built(buckets)
             # (2) Batched spec steps. A bucketed-draft proposer depends on no
             # exact request count, so one count per program-bucket combination
