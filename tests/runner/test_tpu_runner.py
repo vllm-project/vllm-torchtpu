@@ -79,7 +79,7 @@ from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _PredictedPositions
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncPreResults,
@@ -4580,6 +4580,58 @@ def test_decode_metadata_cache_hit_updates_request_distribution_cpu():
         runner._request_distribution_cpu,
         torch.tensor([4, 4, 4], dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("uses_mrope", [False, True])
+def test_decode_step_takes_predicted_positions_only_when_they_match(uses_mrope):
+    """A prediction holding exactly this step's host positions and seq_lens
+    replaces their uploads; any other is dropped and the step uploads."""
+    from runner_input_test_utils import _make_runner, _scheduler_output
+
+    runner = _make_runner(
+        num_computed_tokens=[10, 11, 12, 13],
+        prompt_tokens=[10, 10, 10, 10],
+        scheduled_tokens=[1, 1, 1, 1],
+        token_paddings=[4, 8, 16],
+        uses_mrope=uses_mrope,
+        max_num_reqs=4,
+        pcp_size=1,
+    )
+    scheduler_output = _scheduler_output([1, 1, 1, 1])
+
+    def prepare():
+        TPUModelRunner._prepare_inputs(
+            runner, scheduler_output, start_index=0, num_decode_reqs=4
+        )
+        return runner._chunk_positions
+
+    _, uploaded_seq_lens, host_positions, host_seq_lens, num_tokens, num_reqs = (
+        prepare()
+    )
+    assert (num_tokens, num_reqs) == (4, 4)
+    assert host_seq_lens[:4].tolist() == [11, 12, 13, 14]
+    assert torch.equal(runner.position_ids.cpu(), torch.from_numpy(host_positions))
+    assert torch.equal(uploaded_seq_lens.cpu(), torch.from_numpy(host_seq_lens))
+
+    def predicted(positions_offset=0, seq_lens_offset=0):
+        return _PredictedPositions(
+            host_positions + positions_offset,
+            host_seq_lens + seq_lens_offset,
+            torch.full(host_positions.shape, -7, dtype=torch.int32),
+            torch.full(host_seq_lens.shape, -7, dtype=torch.int32),
+        )
+
+    match = predicted()
+    runner._predicted_positions = match
+    assert prepare()[1] is match.seq_lens
+    assert runner.position_ids is match.positions
+    assert runner._predicted_positions is None
+
+    for stale in (predicted(positions_offset=1), predicted(seq_lens_offset=1)):
+        runner._predicted_positions = stale
+        _, seq_lens, *_ = prepare()
+        assert torch.equal(seq_lens.cpu(), torch.from_numpy(host_seq_lens))
+        assert torch.equal(runner.position_ids.cpu(), torch.from_numpy(host_positions))
 
 
 def _bare_rope(cls, rows: int) -> torch.nn.Module:
