@@ -21,8 +21,8 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 and named for where it runs, never for a model: `on_load`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`skip_verify_precompile` and `precompile`. A factory may
-return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
+`skip_verify_precompile`, `precompile` and `accepts_substitution`. A factory
+may return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
 A registration's ``setup(vllm_config)`` runs first thing in the runner's
@@ -68,6 +68,12 @@ class ModelInputSnapshot:
     num_tokens_padded: int
     attention_metadata: dict[str, Any]
     input_ids: torch.Tensor
+    # Set when the adapter `accepts_substitution` and the step's steady-decode
+    # substitution was left to its input program: (parked next-token source,
+    # logits indices, target logits indices). `prepare_inputs` then returns
+    # the substituted ids under "substituted_input_ids" and the verified
+    # drafts under "verified_draft_token_ids" next to the model kwargs.
+    substitution: tuple | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -191,6 +197,12 @@ class ModelHooks:
         """`capture_model`, after the stock spec-decode precompiles: warm the
         model's own programs. Runs inside `_precompile_timed` (under
         `torch.no_grad()`, as serving does)."""
+
+    def accepts_substitution(self) -> bool:
+        """Whether `prepare_inputs` can run the steady-decode token
+        substitution itself (`ModelInputSnapshot.substitution`); only a
+        `ModelAdapter` owns the step inputs."""
+        return False
 
 
 class ModelAdapter(ModelHooks, abc.ABC):
