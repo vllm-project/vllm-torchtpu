@@ -618,7 +618,7 @@ def _encoder_mismatch(
             np.linalg.norm(out[i * n : (i + 1) * n] - ref_patch)
             / np.linalg.norm(ref_patch)
         )
-        if err > ENCODER_PATCH_MAX_REL_L2:
+        if not (err <= ENCODER_PATCH_MAX_REL_L2):
             return (
                 f"encoder output of temporal patch {i} is off by relative L2 "
                 f"{err:.3f} (allowed: {ENCODER_PATCH_MAX_REL_L2})"
@@ -657,7 +657,11 @@ def _mismatch(reference: GenerationResult, chunked: GenerationResult) -> str | N
     for i in range(first_diff):
         ref_lp = dict(reference.top2_logprobs[i]).get(ref_tokens[i])
         out_lp = dict(chunked.top2_logprobs[i]).get(out_tokens[i])
-        if ref_lp is None or out_lp is None or abs(ref_lp - out_lp) > LOGPROB_ATOL:
+        if (
+            ref_lp is None
+            or out_lp is None
+            or not (abs(ref_lp - out_lp) <= LOGPROB_ATOL)
+        ):
             return (
                 f"logprob of generated token {i} ({ref_tokens[i]}) moved from "
                 f"{ref_lp} to {out_lp} (allowed: {LOGPROB_ATOL})"

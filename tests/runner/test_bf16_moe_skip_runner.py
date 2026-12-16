@@ -35,6 +35,7 @@ def _runner():
     runner._token_padding_state = None
     runner._bf16_moe_skip_policy = msp.Bf16MoeSkipPolicy(enabled=False)
     runner._last_sequence_layout_plan = None
+    runner._unfenced_h2d_sources = []
     return runner
 
 
@@ -79,6 +80,8 @@ def test_every_step_updates_padding_state_including_full_buckets():
         expected_mask = [False] * 256
         expected_mask[valid:padded] = [True] * (padded - valid)
         assert state.local_padding_mask.tolist() == expected_mask
+        assert runner._unfenced_h2d_sources[-1][0].tolist() == expected_mask
+    assert len(runner._unfenced_h2d_sources) == 5
 
 
 def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):

@@ -1285,14 +1285,20 @@ class TpuCompilerAdaptor(CompilerInterface):
     def _peer_failed(
         self,
         key: str,
-        fingerprint: str,
+        fingerprint: str | None,
         allowed_dirs: set[str] | None = None,
     ) -> str | None:
-        """A marker another rank tracing this graph left this run for `key`."""
+        """A marker another rank left this run for `key`.
+
+        When `fingerprint` is given, matches only markers written for that
+        graph; when `None`, matches any marker written this run.
+        """
         for path in self._peer_paths(key + _FAILED_SUFFIX, allowed_dirs=allowed_dirs):
             with contextlib.suppress(OSError):
                 if os.path.getmtime(path) < _PROCESS_START:
                     continue
+                if fingerprint is None:
+                    return path
                 with open(path) as f:
                     if f.read() == fingerprint:
                         return path
@@ -1419,14 +1425,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         time, a rank compiling this graph left a marker saying it will not save
         it, or what appeared was built from a different graph. Under the static
         scheduler (`allowed_dirs is None`), when a waiting rank sees only peer
-        artifacts from another subgroup's fingerprint, it elects one owner per
-        `(key, fingerprint)` so only one rank of its subgroup compiles and the
-        others replay it.
+        artifacts or a failed marker from another subgroup's fingerprint, it
+        elects one owner per `(key, fingerprint)` so only one rank of its
+        subgroup compiles and the others replay it.
         """
         timeout_s = getattr(_peer_wait, "timeout_s", 0.0)
         deadline = time.monotonic() + timeout_s
         allowed = getattr(_peer_wait, "allowed_dirs", None)
         seen_inodes: set[tuple[int, int]] = set()
+        peer_failed_other = False
 
         paths = self._peer_paths(key, allowed_dirs=allowed)
         while not paths and time.monotonic() < deadline:
@@ -1438,12 +1445,20 @@ class TpuCompilerAdaptor(CompilerInterface):
                     failed,
                 )
                 return None
+            if allowed is None and self._peer_failed(key, None) is not None:
+                peer_failed_other = True
+                break
             time.sleep(_PEER_POLL_S)
             paths = self._peer_paths(key, allowed_dirs=allowed)
         replayed = self._try_replay_paths(
             paths, graph, was_wrapped, fingerprint, seen_inodes
         )
-        if replayed is not None or allowed is not None or not paths or timeout_s <= 0.0:
+        if (
+            replayed is not None
+            or allowed is not None
+            or (not paths and not peer_failed_other)
+            or timeout_s <= 0.0
+        ):
             return replayed
 
         assert self.cache_dir is not None

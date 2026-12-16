@@ -7649,9 +7649,10 @@ class TPUModelRunner(GPUModelRunner):
         if padding_state is not None:
             # Every row of a warmup step is padding; a profile step's real
             # tokens are its requests' query tokens.
-            padding_state.update(
+            host = padding_state.update(
                 sum(profile_query_lens) if profiling else 0, num_tokens
             )
+            retain_h2d_source(self, host)
         self._record_input_staging_fence()
         intermediate_tensors = None
         if through_handoff:
@@ -10486,7 +10487,8 @@ class TPUModelRunner(GPUModelRunner):
         else:
             # Padding-mask support is currently limited to the ALL layout.
             num_valid_tokens = num_tokens_padded
-        padding_state.update(num_valid_tokens, num_tokens_padded)
+        host = padding_state.update(num_valid_tokens, num_tokens_padded)
+        retain_h2d_source(self, host)
 
     @property
     def megakernel_forward(self) -> bool:
