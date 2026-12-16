@@ -698,8 +698,9 @@ def ws_env_refusals(env: Mapping[str, str]) -> list[str]:
     if not _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK=1 (the program reads "
                    "the stacked KV rows)")
-    if (env.get("TPU_MOE_EXPERT_LAYOUT", "") or "").strip().lower() != "dual":
-        out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs TPU_MOE_EXPERT_LAYOUT=dual (the TP expert copy)")
+    if (env.get("TPU_MOE_EXPERT_LAYOUT", "") or "ep").strip().lower() not in ("ep", "dual"):
+        # dual: the program streams the TP copy (v5); ep (default): the EP tail on the restacked EP experts
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs TPU_MOE_EXPERT_LAYOUT ep (EP tail) or dual (TP stream)")
     if not _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE=1 (no in-program "
                    "large-class fallback)")

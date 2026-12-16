@@ -174,7 +174,6 @@ def test_env_gate_ws_ok():
 
 @pytest.mark.parametrize("drop,needle", [
     ("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK=1", "KV_STACK=1"),
-    ("TPU_MOE_EXPERT_LAYOUT=dual", "EXPERT_LAYOUT=dual"),
     ("TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE=1", "ROUTE_LARGE=1"),
     ("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND=c32split", "ATTN_KIND=c32split"),
 ])
@@ -240,3 +239,13 @@ def test_ws_dash_ladder(model, monkeypatch, hint):
     assert served and len(set(branch)) == 1, (served, branch)
     if hint in WS:
         assert served == [hint]
+
+
+def test_env_gate_ws_expert_layout():
+    """ws runs the EP tail (layout ep, the default) or the TP stream (dual); a TP-only layout is refused."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    base = tuple(x for x in _WS_MK if not x.startswith("TPU_MOE_EXPERT_LAYOUT="))
+    assert env_gate.check(_C32, base) == []
+    assert env_gate.check(_C32, base + ("TPU_MOE_EXPERT_LAYOUT=dual",)) == []
+    assert any("EXPERT_LAYOUT" in b for b in env_gate.check(_C32, base + ("TPU_MOE_EXPERT_LAYOUT=tp",)))
