@@ -607,8 +607,8 @@ class RayDistributedExecutorV2(RayExecutorV2):
         )
         host_order = slice_layout.host_order
         slice_chips = sum(slice_layout.chips_per_host.values())
-        # Multi-host slicebuilder/NNODES span every host in host_order; a
-        # single-host engine may still use a subset of its host's chips.
+        # Multi-host and DP runs span every chip in host_order; single-host
+        # non-DP runs skip this check to preserve existing behavior.
         if (dp_size > 1 or len(host_order) > 1) and slice_chips != slice_world_size:
             if target_slice_name is not None:
                 hint = (
@@ -871,9 +871,9 @@ class RayDistributedExecutorV2(RayExecutorV2):
             target_slice_name is not None
             and get_tpu_slice_name_from_node(driver_info) != target_slice_name
         )
-        # Derive topology from slice labels only for off-slice full-slice runs
-        # so on-slice drivers keep their GKE/user TORCH_TPU_TOPOLOGY and partial
-        # single-host runs (e.g. TP=4 on 2x4) keep get_tpu_multihost_topology.
+        # Derive topology from slice labels only for off-slice full-slice runs;
+        # on-slice drivers keep their GKE/user TORCH_TPU_TOPOLOGY, and
+        # mismatched or unlabeled runs fall back to get_tpu_multihost_topology.
         if (
             off_slice_driver
             and slice_layout.topology is not None
