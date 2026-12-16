@@ -62,9 +62,9 @@ from jax.experimental.pallas import tpu as pltpu
 # pressure at large token counts and issues more, shorter matmuls.
 _N_CHUNK = 512
 # Upper bound on the weight ring depth. The depth one call uses is picked by
-# _weight_ring_depth: at most this and at least 3, the slots that keep
-# _RING_AHEAD_BYTES in flight behind the expert computing, if half of VMEM
-# holds them. For Qwen3.5-397B at 8 ranks this bound sets the depth with TP
+# _weight_ring_depth: at most this and at least 3, one slot for the unit being
+# finished plus the slots that hold _RING_AHEAD_BYTES, if half of VMEM holds
+# them. For Qwen3.5-397B at 8 ranks this bound sets the depth with TP
 # experts (6 slots of 1.5 MiB); with EP experts (12 MiB per slot) VMEM caps it
 # at 3. A deeper ring hides more DMA latency when experts are small, but the
 # VMEM it takes lowers the token cap vmem_bytes allows.
@@ -72,7 +72,9 @@ _NUM_BUFFERS = 6
 # Expert weight bytes the ring holds besides the slot being finished. Fewer
 # starve the loop of HBM bandwidth; more concurrent transfers than that stream
 # slower, not faster: with 3 MiB experts (Qwen3.5-35B-A3B at EP4) a ring of 4
-# slots ran the loop fastest, ahead of 3, 5 and 6.
+# slots ran the loop fastest, ahead of 3, 5 and 6. Measured on that one shape
+# on tpu7x only; blocked mode (plan_weight_ring) still takes as many units as
+# fit, untested against this rule.
 _RING_AHEAD_BYTES = 9 << 20
 # Columns per FP8 activation scale: each row of the hidden states (and of the
 # activated intermediate) gets one scale per block of this many columns, the
@@ -899,7 +901,7 @@ def _routes_from_logits(logits, topk, renormalize, dtype):
 
 def _weight_ring_depth(h, i, weight_dtype):
     """Weight ring depth (at most _NUM_BUFFERS slots, at least 3): one slot
-    for the expert computing and enough to keep _RING_AHEAD_BYTES in flight,
+    for the expert being finished plus the fewest that hold _RING_AHEAD_BYTES,
     if they fit in half of VMEM; one slot holds an expert's w1 and w2."""
     slot = 3 * h * i * jnp.dtype(weight_dtype).itemsize
     fit = pltpu.get_tpu_info().vmem_capacity_bytes // 2 // slot
