@@ -81,6 +81,8 @@ C32_MKB_TRACE_ENV = ";".join(
 if not CS_MODE:
     for _k, _v in {**C32_ENV, **C32_OPROJ_ENV}.items():
         os.environ[_k] = _v
+    if os.environ.get("C32A_DOPT"):  # microbench only: the decode indexer options under test (e.g. pages128)
+        os.environ["TPU_MINIMAX_M3_INDEXER_DECODE_OPT"] = os.environ["C32A_DOPT"]
 MKB_FUSED_OPT = "rows+mt+pk+rp+et+cs" if CS_MODE else "pair+rows+mt+rls+one+pv1+g32+pk"
 
 import jax  # noqa: E402
