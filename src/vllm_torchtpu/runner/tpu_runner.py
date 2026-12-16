@@ -7731,6 +7731,11 @@ class TPUModelRunner(GPUModelRunner):
             self._mkb_route_large = mkb_backbone.arm_route_large(
                 self.model, self.num_tokens_paddings
             )
+            # MODE=ws: WS buckets are compile buckets in the window, each
+            # has its program, ROUTE_LARGE is active (raises otherwise).
+            mkb_backbone.arm_ws(
+                self.model, self.num_tokens_paddings, self._mkb_route_large
+            )
         if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR > 0:
             from vllm_torchtpu.models.minimax_m3 import residual_ar
 
@@ -8155,6 +8160,12 @@ class TPUModelRunner(GPUModelRunner):
                 if self._pp_topk_buffer is not None:
                     inputs.append(self._pp_topk_buffer)
                 synchronize_tensors(inputs)
+            if envs.TPU_MINIMAX_M3_MK_BACKBONE and not profiling:
+                # MODE=ws: which WS buckets the warmup ran on the whole-step
+                # branch (applies() reads shapes only: the trace's answer).
+                from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+                mkb_backbone.note_warmup(self.model, num_tokens)
             started = time.perf_counter()
             out, _ = self.forward_model(
                 input_ids=input_ids,
@@ -10227,6 +10238,12 @@ class TPUModelRunner(GPUModelRunner):
                     if buckets.needs_retrace(num_tokens):
                         shape_variants.retrace(self.model, self.vllm_config)
                     self._backbone_dummy_runs(num_tokens)
+                if envs.TPU_MINIMAX_M3_MK_BACKBONE:
+                    # MODE=ws: every WS bucket ran the whole-step branch in
+                    # the ladder (no first-request compile).
+                    from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+                    mkb_backbone.check_ws_warmed(self.model)
                 if buckets.refused:
                     # A refusal that no trace picked up leaves a raising
                     # closure in the live graph, which would surface as a

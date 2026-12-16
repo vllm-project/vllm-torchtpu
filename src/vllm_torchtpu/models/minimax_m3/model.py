@@ -698,16 +698,20 @@ class MiniMaxM3Model(nn.Module):
             mkb_on = mkb is not None and not sp_step and mkb_backbone.applies(
                 self, inputs_embeds.shape[0]
             )
-            if mkb_on and mkb.mode == "attn":
+            if mkb_on and mkb.mode in ("attn", "ws"):
                 # Tier A: the layers stay served; their attention reads the step's MKB plan.
+                # MODE=ws: a step of a WS bucket serves layers < mkb.first this way, then the
+                # whole-step program runs the rest; other T stay Tier A throughout.
                 kwargs["mkb_step"] = mkb_backbone.begin_step(self, positions, inputs_embeds)
-                mkb_on = False
+                mkb_on = mkb.mode == "ws" and mkb_backbone.ws_step(mkb, inputs_embeds.shape[0])
             skip_to = -1
             for idx, layer in enumerate(self.layers):
                 if idx <= skip_to:
                     continue
                 if mkb_on and idx == mkb.first:
                     # The decode megakernel runs this layer and every later one.
+                    # MODE=ws takes the served stream (input norm not applied), not a folded qkv.
+                    assert not (qkv_in and mkb.mode == "ws"), "MODE=ws first layer reached with a folded qkv"
                     out = mkb_backbone.forward(
                         self, positions, hidden_states, residual, aux_hidden_states
                     )
