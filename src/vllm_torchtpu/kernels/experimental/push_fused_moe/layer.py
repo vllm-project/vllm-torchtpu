@@ -51,6 +51,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
     run_tables,
 )
 from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
+    COMBINE_GROUP,
     DECODE_HEIGHT_RUNGS,
     DECODE_PUSH_TOKENS,
     PREFILL_HEIGHT_RUNGS,
@@ -159,6 +160,26 @@ LIGHT_PREPUSH_MIN_SLOTS = 16
 # pays while an expert's visit (its weight stream) is the cost, not its rows:
 # the decode buckets and the CED decoder's 128/144/256-row prompt-tail steps.
 COPY_CHOICE_TOKENS = 256
+
+
+def decode_step_rows(rows, *, singleton, decode_combine):
+    """Rows a shard computes a decode step at: any push-MoE step of at most
+    DECODE_PUSH_TOKENS rows that whole COMBINE_GROUP tiles do not cover
+    (a DSpark draft step carries its block size times its request bucket,
+    e.g. 10 or 20 rows) runs at the next power-of-two bucket of at least
+    COMBINE_GROUP rows, where the one-pass decode combine, the expert
+    kernel's own pair tables and the chip-pair shared expert apply; the
+    added rows route nowhere and are dropped."""
+    if (
+        not singleton
+        or not decode_combine
+        or rows % COMBINE_GROUP == 0
+        or rows > DECODE_PUSH_TOKENS
+    ):
+        return rows
+    return max(COMBINE_GROUP, 1 << (rows - 1).bit_length())
+
+
 # Most routed pairs a shard whose pair tables the expert kernel builds
 # itself (`fused_pair_tables`); a larger step runs the pair kernel. The
 # in-kernel build grows with the square of the pair rows, and at three rows
@@ -731,7 +752,12 @@ def fused_ep_moe_push(
         groups=token_replica_groups,
         row_alignment=U32_SUBLANE_TILE,
     )
-    t_local = token_layout.local_rows
+    in_rows = token_layout.local_rows
+    t_local = decode_step_rows(
+        in_rows,
+        singleton=len(token_layout.groups[0]) == 1,
+        decode_combine=decode_combine,
+    )
     T = ep * t_local
     P = jax.sharding.PartitionSpec
     stride_bound = ragged_stride_bound(T, topk, e_total, capacity)
@@ -1905,11 +1931,23 @@ def fused_ep_moe_push(
         + shared_args
         + bias_args
     )
+    # What decode_step_rows pads each operand's rows with; None for operands
+    # that carry no token rows.
+    row_fill = (
+        (0, None, None, None)
+        + (None,) * len(scale_args)
+        + (-jnp.inf,)  # gating: padded rows route nowhere
+        + (0,) * len(hash_args)
+        + (0 if row_bias else None,) * len(score_bias_args)
+        + (None,) * (len(expert_slot_args) + len(expert_load_args) + len(shared_args))
+        + (None,) * len(bias_args)
+    )
     NS = jax.sharding.NamedSharding
     args = tuple(jax.device_put(a, NS(mesh, sp)) for a, sp in zip(args, in_specs))
     key = (
         mesh,
         T,
+        in_rows,
         hidden,
         e_total,
         inter,
@@ -1983,6 +2021,30 @@ def fused_ep_moe_push(
     out_specs = (
         (P(ax),) + ((P(),) if has_expert_load else ()) + ((P(ax),) * returns_shared)
     )
+    shard_fn = local_fn
+    if t_local != in_rows:
+        # decode_step_rows: the shard's rows padded to the bucket on entry
+        # (gating -inf, so they route nowhere) and its row outputs cut back.
+        row_outs = tuple(i for i, sp in enumerate(out_specs) if sp == P(ax))
+
+        def shard_fn(*operands):
+            operands = tuple(
+                jnp.pad(
+                    v,
+                    ((0, t_local - in_rows),) + ((0, 0),) * (v.ndim - 1),
+                    constant_values=fill,
+                )
+                if fill is not None
+                else v
+                for v, fill in zip(operands, row_fill, strict=True)
+            )
+            outs = local_fn(*operands)
+            outs = outs if isinstance(outs, tuple) else (outs,)
+            outs = tuple(
+                o[:in_rows] if i in row_outs else o for i, o in enumerate(outs)
+            )
+            return outs if len(outs) > 1 else outs[0]
+
     out_specs = out_specs if len(out_specs) > 1 else out_specs[0]
     sm = _LAYER_SM_CACHE.get(key)
     if sm is None:
@@ -1990,7 +2052,7 @@ def fused_ep_moe_push(
             sm = _LAYER_SM_CACHE.get(key)
             if sm is None:
                 sm = jax.shard_map(
-                    local_fn,
+                    shard_fn,
                     mesh=mesh,
                     in_specs=in_specs,
                     out_specs=out_specs,

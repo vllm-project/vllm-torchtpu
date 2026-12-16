@@ -29,7 +29,10 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.deepseek_v41.nvidia import model as upstream
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.adapter.fused_moe_ep import mark_dspark_draft_moe
+from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+    mark_dspark_draft_moe,
+    mark_split_exchange_moe,
+)
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
 from vllm_torchtpu.layers.core import table_lookup
 from vllm_torchtpu.logger import init_logger
@@ -226,6 +229,11 @@ class DSparkDeepseekV41Model(nn.Module):
             # row fetch behind (`ROPE_ROWS_SPARSE_CORE_MIN`).
             layer.attn.rope_rows_on_sparse_core = True
             mark_dspark_draft_moe(layer.ffn.experts)
+            # The routing exchange splits around the shared expert's gate_up,
+            # as on the target's CED layers but whatever the target's
+            # execution, at every draft step size (the push op runs a
+            # decode-sized draft step at a decode bucket).
+            mark_split_exchange_moe(layer.ffn.experts)
 
         compact_rope_caches(
             (layer.attn for layer in self.layers),

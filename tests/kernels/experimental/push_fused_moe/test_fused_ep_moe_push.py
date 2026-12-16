@@ -669,6 +669,83 @@ def test_exchange_done_in_the_shared_gate_up_is_bit_exact(replicas, busy, rows, 
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
+@pytest.mark.parametrize("rows,live", [(10, 5), (10, 10), (20, 15)])
+@pytest.mark.parametrize("busy", [1, 3, EP], ids=["one_busy", "three_busy", "all_busy"])
+def test_draft_row_counts_run_at_the_decode_bucket_bit_exact(busy, rows, live):
+    """A DSpark draft step's rows (block size x request bucket: 10, 20) are
+    no decode bucket: decode_step_rows pads them to the next one, where the
+    decode combine, the expert kernel's pair tables and the exchange done in
+    the chip-pair shared gate_up serve the layer. The live rows' outputs
+    equal the unpadded layer's (decode_combine off keeps the shard's rows
+    as they come), bit for bit, at top-3 over 128 experts as the drafter
+    routes."""
+    from vllm_torchtpu.distributed.ep_mesh import mesh_chip_groups
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
+        decode_step_rows,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
+
+    assert decode_step_rows(rows, singleton=True, decode_combine=True) > rows
+    mesh = _mesh()
+    shape = dict(FP4_SHAPE, e_total=128)
+    weights = _fp4_weights(mesh, 81, rhs_qb=512, **shape)
+    shard = NamedSharding(mesh, P(AXIS))
+    repl = NamedSharding(mesh, P())
+    hidden, n = shape["hidden"], 768
+    tokens = EP * rows
+    rng = np.random.default_rng(83)
+
+    def w(shape):
+        raw = np.clip(rng.normal(0, 64, shape), -_FP8_MAX, _FP8_MAX)
+        return jax.device_put(jnp.asarray(raw, jnp.float32).astype(FP8), repl)
+
+    def scl(size):
+        return jax.device_put(
+            rng.uniform(0.5, 1.5, size).astype(np.float32) * 1e-3, repl
+        )
+
+    shared = (w((hidden, 2 * n)), scl(2 * n), w((n, hidden)), scl(hidden))
+    x, _ = _inputs(mesh, 85, hidden=hidden, e_logical=shape["e_total"], tokens=tokens)
+    g = np.full((tokens, shape["e_total"]), -np.inf, np.float32)
+    for r in range(EP - busy, EP):
+        for i in range(live):
+            g[r * rows + i] = rng.normal(0, 1, shape["e_total"])
+    gating = jax.device_put(g, shard)
+    common = dict(
+        topk=3, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", routed_scaling_factor=1.5,
+        act_fn="silu_and_mul_with_clamp", sc_prepush=1, tc_exchange=True,
+        exchange_row_gather=True, table_kernel=True, exchange_tables=True,
+        kernel_plan_tables=True, onehot_scale_slab=True, pair_kernel=True,
+        fused_pair_tables=True, exchange_done_in_shared=True,
+        split_exchange=True, shared_expert=shared, shared_limit=10.0,
+        shared_output_scale=1.5, shared_chip_pairs=mesh_chip_groups(mesh),
+    )  # fmt: skip
+
+    def layer(x, gating, decode_combine):
+        return fused_ep_moe_push(
+            x, *weights, gating, decode_combine=decode_combine, **common
+        )
+
+    run = jax.jit(layer, static_argnums=(2,), compiler_options=_AS_SERVED)
+    want = np.asarray(run(x, gating, False))
+    got = np.asarray(run(x, gating, True))
+    assert got.shape == want.shape == (tokens, hidden)
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    wrong = np.asarray(
+        jax.jit(
+            lambda x, g: fused_ep_moe_push(
+                x, *_roll(weights), g, decode_combine=True, **common
+            ),
+            compiler_options=_AS_SERVED,
+        )(x, gating)
+    )
+    live_rows = (g > -np.inf).any(axis=1)
+    assert _rel(got[live_rows], wrong[live_rows]) > CONTROL_BOUND
+
+
 @pytest.mark.parametrize("width", [384, 1029])
 def test_tc_exchange_all_gather_equals_lax_all_gather(width):
     mesh = _mesh()

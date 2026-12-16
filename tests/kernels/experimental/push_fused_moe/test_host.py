@@ -1260,3 +1260,22 @@ def test_local_route_kernel_matches_the_xla_payload_and_sort(
         np.testing.assert_array_equal(np.asarray(packed), np.asarray(want_packed))
         np.testing.assert_array_equal(np.asarray(tok), np.asarray(want_tok))
         np.testing.assert_array_equal(np.asarray(seg), np.asarray(want_seg))
+
+
+def test_decode_step_rows_pads_draft_rows_to_a_decode_bucket():
+    """A DSpark draft step's rows run at the next power-of-two decode bucket
+    of at least 16; decode buckets, larger steps, replicated token groups
+    and builds without the decode combine keep their rows."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
+        decode_step_rows,
+    )
+
+    def rows(n, singleton=True, decode_combine=True):
+        return decode_step_rows(n, singleton=singleton, decode_combine=decode_combine)
+
+    assert [rows(n) for n in (5, 10, 15, 20, 40, 60)] == [16, 16, 16, 32, 64, 64]
+    assert [rows(n) for n in (16, 32, 48, 64, 80, 128, 144)] == [
+        16, 32, 48, 64, 80, 128, 144,
+    ]  # fmt: skip
+    assert rows(10, singleton=False) == 10
+    assert rows(10, decode_combine=False) == 10
