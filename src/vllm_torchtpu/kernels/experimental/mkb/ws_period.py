@@ -172,10 +172,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # Stress knobs (testing only, default off):
     # TPU_MKB_WS_ATT_JITTER="<max_ns>:<seed>": per-rank pseudo-random pl.delay before the gather / all-to-all /
     #   fused stages and after Kernel A (rank skew injection; numerics unchanged).
-    # TPU_MKB_WS_ATT_NEGCTL=1: a deliberately late reader (negative control): a2a_out is snapshotted after the fused
+    # TPU_MKB_WS_ATT_NEGCTL=1: a deliberately late reader (negative control): gat_v is snapshotted after the fused
     #   stage and compared after Kernel A, i.e. after this rank's AR2 contribution (breaks chain A). Any difference
-    #   perturbs row 0 of the residual; with barrier rounds it can never differ (the peers' next a2a sends wait for this
-    #   rank's next round), so the outputs equal the plain program; under ONEBAR + jitter a race must show up.
+    #   perturbs row 0 of the residual; with barrier rounds it can never differ (the peers' next gather sends wait for
+    #   this rank's next round), so the outputs equal the plain program; under ONEBAR + jitter a race must show up.
+    #   (a2a_out cannot race even without rounds: a peer's next a2a send needs this rank's next gather data.)
     jit_spec = os.environ.get("TPU_MKB_WS_ATT_JITTER", "")
     jit_max, jit_seed = (int(x) for x in jit_spec.split(":")) if jit_spec else (0, 0)
     negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret
@@ -243,11 +244,15 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         jit_s = take(1)[0] if jit_max else None
         snap_v = take(1)[0] if negctl else None
 
-        def _bitsum(ref):  # per lane and per 8-row slab: small temporaries (scoped VMEM is full at T64)
+        def _bitsum(ref):  # per lane and per row slab: small temporaries (scoped VMEM is full at T64)
             tot = jnp.int32(0)
+            half = ref.dtype == BF16
+            step = 16 if half else 8
             for a in range(ref.shape[0]):
-                for r in range(0, ref.shape[1], 8):
-                    tot = tot + jnp.sum(lax.bitcast_convert_type(ref[a, pl.ds(r, 8), :], I32))
+                for r in range(0, ref.shape[1], step):
+                    x = ref[a, pl.ds(r, min(step, ref.shape[1] - r)), :]
+                    x = lax.bitcast_convert_type(x, jnp.int16).astype(I32) if half else lax.bitcast_convert_type(x, I32)
+                    tot = tot + jnp.sum(x)
             return tot
 
         def jitter(lay, site):
@@ -385,7 +390,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             finally:
                 msa_dcp_fused.BARRIER_SKIP[0] = False
             if negctl:  # fingerprint (wrapping int32 sum of the bits) instead of a copy: VMEM at T64
-                snap_v[0] = _bitsum(a2a_out)
+                snap_v[0] = _bitsum(gat_v)
             sc.enter("mk_s13_oproj")
             # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
             pf[0].wait()
@@ -440,7 +445,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 mk.BARRIER_SKIP[0] = False
             jitter(lay, 3)
             if negctl:
-                cnt = (_bitsum(a2a_out) != snap_v[0]).astype(I32)
+                cnt = (_bitsum(gat_v) != snap_v[0]).astype(I32)
                 rn = res_c[1 - j % 2]
                 row = rn[pl.ds(0, 1), :]
                 rn[pl.ds(0, 1), :] = jnp.where(cnt > 0, row + jnp.asarray(1, row.dtype), row)
