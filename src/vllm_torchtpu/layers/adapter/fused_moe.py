@@ -680,6 +680,139 @@ def prebuild_fused_moe_shared_kernel(**kwargs) -> None:
     _get_fused_moe_shared_custom_op(**kwargs)
 
 
+# The routed experts alone on e4m3 rows (or their int32 words) with f32 row
+# scales [T, 1], for an SP step whose shared expert ran on the rank's own rows
+# (TPU_MINIMAX_M3_SP_LOCAL_SHARED); the result is bf16.
+_fused_moe_rows_kernel_cache: dict[tuple, Callable] = {}
+
+
+def _fused_moe_rows_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    hidden_scale: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """The e4m3-rows op's function (annotated: jax_op builds the op schema
+    from these annotations)."""
+    return fused_moe_func(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+        hidden_scale=hidden_scale,
+    )
+
+
+def _get_fused_moe_rows_custom_op(
+    *,
+    topk: int,
+    activation: str,
+    use_ep: bool,
+    rhs_quant_dtype=None,
+    skip_padded_tokens: bool | None = None,
+    native_experts: int | None = None,
+):
+    if skip_padded_tokens is None:
+        skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
+    cache_key = (
+        topk,
+        activation,
+        use_ep,
+        rhs_quant_dtype,
+        skip_padded_tokens,
+        native_experts,
+    )
+    op = _fused_moe_rows_kernel_cache.get(cache_key)
+    if op is not None:
+        return op
+    wrapped_fn = functools.partial(
+        _fused_moe_rows_func,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=envs.USE_MOE_SPARSE_CORE,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+    )
+    op = pallas.jax_op(
+        f"pallas::fused_moe_rows_kernel_{_allocate_kernel_instance_id()}", wrapped_fn
+    )
+    op.register_fake(
+        lambda hidden_states, *args, **kwargs: hidden_states.new_empty(
+            _rows_shape(hidden_states), dtype=torch.bfloat16
+        )
+    )
+    _fused_moe_rows_kernel_cache[cache_key] = op
+    return op
+
+
+def prebuild_fused_moe_rows_kernel(**kwargs) -> None:
+    """Build the e4m3-rows op outside a traced forward."""
+    _get_fused_moe_rows_custom_op(**kwargs)
+
+
+def fused_moe_gmm_rows(
+    hidden_states: torch.Tensor,
+    hidden_scale: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    experts_start: torch.Tensor,
+    topk: int,
+    activation: str,
+    native_experts: int | None = None,
+) -> torch.Tensor:
+    """``fused_moe_gmm`` (no biases, expert parallel) of e4m3 rows (or their
+    int32 words [T, H / 4]) with f32 row scales ``hidden_scale`` [T, 1]
+    (fused_moe_func's ``hidden_scale``): bf16 [T, H]."""
+    op = _get_fused_moe_rows_custom_op(
+        topk=topk, activation=activation, use_ep=True, native_experts=native_experts
+    )
+    return op(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        hidden_scale,
+    )
+
+
 # Shared-in-combine op fused with the TP row reduce-scatter of its output
 # (TPU_MINIMAX_M3_COMBINE_RS, kernels/collectives/combine_reduce_scatter.py):
 # the same operands with e4m3 rows (hidden_scale: their f32 [T, 1] row scales)

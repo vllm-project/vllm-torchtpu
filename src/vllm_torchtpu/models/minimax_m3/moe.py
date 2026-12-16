@@ -38,12 +38,15 @@ from vllm_torchtpu.layers.adapter import (
     moe_route_select,
     moe_routing,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+    optimization_barrier_pair_op,
+)
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     combine_col_blocks,
     tc_combine_min_tokens,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv
+from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv, sp_local_shared, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import shared_gate_up
 from vllm_torchtpu.models.minimax_m3.ops.shared_gate_up import get_words_gate_up_act_op
 from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod
@@ -77,12 +80,17 @@ class GatherRoute(NamedTuple):
     """`MiniMaxM3MoE.route_before_gather`'s routing of an SP step's rows: the
     picks (`moe_routing.route`'s weights [T, k] and ids [T, k]) and views of
     the shared expert's e4m3 gate_up and down_proj (weight, scale), read
-    before the routing bias as the gathered-rows path reads them."""
+    before the routing bias as the gathered-rows path reads them; or, with
+    TPU_MINIMAX_M3_SP_LOCAL_SHARED, ``residual``: this rank's residual rows
+    with the shared expert's output for them already added, which replace
+    the caller's (the views are then None and the MoE runs the routed
+    experts alone)."""
 
     weights: torch.Tensor
     ids: torch.Tensor
-    shared_gate_up: tuple[torch.Tensor, torch.Tensor]
-    shared_down: tuple[torch.Tensor, torch.Tensor]
+    shared_gate_up: tuple[torch.Tensor, torch.Tensor] | None
+    shared_down: tuple[torch.Tensor, torch.Tensor] | None
+    residual: torch.Tensor | None = None
 
 
 def swiglu_params(config: PreTrainedConfig) -> tuple[float, float, float]:
@@ -259,6 +267,13 @@ class MiniMaxM3MoE(nn.Module):
             gate_weight=self.gate.weight,
             e_score_correction_bias=self.e_score_correction_bias,
         )
+        # TPU_MINIMAX_M3_SP_LOCAL_SHARED: replicate the shared expert's
+        # weights at load; `route_before_gather`'s ordering op (built here:
+        # a jax op cannot be built inside the traced forward).
+        sp_local_shared.mark(self.shared_experts)
+        self._shared_fence = (
+            optimization_barrier_pair_op() if sp_local_shared.enabled() else None
+        )
         # Set by `arm_combine_rs` once this layer's fused combine
         # reduce-scatter op is built: the fewest tokens its steps take it at.
         self._combine_rs_min_tokens: int | None = None
@@ -355,14 +370,21 @@ class MiniMaxM3MoE(nn.Module):
         return hidden_states, rows, router_logits
 
     def route_before_gather(
-        self, q8: torch.Tensor, row_scale: torch.Tensor, tp_size: int
+        self,
+        q8: torch.Tensor,
+        row_scale: torch.Tensor,
+        tp_size: int,
+        residual: torch.Tensor | None = None,
     ) -> GatherRoute | None:
         """The routing of this rank's rows of an SP step (e4m3 ``q8`` with
         per-row scales, before the FFN all-gather): the picks `forward`
         would make for them from the gathered rows, row-local math on 1 /
         ``tp_size`` of the rows (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER). The
         caller gathers the picks with the rows and passes them to `forward`.
-        None where `forward` routes the gathered rows itself.
+        None where `forward` routes the gathered rows itself. With the
+        rows' ``residual`` and TPU_MINIMAX_M3_SP_LOCAL_SHARED on a step of
+        at least TPU_MINIMAX_M3_SP_LOCAL_SHARED_MIN_TOKENS tokens, the shared
+        expert runs here on these rows (`GatherRoute.residual`).
 
         Module tensors are read in the order `forward`'s shared-in-combine
         path reads them (gate weight, the `_shared_in_combine` checks, shared
@@ -379,15 +401,36 @@ class MiniMaxM3MoE(nn.Module):
         router_logits = self.router_logits(x)
         if not self._shared_in_combine(num_tokens):
             return None
+        routed = self.experts.routed_experts
+        if (
+            residual is not None
+            and num_tokens >= envs.TPU_MINIMAX_M3_SP_LOCAL_SHARED_MIN_TOKENS
+            and sp_local_shared.prepared(self.shared_experts)
+            and routed._experts_start is not None
+            and sp_local_shared.supported(self.shared_experts, q8.shape[0])
+        ):
+            # Every rank's blocks, for this rank's own rows: runs while the
+            # rows are in flight, and the combine (expert parallel: the
+            # routed-only e4m3-rows op) takes no shared expert.
+            residual = sp_local_shared.shared_residual(
+                self.shared_experts, q8, row_scale, residual
+            )
+            weights, ids = moe_routing.route(routed, x, router_logits)
+            # The picks' gather lands inside the rows' all-gather: tying the
+            # shared expert to them keeps it there too. Left to its consumer
+            # (the next layer's residual add), XLA schedules it after the
+            # last combine block, exposed at the layer's end.
+            residual, weights = self._shared_fence(residual, weights)
+            return GatherRoute(weights, ids, None, None, residual)
         gate_up = self.shared_experts.e4m3_gate_up()
         if gate_up is None:
             return None
         down = self.shared_experts.down_proj
+        down_w = sp_o_proj.local_weight(down)
         shared_down = (
-            down.weight.view(down.weight.shape),
+            down_w.view(down_w.shape),
             down.weight_scale.view(down.weight_scale.shape),
         )
-        routed = self.experts.routed_experts
         weights, ids = moe_routing.route(routed, x, router_logits)
         return GatherRoute(weights, ids, gate_up, shared_down)
 
@@ -528,6 +571,12 @@ class MiniMaxM3MoE(nn.Module):
         routed experts then take the e4m3 ``rows`` as well (``hidden_states``
         None; `fused_moe_func`'s ``hidden_scale``)."""
         routed = self.experts.routed_experts
+        if route is not None and route.residual is not None:
+            # TPU_MINIMAX_M3_SP_LOCAL_SHARED: the routed experts alone.
+            q8, row_scale = rows
+            return routed.quant_method.apply_monolithic_rows(
+                routed, q8, row_scale, picks=(route.weights, route.ids)
+            )
         if route is not None:
             if rows[0].dtype == torch.int32:
                 act = self.shared_experts.words_activation(rows, route.shared_gate_up)
@@ -555,7 +604,8 @@ class MiniMaxM3MoE(nn.Module):
         # different order than the small-bucket trace, which refuses the
         # bucket hand-over (ShapeSpecializationError at startup). The views
         # are free.
-        shared_w = down.weight.view(down.weight.shape)
+        down_w = sp_o_proj.local_weight(down)
+        shared_w = down_w.view(down_w.shape)
         shared_scale = down.weight_scale.view(down.weight_scale.shape)
         return routed.quant_method.apply_monolithic_shared(
             routed,
