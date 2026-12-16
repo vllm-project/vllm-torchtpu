@@ -112,16 +112,17 @@ an unrelated model, still blocked, and checks that it returns `{}`.
 ## Adding a model directory
 
 Before opening a PR that checks in a **new** model directory or scaffold under
-`src/vllm_torchtpu/models/` or `tests/models/` (including under legacy
-`models/vllm/`):
+`src/vllm_torchtpu/models/` or `tests/models/` (new models belong in their own
+directory rather than legacy `models/vllm/`, and this rule also covers anything
+added there):
 
 - Open a GitHub issue, or track the work in a private tracking issue or bug. Do
   not post internal links, shortlinks, or bug IDs in the PR (R-7.12 in
   [coding_guidance.md](coding_guidance.md)); when using a private tracker, note
   in the PR description that a private tracking issue exists and covers the
   items below so a reviewer can verify it privately.
-- Include all three items in the tracking issue (and link a public issue in the
-  PR description):
+- Include all three items in the tracking issue or PR description (and link a
+  public issue in the PR description):
     - **Executable plan**: concrete implementation, testing, and rollout steps.
     - **Target date**: the planned date for executing the plan.
     - **DRI**: the directly responsible individual who owns the work.
