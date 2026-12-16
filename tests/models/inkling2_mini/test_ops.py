@@ -323,6 +323,22 @@ def test_pallas_attention_model_geometry(window: int | None) -> None:
     )  # fmt: skip
 
 
+@pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
+@pytest.mark.parametrize("decode_group", [None, 3])
+def test_pallas_attention_decode_groups(window: int | None, decode_group) -> None:
+    """Eleven ~5k-token decodes: several decode groups, the last one padded
+    with repeats of its last request."""
+    reqs = [Req(5000 + 61 * i, 1) for i in range(11)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
+            num_tokens=16, max_num_seqs=16, kv_dtype=jnp.float8_e4m3fn,
+        ),
+        attend=_PALLAS,
+        decode_group=decode_group,
+    )  # fmt: skip
+
+
 def test_segment_table() -> None:
     """Segments split requests at the chunk grid and at request starts."""
     qsl = jnp.asarray([0, 3, 3, 10, 11, 11], jnp.int32)
