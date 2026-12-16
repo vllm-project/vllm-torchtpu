@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import os
 import subprocess
 import sys
 import time
@@ -31,6 +32,7 @@ from .tpu_test_utils import (
     read_rank_records,
     should_retry_launch,
     torchrun_worker_env,
+    torchrun_worker_env_in_child,
 )
 
 
@@ -261,3 +263,38 @@ def test_torchrun_worker_main_runs_check_only_as_worker(monkeypatch, tmp_path, w
     monkeypatch.setattr(sys, "argv", argv)
     tpu_test_utils.torchrun_worker_main(print)
     assert calls == ([(tmp_path, print)] if worker else [])
+
+
+def test_torchrun_worker_env_in_child_prepares_only_in_the_child(monkeypatch, tmp_path):
+    """TorchTPU reuses the first launch values a process generated, so the
+    pytest process must not prepare this world size's environment itself."""
+    in_child = False
+
+    def fake_prepare(world_size=None):
+        assert in_child, "the pytest process prepared the environment"
+        os.environ["TORCH_TPU_TOPOLOGY"] = f"{world_size} devices"
+
+    def fake_isolated_process(target, *, timeout):
+        nonlocal in_child
+        in_child = True
+        try:
+            target()
+        finally:
+            in_child = False
+
+    monkeypatch.setattr(tpu_test_utils, "prepare_tpu_environment", fake_prepare)
+    monkeypatch.setattr(
+        tpu_test_utils, "run_in_isolated_process", fake_isolated_process
+    )
+    monkeypatch.delenv("TORCH_TPU_TOPOLOGY", raising=False)
+    monkeypatch.delenv("VLLM_USE_AOT_COMPILE", raising=False)
+    monkeypatch.setenv("TPU_TEST_UTILS_INHERITED", "kept")
+
+    env = torchrun_worker_env_in_child(2, tmp_path)
+
+    assert env["TORCH_TPU_TOPOLOGY"] == "2 devices"
+    assert env["VLLM_USE_AOT_COMPILE"] == "0"
+    assert env["TPU_TEST_UTILS_INHERITED"] == "kept"
+    assert "TORCH_TPU_TOPOLOGY" not in os.environ
+    # The child writes its changes only, not the whole environment.
+    assert all("kept" not in path.read_text() for path in tmp_path.iterdir())
