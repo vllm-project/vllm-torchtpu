@@ -40,3 +40,17 @@ INPUT_SLOTS_MIN_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = 
 INPUT_LAYOUT_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
     (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 32,
 }
+# Tiles of one expert a single FFN pass contracts, keyed like INPUT_SLOTS.
+# A pass pushes each weight block into the matrix unit and widens it from
+# four bits once for all of its rows, so at one 128-row tile per pass the
+# weight push and the widening bound the matmuls. Two tiles per pass keep the
+# per-tile transport (commits, scale mirror, input slots) unchanged.
+FFN_TILES: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
+    (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 2,
+}
+# The smallest per-shard slab at which FFN_TILES applies: the 4096-tokens-per-
+# shard bucket at EP8, top-6, 384 experts, the one it was measured at, whose
+# experts hold four tiles or more.
+FFN_TILES_MIN_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
+    (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 197120,
+}
