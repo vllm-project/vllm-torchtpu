@@ -27,6 +27,7 @@ class Reference(NamedTuple):
     support: np.ndarray  # bool, tokens that can be sampled
     probs: np.ndarray  # float64, probability of sampling each token
     log_probs: np.ndarray  # float64, log softmax(logits / T), T = 1 if greedy
+    ranks: np.ndarray  # int, count of logits >= this token's logit
 
 
 def reference(
@@ -52,6 +53,7 @@ def reference(
         support=keep,
         probs=np.where(keep, weights, 0.0) / weights[keep].sum(),
         log_probs=scaled - np.log(weights.sum()),
+        ranks=(z[None, :] >= z[:, None]).sum(axis=1),
     )
 
 

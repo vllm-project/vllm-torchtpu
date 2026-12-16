@@ -48,10 +48,11 @@ def _sample_fn(config: FlashNucleusConfig):
         top_p: jax.Array,
         seed0: jax.Array,
         seed1: jax.Array,
+        need_rank: jax.Array,
         u_cand: jax.Array,
         vocab_start: jax.Array,
         num_padding: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         params = SamplingParams(
             temperatures=temperatures,
             top_k=top_k,
@@ -59,11 +60,12 @@ def _sample_fn(config: FlashNucleusConfig):
             # torch has no uint32; the seeds arrive as int32 bit patterns.
             seed0=lax.bitcast_convert_type(seed0, jnp.uint32),
             seed1=lax.bitcast_convert_type(seed1, jnp.uint32),
+            need_rank=need_rank,
         )
         out = flash_nucleus_sample(
             x, weight, params, u_cand, vocab_start, num_padding, config=config
         )
-        return out.tokens, out.log_probs
+        return out.tokens, out.log_probs, out.ranks
 
     return sample
 
@@ -73,6 +75,7 @@ def _fake_outputs(x: torch.Tensor, *_: torch.Tensor) -> tuple[torch.Tensor, ...]
     return (
         torch.empty((rows,), device=x.device, dtype=torch.int32),
         torch.empty((rows,), device=x.device, dtype=torch.float32),
+        torch.empty((rows,), device=x.device, dtype=torch.int32),
     )
 
 
@@ -95,10 +98,11 @@ def flash_nucleus_op(
     top_p: torch.Tensor,
     seed0: torch.Tensor,
     seed1: torch.Tensor,
+    need_rank: torch.Tensor,
     u_cand: torch.Tensor,
     vocab_start: torch.Tensor,
     num_padding: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Calls the op built by ``build_op(config)``.
 
     Args:
@@ -110,12 +114,13 @@ def flash_nucleus_op(
       top_p: ``[rows]`` float32.
       seed0: ``[rows]`` int32 bit pattern of a 32-bit seed.
       seed1: ``[rows]`` int32 bit pattern of a 32-bit seed.
+      need_rank: ``[rows]`` bool.
       u_cand: ``[rows, num_candidates(config.k_lane)]`` float32 uniforms.
       vocab_start: ``[1]`` int32 token id of the weight's first row.
       num_padding: ``[1]`` int32 padding rows at the end of the weight.
 
     Returns:
-      ``(tokens int32, log_probs float32)``, each ``[rows]``.
+      ``(tokens int32, log_probs float32, ranks int32)``, each ``[rows]``.
     """
     return _ops[config](
         x,
@@ -125,6 +130,7 @@ def flash_nucleus_op(
         top_p,
         seed0,
         seed1,
+        need_rank,
         u_cand,
         vocab_start,
         num_padding,

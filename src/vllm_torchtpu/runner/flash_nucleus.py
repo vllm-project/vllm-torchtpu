@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 import torch
+from vllm.v1.outputs import LogprobsTensors
 
 from vllm_torchtpu.layers.adapter.sample import flash_nucleus as flash_nucleus_ops
 from vllm_torchtpu.layers.adapter.sample.flash_nucleus import (
@@ -98,6 +99,7 @@ def _run(
     temperatures: torch.Tensor,
     top_k: torch.Tensor,
     top_p: torch.Tensor,
+    need_rank: torch.Tensor,
 ) -> FlashNucleusSample:
     """Uploads one chunk's ``[rows]`` CPU sampling tensors, draws its
     uniforms, and runs the compiled sampler."""
@@ -114,6 +116,7 @@ def _run(
         stage_h2d_upload(runner, top_k),
         stage_h2d_upload(runner, top_p),
         u,
+        stage_h2d_upload(runner, need_rank),
     )
 
 
@@ -137,6 +140,7 @@ def precompile(runner: Any) -> None:
                 temperatures=torch.zeros(rows, dtype=torch.float32),
                 top_k=torch.zeros(rows, dtype=torch.int32),
                 top_p=torch.ones(rows, dtype=torch.float32),
+                need_rank=torch.zeros(rows, dtype=torch.bool),
             )
             synchronize_tensors(out.token_ids)
             logger.info("FlashNucleus sampling compiled for %d requests", rows)
@@ -148,14 +152,16 @@ def sample_chunk(
     start: int,
     end: int,
     generator: torch.Generator | None,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, LogprobsTensors | None]:
     """Samples requests ``[start, end)`` from their ``[rows, hidden]`` states.
 
     Rows past ``end - start`` are bucket padding. They sample greedily, which
     the kernel always certifies, so padding never triggers its exact fallback.
 
     Returns:
-      ``[rows, 1]`` int64 token ids.
+      ``[rows, 1]`` int64 token ids and, in a step that reports logprobs, the
+      sampled tokens' ``LogprobsTensors``. Their ranks are exact for the
+      requests that asked for logprobs.
     """
     rows = hidden_states.shape[0]
     active = end - start
@@ -169,6 +175,14 @@ def sample_chunk(
     top_k[top_k >= runner.vocab_size] = 0
     top_p = torch.ones(rows, dtype=torch.float32)
     top_p[:active] = input_batch.top_p_cpu_tensor[start:end]
+    need_rank = torch.zeros(rows, dtype=torch.bool)
+    if input_batch.num_logprobs:
+        need_rank[:active] = torch.tensor(
+            [
+                req_id in input_batch.num_logprobs
+                for req_id in input_batch.req_ids[start:end]
+            ]
+        )
     out = _run(
         runner,
         hidden_states,
@@ -176,5 +190,8 @@ def sample_chunk(
         temperatures=temperatures,
         top_k=top_k,
         top_p=top_p,
+        need_rank=need_rank,
     )
-    return out.token_ids
+    if input_batch.max_num_logprobs is None:
+        return out.token_ids, None
+    return out.token_ids, out.logprobs

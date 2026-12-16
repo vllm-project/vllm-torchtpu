@@ -343,10 +343,15 @@ def test_sample_is_exact_against_logits_processor(monkeypatch, kwargs):
         top_k,
         top_p,
         u,
+        torch.ones(ROWS, dtype=torch.bool),
     )
 
     assert out.token_ids.shape == (ROWS, 1) and out.token_ids.dtype == torch.int64
-    assert out.log_probs.shape == (ROWS,) and out.log_probs.dtype == torch.float32
+    assert out.logprobs.logprob_token_ids.dtype == torch.int32
+    assert torch.equal(out.logprobs.logprob_token_ids, out.token_ids.to(torch.int32))
+    assert out.logprobs.logprobs.shape == (ROWS, 1)
+    assert out.logprobs.logprobs.dtype == torch.float32
+    assert out.logprobs.selected_token_ranks.dtype == torch.int32
     logits = owner.logits_processor(owner.lm_head, hidden_states).float()
     assert logits[0, 700] == logits[0, 1500] == logits[0].max()
     assert_exact_sample(
@@ -355,7 +360,8 @@ def test_sample_is_exact_against_logits_processor(monkeypatch, kwargs):
         top_k,
         top_p,
         out.token_ids[:, 0],
-        out.log_probs,
+        out.logprobs.logprobs[:, 0],
+        out.logprobs.selected_token_ranks,
     )
 
 
@@ -368,11 +374,12 @@ def test_sample_feeds_the_op_from_the_head_and_the_uniforms(monkeypatch):
 
     def op(*tensors):
         received.update(zip(inspect.signature(sample_fn).parameters, tensors))
-        return (torch.zeros(ROWS, dtype=torch.int32),) * 2
+        return (torch.zeros(ROWS, dtype=torch.int32),) * 3
 
     sample_fn = flash_nucleus_op._sample_fn(head.config)
     monkeypatch.setitem(flash_nucleus_op._ops, head.config, op)
     u = torch.rand((ROWS, 516), generator=torch.Generator().manual_seed(4))
+    need_rank = torch.arange(ROWS) % 2 == 0
 
     flash_nucleus.sample(
         owner,
@@ -382,6 +389,7 @@ def test_sample_feeds_the_op_from_the_head_and_the_uniforms(monkeypatch):
         torch.zeros(ROWS, dtype=torch.int32),
         torch.ones(ROWS),
         u,
+        need_rank,
     )
 
     assert torch.equal(received["u_cand"], u[:, :512])
@@ -391,6 +399,7 @@ def test_sample_feeds_the_op_from_the_head_and_the_uniforms(monkeypatch):
     assert torch.equal(
         received["seed1"], flash_nucleus._seed_word(u[:, 514], u[:, 515])
     )
+    assert received["need_rank"] is need_rank
     assert received["weight"] is owner.lm_head.weight
     assert received["vocab_start"].tolist() == [4096]
     assert received["num_padding"].tolist() == [48]
@@ -409,19 +418,19 @@ def test_op_passes_its_operands_to_the_kernel(monkeypatch):
 
     def kernel(x, weight, params, u_cand, vocab_start, num_padding, **kwargs):
         calls.append(((x, weight, u_cand, vocab_start, num_padding), params, kwargs))
-        return Sample(tokens=1, log_probs=2, certified=3)
+        return Sample(tokens=1, log_probs=2, ranks=3, certified=4)
 
     monkeypatch.setattr(flash_nucleus_op, "flash_nucleus_sample", kernel)
 
     out = flash_nucleus_op._sample_fn(config)(**operands)
 
-    assert out == (1, 2)
+    assert out == (1, 2, 3)
     ((positional, params, kwargs),) = calls
     for name, got in zip(
         ("x", "weight", "u_cand", "vocab_start", "num_padding"), positional
     ):
         assert got is operands[name], name
-    for name in ("temperatures", "top_k", "top_p"):
+    for name in ("temperatures", "top_k", "top_p", "need_rank"):
         assert getattr(params, name) is operands[name], name
     for name in ("seed0", "seed1"):
         seed = getattr(params, name)
@@ -445,4 +454,5 @@ def test_sample_rejects_hidden_states_of_another_dtype(monkeypatch):
             torch.zeros(1, dtype=torch.int32),
             torch.ones(1),
             torch.zeros((1, flash_nucleus.rng_width(head))),
+            torch.zeros(1, dtype=torch.bool),
         )

@@ -34,6 +34,7 @@ from tests.kernels.flash_nucleus_reference import (
     LANE_WIDTH,
     Reference,
     certificate_mass,
+    dropped_bound,
     reference,
 )
 from vllm_torchtpu.kernels.flash_nucleus import (
@@ -167,7 +168,7 @@ def kernel(config: FlashNucleusConfig):
 
 
 def sampling_params(
-    rng: np.random.Generator, batch: int, temperature, top_k, top_p
+    rng: np.random.Generator, batch: int, temperature, top_k, top_p, need_rank
 ) -> SamplingParams:
     def per_row(value, dtype) -> np.ndarray:
         return np.broadcast_to(np.asarray(value, dtype=dtype), (batch,))
@@ -178,6 +179,7 @@ def sampling_params(
         top_p=per_row(top_p, np.float32),
         seed0=rng.integers(0, 2**32, batch, dtype=np.uint32),
         seed1=rng.integers(0, 2**32, batch, dtype=np.uint32),
+        need_rank=per_row(need_rank, np.bool_),
     )
 
 
@@ -229,11 +231,13 @@ def enumerating_uniforms(seed: int, batch: int, config: FlashNucleusConfig):
     return u_cand
 
 
-def draw(case: Case, *, seed=0, enumerate_candidates=False, **kwargs):
+def draw(case: Case, *, seed=0, need_rank=True, enumerate_candidates=False, **kwargs):
     """Samples ``case.draws`` rows that all hold the case's logits."""
     x, weight = exact_head(case.logits[None, :], np.zeros(case.draws, dtype=np.int64))
     rng = np.random.default_rng(seed)
-    params = sampling_params(rng, case.draws, case.temperature, case.top_k, case.top_p)
+    params = sampling_params(
+        rng, case.draws, case.temperature, case.top_k, case.top_p, need_rank
+    )
     if enumerate_candidates:
         kwargs["u_cand"] = enumerating_uniforms(seed, case.draws, case.config)
     return run_kernel(
@@ -247,11 +251,12 @@ def draw(case: Case, *, seed=0, enumerate_candidates=False, **kwargs):
     )
 
 
-def assert_log_probs(sample: Sample, ref: Reference, tokens: np.ndarray):
+def assert_log_probs_and_ranks(sample: Sample, ref: Reference, tokens: np.ndarray):
     np.testing.assert_allclose(
         sample.log_probs, ref.log_probs[tokens], rtol=2e-6, atol=2e-5
     )
     assert (sample.log_probs <= 0.0).all()
+    np.testing.assert_array_equal(sample.ranks, ref.ranks[tokens])
 
 
 def assert_sampled_set(tokens: np.ndarray, ref: Reference):
@@ -273,14 +278,14 @@ def assert_distribution(tokens: np.ndarray, ref: Reference):
 
 
 @pytest.mark.parametrize("name", CASES)
-def test_sampled_set_and_log_probs_equal_reference(name):
+def test_sampled_set_log_probs_and_ranks_equal_reference(name):
     case = CASES[name]
     ref = case.reference()
 
     sample = draw(case, enumerate_candidates=True)
 
     assert_sampled_set(sample.tokens, ref)
-    assert_log_probs(sample, ref, sample.tokens)
+    assert_log_probs_and_ranks(sample, ref, sample.tokens)
     np.testing.assert_array_equal(sample.certified, case.certified)
 
 
@@ -352,14 +357,14 @@ def test_shard_with_at_most_k_lane_tokens_per_lane_drops_nothing(shard_vocab):
     weight = np.full((shard_vocab, 1), PADDING_LOGIT, dtype=np.float32)
     weight[:num_tokens, 0] = logits
     x = np.ones((DRAWS, 1), dtype=np.float32)
-    params = sampling_params(np.random.default_rng(0), DRAWS, 0.7, 20, 0.9)
+    params = sampling_params(np.random.default_rng(0), DRAWS, 0.7, 20, 0.9, True)
     ref = reference(logits, np.float32(0.7), 20, 0.9)
 
     sample = run_kernel(x, weight, params, FP32, num_tokens=num_tokens)
 
     assert sample.certified.all()
     assert_sampled_set(sample.tokens, ref)
-    assert_log_probs(sample, ref, sample.tokens)
+    assert_log_probs_and_ranks(sample, ref, sample.tokens)
 
 
 def test_fallback_top_k_treats_negative_zero_as_tied_with_zero():
@@ -371,12 +376,29 @@ def test_fallback_top_k_treats_negative_zero_as_tied_with_zero():
     is_negative_zero = (logits == 0.0) & np.signbit(logits)
     assert ONE_LANE[is_negative_zero[ONE_LANE]].tolist() == [259, 515]
     assert (logits[ONE_LANE[1:]] == 0.0).all()
-    params = sampling_params(np.random.default_rng(0), DRAWS, 1.0, 2, 1.0)
+    params = sampling_params(np.random.default_rng(0), DRAWS, 1.0, 2, 1.0, True)
 
     sample = run_kernel(x, weight, params, config, num_tokens=NUM_TOKENS)
 
     assert not sample.certified.any()
     assert set(sample.tokens.tolist()) == set(ONE_LANE.tolist())
+
+
+def test_rank_only_fallback_keeps_token_and_log_prob():
+    """A greedy token tied with the dropped bound needs the fallback for its
+    rank; the fallback must not resample it."""
+    case = CASES["greedy_lane_overflow_ties"]
+    ref = case.reference()
+
+    without_rank = draw(case, need_rank=False)
+    with_rank = draw(case, need_rank=True)
+
+    bound = dropped_bound(case.logits, FP32.k_lane)
+    assert (case.logits[with_rank.tokens] <= bound).all()
+    assert with_rank.certified.all()
+    np.testing.assert_array_equal(with_rank.tokens, without_rank.tokens)
+    np.testing.assert_array_equal(with_rank.log_probs, without_rank.log_probs)
+    assert_log_probs_and_ranks(with_rank, ref, with_rank.tokens)
 
 
 NUM_FUZZ_ROWS = 256
@@ -450,7 +472,7 @@ def expected_certified(logits, temperature, top_k, top_p, config) -> bool | None
 @pytest.mark.parametrize("name", HEADS)
 def test_every_route_matches_reference_on_mixed_batches(name):
     """One draw per row over random heads and parameters: the token is in the
-    reference support, the log-prob is exact, padding is never
+    reference support, log-prob and requested rank are exact, padding is never
     sampled, and a row is certified exactly when the tokens above the dropped
     bound suffice."""
     config, make_head = HEADS[name]
@@ -462,6 +484,7 @@ def test_every_route_matches_reference_on_mixed_batches(name):
         rng.choice([0.0, GREEDY_TEMPERATURE, 2e-5, 0.01, 0.7, 1.3], NUM_FUZZ_ROWS),
         rng.choice([-1, 0, 1, 5, 50, 600, NUM_TOKENS, VOCAB, 5000], NUM_FUZZ_ROWS),
         rng.choice([1.0, 0.99, 0.9, 0.5], NUM_FUZZ_ROWS),
+        rng.random(NUM_FUZZ_ROWS) < 0.5,
     )
     logits = np.asarray(common.project_logits(x, weight, config))[:, :NUM_TOKENS]
 
@@ -482,6 +505,8 @@ def test_every_route_matches_reference_on_mixed_batches(name):
             sample.log_probs[row], ref.log_probs[token], rtol=2e-6, atol=2e-5
         )
         assert sample.log_probs[row] <= 0.0
+        if params.need_rank[row]:
+            assert sample.ranks[row] == ref.ranks[token], row
         expected = expected_certified(logits[row], temperature, top_k, top_p, config)
         if expected is not None:
             assert sample.certified[row] == expected, row
@@ -514,7 +539,7 @@ def test_fallback_rows_scattered_in_batch_leave_other_rows_untouched():
         top_k = np.where(overflow, 5, 2)
         x, weight = exact_head(logits, rows)
         params = sampling_params(
-            np.random.default_rng(0), NUM_FUZZ_ROWS, 1.0, top_k, 1.0
+            np.random.default_rng(0), NUM_FUZZ_ROWS, 1.0, top_k, 1.0, True
         )
         sample = run_kernel(x, weight, params, FP32, num_tokens=NUM_TOKENS, u_cand=u)
         return logits, top_k, sample
@@ -529,10 +554,11 @@ def test_fallback_rows_scattered_in_batch_leave_other_rows_untouched():
         ref = reference(logits[row], 1.0, top_k[row], 1.0)
         token = mixed.tokens[row]
         assert ref.support[token], row
+        assert mixed.ranks[row] == ref.ranks[token], row
         np.testing.assert_allclose(
             mixed.log_probs[row], ref.log_probs[token], rtol=2e-6, atol=2e-5
         )
-    for field in ("tokens", "log_probs"):
+    for field in ("tokens", "log_probs", "ranks"):
         np.testing.assert_array_equal(
             getattr(mixed, field)[~needs_fallback],
             getattr(all_certified, field)[~needs_fallback],
@@ -558,7 +584,7 @@ def test_fallback_handles_batches_that_do_not_fill_its_chunks(batch):
         ]
     )
     x, weight = exact_head(logits, rows)
-    params = sampling_params(np.random.default_rng(0), batch, 1.0, 5, 1.0)
+    params = sampling_params(np.random.default_rng(0), batch, 1.0, 5, 1.0, True)
     # Only the single pass reads u_cand: these make its placeholder the largest
     # candidate of every row in one run and the second largest in the other.
     u_cand = np.zeros((2, batch, num_candidates(FP32.k_lane)), dtype=np.float32)
@@ -575,6 +601,7 @@ def test_fallback_handles_batches_that_do_not_fill_its_chunks(batch):
         ref = reference(logits[row], 1.0, 5, 1.0)
         token = sample.tokens[row]
         assert ref.support[token], row
+        assert sample.ranks[row] == ref.ranks[token], row
         np.testing.assert_allclose(
             sample.log_probs[row], ref.log_probs[token], rtol=2e-6, atol=2e-5
         )
@@ -587,7 +614,9 @@ def test_weight_transposed_gives_identical_samples():
     x, weight = make_head(np.random.default_rng(0))
     top_k = np.resize([0, 5, 0, 0], NUM_FUZZ_ROWS)
     top_p = np.resize([1.0, 1.0, 0.9], NUM_FUZZ_ROWS)
-    params = sampling_params(np.random.default_rng(1), NUM_FUZZ_ROWS, 0.7, top_k, top_p)
+    params = sampling_params(
+        np.random.default_rng(1), NUM_FUZZ_ROWS, 0.7, top_k, top_p, True
+    )
     transposed = dataclasses.replace(config, weight_transposed=True)
 
     expected = run_kernel(x, weight, params, config, num_tokens=NUM_TOKENS)

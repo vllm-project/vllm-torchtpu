@@ -76,6 +76,7 @@ class SamplingParams(NamedTuple):
     top_p: jax.Array  # float32; >= 1 disables top-p
     seed0: jax.Array  # uint32
     seed1: jax.Array  # uint32
+    need_rank: jax.Array  # bool; the row's rank must be exact
 
 
 class ShardMonoid(NamedTuple):
@@ -102,6 +103,9 @@ class Sample(NamedTuple):
 
     tokens: jax.Array  # int32
     log_probs: jax.Array  # float32, log softmax(logits / T)[token]
+    # int32, count of logits >= the token's logit. Exact where ``need_rank``
+    # is set; elsewhere it may miss dropped logits and is a lower bound.
+    ranks: jax.Array
     certified: jax.Array  # bool
 
 

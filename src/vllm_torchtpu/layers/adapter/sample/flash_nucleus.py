@@ -32,6 +32,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
 )
+from vllm.v1.outputs import LogprobsTensors
 
 from vllm_torchtpu.kernels.flash_nucleus import FlashNucleusConfig, num_candidates
 from vllm_torchtpu.kernels.flash_nucleus.pallas_kernel import is_pallas_supported
@@ -81,9 +82,9 @@ class FlashNucleusHead:
 
 class FlashNucleusSample(NamedTuple):
     token_ids: torch.Tensor  # [rows, 1] int64
-    # [rows] float32, of the sampled token under softmax(logits / T), with
-    # T = 1 for greedy rows.
-    log_probs: torch.Tensor
+    # Of the sampled token alone, under softmax(logits / T) with T = 1 for
+    # greedy rows. Ranks are exact only for rows that set need_rank.
+    logprobs: LogprobsTensors
 
 
 def resolve_head(
@@ -196,6 +197,7 @@ def sample(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     u: torch.Tensor,
+    need_rank: torch.Tensor,
 ) -> FlashNucleusSample:
     """Samples one token per row of ``hidden_states`` from ``owner.lm_head``.
 
@@ -207,6 +209,7 @@ def sample(
       top_k: ``[rows]`` int32; ``<= 0`` or ``>= vocab`` disables top-k.
       top_p: ``[rows]`` float32; ``>= 1`` disables top-p.
       u: ``[rows, rng_width(head)]`` float32 uniforms in ``[0, 1)``.
+      need_rank: ``[rows]`` bool; rows whose rank must be exact.
     """
     assert hidden_states.dtype == head.hidden_dtype, (
         f"lm_head was admitted for {head.hidden_dtype} hidden states, got "
@@ -216,7 +219,7 @@ def sample(
     vocab_start = cast(torch.Tensor, lm_head.org_vocab_start_index)
     num_padding = cast(torch.Tensor, lm_head.num_org_vocab_padding)
     seeds = u[:, head.num_candidates :]
-    tokens, log_probs = flash_nucleus_op.flash_nucleus_op(
+    tokens, log_probs, ranks = flash_nucleus_op.flash_nucleus_op(
         head.config,
         x=hidden_states,
         weight=cast(torch.Tensor, lm_head.weight),
@@ -225,10 +228,16 @@ def sample(
         top_p=top_p,
         seed0=_seed_word(seeds[:, 0], seeds[:, 1]),
         seed1=_seed_word(seeds[:, 2], seeds[:, 3]),
+        need_rank=need_rank,
         u_cand=u[:, : head.num_candidates],
         vocab_start=vocab_start.to(torch.int32).reshape(1),
         num_padding=num_padding.to(torch.int32).reshape(1),
     )
     return FlashNucleusSample(
-        token_ids=tokens.to(torch.int64).unsqueeze(1), log_probs=log_probs
+        token_ids=tokens.to(torch.int64).unsqueeze(1),
+        logprobs=LogprobsTensors(
+            logprob_token_ids=tokens.unsqueeze(1),
+            logprobs=log_probs.unsqueeze(1),
+            selected_token_ranks=ranks,
+        ),
     )

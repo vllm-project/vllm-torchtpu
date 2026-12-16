@@ -99,8 +99,8 @@ def flash_nucleus_sample(
     vocab_size = num_rows - num_padding.astype(jnp.int32).reshape(())
     monoid = _shard_monoid(x, weight, inv_temp, vocab_start, num_padding, config)
     fast = sample_certified(monoid, params, inv_temp, u_cand, vocab_size)
-    needs_fallback = ~fast.certified
-    tokens, log_probs = lax.cond(
+    needs_fallback = ~fast.certified | (params.need_rank & ~fast.rank_exact)
+    tokens, log_probs, ranks = lax.cond(
         jnp.any(needs_fallback),
         lambda: exact_fallback(
             x,
@@ -114,6 +114,8 @@ def flash_nucleus_sample(
             vocab_size,
             config=config,
         ),
-        lambda: (fast.tokens, fast.log_probs),
+        lambda: (fast.tokens, fast.log_probs, fast.ranks),
     )
-    return Sample(tokens=tokens, log_probs=log_probs, certified=fast.certified)
+    return Sample(
+        tokens=tokens, log_probs=log_probs, ranks=ranks, certified=fast.certified
+    )

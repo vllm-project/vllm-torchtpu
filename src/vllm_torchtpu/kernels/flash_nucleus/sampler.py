@@ -39,7 +39,9 @@ class CertifiedSample(NamedTuple):
 
     tokens: jax.Array  # [batch] int32
     log_probs: jax.Array  # [batch] float32
+    ranks: jax.Array  # [batch] int32
     certified: jax.Array  # [batch] bool, the token is an exact sample
+    rank_exact: jax.Array  # [batch] bool, the rank is exact
 
 
 def sample_certified(
@@ -130,8 +132,13 @@ def sample_certified(
     token_logits = jnp.where(is_greedy, monoid.max_logit, token_logits)
 
     log_probs = (token_logits - monoid.max_logit) * inv_temp - jnp.log(monoid.sum_exp)
+    # Every token at or above token_logits is in C when token_logits > theta.
+    ranks = jnp.sum(in_c & (logits >= token_logits[:, None]), axis=-1)
+    rank_exact = nothing_dropped | (token_logits > theta)
     return CertifiedSample(
         tokens=tokens.astype(jnp.int32),
         log_probs=log_probs,
+        ranks=ranks.astype(jnp.int32),
         certified=certified,
+        rank_exact=rank_exact,
     )

@@ -906,6 +906,68 @@ def test_select_flash_nucleus_chunk_mode(params, mode):
     assert selected is mode
 
 
+_UNIT_TEMP = SamplingParams(temperature=1.0, top_k=64, top_p=0.9)
+_GRAMMAR = SamplingParams(
+    temperature=1.0, structured_outputs=StructuredOutputsParams(regex="[ab]+")
+)
+
+
+@pytest.mark.parametrize(
+    ("params", "max_num_logprobs", "eligible"),
+    [
+        # Without logprobs, the steps the "all" sampler takes.
+        ([_UNIT_TEMP, _PURE_TEMP], None, True),
+        ([_GREEDY], None, False),
+        ([_GRAMMAR], None, False),
+        # The sampled token's logprob: greedy or temperature 1 only.
+        ([_UNIT_TEMP], 0, True),
+        ([_GREEDY], 0, True),
+        ([_GREEDY, _UNIT_TEMP, SamplingParams(temperature=1.0, top_p=0.9)], 0, True),
+        ([_GREEDY, _UNIT_TEMP, SamplingParams(temperature=1.0)], 0, False),
+        ([_UNIT_TEMP, _PURE_TEMP], 0, False),
+        ([SamplingParams(temperature=1.0 + 1e-6)], 0, False),
+        ([_UNIT_TEMP, _GRAMMAR], 0, False),
+        ([SamplingParams(temperature=1.0, top_k=_MAX_TOP_K)], 0, True),
+        ([_UNIT_TEMP, SamplingParams(temperature=1.0, top_k=_MAX_TOP_K + 1)], 0, False),
+        ([SamplingParams(temperature=0.0, top_k=_MAX_TOP_K + 1)], 0, True),
+        # More than the sampled token needs the full logits.
+        ([_UNIT_TEMP], 1, False),
+    ],
+)
+def test_flash_nucleus_step_eligible(params, max_num_logprobs, eligible):
+    input_batch, requests = _make_batch(*params, max_num_logprobs=max_num_logprobs)
+
+    assert (
+        distributed_sampling.flash_nucleus_step_eligible(
+            input_batch, requests, 100000, _MAX_TOP_K
+        )
+        is eligible
+    )
+    if eligible and max_num_logprobs == 0:
+        # No chunk of a logprobs step may fall back: the host could not
+        # concatenate its wider LogprobsTensors with the sampler's.
+        for start in range(len(params)):
+            for end in range(start + 1, len(params) + 1):
+                assert distributed_sampling.select_flash_nucleus_chunk_mode(
+                    input_batch, start, end, 100000, _MAX_TOP_K
+                )
+
+
+@pytest.mark.parametrize("max_num_logprobs", [None, 0])
+def test_flash_nucleus_step_with_logprob_token_ids_keeps_full_logits(
+    max_num_logprobs,
+):
+    input_batch, requests = _make_batch(
+        _UNIT_TEMP,
+        max_num_logprobs=max_num_logprobs,
+        logprob_token_ids={"r0": [1, 2]},
+    )
+
+    assert not distributed_sampling.flash_nucleus_step_eligible(
+        input_batch, requests, 100000, _MAX_TOP_K
+    )
+
+
 def test_select_flash_nucleus_chunk_mode_reads_only_its_slice():
     input_batch, _ = _make_batch(
         SamplingParams(temperature=1.0, top_k=_MAX_TOP_K + 1),
@@ -941,7 +1003,19 @@ def test_runner_selects_chunk_modes_for_its_sampler():
     assert runner._select_distributed_chunk_mode(0, 1) is FlashNucleusMode.CANDIDATES
     assert runner._select_distributed_chunk_mode(0, 2) is None
 
+    runner._distributed_sampling_owner = object()
+    runner._min_tokens = SimpleNamespace(any_in=lambda _idx: False)
+    runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
+    runner._thinking_budget = None
+    runner.input_batch, runner.requests = _make_batch(
+        SamplingParams(temperature=1.0, top_k=80), max_num_logprobs=0
+    )
+    assert runner._distributed_sampling_step_eligible()
+    runner.input_batch.top_k_cpu_tensor[0] = 81
+    assert not runner._distributed_sampling_step_eligible()
+
     runner._flash_nucleus_head = None
+    assert not runner._distributed_sampling_step_eligible()
     assert runner._select_distributed_chunk_mode(0, 2) is Mode.TOPK_TOPP
 
 
@@ -949,6 +1023,7 @@ def test_runner_distributed_sampling_step_gating():
     """Step gating checks owner plus active logits-level features."""
     runner = object.__new__(TPUModelRunner)
     runner._distributed_sampling_owner = object()
+    runner._flash_nucleus_head = None
     runner.vocab_size = 100000
     runner._min_tokens = SimpleNamespace(any_in=lambda _idx: False)
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
@@ -1031,9 +1106,10 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner.select_mixed_distributed_tokens = lambda tk, topk_t, pure_t: torch.where(
         tk > 0, topk_t, pure_t
     )
-    out = runner._sample_distributed(
+    out, logprobs = runner._sample_distributed(
         torch.zeros((4, 8), dtype=torch.bfloat16), mode, 0, 2, None
     )
+    assert logprobs is None
     if mode is Mode.MIXED:
         assert set(seen) == {Mode.TOPK_TOPP, Mode.PURE_TEMP}
         assert out[:2, 0].tolist() == [11, 22]
@@ -1184,7 +1260,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         ),
         _sample_distributed=lambda h, mode, s, e, _g: (
             dist_sample_calls.append((mode, s, e))
-            or torch.full((h.shape[0], 1), 7, dtype=torch.int64)
+            or (torch.full((h.shape[0], 1), 7, dtype=torch.int64), None)
         ),
         _sample_chunk_logits=lambda logits, cur_start_idx, cur_end_idx, **_kw: (
             full_sample_calls.append((cur_start_idx, cur_end_idx))

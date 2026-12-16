@@ -94,11 +94,11 @@ def _sample_chunk(
     num_padding: jax.Array,
     vocab_size: jax.Array,
     config: FlashNucleusConfig,
-) -> tuple[jax.Array, jax.Array]:
-    """Exact ``(tokens, log_probs)`` for one chunk of rows.
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Exact ``(tokens, log_probs, ranks)`` for one chunk of rows.
 
-    Rows the single pass certified keep their token and log-prob; resampling
-    them would bias the draw.
+    Rows the single pass certified keep their token and log-prob and only get
+    their rank computed; resampling them would bias the draw.
     """
     logits = project_logits(rows.x, weight, config)
     columns = jnp.arange(logits.shape[1], dtype=jnp.int32)
@@ -152,13 +152,19 @@ def _sample_chunk(
     chosen_logit = jnp.take_along_axis(logits, choice[:, None], axis=-1)[:, 0]
 
     fast = rows.fast
+    fast_logit = jnp.max(
+        jnp.where(token_ids[None, :] == fast.tokens[:, None], logits, -jnp.inf),
+        axis=-1,
+    )
+    token_logit = jnp.where(fast.certified, fast_logit, chosen_logit)
     tokens = jnp.where(fast.certified, fast.tokens, token_ids[choice])
     log_probs = jnp.where(
         fast.certified,
         fast.log_probs,
         (chosen_logit - max_logit[:, 0]) * rows.inv_temp - log_total,
     )
-    return tokens.astype(jnp.int32), log_probs
+    ranks = jnp.sum(is_token & (logits >= token_logit[:, None]), axis=-1)
+    return tokens.astype(jnp.int32), log_probs, ranks.astype(jnp.int32)
 
 
 def exact_fallback(
@@ -173,7 +179,7 @@ def exact_fallback(
     vocab_size: jax.Array,
     *,
     config: FlashNucleusConfig,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Recomputes the rows flagged in ``needs_fallback`` from full logits.
 
     The flagged rows are moved to the front and processed
@@ -181,7 +187,7 @@ def exact_fallback(
     flagged rows rather than with where they sit in the batch.
 
     Returns:
-      ``(tokens, log_probs)``, each ``[batch]``.
+      ``(tokens, log_probs, ranks)``, each ``[batch]``.
     """
     batch = x.shape[0]
     chunk_rows = min(batch, FALLBACK_CHUNK_ROWS)
@@ -210,13 +216,13 @@ def exact_fallback(
             lambda: _sample_chunk(
                 chunk, weight, vocab_start, num_padding, vocab_size, config
             ),
-            lambda: (chunk.fast.tokens, chunk.fast.log_probs),
+            lambda: (chunk.fast.tokens, chunk.fast.log_probs, chunk.fast.ranks),
         )
         return None, result
 
     _, results = lax.scan(run_chunk, None, (jnp.arange(num_chunks), chunks))
     restore = jnp.argsort(order)
-    tokens, log_probs = (
+    tokens, log_probs, ranks = (
         leaf.reshape(num_chunks * chunk_rows)[:batch][restore] for leaf in results
     )
-    return tokens, log_probs
+    return tokens, log_probs, ranks

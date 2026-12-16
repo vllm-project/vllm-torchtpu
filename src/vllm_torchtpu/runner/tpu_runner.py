@@ -5971,7 +5971,7 @@ class TPUModelRunner(GPUModelRunner):
         min_toks: min_tokens_mask.MinTokensState,
         rep_pen: bool = False,
         processors: Sequence[chunk_processors.PlainChunkProcessor] = (),
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | LogprobsTensors | None]:
         """Mask and sample a plain chunk ``[cur_start_idx, cur_end_idx)``.
 
         ``is_spec_step`` marks a draft-less chunk inside a speculative step,
@@ -5987,7 +5987,8 @@ class TPUModelRunner(GPUModelRunner):
         Returns ``(selected_token_ids, logprob_logits)``. Logprobs come from the
         logits before the min_tokens mask and the repetition penalty, as vLLM's
         default raw_logprobs mode precedes its logits processors (the TPU runner
-        has no logprobs_mode).
+        has no logprobs_mode). A ``distributed_mode`` chunk has no logits: it
+        returns the sampler's own ``LogprobsTensors``, if it has any.
         """
         if distributed_mode is not None:
             assert (
@@ -5999,14 +6000,13 @@ class TPUModelRunner(GPUModelRunner):
                 and not processors
             )
             with self._stage_timing.stage("sample"):
-                selected = self._sample_distributed(
+                return self._sample_distributed(
                     logits,
                     distributed_mode,
                     cur_start_idx,
                     cur_end_idx,
                     sampling_generator,
                 )
-            return selected, logits
         if grammar_output is not None:
             if is_spec_step:
                 _, logits = self.structured_decoding_manager.mask_spec_logits(
@@ -6303,14 +6303,22 @@ class TPUModelRunner(GPUModelRunner):
         )
         dist_modes = state.distributed_sampling_modes or [None] * len(state.logits_list)
         has_distributed_sampling = any(mode is not None for mode in dist_modes)
+        # Only FlashNucleus has logprobs, and only the sampled token's.
         assert not has_distributed_sampling or (
             grammar_output is None
-            and not needs_logprobs
+            and (
+                not needs_logprobs
+                or (
+                    self._flash_nucleus_head is not None
+                    and max_num_logprobs == 0
+                    and logprob_plan.width == 0
+                )
+            )
             and not min_toks
             and not rep_pen
         ), (
-            "distributed_sampling chosen with grammar, logprobs, a request below "
-            "min_tokens, or repetition_penalty"
+            "distributed_sampling chosen with grammar, logprobs it cannot serve, a "
+            "request below min_tokens, or repetition_penalty"
         )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
@@ -6511,7 +6519,7 @@ class TPUModelRunner(GPUModelRunner):
                     if needs_logprobs:
                         logprobs_chunks.append(
                             LogprobsChunk(
-                                tensors=token_id_logprobs.gather_chunk_logprobs(
+                                tensors=token_id_logprobs.chunk_logprobs(
                                     self,
                                     logprob_logits,
                                     selected,
@@ -6565,7 +6573,7 @@ class TPUModelRunner(GPUModelRunner):
                 if needs_logprobs:
                     logprobs_chunks.append(
                         LogprobsChunk(
-                            tensors=token_id_logprobs.gather_chunk_logprobs(
+                            tensors=token_id_logprobs.chunk_logprobs(
                                 self,
                                 logprob_logits,
                                 selected_token_ids,
@@ -10804,9 +10812,19 @@ class TPUModelRunner(GPUModelRunner):
         return self.model.compute_logits(hidden_states)
 
     def _distributed_sampling_step_eligible(self) -> bool:
+        head = self._flash_nucleus_head
         return (
             self._distributed_sampling_owner is not None
-            and distributed_sampling.step_eligible(self.input_batch, self.requests)
+            and (
+                distributed_sampling.step_eligible(self.input_batch, self.requests)
+                if head is None
+                else distributed_sampling.flash_nucleus_step_eligible(
+                    self.input_batch,
+                    self.requests,
+                    self.vocab_size,
+                    head.max_top_k,
+                )
+            )
             and not _step_has_min_tokens_or_rep_pen(self)
             and not (
                 self._thinking_budget
@@ -10881,6 +10899,7 @@ class TPUModelRunner(GPUModelRunner):
         top_k: torch.Tensor,
         top_p: torch.Tensor,
         u: torch.Tensor,
+        need_rank: torch.Tensor,
     ) -> flash_nucleus_ops.FlashNucleusSample:
         assert self._distributed_sampling_owner is not None
         assert self._flash_nucleus_head is not None
@@ -10892,6 +10911,7 @@ class TPUModelRunner(GPUModelRunner):
             top_k,
             top_p,
             u,
+            need_rank,
         )
 
     def _select_distributed_chunk_mode(
@@ -10916,7 +10936,9 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         sampling_generator: torch.Generator | None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, LogprobsTensors | None]:
+        """Samples a chunk from its hidden states; also returns the sampled
+        tokens' logprobs when the step reports them."""
         assert self._distributed_sampling_owner is not None
         distributed_sampling.log_step_path(mode, self.input_batch.req_ids)
         if isinstance(mode, flash_nucleus_ops.FlashNucleusMode):
@@ -10950,17 +10972,19 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if mode is modes.TOPK_TOPP:
-            return self.sample_distributed_topk_topp(
+            tokens = self.sample_distributed_topk_topp(
                 sample_hidden_states,
                 temperatures,
                 top_k,
                 top_p,
                 _draw_u(modes.TOPK_TOPP),
             )
+            return tokens, None
         if mode is modes.PURE_TEMP:
-            return self.sample_distributed_pure_temp(
+            tokens = self.sample_distributed_pure_temp(
                 sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
             )
+            return tokens, None
         topk_tokens = self.sample_distributed_topk_topp(
             sample_hidden_states,
             temperatures,
@@ -10971,7 +10995,8 @@ class TPUModelRunner(GPUModelRunner):
         pure_tokens = self.sample_distributed_pure_temp(
             sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
         )
-        return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
+        tokens = self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
+        return tokens, None
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full

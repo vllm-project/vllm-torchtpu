@@ -555,6 +555,7 @@ class _Row:
     temperature: float
     top_k: int = 0
     top_p: float = 1.0
+    need_rank: bool = False
     certified: bool = True
     # Six large logits share one lane, two more than a lane keeps.
     crowded_lane: bool = False
@@ -562,14 +563,14 @@ class _Row:
 
 _CROWDED_LANE_LOGITS = (40.0, 39.0, 38.0, 37.0, 36.0, 35.0)
 _ROWS = (
-    _Row(0.0),
+    _Row(0.0, need_rank=True),
     _Row(0.8, top_k=5),
     _Row(1.0, top_k=6, crowded_lane=True, certified=False),
     _Row(0.7, top_p=0.9),
     _Row(6.0, top_p=0.95, certified=False),
     _Row(1.0, certified=False),
-    _Row(1.5, certified=False),
-    _Row(0.9, top_k=50, top_p=0.9),
+    _Row(1.5, need_rank=True, certified=False),
+    _Row(0.9, top_k=50, top_p=0.9, need_rank=True),
 )
 
 
@@ -613,6 +614,7 @@ def test_sample_through_pallas_matches_float64_oracle(
         top_p=jnp.asarray([row.top_p for row in _ROWS], jnp.float32),
         seed0=jnp.asarray(rng.integers(0, 2**32, batch, dtype=np.uint32)),
         seed1=jnp.asarray(rng.integers(0, 2**32, batch, dtype=np.uint32)),
+        need_rank=jnp.asarray([row.need_rank for row in _ROWS]),
     )
     u_cand = jnp.asarray(rng.random((batch, num_candidates()), np.float32))
     config = FlashNucleusConfig(weight_transposed=False, logit_dtype=_BF16)
@@ -638,3 +640,5 @@ def test_sample_through_pallas_matches_float64_oracle(
             atol=1e-5,
             err_msg=f"log_prob of row {index}",
         )
+        if row.need_rank:
+            assert sample.ranks[index] == np.sum(row_logits >= row_logits[token])

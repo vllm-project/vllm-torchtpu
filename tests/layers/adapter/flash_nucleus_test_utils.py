@@ -104,8 +104,8 @@ def exact_inputs(
     Weights are multiples of 1/4 in [-1, 1] and hidden states multiples of
     1/2, so every partial sum is a multiple of 1/8 of magnitude at most
     HIDDEN: exact in the float32 the matmul accumulates in. CPU and TPU, torch
-    and the kernel then agree bit for bit, and a test can compare ties
-    exactly.
+    and the kernel then agree bit for bit, and a test can compare ranks and
+    ties exactly.
     """
     gen = torch.Generator().manual_seed(seed)
     table = torch.randint(-4, 5, (vocab, HIDDEN), generator=gen) / 4
@@ -120,11 +120,13 @@ def assert_exact_sample(
     top_p: torch.Tensor,
     tokens: torch.Tensor,
     log_probs: torch.Tensor,
+    ranks: torch.Tensor,
 ) -> None:
     """Checks one FlashNucleus draw against full ``[rows, vocab]`` logits.
 
     Every token lies in its row's support (greedy rows: the lowest-id
-    argmax) and ``log_probs`` is ``log softmax(logits / T)`` at the token.
+    argmax), ``log_probs`` is ``log softmax(logits / T)`` at the token, and
+    ``ranks`` counts the logits at or above the token's.
     """
     for row, token in enumerate(tokens.tolist()):
         assert 0 <= token < logits.shape[1], (row, token)
@@ -136,3 +138,4 @@ def assert_exact_sample(
         )
         assert want.support[token], (row, token)
         assert abs(float(log_probs[row]) - want.log_probs[token]) < 1e-4, row
+        assert int(ranks[row]) == want.ranks[token], row

@@ -210,6 +210,10 @@ def _has_structured_output(
             continue
         params = requests[req_id].sampling_params
         if params is not None and params.structured_outputs is not None:
+            logger.info_once(
+                "%s: steps with a structured-output request gather the full logits",
+                VOCAB_PARALLEL_SAMPLING_KEY,
+            )
             return True
     return False
 
@@ -224,13 +228,7 @@ def step_eligible(
         or token_id_logprobs.has_active(input_batch.logprob_token_ids)
     ):
         return False
-    if _has_structured_output(input_batch, requests):
-        logger.info_once(
-            "%s: steps with a structured-output request gather the full logits",
-            VOCAB_PARALLEL_SAMPLING_KEY,
-        )
-        return False
-    return True
+    return not _has_structured_output(input_batch, requests)
 
 
 class _NonGreedyRows(NamedTuple):
@@ -282,6 +280,44 @@ def select_chunk_mode(
         MAX_DISTRIBUTED_TOPK,
     )
     return None
+
+
+def flash_nucleus_step_eligible(
+    input_batch: InputBatch,
+    requests: Mapping[str, CachedRequestState],
+    vocab_size: int,
+    max_top_k: int,
+) -> bool:
+    """Whether a step may sample with FlashNucleus.
+
+    Besides the steps ``step_eligible`` admits, FlashNucleus serves steps
+    whose requests ask for the sampled token's logprob alone (``logprobs=0``),
+    since the kernel returns it with the token, when:
+
+    - every request is greedy or samples at temperature 1: vLLM reports
+      logprobs of the unscaled logits, the kernel of ``logits / T``;
+    - no request samples at pure temperature or with a ``top_k`` above
+      ``max_top_k``, so that no chunk falls back to full logits. The host
+      concatenates the chunks' ``LogprobsTensors``, and those of a full-logits
+      chunk are wider.
+    """
+    if input_batch.max_num_logprobs is None:
+        return step_eligible(input_batch, requests)
+    if input_batch.max_num_logprobs != 0 or token_id_logprobs.has_active(
+        input_batch.logprob_token_ids
+    ):
+        return False
+    temperatures = input_batch.temperature_cpu_tensor[: input_batch.num_reqs]
+    if bool(((temperatures > SAMPLING_EPS) & (temperatures != 1.0)).any()):
+        logger.info_once(
+            "%s: logprobs steps with a temperature other than 1 gather the full logits",
+            VOCAB_PARALLEL_SAMPLING_KEY,
+        )
+        return False
+    rows = _non_greedy_rows(input_batch, 0, input_batch.num_reqs, vocab_size)
+    if _top_k_exceeds(rows, max_top_k) or bool(rows.is_pure_temp.any()):
+        return False
+    return not _has_structured_output(input_batch, requests)
 
 
 def select_flash_nucleus_chunk_mode(

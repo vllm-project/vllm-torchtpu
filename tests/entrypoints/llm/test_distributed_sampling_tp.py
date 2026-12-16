@@ -222,28 +222,58 @@ def _flash_nucleus_cases(
             [SamplingParams(temperature=0.8, top_k=64, logprobs=1, max_tokens=6)],
             set(),
         ),
+        # logprobs=0, the sampled token alone, at temperature 1 or greedy.
+        "sampled_logprob": (
+            [SamplingParams(temperature=1.0, top_k=64, logprobs=0, max_tokens=6)],
+            {_CANDIDATES},
+        ),
+        "sampled_logprob_tempered": (
+            [SamplingParams(temperature=0.7, top_k=64, logprobs=0, max_tokens=6)],
+            set(),
+        ),
+        "greedy_sampled_logprob": (
+            [SamplingParams(temperature=0.0, logprobs=0, max_tokens=6)],
+            {_CANDIDATES},
+        ),
+        "greedy_logprobs": (
+            [SamplingParams(temperature=0.0, logprobs=1, max_tokens=6)],
+            set(),
+        ),
     }
+
+
+def _sampled_logprobs(output) -> list[tuple[int, float, int]]:
+    """``(token, logprob, rank)`` of each generated token."""
+    completion = output.outputs[0]
+    return [
+        (token, logprobs[token].logprob, logprobs[token].rank)
+        for token, logprobs in zip(completion.token_ids, completion.logprobs)
+    ]
 
 
 @pytest.mark.tpu_test
 def test_flash_nucleus_serves_each_request_kind_without_recompiling(monkeypatch):
-    """Every step of each request kind takes the expected sampling path, and
-    FlashNucleus sampling compiles nothing after warmup."""
+    """Every step of each request kind takes the expected sampling path,
+    FlashNucleus sampling compiles nothing after warmup, and its logprobs of
+    a greedy request are those of the full-logits path."""
     monkeypatch.setenv("VLLM_XLA_CHECK_RECOMPILATION", "1")
     max_top_k = 80
     cases = _flash_nucleus_cases(max_top_k)
 
     def serve(llm):
         candidates = llm.collective_rpc(_flash_nucleus_candidates)
-        counts = {}
+        counts, logprobs = {}, {}
         for name, (params, _) in cases.items():
             prompts = ["Explain tensor parallelism in one sentence."] * len(params)
             outputs = llm.generate(prompts, sampling_params=params)
             assert all(len(o.outputs[0].token_ids) > 0 for o in outputs), name
             counts[name] = llm.collective_rpc(_path_counts)[0]
-        return candidates, llm.collective_rpc(_sampling_compilations), counts
+            if params[0].logprobs is not None:
+                logprobs[name] = _sampled_logprobs(outputs[0])
+        compilations = llm.collective_rpc(_sampling_compilations)
+        return candidates, compilations, counts, logprobs
 
-    candidates, compilations, counts = _with_engine(
+    candidates, compilations, counts, logprobs = _with_engine(
         monkeypatch, 1, "flash_nucleus", serve
     )
 
@@ -268,3 +298,11 @@ def test_flash_nucleus_serves_each_request_kind_without_recompiling(monkeypatch)
             assert grown == modes, name
         assert (new_greedy_steps > greedy_steps) == (name == "greedy"), name
         mode_counts, greedy_steps = new_mode_counts, new_greedy_steps
+
+    sampled, full = logprobs["greedy_sampled_logprob"], logprobs["greedy_logprobs"]
+    assert [(token, rank) for token, _, rank in sampled] == [
+        (token, rank) for token, _, rank in full
+    ]
+    assert [logprob for _, logprob, _ in sampled] == pytest.approx(
+        [logprob for _, logprob, _ in full], abs=1e-3
+    )
