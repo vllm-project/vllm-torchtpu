@@ -26,7 +26,8 @@ import importlib
 # entries win when two register the same architecture. An entry is a package
 # path relative to this package; a dotted entry is a tier inside a model
 # directory that registers itself (`qwen4_exp.experimental` serves the Qwen4Exp
-# architectures over `qwen4_exp` for a config that names a model plan).
+# architectures over the core model, which `register_models()` still registers,
+# for a config that names a model plan).
 MODEL_DIRECTORIES: tuple[str, ...] = (
     "beam",
     "bailing_moe_v3",
@@ -34,7 +35,6 @@ MODEL_DIRECTORIES: tuple[str, ...] = (
     "muse_spark",
     "qwen3_5",
     "qwen3_vl",
-    "qwen4_exp",
     "qwen4_exp.experimental",
 )
 

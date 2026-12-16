@@ -23,10 +23,12 @@ from vllm_torchtpu import model_features, models
 _ARCHS = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
 
 
-def test_qwen4_exp_is_a_listed_model_directory() -> None:
+def test_only_the_qwen4_exp_tier_is_a_listed_model_directory() -> None:
     names = models.MODEL_DIRECTORIES
-    # The experimental tier comes later, so its registration wins.
-    assert names.index("qwen4_exp.experimental") > names.index("qwen4_exp")
+    # The experimental tier registers itself after register_models(), so its
+    # registration wins; core qwen4_exp keeps the legacy registration.
+    assert "qwen4_exp.experimental" in names
+    assert "qwen4_exp" not in names
 
 
 @pytest.fixture
