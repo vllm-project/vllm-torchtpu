@@ -11,6 +11,8 @@ PADS = (1, 2, 4, 8, 16, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192, 224, 256, 384
 
 def _step(x, ws_buckets):
     n = x.shape[0]
+    # another site's bucket bound on every step (msa_dcp_fused.eligible: T < 129): must not meet a window bound
+    x = x + (100 if n < 129 else 200)
     lo, hi = mb.mkb_range_window()
     if not lo < n < hi:
         return x + 1
@@ -24,7 +26,8 @@ def _step(x, ws_buckets):
 
 
 @pytest.mark.parametrize("mn,mx,skip,ws", [(16, 32, "24", (16, 32)), (32, 96, "", (32, 48, 64)),
-                                           (32, 96, "", (32, 48, 64, 96)), (16, 64, "24", (16, 32, 48, 64))])
+                                           (32, 96, "", (32, 48, 64, 96)), (16, 64, "24", (16, 32, 48, 64)),
+                                           (32, 112, "", (32, 48, 64, 96))])
 def test_no_pinned_token_dim(monkeypatch, mn, mx, skip, ws):
     monkeypatch.setattr(mb, "MIN_TOKENS", mn)
     monkeypatch.setattr(mb, "MAX_TOKENS", mx)

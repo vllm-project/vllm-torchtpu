@@ -92,8 +92,8 @@ def skip_windows(skip=None, paddings=None) -> tuple:
 
 
 def mkb_range_window(lo_tokens=None, hi_tokens=None, paddings=None) -> tuple:
-    """MIN_TOKENS..MAX_TOKENS as the open interval (lo, hi) between the buckets next to it (none known: -/+ 8): the
-    same compile buckets, bound comparisons that cannot pin the dynamic token dim (skip_windows). Plain loops."""
+    """MIN_TOKENS..MAX_TOKENS as the open interval (lo, hi) halfway to the buckets next to it (none known: -/+ 8):
+    the same compile buckets, non-bucket bounds that cannot pin the dynamic token dim (skip_windows). Plain loops."""
     mn = max(MIN_TOKENS, 1) if lo_tokens is None else lo_tokens
     mx = MAX_TOKENS if hi_tokens is None else hi_tokens
     pads = PADDINGS["p"] if paddings is None else paddings
@@ -106,7 +106,9 @@ def mkb_range_window(lo_tokens=None, hi_tokens=None, paddings=None) -> tuple:
             hi, found_hi = p, True
     if not found_lo and lo < 0:
         lo = 0
-    return lo, hi
+    # halfway to the neighbour buckets (as ws_windows): a bound that is itself a bucket pins T there when another
+    # site adds the opposite bound at that bucket (T128: hi = 128 -> T >= 128, msa_dcp_fused.eligible T < 129)
+    return (lo + mn) // 2, -(-(mx + hi) // 2)
 
 
 def _windows(sizes, pads) -> tuple:
