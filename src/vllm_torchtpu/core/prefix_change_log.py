@@ -58,7 +58,7 @@ _EPOCH_MARK = "_tpu_prefix_cache_epoch_patch"
 def _log_block_keys(d, log, epoch, block, extra_key=None) -> None:
     if extra_key is not None:
         log.append((epoch, extra_key[:-4]))
-    key = getattr(block, "block_hash", None)
+    key = block.block_hash
     if key is not None and key is not extra_key:
         log.append((epoch, key[:-4]))
     by_block = d.get("cached_block_hashes_by_block")

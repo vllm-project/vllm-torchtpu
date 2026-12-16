@@ -20,11 +20,20 @@ patch, and each entry is idempotent. Neither installs before the same-step
 patch.
 """
 
+import dataclasses
 import functools
 import inspect
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
+
+import pytest
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    make_block_hash_with_group_id,
+)
 
 from vllm_torchtpu.core import prefix_change_log
 
@@ -144,3 +153,25 @@ def test_the_change_log_waits_for_the_same_step_patch(monkeypatch):
     assert prefix_change_log.install() is False
     assert not prefix_change_log.installed()
     assert methods() == marked
+
+
+def test_the_unwritten_clear_logs_vllms_block_hash():
+    """Clearing the unwritten set logs each unwritten block's key, read from
+    vLLM's ``KVCacheBlock.block_hash`` directly: a block without that field
+    raises instead of leaving its key out of the log, which would keep a memo
+    taken while the block was unwritten valid."""
+    assert "block_hash" in {f.name for f in dataclasses.fields(KVCacheBlock)}
+    key = make_block_hash_with_group_id(BlockHash(b"k" * 32), 0)
+    cached, uncached = KVCacheBlock(0), KVCacheBlock(1)
+    cached.block_hash = key
+    pool = SimpleNamespace(blocks=[cached, uncached])
+    d = pool.__dict__
+    d[prefix_change_log.LOG] = []
+    d[prefix_change_log.UNWRITTEN] = {0, 1}
+    d[prefix_change_log.EPOCH] = 4
+    prefix_change_log.log_unwritten_clear(pool)
+    assert d[prefix_change_log.LOG] == [(5, key[:-4])]
+
+    pool.blocks = [SimpleNamespace(block_id=0), uncached]
+    with pytest.raises(AttributeError, match="block_hash"):
+        prefix_change_log.log_unwritten_clear(pool)
