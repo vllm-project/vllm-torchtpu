@@ -511,6 +511,45 @@ def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
     assert seen == [500]
 
 
+def test_the_memo_skips_full_kv_event_reports_and_reads_the_event_switch(
+    monkeypatch,
+):
+    """With KV-cache events on, a request in ``full`` report mode goes to
+    vLLM's lookup, which emits its events. A request without the field (vLLM
+    sets it only for sampling requests, and reads it with the default
+    ``incremental``) reuses the memo. ``enable_kv_cache_events`` is read
+    directly, so a renamed field raises instead of serving the memo."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
+
+    def base_hit(self, request, max_cache_hit_length=None):
+        seen.append(request.request_id)
+        return "blocks", 7, 0, False
+
+    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
+    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
+    full = _make_request("full")
+    full.kv_cache_report_mode = "full"
+    pooling = _make_request("pooling")
+    s = _make_scheduler([full, pooling], {"full": 640, "pooling": 640})
+    s.connector = None
+    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
+    s.kv_cache_manager.block_pool = pool
+    s.kv_cache_manager.enable_kv_cache_events = True
+    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
+    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
+
+    assert s._prefix_warmth(full) == 640
+    assert s._prefix_warmth(pooling) == 640
+    assert s._get_local_prefix_cache_hit(full)[1] == 7
+    assert s._get_local_prefix_cache_hit(pooling)[1] == 640
+    assert seen == ["full"]
+    del s.kv_cache_manager.enable_kv_cache_events
+    with pytest.raises(AttributeError):
+        s._get_local_prefix_cache_hit(pooling)
+
+
 def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch):
     """vLLM 0.34 bounds a request's prefix cache hit by its
     ``prefix_cache_hit_limit`` (a prompt-scoring request reads only up to its

@@ -532,10 +532,13 @@ class PrefixAwareScheduler(AsyncScheduler):
         if connector is None or not connector.supports_divergent_local_hybrid_hits:
             kvm = self.kv_cache_manager
             epoch = self._get_prefix_cache_epoch()
+            # The test get_computed_blocks makes before it emits events.
+            # vLLM's Request sets kv_cache_report_mode only for sampling
+            # requests, and vLLM reads it with this same default.
             if (
                 epoch is not None
                 and not (
-                    getattr(kvm, "enable_kv_cache_events", False)
+                    kvm.enable_kv_cache_events
                     and getattr(request, "kv_cache_report_mode", "incremental")
                     == "full"
                 )
