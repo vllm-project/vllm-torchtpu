@@ -607,8 +607,8 @@ class RayDistributedExecutorV2(RayExecutorV2):
         )
         host_order = slice_layout.host_order
         slice_chips = sum(slice_layout.chips_per_host.values())
-        # Multi-host and DP runs span every chip in host_order; single-host
-        # non-DP runs skip this check to preserve existing behavior.
+        # Multi-host and DP runs must span every chip in host_order; single-host
+        # non-DP runs bypass this slice-size check.
         if (dp_size > 1 or len(host_order) > 1) and slice_chips != slice_world_size:
             if target_slice_name is not None:
                 hint = (
@@ -881,6 +881,8 @@ class RayDistributedExecutorV2(RayExecutorV2):
         ):
             topology = slice_layout.topology
         else:
+            # The topology describes the whole DP*TP slice, not this engine's
+            # window of it, so it is keyed on slice_world_size.
             topology = get_tpu_multihost_topology(
                 slice_world_size, device_name=slice_layout.device_name
             )
