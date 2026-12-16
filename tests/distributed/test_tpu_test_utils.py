@@ -249,22 +249,6 @@ def test_run_once_ends_a_hang_after_bring_up_at_the_launch_timeout(tmp_path):
     assert returncode is not None and returncode != 0
 
 
-@pytest.mark.parametrize("worker", [True, False])
-def test_torchrun_worker_main_runs_check_only_as_worker(monkeypatch, tmp_path, worker):
-    calls = []
-    monkeypatch.setattr(
-        tpu_test_utils,
-        "run_torchrun_worker",
-        lambda result_dir, check: calls.append((result_dir, check)),
-    )
-    argv = ["test_x.py", "--result-dir", str(tmp_path)] + (
-        ["--worker"] if worker else []
-    )
-    monkeypatch.setattr(sys, "argv", argv)
-    tpu_test_utils.torchrun_worker_main(print)
-    assert calls == ([(tmp_path, print)] if worker else [])
-
-
 def test_torchrun_worker_env_in_child_prepares_only_in_the_child(monkeypatch, tmp_path):
     """TorchTPU reuses the first launch values a process generated, so the
     pytest process must not prepare this world size's environment itself."""

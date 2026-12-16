@@ -17,15 +17,19 @@ Unlike the pure-JAX kernel tests and mocked adapter tests, this checks that each
 TorchTPU worker receives its own token rows through the production bridge.
 """
 
+import argparse
+import json
+import os
+import signal
+import subprocess
 import sys
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 pytestmark = [pytest.mark.multichip, pytest.mark.spawns_tpu_workers]
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
 
 WORLD_SIZE = 8
 TOKENS = 32
@@ -35,10 +39,30 @@ TOPK = 2
 LAUNCH_TIMEOUT_SECONDS = 480
 
 
-def _worker_env():
-    from tests.distributed.tpu_test_utils import torchrun_worker_env
+def _prepare_worker_env():
+    from torch_tpu._internal.utils import hardware
 
-    env = torchrun_worker_env(WORLD_SIZE)
+    from tests.distributed.tpu_test_utils import prepare_tpu_environment
+
+    if hardware.get_tpu_device_count() < WORLD_SIZE:
+        pytest.skip("requires eight TPU devices")
+    keys = (
+        "TORCH_TPU_XPROF_SESSION_ID",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_TOPOLOGY",
+    )
+    original = {key: os.environ.get(key) for key in keys}
+    try:
+        for key in keys:
+            os.environ.pop(key, None)
+        prepare_tpu_environment(world_size=WORLD_SIZE)
+        env = os.environ.copy()
+    finally:
+        for key, value in original.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
     env["MOE_FUSED_EP_KERNEL_IMPL"] = "adaptive"
     env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] = "1024"
     env["OMP_NUM_THREADS"] = "1"
@@ -157,50 +181,107 @@ def _measure(rank):
     return results
 
 
-def _check(rank):
-    from vllm.distributed import parallel_state
+def _run_worker(result_dir):
+    import torch
+    import torch_tpu  # noqa: F401
+    from torch import distributed as dist
 
-    # Initialize real EP and TP groups without loading a model checkpoint.
-    parallel_state._EP = parallel_state.init_model_parallel_group(
-        [list(range(WORLD_SIZE))],
-        rank,
-        "tpu_dist",
-        group_name="ep",
-        use_device_communicator=False,
-    )
-    parallel_state._TP = parallel_state.init_model_parallel_group(
-        [[r] for r in range(WORLD_SIZE)],
-        rank,
-        "tpu_dist",
-        group_name="tp",
-        use_device_communicator=False,
-    )
-    return _measure(rank)
+    rank = int(os.environ["RANK"])
+    result = {"rank": rank}
+    try:
+        dist.init_process_group(backend="tpu_dist")
+        torch.empty((1,), device="tpu").cpu()
+        from vllm.distributed import parallel_state
+
+        parallel_state.init_distributed_environment(
+            world_size=WORLD_SIZE,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method="env://",
+            backend="tpu_dist",
+        )
+        # Initialize real EP and TP groups without loading a model checkpoint.
+        parallel_state._EP = parallel_state.init_model_parallel_group(
+            [list(range(WORLD_SIZE))],
+            rank,
+            "tpu_dist",
+            group_name="ep",
+            use_device_communicator=False,
+        )
+        parallel_state._TP = parallel_state.init_model_parallel_group(
+            [[r] for r in range(WORLD_SIZE)],
+            rank,
+            "tpu_dist",
+            group_name="tp",
+            use_device_communicator=False,
+        )
+        result.update(_measure(rank))
+    except BaseException:
+        result["error"] = traceback.format_exc()
+        traceback.print_exc()
+    finally:
+        (result_dir / f"rank_{rank}.json").write_text(
+            json.dumps(result), encoding="utf-8"
+        )
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    if "error" in result:
+        raise SystemExit(1)
 
 
 def test_serving_preserves_local_rows_and_matches_dense_reference(tmp_path):
-    from tests.distributed.tpu_test_utils import (
-        launch_torchrun_workers,
-        read_worker_results,
+    command = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nnodes=1",
+        f"--nproc-per-node={WORLD_SIZE}",
+        str(Path(__file__).resolve()),
+        "--result-dir",
+        str(tmp_path),
+    ]
+    log_path = tmp_path / "workers.log"
+    with log_path.open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(
+            command,
+            env=_prepare_worker_env(),
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            process.wait(timeout=LAUNCH_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            pytest.fail(
+                f"adaptive MoE workers timed out; see {log_path}\n"
+                + log_path.read_text()[-12000:]
+            )
+    results = []
+    for rank in range(WORLD_SIZE):
+        path = tmp_path / f"rank_{rank}.json"
+        results.append(
+            json.loads(path.read_text())
+            if path.exists()
+            else {"rank": rank, "error": "missing worker result"}
+        )
+    errors = [result for result in results if "error" in result]
+    assert process.returncode == 0 and not errors, (
+        f"worker exit={process.returncode}, errors={errors}\n"
+        + log_path.read_text()[-12000:]
     )
-
-    env = _worker_env()
-    completed = launch_torchrun_workers(
-        Path(__file__).resolve(),
-        tmp_path,
-        world_size=WORLD_SIZE,
-        env=env,
-        cwd=REPO_ROOT,
-        timeout=LAUNCH_TIMEOUT_SECONDS,
-    )
-    for result in read_worker_results(tmp_path, WORLD_SIZE, completed):
+    for result in results:
         for mode in ("eager", "compiled"):
-            assert result["check"][mode]["shape"] == [TOKENS, HIDDEN]
+            assert result[mode]["shape"] == [TOKENS, HIDDEN]
 
 
 if __name__ == "__main__":
-    # Run as a script: the repo root is not on sys.path.
-    sys.path.insert(0, str(REPO_ROOT))
-    from tests.distributed.tpu_test_utils import torchrun_worker_main
-
-    torchrun_worker_main(_check)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--result-dir", type=Path, required=True)
+    _run_worker(parser.parse_args().result_dir)

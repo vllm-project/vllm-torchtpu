@@ -27,6 +27,7 @@ synchronization around it.
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 
@@ -36,8 +37,8 @@ import torch
 from tests.distributed.tpu_test_utils import (
     launch_torchrun_workers,
     read_worker_results,
+    run_torchrun_worker,
     torchrun_worker_env,
-    torchrun_worker_main,
 )
 
 pytestmark = [pytest.mark.multichip, pytest.mark.spawns_tpu_workers]
@@ -151,4 +152,9 @@ def test_dp_sharded_navit_gathers_every_rank_in_input_order(tmp_path: Path) -> N
 
 
 if __name__ == "__main__":
-    torchrun_worker_main(_check)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--result-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if args.worker:
+        run_torchrun_worker(args.result_dir, _check)

@@ -25,6 +25,7 @@ Run on one host (4 chips x 2 cores = 8 ranks).
 
 from __future__ import annotations
 
+import argparse
 import sys
 import traceback
 from pathlib import Path
@@ -373,8 +374,12 @@ def test_gemma4_dense_sequence_parallel_on_real_collectives(tmp_path) -> None:
 
 
 if __name__ == "__main__":
-    # Run as a script: the repo root is not on sys.path.
-    sys.path.insert(0, str(REPO_ROOT))
-    from tests.distributed.tpu_test_utils import torchrun_worker_main
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--result-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if args.worker:
+        sys.path.insert(0, str(REPO_ROOT))
+        from tests.distributed.tpu_test_utils import run_torchrun_worker
 
-    torchrun_worker_main(_check)
+        run_torchrun_worker(args.result_dir, _check)

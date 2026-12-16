@@ -432,17 +432,3 @@ def run_torchrun_worker(result_dir: Any, check: Callable[[int], dict]) -> None:
                 traceback.print_exc()
     if "error" in result:
         raise SystemExit(1)
-
-
-def torchrun_worker_main(check: Callable[[int], dict]) -> None:
-    """Entry point of a multichip test file that launch_torchrun_workers runs
-    as `<file> --worker --result-dir DIR` on every rank."""
-    import argparse
-    from pathlib import Path
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--worker", action="store_true")
-    parser.add_argument("--result-dir", type=Path, required=True)
-    args = parser.parse_args()
-    if args.worker:
-        run_torchrun_worker(args.result_dir, check)
