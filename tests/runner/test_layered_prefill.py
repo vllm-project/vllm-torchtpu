@@ -17,11 +17,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import torch.fx as fx
 from vllm.distributed import parallel_state
 from vllm.sequence import IntermediateTensors
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_torchtpu.runner.layered_prefill import LayeredPrefill
+from vllm_torchtpu.runner.layered_prefill import LayeredPrefill, _group_signature
 from vllm_torchtpu.runner.tpu_runner import ExecuteModelState
 
 requires_layered_scheduler = pytest.mark.skipif(
@@ -407,3 +408,78 @@ def test_cached_prefill_prep_hits_on_group_one_after_new_req_at_group_zero():
             ),
         )
         assert runner.calls == [0, None, None]
+
+
+def test_group_signature_ignores_names_values_and_rejects_changes():
+    def relu_one(x):
+        return torch.relu(x) + 1
+
+    def renamed(y):
+        return torch.relu(y) + 1
+
+    a = fx.symbolic_trace(relu_one)
+    b = fx.symbolic_trace(renamed)
+    x, y = torch.zeros(2, 3), torch.ones(2, 3)
+    assert _group_signature(a, [x]) == _group_signature(b, [y])
+
+    neg = fx.symbolic_trace(lambda z: torch.neg(z) + 1)
+    assert _group_signature(neg, [x]) != _group_signature(a, [x])
+
+    const = fx.symbolic_trace(lambda p, q: (p + 1) * q)
+    ref = fx.symbolic_trace(lambda p, q: (p + q) * q)
+    assert _group_signature(const, [x, y]) != _group_signature(ref, [x, y])
+
+    assert _group_signature(a, [x]) != _group_signature(a, [torch.zeros(3, 2)])
+
+    shared = torch.ones(4)
+    view = shared.view(4)
+    separate = torch.ones(4)
+    add = fx.symbolic_trace(lambda p, q: p + q)
+    assert _group_signature(add, [shared, view]) != _group_signature(
+        add, [shared, separate]
+    )
+
+    class Captured(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("scale", torch.ones(2))
+
+        def forward(self, value):
+            return value * self.scale
+
+    assert _group_signature(fx.symbolic_trace(Captured()), [x]) is None
+
+
+def test_make_group_backend_compiles_once_and_passes_fresh_args(tmp_path):
+    def relu_one(x):
+        return torch.relu(x) + 1
+
+    def renamed(y):
+        return torch.relu(y) + 1
+
+    layered = LayeredPrefill(Decoder(0, 6), 2, eager=True)
+    layered._cache_dir = str(tmp_path)
+    first_backend = layered._make_group_backend(0)
+    second_backend = layered._make_group_backend(1)
+    assert callable(first_backend) and callable(second_backend)
+    compiled = Mock(side_effect=lambda tensor: tensor + 1)
+    adaptor = Mock()
+    adaptor.compile_keyed.return_value = compiled
+    with (
+        patch(
+            "vllm_torchtpu.compilation.graph_fingerprint._graph_fingerprint",
+            return_value="fp",
+        ) as fingerprint,
+        patch(
+            "vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor",
+            return_value=adaptor,
+        ),
+    ):
+        first = first_backend(fx.symbolic_trace(relu_one), [torch.zeros(2)])
+        second = second_backend(fx.symbolic_trace(renamed), [torch.ones(2)])
+        assert first is second is compiled
+        assert fingerprint.call_count == 1
+        assert adaptor.compile_keyed.call_count == 1
+        fresh = torch.full((2,), 3.0)
+        assert torch.equal(second(fresh), fresh + 1)
+    assert compiled.call_args.args[0] is fresh
