@@ -57,6 +57,8 @@ def build_kda_ops(
     beta_scale: float = 1.0,
 ) -> tuple[_KdaOp, _KdaOp]:
     """Build the dense and pooled execution paths for a KDA layer."""
+    # Both fused ops perform the short convolution, so callers must pass
+    # the raw QKV projections without applying a separate convolution.
     dense = build_kimi_dispatched_kda_op(
         prefix,
         lower_bound=lower_bound,
@@ -112,7 +114,9 @@ def fold_kda_conv_weights(
 ) -> torch.Tensor:
     """Materialize checkpoint conv taps once in the fused kernel's layout."""
     fused = torch.cat(tuple(weight[:, 0, :].t() for weight in weights), dim=1)
-    # Break the lazy cat/view lineage so each step receives a plain buffer.
+    # Without fresh_buffer, torch_tpu replays the lazy cat of views as a
+    # tt_jit_as_strided program at the op boundary on every step. As with
+    # FP8 w_scale, materialize the weights once in a plain row-major buffer.
     return fresh_buffer(fused.reshape(shape))
 
 

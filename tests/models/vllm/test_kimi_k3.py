@@ -1296,7 +1296,7 @@ def test_metadata_rejects_wrong_layer_metadata_type(
         layer._metadata()
 
 
-def test_core_attention_pooled_rejects_pcp_streaming() -> None:
+def test_core_attention_on_pool_rejects_pcp_streaming() -> None:
     """The unified-pool KDA path does not support prefill-context-parallel
     streaming metadata and says so up front."""
     layer = _make_bare_kda_layer()
@@ -1308,7 +1308,7 @@ def test_core_attention_pooled_rejects_pcp_streaming() -> None:
         layer._core_attention(None, None, None, None)
 
 
-def test_core_attention_pooled_forwards_speculative_verify_metadata() -> None:
+def test_core_attention_on_pool_forwards_speculative_verify_metadata() -> None:
     """Pooled verify forwards accepted-state offsets and noncontiguous checkpoints."""
     layer = _make_bare_kda_layer()
     metadata = SimpleNamespace(
@@ -1362,7 +1362,7 @@ def test_core_attention_pooled_forwards_speculative_verify_metadata() -> None:
     assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
 
 
-def test_core_attention_pooled_requires_state_indices() -> None:
+def test_core_attention_on_pool_requires_state_indices() -> None:
     """The pooled op gathers and scatters state by `mamba_state_indices`;
     metadata without them is an error, not a silent no-op."""
     layer = _make_bare_kda_layer()
