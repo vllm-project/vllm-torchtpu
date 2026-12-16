@@ -20,6 +20,7 @@ import math
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
@@ -471,8 +472,9 @@ def test_runner_selected_top_tokens_match_selected_logits_argmax():
 
 
 def test_runner_top_tokens_and_substitute_match_the_separate_programs():
-    """The fused program returns compute_selected_top_tokens' tokens and the
-    placeholder substitution of them, and leaves its input_ids untouched."""
+    """The fused program returns compute_selected_top_tokens' tokens, the
+    placeholder substitution of them and the advanced positions and seq_lens,
+    and leaves its input_ids untouched."""
     gen = torch.Generator().manual_seed(0)
     weight = torch.randn(64, 8, generator=gen)
     hidden_states = torch.randn(16, 8, generator=gen)
@@ -482,10 +484,24 @@ def test_runner_top_tokens_and_substitute_match_the_separate_programs():
     pre = torch.tensor([0, 1, 2] + [-1] * 13, dtype=torch.int32)
     runner = _runner(weight)
 
+    positions = torch.tensor([[7, 9, 4] + [0] * 13] * 3, dtype=torch.int32)
+    positions_delta = torch.tensor([[1] * 3 + [0] * 13] * 3, dtype=torch.int32)
+    seq_lens = torch.tensor([8, 10, 5, 3, 0], dtype=torch.int32)
+    seq_lens_delta = torch.tensor([1, 1, 1, 0, 0], dtype=torch.int32)
+
     with torch.compiler.set_stance("force_eager"):
-        tokens, next_input_ids = (
+        tokens, next_input_ids, next_positions, next_seq_lens = (
             TPUModelRunner.compute_selected_top_tokens_and_substitute(
-                runner, hidden_states, indices, input_ids, cur, pre
+                runner,
+                hidden_states,
+                indices,
+                input_ids,
+                cur,
+                pre,
+                positions,
+                positions_delta,
+                seq_lens,
+                seq_lens_delta,
             )
         )
         want_tokens = TPUModelRunner.compute_selected_top_tokens(
@@ -503,6 +519,8 @@ def test_runner_top_tokens_and_substitute_match_the_separate_programs():
         want_tokens[0].item(),
     ]
     assert input_ids.tolist() == [5] * 3 + [0] * 13
+    assert torch.equal(next_positions, positions + positions_delta)
+    assert next_seq_lens.tolist() == [9, 11, 6, 3, 0]
 
 
 def test_runner_step_choice():
@@ -663,3 +681,67 @@ def test_log_step_path_logs_each_path_once():
         "Vocab-parallel greedy argmax: a speculative verify step took the top tokens",
         "Vocab-parallel greedy argmax: a non-speculative step took the top tokens",
     ]
+
+
+def test_precompiled_top_tokens_and_substitute_serves_without_a_recompile(
+    monkeypatch,
+):
+    """The serving call of the fused program, which passes separate value and
+    delta tensors, hits the entry `_precompile_top_tokens_and_substitute`
+    compiled for its shape."""
+    from torch._dynamo.testing import CompileCounter
+
+    from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
+
+    monkeypatch.setattr(tpu_runner_mod, "synchronize_tensors", lambda _out: None)
+    counter = CompileCounter()
+    fn = TPUModelRunner.compute_selected_top_tokens_and_substitute
+    compiled = torch.compile(
+        fn._torchdynamo_orig_callable, backend=counter, fullgraph=True, dynamic=False
+    )
+    runner = _runner(torch.randn(64, 8, generator=torch.Generator().manual_seed(0)))
+    runner.compute_selected_top_tokens_and_substitute = lambda *args: compiled(
+        runner, *args
+    )
+    runner.scheduler_config = SimpleNamespace(async_scheduling=True)
+    runner.pcp_manager = None
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: 8)
+    runner._hidden_states_dtype = torch.float32
+    runner.device = torch.device("cpu")
+    runner.num_tokens_paddings = [8]
+    runner.num_reqs_paddings = [4]
+    runner.max_num_reqs = 8
+    runner.uses_mrope = True
+    runner.num_reqs_max_model_len = 6
+    runner.num_reqs_most_model_len = None
+    runner._top_tokens_substitute_shapes = set()
+    runner._advance_delta_cache = {}
+    runner._update_num_xla_graphs = lambda _name: None
+
+    TPUModelRunner._precompile_top_tokens_and_substitute(runner)
+    assert runner._top_tokens_substitute_shapes == {(8, 4, 6)}
+    assert counter.frame_count == 1
+
+    host_positions = np.array([[5, 6, 7, 0, 0, 0, 0, 0]] * 3, dtype=np.int32)
+    host_seq_lens = np.array([6, 7, 8, 0, 0, 0], dtype=np.int32)
+    runner._chunk_substitution = (
+        (8,),
+        torch.zeros(8, dtype=torch.int32),
+        torch.arange(8, dtype=torch.int32),
+        torch.tensor([0, 1, 2] + [-1] * 5, dtype=torch.int32),
+    )
+    runner._chunk_positions = (
+        torch.from_numpy(host_positions.copy()),
+        torch.from_numpy(host_seq_lens.copy()),
+        host_positions,
+        host_seq_lens,
+        3,
+        3,
+    )
+    with torch.no_grad():
+        TPUModelRunner._compute_top_tokens_and_predict(
+            runner, torch.randn(8, 8), torch.tensor([0, 1, 2, 2], dtype=torch.int32), 1
+        )
+
+    assert counter.frame_count == 1
+    assert runner._predicted_positions.seq_lens.tolist() == [7, 8, 9, 0, 0, 0]

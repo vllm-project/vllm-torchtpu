@@ -502,6 +502,25 @@ class _PredictedSubstitution:
     next_input_ids: torch.Tensor
 
 
+@dataclass(frozen=True)
+class _PredictedPositions:
+    """The next step's positions and seq_lens, advanced inside this step's
+    top-tokens program, and the host values they hold: a step whose host
+    values equal them takes them instead of uploading its own."""
+
+    host_positions: np.ndarray
+    host_seq_lens: np.ndarray
+    positions: torch.Tensor
+    seq_lens: torch.Tensor
+
+    def matches(
+        self, host_positions: torch.Tensor, host_seq_lens: torch.Tensor
+    ) -> bool:
+        return np.array_equal(
+            self.host_positions, host_positions.numpy()
+        ) and np.array_equal(self.host_seq_lens, host_seq_lens.numpy())
+
+
 logger = init_logger(__name__)
 
 
@@ -1269,9 +1288,21 @@ class TPUModelRunner(GPUModelRunner):
         ) = None
         # Set by `_compute_top_tokens_and_predict`, read by the next step.
         self._predicted_substitution: _PredictedSubstitution | None = None
-        # (tokens, sample rows) shapes precompiled for
+        # This chunk's positions and seq_lens: (device positions, device
+        # seq_lens, host positions, host seq_lens, live tokens, live requests).
+        self._chunk_positions: (
+            tuple[torch.Tensor, torch.Tensor, np.ndarray, np.ndarray, int, int] | None
+        ) = None
+        # Set by `_compute_top_tokens_and_predict`, read by the next step.
+        self._predicted_positions: _PredictedPositions | None = None
+        # (positions shape, live tokens, seq_lens width, live requests) ->
+        # host and device advance deltas (`_advance_deltas`).
+        self._advance_delta_cache: dict[
+            tuple, tuple[np.ndarray, np.ndarray, torch.Tensor, torch.Tensor]
+        ] = {}
+        # (tokens, sample rows, seq_lens width) shapes precompiled for
         # `compute_selected_top_tokens_and_substitute`.
-        self._top_tokens_substitute_shapes: set[tuple[int, int]] = set()
+        self._top_tokens_substitute_shapes: set[tuple[int, int, int]] = set()
         # Walk layout -> its last staged block-table upload and walk products,
         # least recently used first; see `stage_block_table_uploads`.
         self._staged_walks: OrderedDict[tuple, _StagedWalk] = OrderedDict()
@@ -3953,14 +3984,10 @@ class TPUModelRunner(GPUModelRunner):
             host_input_ids,
             extra_key=cur_input_indices.tobytes() + pre_next_tokens_indices.tobytes(),
         )
-        if self.uses_mrope:
-            if zero_pad_tail:
-                self.mrope_positions.cpu[
-                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
-                ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
-            )
+        if self.uses_mrope and zero_pad_tail:
+            self.mrope_positions.cpu[
+                :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+            ] = 0
         if use_max_model_len:
             target_num_reqs = self.num_reqs_max_model_len
         else:
@@ -3979,15 +4006,40 @@ class TPUModelRunner(GPUModelRunner):
         packed_rejected = (
             subtract_rejected and not self.uses_mrope and self.device.type == "tpu"
         )
-        if not self.uses_mrope and not packed_rejected:
-            self.position_ids = self.positions_cpu[local_token_slice].to(
-                self.device, non_blocking=True
-            )
+        predicted_positions, self._predicted_positions = (
+            self._predicted_positions,
+            None,
+        )
+        self._chunk_positions = None
         seq_lens: torch.Tensor | None = None
         if not packed_rejected:
-            seq_lens = self.seq_lens_cpu[:target_num_reqs].to(
-                self.device, non_blocking=True
+            host_positions = (
+                self.mrope_positions.cpu[:, local_token_slice]
+                if self.uses_mrope
+                else self.positions_cpu[local_token_slice]
             )
+            host_seq_lens = self.seq_lens_cpu[:target_num_reqs]
+            if (
+                not subtract_rejected
+                and predicted_positions is not None
+                and predicted_positions.matches(host_positions, host_seq_lens)
+            ):
+                # The previous step's top-tokens program advanced its own
+                # positions and seq_lens to exactly these values.
+                self.position_ids = predicted_positions.positions
+                seq_lens = predicted_positions.seq_lens
+            else:
+                self.position_ids = host_positions.to(self.device, non_blocking=True)
+                seq_lens = host_seq_lens.to(self.device, non_blocking=True)
+            if not subtract_rejected:
+                self._chunk_positions = (
+                    self.position_ids,
+                    seq_lens,
+                    host_positions.numpy().copy(),
+                    host_seq_lens.numpy().copy(),
+                    int(local_total_num_scheduled_tokens),
+                    num_reqs,
+                )
 
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
@@ -7897,6 +7949,10 @@ class TPUModelRunner(GPUModelRunner):
         ):
             return
         hsize = self.model_config.get_hidden_size()
+        # The seq_lens widths `_prepare_inputs` uploads.
+        seq_lens_widths = {self.num_reqs_max_model_len}
+        if self.num_reqs_most_model_len is not None:
+            seq_lens_widths.add(self.num_reqs_most_model_len)
         with self._precompile_timed("compute_selected_top_tokens_and_substitute"):
             for num_tokens in self.num_tokens_paddings:
                 if num_tokens > self.max_num_reqs:
@@ -7907,15 +7963,39 @@ class TPUModelRunner(GPUModelRunner):
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
                 cur = torch.arange(num_tokens, dtype=torch.int32).to(self.device)
                 pre = torch.full((num_tokens,), -1, dtype=torch.int32).to(self.device)
-                for num_reqs in self.num_reqs_paddings:
-                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
-                    out = self.compute_selected_top_tokens_and_substitute(
-                        dummy_hidden, indices, input_ids, cur, pre
+                positions_shape = (3, num_tokens) if self.uses_mrope else (num_tokens,)
+                # Values and deltas are separate tensors, as in serving: Dynamo
+                # guards a repeated tensor argument to stay one object.
+                positions = torch.zeros(positions_shape, dtype=torch.int32).to(
+                    self.device
+                )
+                positions_delta = torch.zeros_like(positions)
+                for seq_lens_width in seq_lens_widths:
+                    seq_lens = torch.zeros(seq_lens_width, dtype=torch.int32).to(
+                        self.device
                     )
-                    synchronize_tensors(out)
-                    self._top_tokens_substitute_shapes.add((num_tokens, num_reqs))
-                    if num_reqs >= num_tokens:
-                        break
+                    seq_lens_delta = torch.zeros_like(seq_lens)
+                    for num_reqs in self.num_reqs_paddings:
+                        indices = torch.zeros(num_reqs, dtype=torch.int32).to(
+                            self.device
+                        )
+                        out = self.compute_selected_top_tokens_and_substitute(
+                            dummy_hidden,
+                            indices,
+                            input_ids,
+                            cur,
+                            pre,
+                            positions,
+                            positions_delta,
+                            seq_lens,
+                            seq_lens_delta,
+                        )
+                        synchronize_tensors(out)
+                        self._top_tokens_substitute_shapes.add(
+                            (num_tokens, num_reqs, seq_lens_width)
+                        )
+                        if num_reqs >= num_tokens:
+                            break
 
     def _precompile_compute_top_tokens(self) -> None:
         if self._greedy_head_owner is None:
@@ -10662,9 +10742,14 @@ class TPUModelRunner(GPUModelRunner):
         input_ids: torch.Tensor,
         token_in_tpu_cur_input_indices: torch.Tensor,
         token_in_tpu_pre_next_tokens_indices: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """compute_selected_top_tokens, and the placeholder substitution of
-        these tokens into a copy of ``input_ids`` (`_substitute_placeholder_token`)."""
+        positions: torch.Tensor,
+        positions_delta: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_delta: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """compute_selected_top_tokens, the placeholder substitution of these
+        tokens into a copy of ``input_ids`` (`_substitute_placeholder_token`),
+        and ``positions`` and ``seq_lens`` advanced by their deltas."""
         if self._greedy_head_owner is None:
             raise RuntimeError("greedy top-token path requires a greedy head owner")
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
@@ -10675,7 +10760,38 @@ class TPUModelRunner(GPUModelRunner):
             token_in_tpu_pre_next_tokens_indices,
             tokens,
         )
-        return tokens, next_input_ids
+        return (
+            tokens,
+            next_input_ids,
+            positions + positions_delta,
+            seq_lens + seq_lens_delta,
+        )
+
+    def _advance_deltas(
+        self,
+        positions_shape: tuple[int, ...],
+        num_tokens: int,
+        seq_lens_width: int,
+        num_reqs: int,
+    ) -> tuple[np.ndarray, np.ndarray, torch.Tensor, torch.Tensor]:
+        """What a decode step adds to its positions and seq_lens for the next
+        one: 1 for each live token and request, 0 for padding. Host and device
+        copies, kept per layout (the host arrays stay alive for the upload)."""
+        key = (positions_shape, num_tokens, seq_lens_width, num_reqs)
+        deltas = self._advance_delta_cache.get(key)
+        if deltas is None:
+            positions_delta = np.zeros(positions_shape, dtype=np.int32)
+            positions_delta[..., :num_tokens] = 1
+            seq_lens_delta = np.zeros(seq_lens_width, dtype=np.int32)
+            seq_lens_delta[:num_reqs] = 1
+            deltas = (
+                positions_delta,
+                seq_lens_delta,
+                torch.from_numpy(positions_delta).to(self.device, non_blocking=True),
+                torch.from_numpy(seq_lens_delta).to(self.device, non_blocking=True),
+            )
+            self._advance_delta_cache[key] = deltas
+        return deltas
 
     def _compute_top_tokens_and_predict(
         self,
@@ -10685,30 +10801,62 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         """compute_selected_top_tokens. When this chunk substituted placeholder
         tokens and is the step's only one, the same program also runs the next
-        step's substitution as it would be if the next step repeats this one's
-        inputs; `_apply_async_token_substitution` takes that result when they
-        do and saves a program launch of its own."""
+        step's substitution and advances its positions and seq_lens as they
+        would be if the next step repeats this one's requests one token on;
+        `_apply_async_token_substitution` and `_prepare_inputs` take those
+        results when they do and save a program launch and two uploads."""
         chunk, self._chunk_substitution = self._chunk_substitution, None
+        positions, self._chunk_positions = self._chunk_positions, None
         if (
             chunk is None
+            or positions is None
             or num_chunks != 1
             # Under interleaved PCP the hidden rows are gathered across ranks
             # and input_ids holds this rank's tokens only.
             or hidden_states.shape[0] != chunk[1].shape[0]
-            or (hidden_states.shape[0], indices_do_sample.shape[0])
+            or (
+                hidden_states.shape[0],
+                indices_do_sample.shape[0],
+                positions[1].shape[0],
+            )
             not in self._top_tokens_substitute_shapes
         ):
             return self.compute_selected_top_tokens(hidden_states, indices_do_sample)
         key, input_ids, cur_input_indices, pre_next_tokens_indices = chunk
-        tokens, next_input_ids = self.compute_selected_top_tokens_and_substitute(
-            hidden_states,
-            indices_do_sample,
-            input_ids,
-            cur_input_indices,
-            pre_next_tokens_indices,
+        (
+            positions_dev,
+            seq_lens_dev,
+            host_positions,
+            host_seq_lens,
+            num_tokens,
+            num_reqs,
+        ) = positions
+        positions_delta, seq_lens_delta, positions_delta_dev, seq_lens_delta_dev = (
+            self._advance_deltas(
+                host_positions.shape, num_tokens, host_seq_lens.shape[0], num_reqs
+            )
+        )
+        tokens, next_input_ids, next_positions, next_seq_lens = (
+            self.compute_selected_top_tokens_and_substitute(
+                hidden_states,
+                indices_do_sample,
+                input_ids,
+                cur_input_indices,
+                pre_next_tokens_indices,
+                positions_dev,
+                positions_delta_dev,
+                seq_lens_dev,
+                seq_lens_delta_dev,
+            )
         )
         self._predicted_substitution = _PredictedSubstitution(
             key, input_ids, tokens, next_input_ids
+        )
+        self._predicted_positions = _PredictedPositions(
+            host_positions + positions_delta,
+            host_seq_lens + seq_lens_delta,
+            next_positions,
+            next_seq_lens,
         )
         return tokens
 
