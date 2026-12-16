@@ -17,6 +17,7 @@ coverage, the per-visit KV-cache layout, and the looped decoder against
 transformers (hf_reference.pt), with the paged attention and short-conv ops
 carrying their caches over prefill and decode steps."""
 
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -59,7 +60,8 @@ from vllm_torchtpu.models.inkling2_mini.hf_config import (
     Inkling2LoopMMConfig,
     Inkling2LoopTextConfig,
 )
-from vllm_torchtpu.models.inkling2_mini.ops import attention, sconv
+from vllm_torchtpu.models.inkling2_mini.kernels import attn_res_mix
+from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.tpu_info import get_chip_version
 
@@ -966,6 +968,42 @@ def test_chunked_prefill_and_decode_carry_every_visits_caches(tiny_model):
     cos = _visit_cosines(stepped.visit_outputs, one_step.visit_outputs)
     # Same model and numerics, only chunked: no chaos to amplify.
     assert cos.min() > 0.999, cos
+
+
+def _host_jax_op(fn):
+    """A layer-input jax op body on the host; its outputs take p0's dtype."""
+
+    def call(*args):
+        dtype = args[4].dtype
+        out = fn(*(_to_jax(a) if isinstance(a, torch.Tensor) else a for a in args))
+        if isinstance(out, tuple):
+            return tuple(_to_torch(o, dtype) for o in out)
+        return _to_torch(out, dtype)
+
+    return call
+
+
+def test_fused_layer_inputs_match_the_xla_path(tiny_model, monkeypatch):
+    """The fused mix / message gate / norm kernel (interpreted) on every layer
+    input, prefill and decode steps alike, matches transformers and the XLA
+    path it replaces on the large buckets."""
+    _, reference, run = tiny_model
+    steps = ([24], [11, 6, 1, 1, 1, 1, 1, 1, 1])
+    xla = [run(chunks) for chunks in steps]
+    monkeypatch.setattr(attn_res, "FUSED_MIN_TOKENS", 1)
+    monkeypatch.setattr(
+        attn_res,
+        "attn_res_mix",
+        functools.partial(attn_res_mix.attn_res_mix, interpret=True),
+    )
+    for name in ("norm1", "norm3", "gated1", "gated3"):
+        op = _host_jax_op(getattr(attn_res, f"_{name}"))
+        monkeypatch.setattr(attn_res, f"_{name}_op", op)
+    for chunks, expected in zip(steps, xla, strict=True):
+        fused = run(chunks)
+        _assert_matches_transformers(reference, fused)
+        cos = _visit_cosines(fused.visit_outputs, expected.visit_outputs)
+        assert cos[:_TIGHT_VISITS].min() > 0.999, cos
 
 
 def test_messages_reach_the_output(tiny_model):

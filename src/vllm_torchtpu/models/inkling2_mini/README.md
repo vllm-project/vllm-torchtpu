@@ -35,7 +35,10 @@ plain stack (each layer once), for test models cut from the checkpoint.
 Attention runs a Pallas ragged paged-attention kernel with the relative bias
 and sink (`kernels/rel_sink_attention.py`) over the paged KV cache of a stock
 `Attention` layer; `ops/attention.py` keeps the XLA reference it is tested
-against.
+against. On the large (prefill-carrying) buckets each layer input's block
+attention residual, loop message gates and RMSNorms run as one Pallas kernel
+(`kernels/attn_res_mix.py`, through `ops/attn_res.py`); the decode buckets
+keep the torch code.
 
 Not supported: images (the vision tower is not loaded), MTP / speculative
 decoding, prefix caching (the conv states live in per-request runner slots),

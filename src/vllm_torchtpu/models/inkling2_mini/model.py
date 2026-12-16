@@ -43,6 +43,7 @@ weights are skipped.
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import cast
@@ -576,41 +577,108 @@ class Inkling2DecoderLayer(nn.Module):
         blocks: Sequence[torch.Tensor],
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
-        messages: Sequence[torch.Tensor] | None = None,
+        num_tokens: torch.Tensor,
+        message_source: tuple[Sequence[torch.Tensor], torch.Tensor] | None = None,
+        message_queries: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``h`` the layer input, ``blocks`` the completed blocks so far,
-        ``messages`` the (q, k, v, mlp) messages of a core layer's pass >= 1."""
+        ``num_tokens`` the step's real tokens (int32 ``[1]``); a core layer's
+        pass >= 1 reads its (q, k, v, mlp) messages from ``message_source``
+        (the previous pass's blocks and output) with ``message_queries``."""
         dtype = h.dtype
-        norms = list(self.input_norms.values())
-        if self.attn_query is None:
-            inputs = [h] * len(norms)
-        else:
-            inputs = list(attn_res.block_attn_res(blocks, h, self.attn_query, self.eps))
-        if self.is_local:
-            inputs, norms = inputs * 3, norms * 3
+        fused = attn_res.use_fused(h.shape[0])
         gates = self.message_gates
-        if messages is not None:
-            assert gates is not None
-            inputs = [
-                gates[kind](x, m)
-                for kind, x, m in zip(MESSAGE_KINDS, inputs, messages, strict=False)
-            ]
-        xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
+        if message_source is not None:
+            assert gates is not None and message_queries is not None
+        norms = list(self.input_norms.values())
+        messages = None
+        if message_source is not None and not fused:
+            messages = attn_res.block_attn_res(
+                *message_source, message_queries, self.eps
+            )
+        if fused and self.attn_query is not None:
+            xq, xk, xv = self._fused_inputs(
+                blocks, [h], self.attn_query, norms, num_tokens,
+                message_source, message_queries, MESSAGE_KINDS[:3],
+            )  # fmt: skip
+        else:
+            if self.attn_query is None:
+                inputs = [h] * len(norms)
+            else:
+                inputs = list(
+                    attn_res.block_attn_res(blocks, h, self.attn_query, self.eps)
+                )
+            if self.is_local:
+                inputs, norms = inputs * 3, norms * 3
+            if messages is not None:
+                assert gates is not None
+                inputs = [
+                    gates[kind](x, m)
+                    for kind, x, m in zip(MESSAGE_KINDS, inputs, messages, strict=False)
+                ]
+            xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
         a = self.attn(xq, xk, xv, None if self.is_local else tau, caches)
         a = caches.conv_state.conv(a, self.attn_taps, ConvStream.ATTN_OUT)
 
         if self.is_block_boundary:
             blocks = [*blocks, h]
-            partial = a.float()
+            partial_terms = [a]
         else:
-            partial = h.float() + a.float()
-        (mlp_in,) = attn_res.block_attn_res(blocks, partial, self.mlp_query, self.eps)
-        if messages is not None:
-            assert gates is not None
-            mlp_in = gates["mlp"](mlp_in, messages[3])
-        out = self.mlp(self.mlp_norm(mlp_in, dtype))
+            partial_terms = [h, a]
+        if fused:
+            (mlp_in,) = self._fused_inputs(
+                blocks, partial_terms, self.mlp_query, [self.mlp_norm],
+                num_tokens, message_source, message_queries, MESSAGE_KINDS[3:],
+            )  # fmt: skip
+        else:
+            partial = functools.reduce(torch.add, (t.float() for t in partial_terms))
+            (mlp_x,) = attn_res.block_attn_res(
+                blocks, partial, self.mlp_query, self.eps
+            )
+            if messages is not None:
+                assert gates is not None
+                mlp_x = gates["mlp"](mlp_x, messages[3])
+            mlp_in = self.mlp_norm(mlp_x, dtype)
+        out = self.mlp(mlp_in)
         out = caches.conv_state.conv(out, self.mlp_taps, ConvStream.MLP_OUT)
+        partial = functools.reduce(torch.add, (t.float() for t in partial_terms))
         return (partial + out.float()).to(dtype)
+
+    def _fused_inputs(
+        self,
+        blocks: Sequence[torch.Tensor],
+        partial: Sequence[torch.Tensor],
+        queries: torch.Tensor,
+        norms: Sequence[Inkling2RMSNorm],
+        num_tokens: torch.Tensor,
+        message_source: tuple[Sequence[torch.Tensor], torch.Tensor] | None,
+        message_queries: torch.Tensor | None,
+        kinds: Sequence[str],
+    ) -> list[torch.Tensor]:
+        """The kernel path of a layer input: one output per message kind
+        (local layers norm their one mix three times)."""
+        weights = [norm.weight for norm in norms]
+        if len(weights) < len(kinds):
+            weights = weights * len(kinds)
+        gates = None
+        if message_source is not None:
+            assert self.message_gates is not None and message_queries is not None
+            modules = [self.message_gates[kind] for kind in kinds]
+            gates = attn_res.Gates(
+                blocks=message_source[0],
+                last=message_source[1],
+                queries=message_queries,
+                query_offset=MESSAGE_KINDS.index(kinds[0]),
+                down=[m.down_weight for m in modules],
+                forget_gain=[m.forget_gain for m in modules],
+            )
+        elif len(norms) < len(kinds):
+            # Ungated local layers: q, k and v read the same normed mix.
+            weights = weights[:1]
+        outs = attn_res.fused_layer_input(
+            blocks, partial, queries, weights, num_tokens, self.eps, gates
+        )
+        return outs * (len(kinds) // len(outs))
 
 
 @support_torch_compile(
@@ -685,6 +753,13 @@ class Inkling2LoopModel(nn.Module):
         visits = cast(Sequence[Inkling2VisitCaches], self.visits)
         core = self.config.loop_core_layers
         h, blocks = inputs_embeds, []
+        metadata = runtime_metadata(visits[0].attn.layer_name)
+        num_tokens = attn_res.real_tokens(
+            None if metadata is None else metadata.query_start_loc,
+            None if metadata is None else metadata.request_distribution,
+            h.shape[0],
+            h.device,
+        )
         pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
         message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None
         for visit, i in enumerate(self.visit_layer_ids):
@@ -698,16 +773,26 @@ class Inkling2LoopModel(nn.Module):
                     # and its output.
                     message_source = blocks[len(pre_loop[1]) + 1 :], h
                     h, blocks = pre_loop
-            messages = None
-            if message_source is not None and i in core:
+            gated = message_source is not None and i in core
+            if gated:
                 assert self.message_queries is not None
-                messages = attn_res.block_attn_res(
-                    *message_source, self.message_queries[i - core.start], self.eps
-                )
-            out = layers[i](h, blocks, tau, visits[visit], messages)
+            out = layers[i](
+                h,
+                blocks,
+                tau,
+                visits[visit],
+                num_tokens,
+                message_source if gated else None,
+                self.message_queries[i - core.start] if gated else None,
+            )
             if layers[i].is_block_boundary:
                 blocks = [*blocks, h]
             h = out
+        if attn_res.use_fused(h.shape[0]):
+            (final,) = attn_res.fused_layer_input(
+                blocks, [h], self.output_query, [self.norm.weight], num_tokens, self.eps
+            )
+            return final
         (final,) = attn_res.block_attn_res(blocks, h, self.output_query, self.eps)
         return self.norm(final, h.dtype)
 

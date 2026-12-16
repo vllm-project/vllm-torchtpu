@@ -1,0 +1,380 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""One layer input of Inkling2 in one kernel: the block attention residual
+mix, the loop message gates and the RMSNorms.
+
+Per token (fp32 throughout, as ``ops/attn_res.py`` and ``model.py``):
+
+    x_q  = sum_s softmax_s(q . rms(src_s) / sqrt(H)) * rms(src_s)
+    m_o  = the same mix of the message sources with message query o
+    x_o  = (1 - f) * x_q + g * m_o,  [f, g] = tanh(bf16(bf16(rms(x_q)) Dx^T
+                                         + bf16(rms(m_o)) Dm^T) FG^T)
+    out_o = bf16(rms(x_o) * w_o)
+
+with the gate only when message sources are given. Tokens are tiled by
+rows; every intermediate stays in VMEM, so HBM sees only the bf16 sources
+and outputs. Tiles past the step's real tokens read nothing and write
+zeros.
+"""
+
+from __future__ import annotations
+
+import functools
+from collections.abc import Sequence
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+# Token rows per grid step; a multiple of the bf16 sublane tile (16).
+_BLOCK_TOKENS = 256
+# Rows per step of the per-token (VPU) loops inside a tile.
+_ROW_CHUNK = 16
+# Output columns per step of the gate's up projection.
+_GATE_COLUMNS = 256
+_NT = (((1,), (1,)), ((), ()))
+
+
+class MessageGates(NamedTuple):
+    """The message sources and gate weights of a core layer's pass >= 1.
+
+    ``queries[query_offset + o]`` mixes the message gating output ``o``,
+    with ``down[o]`` ``[R, 2H]`` and ``forget_gain[o]`` ``[2H, R]``.
+    """
+
+    blocks: Sequence[jax.Array]
+    last: jax.Array
+    queries: jax.Array
+    query_offset: int
+    down: Sequence[jax.Array]
+    forget_gain: Sequence[jax.Array]
+
+
+def _row_chunk(block_tokens: int) -> int:
+    for rows in (_ROW_CHUNK, 8):
+        if block_tokens % rows == 0:
+            return rows
+    return block_tokens
+
+
+def _kernel(
+    total_ref,
+    *refs,
+    num_blocks: int,
+    num_partial: int,
+    num_queries: int,
+    num_outputs: int,
+    num_msg_blocks: int | None,
+    msg_query_offset: int,
+    eps: float,
+):
+    refs = list(refs)
+
+    def take(n):
+        out = refs[:n]
+        del refs[:n]
+        return out
+
+    block_refs = take(num_blocks)
+    partial_refs = take(num_partial)
+    (query_ref,) = take(1)
+    norm_refs = take(num_outputs)
+    gated = num_msg_blocks is not None
+    if gated:
+        msg_refs = take(num_msg_blocks + 1)
+        (msg_query_ref,) = take(1)
+        down_refs = take(num_outputs)
+        fg_refs = take(num_outputs)
+    out_refs = take(num_outputs)
+    if gated:
+        x_scr = take(num_queries)
+        xn_scr = take(num_queries)
+        m_scr = take(num_outputs)
+        mn_scr = take(num_outputs)
+        (y_scr,) = take(1)
+    assert not refs
+
+    block_tokens, hidden = out_refs[0].shape
+    rows = _row_chunk(block_tokens)
+    tile_start = pl.program_id(0) * block_tokens
+    total = total_ref[0]
+
+    def mix_of(o):
+        return o if num_queries > 1 else 0
+
+    def inv_rms(v):
+        return jax.lax.rsqrt(jnp.sum(v * v, axis=-1, keepdims=True) / hidden + eps)
+
+    def mix(loaders, q_ref, q_rows):
+        """``attn_res.block_attn_res`` of the sources ``loaders`` load, for the
+        query rows ``q_rows`` of ``q_ref``."""
+        queries = [q_ref[q : q + 1, :] for q in q_rows]
+        invs, logits = [], []
+        for load in loaders:
+            v = load()
+            inv = inv_rms(v)
+            invs.append(inv)
+            logits.append(
+                [
+                    jnp.sum(v * q, axis=-1, keepdims=True) * (inv * hidden**-0.5)
+                    for q in queries
+                ]
+            )
+        outs = []
+        for j in range(len(q_rows)):
+            col = [logits[s][j] for s in range(len(loaders))]
+            top = functools.reduce(jnp.maximum, col)
+            exps = [jnp.exp(c - top) for c in col]
+            denom = functools.reduce(jnp.add, exps)
+            weights = [e / denom * inv for e, inv in zip(exps, invs)]
+            out = weights[0] * loaders[0]()
+            for w, load in zip(weights[1:], loaders[1:]):
+                out = out + w * load()
+            outs.append(out)
+        return outs
+
+    def source_loaders(row_slice):
+        loaders = [
+            (lambda r=r: r[row_slice, :].astype(jnp.float32)) for r in block_refs
+        ]
+
+        def last():
+            v = partial_refs[0][row_slice, :].astype(jnp.float32)
+            for r in partial_refs[1:]:
+                v = v + r[row_slice, :].astype(jnp.float32)
+            return v
+
+        return loaders + [last]
+
+    def norm_store(o, row_slice, v, inv, row0, nrows):
+        token = row0 + jax.lax.broadcasted_iota(jnp.int32, (nrows, 1), 0)
+        w = norm_refs[o][...].astype(jnp.float32).reshape(1, hidden)
+        out_refs[o][row_slice, :] = jnp.where(token < total, v * inv * w, 0.0).astype(
+            out_refs[o].dtype
+        )
+
+    @pl.when(tile_start >= total)
+    def _():
+        for r in out_refs:
+            r[...] = jnp.zeros(r.shape, r.dtype)
+
+    @pl.when(tile_start < total)
+    def _():
+        def row_body(c, carry):
+            r0 = pl.multiple_of(c * rows, rows)
+            row_slice = pl.ds(r0, rows)
+            xs = mix(source_loaders(row_slice), query_ref, range(num_queries))
+            if not gated:
+                for o in range(num_outputs):
+                    x = xs[mix_of(o)]
+                    norm_store(o, row_slice, x, inv_rms(x), tile_start + r0, rows)
+                return carry
+            for q, x in enumerate(xs):
+                x_scr[q][row_slice, :] = x
+                xn_scr[q][row_slice, :] = (x * inv_rms(x)).astype(xn_scr[q].dtype)
+            msg_loaders = [
+                (lambda r=r: r[row_slice, :].astype(jnp.float32)) for r in msg_refs
+            ]
+            ms = mix(
+                msg_loaders,
+                msg_query_ref,
+                range(msg_query_offset, msg_query_offset + num_outputs),
+            )
+            for o, m in enumerate(ms):
+                m_scr[o][row_slice, :] = m
+                mn_scr[o][row_slice, :] = (m * inv_rms(m)).astype(mn_scr[o].dtype)
+            return carry
+
+        jax.lax.fori_loop(0, block_tokens // rows, row_body, 0)
+        if not gated:
+            return
+
+        columns = min(_GATE_COLUMNS, hidden)
+        assert hidden % columns == 0
+        for o in range(num_outputs):
+            q = mix_of(o)
+            down = down_refs[o]
+            g = jax.lax.dot_general(
+                xn_scr[q][...],
+                down[:, :hidden],
+                _NT,
+                preferred_element_type=jnp.float32,
+            ) + jax.lax.dot_general(
+                mn_scr[o][...],
+                down[:, hidden:],
+                _NT,
+                preferred_element_type=jnp.float32,
+            )
+            g = g.astype(down.dtype)
+            fg = fg_refs[o]
+            sumsq = jnp.zeros((block_tokens, 1), jnp.float32)
+            for c in range(hidden // columns):
+                cols = pl.ds(c * columns, columns)
+                forget, gain = (
+                    jnp.tanh(
+                        jax.lax.dot_general(
+                            g,
+                            fg[pl.ds(offset + c * columns, columns), :],
+                            _NT,
+                            preferred_element_type=jnp.float32,
+                        )
+                    )
+                    for offset in (0, hidden)
+                )
+                y = (1 - forget) * x_scr[q][:, cols] + gain * m_scr[o][:, cols]
+                y_scr[:, cols] = y
+                sumsq = sumsq + jnp.sum(y * y, axis=-1, keepdims=True)
+            inv = jax.lax.rsqrt(sumsq / hidden + eps)
+
+            token = tile_start + jax.lax.broadcasted_iota(
+                jnp.int32, (block_tokens, 1), 0
+            )
+            w = norm_refs[o][...].astype(jnp.float32).reshape(1, hidden)
+            for c in range(hidden // columns):
+                cols = pl.ds(c * columns, columns)
+                w_cols = w[:, c * columns : (c + 1) * columns]
+                out_refs[o][:, cols] = jnp.where(
+                    token < total, y_scr[:, cols] * inv * w_cols, 0.0
+                ).astype(out_refs[o].dtype)
+
+
+def _vmem_limit(
+    block_tokens: int,
+    hidden: int,
+    num_sources: int,
+    num_queries: int,
+    num_outputs: int,
+    gates: MessageGates | None,
+) -> int:
+    """Scoped VMEM of one call: double-buffered bf16 token tiles in and out,
+    the gate scratch and weights, and room for Mosaic's temporaries."""
+    tile = block_tokens * hidden * 2
+    total = 2 * tile * (num_sources + num_outputs)
+    if gates is not None:
+        total += 2 * tile * (len(gates.blocks) + 1)
+        # fp32 x (per mix), m (per output) and y; bf16 rms(x) and rms(m).
+        total += tile * (3 * num_queries + 3 * num_outputs + 2)
+        weights = sum(d.size * d.dtype.itemsize for d in gates.down)
+        # forget_gain [2H, R < 128] pads its lanes to 128.
+        weights += sum(
+            fg.shape[0] * 128 * fg.dtype.itemsize for fg in gates.forget_gain
+        )
+        total += weights
+    return total + (8 << 20)
+
+
+def attn_res_mix(
+    blocks: Sequence[jax.Array],
+    partial: Sequence[jax.Array],
+    queries: jax.Array,
+    norm_weights: Sequence[jax.Array],
+    total: jax.Array,
+    *,
+    eps: float,
+    gates: MessageGates | None = None,
+    block_tokens: int = _BLOCK_TOKENS,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """The normed (and gated) layer inputs, one bf16 ``[T, H]`` per norm weight.
+
+    Args:
+      blocks: the block states, each ``[T, H]``.
+      partial: one or two ``[T, H]`` summed in fp32 into the last source.
+      queries: fp32 ``[num_queries, H]``; output ``o`` normalizes mix ``o``
+        (or mix 0 when there is one query).
+      norm_weights: the ``[H]`` RMSNorm weight of each output.
+      total: int32 count of real tokens; later rows of every output are 0.
+      gates: the message gates of a core layer's pass >= 1, or None.
+      block_tokens: token rows per grid step.
+    """
+    num_tokens, hidden = partial[0].shape
+    num_queries = queries.shape[0]
+    num_outputs = len(norm_weights)
+    if num_queries not in (1, num_outputs):
+        raise ValueError(f"{num_queries} queries for {num_outputs} outputs.")
+    out_dtype = partial[0].dtype
+    block_tokens = min(block_tokens, num_tokens)
+    grid = (pl.cdiv(num_tokens, block_tokens),)
+
+    def token_map(i, total_ref):
+        # Tiles past the real tokens re-read the last real tile: no DMA.
+        last = jnp.maximum(total_ref[0] - 1, 0) // block_tokens
+        return (jnp.minimum(i, last), 0)
+
+    def whole(shape, buffers=2):
+        return pl.BlockSpec(
+            shape,
+            lambda i, total_ref: (0,) * len(shape),
+            pipeline_mode=pl.Buffered(buffers),
+        )
+
+    tokens = pl.BlockSpec((block_tokens, hidden), token_map)
+    sources = [*blocks, *partial]
+    inputs = [*sources, queries, *norm_weights]
+    in_specs = [tokens] * len(sources) + [whole(queries.shape)]
+    in_specs += [whole((hidden,))] * num_outputs
+    scratch = []
+    num_msg_blocks = None
+    if gates is not None:
+        if len(gates.down) != num_outputs or len(gates.forget_gain) != num_outputs:
+            raise ValueError("One gate per output.")
+        num_msg_blocks = len(gates.blocks)
+        inputs += [*gates.blocks, gates.last, gates.queries, *gates.down]
+        inputs += list(gates.forget_gain)
+        in_specs += [tokens] * (num_msg_blocks + 1) + [whole(gates.queries.shape)]
+        # The weights' blocks never change: one buffer each.
+        in_specs += [whole(d.shape, buffers=1) for d in gates.down]
+        in_specs += [whole(fg.shape, buffers=1) for fg in gates.forget_gain]
+        gate_dtype = gates.down[0].dtype
+        f32 = pltpu.VMEM((block_tokens, hidden), jnp.float32)
+        low = pltpu.VMEM((block_tokens, hidden), gate_dtype)
+        scratch = (
+            [f32] * num_queries
+            + [low] * num_queries
+            + [f32] * num_outputs
+            + [low] * num_outputs
+            + [f32]
+        )
+    kernel = functools.partial(
+        _kernel,
+        num_blocks=len(blocks),
+        num_partial=len(partial),
+        num_queries=num_queries,
+        num_outputs=num_outputs,
+        num_msg_blocks=num_msg_blocks,
+        msg_query_offset=0 if gates is None else gates.query_offset,
+        eps=eps,
+    )
+    outs = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=grid,
+            in_specs=in_specs,
+            out_specs=[pl.BlockSpec((block_tokens, hidden), lambda i, t: (i, 0))]
+            * num_outputs,
+            scratch_shapes=scratch,
+        ),
+        out_shape=[jax.ShapeDtypeStruct((num_tokens, hidden), out_dtype)] * num_outputs,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_vmem_limit(
+                block_tokens, hidden, len(sources), num_queries, num_outputs, gates
+            ),
+        ),
+        interpret=interpret,
+    )(jnp.reshape(total, (1,)).astype(jnp.int32), *inputs)
+    return list(outs)
