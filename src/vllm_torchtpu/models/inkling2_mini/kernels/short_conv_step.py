@@ -207,13 +207,15 @@ def _kernel(
             old = old_ref[r].astype(jnp.float32)
             return jnp.where(read_slots_ref[r] >= 0, old, 0.0)
 
-        for r in range(num_seqs):
+        # Loops over requests, not unrolled: the code of this branch is
+        # loaded on every call, decode steps included.
+        def heads(r, carry):
             start, query_len = starts_ref[r], query_lens_ref[r]
             for offset in range(history):
                 t = start + offset
 
                 @pl.when((offset < query_len) & (t < num_tokens))
-                def _(r=r, offset=offset, t=t):
+                def _(offset=offset, t=t):
                     old = old_rows(r)
                     row = pl.ds(t, 1)
                     out = ext_ref[pl.ds(_HALO + t, 1)]
@@ -226,12 +228,15 @@ def _kernel(
                         out = out + weight(lag, row) * src
                     acc_ref[row] = out
 
+            return carry
+
+        jax.lax.fori_loop(0, num_seqs, heads, 0)
+
         store_y(acc_ref[...])
 
-        for r in range(num_seqs):
-
+        def new_rows(r, carry):
             @pl.when(write_slots_ref[r] >= 0)
-            def _(r=r):
+            def _():
                 start, query_len = starts_ref[r], query_lens_ref[r]
                 old = old_rows(r)
                 rows = []
@@ -251,6 +256,9 @@ def _kernel(
                     [jnp.concatenate(rows).astype(new_ref.dtype), *spare]
                 )
 
+            return carry
+
+        jax.lax.fori_loop(0, num_seqs, new_rows, 0)
         start_writes()
 
     for r in range(num_seqs):
