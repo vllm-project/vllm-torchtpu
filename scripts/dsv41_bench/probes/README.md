@@ -42,7 +42,7 @@ sources it for the DP16 server-step sweep.
 
 | Probe | Change (one at a time) | ms per step at 12 / 16 / 32 / 48 per rank |
 |---|---|---|
-| pdD5 | decode-only EP16 baseline | 16.96 / 17.34 / 22.33 / 28.26 |
+| pdD4/pdD5 | decode-only EP16 baseline | 16.96 / 17.34 / 22.33 / 28.26 |
 | pdD6b | + recipe decode flags | 16.23 / - / - / 28.30 |
 | pdD8 | + BF16 head, FP8 LM head | 15.81 / 16.63 / 21.86 / 28.43 |
 | pdD9 | + 25-slot static layout, EPLB off | 15.49 / 16.29 / 21.68 / 29.46 |
