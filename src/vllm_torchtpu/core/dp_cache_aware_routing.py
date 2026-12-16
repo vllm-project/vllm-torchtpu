@@ -43,6 +43,17 @@ _MAX_BLOCKS_PER_RANK = 65536
 # KV-saturated queuing ranks spill over instead of evicting warm prefixes.
 _KV_PRESSURE_THRESHOLD = 0.5
 _KV_PRESSURE_PENALTY_FACTOR = 6.0
+# Imbalance guard, following sglang's cache-aware router: when per-rank
+# in-flight request counts (waiting + running) differ by more than
+# _BALANCE_ABS_THRESHOLD requests *and* the busiest rank has more than
+# _BALANCE_REL_THRESHOLD x the idlest rank's requests, prefix affinity is
+# ignored and the request goes to the least-loaded rank. The token-denominated
+# load above does not see decode work, so without this a long shared prefix can
+# pin all traffic to one warm rank while the others sit idle. 32 is sglang's
+# default absolute threshold; the relative threshold keeps uniformly high load
+# from triggering rebalancing.
+_BALANCE_ABS_THRESHOLD = 32
+_BALANCE_REL_THRESHOLD = 1.5
 
 
 def _get_block_hashes(
@@ -131,21 +142,35 @@ class CacheAwareDPRouter:
         num_engines = len(counts)
         best: tuple[tuple[int, float, int], int, int] | None = None
 
+        eff_inflight = [
+            max(
+                client.client_count * client.engine_inflight[client.core_engines[idx]],
+                counts[idx][0] + counts[idx][1],
+            )
+            for idx in range(num_engines)
+        ]
+        max_load, min_load = max(eff_inflight), min(eff_inflight)
+        imbalanced = (
+            max_load - min_load > _BALANCE_ABS_THRESHOLD
+            and max_load > min_load * _BALANCE_REL_THRESHOLD
+        )
+
         for i in range(num_engines):
             idx = (client.eng_start_index + i) % num_engines
-            waiting, running, kv_usage = counts[idx]
-            inflight = client.engine_inflight[client.core_engines[idx]]
-            eff_inflight = max(client.client_count * inflight, waiting + running)
+            waiting, _, kv_usage = counts[idx]
             uncached = max(0, num_tokens - self.probe_cached_tokens(idx, block_hashes))
-            load = self.pending_prefill_tokens[idx] + uncached
-            if waiting and kv_usage > _KV_PRESSURE_THRESHOLD:
-                load += int(
-                    waiting
-                    * _KV_PRESSURE_PENALTY_FACTOR
-                    * (kv_usage - _KV_PRESSURE_THRESHOLD)
-                    * max(num_tokens, self.block_size)
-                )
-            key = (load, eff_inflight, i)
+            if imbalanced:
+                key = (eff_inflight[idx], 0, i)
+            else:
+                load = self.pending_prefill_tokens[idx] + uncached
+                if waiting and kv_usage > _KV_PRESSURE_THRESHOLD:
+                    load += int(
+                        waiting
+                        * _KV_PRESSURE_PENALTY_FACTOR
+                        * (kv_usage - _KV_PRESSURE_THRESHOLD)
+                        * max(num_tokens, self.block_size)
+                    )
+                key = (load, eff_inflight[idx], i)
             if best is None or key < best[0]:
                 best = (key, idx, uncached)
 
@@ -165,13 +190,18 @@ class CacheAwareDPRouter:
         if rank >= len(self.rank_caches):
             return
         cache = self.rank_caches[rank]
-        for h in block_hashes:
+        # Touch suffix -> prefix so the chain head ends up most recently used
+        # and eviction drops tail blocks first. This mirrors the engine's
+        # BlockPool (blocks are freed in reverse order) and keeps
+        # probe_cached_tokens, which stops at the first miss, from losing a
+        # whole chain when only its head is evicted.
+        for h in reversed(block_hashes):
             if h in cache:
                 cache.move_to_end(h)
             else:
                 cache[h] = None
-                if len(cache) > self.max_blocks_per_rank:
-                    cache.popitem(last=False)
+        while len(cache) > self.max_blocks_per_rank:
+            cache.popitem(last=False)
         if uncached_tokens > 0:
             self.release_prefill(request_id)
             self._pending_reqs[request_id] = (rank, uncached_tokens)

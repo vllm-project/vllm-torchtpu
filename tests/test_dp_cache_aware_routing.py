@@ -393,9 +393,73 @@ def test_lru_eviction_bounds_memory():
         num_engines=1, block_size=16, hash_fn=hash_fn, max_blocks_per_rank=3
     )
     router.record_dispatch(0, "r1", [b"10", b"20", b"30", b"40"], 64)
-    assert list(router.rank_caches[0].keys()) == [b"20", b"30", b"40"]
+    # Tail block evicted first; the chain head survives.
+    assert list(router.rank_caches[0].keys()) == [b"30", b"20", b"10"]
+    assert router.probe_cached_tokens(0, [b"10", b"20", b"30", b"40"]) == 48
     router.record_dispatch(0, "r2", [b"20", b"50"], 32)
-    assert list(router.rank_caches[0].keys()) == [b"40", b"20", b"50"]
+    assert list(router.rank_caches[0].keys()) == [b"10", b"50", b"20"]
+
+
+def test_lru_eviction_keeps_chain_heads():
+    hash_fn = get_hash_fn_by_name("sha256")
+    router = CacheAwareDPRouter(
+        num_engines=1, block_size=16, hash_fn=hash_fn, max_blocks_per_rank=6
+    )
+    chain_a = [b"a0", b"a1", b"a2", b"a3"]
+    chain_b = [b"b0", b"b1", b"b2", b"b3"]
+    router.record_dispatch(0, "a", chain_a, 64)
+    router.record_dispatch(0, "b", chain_b, 64)
+    # Over capacity by two: evicts chain A's tail, so its prefix still matches.
+    assert router.probe_cached_tokens(0, chain_a) == 32
+    assert router.probe_cached_tokens(0, chain_b) == 64
+
+
+def test_imbalance_guard_overrides_prefix_affinity():
+    client = _make_fake_client(dp_size=2, block_size=16)
+
+    shared_prefix = list(range(512))
+    assert (
+        client.get_core_engine_for_request(_make_request("seed", shared_prefix))
+        == b"engine-0"
+    )
+    asyncio.run(
+        client.process_engine_outputs(
+            client,
+            SimpleNamespace(
+                outputs=[SimpleNamespace(request_id="seed")],
+                finished_requests=None,
+            ),
+        )
+    )
+
+    question = shared_prefix + list(range(9000, 9016))
+    # Warm rank is busy decoding, but within the imbalance threshold: affinity
+    # still wins.
+    client.lb_engines[0] = [0, 30, 0.1]
+    client.lb_engines[1] = [0, 0, 0.0]
+    assert (
+        client.get_core_engine_for_request(_make_request("q-1", question))
+        == b"engine-0"
+    )
+
+    # Decode load on the warm rank exceeds both thresholds: route to the idle
+    # rank even though it has no cached prefix.
+    client.lb_engines[0] = [0, 40, 0.1]
+    client.lb_engines[1] = [0, 0, 0.0]
+    assert (
+        client.get_core_engine_for_request(_make_request("q-2", question))
+        == b"engine-1"
+    )
+    router: CacheAwareDPRouter = client.__dict__[_ROUTER_ATTR]
+    assert (
+        router.probe_cached_tokens(
+            1,
+            _get_block_hashes(
+                _make_request("q-3", question), router.block_size, router.hash_fn
+            ),
+        )
+        == 528
+    )
 
 
 def test_disabled_via_env_or_prefix_caching_off(monkeypatch: pytest.MonkeyPatch):
