@@ -89,7 +89,7 @@ from vllm.v1.outputs import (
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
-from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation import direct_dispatch, shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.distributed import utils as dist_utils
@@ -393,10 +393,16 @@ def _update_read_offsets_impl(
 
 
 _reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
-_update_read_offsets_compiled = tpu_compile(_update_read_offsets_impl)
+# SharedFeatures.direct_dispatch: the small static-shape glue regions below
+# built with direct_dispatch.tpu_compile call their compiled graphs directly
+# once their inputs repeat (compilation/direct_dispatch.py); off, they are
+# `tpu_compile` regions. Each picks its path at its first call.
+_update_read_offsets_compiled = direct_dispatch.tpu_compile(_update_read_offsets_impl)
 _rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
-_spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
+_spec_seed_rows_compiled = direct_dispatch.tpu_compile(
+    spec_seed_rows.spec_seed_rows_impl
+)
 
 
 def _reset_read_offsets(
@@ -10539,6 +10545,9 @@ class TPUModelRunner(GPUModelRunner):
             cc.cache_dir, cc.local_cache_dir = saved_cache
             cc.compile_sizes = saved_sizes
             torch._dynamo.reset()
+            # The direct calls of the graphs the reset dropped (none unless
+            # SharedFeatures.direct_dispatch built a region).
+            direct_dispatch.reset()
             synchronize_device()
 
             # Sampling subgraphs (Phase A) — uses the restored cache_dir.
