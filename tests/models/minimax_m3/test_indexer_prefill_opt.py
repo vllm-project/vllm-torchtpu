@@ -16,6 +16,7 @@ indexer's large (prefill) class scored with unpaired pages or another chunk
 of pages per dot gives the same candidates and caches bit for bit, at one KV
 head per rank (DCP 2) and two (DCP 4, folded index heads); default off."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -41,6 +42,24 @@ def test_parse(monkeypatch):
         monkeypatch.setenv(ENV, bad)
         with pytest.raises(ValueError):
             msa_indexer.prefill_opt()
+
+
+def test_default_tiles(monkeypatch):
+    """`fp8_tiles_per_step`'s default: 4 tiles with K20 "ds", up to 4096 rows
+    a step, else 2; an explicit tiles<N> overrides it."""
+    cache = jax.ShapeDtypeStruct((64, 17, 4, 128), jnp.uint8)  # folded 4-bit
+
+    def tiles(block_q, rows=32768):
+        return msa_indexer.fp8_tiles_per_step(cache, block_q, True, rows)
+
+    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setenv(K20, "ds+fb")
+    assert (tiles(1024), tiles(2048), tiles(4096)) == (4, 2, 2)
+    assert tiles(1024, rows=2048) == 2
+    monkeypatch.setenv(K20, "fb")
+    assert tiles(1024) == 2
+    monkeypatch.setenv(ENV, "tiles4")
+    assert tiles(2048) == 4
 
 
 def test_chunk_override():
@@ -142,7 +161,8 @@ def test_fp8_queries_tiles_bitwise(dcp, g, tiles, monkeypatch):
 
 
 @pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
-def test_fp8_queries_tiles_full_groups_bitwise(dcp, g, monkeypatch):
+@pytest.mark.parametrize("tiles", ["tiles2", "tiles4"])
+def test_fp8_queries_tiles_full_groups_bitwise(dcp, g, tiles, monkeypatch):
     """`test_fp8_queries_tiles_bitwise` over a context of 36 pages per rank:
     the request's last lead tile (5 tiles of 128 rows) has no follower and a
     full page group, which it scores with its own rows only."""
@@ -156,7 +176,7 @@ def test_fp8_queries_tiles_full_groups_bitwise(dcp, g, monkeypatch):
     monkeypatch.setenv(K20, "ds+fb")
     monkeypatch.setenv(ENV, "unpair+chunk16+tiles1")
     ref_caches, ref = t._full(layer, meta, dcp)
-    monkeypatch.setenv(ENV, "unpair+chunk16+tiles2")
+    monkeypatch.setenv(ENV, f"unpair+chunk16+{tiles}")
     caches, cands = t._full(layer, meta, dcp)
     assert np.isfinite(np.asarray(ref)).any()
     np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))

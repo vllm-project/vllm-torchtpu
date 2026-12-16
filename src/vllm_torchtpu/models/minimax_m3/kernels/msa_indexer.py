@@ -345,7 +345,7 @@ class PrefillOpt(NamedTuple):
     # Pages per dot (0: `_v3_chunk`'s default).
     chunk: int = 0
     # Query tiles of one request scored per grid step on the fp8 tiles of
-    # folded 4-bit pages (0: `_FP8_TILES_PER_STEP`).
+    # folded 4-bit pages (0: `fp8_tiles_per_step`'s default).
     tiles: int = 0
 
 
@@ -1341,7 +1341,11 @@ def _kernel_v3(
             m = maxima(q_ref[:, cols], page_keys, size, scale_bcast=bcast, q_t=True)
         elif row_scale_ref is not None:
             m = maxima(
-                q_ref[:, cols], page_keys, size, scale_cols if folded else None, q_t=True
+                q_ref[:, cols],
+                page_keys,
+                size,
+                scale_cols if folded else None,
+                q_t=True,
             )
         else:
             m = maxima(
@@ -1593,8 +1597,12 @@ def _kernel_v3(
 # Query tiles per grid step of the fp8 tiles of folded 4-bit pages (prefill):
 # each step's straight-line body pays its MXU fill and the query split once
 # for this many tiles' rows. VMEM grows with it (the query block, the staged
-# scores and, with a fixed `chunk<N>`, each dot's product).
-_FP8_TILES_PER_STEP = 2
+# scores and, with a fixed `chunk<N>`, each dot's product). Four tiles halve
+# the grid steps of two; the kernel's code grows from ~18K to ~30K bundles
+# and still runs faster after other programs' code (`_kernel_v3_tiles`).
+_FP8_TILES_PER_STEP = 4
+# Most query rows a step of more than 2 default tiles scores (4 x 1024).
+_FP8_MAX_STEP_ROWS = 4096
 
 
 def _kernel_v3_tiles(
@@ -1764,7 +1772,13 @@ def fp8_tiles_per_step(
         or block_q % _SPLIT_ROWS
     ):
         return 1
-    tiles = prefill_opt().tiles or _FP8_TILES_PER_STEP
+    tiles = prefill_opt().tiles
+    if not tiles:
+        # The default's rows a step, and its one-count body (K20 "ds"):
+        # per-count bodies of that many rows would multiply the code.
+        tiles = _FP8_TILES_PER_STEP if "ds" in k20_opt() else 2
+        while tiles > 2 and tiles * block_q > _FP8_MAX_STEP_ROWS:
+            tiles //= 2
     while tiles > 1 and tiles * block_q > num_rows:
         tiles //= 2
     return tiles
