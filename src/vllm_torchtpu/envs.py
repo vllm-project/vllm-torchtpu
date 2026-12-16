@@ -460,6 +460,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
+    TPU_MINIMAX_M3_MK_WS_BUCKETS: str = "32,64,96"
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
@@ -3369,6 +3370,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one MKB call per MoE layer from the first Kernel A layer (attention +
     # MoE); "attn": attention-only MKB calls, the served MoE after each;
     # "layout": the stacked layout only (no MKB call site).
+    # TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws (c32 whole-step program, mkb/ws_period): the pure-decode T buckets the program
+    # serves (comma-separated); other steps keep the per-layer path.
+    "TPU_MINIMAX_M3_MK_WS_BUCKETS": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_BUCKETS", "32,64,96"),
     "TPU_MINIMAX_M3_MK_BACKBONE_MODE": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full"
     ),

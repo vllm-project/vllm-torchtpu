@@ -100,7 +100,7 @@ def skip_windows(skip=None, paddings=None) -> tuple:
         out.append((lo, hi))
     return tuple(out)
 
-MODES = ("full", "attn", "layout")
+MODES = ("full", "attn", "layout", "ws")  # ws: c32 whole-step program (mkb/ws_period), layers WS_FIRST..59 in one call
 ATTN_KINDS = ("c16", "c32split", "c32ns")
 C32_KINDS = ("c32split", "c32ns")
 PLAN_ATTR = "_mkb_plan"
@@ -165,6 +165,14 @@ def _norm_rows(site_layer: Any, nxt: Any, l0: int, mode: str):
         keys[nm] = kr[0]
         offs.append((nm, (mul, int(kr[1]) - mul * l0)))
     return tuple(offs), keys
+
+
+WS_FIRST = 4  # MODE=ws: the program's first layer (aligned to the 4-layer scale-row cycle; L0..3 served)
+
+
+def ws_buckets() -> tuple:
+    """MODE=ws: the decode T the whole-step program serves (TPU_MINIMAX_M3_MK_WS_BUCKETS)."""
+    return tuple(sorted(int(x) for x in str(envs.TPU_MINIMAX_M3_MK_WS_BUCKETS).split(",") if x.strip()))
 
 
 def mode() -> str:
@@ -319,6 +327,7 @@ class Plan:
     ep1_by_attn: dict = dataclasses.field(default_factory=dict)
     ar_tab: tuple = ()  # MK_MOE_AR full|ag: the served tp_all_reduce_hier layout table ([7, n] i32 rows), () = flat
     rh_tab: tuple = ()  # MK_MOE_AR rh*: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
+    ws_ops: dict = dataclasses.field(default_factory=dict)  # MODE=ws: decode T -> the whole-step program jax_op
     last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
 
 
