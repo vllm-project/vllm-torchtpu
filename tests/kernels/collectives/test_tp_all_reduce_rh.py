@@ -760,11 +760,12 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
     [
         (320, "i8", 0, "qar"),  # off: unchanged
         (320, "f32", 512, "qar"),  # f32 does not extend
-        (320, "bf16", 512, "rh"),  # bf16 extends up to 384 rows
+        (320, "bf16", 512, "rh"),  # bf16 extends up to 512 rows
         (336, "bf16", 384, "rh"),
         (384, "bf16", 512, "rh"),
-        (448, "bf16", 512, "qar"),  # above the bf16 cap
-        (512, "bf16", 512, "qar"),
+        (448, "bf16", 512, "rh"),
+        (512, "bf16", 512, "rh"),
+        (576, "bf16", 1024, "qar"),  # above the bf16 cap
         (384, "bf16", 320, "qar"),  # above RH_MAX_ROWS
         (320, "i8", 512, "rh"),  # ahead of qar
         (384, "i8", 512, "rh"),
@@ -801,11 +802,12 @@ def test_rh_extended_vmem_fallback():
     # VMEM above the scoped budget: falls back (qar / psum route).
     assert not par.rh_extended(1024, H, N, 64, 1024, "i8")
     assert par.rh_extended(384, H, N, 64, 512, "bf16")
-    assert not par.rh_extended(512, H, N, 64, 512, "bf16")
+    assert par.rh_extended(512, H, N, 64, 512, "bf16")
+    assert not par.rh_extended(576, H, N, 64, 1024, "bf16")
     assert not par.rh_extended(320, H, N, 64, 512, "f32")
 
 
-@pytest.mark.parametrize("rows", [320, 384])
+@pytest.mark.parametrize("rows", [320, 384, 512])
 def test_rh_bf16_large_rows_bits(interpret, rows):
     """bf16 in the extended range: the bf16 tree's bits."""
     parts = _random_parts(rows, H, seed=rows + 1)
