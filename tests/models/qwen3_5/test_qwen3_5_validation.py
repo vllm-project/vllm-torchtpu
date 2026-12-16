@@ -507,22 +507,46 @@ def test_point_legs_host_the_reshard_store_in_process(path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "point,ssm_dtype,expected",
+    "point,ssm_dtype,page,expected",
     [
-        (1, "bfloat16", 2560),
-        (8, "bfloat16", 640),
-        (1, "float32", 4608),
-        (8, "float32", 1152),
+        (1, "bfloat16", None, 2560),
+        (8, "bfloat16", None, 640),
+        (1, "float32", None, 4608),
+        (8, "float32", None, 1152),
+        (1, "bfloat16", 128, 2560),
+        (8, "bfloat16", 128, 640),
+        (1, "float32", 128, 4608),
+        (8, "float32", 128, 1152),
+        (1, "bfloat16", 256, 2560),
+        (8, "bfloat16", 256, 768),
+        (1, "float32", 256, 4608),
+        (8, "float32", 256, 1280),
     ],
-    ids=["p01-bf16", "p08-bf16", "p01-float32", "p08-float32"],
+    ids=[
+        "p01-bf16-unset",
+        "p08-bf16-unset",
+        "p01-float32-unset",
+        "p08-float32-unset",
+        "p01-bf16-page128",
+        "p08-bf16-page128",
+        "p01-float32-page128",
+        "p08-float32-page128",
+        "p01-bf16-page256",
+        "p08-bf16-page256",
+        "p01-float32-page256",
+        "p08-float32-page256",
+    ],
 )
-def test_decode_legs_run_their_state_size_under_hnd(point, ssm_dtype, expected):
+def test_decode_legs_run_their_state_size_under_hnd(point, ssm_dtype, page, expected):
     """Validation README, "Record tree and main" and "Launching an entry":
     under HND a decode leg's page holds 512 bytes per token. With the points'
     bf16 SSM state p01's decode leg runs 2560 tokens (its 1280 is raised) and
     the TP8 decode legs run their 640. With the float32 state of the gates'
     tradeoffs_off arm (main's "auto", the checkpoint's dtype) they run 4608
-    and 1152."""
+    and 1152. A kernel page pinned with tpu_kv_transfer rounds the block up to
+    a multiple of it: 256 turns the TP8 decode leg's 640 into 768 (20% more
+    per block and GDN state slot) and its float32 1152 into 1280, and 128
+    keeps every one of them."""
     args = entries.point(entries.point_path(point))["legs"]["decode"]["serve_args"]
     assert _arg(args, "--mamba-ssm-cache-dtype") == "bfloat16"
     block = platform_block_size(
@@ -535,5 +559,6 @@ def test_decode_legs_run_their_state_size_under_hnd(point, ssm_dtype, expected):
             "num_speculative_tokens"
         ],
         kv_cache_layout="LBHNC",
+        kernel_page_tokens=page,
     )
-    assert block == expected
+    assert block == expected, (point, ssm_dtype, page, block)
