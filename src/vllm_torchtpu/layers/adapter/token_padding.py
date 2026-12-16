@@ -62,16 +62,22 @@ class TokenPaddingState:
             sequence_parallel_size=sequence_parallel_size,
         )
 
-    def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
-        """Write this rank's token padding mask."""
+    def update(self, local_valid_tokens: int, local_padded_tokens: int) -> torch.Tensor:
+        """Write this rank's token padding mask and return the host source.
+
+        Callers must keep the returned CPU tensor alive until the runner's
+        next input-staging fence (via `retain_h2d_source`), matching
+        `stage_h2d_upload`.
+        """
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         # Non-blocking: since torch_tpu 0.3.0 a blocking host-to-device copy
-        # waits for the forward still in flight, stalling every decode step,
-        # while a non-blocking one keeps its source alive until the transfer
-        # completes, so a temporary is safe. Writing on the device instead
-        # (zero_, a slice fill) would compile a program per padding length.
+        # waits for the forward still in flight, stalling every decode step.
+        # Returning `host` lets the runner retain it until the staging fence.
+        # Writing on the device instead (zero_, a slice fill) would compile a
+        # program per padding length.
         self.local_padding_mask.copy_(host, non_blocking=True)
+        return host
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]

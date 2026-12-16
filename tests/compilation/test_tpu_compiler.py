@@ -1509,9 +1509,11 @@ class TestTpuCompilerCache:
         assert compiled == [0, 1]
         assert replayed == []
 
-    def test_a_marker_for_another_graph_is_ignored(self, tmp_path, monkeypatch):
-        """A marker from a rank that traced a different graph does not cut the
-        wait short: the rank compiling this graph may still save it."""
+    def test_a_rank_tracing_another_graph_claims_the_bucket_at_once(
+        self, tmp_path, monkeypatch
+    ):
+        """A failed marker from another graph does not hold a waiter back:
+        the waiter claims the bucket for its own graph and compiles at once."""
         import time
 
         import torch
@@ -1530,9 +1532,9 @@ class TestTpuCompilerCache:
         compile(a, graph=torch.fx.symbolic_trace(lambda x: x * 3 - 1))
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
         start = time.monotonic()
-        with wait_for_peer_artifact(0.3):
+        with wait_for_peer_artifact(30.0):
             compile(b)
-        assert time.monotonic() - start >= 0.3
+        assert time.monotonic() - start < 10.0
         assert compiled == [0, 1]
 
     def test_a_marker_from_an_earlier_run_is_ignored(self, tmp_path, monkeypatch):
@@ -1697,6 +1699,115 @@ class TestTpuCompilerCache:
             owner_dir = (b, c)[owner - 1].cache_dir
             assert owner_dir is not None
             assert os.path.samefile(path, os.path.join(owner_dir, key))
+
+    def test_subgroup_stops_waiting_when_other_subgroup_and_owner_fail(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """When subgroup "1" leaves a failed marker and subgroup "7"'s claimant
+        also cannot save, subgroup "7" waiters exit via `_owner_failed` instead
+        of waiting until the deadline."""
+        import threading
+        import time
+
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            TpuCompilerAdaptor,
+            wait_for_peer_artifact,
+        )
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        both_claimed = threading.Event()
+        claim_lock = threading.Lock()
+        claim_count = 0
+        orig_claim = TpuCompilerAdaptor._claim
+
+        def spy_claim(self, key, fingerprint):
+            nonlocal claim_count
+            owner = orig_claim(self, key, fingerprint)
+            with claim_lock:
+                claim_count += 1
+                if claim_count == 2:
+                    both_claimed.set()
+            return owner
+
+        def fail_save(self, *args, **kwargs):
+            if self.rank != 0:
+                both_claimed.wait(5.0)
+            return False
+
+        monkeypatch.setattr(TpuCompilerAdaptor, "_claim", spy_claim)
+        monkeypatch.setattr(TpuCompilerAdaptor, "_save_handle", fail_save)
+
+        compile(a, _trace_all_reduce_graph("1"))
+        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+
+        def waiter(compiler):
+            with wait_for_peer_artifact(30.0):
+                compile(compiler, _trace_all_reduce_graph("7"))
+
+        start = time.monotonic()
+        threads = [threading.Thread(target=waiter, args=(r,)) for r in (b, c)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        assert both_claimed.is_set()
+        assert time.monotonic() - start < 10.0
+        assert not any(thread.is_alive() for thread in threads)
+        assert sorted(compiled) == [0, 1, 2]
+        assert replayed == []
+
+    def test_stale_static_claim_is_replaced_by_waiting_subgroup(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """A claim older than `_PROCESS_START` naming a missing path is
+        replaced so one waiter of subgroup "7" compiles and the other replays."""
+        import threading
+        import time
+
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        fp7 = tpu_compiler._graph_fingerprint(_trace_all_reduce_graph("7"))
+        assert fp7 is not None
+        claim_dir = tmp_path / "hash" / "peer_claims_static" / "backbone"
+        claim_dir.mkdir(parents=True)
+        claim = claim_dir / f"artifact_bucket.{fp7}"
+        claim.write_text(str(tmp_path / "missing"))
+        old = tpu_compiler._PROCESS_START - 3600
+        os.utime(claim, (old, old))
+
+        results = {}
+
+        def waiter(compiler):
+            with wait_for_peer_artifact(30.0):
+                results[compiler.rank] = compile(compiler, _trace_all_reduce_graph("7"))
+
+        start = time.monotonic()
+        threads = [threading.Thread(target=waiter, args=(r,)) for r in (b, c)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        assert time.monotonic() - start < 10.0
+        assert not any(thread.is_alive() for thread in threads)
+        assert compiled[0] == 0 and len(compiled) == 2 and compiled[1] in (1, 2)
+        owner = compiled[1]
+        owner_dir = (b, c)[owner - 1].cache_dir
+        assert owner_dir is not None
+        expected_path = os.path.join(owner_dir, "artifact_bucket")
+        assert claim.read_text() == expected_path
+        tag = f"entry-from-rank-{owner}"
+        assert replayed.count(tag) == 2
+        for rank in (1, 2):
+            fn, (_, path, _) = results[rank]
+            assert fn() == tag
+            assert os.path.samefile(path, expected_path)
 
     def test_the_third_rank_replays_the_second_ranks_artifact(
         self, tmp_path, monkeypatch, group_stand_ins
