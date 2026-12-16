@@ -618,3 +618,56 @@ def test_one_shot_sends_only_live_rows(setup, m, live, ep, monkeypatch):
     assert all(np.array_equal(live_rows[0], live_rows[r]) for r in range(N))
     np.testing.assert_array_equal(live_rows[:, :sent], full[:, :sent])
     assert not live_rows[:, sent:].any()
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("m,live", [(16, 4), (32, 29), (128, 100)])
+def test_transposed_topk_is_bitwise_the_lane_topk(setup, m, live, monkeypatch):
+    """With BF16 logits the in-kernel top-k runs with tokens on lanes and the
+    route weights are written after the ring is primed (EP here: n = N * E is
+    a multiple of 128): the output is the lane-wise top-k's to the bit."""
+    mesh, sh, rank, weights, shared_gate_weight = setup
+    rng = np.random.default_rng(900 + m)
+    x = rng.normal(size=(m, H)).astype(np.float32)
+    logits = np.round(rng.normal(size=(m, N * E)) * 2).astype(np.float32)  # ties
+    logits[live:] = np.nan
+    args = (
+        rank,
+        jax.device_put(jnp.tile(jnp.asarray(x, jnp.bfloat16), (N, 1)), sh),
+        *weights,
+        shared_gate_weight,
+        jax.device_put(jnp.tile(jnp.asarray(logits, jnp.bfloat16), (N, 1)), sh),
+    )
+
+    def in_kernel(rank, x, *rest):
+        *w, gate, lg = rest
+        rank = jnp.concatenate([rank, rank * E], axis=1).reshape(-1)
+        return fused_moe_decode_from_logits(
+            rank,
+            x,
+            *w,
+            gate,
+            lg,
+            topk=TOPK,
+            renormalize=True,
+            n_ranks=N,
+            expert_start="rank",
+        )
+
+    def run():
+        out = jax.jit(
+            jax.shard_map(
+                in_kernel,
+                mesh=mesh,
+                in_specs=(P("d"),) * 10 + (P(), P("d")),
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )(*args)
+        return np.asarray(out.astype(jnp.float32)).reshape(N, m, H)
+
+    transposed = run()
+    monkeypatch.setattr(kernel_module, "_TRANSPOSED_TOPK_MAX_ROWS", 0)
+    lane = run()
+    assert np.isfinite(transposed[:, :live]).all()
+    np.testing.assert_array_equal(transposed[:, :live], lane[:, :live])
