@@ -1269,10 +1269,10 @@ class TpuPlatform(Platform):
         cache_dtype = vllm_config.cache_config.cache_dtype
         if _is_turboquant_cache_dtype(cache_dtype):
             from vllm_torchtpu.layers.adapter.turboquant_config import (
-                check_turboquant_sparse_mla_config,
+                check_turboquant_config,
             )
 
-            check_turboquant_sparse_mla_config(vllm_config)
+            check_turboquant_config(vllm_config)
 
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
@@ -1313,6 +1313,12 @@ class TpuPlatform(Platform):
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
         if (
+            _is_turboquant_cache_dtype(cache_dtype)
+            and vllm_config.model_config is not None
+            and not vllm_config.model_config.use_mla
+        ):
+            supported = ["LBHNC"]
+        elif (
             vllm_config.model_config is not None
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
