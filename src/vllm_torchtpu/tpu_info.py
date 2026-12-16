@@ -240,6 +240,8 @@ def get_num_cores_per_chip() -> int:
 
 
 def get_num_chips() -> int:
+    if envs.VLLM_TPU_NUM_CHIPS is not None:
+        return envs.VLLM_TPU_NUM_CHIPS
     # Linux DRM accel / NVIDIA >= 570.x drivers expose /dev/accel as a
     # directory (/dev/accel/accel0), whereas TPU nodes expose char devices
     # (/dev/accel0, ...).
