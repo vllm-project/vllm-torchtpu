@@ -606,6 +606,14 @@ def _decode_kernel(
             first = first // page_size * page_size
         return seq < end_seq, s, cu_q_lens_ref[s], pos, first
 
+    def step_tiles(seq0):
+        """Tiles the step of sequences ``[seq0, seq0 + n)`` computes."""
+        n_tiles = 0
+        for slot in range(n):
+            live, _, _, p, f = info(seq0 + slot)
+            n_tiles = jnp.maximum(n_tiles, jnp.where(live, _cdiv(p + 1 - f, bkv_c), 0))
+        return n_tiles
+
     def q_copy(seq, slot, buf):
         _, _, qi, _, _ = info(seq)
         return pltpu.make_async_copy(
@@ -613,6 +621,13 @@ def _decode_kernel(
             q_ref.at[buf, slot, :, :, pl.ds(0, group)],
             sems.at[1, buf],
         )
+
+    num_page_indices = page_indices_ref.shape[0]
+    bkv_p = bkv // page_size
+    # Page DMAs per loop step, straight-line so their scalar work overlaps: a
+    # whole block when short (a sliding window's 9 pages), else 8 pages (one
+    # full-attention tile at 128-token pages).
+    dma_group = bkv_p if bkv_p <= 16 else max(g for g in range(1, 9) if bkv_p % g == 0)
 
     def fetch(seq, slot, buf):
         live, s, qi, pos, first = info(seq)
@@ -623,23 +638,63 @@ def _decode_kernel(
             n_cache = pos - first
             page0 = s * pages_per_seq + first // page_size
 
-            def page(i, carry):
-                sz = jnp.minimum(n_cache - i * page_size, page_size)
-                pltpu.make_async_copy(
-                    kv_cache_hbm_ref.at[page_indices_ref[page0 + i], pl.ds(0, sz)],
-                    kv_ref.at[buf, slot, pl.ds(i * page_size, sz)],
-                    sems.at[0, buf],
-                ).start()
+            def pages(g, carry):
+                for j in range(dma_group):
+                    i = g * dma_group + j
+                    sz = jnp.clip(n_cache - i * page_size, 0, page_size)
+                    idx = jnp.minimum(page0 + i, num_page_indices - 1)
+                    pltpu.make_async_copy(
+                        kv_cache_hbm_ref.at[page_indices_ref[idx], pl.ds(0, sz)],
+                        kv_ref.at[buf, slot, pl.ds(i * page_size, sz)],
+                        sems.at[0, buf],
+                    ).start()
                 return carry
 
-            lax.fori_loop(0, _cdiv(n_cache, page_size), page, 0)
+            if dma_group == bkv_p:
+                pages(0, 0)
+            else:
+                lax.fori_loop(0, _cdiv(n_cache, dma_group * page_size), pages, 0)
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(qi, 1)],
                 kv_ref.at[buf, slot, pl.ds(n_cache, 1)],
                 sems.at[0, buf],
             ).start()
 
-    def wait_fetch(seq, slot, buf):
+    def zero_tail(buf, slot, valid, end):
+        """Zeros block rows ``[valid, end)``: their probabilities are 0, and
+        0 * (stale VMEM) could be NaN, so V needs no mask. Rows below ``valid``
+        are never read or written: the slots share a DMA semaphore, so some of
+        them may still be landing."""
+        if interpret:
+            rows = lax.broadcasted_iota(jnp.int32, kv_ref.shape[2:], 0)
+            kv_ref[buf, slot] = jnp.where(rows < valid, kv_ref[buf, slot], 0)
+            return
+        packed = (
+            kv_ref.bitcast(jnp.uint32)
+            .at[buf, slot]
+            .reshape(bkv * num_kv_heads, head_dim)
+        )
+        valid, end = valid * num_kv_heads, end * num_kv_heads
+        # The vreg holding row ``valid``, inside the block when it is full.
+        r0 = pl.multiple_of(jnp.minimum(valid // 8 * 8, bkv * num_kv_heads - 8), 8)
+        rows = r0 + lax.broadcasted_iota(jnp.int32, (8, head_dim), 0)
+        pltpu.store(
+            packed.at[pl.ds(r0, 8)],
+            jnp.zeros((8, head_dim), jnp.uint32),
+            mask=rows >= valid,
+        )
+        n_zero = jnp.maximum((end - r0) // 8 - 1, 0)  # whole vregs after r0's
+
+        def zero(i, carry, size):
+            packed[pl.ds(pl.multiple_of(r0 + 8 + i * 8, 8), size)] = jnp.zeros(
+                (size, head_dim), jnp.uint32
+            )
+            return carry
+
+        lax.fori_loop(0, n_zero // 8, lambda i, c: zero(8 * i, c, 64), 0)
+        lax.fori_loop(n_zero // 8 * 8, n_zero, lambda i, c: zero(i, c, 8), 0)
+
+    def wait_fetch(seq, slot, buf, n_tiles):
         live, s, qi, pos, first = info(seq)
 
         @pl.when(live)
@@ -654,6 +709,7 @@ def _decode_kernel(
                 out_cache_hbm_ref.at[page, pl.ds(pos % page_size, 1)],
                 sems.at[3, 0],
             ).start()
+            zero_tail(buf, slot, pos - first + 1, n_tiles * bkv_c)
 
     def o_copy(seq, slot):
         _, _, qi, _, _ = info(seq)
@@ -695,28 +751,28 @@ def _decode_kernel(
             acc = op(acc, x[:, c * 128 : (c + 1) * 128])
         return acc
 
-    def compute(seq0, buf):
+    def compute(seq0, buf, n_tiles):
         units = [(slot, h) for slot in range(n) for h in range(num_kv_heads)]
-        pos, first, n_tiles = [], [], 0
+        pos, first = [], []
         for slot in range(n):
-            live, _, _, p, f = info(seq0 + slot)
+            _, _, _, p, f = info(seq0 + slot)
             pos.append(p)
             first.append(f)
-            n_tiles = jnp.maximum(n_tiles, jnp.where(live, _cdiv(p + 1 - f, bkv_c), 0))
         q = {u: q_ref[buf, u[0], u[1], 0].astype(kv_dtype) for u in units}
         aux = {u: q_ref[buf, u[0], u[1], 1] for u in units}
         sink = {u: aux[u][:, num_rel : num_rel + 1] for u in units}
         table = rel_ref[...].astype(jnp.bfloat16)
-        bias = {
-            u: jnp.dot(
-                aux[u][:, :num_rel].astype(jnp.bfloat16),
-                table,
-                preferred_element_type=jnp.float32,
-            )
-            for u in units
-        }  # [heads, table lanes]
+        # One matmul for every unit's bias: the table is pushed to the MXU once.
+        all_bias = jnp.dot(
+            jnp.concatenate([aux[u][:, :num_rel] for u in units], 0).astype(
+                jnp.bfloat16
+            ),
+            table,
+            preferred_element_type=jnp.float32,
+        )
+        bias = {u: all_bias[i * heads : (i + 1) * heads] for i, u in enumerate(units)}
 
-        def scores(tile, ms):
+        def scores_tile(tile, ms):
             out = []
             for u, m in zip(units, ms):
                 slot, h = u
@@ -742,32 +798,44 @@ def _decode_kernel(
                 out.append(chunk_reduce(jnp.maximum, m, s))
             return tuple(out)
 
-        neg = jnp.full((heads, 128), _NEG, jnp.float32)
-        ms = lax.fori_loop(0, n_tiles, scores, tuple(neg for _ in units))
-        ms = [
-            jnp.maximum(jnp.max(m, axis=1, keepdims=True), sink[u])
-            for u, m in zip(units, ms)
-        ]
-
-        def weights(tile, carry):
+        def weights_tile(tile, carry):
             out = []
-            for u, m, (denom, acc) in zip(units, ms, carry):
+            for u, mb, (denom, acc) in zip(units, mbs, carry):
                 slot, h = u
-                k0 = first[slot] + tile * bkv_c
+                # Rows past the keys are zeros (``zero_tail``): no V mask.
                 _, v = load_kv(buf, slot, h, tile * bkv_c)
                 start = pl.multiple_of(tile * bkv_c, 128)
-                p = jnp.exp(s_ref[slot, h, :, pl.ds(start, bkv_c)] - m)
-                v_pos = k0 + lax.broadcasted_iota(jnp.int32, v.shape, 0)
-                v = jnp.where(v_pos <= pos[slot], v, jnp.zeros_like(v))
+                p = jnp.exp(s_ref[slot, h, :, pl.ds(start, bkv_c)] - mb)
                 pv = jnp.dot(p.astype(v.dtype), v, preferred_element_type=jnp.float32)
                 out.append((chunk_reduce(jnp.add, denom, p), acc + pv))
             return tuple(out)
 
+        def tiles(body, init):
+            """``body`` over tiles ``[0, n_tiles)``, two per loop step."""
+            if bkv == bkv_c:  # n_tiles is 1
+                return body(0, init)
+            carry = lax.fori_loop(
+                0, n_tiles // 2, lambda i, c: body(2 * i + 1, body(2 * i, c)), init
+            )
+            return lax.cond(
+                n_tiles % 2 == 1, lambda c: body(n_tiles - 1, c), lambda c: c, carry
+            )
+
+        neg = jnp.full((heads, 128), _NEG, jnp.float32)
+        ms = tiles(scores_tile, tuple(neg for _ in units))
+        ms = [
+            jnp.maximum(jnp.max(m, axis=1, keepdims=True), sink[u])
+            for u, m in zip(units, ms)
+        ]
+        mbs = [
+            jnp.concatenate([jnp.broadcast_to(m, (heads, 128))] * (bkv_c // 128), 1)
+            for m in ms
+        ]
         zero = (
             jnp.zeros((heads, 128), jnp.float32),
             jnp.zeros((heads, head_dim), jnp.float32),
         )
-        carry = lax.fori_loop(0, n_tiles, weights, tuple(zero for _ in units))
+        carry = tiles(weights_tile, tuple(zero for _ in units))
         return {
             u: acc / (jnp.sum(denom, axis=1, keepdims=True) + jnp.exp(sink[u] - m))
             for u, m, (denom, acc) in zip(units, ms, carry)
@@ -788,9 +856,10 @@ def _decode_kernel(
                 for slot in range(n):
                     fetch(seq0 + n + slot, slot, 1 - buf)
 
+            n_tiles = step_tiles(seq0)
             for slot in range(n):
-                wait_fetch(seq0 + slot, slot, buf)
-            out = compute(seq0, buf)
+                wait_fetch(seq0 + slot, slot, buf, n_tiles)
+            out = compute(seq0, buf, n_tiles)
 
             @pl.when(step > 0)
             def _():
