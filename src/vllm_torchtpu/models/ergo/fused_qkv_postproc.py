@@ -956,7 +956,11 @@ def run_ergo_fused_qkv_rpa(
     raw_kv = getattr(attn_layer, "kv_cache", None)
     if raw_kv is None:
         return None
-    kv_cache = raw_kv[fc.virtual_engine] if isinstance(raw_kv, list) else raw_kv
+    kv_cache = (
+        raw_kv[getattr(fc, "virtual_engine", 0)]
+        if isinstance(raw_kv, list)
+        else raw_kv
+    )
     if kv_cache is None or kv_cache.numel() == 0:
         return None
 

@@ -1049,8 +1049,6 @@ class DirectKVWriteHandle:
     get_vllm_model_wrapper_context: Callable[[], Any]
     is_pcp_streaming_attention_metadata: Callable[[Any], bool]
     synchronize_tensors: Callable[..., Any]
-    is_forward_context_available: Callable[[], bool] | None = None
-    get_forward_context: Callable[[], Any] | None = None
 
     def run(
         self,
@@ -1077,10 +1075,6 @@ def register_dspark_direct_kv_write_op(
         return None
 
     import torch
-    from vllm.forward_context import (
-        get_forward_context,
-        is_forward_context_available,
-    )
     from vllm_torchtpu.layers.adapter.attention import (
         PallasBatchedRPAAttentionBackendImpl,
         get_vllm_model_wrapper_context,
@@ -1129,8 +1123,6 @@ def register_dspark_direct_kv_write_op(
         get_vllm_model_wrapper_context=get_vllm_model_wrapper_context,
         is_pcp_streaming_attention_metadata=is_pcp_streaming_attention_metadata,
         synchronize_tensors=synchronize_tensors,
-        is_forward_context_available=is_forward_context_available,
-        get_forward_context=get_forward_context,
     )
 
 
@@ -1187,15 +1179,6 @@ def run_dspark_direct_kv_write(
             return False
 
     torch_mod = handle.torch_mod
-    virtual_engine = (
-        handle.get_forward_context().virtual_engine
-        if (
-            handle.get_forward_context is not None
-            and handle.is_forward_context_available is not None
-            and handle.is_forward_context_available()
-        )
-        else 0
-    )
     kv_caches = []
     for li, layer in enumerate(draft_layers):
         attn_obj = layer.self_attn.attn
@@ -1207,7 +1190,7 @@ def run_dspark_direct_kv_write(
         ):
             return False
         raw_kv = attn_obj.kv_cache
-        kc = raw_kv[virtual_engine] if isinstance(raw_kv, list) else raw_kv
+        kc = raw_kv[0] if isinstance(raw_kv, list) else raw_kv
         if (
             kc is None
             or kc.numel() == 0
