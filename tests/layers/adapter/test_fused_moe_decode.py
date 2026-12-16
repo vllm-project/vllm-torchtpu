@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """CPU tests for the fused-MoE-decode adapter: per-rank op token-cap dispatch
-and real `_build_op` ungated wrapper parity, layer admission (GLM-5.2,
+and real `_build_op` wrapper parity, layer admission (GLM-5.2,
 activation/dtype/routing/collective/padding guards), `arm_runner_models`, and
 trace-time static bucket dispatch with `shape_variants` placeholder parity.
 No TPU needed: the kernels are stubs."""
 
+import inspect
 from types import SimpleNamespace
 
 import jax
@@ -78,21 +79,55 @@ def test_token_cap_dispatch(monkeypatch, tokens, expert_parallel):
     assert start == (192 if expert_parallel else None)
 
 
+class _Bf16Linear(torch.nn.Module):
+    """The attributes of a vLLM LinearBase that the shared-expert admission
+    and VllmUnquantizedLinearMethod read."""
+
+    def __init__(self, n_out: int, n_in: int):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.zeros((n_out, n_in), dtype=torch.bfloat16), requires_grad=False
+        )
+        self.bias = None
+        self.reduce_results = False
+
+
+def _loaded_bf16_linear(n_out: int, n_in: int) -> _Bf16Linear:
+    """A bf16 linear built through the real load path: an [out, in] weight
+    processed by VllmUnquantizedLinearMethod.process_weights_after_loading, as
+    vLLM leaves a bf16 shared expert next to QUANTIZE_ON_LOAD_PREFIXES=experts."""
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
+    lin = _Bf16Linear(n_out, n_in)
+    lin.quant_method = VllmUnquantizedLinearMethod()
+    lin.quant_method.process_weights_after_loading(lin)
+    return lin
+
+
 class DeepseekV2MLP(torch.nn.Module):
     """Same class name and layout as vLLM's (the admission keys on both)."""
 
-    def __init__(self, h, i_s):
+    def __init__(self, h, i_s, bf16=False):
         super().__init__()
         f8 = torch.float8_e4m3fn
         self.calls = 0
-        self.gate_up_proj = SimpleNamespace(
-            weight=torch.zeros((h, 2 * i_s), dtype=f8), weight_scale=torch.ones(2 * i_s)
-        )
-        self.down_proj = SimpleNamespace(
-            weight=torch.zeros((i_s, h), dtype=f8),
-            weight_scale=torch.ones(h),
-            reduce_results=False,
-        )
+        if bf16:
+            # As loaded from a bf16 checkpoint: vLLM's [out, in] weights, then
+            # VllmUnquantizedLinearMethod's own post-load processing.
+            self.gate_up_proj = _loaded_bf16_linear(2 * i_s, h)
+            self.down_proj = _loaded_bf16_linear(h, i_s)
+        else:
+            self.gate_up_proj = SimpleNamespace(
+                weight=torch.zeros((h, 2 * i_s), dtype=f8),
+                weight_scale=torch.ones(2 * i_s),
+            )
+            self.down_proj = SimpleNamespace(
+                weight=torch.zeros((i_s, h), dtype=f8),
+                weight_scale=torch.ones(h),
+                reduce_results=False,
+            )
         self.act_fn = SiluAndMul.__new__(SiluAndMul)
         torch.nn.Module.__init__(self.act_fn)
 
@@ -101,31 +136,56 @@ class DeepseekV2MLP(torch.nn.Module):
         return torch.full_like(x, 10.0)
 
 
-def _glm_runner(mlp, *, n=2, h=256, i=128, e=4, dtype=torch.bfloat16):
-    """A GLM-5.2-like EP layer: ungated shared expert, routed_scaling_factor 2.5."""
+def _glm_runner(
+    mlp, *, n=2, h=512, i=128, e=4, dtype=torch.bfloat16, pcp_size=1, use_ep=True
+):
+    """A GLM-5.2-like layer: ungated shared expert, routed_scaling_factor 2.5."""
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+
     qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
     qm._tpu_activation_str = "silu"
-    par = SimpleNamespace(use_ep=True, ep_size=n, dp_size=1, tp_size=n)
-    return SimpleNamespace(
-        moe_config=SimpleNamespace(
-            moe_parallel_config=par,
-            in_dtype=dtype,
-            hidden_dim=h,
-            hidden_dim_unpadded=h,
-        ),
-        _quant_method=qm,
-        routed_experts=SimpleNamespace(
-            w13_weight=torch.zeros((e, h, 2 * i), dtype=torch.float8_e4m3fn),
-            w2_weight=torch.zeros((e, i, h), dtype=torch.float8_e4m3fn),
-            w13_weight_scale_inv=torch.ones((e, 1, 1, 2 * i)),
-            w2_weight_scale_inv=torch.ones((e, 1, 1, h)),
-        ),
-        routed_input_transform=None,
-        routed_output_transform=None,
-        routed_scaling_factor=2.5,
-        shared_expert_gate=None,
-        _shared_experts=SimpleNamespace(_layer=mlp),
+    qm._tpu_topk_weights_float32 = False
+    qm._use_adaptive_fused_moe = False
+    qm.moe_kernel = None
+    ep_size = n if use_ep else 1
+    par = SimpleNamespace(
+        use_ep=use_ep,
+        ep_size=ep_size,
+        ep_rank=0,
+        dp_size=1,
+        tp_size=n,
+        pcp_size=pcp_size,
     )
+    runner = VllmMoERunner.__new__(VllmMoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.layer_name = "model.layers.0.mlp.experts"
+    runner.moe_config = SimpleNamespace(
+        moe_parallel_config=par,
+        in_dtype=dtype,
+        hidden_dim=h,
+        hidden_dim_unpadded=h,
+        skip_final_all_reduce=False,
+        experts_per_token=8,
+        num_experts=e * ep_size,
+        ep_size=ep_size,
+        ep_rank=0,
+    )
+    runner.routed_experts = SimpleNamespace(
+        quant_method=qm,
+        moe_config=runner.moe_config,
+        global_num_experts=e * ep_size,
+        w13_weight=torch.zeros((e, h, 2 * i), dtype=torch.float8_e4m3fn),
+        w2_weight=torch.zeros((e, i, h), dtype=torch.float8_e4m3fn),
+        w13_weight_scale_inv=torch.ones((e, 1, 1, 2 * i)),
+        w2_weight_scale_inv=torch.ones((e, 1, 1, h)),
+        _experts_start=torch.tensor(0, dtype=torch.int32),
+    )
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner.routed_scaling_factor = 2.5
+    runner.shared_expert_gate = None
+    runner._shared_experts = SimpleNamespace(_layer=mlp)
+    return runner
 
 
 def test_glm_admission(monkeypatch):
@@ -135,14 +195,14 @@ def test_glm_admission(monkeypatch):
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
     shared, expert_parallel, routed_scale = bridge._admit(
-        _glm_runner(DeepseekV2MLP(256, 128)), 2
+        _glm_runner(DeepseekV2MLP(512, 128)), 2
     )
     assert shared[4] is None and expert_parallel and routed_scale == 2.5
     # FP16 vLLM divides the shared output instead; an ungated MLP of another
     # class is not known to be gate_up -> SiluAndMul -> down.
-    fp16 = _glm_runner(DeepseekV2MLP(256, 128), dtype=torch.float16)
+    fp16 = _glm_runner(DeepseekV2MLP(512, 128), dtype=torch.float16)
     assert bridge._admit(fp16, 2) is None
-    other = DeepseekV2MLP(256, 128)
+    other = DeepseekV2MLP(512, 128)
     other.act_fn = torch.nn.GELU()
     assert bridge._admit(_glm_runner(other), 2) is None
 
@@ -155,7 +215,7 @@ def test_admission_declines_silu_bf16(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     assert bridge._admit(runner, 2) is not None
     runner._quant_method._tpu_activation_str = "silu_bf16"
     assert bridge._admit(runner, 2) is None
@@ -169,7 +229,7 @@ def test_admission_declines_topk_weights_float32(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     runner._quant_method._tpu_topk_weights_float32 = True
     assert bridge._admit(runner, 2) is None
 
@@ -182,7 +242,43 @@ def test_admission_declines_attention_narrower_than_mesh(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    assert bridge._admit(_glm_runner(DeepseekV2MLP(256, 128)), 2) is None
+    assert bridge._admit(_glm_runner(DeepseekV2MLP(512, 128)), 2) is None
+
+
+@pytest.mark.parametrize("use_ep", [True, False])
+@pytest.mark.parametrize("case", ["plain_moe_runner", "dp_gt_1", "pcp_gt_1"])
+def test_admission_declines_non_vllm_runner_dp_and_pcp(monkeypatch, use_ep, case):
+    """Only VllmMoERunner with dp_size == 1 and pcp_size == 1 is admitted
+    (for both EP and TP experts)."""
+    import vllm.distributed
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    runner = _glm_runner(DeepseekV2MLP(512, 128), use_ep=use_ep)
+    admitted = bridge._admit(runner, 2)
+    assert admitted is not None and admitted[1] is use_ep
+
+    if case == "plain_moe_runner":
+
+        class _CustomMoERunner(MoERunner):
+            pass
+
+        plain = object.__new__(_CustomMoERunner)
+        plain.__dict__.update(runner.__dict__)
+        assert isinstance(plain, MoERunner) and not isinstance(plain, VllmMoERunner)
+        assert bridge._admit(plain, 2) is None
+    elif case == "dp_gt_1":
+        # Keep tp_size == n_ranks so use_ep=False is declined specifically by
+        # the explicit dp_size == 1 guard rather than tp_size flattening.
+        runner.moe_config.moe_parallel_config.dp_size = 2
+        assert bridge._admit(runner, 2) is None
+    else:
+        runner.moe_config.moe_parallel_config.pcp_size = 2
+        assert bridge._admit(runner, 2) is None
 
 
 def test_glm_fallback_scales_routed_only(monkeypatch):
@@ -225,13 +321,139 @@ def test_glm_fallback_scales_routed_only(monkeypatch):
     assert not np.allclose(got, 2.5 * (x + shared), rtol=1e-2, atol=1e-2)
 
 
+def test_bf16_shared_expert_admission(monkeypatch):
+    """A bf16 shared expert (VllmUnquantizedLinearMethod, no scales, K-major)
+    beside FP8 routed experts is admitted with None scales. Declined, on
+    either linear: another quant method, weights left in vLLM's [out, in]
+    layout, a non-bf16 unscaled weight; and non-bf16 activations, or a shared
+    expert with only one scale."""
+    import vllm.distributed
+
+    from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    loaded = DeepseekV2MLP(512, 128, bf16=True)
+    # The load path left the weights K-major: [in, out].
+    assert tuple(loaded.gate_up_proj.weight.shape) == (512, 256)
+    assert tuple(loaded.down_proj.weight.shape) == (128, 512)
+    shared, expert_parallel, routed_scale = bridge._admit(_glm_runner(loaded), 2)
+    assert shared[1] is None and shared[3] is None and shared[4] is None
+    assert shared[0].dtype == shared[2].dtype == torch.bfloat16
+    assert expert_parallel and routed_scale == 2.5
+
+    for proj in ("gate_up_proj", "down_proj"):
+        unflipped = DeepseekV2MLP(512, 128, bf16=True)
+        getattr(unflipped, proj)._tpu_weight_flipped = False
+        assert bridge._admit(_glm_runner(unflipped), 2) is None, proj
+        kept = DeepseekV2MLP(512, 128, bf16=True)
+        setattr(getattr(kept, proj), KEEP_VLLM_LAYOUT_ATTR, True)
+        assert bridge._admit(_glm_runner(kept), 2) is None, proj
+        f32 = DeepseekV2MLP(512, 128, bf16=True)
+        lin = getattr(f32, proj)
+        lin.weight = torch.nn.Parameter(lin.weight.float(), requires_grad=False)
+        assert bridge._admit(_glm_runner(f32), 2) is None, proj
+        other_method = DeepseekV2MLP(512, 128, bf16=True)
+        getattr(other_method, proj).quant_method = object()
+        assert bridge._admit(_glm_runner(other_method), 2) is None, proj
+    one_scale = DeepseekV2MLP(512, 128, bf16=True)
+    one_scale.down_proj.weight_scale = torch.ones(512)
+    assert bridge._admit(_glm_runner(one_scale), 2) is None
+    fp32_act = _glm_runner(DeepseekV2MLP(512, 128, bf16=True), dtype=torch.float32)
+    assert bridge._admit(fp32_act, 2) is None
+
+
+@pytest.mark.parametrize("shared_bf16", [False, True])
+def test_check_vmem_forwards_shared_dtype(monkeypatch, shared_bf16):
+    """_check_vmem sizes a bf16 shared expert as bf16 (shared_dtype forwarded
+    to vmem_bytes) and refuses a cap that needs more VMEM than the TPU has."""
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    calls = []
+
+    def fake_vmem_bytes(*args, shared_dtype=None):
+        calls.append((args, shared_dtype))
+        return 100
+
+    monkeypatch.setattr(bridge, "vmem_bytes", fake_vmem_bytes)
+    monkeypatch.setattr(
+        pltpu, "get_tpu_info", lambda: SimpleNamespace(vmem_capacity_bytes=100)
+    )
+    layer = SimpleNamespace(
+        w13_weight=torch.zeros((4, 512, 256), dtype=torch.float8_e4m3fn)
+    )
+    bridge._check_vmem(64, layer, 128, 2, shared_bf16)
+    assert calls == [
+        (
+            (64, 512, 128, 128, 4, 2, jnp.dtype(jnp.float8_e4m3fn)),
+            jnp.bfloat16 if shared_bf16 else None,
+        )
+    ]
+    monkeypatch.setattr(
+        pltpu, "get_tpu_info", lambda: SimpleNamespace(vmem_capacity_bytes=99)
+    )
+    with pytest.raises(ValueError, match="FUSED_MOE_DECODE_KERNEL_MAX_TOKENS=64"):
+        bridge._check_vmem(64, layer, 128, 2, shared_bf16)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_bf16_shared_fallback(monkeypatch, gated):
+    """Above the cap with a bf16 shared expert (None scales): plain matmuls,
+    no _quantized_matmul_jax, as VllmUnquantizedLinearMethod computes it."""
+    monkeypatch.setattr(bridge, "fused_moe_func", lambda x, *a, **k: x)
+
+    def no_qmm(*_a):
+        raise AssertionError("a bf16 shared expert must not be quantized")
+
+    monkeypatch.setattr(bridge, "_quantized_matmul_jax", no_qmm)
+    monkeypatch.setattr(bridge, "resolve_onehot_permute_threshold", lambda: 0)
+    rng = np.random.default_rng(1)
+    x, w1s, w2s, wg = (
+        rng.normal(size=s).astype(np.float32) for s in ((4, H), (H, 4), (2, H), (1, H))
+    )
+    w = np.zeros((1, 1), np.float32)
+
+    def body(x):
+        return bridge._layer(
+            np.array([[0, 0]], np.int32),
+            x,
+            *([w] * 4),
+            w1s,
+            None,
+            w2s,
+            None,
+            wg if gated else None,
+            np.zeros((4, 2), np.float32),
+            np.zeros((4, 2), np.int32),
+            n_ranks=1,
+            topk=2,
+            expert_parallel=False,
+            max_tokens=1,
+            shared_gated=gated,
+        )
+
+    with jax.default_matmul_precision("float32"):
+        got = np.asarray(jax.vmap(body, axis_name=EP_AXIS_NAME)(x[None])[0])
+    gate_up = x @ w1s
+    shared = (np.asarray(jax.nn.silu(gate_up[:, :2])) * gate_up[:, 2:]) @ w2s
+    if gated:
+        shared = np.asarray(jax.nn.sigmoid(x @ wg.T)) * shared
+    np.testing.assert_allclose(got, x + shared, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("shared_gated", [False, True])
+@pytest.mark.parametrize("shared_quantized", [True, False])
 @pytest.mark.parametrize("expert_parallel", [False, True])
 @pytest.mark.parametrize("tokens", [4, 6])
-def test_build_op_ungated_matches_layer_below_and_above_cap(
-    monkeypatch, tokens, expert_parallel
+def test_build_op_matches_layer_below_and_above_cap(
+    monkeypatch, tokens, expert_parallel, shared_quantized, shared_gated
 ):
-    """Real `_build_op(..., shared_gated=False)` builds a 12-operand sharded
-    `jax_op` whose `_ungated_fn`/`_ungated_body` matches `_layer` below and
+    """Real `_build_op` builds a sharded `jax_op` for all four operand
+    signatures: 12 operands, plus the replicated shared-expert gate when gated
+    (13), minus the two shared scales for a bf16 shared expert (10 or 11). It
+    forwards every operand, the gate included, and matches `_layer` below and
     above `max_tokens` on a 1-device mesh."""
     from unittest.mock import Mock
 
@@ -266,7 +488,8 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
         expert_start,
         routed_scale,
     ):
-        assert sg_ is None
+        assert (sg_ is None) is (not shared_gated)
+        assert (sw1s_ is None) is (sw2s_ is None) is (not shared_quantized)
         assert ti_.dtype == jnp.int32
         assert n_ranks == 1
         assert routed_scale == 2.5
@@ -279,11 +502,12 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
             + 7.0 * jnp.sum(w1s_)
             + 11.0 * jnp.sum(w2s_)
             + 13.0 * jnp.sum(sw1_)
-            + 17.0 * jnp.sum(sw1s_)
+            + 17.0 * (0.0 if sw1s_ is None else jnp.sum(sw1s_))
             + 19.0 * jnp.sum(sw2_)
-            + 23.0 * jnp.sum(sw2s_)
+            + 23.0 * (0.0 if sw2s_ is None else jnp.sum(sw2s_))
             + 29.0 * jnp.sum(tw_)
             + 31.0 * jnp.sum(ti_.astype(jnp.float32))
+            + 37.0 * (0.0 if sg_ is None else jnp.sum(sg_))
         )
         return x_ * routed_scale + scalar
 
@@ -317,11 +541,17 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
         topk=2,
         expert_parallel=expert_parallel,
         max_tokens=4,
-        shared_gated=False,
+        shared_gated=shared_gated,
         routed_scale=2.5,
+        shared_quantized=shared_quantized,
     )
     spec = PartitionSpec(EP_AXIS_NAME)
-    assert captured["kwargs"]["input_partition_specs"] == (spec,) * 12
+    names = bridge._op_operands(shared_gated, shared_quantized)
+    assert len(names) == 10 + 2 * shared_quantized + shared_gated
+    # Per-rank operands are sharded; the gate is replicated.
+    assert captured["kwargs"]["input_partition_specs"] == tuple(
+        PartitionSpec() if n == "shared_gate_weight" else spec for n in names
+    )
     assert captured["kwargs"]["output_partition_specs"] == spec
 
     rng = np.random.default_rng(7)
@@ -334,24 +564,35 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
     shared_w1_scale = jnp.asarray(rng.normal(size=(4,)).astype(np.float32))
     shared_w2 = jnp.asarray(rng.normal(size=(2, H)).astype(np.float32))
     shared_w2_scale = jnp.asarray(rng.normal(size=(H,)).astype(np.float32))
+    if not shared_quantized:
+        shared_w1_scale = shared_w2_scale = None
+    gate = jnp.asarray(rng.normal(size=(1, H)).astype(np.float32))
+    shared_gate_weight = gate if shared_gated else None
     tw = jnp.asarray(rng.normal(size=(tokens, 2)).astype(np.float32))
     ti = jnp.asarray(rng.integers(0, 4, size=(tokens, 2), dtype=np.int64))
     rank = jnp.asarray([[3, 192]], dtype=jnp.int32)
 
-    operands = (
-        x,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        shared_w1,
-        shared_w1_scale,
-        shared_w2,
-        shared_w2_scale,
-        tw,
-        ti,
-        rank,
+    operands = tuple(
+        a
+        for a in (
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            shared_w1,
+            shared_w1_scale,
+            shared_w2,
+            shared_w2_scale,
+            shared_gate_weight,
+            tw,
+            ti,
+            rank,
+        )
+        if a is not None
     )
+    sig = inspect.signature(captured["fn"])
+    assert tuple(sig.parameters) == names
 
     def ref_layer(x_):
         return bridge._layer(
@@ -365,14 +606,14 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
             shared_w1_scale,
             shared_w2,
             shared_w2_scale,
-            None,
+            shared_gate_weight,
             tw,
             ti.astype(jnp.int32),
             n_ranks=1,
             topk=2,
             expert_parallel=expert_parallel,
             max_tokens=4,
-            shared_gated=False,
+            shared_gated=shared_gated,
             routed_scale=2.5,
         )
 
@@ -441,21 +682,169 @@ def test_arm_runner_models_skips_a_draft_that_is_the_target(monkeypatch):
     assert armed == [(runner.model, "target model")]
 
 
+def test_admit_tp1_single_rank(monkeypatch):
+    """A TP=1 non-EP FP8 MoE layer is admitted with n_ranks=1 when h % 512 == 0."""
+    import vllm.distributed
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    runner = _glm_runner(DeepseekV2MLP(512, 128), n=1, h=512)
+    runner.moe_config.moe_parallel_config.use_ep = False
+    admitted = bridge._admit(runner, 1)
+    assert admitted is not None
+    shared, expert_parallel, routed_scale = admitted
+    assert shared[4] is None and not expert_parallel and routed_scale == 2.5
+
+
+@pytest.mark.parametrize(
+    ("n_ranks", "h"),
+    [(1, 256), (1, 768), (2, 256)],
+)
+def test_admission_declines_hidden_not_multiple_of_q_block(monkeypatch, n_ranks, h):
+    """The kernel quantizes hidden states in blocks of Q_BLOCK (512) columns;
+    _admit must decline hidden sizes that divide n_ranks * 128 but not 512 so
+    the layer stays on GMM instead of crashing at trace time."""
+    import vllm.distributed
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: n_ranks
+    )
+    runner = _glm_runner(DeepseekV2MLP(h, 128), n=n_ranks, h=h)
+    runner.moe_config.moe_parallel_config.use_ep = False
+    assert bridge._admit(runner, n_ranks) is None
+
+
+def _make_single_rank_fake_runner():
+    """Minimal VllmMoERunner stand-in for single-rank TP=1 arming tests."""
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+
+    class _FakeMoERunner(VllmMoERunner):
+        @property
+        def _quant_method(self):
+            return self._qm
+
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            base = _glm_runner(DeepseekV2MLP(512, 128), n=1, h=512)
+            base.moe_config.moe_parallel_config.use_ep = False
+            base.moe_config.moe_parallel_config.pcp_size = 1
+            base.moe_config.experts_per_token = 2
+            self.moe_config = base.moe_config
+            self._qm = base._quant_method
+            self.routed_experts = torch.nn.Module()
+            self.routed_experts.moe_config = base.moe_config
+            for attr in (
+                "w13_weight",
+                "w2_weight",
+                "w13_weight_scale_inv",
+                "w2_weight_scale_inv",
+            ):
+                setattr(self.routed_experts, attr, getattr(base.routed_experts, attr))
+            self.routed_input_transform = None
+            self.routed_output_transform = None
+            self.routed_scaling_factor = 1.0
+            self.shared_expert_gate = None
+            self._shared_experts = base._shared_experts
+
+        def _select_forward(self):
+            return lambda *a, **k: None
+
+    return _FakeMoERunner()
+
+
+def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
+    """When build_ep_mesh() returns None at TP=1, arm_fused_moe_decode falls
+    back to build_single_rank_mesh() and uses mesh index 0."""
+    import vllm.distributed
+    from jax.sharding import Mesh
+
+    class _Dev:
+        id = 1
+        process_index = 0
+        device_kind = "TPU7x"
+
+    fake_mesh = Mesh(np.array([_Dev()]), axis_names=(EP_AXIS_NAME,))
+    model = torch.nn.ModuleList([_make_single_rank_fake_runner()])
+    monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "1")
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(bridge, "build_ep_mesh", lambda: None)
+    monkeypatch.setattr(bridge, "build_single_rank_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(bridge, "_check_vmem", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "_build_op", lambda *a, **k: "fake_op")
+    monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER_START", 0)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER_INDEX", None)
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.moe_routing.get_experts_start", lambda _: 0
+    )
+
+    armed = bridge.arm_fused_moe_decode(model, "target model")
+    assert armed == 1
+    assert bridge._RANK_BUFFER_INDEX == 0
+    assert bridge._RANK_BUFFER.tolist() == [[0, 0]]
+    assert getattr(model[0]._quant_method, bridge.FUSED_MOE_DECODE_OP_ATTR) == "fake_op"
+
+
+def test_arm_fused_moe_decode_skips_when_single_rank_mesh_raises(monkeypatch, caplog):
+    """When build_single_rank_mesh() raises (e.g. global_device_id unavailable),
+    arm_fused_moe_decode catches it, logs 'not armed: no mesh', declines to arm,
+    and leaves ep_device_placement_key empty."""
+    import logging
+    from unittest.mock import Mock
+
+    from torch_tpu._internal.distributed import tpu_distributed
+    from vllm.distributed import parallel_state
+
+    import vllm_torchtpu.distributed.ep_mesh as ep_mesh
+
+    monkeypatch.setattr(ep_mesh, "_SINGLE_RANK_MESH_CACHE", {})
+    monkeypatch.setattr(ep_mesh, "_GATHERED_DEVICE_IDS", {})
+    monkeypatch.setattr(ep_mesh, "_PLACEMENT_KEY_READ", False)
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        tpu_distributed,
+        "global_device_id",
+        Mock(side_effect=RuntimeError("PJRT not initialized")),
+    )
+    monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "1")
+    monkeypatch.setattr(bridge, "build_ep_mesh", lambda: None)
+    monkeypatch.setattr(bridge, "_check_same_arming_on_every_rank", lambda *a: None)
+
+    runner = _make_single_rank_fake_runner()
+    model = torch.nn.ModuleList([runner])
+    with caplog.at_level(logging.WARNING, logger=bridge.logger.name):
+        armed = bridge.arm_fused_moe_decode(model, "target model")
+
+    assert armed == 0
+    assert "Fused MoE decode kernel not armed: no mesh" in caplog.text
+    assert "PJRT not initialized" in caplog.text
+    assert ep_mesh.ep_device_placement_key() == ()
+    assert not hasattr(runner._quant_method, bridge.FUSED_MOE_DECODE_OP_ATTR)
+
+
 def test_shared_slice_declines_bias_and_reduce_results(monkeypatch):
     import vllm.distributed
 
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    mlp_bias = DeepseekV2MLP(256, 128)
-    mlp_bias.down_proj.bias = torch.zeros(256)
+    mlp_bias = DeepseekV2MLP(512, 128)
+    mlp_bias.down_proj.bias = torch.zeros(512)
     assert bridge._admit(_glm_runner(mlp_bias), 2) is None
 
-    mlp_gate_up_bias = DeepseekV2MLP(256, 128)
+    mlp_gate_up_bias = DeepseekV2MLP(512, 128)
     mlp_gate_up_bias.gate_up_proj.bias = torch.zeros(256)
     assert bridge._admit(_glm_runner(mlp_gate_up_bias), 2) is None
 
-    mlp_reduced = DeepseekV2MLP(256, 128)
+    mlp_reduced = DeepseekV2MLP(512, 128)
     mlp_reduced.down_proj.reduce_results = True
     assert bridge._admit(_glm_runner(mlp_reduced), 2) is None
 
@@ -469,7 +858,7 @@ def test_admission_declines_hash_routing(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     assert bridge._admit(runner, 2) is not None
     runner.routed_experts.hash_indices_table = torch.zeros((16, 2), dtype=torch.int32)
     assert bridge._admit(runner, 2) is None
@@ -478,8 +867,8 @@ def test_admission_declines_hash_routing(monkeypatch):
 @pytest.mark.parametrize("kernel", ["adaptive", "fused_ep"])
 def test_admission_declines_adaptive_and_fused_ep(monkeypatch, kernel):
     """fp8.py apply_monolithic serves adaptive / fused EP ahead of
-    fused_moe_decode; _admit must decline so static dispatch does not mix
-    kernels across the token cap."""
+    fused_moe_decode; _admit must decline so runner-level decode dispatch does
+    not mix kernels across the token cap."""
     import vllm.distributed
 
     from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
@@ -487,7 +876,7 @@ def test_admission_declines_adaptive_and_fused_ep(monkeypatch, kernel):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     assert bridge._admit(runner, 2) is not None
     if kernel == "adaptive":
         runner._quant_method._use_adaptive_fused_moe = True
@@ -514,16 +903,16 @@ def test_admission_declines_hidden_dim_padding_and_transforms(monkeypatch, case)
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
-    runner.moe_config.hidden_dim = 256
-    for unpadded in (None, 0, 256):
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
+    runner.moe_config.hidden_dim = 512
+    for unpadded in (None, 0, 512):
         runner.moe_config.hidden_dim_unpadded = unpadded
         assert bridge._admit(runner, 2) is not None
 
     if case == "hidden_dim_padded":
-        runner.moe_config.hidden_dim = 384
+        runner.moe_config.hidden_dim = 640
     elif case == "hidden_dim_unpadded_mismatch":
-        runner.moe_config.hidden_dim_unpadded = 192
+        runner.moe_config.hidden_dim_unpadded = 384
     elif case == "has_unpadded_output":
         monkeypatch.setattr(
             VllmFp8MoEMethodTPU, "has_unpadded_output", property(lambda self: True)
@@ -576,6 +965,41 @@ torch.library.register_fake(
     "tpu_fmd_static_dispatch_test::decode_ungated",
     lambda x, *_a: torch.empty_like(x),
 )
+# bf16 shared expert: the same ops without the two shared scale operands.
+_fmd_test_lib.define(
+    "decode_gated_sbf16("
+    "Tensor x, Tensor w1, Tensor w2, Tensor w1s, Tensor w2s, "
+    "Tensor sw1, Tensor sw2, Tensor sg, Tensor tw, Tensor ti, Tensor rk"
+    ") -> Tensor"
+)
+_fmd_test_lib.impl(
+    "decode_gated_sbf16",
+    lambda x, w1, w2, w1s, w2s, sw1, sw2, sg, tw, ti, rk: (
+        x + sw1.float().sum() + sw2.float().sum() + sg.float().sum()
+    ),
+    "CPU",
+)
+torch.library.register_fake(
+    "tpu_fmd_static_dispatch_test::decode_gated_sbf16",
+    lambda x, *_a: torch.empty_like(x),
+)
+_fmd_test_lib.define(
+    "decode_ungated_sbf16("
+    "Tensor x, Tensor w1, Tensor w2, Tensor w1s, Tensor w2s, "
+    "Tensor sw1, Tensor sw2, Tensor tw, Tensor ti, Tensor rk"
+    ") -> Tensor"
+)
+_fmd_test_lib.impl(
+    "decode_ungated_sbf16",
+    lambda x, w1, w2, w1s, w2s, sw1, sw2, tw, ti, rk: (
+        x + sw1.float().sum() + sw2.float().sum()
+    ),
+    "CPU",
+)
+torch.library.register_fake(
+    "tpu_fmd_static_dispatch_test::decode_ungated_sbf16",
+    lambda x, *_a: torch.empty_like(x),
+)
 _fmd_test_lib.define(
     "gmm("
     "Tensor x, Tensor w1, Tensor w2, Tensor w1s, Tensor w2s, "
@@ -599,6 +1023,12 @@ torch.library.register_fake(
     "tpu_fmd_static_dispatch_test::qmm",
     lambda x, w, _s: x.new_empty((*x.shape[:-1], w.shape[-1])),
 )
+_fmd_test_lib.define("mm(Tensor x, Tensor w) -> Tensor")
+_fmd_test_lib.impl("mm", lambda x, w: x @ w.to(x.dtype), "CPU")
+torch.library.register_fake(
+    "tpu_fmd_static_dispatch_test::mm",
+    lambda x, w: x.new_empty((*x.shape[:-1], w.shape[-1])),
+)
 _ALL_REDUCE_SINK: list[int] | None = None
 
 
@@ -616,16 +1046,21 @@ torch.library.register_fake(
 )
 _DECODE_GATED_OP = torch.ops.tpu_fmd_static_dispatch_test.decode_gated
 _DECODE_UNGATED_OP = torch.ops.tpu_fmd_static_dispatch_test.decode_ungated
+_DECODE_GATED_SBF16_OP = torch.ops.tpu_fmd_static_dispatch_test.decode_gated_sbf16
+_DECODE_UNGATED_SBF16_OP = torch.ops.tpu_fmd_static_dispatch_test.decode_ungated_sbf16
 _GMM_OP = torch.ops.tpu_fmd_static_dispatch_test.gmm
 _SPLIT_BARRIER_OP = torch.ops.tpu_fmd_static_dispatch_test.split_barrier
 _STUB_QMM_OP = torch.ops.tpu_fmd_static_dispatch_test.qmm
+# VllmUnquantizedLinearMethod.apply: matmul(x, weight), x read first.
+_STUB_MM_OP = torch.ops.tpu_fmd_static_dispatch_test.mm
 _ALL_REDUCE_OP = torch.ops.tpu_fmd_static_dispatch_test.all_reduce
 
 
 class _StubLinear(torch.nn.Module):
-    def __init__(self, k: int, n: int, *, scaled: bool = True):
+    def __init__(self, k: int, n: int, *, scaled: bool = True, kmajor: bool = False):
         super().__init__()
         self._scaled = scaled
+        self._kmajor = kmajor
         dtype = torch.float8_e4m3fn if scaled else torch.bfloat16
         self.weight = torch.nn.Parameter(
             torch.zeros((k, n), dtype=dtype), requires_grad=False
@@ -640,14 +1075,16 @@ class _StubLinear(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
         if self._scaled:
             return _STUB_QMM_OP(x, self.weight, self.weight_scale), None
+        if self._kmajor:
+            return _STUB_MM_OP(x, self.weight), None
         return torch.matmul(x, self.weight.to(x.dtype)), None
 
 
 class _StubSharedMLP(torch.nn.Module):
-    def __init__(self, h: int, i_s: int, *, gated: bool):
+    def __init__(self, h: int, i_s: int, *, gated: bool, scaled: bool = True):
         super().__init__()
-        self.gate_up_proj = _StubLinear(h, 2 * i_s, scaled=True)
-        self.down_proj = _StubLinear(i_s, h, scaled=True)
+        self.gate_up_proj = _StubLinear(h, 2 * i_s, scaled=scaled, kmajor=True)
+        self.down_proj = _StubLinear(i_s, h, scaled=scaled, kmajor=True)
         self.expert_gate = _StubLinear(h, 1, scaled=False) if gated else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -732,6 +1169,7 @@ def _build_static_dispatch_runner(
     max_tokens: int = 16,
     routed_scale: float = 1.0,
     layer_name: str = "model.layers.0.mlp.experts",
+    shared_bf16: bool = False,
 ):
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 
@@ -741,11 +1179,13 @@ def _build_static_dispatch_runner(
     qm._tpu_topk_weights_float32 = False
     qm._use_adaptive_fused_moe = False
     qm.moe_kernel = None
-    setattr(
-        qm,
-        bridge.FUSED_MOE_DECODE_OP_ATTR,
-        _DECODE_GATED_OP if gated else _DECODE_UNGATED_OP,
-    )
+    ops = {
+        (True, False): _DECODE_GATED_OP,
+        (False, False): _DECODE_UNGATED_OP,
+        (True, True): _DECODE_GATED_SBF16_OP,
+        (False, True): _DECODE_UNGATED_SBF16_OP,
+    }
+    setattr(qm, bridge.FUSED_MOE_DECODE_OP_ATTR, ops[gated, shared_bf16])
     setattr(qm, bridge._QM_STATIC_DISPATCH_ATTR, True)
 
     par = SimpleNamespace(
@@ -775,7 +1215,9 @@ def _build_static_dispatch_runner(
     runner.routed_experts = _StubRoutedExperts(
         qm, e, h, i, ep=ep, moe_config=moe_config
     )
-    runner._shared_experts = _StubSharedExperts(_StubSharedMLP(h, i_s, gated=gated))
+    runner._shared_experts = _StubSharedExperts(
+        _StubSharedMLP(h, i_s, gated=gated, scaled=not shared_bf16)
+    )
     runner.gate = _StubLinear(h, 4, scaled=False) if has_gate else None
     runner.shared_expert_gate = None
     runner._fse_fuse_gate = False
@@ -786,8 +1228,8 @@ def _build_static_dispatch_runner(
         h_, l_, s_, i_
     )
     object.__setattr__(runner, bridge.RUNNER_ARMED_ATTR, True)
-    object.__setattr__(runner, bridge.RUNNER_STATIC_DISPATCH_ATTR, True)
     object.__setattr__(runner, bridge.RUNNER_MAX_TOKENS_ATTR, max_tokens)
+    object.__setattr__(runner, bridge.RUNNER_SHARED_QUANTIZED_ATTR, not shared_bf16)
     return runner
 
 
@@ -847,14 +1289,15 @@ def _patch_cpu_moe_runtime(monkeypatch, *, all_reduce_calls: list | None = None)
     )
 
 
-def test_arm_static_dispatch_preserves_shared_experts_and_scaling(monkeypatch, caplog):
+@pytest.mark.parametrize("shared_bf16", [False, True])
+def test_arm_preserves_shared_experts_and_scaling(monkeypatch, caplog, shared_bf16):
     """Arming a VllmMoERunner with dp=1, pcp=1 keeps shared experts and
-    routed_scaling_factor intact so m > max_tokens runs unmodified MoERunner."""
+    routed_scaling_factor intact so m > max_tokens runs unmodified MoERunner.
+    A bf16 shared expert reaches the cross-rank signature, the VMEM check and
+    the op as unquantized."""
     import logging
 
     import vllm.distributed
-
-    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 
     monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL", True)
     monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 64)
@@ -865,9 +1308,12 @@ def test_arm_static_dispatch_preserves_shared_experts_and_scaling(monkeypatch, c
         bridge, "build_ep_mesh", lambda: SimpleNamespace(shape={EP_AXIS_NAME: 2})
     )
     monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 0)
-    monkeypatch.setattr(bridge, "_check_vmem", lambda *a, **k: None)
+    vmem_calls, signatures = [], []
+    monkeypatch.setattr(bridge, "_check_vmem", lambda *a, **k: vmem_calls.append(a))
     monkeypatch.setattr(
-        bridge, "_check_same_arming_on_every_rank", lambda *a, **k: None
+        bridge,
+        "_check_same_arming_on_every_rank",
+        lambda signature, what: signatures.append(signature),
     )
     monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
     built_calls = []
@@ -877,163 +1323,33 @@ def test_arm_static_dispatch_preserves_shared_experts_and_scaling(monkeypatch, c
         lambda *a, **k: built_calls.append((a, k)) or _DECODE_UNGATED_OP,
     )
 
-    mlp = DeepseekV2MLP(256, 128)
-    qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
-    qm._tpu_activation_str = "silu"
-    qm._tpu_topk_weights_float32 = False
-    qm.moe_kernel = None
-    par = SimpleNamespace(
-        use_ep=True, ep_size=2, ep_rank=0, dp_size=1, tp_size=2, pcp_size=1
-    )
-
-    runner = VllmMoERunner.__new__(VllmMoERunner)
-    torch.nn.Module.__init__(runner)
-    runner.layer_name = "model.layers.0.mlp.experts"
-    runner.moe_config = SimpleNamespace(
-        moe_parallel_config=par,
-        in_dtype=torch.bfloat16,
-        hidden_dim=256,
-        hidden_dim_unpadded=256,
-        skip_final_all_reduce=False,
-        experts_per_token=8,
-        num_experts=8,
-        ep_size=2,
-        ep_rank=0,
-    )
-    runner.routed_experts = SimpleNamespace(
-        quant_method=qm,
-        moe_config=runner.moe_config,
-        global_num_experts=8,
-        w13_weight=torch.zeros((4, 256, 256), dtype=torch.float8_e4m3fn),
-        w2_weight=torch.zeros((4, 128, 256), dtype=torch.float8_e4m3fn),
-        w13_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-        w2_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-        _experts_start=torch.tensor(0, dtype=torch.int32),
-    )
-    runner.routed_input_transform = None
-    runner.routed_output_transform = None
-    runner.routed_scaling_factor = 2.5
-    runner.shared_expert_gate = None
-    runner._shared_experts = SimpleNamespace(_layer=mlp)
-
+    runner = _glm_runner(DeepseekV2MLP(512, 128, bf16=shared_bf16))
+    qm = runner._quant_method
     model = torch.nn.Module()
     model.add_module("runner", runner)
 
     with caplog.at_level(logging.INFO, logger=bridge.logger.name):
         assert bridge.arm_fused_moe_decode(model) == 1
-    assert "static dispatch 1/1" in caplog.text
-    assert "stock MoERunner above" in caplog.text
+    assert (
+        "stock MoERunner above in warmup/eager, in-op GMM for modules compiled "
+        "outside warmup" in caplog.text
+    )
     assert runner._shared_experts is not None
     assert runner.routed_scaling_factor == 2.5
-    assert getattr(runner, bridge.RUNNER_STATIC_DISPATCH_ATTR) is True
+    assert getattr(runner, bridge.RUNNER_ARMED_ATTR) is True
     assert getattr(runner, bridge.RUNNER_MAX_TOKENS_ATTR) == 64
-    assert bridge.fused_moe_decode_supported(qm) is False
+    assert getattr(qm, bridge.FUSED_MOE_DECODE_OP_ATTR) is _DECODE_UNGATED_OP
+    assert getattr(qm, bridge._QM_STATIC_DISPATCH_ATTR) is True
     assert runner._fused_output_is_reduced is False
     assert runner.picks_experts_in_route is True
     assert built_calls[0][0][5] is False  # shared_gated=False
-
-
-@pytest.mark.parametrize("flag", ["pipelined", "fp8_all_gather"])
-def test_arm_and_forward_declines_when_moe_owns_collectives(monkeypatch, flag):
-    """When TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or TPU_MOE_FP8_ALL_GATHER is on,
-    fp8.py short-circuits to pipelined_fused_moe_gmm ahead of fused_moe_decode;
-    static dispatch must decline arming so m <= max_tokens keeps the stock path."""
-    import vllm.distributed
-    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
-
-    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
-
-    monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL", True)
-    monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 64)
-    if flag == "pipelined":
-        monkeypatch.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", "256")
-        monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "0")
-    else:
-        monkeypatch.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", "0")
-        monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "1")
-    monkeypatch.setattr(
-        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
-    )
-    monkeypatch.setattr(
-        bridge, "build_ep_mesh", lambda: SimpleNamespace(shape={EP_AXIS_NAME: 2})
-    )
-    monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 0)
-    monkeypatch.setattr(bridge, "_check_vmem", lambda *a, **k: None)
-    monkeypatch.setattr(
-        bridge, "_check_same_arming_on_every_rank", lambda *a, **k: None
-    )
-    monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
-    built_calls = []
-    monkeypatch.setattr(
-        bridge,
-        "_build_op",
-        lambda *a, **k: built_calls.append((a, k)) or _DECODE_UNGATED_OP,
-    )
-
-    mlp = DeepseekV2MLP(256, 128)
-    qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
-    qm._tpu_activation_str = "silu"
-    qm._tpu_topk_weights_float32 = False
-    qm.moe_kernel = None
-    par = SimpleNamespace(
-        use_ep=True, ep_size=2, ep_rank=0, dp_size=1, tp_size=2, pcp_size=1
-    )
-    runner = VllmMoERunner.__new__(VllmMoERunner)
-    torch.nn.Module.__init__(runner)
-    runner.layer_name = "model.layers.0.mlp.experts"
-    runner.moe_config = SimpleNamespace(
-        moe_parallel_config=par,
-        in_dtype=torch.bfloat16,
-        hidden_dim=256,
-        hidden_dim_unpadded=256,
-        skip_final_all_reduce=False,
-        experts_per_token=8,
-        num_experts=8,
-        ep_size=2,
-        ep_rank=0,
-    )
-    runner.routed_experts = SimpleNamespace(
-        quant_method=qm,
-        moe_config=runner.moe_config,
-        global_num_experts=8,
-        w13_weight=torch.zeros((4, 256, 256), dtype=torch.float8_e4m3fn),
-        w2_weight=torch.zeros((4, 128, 256), dtype=torch.float8_e4m3fn),
-        w13_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-        w2_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-        _experts_start=torch.tensor(0, dtype=torch.int32),
-    )
-    runner.routed_input_transform = None
-    runner.routed_output_transform = None
-    runner.routed_scaling_factor = 2.5
-    runner.shared_expert_gate = None
-    runner._shared_experts = SimpleNamespace(_layer=mlp)
-
-    model = torch.nn.Module()
-    model.add_module("runner", runner)
-
-    assert bridge.arm_fused_moe_decode(model) == 0
-    assert built_calls == []
-    assert not getattr(runner, bridge.RUNNER_STATIC_DISPATCH_ATTR, False)
-    assert not getattr(runner, bridge.RUNNER_ARMED_ATTR, False)
-    assert bridge.fused_moe_decode_supported(qm) is False
-
-    from vllm_torchtpu.layers.adapter.custom_ops import moe_runner as moe_runner_mod
-
-    stock_calls: list[int] = []
-    sentinel = torch.ones((16, 8))
-    monkeypatch.setattr(
-        MoERunner,
-        "forward",
-        lambda self, x, logits, *a, **k: (stock_calls.append(x.shape[0]), sentinel)[1],
-    )
-    monkeypatch.setattr(
-        moe_runner_mod,
-        "fused_moe_decode_runner_forward",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("decode path called")),
-    )
-    out = runner(torch.zeros((16, 8)), torch.zeros((16, 4)))
-    assert out is sentinel
-    assert stock_calls == [16]
+    # _build_op(mesh, n_ranks, topk, ep, max_tokens, gated, scale, quantized)
+    assert built_calls[0][0][7] is (not shared_bf16)
+    assert [a[4] for a in vmem_calls] == [shared_bf16]  # _check_vmem shared_bf16
+    # (layer, expert parallel, gated, routed scale, shared FP8)
+    assert signatures[0][1][0][4] is (not shared_bf16)
+    assert getattr(runner, bridge.RUNNER_SHARED_QUANTIZED_ATTR) is (not shared_bf16)
+    assert f"shared FP8 [{not shared_bf16}]" in caplog.text
 
 
 def test_static_dispatch_eager_routing_and_live_weight_update(monkeypatch):
@@ -1068,16 +1384,17 @@ def test_static_dispatch_eager_routing_and_live_weight_update(monkeypatch):
     torch.testing.assert_close(out_large, x_large * 15.0)
 
 
+@pytest.mark.parametrize("shared_bf16", [False, True])
 @pytest.mark.parametrize("gated", [True, False])
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("has_gate", [False, True])
 def test_static_dispatch_shape_variants_placeholder_parity(
-    monkeypatch, gated, ep, has_gate
+    monkeypatch, gated, ep, has_gate, shared_bf16
 ):
     """Both sides of the m <= max_tokens trace-time branch produce identical
     ordered FX placeholders both top-level and per subgraph after split_module
-    (with TPU_MOE_SKIP_PADDED_TOKENS=1, FP8 weights, optional runner.gate, and
-    a splitting op)."""
+    (with TPU_MOE_SKIP_PADDED_TOKENS=1, FP8 or bf16 shared weights, optional
+    runner.gate, and a splitting op)."""
     import vllm.distributed.parallel_state as vllm_ps
     from torch.fx.passes.split_module import split_module
 
@@ -1100,6 +1417,7 @@ def test_static_dispatch_shape_variants_placeholder_parity(
         has_gate=has_gate,
         max_tokens=16,
         layer_name="model.layers.0.mlp.experts",
+        shared_bf16=shared_bf16,
     )
     r1 = _build_static_dispatch_runner(
         gated=gated,
@@ -1107,6 +1425,7 @@ def test_static_dispatch_shape_variants_placeholder_parity(
         has_gate=has_gate,
         max_tokens=16,
         layer_name="model.layers.1.mlp.experts",
+        shared_bf16=shared_bf16,
     )
     r2 = _build_static_dispatch_runner(
         gated=gated,
@@ -1114,6 +1433,7 @@ def test_static_dispatch_shape_variants_placeholder_parity(
         has_gate=has_gate,
         max_tokens=16,
         layer_name="model.layers.2.mlp.experts",
+        shared_bf16=shared_bf16,
     )
 
     class SplitThreeLayerMoE(torch.nn.Module):
@@ -1299,8 +1619,8 @@ def test_anchor_rank_buffer_for_trace_bitwise_identity(monkeypatch):
 
 
 def test_non_armed_runner_passes_extra_kwargs_untouched(monkeypatch):
-    """A VllmMoERunner without static dispatch delegates (*args, **kwargs)
-    straight to MoERunner.forward without unpacking or dropping extra args."""
+    """An unarmed VllmMoERunner delegates (*args, **kwargs) straight to
+    MoERunner.forward without unpacking or dropping extra args."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
@@ -1457,13 +1777,12 @@ def test_static_dispatch_routing_matches_stock_moe_runner(
 
 def test_upstream_forward_signature_canary(monkeypatch):
     """The arm-time signature canary passes on pinned MoERunner.forward and
-    fails loudly when static dispatch arms if upstream reorders, renames, or
-    adds parameters, while leaving kernel-off and non-static paths unaffected."""
+    fails loudly when arming if upstream reorders, renames, or adds parameters,
+    while leaving kernel-off and declined layers unaffected."""
     import vllm.distributed
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
-        VllmMoERunner,
         check_upstream_forward_signature,
     )
 
@@ -1491,8 +1810,8 @@ def test_upstream_forward_signature_canary(monkeypatch):
         with pytest.raises(RuntimeError, match="MoERunner.forward signature changed"):
             check_upstream_forward_signature(bad_fn)
 
-    # Verify arm_fused_moe_decode invokes the canary only when arming static
-    # dispatch, leaving kernel-off and non-static (pcp_size > 1) paths alone.
+    # Verify arm_fused_moe_decode invokes the canary only when layers are
+    # admitted, leaving kernel-off and declined (e.g. pcp_size > 1) models alone.
     monkeypatch.setattr(MoERunner, "forward", swapped)
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
@@ -1509,45 +1828,10 @@ def test_upstream_forward_signature_canary(monkeypatch):
     monkeypatch.setattr(bridge, "_build_op", lambda *a, **k: _DECODE_UNGATED_OP)
 
     def _build_model(*, pcp_size: int) -> torch.nn.Module:
-        qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
-        qm._tpu_activation_str = "silu"
-        qm._tpu_topk_weights_float32 = False
-        qm.moe_kernel = None
-        par = SimpleNamespace(
-            use_ep=True, ep_size=2, ep_rank=0, dp_size=1, tp_size=2, pcp_size=pcp_size
-        )
-        runner = VllmMoERunner.__new__(VllmMoERunner)
-        torch.nn.Module.__init__(runner)
-        runner.layer_name = "model.layers.0.mlp.experts"
-        runner.moe_config = SimpleNamespace(
-            moe_parallel_config=par,
-            in_dtype=torch.bfloat16,
-            hidden_dim=256,
-            hidden_dim_unpadded=256,
-            skip_final_all_reduce=False,
-            experts_per_token=8,
-            num_experts=8,
-            ep_size=2,
-            ep_rank=0,
-        )
-        runner.routed_experts = SimpleNamespace(
-            quant_method=qm,
-            moe_config=runner.moe_config,
-            global_num_experts=8,
-            w13_weight=torch.zeros((4, 256, 256), dtype=torch.float8_e4m3fn),
-            w2_weight=torch.zeros((4, 128, 256), dtype=torch.float8_e4m3fn),
-            w13_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-            w2_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-            _experts_start=torch.tensor(0, dtype=torch.int32),
-            register_buffer=lambda *a, **k: None,
-        )
-        runner.routed_input_transform = None
-        runner.routed_output_transform = None
-        runner.routed_scaling_factor = 2.5
-        runner.shared_expert_gate = None
-        runner._shared_experts = SimpleNamespace(_layer=DeepseekV2MLP(256, 128))
         model = torch.nn.Module()
-        model.add_module("runner", runner)
+        model.add_module(
+            "runner", _glm_runner(DeepseekV2MLP(512, 128), pcp_size=pcp_size)
+        )
         return model
 
     monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL", False)
@@ -1555,25 +1839,27 @@ def test_upstream_forward_signature_canary(monkeypatch):
 
     monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL", True)
     monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 64)
-    # Non-static dispatch (pcp_size > 1) does not take VllmMoERunner.forward's
-    # fast path, so it still arms without hitting the static-dispatch canary.
-    assert bridge.arm_fused_moe_decode(_build_model(pcp_size=2)) == 1
+    # pcp_size > 1 is declined by _admit, so arming returns 0 without hitting
+    # the canary.
+    assert bridge.arm_fused_moe_decode(_build_model(pcp_size=2)) == 0
 
-    # Static dispatch (dp_size == 1, pcp_size == 1) refuses to arm.
+    # Eligible layers (dp_size == 1, pcp_size == 1) refuse to arm on signature drift.
     with pytest.raises(RuntimeError, match="MoERunner.forward signature changed"):
         bridge.arm_fused_moe_decode(_build_model(pcp_size=1))
 
 
+@pytest.mark.parametrize("shared_bf16", [False, True])
 @pytest.mark.parametrize("gated", [False, True])
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("has_gate", [False, True])
 def test_static_dispatch_float32_reference_output_matches_stock_moe_runner(
-    monkeypatch, gated, ep, has_gate
+    monkeypatch, gated, ep, has_gate, shared_bf16
 ):
     """End-to-end float32 CPU reference: m <= max_tokens (static dispatch op)
     produces the same output as m > max_tokens (stock MoERunner + GMM + shared
     expert + routed_scaling_factor + TP all-reduce) on identical non-zero FP8
-    weights, routing, padding mask, and EP expert_start."""
+    routed weights (FP8 or bf16 shared expert), routing, padding mask, and EP
+    expert_start."""
     from contextlib import nullcontext
 
     import vllm.distributed.parallel_state as vllm_ps
@@ -1612,7 +1898,12 @@ def test_static_dispatch_float32_reference_output_matches_stock_moe_runner(
     monkeypatch.setattr(tpu_pcp, "get_pcp_group", lambda: None)
 
     runner = _build_static_dispatch_runner(
-        gated=gated, ep=ep, has_gate=has_gate, max_tokens=16, routed_scale=routed_scale
+        gated=gated,
+        ep=ep,
+        has_gate=has_gate,
+        max_tokens=16,
+        routed_scale=routed_scale,
+        shared_bf16=shared_bf16,
     )
     layer = runner.routed_experts
     # 4 global experts when EP (local range [1, 3)), 2 when TP (local [0, 2)).
@@ -1645,10 +1936,14 @@ def test_static_dispatch_float32_reference_output_matches_stock_moe_runner(
     _fill_f32(layer.w13_weight_scale_inv)
     _fill_f32(layer.w2_weight_scale_inv)
     mlp = runner._shared_experts._layer
-    _fill_fp8(mlp.gate_up_proj.weight)
-    _fill_f32(mlp.gate_up_proj.weight_scale)
-    _fill_fp8(mlp.down_proj.weight)
-    _fill_f32(mlp.down_proj.weight_scale)
+    if shared_bf16:
+        for w in (mlp.gate_up_proj.weight, mlp.down_proj.weight):
+            w.data.copy_((torch.randn(w.shape, generator=gen) * 0.5).to(torch.bfloat16))
+    else:
+        _fill_fp8(mlp.gate_up_proj.weight)
+        _fill_f32(mlp.gate_up_proj.weight_scale)
+        _fill_fp8(mlp.down_proj.weight)
+        _fill_f32(mlp.down_proj.weight_scale)
     if gated:
         mlp.expert_gate.weight.data.copy_(
             (torch.randn(mlp.expert_gate.weight.shape, generator=gen) * 0.5).to(
@@ -1692,40 +1987,15 @@ def test_static_dispatch_float32_reference_output_matches_stock_moe_runner(
         )
 
     def _ref_decode_op(*args):
-        if gated:
-            assert len(args) == 13
-            (
-                x_,
-                w1_,
-                w2_,
-                w1s_,
-                w2s_,
-                sw1_,
-                sw1s_,
-                sw2_,
-                sw2s_,
-                sg_,
-                tw_,
-                ti_,
-                rk_,
-            ) = args
-        else:
-            assert len(args) == 12
-            (
-                x_,
-                w1_,
-                w2_,
-                w1s_,
-                w2s_,
-                sw1_,
-                sw1s_,
-                sw2_,
-                sw2s_,
-                tw_,
-                ti_,
-                rk_,
-            ) = args
-            sg_ = None
+        names = bridge._op_operands(gated, not shared_bf16)
+        assert len(args) == len(names) == 13 - (0 if gated else 1) - 2 * shared_bf16
+        a = dict(zip(names, args))
+        x_, w1_, w2_ = a["x"], a["w1"], a["w2"]
+        w1s_, w2s_ = a["w1_scale"], a["w2_scale"]
+        sw1_, sw2_, sg_ = a["shared_w1"], a["shared_w2"], a.get("shared_gate_weight")
+        sw1s_ = a.get("shared_w1_scale", torch.ones(()))
+        sw2s_ = a.get("shared_w2_scale", torch.ones(()))
+        tw_, ti_, rk_ = a["tw"], a["ti"], a["rank"]
         start_ = rk_[0, 1] if ep else None
         routed = _ref_routed_f32(x_, w1_, w2_, w1s_, w2s_, tw_, ti_, start_)
         routed = routed * routed_scale
@@ -2064,17 +2334,18 @@ def test_static_dispatch_routed_experts_capture_parity(monkeypatch, gated, ep):
 
 
 @pytest.mark.parametrize(
-    "ep_impl", ["default", "adaptive", "none", "fp8_all_gather", "collection_chunks"]
+    "ep_impl",
+    ["default", "adaptive", "routing", "none", "fp8_all_gather", "collection_chunks"],
 )
 def test_stands_down_when_fused_ep_serves_layer(
     monkeypatch, ep_impl, fp8_moe_runner_kit
 ):
     """An FP8 pure-EP layer armed with a fused EP kernel must not also be armed
-    by fused_moe_decode: apply_monolithic returns from the fused EP branch
-    before fused_moe_decode, so arming decode would drop the runner's shared
-    expert and routed_scaling_factor. The same holds when the MoE takes vLLM's
-    collectives (TPU_MOE_FP8_ALL_GATHER, or TPU_MOE_COLLECTION_CHUNK_SIZE > 0):
-    apply_monolithic returns the pipelined GMM first. 'none' is the positive
+    by fused_moe_decode, so runner-level decode dispatch does not run ahead of
+    apply_monolithic's fused EP path. Likewise for the routing MoE kernel. The
+    same holds when the MoE takes vLLM's collectives (TPU_MOE_FP8_ALL_GATHER,
+    or TPU_MOE_COLLECTION_CHUNK_SIZE > 0): those layers keep
+    pipelined_fused_moe_gmm for every token count. 'none' is the positive
     control: the same layer with neither arms, so a refusal in the other cases
     comes from the stand-down, not from another _admit check."""
     import vllm.config as vllm_config
@@ -2083,7 +2354,7 @@ def test_stands_down_when_fused_ep_serves_layer(
     from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
         vllm_adapter as adaptive_moe,
     )
-    from vllm_torchtpu.layers.adapter import fused_moe_ep
+    from vllm_torchtpu.layers.adapter import fused_moe_ep, routing_moe
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
         VllmMoERunner,  # noqa: F401
     )
@@ -2106,7 +2377,8 @@ def test_stands_down_when_fused_ep_serves_layer(
     # setitem on the module dict: undo deletes the key, so envs.__getattr__
     # reads the real environment again for later tests.
     for name, value in {
-        "USE_MOE_FUSED_EP_KERNEL": True,
+        "USE_MOE_FUSED_EP_KERNEL": ep_impl != "routing",
+        "TPU_USE_ROUTING_MOE": ep_impl == "routing",
         "MOE_FUSED_EP_KERNEL_MIN_TOKENS": 1,
         "MOE_FUSED_EP_SORTED_GATHER": False,
         "FUSED_MOE_DECODE_KERNEL": True,
@@ -2125,7 +2397,7 @@ def test_stands_down_when_fused_ep_serves_layer(
     monkeypatch.setattr(vllm_config, "get_current_vllm_config", lambda: cfg_stub)
     monkeypatch.setattr(adaptive_moe, "get_current_vllm_config", lambda: cfg_stub)
 
-    for mod in (fused_moe_ep, adaptive_moe, bridge):
+    for mod in (fused_moe_ep, adaptive_moe, routing_moe, bridge):
         monkeypatch.setattr(mod, "build_ep_mesh", lambda: mesh)
         monkeypatch.setattr(mod, "ep_mesh_index", lambda: 0)
     for mod in (fused_moe_ep, adaptive_moe):
@@ -2133,6 +2405,8 @@ def test_stands_down_when_fused_ep_serves_layer(
         monkeypatch.setattr(mod, "ep_token_replica_groups", lambda **_k: ())
         monkeypatch.setattr(mod, "_build_op", lambda *_a, **_k: fake_ep_op)
         monkeypatch.setattr(mod, "_RANK_BUFFER", None)
+    monkeypatch.setattr(routing_moe, "ep_rank_order", lambda: tuple(range(n_ranks)))
+    monkeypatch.setattr(routing_moe, "_build_op", lambda *_a, **_k: fake_ep_op)
     monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
     monkeypatch.setattr(bridge, "_RANK_BUFFER_START", 0)
     monkeypatch.setattr(bridge, "_RANK_BUFFER_INDEX", None)
@@ -2157,6 +2431,10 @@ def test_stands_down_when_fused_ep_serves_layer(
     )
     if ep_impl in ("none", "fp8_all_gather", "collection_chunks"):
         pass  # no fused EP op
+    elif ep_impl == "routing":
+        routing_op = routing_moe.prebuild_routing_moe(routed, activation="silu")
+        assert routing_op is not None
+        setattr(qm, routing_moe.ROUTING_MOE_OP_ATTR, routing_op)
     elif ep_impl == "adaptive":
         qm._use_adaptive_fused_moe = True
         qm._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
@@ -2183,24 +2461,51 @@ def test_stands_down_when_fused_ep_serves_layer(
     armed = bridge.arm_fused_moe_decode(model)
     if ep_impl == "none":
         # Positive control: nothing serves the layer first, so decode arms it.
-        # On dp=1/pcp=1 VllmMoERunner, static dispatch arms the runner (while
-        # fused_moe_decode_supported(qm) stays False so m > max_tokens falls
-        # through apply_monolithic to stock fused_moe_gmm).
         assert (
             armed == 1
             and getattr(qm, bridge.FUSED_MOE_DECODE_OP_ATTR, None) is not None
+            and getattr(qm, bridge._QM_STATIC_DISPATCH_ATTR, False)
             and getattr(runner, bridge.RUNNER_ARMED_ATTR, False)
         )
         return
     assert (
         armed == 0
         and getattr(qm, bridge.FUSED_MOE_DECODE_OP_ATTR, None) is None
-        and not bridge.fused_moe_decode_supported(qm)
+        and not getattr(qm, bridge._QM_STATIC_DISPATCH_ATTR, False)
         and not getattr(runner, bridge.RUNNER_ARMED_ATTR, False)
     )
     assert runner.shared_experts is not None and runner.routed_scaling_factor == 2.5
     if ep_impl in ("fp8_all_gather", "collection_chunks"):
-        return  # the pipelined GMM path needs real collectives; arming is the check
+        # The pipelined GMM path needs real collectives; verify forward delegates
+        # straight to stock MoERunner.forward without entering decode dispatch.
+        from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+        from vllm_torchtpu.layers.adapter.custom_ops import (
+            moe_runner as moe_runner_mod,
+        )
+
+        stock_calls: list[int] = []
+        sentinel = torch.ones((4, h), dtype=torch.bfloat16)
+        monkeypatch.setattr(
+            MoERunner,
+            "forward",
+            lambda self, hidden_states, router_logits, *a, **k: (
+                stock_calls.append(hidden_states.shape[0]),
+                sentinel,
+            )[1],
+        )
+        monkeypatch.setattr(
+            moe_runner_mod,
+            "fused_moe_decode_runner_forward",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("decode path called")),
+        )
+        out = runner(
+            torch.zeros((4, h), dtype=torch.bfloat16),
+            torch.zeros((4, e * n_ranks), dtype=torch.float32),
+        )
+        assert out is sentinel
+        assert stock_calls == [4]
+        return
     x = torch.ones((4, h), dtype=torch.bfloat16)
     logits = torch.zeros((4, e * n_ranks), dtype=torch.float32)
     out = runner(hidden_states=x, router_logits=logits)

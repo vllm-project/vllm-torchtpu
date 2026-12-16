@@ -127,6 +127,17 @@ def test_w4a16_resolves_activation_at_weight_load():
     assert issubclass(VllmCompressedTensorsW4A16MoEMethod, TpuMoEActivationMixin)
 
 
+@pytest.mark.parametrize("limit", [4.0, 5.0, 7.0, 10.0])
+def test_get_fused_moe_activation_encodes_swiglustep(limit):
+    config = SimpleNamespace(swiglu_limit=limit)
+    assert get_fused_moe_activation("swiglustep", config) == f"swiglustep:{limit}"
+
+
+def test_get_fused_moe_activation_requires_swiglu_limit():
+    with pytest.raises(AssertionError, match="swiglu_limit"):
+        get_fused_moe_activation("swiglustep", SimpleNamespace(swiglu_limit=None))
+
+
 @pytest.mark.parametrize(
     "linear_beta,expected",
     [
@@ -164,3 +175,20 @@ def test_get_fused_moe_activation_compiles():
 
     res = compiled_fn(torch.ones(1).to("tpu"), _Activation.SILU)
     assert res.cpu() == 2.0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("limit", [5.0, 7.0, 10.0])
+def test_shared_expert_swiglustep_compiles(limit):
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.activation import SwigluStepAndMul
+
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("tpu"))):
+        activation = SwigluStepAndMul(limit)
+        x = torch.tensor(
+            [[-20, -1, 0, limit, limit + 1, 20, -20, -limit, 2, limit, 20, -20]],
+            dtype=torch.bfloat16,
+        )
+        expected = activation.forward_native(x)
+        actual = torch.compile(activation, fullgraph=True)(x.to("tpu"))
+        torch.testing.assert_close(actual.cpu(), expected)
