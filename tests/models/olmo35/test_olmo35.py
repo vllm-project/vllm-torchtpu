@@ -839,8 +839,10 @@ class _Stub(nn.Module):
 
 def test_model_keys_the_compile_cache_on_its_prefix(monkeypatch):
     """The TPU compile-prefix patch keys the on-disk compile cache on
-    `self.prefix`. Without it the key falls back to a per-process
-    `_tpu_instance_N` counter and the cache never survives a restart."""
+    `self.prefix`. Without it the key falls back to the class name and the
+    instance's index within its class (`<module>.<qualname>_<index>`), which
+    a restart reuses only if it builds the class's instances in the same
+    order."""
     monkeypatch.setattr(model_mod, "VocabParallelEmbedding", _Stub)
     monkeypatch.setattr(model_mod, "Olmo35DecoderLayer", _Stub)
     vllm_config = SimpleNamespace(
