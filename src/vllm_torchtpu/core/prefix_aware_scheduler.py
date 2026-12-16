@@ -303,7 +303,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             # hook, so the warmest-first promotion runs here, once per step.
             self._select_waiting_queue_for_scheduling()
             out = super().schedule(throttle_prefills)
-            if getattr(out, "scheduled_new_reqs", None):
+            if out.scheduled_new_reqs:
                 self._maybe_pack_prompt_ids(out)
             stop = self._waiting_loop_stop_reason(out, waiting_at_start)
             self._record_step_telemetry(out, waiting_at_start, stop)
@@ -319,7 +319,7 @@ class PrefixAwareScheduler(AsyncScheduler):
                     len(self.waiting),
                     num_decoding,
                     len(self.running) - num_decoding,
-                    getattr(out, "total_num_scheduled_tokens", 0),
+                    out.total_num_scheduled_tokens,
                     self._admission_telemetry(stop),
                 )
                 if getattr(self, "_memo_xstep", False) or getattr(
@@ -352,16 +352,13 @@ class PrefixAwareScheduler(AsyncScheduler):
             return event
         if waiting_at_start == 0 and not self.kv_holding_waiting:
             return "idle"
-        if getattr(out, "preempted_req_ids", None):
+        if out.preempted_req_ids:
             return "preempted"
         # The admission check the scan stops at.
         num_active = len(self.running) + self.num_waiting_for_streaming_input
         if num_active >= self.max_num_active_reqs:
             return "max_running"
-        if (
-            getattr(out, "total_num_scheduled_tokens", 0)
-            >= self.max_num_scheduled_tokens
-        ):
+        if out.total_num_scheduled_tokens >= self.max_num_scheduled_tokens:
             return "budget"
         if not self._has_undeferred_waiting():
             return "drained"
@@ -394,7 +391,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             )
         tm["steps"] += 1
         if waiting_at_start > 0:
-            tokens = getattr(out, "total_num_scheduled_tokens", 0)
+            tokens = out.total_num_scheduled_tokens
             if (
                 tokens <= _SMALL_STEP_BLOCKS * self._get_block_size()
                 and self._has_undeferred_waiting()

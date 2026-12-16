@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import enum
 import time
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from vllm.config import KVTransferConfig
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
 
@@ -345,15 +347,21 @@ def _running_request(request_id: str, prompt: int, computed: int) -> SimpleNames
     )
 
 
+def _step_output(**fields) -> SchedulerOutput:
+    """vLLM's SchedulerOutput as its scheduler returns it, with ``fields``."""
+    out = dataclasses.replace(SchedulerOutput.make_empty(), preempted_req_ids=set())
+    return dataclasses.replace(out, **fields)
+
+
 def _make_step_scheduler(running, monkeypatch, budget=8192):
     """A PrefixAwareScheduler whose vLLM schedule() records what it saw."""
-    seen = {}
+    seen = {"out": _step_output()}
 
     def fake_schedule(self, *args, **kwargs):
         seen["order"] = [r.request_id for r in self.running]
         seen["budget"] = self.max_num_scheduled_tokens
         seen["args"] = (args, kwargs)
-        return "out"
+        return seen["out"]
 
     monkeypatch.setattr(AsyncScheduler, "schedule", fake_schedule, raising=False)
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
@@ -376,7 +384,7 @@ def test_decoders_first_moves_decoders_ahead_of_partial_prefills(monkeypatch):
     s, seen = _make_step_scheduler(running, monkeypatch)
     running_list = s.running
 
-    assert s.schedule(True) == "out"
+    assert s.schedule(True) is seen["out"]
 
     # Decoders come first in stable order; prefilling requests keep FCFS order.
     assert seen["order"] == ["d1", "d2", "p1", "new", "p2"]
@@ -430,7 +438,7 @@ def test_a_decode_leg_step_ships_long_new_prompts_packed(monkeypatch):
 
     s, _ = _make_step_scheduler([], monkeypatch)
     long_req, short_req = text_request(4096), text_request(100)
-    out = SimpleNamespace(scheduled_new_reqs=[long_req, short_req])
+    out = _step_output(scheduled_new_reqs=[long_req, short_req])
     monkeypatch.setattr(
         AsyncScheduler, "schedule", lambda self, *a, **k: out, raising=False
     )
@@ -457,9 +465,7 @@ def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     loading = _make_request("loading", num_tokens=4000, num_computed_tokens=2048)
     loading.num_prompt_tokens = 4000
     s.kv_holding_waiting.add_request(loading)
-    out = SimpleNamespace(
-        scheduled_new_reqs=[], preempted_req_ids=set(), total_num_scheduled_tokens=96
-    )
+    out = _step_output(total_num_scheduled_tokens=96)
 
     def fake_schedule(self, *args, **kwargs):
         self.kv_holding_waiting.remove(loading)
@@ -478,6 +484,27 @@ def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
     assert "min_steps=1 min_small_steps_waiting=0 min_stops=drained:1" in line
 
 
+@pytest.mark.parametrize(
+    "field", ["scheduled_new_reqs", "preempted_req_ids", "total_num_scheduled_tokens"]
+)
+def test_a_decode_leg_step_reads_vllms_scheduler_output_fields(monkeypatch, field):
+    """schedule() reads the step's new requests, preempted ids and scheduled
+    tokens from vLLM's SchedulerOutput directly, so a renamed field raises
+    instead of silently turning off packing or the ``preempted`` and
+    ``budget`` stops."""
+    assert field in {f.name for f in dataclasses.fields(SchedulerOutput)}
+    s, seen = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s.kv_holding_waiting.add_request(_make_request("w", num_tokens=4000))
+    fields = vars(_step_output(total_num_scheduled_tokens=96))
+    seen["out"] = SimpleNamespace(**{k: v for k, v in fields.items() if k != field})
+    with pytest.raises(AttributeError, match=field):
+        s.schedule()
+
+
 def test_waiting_loop_stop_reason_and_admission_telemetry():
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     s._is_kv_consumer = True
@@ -489,10 +516,12 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s.num_waiting_for_streaming_input = 0
     s.deferred_waiting = set()
     s.block_size = 640
-    out = SimpleNamespace(total_num_scheduled_tokens=640, num_scheduled_tokens={})
+    out = _step_output(total_num_scheduled_tokens=640)
 
     s._step_wait_event = None
     assert s._waiting_loop_stop_reason(out, 1) == "other"
+    preempted = _step_output(total_num_scheduled_tokens=640, preempted_req_ids={"r"})
+    assert s._waiting_loop_stop_reason(preempted, 1) == "preempted"
 
     # The first stop of a waiting request wins; running requests are ignored.
     s._note_waiting_stop(SimpleNamespace(status=RequestStatus.RUNNING), "align0")
@@ -503,7 +532,7 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
 
     s._step_wait_event = None
     assert s._waiting_loop_stop_reason(out, 1) == "other"
-    full = SimpleNamespace(total_num_scheduled_tokens=8192, num_scheduled_tokens={})
+    full = _step_output(total_num_scheduled_tokens=8192)
     assert s._waiting_loop_stop_reason(full, 1) == "budget"
     # A skipped request back in `waiting` is deferred, not unreached.
     s.deferred_waiting = set(s.waiting)
