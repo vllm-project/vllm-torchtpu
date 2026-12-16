@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Sampling shared features: sampling_params_memo and sampling_copies_whole
-(default off == main)."""
+"""Sampling shared features: sampling_params_memo, sampling_copies_whole and
+skip_device_sampling_metadata (default off == main)."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -301,6 +301,46 @@ def test_precompile_sampling_copies(monkeypatch, enabled):
         cpu = getattr(input_batch, f"{name}_cpu_tensor")
         expected += [("whole", id(cpu), id(dev), 4), ("sync", id(dev))]
     assert calls == expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_skip_device_sampling_metadata(monkeypatch, enabled):
+    """refresh_metadata on a real InputBatch: a batch change rebuilds the
+    sampling metadata only with the feature off; the logits processors see
+    the update either way."""
+    _features(monkeypatch, skip_device_sampling_metadata=enabled)
+    ib = gpu_input_batch.InputBatch(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=16,
+        device=torch.device("cpu"),
+        vocab_size=16,
+        block_sizes=[16],
+        max_num_blocks_per_req=[4],
+        logitsprocs=LogitsProcessors(),
+        logitsprocs_need_output_token_ids=True,
+    )
+    before = ib.sampling_metadata
+    ib.add_request(
+        CachedRequestState(
+            req_id="a",
+            prompt_token_ids=[1, 2, 3],
+            mm_features=[],
+            sampling_params=SamplingParams(temperature=0.5, top_k=4),
+            generator=None,
+            block_ids=([0],),
+            num_computed_tokens=3,
+            output_token_ids=[],
+        )
+    )
+    ib.refresh_metadata()
+    if enabled:
+        assert ib.sampling_metadata is before
+    else:
+        assert ib.sampling_metadata is not before
+        assert ib.sampling_metadata.temperature.tolist() == pytest.approx([0.5])
+    # The batch update was consumed in both modes.
+    assert not ib.batch_update_builder.get_and_reset(ib.num_reqs)
 
 
 def _num_compilations() -> int:

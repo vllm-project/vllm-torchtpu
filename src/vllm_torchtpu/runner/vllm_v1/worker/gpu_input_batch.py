@@ -16,7 +16,9 @@
 # from imports, the dropped thinking-budget state holder (TPU enforces
 # thinking_token_budget with runner/thinking_budget_tracker.py) and the
 # default-off whole-buffer sampling copies in _make_sampling_metadata
-# (SharedFeatures.sampling_copies_whole). See
+# (SharedFeatures.sampling_copies_whole) and the default-off skip of the
+# metadata rebuild in refresh_metadata
+# (SharedFeatures.skip_device_sampling_metadata). See
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 # Datastructures defining a GPU input batch
@@ -852,7 +854,11 @@ class InputBatch:
         batch_update = self.batch_update_builder.get_and_reset(self.num_reqs)
         for logit_proc in self.logitsprocs.all:
             logit_proc.update_state(batch_update)
-        if batch_update:
+        # SharedFeatures.skip_device_sampling_metadata: keep the previous
+        # metadata. The TPU samplers read the CPU sampling tensors and
+        # min_tokens has its own tracker, so nothing reads the device copies
+        # a rebuild uploads.
+        if batch_update and not model_features.current().skip_device_sampling_metadata:
             self.sampling_metadata = self._make_sampling_metadata()
 
     def _make_sampling_metadata(self) -> SamplingMetadata:
