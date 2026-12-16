@@ -18,10 +18,9 @@ On TPU the programs are compiled; here they run their eager bodies (the
 module-level functions they compile), on CPU tensors whose ``device`` reads as
 a TPU device where the runner checks for one."""
 
-import ast
 import contextlib
-import inspect
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -32,6 +31,7 @@ from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
+    AsyncTPUCopyState,
     assemble_prefill_bootstrap_source,
     assemble_spec_next_tokens,
     assemble_spec_source_and_rejected,
@@ -420,51 +420,78 @@ def test_prev_rollback_waits_for_the_drafter_only_on_plain_async_drafter_steps(
     assert TPUModelRunner._defers_prev_rollback(runner, sampled, discarded) is deferred
 
 
-def test_sample_tokens_rolls_back_through_the_rule_after_the_drafter():
-    """The call site: defer_modify_prev comes from _defers_prev_rollback, the
-    early rollback runs only when it is False, and the deferred rollback runs
-    after the drafter's propose call (structural: sample_tokens needs a
-    TPU-backed runner to execute)."""
-    fn = next(
-        f
-        for f in ast.walk(ast.parse(inspect.getsource(tpu_runner)))
-        if isinstance(f, ast.FunctionDef) and f.name == "sample_tokens"
+def _sample_tokens_events(*, is_async, verify, partial_prefill=False, skips_cat=None):
+    """Run the real TPUModelRunner.sample_tokens on the CPU stand-in of
+    test_tpu_runner_kv_connector_lifecycle (one MTP request, the drafter's
+    propose and the previous step's rollback recorded), and return the events
+    and the concat-skip flag the drafter saw when propose was entered."""
+    from runner_output_test_utils import _host_copy_state
+    from test_tpu_runner_kv_connector_lifecycle import _fake_runner
+
+    events: list[str] = []
+    seen_flag: list[bool] = []
+
+    def propose(**_kwargs):
+        events.append("draft")
+        seen_flag.append(runner.drafter._skip_next_multi_chunk_draft_cat)
+        return torch.tensor([[8]]) if is_async else None
+
+    runner = _fake_runner("mtp", is_async, verify, propose)
+    runner._modify_prev_results = lambda: events.append("rollback")
+    runner.drafter._skip_next_multi_chunk_draft_cat = False
+    if partial_prefill:
+        # One more prompt token than scheduled: the sampled token is discarded,
+        # and the step rewinds the request's generator, if it has one.
+        runner.requests["r0"].num_tokens = 2
+        runner.input_batch.generators = {}
+    if skips_cat is not None:
+        runner._skips_multi_chunk_draft_cat = lambda *_a: skips_cat
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group", return_value=False
+        ),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+    ):
+        TPUModelRunner.sample_tokens(runner, None)
+    return events, seen_flag
+
+
+@pytest.mark.parametrize(
+    ("is_async", "partial_prefill", "expected"),
+    [
+        # Async with an async drafter, nothing discarded: the rollback waits
+        # for the drafter's dispatch.
+        (True, False, ["draft", "rollback"]),
+        # A discarded request: the rollback runs first, as before.
+        (True, True, ["rollback", "draft"]),
+        # Sync scheduling has no previous async step to roll back.
+        (False, False, ["draft"]),
+    ],
+)
+def test_sample_tokens_rolls_back_after_the_drafter_only_when_deferred(
+    is_async, partial_prefill, expected
+):
+    """sample_tokens runs the previous step's rollback after the drafter's
+    propose exactly when _defers_prev_rollback holds, and before it otherwise."""
+    events, _ = _sample_tokens_events(
+        is_async=is_async, verify=False, partial_prefill=partial_prefill
     )
-    assigns = [
-        n
-        for n in ast.walk(fn)
-        if isinstance(n, ast.Assign)
-        and any(
-            isinstance(t, ast.Name) and t.id == "defer_modify_prev" for t in n.targets
-        )
-    ]
-    assert len(assigns) == 1
-    call = assigns[0].value
-    assert isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-    assert call.func.attr == "_defers_prev_rollback"
+    assert events == expected
 
-    def rollbacks_under(test_src):
-        return [
-            c.lineno
-            for n in ast.walk(fn)
-            if isinstance(n, ast.If) and ast.unparse(n.test) == test_src
-            for c in ast.walk(n)
-            if isinstance(c, ast.Call)
-            and isinstance(c.func, ast.Attribute)
-            and c.func.attr == "_modify_prev_results"
-        ]
 
-    early = rollbacks_under("is_async and (not defer_modify_prev)")
-    late = rollbacks_under("defer_modify_prev")
-    propose = [
-        c.lineno
-        for c in ast.walk(fn)
-        if isinstance(c, ast.Call)
-        and isinstance(c.func, ast.Attribute)
-        and c.func.attr == "propose_draft_token_ids"
-    ]
-    assert len(early) == 1 and len(late) == 1 and propose
-    assert early[0] < min(propose) < late[0]
+@pytest.mark.parametrize("skips_cat", [True, False])
+def test_sample_tokens_sets_the_concat_skip_flag_by_the_rule_before_proposing(
+    skips_cat,
+):
+    """On an async spec-verify step, the drafter's flag is set when propose is
+    entered exactly when _skips_multi_chunk_draft_cat holds."""
+    events, seen_flag = _sample_tokens_events(
+        is_async=True, verify=True, skips_cat=skips_cat
+    )
+    assert events == ["draft", "rollback"]
+    assert seen_flag == [skips_cat]
 
 
 # ---- the warm-ups ------------------------------------------------------------------
