@@ -61,6 +61,26 @@ _WEIGHT_CHUNKS = 4
 _MXU_K_STEP = 256
 
 
+# The row tile Pallas TPU kernels take a 2-D bf16 operand in: T(8,128)(2,1).
+PALLAS_ROW_TILE = 8
+
+
+def in_pallas_row_tiles(value: jax.Array) -> jax.Array:
+    """``value`` [T, D] as the same array, laid out in 8-row tiles.
+
+    The seam writes its outputs by DMA, so XLA picks their tiling from their
+    readers. Beside an XLA dot (the router gate) it picks 16-row bf16 tiles
+    for the value, while Pallas readers (the routed-row quantizer, the fused
+    shared expert, qa_rope) take 8-row tiles: one relayout copy of the whole
+    value per Pallas reader. A [T / 8, 8, D] view tiles only as 8 rows, and
+    the barrier keeps XLA from folding the view away, so every reader gets
+    the value as the seam wrote it.
+    """
+    tokens, dim = value.shape
+    rows = value.reshape(tokens // PALLAS_ROW_TILE, PALLAS_ROW_TILE, dim)
+    return jax.lax.optimization_barrier(rows).reshape(tokens, dim)
+
+
 def _token_tile(t: int) -> int:
     """Tokens per pipelined tile: 32-token mix groups, else 16 (T % 32 != 0)."""
     for tile in (128, 96, 32, 80, 48, 16):

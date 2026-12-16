@@ -3,6 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
 
 from vllm_torchtpu.kernels.deepseek_v41.mhc import shifted_post_pre_rms as mhc
 
@@ -243,3 +244,58 @@ def test_chunked_weight_projection_is_bitwise_one_dot(monkeypatch):
             np.ascontiguousarray(r).view(np.uint8),
             np.ascontiguousarray(g).view(np.uint8),
         )
+
+
+_FUSED = {
+    "unpadded_gates": True,
+    "gate_input_mode": mhc.GateInputMode.HBM,
+    "early_prep": True,
+    "fused_gates": True,
+}
+
+
+def _value_readers(row_tiles: bool, x, flat, post, comb, pre, weight, scale, base, nw):
+    """The MoE input's readers in the model: an XLA router dot and a Pallas
+    kernel reading 256-row blocks (as the routed-row quantizer does)."""
+    _, _, _, value, _ = mhc.shifted_post_pre_rms(
+        x, flat, post, comb, weight, scale, base, pre, norm_weight=nw, **_FUSED
+    )
+    if row_tiles:
+        value = mhc.in_pallas_row_tiles(value)
+    tokens = value.shape[0]
+    gate = weight.reshape(-1, D)[:384]  # stands in for the [experts, D] router
+    router = jnp.dot(value, gate.T, preferred_element_type=jnp.float32)
+
+    def row_max(v_ref, o_ref):
+        o_ref[...] = jnp.max(v_ref[...].astype(jnp.float32), axis=-1, keepdims=True)
+
+    maxima = pl.pallas_call(
+        row_max,
+        grid=(tokens // 256,),
+        in_specs=[pl.BlockSpec((256, D), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((256, 1), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
+    )(value)
+    return router, maxima
+
+
+def _value_relayouts(row_tiles: bool, args) -> list[str]:
+    fn = jax.jit(lambda *a: _value_readers(row_tiles, *a))
+    hlo = fn.lower(*args).compile().as_text()
+    return [
+        line
+        for line in hlo.splitlines()
+        if f"bf16[1024,{D}]" in line.split("=", 1)[-1][:40] and " copy(" in line
+    ]
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
+def test_value_in_pallas_row_tiles_needs_no_relayout():
+    args = _inputs(1024)
+    if not _value_relayouts(False, args):
+        pytest.skip("this XLA lays the value out for the Pallas reader on its own")
+    assert _value_relayouts(True, args) == []
+    ref = jax.jit(lambda *a: _value_readers(False, *a))(*args)
+    got = jax.jit(lambda *a: _value_readers(True, *a))(*args)
+    for r, g in zip(ref, got, strict=True):
+        np.testing.assert_array_equal(np.asarray(r), np.asarray(g))
