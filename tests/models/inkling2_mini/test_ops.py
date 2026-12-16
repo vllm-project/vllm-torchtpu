@@ -355,6 +355,32 @@ def test_pallas_attention_decode_widths(dma_pages: int) -> None:
     )  # fmt: skip
 
 
+def test_pallas_attention_default_decode_widths() -> None:
+    """Global decodes under the default sizes with a block of three 1024-key
+    widths (24 pages per sequence)."""
+    reqs = [Req(100, 1), Req(1023, 1), Req(1500, 1), Req(2900, 1), Req(300, 40)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 3, 1, page_size=128, window=None, rel_extent=96,
+            num_tokens=64, kv_dtype=jnp.float8_e4m3fn,
+        ),
+        attend=_PALLAS,
+    )  # fmt: skip
+
+
+def test_pallas_attention_global_ring_over_vmem_budget() -> None:
+    """A bf16 cache with 4 KV heads: the global decode block is capped below
+    the context, so a long decode walks several blocks."""
+    reqs = [Req(5000, 1), Req(4100, 1), Req(200, 1), Req(0, 20)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 8, 4, page_size=128, window=None, rel_extent=96,
+            num_tokens=32, kv_dtype=jnp.bfloat16,
+        ),
+        attend=_PALLAS,
+    )  # fmt: skip
+
+
 def test_segment_table() -> None:
     """Segments split requests at the chunk grid and at request starts."""
     qsl = jnp.asarray([0, 3, 3, 10, 11, 11], jnp.int32)

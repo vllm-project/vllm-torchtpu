@@ -38,8 +38,7 @@ the visit index so vLLM binds one cache per visit.
 
 Attention runs the Pallas kernel of ``kernels/rel_sink_attention.py`` (through
 ``ops.attention``) over the KV cache of a stock ``Attention`` layer, which only
-owns that cache. Vision tower and MTP
-weights are skipped.
+owns that cache. Vision tower and MTP weights are skipped.
 """
 
 from __future__ import annotations

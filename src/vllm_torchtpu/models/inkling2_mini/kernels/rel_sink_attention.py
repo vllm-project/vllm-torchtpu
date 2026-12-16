@@ -761,8 +761,6 @@ def default_block_sizes(
             max(page_size, ring_keys // page_size * page_size),
         )
         decode_width_step = align_to(1024, page_size)
-        if block_kv_decode % decode_width_step:
-            decode_width_step = block_kv_decode
     else:
         block_q, kv_slots, decode_group = 384, 3, 2
         block_kv_prefill = align_to(sliding_window + block_q - 2, page_size) + page_size
@@ -850,8 +848,11 @@ def rel_sink_paged_attention(
     for size in (block_kv_prefill, block_kv_decode):
         if size % page_size:
             raise ValueError(f"KV block {size} is not a whole number of pages.")
-    if kv_slots < 2 or decode_group < 1:
-        raise ValueError(f"Bad kv_slots {kv_slots} or decode_group {decode_group}.")
+    if kv_slots < 2 or decode_group < 1 or dma_pages < 1:
+        raise ValueError(
+            f"Bad kv_slots {kv_slots}, decode_group {decode_group} or dma_pages "
+            f"{dma_pages}."
+        )
     if decode_width_step % page_size or block_kv_decode % decode_width_step:
         raise ValueError(
             f"decode_width_step {decode_width_step} is not whole pages dividing the "
