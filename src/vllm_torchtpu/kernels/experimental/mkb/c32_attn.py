@@ -39,7 +39,7 @@ C32_ENV = {
     "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT": "1",
     "TPU_MINIMAX_M3_INDEXER_BSL": "st4",
     "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP": "1",
-    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer+lanes+ds+spread+pages256+even",
+    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer+lanes+ds+spread+pages128+even",  # ws default (served c32: pages256; same bits, -2.3 us/layer T64)
     "TPU_MINIMAX_M3_INDEXER_K20": "ds+fb",
     "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP": "64",
     "TPU_MINIMAX_M3_INDEX_FOLD_OPT": "gather+compose+lookup+heads",
