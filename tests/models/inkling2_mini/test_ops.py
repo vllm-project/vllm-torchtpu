@@ -589,16 +589,25 @@ def test_short_conv_kernel_token_blocks(
 
 @pytest.mark.parametrize("odd_slot", ["out_of_range", "negative", "shared"])
 @pytest.mark.parametrize(
-    "heads,channels", [(None, 4608), (2, 256), (None, 200)], ids=str
+    "heads,channels,num_slots",
+    [
+        (None, 4608, 12),
+        (2, 256, 12),
+        (None, 200, 12),
+        # Pools large enough to split the stream into two channel blocks.
+        (None, 4608, 200),
+        (2, 4608, 200),
+    ],
+    ids=str,
 )
 def test_short_conv_kernel_decode_step(
-    odd_slot: str, heads: int | None, channels: int
+    odd_slot: str, heads: int | None, channels: int, num_slots: int
 ) -> None:
     """A decode step at the served widths, against the reference, with and
     without one request whose slot the decode path cannot take (it is out of
     range, negative, or another request's)."""
     rng = np.random.default_rng(4)
-    chan_offset, num_slots, max_num_seqs, num_tokens = 128, 12, 10, 16
+    chan_offset, max_num_seqs, num_tokens = 128, 10, 16
     reqs = [Req(9, 1)] * 6 + [Req(0, 1), Req(2, 1)]
     qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
     state_indices = np.zeros(max_num_seqs, np.int32)

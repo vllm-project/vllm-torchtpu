@@ -80,29 +80,47 @@ def _dma_chunks(block_channels: int, history: int) -> list[tuple[int, int, int]]
     ]
 
 
-def _takes_decode_path(block_tokens: int, num_token_blocks: int) -> bool:
-    """Whether a call can run ``decode``: a one-block step of a decode bucket."""
-    return num_token_blocks == 1 and block_tokens <= _SINGLE_BLOCK_TOKENS
-
-
-def _decode_lanes(block_channels: int, dynamic: bool) -> tuple[int, int]:
-    """``(first lane of the dynamic taps, lanes)`` of the f32 input rows
-    ``decode`` moves: the inputs, then the taps from a 128-lane boundary."""
-    dyn_lane = pl.cdiv(block_channels, _LANES) * _LANES
-    return dyn_lane, dyn_lane + _LANES if dynamic else block_channels
-
-
-def _vmem_bytes(
+def _takes_decode_path(
     block_tokens: int,
+    num_token_blocks: int,
     block_channels: int,
     num_slots: int,
     kernel_size: int,
-    dynamic: bool,
+    dyn_width: int,
+) -> bool:
+    """Whether a call can run ``decode``: a one-block step of a decode bucket
+    whose decode rows fit beside the scratch of its channel block."""
+    if num_token_blocks > 1 or block_tokens > _SINGLE_BLOCK_TOKENS:
+        return False
+    vmem = _vmem_bytes(block_tokens, block_channels, num_slots, kernel_size)
+    vmem += _decode_vmem_bytes(block_tokens, block_channels, num_slots, dyn_width)
+    return vmem <= _VMEM_BUDGET_BYTES
+
+
+def _decode_lanes(block_channels: int, dyn_width: int) -> tuple[int, int]:
+    """``(first lane of the dynamic taps, lanes)`` of the f32 input rows
+    ``decode`` moves: the inputs, then ``dyn_width`` taps from a 128-lane
+    boundary."""
+    dyn_lane = pl.cdiv(block_channels, _LANES) * _LANES
+    if not dyn_width:
+        return dyn_lane, block_channels
+    return dyn_lane, dyn_lane + pl.cdiv(dyn_width, _LANES) * _LANES
+
+
+def _decode_vmem_bytes(
+    block_tokens: int, block_channels: int, num_slots: int, dyn_width: int
+) -> int:
+    """VMEM of ``decode``'s f32 input and output rows, by token and by slot."""
+    _, lanes = _decode_lanes(block_channels, dyn_width)
+    return (block_tokens + pl.cdiv(num_slots, 8) * 8) * (lanes + block_channels) * 4
+
+
+def _vmem_bytes(
+    block_tokens: int, block_channels: int, num_slots: int, kernel_size: int
 ) -> int:
     """VMEM of one call per the scratch in ``short_conv``: double-buffered x,
     halo and y blocks (bf16), the f32 rows and override planes, the slot rows
-    (bf16 staging and f32), the per-row and per-slot int32 tables and, for a
-    decode bucket, ``decode``'s f32 input and output rows by token and slot."""
+    (bf16 staging and f32) and the per-row and per-slot int32 tables."""
     history = kernel_size - 1
     rows = 2 * (2 * block_tokens + _ROWS) * 2 + (_ROWS + block_tokens) * 4
     overrides = history * block_tokens * 4
@@ -112,16 +130,11 @@ def _vmem_bytes(
     tables = (
         (block_tokens + pl.cdiv(num_slots, 8) * 8) * _table_lanes(block_channels) * 4
     )
-    decode_rows = 0
-    if block_tokens <= _SINGLE_BLOCK_TOKENS:
-        _, lanes = _decode_lanes(block_channels, dynamic)
-        rows8 = block_tokens + pl.cdiv(num_slots, 8) * 8
-        decode_rows = rows8 * (lanes + block_channels) * 4
-    return block_channels * (rows + overrides + slot_rows) + tables + decode_rows
+    return block_channels * (rows + overrides + slot_rows) + tables
 
 
 def _channel_block(
-    block_tokens: int, channels: int, num_slots: int, kernel_size: int, dynamic: bool
+    block_tokens: int, channels: int, num_slots: int, kernel_size: int
 ) -> int:
     limit = channels if block_tokens <= _SINGLE_BLOCK_TOKENS else _MAX_CHANNEL_BLOCK
     if channels % _LANES:
@@ -131,7 +144,7 @@ def _channel_block(
             b for b in range(min(limit, channels), 0, -_LANES) if channels % b == 0
         ]
     for block in blocks:
-        if _vmem_bytes(block_tokens, block, num_slots, kernel_size, dynamic) <= (
+        if _vmem_bytes(block_tokens, block, num_slots, kernel_size) <= (
             _VMEM_BUDGET_BYTES
         ):
             return block
@@ -250,7 +263,9 @@ def _kernel(
     def one_token_per_slot() -> jax.Array:
         """Whether every request has one token and a slot no other request
         writes: the case ``decode`` takes."""
-        for s in range(num_slots):
+
+        @pl.loop(0, num_slots)
+        def _(s):
             taken[s] = 0
 
         def check(r, ok):
@@ -594,13 +609,19 @@ def short_conv(
     first = jnp.sum(qsl[None, 1:] <= block_start, axis=1, dtype=jnp.int32)
     end = jnp.sum(qsl[None, :-1] < block_start + block_tokens, axis=1, dtype=jnp.int32)
     scalars += (first, jnp.minimum(end, num_valid).astype(jnp.int32))
-    block_channels = _channel_block(
-        block_tokens, channels, num_slots, kernel_size, dyn_taps is not None
-    )
+    block_channels = _channel_block(block_tokens, channels, num_slots, kernel_size)
     num_token_blocks = padded // block_tokens
     has_halo = num_token_blocks > 1
-    decode_path = _takes_decode_path(block_tokens, num_token_blocks)
-    dyn_lane, decode_lanes = _decode_lanes(block_channels, dyn_taps is not None)
+    dyn_width = 0 if dyn_taps is None else dyn_taps.shape[1] * kernel_size
+    decode_path = _takes_decode_path(
+        block_tokens,
+        num_token_blocks,
+        block_channels,
+        num_slots,
+        kernel_size,
+        dyn_width,
+    )
+    dyn_lane, decode_lanes = _decode_lanes(block_channels, dyn_width)
 
     def pad_tokens(a: jax.Array) -> jax.Array:
         return jnp.pad(a, ((0, padded - num_tokens), (0, 0)))
