@@ -11,4 +11,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Muse Spark inference on TPU."""
+"""Muse Spark inference on TPU.
+
+Kept import-free: plugin registration imports this package at startup, and
+the registry imports the model modules lazily by their module paths.
+"""
+
+
+def register() -> None:
+    from vllm.model_executor.models import ModelRegistry
+
+    for architecture, module in (
+        ("MuseSparkForCausalLM", "model"),
+        ("MuseSparkForConditionalGeneration", "multimodal"),
+    ):
+        ModelRegistry.register_model(
+            architecture, f"vllm_torchtpu.models.muse_spark.{module}:{architecture}"
+        )

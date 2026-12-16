@@ -60,11 +60,11 @@ def _check(rank: int) -> dict[str, object]:
     from vllm.models.muse_spark.common import vision as upstream_vision
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from tests.models.vllm.muse_spark_test_utils import vision_config
-    from vllm_torchtpu.models.vllm.muse_spark.multimodal import (
+    from tests.models.muse_spark.muse_spark_test_utils import vision_config
+    from vllm_torchtpu.models.muse_spark.multimodal import (
         MuseSparkForConditionalGeneration,
     )
-    from vllm_torchtpu.models.vllm.muse_spark.vision import NaViT
+    from vllm_torchtpu.models.muse_spark.vision import NaViT
 
     # Data-parallel encoding keeps every tower layer whole on each rank.
     upstream_vision.is_vit_use_data_parallel = lambda *args: True

@@ -590,6 +590,7 @@ def _mock_config_verify_vllm_cfg(
                 hf_text_config=text_cfg,
                 max_model_len=16,
                 architecture="Qwen4ExpForCausalLM",
+                quantization=None,
             ),
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=1,
