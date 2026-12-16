@@ -3664,14 +3664,15 @@ def test_post_step0_carries_keep_the_gathered_rows(hidden_rows, max_p):
     assert torch.equal(stacked[:, 0], hidden[:p].argmax(dim=-1).to(torch.int32))
 
 
-@pytest.mark.tpu_test
-def test_prepare_draft_inputs_device_seed_pure_partial_prefill_uses_bucketed_fast_path(
-    device, monkeypatch
+def test_prepare_draft_inputs_device_seed_pure_partial_prefill_seeds_from_the_prompt(
+    monkeypatch,
 ):
     """When every request in a chunk is a partial prefill (all indices in
-    discard_sampled_tokens_req_indices), _prepare_draft_inputs must build
-    bucket-padded last_token_indices and next_token_ids directly on CPU without
-    slicing or mutating device_seed."""
+    discard_sampled_tokens_req_indices), the on-device bootstrap still gathers
+    from the whole device_seed, so its ops keep one shape for every step, and
+    the host overrides replace every gathered seed with the request's next
+    prompt token. The index and seed ops run at the loop bucket (4 here)."""
+    device = torch.device("cpu")
     proposer = make_proposer(draft_tp=1)
     proposer.runner = _staged_runner(
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
@@ -3713,24 +3714,23 @@ def test_prepare_draft_inputs_device_seed_pure_partial_prefill_uses_bucketed_fas
         )[1],
     )
 
-    class _ExplodingSeed:
-        def __getitem__(self, _idx):
-            raise AssertionError(
-                "device_seed must not be sliced on pure partial prefill"
-            )
-
+    # The sampled tokens of a partial prefill are thrown away: none of these
+    # values may reach the drafts.
+    device_seed = torch.tensor([98, 99], dtype=torch.int64, device=device)
     draft_ids, _, last_idx, rej = proposer._prepare_draft_inputs(
         chunk=chunk,
         sampled_token_ids=[[], []],
         discard_sampled_tokens_req_indices=[0, 1],
         num_rejected_tokens_np=None,
         scheduler_output=SimpleNamespace(num_scheduled_tokens={"r0": 3, "r1": 2}),
-        device_seed=_ExplodingSeed(),
+        device_seed=device_seed,
     )
     assert seed_calls == [((4,), (4,))]
     assert tuple(last_idx.shape) == (4,)
+    assert last_idx[:2].tolist() == [2, 4]
     assert draft_ids[:5].tolist() == [11, 12, 13, 21, 22]
     assert rej.tolist() == [0, 0]
+    assert device_seed.tolist() == [98, 99]
 
 
 @pytest.mark.parametrize(
