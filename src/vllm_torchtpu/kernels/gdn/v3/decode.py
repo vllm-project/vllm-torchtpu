@@ -16,7 +16,7 @@
 The BATCHED path's emit_pipeline pays a fixed cost per tile of sequences and
 leaves the first tile's state read and the last tile's write unoverlapped.
 Here the decode sequences' states stream through VMEM rings in small groups:
-each group's read is issued `PREFETCH_GROUPS` groups ahead and its write-back
+each group's read is issued `ring_depths` groups ahead and its write-back
 starts as soon as the group is computed, while the activations and the output
 stay whole VMEM blocks. The per-element arithmetic is the BATCHED path's.
 """
@@ -31,11 +31,12 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import compute_conv1d, compute_gdn, config, memory_ref
 
-# Sequences per DMA burst (one semaphore, one wait), bursts read ahead, and
-# bursts whose write-back may still be in flight.
+# Sequences per DMA burst (one semaphore, one wait).
 GROUP_SIZE = 2
-PREFETCH_GROUPS = 3
-WRITE_SLOTS = 3
+# (bursts read ahead, bursts whose write-back may still be in flight), deepest
+# first: the first that fits the VMEM budget is used. The state stream is
+# DMA-bound, and more bursts in flight keep it closer to HBM bandwidth.
+RING_DEPTHS = ((8, 4), (6, 3), (3, 3))
 
 
 @jax.tree_util.register_dataclass
@@ -57,7 +58,7 @@ class DecodeMetadata:
     write_block: jax.Array  # [padded_seqs]: state block written
 
 
-def vmem_bytes(cfg: config.GDNConfig) -> int:
+def vmem_bytes(cfg: config.GDNConfig, depth: int, write_slots: int) -> int:
     """VMEM of `decode_kernel`'s whole-batch blocks and state rings."""
     num_sublanes = pltpu.get_tpu_info().num_sublanes
 
@@ -91,8 +92,17 @@ def vmem_bytes(cfg: config.GDNConfig) -> int:
         * nbytes(cfg.dtypes.conv_state)
     )
     rec_slot = cfg.v_dim_size * cfg.kq_head_dim * nbytes(cfg.dtypes.recurrent_state)
-    slots = (PREFETCH_GROUPS + 1 + WRITE_SLOTS) * GROUP_SIZE
+    slots = (depth + 1 + write_slots) * GROUP_SIZE
     return activations + out + slots * (conv_slot + rec_slot)
+
+
+def ring_depths(cfg: config.GDNConfig) -> tuple[int, int] | None:
+    """The deepest `RING_DEPTHS` entry whose rings fit half the VMEM limit."""
+    budget = config.GDNConfig.get_vmem_limit_bytes(1) // 2
+    for depth, write_slots in RING_DEPTHS:
+        if vmem_bytes(cfg, depth, write_slots) <= budget:
+            return depth, write_slots
+    return None
 
 
 def supports(cfg: config.GDNConfig) -> bool:
@@ -105,7 +115,7 @@ def supports(cfg: config.GDNConfig) -> bool:
         cfg.window_size == 1
         and not cfg.is_kda
         and jnp.dtype(cfg.dtypes.recurrent_state) == jnp.float32
-        and vmem_bytes(cfg) <= config.GDNConfig.get_vmem_limit_bytes(1) // 2
+        and ring_depths(cfg) is not None
     )
 
 
@@ -307,7 +317,8 @@ def call_decode_kernel(
 ):
     """Runs `decode_kernel`; returns (out [batch, n_v, d_v], states)."""
     assert cfg.mode == config.GDNMode.BATCHED and supports(cfg)
-    group, depth, num_out = GROUP_SIZE, PREFETCH_GROUPS, WRITE_SLOTS
+    group = GROUP_SIZE
+    depth, num_out = ring_depths(cfg)
     packing = 4 // jnp.dtype(cfg.dtypes.recurrent_state).itemsize
     conv_shape = (1, cfg.prev_kernel_size, 1, cfg.dim_size)
     rec_shape = (1, cfg.num_v_heads, cfg.kq_head_dim // packing, cfg.v_head_dim)
