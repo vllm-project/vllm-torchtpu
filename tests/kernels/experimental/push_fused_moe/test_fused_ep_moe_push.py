@@ -27,6 +27,8 @@ Every test needs the eight-way expert-parallel slice (8 JAX devices, e.g. a
 tpu7x 2x2x1 host); on anything else the module skips at setup.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -1081,8 +1083,10 @@ def test_served_dims_program_knobs_are_bit_exact(shape):
 
 def test_served_dims_decode_ladder_is_bit_exact():
     """A decode-sized step (16 rows a shard) takes the decode ladder and ships
-    its tiles from VMEM; every ladder gives the same bits. Hot experts carry
-    rows from every shard, so the 16-, 64- and 128-row bodies all run."""
+    its tiles from VMEM whatever ladder the caller asks for (the other
+    ladders' bits are test_served_dims_program_knobs_are_bit_exact's). Hot
+    experts carry rows from every shard, so the 16-, 64- and 128-row bodies
+    all run."""
     g_local, rows, topk = 48, 16, 6
     mesh = _mesh()
     e_total = EP * g_local
@@ -1112,11 +1116,14 @@ def test_served_dims_decode_ladder_is_bit_exact():
     )
     want = np.asarray(fused_ep_moe_push(x, *weights, gating, **common))
     assert np.isfinite(want.astype(np.float32)).all()
+
+    def program(**kw):
+        layer = functools.partial(fused_ep_moe_push, **common, **kw)
+        return jax.jit(layer).lower(x, *weights, gating).as_text()
+
+    decode_build = program()
     for rungs in (1, 2, 4, (32, 128)):
-        got = fused_ep_moe_push(
-            x, *weights, gating, height_rungs_override=rungs, **common
-        )
-        np.testing.assert_array_equal(np.asarray(got), want, err_msg=str(rungs))
+        assert program(height_rungs_override=rungs) == decode_build, rungs
     wrong = fused_ep_moe_push(x, *_roll(weights), gating, **common)
     assert _rel(wrong, want) > CONTROL_BOUND
 

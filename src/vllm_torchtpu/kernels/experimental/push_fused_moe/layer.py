@@ -491,8 +491,9 @@ def fused_ep_moe_push(
     and a value above the experts per shard is clamped to it with a warning.
     `tc_exchange` runs the routing exchange as a TensorCore remote-DMA kernel
     instead of XLA's all-gather. `height_rungs_override` is the tile-height
-    ladder's rung count or its heights (0 = the default; see
-    kernel.tile_height_rungs and kernel.DECODE_HEIGHT_RUNGS).
+    ladder's rung count or its heights for steps above the decode build
+    (0 = the default; see kernel.tile_height_rungs); a decode step takes
+    the decode build's (kernel.DECODE_HEIGHT_RUNGS).
     `tail_barrier=False` drops the kernel's closing all-pairs barrier (see
     kernel._build_push_moe_kernel), `onehot_slots` maps the layout's
     slots without gathers (see `_to_slots`), `hbm_staging` ships result
@@ -834,16 +835,12 @@ def fused_ep_moe_push(
         height_rungs_override = int(height_rungs_override)
     tail_barrier = bool(tail_barrier)
     hbm_staging = bool(hbm_staging)
-    if (
-        t_local <= DECODE_PUSH_TOKENS
-        and height_rungs_override == 0
-        and capacity == DECODE_HEIGHT_RUNGS[-1]
-    ):
+    if t_local <= DECODE_PUSH_TOKENS and capacity == DECODE_HEIGHT_RUNGS[-1]:
         # The decode build: its ladder, and tiles shipped straight from VMEM,
         # since at these sizes the fabric is never the busy resource the
         # staging slab keeps the tile loop off (see the kernel's
-        # `hbm_staging`). A caller that sets its own ladder (the DSpark
-        # drafter's tuning) keeps the build it asked for.
+        # `hbm_staging`). It also beats the DSpark drafter's own ladder
+        # (tuned on its large steps) on the drafter's decode steps.
         height_rungs_override = DECODE_HEIGHT_RUNGS
         hbm_staging = False
     elif (
