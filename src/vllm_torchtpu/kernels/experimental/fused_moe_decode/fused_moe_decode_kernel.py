@@ -140,6 +140,7 @@ def _kernel(
     rows=None,
     ib=None,
     prologue=None,
+    x_ready=None,
     one_shot=False,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
@@ -195,6 +196,10 @@ def _kernel(
         a2a_send DMA [n], a2a_recv DMA: all-to-all.
         ag_send DMA [n], ag_recv DMA: all-gather.
 
+    x_ready (the folded call): called once the routed ring is primed, before
+    x_ref and shared_gate_ref are first read; it waits for x_ref's copy and
+    writes shared_gate_ref. rank_ref is read only after prologue().
+
     ib (static): None streams whole experts, one ring slot per expert; an int
     streams each expert as i // ib units of ib intermediate columns (gate
     block | matching up block of w13, the matching rows of w2). Every block
@@ -203,7 +208,6 @@ def _kernel(
     down projection sums over it.
     """
     nblk = 1 if ib is None else i // ib
-    me = rank_ref[0]
     qmax = float(jnp.finfo(weight_dtype).max)
     chunk = h // n_ranks
     barrier = pltpu.get_barrier_semaphore() if n_ranks > 1 else None
@@ -313,6 +317,8 @@ def _kernel(
                 for copy in transfers(jnp.int32(initial)):
                     copy.start()
 
+    if x_ready is not None:
+        x_ready()
     acc_ref[...] = jnp.zeros((m, h), jnp.float32)
     # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
     # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
@@ -428,6 +434,7 @@ def _kernel(
         return
 
     acc_bf16, recv, red, a2a_send, a2a_recv, ag_send, ag_recv = collective_scratch
+    me = rank_ref[0]
 
     def all_to_all_sum(send_slice, dst, slots=recv):
         """Reduce-scatter semantics by a direct all-to-all and a local sum,
@@ -558,8 +565,8 @@ class _ActiveBits:
 
 
 def _folded_kernel(
-    rank_ref,
-    x_ref,
+    rank_hbm,
+    x_hbm,
     *refs,
     m,
     experts,
@@ -573,15 +580,15 @@ def _folded_kernel(
     takes the router's outputs as they are instead of an XLA-built route-weight
     table, active mask and shared-gate broadcast.
 
-    Scalar prefetch: rank_ref [2] int32: this rank's mesh index and, with
-    expert parallelism, its first expert's global id.
-    Inputs in VMEM: x_ref [m, h] bf16; then the routes: tw_ref [m, k] f32
-    route weights, already rounded to the activation dtype, and ti_ref [m, k]
-    int32 global expert ids; or, with `route` = (k, renormalize),
-    logits_ref [m, n] router logits over all n experts. With `gated`, gate_ref
-    [1, h]: w_g, the shared expert's gate is sigmoid(x . w_g). The weights in
-    HBM, output and scratch are _kernel's, then coeff [m, E padded to 128] f32
-    and shared gate [m, 128] f32.
+    Inputs in HBM, each copied in by this kernel: rank [2] int32: this rank's
+    mesh index and, with expert parallelism, its first expert's global id; x
+    [m, h] bf16; then the routes: tw [m, k] f32 route weights, already rounded
+    to the activation dtype, and ti [m, k] int32 global expert ids; or, with
+    `route` = (k, renormalize), logits [m, n] router logits over all n
+    experts. With `gated`, gate [1, h]: w_g, the shared expert's gate is
+    sigmoid(x . w_g). The routed weights, output and scratch are _kernel's,
+    then coeff [m, E padded to 128] f32, shared gate [m, 128] f32, and the
+    SMEM / VMEM copies of the inputs above with their DMA semaphores [5].
 
     From top-k routes each value is the one _routing_prologue computes, by
     the same f32 ops (every route adds its weight to +0: a row routes to an
@@ -590,18 +597,36 @@ def _folded_kernel(
     the routes are _routes_from_logits' (_routes_from_bf16_logits').
 
     The prologue runs after _kernel has signalled the barrier and started the
-    shared expert's weight transfers.
+    shared expert's weight transfers; the shared gate is computed once the
+    routed ring is primed, under its first transfers.
     """
-    if route is None:
-        tw_ref, ti_ref, *refs = refs
-    else:
-        logits_ref, *refs = refs
-    gate_ref, refs = (refs[0], refs[1:]) if gated else (None, refs)
+    n_routes = 2 if route is None else 1
+    route_hbm, refs = refs[:n_routes], refs[n_routes:]
+    gate_hbm, refs = (refs[0], refs[1:]) if gated else (None, refs)
     hbm, out_ref, scratch = refs[:8], refs[8], refs[9:]
-    *scratch, coeff_ref, shared_gate_ref = scratch
+    *route_vmem, gate_ref, io_sem = scratch[-n_routes - 2 :]
+    *scratch, coeff_ref, shared_gate_ref, rank_ref, x_ref = scratch[: -n_routes - 2]
+    if route is None:
+        tw_ref, ti_ref = route_vmem
+    else:
+        (logits_ref,) = route_vmem
     f32 = jnp.float32
+    # The small inputs are copied in here, all at once, rather than ahead of
+    # the body one after another: the routing waits for the rank and routes
+    # only, and the hidden states and gate arrive under it.
+    early = [pltpu.make_async_copy(rank_hbm, rank_ref, io_sem.at[0])] + [
+        pltpu.make_async_copy(src, dst, io_sem.at[1 + k])
+        for k, (src, dst) in enumerate(zip(route_hbm, route_vmem))
+    ]
+    late = [pltpu.make_async_copy(x_hbm, x_ref, io_sem.at[3])]
+    if gated:
+        late.append(pltpu.make_async_copy(gate_hbm, gate_ref, io_sem.at[4]))
+    for copy in early + late:
+        copy.start()
 
     def prologue():
+        for copy in early:
+            copy.wait()
         epad = coeff_ref.shape[1]
         lanes = lax.broadcasted_iota(jnp.int32, (m, epad), 1)
         live_rows = None
@@ -625,20 +650,6 @@ def _folded_kernel(
             coeff = coeff + jnp.where((e == lanes) & (lanes < experts), w, 0.0)
         coeff_ref[...] = coeff
 
-        if gated:
-            # w_g repeated over 128 rows, so the MXU returns the gate already
-            # broadcast over lanes (an N=1 dot does not lower).
-            wg = jnp.broadcast_to(
-                gate_ref[...].astype(x_ref.dtype), (128, x_ref.shape[1])
-            )
-            shared_gate_ref[...] = jax.nn.sigmoid(
-                lax.dot_general(
-                    x_ref[...], wg, (((1,), (1,)), ((), ())), preferred_element_type=f32
-                )
-            )
-        else:
-            shared_gate_ref[...] = jnp.ones((m, 128), f32)
-
         # The active mask as scalars: a vector reduces to a scalar, a vector
         # element cannot be read as one.
         act = jnp.max(jnp.where(coeff != 0, 1.0, 0.0), axis=0, keepdims=True)
@@ -656,6 +667,23 @@ def _folded_kernel(
             live_rows = jnp.max(jnp.where(valid, row, 0).astype(f32)).astype(jnp.int32)
         return _ActiveBits(groups), live_rows
 
+    def x_ready():
+        for copy in late:
+            copy.wait()
+        if gated:
+            # w_g repeated over 128 rows, so the MXU returns the gate already
+            # broadcast over lanes (an N=1 dot does not lower).
+            wg = jnp.broadcast_to(
+                gate_ref[...].astype(x_ref.dtype), (128, x_ref.shape[1])
+            )
+            shared_gate_ref[...] = jax.nn.sigmoid(
+                lax.dot_general(
+                    x_ref[...], wg, (((1,), (1,)), ((), ())), preferred_element_type=f32
+                )
+            )
+        else:
+            shared_gate_ref[...] = jnp.ones((m, 128), f32)
+
     _kernel(
         None,
         rank_ref,
@@ -668,6 +696,7 @@ def _folded_kernel(
         m=m,
         experts=experts,
         prologue=prologue,
+        x_ready=x_ready,
         **kwargs,
     )
 
@@ -1135,33 +1164,45 @@ def _fused_moe_decode(
             route=route,
             **kernel_kwargs,
         )
-        num_scalar_prefetch = 1
-        scalars = [rank.reshape(-1).astype(jnp.int32)]
+        num_scalar_prefetch = 0
+        scalars = []
+        rank = rank.reshape(-1).astype(jnp.int32)
         if route is None:
             # Rounded to the activation dtype where the GMM path rounds them,
             # in f32: a [m, k] bf16 operand loads with its rows out of order.
             topk_weights, topk_ids = routes
             weights = topk_weights.astype(hidden.dtype).astype(jnp.float32)
-            vmem_operands = [hidden, weights, topk_ids]
+            operands = [rank, hidden, weights, topk_ids]
         else:
-            vmem_operands = [hidden, *routes]
+            operands = [rank, hidden, *routes]
+        gate = None
         if shared_gate_weight is not None:
-            vmem_operands.append(shared_gate_weight.reshape(1, -1))
+            gate = shared_gate_weight.reshape(1, -1)
+            operands.append(gate)
         fold_scratch = [
             pltpu.VMEM((m, experts + (-experts) % 128), jnp.float32),
             pltpu.VMEM((m, 128), jnp.float32),
+            pltpu.SMEM(rank.shape, jnp.int32),
+            pltpu.VMEM(hidden.shape, hidden.dtype),
+            *(pltpu.VMEM(op.shape, op.dtype) for op in operands[2 : 2 + len(routes)]),
+            pltpu.VMEM(
+                (1, h) if gate is None else gate.shape,
+                hidden.dtype if gate is None else gate.dtype,
+            ),
+            pltpu.SemaphoreType.DMA((5,)),
         ]
     else:
         kernel = functools.partial(_kernel, **kernel_kwargs)
         num_scalar_prefetch = 2
         scalars = [active, rank.reshape(1).astype(jnp.int32)]
-        vmem_operands = [hidden, coeff, shared_gate]
+        operands = [hidden, coeff, shared_gate]
     out = pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((out_rows, h), wire),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=num_scalar_prefetch,
-            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * len(vmem_operands)
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM if fold else pltpu.VMEM)]
+            * len(operands)
             + [pl.BlockSpec(memory_space=pltpu.HBM)] * 8,
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=[
@@ -1194,7 +1235,7 @@ def _fused_moe_decode(
         f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}",
     )(
         *scalars,
-        *vmem_operands,
+        *operands,
         w1,
         w2,
         w1_scale,
