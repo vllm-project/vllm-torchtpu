@@ -334,3 +334,17 @@ Post-merge and Nightly therefore catch a change whose needed step was
 skipped. The variable is temporary: once the split has run with no misses (no
 skipped step whose change then broke Nightly or post-merge), `on` becomes the
 default and the variable is removed.
+
+### Recording which code each step runs
+
+The rules above can only route test, script and CI files; any source change
+runs every step. To route source changes too, steps can record which
+`vllm_torchtpu` and `tests/` functions they run. With `CI_DIFF_AWARE_RECORD=1`
+(forwarded into the pod, off by default), `kubernetes/run.sh` sources
+`scripts/diff_aware/record_env.sh` before the step's command. That installs
+`scripts/diff_aware/fnrec.py`, a function recorder adapted from
+vllm-project/ci-infra, which notes the first call of each function in every
+Python process of the pod, subprocesses included. Recordings land under
+`$ARTIFACTS_DIR/fnrec/<step key>/<parallel job>/` and are uploaded with the
+step's artifacts. If the recorder cannot be installed, the step runs
+unrecorded. Nothing sets the variable yet.

@@ -57,6 +57,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 # shellcheck disable=SC2016
 IN_POD='
   set -o pipefail
+  # Diff-aware recording, off unless CI_DIFF_AWARE_RECORD=1. Sourced, so it
+  # adds no process; see record_env.sh for why that matters.
+  [ "${CI_DIFF_AWARE_RECORD:-}" = 1 ] && . .buildkite/scripts/diff_aware/record_env.sh
   [ -n "${ARTIFACTS_DIR:-}" ] && mkdir -p "$ARTIFACTS_DIR"
   "$@"
   rc=$?
