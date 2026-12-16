@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
+
+import pytest
 import torch
 
 from vllm_torchtpu.layers.adapter import token_padding
@@ -211,3 +214,358 @@ def test_mask_router_logits_for_padding():
     finally:
         token_padding.set_padding_state(None)
     assert token_padding.mask_router_logits_for_padding(logits) is logits
+
+
+@contextlib.contextmanager
+def _padding_state(
+    max_tokens: int = 8,
+    *,
+    valid: int | None = None,
+    padded: int = 8,
+):
+    state = TokenPaddingState.create(max_tokens, "cpu")
+    if valid is not None:
+        state.update(valid, padded)
+    token_padding.set_padding_state(state)
+    try:
+        yield state
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_get_padding_mask_for_tokens_none_when_unset():
+    token_padding.set_padding_state(None)
+    assert token_padding.get_padding_mask_for_tokens(8, is_local_tensor=True) is None
+    assert token_padding.get_padding_mask_for_tokens(8, is_local_tensor=False) is None
+
+
+def test_get_padding_mask_for_tokens_local_and_dp_gather(monkeypatch):
+    class _FakeDpGroup:
+        def __init__(self, world_size: int, peer_masks: list[list[bool]] | None = None):
+            self.world_size = world_size
+            self._peer_masks = peer_masks
+
+        def all_gather(self, t, dim=0):
+            if self._peer_masks is None:
+                raise AssertionError(
+                    f"all_gather must not be called for world_size={self.world_size}"
+                )
+            assert t.dtype == torch.int8
+            peers = [torch.tensor(m, dtype=t.dtype) for m in self._peer_masks]
+            return torch.cat([t, *peers], dim=dim)
+
+    pcp_single = _FakeDpGroup(1)
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: pcp_single
+    )
+
+    with _padding_state(max_tokens=8, valid=3, padded=4):
+        dp2_no_call = _FakeDpGroup(2)
+        monkeypatch.setattr(
+            "vllm.distributed.parallel_state.get_dp_group", lambda: dp2_no_call
+        )
+        local = token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
+        assert local is not None
+        assert local.dtype == torch.bool
+        assert local.tolist() == [False, False, False, True]
+
+        dp1 = _FakeDpGroup(1)
+        monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: dp1)
+        single = token_padding.get_padding_mask_for_tokens(4, is_local_tensor=False)
+        assert single is not None
+        assert single.dtype == torch.bool
+        assert single.tolist() == [False, False, False, True]
+
+        dp2 = _FakeDpGroup(2, [[True, True, True, True]])
+        monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: dp2)
+        gathered = token_padding.get_padding_mask_for_tokens(8, is_local_tensor=False)
+        assert gathered is not None
+        assert gathered.dtype == torch.bool
+        assert gathered.tolist() == [
+            False,
+            False,
+            False,
+            True,
+            True,
+            True,
+            True,
+            True,
+        ]
+
+
+def _sequence_parallel_state(rank: int) -> TokenPaddingState:
+    """A 12-row step with 7 valid rows, split over 4 TP ranks (3 rows each):
+    rank 0 [F, F, F], rank 1 [F, F, F], rank 2 [F, T, T], rank 3 [T, T, T]."""
+    state = TokenPaddingState.create(
+        12, device="cpu", sequence_parallel_rank=rank, sequence_parallel_size=4
+    )
+    state.update(local_valid_tokens=7, local_padded_tokens=12)
+    return state
+
+
+@pytest.mark.parametrize(
+    "rank, padded", [(0, [False] * 3), (2, [False, True, True]), (3, [True] * 3)]
+)
+def test_sequence_parallel_masks_this_rank_shard(rank, padded):
+    """Both local-row maskers read this TP rank's rows of the step mask."""
+    token_padding.set_padding_state(_sequence_parallel_state(rank))
+    try:
+        ids = torch.arange(6, dtype=torch.int32).reshape(3, 2)
+        _, weights = token_padding.zero_routing_weights_for_padding(
+            ids, torch.ones((3, 2)), is_local_tensor=True, is_sequence_parallel=True
+        )
+        logits = token_padding.mask_router_logits_for_padding(
+            torch.ones((3, 2)), is_sequence_parallel=True
+        )
+    finally:
+        token_padding.set_padding_state(None)
+    assert (weights == 0).all(dim=1).tolist() == padded
+    assert torch.isnan(logits).all(dim=1).tolist() == padded
+
+
+def test_sequence_parallel_mask_is_one_graph_for_every_rank():
+    """The rank is tensor data, so each TP rank compiles the same graph and
+    graph fingerprint (a Python-int rank would bake a different slice into each)."""
+    from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+
+    graphs = []
+    fingerprints = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm.code)
+        fingerprints.append(_graph_fingerprint(gm))
+        return gm.forward
+
+    def masked_weights(ids, weights):
+        return token_padding.zero_routing_weights_for_padding(
+            ids, weights, is_local_tensor=True, is_sequence_parallel=True
+        )[1]
+
+    ids = torch.arange(6, dtype=torch.int32).reshape(3, 2)
+    try:
+        for rank, padded in ((0, [False] * 3), (2, [False, True, True])):
+            token_padding.set_padding_state(_sequence_parallel_state(rank))
+            torch._dynamo.reset()
+            compiled = torch.compile(masked_weights, backend=backend, fullgraph=True)
+            weights = compiled(ids, torch.ones((3, 2)))
+            assert (weights == 0).all(dim=1).tolist() == padded
+    finally:
+        token_padding.set_padding_state(None)
+        torch._dynamo.reset()
+    assert len(graphs) == 2
+    assert graphs[0] == graphs[1]
+    assert fingerprints[0] is not None
+    assert fingerprints[0] == fingerprints[1]
+
+
+def test_sequence_parallel_mask_rejects_a_short_mask_and_a_missing_rank():
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    weights = torch.ones((4, 2))
+    # 12 mask rows cannot cover 4 ranks * 4 rows: raise, do not read rank 0's rows.
+    token_padding.set_padding_state(_sequence_parallel_state(1))
+    try:
+        with pytest.raises(ValueError, match="cannot cover"):
+            token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True, is_sequence_parallel=True
+            )
+        token_padding.set_padding_state(TokenPaddingState.create(16, device="cpu"))
+        with pytest.raises(ValueError, match="sequence_parallel_rank"):
+            token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True, is_sequence_parallel=True
+            )
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_padding_of_rows_sees_the_selected_rows():
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    try:
+        state.update(5, 8)
+        rows = torch.tensor([7, 0, 6, 1])
+        with token_padding.padding_of_rows(lambda mask: mask[rows]):
+            inner = token_padding._padding_state.get_local_padding_mask(4)
+            assert inner.tolist() == [True, False, True, False]
+        assert token_padding._padding_state is state
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_padding_of_rows_nested_maps_the_outer_rows():
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    try:
+        state.update(5, 8)
+        outer = torch.tensor([7, 0, 6, 1])
+        inner = torch.tensor([1, 2])
+        with token_padding.padding_of_rows(lambda mask: mask[outer]):
+            with token_padding.padding_of_rows(lambda mask: mask[inner]):
+                got = token_padding._padding_state.get_local_padding_mask(2)
+                assert got.tolist() == [False, True]
+            got = token_padding._padding_state.get_local_padding_mask(4)
+            assert got.tolist() == [True, False, True, False]
+        assert token_padding._padding_state is state
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_padding_of_rows_returns_selected_padding_mask():
+    """get_padding_mask_for_tokens sees the selected rows' padding mask."""
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    try:
+        state.update(3, 8)
+        rows = torch.tensor([7, 0, 6, 1])
+        with token_padding.padding_of_rows(lambda mask: mask[rows]):
+            mask = token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
+            assert mask is not None
+            assert mask.tolist() == [True, False, True, False]
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_padding_of_rows_masks_routing_of_the_selected_rows():
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    try:
+        state.update(5, 8)
+        rows = torch.tensor([7, 0, 6, 1])
+        ids = torch.zeros(4, 2, dtype=torch.int32)
+        weights = torch.ones(4, 2)
+        with token_padding.padding_of_rows(lambda mask: mask[rows]):
+            _, w = token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True
+            )
+            logits = token_padding.mask_router_logits_for_padding(torch.ones(4, 3))
+        assert w.sum(dim=1).tolist() == [0.0, 2.0, 0.0, 2.0]
+        assert torch.isnan(logits[:, 0]).tolist() == [True, False, True, False]
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_padding_of_rows_rejects_sequence_parallel_moe():
+    state = token_padding.TokenPaddingState.create(
+        8, "cpu", sequence_parallel_rank=0, sequence_parallel_size=2
+    )
+    token_padding.set_padding_state(state)
+    try:
+        state.update(5, 8)
+        rows = torch.tensor([7, 0, 6, 1])
+        with token_padding.padding_of_rows(lambda mask: mask[rows]):
+            with pytest.raises(NotImplementedError, match="Sequence-parallel"):
+                token_padding.zero_routing_weights_for_padding(
+                    torch.zeros(2, 2, dtype=torch.int32),
+                    torch.ones(2, 2),
+                    is_local_tensor=True,
+                    is_sequence_parallel=True,
+                )
+            with pytest.raises(NotImplementedError, match="Sequence-parallel"):
+                token_padding.zero_routing_weights_for_padding(
+                    torch.zeros(4, 2, dtype=torch.int32),
+                    torch.ones(4, 2),
+                    is_local_tensor=False,
+                    is_sequence_parallel=True,
+                )
+            with pytest.raises(NotImplementedError, match="Sequence-parallel"):
+                token_padding.mask_router_logits_for_padding(
+                    torch.ones(2, 3), is_sequence_parallel=True
+                )
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_moe_tp_decode_rejects_padding_of_rows():
+    """The decode kernel reads the mask as a valid prefix (n_valid rows)."""
+    from vllm_torchtpu.layers.adapter import moe_tp_decode
+
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    try:
+        rows = torch.tensor([7, 0, 6, 1])
+        with (
+            token_padding.padding_of_rows(lambda mask: mask[rows]),
+            pytest.raises(NotImplementedError, match="padding_of_rows"),
+        ):
+            moe_tp_decode.moe_tp_decode_forward(
+                None, None, torch.zeros(4, 2), torch.zeros(4, 3)
+            )
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_padding_of_rows_without_padding_state_is_a_no_op():
+    """The default path (no padding state): nothing is wrapped or masked."""
+    token_padding.set_padding_state(None)
+    weights = torch.ones(4, 2)
+    with token_padding.padding_of_rows(lambda mask: mask[torch.tensor([1, 0])]):
+        assert token_padding._padding_state is None
+        _, w = token_padding.zero_routing_weights_for_padding(
+            torch.zeros(4, 2, dtype=torch.int32), weights, is_local_tensor=True
+        )
+        logits = token_padding.mask_router_logits_for_padding(torch.ones(4, 3))
+        assert (
+            token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True) is None
+        )
+    assert w is weights
+    assert not torch.isnan(logits).any()
+    assert token_padding._padding_state is None
+
+
+def test_padding_of_rows_does_not_call_select_unless_the_mask_is_read():
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    calls = []
+
+    def select(mask):
+        calls.append(mask.shape[0])
+        return mask[torch.tensor([7, 0])]
+
+    try:
+        state.update(5, 8)
+        with token_padding.padding_of_rows(select):
+            assert calls == []
+            token_padding._padding_state.get_local_padding_mask(2)
+        # select gets the whole buffer, not the step's rows.
+        assert calls == [8]
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_padding_of_rows_restores_the_state_when_the_body_raises():
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    try:
+        with (
+            pytest.raises(RuntimeError, match="body failed"),
+            token_padding.padding_of_rows(lambda mask: mask[torch.tensor([1])]),
+        ):
+            assert token_padding._padding_state is not state
+            raise RuntimeError("body failed")
+        assert token_padding._padding_state is state
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_padding_of_rows_under_torch_compile_fullgraph():
+    """Dynamo traces the swap of the module-global state and its restore."""
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    rows = torch.tensor([7, 0, 6, 1])
+
+    def forward(ids, weights):
+        with token_padding.padding_of_rows(lambda mask: mask[rows]):
+            _, w = token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True
+            )
+        return w
+
+    try:
+        state.update(5, 8)
+        torch._dynamo.reset()
+        compiled = torch.compile(forward, backend="eager", fullgraph=True)
+        w = compiled(torch.zeros(4, 2, dtype=torch.int32), torch.ones(4, 2))
+        assert w.sum(dim=1).tolist() == [0.0, 2.0, 0.0, 2.0]
+        assert token_padding._padding_state is state
+    finally:
+        torch._dynamo.reset()
+        token_padding.set_padding_state(None)

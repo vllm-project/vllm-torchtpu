@@ -71,28 +71,11 @@ def run_in_isolated_process(
 
 
 def prepare_tpu_environment(world_size: int | None = None) -> None:
-    """Prepare single-host TPU environment variables across torch_tpu versions.
-
-    Backwards-compatible bridge supporting:
-      - torch_tpu >= 0.1.2: torch.tpu.distributed.set_tpu_launch_env (public API)
-      - torch_tpu <= 0.1.1:
-        torch_tpu._internal.distributed.launchers.singlehost_wrapper.prepare_tpu_environment
-    """
+    """Prepare single-host TPU environment variables."""
     import torch
+    import torch_tpu  # noqa: F401
 
-    tpu = getattr(torch, "tpu", None)
-    tpu_dist = getattr(tpu, "distributed", None) if tpu is not None else None
-    if tpu_dist is not None and hasattr(tpu_dist, "set_tpu_launch_env"):
-        tpu_dist.set_tpu_launch_env(nproc_per_node=world_size)
-        return
-
-    # TODO: Remove legacy singlehost_wrapper fallback once torch_tpu >= 0.1.2
-    # is baseline.
-    from torch_tpu._internal.distributed.launchers.singlehost_wrapper import (
-        prepare_tpu_environment as _legacy_prepare,
-    )
-
-    _legacy_prepare(world_size=world_size)
+    torch.tpu.distributed.set_tpu_launch_env(nproc_per_node=world_size)
 
 
 # Multichip tests that launch one worker per device with torchrun. The test
@@ -130,6 +113,37 @@ def torchrun_worker_env(world_size: int) -> dict[str, str]:
     env.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "0")
     env.setdefault("VLLM_USE_AOT_COMPILE", "0")
     return env
+
+
+def _write_worker_env_changes(world_size: int, path: Any) -> None:
+    """Runs in the child: writes what `torchrun_worker_env` adds to this
+    process's environment."""
+    import json
+    import os
+
+    env = torchrun_worker_env(world_size)
+    changes = {k: v for k, v in env.items() if os.environ.get(k) != v}
+    path.write_text(json.dumps(changes))
+
+
+def torchrun_worker_env_in_child(world_size: int, scratch_dir: Any) -> dict[str, str]:
+    """`torchrun_worker_env(world_size)` as a child process prepares it.
+
+    TorchTPU reuses the first launch values it generated in a process, so a
+    test whose `world_size` is not that of its lane's other tests would give
+    them its topology, or get theirs. With the child, the pytest process keeps
+    no memory of this topology.
+    """
+    import functools
+    import json
+    import os
+
+    path = scratch_dir / "torchrun_worker_env.json"
+    # With a 480 s launch, under the TPU lanes' pytest --timeout=600.
+    run_in_isolated_process(
+        functools.partial(_write_worker_env_changes, world_size, path), timeout=100
+    )
+    return {**os.environ, **json.loads(path.read_text())}
 
 
 def launch_torchrun_workers(

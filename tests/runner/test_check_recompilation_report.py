@@ -24,14 +24,13 @@ does carry is ``last_read``/``read_count``, so "first read since the previous
 report" is the available definition, and that is what these tests pin.
 """
 
-import contextlib
 import datetime as dt
-import logging
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.utils.logging import captured_report
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 T0 = dt.datetime(2026, 8, 20, 17, 40, 0)
@@ -62,33 +61,6 @@ def set_cache(monkeypatch, entries):
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(_get_cache_stats=lambda: stats), raising=False
     )
-
-
-@contextlib.contextmanager
-def captured_report(logger_name: str = "vllm"):
-    """Collect the INFO lines emitted under `logger_name`.
-
-    Deliberately not pytest's `caplog`: vLLM's dictConfig sets
-    `propagate=False` on the `vllm` logger, so these records never reach the
-    root logger where `caplog` installs its handler.
-    """
-    messages: list[str] = []
-    handler = logging.Handler(logging.INFO)
-    handler.emit = lambda record: messages.append(record.getMessage())
-    logger = logging.getLogger(logger_name)
-    old_level = logger.level
-    # Another test may have raised the level or called logging.disable();
-    # either drops the record before any handler runs.
-    old_disable = logging.root.manager.disable
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logging.disable(logging.NOTSET)
-    try:
-        yield messages
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(old_level)
-        logging.disable(old_disable)
 
 
 def capture(runner, case):
@@ -167,6 +139,38 @@ def test_a_cache_hit_is_counted_but_costs_no_compile_time(monkeypatch):
 
     assert "new: 1" in text
     assert "1 first read since the last check, 0.000s compiling" in text
+
+
+def test_programs_built_by_model_load_get_a_report_of_their_own(monkeypatch):
+    """What the compilation-cache e2e test relies on.
+
+    The runtime builds programs while the model loads, and which ones differs
+    from run to run. The report at the end of ``load_model`` takes them, so
+    compile time in a later report is a miss of the compilation cache.
+    """
+    runner = make_runner()
+    set_cache(monkeypatch, [])
+    capture(runner, "init")
+
+    built_by_load = entry(1, compile_secs=0.3)
+    set_cache(monkeypatch, [built_by_load])
+    load_report = capture(runner, "load_model")
+
+    set_cache(monkeypatch, [built_by_load, entry(10)])
+    first_case = capture(runner, "compute_selected_logits")
+
+    assert "case: load_model" in load_report
+    assert "1 first read since the last check, 0.300s compiling" in load_report
+    assert "1 first read since the last check, 0.000s compiling" in first_case
+
+
+def test_a_model_load_that_reads_no_program_still_logs_its_report(monkeypatch):
+    """The e2e test fails a warm run whose log has no ``load_model`` report."""
+    runner = make_runner()
+    set_cache(monkeypatch, [])
+    capture(runner, "init")
+
+    assert "case: load_model" in capture(runner, "load_model")
 
 
 def test_the_costliest_compiles_are_described_first(monkeypatch):
@@ -266,3 +270,33 @@ def test_disabled_paths_do_not_touch_the_cache(check, eager, monkeypatch):
         torch, "tpu", SimpleNamespace(_get_cache_stats=boom), raising=False
     )
     runner._update_num_xla_graphs("init")
+
+
+def test_a_dynamo_retrace_is_reported_when_the_xla_cache_did_not_grow(monkeypatch):
+    """What the XLA counter alone cannot show.
+
+    After a guard miss Dynamo traces the function again and the backend reuses
+    the cached XLA program, so no XLA entry appears for the retrace.
+    """
+    dynamo_stats = torch._dynamo.utils.counters["stats"]
+    monkeypatch.setitem(dynamo_stats, "unique_graphs", 5)
+    runner = make_runner()
+    set_cache(monkeypatch, [entry(0, read_count=3)])
+    capture(runner, "init")
+
+    monkeypatch.setitem(dynamo_stats, "unique_graphs", 7)
+    text = capture(runner, "decoding_step")
+
+    assert "Dynamo traced 2 graphs since the last check (7 in total)" in text
+    assert "No new compiled graphs" in text
+
+
+def test_no_dynamo_report_without_a_new_trace(monkeypatch):
+    monkeypatch.setitem(torch._dynamo.utils.counters["stats"], "unique_graphs", 5)
+    runner = make_runner()
+    set_cache(monkeypatch, [entry(0, read_count=3)])
+    capture(runner, "init")
+
+    text = capture(runner, "decoding_step")
+
+    assert "Dynamo traced" not in text

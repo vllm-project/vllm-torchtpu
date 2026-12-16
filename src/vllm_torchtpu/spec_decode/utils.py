@@ -11,7 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
 import contextlib
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -27,27 +30,19 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import PPMissingLayer
 
-from vllm_torchtpu.layers.core.sequence_layout import (
-    AllSequenceLayoutPlanner,
-    SequenceLayoutPlan,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.model_executor.models.interfaces import SupportsMultiModal
 
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
-
-_DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
-    num_tokens=0,
-    num_reqs=0,
-    kv_cache_initialized=False,
-)
+    from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 
 
 def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:
@@ -88,7 +83,7 @@ class DraftChunkInputs:
     # The chunk's attention-metadata builder context (chunk-local seq_lens /
     # query_start_loc / request_distribution device tensors, plus the
     # chunk's start_index for block-table slicing).
-    attn_ctx: "AttentionMetadataBuilderContext"
+    attn_ctx: AttentionMetadataBuilderContext
     # First request of the chunk in batch order.
     start_index: int
     # Real (unpadded) request count in the chunk.
@@ -97,9 +92,8 @@ class DraftChunkInputs:
     # [padded_chunk_tokens, aux_hidden]. Only consumed when the draft
     # checkpoint wants them.
     aux_hidden_states: list[torch.Tensor]
-    # Production supplies the exact chunk-local plan. Dummy/default consumers
-    # share this immutable ALL-layout no-op plan and PCP callers override it.
-    sequence_layout_plan: SequenceLayoutPlan = _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN
+    # Immutable per-chunk PCP draft layout; None when PCP is disabled.
+    pcp_draft_layout: PcpDraftLayout | None = None
     # Chunk-local per-request draft count (device tensor, padded), a snapshot
     # of the chunk's spec_decode_metadata.draft_lengths. Lets the async draft
     # path read num_draft on-device instead of re-scanning the scheduler dict
@@ -138,6 +132,23 @@ def _force_draft_tp1():
     finally:
         tp.world_size = saved_ws
         tp.rank_in_group = saved_rank
+
+
+def disable_ep_weight_filter_for_replicated_draft(
+    draft_vllm_config: VllmConfig,
+) -> None:
+    """Disable EP weight filtering on a replicated draft's VllmConfig copy.
+
+    When a draft is replicated below the target's TP (``draft_tp == 1`` with
+    ``target_tp > 1``), ``_force_draft_tp1()`` collapses the TP group to
+    world_size=1 / rank=0 while ``parallel_config.tensor_parallel_size`` stays
+    at the target's width; leaving ``enable_ep_weight_filter=True`` causes both
+    model loaders to slice a replicated MoE draft down to TP-rank-0's experts
+    only.
+    """
+    draft_parallel_config = copy.copy(draft_vllm_config.parallel_config)
+    draft_parallel_config.enable_ep_weight_filter = False
+    draft_vllm_config.parallel_config = draft_parallel_config
 
 
 def handoff_seed_tokens(
@@ -491,12 +502,6 @@ def normalize_draft_config(hf_config) -> dict:
     DFlashProposer and DSparkProposer read dflash_config.mask_token_id and
     load_model reads dflash_config.target_layer_ids; feed both the
     resolved values so the whole base machinery applies unchanged.
-
-    This must also run BEFORE GPUModelRunner.__init__: the upstream V1
-    runner transiently constructs its own EagleProposer for any
-    use_eagle() method (the TPU runner replaces it afterwards), and its
-    _init_parallel_drafting_params only knows pard_token / ptd_token_id /
-    dflash_config.mask_token_id — not dspark_noise_token_id.
     """
     hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
 

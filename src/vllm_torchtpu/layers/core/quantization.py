@@ -36,6 +36,7 @@ Usage in MXFP4 MoE pipeline:
 
 from collections.abc import Sequence
 
+import jax
 import jax.numpy as jnp
 import torch
 
@@ -56,7 +57,7 @@ E8M0_MIN_EXP = -127
 E8M0_MAX_EXP = 127
 
 
-def dtype_max(dtype: jnp.dtype) -> float:
+def dtype_max(dtype: jax.typing.DTypeLike) -> float:
     info = jnp.iinfo(dtype) if jnp.issubdtype(dtype, jnp.integer) else jnp.finfo(dtype)
     return float(info.max)
 
@@ -66,8 +67,14 @@ def is_floating_dtype(dtype: torch.dtype) -> bool:
 
 
 def _safe_inverse_scale(scale: torch.Tensor) -> torch.Tensor:
-    """Return 1 / scale while keeping zero-scale blocks exactly zero."""
-    return torch.where(scale == 0, torch.zeros_like(scale), 1.0 / scale)
+    """Return 1 / scale, or 0 where that reciprocal overflows to +-inf.
+
+    That covers zero-scale (all-zero) blocks, which stay exact zeros, and
+    blocks whose absmax gives a float32 subnormal scale small enough that
+    1 / scale overflows, where a zero element times inf would be NaN.
+    """
+    inverse = 1.0 / scale
+    return torch.where(torch.isinf(inverse), torch.zeros_like(inverse), inverse)
 
 
 def static_per_tensor_quantize_tensor(

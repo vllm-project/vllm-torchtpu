@@ -43,7 +43,8 @@ import torch
 from jax import lax
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
+from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
@@ -114,7 +115,7 @@ def moe_tp_decode_supported(quant_method: Any) -> bool:
 
 def _sds(t: torch.Tensor) -> jax.ShapeDtypeStruct:
     return jax.ShapeDtypeStruct(
-        tuple(t.shape), pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[t.dtype]
+        tuple(t.shape), pallas_impl.TORCH_TO_JAX_DTYPE_MAP[t.dtype]
     )
 
 
@@ -194,6 +195,9 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         return f"quant method {type(qm).__name__} is not VllmFp8MoEMethodTPU"
     if qm._tpu_activation_str != "silu":
         return f"activation {qm._tpu_activation_str!r} is not silu"
+    if qm._tpu_topk_weights_float32:
+        # The kernel's routing rounds the top-k weights to bfloat16.
+        return "tpu_moe_topk_weights_float32 is set"
     if qm._use_adaptive_fused_moe or fused_moe_ep_supported(qm):
         return "a fused EP MoE kernel serves this layer"
     if envs.FUSED_MOE_DECODE_KERNEL:
@@ -226,6 +230,10 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "the routed experts have biases"
+    if layer.w13_weight.dtype != torch.float8_e4m3fn:
+        # MOE_REQUANTIZE_WEIGHT_DTYPE can leave this method holding int8 or
+        # fp4 experts; the kernel fuses FP8 only.
+        return f"the routed experts are {layer.w13_weight.dtype}, not FP8"
     grouped = (
         layer.use_grouped_topk
         and layer.num_expert_group > 1
@@ -407,9 +415,6 @@ def _get_op(mesh, statics: _OpStatics):
         )
 
     name = "pallas::moe_tp_decode" + (f"_{len(_OPS)}" if _OPS else "")
-    # torch_tpu annotates the partition specs as tuples of axis-name tuples, but
-    # jax_op takes PartitionSpecs at runtime, as other jax_op call sites pass them.
-    # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         name, fn, mesh=mesh, input_partition_specs=specs, output_partition_specs=P(axis)
     )
@@ -441,8 +446,6 @@ def _selftest_op(mesh, spec: all_reduce.AllReduceSpec):
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
         )
 
-    # PartitionSpecs, as in _get_op (torch_tpu's annotation is narrower).
-    # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::moe_tp_decode_selftest_{len(_SELFTEST_OPS)}",
         fn,
@@ -604,6 +607,12 @@ def moe_tp_decode_forward(
     already all-reduced over the TP group."""
     padding = token_padding._padding_state
     assert padding is not None, "moe_tp_decode needs the token-padding mask"
+    if not isinstance(padding, token_padding.TokenPaddingState):
+        # The kernel reads the mask as a valid prefix (n_valid rows), which a
+        # padding_of_rows selection is not.
+        raise NotImplementedError(
+            "moe_tp_decode does not support padding_of_rows row selections."
+        )
     sw13, ss13, sw2, ss2, bias, rank = (getattr(layer, n) for n in _BUFFERS)
     # The usual path's scoring function; everything after it is the op.
     scores = moe_routing._apply_scoring_fn(layer.scoring_func, router_logits)

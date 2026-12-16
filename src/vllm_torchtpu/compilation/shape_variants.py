@@ -45,6 +45,7 @@ ShapeEnv, vLLM drops that guard, and nothing here can see it.
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -52,6 +53,7 @@ import sympy
 import torch
 import torch.fx as fx
 
+from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -62,6 +64,16 @@ logger = init_logger(__name__)
 
 class ShapeSpecializationError(RuntimeError):
     """A token bucket cannot be served by the graph asked to compile it."""
+
+
+class _UncompiledRunnable:
+    """Placeholder for a bucket refused by a trace; never executed."""
+
+    def __init__(self, message: str) -> None:
+        self._message = message
+
+    def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise ShapeSpecializationError(self._message)
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +200,9 @@ class BucketExecutables:
 
     Keyed by the compile cache directory -- one per compiled module and rank --
     and vLLM's own per-(subgraph, bucket) artifact key. Compile-time only:
-    :func:`warmup` creates it and drops it, and nothing reads it while serving.
+    :func:`warmup` activates it for the warmup scope and clears the active
+    session on exit, :func:`warmup_pass` returns the closed session to its
+    caller, and nothing reads it while serving.
     Handing the object over rather than reloading the pickled artifact keeps one
     executable, and so one HBM program region, per bucket.
     """
@@ -235,8 +249,9 @@ class BucketExecutables:
         Built sizes cannot answer this: every module compiled inside the
         window shares one window, so a bucket some other module built would
         mask this one's refusal. A refusal is recorded only once the hand-over
-        lookup has missed, and :func:`retrace` clears the set, so what is left
-        is exactly what the traces made so far cannot serve.
+        lookup has missed, and :func:`retrace` clears the refusals of the
+        modules it retraces (all of them unless the model routes buckets), so
+        what is left is exactly what the live traces cannot serve.
         """
         return size in self.refused
 
@@ -254,6 +269,11 @@ def warmup() -> Iterator[BucketExecutables]:
         yield _session
     finally:
         _session = None
+
+
+def in_warmup() -> bool:
+    """Whether execution is currently inside a :func:`warmup` scope."""
+    return _session is not None
 
 
 def runnable_for(
@@ -290,13 +310,10 @@ def runnable_for(
     assert size is not None
     _session.refused.add(size)
 
-    def refuse(*_args: Any, **_kwargs: Any) -> Any:
-        raise ShapeSpecializationError(
-            f"{key} was left to a later trace ({reason}) and never compiled; "
-            "the warmup ladder is out of step with the partition."
-        )
-
-    return refuse
+    return _UncompiledRunnable(
+        f"{key} was left to a later trace ({reason}) and never compiled; "
+        "the warmup ladder is out of step with the partition."
+    )
 
 
 def remember(
@@ -321,7 +338,19 @@ def aot_cache_tag() -> str | None:
     return f"trace{_session.traces}" if _session is not None else None
 
 
-def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
+def can_branch_on_token_count() -> bool:
+    """Whether a forward pass may branch on the dynamic token count.
+
+    True eagerly or inside backbone `warmup()`, where each side of a token-count
+    branch gets its own trace; False for auxiliary compiles outside warmup (such
+    as an MTP drafter), which must trace a single path.
+    """
+    return not torch.compiler.is_compiling() or aot_cache_tag() is not None
+
+
+def retrace(
+    model: torch.nn.Module, vllm_config: VllmConfig, size: int | None = None
+) -> None:
     """Give the model's compiled modules a fresh, untraced torch.compile wrapper.
 
     ``VllmBackend`` refuses a second call ("VllmBackend can only be called
@@ -334,17 +363,17 @@ def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
     puts a wrapper wherever it is applied, which for a per-layer model is every
     decoder layer, and the wrappers are what hold the bytecode hooks that have
     to be dropped before they are replaced.
+
+    With ``size``, only the wrappers serving that bucket are replaced (see
+    compilation/bucket_filter): a model routing buckets to two compiled modules
+    retraces one without dropping the other's graph, which the ladder may
+    already be past.
     """
     from vllm.compilation.wrapper import (
         TorchCompileWithNoGuardsWrapper,
         reset_compile_wrapper,
     )
     from vllm.config import set_current_vllm_config
-
-    if _session is not None:
-        _session.traces += 1
-        # The refusals belong to the traces being replaced.
-        _session.refused.clear()
 
     wrappers = (
         [model]
@@ -353,6 +382,39 @@ def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
             m for m in model.modules() if isinstance(m, TorchCompileWithNoGuardsWrapper)
         ]
     )
+    # Only a model that assigned buckets to its modules retraces part of itself.
+    owner: object = None
+    partial = size is not None and any(bucket_filter.is_assigned(w) for w in wrappers)
+    if partial:
+        owners = [
+            w
+            for w in wrappers
+            if bucket_filter.is_assigned(w) and bucket_filter.module_serves(w, size)
+        ]
+        # One routing function gives each bucket one module; a route that
+        # returns none of the model's assigned modules would reset nothing.
+        assert len(owners) == 1, (
+            f"bucket {size} is served by {len(owners)} assigned compiled modules"
+        )
+        owner = owners[0]
+        # Unassigned wrappers (e.g. a vision encoder's) serve every bucket and
+        # are reset as on a full retrace.
+        wrappers = [w for w in wrappers if bucket_filter.module_serves(w, size)]
+
+    if _session is not None:
+        _session.traces += 1
+        # The refusals belong to the traces being replaced. On a partial
+        # retrace only the owner's trace is replaced: keep every refusal the
+        # owner does not serve, which another module's live trace still owes.
+        if partial:
+            _session.refused = {
+                refused
+                for refused in _session.refused
+                if not bucket_filter.module_serves(owner, refused)
+            }
+        else:
+            _session.refused.clear()
+
     for wrapper in wrappers:
         wrapper.cleanup()  # drop its bytecode hook before replacing it
 
@@ -363,7 +425,11 @@ def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
     config = vllm_config.compilation_config
     saved = (config.cache_dir, config.local_cache_dir)
     with set_current_vllm_config(vllm_config):
-        reset_compile_wrapper(model)
+        if partial:
+            for wrapper in wrappers:
+                reset_compile_wrapper(wrapper)
+        else:
+            reset_compile_wrapper(model)
     config.cache_dir, config.local_cache_dir = saved
 
 
@@ -463,18 +529,63 @@ def defer(backend: Any) -> None:
         entry.runnable = placeholder(size)
         entry.compiled = True
     backend._tpu_trace = _session.traces
+    # Which compiled module this trace belongs to, when the model routes
+    # buckets to several (compilation/bucket_filter); None otherwise.
+    backend._tpu_serves = bucket_filter.current()
     _deferred.backends.append(backend)
 
 
 def refusing_runnable(key: str) -> Callable[..., Any]:
     """The runnable of a bucket an earlier, replaced trace refused: never run."""
+    return _UncompiledRunnable(
+        f"{key} belongs to a replaced trace and was never compiled there"
+    )
 
-    def refuse(*_args: Any, **_kwargs: Any) -> Any:
-        raise ShapeSpecializationError(
-            f"{key} belongs to a replaced trace and was never compiled there"
-        )
 
-    return refuse
+def warmup_pass(
+    model: torch.nn.Module,
+    vllm_config: VllmConfig,
+    token_paddings: Sequence[int],
+    run_bucket: Callable[[int], Any],
+    *,
+    trace_first: bool = False,
+) -> BucketExecutables:
+    """Run one warmup pass over ``token_paddings`` and return its session.
+
+    Iterates through ``token_paddings``, retracing ``model`` whenever a bucket
+    was refused by earlier traces, calls ``run_bucket(num_tokens)`` for each
+    bucket, and rejects any refused bucket left uncompiled at the end of the
+    pass. With ``trace_first=True``, compiles are deferred until every trace
+    is captured, compiled together, and then ``run_bucket`` runs a second pass
+    over ``token_paddings`` against the compiled executables.
+    """
+    with warmup() as buckets:
+        with trace_only() if trace_first else contextlib.nullcontext() as deferred:
+            for num_tokens in token_paddings:
+                logger.info("  -- num_tokens: %d", num_tokens)
+                if buckets.needs_retrace(num_tokens):
+                    retrace(model, vllm_config, num_tokens)
+                run_bucket(num_tokens)
+            if buckets.refused:
+                # A refusal that no trace picked up leaves an
+                # _UncompiledRunnable in the live graph, which would surface as
+                # a failed request. Fail the start instead, where it can be
+                # read.
+                raise ShapeSpecializationError(
+                    f"warmup left token buckets uncompiled: {sorted(buckets.refused)}"
+                )
+        if deferred is not None:
+            started = time.perf_counter()
+            deferred.compile()
+            logger.info(
+                "Deferred precompile of %d traces took %.1f s",
+                buckets.traces + 1,
+                time.perf_counter() - started,
+            )
+    if trace_first:
+        for num_tokens in token_paddings:
+            run_bucket(num_tokens)
+    return buckets
 
 
 def _placeholder_runnable(

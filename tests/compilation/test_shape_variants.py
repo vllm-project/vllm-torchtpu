@@ -330,14 +330,11 @@ def warm(model, config, buckets=BUCKETS) -> int:
 
     Returns the number of extra traces the ladder needed.
     """
-    retraces = 0
-    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
-        for num_tokens in buckets:
-            if tracked.needs_retrace(num_tokens):
-                shape_variants.retrace(model, config)
-                retraces += 1
-            run(model, config, num_tokens)
-    return retraces
+    with set_current_vllm_config(config):
+        session = shape_variants.warmup_pass(
+            model, config, buckets, partial(run, model, config)
+        )
+    return session.traces
 
 
 def _one_graph_when_shape_free(cache_root):
@@ -458,7 +455,7 @@ def _warm_start_reuses_the_cache(cache_root):
     # Second start, same cache dir: nothing is compiled, and the ladder still
     # splits at the same bucket -- the first graph must refuse 4096 on the load
     # path too, or it would adopt an executable it cannot call (on TPU:
-    # "Donation requested for invalid buffer", job j-14584b09).
+    # "Donation requested for invalid buffer").
     torch._dynamo.reset()
     backend.compiled.clear()
     model = build(WaveModel, config)
@@ -477,6 +474,27 @@ def test_warm_start_reuses_the_cache_without_compiling(tmp_path):
     in_child(partial(_warm_start_reuses_the_cache, str(tmp_path)))
 
 
+def _fresh_aot_compile_skips_the_guard_check(cache_root):
+    from vllm_torchtpu.compilation import aot_guard_skip
+
+    config, _ = prepare(cache_root)
+    aot_guard_skip.patch_aot_guard_skip()
+    starts = count_starts()
+    model = build(FlatModel, config)
+    assert warm(model, config) == 0
+    # A cold start: the function comes from aot_compile, not from the cache,
+    # and vLLM evaluates no guards for this config.
+    assert (starts.traced, starts.loaded) == (1, 0)
+    assert not config.compilation_config.dynamic_shapes_config.evaluate_guards
+    assert model.aot_compiled_fn._guard_check_enabled is False
+    for num_tokens in BUCKETS:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+
+
+def test_fresh_aot_compile_skips_the_guard_check(tmp_path):
+    in_child(partial(_fresh_aot_compile_skips_the_guard_check, str(tmp_path)))
+
+
 def _session_does_not_outlive_warmup(cache_root):
     config, _ = prepare(cache_root)
     warm(build(FlatModel, config), config)
@@ -490,14 +508,35 @@ def test_nothing_survives_warmup(tmp_path):
 def _refused_bucket_never_retraced_raises(cache_root):
     config, _ = prepare(cache_root)
     model = build(WaveModel, config)
-    warm(model, config, buckets=[BUCKETS[0]])  # ladder stops before 4096
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="uncompiled"):
+        warm(model, config, buckets=[BUCKETS[0]])  # ladder stops before 4096
     with pytest.raises(shape_variants.ShapeSpecializationError, match="never compiled"):
         run(model, config, BUCKETS[-1])  # the poisoned runnable is invoked
 
 
 def test_a_refused_bucket_nobody_retraced_raises(tmp_path):
-    """The closure left behind has to raise, not return something plausible."""
+    """The _UncompiledRunnable left behind has to raise, not return something
+    plausible."""
     in_child(partial(_refused_bucket_never_retraced_raises, str(tmp_path)))
+
+
+def _warmup_pass_returns_closed_session(cache_root):
+    config, _ = prepare(cache_root)
+    model = build(WaveModel, config)
+    with set_current_vllm_config(config):
+        session = shape_variants.warmup_pass(
+            model, config, BUCKETS, partial(run, model, config)
+        )
+    assert isinstance(session, shape_variants.BucketExecutables)
+    assert session.traces == 1
+    assert session.refused == set()
+    assert len(session._runnables) == len(BUCKETS)
+    assert shape_variants._session is None
+
+
+def test_warmup_pass_returns_closed_session(tmp_path):
+    """warmup_pass returns the populated BucketExecutables after closing the session."""
+    in_child(partial(_warmup_pass_returns_closed_session, str(tmp_path)))
 
 
 def test_warmup_scope_survives_a_failure():
