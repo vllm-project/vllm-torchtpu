@@ -139,12 +139,15 @@ class SharedFeatures:
 
     # Runner (async spec decode, fast token substitution): a 1:1 steady-decode
     # substitution is one compiled slice of the parked source
-    # (runner/spec_step_glue.py) instead of an eager view.
-    # Off by default: it adds compiled programs, timed only on the models
-    # that ask for it. TODO(DRZDONG): make it the default and remove this
-    # field once a same-rig TPU run of a second async spec-decode model with
+    # (runner/spec_step_glue.py) instead of an eager view; with
+    # subst_extract_fused the verified drafts are gathered in the same
+    # program.
+    # Off by default: each adds compiled programs, timed only on the models
+    # that ask for them. TODO(DRZDONG): make both the default and remove these
+    # fields once a same-rig TPU run of a second async spec-decode model with
     # fast token substitution shows no regression.
     subst_fresh_ids: bool = False
+    subst_extract_fused: bool = False
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):

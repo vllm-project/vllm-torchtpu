@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Async spec-decode shared features (default off == main): spec_tail_compiled
-and subst_fresh_ids."""
+"""Async spec-decode shared features (default off == main): spec_tail_compiled,
+subst_fresh_ids and subst_extract_fused."""
 
+import contextlib
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ from vllm_torchtpu.runner import spec_step_glue, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
+    extract_draft_token_ids,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
@@ -121,6 +123,13 @@ def test_subst_programs_match_eager_substitution(src_dtype):
     assert ids.dtype == torch.int32
     assert ids.tolist() == list(range(6))
     assert ids.data_ptr() != source.data_ptr()
+    logits_indices = torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.int32)
+    target = torch.tensor([0, 1, 3, 4, 0, 0], dtype=torch.int32)
+    fused_ids, drafts = spec_step_glue.subst_prefix_extract_impl(
+        source, 6, torch.int32, logits_indices, target
+    )
+    assert torch.equal(fused_ids, ids)
+    assert torch.equal(drafts, extract_draft_token_ids(ids, logits_indices, target))
 
 
 def _subst_runner(next_tokens_tpu):
@@ -128,6 +137,7 @@ def _subst_runner(next_tokens_tpu):
         _fast_token_substitution=True,
         _is_async_drafter=True,
         _pre_async_results=SimpleNamespace(next_tokens_tpu=next_tokens_tpu),
+        _subst_extract_out=None,
     )
     return _bind(runner, "_apply_async_token_substitution")
 
@@ -145,20 +155,39 @@ class _TpuSource:
         return self.values.numel()
 
 
-def test_subst_fresh_ids_path(monkeypatch):
-    _features(monkeypatch, subst_fresh_ids=True)
+@pytest.mark.parametrize("extract", [False, True])
+def test_subst_fresh_ids_path(monkeypatch, extract):
+    _features(monkeypatch, subst_fresh_ids=True, subst_extract_fused=extract)
     monkeypatch.setattr(
         spec_step_glue,
         "subst_prefix_compiled",
         lambda src, n, dtype: spec_step_glue.subst_prefix_impl(src.values, n, dtype),
     )
+    monkeypatch.setattr(
+        spec_step_glue,
+        "subst_prefix_extract_compiled",
+        lambda src, n, dtype, li, ti: spec_step_glue.subst_prefix_extract_impl(
+            src.values, n, dtype, li, ti
+        ),
+    )
     runner = _subst_runner(_TpuSource(torch.arange(12)))
     n = 4
     idx = np.arange(n, dtype=np.int32)
+    li = torch.arange(n, dtype=torch.int32)
+    ti = torch.tensor([0, 1, 0, 0], dtype=torch.int32)
     out = runner._apply_async_token_substitution(
-        torch.zeros(n, dtype=torch.int32), idx, idx
+        torch.zeros(n, dtype=torch.int32),
+        idx,
+        idx,
+        extract_indices=(li, ti) if extract else None,
     )
     assert out.tolist() == [0, 1, 2, 3]
+    if extract:
+        assert torch.equal(
+            runner._subst_extract_out, extract_draft_token_ids(out, li, ti)
+        )
+    else:
+        assert runner._subst_extract_out is None
     # The input ids' dtype, not the int64 source's: the warmed target dtype.
     assert out.dtype == torch.int32
 
@@ -323,6 +352,95 @@ def test_precompile_subst_fresh_ids_needs_fast_substitution_and_drafter(
     assert len(warnings) == (0 if fast else 1)
 
 
+def test_precompile_subst_extract_fused_warms_two_index_tensors(monkeypatch):
+    """The fused warm-up passes two different index tensors, as a served step
+    does (`final_logits_indices`, `target_logits_indices`). One tensor passed
+    as both would make Dynamo guard on the two being the same object, and no
+    served step would reuse the warmed program."""
+    _features(monkeypatch, subst_fresh_ids=True, subst_extract_fused=True)
+    calls = []
+
+    def record(src, num_tokens, dtype, logits_indices, target_logits_indices):
+        calls.append((num_tokens, logits_indices, target_logits_indices))
+        return spec_step_glue.subst_prefix_extract_impl(
+            src, num_tokens, dtype, logits_indices, target_logits_indices
+        )
+
+    monkeypatch.setattr(
+        spec_step_glue, "subst_prefix_compiled", spec_step_glue.subst_prefix_impl
+    )
+    monkeypatch.setattr(spec_step_glue, "subst_prefix_extract_compiled", record)
+    monkeypatch.setattr(spec_step_glue, "synchronize_tensors", lambda tensors: None)
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        _is_async_drafter=True,
+        _fast_token_substitution=True,
+        max_num_reqs=4,
+        _async_spec_source_rows=lambda: 4,
+        # A 1-token bucket (allowed by the platform) never fuses: a verify
+        # step has at least two logits rows.
+        num_tokens_paddings=[1, 4, 8, 16],
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+    )
+    spec_step_glue.precompile_subst_fresh_ids(runner)
+    # Paddings from 2 up to the span 4 * (1 + K) = 12, each for int32 and
+    # int64 sources.
+    assert [c[0] for c in calls] == [4, 4, 8, 8]
+    for _, logits_indices, target_logits_indices in calls:
+        assert logits_indices is not target_logits_indices
+        assert logits_indices.dtype == target_logits_indices.dtype == torch.int32
+
+
+@pytest.mark.parametrize(
+    "fused, async_sched, has_md, num_substituted, expect",
+    [
+        (True, True, True, 4, True),
+        (False, True, True, 4, False),
+        (True, False, True, 4, False),
+        (True, True, False, 4, False),
+        (True, True, True, 0, False),
+    ],
+)
+def test_fused_extract_indices_gate(
+    monkeypatch, fused, async_sched, has_md, num_substituted, expect
+):
+    """execute_model's subst_extract_fused gate: only an async verify chunk
+    with substituted ids passes its logits indices; every call clears the
+    previous chunk's fused drafts."""
+    _features(monkeypatch, subst_fresh_ids=True, subst_extract_fused=fused)
+    md = SimpleNamespace(
+        final_logits_indices=torch.tensor([1, 3]),
+        target_logits_indices=torch.tensor([0, 2]),
+    )
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=async_sched),
+        _subst_extract_out=torch.tensor([7]),
+    )
+    got = spec_step_glue.fused_extract_indices(
+        runner, md if has_md else None, num_substituted
+    )
+    assert runner._subst_extract_out is None
+    if expect:
+        assert got is not None
+        assert got[0] is md.final_logits_indices
+        assert got[1] is md.target_logits_indices
+    else:
+        assert got is None
+
+
+@pytest.mark.parametrize("gathered", [False, True])
+def test_take_fused_drafts(gathered):
+    """The fused drafts become the verified drafts once; with none gathered
+    execute_model runs the shared gather."""
+    drafts = torch.tensor([5, 6])
+    runner = SimpleNamespace(_subst_extract_out=drafts if gathered else None)
+    md = SimpleNamespace(draft_token_ids=None)
+    assert spec_step_glue.take_fused_drafts(runner, md) is gathered
+    assert md.draft_token_ids is (drafts if gathered else None)
+    assert runner._subst_extract_out is None
+
+
 @pytest.mark.parametrize("drafter, prefill_only", [(False, False), (True, True)])
 def test_precompile_spec_tail_skips_workers_that_do_not_verify(drafter, prefill_only):
     """A pipeline stage before the last keeps speculative_config but never
@@ -370,6 +488,7 @@ def _warmup_runner(max_num_reqs: int = 4):
         enforce_eager=False,
         _adaptive_verification=None,
         _pre_async_results=None,
+        _subst_extract_out=None,
         _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
         _async_spec_source_rows=lambda: max_num_reqs,
     )
@@ -450,12 +569,16 @@ def test_spec_tail_warmup_covers_a_served_step(monkeypatch, bucketed):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("src_dtype", [torch.int32, torch.int64])
-def test_subst_fresh_ids_warmup_covers_a_served_step(monkeypatch, src_dtype):
+@pytest.mark.parametrize("fused", [False, True])
+def test_subst_fresh_ids_warmup_covers_a_served_step(monkeypatch, fused, src_dtype):
     """After `precompile_subst_fresh_ids`, a served 1:1 steady-decode
     substitution from the source `_park_async_spec_source` parks (int32 from
     exact-count drafters, int64 from bucketed ones) traces no new graph and
-    compiles no new XLA program."""
-    _features(monkeypatch, subst_fresh_ids=True)
+    compiles no new XLA program. With `subst_extract_fused` the served step
+    passes two different index tensors (`final_logits_indices`,
+    `target_logits_indices`) and gets the verified drafts from the same
+    program."""
+    _features(monkeypatch, subst_fresh_ids=True, subst_extract_fused=fused)
     runner = _warmup_runner()
     spec_step_glue.precompile_subst_fresh_ids(runner)
     graphs = _dynamo_graphs()
@@ -469,13 +592,32 @@ def test_subst_fresh_ids_warmup_covers_a_served_step(monkeypatch, src_dtype):
     runner._pre_async_results = SimpleNamespace(next_tokens_tpu=parked)
     input_ids = torch.zeros(n, dtype=torch.int32).to(runner.device)
     served = [parked, input_ids]
+    extract_indices = None
+    if fused:
+        logits_indices = torch.arange(n, dtype=torch.int32).flip(0)
+        target_logits_indices = torch.arange(n, dtype=torch.int32) % (n - 1)
+        extract_indices = (
+            logits_indices.to(runner.device),
+            target_logits_indices.to(runner.device),
+        )
+        served += list(extract_indices)
     synchronize_tensors(served)
     compiles = _num_compilations()
     ident = np.arange(n, dtype=np.int32)
     with torch.no_grad():
-        ids = spec_step_glue.substitute_fresh_ids(runner, input_ids, ident, ident)
+        ids = spec_step_glue.substitute_fresh_ids(
+            runner, input_ids, ident, ident, extract_indices
+        )
     assert ids is not None
-    synchronize_tensors([ids])
+    outputs = [ids]
+    if fused:
+        assert runner._subst_extract_out is not None
+        outputs.append(runner._subst_extract_out)
+    synchronize_tensors(outputs)
     assert _num_compilations() == compiles
-    assert ids.cpu().tolist() == list(range(n))
+    source = torch.arange(n)
+    assert ids.cpu().tolist() == source.tolist()
+    if fused:
+        expected = source[logits_indices[target_logits_indices + 1].long()]
+        assert runner._subst_extract_out.cpu().tolist() == expected.tolist()
     assert _dynamo_graphs() == graphs
