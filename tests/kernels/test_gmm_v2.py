@@ -310,6 +310,20 @@ def test_gmm_matches_reference(has_bias, group_offset):
 
 
 @pytest.mark.tpu_test
+def test_gmm_v2_unaligned_k_ignores_trailing_nan_padding():
+    _require_tpu()
+
+    padded_lhs = jnp.ones((256, 2944), jnp.bfloat16)
+    padded_lhs = padded_lhs.at[:, 2880:].set(jnp.nan)
+    rhs = jnp.full((2, 2880, 256), 0.25, jnp.bfloat16)
+    group_sizes = jnp.array([128, 128], jnp.int32)
+    actual = jax.jit(lambda lhs: gmm_v2(lhs[:, :2880], rhs, group_sizes))(padded_lhs)
+    expected = jnp.full((256, 256), 720.0, jnp.bfloat16)
+    assert jnp.all(jnp.isfinite(actual))
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("weight_dtype", [jnp.int8, jnp.float8_e4m3fn])
 @pytest.mark.parametrize("block_size", [256, 512])
 def test_gmm_weight_quantized_matches_reference(weight_dtype, block_size):
