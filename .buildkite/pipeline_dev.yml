@@ -158,6 +158,27 @@ steps:
     commands:
       - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config {{matrix.config}} --perf-suites bench_serve --eval-suites none --skip-perf-check
 
+  # The unit tests of the chip order, on a CPU pod as pipeline_cpu.yml runs the
+  # unmarked tests (SHAPE=cpu, JAX on its CPU backend): the ordering itself, the
+  # chip the binding resolves, and the chip TPUWorker.init_device sets. They
+  # fake the chip order and the chip generation, so they need no v6e host.
+  - label: ":test_tube: Unit tests: PCI chip order"
+    key: unit_tests_pci_chip_order
+    if: 'build.env("K3_PD_CONFIG") == null'
+    depends_on: build_docker
+    timeout_in_minutes: 120
+    agents:
+      queue: "kube"
+    plugins:
+      - kubernetes:
+          podTemplate: tpu-launcher
+    env:
+      SHAPE: "cpu"
+      # Without it JAX looks for a TPU.
+      JAX_PLATFORMS: "cpu"
+    commands:
+      - .buildkite/kubernetes/run.sh pytest -sv --timeout=600 tests/test_tpu_info_chip_order.py tests/test_tpu_vfio.py tests/worker/test_tpu_worker_rank_binding.py tests/worker/test_tpu_worker.py tests/executors/test_worker_spawn_pipe.py
+
   # -----------------------------------------------------------------
   # Kimi-K3 megakernel AgentX, on a build that sets K3_PD_CONFIG
   # One recipe point of the "Kimi-K3 on TPU7x: 1P1D prefill/decode recipes"
