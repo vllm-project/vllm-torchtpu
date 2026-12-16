@@ -82,6 +82,8 @@ export TPU_MOE_SEQUENCE_PARALLEL="1"
 export TPU_MOE_SKIP_PADDED_TOKENS="1"
 # Enable (k, n) layout for GDN in_proj_qkvz.
 export TPU_GDN_QKVZ_KERNEL_LAYOUT="1"
+# Route GDN layers through tokamax fused_conv1d_gdn (activates once #4696 lands).
+export TPU_USE_TOKAMAX_GDN="1"
 # Use SEQ_ALONG_LANE KV layout for long-context decode.
 export VLLM_KV_CACHE_LAYOUT="HND"
 
@@ -90,7 +92,7 @@ export LIBTPU_INIT_ARGS="--xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_
 
 # Required on Ray multi-host runs so non-VLLM_* exports reach remote workers
 # instead of being silently dropped.
-export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="TPU_USE_ROUTING_MOE,USE_MOE_SPARSE_CORE,TPU_MOE_SEQUENCE_PARALLEL,TPU_MOE_SKIP_PADDED_TOKENS,TPU_GDN_QKVZ_KERNEL_LAYOUT,LIBTPU_INIT_ARGS"
+export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="TPU_USE_ROUTING_MOE,USE_MOE_SPARSE_CORE,TPU_MOE_SEQUENCE_PARALLEL,TPU_MOE_SKIP_PADDED_TOKENS,TPU_GDN_QKVZ_KERNEL_LAYOUT,TPU_USE_TOKAMAX_GDN,LIBTPU_INIT_ARGS"
 
 # Compact no-space JSON so run_benchmarks.sh and multihost_lib.sh word-split cleanly.
 # Tool-call and reasoning parsers support AgentX tool turns and GSM8K probes;
