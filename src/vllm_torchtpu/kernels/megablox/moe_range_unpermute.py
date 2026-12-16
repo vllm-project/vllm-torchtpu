@@ -85,8 +85,9 @@ def _zero_non_finite(rows: jax.Array) -> jax.Array:
 
     In the matmul every token of the block multiplies each row, by a zero
     weight unless the row is its own, and 0 * NaN is NaN: a non-finite value
-    would reach the whole block instead of staying with its token. Tested on
-    the exponent bits of the packed pairs (Mosaic has no bf16 isfinite).
+    would reach the whole block. Zeroed, it drops out of its own token's sum
+    too, as the one-hot path's input guard does. Tested on the exponent bits
+    of the packed pairs (Mosaic has no bf16 isfinite).
     """
     words = pltpu.bitcast(rows, jnp.uint32)
     u32 = functools.partial(jnp.asarray, dtype=jnp.uint32)
@@ -110,7 +111,7 @@ def _issue(
             off = span & ~((size << 1) - 1)
 
             @pl.when((span & size) != 0)
-            def _():
+            def _(off=off, size=size, bit=bit):
                 pltpu.make_async_copy(
                     x_hbm.at[pl.ds(pl.multiple_of(src0 + off, _ALIGN), size)],
                     buf.at[buf_idx, pl.ds(pl.multiple_of(dst0 + off, _ALIGN), size)],

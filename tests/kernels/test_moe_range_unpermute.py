@@ -89,7 +89,7 @@ def test_matches_reference(tokens, kind):
     np.testing.assert_allclose(out, ref, rtol=2**-7, atol=1e-6 * np.abs(ref).max())
 
 
-def test_non_finite_routed_row_stays_with_its_token():
+def test_non_finite_routed_row_is_zeroed_not_spread():
     tokens = 512
     rng = np.random.default_rng(1)
     ids = _routing(tokens, "uniform", rng)
