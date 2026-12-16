@@ -28,6 +28,7 @@ import glob
 import os
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_info import get_num_chips
 from vllm_torchtpu.worker.cpu_pinning import _TPU_PCI_VENDOR, _read, node_cpus
 
 logger = init_logger(__name__)
@@ -55,14 +56,34 @@ def tpu_pci_devices() -> list[str]:
     return sorted(devices)
 
 
+def host_tpu_device_count(num_chips: int) -> int:
+    """This host's TPU devices: the platform's device count
+    (TpuPlatform.device_count), but at least one per TPU PCI function, since
+    a tpu7x host lists one function per device. A host whose functions each
+    hold several devices reports more devices than functions."""
+    try:
+        count = get_num_chips()
+    except OSError:
+        count = 0
+    return max(count, num_chips)
+
+
 def chip_for_local_rank(
-    local_rank: int, local_ranks: int, num_chips: int
+    local_rank: int, local_ranks: int, num_chips: int, num_devices: int
 ) -> int | None:
-    """The chip a host-local rank runs on, ranks spread evenly over chips
-    (8 ranks on 4 chips -> 0,0,1,1,2,2,3,3). None if they do not divide."""
-    if num_chips <= 0 or local_ranks % num_chips or not 0 <= local_rank < local_ranks:
+    """The chip (TPU PCI function) a host-local rank runs on: rank r runs on
+    the host's r-th device, and the devices are spread evenly over the chips
+    (8 devices on 4 chips -> 0,0,1,1,2,2,3,3). None unless the host's ranks
+    run one on each of its `num_devices` devices: ranks on part of a host are
+    left alone. None also if the devices do not divide over the chips."""
+    if (
+        num_chips <= 0
+        or local_ranks != num_devices
+        or num_devices % num_chips
+        or not 0 <= local_rank < local_ranks
+    ):
         return None
-    return local_rank // (local_ranks // num_chips)
+    return local_rank // (num_devices // num_chips)
 
 
 def pci_numa_node(device: str) -> int | None:
@@ -99,13 +120,15 @@ def bind_to_chip_numa_node(local_rank: int, local_ranks: int) -> None:
     no NUMA support, the CPU set is still narrowed and only the memory policy
     is left as it was, which the log line says."""
     devices = tpu_pci_devices()
-    chip = chip_for_local_rank(local_rank, local_ranks, len(devices))
+    num_devices = host_tpu_device_count(len(devices))
+    chip = chip_for_local_rank(local_rank, local_ranks, len(devices), num_devices)
     if chip is None:
         logger.info(
-            "NUMA bind: local rank %d of %d does not map onto %d TPU chips; "
-            "placement unchanged",
+            "NUMA bind: local rank %d of %d does not map onto %d TPU devices "
+            "on %d TPU chips; placement unchanged",
             local_rank,
             local_ranks,
+            num_devices,
             len(devices),
         )
         return
