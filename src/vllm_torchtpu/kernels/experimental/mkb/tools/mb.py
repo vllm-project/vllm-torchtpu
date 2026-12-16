@@ -125,6 +125,23 @@ def _prof(chain, args, reps_arr, tag):
                 for e in ln.events:
                     if e.name in per_dev_keys:
                         dv[e.name] = dv.get(e.name, 0.0) + e.duration_ns / 1e3
+    # MB_PROF_TIMELINE=1: the named-scope events of the LAST call on TPU:0 (start relative to that call, duration), for an
+    # in-period timeline (which stage holds the weight stream, where HBM idles)
+    tl = []
+    if os.environ.get("MB_PROF_TIMELINE", "") == "1":
+        for plane in pd.planes:
+            if plane.name != "/device:TPU:0":
+                continue
+            mod_ev = [e for ln in plane.lines if ln.name == "XLA Modules" for e in ln.events]
+            last = max(mod_ev, key=lambda e: e.start_ns) if mod_ev else None
+            for ln in plane.lines:
+                if ln.name in ("XLA Modules", "XLA Ops"):
+                    continue
+                for e in ln.events:
+                    if e.name.startswith(("mk_s", "x_")) and (last is None or e.start_ns >= last.start_ns):
+                        tl.append((round((e.start_ns - (last.start_ns if last else 0)) / 1e3, 2), round(e.duration_ns / 1e3, 2),
+                                   e.name, ln.name))
+        tl.sort()
     for plane in pd.planes:
         if not plane.name.startswith("/device:TPU:0") or "SparseCore" in plane.name:
             continue
@@ -146,6 +163,7 @@ def _prof(chain, args, reps_arr, tag):
     return {"prof_device_us": round(max(mods) / r, 1) if mods else None,
             "prof_ops_us": {k: round(v / r, 1) for k, v in top},
             "prof_scopes_us": {k: round(v / r, 2) for k, v in sorted(scopes.items())},
+            **({"prof_timeline": tl} if tl else {}),
             **({"prof_dev_scopes_us": {dv: {k: round(v / r, 2) for k, v in sorted(x.items())}
                                        for dv, x in sorted(per_dev.items())}} if per_dev else {})}, out
 
