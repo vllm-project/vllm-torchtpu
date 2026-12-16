@@ -677,7 +677,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
-            rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None):
+            rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -736,9 +736,12 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         nw2_ref, wq_hbm, sq_ref, qkv_out, wq_v, wqsem = qkvn
         if PRESTAGE[0] is not None and "wq" in PRESTAGE[0]:
             wq_v, wq_cp = PRESTAGE[0]["wq"]
-        else:
+            qkvn_late = False
+        elif not qkvn_late:
             wq_cp = pltpu.make_async_copy(wq_hbm, wq_v, wqsem.at[0])
             wq_cp.start()
+        # qkvn_late: the weight is DMA'd in a scope opened after the routed experts (sharing their freed VMEM), right
+        # before the second all-reduce, and waited at the first landed chunk as above (~3 us of DMA under the AR).
     # rank_axis: this rank's mesh index from the device id (lax.axis_index), no scalar-prefetch operand.
     me = rank_ref[0] if rank_axis is None else lax.axis_index(rank_axis)
     mp, h = xa_ref.shape
@@ -1224,36 +1227,54 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     # second all-reduce's all-gather lands (out_ref is a VMEM scratch here). Per row, RMSNorm's rsqrt is a scalar
     # factor, so it is applied after the contraction: qkv = bf16(sum_t bf16(r_t * w_t) @ wq_t * rsqrt(mean(r^2) +
     # eps)) * s, with r = bf16(moe + residual) the next residual (bitwise, the served bf16 add).
-    nq = wq_v.shape[1]
-    cn = _chunk(nq, QKV_CN)
-    st = {"ss": jnp.zeros((mp, 1), F32), "acc": [jnp.zeros((mp, cn), F32) for _ in range(nq // cn)],
-          "waited": False}
+    def _qkvn_tail(wq_v, wq_cp):
+        nq = wq_v.shape[1]
+        cn = _chunk(nq, QKV_CN)
+        st = {"ss": jnp.zeros((mp, 1), F32), "acc": [jnp.zeros((mp, cn), F32) for _ in range(nq // cn)],
+              "waited": False}
+        sends_ = list(sends)
 
-    def on_chunk(t):
-        if not st["waited"]:
-            wq_cp.wait()
-            st["waited"] = True
-        cols = pl.ds(pl.multiple_of(t * cw, cw), cw)
-        r = (out_ref[:, cols].astype(F32) + resout_ref[:, cols].astype(F32)).astype(BF16)
-        resout_ref[:, cols] = r
-        rf = r.astype(F32)
-        st["ss"] = st["ss"] + jnp.sum(rf * rf, axis=1, keepdims=True)
-        xs = (rf * nw2_ref[:, cols]).astype(BF16)
-        if mutate == "qkvn_norm_w":
-            xs = rf.astype(BF16)
+        def on_chunk(t):
+            if not st["waited"]:
+                _sc.enter("mk_s27w_wqwait")
+                wq_cp.wait()
+                _sc.enter("mk_s27_ar2")
+                st["waited"] = True
+            cols = pl.ds(pl.multiple_of(t * cw, cw), cw)
+            r = (out_ref[:, cols].astype(F32) + resout_ref[:, cols].astype(F32)).astype(BF16)
+            resout_ref[:, cols] = r
+            rf = r.astype(F32)
+            st["ss"] = st["ss"] + jnp.sum(rf * rf, axis=1, keepdims=True)
+            xs = (rf * nw2_ref[:, cols]).astype(BF16)
+            if mutate == "qkvn_norm_w":
+                xs = rf.astype(BF16)
+            for j in range(nq // cn):
+                st["acc"][j] = st["acc"][j] + jnp.dot(xs, wq_v[cols, pl.ds(j * cn, cn)],
+                                                      preferred_element_type=F32)
+
+        sends_ += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk)
+        _sc.enter("mk_s28_qkvout")
+        rs = lax.rsqrt(st["ss"] * (1.0 / h) + qkvn_eps)
         for j in range(nq // cn):
-            st["acc"][j] = st["acc"][j] + jnp.dot(xs, wq_v[cols, pl.ds(j * cn, cn)], preferred_element_type=F32)
+            q = (st["acc"][j] * rs).astype(BF16).astype(F32) * sq_ref[:, j * cn:(j + 1) * cn]
+            qkv_out[:, j * cn:(j + 1) * cn] = q.astype(BF16)
+        _sc.enter("mk_s29_drain")
+        for c in sends_:
+            c.wait_send()
+        _sc.close()
 
-    sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk)
-    _sc.enter("mk_s28_qkvout")
-    rs = lax.rsqrt(st["ss"] * (1.0 / h) + qkvn_eps)
-    for j in range(nq // cn):
-        q = (st["acc"][j] * rs).astype(BF16).astype(F32) * sq_ref[:, j * cn:(j + 1) * cn]
-        qkv_out[:, j * cn:(j + 1) * cn] = q.astype(BF16)
-    _sc.enter("mk_s29_drain")
-    for c in sends:
-        c.wait_send()
-    _sc.close()
+
+    if qkvn_late:
+        _sc.close()
+
+        def late(wq_buf, sem):
+            cp = pltpu.make_async_copy(wq_hbm, wq_buf, sem.at[0])
+            cp.start()
+            _sc.enter("mk_s27_ar2")
+            _qkvn_tail(wq_buf, cp)
+        pl.run_scoped(late, pltpu.VMEM(tuple(wq_hbm.shape), wq_hbm.dtype), pltpu.SemaphoreType.DMA((1,)))
+    else:
+        _qkvn_tail(wq_v, wq_cp)
 
 
 def _scalars(kern, has_rank, has_tab, *refs, **kw):
@@ -1347,7 +1368,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
            wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False, routed=None, shared_stacked=False,
-           shared_offset=0):
+           shared_offset=0, qkvn_late=False):
     """The Kernel A pallas_call; parts=True returns its pieces instead (StageParts) so a parent kernel (the decode
     megakernel, kernels/experimental/mkb) can run the same body on the same scratch under pl.run_scoped.
     stacked: tw / ts are [L, ...] stacks and the call takes the layer as its LAST scalar-prefetch operand; the body
@@ -1376,7 +1397,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
         hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis,
         wdma_at=wdma_at,
-        **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps} if qkvn else {}),
+        **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps, "qkvn_late": bool(qkvn_late)} if qkvn else {}),
         **({"routed": routed} if routed is not None else {}))
     if qkvn:
         kern = functools.partial(_kernel_qkvn, **kern.keywords)
@@ -1387,7 +1408,9 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     # x2: layer 1's (out, residual) and layer 2's glued (o_proj partial, residual), ahead of the shared scratch.
     scratch = [pltpu.VMEM((mp, h), BF16)] * (4 if layers == 2 else 0)
     if qkvn:  # second all-reduce result, next layer's qkv weight, its DMA semaphore (_kernel_qkvn)
-        scratch += [pltpu.VMEM((mp, h), BF16), pltpu.VMEM((h, nq), jnp.float8_e4m3fn), pltpu.SemaphoreType.DMA((1,))]
+        # qkvn_late: the weight's VMEM is a scope after the routed step (a minimal stand-in here keeps the order)
+        scratch += [pltpu.VMEM((mp, h), BF16), pltpu.VMEM((32, 128) if qkvn_late else (h, nq), jnp.float8_e4m3fn),
+                    pltpu.SemaphoreType.DMA((1,))]
     if layers == 2 and x2w:
         scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), gate_dtype), pltpu.VMEM((h, is2), sw_dtype),
                     pltpu.VMEM((is2 // 2, h), sw_dtype), pltpu.SemaphoreType.DMA((3,))]
@@ -1440,7 +1463,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     if layers == 2 and x2w:
         used += _nbytes((e, h), gate_dtype) + _nbytes((h, is2), sw_dtype) + _nbytes((is2 // 2, h), sw_dtype)
     if qkvn:  # y2, the qkv weight, its f32 accumulator and the per-chunk bf16 weight block, operands nw2 / sq
-        used += (_nbytes((mp, h), BF16) + _nbytes((h, nq), jnp.float8_e4m3fn) + _nbytes((mp, nq), F32)
+        used += (_nbytes((mp, h), BF16) + _nbytes((h, nq), jnp.float8_e4m3fn) * (not qkvn_late) + _nbytes((mp, nq), F32)
                  + _nbytes((h // n, _chunk(nq, QKV_CN)), BF16) + _nbytes((1, h), F32) + _nbytes((1, nq), F32))
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     in_specs = (([hbm] * 12 if "inany" in parse_probe(probe)[0] else

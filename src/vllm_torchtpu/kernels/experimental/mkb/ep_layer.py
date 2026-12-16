@@ -79,7 +79,8 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     parts = mk._build(n, mp, h, e, topk, int(is2), h + fs, 8, 2 * fs, 2, float(eps), float(routed_scale), True,
                       router_prec, False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
                       jnp.dtype(sw_dtype), bool(interpret), os.environ.get("MKB_KA_PROBE") or None, hier, 1, True, 0, False, None, 1, rank_axis,
-                      frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True, routed=_routed_placeholder)
+                      frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True, routed=_routed_placeholder,
+                      qkvn_late=bool(nq) and os.environ.get("MKB_QKVN_LATE", "") == "1")
     return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset),
                  hier=hier)
 
