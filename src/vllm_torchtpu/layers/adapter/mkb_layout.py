@@ -373,7 +373,10 @@ XLA_GROUPS = ("oproj", "shared", "qkv")  # qkv: MODE=ws (the program reads row l
 
 
 def shared_stacked() -> bool:
-    return "sh_gu_w" in _STACKS
+    """The shared-expert linears live in the XLA stacks (their modules read rows of them). MODE=ws builds MKB-only
+    copies instead (the modules keep their own tensors, no row): False, so Kernel A (a MODE=full extra plan) takes the
+    per-layer tensors shared_operands returns."""
+    return "sh_gu_w" in _STACKS and not _STATS["groups"].get("sh_gu_w", {}).get("copy", False)
 
 
 def shared_down_operands(dn: Any) -> tuple:
@@ -523,10 +526,11 @@ def arm(model: Any) -> None:
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: TP-dense scales are not f32")
     if not ws:
         restack_ep(routed_layers)
-    if ka_layers:
-        if ws:
-            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws: TP-dense (Kernel A) layers under dual (no _tpd_w)")
+    if ka_layers and not ws:
         restack_ka(ka_layers)
+    # ws + dual with TP-dense (Kernel A) layers (moe_tp_dense builds both copies: a MODE=full extra plan,
+    # TPU_MINIMAX_M3_MK_BACKBONE_PLANS): the EP experts stay per layer, so the Kernel A copies do too (no ka_* stacks;
+    # Kernel A and the full plan read each layer's own _tpd_w / _tpd_s, the RESTACK=0 form)
     tp_layers = [m for m in routed_layers if hasattr(m, TP_ATTRS[0])]
     if tp_layers:
         from vllm_torchtpu.layers.adapter import moe_tp_only
@@ -536,7 +540,11 @@ def arm(model: Any) -> None:
                                f"MoE layers under TPU_MOE_EXPERT_LAYOUT={moe_tp_only.LAYOUT} (stacks need dual, "
                                "every layer)")
         restack_tp(routed_layers, check_ep=not ws)
-    ep_layers = [ly for ly, m in zip(moe_layers, routed_layers) if not moe_tp_dense.active(m)]
+    # MODE=ws: the program reads the router / bias copies of every MoE layer at its MoE row (offset 0), whether or not
+    # a layer also has the TP-dense copy (Kernel A of a MODE=full extra plan); otherwise the EP layers after the
+    # Kernel A ones
+    ep_layers = list(moe_layers) if ws_mode else [ly for ly, m in zip(moe_layers, routed_layers)
+                                                  if not moe_tp_dense.active(m)]
     if ep_layers:
         copy_ep(ep_layers, moe_offset=len(routed_layers) - len(ep_layers))
     xla = [n.strip() for n in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.replace("+", ",").split(",") if n.strip()]  # "+" too (comma-separated recipe env lists)

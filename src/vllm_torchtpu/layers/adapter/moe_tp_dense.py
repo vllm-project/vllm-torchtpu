@@ -289,8 +289,10 @@ def finalize(layer: Any, ep_w13_scale: torch.Tensor, activation: str) -> None:
 
     if moe_tp_only.ENABLED:  # TP-only layout: wide w13 + w2 buffers, the EP weights freed
         moe_tp_only.build(layer, w13, s13k, w2, s2k, int(i_s), activation)
-        layer._tpd = None
-        return
+        if not dual_ka(layer):
+            layer._tpd = None
+            return
+        # dual + TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: also the packed Kernel A copy below (same slices)
     w, s = _pack_op()(w13, s13k, w2, s2k)
     shapes = [list(w13.shape), list(s13k.shape), list(w2.shape), list(s2k.shape)]
     del w13, s13k, w2, s2k
@@ -316,6 +318,16 @@ def finalize(layer: Any, ep_w13_scale: torch.Tensor, activation: str) -> None:
     if LAYERS is not None:
         logger.info("[moe-tp-dense] copy built on %d layers (%s), %d bytes total",
                     _STATS["layers"], getattr(layer, "layer_name", "?"), _STATS["bytes"])
+
+
+def dual_ka(layer: Any) -> bool:
+    """TPU_MOE_EXPERT_LAYOUT=dual with TPU_MOE_TP_DENSE_FP4_MAX_TOKENS > 0: a layer in TPU_MOE_TP_DENSE_FP4_LAYERS
+    gets the packed TP-dense copy (Kernel A, the MKB MODE=full plan) next to the dual layout's wide TP copy (moe_tp_only
+    v5): both from the same requantized slices, so they hold the same values (the extra HBM is the packed copy).
+    Before this both flags together built only the wide copy (TP_DENSE silently off)."""
+    from vllm_torchtpu.layers.adapter import moe_tp_only
+
+    return ENABLED and moe_tp_only.DUAL and in_layer_range(layer)
 
 
 _PACK_OP = None
