@@ -51,7 +51,7 @@ ARCHITECTURES = frozenset({"Qwen3_5MoeForConditionalGeneration"})
 
 # Field metadata key of a setting whose consumer runs only where the Qwen3.5
 # model patch does: Qwen3.5-397B-A17B's checkpoint shape on TPU7x
-# (kernels/measured.is_measured_checkpoint). ``get`` refuses such a setting set
+# (hooks._is_calibrated). ``get`` refuses such a setting set
 # away from its default on any other engine, where nothing would honour it.
 MEASURED_ONLY = "measured_only"
 
@@ -60,6 +60,29 @@ MEASURED_ONLY = "measured_only"
 class Qwen35Settings:
     """The Qwen3.5 settings of one engine. Fields are added by the change that
     implements them; keep them sorted by name."""
+
+    fused_gdn_norm_quant: bool | None = None
+    """Compute every GDN layer's gated RMS norm and its out_proj's per-token
+    FP8 quantization in one Pallas kernel, and have out_proj's FP8 linear
+    contract its rows (``ops/gated_norm_quant_op.py``), instead of
+    ``RMSNormGated`` followed by the FP8 linear quantizing the normed rows.
+    Unset, it is on exactly on the validation entries' legs and off
+    elsewhere (``hooks.fused_gdn_norm_quant``); an engine with LoRA keeps it
+    off, since the adapter vLLM wraps around ``out_proj`` needs the
+    unquantized rows. ``true`` turns it on for any
+    Qwen3.5 engine: it is refused at engine start when the engine serves
+    LoRA, and loading raises when a GDN layer cannot take the kernel, naming
+    the layer and the reason (a model without GDN layers is left alone).
+    ``false`` turns it off."""
+
+    fused_qk_norm_rope: bool | None = None
+    """Run the gated q split, the per-head q/k RMS norms and the partial NeoX
+    rope of every attention layer (``Qwen3NextAttention``, the MTP draft's
+    included) as one Pallas kernel (``ops/fused_qk_norm_rope.py``) instead of
+    vLLM's eager split, norms and rope. Unset, it is on exactly on the
+    validation entries' legs and off elsewhere (``hooks.fused_qk_norm_rope``).
+    ``true`` turns it on for any Qwen3.5 engine; a layer the kernel cannot
+    compute keeps the eager path and says why. ``false`` turns it off."""
 
     quantize_target_lm_head: bool = dataclasses.field(
         default=False, metadata={MEASURED_ONLY: True}
@@ -77,15 +100,25 @@ def _field_types() -> dict[str, Any]:
     return {f.name: hints[f.name] for f in dataclasses.fields(Qwen35Settings)}
 
 
+def _is_choice(value: Any, literal: Any) -> bool:
+    """Whether ``value`` is one of the values of the ``Literal`` ``literal``."""
+    # `True == 1` and `1 == True`, so compare the type as well.
+    return any(type(value) is type(c) and value == c for c in get_args(literal))
+
+
+def _type_name(alt: Any) -> str:
+    if get_origin(alt) is Literal:
+        return f"one of {list(get_args(alt))}"
+    return getattr(alt, "__name__", repr(alt))
+
+
 def _check_value(key: str, value: Any, expected: Any) -> None:
     origin = get_origin(expected)
     if origin is Literal:
-        choices = get_args(expected)
-        # `True == 1` and `1 == True`, so compare the type as well.
-        if not any(type(value) is type(c) and value == c for c in choices):
+        if not _is_choice(value, expected):
             raise ValueError(
                 f"additional_config[{SECTION!r}][{key!r}] must be one of "
-                f"{list(choices)}, got {value!r}"
+                f"{list(get_args(expected))}, got {value!r}"
             )
         return
     if origin in (typing.Union, types.UnionType):
@@ -93,6 +126,9 @@ def _check_value(key: str, value: Any, expected: Any) -> None:
     else:
         alternatives = (expected,)
     for alt in alternatives:
+        # A `Literal[...] | None` field: the Literal is one of the alternatives.
+        if get_origin(alt) is Literal and _is_choice(value, alt):
+            return
         if alt is type(None) and value is None:
             return
         if alt is bool and type(value) is bool:
@@ -104,7 +140,7 @@ def _check_value(key: str, value: Any, expected: Any) -> None:
             return
         if alt is str and isinstance(value, str):
             return
-    names = " | ".join(getattr(a, "__name__", repr(a)) for a in alternatives)
+    names = " | ".join(_type_name(a) for a in alternatives)
     raise ValueError(
         f"additional_config[{SECTION!r}][{key!r}] must be {names}, got "
         f"{type(value).__name__} {value!r}"
@@ -138,10 +174,15 @@ def parse(raw: Any) -> Qwen35Settings:
 
 
 def is_qwen3_5(model_config: ModelConfig | None) -> bool:
-    """Whether the engine's target model is a Qwen3.5 architecture."""
+    """Whether the engine's target model is a Qwen3.5 architecture.
+
+    Reads the architecture vLLM resolved from the checkpoint's declared list,
+    the one its config hooks dispatch on, so this agrees with whether the
+    Qwen3.5 hook ran. A list that names a Qwen3.5 architecture after one
+    vLLM resolves first is not Qwen3.5 here."""
     if model_config is None:
         return False
-    return not ARCHITECTURES.isdisjoint(model_config.architectures or ())
+    return model_config.architecture in ARCHITECTURES
 
 
 def _section(vllm_config: VllmConfig) -> Any:
@@ -162,10 +203,10 @@ def _check_measured_only(vllm_config: VllmConfig, result: Qwen35Settings) -> Non
     ]
     if not names:
         return
-    # Lazy: kernels.measured imports hooks, which imports this module.
-    from vllm_torchtpu.models.qwen3_5.kernels import measured
+    # Lazy: hooks imports this module.
+    from vllm_torchtpu.models.qwen3_5 import hooks
 
-    if measured.is_measured_checkpoint(vllm_config.model_config):
+    if hooks._is_calibrated(vllm_config.model_config):
         return
     raise NotImplementedError(
         f"additional_config[{SECTION!r}] {names} run only with the Qwen3.5 "
@@ -188,13 +229,13 @@ def get(vllm_config: VllmConfig) -> Qwen35Settings:
         _check_measured_only(vllm_config, result)
         return result
     if raw is not None:
-        archs = (
-            list(vllm_config.model_config.architectures or ())
+        arch = (
+            vllm_config.model_config.architecture
             if vllm_config.model_config is not None
-            else []
+            else None
         )
         raise ValueError(
             f"additional_config[{SECTION!r}] is set, but the model "
-            f"architectures {archs} are not Qwen3.5 ({sorted(ARCHITECTURES)})"
+            f"architecture {arch!r} is not Qwen3.5 ({sorted(ARCHITECTURES)})"
         )
     return Qwen35Settings()

@@ -13,14 +13,17 @@
 # limitations under the License.
 """Register a torch custom op backed by a multi-device JAX/Pallas function.
 
-``torch_tpu``'s ``pallas.jax_op`` accepts ``mesh`` and
-``input_partition_specs`` and exports a real multi-device SPMD module, but
-``jax.export`` records ``shard_map`` results as *replicated*, so an output
-sized from ``lowered.out_avals`` is sized for the global array instead of this
-rank's shard -- for an EP MoE at 2048 tokens a rank, an output claiming 16384
-rows. ``JaxCallable`` therefore takes the outputs' ``output_partition_specs``
-and sizes each output from them, and the fake this module registers sizes its
-outputs from the export's real output shardings the same way.
+``torch.tpu.pallas.jax_op`` takes the same ``mesh``,
+``input_partition_specs`` and ``output_partition_specs``, and its
+``JaxCallable`` sizes each output from them in the same way, but it builds the
+function's ``jax.jit`` without ``out_shardings`` (in torch_tpu's
+``custom_jax_kernel``), so the program it exports leaves each result's
+sharding unannotated. This helper gives the jit the outputs' real shardings,
+so the exported program says that each result is sharded as
+``output_partition_specs`` says, and it takes the op's fake from the caller.
+It builds ``JaxCallable`` from private ``torch_tpu._internal`` helpers to do
+so; ``tests/distributed/test_sharded_jax_op.py`` names any of them that a
+torch_tpu update removes or changes.
 """
 
 import inspect
@@ -33,48 +36,6 @@ from jax.sharding import NamedSharding, PartitionSpec
 from torch_tpu._internal.pallas import pallas as pallas_impl
 
 
-def _sharded_output_placeholders(lowered, mesh):
-    """Torch placeholders sized for this rank's shard of each output.
-
-    ``jax.export`` keeps the real output shardings on ``_out_named_shardings``
-    even though it reports ``out_avals`` as replicated; where it does not, fall
-    back to the aval, which is what stock would have used anyway.
-    """
-    shardings = getattr(lowered, "_out_named_shardings", None)
-    if shardings is None or len(shardings) != len(lowered.out_avals):
-        shardings = (None,) * len(lowered.out_avals)
-    return [
-        _placeholder(aval, getattr(sharding, "spec", None), mesh)
-        for aval, sharding in zip(lowered.out_avals, shardings)
-    ]
-
-
-def _placeholder(aval, spec, mesh):
-    """One output tensor, shaped by ``spec`` rather than by the aval.
-
-    The aval carries a replicated spec that cannot be overridden in place --
-    ``ShapedArray.update(sharding=...)`` drops a concrete mesh's spec on the
-    floor -- so this reproduces what ``torch_placeholder`` would do, reading the
-    partitioning from ``spec``. Outputs ``jax.export`` did not label, and
-    non-array outputs, go through the installed path unchanged.
-    """
-    if spec is None or not isinstance(aval, jax.core.ShapedArray):
-        return pallas_impl.torch_placeholder(aval, mesh=mesh)
-    torch_dtype = pallas_impl.JAX_TO_TORCH_DTYPE_MAP.get(aval.dtype)
-    if torch_dtype is None:
-        raise NotImplementedError(f"Unsupported dtype for pallas kernels: {aval.dtype}")
-    shape = tuple(pallas_impl.get_local_shape(aval.shape, mesh, spec))
-    if torch_dtype == torch.float4_e2m1fn_x2 and shape:
-        if shape[-1] % 2:
-            raise ValueError(
-                "expected the last dimension of the JAX local shape to be even "
-                f"to pack into {torch_dtype}, got {shape[-1]} (local={shape}, "
-                f"global={aval.shape}, spec={spec})"
-            )
-        shape = shape[:-1] + (shape[-1] // 2,)
-    return torch.empty(shape, dtype=torch_dtype, device="tpu")
-
-
 def sharded_jax_op(
     name: str,
     fn: Callable[..., object],
@@ -83,7 +44,7 @@ def sharded_jax_op(
     input_partition_specs: Sequence[PartitionSpec],
     output_partition_specs: Any,
     donate_argnums: Sequence[int] | None = None,
-    fake: Callable[..., object] | None = None,
+    fake: Callable[..., object],
 ):
     """A torch custom op for ``fn`` run as an SPMD program over ``mesh``.
 
@@ -99,10 +60,11 @@ def sharded_jax_op(
     ``guard_int``s every symbolic input dimension of an op with that schema, so
     a caller under ``torch.compile`` loses its dynamic batch dimension.
 
-    ``fake`` replaces the default fake implementation, which exports ``fn`` at
-    the operands' concrete shapes and so specializes a dynamic dimension of the
-    caller's trace. An op whose output shape follows a dynamic input dimension
-    passes one written in terms of the torch operands' shapes.
+    ``fake`` is the op's fake implementation, written in terms of the torch
+    operands' shapes so that an output shape following a dynamic input
+    dimension stays dynamic in the caller's trace. It is required: a fake that
+    exported ``fn`` at the operands' concrete shapes would specialize that
+    dimension.
     """
     if "::" not in name or len(name.split("::")) != 2:
         raise ValueError(f"Op name {name} must be 'namespace::op', with one '::'.")
@@ -117,10 +79,9 @@ def sharded_jax_op(
         is_leaf=lambda s: isinstance(s, PartitionSpec),
     )
 
-    # `out_shardings` is what puts the real shardings on the export's
-    # `_out_named_shardings`, which is the only place they survive; the rest of
-    # the jit config mirrors `pallas.custom_jax_kernel`, `keep_unused` included
-    # so the jitted arity keeps matching the torch operands.
+    # `out_shardings` gives the program its outputs' real shardings; the rest
+    # of the jit config mirrors `pallas.custom_jax_kernel`, `keep_unused`
+    # included so the jitted arity keeps matching the torch operands.
     jit_fn = jax.jit(
         fn,
         static_argnums=static_argnums,
@@ -160,14 +121,5 @@ def sharded_jax_op(
     )
 
     op = torch.library.custom_op(name, wrapped_fn, mutates_args=())
-
-    def fake_fn(*args, **kwargs):
-        jax_args = pallas_impl.jax_placeholders(
-            args, mesh=mesh, partition_specs=input_partition_specs
-        )
-        with jax._src.config.export_ignore_forward_compatibility(True):
-            lowered = wrapped_fn.exported(*jax_args, **kwargs)
-        return lowered.out_tree.unflatten(_sharded_output_placeholders(lowered, mesh))
-
-    op.register_fake(fake if fake is not None else fake_fn)
+    op.register_fake(fake)
     return op

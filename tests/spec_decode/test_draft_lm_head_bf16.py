@@ -449,7 +449,7 @@ def test_quantize_target_lm_head_follows_the_qwen3_5_setting(monkeypatch):
     from vllm_torchtpu.models.qwen3_5 import hooks
     from vllm_torchtpu.models.vllm import qwen3_next_patch
 
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(hooks, "_calibrated_chip_known", lambda: True)
 
     qwen35 = ["Qwen3_5MoeForConditionalGeneration"]
     cases = [

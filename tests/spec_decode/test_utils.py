@@ -203,6 +203,20 @@ def test_fit_rows_returns_slices_or_pads_the_leading_dim():
     assert torch.equal(out[:4], t) and out[4:].eq(-1).all()
 
 
+def test_disable_ep_weight_filter_for_replicated_draft_copies_parallel_config():
+    import copy
+
+    target_pc = SimpleNamespace(tensor_parallel_size=8, enable_ep_weight_filter=True)
+    target_cfg = SimpleNamespace(parallel_config=target_pc)
+    draft_cfg = copy.copy(target_cfg)
+
+    utils.disable_ep_weight_filter_for_replicated_draft(draft_cfg)
+
+    assert draft_cfg.parallel_config is not target_pc
+    assert draft_cfg.parallel_config.enable_ep_weight_filter is False
+    assert target_cfg.parallel_config.enable_ep_weight_filter is True
+
+
 @pytest.fixture
 def qwen3_5_draft_path_rule(monkeypatch):
     """The registry holding exactly Qwen3.5's rule, as register_models leaves it,
@@ -211,7 +225,7 @@ def qwen3_5_draft_path_rule(monkeypatch):
 
     monkeypatch.setattr(draft_path_rules, "_RULES", [hooks.mtp_draft_path])
     monkeypatch.setattr(hooks, "_has_calibrated_shape", lambda _model_config: True)
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(hooks, "_calibrated_chip_known", lambda: True)
 
 
 _DRAFT_PATH_KEYS = (
@@ -292,7 +306,9 @@ def test_qwen3_5_mtp_rule_holds_only_where_validated(
     from vllm_torchtpu.models.qwen3_5 import hooks
 
     monkeypatch.setattr(draft_path_rules, "_RULES", [hooks.mtp_draft_path])
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
+    monkeypatch.setattr(
+        hooks, "_calibrated_chip_known", lambda: None if chip is None else chip == "7x"
+    )
     warned = []
     monkeypatch.setattr(hooks.logger, "warning_once", lambda *a, **k: warned.append(a))
     config = _qwen35_mtp_config()
