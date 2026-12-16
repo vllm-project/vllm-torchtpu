@@ -464,6 +464,11 @@ def test_vmem_bound_matches_build_limits():
         assert plan_weight_ring(m, 4096, 1024, 128, 64, 8, F8)[0] is None
     assert plan_weight_ring(16, 6144, 2048, 128, 16, 16, F8) == (256, 6)
     assert vmem_bytes(256, 6144, 2048, 128, 16, 16, F8) <= have
+    # Whole-expert ring depth by bytes held (_RING_AHEAD_BYTES): 3 MiB experts
+    # (Qwen3.5-35B-A3B at EP4) take 4 slots, 1.5 MiB TP slices 6, 12 MiB 3.
+    assert plan_weight_ring(16, 2048, 512, 128, 64, 4, F8) == (None, 4)
+    assert plan_weight_ring(16, 4096, 128, 128, 512, 8, F8) == (None, 6)
+    assert plan_weight_ring(16, 4096, 1024, 128, 64, 8, F8) == (None, 3)
     # TP=1 Qwen3.5-35B-A3B shape fits default cap and omits collective scratch
     # (acc_bf16 [m, h] + recv [n, m, h/n] + red [m, h/n] in bf16).
     vmem_1 = vmem_bytes(256, 2048, 512, 512, 256, 1, F8)
