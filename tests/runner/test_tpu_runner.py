@@ -2586,6 +2586,8 @@ class TestInitializeAttentionKernelsThreshold:
         runner = MagicMock(spec=TPUModelRunner)
         runner._attention_kernels_initialized = False
         runner.model = None
+        # A text-only model: no layer reads mm_prefix ranges.
+        runner.supports_mm_inputs = False
         runner.mesh = MagicMock()
         runner.vllm_config = MagicMock()
         runner.parallel_config = SimpleNamespace(
@@ -3345,6 +3347,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         mamba_slot_read_offsets=None,
         _mamba_ckpt_window=1,
         _prefill_ckpt_units=None,
+        _mm_prefix_ranges_cpu=None,
         _unified_kv_layout=False,
         empty_slot_mappings={},
         position_ids=torch.zeros(64, dtype=torch.int32),

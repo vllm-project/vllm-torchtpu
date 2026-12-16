@@ -148,8 +148,7 @@ def test_empty_ranges_are_uploaded_once_per_bucket():
     assert first.shape == (8, _MAX_RANGES, 2) and first.dtype == torch.int32
     assert (first == -1).all()
     assert TPUModelRunner._empty_mm_prefix_ranges(runner, 8) is first
-    runner._mm_prefix_ranges_cpu = None
-    assert TPUModelRunner._empty_mm_prefix_ranges(runner, 16) is None
+    assert TPUModelRunner._empty_mm_prefix_ranges(runner, 16).shape[0] == 16
 
 
 def _impl(cls, *, head_size=128, use_causal_mask=True, kernel_entry=None):

@@ -209,6 +209,8 @@ def _make_runner(
     # No GDN internal prefill checkpoints in these layout tests.
     runner._prefill_ckpt_units = None
     runner._prefill_ckpt_zero_offsets = {}
+    # No mm_prefix (bidirectional image attention) layers in these tests.
+    runner._mm_prefix_ranges_cpu = None
     # Default to layer-major KV cache (None bundle) for PCP integration layout tests.
     runner._kv_cache_bundle = None
     # Bind the real seed-copy collector; an empty copy plan makes it a no-op

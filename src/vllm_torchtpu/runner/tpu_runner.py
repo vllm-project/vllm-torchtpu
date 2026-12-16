@@ -2333,11 +2333,10 @@ class TPUModelRunner(GPUModelRunner):
             for slot, (span_start, span_end) in enumerate(spans):
                 ranges[row, slot] = (span_start, min(span_end, end - 1))
 
-    def _empty_mm_prefix_ranges(self, num_reqs: int) -> torch.Tensor | None:
+    def _empty_mm_prefix_ranges(self, num_reqs: int) -> torch.Tensor:
         """Returns cached span-free mm_prefix ranges for a dummy batch bucket of
-        size num_reqs, or None when no layer reads them."""
-        if self._mm_prefix_ranges_cpu is None:
-            return None
+        size num_reqs."""
+        assert self._mm_prefix_ranges_cpu is not None
         ranges = self._mm_prefix_empty_ranges.get(num_reqs)
         if ranges is None:
             max_ranges = self._mm_prefix_ranges_cpu.shape[1]
@@ -7640,7 +7639,11 @@ class TPUModelRunner(GPUModelRunner):
                 mamba_ckpt_window=self._mamba_ckpt_window,
                 mamba_request_distribution=dummy_mamba_request_distribution,
                 mamba_prefill_ckpt_offsets=dummy_prefill_ckpt_offsets,
-                mm_prefix_ranges=self._empty_mm_prefix_ranges(num_reqs),
+                mm_prefix_ranges=(
+                    self._empty_mm_prefix_ranges(num_reqs)
+                    if self._mm_prefix_ranges_cpu is not None
+                    else None
+                ),
                 sequence_layout_descriptor=dummy_layout_descriptor,
             )
             slot_mappings = self.empty_slot_mappings
