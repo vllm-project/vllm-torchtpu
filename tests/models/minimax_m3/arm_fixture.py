@@ -493,7 +493,8 @@ def build_vllm_config(model_dir: str, draft_dir: str, a: dict):
 
 
 # ------------------------------------------------------------------------------------------------ main
-def run(text: str, extra=(), layers: int = 12, trace: bool = False, aot: bool = True, blocks: int = 64) -> int:
+def run(text: str, extra=(), layers: int = 12, trace: bool = False, aot: bool = True, blocks: int = 512,
+        tpu_aot: bool = False, aot_buckets=None) -> int:
     env = served_env(text, extra)
     a = vllm_args(text, env)
     os.environ.update({k: v for k, v in env.items()})
@@ -504,6 +505,12 @@ def run(text: str, extra=(), layers: int = 12, trace: bool = False, aot: bool = 
     if f"device_count={a['tp']}" not in os.environ["XLA_FLAGS"]:
         os.environ["XLA_FLAGS"] += f" --xla_force_host_platform_device_count={a['tp']}"
     print(f"[arm_fixture] {len(env)} env items; vLLM args {a}; {layers} layers", flush=True)
+    if tpu_aot:
+        # the served LIBTPU_INIT_ARGS (recipe default + the dry file's LIBTPU_EXTRA_ARGS), before libtpu loads
+        os.environ["LIBTPU_INIT_ARGS"] = served_libtpu_args(text, env, a)
+        os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
+        print(f"[arm_fixture] aot: LIBTPU_INIT_ARGS={os.environ['LIBTPU_INIT_ARGS']}", flush=True)
+        install_op_recorders()
 
     fake_tpu_device_type()
     fake_jax_op_cpu_calls()
@@ -527,8 +534,26 @@ def run(text: str, extra=(), layers: int = 12, trace: bool = False, aot: bool = 
         return 1
     print(f"[arm_fixture] jax_op CPU calls (shape-only): {JAX_OP_CALLS}")
     print(f"[arm_fixture] ARM OK: {n} MKB layers, {time.perf_counter() - t0:.1f} s; stubs: " + "; ".join(STUBS))
-    if not trace:
+    if not trace and not tpu_aot:
         return 0
+    rc = 0
+    if trace:
+        rc = _run_trace(model, vllm_config, a, aot, blocks)
+    if tpu_aot:
+        t2 = time.perf_counter()
+        try:
+            bad = aot_stage(model, vllm_config, a, blocks, aot_buckets)
+        except Exception:
+            print(f"[arm_fixture] AOT FAILED (stage error) after {time.perf_counter() - t2:.1f} s", flush=True)
+            traceback.print_exc()
+            return 1
+        print(f"[arm_fixture] AOT {'FAILED' if bad else 'OK'}: {len(AOT_RESULTS)} (op, T) compiles, {bad} failed, "
+              f"{time.perf_counter() - t2:.1f} s", flush=True)
+        rc = rc or (1 if bad else 0)
+    return rc
+
+
+def _run_trace(model, vllm_config, a, aot, blocks) -> int:
     t1 = time.perf_counter()
     try:
         done = trace_stage(model, vllm_config, a, aot=aot, blocks=blocks)
@@ -587,9 +612,9 @@ def bind_kv_stacks(vllm_config, blocks: int) -> dict:
             kind, row, share = mod.kv_stack
             entries[name] = (kind, row, share, tuple(shape), spec.dtype, (i, 0))
         else:
-            caches[name] = torch.zeros(shape, dtype=spec.dtype)
+            caches[name] = torch.zeros(shape, dtype=spec.dtype, device="meta")
     if entries:
-        caches.update(allocate_layer_kv_stacks(entries, "cpu"))
+        caches.update(allocate_layer_kv_stacks(entries, "meta"))  # no storage: served page counts are free
     tpu_bind_kv_cache(caches, ctx, [])
     return caches
 
@@ -615,7 +640,7 @@ class FakeTpu:
 
         from torch._subclasses.fake_tensor import FakeTensor
 
-        if isinstance(t, FakeTensor) or t.device.type == "meta":
+        if isinstance(t, FakeTensor):
             return t
         got = self.memo.get(id(t))
         if got is not None:
@@ -636,6 +661,10 @@ class FakeTpu:
 
         if isinstance(x, torch.Tensor):
             return self.tensor(x)
+        if isinstance(x, torch.nn.Module):
+            # a module restarts the depth budget (`seen` stops cycles): modules reached through links (Kernel A qkvn:
+            # layer -> next layer -> ...) sit deeper than any container nesting
+            depth = 0
         if depth > 8 or isinstance(x, (str, bytes, int, float, bool, type(None), type)) or callable(x) and \
                 not isinstance(x, torch.nn.Module):
             return x
@@ -708,20 +737,34 @@ def _holds_tensor(x, depth: int = 0) -> bool:
     return False
 
 
+def served_blocks_per_req(vllm_config) -> int:
+    """Block-table width per request: the MiniMax-M3 cache spec's max_num_blocks_per_req at max_model_len (vLLM's
+    worker block table; the MLA spec is DCP-sharded: cdiv(max_model_len, block_size * dcp))."""
+    from vllm.utils.math_utils import cdiv
+
+    from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3Cache
+
+    ctx = vllm_config.compilation_config.static_forward_context
+    mod = next((m for m in ctx.values() if isinstance(m, MiniMaxM3Cache)), None)
+    if mod is None:
+        return cdiv(vllm_config.model_config.max_model_len, vllm_config.cache_config.block_size)
+    return int(mod.get_kv_cache_spec(vllm_config).max_num_blocks_per_req(
+        vllm_config, vllm_config.model_config.max_model_len))
+
+
 def decode_metadata(vllm_config, a: dict, num_tokens: int, fake=None) -> tuple:
     """tpu_runner._dummy_run's warmup batch (pre-KV-init AttentionMetadata form): input ids / positions of
     `num_tokens` zeros, one token per request for min(T, num_reqs) requests, pure-decode request_distribution,
     seq_lens 1, a zero block table of num_reqs x blocks-per-request; num_reqs as the runner's
     num_reqs_max_model_len (SMEM page budget, max_num_reqs, max_num_tokens)."""
     import torch
-    from vllm.utils.math_utils import cdiv
 
     from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend, page_table_entry_bytes
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
     from vllm_torchtpu.runner.utils import MIN_NUM_SEQS
 
     pads = token_paddings(vllm_config)
-    blocks_per_req = cdiv(vllm_config.model_config.max_model_len, vllm_config.cache_config.block_size)
+    blocks_per_req = served_blocks_per_req(vllm_config)
     num_reqs = min(PallasAttentionBackend.get_max_num_seqs_for_pages(blocks_per_req,
                                                                      page_table_entry_bytes(vllm_config)),
                    max(a["max_num_seqs"], MIN_NUM_SEQS), pads[-1])
@@ -774,7 +817,34 @@ def trace_buckets(pads) -> list:
     return below + inside + above
 
 
-def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 64) -> list:
+_SETUP: dict = {}
+
+
+def _trace_setup(model, vllm_config, blocks: int):
+    """Once per process (trace and aot share it): prebuilds, KV stacks, fake "tpu" tensors."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    if _SETUP:
+        return _SETUP["fake"], _SETUP["caches"], _SETUP["pads"]
+    tpu_load_prebuilds(vllm_config)
+    caches = bind_kv_stacks(vllm_config, blocks)
+    pads = token_paddings(vllm_config)
+    if tuple(mb.PADDINGS["p"]) != tuple(pads):
+        raise RuntimeError(f"mkb_backbone.PADDINGS {mb.PADDINGS['p']} != the runner paddings {pads} "
+                           "(arm_route_large records them)")
+    fake = FakeTpu()
+    fake.walk(model)
+    fake.walk(vllm_config.compilation_config.static_forward_context)
+    fake.globals_()
+    STUBS.append(f"--trace/--aot: {fake.count} tensors (model, plan, KV caches, vllm_torchtpu module-level holders) "
+                 "replaced by fake 'tpu' tensors; traced collectives = vLLM's custom ops (fakes)")
+    caches = {k: fake.tensor(v) for k, v in caches.items()}
+    _SETUP.update(fake=fake, caches=caches, pads=pads)
+    return fake, caches, pads
+
+
+def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 512, buckets=None, capture=None,
+                raise_on_fail: bool = True) -> list:
     """For each bucket: torch.compile(fullgraph=True, dynamic=False) of MiniMaxM3Model.forward with input_ids /
     positions dim 0 marked dynamic (vLLM _mark_dynamic_inputs; backed_size_oblivious when compile_sizes has 1,
     as TpuPlatform switches it), under the step's forward context. The backend runs AOTAutograd over the graph
@@ -790,23 +860,11 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 64)
     from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3Model
 
     inner = model.model
-    tpu_load_prebuilds(vllm_config)
-    caches = bind_kv_stacks(vllm_config, blocks)
-    pads = token_paddings(vllm_config)
-    if tuple(mb.PADDINGS["p"]) != tuple(pads):
-        raise RuntimeError(f"mkb_backbone.PADDINGS {mb.PADDINGS['p']} != the runner paddings {pads} "
-                           "(arm_route_large records them)")
-    buckets = trace_buckets(pads)
-    fake = FakeTpu()
-    fake.walk(model)
-    fake.walk(vllm_config.compilation_config.static_forward_context)
-    fake.globals_()
-    STUBS.append(f"--trace: {fake.count} tensors (model, plan, KV caches, vllm_torchtpu module-level holders) "
-                 "replaced by fake 'tpu' tensors; traced collectives = vLLM's custom ops (fakes)")
-    caches = {k: fake.tensor(v) for k, v in caches.items()}
-    shapes = {k: list(v.shape) for k, v in caches.items() if k.endswith(".0.self_attn.attn") or ".0." in k}
+    fake, caches, pads = _trace_setup(model, vllm_config, blocks)
+    buckets = trace_buckets(pads) if buckets is None else list(buckets)
+    shapes = {k.split("attn")[-1] or "kv": list(v.shape) for k, v in caches.items() if ".layers.0." in k}
     print(f"[arm_fixture] trace: paddings {pads}; buckets {buckets}; KV {len(caches)} caches bound, layer 0 "
-          f"{shapes}", flush=True)
+          f"{shapes}; block table {served_blocks_per_req(vllm_config)} pages / request", flush=True)
     sizes = vllm_config.compilation_config.compile_sizes or []
     fx_patch = (torch.fx.experimental._config.patch(backed_size_oblivious=True) if 1 in sizes
                 else contextlib.nullcontext())
@@ -814,6 +872,8 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 64)
 
     def backend(gm, example_inputs):
         graphs["gm"] = gm
+        if capture is not None:
+            capture_pallas_calls(gm, graphs["t"], capture)
         if aot:
             from torch._dynamo.backends.debugging import aot_eager
 
@@ -835,6 +895,7 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 64)
         torch._dynamo.mark_dynamic(positions, 0)
         ws = mb.ws_step(mb.plan_of(inner), t) if mb.plan_of(inner) is not None else False
         compiled = torch.compile(fwd, fullgraph=True, dynamic=False, backend=backend)
+        graphs["t"] = t
         t0 = time.perf_counter()
         try:
             with set_current_vllm_config(vllm_config), set_forward_context(per_layer, vllm_config, num_tokens=0), \
@@ -858,10 +919,212 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 64)
         print(f"[arm_fixture] trace T{t} OK ({num_reqs} reqs, ws step {ws}): {n_ops} graph ops, MKB ops "
               f"{mkb_ops}, {time.perf_counter() - t0:.1f} s", flush=True)
         TRACED.append(t)
-    if FAILED:
+    if FAILED and raise_on_fail:
         raise RuntimeError(f"trace failed at buckets {[f[0] for f in FAILED]}: " +
                            "; ".join(f"T{t}: {m} at {w}" for t, m, w in FAILED))
     return buckets
+
+
+# --------------------------------------------------------------------------------------------- --aot stage
+SHARD_MAPS: dict = {}   # id(sharded fn) -> (body, mesh, in_specs, out_specs)
+JAX_OP_FNS: dict = {}   # jax_op name -> the fn handed to pallas.jax_op
+AOT_RESULTS: list = []
+
+
+def served_libtpu_args(text: str, env: dict, a: dict) -> str:
+    """The server's LIBTPU_INIT_ARGS: the recipe's DEFAULT_LIBTPU_INIT_ARGS (c48c64.jsonnet libtpuScript, from the
+    served env) + ' ' + the dry file's LIBTPU_EXTRA_ARGS verbatim (or the dry file's LIBTPU_INIT_ARGS override)."""
+    import re
+
+    m = re.search(r"'LIBTPU_INIT_ARGS=([^']*)'", text) or re.search(r"\bLIBTPU_INIT_ARGS=(\S+)", text)
+    if m:
+        return m.group(1)
+    sp = (env.get("TPU_MOE_SEQUENCE_PARALLEL", "0") or "0") == "1"
+    out = (" --xla_tpu_use_minor_sharding_for_major_trivial_input=true "
+           f"--xla_tpu_enable_sparse_core_collective_offload_reduce_scatter={'true' if sp else 'false'} "
+           "--xla_tpu_ars_combiner_threshold_in_bytes=0 --xla_tpu_enable_async_collective_merger=false")
+    har = int(env.get("TPU_TP_HIERARCHICAL_ALL_REDUCE_MIN_TOKENS", "0") or 0)
+    if a["tp"] > 1 and har > 0:
+        out += (" --xla_tpu_enable_sparse_core_hierarchical_all_reduce=true "
+                f"--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes={har * TEXT_CONFIG['hidden_size'] * 2}")
+    if env.get("TPU_MOE_FUSED_EP_ASYNC_ROW_GATHER", "0") == "1" or env.get("TPU_ATTN_MOE_OVERLAP", "0") == "1":
+        out += (" --xla_enable_async_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true "
+                "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=262144")
+    m = re.search(r"'LIBTPU_EXTRA_ARGS=([^']*)'", text) or re.search(r"\bLIBTPU_EXTRA_ARGS=(\S+)", text)
+    if m and m.group(1):
+        out += " " + m.group(1)
+    return out
+
+
+def install_op_recorders() -> None:
+    """Record (not change) every jax.shard_map and pallas.jax_op the arm builds, so --aot can rebuild an op's
+    shard_map body over the TPU topology mesh."""
+    import jax
+    from torch_tpu._internal.pallas import pallas
+
+    orig_sm = jax.shard_map
+
+    def shard_map(f=None, /, **kw):
+        if f is None:
+            return lambda g: shard_map(g, **kw)
+        out = orig_sm(f, **kw)
+        SHARD_MAPS[id(out)] = (f, kw.get("mesh"), kw.get("in_specs"), kw.get("out_specs"), out)
+        return out
+
+    jax.shard_map = shard_map
+    orig_op = pallas.jax_op
+
+    def jax_op(name, fn=None, /, **kw):
+        if fn is None:
+            return lambda g: jax_op(name, g, **kw)
+        JAX_OP_FNS[name] = fn
+        return orig_op(name, fn, **kw)
+
+    pallas.jax_op = jax_op
+    import torch_tpu._internal.pallas as pal_pkg
+
+    if getattr(pal_pkg, "jax_op", None) is orig_op:
+        pal_pkg.jax_op = jax_op
+
+
+def _shard_record(fn, depth: int = 0):
+    """The shard_map record behind a jax_op fn (directly, via mkb_backbone._annotated's `body`, or a closure)."""
+    if fn is None or depth > 3:
+        return None
+    rec = SHARD_MAPS.get(id(fn))
+    if rec is not None:
+        return rec
+    g = getattr(fn, "__globals__", {})
+    if "body" in g and g["body"] is not fn:
+        rec = _shard_record(g["body"], depth + 1)
+        if rec is not None:
+            return rec
+    for cell in getattr(fn, "__closure__", None) or ():
+        try:
+            rec = _shard_record(cell.cell_contents, depth + 1)
+        except ValueError:
+            continue
+        if rec is not None:
+            return rec
+    return _shard_record(getattr(fn, "__wrapped__", None), depth + 1)
+
+
+def capture_pallas_calls(gm, t: int, capture: dict) -> None:
+    """(op name, T) -> the per-rank operands (shape, dtype) of every pallas custom-op call in the traced graph,
+    T-dependent dims at the trace's bucket (the symbol's hint)."""
+    import torch
+
+    def spec(v):
+        if isinstance(v, torch.fx.Node):
+            v = v.meta.get("example_value", v.meta.get("val"))
+        if isinstance(v, torch.Tensor):
+            shape = tuple(int(d.node.hint) if isinstance(d, torch.SymInt) else int(d) for d in v.shape)
+            return ("T", shape, v.dtype)
+        if isinstance(v, (list, tuple)):
+            return ("L", tuple(spec(x) for x in v))
+        if isinstance(v, torch.SymInt):
+            return ("C", int(v.node.hint))
+        return ("C", v)
+
+    for nd in gm.graph.nodes:
+        if nd.op != "call_function" or not isinstance(nd.target, torch._ops.OpOverload):
+            continue
+        name = nd.target._schema.name
+        if not name.startswith("pallas::"):
+            continue
+        capture.setdefault((name, t), tuple(spec(x) for x in nd.args))
+
+
+def _jax_dtype_shape(shape, dt):
+    import jax.numpy as jnp
+    import torch
+
+    if dt == getattr(torch, "float4_e2m1fn_x2", None):
+        return (*shape[:-1], shape[-1] * 2), jnp.float4_e2m1fn
+    return shape, jnp.dtype(str(dt).replace("torch.", ""))
+
+
+def _tpu_topology(n: int):
+    import numpy as np
+    from jax.experimental import topologies
+
+    topo = topologies.get_topology_desc(os.environ.get("ARM_FIXTURE_TOPOLOGY", "tpu7x:2x2x1"), "tpu")
+    return np.array(topo.devices[:n])
+
+
+def aot_select(name: str) -> bool:
+    """The decode-serving MKB / Kernel A ops: the MKB prologue / layer / WS / C32_EP ops and mega_moe."""
+    return "minimax_m3_mkb" in name or "minimax_m3_mega_moe" in name
+
+
+def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
+    """Deviceless TPU compile (tpu7x:2x2x1) of every MKB / Kernel A op the served decode forward calls, at each
+    decode bucket <= 128 and each WS bucket, with the operands the traced forward passes (shapes / dtypes from the
+    Dynamo graph's fake tensors), under the served LIBTPU_INIT_ARGS (set before libtpu loaded) and the served env.
+    Each op is its recorded shard_map body rebuilt over the TPU devices with the op's own partition specs."""
+    import jax
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding
+
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    try:
+        pltpu.get_tpu_info()
+    except Exception:  # no TPU runtime here: the served chip's info (VMEM / SMEM capacities) for trace-time reads
+        pltpu.get_tpu_info = lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+        STUBS.append("--aot: pltpu.get_tpu_info = tpu7x chip info (no TPU runtime on the VM)")
+    pads = token_paddings(vllm_config)
+    ws = list(mb.ws_buckets()) if mb.mode() == "ws" else []
+    if buckets is None:
+        buckets = sorted({p for p in pads if p <= 128} | set(ws))
+    capture: dict = {}
+    trace_stage(model, vllm_config, a, aot=False, blocks=blocks, buckets=buckets, capture=capture,
+                raise_on_fail=False)
+    devices = _tpu_topology(a["tp"])
+    todo = sorted(((n, t), args) for (n, t), args in capture.items() if aot_select(n))
+    print(f"[arm_fixture] aot: buckets {buckets}; {len(todo)} (op, T) calls of {len({n for (n, _), _ in todo})} "
+          f"MKB / Kernel A ops; KV pages {blocks}, block table {served_blocks_per_req(vllm_config)} / request; "
+          f"topology {os.environ.get('ARM_FIXTURE_TOPOLOGY', 'tpu7x:2x2x1')}", flush=True)
+    bad = 0
+    for (name, t), args in todo:
+        short = name.split("::")[-1]
+        t0 = time.perf_counter()
+        rec = _shard_record(JAX_OP_FNS.get(name))
+        if rec is None:
+            AOT_RESULTS.append((short, t, "FAIL", "no recorded shard_map body for this op (fixture gap)"))
+            bad += 1
+            print(f"[arm_fixture] aot {short} T{t} FAIL no recorded shard_map body (fixture gap)", flush=True)
+            continue
+        body, cpu_mesh, in_specs, out_specs, _ = rec
+        try:
+            if any(k != "T" for k, *_ in args):
+                raise NotImplementedError(f"non-tensor / list operands {[k for k, *_ in args]}")
+            mesh = Mesh(devices.reshape(cpu_mesh.devices.shape), cpu_mesh.axis_names)
+            sds = []
+            for (_, shape, dt), sp in zip(args, in_specs):
+                shape, jdt = _jax_dtype_shape(shape, dt)
+                g = list(shape)
+                for i, ax in enumerate(tuple(sp)):
+                    for name_ in (ax if isinstance(ax, tuple) else (ax,)):
+                        if name_ is not None:
+                            g[i] *= mesh.shape[name_]
+                sds.append(jax.ShapeDtypeStruct(tuple(g), jdt, sharding=NamedSharding(mesh, sp)))
+            f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=tuple(in_specs), out_specs=out_specs,
+                                      check_vma=False))
+            comp = f.lower(*sds).compile()
+            mem = comp.memory_analysis()
+            info = f"temp {mem.temp_size_in_bytes / 2**20:.1f} MiB" if mem is not None else "no memory analysis"
+            AOT_RESULTS.append((short, t, "COMPILE_OK", info))
+            print(f"[arm_fixture] aot {short} T{t} COMPILE_OK {info} ({time.perf_counter() - t0:.0f} s)", flush=True)
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            line = next((ln.strip() for ln in msg.splitlines() if "vmem" in ln.lower() or "memory" in ln.lower()),
+                        msg.splitlines()[0] if msg else type(e).__name__)
+            AOT_RESULTS.append((short, t, "FAIL", f"{type(e).__name__}: {line[:300]}"))
+            bad += 1
+            print(f"[arm_fixture] aot {short} T{t} FAIL {type(e).__name__}: {line[:400]} "
+                  f"({time.perf_counter() - t0:.0f} s)", flush=True)
+    return bad
 
 
 def load_model(vllm_config):
@@ -924,10 +1187,15 @@ def main(argv=None) -> int:
     p.add_argument("--layers", type=int, default=12)
     p.add_argument("--trace", action="store_true", help="after arm: Dynamo-trace the decode forward per bucket")
     p.add_argument("--trace-backend", choices=("aot_eager", "eager"), default="aot_eager")
-    p.add_argument("--blocks", type=int, default=64, help="KV pages per stack for --trace")
+    p.add_argument("--blocks", type=int, default=512,
+                   help="KV pages per stack for --trace / --aot (meta / fake tensors: no memory)")
+    p.add_argument("--aot", action="store_true",
+                   help="after arm: deviceless TPU compile of the MKB / Kernel A ops at the served buckets")
+    p.add_argument("--aot-buckets", default="", help="comma list overriding the --aot buckets")
     args = p.parse_intermixed_args(argv)
+    ab = [int(x) for x in args.aot_buckets.split(",") if x.strip()] or None
     return run(open(args.env_file).read(), args.extra, args.layers, trace=args.trace,
-               aot=args.trace_backend == "aot_eager", blocks=args.blocks)
+               aot=args.trace_backend == "aot_eager", blocks=args.blocks, tpu_aot=args.aot, aot_buckets=ab)
 
 
 if __name__ == "__main__":
