@@ -16,12 +16,18 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import Any
 
 from torch_tpu._internal.stream.streams import TpuEvent
+
+from vllm_torchtpu import envs
+
+_NULL_CONTEXT: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
 
 
 @dataclass
@@ -37,17 +43,67 @@ class RunnerStageTiming:
 
     MAX_IN_FLIGHT_DEVICE_TIMINGS = 1024
 
-    def __init__(self, rank: int):
+    def __init__(
+        self,
+        rank: int,
+        *,
+        emit_perfetto: bool | None = None,
+        perfetto_sink: Callable[[str], Any] | None = None,
+    ):
         self._rank = str(rank)
         self._cpu_samples: list[tuple[str, str, float]] = []
         # Includes active stages; saturation keeps CPU samples only.
         self._pending: deque[_PendingTiming] = deque()
+        self._emit_perfetto = (
+            bool(envs.TPU_HOST_STAGE_PERFETTO)
+            if emit_perfetto is None
+            else emit_perfetto
+        )
+        self._perfetto_sink: Callable[[str], Any] = (
+            sys.stderr.write if perfetto_sink is None else perfetto_sink
+        )
+
+    def _emit_perfetto_span(self, stage: str, ts_us: int, dur_us: int) -> None:
+        self._perfetto_sink(
+            f"host-stage: name={stage} ts={ts_us} dur={dur_us} rank={self._rank}\n"
+        )
+
+    @contextlib.contextmanager
+    def _perfetto_stage_cm(self, stage: str) -> Iterator[None]:
+        ts_us = time.time_ns() // 1000
+        t0_ns = time.perf_counter_ns()
+        try:
+            yield
+        finally:
+            dur_us = max(0, (time.perf_counter_ns() - t0_ns) // 1000)
+            self._emit_perfetto_span(stage, ts_us, dur_us)
+
+    def perfetto_stage(
+        self, stage: str
+    ) -> contextlib.AbstractContextManager[None]:
+        """Record a Perfetto-only host span without TpuEvents or CPU samples."""
+        if not self._emit_perfetto:
+            return _NULL_CONTEXT
+        return self._perfetto_stage_cm(stage)
 
     @contextlib.contextmanager
     def host_stage(self, stage: str) -> Iterator[None]:
-        cpu_start = time.perf_counter()
-        yield
-        self._cpu_samples.append((self._rank, stage, time.perf_counter() - cpu_start))
+        if not self._emit_perfetto:
+            cpu_start = time.perf_counter()
+            yield
+            self._cpu_samples.append(
+                (self._rank, stage, time.perf_counter() - cpu_start)
+            )
+            return
+
+        ts_us = time.time_ns() // 1000
+        t0_ns = time.perf_counter_ns()
+        try:
+            yield
+        finally:
+            dur_ns = max(0, time.perf_counter_ns() - t0_ns)
+            self._cpu_samples.append((self._rank, stage, dur_ns / 1e9))
+            self._emit_perfetto_span(stage, ts_us, dur_ns // 1000)
 
     @contextlib.contextmanager
     def stage(self, stage: str) -> Iterator[None]:
@@ -61,16 +117,29 @@ class RunnerStageTiming:
         start.record()
         pending = _PendingTiming(stage, start, end)
         self._pending.append(pending)
-        cpu_start = time.perf_counter()
-        # Close the timing even when the stage body raises. An active outer
-        # context can remain at the queue head while a nested context drains.
+        if not self._emit_perfetto:
+            cpu_start = time.perf_counter()
+            # Close the timing even when the stage body raises. An active outer
+            # context can remain at the queue head while a nested context drains.
+            try:
+                yield
+            finally:
+                cpu_elapsed = time.perf_counter() - cpu_start
+                end.record()
+                pending.end_recorded = True
+                self._cpu_samples.append((self._rank, stage, cpu_elapsed))
+            return
+
+        ts_us = time.time_ns() // 1000
+        t0_ns = time.perf_counter_ns()
         try:
             yield
         finally:
-            cpu_elapsed = time.perf_counter() - cpu_start
+            dur_ns = max(0, time.perf_counter_ns() - t0_ns)
             end.record()
             pending.end_recorded = True
-            self._cpu_samples.append((self._rank, stage, cpu_elapsed))
+            self._cpu_samples.append((self._rank, stage, dur_ns / 1e9))
+            self._emit_perfetto_span(stage, ts_us, dur_ns // 1000)
 
     def take_samples(
         self,

@@ -4736,7 +4736,8 @@ class TPUModelRunner(GPUModelRunner):
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
         # Update cached state
-        self._update_states(scheduler_output)
+        with self._stage_timing.perfetto_stage("update_states"):
+            self._update_states(scheduler_output)
         if self._routed_experts is not None:
             # Before the zero-token return below: a step that schedules no
             # tokens can still be the only one that reports some requests as
@@ -4758,7 +4759,8 @@ class TPUModelRunner(GPUModelRunner):
                 # num_computed_tokens and num_output_tokens; results still
                 # pending then would subtract them again. No forward overlaps
                 # the wait here.
-                self._modify_prev_results()
+                with self._stage_timing.perfetto_stage("wait_prev_async"):
+                    self._modify_prev_results()
                 self._pre_async_results = None
             if not has_kv_transfer_group():
                 return EMPTY_MODEL_RUNNER_OUTPUT
@@ -4803,16 +4805,17 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 // self.pcp_manager.sharding_plan.pcp_size
             )
-        self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
-            dp_local_num_tokens,
-            local_num_chunks,
-            local_num_reqs=local_max_chunk_reqs,
-            has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
-            local_any_decode=self._any_decode(scheduler_output),
-            local_prompt_logprob_rows=self._dp_local_prompt_logprob_rows(
-                scheduler_output
-            ),
-        )
+        with self._stage_timing.perfetto_stage("dp_coord"):
+            self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
+                dp_local_num_tokens,
+                local_num_chunks,
+                local_num_reqs=local_max_chunk_reqs,
+                has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
+                local_any_decode=self._any_decode(scheduler_output),
+                local_prompt_logprob_rows=self._dp_local_prompt_logprob_rows(
+                    scheduler_output
+                ),
+            )
         self._dp_step_num_chunks = target_num_chunks
         readmitted = self._readmit_trimmed_drafts(
             scheduler_output, local_num_chunks, target_num_chunks
@@ -4947,20 +4950,21 @@ class TPUModelRunner(GPUModelRunner):
                 chunk_index += 1
                 continue
 
-            (
-                attn_metadata,
-                logits_indices,
-                padded_num_reqs,
-                num_reqs,
-                end_index,
-                cur_input_indices,
-                pre_next_tokens_indices,
-                spec_decode_metadata,
-                request_major_input_ids,
-                draft_sequence_layout_plan,
-            ) = self._prepare_inputs(
-                scheduler_output, start_index, num_decode_reqs, num_windowed_reqs
-            )
+            with self._stage_timing.perfetto_stage("prepare_inputs"):
+                (
+                    attn_metadata,
+                    logits_indices,
+                    padded_num_reqs,
+                    num_reqs,
+                    end_index,
+                    cur_input_indices,
+                    pre_next_tokens_indices,
+                    spec_decode_metadata,
+                    request_major_input_ids,
+                    draft_sequence_layout_plan,
+                ) = self._prepare_inputs(
+                    scheduler_output, start_index, num_decode_reqs, num_windowed_reqs
+                )
 
             # Seed newly-advanced mamba state blocks before the forward reads
             # them (chunk boundaries, decode crossings, prefix-cache resumes).
@@ -5201,64 +5205,65 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 )
             else:
-                if can_use_distributed:
-                    chunk_dist_mode = distributed_sampling.select_chunk_mode(
-                        self.input_batch, start_index, end_index, self.vocab_size
-                    )
-                sample_hidden_states = self._maybe_select_logits_hidden_states(
-                    hidden_states, layout_plan, logits_indices
-                )
-                if sample_hidden_states is None:
-                    hidden_states = self._finalize_hidden_states(
-                        hidden_states, layout_plan
-                    )
-                    if top_tokens:
-                        logits = self.compute_selected_top_tokens(
-                            hidden_states, logits_indices
+                with self._stage_timing.perfetto_stage("compute_logits"):
+                    if can_use_distributed:
+                        chunk_dist_mode = distributed_sampling.select_chunk_mode(
+                            self.input_batch, start_index, end_index, self.vocab_size
                         )
-                    elif chunk_dist_mode is not None:
-                        logits = self.select_sample_hidden_states(
-                            hidden_states, logits_indices
+                    sample_hidden_states = self._maybe_select_logits_hidden_states(
+                        hidden_states, layout_plan, logits_indices
+                    )
+                    if sample_hidden_states is None:
+                        hidden_states = self._finalize_hidden_states(
+                            hidden_states, layout_plan
                         )
-                    else:
-                        logits = None
-                        if (
-                            spec_decode_metadata is not None
-                            and self.input_batch.max_num_logprobs is None
-                        ):
-                            # A model may compute its verify logits itself
-                            # (e.g. vocab-shard local for its own sampler);
-                            # gather_logprobs reads full stock logits.
-                            logits = model_hooks(self).verify_logits(
-                                self,
-                                scheduler_output,
-                                hidden_states,
-                                logits_indices,
-                                md=spec_decode_metadata,
-                                cur_start_idx=start_index,
-                                cur_end_idx=end_index,
-                            )
-                        if logits is None:
-                            logits = self._logits_at_dp_vocab_rows(
+                        if top_tokens:
+                            logits = self.compute_selected_top_tokens(
                                 hidden_states, logits_indices
                             )
-                elif top_tokens:
-                    logits = self.compute_top_tokens_from_hidden_states(
-                        sample_hidden_states
-                    )
-                elif chunk_dist_mode is not None:
-                    logits = sample_hidden_states
-                else:
-                    logits = self.compute_logits_from_hidden_states(
-                        sample_hidden_states
-                    )
-                if self.num_prompt_logprobs:
-                    assert isinstance(hidden_states, torch.Tensor)
-                    prompt_chunk = self._prompt_logprobs_chunk(
-                        scheduler_output, start_index, num_reqs
-                    )
-                    if prompt_chunk is not None:
-                        prompt_logprobs_chunks.append((prompt_chunk, hidden_states))
+                        elif chunk_dist_mode is not None:
+                            logits = self.select_sample_hidden_states(
+                                hidden_states, logits_indices
+                            )
+                        else:
+                            logits = None
+                            if (
+                                spec_decode_metadata is not None
+                                and self.input_batch.max_num_logprobs is None
+                            ):
+                                # A model may compute its verify logits itself
+                                # (e.g. vocab-shard local for its own sampler);
+                                # gather_logprobs reads full stock logits.
+                                logits = model_hooks(self).verify_logits(
+                                    self,
+                                    scheduler_output,
+                                    hidden_states,
+                                    logits_indices,
+                                    md=spec_decode_metadata,
+                                    cur_start_idx=start_index,
+                                    cur_end_idx=end_index,
+                                )
+                            if logits is None:
+                                logits = self._logits_at_dp_vocab_rows(
+                                    hidden_states, logits_indices
+                                )
+                    elif top_tokens:
+                        logits = self.compute_top_tokens_from_hidden_states(
+                            sample_hidden_states
+                        )
+                    elif chunk_dist_mode is not None:
+                        logits = sample_hidden_states
+                    else:
+                        logits = self.compute_logits_from_hidden_states(
+                            sample_hidden_states
+                        )
+                    if self.num_prompt_logprobs:
+                        assert isinstance(hidden_states, torch.Tensor)
+                        prompt_chunk = self._prompt_logprobs_chunk(
+                            scheduler_output, start_index, num_reqs
+                        )
+                        if prompt_chunk is not None:
+                            prompt_logprobs_chunks.append((prompt_chunk, hidden_states))
 
             logits_list.append(logits)
             distributed_sampling_modes.append(chunk_dist_mode)
@@ -5833,7 +5838,8 @@ class TPUModelRunner(GPUModelRunner):
                 # Deliberate stall: this waits for the previous step's D2H copy
                 # before any of this step's sampling is enqueued. Bounded to the
                 # few steps per request where min_tokens falls in this window.
-                self._modify_prev_results()
+                with self._stage_timing.perfetto_stage("wait_prev_async"):
+                    self._modify_prev_results()
                 self._pre_async_results = None
                 return
 
@@ -6336,7 +6342,8 @@ class TPUModelRunner(GPUModelRunner):
                 if self._thinking_budget.needs_output_reseed(
                     r for r in req_ids if r in in_flight
                 ):
-                    self._modify_prev_results()
+                    with self._stage_timing.perfetto_stage("wait_prev_async"):
+                        self._modify_prev_results()
                     self._pre_async_results = None
             tb_step = self._thinking_budget.step_state(
                 req_ids, self.requests, discard_sampled_tokens_req_ids
@@ -6582,7 +6589,8 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if self.scheduler_config.async_scheduling:
-            self._modify_prev_results()
+            with self._stage_timing.perfetto_stage("wait_prev_async"):
+                self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
         # (mirrors the tpu-inference reference, where a single
@@ -6686,8 +6694,9 @@ class TPUModelRunner(GPUModelRunner):
         # this step rather than the next. Note that state.kv_save_nan_check
         # snapshots only the target forward chunks from execute_model(), not
         # the drafter's KV writes above.
-        self.maybe_wait_for_kv_save(state.kv_save_nan_check)
-        kv_connector_output = self._build_kv_connector_output(scheduler_output)
+        with self._stage_timing.perfetto_stage("kv_save_poll"):
+            self.maybe_wait_for_kv_save(state.kv_save_nan_check)
+            kv_connector_output = self._build_kv_connector_output(scheduler_output)
 
         if self.scheduler_config.async_scheduling:
             # A replicated (draft_tp=1) drafter proposes independently per TP
@@ -6814,7 +6823,8 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if not self.scheduler_config.async_scheduling:
-            final_output = async_output.get_output()
+            with self._stage_timing.perfetto_stage("sync_get_output"):
+                final_output = async_output.get_output()
             if not self.is_pooling_model:
                 for i, req_state, seq_len, req_id in request_seq_lens:
                     if i in discard_sampled_tokens_req_indices:

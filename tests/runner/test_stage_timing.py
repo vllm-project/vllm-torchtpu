@@ -13,6 +13,7 @@
 # limitations under the License.
 """Stage metrics must retain event time without waiting on the serving thread."""
 
+import io
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -139,3 +140,190 @@ def test_completed_stages_are_drained_in_record_order(events):
         [],
         [("0", "main_forward", 0.001), ("0", "sample", 0.002)],
     )
+
+
+@pytest.mark.parametrize("env_value", [None, "0", "false"])
+def test_perfetto_disabled_emits_nothing_and_skips_ns_clocks(
+    events, monkeypatch, env_value
+):
+    if env_value is None:
+        monkeypatch.delenv("TPU_HOST_STAGE_PERFETTO", raising=False)
+    else:
+        monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", env_value)
+    clock = iter([10.0, 10.5, 20.0, 20.25])
+    # Deliberately omit time_ns / perf_counter_ns to prove the disabled fast
+    # path never touches them.
+    monkeypatch.setattr(
+        stage_timing, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
+    lines: list[str] = []
+    timing = stage_timing.RunnerStageTiming(3, perfetto_sink=lines.append)
+
+    with timing.stage("main_forward"):
+        pass
+    with timing.host_stage("output_assembly"):
+        pass
+    ctx = timing.perfetto_stage("prepare_inputs")
+    assert ctx is stage_timing._NULL_CONTEXT
+    with ctx:
+        pass
+
+    assert lines == []
+    cpu, device = timing.take_samples()
+    assert cpu == [("3", "main_forward", 0.5), ("3", "output_assembly", 0.25)]
+    assert device == []
+
+
+@pytest.mark.parametrize("env_value", ["1", "true"])
+def test_perfetto_enabled_emits_utc_ts_and_monotonic_dur(
+    events, monkeypatch, env_value
+):
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", env_value)
+    wall_ns = iter(
+        [
+            1_700_000_000_123_456_999,
+            1_700_000_000_200_000_000,
+            1_700_000_000_300_000_500,
+        ]
+    )
+    mono_ns = iter([1_000_000, 1_450_900, 2_000_000, 2_125_000, 3_000_000, 3_080_400])
+    monkeypatch.setattr(
+        stage_timing,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: next(wall_ns),
+            perf_counter_ns=lambda: next(mono_ns),
+        ),
+    )
+    lines: list[str] = []
+    timing = stage_timing.RunnerStageTiming(7, perfetto_sink=lines.append)
+
+    with timing.stage("main_forward"):
+        pass
+    with timing.host_stage("output_assembly"):
+        pass
+    with timing.perfetto_stage("prepare_inputs"):
+        pass
+
+    assert lines == [
+        "host-stage: name=main_forward ts=1700000000123456 dur=450 rank=7\n",
+        "host-stage: name=output_assembly ts=1700000000200000 dur=125 rank=7\n",
+        "host-stage: name=prepare_inputs ts=1700000000300000 dur=80 rank=7\n",
+    ]
+    # perfetto_stage must not pollute RunnerStageTiming.take_samples().
+    start, end = events.events
+    end.query.return_value = True
+    start.elapsed_time.return_value = 5.0
+    cpu, device = timing.take_samples()
+    assert cpu == [
+        ("7", "main_forward", 450_900 / 1e9),
+        ("7", "output_assembly", 125_000 / 1e9),
+    ]
+    assert device == [("7", "main_forward", 0.005)]
+
+
+def test_perfetto_saturation_fallback_emits_once(events, monkeypatch):
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    monkeypatch.setattr(
+        stage_timing.RunnerStageTiming, "MAX_IN_FLIGHT_DEVICE_TIMINGS", 1
+    )
+    wall_ns = iter([10_000_000, 20_000_000])
+    mono_ns = iter([1_000, 2_000, 5_000, 9_000])
+    monkeypatch.setattr(
+        stage_timing,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: next(wall_ns),
+            perf_counter_ns=lambda: next(mono_ns),
+        ),
+    )
+    lines: list[str] = []
+    timing = stage_timing.RunnerStageTiming(1, perfetto_sink=lines.append)
+
+    with timing.stage("main_forward"), timing.stage("sample"):
+        pass
+
+    assert lines == [
+        "host-stage: name=sample ts=20000 dur=3 rank=1\n",
+        "host-stage: name=main_forward ts=10000 dur=8 rank=1\n",
+    ]
+
+
+def test_perfetto_emits_span_when_stage_body_raises(events, monkeypatch):
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    wall_ns = iter([1_000_000, 2_000_000, 3_000_000])
+    mono_ns = iter([0, 10_000, 0, 20_000, 0, 30_000])
+    monkeypatch.setattr(
+        stage_timing,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: next(wall_ns),
+            perf_counter_ns=lambda: next(mono_ns),
+        ),
+    )
+    lines: list[str] = []
+    timing = stage_timing.RunnerStageTiming(0, perfetto_sink=lines.append)
+
+    for ctx_fn, name in (
+        (timing.stage, "main_forward"),
+        (timing.host_stage, "output_assembly"),
+        (timing.perfetto_stage, "prepare_inputs"),
+    ):
+        with pytest.raises(RuntimeError, match="boom"), ctx_fn(name):
+            raise RuntimeError("boom")
+
+    assert lines == [
+        "host-stage: name=main_forward ts=1000 dur=10 rank=0\n",
+        "host-stage: name=output_assembly ts=2000 dur=20 rank=0\n",
+        "host-stage: name=prepare_inputs ts=3000 dur=30 rank=0\n",
+    ]
+    events.events[1].record.assert_called_once_with()
+
+
+def test_perfetto_clamps_negative_monotonic_delta_to_zero(events, monkeypatch):
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    wall_ns = iter([5_000_000, 6_000_000, 7_000_000])
+    mono_ns = iter([5_000, 1_000, 5_000, 1_000, 5_000, 1_000])
+    monkeypatch.setattr(
+        stage_timing,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: next(wall_ns),
+            perf_counter_ns=lambda: next(mono_ns),
+        ),
+    )
+    lines: list[str] = []
+    timing = stage_timing.RunnerStageTiming(4, perfetto_sink=lines.append)
+
+    with timing.stage("main_forward"):
+        pass
+    with timing.host_stage("output_assembly"):
+        pass
+    with timing.perfetto_stage("dp_coord"):
+        pass
+
+    assert lines == [
+        "host-stage: name=main_forward ts=5000 dur=0 rank=4\n",
+        "host-stage: name=output_assembly ts=6000 dur=0 rank=4\n",
+        "host-stage: name=dp_coord ts=7000 dur=0 rank=4\n",
+    ]
+
+
+def test_perfetto_default_sink_writes_to_stderr(events, monkeypatch):
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    buf = io.StringIO()
+    monkeypatch.setattr(stage_timing.sys, "stderr", buf)
+    monkeypatch.setattr(
+        stage_timing,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: 9_000_000,
+            perf_counter_ns=iter([10_000, 25_000]).__next__,
+        ),
+    )
+    timing = stage_timing.RunnerStageTiming(2)
+
+    with timing.perfetto_stage("update_states"):
+        pass
+
+    assert buf.getvalue() == "host-stage: name=update_states ts=9000 dur=15 rank=2\n"
