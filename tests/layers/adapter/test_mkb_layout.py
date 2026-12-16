@@ -218,3 +218,40 @@ def test_shared_operands_are_the_whole_stacks():
     want = tuple(mkb_layout.stack(g) for g in ("sh_gu_w", "sh_gu_s", "sh_dn_w", "sh_dn_s"))
     assert all(a is b for a, b in zip(ops, want))
     assert torch.equal(ops[0][1], gus[1].weight) and torch.equal(ops[3][1], dns[1].weight_scale)
+
+
+def _with_tpo(m, seed):
+    g = torch.Generator().manual_seed(200 + seed)
+    for a, shape, dt in (("_tpo_w1", (3, 4, 8), torch.uint8), ("_tpo_s1", (3, 1, 1, 8), torch.float32),
+                         ("_tpo_w2", (3, 2, 8), torch.uint8), ("_tpo_s2", (3, 1, 1, 8), torch.float32)):
+        t = torch.randint(0, 255, shape, generator=g, dtype=dt) if dt == torch.uint8 else torch.randn(shape, generator=g)
+        m.register_buffer(a, t, persistent=False)
+    return m
+
+
+def test_restack_tp_dual_copy_rows_and_operands():
+    """TPU_MOE_EXPERT_LAYOUT=dual: the TP copy restacks next to the EP stacks, rows = EP rows, moe_tp_only reads the
+    stacks with the layer operand and the EP weights stay stacked too."""
+    from vllm_torchtpu.layers.adapter import moe_tp_only
+
+    layers = [_with_tpo(_Routed(i), i) for i in range(4)]
+    want = [{a: getattr(m, a).clone() for a in mkb_layout.TP_ATTRS} for m in layers]
+    mkb_layout.restack_ep(layers)
+    mkb_layout.restack_tp(layers)
+    for r, m in enumerate(layers):
+        assert all(not hasattr(m, a) for a in mkb_layout.TP_ATTRS)
+        assert mkb_layout.tp_row(m) == mkb_layout.ep_row(m) == r
+        assert moe_tp_only.active(m), "a restacked TP copy must stay active"
+        w1, s1, w2, s2, lyr = moe_tp_only.operands(m)
+        assert (w1, s1, w2, s2) == tuple(mkb_layout.stack(g) for g in mkb_layout.TP_GROUPS)
+        assert int(lyr[0]) == r
+        for g, a in zip(mkb_layout.TP_GROUPS, mkb_layout.TP_ATTRS):
+            assert torch.equal(mkb_layout.stack(g)[r], want[r][a])
+    assert not moe_tp_only.active(_Routed(9))
+
+
+def test_restack_tp_rows_must_match_ep_rows():
+    layers = [_with_tpo(_Routed(i), i) for i in range(3)]
+    mkb_layout.restack_ep(layers)
+    with pytest.raises(RuntimeError, match="row"):
+        mkb_layout.restack_tp(layers[1:])

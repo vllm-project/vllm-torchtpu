@@ -529,6 +529,11 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS: int = 0
     TPU_MINIMAX_M3_MK_BACKBONE_NL_EP: int = 0
 
+    TPU_MOE_EXPERT_LAYOUT: str = "ep"
+    TPU_MOE_TP_STREAM_AHEAD: int = 3
+    TPU_MOE_TP_STREAM_V3_MAX_ROWS: int = 512
+    TPU_MOE_TP_STREAM_FOLD: bool = True
+    TPU_MOE_TP_STREAM_PAIR: bool = False
 
 def env_with_choices(
     env_name: str,
@@ -3898,6 +3903,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (TPU_MINIMAX_M3_MK_BACKBONE_NL, aligned to layer id). N > 0: EP groups of up to N layers with no
     # alignment, still split at aux hidden-state layers and before the segment's last layer (fewer calls).
     "TPU_MINIMAX_M3_MK_BACKBONE_NL_EP": lambda: int(os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_NL_EP", "0")),
+    # TP-only expert layout: "tp" = every rank holds a 1/ep slice of every expert and no EP copy (decode on
+    # kernels/experimental/moe_tp_stream, prefill on the TP prefill path; needs VLLM_TPU_MOE_REDUNDANT_EXPERTS=0).
+    # "ep" (default) = today's layout.
+    "TPU_MOE_EXPERT_LAYOUT": env_str("TPU_MOE_EXPERT_LAYOUT", "ep"),
+    # TPU_MOE_EXPERT_LAYOUT=tp: weight entries in flight ahead of the one computing (moe_tp_stream v3 needs 3).
+    "TPU_MOE_TP_STREAM_AHEAD": lambda: int(os.getenv("TPU_MOE_TP_STREAM_AHEAD", "3")),
+    # TPU_MOE_EXPERT_LAYOUT=tp: decode calls up to this many routed rows run moe_tp_stream v3, larger ones v2.
+    "TPU_MOE_TP_STREAM_V3_MAX_ROWS": lambda: int(os.getenv("TPU_MOE_TP_STREAM_V3_MAX_ROWS", "512")),
+    # TPU_MOE_EXPERT_LAYOUT=tp: decode folds the routing permute and the combine into moe_tp_stream (v4).
+    "TPU_MOE_TP_STREAM_FOLD": env_bool("TPU_MOE_TP_STREAM_FOLD", default=True),
+    # TPU_MOE_EXPERT_LAYOUT=tp: the fused decode kernel runs two pipelined steps per straight-line region.
+    "TPU_MOE_TP_STREAM_PAIR": env_bool("TPU_MOE_TP_STREAM_PAIR", default=False),
 }
 
 
