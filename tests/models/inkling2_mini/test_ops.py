@@ -355,6 +355,20 @@ def test_kernel_matches_reference(
         )
 
 
+def test_packed_kv_is_the_cache_row_bits() -> None:
+    """The packed K/V words are the bits of a cache row [Hkv, 2, D]: k in the
+    low half, as the kernels' u32 view of the cache reads it."""
+    rng = np.random.default_rng(0)
+    k = jnp.asarray(rng.standard_normal((40, 2, 128)) * 3, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((40, 2, 128)), jnp.bfloat16)
+    k = k.at[0, 0, 0].set(jnp.nan).at[1, 0, 0].set(-0.0).at[2, 0, 0].set(jnp.inf)
+    rows = jnp.concatenate([k, v], -1).reshape(40, 2, 2, 128)
+    words = jax.lax.bitcast_convert_type(jnp.swapaxes(rows, -1, -2), jnp.uint32)
+    packed = rel_sink_attention.packed_kv(k, v)
+    assert packed.shape == (40, 2, 1, 128) and packed.dtype == jnp.uint32
+    np.testing.assert_array_equal(np.asarray(packed[:, :, 0]), np.asarray(words))
+
+
 @pytest.mark.parametrize(
     "page_size, pages_per_seq, window, kv_heads, fits",
     [
