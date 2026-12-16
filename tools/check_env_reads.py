@@ -80,10 +80,15 @@ EXEMPT_PATHS = {
 # decide whether it belongs in envs.py instead.
 #   slicebuilder_hosts.py   reads LWS_WORKER_INDEX inside a stdlib-only Ray
 #                           probe closure that must not import vllm_torchtpu.
+#   ray_distributed_executor_v2.py reads MASTER_ADDR, MASTER_PORT, and
+#                           TPU_CHIPS_PER_HOST_BOUNDS when pre-seeded by an
+#                           external launcher/runtime before worker spawn.
 BOOTSTRAP_VARS = {
     "LOCAL_RANK",
     "LOCAL_WORLD_SIZE",
     "LWS_WORKER_INDEX",
+    "MASTER_ADDR",
+    "MASTER_PORT",
     "PYTHONHASHSEED",
     "RANK",
     "RUNAI_STREAMER_PROCESS_GROUP_SIZE",
@@ -93,6 +98,7 @@ BOOTSTRAP_VARS = {
     "TORCH_TPU_SLICEBUILDER_ADDRESSES",
     "TORCH_TPU_TOPOLOGY",
     "TORCH_TPU_XPROF_SESSION_ID",
+    "TPU_CHIPS_PER_HOST_BOUNDS",
     "TPU_NUM_HOSTS",
     "WORLD_SIZE",
 }
