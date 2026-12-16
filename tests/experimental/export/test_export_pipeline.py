@@ -825,7 +825,57 @@ def test_metadata_has_no_xla_flags_without_libtpu_init_args(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
-    assert "env_option_overrides" not in _export_metadata(tmp_path)["compile_options"]
+    meta = _export_metadata(tmp_path)
+    assert "env_option_overrides" not in meta["compile_options"]
+    assert "libtpu_init_args" not in meta
+
+
+def test_metadata_emits_top_level_libtpu_init_args_from_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny-libtpu-args",
+        hidden_size=4,
+        vocab_size=8,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=2,
+        block_size=16,
+        num_blocks=8,
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(8,),
+        req_buckets=(4, 8),
+        emit_byte_tokenizer=True,
+    )
+
+    class _ModelWithLibtpuArgs(_TinyTorchExportableLLM):
+        def libtpu_init_args(self) -> tuple[str, ...]:
+            return (
+                "--xla_tpu_dvfs_p_state=7",
+                "--xla_tpu_use_enhanced_launch_barrier=true",
+                "--tpu_runtime_custom=1",
+                "   ",
+            )
+
+    out_dir = str(tmp_path / "exported_libtpu")
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_torch_callable_to_mlir,
+    ):
+        exporter.export(_ModelWithLibtpuArgs(cfg), out_dir)
+    meta = json.loads(Path(out_dir, "metadata.json").read_text())
+    assert meta["libtpu_init_args"] == [
+        "--xla_tpu_dvfs_p_state=7",
+        "--xla_tpu_use_enhanced_launch_barrier=true",
+        "--tpu_runtime_custom=1",
+    ]
+    overrides = meta["compile_options"]["env_option_overrides"]
+    assert overrides["xla_tpu_dvfs_p_state"] == 7
+    assert overrides["xla_tpu_use_enhanced_launch_barrier"] is True
+    assert "tpu_runtime_custom" not in overrides
 
 
 def test_parse_args_takes_the_vllm_serve_command_line(capsys) -> None:
