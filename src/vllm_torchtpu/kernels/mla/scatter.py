@@ -70,3 +70,45 @@ def scatter(
         dst_rows,
         name=f"scatter_{spec.cache_type.value}_{spec.layout.value}_cache",
     )
+
+
+def scatter_unified(
+    cache: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    spec: kv_cache_utils.SparseMLAKVCacheSpec,
+    seq_lens: jax.Array | None = None,
+    block_tables: jax.Array | None = None,
+    query_start_loc: jax.Array | None = None,
+    dst_rows: jax.Array | None = None,
+) -> jax.Array:
+    """Packs NOPE + ROPE latents together and scatters one 144-word row per token."""
+    assert spec.cache_type is kv_cache_utils.KVCacheType.UNIFIED, (
+        f"scatter_unified requires KVCacheType.UNIFIED, got {spec.cache_type}"
+    )
+    assert cache.shape == spec.shape and cache.dtype == spec.jax_dtype, (
+        f"cache {cache.shape} {cache.dtype} does not match spec"
+        f" {spec.shape} {spec.jax_dtype}"
+    )
+    if dst_rows is None:
+        assert (
+            seq_lens is not None
+            and block_tables is not None
+            and query_start_loc is not None
+        ), "pass dst_rows or the addressing arrays"
+        dst_rows = kv_cache_utils.get_dst_rows(
+            num_tokens=kv_c_normed.shape[0],
+            seq_lens=seq_lens,
+            block_tables=block_tables,
+            query_start_loc=query_start_loc,
+            page_size=spec.page_size,
+        )
+    src = kv_cache_utils.pack_unified_tokens(
+        kv_c_normed, k_pe, spec.head_dim - spec.rope_dim, spec.rope_dim
+    )
+    return scatter_utils.scatter_rows(
+        cache,
+        src,
+        dst_rows,
+        name="scatter_unified_sparsecore_cache",
+    )
