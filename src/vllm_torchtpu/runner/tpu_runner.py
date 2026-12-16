@@ -1331,10 +1331,6 @@ class TPUModelRunner(GPUModelRunner):
                     "DSpark PD requires the unified block pool or an admitted "
                     "Stage-3 connector with --disable-hybrid-kv-cache-manager."
                 )
-            if self.scheduler_config.async_scheduling:
-                raise ValueError(
-                    "DSpark PD producer currently requires sync scheduling."
-                )
             if self.parallel_config.pipeline_parallel_size != 1:
                 raise ValueError("DSpark PD producer currently requires PP=1.")
         # Maximum query length to be considered a decode.
@@ -4305,6 +4301,27 @@ class TPUModelRunner(GPUModelRunner):
             dp_lockstep=True,
         )
 
+    def _refuse_past_prompt(self, scheduler_output, who: str) -> None:
+        """Validate the actual scheduled span before any forward/collective.
+
+        Ending exactly at the prompt boundary produces the first output;
+        consuming any generated token would enter unsupported decode or target
+        verification. Let the engine's fatal-error path handle it.
+        """
+        for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            req_index = self.input_batch.req_id_to_index[req_id]
+            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_index])
+            num_prompt = int(self.input_batch.num_prompt_tokens[req_index])
+            if num_computed + num_tokens > num_prompt:
+                raise RuntimeError(
+                    f"{who} supports prefill and the first output "
+                    "token; refusing decode/verify for "
+                    f"request {req_id!r}: num_computed_tokens={num_computed}, "
+                    f"num_scheduled_tokens={num_tokens}, "
+                    f"num_prompt_tokens={num_prompt}. "
+                    "Set SamplingParams(max_tokens=1) at the service entry."
+                )
+
     def _run_dp_idle_pairing(self, bucket: int, num_chunks: int) -> None:
         """Pair encoder, target and draft collectives on an idle EP-DP rank."""
         self._execute_dp_mm_encoder()
@@ -4371,23 +4388,14 @@ class TPUModelRunner(GPUModelRunner):
             # triggered.
             return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
         if self._mtp_prefill_only:
-            # Validate the actual scheduled span before any forward/collective.
-            # Ending exactly at the prompt boundary produces the first output;
-            # consuming any generated token would enter unsupported decode or
-            # target verification. Let the engine's fatal-error path handle it.
-            for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
-                req_index = self.input_batch.req_id_to_index[req_id]
-                num_computed = int(self.input_batch.num_computed_tokens_cpu[req_index])
-                num_prompt = int(self.input_batch.num_prompt_tokens[req_index])
-                if num_computed + num_tokens > num_prompt:
-                    raise RuntimeError(
-                        "Prefill-only MTP supports prefill and the first output "
-                        "token; refusing decode/verify for "
-                        f"request {req_id!r}: num_computed_tokens={num_computed}, "
-                        f"num_scheduled_tokens={num_tokens}, "
-                        f"num_prompt_tokens={num_prompt}. "
-                        "Set SamplingParams(max_tokens=1) at the service entry."
-                    )
+            self._refuse_past_prompt(scheduler_output, "Prefill-only MTP")
+        elif self._is_dspark_pd_producer and self.scheduler_config.async_scheduling:
+            # Async scheduling verifies placeholder drafts in the step after a
+            # request's first token; this producer proposes none and compiles
+            # no verify programs (sync serves such a step as a plain decode).
+            self._refuse_past_prompt(
+                scheduler_output, "A DSpark PD producer under async scheduling"
+            )
         num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
             scheduler_output
         )
@@ -6401,7 +6409,14 @@ class TPUModelRunner(GPUModelRunner):
             self.drafter.prepare_prefill_handoff()
             # Context projections are deferred TPU graphs. A hardware-only
             # barrier does not materialize their writes before Raiden reads.
-            synchronize_tensors()
+            # Sync scheduling waits for them here. Async only enqueues them and
+            # moves the sampled-token copy's ready event behind them: the
+            # consumer pulls after the first token, which the host then sees
+            # only once the writes have executed, and the next step's forward
+            # is already queued instead of waiting on this host.
+            synchronize_tensors(wait=not is_async)
+            if is_async and copy_state is not None:
+                copy_state.fence_pending_device_work()
 
         if copy_state is not None and self._fence_spec_kv_under_token_copy:
             # A Raiden producer registers a request's KV blocks ahead of its
@@ -6425,11 +6440,11 @@ class TPUModelRunner(GPUModelRunner):
         # TPURaidenOffloadingConnector records in get_transfer_results, would
         # miss those writes. (vLLM likewise defers wait_for_save and the
         # metadata clear past its drafter.) ngram drafts below from host tokens
-        # and writes no KV. The wait above also proves the previous forward
-        # finished, so a store deferred behind it can be handed to raiden in
-        # this step rather than the next. Note that state.kv_save_nan_check
-        # snapshots only the target forward chunks from execute_model(), not
-        # the drafter's KV writes above.
+        # and writes no KV. Under sync scheduling the wait above also proves
+        # the previous forward finished, so a store deferred behind it can be
+        # handed to raiden in this step rather than the next. Note that
+        # state.kv_save_nan_check snapshots only the target forward chunks from
+        # execute_model(), not the drafter's KV writes above.
         self.maybe_wait_for_kv_save(state.kv_save_nan_check)
         (
             finished_sending,
@@ -6496,12 +6511,18 @@ class TPUModelRunner(GPUModelRunner):
                 ) = self._assemble_async_spec_substitution(
                     eagle3_drafts, next_tokens_per_chunk, state
                 )
-            elif self._is_async_drafter and next_tokens_tpu_chunks:
+            elif (
+                self._is_async_drafter
+                and next_tokens_tpu_chunks
+                and not self._is_dspark_pd_producer
+            ):
                 # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
                 # branch parked a stride-1 source (sampled token only). Rebuild
                 # it as a stride-(1+K) [bonus, draft_1..K] source carrying real
                 # prompt-context drafts so the NEXT step's verify gets real
-                # drafts instead of placeholders.
+                # drafts instead of placeholders. A DSpark PD producer proposes
+                # no drafts and never verifies (its requests finish at the
+                # first token), so it keeps the stride-1 source.
                 (
                     next_tokens_tpu_chunks,
                     next_token_indices,

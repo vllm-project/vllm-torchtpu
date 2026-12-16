@@ -250,3 +250,81 @@ def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async):
     assert output.sampled_token_ids == [[7]]
     expected = ["draft", "fence", "rearm"] if is_async else ["draft", "rearm"]
     assert events == expected + ["save", "poll", "clear"]
+
+
+@pytest.mark.parametrize("register_ahead", [False, True])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_dspark_producer_context_writes_gate_first_token(is_async, register_ahead):
+    """A DSpark PD producer projects the draft context and proposes nothing.
+    Sync scheduling waits for the projections on the host; async only
+    enqueues them and re-arms the sampled-token copy's ready event behind
+    them, so the first token still proves the handed-off KV is written while
+    the host returns to schedule the next step."""
+    events: list[str] = []
+
+    def propose(**_kwargs):
+        raise AssertionError("a DSpark PD producer proposes no drafts")
+
+    def sync(tensors=None, *, wait=True):
+        assert tensors is None
+        events.append(f"sync(wait={wait})")
+
+    def host_copy(chunks, lengths, spec_logprobs=None):
+        state = _host_copy(chunks, lengths, spec_logprobs)
+        state.fence_pending_device_work = lambda: events.append("rearm")
+        return state
+
+    class FakeDFlash:
+        def prepare_prefill_handoff(self):
+            events.append("handoff")
+
+    def no_bootstrap(*_args):
+        raise AssertionError("a DSpark PD producer parks no draft source")
+
+    runner = _fake_runner("mtp", is_async, False, propose, fence=register_ahead)
+    runner._is_dspark_pd_producer = True
+    runner.drafter = runner._async_drafter = FakeDFlash()
+    runner._assemble_async_prefill_bootstrap = no_bootstrap
+    connector = _recording_connector(events)
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+        patch("vllm_torchtpu.runner.tpu_runner.DFlashProposer", FakeDFlash),
+        patch("vllm_torchtpu.runner.tpu_runner.synchronize_tensors", side_effect=sync),
+        patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=host_copy),
+    ):
+        output = TPUModelRunner.sample_tokens(runner, None)
+
+    if is_async:
+        output = output.get_output()
+    assert output.sampled_token_ids == [[7]]
+    expected = ["handoff", "sync(wait=True)"]
+    if is_async:
+        expected = ["handoff", "sync(wait=False)", "rearm"]
+    if register_ahead:
+        expected.append("rearm")
+    assert events == expected + ["save", "poll", "clear"]
+
+
+def test_prefill_only_producer_refuses_tokens_past_the_prompt():
+    """An async DSpark PD producer serves only the prompt and its first token:
+    a step that would consume a generated token (a verify of placeholder
+    drafts) is refused before any forward."""
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            req_id_to_index={"done": 0, "chunk": 1},
+            num_computed_tokens_cpu=np.array([8, 4]),
+            num_prompt_tokens=np.array([8, 8]),
+        )
+    )
+    prompt_only = SimpleNamespace(num_scheduled_tokens={"chunk": 4})
+    TPUModelRunner._refuse_past_prompt(runner, prompt_only, "producer")
+    past_prompt = SimpleNamespace(num_scheduled_tokens={"chunk": 4, "done": 8})
+    with pytest.raises(RuntimeError, match="producer supports prefill.*'done'"):
+        TPUModelRunner._refuse_past_prompt(runner, past_prompt, "producer")
