@@ -97,8 +97,11 @@ class RecordEnvTest(unittest.TestCase):
     def test_on_arms_the_recorder_and_leaves_artifacts_dir_alone(self) -> None:
         self._stub("python3", "echo /fake/vllm_torchtpu")
         self._stub("buildkite-agent", "exit 0")
-        for artifacts in (None, "", "results"):
+        for i, artifacts in enumerate((None, "", "results")):
             with self.subTest(artifacts=artifacts):
+                # A fresh directory each time, so is_dir() below can fail.
+                cwd = self.tmp / f"cwd{i}"
+                cwd.mkdir()
                 env = {
                     **self.base_env,
                     "CI_DIFF_AWARE_RECORD": "1",
@@ -107,9 +110,9 @@ class RecordEnvTest(unittest.TestCase):
                 }
                 if artifacts is not None:
                     env["ARTIFACTS_DIR"] = artifacts
-                got = _left_set(_source_record_env(env, self.tmp))
+                got = _left_set(_source_record_env(env, cwd))
                 expected = (
-                    self.tmp.resolve()
+                    cwd.resolve()
                     / "diff_aware_recordings/fnrec/unit_tests_general_pr/2"
                 )
                 self.assertEqual(pathlib.Path(got["FNREC_OUT"]).resolve(), expected)
@@ -118,7 +121,7 @@ class RecordEnvTest(unittest.TestCase):
                 self.assertEqual(got["FNREC_PACKAGE"], "vllm_torchtpu")
                 self.assertEqual(
                     pathlib.Path(got["FNREC_TESTS_ROOT"]).resolve(),
-                    (self.tmp / "tests").resolve(),
+                    (cwd / "tests").resolve(),
                 )
                 self.assertEqual(got["diff_aware_upload"], "diff_aware_recordings")
                 self.assertEqual(
