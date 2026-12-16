@@ -725,6 +725,16 @@ def slot_candidates_supported(num_cols: int, topk: int, depth: int) -> bool:
     return depth > 0 and num_cols % _SLOT_CHUNK == 0 and 0 < 2 * topk <= _SLOT_ROWS
 
 
+def _scores_operand(x, vmem):
+    """`decode_candidates_packed`'s scores operand; `vmem` (KV_STACK): constrained to VMEM. Under the stacked caches
+    XLA placed the block scores (the small / large cond's output) in HBM instead of VMEM, and the kernel re-read
+    them over DMA (+1.7 us per layer, T48 / T64 mb j-6254a05d); same values either way."""
+    if not vmem:
+        return x
+    from jax.experimental.pallas import tpu as pltpu  # noqa: PLC0415
+    return pltpu.with_memory_space_constraint(x, pltpu.VMEM)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -736,6 +746,7 @@ def slot_candidates_supported(num_cols: int, topk: int, depth: int) -> bool:
         "depth",
         "pair",
         "interpret",
+        "scores_vmem",
     ),
 )
 def decode_candidates_packed(
@@ -751,6 +762,7 @@ def decode_candidates_packed(
     depth: int,
     pair: int = 2,
     interpret: bool = False,
+    scores_vmem: bool = False,
 ) -> jax.Array:
     """``pack_candidates(*local_candidates(scores, pos, ...))`` (``[T, 2 *
     topk]`` f32, bit for bit) for token-major ``scores [T, 1, P]`` of a
@@ -784,7 +796,7 @@ def decode_candidates_packed(
         ),
         interpret=interpret,
         name="minimax_m3_msa_dcp_candidates",
-    )(rank_array(rank), p, scores.reshape(num_rows, num_cols))
+    )(rank_array(rank), p, _scores_operand(scores.reshape(num_rows, num_cols), scores_vmem))
 
 
 def decode_candidates_parts(
@@ -2062,7 +2074,7 @@ def split_candidates(
         # Copies only the column chunks the rows see (a part's columns span
         # max-model-len): ~1 / 4 of them at a 200k context.
         packed = decode_candidates_packed(
-            scores, jnp.tile(pos, num_heads), depth=depth, **picks
+            scores, jnp.tile(pos, num_heads), depth=depth, scores_vmem=layer is not None, **picks
         )
     else:
         packed = pack_candidates(
