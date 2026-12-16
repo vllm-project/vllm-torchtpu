@@ -41,6 +41,10 @@ from vllm.v1.request import Request
 
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.core import runner_slot_mamba
+from vllm_torchtpu.core.hybrid_retention import (
+    HybridRetentionMambaManager,
+    HybridRetentionMambaSpec,
+)
 from vllm_torchtpu.core.runner_slot_mamba import (
     RunnerSlotMambaManager,
     RunnerSlotMambaSpec,
@@ -255,6 +259,16 @@ class TestRegistration:
         hook.assert_called_once()
         assert KVCacheSpecRegistry.get_uniform_type_base_spec(spec) is MambaSpec
         assert KVCacheSpecRegistry.get_manager_class(_mamba_spec()) is MambaManager
+        # The same hook registers the hybrid-state retention's spec.
+        retention_spec = _mamba_spec(HybridRetentionMambaSpec, "align")
+        assert (
+            KVCacheSpecRegistry.get_manager_class(retention_spec)
+            is HybridRetentionMambaManager
+        )
+        assert (
+            KVCacheSpecRegistry.get_uniform_type_base_spec(retention_spec) is MambaSpec
+        )
+        hook.assert_called_once()
 
     def test_platform_hook_is_idempotent(self):
         # The hook may run again (another process, another config).
