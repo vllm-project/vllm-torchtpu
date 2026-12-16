@@ -389,12 +389,11 @@ class Eagle3Proposer:
     def _draft_valid_tokens(
         chunk: DraftChunkInputs, step_idx: int, num_tokens_padded: int
     ) -> int:
-        num_reqs = getattr(chunk, "num_reqs", 0) or 0
-        query_start_loc_np = getattr(chunk, "query_start_loc_np", None)
+        num_reqs = chunk.num_reqs
         if step_idx > 0:
             valid = int(num_reqs)
-        elif query_start_loc_np is not None and num_reqs > 0:
-            valid = int(query_start_loc_np[num_reqs])
+        elif num_reqs > 0:
+            valid = int(chunk.query_start_loc_np[num_reqs])
         else:
             valid = 0
         return max(0, min(valid, int(num_tokens_padded)))
@@ -3049,31 +3048,27 @@ class Eagle3Proposer:
             padding_ctx = token_padding.use_padding_state(loop_padding_state)
             force_small_ar = (
                 not rows_sliced
-                and hasattr(self.runner, "max_num_reqs")
                 and self._max_loop_bucket() <= small_all_reduce_op.MAX_ROWS
             )
         else:
-            if hasattr(self.runner, "_token_padding_update"):
-                # The runner writes the whole step's mask; the MoE layer reads
-                # its rank's rows of it, or all of them on a step recorded
-                # replicated above. The step-0 gather runs replicated, over
-                # the gathered rows.
-                if step0_gather_indices is not None:
-                    gather_tokens = int(step0_gather_indices.shape[0])
-                    gather_valid = max(
-                        0, min(int(getattr(chunk, "num_reqs", 0) or 0), gather_tokens)
-                    )
-                    self.runner._token_padding_update(
-                        gather_tokens,
-                        num_valid_tokens=gather_valid,
-                        rows_sliced=False,
-                    )
-                else:
-                    self.runner._token_padding_update(
-                        num_tokens,
-                        num_valid_tokens=num_valid_tokens,
-                        rows_sliced=rows_sliced,
-                    )
+            # The runner writes the whole step's mask; the MoE layer reads
+            # its rank's rows of it, or all of them on a step recorded
+            # replicated above. The step-0 gather runs replicated, over the
+            # gathered rows.
+            if step0_gather_indices is not None:
+                gather_tokens = int(step0_gather_indices.shape[0])
+                gather_valid = max(0, min(int(chunk.num_reqs), gather_tokens))
+                self.runner._token_padding_update(
+                    gather_tokens,
+                    num_valid_tokens=gather_valid,
+                    rows_sliced=False,
+                )
+            else:
+                self.runner._token_padding_update(
+                    num_tokens,
+                    num_valid_tokens=num_valid_tokens,
+                    rows_sliced=rows_sliced,
+                )
             padding_ctx = contextlib.nullcontext()
             # A replicated step takes the small all-reduce kernel; a sliced
             # step keeps main's collectives.
@@ -3221,9 +3216,7 @@ class Eagle3Proposer:
     def _padded_loop_bucket(self, num_reqs: int) -> int:
         """The loop bucket of num_reqs requests, without a step's DP bound."""
         runner = self.runner
-        req_paddings = getattr(runner, "num_reqs_paddings", None)
-        min_p = req_paddings[0] if req_paddings else 1
-        num_reqs = max(num_reqs, min_p)
+        num_reqs = max(num_reqs, runner.num_reqs_paddings[0])
         paddings = runner.num_tokens_paddings
         index = bisect.bisect_left(paddings, num_reqs)
         assert index < len(paddings)
