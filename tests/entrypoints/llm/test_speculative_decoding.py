@@ -1014,11 +1014,15 @@ def _check_in_process_arm(engine, on: bool) -> None:
 
 def _check_served_dp_arm(engine, on: bool) -> None:
     """The served engines have no collective_rpc, so the server log shows the
-    greedy draft head (its start-up line), and that the fused loop stays off
-    under EP-DP lockstep. Fast token substitution leaves no log line; the
-    in-process test checks it."""
+    greedy draft head (its start-up line), that in the on arm the head is the
+    one split over the DP x TP group (a head kept per TP group would log the
+    first line too), and that the fused loop stays off under EP-DP lockstep.
+    Fast token substitution leaves no log line; the in-process test checks
+    it."""
     log = _read_log(engine.log_path)
     assert ("Greedy draft head on (TPU_GREEDY_TOP_TOKENS)" in log) is on
+    assert ("Vocab-parallel draft head: draft lm_head over DP" in log) is on
+    assert "keeping the per-TP-group draft head" not in log
     assert "run as one compiled program" not in log
 
 
