@@ -24,7 +24,7 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import TileSizes, calculate_tiling
-from vllm_torchtpu.models.ergo.kernels import mxfp8, norm_combine
+from vllm_torchtpu.models.ergo.kernels import decode_rows, mxfp8
 from vllm_torchtpu.models.ergo.kernels import routed_experts as jax_experts
 
 
@@ -69,11 +69,12 @@ def test_fits():
     assert mxfp8.relu2_fits(jnp.zeros((65536, 4096), jnp.bfloat16))
     assert mxfp8.relu2_fits(jnp.zeros((256, 4096), jnp.bfloat16))
     assert not mxfp8.relu2_fits(jnp.zeros((65536, 8192), jnp.bfloat16))
-    assert norm_combine.fits(32, 256, 8192)
-    assert not norm_combine.fits(8192, 65536, 8192)
+    assert decode_rows.fits(32, 256, 8192, 16)
+    assert not decode_rows.fits(8192, 65536, 8192, 16)
+    assert not decode_rows.fits(32, 256, 8192, 256)  # norm weights too large for VMEM
 
 
-@pytest.mark.parametrize("rows", [16, 32])
+@pytest.mark.parametrize("rows", [16, 32, 64, 128])
 def test_decode_quant_matches_xla_quant_dequant(rows):
     x = jnp.concatenate([_wide_range_rows(rows, seed) for seed in range(64)], axis=1)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
@@ -110,32 +111,94 @@ def _norm_combine_reference(y, num_rows, group_sizes, norm_scale, revert, weight
     return (routes * weights[..., None]).sum(axis=1).astype(y.dtype)
 
 
-@pytest.mark.parametrize(("num_tokens", "experts_start"), [(32, 0), (32, 48), (8, 16)])
-def test_expert_norm_combine_matches_xla(num_tokens, experts_start):
-    num_local, topk, hidden, eps = 16, 8, 1024, 1e-12
-    rng = np.random.default_rng(num_tokens + experts_start)
-    ids = np.argsort(rng.random((num_tokens, 256)), axis=1)[:, :topk]
-    local = ids - experts_start
+def _decode_routes(num_tokens, experts_start, num_local, topk, seed):
+    """Uniform top-k global expert ids and their stable counting-sort layout on
+    the EP rank holding `num_local` experts from `experts_start`:
+    (ids [T, topk], revert [T, topk], group_sizes [E], num_rows)."""
+    rng = np.random.default_rng(seed)
+    num_experts = num_local if experts_start is None else 256
+    ids = np.argsort(rng.random((num_tokens, num_experts)), axis=1)[:, :topk]
+    local = ids - (experts_start or 0)
     keys = np.where((local >= 0) & (local < num_local), local, num_local).reshape(-1)
     order = np.argsort(keys, kind="stable")
     revert = np.empty_like(order)
     revert[order] = np.arange(order.size)
     group_sizes = np.bincount(keys, minlength=num_local + 1)[:num_local]
     num_rows = int(group_sizes.sum())
+    return ids, revert.reshape(num_tokens, topk), group_sizes, num_rows
+
+
+# experts_start None: every route is this rank's (no EP).
+_DECODE_CASES = [(32, 0), (32, 48), (16, 16), (64, 32), (16, None)]
+
+
+@pytest.mark.parametrize(("num_tokens", "experts_start"), _DECODE_CASES)
+def test_route_dispatch_matches_counting_sort(num_tokens, experts_start):
+    num_local, topk = 16, 8
+    ids, revert, group_sizes, num_rows = _decode_routes(
+        num_tokens, experts_start, num_local, topk, num_tokens
+    )
+    x = jnp.concatenate(
+        [_wide_range_rows(num_tokens, seed) for seed in range(8)], axis=1
+    )
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+        rows, sizes, bounds, got_revert, got_rows = decode_rows.route_dispatch(
+            x,
+            jnp.asarray(ids, jnp.int32),
+            jnp.int32(experts_start or 0),
+            num_experts=num_local,
+        )
+    np.testing.assert_array_equal(np.asarray(got_rows), [num_rows])
+    np.testing.assert_array_equal(np.asarray(sizes), group_sizes)
+    ends = np.cumsum(group_sizes)
+    np.testing.assert_array_equal(np.asarray(bounds), [ends - group_sizes, ends])
+    owned = revert < num_rows
+    got_revert = np.asarray(got_revert)
+    np.testing.assert_array_equal(got_revert[owned], revert[owned])
+    assert (got_revert[~owned] >= num_rows).all()
+    token = np.empty(revert.size, np.int64)
+    token[revert.reshape(-1)] = np.arange(revert.size) // topk
+    expected = jax_experts.mxfp8_quant_dequant(x)[token]
+    # Equal values; a -0 comes back as +0, as from a one-hot matmul.
+    np.testing.assert_array_equal(
+        np.asarray(rows[:num_rows], np.float32),
+        np.asarray(expected[:num_rows], np.float32),
+    )
+
+
+@pytest.mark.parametrize(("num_tokens", "experts_start"), _DECODE_CASES)
+def test_expert_norm_combine_matches_xla(num_tokens, experts_start):
+    num_local, topk, hidden, eps = 16, 8, 1024, 1e-12
+    _, revert, group_sizes, num_rows = _decode_routes(
+        num_tokens, experts_start, num_local, topk, num_tokens + 1
+    )
+    rng = np.random.default_rng(num_tokens)
     y = rng.standard_normal((num_tokens * topk, hidden)).astype(np.float32)
     y[num_rows:] = np.nan  # rows the GMM never wrote
     weights = rng.random((num_tokens, topk)).astype(np.float32) + 0.1
-    args = (
-        jnp.asarray(y).astype(jnp.bfloat16),
-        jnp.int32(num_rows),
-        jnp.asarray(group_sizes, jnp.int32),
-        jnp.asarray(rng.random((num_local, hidden)) + 0.5, jnp.float32),
-        jnp.asarray(revert.reshape(num_tokens, topk), jnp.int32),
-        jnp.asarray(weights / weights.sum(1, keepdims=True)),
-    )
+    weights = jnp.asarray(weights / weights.sum(1, keepdims=True))
+    y = jnp.asarray(y).astype(jnp.bfloat16)
+    norm_scale = jnp.asarray(rng.random((num_local, hidden)) + 0.5, jnp.float32)
+    ends = np.cumsum(group_sizes)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
-        got = norm_combine.expert_norm_combine(*args, eps=eps)
-    expected = _norm_combine_reference(*args, eps)
+        got = decode_rows.expert_norm_combine(
+            y,
+            jnp.asarray([num_rows], jnp.int32),
+            jnp.asarray([ends - group_sizes, ends], jnp.int32),
+            norm_scale,
+            jnp.asarray(revert, jnp.int32),
+            weights,
+            eps=eps,
+        )
+    expected = _norm_combine_reference(
+        y,
+        num_rows,
+        jnp.asarray(group_sizes),
+        norm_scale,
+        jnp.asarray(revert),
+        weights,
+        eps,
+    )
     # Same per-route math; the FP32 sums may round in another order.
     np.testing.assert_allclose(
         np.asarray(got, np.float32),

@@ -67,7 +67,7 @@ def _chunk(x: jax.Array, out_dtype: jnp.dtype, *, relu2: bool = False) -> jax.Ar
     return out.reshape(_LANES, rows).T
 
 
-def _quantize_rows(x_ref, o_ref, *, relu2: bool = False) -> None:
+def quantize_rows(x_ref, o_ref, *, relu2: bool = False) -> None:
     """`_chunk` over every 128-lane chunk of `x_ref`, into `o_ref`.
 
     Fewer than 128 rows would leave the transposed chunk lane-sparse, so
@@ -91,7 +91,7 @@ def _quantize_rows(x_ref, o_ref, *, relu2: bool = False) -> None:
 
 
 def _kernel(x_ref, o_ref):
-    _quantize_rows(x_ref, o_ref)
+    quantize_rows(x_ref, o_ref)
 
 
 # Sublanes of a BF16 tile.
@@ -147,7 +147,7 @@ _RELU2_BLOCK_COLS = 4096
 def _relu2_kernel(num_rows_ref, x_ref, o_ref):
     @pl.when(pl.program_id(0) * x_ref.shape[0] < num_rows_ref[0])
     def _():
-        _quantize_rows(x_ref, o_ref, relu2=True)
+        quantize_rows(x_ref, o_ref, relu2=True)
 
 
 # A decode bucket has a few hundred sorted rows, of which a rank computes a
@@ -162,7 +162,7 @@ def _relu2_small_kernel(num_rows_ref, x_hbm, o_hbm, buf):
     def body(b, carry):
         rows = pl.ds(pl.multiple_of(b * block_rows, block_rows), block_rows)
         pltpu.sync_copy(o_hbm.at[rows], buf)
-        _quantize_rows(buf, buf, relu2=True)
+        quantize_rows(buf, buf, relu2=True)
         pltpu.sync_copy(buf, o_hbm.at[rows])
         return carry
 

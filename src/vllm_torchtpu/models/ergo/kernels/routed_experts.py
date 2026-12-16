@@ -44,7 +44,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     ragged_gather_reduce,
 )
 
-from . import expert_norm, mxfp8, norm_combine
+from . import decode_rows, expert_norm, mxfp8
 
 MXFP8_BLOCK = 32
 _E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
@@ -184,24 +184,37 @@ def routed_experts(
     num_tokens, hidden = hidden_states.shape
     num_experts = w13.shape[0]
     assert w13.shape[1] == hidden and w2.shape[2] == hidden
-    if use_ep:
-        local_ids = topk_ids - experts_start
-        owned = (local_ids >= 0) & (local_ids < num_experts)
-        topk_ids = jnp.where(owned, local_ids, -1)
-    if mxfp8.fits(hidden_states):
-        x_quant = mxfp8.mxfp8_quant_dequant(hidden_states)
+    # A decode batch: routing, MXFP8 rounding, dispatch, expert norm and
+    # combine run as Pallas passes over the computed rows only.
+    decode = decode_rows.fits(num_tokens, num_tokens * topk, hidden, num_experts)
+    if decode:
+        x, group_sizes, bounds, revert, num_computed = decode_rows.route_dispatch(
+            hidden_states,
+            topk_ids,
+            experts_start if use_ep else jnp.zeros((), jnp.int32),
+            num_experts=num_experts,
+        )
     else:
-        x_quant = mxfp8_quant_dequant(hidden_states)
-    x, group_sizes, revert, _, valid, _ = prepare_routed_gmm_inputs(
-        x_quant,
-        topk_ids,
-        topk_weights,
-        local_num_experts=num_experts,
-        topk=topk,
-        use_ep=use_ep,
-        use_sparse_core=use_sparse_core,
-        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
-    )
+        if use_ep:
+            local_ids = topk_ids - experts_start
+            owned = (local_ids >= 0) & (local_ids < num_experts)
+            topk_ids = jnp.where(owned, local_ids, -1)
+        if mxfp8.fits(hidden_states):
+            x_quant = mxfp8.mxfp8_quant_dequant(hidden_states)
+        else:
+            x_quant = mxfp8_quant_dequant(hidden_states)
+        x, group_sizes, revert, _, valid, _ = prepare_routed_gmm_inputs(
+            x_quant,
+            topk_ids,
+            topk_weights,
+            local_num_experts=num_experts,
+            topk=topk,
+            use_ep=use_ep,
+            use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        )
+        ends = jnp.cumsum(group_sizes)
+        num_computed = ends[-1]
     # Block-32 scales sit below the MXU width, so gmm_v2 dequantizes the
     # weights to BF16 (exact for E4M3 times a power of two) and runs the
     # matmul with BF16 activations accumulated in FP32.
@@ -215,26 +228,25 @@ def routed_experts(
     h = gmm(
         x, w13, rhs_scale=w13_scale, tile_info=_gmm_tiles(x.shape[0], *w13.shape[1:])
     )
-    ends = jnp.cumsum(group_sizes)
-    num_computed = ends[-1]
-    map_computed_rows = functools.partial(
-        _map_computed_rows, num_computed=num_computed, use_ep=use_ep
-    )
-    if use_ep and mxfp8.relu2_fits(h):
+    if (use_ep or decode) and mxfp8.relu2_fits(h):
         a = mxfp8.relu2_quant_dequant_rows(h, num_computed)
     else:
-        a = map_computed_rows(lambda _, rows: mxfp8_quant_dequant(relu2(rows)), h)
+        a = _map_computed_rows(
+            lambda _, rows: mxfp8_quant_dequant(relu2(rows)),
+            h,
+            num_computed,
+            use_ep=use_ep,
+        )
     y = gmm(
         a, w2, rhs_scale=w2_scale, tile_info=_gmm_tiles(a.shape[0], *w2.shape[1:])
     )
-    if norm_combine.fits(num_tokens, *y.shape):
-        # A decode batch: norm and combine only the computed rows, in VMEM.
-        return norm_combine.expert_norm_combine(
+    if decode:
+        return decode_rows.expert_norm_combine(
             y,
             num_computed,
-            group_sizes,
+            bounds,
             norm_scale,
-            revert.reshape(num_tokens, topk),
+            revert,
             topk_weights,
             eps=eps,
         )
@@ -242,11 +254,13 @@ def routed_experts(
     if use_ep and expert_norm.fits(y, norm_scale):
         normed = expert_norm.expert_norm_rows(y, norm_scale, ends, eps=eps)
     else:
-        normed = map_computed_rows(
+        normed = _map_computed_rows(
             functools.partial(
                 expert_norm_rows, group_ends=ends, norm_scale=norm_scale, eps=eps
             ),
             y,
+            num_computed,
+            use_ep=use_ep,
         )
 
     if use_ep and use_sparse_core and revert.size > onehot_moe_permute_threshold:
