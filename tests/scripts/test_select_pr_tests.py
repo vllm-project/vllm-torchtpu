@@ -120,6 +120,7 @@ _TEMP_CONFIG = """\
     selectable_steps:
       tests:
         - unit_tests_general_pr
+        - unit_tests_llm_pr
         - unit_tests_multichip_pr
         - unit_tests_spec_decode_pr
         - unit_tests_spec_decode_multichip_pr
@@ -143,6 +144,8 @@ class SelectPrTestsTest(unittest.TestCase):
                 "tests/foo/test_cpu.py": "def test_x():\n    pass\n",
                 "tests/foo/test_tpu.py": "@pytest.mark.tpu_test\ndef test_x(): ...\n",
                 "tests/foo/helpers.py": "X = 1\n",
+                "tests/entrypoints/llm/test_llm_sample.py": "def test_llm(): ...\n",
+                **{path: "def test_e2e(): ...\n" for path in sorted(sp.LLM_TEST_FILES)},
                 sp.SPEC_DECODE_E2E: "def test_spec(): ...\n",
                 # Test modules other tests import from, in each import form.
                 "tests/foo/test_base.py": "TOL = 1e-3\n",
@@ -210,6 +213,7 @@ class SelectPrTestsTest(unittest.TestCase):
             self.config.selectable,
             {
                 "unit_tests_general_pr",
+                "unit_tests_llm_pr",
                 "unit_tests_multichip_pr",
                 "unit_tests_spec_decode_pr",
                 "unit_tests_spec_decode_multichip_pr",
@@ -249,10 +253,17 @@ class SelectPrTestsTest(unittest.TestCase):
         # Docs: the same pattern bootstrap's docs-only check uses.
         for path in ("docs/x.md", "README.md", "CONTRIBUTING.md", "docs/img.png"):
             self.assertEqual(steps(path), frozenset(), path)
-        # Both PR unit-test steps collect every test file, markers or not.
+        # Regular test files run in general + multichip; shared-engine LLM E2E
+        # files run in llm + multichip; spec-decode runs in its own two steps.
         for path in ("tests/foo/test_cpu.py", "tests/foo/test_tpu.py"):
             self.assertEqual(steps(path), sp.UNIT_TEST_STEPS, path)
+        for path in (
+            "tests/entrypoints/llm/test_llm_sample.py",
+            *sorted(sp.LLM_TEST_FILES),
+        ):
+            self.assertEqual(steps(path), sp.LLM_TEST_STEPS, path)
         self.assertEqual(steps("tests/foo/test_deleted.py"), frozenset())
+        self.assertFalse(sp.is_llm_test_file(sp.SPEC_DECODE_E2E))
         self.assertEqual(steps(sp.SPEC_DECODE_E2E), sp.SPEC_DECODE_STEPS)
         # A module named only in a docstring or comment is not imported.
         self.assertEqual(steps("tests/foo/test_named.py"), sp.UNIT_TEST_STEPS)
@@ -405,9 +416,9 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(record["skipped"], [])
         self.assertEqual(record["would_skip"], list(sel.would_skip))
         self.assertIn("shadow mode, nothing skipped", sel.summary())
-        self.assertIn("would skip 5 of 6", sel.summary())
+        self.assertIn("would skip 6 of 7", sel.summary())
         on = self._select(files, "on")
-        self.assertIn("skipped 5 of 6", on.summary())
+        self.assertIn("skipped 6 of 7", on.summary())
         full = self._select(["src/x.py"], "on")
         self.assertIn("`src/x.py` needs the full build", full.summary())
         off = self._select(files, "off")
@@ -494,6 +505,28 @@ class SelectPrTestsTest(unittest.TestCase):
         steps, rule = sp.classify(sp.SPEC_DECODE_E2E, config, _REPO_ROOT)
         self.assertEqual((steps, rule), (sp.SPEC_DECODE_STEPS, "unit test file"))
 
+    def test_llm_rule_applies_on_the_real_tree(self) -> None:
+        config = sp.load_config(_REPO_ROOT)
+        imports = sp.ImportIndex(_REPO_ROOT)
+        for path in sorted(sp.LLM_TEST_FILES):
+            self.assertTrue((_REPO_ROOT / path).is_file(), path)
+            steps, rule = sp.classify(path, config, _REPO_ROOT, imports)
+            self.assertEqual((steps, rule), (sp.LLM_TEST_STEPS, "unit test file"), path)
+        for directory in sp.LLM_TEST_DIRS:
+            candidates = [
+                rel
+                for p in sorted((_REPO_ROOT / directory).rglob("*.py"))
+                if sp._TEST_FILE_RE.match(p.name)
+                and (rel := p.relative_to(_REPO_ROOT).as_posix()) != sp.SPEC_DECODE_E2E
+                and not (imports.importers(p.stem) - {rel})
+            ]
+            self.assertTrue(candidates, directory)
+            for path in candidates:
+                steps, rule = sp.classify(path, config, _REPO_ROOT, imports)
+                self.assertEqual(
+                    (steps, rule), (sp.LLM_TEST_STEPS, "unit test file"), path
+                )
+
     def test_selectable_steps_are_pr_steps_of_their_lane(self) -> None:
         config = sp.load_config(_REPO_ROOT)
         for lane, keys in (
@@ -503,8 +536,8 @@ class SelectPrTestsTest(unittest.TestCase):
             pr_keys = {s.get("key") for s in _pipeline_steps(lane) if _runs_on_prs(s)}
             for key in keys:
                 self.assertIn(key, pr_keys, f"{key} is not a PR step of {lane}")
-        # The built-in unit-test rule names steps that must be selectable.
-        for key in (*sp.UNIT_TEST_STEPS, *sp.SPEC_DECODE_STEPS):
+        # The built-in unit-test rules name steps that must be selectable.
+        for key in (*sp.UNIT_TEST_STEPS, *sp.LLM_TEST_STEPS, *sp.SPEC_DECODE_STEPS):
             self.assertIn(key, config.test_steps)
 
     def test_no_kept_step_depends_on_a_selectable_step(self) -> None:
@@ -595,17 +628,41 @@ class SelectPrTestsTest(unittest.TestCase):
             for s in _pipeline_steps("tests")
             if _runs_on_prs(s)
         }
-        # Both collect every test file under tests/ but the spec-decode file.
-        for key in sp.UNIT_TEST_STEPS:
-            self.assertEqual(steps[key].get("test-file-pattern"), _UNIT_TEST_PATTERN)
-            self.assertEqual(
-                steps[key].get("test-file-exclude-pattern"), sp.SPEC_DECODE_E2E
-            )
+        llm_dir_globs = [f"{d}**" for d in sp.LLM_TEST_DIRS]
+        llm_file_globs = [
+            *(f"{d}**/{{test_*,*_test}}.py" for d in sp.LLM_TEST_DIRS),
+            *sorted(sp.LLM_TEST_FILES),
+        ]
+        general_exclude = (
+            "{" + ",".join([*llm_dir_globs, *sorted(sp.LLM_TEST_FILES)]) + "}"
+        )
+        llm_include = "{" + ",".join(llm_file_globs) + "}"
+        # General excludes the LLM step's files (which include spec_decode);
+        # LLM collects them minus spec_decode; multichip collects all minus
+        # spec_decode; spec_decode steps collect only spec_decode.
+        self.assertEqual(
+            steps[sp.GENERAL_STEP].get("test-file-pattern"), _UNIT_TEST_PATTERN
+        )
+        self.assertEqual(
+            steps[sp.GENERAL_STEP].get("test-file-exclude-pattern"), general_exclude
+        )
+        self.assertEqual(steps[sp.LLM_STEP].get("test-file-pattern"), llm_include)
+        self.assertEqual(
+            steps[sp.LLM_STEP].get("test-file-exclude-pattern"), sp.SPEC_DECODE_E2E
+        )
+        self.assertEqual(
+            steps[sp.MULTICHIP_STEP].get("test-file-pattern"), _UNIT_TEST_PATTERN
+        )
+        self.assertEqual(
+            steps[sp.MULTICHIP_STEP].get("test-file-exclude-pattern"),
+            sp.SPEC_DECODE_E2E,
+        )
         for key in sp.SPEC_DECODE_STEPS:
             self.assertEqual(steps[key].get("test-file-pattern"), sp.SPEC_DECODE_E2E)
         # Every other selectable tests-lane step collects files outside tests/.
         config = sp.load_config(_REPO_ROOT)
-        for key in set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS:
+        known_unit = sp.UNIT_TEST_STEPS | sp.LLM_TEST_STEPS | sp.SPEC_DECODE_STEPS
+        for key in set(config.test_steps) - known_unit:
             pattern = steps[key].get("test-file-pattern", "")
             self.assertFalse(pattern.startswith("tests/"), key)
 
@@ -634,7 +691,12 @@ class SelectPrTestsTest(unittest.TestCase):
             for lane in ("tests", "integration", "verify")
             for s in _pipeline_steps(lane)
         }
-        other_tests = set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS
+        other_tests = (
+            set(config.test_steps)
+            - sp.UNIT_TEST_STEPS
+            - sp.LLM_TEST_STEPS
+            - sp.SPEC_DECODE_STEPS
+        )
         for key in [*config.integration_steps, *sorted(other_tests)]:
             sources = {
                 "command": code(_commands(steps[key])),
