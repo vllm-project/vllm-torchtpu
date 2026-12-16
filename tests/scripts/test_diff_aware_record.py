@@ -376,6 +376,10 @@ class RecorderTest(unittest.TestCase):
                 for record in records:
                     text = record.read_text(encoding="utf-8")
                     self.assertIn("\n#end\t", text, record.name)
+                    if target == "fakepkg.entered":
+                        # restart_events lets the child record what the
+                        # parent already entered.
+                        self.assertIn("\tentered\t1\n", text, record.name)
 
     def test_stays_off_unless_out_and_root_are_both_set(self) -> None:
         # Every Python process of a recorded pod loads fnrec; with only one of
