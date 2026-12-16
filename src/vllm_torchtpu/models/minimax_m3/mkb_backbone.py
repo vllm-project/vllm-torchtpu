@@ -88,8 +88,13 @@ def skip_windows(skip=None, paddings=None) -> tuple:
     python ints only: Dynamo runs this inside the trace (no max(..., default=))."""
     skip = SKIP_TOKENS if skip is None else skip
     pads = PADDINGS["p"] if paddings is None else paddings
+    return _windows(skip, pads)
+
+
+def _windows(sizes, pads) -> tuple:
+    """skip_windows' open intervals (lo, hi) around each of `sizes` between its neighbour buckets in `pads`."""
     out = []
-    for s in sorted(skip):
+    for s in sorted(sizes):
         lo, hi = s - 8, s + 8
         found_lo = found_hi = False
         for p in pads:
@@ -173,6 +178,102 @@ WS_FIRST = 4  # MODE=ws: the program's first layer (aligned to the 4-layer scale
 def ws_buckets() -> tuple:
     """MODE=ws: the decode T the whole-step program serves (TPU_MINIMAX_M3_MK_WS_BUCKETS)."""
     return tuple(sorted(int(x) for x in str(envs.TPU_MINIMAX_M3_MK_WS_BUCKETS).split(",") if x.strip()))
+
+
+def ws_windows(buckets=None, paddings=None) -> tuple:
+    """MODE=ws: each whole-step bucket b as an open interval (lo, hi) whose bounds sit halfway to its neighbour
+    compile buckets (none known: b -/+ 8). Bound comparisons keep the symbolic T dynamic, as skip_windows' do. The
+    bounds are not buckets: skip_windows' bounds are, so a bucket between a WS bucket and a SKIP bucket (e.g. 40
+    between 32 and 48) would otherwise get the guards T >= 40 and T <= 40 and pin the token dim. A trace at hint
+    T = b serves bucket b alone, so every WS bucket is a shape variant of its own."""
+    pads = PADDINGS["p"] if paddings is None else paddings
+    out = []
+    for (lo, hi), b in zip(_windows(ws_buckets() if buckets is None else buckets, pads),
+                           sorted(ws_buckets() if buckets is None else buckets)):
+        out.append(((lo + b) // 2, -(-(b + hi) // 2)))
+    return tuple(out)
+
+
+def ws_step(plan: Any, num_tokens: int) -> bool:
+    """Whether a step applies() already admitted runs the MODE=ws whole-step program: its T is in a WS bucket's
+    window. Steps of other T in the MKB window keep the plan's c32 attention path (mode attn behaviour)."""
+    if getattr(plan, "mode", None) != "ws":
+        return False
+    return any(lo < num_tokens < hi for lo, hi in ws_windows())
+
+
+def ws_applies(model: Any, num_tokens: int) -> bool:
+    """applies() and ws_step(): the step runs the whole-step program (host side: tally, warmup check)."""
+    plan = plan_of(model)
+    return plan is not None and ws_step(plan, num_tokens) and applies(model, num_tokens)
+
+
+def ws_refusals(buckets, paddings, *, min_tokens: int, max_tokens: int, skip, ops=None,
+                route_bound: int | None = None, route_on: bool = True) -> list[str]:
+    """MODE=ws arm-time checks on the runner's buckets: every WS bucket is a compile bucket inside the MKB window
+    (MIN..MAX_TOKENS, not SKIP_TOKENS) and has its program (`ops`: Plan.ws_ops, None skips), and ROUTE_LARGE is
+    active (the program has no large-class fallback: those steps must run at the served bucket). One line per
+    problem; empty = OK."""
+    out = []
+    pads = {int(p) for p in paddings}
+    if not buckets:
+        out.append("TPU_MINIMAX_M3_MK_WS_BUCKETS is empty")
+    for b in buckets:
+        if b not in pads:
+            out.append(f"WS bucket {b} is not a compile bucket (paddings {sorted(pads)}): its window would hold "
+                       "another bucket or none")
+        if not max(min_tokens, 1) <= b <= max_tokens or b in skip:
+            out.append(f"WS bucket {b} is outside the MKB window (MIN..MAX_TOKENS {min_tokens}..{max_tokens}, "
+                       f"SKIP_TOKENS {sorted(skip)})")
+        if ops is not None and b not in ops:
+            out.append(f"WS bucket {b} has no whole-step program in Plan.ws_ops (built: {sorted(ops)})")
+    if route_on and route_bound is None:
+        out.append("MODE=ws needs TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE active (large-class steps routed to the "
+                   "served bucket above MAX_TOKENS)")
+    return out
+
+
+def arm_ws(model: Any, paddings, route_bound: int | None) -> tuple:
+    """Runner, after arm() and arm_route_large(): MODE=ws checks (ws_refusals, raising) and the log line naming
+    the buckets / windows the whole-step program serves. Returns the WS buckets (() when not MODE=ws)."""
+    holder = plan_holder(model)
+    plan = None if holder is None else plan_of(holder)
+    if getattr(plan, "mode", None) != "ws":
+        return ()
+    buckets = ws_buckets()
+    bad = ws_refusals(buckets, paddings, min_tokens=MIN_TOKENS, max_tokens=MAX_TOKENS, skip=SKIP_TOKENS,
+                      ops=plan.ws_ops, route_bound=route_bound)
+    if bad:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws: " + "; ".join(bad))
+    _WS_WARM.clear()
+    logger.warning("[mkb] MODE=ws: decode steps of T %s (windows %s) run layers %d.. in the whole-step program; "
+                   "other T in %d..%d (skip %s) keep the c32 attention path", list(buckets), list(ws_windows()),
+                   plan.first, MIN_TOKENS, MAX_TOKENS, sorted(SKIP_TOKENS) or "-")
+    return buckets
+
+
+_WS_WARM: set = set()  # MODE=ws: the WS buckets a warmup forward ran as whole-step steps
+
+
+def note_warmup(model: Any, num_tokens: int) -> None:
+    """Runner, inside a warmup forward's context: record a WS bucket the step runs as a whole-step step. applies()
+    reads shapes only, so the host answer here is the trace's branch."""
+    holder = plan_holder(model)
+    if holder is not None and ws_applies(holder, num_tokens):
+        _WS_WARM.add(int(num_tokens))
+
+
+def check_ws_warmed(model: Any) -> None:
+    """Runner, after the warmup ladder: every WS bucket was traced and compiled on the whole-step branch (else its
+    first serving step would compile). Raises naming the missing buckets."""
+    holder = plan_holder(model)
+    plan = None if holder is None else plan_of(holder)
+    if getattr(plan, "mode", None) != "ws":
+        return
+    if missing := sorted(set(ws_buckets()) - _WS_WARM):
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws: warmup never ran WS buckets {missing} on the "
+                           f"whole-step branch (warmed {sorted(_WS_WARM)}); their first serving step would compile")
+    logger.warning("[mkb] MODE=ws: warmup compiled the whole-step program at T %s", sorted(_WS_WARM))
 
 
 def mode() -> str:
@@ -365,7 +466,7 @@ def applies(model: Any, num_tokens: int) -> bool:
     return not msa_indexer.is_prefill_step(num_tokens, num_seqs, attn.decode_rows)
 
 
-_TALLY: dict = {"mkb": {}, "served": {}, "large": {}, "bumped": {}, "n": 0}
+_TALLY: dict = {"mkb": {}, "served": {}, "large": {}, "bumped": {}, "ws": {}, "n": 0}
 TALLY_EVERY = 500
 # c32_layer.LARGE_CLASS_ROWS == c32_ns.LARGE_CLASS_ROWS (pinned by a test): the most folded index rows of one request
 # the c32 MKB layer serves; a request past it is in the indexer's large class (the in-op lax.cond fallback).
@@ -389,8 +490,9 @@ def plan_holder(model: Any) -> Any:
 def large_q_bound(plan: Any) -> int | None:
     """The most scheduled tokens (q_len) of one request the armed c32 MKB attention serves without its large-class
     fallback: LARGE_CLASS_ROWS // fold (c32split folds its lanes = n // dcp heads, c32ns 1). None: no such bound
-    (not armed, not mode attn, or kind c16)."""
-    if plan is None or getattr(plan, "mode", None) != "attn":
+    (not armed, not mode attn / ws, or kind c16). MODE=ws: the c32 attention plan of the non-WS steps; the WS
+    program shares the c32split large-class row bound."""
+    if plan is None or getattr(plan, "mode", None) not in ("attn", "ws"):
         return None
     kind = getattr(plan, "attn_kind", None)
     if kind == "c32ns":
@@ -469,13 +571,15 @@ def tally(model: Any, num_tokens: int, max_q_len: int | None = None) -> None:
     mk = applies(holder, num_tokens)
     side = _TALLY["mkb" if mk else "served"]
     side[num_tokens] = side.get(num_tokens, 0) + 1
+    if mk and ws_step(plan, num_tokens):
+        _TALLY["ws"][num_tokens] = _TALLY["ws"].get(num_tokens, 0) + 1
     if mk and max_q_len is not None:
         bound = large_q_bound(plan)
         if bound is not None and max_q_len > bound:
             _TALLY["large"][num_tokens] = _TALLY["large"].get(num_tokens, 0) + 1
     _TALLY["n"] += 1
     if _TALLY["n"] % TALLY_EVERY == 0:
-        extra = "".join(f" {k} {dict(sorted(_TALLY[k].items()))}" for k in ("large", "bumped") if _TALLY.get(k))
+        extra = "".join(f" {k} {dict(sorted(_TALLY[k].items()))}" for k in ("ws", "large", "bumped") if _TALLY.get(k))
         logger.warning("[mkb] step tally after %d steps: mkb %s served %s%s", _TALLY["n"],
                        dict(sorted(_TALLY["mkb"].items())), dict(sorted(_TALLY["served"].items())), extra)
 
@@ -535,9 +639,11 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs the int4_per_token_head KV cache")
         if not re.search(r"decode[-_]context[-_]parallel[-_]size[= ]+2\b", args):
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs --decode-context-parallel-size=2")
-        if mode_ == "attn" and re.search(r"shard[-_]index[-_]cache", args):
-            out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn refuses a sharded index cache")
-    if mode_ != "attn":
+        if mode_ in ("attn", "ws") and re.search(r"shard[-_]index[-_]cache", args):
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE={mode_} refuses a sharded index cache")
+    if mode_ == "ws":
+        out += ws_env_refusals(env)
+    if mode_ not in ("attn", "ws"):
         mega = num("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS")
         if mega <= 0:
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0 (Kernel A layers)")
@@ -578,6 +684,48 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
 
     out += mkb_c32_ep.env_refusals(env)
+    return out
+
+
+def ws_env_refusals(env: Mapping[str, str]) -> list[str]:
+    """The MODE=ws items of env_refusals: the whole-step program reads the KV_STACK rows and the dual-layout TP
+    expert copy, has no large-class fallback (ROUTE_LARGE), serves its buckets as shape variants of their own
+    (strict key), and replaces the MKB forms it would collide with (C32_EP / one-call, SEGMENTS=ka). The c32
+    attention items (ATTN_KIND, split window) are checked as for mode attn: the non-WS steps keep that path."""
+    out = []
+    if not _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK"):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK=1 (the program reads "
+                   "the stacked KV rows)")
+    if (env.get("TPU_MOE_EXPERT_LAYOUT", "") or "").strip().lower() != "dual":
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs TPU_MOE_EXPERT_LAYOUT=dual (the TP expert copy)")
+    if not _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE"):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE=1 (no in-program "
+                   "large-class fallback)")
+    if not _on(env, "TPU_SHAPE_VARIANTS_STRICT_KEY"):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs TPU_SHAPE_VARIANTS_STRICT_KEY=1 (each WS bucket is a "
+                   "trace of its own with its own inputs)")
+    if (kind := env.get("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c16") or "c16") != "c32split":
+        out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws needs ATTN_KIND=c32split (got {kind!r})")
+    for name in ("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP", "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL"):
+        if (env.get(name, "") or "").strip():
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws refuses {name} (unset it)")
+    if (env.get("TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS", "all") or "all").strip().lower() != "all":
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws refuses TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka (MODE=full "
+                   "Kernel A segments)")
+    raw = env.get("TPU_MINIMAX_M3_MK_WS_BUCKETS", "32,64,96")
+    try:
+        buckets = sorted(int(x) for x in str(raw).split(",") if x.strip())
+        skip = skip_tokens(env.get("TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""))
+        lo = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS", "0") or 0)
+        hi = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32") or 32)
+    except ValueError as e:
+        return out + [f"MODE=ws bucket / window env: {e}"]
+    if not buckets:
+        out.append("TPU_MINIMAX_M3_MK_WS_BUCKETS is empty")
+    for b in buckets:
+        if b % 8 or not max(lo, 1) <= b <= hi or b in skip:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_BUCKETS: {b} must be a multiple of 8 inside MIN..MAX_TOKENS "
+                       f"{lo}..{hi} and not in SKIP_TOKENS {sorted(skip)}")
     return out
 
 
