@@ -452,3 +452,13 @@ def test_to_slots_forms_agree(replicas):
         token = row_base + np.arange(rows)[:, None]
         want = table[e, token % n_rep[e]]
         np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("generation,want", [(7, True), (6, False), (-1, False)])
+def test_onehot_slots_only_on_v7x(monkeypatch, generation, want):
+    """The one-hot slot lookup was timed only on v7x; other chips and CPU
+    (version -1) keep the gathers."""
+    from vllm_torchtpu.kernels.fused_moe.v2 import layer
+
+    monkeypatch.setattr(layer, "get_tpu_version", lambda: generation)
+    assert layer._use_onehot_slots() is want

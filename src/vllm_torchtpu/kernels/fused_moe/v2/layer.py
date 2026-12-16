@@ -71,6 +71,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
     TokenReplicaLayout,
     replica_wire_rows,
 )
+from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import get_tpu_version
 
 # The scoring functions the router can apply to the gate logits. These
 # mirror `layers/adapter/moe_routing._apply_scoring_fn` exactly.
@@ -308,6 +309,16 @@ def _to_slots(topk_idx, expert_slot, row_base, *, onehot=False):
         axis=1,
     )
     return slot.reshape(topk_idx.shape).astype(jnp.int32)
+
+
+def _use_onehot_slots():
+    """Whether `_to_slots` takes its one-hot form on this chip.
+
+    The one-hot form was timed faster only on TPU v7x, where XLA offloads
+    the small gather to the SparseCore and the TensorCore waits for it.
+    Other chips, and CPU, keep the gathers until they are measured.
+    """
+    return get_tpu_version() == 7
 
 
 def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
@@ -628,6 +639,7 @@ def fused_ep_moe_v2(
     has_score_bias = score_bias is not None
     has_hash_ids = hash_topk_ids is not None
     has_expert_slot = expert_slot is not None
+    onehot_slots = has_expert_slot and _use_onehot_slots()
     if scoring_fn not in SCORING_FNS:
         raise ValueError(f"scoring_fn must be one of {SCORING_FNS}; got {scoring_fn!r}")
     if has_score_bias and score_bias.shape not in (
@@ -826,8 +838,10 @@ def fused_ep_moe_v2(
             if expert_slot_l is not None:
                 # Selection ran on global ids; only now do they become slots. A
                 # replicated expert's rows split over its copies by global row
-                # (see _to_slots).
-                topk_idx = _to_slots(topk_idx, expert_slot_l, me * t_local, onehot=True)
+                # (see _to_slots). One-hot only where measured faster (v7x).
+                topk_idx = _to_slots(
+                    topk_idx, expert_slot_l, me * t_local, onehot=onehot_slots
+                )
             topk_idx = _relabel_expert_ids_to_mesh_order(
                 topk_idx, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
             )
@@ -1309,6 +1323,7 @@ def fused_ep_moe_v2(
         row_bias,
         has_hash_ids and hash_topk_ids.dtype,
         has_expert_slot and tuple(cast(jax.Array, expert_slot).shape),
+        onehot_slots,
         has_expert_load,
         float(routed_scaling_factor),
         stage,
