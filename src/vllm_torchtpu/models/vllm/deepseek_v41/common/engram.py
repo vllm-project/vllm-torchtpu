@@ -8,6 +8,7 @@ its SWA cache module differs, the cache lifetime in ``ensure_cache``.
 import functools
 import mmap
 import tempfile
+from collections.abc import Callable
 from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -39,7 +40,7 @@ from vllm_torchtpu.model_loader_patches import register_row_slice
 
 from ..config import engram_cpu_offload
 from .host_exchange import start_exchange_rows
-from .host_gather import gather_weight_scale
+from .host_gather import PairedRowGather, gather_weight_scale
 
 if TYPE_CHECKING:
     from .host_transfer import PreparedEngramUpload
@@ -1076,6 +1077,24 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         )
         out.copy_((values * scale).masked_fill(~valid[:, :, None], 0).to(out.dtype))
 
+    def raw_gatherer(self, raw_out, scale_out) -> Callable[[torch.Tensor], None]:
+        """``gather_raw`` into these outputs, for a staging buffer refilled every
+        step. A DP-shared host table needs no row masking, so its checks and
+        array views are made here once."""
+        weight, scales = self._storage()
+        if (
+            self.tpu_dp_shared_memory
+            and self.tp_size == 1
+            and weight.device.type == "cpu"
+        ):
+            return PairedRowGather(
+                weight.view(torch.uint8),
+                scales,
+                raw_out.view(-1, self.dim),
+                scale_out.view(-1, self.dim // self.block_size),
+            )
+        return lambda indices: self.gather_raw(indices, raw_out, scale_out)
+
     def gather_raw(self, indices, raw_out, scale_out):
         """Gather local heads' raw FP8 bytes and E8M0 scale bytes (no dequant).
 
@@ -1232,6 +1251,10 @@ class Engram(upstream.Engram):
         self._active_upload: PreparedEngramUpload | None = None
         # The next start_prepared_embeddings's slot, picked ahead of its hashes.
         self._reserved_upload: PreparedEngramUpload | None = None
+        # Each upload slot's row gather into its host words (raw_gatherer).
+        self._slot_gathers: dict[
+            PreparedEngramUpload, Callable[[torch.Tensor], None]
+        ] = {}
         # TPU_DEEPSEEK_V41_ENGRAM_HBM state (``engram_hbm``), set on first use.
         self._uses_hbm: bool | None = None
         self._hbm_table: tuple | None = None
@@ -1333,16 +1356,22 @@ class Engram(upstream.Engram):
         if upload.device.shape[0] != num_tokens:
             raise ValueError("The reserved Engram slot holds another token count")
         packed = upload.acquire().view(torch.uint8)
-        cols, dim = self._host_raw.shape[1:]
-        blocks = dim // self.embed_tokens.block_size
-        raw_bytes = num_tokens * cols * dim
-        scale_bytes = num_tokens * cols * blocks
-        raw = packed[:raw_bytes].view(num_tokens, cols, dim)
-        scales = packed[raw_bytes : raw_bytes + scale_bytes].view(
-            num_tokens, cols, blocks
-        )
-        packed[raw_bytes + scale_bytes :].fill_(_INVALID_SCALE)
-        self.embed_tokens.gather_raw(hash_ids, raw, scales)
+        gather = self._slot_gathers.get(upload)
+        if gather is None:
+            # A slot's host words outlive it; only the gather writes its rows.
+            cols, dim = self._host_raw.shape[1:]
+            blocks = dim // self.embed_tokens.block_size
+            raw_bytes = num_tokens * cols * dim
+            scale_bytes = num_tokens * cols * blocks
+            raw = packed[:raw_bytes].view(num_tokens, cols, dim)
+            scales = packed[raw_bytes : raw_bytes + scale_bytes].view(
+                num_tokens, cols, blocks
+            )
+            packed[raw_bytes + scale_bytes :].fill_(_INVALID_SCALE)
+            gather = self._slot_gathers[upload] = self.embed_tokens.raw_gatherer(
+                raw, scales
+            )
+        gather(hash_ids)
         upload.start()
         return upload
 

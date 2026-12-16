@@ -449,6 +449,7 @@ def staging(transport, monkeypatch):
         dp_size=1,
         block_size=32,
         gather_raw=gather,
+        raw_gatherer=lambda raw, scale: lambda ids: gather(ids, raw, scale),
     )
     layer._init_staging(4, 32)
     return layer, events, weight, scales, namespace["dequant_fp8_rows"]

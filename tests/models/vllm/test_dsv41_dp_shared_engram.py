@@ -50,6 +50,31 @@ def test_shared_gather_preserves_hash_slice(monkeypatch, index_dtype):
     assert torch.equal(scale_out, scales[indices.long()])
 
 
+@pytest.mark.cpu_test
+def test_shared_raw_gatherer_matches_gather_raw():
+    # A staging buffer's prepared gather writes what gather_raw writes, step
+    # after step.
+    weight, scales = _table(sum(_HEAD_SIZES))
+    raw_out = torch.empty((2, 4, _DIM), dtype=torch.uint8)
+    scale_out = torch.empty((2, 4, _DIM // _BLOCK), dtype=torch.uint8)
+    embedding = SimpleNamespace(
+        tpu_dp_shared_memory=True,
+        tp_size=1,
+        dim=_DIM,
+        block_size=_BLOCK,
+        _storage=lambda: (weight, scales),
+    )
+    gather = common_engram.ParallelEngramEmbedding.raw_gatherer(
+        embedding, raw_out, scale_out
+    )
+    assert isinstance(gather, common_engram.PairedRowGather)
+    for step in range(3):
+        indices = (torch.arange(24, dtype=torch.int32).view(2, 3, 4) + step)[:, 1, :]
+        gather(indices)
+        assert torch.equal(raw_out, weight.view(torch.uint8)[indices.long()])
+        assert torch.equal(scale_out, scales[indices.long()])
+
+
 def _group(rank: int, ranks: list[int], cpu_group) -> SimpleNamespace:
     def broadcast_object(obj=None):
         objects = [obj]
