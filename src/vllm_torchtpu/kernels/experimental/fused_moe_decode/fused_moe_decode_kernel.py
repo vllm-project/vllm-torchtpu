@@ -62,14 +62,18 @@ from jax.experimental.pallas import tpu as pltpu
 # pressure at large token counts and issues more, shorter matmuls.
 _N_CHUNK = 512
 # Upper bound on the weight ring depth. The depth one call uses is picked by
-# _weight_ring_depth: the most slots, at most this and at least 3, whose expert
-# weights fit in half of VMEM. One slot holds the expert whose first matmul is
-# in flight, so depth - 2 weight transfers run ahead of compute. For
-# Qwen3.5-397B at 8 ranks this bound sets the depth with TP experts (6 slots of
-# 1.5 MiB); with EP experts (12 MiB per slot) VMEM caps it at 3. A deeper ring
-# hides more DMA latency when experts are small, but the VMEM it takes lowers
-# the token cap vmem_bytes allows.
+# _weight_ring_depth: at most this and at least 3, the slots that keep
+# _RING_AHEAD_BYTES in flight behind the expert computing, if half of VMEM
+# holds them. For Qwen3.5-397B at 8 ranks this bound sets the depth with TP
+# experts (6 slots of 1.5 MiB); with EP experts (12 MiB per slot) VMEM caps it
+# at 3. A deeper ring hides more DMA latency when experts are small, but the
+# VMEM it takes lowers the token cap vmem_bytes allows.
 _NUM_BUFFERS = 6
+# Expert weight bytes the ring holds besides the slot being finished. Fewer
+# starve the loop of HBM bandwidth; more concurrent transfers than that stream
+# slower, not faster: with 3 MiB experts (Qwen3.5-35B-A3B at EP4) a ring of 4
+# slots ran the loop fastest, ahead of 3, 5 and 6.
+_RING_AHEAD_BYTES = 9 << 20
 # Columns per FP8 activation scale: each row of the hidden states (and of the
 # activated intermediate) gets one scale per block of this many columns, the
 # block gmm_v2 uses on the GMM path, so one outlier channel coarsens only its
@@ -428,6 +432,8 @@ def _kernel(
             return acc1_next
 
         last = lax.fori_loop(0, units - 1, expert_body, first_matmul(w1_ring.at[0]))
+        # Traced a second time on purpose: the loop body cannot finish the
+        # last unit without also issuing a first matmul past it.
         finish(units - 1, last)
 
     if n_ranks <= 1:
@@ -892,11 +898,13 @@ def _routes_from_logits(logits, topk, renormalize, dtype):
 
 
 def _weight_ring_depth(h, i, weight_dtype):
-    """Deepest weight ring (at most _NUM_BUFFERS slots, at least 3) whose slots
-    fit in half of VMEM; one slot holds an expert's w1 and w2."""
+    """Weight ring depth (at most _NUM_BUFFERS slots, at least 3): one slot
+    for the expert computing and enough to keep _RING_AHEAD_BYTES in flight,
+    if they fit in half of VMEM; one slot holds an expert's w1 and w2."""
     slot = 3 * h * i * jnp.dtype(weight_dtype).itemsize
     fit = pltpu.get_tpu_info().vmem_capacity_bytes // 2 // slot
-    return max(3, min(_NUM_BUFFERS, fit))
+    ahead = -(-_RING_AHEAD_BYTES // slot)
+    return max(3, min(_NUM_BUFFERS, fit, ahead + 1))
 
 
 # Blocked mode: candidate block widths in order of preference, and the VMEM
