@@ -167,6 +167,7 @@ def _init_device_patches():
             return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
         ),
         patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
+        patch("vllm_torchtpu.worker.tpu_worker.TPUMMEncoderModelRunner"),
         patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
     ):
         yield init_distributed_environment
@@ -360,6 +361,30 @@ def test_init_device_initializes_ec_transfer_before_the_model_runner(monkeypatch
         worker.init_device()
 
     assert events == ["ec_init", "runner"]
+
+
+@pytest.mark.parametrize("is_mm_encoder_only", [True, False])
+def test_init_device_builds_the_encoder_only_runner_without_a_language_model(
+    monkeypatch, is_mm_encoder_only
+):
+    worker = _single_rank_worker(
+        monkeypatch, MagicMock(is_mm_encoder_only=is_mm_encoder_only)
+    )
+    full_runner_cls = worker.model_runner_cls
+
+    with (
+        _init_device_patches(),
+        # Shadows the helper's patch so the test can read the call.
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.TPUMMEncoderModelRunner"
+        ) as encoder_runner_cls,
+    ):
+        worker.init_device()
+
+    expected_cls = encoder_runner_cls if is_mm_encoder_only else full_runner_cls
+    assert worker.model_runner is expected_cls.return_value
+    assert encoder_runner_cls.call_count == int(is_mm_encoder_only)
+    assert full_runner_cls.call_count == int(not is_mm_encoder_only)
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
