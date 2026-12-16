@@ -119,17 +119,20 @@ def _run(body, args):
 
 
 @pytest.mark.parametrize(
-    "t,h,parts,routed_scale,crowded",
+    "t,h,parts,routed_scale,crowded,wire",
     [
-        (4096, 512, 2, 1.0, False),  # chunk 512: two parts of one block
-        (4096, 512, 2, 2.0, True),  # routed scale; a block of > 2 chunks
-        (6144, 512, 4, 1.0, False),  # chunk 768: three parts of one block
-        (8192, 1536, 4, 1.0, False),  # chunk 1024: four parts; 768-lane tiles
-        (8192, 1536, 2, 1.0, False),  # two parts of two blocks
-        (4096, 3072, 2, 1.0, False),  # 1536-lane ring tiles
+        (4096, 512, 2, 1.0, False, "int8"),  # chunk 512: two parts of one block
+        (4096, 512, 2, 2.0, True, "int8"),  # routed scale; a block of > 2 chunks
+        (6144, 512, 4, 1.0, False, "int8"),  # chunk 768: three parts of one block
+        (8192, 1536, 4, 1.0, False, "int8"),  # chunk 1024: four parts; 768-lane tiles
+        (8192, 1536, 2, 1.0, False, "int8"),  # two parts of two blocks
+        (4096, 3072, 2, 1.0, False, "int8"),  # 1536-lane ring tiles
+        (4096, 512, 2, 2.0, True, "e4m3"),
+        (6144, 512, 4, 1.0, False, "e4m3"),
+        (8192, 1536, 4, 1.0, False, "e4m3"),
     ],
 )
-def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
+def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded, wire):
     per = [_rank_inputs(r, t, h, t + h, crowded) for r in range(8)]
     args = [
         jnp.asarray(np.concatenate([p[i] for p in per])).astype(d)
@@ -153,7 +156,7 @@ def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
             interpret=True,
         )
         return qrs.reduce_scatter_ref(
-            out, r[0], tab, qar.ppermute_exchange("x", tab), crs.SCALE_ROWS
+            out, r[0], tab, qar.ppermute_exchange("x", tab), crs.SCALE_ROWS, wire
         )
 
     def fused(y, pos, w, v, gs, act, ws, sc, r):
@@ -172,6 +175,7 @@ def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
             routed_scale=routed_scale,
             parts=parts,
             interpret=pltpu.InterpretParams(),
+            wire=wire,
         )
 
     want = _run(chain, args)
@@ -216,6 +220,58 @@ def test_ring_scale_rows_error(tpu7x):
     base, wide = rel(qrs.QROWS), rel(crs.SCALE_ROWS)
     assert wide < 0.01
     assert wide < 1.2 * base, (wide, base)
+
+
+def test_ring_wire_error(tpu7x):
+    """The e4m3 ring's error against an f64 sum of the ranks' combine outputs
+    (3.07% rel L2 here, int8 0.75%): 3 mantissa bits per value, re-rounded at
+    each of the 3 ring steps, against int8's 1/127 of each block's absmax."""
+    t, h = 4096, 3072
+    per = [_rank_inputs(r, t, h, t + h, False) for r in range(8)]
+    args = [
+        jnp.asarray(np.concatenate([p[i] for p in per])).astype(d)
+        for i, d in enumerate(_DTYPES)
+    ]
+    tab = qrs.layout_table(_devices())
+
+    def comb(y, pos, w, v, gs, act, ws, sc, r):
+        return K.tc_combine_shared(
+            y, pos, w, v, gs, act, ws, sc, topk=TOPK, fallback=False, interpret=True
+        )
+
+    outs = _run(comb, args)
+    exact = outs.astype(np.float64).reshape(8, t, h).sum(0)
+    mesh = Mesh(np.array(jax.devices()[:8]), ("x",))
+
+    def rel(wire):
+        def body(x, r):
+            return qrs.reduce_scatter_ref(
+                x, r[0], tab, qar.ppermute_exchange("x", tab), crs.SCALE_ROWS, wire
+            )
+
+        f = jax.shard_map(
+            body, mesh=mesh, in_specs=(P("x"),) * 2, out_specs=P("x"), check_vma=False
+        )
+        got = np.asarray(f(jnp.asarray(outs), jnp.arange(8, dtype=jnp.int32)))
+        got = got.astype(np.float64)
+        assert np.isfinite(got).all()
+        return np.linalg.norm(got - exact) / np.linalg.norm(exact)
+
+    int8, e4m3 = rel("int8"), rel("e4m3")
+    assert int8 < 0.01
+    assert int8 < e4m3 < 0.035, (e4m3, int8)
+
+
+def test_e4m3_quantize_saturates_not_nan():
+    """A block whose bf16-rounded scale rounds down still converts its absmax
+    to +-448 (e4m3fn has no inf: an unclipped overflow is NaN)."""
+    # absmax / 448 = 1 + 2^-9 rounds down to the bf16 1.0, so absmax / s > 448.
+    a = jnp.full((64, 128), 1.0, jnp.float32).at[0].set(448.0 * (1 + 2.0**-9))
+    q, s = qrs.quantize(a, 64, "e4m3")
+    assert q.dtype == jnp.float8_e4m3fn
+    deq = np.asarray(qrs.dequantize(q, s, 64))
+    assert np.isfinite(deq).all()
+    np.testing.assert_allclose(deq, np.asarray(a), rtol=2.0**-4)
 
 
 def test_work_order_covers_every_item_once():
@@ -282,8 +338,19 @@ def test_row_parts_fall_back_to_whole_tiles():
     assert [crs.row_parts(t // 8, 4) for t in (4096, 6144, 8192)] == [2, 3, 4]
 
 
-@pytest.mark.parametrize("t,parts", [(4096, 4), (6144, 4), (8192, 4), (8192, 2)])
-def test_compiles_for_tpu7x(t, parts):
+@pytest.mark.parametrize(
+    "t,parts,wire",
+    [
+        (4096, 4, "int8"),
+        (6144, 4, "int8"),
+        (8192, 4, "int8"),
+        (8192, 2, "int8"),
+        (4096, 4, "e4m3"),
+        (6144, 4, "e4m3"),
+        (8192, 4, "e4m3"),
+    ],
+)
+def test_compiles_for_tpu7x(t, parts, wire):
     """Mosaic lowers the fused call for 8 TensorCores (deviceless tpu7x
     2x2x1, the serving shard_map, hidden 6144, e4m3 shared weight) at the
     row parts each served bucket runs (2, 3 and 4 at the default)."""
@@ -301,7 +368,7 @@ def test_compiles_for_tpu7x(t, parts):
 
     def body(y, pos, w, v, gs, act, ws, sc, r):
         return crs.combine_reduce_scatter(
-            y, pos, w, v, gs, act, ws, sc, r[0], tab, topk=TOPK, parts=parts
+            y, pos, w, v, gs, act, ws, sc, r[0], tab, topk=TOPK, parts=parts, wire=wire
         )
 
     f = jax.jit(

@@ -36,6 +36,10 @@ blocking the TensorCore between items. Every element's arithmetic is the two
 kernels' (same combine roundings, same ring order), except that the ring's
 int8 carries one scale per SCALE_ROWS rows instead of qar_reduce_scatter's 32:
 qrs.reduce_scatter_ref(..., scale_rows=SCALE_ROWS) is its exact reference.
+
+The ring payload (`wire`, WIRES) is int8 or e4m3: the same bytes and scales,
+e4m3 rounding each value to 3 mantissa bits relative to itself instead of to
+1/127 of its block's absmax (qrs.quantize).
 """
 
 import dataclasses
@@ -76,15 +80,16 @@ assert TB == qrs.TILE, "a ring tile is one combine token block"
 # scales are 1/32 of the int8 bytes instead of 1/16: 252.4 -> 246.9 us at
 # T=8192 (H=6144, 8 TensorCores); rel L2 against an f64 sum 0.685% -> 0.755%.
 SCALE_ROWS = 64
+WIRES = tuple(qrs.WIRE_DTYPES)
 # A tile's bf16 scales, packed two to a u32 word with the lane halves stacked
 # on rows, fill one 8-row u32 tile: [_SCALE_TILE_ROWS, ring_cols / 4].
 _SCALE_TILE_ROWS = 2 * qrs.TILE // SCALE_ROWS
 assert _SCALE_TILE_ROWS == 8
 
 
-def _quant_tile(a: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """f32 [TILE, wb] -> int8 [TILE, wb], u32 [8, wb / 4] packed scales."""
-    q, sc = qrs.quantize(a, SCALE_ROWS)
+def _quant_tile(a: jax.Array, wire: str) -> tuple[jax.Array, jax.Array]:
+    """f32 [TILE, wb] -> 8-bit [TILE, wb], u32 [8, wb / 4] packed scales."""
+    q, sc = qrs.quantize(a, SCALE_ROWS, wire)
     pk = qrs._pack(sc)  # [TILE / SCALE_ROWS, wb / 2]
     hw = pk.shape[1] // 2
     return q, jnp.concatenate([pk[:, :hw], pk[:, hw:]], axis=0)
@@ -196,8 +201,8 @@ def _vmem_bytes(
         + shared_k * hidden * (3 if fp8 else 2)  # resident bf16 weight (+ fp8 stage)
         + 2 * TB * shared_k * 2  # activation blocks
         + 2 * 2 * th * w * 2  # own rows of two ring units
-        + 2 * 2 * tile * (2 + 1)  # ring tile inputs: bf16 partials, int8 previous
-        + (nob * 2 + 2 * 2 * 2) * tile  # int8 sends, bf16 final rows
+        + 2 * 2 * tile * (2 + 1)  # ring tile inputs: bf16 partials, 8-bit previous
+        + (nob * 2 + 2 * 2 * 2) * tile  # 8-bit sends, bf16 final rows
     )
 
 
@@ -252,14 +257,18 @@ def send_bufs(
 @dataclasses.dataclass(frozen=True)
 class RowScatter:
     """The static half of a fused combine reduce-scatter (hashable, for jit
-    static arguments): the mesh's qrs.layout_table rows and the row parts."""
+    static arguments): the mesh's qrs.layout_table rows, the row parts and
+    the ring payload (WIRES)."""
 
     table: tuple[tuple[int, ...], ...]
     parts: int
+    wire: str = "int8"
 
     @classmethod
-    def of(cls, tab: np.ndarray, parts: int) -> "RowScatter":
-        return cls(tuple(tuple(int(v) for v in row) for row in tab), parts)
+    def of(cls, tab: np.ndarray, parts: int, wire: str = "int8") -> "RowScatter":
+        if wire not in WIRES:
+            raise ValueError(f"wire {wire!r} not in {WIRES}")
+        return cls(tuple(tuple(int(v) for v in row) for row in tab), parts, wire)
 
     def tab(self) -> np.ndarray:
         return np.asarray(self.table, np.int32)
@@ -353,7 +362,9 @@ def _fused_call(
     w_dt,
     nob: int,
     interpret=None,
+    wire: str = "int8",
 ):
+    rdt = qrs.WIRE_DTYPES[wire]
     cr = t // _N
     w = h // 2
     wb = ring_cols(w)
@@ -509,7 +520,7 @@ def _fused_call(
 
         def prefetch_copies(g, i, hf, r, c):
             """Local DMAs of tile g's HBM inputs into its slot: the sibling's
-            pair partial (d2d), then the previous step's int8 and scales."""
+            pair partial (d2d), then the previous step's payload and scales."""
             sl = lax.rem(g, 2)
             rows = lambda s: pl.ds(  # noqa: E731
                 pl.multiple_of(s * cr + hf * th + r * qrs.TILE, qrs.TILE), qrs.TILE
@@ -609,7 +620,7 @@ def _fused_call(
             def send_body(with_prev):
                 ob = lax.rem(g, nob)
                 for d in range(2):
-                    q, s = _quant_tile(acc_of(d, with_prev))
+                    q, s = _quant_tile(acc_of(d, with_prev), wire)
                     obuf[ob, d] = q
                     osc[ob, d] = s
                 for d in range(2):
@@ -915,7 +926,7 @@ def _fused_call(
     outs = (
         jax.ShapeDtypeStruct((cr, h), BF16),  # out
         jax.ShapeDtypeStruct((4 * cr, h), BF16),  # recv (d2d)
-        jax.ShapeDtypeStruct((nbuf * th, w), jnp.int8),  # rq
+        jax.ShapeDtypeStruct((nbuf * th, w), rdt),  # rq
         jax.ShapeDtypeStruct((nbuf * nt * sr, w // 4), jnp.uint32),  # rs
     )
     scratch = [
@@ -936,10 +947,10 @@ def _fused_call(
         pltpu.SemaphoreType.DMA((4 * G,)),
         pltpu.VMEM((2, 2 * th, w), BF16),  # own rows of two ring units
         pltpu.VMEM((2, 2, qrs.TILE, wb), BF16),  # rbuf: sibling partial tiles
-        pltpu.VMEM((2, 2, qrs.TILE, wb), jnp.int8),  # pq
+        pltpu.VMEM((2, 2, qrs.TILE, wb), rdt),  # pq
         pltpu.VMEM((2, 2, sr, sw), jnp.uint32),  # ps
         pltpu.SemaphoreType.DMA((2,)),  # pf_sem
-        pltpu.VMEM((nob, 2, qrs.TILE, wb), jnp.int8),  # obuf
+        pltpu.VMEM((nob, 2, qrs.TILE, wb), rdt),  # obuf
         pltpu.VMEM((nob, 2, sr, sw), jnp.uint32),  # osc
         pltpu.VMEM((2, 2, qrs.TILE, wb), BF16),  # fbuf: final rows
         pltpu.SemaphoreType.DMA((2,)),  # fsem
@@ -960,7 +971,7 @@ def _fused_call(
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
             collective_id=qrs.COLLECTIVE_ID,
         ),
-        name=f"combine_rs-t_{t}-h_{h}-nh_{nh}",
+        name=f"combine_rs-t_{t}-h_{h}-nh_{nh}" + ("" if wire == "int8" else f"-{wire}"),
         **kw,
     )
 
@@ -992,12 +1003,14 @@ def combine_reduce_scatter(
     routed_scale: float = 1.0,
     parts: int = 2,
     interpret=None,
+    wire: str = "int8",
 ) -> jax.Array:
     """qrs.reduce_scatter(tc_combine_shared(x, ..., fallback=False), me, tab,
     parts=parts) in one call: rank me's [T / 8, H] rows of the sum over ranks
     of each rank's combine + shared down projection. Call under shard_map
     over the 1-D mesh `tab` (qrs.layout_table) describes; `supported` must
-    hold. The routes come from a stable sort by expert (no gather fallback)."""
+    hold. The routes come from a stable sort by expert (no gather fallback).
+    `wire`: the ring's payload (WIRES)."""
     num_tokens = pos.shape[0] // topk
     h = x.shape[1]
     num_experts = group_sizes.shape[0]
@@ -1046,6 +1059,7 @@ def combine_reduce_scatter(
             num_tokens, h, topk, num_experts, shared_act.shape[1], shared_w.dtype, parts
         ),
         interpret,
+        wire,
     )
     return call(
         tiles,

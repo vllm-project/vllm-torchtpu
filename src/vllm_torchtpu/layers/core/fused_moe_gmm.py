@@ -1180,6 +1180,12 @@ def moe_gmm(
             if reduce_scatter is not None:
                 rank, spec = reduce_scatter
                 act, ws, wscale, routed_scale = shared
+                logger.info_once(
+                    "MoE combine + TP reduce-scatter as one kernel (%s ring) at %d"
+                    " tokens",
+                    spec.wire,
+                    num_tokens,
+                )
                 return combine_rs.combine_reduce_scatter(
                     gmm2_res,
                     argsort_revert_indices,
@@ -1194,6 +1200,7 @@ def moe_gmm(
                     topk=topk,
                     routed_scale=routed_scale,
                     parts=spec.parts,
+                    wire=spec.wire,
                 ).astype(out_dtype)
             pieces = _combine_pieces(num_tokens, tc_args)
             col_blocks = combine_col_blocks(num_tokens, gmm2_res.shape[-1])

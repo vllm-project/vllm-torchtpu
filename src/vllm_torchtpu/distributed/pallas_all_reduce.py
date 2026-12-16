@@ -77,8 +77,10 @@ class _Armed:
     # Row reduce-scatter op (TPU_MINIMAX_M3_SP_QRS, TPU_MINIMAX_M3_SP_HIER_RS
     # or TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES), or None.
     rs_op: Any = None
-    # When rs_op is qar_reduce_scatter: its layout table and minimum rows
-    # (kernels that fold that reduce-scatter in, `qrs_armed_for`).
+    # When rs_op is qar_reduce_scatter, or the fused combine reduce-scatter
+    # runs an e4m3 ring (TPU_MINIMAX_M3_COMBINE_RS_WIRE): the ring's layout
+    # table and minimum rows (kernels that fold that reduce-scatter in,
+    # `qrs_armed_for`).
     qrs_tab: np.ndarray | None = None
     qrs_min_rows: int = 0
     # The chip-pairs-first reduce-scatter (bf16) for the MoE output's last
@@ -945,6 +947,27 @@ def arm(hidden: int, device: torch.device) -> bool:
                 " reduce-scatters of >= %d rows (TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS);"
                 " self-test passed: %s", rs_min, [round(r["rel"], 4) for r in seen],
             )
+    if (
+        envs.TPU_MINIMAX_M3_COMBINE_RS
+        and envs.TPU_MINIMAX_M3_COMBINE_RS_WIRE != "int8"
+        and qrs_tab is None
+    ):
+        # The fused combine reduce-scatter's e4m3 ring needs only the ring
+        # layout; the row reduce-scatter op stays as armed here.
+        if not rank_ordered or n != 8:
+            raise RuntimeError(
+                "TPU_MINIMAX_M3_COMBINE_RS_WIRE=e4m3 needs a rank-ordered 8-core"
+                f" mesh (mesh index == TP rank); got {n} ranks, rank-ordered"
+                f" {rank_ordered}"
+            )
+        qrs_tab = qrs.layout_table(_qar_devices(mesh))
+        qrs_min_rows = envs.TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS
+        logger.info(
+            "tp_reduce_scatter: ring layout armed for the %s fused combine"
+            " reduce-scatter on steps of >= %d rows (TPU_MINIMAX_M3_COMBINE_RS_WIRE)",
+            envs.TPU_MINIMAX_M3_COMBINE_RS_WIRE,
+            qrs_min_rows,
+        )
     if envs.TPU_MINIMAX_M3_SP_HIER_RS:
         rs_min = envs.TPU_MINIMAX_M3_SP_HIER_RS_MIN_TOKENS
         test_rows = max(-(-rs_min // 1024) * 1024, 1024)
@@ -1350,10 +1373,10 @@ def reduce_body(armed: _Armed):
 
 
 def qrs_armed_for(ranks, rows: int, hidden: int) -> _Armed | None:
-    """The armed op's record when its row reduce-scatter op is
-    qar_reduce_scatter for the group of `ranks` and takes a [rows, hidden]
-    reduce-scatter (`qrs_applies`), else None: for kernels that fold that
-    reduce-scatter in and must give the same rows."""
+    """The armed op's record when its ring layout is armed (`_Armed.qrs_tab`)
+    for the group of `ranks` and takes a [rows, hidden] reduce-scatter
+    (`qrs_applies`), else None: for kernels that fold that reduce-scatter
+    in and must give the same rows."""
     armed = armed_for(ranks)
     if armed is None or armed.qrs_tab is None:
         return None

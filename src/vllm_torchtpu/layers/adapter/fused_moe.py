@@ -730,7 +730,9 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
         tp_dense,
         native_experts,
     ) = cache_key
-    spec = combine_rs.RowScatter.of(armed.qrs_tab, parts)
+    spec = combine_rs.RowScatter.of(
+        armed.qrs_tab, parts, envs.TPU_MINIMAX_M3_COMBINE_RS_WIRE
+    )
     mesh = armed.mesh
     axis = mesh.axis_names[0]
     n = int(mesh.size)

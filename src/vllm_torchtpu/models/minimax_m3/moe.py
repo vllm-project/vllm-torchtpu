@@ -558,8 +558,8 @@ class MiniMaxM3MoE(nn.Module):
 def arm_combine_rs(model: nn.Module) -> int:
     """TPU_MINIMAX_M3_COMBINE_RS: build every qualifying MoE layer's fused
     combine reduce-scatter op (`MiniMaxM3MoE.arm_combine_rs`); returns the
-    count. Needs qar_reduce_scatter armed on the TP group
-    (`pallas_all_reduce.arm`, TPU_MINIMAX_M3_SP_QRS)."""
+    count. Needs the ring layout armed on the TP group (`pallas_all_reduce.arm`:
+    TPU_MINIMAX_M3_SP_QRS, or TPU_MINIMAX_M3_COMBINE_RS_WIRE=e4m3)."""
     from vllm.distributed import get_tp_group
 
     layers = [m for m in model.modules() if isinstance(m, MiniMaxM3MoE)]
@@ -568,14 +568,15 @@ def arm_combine_rs(model: nn.Module) -> int:
     armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
     if armed is None or armed.qrs_tab is None:
         logger.info(
-            "TPU_MINIMAX_M3_COMBINE_RS not armed: qar_reduce_scatter is not armed "
-            "on the TP group (TPU_MINIMAX_M3_SP_QRS)"
+            "TPU_MINIMAX_M3_COMBINE_RS not armed: the ring layout is not armed on "
+            "the TP group (TPU_MINIMAX_M3_SP_QRS or TPU_MINIMAX_M3_COMBINE_RS_WIRE)"
         )
         return 0
     count = sum(layer.arm_combine_rs(armed) for layer in layers)
     logger.info(
-        "TPU_MINIMAX_M3_COMBINE_RS: fused combine reduce-scatter armed on %d of %d "
-        "MoE layers",
+        "TPU_MINIMAX_M3_COMBINE_RS: fused combine reduce-scatter (%s ring) armed"
+        " on %d of %d MoE layers",
+        envs.TPU_MINIMAX_M3_COMBINE_RS_WIRE,
         count,
         len(layers),
     )

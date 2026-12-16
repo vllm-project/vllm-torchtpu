@@ -6803,7 +6803,10 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             pallas_all_reduce.arm(self.model_config.get_hidden_size(), self.device)
-            if envs.TPU_MINIMAX_M3_COMBINE_RS and envs.TPU_MINIMAX_M3_SP_QRS:
+            if envs.TPU_MINIMAX_M3_COMBINE_RS and (
+                envs.TPU_MINIMAX_M3_SP_QRS
+                or envs.TPU_MINIMAX_M3_COMBINE_RS_WIRE != "int8"
+            ):
                 # After the Pallas all-reduce: the op runs over its qrs mesh.
                 from vllm_torchtpu.models.minimax_m3 import moe as minimax_m3_moe
 

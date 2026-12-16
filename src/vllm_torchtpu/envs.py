@@ -134,6 +134,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_GATHER_WORDS: bool = True
     TPU_MINIMAX_M3_SP_FP4_GATHER: bool = False
     TPU_MINIMAX_M3_COMBINE_RS_PARTS: int = 4
+    TPU_MINIMAX_M3_COMBINE_RS_WIRE: str = "int8"
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
@@ -1276,11 +1277,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # SP steps whose MoE runs the shared-in-combine TensorCore combine on
     # routed rows (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER) and whose row
-    # reduce-scatter is qar_reduce_scatter (TPU_MINIMAX_M3_SP_QRS): the
-    # combine and the reduce-scatter run as one kernel
+    # reduce-scatter is qar_reduce_scatter (TPU_MINIMAX_M3_SP_QRS), or with an
+    # e4m3 ring (TPU_MINIMAX_M3_COMBINE_RS_WIRE): the combine and the
+    # reduce-scatter run as one kernel
     # (kernels/collectives/combine_reduce_scatter.py), the combine under the
     # ring's transfers, with the same bits as the two kernels.
     "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=False),
+    # The fused combine reduce-scatter's ring payload: "int8" (needs
+    # TPU_MINIMAX_M3_SP_QRS) or "e4m3" (floats, with the same per-64-row bf16
+    # scales and bytes): e4m3 needs no TPU_MINIMAX_M3_SP_QRS, takes steps of
+    # at least TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS tokens, and leaves every other
+    # row reduce-scatter as armed.
+    "TPU_MINIMAX_M3_COMBINE_RS_WIRE": env_with_choices(
+        "TPU_MINIMAX_M3_COMBINE_RS_WIRE", "int8", ["int8", "e4m3"]
+    ),
     # SP steps routed before their gather (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER)
     # all-gather their e4m3 rows as int32 words, one row's columns c + j * H / 4
     # in the bytes of its word c (sp_norm.col_words), which the

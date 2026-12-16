@@ -57,6 +57,9 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 
 BF16, F32, I8, U32 = jnp.bfloat16, jnp.float32, jnp.int8, jnp.uint32
+E4M3 = jnp.float8_e4m3fn
+# The 8-bit ring payloads `quantize` writes, by name.
+WIRE_DTYPES = {"int8": I8, "e4m3": E4M3}
 COLLECTIVE_ID = qar.COLLECTIVE_ID
 QROWS = qar.QROWS
 TILE = 256  # rows per pipeline tile (8 f32 scale rows)
@@ -104,20 +107,28 @@ _HI = np.uint32(0xFFFF0000)
 _RNE = np.float32(1.5 * 2**23)
 
 
-def quantize(a: jax.Array, rows: int = QROWS) -> tuple[jax.Array, jax.Array]:
-    """f32 [T, W] -> int8 [T, W], scales [T / rows, W]: absmax / 127 rounded
-    to the nearest bf16 (kept in f32), so the receiver's dequantize is exact.
+def quantize(
+    a: jax.Array, rows: int = QROWS, wire: str = "int8"
+) -> tuple[jax.Array, jax.Array]:
+    """f32 [T, W] -> 8-bit [T, W] (WIRE_DTYPES[wire]), scales [T / rows, W]:
+    absmax / the format's largest value (127, or 448 for e4m3) rounded to the
+    nearest bf16 (kept in f32), so the receiver's dequantize is exact. int8:
     q is round-half-even(clip(a / s)), rounded by one add (_RNE) and taken
-    from the int32 bits, not by round, truncate and convert."""
+    from the int32 bits, not by round, truncate and convert. e4m3: q is
+    clip(a / s) converted (round to nearest even); the clip keeps a scale
+    that rounded down from turning the absmax into NaN."""
+    qmax = {"int8": 127.0, "e4m3": float(jnp.finfo(E4M3).max)}[wire]
     t, w = a.shape
     b = a.reshape(t // rows, rows, w)
-    s = jnp.max(jnp.abs(b), axis=1) / 127.0
+    s = jnp.max(jnp.abs(b), axis=1) / qmax
     s = jnp.where(s == 0, 1.0, s)
     u = lax.bitcast_convert_type(s, U32)
     u = (u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) & _HI
     s = lax.bitcast_convert_type(u, F32)
-    y = jnp.clip(b / s[:, None, :], -127.0, 127.0) + _RNE
-    q = lax.bitcast_convert_type(y, jnp.int32).astype(I8)
+    y = jnp.clip(b / s[:, None, :], -qmax, qmax)
+    if wire == "e4m3":
+        return y.astype(E4M3).reshape(t, w), s
+    q = lax.bitcast_convert_type(y + _RNE, jnp.int32).astype(I8)
     return q.reshape(t, w), s
 
 
@@ -374,11 +385,17 @@ def reduce_scatter(x: jax.Array, me: jax.Array, tab: np.ndarray, interpret=None,
 
 
 def reduce_scatter_ref(
-    x: jax.Array, me: jax.Array, tab: np.ndarray, exchange, scale_rows: int = QROWS
+    x: jax.Array,
+    me: jax.Array,
+    tab: np.ndarray,
+    exchange,
+    scale_rows: int = QROWS,
+    wire: str = "int8",
 ) -> jax.Array:
     """The same steps and rounding over `exchange` (qar.ppermute_exchange on
-    CPU), with one ring scale per (scale_rows rows, lane): the reference for
-    the fused call (and for combine_reduce_scatter at its SCALE_ROWS)."""
+    CPU), with one ring scale per (scale_rows rows, lane) and the ring payload
+    `wire` (`quantize`): the reference for the fused call (and for
+    combine_reduce_scatter at its SCALE_ROWS and wire)."""
     rows, h = x.shape
     cr = rows // _N
     crp = chunk_rows(rows)
@@ -403,6 +420,6 @@ def reduce_scatter_ref(
             a_cc = a_cc + dequantize(prev[2], prev[3], scale_rows)
         if i == 3:
             return jnp.concatenate([a_cw, a_cc], axis=1).astype(BF16)[:cr]
-        q_cw, s_cw = quantize(a_cw, scale_rows)
-        q_cc, s_cc = quantize(a_cc, scale_rows)
+        q_cw, s_cw = quantize(a_cw, scale_rows, wire)
+        q_cc, s_cc = quantize(a_cc, scale_rows, wire)
         prev = exchange([q_cw, s_cw, q_cc, s_cc], [CW_NEXT, CW_NEXT, CW_PREV, CW_PREV])
