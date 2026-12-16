@@ -49,16 +49,38 @@ def _piece_lanes(channels: int) -> int:
 # Rows of x per grid step.
 _BLOCK_ROWS = 512
 _VMEM_LIMIT_BYTES = 48 << 20
+# Headroom under the limit for Mosaic's internal scratch.
+_VMEM_BUDGET_BYTES = 40 << 20
 
 
-def rows_fit(num_tokens: int, channels: int, num_seqs: int, history: int) -> bool:
-    """Whether ``tiled_short_conv`` takes ``[num_tokens, channels]``."""
+def _vmem_bytes(
+    block_rows: int, channels: int, num_seqs: int, history: int, state_dtype
+) -> int:
+    """VMEM of one call: double-buffered x, halo, taps and y, the fp32
+    staging and accumulator, and every request's read and new state rows,
+    each padded to a sublane tile."""
+    itemsize = jnp.dtype(state_dtype).itemsize
+    tile_rows = 8 * 4 // itemsize
+    io = 2 * ((2 * block_rows + _HALO) * channels * 2 + (history + 1) * channels * 4)
+    staging = (2 * block_rows + _HALO) * channels * 4
+    state = 2 * num_seqs * tile_rows * channels * itemsize
+    return io + staging + state
+
+
+def rows_fit(
+    num_tokens: int, channels: int, num_seqs: int, history: int, state_dtype
+) -> bool:
+    """Whether ``tiled_short_conv`` takes ``[num_tokens, channels]``: the state
+    rows of every request sit in VMEM at once, so the budget bounds
+    ``num_seqs * channels``."""
     block_rows = min(num_tokens, _BLOCK_ROWS)
     return (
         num_tokens % block_rows == 0
         and block_rows % _PIECE_ROWS == 0
         and channels % _LANES == 0
         and history < _HALO
+        and _vmem_bytes(block_rows, channels, num_seqs, history, state_dtype)
+        <= _VMEM_BUDGET_BYTES
     )
 
 
@@ -263,7 +285,7 @@ def tiled_short_conv(
     if (
         taps.shape != (kernel_size, channels)
         or pool.shape[1] < kernel_size - 1
-        or not rows_fit(num_tokens, channels, num_seqs, kernel_size - 1)
+        or not rows_fit(num_tokens, channels, num_seqs, kernel_size - 1, pool.dtype)
     ):
         raise ValueError(
             f"tiled_short_conv does not take x {x.shape}, taps {taps.shape} and "

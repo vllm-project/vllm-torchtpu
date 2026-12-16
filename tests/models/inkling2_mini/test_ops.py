@@ -483,12 +483,19 @@ _CONV_LARGE_REQS = [
 ]
 
 
+def test_short_conv_rows_fit_bounds_state_rows() -> None:
+    """The served shapes fit; enough requests' state rows do not."""
+    for channels in (256, 2304):
+        assert short_conv_rows.rows_fit(8192, channels, 32, _KERNEL - 1, jnp.bfloat16)
+    assert not short_conv_rows.rows_fit(8192, 2304, 256, _KERNEL - 1, jnp.bfloat16)
+
+
 @pytest.mark.parametrize("pool_rows", [_KERNEL - 1, _KERNEL], ids=["rows3", "rows4"])
 @pytest.mark.parametrize("num_tokens", [160, 1024], ids=["one_tile", "tiles"])
 def test_short_conv_large_step_tiles(num_tokens: int, pool_rows: int) -> None:
     """Static-tap streams of steps past the step kernel run tiled_short_conv."""
     reqs = _CONV_REQS if num_tokens == 160 else _CONV_LARGE_REQS
-    assert short_conv_rows.rows_fit(num_tokens, 256, 10, _KERNEL - 1)
+    assert short_conv_rows.rows_fit(num_tokens, 256, 10, _KERNEL - 1, jnp.bfloat16)
     _check_short_conv(
         None, num_tokens, reqs, max_num_seqs=10, pool_rows=pool_rows, channels=256
     )

@@ -184,7 +184,7 @@ def ragged_short_convs(
         ys = []
         for i, x in enumerate(xs):
             if dyn_taps is None and rows_fit(
-                num_tokens, x.shape[1], max_num_seqs, history
+                num_tokens, x.shape[1], max_num_seqs, history, pool.dtype
             ):
                 y, pool = tiled_short_conv(
                     x,
