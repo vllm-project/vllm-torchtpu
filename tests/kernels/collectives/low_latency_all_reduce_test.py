@@ -83,6 +83,12 @@ def test_folds(h, want):
     assert kernel._folds(4, 16, h, jnp.bfloat16) == want
 
 
+def test_fold_factors_need_the_one_shot_kernel():
+    assert kernel.fold_factors(4, 16, 2048, jnp.bfloat16) == (4, 2)
+    assert kernel.fold_factors(4, 16, 2880, jnp.bfloat16) == ()  # not lane-aligned
+    assert kernel.fold_factors(4, 64, 2048, jnp.bfloat16) == ()  # two-shot rows
+
+
 def test_interpret_on_four_devices():
     env = dict(
         os.environ,

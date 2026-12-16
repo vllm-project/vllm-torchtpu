@@ -130,8 +130,11 @@ def _build_op(mesh: Any, axis: str) -> Any:
 
 def _selftest(op: Any, rank: torch.Tensor, n: int, index: int, hidden: int) -> bool:
     """All-reduces of integer partials whose sums are exact in bf16 and differ
-    by rank, row and column block; whether this rank got every exact sum of
-    a valid row."""
+    by rank, row and column block; whether this rank got every exact sum (and
+    +0 in a fold's padding rows)."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.collectives import low_latency_all_reduce as kernel
     from vllm_torchtpu.layers.adapter.token_padding import pack_token_counts
 
     ok = True
@@ -148,7 +151,11 @@ def _selftest(op: Any, rank: torch.Tensor, n: int, index: int, hidden: int) -> b
                 [pack_token_counts(valid, m)], dtype=torch.int32, device=rank.device
             )
             out = op(mine, rank, counts).to(torch.float32).cpu().numpy()
-            ok = ok and bool(np.array_equal(out[:valid], parts.sum(0)[:valid]))
+            want = parts.sum(0)
+            folds = kernel.fold_factors(n, m, hidden, jnp.bfloat16)
+            if any(valid <= m // k for k in folds):  # a fold zeroes the padding
+                want[valid:] = 0
+            ok = ok and bool(np.array_equal(out, want))
     finally:
         faulthandler.cancel_dump_traceback_later()
     return ok

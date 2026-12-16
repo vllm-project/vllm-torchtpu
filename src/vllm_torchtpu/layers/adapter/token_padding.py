@@ -140,8 +140,9 @@ def get_local_token_counts() -> torch.Tensor | None:
 
 
 def clear_token_counts() -> None:
-    """For a forward whose rows are not the step's tokens (an encoder): see
-    TokenPaddingState.clear_token_counts. A no-op without a padding state."""
+    """For forwards whose rows the stored counts do not describe (an encoder,
+    a multi-chunk draft): see TokenPaddingState.clear_token_counts. A no-op
+    without a padding state."""
     if _padding_state is not None:
         _padding_state.clear_token_counts()
 

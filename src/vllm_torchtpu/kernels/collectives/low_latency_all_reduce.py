@@ -89,6 +89,12 @@ def supported(n: int, m: int, h: int, dtype) -> bool:
     )
 
 
+def fold_factors(n: int, m: int, h: int, dtype) -> tuple[int, ...]:
+    """The one-shot fold factors of this partial; () when the one-shot kernel
+    does not take it."""
+    return _folds(n, m, h, dtype) if supported(n, m, h, dtype) else ()
+
+
 def _two_shot(n: int, m: int, h: int, dtype):
     """The two-shot kernel as pallas_call(meta, x), or None when it does not
     take this partial."""
