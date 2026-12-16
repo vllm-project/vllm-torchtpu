@@ -162,6 +162,7 @@ if TYPE_CHECKING:
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: int = 0
+    TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS: int = 6144
     TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 0
     TPU_TP_AR_QDQ_ROWS: int = 0
     TPU_TP_QAR_MIN_TOKENS: int = 0
@@ -1629,6 +1630,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # refuses others. Bits differ from XLA's sum (bf16 partial sums). 0: off.
     "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS", 0
+    ),
+    # Smallest step it applies to (cdk microbench, k=1: -0.6..-0.9% step at
+    # 6144-8192 tokens, +0.8..1.0% at 2048-3072 where the TensorCore's own
+    # down/combine work already keeps pace with the SparseCore).
+    "TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS", 6144
     ),
     # Pallas TP all-reduce on the activation's own [rows, hidden] layout when
     # rows is a multiple of this value (0, default: off). Off, the kernel runs

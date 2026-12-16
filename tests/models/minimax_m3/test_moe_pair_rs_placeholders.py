@@ -56,6 +56,7 @@ def test_moe_pair_rs_keeps_placeholders(monkeypatch):
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_QRS", False)
     monkeypatch.setattr(envs, "TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES", 0)
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS", 1)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS", 0)
     rank = torch.zeros((1, 1), dtype=torch.int32, device="meta")
     monkeypatch.setattr(
         par,
