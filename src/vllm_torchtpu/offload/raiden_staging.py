@@ -81,10 +81,15 @@ _PART_ID_BASE = 1 << 48
 
 
 def parse_staging_blocks(extra_config: Mapping[str, Any]) -> int:
-    """`kv_connector_extra_config["staging_blocks"]`: rows, 0 when off."""
+    """`kv_connector_extra_config["staging_blocks"]`: rows, 0 when off.
+    Absent from the config: TPU_RAIDEN_STAGING_BLOCKS."""
     value = extra_config.get(STAGING_BLOCKS_KEY)
     if value is None or value == "":
-        return 0
+        from vllm_torchtpu import envs
+
+        value = envs.TPU_RAIDEN_STAGING_BLOCKS
+        if not value:
+            return 0
     if isinstance(value, bool):
         raise ValueError(f"{STAGING_BLOCKS_KEY} must be an integer, got {value!r}")
     try:

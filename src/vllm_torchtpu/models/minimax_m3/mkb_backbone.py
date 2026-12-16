@@ -1149,6 +1149,13 @@ def arm(model: Any, vllm_config: Any = None) -> int:
         if ktc is not None and getattr(ktc, "kv_connector", None) and not envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD:
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: refuses the KV connector {ktc.kv_connector} "
                                "until a Raiden save / restore TPU bitwise smoke of the per-row stack registration")
+        if ktc is not None and getattr(ktc, "kv_connector", None) == "TPURaidenOffloadingConnector":
+            from vllm_torchtpu.offload.raiden_staging import parse_staging_blocks
+
+            if not parse_staging_blocks(getattr(ktc, "kv_connector_extra_config", None) or {}):
+                raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: Raiden offload of the layer-major stacks needs "
+                                   "staging rows (kv_connector_extra_config staging_blocks or TPU_RAIDEN_STAGING_BLOCKS > 0); "
+                                   "raw transfer refuses a stack row view")
     inner = next((m for m in model.modules() if isinstance(m, MiniMaxM3Model)), None)
     if inner is None:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMaxM3Model")

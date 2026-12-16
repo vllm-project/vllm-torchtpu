@@ -1737,6 +1737,17 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 key = (stack.untyped_storage().data_ptr(), r)
                 pool_natives[key] = StackRow(stack, r)
 
+        if stack_rows and not getattr(self, "_staging_blocks", 0):
+            # Raiden's raw transfer takes only whole block-major storages; a row
+            # of a layer-major stack is an offset view of one and is refused at
+            # registration (the workers then never register and the controller
+            # times out). Staging rows are the only path for KV stacks.
+            raise RuntimeError(
+                "TPURaidenOffloadingConnector: layer-major KV stacks "
+                "(TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK) need staging rows "
+                "(kv_connector_extra_config staging_blocks or "
+                "TPU_RAIDEN_STAGING_BLOCKS > 0)"
+            )
         # Retain pool tensor references to dispatch their writes during save fences.
         self._pool_sync_tensors = [pool_tensor.tensor for pool_tensor in pool_tensors]
 

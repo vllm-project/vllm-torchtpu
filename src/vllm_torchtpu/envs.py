@@ -373,6 +373,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGING_STORE_RESERVE: int = 0
     TPU_RAIDEN_STAGED_RESCUE_SPLIT: bool = False
     TPU_RAIDEN_STAGING_DMA: bool = False
+    TPU_RAIDEN_STAGING_BLOCKS: int = 0
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
@@ -2848,6 +2849,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # namespace is salted); the KV pages round-trip unchanged. Falls back to
     # the XLA programs when a KV array's shape has no DMA placement.
     "TPU_RAIDEN_STAGING_DMA": env_bool("TPU_RAIDEN_STAGING_DMA", default=False),
+    # Raiden staging rows (kv_connector_extra_config "staging_blocks") when the connector config does not
+    # name them: recipes that predate KV_OFFLOAD_STAGING_BLOCKS drop it. Layer-major KV stacks
+    # (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK) offload only through staging rows.
+    "TPU_RAIDEN_STAGING_BLOCKS": env_int("TPU_RAIDEN_STAGING_BLOCKS", 0),
     # Scheduler: keep the trailing prefix-cache block that EAGLE/MTP normally
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(

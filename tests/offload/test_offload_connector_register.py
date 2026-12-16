@@ -25,6 +25,7 @@ Runs on CPU tensors: the canonicalization is pure storage arithmetic.
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
@@ -146,16 +147,34 @@ def test_register_kv_caches_layer_major_stack_rows():
     kv_caches = {f"model.layers.{i}.attn": stack for i in range(3)}
     kv_caches["model.layers.0.drafter_like"] = plain
     fake, captured = _fake_connector(num_groups=1)
-    TPURaidenOffloadingConnector.register_kv_caches(fake, kv_caches)
+    # Raiden's raw transfer refuses a row view of a stack (it takes whole
+    # block-major storages only): stacks offload through staging rows.
+    fake._staging_blocks = 0
+    with pytest.raises(RuntimeError, match="need staging rows"):
+        TPURaidenOffloadingConnector.register_kv_caches(fake, kv_caches)
 
-    tensors = captured[0].tensors
+    fake, captured = _fake_connector(num_groups=1)
+    fake._staging_blocks = 8
+    staged = {}
+
+    def _init_staging(pools, num_blocks):
+        staged["pools"] = pools
+        return SimpleNamespace(tensor=torch.zeros(num_blocks, 1, dtype=torch.int8), page_size_bytes=1)
+
+    fake._init_staging = _init_staging
+    TPURaidenOffloadingConnector.register_kv_caches(fake, kv_caches)
+    assert len(captured[0].tensors) == 1  # Raiden sees only the staging rows
+    assert len(staged["pools"]) == 1 + 3
+
+    tensors = fake._pool_sync_tensors
     assert len(tensors) == 1 + 3
-    assert tensors[0].tensor.untyped_storage().data_ptr() == plain.untyped_storage().data_ptr()
-    for r, entry in enumerate(tensors[1:]):
+    assert tensors[0].untyped_storage().data_ptr() == plain.untyped_storage().data_ptr()
+    for r, t in enumerate(tensors[1:]):
+        entry = SimpleNamespace(tensor=t, page_size_bytes=t.shape[1])
         assert entry.tensor.dtype == torch.int8
         assert entry.tensor.shape == (NUM_BLOCKS, 16) and entry.page_size_bytes == 16
         # block b of row r is stack[r, 2 b : 2 b + 2] (the row's split = 2)
         stack[r, 2 * 3 + 1, 5] = 10 + r
         assert entry.tensor[3, 8 + 5].item() == 10 + r
         assert entry.tensor.untyped_storage().data_ptr() == stack.untyped_storage().data_ptr()
-    assert [x.tensor_idx for x in captured[0].group_data_refs[0]] == [0, 1, 2, 3]
+    assert [x.tensor_idx for x in captured[0].group_data_refs[0]] == [0]

@@ -290,6 +290,16 @@ class TestStagingHelpers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rs.parse_staging_blocks({"staging_blocks": bad})
 
+    def test_parse_env_fallback(self):
+        # The config wins; TPU_RAIDEN_STAGING_BLOCKS fills in only when the config omits the key.
+        with patch.dict("os.environ", {"TPU_RAIDEN_STAGING_BLOCKS": "128"}):
+            self.assertEqual(rs.parse_staging_blocks({}), 128)
+            self.assertEqual(rs.parse_staging_blocks({"staging_blocks": ""}), 128)
+            self.assertEqual(rs.parse_staging_blocks({"staging_blocks": 64}), 64)
+            self.assertEqual(rs.parse_staging_blocks({"staging_blocks": 0}), 0)
+        with patch.dict("os.environ", {"TPU_RAIDEN_STAGING_BLOCKS": ""}):
+            self.assertEqual(rs.parse_staging_blocks({}), 0)
+
     def test_buckets(self):
         self.assertEqual(rs.bucket_len(1), 8)
         self.assertEqual(rs.bucket_len(9), 32)
