@@ -19,7 +19,8 @@ existing native cache as these words.
 """
 
 import functools
-from typing import cast
+from collections.abc import Callable
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -504,16 +505,19 @@ def publish_csa2_kv(
             ),
         )(ids_ref, values_ref, scales_ref)
 
-    pl.kernel(
-        kernel,
-        mesh=mesh,
-        scratch_types=(pltpu.SemaphoreType.DMA((len(banks), 2)),),
-        compiler_params=pltpu.CompilerParams(
-            use_tc_tiling_on_sc=False,
-            needs_layout_passes=True,
-            disable_bounds_checks=True,
+    cast(
+        Callable[..., Any],
+        pl.kernel(
+            kernel,
+            mesh=mesh,
+            scratch_types=(pltpu.SemaphoreType.DMA((len(banks), 2)),),
+            compiler_params=pltpu.CompilerParams(
+                use_tc_tiling_on_sc=False,
+                needs_layout_passes=True,
+                disable_bounds_checks=True,
+            ),
+            name="csa2_publish_words_scales",
         ),
-        name="csa2_publish_words_scales",
     )(
         ids,
         values,

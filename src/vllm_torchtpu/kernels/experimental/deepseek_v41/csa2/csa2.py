@@ -16,7 +16,7 @@
 
 import functools
 import math
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -880,11 +880,15 @@ def csa2(
         raise ValueError("CSA2 query rows must lie within q")
     if owners == "none" and q.shape[0] != tokens:
         raise ValueError("CSA2 query offsets require out and kv_out or new owners")
-    if destinations and (
-        out.shape != q.shape
-        or out.dtype != q.dtype
-        or kv_out.shape != (q.shape[0], 512, 128)
-        or kv_out.dtype != jnp.int32
+    if (
+        out is not None
+        and kv_out is not None
+        and (
+            out.shape != q.shape
+            or out.dtype != q.dtype
+            or kv_out.shape != (q.shape[0], 512, 128)
+            or kv_out.dtype != jnp.int32
+        )
     ):
         raise ValueError("CSA2 out must match q and kv_out must be INT32 [T',512,128]")
     if heads < 8 or heads > 128 or heads % 8:
@@ -928,12 +932,12 @@ def csa2(
         main_lengths = jnp.zeros((tokens,), jnp.int32)
     elif main_lengths is None:
         main_lengths = jnp.minimum((positions + 1) // compress_ratio, 512)
-    main_specs = (
+    main_specs: tuple[tuple[jax.Array, tuple[int, ...], Any], ...] = (
         (
             (main_kv, (tokens, 512, 128), jnp.int32),
             (main_kv_scale, (tokens, 512), jnp.float32),
         )
-        if has_main
+        if main_kv is not None and main_kv_scale is not None
         else ()
     )
     specs = main_specs + (
@@ -957,7 +961,9 @@ def csa2(
     if not tokens:
         if new_owners:
             return jnp.zeros_like(q), jnp.zeros((q.shape[0], 512, 128), jnp.int32)
-        return (out, kv_out) if destinations else jnp.zeros_like(q)
+        if out is not None and kv_out is not None:
+            return out, kv_out
+        return jnp.zeros_like(q)
     bq = min(bq, tokens, 128 // (pl.cdiv(heads, 16) * 4))
     fixed_tiles = batch == 1 and tokens % bq == 0
     tile_capacity = (
@@ -973,7 +979,9 @@ def csa2(
     )
     # Reserve three quarters of VMEM for four Q/KV buffers, decoded KV,
     # probabilities and compiler temporaries. Large batches stream metadata.
-    metadata_bytes = rope_cache.nbytes + (main_kv_scale.nbytes if has_main else 0)
+    metadata_bytes = rope_cache.nbytes + (
+        main_kv_scale.nbytes if main_kv_scale is not None else 0
+    )
     resident_metadata = metadata_bytes <= pltpu.get_tpu_info().vmem_capacity_bytes // 4
     page_size = min(cache_page_size, 64)
     num_pages = 256 // page_size
