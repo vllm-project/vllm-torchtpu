@@ -36,8 +36,9 @@ the first core block, and its last hidden state). Each layer visit (48 for
 Mini) owns its KV cache and conv states (``Inkling2VisitCaches``), named by
 the visit index so vLLM binds one cache per visit.
 
-Attention runs the ``ops.attention`` XLA reference over the KV cache of a
-stock ``Attention`` layer, which only owns that cache. Vision tower and MTP
+Attention runs the Pallas kernel of ``kernels/rel_sink_attention.py`` (through
+``ops.attention``) over the KV cache of a stock ``Attention`` layer, which only
+owns that cache. Vision tower and MTP
 weights are skipped.
 """
 
