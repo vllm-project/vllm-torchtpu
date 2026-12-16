@@ -197,6 +197,18 @@ def test_config_rejects_unsupported_flag(clean_check_flags, monkeypatch, flag):
         TPUBeamConfig.verify_and_update_config(_config_for_checks())
 
 
+def test_config_rejects_greedy_top_tokens_from_the_draft_path_section(
+    clean_check_flags,
+):
+    """Greedy top tokens turned on by the tpu_draft_path section, with the env
+    key unset, are refused as the key is: the runner resolves them the same
+    way."""
+    config = _config_for_checks()
+    config.additional_config = {"tpu_draft_path": {"greedy_top_tokens": True}}
+    with pytest.raises(NotImplementedError, match="unset TPU_GREEDY_TOP_TOKENS"):
+        TPUBeamConfig.verify_and_update_config(config)
+
+
 @pytest.mark.parametrize("is_attention", [True, False], ids=["attention", "mlp"])
 def test_depth_scaled_coeffs_match_upstream(is_attention):
     """The copied residual coefficients equal upstream's on all 52 released layers."""

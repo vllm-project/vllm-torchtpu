@@ -836,7 +836,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
     # ignored with PP, context parallelism, speculative decoding, LoRA, pooling
-    # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
+    # or multimodal models, or greedy top tokens (TPU_GREEDY_TOP_TOKENS, or
+    # tpu_draft_path.greedy_top_tokens with the key unset). See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
     # Enable TpuDpScheduler.

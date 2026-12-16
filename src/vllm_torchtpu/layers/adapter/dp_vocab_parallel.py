@@ -118,8 +118,12 @@ def _ineligible_reason(vllm_config: "VllmConfig") -> str | None:
         # TODO: multimodal models embed outside the compiled forward, around
         # rank-local merges; enable once a multimodal DP + EP test covers it.
         return "multimodal models are not covered yet"
-    if envs.TPU_GREEDY_TOP_TOKENS:
-        return "TPU_GREEDY_TOP_TOKENS reads TP-sharded logits"
+    # The resolved setting: the env key, or the tpu_draft_path section when
+    # the key is unset (load_model resolves it the same way).
+    from vllm_torchtpu.spec_decode.utils import greedy_top_tokens_enabled
+
+    if greedy_top_tokens_enabled(vllm_config):
+        return "greedy top tokens (TPU_GREEDY_TOP_TOKENS) read TP-sharded logits"
     return None
 
 

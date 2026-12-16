@@ -78,12 +78,16 @@ def _check_features(vllm_config: VllmConfig) -> None:
             "mix of sliding-window and full-attention KV caches; unset "
             "VLLM_TPU_BLOCK_MAJOR_KV."
         )
-    # The runner refuses this too, but only after the weights load.
-    if envs.TPU_GREEDY_TOP_TOKENS:
+    # The runner refuses this too, but only after the weights load. The
+    # setting is the env key, or the tpu_draft_path section when it is unset.
+    from vllm_torchtpu.spec_decode.utils import greedy_top_tokens_enabled
+
+    if greedy_top_tokens_enabled(vllm_config):
         raise NotImplementedError(
-            "Beam on TPU does not support TPU_GREEDY_TOP_TOKENS=1: the runner "
-            "refuses models with a TPU-specific compute_logits; unset "
-            "TPU_GREEDY_TOP_TOKENS."
+            "Beam on TPU does not support greedy top tokens "
+            "(TPU_GREEDY_TOP_TOKENS=1, or tpu_draft_path.greedy_top_tokens with "
+            "the key unset): the runner refuses models with a TPU-specific "
+            "compute_logits; unset TPU_GREEDY_TOP_TOKENS and the section's key."
         )
 
 
