@@ -91,6 +91,24 @@ def skip_windows(skip=None, paddings=None) -> tuple:
     return _windows(skip, pads)
 
 
+def mkb_range_window(lo_tokens=None, hi_tokens=None, paddings=None) -> tuple:
+    """MIN_TOKENS..MAX_TOKENS as the open interval (lo, hi) between the buckets next to it (none known: -/+ 8): the
+    same compile buckets, bound comparisons that cannot pin the dynamic token dim (skip_windows). Plain loops."""
+    mn = max(MIN_TOKENS, 1) if lo_tokens is None else lo_tokens
+    mx = MAX_TOKENS if hi_tokens is None else hi_tokens
+    pads = PADDINGS["p"] if paddings is None else paddings
+    lo, hi = mn - 8, mx + 8
+    found_lo = found_hi = False
+    for p in pads:
+        if p < mn and (not found_lo or p > lo):
+            lo, found_lo = p, True
+        if p > mx and (not found_hi or p < hi):
+            hi, found_hi = p, True
+    if not found_lo and lo < 0:
+        lo = 0
+    return lo, hi
+
+
 def _windows(sizes, pads) -> tuple:
     """skip_windows' open intervals (lo, hi) around each of `sizes` between its neighbour buckets in `pads`."""
     out = []
@@ -453,7 +471,12 @@ def applies(model: Any, num_tokens: int) -> bool:
 
     plan = plan_of(model)
     # no T % 8 test: a divisibility guard on the symbolic T would specialize the compile range's trace
-    if plan is None or plan.mode == "layout" or not max(MIN_TOKENS, 1) <= num_tokens <= MAX_TOKENS:
+    if plan is None or plan.mode == "layout":
+        return False
+    # the MIN..MAX test as an open interval between the neighbour buckets too: with SKIP_TOKENS next to MIN (c16:
+    # MIN 16, skip 24) the trace at T = 16 would get T >= 16 from MIN and T <= 16 from the skip window (pinned)
+    lo, hi = mkb_range_window()
+    if not lo < num_tokens < hi:
         return False
     # bound comparisons only, as the window's (the same static shape guard; no data-dependent test); open
     # intervals between the neighbour buckets: an equality would specialize the dynamic token dim (skip_windows)

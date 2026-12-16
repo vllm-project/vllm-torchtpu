@@ -329,7 +329,12 @@ def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, resi
     first = plan.ws_cfg["first"]
     t = hidden_states.shape[0]
     qkv0, res0 = mb._front(inner.layers[first], hidden_states, residual, t)
-    _, resid, aux = plan.ws_ops[t](*operands(inner, plan, step, qkv0, res0))
+    # the op by window (bound comparisons): plan.ws_ops[t] would hash the symbolic T and pin the token dim
+    op = None
+    for (lo, hi), b in zip(mb.ws_windows(), mb.ws_buckets()):
+        if lo < t < hi:
+            op = plan.ws_ops[b]
+    _, resid, aux = op(*operands(inner, plan, step, qkv0, res0))
     for k, _ in enumerate(plan.ws_cfg["aux"]):
         aux_hidden_states.append(aux[k])
     # the last layer's qkv is a stand-in; the stream is the residual (the served final norm adds nothing)
