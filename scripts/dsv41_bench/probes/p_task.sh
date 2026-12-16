@@ -1,0 +1,151 @@
+#!/bin/bash
+# Probe BC prefill side and phase driver (README.md), run on the P v7x-8:
+#   D_ADDR_GLOB=<gs glob of D's pd/d_addr> bash scripts/dsv41_bench/probes/p_task.sh
+# PHASES (default "smoke 1a 1b 2"), gated as plan_agentx_pd.md v5.1 probe BC:
+#   smoke  DP16 receiver: pd_logprob_check at 3K/20K through D ranks 0 and last (<= 10 min)
+#   1a     P saturated: AgentX 800 users, D output capped at 64: p, hit, h2d, MemAvailable
+#   1b     DCN: D prefix cache salted, 147K-token bases + 1K new tokens, concurrency ramp: GB/s
+#   2      x 197 point: AgentX 570 users, n <= 11 per D rank (reported, not gated)
+# Every exit writes $OUT/done, which ends D's hold (d_ep8.sh). The proxy runs here, next to P.
+set -uo pipefail
+W=/workspace/vllm-torchtpu
+P=$W/scripts/dsv41_pd B=$W/scripts/dsv41_bench H=$W/scripts/dsv41_bench/probes
+: "${D_ADDR_GLOB:?}" "${OUT:?}"
+PHASES=${PHASES:-smoke 1a 1b 2}
+log() { echo "$(date -u +%FT%TZ) [bc] $*" | tee -a "$OUT/verdict"; }
+put() { echo "$2" > "$OUT/$1"; }   # $OUT is the pod's live-synced outbox
+health() {  # health <port> <minutes>
+  for _ in $(seq $(( $2 * 6 ))); do
+    curl -sf "localhost:$1/health" > /dev/null && return 0
+    kill -0 "$SERVER" 2>/dev/null || return 1
+    sleep 10
+  done
+  return 1
+}
+holders() {  # PIDs other than this shell that hold /dev/vfio
+  for f in /proc/[0-9]*/fd/*; do
+    [[ $(readlink "$f" 2>/dev/null) == /dev/vfio/* ]] && echo "${f#/proc/}"
+  done | cut -d/ -f1 | sort -u | grep -vx "$$"
+}
+free_tpu() {  # a previous server's workers can outlive their process group
+  for _ in $(seq 30); do
+    pids=$(holders); [[ -z $pids ]] && return 0
+    kill -9 $pids 2>/dev/null; sleep 2
+  done
+  return 1
+}
+stop() {  # stop <process group>...: TERM, 20 s, KILL (empty arguments skipped)
+  local g live=0
+  for g in "$@"; do [[ -n $g ]] && kill -- -"$g" 2>/dev/null && live=1; done
+  (( live )) || return 0
+  sleep 20
+  for g in "$@"; do [[ -n $g ]] && kill -9 -- -"$g" 2>/dev/null; done
+  return 0
+}
+SERVER= PROXY= SAMPLER=
+finish() { local rc=$?; [[ -e $OUT/done ]] || put done "$(date -u +%FT%TZ) rc=$rc"; stop "$PROXY" "$SERVER" "$SAMPLER"; free_tpu; }
+trap finish EXIT
+trap 'exit 143' TERM INT  # wb cancel: still write done, so D's hold returns
+free_tpu || { log "TPU still held"; exit 6; }
+
+export MODEL_URI=gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash
+export VENV= TOKENIZER_DIR=/tmp/dsv41-tokenizer POD_IP
+POD_IP="$(hostname -I | awk '{print $1}')"
+uv pip install --system -q orjson
+python3 "$P/apply_venv_patches.py" || { log "vLLM patches failed"; exit 3; }
+mkdir -p "$TOKENIZER_DIR"
+gcloud storage ls "$MODEL_URI/" | grep -Ev '/$|\.(safetensors|bin|pt|pth|gguf|pdf)$' \
+  | gcloud storage cp -q -I "$TOKENIZER_DIR/"
+# torch_tpu executable cache on pod disk: the recipe restores/mirrors tier3 here.
+root=/tmp/dsv41-compile-cache
+mkdir -p "$root/tier2" /dev/shm/torch_tpu_cache
+ln -sfnT "$root/tier2" /dev/shm/torch_tpu_cache/dsv41-bench
+export TORCH_TPU_TIER2_COMPILATION_CACHE=dsv41-bench
+export TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=dsv41-bench
+export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$root/tier3"
+set -a; . "$H/p.env"; set +a
+setsid bash "$H/mem_sample.sh" "$OUT/mem.tsv" < /dev/null > /dev/null 2>&1 &
+SAMPLER=$!
+
+start_p() {  # start_p <host tier bytes per engine>
+  export KV_TRANSFER_CONFIG
+  KV_TRANSFER_CONFIG="$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579},{"kv_connector":"TPUHostPrefixConnector","kv_connector_module_path":"vllm_torchtpu.offload.host_prefix_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"lazy_offload":true}}]}}' "$1")"
+  log "P start: host tier $(( $1 * 8 >> 30 )) GiB per host"
+  setsid bash "$P/start_1p1d_epic.sh" prefill >> "$OUT/p_server.log" 2>&1 &
+  SERVER=$!
+  health 8100 45
+}
+if ! start_p "$HOST_TIER_BYTES"; then
+  log "P failed at the full host tier; retrying at the fallback"
+  stop "$SERVER"; free_tpu
+  start_p "$HOST_TIER_FALLBACK_BYTES" || { log "P failed to start"; exit 4; }
+fi
+put p_ready "$(date -u +%FT%TZ)"; log "P ready"
+
+for _ in $(seq 360); do  # D starts and measures in ~35 min (cold compile: ~50)
+  addr="$(gcloud storage ls "$D_ADDR_GLOB" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10
+done
+[[ -n $addr ]] || { log "no D address after 60 min"; exit 5; }
+read -r D_IP D_PORT D_DP < <(gcloud storage cat "$addr")
+curl -sf --max-time 10 "$D_IP:$D_PORT/health" > /dev/null || { log "D at $D_IP:$D_PORT not healthy"; exit 5; }
+# The proxy's D budget: slots under the largest compiled bucket, 0.85 x a rank's KV tokens.
+if [[ $D_DP == 16 ]]; then D_SLOTS=47 D_RANK_TOKENS=13940000; else D_SLOTS=39 D_RANK_TOKENS=10438000; fi
+log "D at $D_IP:$D_PORT dp=$D_DP"
+
+proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <salt D cache 0|1>
+  stop "$PROXY"
+  PREFILL_HOST=$POD_IP DECODE_HOST=$D_IP DECODE_PORT=$D_PORT PROXY_PYTHON=python3 \
+    TOKENIZERS_PARALLELISM=true PROXY_TOKENIZER="$TOKENIZER_DIR" PROXY_KEEP_ALIVE_S=330 \
+    PROXY_SESSION_AFFINITY_DP=8 PROXY_PREFIX_RANK_TOKENS=41400000 \
+    PROXY_DECODE_ROUTING="${D_ROUTING:-context}" PROXY_DECODE_DP="$D_DP" PROXY_DECODE_SLOTS="$2" \
+    PROXY_DECODE_RANK_TOKENS="$D_RANK_TOKENS" PROXY_DECODE_MAX_TOKENS="$3" PROXY_DECODE_CACHE_SALT="$4" \
+    setsid bash "$P/start_proxy.sh" > "$OUT/proxy_$1.log" 2>&1 &
+  PROXY=$!
+  for _ in $(seq 60); do curl -sf -o /dev/null localhost:8000/healthcheck && return 0; sleep 2; done
+  log "proxy for $1 did not start"; exit 5
+}
+agentx() {  # agentx <phase> <users>: InferenceX AgentX replay through the proxy, P's /metrics
+  DSV41_SERVER_URL=http://127.0.0.1:8000 AGENTX_METRICS_URL=http://127.0.0.1:8100 \
+    AGENTX_RPC_URL=http://127.0.0.1:8100 AGENTX_TRACE_AT=${TRACE_AT:-} \
+    DSV41_AGENTX_CONC="$2" DSV41_AGENTX_SECONDS=900 AGENTX_CHIPS=12 AGENTX_OUT="$OUT/$1" \
+    bash "$B/agentx/agentx_sweep.sh" > "$OUT/$1.log" 2>&1
+  log "phase $1 agentx rc=$?"
+}
+
+for phase in $PHASES; do
+  log "phase $phase start"
+  case $phase in
+    smoke)
+      proxy_up smoke "$D_SLOTS" 0 0
+      for r in 0 $(( D_DP - 1 )); do
+        timeout --kill-after=30 280 python3 -I "$P/pd_logprob_check.py" --tokens 3000 20000 \
+          --offset $(( 100000 + r * 100000 )) --proxy "http://127.0.0.1:8000" --direct "http://$D_IP:$D_PORT" \
+          --decode-rank "$r" --corpus-glob "$W/src/**/*.py" > "$OUT/smoke_rank$r.txt" 2>&1
+      done
+      python3 "$H/bc_report.py" smoke "$OUT"/smoke_rank*.txt | tee -a "$OUT/verdict"
+      (( PIPESTATUS[0] == 0 )) || { log "STOP: DP16 receiver smoke failed"; exit 7; } ;;
+    1a)
+      proxy_up 1a "$D_SLOTS" 64 0
+      agentx 1a 800
+      python3 "$H/bc_report.py" 1a --level "$OUT/1a/agentx/c800" --p-log "$OUT/p_server.log" \
+        --mem "$OUT/mem.tsv" | tee -a "$OUT/verdict"
+      (( PIPESTATUS[0] == 2 )) && { log "STOP at 1a"; exit 0; } ;;
+    1b)
+      proxy_up 1b "$D_SLOTS" 1 1
+      mkdir -p "$OUT/1b"
+      timeout --kill-after=30 900 python3 "$H/dcn_load.py" --url http://127.0.0.1:8000 \
+        --steps-out "$OUT/1b/steps.json" > "$OUT/1b/load.log" 2>&1
+      log "phase 1b load rc=$?"
+      python3 "$H/bc_report.py" 1b --p-log "$OUT/p_server.log" --steps "$OUT/1b/steps.json" \
+        | tee -a "$OUT/verdict"
+      (( PIPESTATUS[0] == 2 )) && { log "STOP at 1b: phase 2 skipped"; exit 0; } ;;
+    2)
+      proxy_up 2 11 0 0
+      agentx 2 570
+      python3 "$H/bc_report.py" 2 --level "$OUT/2/agentx/c570" --proxy-log "$OUT/proxy_2.log" \
+        | tee -a "$OUT/verdict" ;;
+    *) log "unknown phase $phase"; exit 2 ;;
+  esac
+done
+log "all phases done"
+exit 0
