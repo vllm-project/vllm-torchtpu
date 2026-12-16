@@ -81,8 +81,19 @@ class Period:
     nl: int                # static layer bodies per period (even: the residual carry ping-pongs)
     n: int                 # periods (fori_loop trip count)
     rows0: tuple           # per j: the layer's static scale row
-    base: int = 0          # first layer's row in the stacks
-    sc_share: int = 4      # layers per scale-stack row
+    base: int = 0          # first layer's index (lay); stack rows = lay + offs[name] (default 0)
+    sc_share: int = 4      # layers per scale-stack row (scale row = KV row // sc_share)
+    offs: tuple = ()       # ((operand name, off, stride, hi), ...): stack row = min(off + stride * lay, hi) (hi None:
+                           # no clamp). Served stacks differ: KV rows by layer id, MoE stacks by MoE layer, the norm
+                           # stack interleaves input / post-attention norms (stride 2), the last layer's qkvn reads its
+                           # own row (hi). Names: kv, qkt, o_w, o_s, EP/TP_NAMES, NXT_NAMES. Default: row = lay.
+
+    def row(self, name, lay):
+        for nm, off, stride, hi in self.offs:
+            if nm == name:
+                r = off + stride * lay
+                return r if hi is None else jnp.minimum(r, hi)
+        return lay
 
     @property
     def layers(self):
@@ -210,9 +221,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             c.start()
 
         def ow_copy(lay):
-            return [pltpu.make_async_copy(ow_h.at[lay], ow_v, psem.at[0]),
-                    pltpu.make_async_copy(os_h.at[lay], os_v, psem.at[1]),
-                    pltpu.make_async_copy(qt_h.at[lay], qt_v, psem.at[2])]
+            return [pltpu.make_async_copy(ow_h.at[P.row("o_w", lay)], ow_v, psem.at[0]),
+                    pltpu.make_async_copy(os_h.at[P.row("o_s", lay)], os_v, psem.at[1]),
+                    pltpu.make_async_copy(qt_h.at[P.row("qkt", lay)], qt_v, psem.at[2])]
 
         for c in ow_copy(P.base):
             c.start()
@@ -230,9 +241,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             sc.enter("mk_s00_layer_entry")
             r0 = P.rows0[j]
             wp, fp = wps[r0], fps[r0]
-            kv_r, idx_r, sc_r = kv_r0.at[lay], idx_r0.at[lay], sc_r0.at[lay // P.sc_share]
+            kr = P.row("kv", lay)
+            kv_r, idx_r, sc_r = kv_r0.at[kr], idx_r0.at[kr], sc_r0.at[kr // P.sc_share]
             if ka_pre:  # this layer's Kernel A small operands, under the attention stages
-                pre_cp = [pltpu.make_async_copy(src_h[k].at[lay], v, pre_sem.at[i])
+                pre_cp = [pltpu.make_async_copy(src_h[k].at[P.row(k, lay)], v, pre_sem.at[i])
                           for i, ((_, k), v) in enumerate(zip(KA_PRE, pre_v))]
                 for c in pre_cp:
                     c.start()
@@ -310,11 +322,12 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
             e = ep_h
             if tp:
-                hook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), lay,
+                hook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), P.row("tw1", lay),
                                           x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
             else:
-                hook = ep_layer.routed_hook(ep, e["w13"].at[lay], e["s13"].at[lay], e["w2"].at[lay],
-                                            e["s2e"].at[lay], e["moves"].at[lay], ovl=ovl)
+                er = P.row("w13", lay)
+                hook = ep_layer.routed_hook(ep, e["w13"].at[er], e["s13"].at[er], e["w2"].at[er],
+                                            e["s2e"].at[er], e["moves"].at[er], ovl=ovl)
             kern = functools.partial(parts.kern, routed=hook)
             vm = [xa_v, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
             if ka_pre:
@@ -322,9 +335,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     vm[i] = v
                 for c in pre_cp:
                     c.wait()
-            hb = [None, None, e["nw"].at[lay], e["bias"].at[lay], None, e["s1"].at[lay], e["s2"].at[lay],
-                  e["gate"].at[lay], e["w1s"].at[lay], e["w2s"].at[lay], None, None,
-                  nx_h["nw2"].at[lay], nx_h["wq"].at[lay], nx_h["sq"].at[lay]]  # HBM stack rows
+            R = lambda k: P.row(k, lay)  # noqa: E731
+            hb = [None, None, e["nw"].at[R("nw")], e["bias"].at[R("bias")], None, e["s1"].at[R("s1")],
+                  e["s2"].at[R("s2")], e["gate"].at[R("gate")], e["w1s"].at[R("w1s")], e["w2s"].at[R("w2s")], None,
+                  None, nx_h["nw2"].at[R("nw2")], nx_h["wq"].at[R("wq")], nx_h["sq"].at[R("sq")]]  # HBM stack rows
             ops = []
             for i, (v, h) in enumerate(zip(vm, hb)):
                 if v is not None:

@@ -429,6 +429,7 @@ class Plan:
     ar_tab: tuple = ()  # MK_MOE_AR full|ag: the served tp_all_reduce_hier layout table ([7, n] i32 rows), () = flat
     rh_tab: tuple = ()  # MK_MOE_AR rh*: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
     ws_ops: dict = dataclasses.field(default_factory=dict)  # MODE=ws: decode T -> the whole-step program jax_op
+    ws_cfg: dict = dataclasses.field(default_factory=dict)  # MODE=ws: first / layers / aux rows (mkb_ws.arm_ws)
     last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
 
 
@@ -764,6 +765,16 @@ def arm(model: Any, vllm_config: Any = None) -> int:
     layers = list(inner.layers)
     if mode() == "attn":
         return _arm_attn(inner, layers, armed, tp.world_size, t0)
+    if mode() == "ws":  # the c32split attn plan (layers < WS_FIRST, other T) + the whole-step program per WS bucket
+        from vllm_torchtpu.models.minimax_m3 import mkb_ws
+
+        if attn_kind() != "c32split":
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws: needs ATTN_KIND=c32split")
+        _arm_attn(inner, layers, armed, tp.world_size, t0)
+        plan = plan_of(inner)
+        nl = mkb_ws.arm_ws(plan, layers, armed, tp.world_size)
+        plan.mode, plan.first = "ws", WS_FIRST
+        return nl
     ka = [i for i, ly in enumerate(layers) if mega_moe.OP_ATTR in ly.__dict__]
     if not ka:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no Kernel A layer (TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS)")
@@ -1658,6 +1669,10 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
     from vllm_torchtpu.models.minimax_m3 import mega_moe
 
     plan = plan_of(inner)
+    if plan.mode == "ws":
+        from vllm_torchtpu.models.minimax_m3 import mkb_ws
+
+        return mkb_ws.forward(inner, plan, step, hidden_states, residual, aux_hidden_states)
     attn0 = plan.sites[0].layer.self_attn
     t = hidden_states.shape[0]
     qkv, residual = _front(plan.sites[0].layer, hidden_states, residual, t)

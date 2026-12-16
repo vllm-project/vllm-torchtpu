@@ -290,12 +290,12 @@ def tp_operands(routed: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, 
     return tuple(_STACKS[g] for g in TP_GROUPS)  # type: ignore[return-value]
 
 
-def restack_tp(routed_layers: Sequence[Any]) -> None:
+def restack_tp(routed_layers: Sequence[Any], check_ep: bool = True) -> None:
     """Restacks the TP copies of ``routed_layers`` (every MoE layer, layer order), one group at a time (peak = the
     other copies + one group's stack), after restack_ep: rows must equal the EP rows."""
     for g, a in zip(TP_GROUPS, TP_ATTRS):
         restack(g, [(m, a) for m in routed_layers])
-    for m in routed_layers:
+    for m in routed_layers if check_ep else ():
         if tp_row(m) != ep_row(m):
             raise RuntimeError(f"mkb_layout: {getattr(m, 'layer_name', m)} TP row {tp_row(m)} != EP row {ep_row(m)}")
 
@@ -354,7 +354,7 @@ def restack_linears(group: str, linears: Sequence[Any]) -> None:
         m.__class__ = _view_class(type(m), group)
 
 
-XLA_GROUPS = ("oproj", "shared")
+XLA_GROUPS = ("oproj", "shared", "qkv")  # qkv: MODE=ws (the program reads row l + 1 for qkvn)
 
 
 def shared_stacked() -> bool:
@@ -390,6 +390,8 @@ def _xla_linear_groups(decoder_layers: Sequence[Any], names: Sequence[str]) -> d
             moe = [ly for ly in decoder_layers if getattr(ly, "is_moe_layer", False)]
             out["sh_gu"] = [ly.block_sparse_moe.shared_experts.gate_up_proj for ly in moe]
             out["sh_dn"] = [ly.block_sparse_moe.shared_experts.down_proj for ly in moe]
+        elif name == "qkv":
+            out["qkv"] = [ly.self_attn.qkv_proj for ly in decoder_layers]
         else:
             raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: unknown group {name!r} (one of {XLA_GROUPS})")
     for g, mods in out.items():
@@ -481,8 +483,10 @@ def arm(model: Any) -> None:
     routed_layers = [ly.block_sparse_moe.experts.routed_experts for ly in moe_layers]
     if not routed_layers:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMax-M3 MoE layers found")
+    # MODE=ws: the program reads the TP stacks; the EP experts stay per layer (prefill, served decode buckets)
+    ws = envs.TPU_MINIMAX_M3_MK_BACKBONE_MODE == "ws"
     reasons = {}
-    for routed in routed_layers:
+    for routed in routed_layers if not ws else ():
         why = _ep_refusal(routed)
         if why is not None:
             reasons[why] = reasons.get(why, 0) + 1
@@ -495,8 +499,11 @@ def arm(model: Any) -> None:
     for m in ka_layers:
         if getattr(m, "_tpd_s").dtype != torch.float32:
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: TP-dense scales are not f32")
-    restack_ep(routed_layers)
+    if not ws:
+        restack_ep(routed_layers)
     if ka_layers:
+        if ws:
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws: TP-dense (Kernel A) layers under dual (no _tpd_w)")
         restack_ka(ka_layers)
     tp_layers = [m for m in routed_layers if hasattr(m, TP_ATTRS[0])]
     if tp_layers:
@@ -506,7 +513,7 @@ def arm(model: Any) -> None:
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: TP copies on {len(tp_layers)} of {len(routed_layers)} "
                                f"MoE layers under TPU_MOE_EXPERT_LAYOUT={moe_tp_only.LAYOUT} (stacks need dual, "
                                "every layer)")
-        restack_tp(routed_layers)
+        restack_tp(routed_layers, check_ep=not ws)
     ep_layers = [ly for ly, m in zip(moe_layers, routed_layers) if not moe_tp_dense.active(m)]
     if ep_layers:
         copy_ep(ep_layers, moe_offset=len(routed_layers) - len(ep_layers))
@@ -523,10 +530,12 @@ def arm(model: Any) -> None:
             for ly, routed in zip(moe_layers, routed_layers):
                 sh = ly.block_sparse_moe.shared_experts
                 rows = {row(sh.gate_up_proj, "sh_gu_w"), row(sh.down_proj, "sh_dn_w")}
-                if rows != {ep_row(routed)}:
-                    raise RuntimeError(f"mkb_layout: shared rows {rows} != EP row {ep_row(routed)} "
+                want = tp_row(routed) if ws else ep_row(routed)
+                if rows != {want}:
+                    raise RuntimeError(f"mkb_layout: shared rows {rows} != MoE row {want} "
                                        "(Kernel A reads both at one layer row)")
-    _prebuild_ep_ops(routed_layers)
+    if not ws:
+        _prebuild_ep_ops(routed_layers)
     moved = sum(g["bytes"] for g in _STATS["groups"].values() if not g["copy"])
     copied = sum(g["bytes"] for g in _STATS["groups"].values() if g["copy"])
     logger.warning("[mkb-layout] TPU_MINIMAX_M3_MK_BACKBONE=1: groups %s; restacked %.3f GiB, MKB-only copies "
