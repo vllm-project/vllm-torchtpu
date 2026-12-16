@@ -28,6 +28,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
+from vllm_torchtpu.models.inkling2_mini.kernels import short_conv_step
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 
 _HEAD_DIM = 128
@@ -396,6 +397,30 @@ def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
     np.testing.assert_array_equal(
         np.asarray(pool_b).view(np.uint16), np.asarray(pool_one).view(np.uint16)
     )
+
+
+def test_short_conv_step_vmem_gate() -> None:
+    """The step kernel stages every request's state rows: it serves the
+    README's 32 sequences at the 2304-channel streams, not 256."""
+    fits = functools.partial(
+        short_conv_step.step_fits, history=_KERNEL - 1, state_dtype=jnp.bfloat16
+    )
+    hidden, kv = 2304, 128
+    for tokens in (16, 32, sconv._STEP_KERNEL_MAX_TOKENS):
+        assert fits(tokens, hidden, 32, weights_shape=(_KERNEL, hidden))
+        assert fits(tokens, kv, 32, weights_shape=(_KERNEL, tokens, kv))
+        assert not fits(tokens, hidden, 256, weights_shape=(_KERNEL, hidden))
+    assert not fits(16, kv, 32, weights_shape=(_KERNEL, kv), history=8)
+    with pytest.raises(ValueError, match="step_fits"):
+        short_conv_step.short_conv_step(
+            jnp.zeros((16, hidden), jnp.bfloat16),
+            jnp.zeros((257, _KERNEL - 1, hidden), jnp.bfloat16),
+            jnp.zeros((_KERNEL, hidden), jnp.float32),
+            *(jnp.zeros(256, jnp.int32) for _ in range(4)),
+            jnp.zeros(1, jnp.int32),
+            num_tap_sets=1,
+            chan_offset=0,
+        )
 
 
 def test_taps_by_lag() -> None:

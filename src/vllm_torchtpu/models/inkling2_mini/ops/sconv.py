@@ -44,9 +44,13 @@ from vllm_torchtpu.models.inkling2_mini.kernels.scatter_row_pairs import (
 )
 from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_step import (
     short_conv_step,
+    step_fits,
 )
 
-# Steps of up to this many tokens (decode) run as one Pallas kernel per stream.
+# Steps of up to this many tokens (the decode buckets) run as one Pallas kernel
+# per stream when it fits VMEM. Its fp32 staging grows with the token count,
+# and on the 8192-token bucket the XLA path below is within 20% of its HBM
+# floor, so the kernel is kept to the small buckets.
 _STEP_KERNEL_MAX_TOKENS = 128
 
 
@@ -111,7 +115,17 @@ def ragged_short_conv(
     active = valid_slot & (seq < num_valid_seqs)
     use_state = active & (seq_lens > query_lens)
     keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
-    if num_tokens <= _STEP_KERNEL_MAX_TOKENS:
+    static_taps = taps.astype(jnp.float32)
+    if dyn_taps is not None:
+        heads = dyn_taps.shape[1]
+        if dyn_taps.shape != (num_tokens, heads, kernel_size) or channels % heads:
+            raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
+    step_weights_shape = (
+        taps.shape if dyn_taps is None else (kernel_size, num_tokens, channels)
+    )
+    if num_tokens <= _STEP_KERNEL_MAX_TOKENS and step_fits(
+        num_tokens, channels, max_num_seqs, history, pool.dtype, step_weights_shape
+    ):
         # Each slot takes the new rows of the first kept request that owns it.
         earlier = seq[None, :] < seq[:, None]
         shadowed = jnp.any(
@@ -123,13 +137,8 @@ def ragged_short_conv(
         if dyn_taps is None:
             weights = taps
         else:
-            heads = dyn_taps.shape[1]
-            if dyn_taps.shape != (num_tokens, heads, kernel_size) or channels % heads:
-                raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
             per_channel = jnp.repeat(dyn_taps.astype(jnp.float32), channels // heads, 1)
-            weights = taps.astype(jnp.float32)[:, None, :] + jnp.transpose(
-                per_channel, (2, 0, 1)
-            )
+            weights = static_taps[:, None, :] + jnp.transpose(per_channel, (2, 0, 1))
         return short_conv_step(
             x,
             pool,
@@ -160,12 +169,6 @@ def ragged_short_conv(
         ),
         history,
     )  # window[h]: [max_num_seqs, C], row h of each request's carried inputs
-
-    static_taps = taps.astype(jnp.float32)
-    if dyn_taps is not None:
-        heads = dyn_taps.shape[1]
-        if dyn_taps.shape != (num_tokens, heads, kernel_size) or channels % heads:
-            raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
 
     def tap_weights(dyn: jax.Array | None) -> list[jax.Array]:
         """Per-lag fp32 weights of the tokens whose dynamic taps are ``dyn``."""

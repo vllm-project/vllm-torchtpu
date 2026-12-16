@@ -33,6 +33,46 @@ from jax.experimental.pallas import tpu as pltpu
 # Rows above x in the fp32 staging buffer: one fp32 sublane tile, more than the
 # K - 1 rows any shift reads (they are only read by rows recomputed later).
 _HALO = 8
+# What step_fits admits; the kernel's scoped limit leaves room above it for
+# Mosaic's own fp32 temporaries (a few [T, C] values).
+_VMEM_BUDGET_BYTES = 16 << 20
+_VMEM_LIMIT_BYTES = 32 << 20
+
+
+def _vmem_bytes(
+    num_tokens: int,
+    channels: int,
+    num_seqs: int,
+    state_dtype: jnp.dtype,
+    weights_shape: tuple[int, ...],
+) -> int:
+    """VMEM of one call: double-buffered x, y and weights, the fp32 staging
+    and accumulator, and the state rows of every request, read and new, each
+    padded to a sublane tile."""
+    itemsize = jnp.dtype(state_dtype).itemsize
+    tile_rows = 8 * 4 // itemsize
+    channels = -(-channels // 128) * 128
+    io = 2 * (2 * num_tokens * channels * 2 + math.prod(weights_shape) * 4)
+    staging = (2 * num_tokens + _HALO) * channels * 4
+    state = 2 * num_seqs * tile_rows * channels * itemsize
+    return io + staging + state
+
+
+def step_fits(
+    num_tokens: int,
+    channels: int,
+    num_seqs: int,
+    history: int,
+    state_dtype: jnp.dtype,
+    weights_shape: tuple[int, ...],
+) -> bool:
+    """Whether ``short_conv_step`` takes these shapes: the state rows of every
+    request sit in VMEM at once, so the budget bounds ``num_seqs * channels``."""
+    return (
+        history < _HALO
+        and _vmem_bytes(num_tokens, channels, num_seqs, state_dtype, weights_shape)
+        <= _VMEM_BUDGET_BYTES
+    )
 
 
 def _kernel(
@@ -185,6 +225,13 @@ def short_conv_step(
     per_token = weights.ndim == 3
     if weights.shape[0] != history + 1 or weights.shape[-1] != channels:
         raise ValueError(f"Weights {weights.shape} do not fit x {x.shape}.")
+    if not step_fits(
+        num_tokens, channels, num_seqs, history, pool.dtype, weights.shape
+    ):
+        raise ValueError(
+            f"short_conv_step does not take x {x.shape} with {num_seqs} requests "
+            f"and pool {pool.shape}; check step_fits first."
+        )
     kernel = functools.partial(
         _kernel,
         norm=math.sqrt(num_tap_sets * (history + 1) + 1),
@@ -218,6 +265,7 @@ def short_conv_step(
         ),
         # The pool follows the 5 scalar-prefetch operands, x and the weights.
         input_output_aliases={7: 1},
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT_BYTES),
         interpret=interpret,
     )(
         starts.astype(jnp.int32),
