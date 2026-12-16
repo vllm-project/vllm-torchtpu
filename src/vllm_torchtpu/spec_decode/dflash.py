@@ -311,10 +311,10 @@ class DFlashProposer:
         return K + 1
 
     def _observe_draft_aux(
-        self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
+        self, aux: Any, chunk_index: int, chunk: DraftChunkInputs
     ) -> None:
-        """Receives the second output of a chunk's
-        `_dflash_forward_and_sample`; `chunk_index` 0 starts a `propose`."""
+        """Receives the second output of a chunk's draft forward;
+        `chunk_index` 0 starts a `propose`."""
 
     def load_model(self, target_model) -> None:
         """Load the draft model, share embeddings, and tag target layers."""
@@ -1308,10 +1308,10 @@ class DFlashProposer:
         positions: torch.Tensor,
         chunk: DraftChunkInputs | None,
         warmup: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, Any]:
         """One chunk's draft forward and sampling; returns the `[rows, K]`
-        draft tokens and `_dflash_forward_and_sample`'s second output (hidden
-        states, or confidence when `use_confidence_head`). The forward runs
+        draft tokens and the draft forward's second output (hidden states, or
+        confidence when `use_confidence_head`). The forward runs
         inside `forward_context()`, which an override may enter late or leave
         early to work outside it. `chunk` is None for a padding forward, where
         `warmup` marks the precompile pass."""
