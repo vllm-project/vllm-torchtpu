@@ -11,17 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pytest
 import torch
 
-from .tpu_test_utils import prepare_tpu_environment
+from . import tpu_test_utils
+from .tpu_test_utils import (
+    prepare_tpu_environment,
+    torchrun_worker_env,
+    torchrun_worker_env_in_child,
+)
 
 
-def test_prepare_tpu_environment_prefers_public_api(monkeypatch):
-    """When torch.tpu.distributed.set_tpu_launch_env is available (torch_tpu >= 0.1.2),
-    prepare_tpu_environment should dispatch to it.
+def test_prepare_tpu_environment(monkeypatch):
+    """Verify prepare_tpu_environment dispatches to
+    torch.tpu.distributed.set_tpu_launch_env.
     """
     mock_set_tpu_launch_env = MagicMock()
     mock_dist = SimpleNamespace(set_tpu_launch_env=mock_set_tpu_launch_env)
@@ -33,15 +41,45 @@ def test_prepare_tpu_environment_prefers_public_api(monkeypatch):
     mock_set_tpu_launch_env.assert_called_once_with(nproc_per_node=8)
 
 
-def test_prepare_tpu_environment_falls_back_to_legacy_singlehost_wrapper(monkeypatch):
-    """When running on torch_tpu <= 0.1.1, dispatch to legacy singlehost_wrapper."""
-    monkeypatch.setattr(torch, "tpu", SimpleNamespace(distributed=None), raising=False)
+def test_torchrun_worker_env_skips_without_torch_tpu(monkeypatch):
+    """A missing TorchTPU skips the test instead of failing it."""
+    # A None entry makes `import torch_tpu` raise ImportError.
+    monkeypatch.setitem(sys.modules, "torch_tpu", None)
 
-    mock_legacy_prepare = MagicMock()
-    legacy_mod_name = "torch_tpu._internal.distributed.launchers.singlehost_wrapper"
-    mock_legacy_module = ModuleType(legacy_mod_name)
-    mock_legacy_module.prepare_tpu_environment = mock_legacy_prepare
+    with pytest.raises(pytest.skip.Exception, match="TorchTPU is unavailable"):
+        torchrun_worker_env(world_size=8)
 
-    with patch.dict("sys.modules", {legacy_mod_name: mock_legacy_module}):
-        prepare_tpu_environment(world_size=8)
-        mock_legacy_prepare.assert_called_once_with(world_size=8)
+
+def test_torchrun_worker_env_in_child_prepares_only_in_the_child(monkeypatch, tmp_path):
+    """TorchTPU reuses the first launch values a process generated, so the
+    pytest process must not prepare this world size's environment itself."""
+    in_child = False
+
+    def fake_prepare(world_size=None):
+        assert in_child, "the pytest process prepared the environment"
+        os.environ["TORCH_TPU_TOPOLOGY"] = f"{world_size} devices"
+
+    def fake_isolated_process(target, *, timeout):
+        nonlocal in_child
+        in_child = True
+        try:
+            target()
+        finally:
+            in_child = False
+
+    monkeypatch.setattr(tpu_test_utils, "prepare_tpu_environment", fake_prepare)
+    monkeypatch.setattr(
+        tpu_test_utils, "run_in_isolated_process", fake_isolated_process
+    )
+    monkeypatch.delenv("TORCH_TPU_TOPOLOGY", raising=False)
+    monkeypatch.delenv("VLLM_USE_AOT_COMPILE", raising=False)
+    monkeypatch.setenv("TPU_TEST_UTILS_INHERITED", "kept")
+
+    env = torchrun_worker_env_in_child(2, tmp_path)
+
+    assert env["TORCH_TPU_TOPOLOGY"] == "2 devices"
+    assert env["VLLM_USE_AOT_COMPILE"] == "0"
+    assert env["TPU_TEST_UTILS_INHERITED"] == "kept"
+    assert "TORCH_TPU_TOPOLOGY" not in os.environ
+    # The child writes its changes only, not the whole environment.
+    assert all("kept" not in path.read_text() for path in tmp_path.iterdir())

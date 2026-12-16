@@ -78,6 +78,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _dp_step_other_decode=False,
         num_prompt_logprobs={},
         _thinking_budget=None,
+        _trace_replay=None,
         execute_model_state=SimpleNamespace(
             scheduler_output=scheduler_output,
             draft_chunks=[],
@@ -88,11 +89,14 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
             mamba_boundary_plans=None,
             pooler_output_list=[],
             top_tokens=False,
+            distributed_sampling_modes=[],
             kv_save_nan_check=None,
             prompt_logprobs_chunks=[],
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
+            num_logprobs={},
+            logprob_token_ids={},
             num_reqs=1,
             req_ids=["r0"],
             req_id_to_index={"r0": 0},
@@ -116,6 +120,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _fence_spec_kv_under_token_copy=fence,
         _is_dspark_pd_producer=False,
         _adaptive_verification=None,
+        _routed_experts=None,
         is_pooling_model=False,
         drafter=SimpleNamespace(),
         spec_decode_manager=SimpleNamespace(propose_draft_token_ids=propose),
@@ -135,6 +140,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
     runner._stage_timing.take_samples.return_value = ([], [])
     runner._async_drafter = runner.drafter
     for name in (
+        "_plain_chunk_processors",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",

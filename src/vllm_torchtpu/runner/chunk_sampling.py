@@ -24,15 +24,19 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
+from vllm_torchtpu.runner.model_adapters import VerifyChunk, model_hooks
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
+    from vllm_torchtpu.layers.adapter.sample import (
+        distributed_sampling as distributed_sampling_ops,
+    )
     from vllm_torchtpu.runner import chunk_processors
     from vllm_torchtpu.runner.speculative_decoding_manager import SpecDecodeMetadata
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -112,22 +116,36 @@ def sample_plain_chunk(
     *,
     cur_start_idx: int,
     cur_end_idx: int,
+    distributed_mode: (distributed_sampling_ops.DistributedSamplingMode | None) = None,
     processors: Sequence[chunk_processors.PlainChunkProcessor] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Mask and sample a plain chunk ``[cur_start_idx, cur_end_idx)``.
 
-    With ``step.top_tokens``, ``logits`` holds each row's greedy token instead.
-    In a speculative step, no request of a plain chunk has drafts, so
-    ``mask_logits`` reads the bitmask row of each request's next token.
-    ``step.rep_pen`` is ``RepetitionPenaltyTracker.begin_step`` for this step.
-    ``processors`` run after the ``min_tokens`` mask and the repetition
-    penalty, in order (``chunk_processors.PlainChunkProcessor``).
-
-    Returns ``(selected_token_ids, logprob_logits)``. Logprobs come from the
-    logits before the min_tokens mask and the repetition penalty, as vLLM's
-    default raw_logprobs mode precedes its logits processors (the TPU runner
-    has no logprobs_mode).
+    With ``step.top_tokens``, ``logits`` holds each row's greedy token instead;
+    with ``distributed_mode``, ``logits`` holds the selected hidden states
+    ``[rows, hidden_size]``. In a speculative step, no request of a plain chunk
+    has drafts, so ``mask_logits`` reads the bitmask row of each request's next
+    token. Returns ``(selected_token_ids, logprob_logits)`` where
+    ``logprob_logits`` precedes ``min_tokens``, repetition penalty, and
+    ``processors`` (matching vLLM's default raw_logprobs mode).
     """
+    if distributed_mode is not None:
+        assert (
+            not step.top_tokens
+            and step.grammar_output is None
+            and not step.min_toks
+            and not step.rep_pen
+            and not processors
+        )
+        with runner._stage_timing.stage("sample"):
+            selected = runner._sample_distributed(
+                logits,
+                distributed_mode,
+                cur_start_idx,
+                cur_end_idx,
+                step.sampling_generator,
+            )
+        return selected, logits
     if step.grammar_output is not None:
         logits = runner.structured_decoding_manager.mask_logits(
             logits, step.grammar_output, cur_start_idx, cur_end_idx
@@ -140,7 +158,7 @@ def sample_plain_chunk(
         # _greedy_top_tokens_this_step keeps a step with a request below
         # min_tokens on the full logits.
         assert not step.top_tokens
-        logits = runner._mask_min_tokens(logits, min_tokens_rows, step.min_toks)
+        logits = min_tokens_mask.mask_min_tokens(logits, min_tokens_rows, step.min_toks)
     if step.rep_pen:
         # _greedy_top_tokens_this_step keeps a step with a penalized
         # request on the full logits.
@@ -181,16 +199,42 @@ def sample_spec_verify_chunk(
     cur_start_idx: int,
     cur_end_idx: int,
     processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
-) -> torch.Tensor:
+    chunk_context: tuple[Any, int, Any] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
-    Returns the rejection sampler's [num_reqs, 1 + num_spec_tokens]
+    Returns the rejection sampler's ``[padded_num_reqs, 1 + num_spec_tokens]``
     selected tokens for the chunk. With ``step.top_tokens``, ``logits`` holds
     each row's greedy token instead (no request is below min_tokens then).
     ``processors`` prepare the target and bonus rows and the drafts before
     the rejection sampler runs, then ``finish`` on its output
-    (``chunk_processors.SpecChunkProcessor``).
+    (``chunk_processors.SpecChunkProcessor``). A model's
+    ``ModelHooks.sample_verify_chunk`` may sample the chunk itself; with
+    ``chunk_context`` ``(mamba_indices, num_reqs, draft_chunk)`` from
+    ``sample_tokens``'s verify loop, it may return ``(tokens, read_offsets)``.
     """
+    mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
+    owned = model_hooks(runner).sample_verify_chunk(
+        runner,
+        VerifyChunk(
+            mamba_indices=mamba_indices,
+            num_reqs=chunk_num_reqs,
+            draft_chunk=draft_chunk,
+            logits=logits,
+            md=md,
+            grammar_output=step.grammar_output,
+            scheduler_output=step.scheduler_output,
+            cur_start_idx=cur_start_idx,
+            cur_end_idx=cur_end_idx,
+            all_greedy=step.all_greedy,
+            sampling_generator=step.sampling_generator,
+            top_tokens=step.top_tokens,
+            min_toks=step.min_toks,
+            processors=processors,
+        ),
+    )
+    if owned is not None:
+        return owned
     assert md.draft_token_ids is not None, "deferred draft_token_ids never filled"
     assert runner.rejection_sampler is not None
     assert runner.speculative_config is not None
@@ -220,7 +264,7 @@ def sample_spec_verify_chunk(
             if step.grammar_output is None:
                 # Mask before the gathers, so a greedy chunk keeps the fused
                 # verify prelude.
-                logits = runner._mask_min_tokens(
+                logits = min_tokens_mask.mask_min_tokens(
                     logits,
                     min_tokens_mask.verify_logits_rows(
                         min_toks, cur_start_idx, draft_lengths.tolist()
@@ -253,21 +297,13 @@ def sample_spec_verify_chunk(
                         cur_end_idx,
                     )
                 )
-                draft_token_ids = (
-                    runner.structured_decoding_manager.mask_invalid_draft_tokens(
-                        draft_token_ids,
-                        step.grammar_output,
-                        cur_start_idx,
-                        cur_end_idx,
-                        draft_lengths_cpu=md.draft_lengths_cpu,
-                    )
-                )
+                assert target_logits is not None
             if min_tokens_rows is not None:
                 target_rows, bonus_rows = min_tokens_rows
-                target_logits = runner._mask_min_tokens(
+                target_logits = min_tokens_mask.mask_min_tokens(
                     target_logits, target_rows, min_toks
                 )
-                bonus_logits = runner._mask_min_tokens(
+                bonus_logits = min_tokens_mask.mask_min_tokens(
                     bonus_logits, bonus_rows, min_toks
                 )
             for proc in processors:

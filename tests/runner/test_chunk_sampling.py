@@ -93,6 +93,30 @@ def test_plain_chunk_top_tokens_returns_the_greedy_tokens() -> None:
     assert selected is tokens and logprob_values is tokens
 
 
+def test_plain_chunk_distributed_mode_delegates_to_sample_distributed() -> None:
+    calls: list[tuple[object, int, int, object]] = []
+    hidden = torch.zeros((4, 16))
+    sampled = torch.tensor([[7], [8], [0], [0]], dtype=torch.int64)
+    runner = _sampling_runner()
+    runner._sample_distributed = lambda h, mode, s, e, gen: (
+        calls.append((mode, s, e, gen)) or sampled
+    )
+    gen = torch.Generator().manual_seed(0)
+    mode = object()
+
+    selected, logprob_values = chunk_sampling.sample_plain_chunk(
+        runner,
+        _sampling_step(all_greedy=False, sampling_generator=gen),
+        hidden,
+        cur_start_idx=2,
+        cur_end_idx=4,
+        distributed_mode=mode,  # type: ignore[arg-type]
+    )
+
+    assert selected is sampled and logprob_values is hidden
+    assert calls == [(mode, 2, 4, gen)]
+
+
 @pytest.mark.parametrize(
     "mode, top_k",
     [("greedy", 0), ("top_tokens", 0), ("random", 2), ("random", 0)],
@@ -142,9 +166,6 @@ def test_spec_verify_chunk_applies_grammar_then_min_tokens(all_greedy: bool) -> 
 
     runner.structured_decoding_manager = SimpleNamespace(
         mask_spec_logits=mask_spec_logits,
-        mask_invalid_draft_tokens=lambda draft_token_ids, *_args, **_kwargs: (
-            draft_token_ids
-        ),
     )
     # The bonus row prefers token 32 (grammar-blocked), then the stop token 12
     # (below min_tokens), then token 33.
@@ -187,9 +208,6 @@ def _grammar_blocking(token: int) -> SimpleNamespace:
     return SimpleNamespace(
         mask_logits=mask_logits,
         mask_spec_logits=mask_spec_logits,
-        mask_invalid_draft_tokens=lambda draft_token_ids, *_args, **_kwargs: (
-            draft_token_ids
-        ),
     )
 
 

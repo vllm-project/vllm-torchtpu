@@ -48,7 +48,8 @@ if TYPE_CHECKING:
     from vllm import SamplingParams
     from vllm.config.reasoning import ReasoningConfig
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState
+
+    from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
 
 logger = init_logger(__name__)
 
@@ -151,13 +152,16 @@ class ThinkingBudgetTracker:
         drops finished requests, frees the slots of preempted requests,
         registers new requests, then reseeds resumed requests from their
         committed outputs. A request that the step does not schedule keeps its
-        slot and state.
+        slot and state. A request resumed after preemption arrives as a new
+        request whose ``prefill_token_ids`` extend past its prompt.
         """
         self.discard(scheduler_output.finished_req_ids)
         self.on_preempted(scheduler_output.preempted_req_ids)
+        resumed_req_ids = []
         for new_req in scheduler_output.scheduled_new_reqs:
             self.add(new_req.req_id, new_req.sampling_params, new_req.prompt_token_ids)
-        resumed_req_ids = scheduler_output.scheduled_cached_reqs.resumed_req_ids
+            if len(new_req.prefill_token_ids) > new_req.prompt_len:
+                resumed_req_ids.append(new_req.req_id)
         if resumed_req_ids:
             self.on_resumed(resumed_req_ids, requests)
 

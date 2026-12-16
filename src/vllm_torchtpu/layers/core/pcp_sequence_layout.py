@@ -20,7 +20,6 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.pcp import (
     all_gather_equal_tokens as _pcp_all_gather_equal_tokens,
 )
@@ -29,31 +28,10 @@ from vllm_torchtpu.distributed.pcp import get_pcp_rank as _get_native_pcp_rank
 from vllm_torchtpu.distributed.pcp import (
     get_pcp_world_size as _get_native_pcp_world_size,
 )
-from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
-    apply_pcp_rank_major_token_order as _apply_pcp_rank_major_token_order,
-)
-from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
-    build_pcp_logits_indices as _build_pcp_logits_indices,
-)
-from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
-    pcp_local_token_counts,
-)
 from vllm_torchtpu.layers.core.sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
+    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
     AllSequenceLayoutPlanner,
-    SequenceLayoutDescriptor,
-    SequenceLayoutKind,
     SequenceLayoutPlan,
-    _first_ge,
-)
-from vllm_torchtpu.logger import init_logger
-
-logger = init_logger(__name__)
-
-PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR = SequenceLayoutDescriptor(
-    kind=SequenceLayoutKind.PARTIAL,
-    protocol=PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-    version=1,
 )
 
 
@@ -79,10 +57,13 @@ class PcpRequestSpan:
 
     @property
     def crosses_prompt_boundary(self) -> bool:
-        return (
-            self.scheduled_tokens > 0
-            and self.computed_tokens < self.prompt_tokens
-            and self.computed_tokens + self.scheduled_tokens > self.prompt_tokens
+        # Deferred so that importing layers.core does not load runner.pcp.
+        from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+            crosses_prompt_decode_boundary,
+        )
+
+        return crosses_prompt_decode_boundary(
+            self.computed_tokens, self.scheduled_tokens, self.prompt_tokens
         )
 
 
@@ -271,11 +252,10 @@ class PcpSequenceLayoutEligibility:
         max_num_tokens: int | None,
         dp_target_bucket: int | None,
     ) -> PcpSequenceLayoutDecision:
-        if any(span.scheduled_tokens <= 0 for span in spans):
-            raise NotImplementedError(
-                "PCP streaming requires scheduled query tokens for every "
-                "request in the chunk."
-            )
+        # Deferred so that importing layers.core does not load runner.pcp.
+        from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+            size_interleaved_pcp_chunk,
+        )
 
         q_block_size = _get_pcp_streaming_q_block_size()
         if q_block_size % self.interleave_size != 0:
@@ -290,35 +270,15 @@ class PcpSequenceLayoutEligibility:
         absolute_query_starts = np.asarray(
             [span.absolute_query_start for span in spans], dtype=np.int64
         )
-        # Assign the current batch's request-major query rows as one flat token
-        # stream. This is exactly query_start_loc[:-1]: ownership is local to
-        # this runner chunk, while attention positions and KV-cache slots keep
-        # using the independent request-absolute coordinates above.
-        token_owner_starts = np.zeros(q_lens.shape, dtype=np.int64)
-        if q_lens.size > 1:
-            np.cumsum(q_lens[:-1], dtype=np.int64, out=token_owner_starts[1:])
-        local_counts = pcp_local_token_counts(
+        # Ownership is local to this chunk, unlike request-absolute query starts.
+        sizing = size_interleaved_pcp_chunk(
             q_lens,
-            self.pcp_size,
-            self.interleave_size,
-            token_owner_start_offsets_per_req=token_owner_starts,
+            pcp_size=self.pcp_size,
+            interleave_size=self.interleave_size,
+            num_tokens_paddings=num_tokens_paddings,
+            max_num_tokens=max_num_tokens,
+            dp_target_bucket=dp_target_bucket,
         )
-        local_required_tokens = int(local_counts.max(initial=0))
-
-        local_padded_tokens = None
-        global_padded_tokens = None
-        if num_tokens_paddings is not None:
-            paddings = sorted(int(padding) for padding in num_tokens_paddings)
-            local_padded_tokens = _first_ge(paddings, local_required_tokens)
-            if dp_target_bucket is not None and dp_target_bucket > local_padded_tokens:
-                local_padded_tokens = int(dp_target_bucket)
-            if max_num_tokens is not None and local_padded_tokens > int(max_num_tokens):
-                raise ValueError(
-                    "PCP local padded token length exceeds runner max token "
-                    f"buffer: {local_padded_tokens=} "
-                    f"max_num_tokens={int(max_num_tokens)}."
-                )
-            global_padded_tokens = local_padded_tokens * self.pcp_size
 
         return PcpSequenceLayoutDecision(
             mode=PcpSequenceLayoutMode.STREAMING,
@@ -327,11 +287,11 @@ class PcpSequenceLayoutEligibility:
             interleave_size=self.interleave_size,
             pcp_alignment=None,
             absolute_query_start_offsets_per_req=absolute_query_starts,
-            token_owner_start_offsets_per_req=token_owner_starts,
-            local_token_counts=local_counts,
-            local_required_tokens=local_required_tokens,
-            local_padded_tokens=local_padded_tokens,
-            global_padded_tokens=global_padded_tokens,
+            token_owner_start_offsets_per_req=sizing.token_owner_starts,
+            local_token_counts=sizing.local_counts,
+            local_required_tokens=sizing.local_required_tokens,
+            local_padded_tokens=sizing.local_padded_tokens,
+            global_padded_tokens=sizing.global_padded_tokens,
         )
 
 
@@ -377,7 +337,7 @@ class PcpSequenceLayoutPlanner:
         self, runner: Any, required_num_tokens: int
     ) -> None:
         if self.enabled:
-            _ensure_host_token_buffer_capacity(runner, required_num_tokens)
+            ensure_host_token_buffer_capacity(runner, required_num_tokens)
 
     def prepare_real(
         self,
@@ -547,7 +507,7 @@ class PcpSequenceLayoutPlanner:
         return _pcp_all_reduce_sum(selected)
 
 
-def _ensure_host_token_buffer_capacity(runner: Any, required_num_tokens: int) -> None:
+def ensure_host_token_buffer_capacity(runner: Any, required_num_tokens: int) -> None:
     """Grow CPU-only token staging buffers for partial sequence layouts."""
     required_num_tokens = int(required_num_tokens)
     if required_num_tokens <= 0:
@@ -560,79 +520,33 @@ def _ensure_host_token_buffer_capacity(runner: Any, required_num_tokens: int) ->
     if current_num_tokens >= required_num_tokens:
         return
 
-    old_input_ids_cpu = runner.input_ids_cpu
-    runner.input_ids_cpu = torch.zeros(
-        required_num_tokens,
-        dtype=old_input_ids_cpu.dtype,
-        device=old_input_ids_cpu.device,
-    )
-    runner.input_ids_cpu[:current_num_tokens] = old_input_ids_cpu
-
-    old_positions_cpu = runner.positions_cpu
-    runner.positions_cpu = torch.zeros(
-        required_num_tokens,
-        dtype=old_positions_cpu.dtype,
-        device=old_positions_cpu.device,
-    )
-    runner.positions_cpu[:current_num_tokens] = old_positions_cpu
-    runner.positions_np = runner.positions_cpu.numpy()
-
+    attrs = ["input_ids_cpu", "positions_cpu"]
     if runner.supports_mm_inputs and hasattr(runner, "is_mm_embed_cpu"):
-        old_is_mm_embed_cpu = runner.is_mm_embed_cpu
-        runner.is_mm_embed_cpu = torch.zeros(
-            required_num_tokens,
-            dtype=old_is_mm_embed_cpu.dtype,
-            device=old_is_mm_embed_cpu.device,
-        )
-        runner.is_mm_embed_cpu[:current_num_tokens] = old_is_mm_embed_cpu
+        attrs.append("is_mm_embed_cpu")
+    for attr in attrs:
+        buf = getattr(runner, attr)
+        cur = int(buf.shape[0])
+        if cur < required_num_tokens:
+            grown = torch.zeros(
+                required_num_tokens,
+                dtype=buf.dtype,
+                device=buf.device,
+                pin_memory=buf.is_pinned(),
+            )
+            grown[:cur] = buf
+            setattr(runner, attr, grown)
+            if attr == "positions_cpu":
+                runner.positions_np = grown.numpy()
 
     if runner.uses_mrope:
-        old_mrope_positions = runner.mrope_positions
-        new_mrope_positions = runner._make_buffer(
-            3, required_num_tokens + 1, dtype=torch.int32
-        )
-        copy_len = min(
-            current_num_tokens + 1,
-            int(old_mrope_positions.cpu.shape[1]),
-            required_num_tokens + 1,
-        )
-        new_mrope_positions.cpu[:, :copy_len] = old_mrope_positions.cpu[:, :copy_len]
-        runner.mrope_positions = new_mrope_positions
-
-
-def _debug_pcp_layout_window(
-    runner: Any,
-    *,
-    pcp_rank: int,
-    local_token_slice: slice,
-    local_padded_tokens: int,
-    logits_indices: np.ndarray,
-) -> dict[str, Any]:
-    local_ids = runner.input_ids_cpu[local_token_slice]
-    local_positions = runner.positions_cpu[local_token_slice]
-    selected_windows = []
-    rank_start = pcp_rank * local_padded_tokens
-    rank_end = rank_start + local_padded_tokens
-    for index in logits_indices.tolist():
-        index = int(index)
-        if rank_start <= index < rank_end:
-            local_offset = index - rank_start
-            start = max(0, local_offset - 8)
-            end = min(local_padded_tokens, local_offset + 9)
-            selected_windows.append(
-                {
-                    "global_index": index,
-                    "local_offset": local_offset,
-                    "ids": local_ids[start:end].tolist(),
-                    "positions": local_positions[start:end].tolist(),
-                }
+        old_mrope = runner.mrope_positions
+        mrope_cols = int(old_mrope.cpu.shape[1])
+        if mrope_cols < required_num_tokens + 1:
+            new_mrope = runner._make_buffer(
+                3, required_num_tokens + 1, dtype=old_mrope.cpu.dtype
             )
-    head = min(40, local_padded_tokens)
-    return {
-        "head_ids": local_ids[:head].tolist(),
-        "head_positions": local_positions[:head].tolist(),
-        "selected_windows": selected_windows,
-    }
+            new_mrope.cpu[:, :mrope_cols] = old_mrope.cpu[:, :mrope_cols]
+            runner.mrope_positions = new_mrope
 
 
 def prepare_pcp_sequence_layout(
@@ -645,8 +559,6 @@ def prepare_pcp_sequence_layout(
     use_max_model_len: bool,
     target_num_reqs: int,
     padded_num_reqs: int,
-    get_native_pcp_rank: Any | None = None,
-    get_native_pcp_world_size: Any | None = None,
     decision: PcpSequenceLayoutDecision | None = None,
 ) -> PcpPreparedBatch:
     """Prepare native PCP streaming host state for a real request."""
@@ -671,19 +583,14 @@ def prepare_pcp_sequence_layout(
     if pcp_size <= 1:
         raise ValueError("PCP streaming requires prefill_context_parallel_size > 1.")
 
-    if get_native_pcp_rank is None:
-        get_native_pcp_rank = _get_native_pcp_rank
-    if get_native_pcp_world_size is None:
-        get_native_pcp_world_size = _get_native_pcp_world_size
-
-    native_pcp_world_size = get_native_pcp_world_size()
+    native_pcp_world_size = _get_native_pcp_world_size()
     if native_pcp_world_size != pcp_size:
         raise RuntimeError(
             "Native PCP group size does not match "
             "prefill_context_parallel_size: "
             f"{native_pcp_world_size=} {pcp_size=}."
         )
-    pcp_rank = get_native_pcp_rank()
+    pcp_rank = _get_native_pcp_rank()
     if not 0 <= pcp_rank < pcp_size:
         raise RuntimeError(f"Native PCP rank is out of range: {pcp_rank=} {pcp_size=}.")
 
@@ -698,105 +605,34 @@ def prepare_pcp_sequence_layout(
     assert local_padded_tokens is not None
     assert padded_total_num_scheduled_tokens is not None
 
-    _ensure_host_token_buffer_capacity(runner, padded_total_num_scheduled_tokens)
-
-    mrope_slice = None
-    if runner.uses_mrope:
-        mrope_slice = runner.mrope_positions.cpu[
-            :, :(padded_total_num_scheduled_tokens)
-        ].numpy()
-    request_major_to_packed_token_indices = _apply_pcp_rank_major_token_order(
-        runner.input_ids_cpu[:padded_total_num_scheduled_tokens].numpy(),
-        runner.positions_np[:padded_total_num_scheduled_tokens],
-        num_scheduled_tokens_per_req,
-        pcp_size,
-        interleave_size,
-        padded_total_num_scheduled_tokens,
-        mrope_slice,
-        token_owner_start_offsets_per_req=token_owner_start_offsets_per_req,
-    )
-    packed_to_request_major_token_indices = np.full(
-        padded_total_num_scheduled_tokens, -1, dtype=np.int64
-    )
-    packed_to_request_major_token_indices[request_major_to_packed_token_indices] = (
-        np.arange(request_major_to_packed_token_indices.size, dtype=np.int64)
+    # Deferred so that importing layers.core does not load runner.pcp.
+    from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+        pack_interleaved_pcp_chunk,
     )
 
-    local_padded_total_num_scheduled_tokens = (
-        padded_total_num_scheduled_tokens // pcp_size
-    )
-    local_total_num_scheduled_tokens = int(local_counts[pcp_rank])
-    local_start = pcp_rank * local_padded_total_num_scheduled_tokens
-    local_end = local_start + local_padded_total_num_scheduled_tokens
-    local_token_slice = slice(local_start, local_end)
+    ensure_host_token_buffer_capacity(runner, padded_total_num_scheduled_tokens)
 
-    pcp_logits_indices = _build_pcp_logits_indices(
-        num_scheduled_tokens_per_req,
-        pcp_size,
-        interleave_size,
-        padded_total_num_scheduled_tokens,
-        token_owner_start_offsets_per_req=token_owner_start_offsets_per_req,
-    ).astype(np.int32)
-    logits_indices_cpu = torch.full(
-        (padded_num_reqs,), -1, dtype=torch.int32, device="cpu"
+    packed = pack_interleaved_pcp_chunk(
+        runner=runner,
+        q_lens=np.asarray(num_scheduled_tokens_per_req[:num_reqs], dtype=np.int32),
+        pcp_size=pcp_size,
+        pcp_rank=pcp_rank,
+        interleave_size=interleave_size,
+        local_padded_tokens=padded_total_num_scheduled_tokens // pcp_size,
+        token_owner_starts=token_owner_start_offsets_per_req,
+        absolute_query_starts=absolute_query_start_offsets_per_req,
+        local_counts=local_counts,
+        padded_num_reqs=padded_num_reqs,
     )
-    logits_indices_cpu[:num_reqs] = torch.from_numpy(pcp_logits_indices)
-    logits_owner_mask_np = (pcp_logits_indices >= local_start) & (
-        pcp_logits_indices < local_end
-    )
-    logits_local_indices_np = np.zeros(num_reqs, dtype=np.int32)
-    logits_local_indices_np[logits_owner_mask_np] = (
-        pcp_logits_indices[logits_owner_mask_np] - local_start
-    )
-    logits_local_indices_cpu = torch.zeros(
-        (padded_num_reqs,), dtype=torch.int32, device="cpu"
-    )
-    logits_local_indices_cpu[:num_reqs] = torch.from_numpy(logits_local_indices_np)
-    logits_owner_mask_cpu = torch.zeros(
-        (padded_num_reqs,), dtype=torch.bool, device="cpu"
-    )
-    logits_owner_mask_cpu[:num_reqs] = torch.from_numpy(logits_owner_mask_np)
-
-    if envs.VLLM_TPU_DEBUG_PCP_LAYOUT:
-        layout_debug = _debug_pcp_layout_window(
-            runner,
-            pcp_rank=pcp_rank,
-            local_token_slice=local_token_slice,
-            local_padded_tokens=local_padded_total_num_scheduled_tokens,
-            logits_indices=pcp_logits_indices,
-        )
-        logger.warning(
-            "PCP_LAYOUT_DEBUG rank=%s scheduled=%s absolute_q_starts=%s "
-            "token_owner_starts=%s "
-            "local_counts=%s local_padded=%s global_padded=%s logits=%s "
-            "query_start=%s seq_lens=%s layout=%s",
-            pcp_rank,
-            num_scheduled_tokens_per_req.tolist(),
-            absolute_query_start_offsets_per_req.tolist(),
-            token_owner_start_offsets_per_req.tolist(),
-            local_counts.tolist(),
-            local_padded_total_num_scheduled_tokens,
-            padded_total_num_scheduled_tokens,
-            pcp_logits_indices.tolist(),
-            np.cumsum(
-                np.concatenate(
-                    [np.array([0], dtype=np.int32), num_scheduled_tokens_per_req]
-                )
-            ).tolist(),
-            runner.seq_lens_np[:num_reqs].copy().tolist(),
-            layout_debug,
-        )
 
     return PcpPreparedBatch(
-        local_token_slice=local_token_slice,
-        padded_total_num_scheduled_tokens=padded_total_num_scheduled_tokens,
-        local_total_num_scheduled_tokens=local_total_num_scheduled_tokens,
-        local_padded_total_num_scheduled_tokens=(
-            local_padded_total_num_scheduled_tokens
-        ),
-        logits_indices_cpu=logits_indices_cpu,
-        logits_local_indices_cpu=logits_local_indices_cpu,
-        logits_owner_mask_cpu=logits_owner_mask_cpu,
-        packed_to_request_major_token_indices=(packed_to_request_major_token_indices),
-        request_major_to_packed_token_indices=(request_major_to_packed_token_indices),
+        local_token_slice=packed.local_token_slice,
+        padded_total_num_scheduled_tokens=packed.global_padded_tokens,
+        local_total_num_scheduled_tokens=packed.local_num_tokens,
+        local_padded_total_num_scheduled_tokens=packed.local_padded_tokens,
+        logits_indices_cpu=packed.logits_indices_cpu,
+        logits_local_indices_cpu=packed.logits_local_indices_cpu,
+        logits_owner_mask_cpu=packed.logits_owner_mask_cpu,
+        packed_to_request_major_token_indices=packed.packed_to_request_major,
+        request_major_to_packed_token_indices=packed.request_major_to_packed,
     )
