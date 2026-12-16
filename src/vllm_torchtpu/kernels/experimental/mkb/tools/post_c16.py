@@ -416,12 +416,21 @@ def ctxkv_program(o, aux, g: Geom, t, interpret):
     return caches
 
 
-def draft_program(o, caches, next_ids, z, g: Geom, t, interpret):
+def draft_program(o, caches, next_ids, z, g: Geom, t, interpret, pk=frozenset()):
     """DSparkProposer folded draft step (_dflash_folded_forward_and_sample): the K-token query block of every
     request through the 5 draft layers, the draft LM head shard and the fused Markov chain -> drafts [R, K]."""
     from vllm_torchtpu.kernels.collectives import markov_argmax, pair_lse_merge
     from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
+    from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
     n, d, kq = g.n, g.d, g.k
+    # F1 probe: swap the Pallas piece in where `pk` names it (draft_stage module doc)
+    _mm = (lambda x, w: DS.dot_wk(x, w, tn=512)) if "mm" in pk else mm
+    _norm = (lambda x, w: DS.gnorm(x, w, eps=EPS)) if "norm" in pk else gemma_norm
+    _add_norm = (lambda a, b, w: DS.add_norm(a, b, w, eps=EPS)) if "norm" in pk else add_norm
+    _qkn = (lambda x, w: DS.gnorm(x, w, eps=EPS)) if "qkn" in pk else gemma_norm
+    _rope = DS.rope if "rope" in pk else rope
+    _act = ((lambda y: DS.act(y, SWIGLU)) if "act" in pk else
+            (lambda y: DS.act(y, SWIGLU, op16=True)) if "act16" in pk else act)
     reqs = t // 8
     rows = reqs * kq
     r = _rank()
@@ -458,15 +467,15 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret):
     for i in range(g.layers):
         with _scope("w"):
             if hsum is None:
-                h = gemma_norm(res, o[f"nw_in_{i}"])
+                h = _norm(res, o[f"nw_in_{i}"])
             else:
-                h, res = add_norm(hsum, res, o[f"nw_in_{i}"])
-            qkv = mm(h, o[f"wqkv_{i}"])
+                h, res = _add_norm(hsum, res, o[f"nw_in_{i}"])
+            qkv = _mm(h, o[f"wqkv_{i}"])
         with _scope("glue"):
-            q = gemma_norm(qkv[:, :g.q].reshape(t, g.hq, d), o[f"qn_{i}"])
-            k = gemma_norm(qkv[:, g.q:g.q + d].reshape(t, 1, d), o[f"kn_{i}"])
+            q = _qkn(qkv[:, :g.q].reshape(t, g.hq, d), o[f"qn_{i}"])
+            k = _qkn(qkv[:, g.q:g.q + d].reshape(t, 1, d), o[f"kn_{i}"])
             v = qkv[:, g.q + d:].reshape(t, 1, d)
-            q, k = rope(q, cs), rope(k, cs)
+            q, k = _rope(q, cs), _rope(k, cs)
         with _scope("attn"):
             q_all = pair_all_gather(q, n)
             out, lse = cda.attend_cached(
@@ -480,17 +489,20 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret):
                 a = pair_lse_merge.exchange_block(out, lse, meta, q, k, v, q_block=kq, sm_scale=d ** -0.5,
                                                   causal=False, cache_dtype=jnp.float8_e4m3fn)
         with _scope("w"):
-            o_part = mm(a.reshape(t, g.q), o[f"wo_{i}"])
+            o_part = _mm(a.reshape(t, g.q), o[f"wo_{i}"])
         with _scope("ar"):
             o_sum = draft_all_reduce(o_part, n, interpret)
         with _scope("w"):
-            h2, res = add_norm(o_sum, res, o[f"nw_post_{i}"])
-            dn = mm(act(mm(h2, o[f"wgu_{i}"])), o[f"wd_{i}"])
+            h2, res = _add_norm(o_sum, res, o[f"nw_post_{i}"])
+            dn = _mm(_act(_mm(h2, o[f"wgu_{i}"])), o[f"wd_{i}"])
         with _scope("ar"):
             hsum = draft_all_reduce(dn, n, interpret)
     with _scope("w"):
-        hf, _ = add_norm(hsum, res, o["nw_final"])
-        logits = jnp.dot(hf[:rows], o["lm_head"].T, preferred_element_type=F32).astype(BF16)   # [R K, vs]
+        hf, _ = _add_norm(hsum, res, o["nw_final"])
+        if "lmh" in pk:
+            logits = DS.dot_wk(hf[:rows], o["lm_head"], tn=1024, trans=True)
+        else:
+            logits = jnp.dot(hf[:rows], o["lm_head"].T, preferred_element_type=F32).astype(BF16)   # [R K, vs]
     with _scope("markov"):
         lg = logits.reshape(reqs, kq, g.vs)
         if interpret:
@@ -498,7 +510,7 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret):
         else:
             drafts = markov_argmax.markov_argmax(lg, anchor, o["mk_w1"], o["mk_w2p"], r.reshape(1),
                                                  (r * g.vs).reshape(1), n, g.vs, lanes=True)
-    return drafts, new_caches
+    return drafts, new_caches, logits
 
 
 def small_programs(o, nxt, drafts, g: Geom, t):
@@ -596,7 +608,7 @@ def _geom(cfg):
 _PROGRAMS = ("head", "samp", "ctxkv", "draft", "small")
 
 
-def _case(name, t, cfg, progs, barrier=True):
+def _case(name, t, cfg, progs, barrier=True, pk=frozenset()):
     g = _geom(cfg)
     assert t % 8 == 0 and 8 <= t <= 64, t
     ops = operands(t, cfg, g)
@@ -629,8 +641,8 @@ def _case(name, t, cfg, progs, barrier=True):
             ids = o["next_ids"] if nxt is None else nxt[: t // 8]
             zz = z + sum(x * 0.0 for x in last)
             ids, zz, *caches = bar(ids, zz, *caches)
-            drafts, caches = draft_program(o, caches, ids, zz, g, t, cfg.interpret)
-            out["drafts"] = drafts
+            drafts, caches, dlog = draft_program(o, caches, ids, zz, g, t, cfg.interpret, pk)
+            out["drafts"], out["draft_logits"] = drafts, dlog
             last = [drafts[0, 0].astype(F32)]
         if "small" in progs:
             d_ = out.get("drafts", o["next_ids"][:, 1:] + z.astype(I32))
@@ -651,7 +663,7 @@ def _case(name, t, cfg, progs, barrier=True):
         outs += ["next_tokens", "counter"]
         carry["counter"] = "counter"
     if "draft" in progs:
-        outs.append("drafts")
+        outs += ["drafts", "draft_logits"]
     if "small" in progs:
         outs += ["handoff", "num_rejected"]
     if "ctxkv" in progs or "draft" in progs:
@@ -662,7 +674,7 @@ def _case(name, t, cfg, progs, barrier=True):
             op.donate = False
     compare = tuple(x for x in outs if not x.startswith("cache_") and x != "link")
     return C.Case(name, t, cfg, ops, fn, tuple(outs), carry, compare=compare, family="post_c16",
-                  meta=dict(progs="+".join(progs), split=t >= 16, barrier=barrier))
+                  meta=dict(progs="+".join(progs), split=t >= 16, barrier=barrier, pk="+".join(sorted(pk))))
 
 
 def post_c16(t, cfg):
@@ -691,3 +703,22 @@ def post_c16_draft(t, cfg):
 
 def post_c16_small(t, cfg):
     return _case("post_c16_small", t, cfg, ("small",))
+
+
+# ---- F1 probe: the XLA draft with Pallas pieces (draft_stage), pair each with post_c16_draft ----
+
+def _dpk(*pieces):
+    def f(t, cfg):
+        return _case("post_c16_dpk_" + "_".join(pieces), t, cfg, ("draft",), pk=frozenset(pieces))
+    f.__name__ = "post_c16_dpk_" + "_".join(pieces)
+    return f
+
+
+post_c16_dpk_mm = _dpk("mm")
+post_c16_dpk_lmh = _dpk("lmh")
+post_c16_dpk_norm = _dpk("norm")
+post_c16_dpk_qkn = _dpk("qkn")
+post_c16_dpk_rope = _dpk("rope")
+post_c16_dpk_act = _dpk("act")
+post_c16_dpk_act16 = _dpk("act16")
+post_c16_dpk_all = _dpk("mm", "lmh", "norm", "qkn", "rope", "act")
