@@ -328,6 +328,9 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
         # V2: https://github.com/vllm-project/vllm-torchtpu/issues/3723
         if model_config.logits_processors:
             unsupported.append("custom logits processors")
+        # TraceReplayTracker forces plain chunks only, not verify chunks.
+        if model_config.enable_trace_replay and spec is not None:
+            unsupported.append("trace replay with speculative decoding")
     if vllm_config.parallel_config.enable_batch_sharded_sampling:
         unsupported.append("batch-sharded sampling")
     if unsupported:
