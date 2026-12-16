@@ -177,11 +177,12 @@ def _load_query(param: torch.Tensor, query: torch.Tensor) -> None:
 
 
 def _rows_loader(start: int) -> WeightLoader:
-    """Loads a checkpoint tensor into rows ``[start, start + len)`` of the
-    parameter."""
+    """Loads a checkpoint tensor into rows ``[start, start + len)`` and its
+    leading columns of the parameter."""
 
     def load(param: torch.Tensor, loaded: torch.Tensor) -> None:
-        param.data.narrow(0, start, loaded.shape[0]).copy_(loaded)
+        rows = param.data.narrow(0, start, loaded.shape[0])
+        rows.narrow(1, 0, loaded.shape[1]).copy_(loaded)
 
     return load
 
@@ -515,14 +516,18 @@ class Inkling2MessageGate(nn.Module):
     Replicated under TP (rank ``gate_rank`` = 64). ``forget_gain`` stacks the
     forget and gain projections; their bf16 checkpoint values times the bf16
     down output sum exactly in the fp32 accumulator, as transformers' fp32
-    projections compute.
+    projections compute. Its columns past ``rank`` are zero padding to whole
+    128-lane tiles: unpadded, XLA lays the ``[2H, 64]`` weight out column-major
+    and relays it out for the fused kernel on every step.
     """
 
     def __init__(self, hidden_size: int, rank: int, eps: float, dtype: torch.dtype):
         super().__init__()
         self.eps = eps
+        self.rank = rank
         self.down_weight = _parameter((rank, 2 * hidden_size), dtype)
-        self.forget_gain = _parameter((2 * hidden_size, rank), dtype)
+        self.forget_gain = _parameter((2 * hidden_size, -(-rank // 128) * 128), dtype)
+        self.forget_gain.data.zero_()
         set_weight_attrs(
             self.forget_gain,
             {
@@ -542,7 +547,8 @@ class Inkling2MessageGate(nn.Module):
             dim=-1,
         )
         g = torch.nn.functional.linear(g, self.down_weight)
-        forget, gain = torch.tanh(fp32_accumulate_matmul_nt(g, self.forget_gain)).chunk(
+        forget_gain = self.forget_gain[:, : self.rank]
+        forget, gain = torch.tanh(fp32_accumulate_matmul_nt(g, forget_gain)).chunk(
             2, dim=-1
         )
         return (1 - forget) * x + gain * message

@@ -52,7 +52,10 @@ class MessageGates(NamedTuple):
     """The message sources and gate weights of a core layer's pass >= 1.
 
     ``queries[query_offset + o]`` mixes the message gating output ``o``,
-    with ``down[o]`` ``[R, 2H]`` and ``forget_gain[o]`` ``[2H, R]``.
+    with ``down[o]`` ``[R, 2H]`` and ``forget_gain[o]`` ``[2H, R']``, of
+    which the first ``R`` columns are read (``R' >= R``: a lane-padded
+    forget_gain keeps its row-major layout in HBM, so XLA does not relayout
+    it per call).
     """
 
     blocks: Sequence[jax.Array]
@@ -227,6 +230,7 @@ def _kernel(
                 preferred_element_type=jnp.float32,
             )
             g = g.astype(down.dtype)
+            rank = g.shape[1]
             fg = fg_refs[o]
             sumsq = jnp.zeros((block_tokens, 1), jnp.float32)
             for c in range(hidden // columns):
@@ -235,7 +239,7 @@ def _kernel(
                     jnp.tanh(
                         jax.lax.dot_general(
                             g,
-                            fg[pl.ds(offset + c * columns, columns), :],
+                            fg[pl.ds(offset + c * columns, columns), pl.ds(0, rank)],
                             _NT,
                             preferred_element_type=jnp.float32,
                         )

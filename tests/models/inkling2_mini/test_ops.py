@@ -793,7 +793,7 @@ def test_fused_layer_input_matches_torch(
         for _ in range(num_outputs):
             gate = model_mod.Inkling2MessageGate(hidden, rank, eps, torch.bfloat16)
             gate.down_weight.data = randn(rank, 2 * hidden, scale=(2 * hidden) ** -0.5)
-            gate.forget_gain.data = randn(2 * hidden, rank, scale=0.3)
+            gate.forget_gain.data[:, :rank] = randn(2 * hidden, rank, scale=0.3)
             modules.append(gate)
         messages = attn_res.block_attn_res(message_blocks, last, message_queries, eps)
         inputs = [

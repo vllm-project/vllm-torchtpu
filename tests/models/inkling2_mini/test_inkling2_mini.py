@@ -480,10 +480,11 @@ def test_message_queries_and_gates_load_in_message_order(build_model):
             )
     gate = model.model.layers[2].message_gates["q"]
     prefix = "model.llm.layers.2.controllers.attn."
-    torch.testing.assert_close(
-        gate.forget_gain,
-        torch.cat([tensors[prefix + "forget_weight"], tensors[prefix + "gain_weight"]]),
+    expected = torch.cat(
+        [tensors[prefix + "forget_weight"], tensors[prefix + "gain_weight"]]
     )
+    torch.testing.assert_close(gate.forget_gain[:, : gate.rank], expected)
+    assert torch.all(gate.forget_gain[:, gate.rank :] == 0)
     torch.testing.assert_close(gate.down_weight, tensors[prefix + "down_weight"])
 
 
