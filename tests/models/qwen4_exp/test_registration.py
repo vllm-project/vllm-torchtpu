@@ -12,28 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Core qwen4_exp registration: the central registration names the core model
-and config by path; the qwen4_exp model directory's register() adds nothing."""
+and config by path. Core qwen4_exp is not a model directory; only its
+experimental tier registers itself."""
 
 from unittest import mock
 
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-import vllm_torchtpu.models.qwen4_exp as pkg
 from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
 from vllm_torchtpu.models.vllm import register_models
 
 _ARCHS = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
-
-
-def test_register_adds_nothing() -> None:
-    with (
-        mock.patch.object(ModelRegistry, "register_model") as register_model,
-        mock.patch.dict(MODELS_CONFIG_MAP, clear=True),
-    ):
-        pkg.register()
-        assert dict(MODELS_CONFIG_MAP) == {}
-    register_model.assert_not_called()
 
 
 def test_register_models_names_the_core_model() -> None:

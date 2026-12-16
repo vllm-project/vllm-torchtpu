@@ -274,10 +274,8 @@ def _fresh_features():
 @pytest.mark.usefixtures("_fresh_features")
 @pytest.mark.parametrize("arch", _ARCHS)
 def test_configure_collects_the_tier_shared_features(arch, monkeypatch):
-    # configure() over the tier listed after qwen4_exp, as at plugin load.
-    monkeypatch.setattr(
-        models, "MODEL_DIRECTORIES", ("qwen4_exp", "qwen4_exp.experimental")
-    )
+    # configure() over the listed tier, as at plugin load.
+    monkeypatch.setattr(models, "MODEL_DIRECTORIES", ("qwen4_exp.experimental",))
     cfg = _served_config(arch, DEFAULT_PROFILE)
     model_features.configure(cfg)
     assert model_features.current() == model_features.SharedFeatures(
