@@ -334,10 +334,13 @@ class DSparkProposer(DFlashProposer):
                 stage, self._block_input_embeds(input_ids, block_size), positions
             )[: padded_num_reqs * block_size].view(padded_num_reqs, block_size, -1)
             r32 = draft_stage_op.ref32_drafts(self.draft_model, l32, prev)
-            # Per request [R, 8] (the host drops the padding requests):
+            # Per request [R, 11] (the host drops the padding requests):
             # differing drafts stage/xla, stage/f32, xla/f32; the same for the
             # first slot; mean |logit - f32 logit| of stage and xla.
             f = lambda m: m.to(torch.float32).sum(dim=-1)
+            pad = self.draft_model.vocab_shard_pad_mask
+            if pad is None:
+                pad = torch.zeros(ref_logits.shape[-1], dtype=torch.bool, device=ref_logits.device)
             g = lambda m: m.to(torch.float32)
             counts = torch.stack(
                 [
@@ -349,6 +352,15 @@ class DSparkProposer(DFlashProposer):
                     g(ref[:, 0] != r32[:, 0]),
                     (req_logits.float() - l32).abs().mean(dim=(1, 2)),
                     (ref_logits.float() - l32).abs().mean(dim=(1, 2)),
+                    # NaN census of the per-op XLA logits: real vocab columns,
+                    # pad columns (vocab_shard_pad_mask), and its hidden rows.
+                    g(torch.isnan(ref_logits).masked_fill(pad, False).sum(dim=(1, 2))),
+                    g(torch.isnan(ref_logits).masked_fill(~pad, False).sum(dim=(1, 2))),
+                    g(
+                        torch.isnan(hidden[: padded_num_reqs * block_size])
+                        .view(padded_num_reqs, -1)
+                        .sum(dim=-1)
+                    ),
                 ],
                 dim=1,
             )

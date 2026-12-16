@@ -1758,32 +1758,45 @@ class DFlashProposer:
         if aux is None:
             return
         if envs.TPU_DSPARK_DRAFT_STAGE_CHECK == "f32":
-            if aux.dim() != 2 or aux.shape[1] != 8 or aux.dtype != torch.float32:
+            if aux.dim() != 2 or aux.shape[1] != 11 or aux.dtype != torch.float32:
                 return  # not a stage bucket
             nreq = aux.shape[0] if chunk is None else min(int(chunk.num_reqs), aux.shape[0])
-            rows = aux[:nreq].cpu().tolist()
+            rows = aux.cpu().tolist()
             accs = getattr(self, "_stage_check_f32", None)
             if accs is None:
-                accs = self._stage_check_f32 = {"steps": 0}
+                accs = self._stage_check_f32 = {"steps": 0, "nan_events": 0}
             accs["steps"] += 1
+            nan_real = [r[8:11] for r in rows[:nreq]]
+            if any(x > 0 for r in nan_real for x in r) and accs["nan_events"] < 20:
+                accs["nan_events"] += 1
+                logger.warning(
+                    "TPU_DSPARK_DRAFT_STAGE_CHECK=f32 NaN in the per-op XLA draft: step=%d reqs=%d padded=%d "
+                    "per real request (logit NaN real cols, pad cols, hidden NaN)=%s padding requests=%s "
+                    "per-slot diffs (stage/xla, stage/f32, xla/f32)=%s",
+                    accs["steps"], nreq, aux.shape[0], nan_real, [r[8:11] for r in rows[nreq:]],
+                    [r[0:3] for r in rows[:nreq]],
+                )
+            rows = rows[:nreq]
             for key in (nreq, "all"):
                 a = accs.setdefault(key, [0, 0.0] + [0.0] * 8)
                 a[0] += nreq
                 a[1] += nreq * self.block_size
                 for r in rows:
                     for c in range(8):
-                        a[2 + c] += r[c]
+                        v = r[c]
+                        a[2 + c] += v if v == v else 0.0
             if accs["steps"] <= 3 or accs["steps"] % 200 == 0:
                 for key, a in sorted(accs.items(), key=lambda kv: str(kv[0])):
-                    if key == "steps":
+                    if key in ("steps", "nan_events"):
                         continue
                     n, nd = max(a[0], 1), max(a[1], 1)
                     logger.info(
                         "TPU_DSPARK_DRAFT_STAGE_CHECK=f32: steps=%d reqs=%s rows=%d drafts=%d | per-slot "
                         "stage/xla %.4f%% stage/f32 %.4f%% xla/f32 %.4f%% | first-slot stage/xla %.4f%% "
-                        "stage/f32 %.4f%% xla/f32 %.4f%% | mean|dlogit| vs f32 stage %.5f xla %.5f",
+                        "stage/f32 %.4f%% xla/f32 %.4f%% | mean|dlogit| vs f32 stage %.5f xla %.5f (NaN skipped) "
+                        "| nan events %d",
                         accs["steps"], key, a[0], a[1], 100 * a[2] / nd, 100 * a[3] / nd, 100 * a[4] / nd,
-                        100 * a[5] / n, 100 * a[6] / n, 100 * a[7] / n, a[8] / n, a[9] / n,
+                        100 * a[5] / n, 100 * a[6] / n, 100 * a[7] / n, a[8] / n, a[9] / n, accs["nan_events"],
                     )
             return
         if aux.dim() != 1 or aux.numel() != 3:
