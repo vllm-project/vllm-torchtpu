@@ -117,9 +117,11 @@ an unrelated model, still blocked, and checks that it returns `{}`.
    registered in `models/vllm.register_models()` moves its entries here.
 2. Add the package name to `MODEL_DIRECTORIES` in `models/__init__.py`. This is
    the one line outside the model directory, and the shared owners review it.
-   A tier that overrides its model directory's registration (for example
-   `qwen4_exp.experimental`) is listed by its dotted path after that
-   directory, so the core package never imports the tier.
+   A tier that overrides its model's registration (for example
+   `qwen4_exp.experimental`) is listed by its dotted path, so the core package
+   never imports the tier. The core package need not be listed:
+   `models/qwen4_exp/` has no `register()`, and `register_models()` still
+   registers the core Qwen4Exp model.
 
 A folder under `models/` that is not listed is never imported at plugin load,
 so a model directory can hold code before it registers anything.
