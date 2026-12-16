@@ -890,10 +890,7 @@ def _call(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
-            # As RPA v3: the buffers grow with the KV heads per device.
-            vmem_limit_bytes=None
-            if interpret
-            else pltpu.get_tpu_info().vmem_capacity_bytes,
+            vmem_limit_bytes=None if interpret else _vmem_limit(scratch),
         ),
         out_shape=[
             jax.ShapeDtypeStruct((num_kv_heads, group, num_tokens, head_dim), qa.dtype),
@@ -904,6 +901,23 @@ def _call(
         interpret=interpret,
     )
     return kernel(*scalars, *inputs)
+
+
+# Room for the kernel's own temporaries (score and bias tiles) beyond its scratch.
+_VMEM_TEMP_BYTES = 8 << 20
+
+
+def _vmem_limit(scratch) -> int:
+    """The scoped VMEM a call reserves: its scratch plus temporaries. Not the
+    whole VMEM: that would also evict what XLA keeps resident across the call
+    (the short-conv states, which then ran from HBM ~45% slower per access)."""
+    used = sum(
+        math.prod(buf.shape) * jnp.dtype(buf.dtype).itemsize
+        for buf in scratch
+        if buf.memory_space == pltpu.VMEM
+    )
+    limit = _align(used + _VMEM_TEMP_BYTES, 1 << 20)
+    return min(limit, pltpu.get_tpu_info().vmem_capacity_bytes)
 
 
 def _drop_ref(body, index, *refs):
