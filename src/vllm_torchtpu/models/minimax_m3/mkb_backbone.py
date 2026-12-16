@@ -602,6 +602,14 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     item; empty = OK."""
     out = []
     mode_ = env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") or "full"
+    # local_index_q.refusals on the env (raised at model load otherwise)
+    if (env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q", "") or "0") not in ("0", "false", "") and \
+            (env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "") or "0") != "0":
+        if (env.get("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", "") or "0") != "0" and \
+                "qkvn" in env.get("TPU_MINIMAX_M3_MEGA_MOE_OPTS", "").split("+"):
+            out.append("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn passes qkv without its rows")
+        if (env.get("TPU_MINIMAX_M3_FUSED_RESIDUAL_AR", "") or "0") not in ("0", "false"):
+            out.append("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: TPU_MINIMAX_M3_FUSED_RESIDUAL_AR passes qkv without its rows")
 
     def num(name, default=0):
         try:
