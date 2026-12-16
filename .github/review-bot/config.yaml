@@ -44,8 +44,8 @@ cooldown_minutes: 60
 # Review ready PRs without being asked: on or off.
 automatic_reviews: on
 
-# Review again after each new push, not only once: true or false.
-re_review_on_push: true
+# Review again after each new push, not only once: on or off.
+re_review_on_push: on
 
 # More title words that stop an automatic review, for example "experimental, on hold".
 # Already skipped without listing them: draft PRs, and titles with "WIP" or

@@ -267,11 +267,11 @@ class PrefixAwareScheduler(AsyncScheduler):
             )
             self._pack_ids = False
 
-    def schedule(self, *args, **kwargs):
+    def schedule(self, throttle_prefills: bool = False):
         if not self._is_kv_consumer:
             # Off a decode leg: the warmest-first admission alone.
             self._promote_warmest(self.kv_holding_waiting or self.waiting)
-            return super().schedule(*args, **kwargs)
+            return super().schedule(throttle_prefills)
         # Decoders first: vLLM schedules ``running`` in list order and a
         # partial prefill takes min(remaining, budget), so a prefill ahead of
         # a decoder can leave it no tokens. Stably move every decoding request
@@ -283,29 +283,31 @@ class PrefixAwareScheduler(AsyncScheduler):
         if prefilling and decoding:
             self.running[:] = decoding + prefilling
         self._step_wait_event = None
-        waiting_at_start = len(self.waiting)
+        waiting_at_start = len(self.waiting) + len(self.kv_holding_waiting)
         if getattr(self, "_memo_xstep", False):
             self._memo_trim_log()
         try:
             # vLLM's Scheduler walks the waiting queues without a selection
             # hook, so the warmest-first promotion runs here, once per step.
             self._select_waiting_queue_for_scheduling()
-            out = super().schedule(*args, **kwargs)
-            if getattr(out, "scheduled_new_reqs", None):
+            out = super().schedule(throttle_prefills)
+            if out.scheduled_new_reqs:
                 self._maybe_pack_prompt_ids(out)
             stop = self._waiting_loop_stop_reason(out, waiting_at_start)
             self._record_step_telemetry(out, waiting_at_start, stop)
             now = time.monotonic()
             if now - getattr(self, "_last_sched_log_t", 0.0) >= 60.0:
                 self._last_sched_log_t = now
+                # Counted after the step, as running and waiting are.
+                num_decoding = sum(1 for r in self.running if _is_decoding(r))
                 logger.info(
                     "prefix-scheduler telemetry: running=%d waiting=%d decoding=%d "
                     "prefilling=%d sched_tokens=%d %s",
                     len(self.running),
                     len(self.waiting),
-                    len(decoding),
-                    len(prefilling),
-                    getattr(out, "total_num_scheduled_tokens", 0),
+                    num_decoding,
+                    len(self.running) - num_decoding,
+                    out.total_num_scheduled_tokens,
                     self._admission_telemetry(stop),
                 )
                 if getattr(self, "_memo_xstep", False) or getattr(
@@ -338,16 +340,13 @@ class PrefixAwareScheduler(AsyncScheduler):
             return event
         if waiting_at_start == 0 and not self.kv_holding_waiting:
             return "idle"
-        if getattr(out, "preempted_req_ids", None):
+        if out.preempted_req_ids:
             return "preempted"
         # The admission check the scan stops at.
         num_active = len(self.running) + self.num_waiting_for_streaming_input
         if num_active >= self.max_num_active_reqs:
             return "max_running"
-        if (
-            getattr(out, "total_num_scheduled_tokens", 0)
-            >= self.max_num_scheduled_tokens
-        ):
+        if out.total_num_scheduled_tokens >= self.max_num_scheduled_tokens:
             return "budget"
         if not self._has_undeferred_waiting():
             return "drained"
@@ -380,7 +379,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             )
         tm["steps"] += 1
         if waiting_at_start > 0:
-            tokens = getattr(out, "total_num_scheduled_tokens", 0)
+            tokens = out.total_num_scheduled_tokens
             if (
                 tokens <= _SMALL_STEP_BLOCKS * self._get_block_size()
                 and self._has_undeferred_waiting()
@@ -441,23 +440,9 @@ class PrefixAwareScheduler(AsyncScheduler):
         """The scheduler's KV cache block size in tokens."""
         return self.block_size
 
-    def _get_num_free_blocks(self) -> int | None:
-        """Return free HBM blocks from BlockPool if available as an int."""
-        block_pool = getattr(
-            getattr(self, "kv_cache_manager", None), "block_pool", None
-        )
-        if block_pool is None:
-            return None
-        get_free = getattr(block_pool, "get_num_free_blocks", None)
-        if not callable(get_free):
-            return None
-        try:
-            free_blocks = get_free()
-        except Exception:
-            return None
-        if isinstance(free_blocks, int) and not isinstance(free_blocks, bool):
-            return free_blocks
-        return None
+    def _get_num_free_blocks(self) -> int:
+        """The free KV cache blocks of vLLM's block pool."""
+        return self.kv_cache_manager.block_pool.get_num_free_blocks()
 
     def _get_prefix_cache_epoch(self) -> int | None:
         """Return the prefix-cache mutation epoch of the block pool, or None
@@ -505,7 +490,7 @@ class PrefixAwareScheduler(AsyncScheduler):
     ) -> tuple["KVCacheBlocks", int, int, bool]:
         """Serves the admission lookup from a still-exact memo.
 
-        Without divergent hybrid hits, vLLM 0.33's
+        Without divergent hybrid hits, vLLM 0.34's
         ``Scheduler._get_local_prefix_cache_hit`` returns
         ``KVCacheManager.get_computed_blocks`` and ``False``. For a memoised
         ``find_longest_cache_hit`` result the memo branch returns what that
@@ -519,20 +504,21 @@ class PrefixAwareScheduler(AsyncScheduler):
         if connector is None or not connector.supports_divergent_local_hybrid_hits:
             kvm = self.kv_cache_manager
             epoch = self._get_prefix_cache_epoch()
+            # The test get_computed_blocks makes before it emits events.
+            # vLLM's Request sets kv_cache_report_mode only for sampling
+            # requests, and vLLM reads it with this same default.
             if (
                 epoch is not None
                 and not (
-                    getattr(kvm, "enable_kv_cache_events", False)
+                    kvm.enable_kv_cache_events
                     and getattr(request, "kv_cache_report_mode", "incremental")
                     == "full"
                 )
                 and kvm.prefix_cache_lookup_enabled(request)
             ):
-                max_len = (
-                    request.num_tokens - 1
-                    if max_cache_hit_length is None
-                    else max_cache_hit_length
-                )
+                # The bound KVCacheManager.get_computed_blocks applies, and the
+                # key _prefix_warmth memoises under.
+                max_len = request.get_max_cache_hit_length(max_cache_hit_length)
                 cached = self._memo_get(request, epoch, max_len)
                 if cached is not None:
                     computed_blocks, num_new_computed_tokens, num_uncached = cached[2]

@@ -58,7 +58,7 @@ _EPOCH_MARK = "_tpu_prefix_cache_epoch_patch"
 def _log_block_keys(d, log, epoch, block, extra_key=None) -> None:
     if extra_key is not None:
         log.append((epoch, extra_key[:-4]))
-    key = getattr(block, "block_hash", None)
+    key = block.block_hash
     if key is not None and key is not extra_key:
         log.append((epoch, key[:-4]))
     by_block = d.get("cached_block_hashes_by_block")
@@ -88,19 +88,27 @@ def _bump_epoch(d) -> None:
         d[EPOCH] += 1
 
 
-def install_epoch() -> None:
+def install_epoch() -> Literal[False] | None:
     """Count prefix-cache mutations in ``pool._tpu_prefix_cache_epoch``.
 
     The epoch of a pool that ``enable_epoch`` opted in moves on every event
     that can change a prefix-cache lookup: a hash inserted, hashes evicted, a
     prefix-cache reset, and the unwritten set cleared at the start of a step.
-    A registry patch (engine core); idempotent.
+    A registry patch (engine core) after the plugin's same-step prefix-hit
+    patch; idempotent. Returns False, leaving the registry entry eligible for
+    a later stage, while that patch is missing: this ``new_step_starts`` must
+    wrap that patch's, so that the epoch moves before the unwritten set is
+    cleared.
     """
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
     if getattr(BlockPool._remove_cached_block_hashes, _EPOCH_MARK, False):
-        return
+        return None
+    if not getattr(
+        BlockPool.get_cached_block, "_tpu_same_step_prefix_hit_patch", False
+    ):
+        return False
 
     original_insert_block_hash = BlockPool._insert_block_hash
     original_remove_cached_block_hashes = BlockPool._remove_cached_block_hashes
@@ -145,6 +153,7 @@ def install_epoch() -> None:
     BlockPool._remove_cached_block_hashes = _remove_cached_block_hashes
     BlockPool.reset_prefix_cache = reset_prefix_cache
     KVCacheManager.new_step_starts = new_step_starts
+    return None
 
 
 def epoch_installed() -> bool:
