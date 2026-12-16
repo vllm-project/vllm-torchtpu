@@ -68,9 +68,10 @@ PAIR_BLOCK = 16
 # and strided rows, in half as many tokens.
 CHUNK_TOKENS = 2048
 # (Padded) blocks per page segment from which a chunk copies each page once (a
-# loop step per page) rather than each block's page (a turn's straight-line
-# copies): served selections ran page by page 2-5% faster at 3.2-4 blocks a
-# segment, block by block 1.5-4% faster at 1.3-1.8.
+# loop step per run, `_RUN`) rather than each block's page (a turn's
+# straight-line copies), through a page table: served selections ran page by
+# page 2-5% faster at 3.2-4 blocks a segment, block by block 1.5-4% faster at
+# 1.3-1.8. With an identity table pages are always copied by page.
 _PAGE_COPY_MIN_BLOCKS = 2
 # Blocks per turn (`_kernel.turn`). Copied by block, each block copies its own
 # page; a turn waits for its blocks' copies and starts those _AHEAD turns on
@@ -80,14 +81,20 @@ _PAGE_COPY_MIN_BLOCKS = 2
 # a turn ran 5-8% under 12 and 32 another 3% under 24; with the leaner
 # per-row work below, 48 ran 0.3-2.6% under 32 (64: no better than 48).
 _TURN = 48
+# Page segments copied together (copied by page): segments [g, g + _RUN) of
+# a run start g (a multiple of _RUN) go to ring slots [g, g + _RUN) % _RING in
+# one copy when their pages are consecutive in the cache (the head-parallel
+# rounds' buffer pages of a request's blocks are, and every context page is
+# a segment of a long chunk), else page by page; one wait takes them all.
+_RUN = 8
 # Turns ahead that a block's page copy starts: one turn left the copies'
 # latency exposed (two turns ahead: -12% a call; three: no better).
 _AHEAD = 2
 # Page slots. Copied by page, segment g of a chunk goes to slot g % _RING, once
 # for all its blocks (a turn's pages, and the _AHEAD turns' in flight, are at
-# most one per block); copied by block, block j takes slot j % ((_AHEAD + 1) *
-# _TURN).
-_RING = 1 << ((_AHEAD + 1) * _TURN).bit_length()
+# most one per block, and a run's at most _RUN - 1 more); copied by block,
+# block j takes slot j % ((_AHEAD + 1) * _TURN).
+_RING = 1 << ((_AHEAD + 1) * _TURN + _RUN - 1).bit_length()
 # Words per copy of the pair lists into SMEM.
 _COPY_WORDS = 1024
 # A pair's index in its chunk's list (a block word: first pair | page segment
@@ -937,6 +944,7 @@ def _kernel(
     direct: bool,
     kv_heads: int,
     num_chunks: int,
+    identity_table: bool,
     interpret: bool,
 ):
     """A pair word (`_plan`) is its token t times the rows a token's queries
@@ -1186,7 +1194,8 @@ def _kernel(
     def phys_of(g):
         """Page segment g's physical page (clamped to the chunk's segments)."""
         key = page_keys_smem[jnp.clip(g, 0, jnp.maximum(num_pages - 1, 0))]
-        return page_table_lib.load(table_ref, jnp.where(num_pages > 0, key, 0))
+        key = jnp.where(num_pages > 0, key, 0)
+        return key if identity_table else page_table_lib.load(table_ref, key)
 
     def start_copy(j, slot, sem):
         """Block j's page into ring slot `slot` (per-block copies): a turn's
@@ -1201,32 +1210,58 @@ def _kernel(
         for c in page_copies(base, 0, base, _TURN):  # the source only sizes it
             c.wait()
 
+    def runs(lo, hi):
+        """The runs (`_RUN`) that start in page segments (lo, hi]: every
+        segment of (lo, hi] is in one of them or in an earlier one."""
+        return lo // _RUN + 1, hi // _RUN + 1
+
     def start_pages(lo, hi):
-        """Page segments (lo, hi] into their ring slots; each step looks the
-        next page up while it copies its own."""
+        """The runs that start in page segments (lo, hi] into their ring
+        slots: a run of consecutive pages in one copy, else page by page (a
+        run past the last segment repeats its page), all on the run's first
+        slot's semaphore."""
 
-        def copy(g):
-            for c in page_copies(g & ring_mask, phys_of(g)):
-                c.start()
+        def run(r, carry):
+            g = r * _RUN
+            slot = g & ring_mask
+            whole = g + _RUN <= num_pages
+            if identity_table:
+                # The keys are sorted and distinct on either side of the local
+                # segments' start: a run's are consecutive iff its last less
+                # its first is _RUN - 1.
+                local_start = num_pages - meta_ref[_META * chunk_id + 2]
+                phys = [phys_of(g)] + [None] * (_RUN - 2) + [phys_of(g + _RUN - 1)]
+                whole = whole & ((g + _RUN <= local_start) | (g >= local_start))
+                whole = whole & (phys[-1] - phys[0] == _RUN - 1)
+            else:
+                phys = [phys_of(g + i) for i in range(_RUN)]
+                for i in range(1, _RUN):
+                    whole = whole & (phys[i] == phys[0] + i)
 
-        def two(i, carry):  # two pages a step: their lookups overlap
-            g = lo + 1 + 2 * i
-            copy(g)
-            copy(g + 1)
+            def at_once():
+                for c in page_copies(slot, phys[0], slot, _RUN):
+                    c.start()
+
+            def by_page():
+                for i in range(_RUN):
+                    page = phys_of(g + i) if phys[i] is None else phys[i]
+                    for c in page_copies(slot + i, page, slot):
+                        c.start()
+
+            pl.when(whole)(at_once)
+            pl.when(jnp.logical_not(whole))(by_page)
             return carry
 
-        jax.lax.fori_loop(0, (hi - lo) // 2, two, 0)
-        pl.when((hi - lo) % 2 == 1)(lambda: copy(hi))
+        jax.lax.fori_loop(*runs(lo, hi), run, 0)
 
     def wait_pages(lo, hi):
-        def two(i, carry):
-            g = lo + 1 + 2 * i
-            wait_copy(g & ring_mask)
-            wait_copy((g + 1) & ring_mask)
+        def run(r, carry):
+            slot = (r * _RUN) & ring_mask
+            for c in page_copies(slot, 0, slot, _RUN):  # the source only sizes it
+                c.wait()
             return carry
 
-        jax.lax.fori_loop(0, (hi - lo) // 2, two, 0)
-        pl.when((hi - lo) % 2 == 1)(lambda: wait_copy(hi & ring_mask))
+        jax.lax.fori_loop(*runs(lo, hi), run, 0)
 
     for copy in q_copies:
         copy.wait()
@@ -1270,10 +1305,6 @@ def _kernel(
         return jnp.where(jnp.isfinite(sk), sk, 0.0), jnp.where(
             jnp.isfinite(sv), sv, 0.0
         )
-
-    def wait_copy(slot):
-        for copy in page_copies(slot, 0):  # the source only sizes the wait
-            copy.wait()
 
     def scores(j, r, window, slot=None):
         """Block j (turn block r, its words from `window`)'s tokens' first
@@ -1389,9 +1420,12 @@ def _kernel(
         for t in range(_AHEAD):  # the copies started for the turns after the last
             wait_turn((turns + t) % (_AHEAD + 1) * _TURN)
 
-    by_page = turns * _TURN >= _PAGE_COPY_MIN_BLOCKS * num_pages
-    pl.when(by_page)(by_pages)
-    pl.when(jnp.logical_not(by_page))(by_blocks)
+    if identity_table:  # runs of keys are runs of pages, found cheaply
+        by_pages()
+    else:
+        by_page = turns * _TURN >= _PAGE_COPY_MIN_BLOCKS * num_pages
+        pl.when(by_page)(by_pages)
+        pl.when(jnp.logical_not(by_page))(by_blocks)
     for k in range(_AHEAD):  # the windows started for the turns after the last
         window_copy(turns + k).wait()
 
@@ -1584,6 +1618,7 @@ def plan_pairs(
         "k_scale_row",
         "v_scale_row",
         "q_head_major",
+        "identity_table",
         "interpret",
     ),
 )
@@ -1601,6 +1636,7 @@ def msa_sparse_attention_lse_pairs(
     k_scale_row: int = 0,
     v_scale_row: int = 1,
     q_head_major: bool = False,
+    identity_table: bool = False,
     interpret: bool = False,
     plan: tuple[jax.Array, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
@@ -1614,7 +1650,8 @@ def msa_sparse_attention_lse_pairs(
     / ``v_scale_row + 2 g``, its queries heads ``[g Hg, (g + 1) Hg)``, its
     outputs those rows of ``out [G * Hg, T, D]``, as G calls concatenated
     would. ``plan``: `plan_pairs` of the same arguments (default: planned
-    here). Needs the max-free softmax
+    here). ``identity_table``: the caller's ``page_table`` maps every key to
+    itself (the kernel reads keys as pages). Needs the max-free softmax
     (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
@@ -1664,6 +1701,7 @@ def msa_sparse_attention_lse_pairs(
             k_scale_row=k_scale_row,
             v_scale_row=v_scale_row,
             q_head_major=q_head_major,
+            identity_table=identity_table,
             interpret=interpret,
             plan=plan,
         )
@@ -1771,6 +1809,7 @@ def msa_sparse_attention_lse_pairs(
             direct=direct,
             kv_heads=kv_heads,
             num_chunks=num_chunks,
+            identity_table=identity_table,
             interpret=interpret,
         ),
         grid_spec=grid_spec,
