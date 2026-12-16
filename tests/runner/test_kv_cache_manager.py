@@ -618,6 +618,22 @@ def test_available_kv_cache_hbm_leaves_room_for_the_megakernel(monkeypatch):
     assert seen == [runner, runner]
 
 
+def test_available_kv_cache_hbm_leaves_room_for_the_spec_verify(monkeypatch):
+    """profile_run never verifies drafts, so the verify's `recover_u` is
+    allocated after the KV cache is sized: its reserve comes off the KV
+    budget."""
+    budget = utils.HbmBudget(
+        total_limit=0, total_used=0, cap=0, available=7 * utils.GBYTES
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    runner = _build_mock_cpu_runner()
+    assert runner.post_profile_hbm_reserves().spec_verify == 0
+    assert runner.kv_cache_manager._available_kv_cache_hbm() == 7 * utils.GBYTES
+    runner.spec_verify_hbm_reserve_bytes.return_value = utils.GBYTES
+    assert runner.post_profile_hbm_reserves().spec_verify == utils.GBYTES
+    assert runner.kv_cache_manager._available_kv_cache_hbm() == 6 * utils.GBYTES
+
+
 @pytest.mark.tpu_test
 class TestKVCacheManager:
     def setup_method(self):

@@ -8420,10 +8420,7 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
         widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
+        max_logits_len = self._max_spec_verify_len()
         with self._precompile_timed("spec_logprobs"):
             for num_tokens in self.num_tokens_paddings:
                 if num_tokens > max_logits_len:

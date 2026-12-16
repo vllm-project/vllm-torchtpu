@@ -157,18 +157,33 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(monkeypatch, blocks)
     )
 
 
-def test_spec_verify_reserve_is_the_largest_warmed_recover_u(monkeypatch):
+@pytest.mark.parametrize(
+    ("max_num_reqs", "rows"),
+    [
+        # max_num_reqs * (K + 1) = 256, below the largest bucket (768).
+        (64, 256),
+        # 768 = the largest bucket.
+        (192, 768),
+    ],
+)
+def test_spec_verify_reserve_is_the_largest_warmed_recover_u(
+    monkeypatch, max_num_reqs, rows
+):
     """profile_run never verifies, so the KV cache budget must leave room for
     the largest `recover_u` the non-greedy verify warmup allocates."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner()
+    runner.max_num_reqs = max_num_reqs
+    runner.num_reqs_paddings = [
+        n for n in runner.num_reqs_paddings if n <= max_num_reqs
+    ]
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
     largest = max(
         u.numel() * u.element_size() for u in runner.rejection_sampler.recover_u
     )
-    # 768 rows (PAIRS' longest verify chunk) x vocab_size float32.
-    assert largest == 768 * runner.vocab_size * 4
+    # The longest verify chunk's rows x vocab_size float32.
+    assert largest == rows * runner.vocab_size * 4
     assert TPUModelRunner.spec_verify_hbm_reserve_bytes(runner) == largest  # type: ignore[arg-type]
 
 
