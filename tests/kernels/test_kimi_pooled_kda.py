@@ -624,6 +624,53 @@ def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads(head_v):
         )
 
 
+class _GatherCalled(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "geo", [OLMO, OLMO_2KV, KIMI], ids=["olmo", "olmo-2kv", "kimi"]
+)
+def test_pooled_kda_routes_wide_value_heads_in_place(monkeypatch, geo):
+    """Value heads wider than 128 run in place and never call the gather/scatter
+    adapters; narrower ones still gather."""
+    calls = []
+    in_place_result = object()
+
+    def fake_in_place(*args, **kwargs):
+        calls.append("in_place")
+        return in_place_result
+
+    def fake_gather(*args, **kwargs):
+        calls.append("gather")
+        raise _GatherCalled()
+
+    monkeypatch.setattr(kda_attention_op, "_run_in_place_pooled_kda", fake_in_place)
+    monkeypatch.setattr(kda_attention_op.pool_adapters, "gather_region", fake_gather)
+    inputs = _inputs(np.random.default_rng(0), [1], [4], geo)
+    pool = jnp.zeros(
+        (geo.num_blocks, geo.block_size, *geo.pool_row()), dtype=jnp.bfloat16
+    )
+
+    def run():
+        return _run_pooled(
+            inputs,
+            pool,
+            [1],
+            jnp.asarray([1, 1, 1], dtype=jnp.int32),
+            pool_block_tokens=geo.pool_block_tokens(),
+            geo=geo,
+        )
+
+    if geo.head_v > WORDS_PER_GRANULE:
+        assert run() is in_place_result
+        assert calls == ["in_place"]
+    else:
+        with pytest.raises(_GatherCalled):
+            run()
+        assert calls == ["gather"]
+
+
 def test_pooled_kda_rejects_speculative_decoding_with_wide_value_heads():
     """The in-place path for value heads wider than 128 has no speculative
     decoding support yet; it raises before it touches the pool."""

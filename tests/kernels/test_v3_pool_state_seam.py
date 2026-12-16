@@ -1243,7 +1243,7 @@ class TestPooledCallerV3:
 # Wide value heads (d_v > 128) on the unified pool: the recurrent state stays
 # row-major in the pool and compact in VMEM, and every load and store,
 # including the internal prefill checkpoint export, is one DMA per state.
-# Two heads, so a wrong row order across heads shows up too.
+# Two heads, so a wrong per-head checkpoint offset shows up too.
 _WIDE_N, _WIDE_D_K, _WIDE_D_V = 2, 128, 256
 _WIDE_DIM = _WIDE_N * (2 * _WIDE_D_K + _WIDE_D_V)
 # One 512-byte granule per bf16 pool token; the manager block (2 x 272
