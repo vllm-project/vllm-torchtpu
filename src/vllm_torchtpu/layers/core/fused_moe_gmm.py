@@ -709,7 +709,7 @@ def moe_gmm(
             )
             return (combine @ gmm2_res).astype(x.dtype)
         if _RANGE_COMBINE and can_use_range_onehot_unpermute(
-            gmm2_res, group_sizes, topk
+            gmm2_res, topk_weights_flat, group_sizes, topk
         ):
             # The SparseCore gather-reduce leaves the TensorCore waiting on it;
             # the TensorCore combines the expert-contiguous rows itself faster.

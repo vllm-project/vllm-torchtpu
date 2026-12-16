@@ -37,6 +37,7 @@ _BLOCK_TOKENS = 256
 _CHUNK_ROWS = 256
 _LOW_BIT = _ALIGN.bit_length() - 1
 _MAX_EXPERTS = 64
+_MAX_TABLE = 8192  # SMEM entries per (block, expert) scalar-prefetch table
 
 
 def _buffer_rows(topk: int, num_experts: int) -> int:
@@ -54,12 +55,19 @@ def _vmem_bytes(hidden: int, topk: int, num_experts: int) -> int:
 
 
 def can_use_range_onehot_unpermute(
-    route_output: jax.Array, group_sizes: jax.Array, topk: int
+    route_output: jax.Array, topk_weights: jax.Array, group_sizes: jax.Array, topk: int
 ) -> bool:
     """Whether the kernel takes this shape and fits VMEM on this chip."""
     rows, hidden = route_output.shape
     num_experts = group_sizes.shape[0]
     if route_output.dtype != jnp.bfloat16 or hidden % 128 or rows % _ALIGN:
+        return False
+    # The one-hot matmul carries the weights in the rows' dtype: f32 weights
+    # (tpu_moe_topk_weights_float32) keep the f32 gather-reduce.
+    if topk_weights.dtype != route_output.dtype:
+        return False
+    # Four of the scalar-prefetch tables hold one entry per (block, expert).
+    if pl.cdiv(rows // topk, _BLOCK_TOKENS) * num_experts > _MAX_TABLE:
         return False
     # Below one block of tokens the SparseCore wrapper's own small-input path
     # is faster (10.3 vs 14.3 us at 128 tokens, top-8, hidden 2304).
@@ -70,6 +78,23 @@ def can_use_range_onehot_unpermute(
         return False
     capacity = pltpu.get_tpu_info().vmem_capacity_bytes
     return _vmem_bytes(hidden, topk, num_experts) <= int(capacity * 0.75)
+
+
+def _zero_non_finite(rows: jax.Array) -> jax.Array:
+    """Zeroes the non-finite bf16 values of ``rows``.
+
+    In the matmul every token of the block multiplies each row, by a zero
+    weight unless the row is its own, and 0 * NaN is NaN: a non-finite value
+    would reach the whole block instead of staying with its token. Tested on
+    the exponent bits of the packed pairs (Mosaic has no bf16 isfinite).
+    """
+    words = pltpu.bitcast(rows, jnp.uint32)
+    u32 = functools.partial(jnp.asarray, dtype=jnp.uint32)
+    low = (words & u32(0x7F80)) == u32(0x7F80)
+    high = (words & u32(0x7F800000)) == u32(0x7F800000)
+    words = jnp.where(low, words & u32(0xFFFF0000), words)
+    words = jnp.where(high, words & u32(0x0000FFFF), words)
+    return pltpu.bitcast(words, rows.dtype)
 
 
 def _issue(
@@ -181,6 +206,7 @@ def _kernel(
         rows = buf[cur, pl.ds(start, _CHUNK_ROWS), :]
         # Rows past the block's ranges are stale.
         rows = jnp.where(rows_iota < total - start, rows, jnp.zeros_like(rows))
+        rows = _zero_non_finite(rows)
         sel = jnp.zeros((_BLOCK_TOKENS, _CHUNK_ROWS), jnp.float32)
         for k in range(q.shape[1]):
             sel = jnp.where(lanes == q[:, k : k + 1] - start, w[:, k : k + 1], sel)

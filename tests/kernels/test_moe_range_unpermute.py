@@ -48,7 +48,7 @@ def _routing(tokens, kind, rng):
     return ids
 
 
-def _case(tokens, kind, seed=0):
+def _case(tokens, kind, seed=0, poison=None):
     rng = np.random.default_rng(seed)
     ids = _routing(tokens, kind, rng)
     valid = (ids < LOCAL).reshape(-1)
@@ -60,6 +60,8 @@ def _case(tokens, kind, seed=0):
     group_sizes = np.bincount(ids.reshape(-1)[valid], minlength=LOCAL).astype(np.int32)
     x = rng.standard_normal((m, HIDDEN)).astype(np.float32)
     x[int(valid.sum()) :] = np.nan  # rows the GMM never writes
+    if poison is not None:
+        x[revert[poison]] = np.nan  # a non-finite routed row inside the prefix
     w = rng.uniform(0.0, 2.0, m).astype(np.float32)
     xb = np.asarray(jnp.asarray(x, jnp.bfloat16).astype(jnp.float32), np.float64)
     wb = np.asarray(jnp.asarray(w, jnp.bfloat16).astype(jnp.float32), np.float64)
@@ -85,3 +87,17 @@ def test_matches_reference(tokens, kind):
     assert np.isfinite(out).all()
     # One bf16 rounding of an f32 sum of exact products.
     np.testing.assert_allclose(out, ref, rtol=2**-7, atol=1e-6 * np.abs(ref).max())
+
+
+def test_non_finite_routed_row_stays_with_its_token():
+    tokens = 512
+    rng = np.random.default_rng(1)
+    ids = _routing(tokens, "uniform", rng)
+    route = int(np.flatnonzero((ids < LOCAL).reshape(-1))[100])
+    out, ref = _case(tokens, "uniform", seed=1, poison=route)
+    owner = route // TOPK
+    others = np.arange(tokens) != owner
+    assert np.isfinite(out).all()
+    np.testing.assert_allclose(
+        out[others], ref[others], rtol=2**-7, atol=1e-6 * np.abs(ref[others]).max()
+    )

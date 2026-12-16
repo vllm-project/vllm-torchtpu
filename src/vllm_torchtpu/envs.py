@@ -767,7 +767,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Combine the EP MoE output of the ragged (SparseCore-dispatch) path on the
     # TensorCore from contiguous expert row ranges
     # (kernels/megablox/moe_range_unpermute.py) instead of the SparseCore
-    # gather-reduce. Off returns to ragged_gather_reduce.
+    # gather-reduce. Where its gate admits the shape it takes precedence over
+    # RAGGED_GATHER_REDUCE_VERSION; off returns to that ragged_gather_reduce.
     "TPU_MOE_RANGE_COMBINE": env_bool("TPU_MOE_RANGE_COMBINE", True),
     # Maximum hidden-state row count (after any EP all-gather) for dense
     # expert MoE. 0 disables it; larger shapes and unsupported layouts use
