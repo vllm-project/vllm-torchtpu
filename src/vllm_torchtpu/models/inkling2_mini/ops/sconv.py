@@ -360,7 +360,10 @@ def _xla_short_conv(
     ]
     owned_rows = jnp.swapaxes(owned_rows.reshape(history, num_slots, channels), 0, 1)
     updated = jnp.where(owned, owned_rows.astype(pool.dtype), pool[state])
-    pool = pool.at[state].set(updated)
+    # Whole slot rows, spare ones kept: an update of only the state rows
+    # lowers to a scatter.
+    updated = jnp.concatenate([updated, pool[:, history:, channel_slice]], axis=1)
+    pool = pool.at[:, :, channel_slice].set(updated)
     return y, pool
 
 
