@@ -27,6 +27,14 @@ of the 48 query heads, one of the 8 KV heads replicated over two ranks, and
         --no-enable-prefix-caching --max-model-len 8192 \
         --max-num-batched-tokens 8192 --max-num-seqs 32
 
+Unless `--compilation-config` gives `compile_sizes`, `TPUInkling2Config`
+compiles the linear token buckets (`TPU_TOKEN_BUCKET_LINEAR`: 3072 to 8192
+every 1024 at this budget) beside the power-of-two ladder, so a mixed step
+holding one 4958-token prompt pads to 5120 rather than 8192. That is four more
+backbone programs per rank to compile and keep in host memory at startup.
+`TPU_TOKEN_BUCKET_LINEAR=0` does not turn them off for this model; pass
+`--compilation-config '{"compile_sizes": [...]}'` to choose the buckets.
+
 The checkpoint's `config.json` declares an `fp8` stub; its real precisions are
 in `hf_quant_config.json` (`quant_method: inkling2`), which
 `TPUInkling2Config` loads and serves as `inkling2`. Do not pass

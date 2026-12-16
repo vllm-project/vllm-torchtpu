@@ -138,6 +138,12 @@ def _hook_config(tmp_path, *, tp=16, quantization="inkling2", **overrides):
     vllm_config.model_config.hf_config = hf_config
     vllm_config.model_config.hf_text_config = hf_config.get_text_config()
     vllm_config.model_config.architecture = ARCH
+    # The served budget (README.md).
+    vllm_config.model_config.max_model_len = 8192
+    vllm_config.scheduler_config = SimpleNamespace(
+        max_num_batched_tokens=8192, max_num_seqs=32
+    )
+    vllm_config.compilation_config = SimpleNamespace(compile_sizes=None)
     for name, value in overrides.items():
         setattr(vllm_config, name, value)
     return vllm_config
@@ -170,6 +176,25 @@ def test_hook_loads_the_checkpoint_format_with_every_expert_mxfp8(tmp_path):
     assert quant_config.get_name() == "inkling2"
     assert vllm_config.cache_config.enable_prefix_caching is False
     assert vllm_config.cache_config.sliding_window is None
+
+
+def test_hook_compiles_the_linear_token_buckets(tmp_path, monkeypatch):
+    """A lone 4958-token prompt beside the decodes pads to 5120, not 8192."""
+    monkeypatch.delenv("TPU_TOKEN_BUCKET_EXTRA", raising=False)
+    vllm_config = _hook_config(tmp_path)
+    TPUInkling2Config.verify_and_update_config(vllm_config)
+    ladder = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+    assert vllm_config.compilation_config.compile_sizes == sorted(
+        ladder + [3072, 5120, 6144, 7168]
+    )
+
+
+def test_hook_keeps_given_compile_sizes(tmp_path):
+    vllm_config = _hook_config(
+        tmp_path, compilation_config=SimpleNamespace(compile_sizes=[16, 8192])
+    )
+    TPUInkling2Config.verify_and_update_config(vllm_config)
+    assert vllm_config.compilation_config.compile_sizes == [16, 8192]
 
 
 @pytest.mark.parametrize(

@@ -19,7 +19,12 @@ module level.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from vllm_torchtpu.models.inkling2_mini.config import TPUInkling2LoopConfig
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 # The quant config's registered name (quant.TPUInkling2QuantConfig, which
 # imports JAX).
@@ -36,3 +41,28 @@ class TPUInkling2Config(TPUInkling2LoopConfig):
 
     quant_method = INKLING2_QUANT_METHOD
     stub_quant_methods = ()
+
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        super().verify_and_update_config(vllm_config)
+        _use_linear_token_buckets(vllm_config)
+
+
+def _use_linear_token_buckets(vllm_config: VllmConfig) -> None:
+    """Compiles the linear token buckets (TPU_TOKEN_BUCKET_LINEAR) unless
+    compile sizes are given.
+
+    A mixed step costs its bucket, not its rows. At the served 8192-token
+    budget a step with one prompt of 4097-8191 tokens beside the decodes
+    otherwise pads to 8192; the linear buckets (every 1024 above 2048) pad it
+    by at most 1023.
+    """
+    compilation_config = vllm_config.compilation_config
+    if compilation_config.compile_sizes is not None:
+        return
+    # Imports torch.
+    from vllm_torchtpu.platforms.tpu_platform import default_token_paddings
+
+    compilation_config.compile_sizes = list(
+        default_token_paddings(vllm_config, linear=True)
+    )
