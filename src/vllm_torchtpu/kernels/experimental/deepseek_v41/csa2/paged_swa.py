@@ -14,12 +14,25 @@
 """Publish sliding-window attention into the shared INT32 word pool."""
 
 import functools
+from collections.abc import Callable
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
+
+
+def _swa_word_pages_one(raw: jax.Array, page_size: int) -> jax.Array:
+    if (
+        raw.ndim != 2
+        or raw.shape[1] != 128
+        or raw.dtype != jnp.int32
+        or raw.shape[0] % (2 * page_size)
+    ):
+        raise ValueError("SWA owner must be INT32 [rows,128] with whole physical pages")
+    return raw.reshape(-1, 2 * page_size, 128)
 
 
 def swa_word_pages(
@@ -38,15 +51,11 @@ def swa_word_pages(
             "SWA page size must be 8,16,32,64 or a positive multiple of 128"
         )
     if isinstance(raw, tuple):
-        return tuple(swa_word_pages(bank, page_size) for bank in raw)
-    if (
-        raw.ndim != 2
-        or raw.shape[1] != 128
-        or raw.dtype != jnp.int32
-        or raw.shape[0] % (2 * page_size)
-    ):
-        raise ValueError("SWA owner must be INT32 [rows,128] with whole physical pages")
-    return raw.reshape(-1, 2 * page_size, 128)
+        return (
+            _swa_word_pages_one(raw[0], page_size),
+            _swa_word_pages_one(raw[1], page_size),
+        )
+    return _swa_word_pages_one(raw, page_size)
 
 
 @functools.partial(
@@ -93,7 +102,14 @@ def _padded_quarter_block(tokens: int, lanes: int, cores: int) -> int:
     return -(-tokens // quarter) * quarter
 
 
-def _publish_swa_sc(raw, records, values, page_size, shift=0, adjacent=False):
+def _publish_swa_sc(
+    raw: jax.Array | tuple[jax.Array, jax.Array],
+    records: jax.Array,
+    values: jax.Array,
+    page_size: int,
+    shift: int = 0,
+    adjacent: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Publish each token pair once, preserving any unmodified BF16 half."""
     if values.ndim != 2 or values.shape[1] != 512 or values.dtype != jnp.bfloat16:
         raise ValueError("SWA values must be BF16 [N,512]")
@@ -220,7 +236,15 @@ def _pack_native(records, values, capacity, page_size):
     return physical, words, masks
 
 
-def _publish_packed(banks, ids, words, masks, info, raw, offset=0):
+def _publish_packed(
+    banks: tuple[jax.Array, ...],
+    ids: jax.Array,
+    words: jax.Array,
+    masks: jax.Array,
+    info: Any,
+    raw: jax.Array | tuple[jax.Array, jax.Array],
+    offset: int = 0,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Read-modify-write packed SWA rows into the word pool on SparseCore.
 
     Row r's mask is ``masks[r % len(masks)]``: the fused pack shares one mask
@@ -278,20 +302,24 @@ def _publish_packed(banks, ids, words, masks, info, raw, offset=0):
             ),
         )(ids_ref, values_ref, masks_ref)
 
-    pl.kernel(
-        kernel,
-        mesh=mesh,
-        out_type=(),
-        scratch_types=(
-            pltpu.VMEM((lanes, 128), jnp.int32),
-            pltpu.SemaphoreType.DMA((len(banks),)),
+    cast(
+        Callable[..., Any],
+        pl.kernel(
+            kernel,
+            mesh=mesh,
+            out_type=(),
+            scratch_types=(
+                pltpu.VMEM((lanes, 128), jnp.int32),
+                pltpu.SemaphoreType.DMA((len(banks),)),
+            ),
+            compiler_params=pltpu.CompilerParams(
+                use_tc_tiling_on_sc=False,
+                needs_layout_passes=True,
+                disable_bounds_checks=True,
+            ),
+            name="publish_swa_word_pool",
         ),
-        compiler_params=pltpu.CompilerParams(
-            use_tc_tiling_on_sc=False,
-            needs_layout_passes=True,
-            disable_bounds_checks=True,
-        ),
-        name="publish_swa_word_pool",
     )(ids, words, masks, owners)
-    result = tuple(jax.freeze(owner) for owner in owners)
-    return result if isinstance(raw, tuple) else result[0]
+    if isinstance(raw, tuple):
+        return (jax.freeze(owners[0]), jax.freeze(owners[1]))
+    return jax.freeze(owners[0])
