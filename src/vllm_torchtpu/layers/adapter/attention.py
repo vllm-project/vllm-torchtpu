@@ -281,14 +281,24 @@ def kv_transfer_kernel_page(vllm_config: VllmConfig) -> int | None:
     return kv_transfer_page_option(vllm_config)
 
 
+def _has_kv_transfer(vllm_config: VllmConfig) -> bool:
+    """Whether the engine runs a KV connector: it has a kv_transfer_config, or
+    ``--kv-offloading-size``, from which vLLM builds one only after the
+    platform's ``check_and_update_config`` has run."""
+    return (
+        vllm_config.kv_transfer_config is not None
+        or vllm_config.cache_config.kv_offloading_size is not None
+    )
+
+
 def _kv_transfer_page_unused_reason(
     vllm_config: VllmConfig, layout: VllmKVCacheLayout
 ) -> str | None:
     """Why this engine keeps vLLM's kernel page whatever ``tpu_kv_transfer``
     sets, or None when the section's page applies (see
     ``kv_transfer_kernel_page``)."""
-    if vllm_config.kv_transfer_config is None:
-        return "the engine has no kv_transfer_config"
+    if not _has_kv_transfer(vllm_config):
+        return "the engine has no kv_transfer_config and no --kv-offloading-size"
     if (
         KV_LAYOUT_BY_VLLM_LAYOUT.get(layout)
         is not batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
@@ -326,12 +336,15 @@ def check_kv_transfer_page(
     ``cp_kv_cache_interleave_size`` does not divide or, on a prefill
     (``kv_producer``) engine, a page other than that interleave size. A page
     the engine will not apply is logged once. Only the batched-RPA backend
-    (``--attention-backend CUSTOM``) pages by the setting."""
+    (``--attention-backend CUSTOM``) pages by the setting. An engine with
+    ``--kv-offloading-size`` counts as having KV transfer: vLLM builds its KV
+    transfer config only after this check, and the engine then applies the
+    page."""
     page = kv_transfer_page_option(vllm_config)
     if page is None:
         return
     if (
-        vllm_config.kv_transfer_config is not None
+        _has_kv_transfer(vllm_config)
         and backend is not None
         and not issubclass(backend, PallasBatchedRPAAttentionBackend)
     ):
