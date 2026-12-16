@@ -38,12 +38,29 @@ Measured on tpu7x (ICI hops between consecutive PCP ranks, lower is better):
 The remap never beat the native binding, and on a single host it made it
 strictly worse. Removing it is both a simplification and a fix.
 
-The native binding is not *guaranteed* optimal -- it follows PCI bus
-enumeration order, which nothing promises will track ICI adjacency. It is used
-because it measures at least as well as every alternative on every topology
-tested. ``RANK_DEVICE_MAP`` in tpu_worker logs the resulting placement so a bad
-ordering is visible rather than silent; if one ever appears, the fix belongs in
+The native binding is not *guaranteed* optimal -- it follows libtpu's chip
+index order, which nothing promises will track ICI adjacency, or even the PCI
+address order. It is used because it measures at least as well as every
+alternative on every topology tested. The multiproc spawn wrapper
+(``_patch_multiproc_worker_global_rank_env``) logs each worker's placement in
+its ``Applied TPU patch: worker spawn env ...`` lines so a bad ordering is
+visible rather than silent; if one ever appears in the ring, the fix belongs in
 the PCP group's rank order, not here.
+
+One case does move chips under the ranks. When a slice has fewer chips than a
+v6e host -- a single engine's, each replica's under dense data parallel, or the
+one the replicas of expert-parallel data parallel run together -- its ranks
+take the chips in PCI address order; see ``tpu_info.pci_ordered_device``.
+``get_tpu_worker_binding`` resolves that chip into ``TpuWorkerBinding.chip``,
+and the spawn wrapper (the spawned workers of a single engine and of
+expert-parallel data parallel) and ``TPUWorker.init_device`` (dense data
+parallel, and a single engine's worker in the engine's own process) set
+``TPU_VISIBLE_CHIPS`` from it. A binding the executor assigned
+(``TORCH_TPU_SLICE_*``) names no chip. A worker placed by
+``DEBUG_TPU_LOCAL_RANK_OFFSET`` takes the chip at the position that offset
+gives it, in the same order (``init_device``). That is about which chips form
+a slice libtpu will start on, not about the ring, and ``LOCAL_RANK`` itself is
+unchanged.
 """
 
 from collections.abc import Mapping
@@ -51,6 +68,7 @@ from dataclasses import dataclass
 
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_info import pci_ordered_device
 
 logger = init_logger(__name__)
 
@@ -93,6 +111,13 @@ class TpuWorkerBinding:
     dp_size: int = 1
     local_rank_offset: int = 0
     slice_local_world_size: int = 0
+    # The physical chip to name in TPU_VISIBLE_CHIPS, by libtpu's index. None
+    # leaves the chip to LOCAL_RANK. Always set for a dense DP replica, whose
+    # worker pins its own chip; for a single engine, and for the replicas of
+    # expert-parallel DP, set only when the slice takes its chips in PCI
+    # address order (tpu_info.pci_ordered_device). Never set for a binding the
+    # executor assigned (TORCH_TPU_SLICE_*).
+    chip: int | None = None
 
     def __post_init__(self) -> None:
         if self.slice_local_world_size <= 0:
@@ -321,6 +346,18 @@ def get_tpu_worker_binding(
         # Executor-assigned bindings returned above; this host owns its local
         # DP replicas' chips.
         host_world = (parallel_config.data_parallel_size_local or dp_size) * world_size
+        # The replicas run one slice, whose chips on this host are theirs
+        # together, and it takes them in PCI address order as a single engine's
+        # slice does (tpu_info.pci_ordered_device); the spawn wrapper names the
+        # chip. A config vLLM collapsed to an independent engine (a model with
+        # no MoE layers) no longer says how many replicas this host runs, so
+        # count the whole slice: too large a count only leaves the chip to
+        # LOCAL_RANK, as it was.
+        collapsed = parallel_config.data_parallel_size != dp_size
+        chip = pci_ordered_device(
+            position=local_rank_offset + tpu_local_rank,
+            slice_size=global_world if collapsed else host_world,
+        )
         return TpuWorkerBinding(
             rank=global_rank,
             local_rank=local_rank_offset + tpu_local_rank,
@@ -334,6 +371,7 @@ def get_tpu_worker_binding(
             dp_size=dp_size,
             local_rank_offset=local_rank_offset,
             slice_local_world_size=local_rank_offset + host_world,
+            chip=chip,
         )
 
     dp_rank = parallel_config.data_parallel_index or 0
@@ -360,6 +398,13 @@ def get_tpu_worker_binding(
     )
     local_world_size = local_rank_offset + local_chip_count
     if dp_size > 1:
+        # A dense DP replica names its own slice of local_chip_count chips, so
+        # it takes its chips in PCI address order as a single engine does.
+        chip = pci_ordered_device(
+            position=native_local_rank, slice_size=local_chip_count
+        )
+        if chip is None:
+            chip = native_local_rank
         host_dp_world = _resolve_dense_dp_host_world(
             parallel_config,
             dp_rank=dp_rank,
@@ -370,6 +415,9 @@ def get_tpu_worker_binding(
             local_world_size, local_rank_offset + host_dp_world
         )
     else:
+        chip = pci_ordered_device(
+            position=local_rank_offset + tpu_local_rank, slice_size=local_chip_count
+        )
         slice_local_world_size = local_world_size
     # A slice of a sliced pipeline is a torch.distributed world of its own,
     # ranked from 0 (pp_slices).
@@ -389,4 +437,5 @@ def get_tpu_worker_binding(
         dp_size=dp_size,
         local_rank_offset=local_rank_offset,
         slice_local_world_size=slice_local_world_size,
+        chip=chip,
     )

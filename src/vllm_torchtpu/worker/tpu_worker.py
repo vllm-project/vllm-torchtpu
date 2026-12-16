@@ -64,6 +64,7 @@ from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.tpu_info import pci_ordered_device
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
@@ -505,9 +506,14 @@ class TPUWorker(WorkerBase):
                 # uses, so independent replicas don't contend for the same
                 # chips. Both TPU_VISIBLE_CHIPS and TPU_VISIBLE_DEVICES must
                 # be set -- TorchTPU only honors the chip pin under the
-                # RANK/WORLD_SIZE distributed bootstrap when both agree.
-                os.environ["TPU_VISIBLE_CHIPS"] = str(binding.native_local_rank)
-                os.environ["TPU_VISIBLE_DEVICES"] = str(binding.native_local_rank)
+                # RANK/WORLD_SIZE distributed bootstrap when both agree. The
+                # binding resolves the chip: this replica's ordinal on the
+                # host, or the chip at that ordinal in PCI address order when
+                # the replica's slice is part of a v6e host.
+                chip = binding.chip
+                assert chip is not None, "a dense DP binding names its chip"
+                os.environ["TPU_VISIBLE_CHIPS"] = str(chip)
+                os.environ["TPU_VISIBLE_DEVICES"] = str(chip)
                 os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
                 init_rank = binding.init_rank
                 init_world = binding.init_world_size
@@ -519,7 +525,7 @@ class TPUWorker(WorkerBase):
                 "TPU DP worker: dp_size=%d dp_rank=%d per_engine_world=%d "
                 "self.rank=%d self.local_rank=%d -> tpu_rank=%d "
                 "tpu_local_rank=%d global_world=%d "
-                "init_local_rank=%d "
+                "init_local_rank=%d chip=%s "
                 "(vllm_init_rank=%d vllm_init_world=%d)",
                 dp_size,
                 dp_rank,
@@ -530,6 +536,7 @@ class TPUWorker(WorkerBase):
                 binding.local_rank,
                 binding.world_size,
                 binding.init_local_rank,
+                binding.chip,
                 init_rank,
                 init_world,
             )
@@ -598,6 +605,38 @@ class TPUWorker(WorkerBase):
                 _configure_tpu_process_env(
                     init_rank, tpu_local_rank_env, init_world, tpu_local_world
                 )
+                # The chip at this worker's position on the host, when its
+                # slice is part of a v6e host (tpu_info.pci_ordered_device).
+                # Under DEBUG_TPU_LOCAL_RANK_OFFSET the position is the
+                # LOCAL_RANK set above rather than the binding's, so that a
+                # server placed by that offset maps its position to a chip as
+                # every other server on the host does. The spawn wrapper has
+                # set a spawned worker's chip already; a worker in the
+                # engine's own process gets it here. VLLM_TPU_DEVICE_ORDER,
+                # when set, leaves the chip alone: the spawn wrapper applies
+                # it to a spawned worker, and nothing reads it for a worker in
+                # the engine's own process, which keeps the chip of its
+                # LOCAL_RANK.
+                position = binding.local_rank
+                chip = binding.chip
+                if debug_local_rank_offset:
+                    position = tpu_local_rank_env
+                    chip = pci_ordered_device(
+                        position=position,
+                        # The slice's chips on this host, as the binding
+                        # counts them.
+                        slice_size=binding.local_world_size - binding.local_rank_offset,
+                    )
+                if chip is not None and not envs.VLLM_TPU_DEVICE_ORDER:
+                    os.environ["TPU_VISIBLE_CHIPS"] = str(chip)
+                    os.environ["TPU_VISIBLE_DEVICES"] = str(chip)
+                    logger.info(
+                        "TPU chip binding | rank=%d tpu_local_rank=%d -> chip %d "
+                        "(PCI address order)",
+                        self.rank,
+                        position,
+                        chip,
+                    )
                 tpu_device_local_world = tpu_local_world
             if envs.TPU_LOCAL_RANK_OFFSET:
                 logger.info(
@@ -629,10 +668,14 @@ class TPUWorker(WorkerBase):
         # rank order and a permuted group no longer reaches it. What a permuted
         # group would still do is make rank_in_group differ from the rank the
         # kernels index by, while the host splits tokens by rank_in_group --
-        # the mismatch this path exists to avoid. The ring stays good because
-        # the rank -> chip binding is already a Hamiltonian cycle: libtpu opens
-        # devices in ascending PCI order, and consecutive ranks land on
-        # ICI-adjacent chips.
+        # the mismatch this path exists to avoid. The ring is then only as good
+        # as the rank -> chip binding, which has put consecutive ranks on
+        # ICI-adjacent chips on the topologies measured (tpu_rank_binding.py).
+        # That binding is libtpu's chip index order, which need not be the PCI
+        # address order; a slice on part of a v6e host takes its chips in PCI
+        # address order instead (TpuWorkerBinding.chip), where the ring has not
+        # been measured. The spawn wrapper logs the placement ("Applied TPU
+        # patch: worker spawn env ...", _patch_multiproc_worker_global_rank_env).
         def init_model_parallel(stages: int) -> None:
             with (
                 set_current_vllm_config(self.vllm_config),
