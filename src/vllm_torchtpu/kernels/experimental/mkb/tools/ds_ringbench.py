@@ -88,6 +88,18 @@ def ar_dma_call(x, w, *, nar, stream, ar_on=True):
 
     def body(rank_ref, x_ref, w_hbm, o_ref, buf, sems, a_v, b_v):
         cps = [pltpu.make_async_copy(w_hbm.at[i], buf.at[i], sems.at[i]) for i in range(tiles)]
+        if stream == "ilv":   # per iteration: one 6 MB tile DMA started, then the AR (or nothing), then wait
+            a_v[...] = x_ref[...]
+            for j in range(nar):
+                c = pltpu.make_async_copy(w_hbm.at[j % tiles], buf.at[j % 2], sems.at[j % 2])
+                c.start()
+                if ar_on:
+                    stage.run(arp.kern, [a_v if j % 2 == 0 else b_v], [b_v if j % 2 == 0 else a_v], arp.scratch,
+                              lead=(rank_ref,))
+                c.wait()
+            o_ref[...] = a_v[...]
+            o_ref[:, :128] = a_v[:, :128] + buf[0, :m, :128]
+            return
         if stream:
             for c in cps:
                 c.start()
@@ -128,7 +140,9 @@ def main_ar():
         w = jnp.ones((8 * 6, 6144, 512), BF16)
         for nar, stream, ar_on, var in ((1, False, True, "ar1"), (40, False, True, "ar40"),
                                         (1, True, False, "dma36MB"), (1, True, True, "ar1+dma36MB"),
-                                        (40, True, True, "ar40+dma36MB")):
+                                        (40, True, True, "ar40+dma36MB"), (40, "ilv", False, "ilv_dma40x6MB"),
+                                        (40, "ilv", True, "ilv_ar40+dma40x6MB"), (120, "ilv", False, "ilv_dma120x6MB"),
+                                        (120, "ilv", True, "ilv_ar120+dma120x6MB"), (120, False, True, "ar120")):
             f = jax.shard_map(functools.partial(ar_dma_call, nar=nar, stream=stream, ar_on=ar_on), mesh=mesh,
                               in_specs=(P("x"), P("x")), out_specs=P("x"), check_vma=False)
             us = bench(f, x, w, iters=100)
