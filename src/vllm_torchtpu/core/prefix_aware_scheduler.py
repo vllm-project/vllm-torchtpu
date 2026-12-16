@@ -280,11 +280,11 @@ class PrefixAwareScheduler(AsyncScheduler):
             )
             self._pack_ids = False
 
-    def schedule(self, *args, **kwargs):
+    def schedule(self, throttle_prefills: bool = False):
         if not self._is_kv_consumer:
             # Off a decode leg: the warmest-first admission alone.
             self._promote_warmest(self.kv_holding_waiting or self.waiting)
-            return super().schedule(*args, **kwargs)
+            return super().schedule(throttle_prefills)
         # Decoders first: vLLM schedules ``running`` in list order and a
         # partial prefill takes min(remaining, budget), so a prefill ahead of
         # a decoder can leave it no tokens. Stably move every decoding request
@@ -303,7 +303,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             # vLLM's Scheduler walks the waiting queues without a selection
             # hook, so the warmest-first promotion runs here, once per step.
             self._select_waiting_queue_for_scheduling()
-            out = super().schedule(*args, **kwargs)
+            out = super().schedule(throttle_prefills)
             if getattr(out, "scheduled_new_reqs", None):
                 self._maybe_pack_prompt_ids(out)
             stop = self._waiting_loop_stop_reason(out, waiting_at_start)
