@@ -972,16 +972,54 @@ _DRAFT_PATH_KEYS = (
 )
 
 
-def _draft_path_arms(monkeypatch, model_name, speculative_config, kwargs, prompts, sp):
-    """The texts with the draft-path programs off (keys 0) and on (keys 1)."""
+def _draft_path_state(self) -> tuple[bool, bool, bool]:
+    """This worker's armed draft-path programs: (fused draft loop, greedy draft
+    head, fast token substitution)."""
+    runner = self.model_runner
+    drafter = runner.drafter
+    return (
+        drafter._mtp_fused_loop is not None,
+        drafter._draft_greedy_head_owner is not None,
+        bool(runner._fast_token_substitution),
+    )
+
+
+def _draft_path_arms(
+    monkeypatch, model_name, speculative_config, kwargs, prompts, sp, check_arm
+):
+    """The texts with the draft-path programs off (keys 0) and on (keys 1).
+    `check_arm(engine, on)` runs in each arm after generation and asserts
+    which programs that arm ran, so a program that fell back to the per-step
+    path, or to compute_logits + argmax, fails the test instead of matching
+    the off arm."""
     texts = {}
     for value in ("0", "1"):
         with monkeypatch.context() as mp:
+            # collective_rpc ships a Python function to the TPU workers.
+            mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
             for key in _DRAFT_PATH_KEYS:
                 mp.setenv(key, value)
             with _engine(model_name, speculative_config, kwargs) as engine:
                 texts[value] = engine.generate(prompts, sp)
+                check_arm(engine, value == "1")
     return texts["0"], texts["1"]
+
+
+def _check_in_process_arm(engine, on: bool) -> None:
+    """Every worker armed all three programs in the on arm, and none of them
+    in the off arm."""
+    states = engine.collective_rpc(_draft_path_state)
+    assert states and all(state == (on, on, on) for state in states), states
+
+
+def _check_served_dp_arm(engine, on: bool) -> None:
+    """The served engines have no collective_rpc, so the server log shows the
+    greedy draft head (its start-up line), and that the fused loop stays off
+    under EP-DP lockstep. Fast token substitution leaves no log line; the
+    in-process test checks it."""
+    log = _read_log(engine.log_path)
+    assert ("Greedy draft head on (TPU_GREEDY_TOP_TOKENS)" in log) is on
+    assert "run as one compiled program" not in log
 
 
 @pytest.mark.timeout(1800)
@@ -1007,6 +1045,7 @@ def test_qwen35_mtp_draft_path_programs_keep_greedy_tokens(
         kwargs,
         prompts,
         sampling_config,
+        _check_in_process_arm,
     )
     _assert_no_spec_divergence(prompts, off, on)
 
@@ -1035,6 +1074,7 @@ def test_qwen35_mtp_dp_draft_path_programs_keep_greedy_tokens(
         kwargs,
         prompts,
         sampling_config,
+        _check_served_dp_arm,
     )
     _assert_no_spec_divergence(prompts, off, on)
 
