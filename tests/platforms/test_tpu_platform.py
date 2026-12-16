@@ -2145,7 +2145,7 @@ class TestEcTransferConfigValidation:
             (
                 # vLLM requires TP to be a multiple of DCP.
                 {"tensor_parallel_size": 2, "decode_context_parallel_size": 2},
-                "decode context parallelism",
+                "tensor parallelism; decode context parallelism",
             ),
             ({"speculative_config": object()}, "speculative decoding"),
             ({"kv_transfer_config": object()}, "--kv-transfer-config"),
@@ -2156,7 +2156,7 @@ class TestEcTransferConfigValidation:
         ],
     )
     def test_unsupported_setting_is_named(self, kwargs, setting):
-        with pytest.raises(NotImplementedError, match=f"support yet: .*{setting}; "):
+        with pytest.raises(NotImplementedError, match=rf"support yet: {setting}\. "):
             _validate_ec_transfer_config(self._config(**kwargs))
 
     def test_every_unsupported_setting_is_named_in_one_error(self):
@@ -2164,26 +2164,22 @@ class TestEcTransferConfigValidation:
 
         with pytest.raises(
             NotImplementedError,
-            match="support yet: ECCPUConnector; pipeline parallelism; ec_role=",
+            match=r"support yet: ECCPUConnector; pipeline parallelism\. ",
         ):
             _validate_ec_transfer_config(config)
 
     @pytest.mark.parametrize(
-        "kwargs",
+        "ec_connector,ec_role",
         [
-            {"ec_role": "ec_consumer"},
-            {"ec_role": "ec_both"},
-            {"ec_role": "ec_producer"},
-            {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"},
+            ("OutOfTreeConnector", "ec_consumer"),
+            ("OutOfTreeConnector", "ec_both"),
+            ("ECExampleConnector", "ec_producer"),
         ],
     )
-    def test_every_role_is_rejected_until_the_runner_drives_the_connector(self, kwargs):
-        role = kwargs["ec_role"]
-        with pytest.raises(
-            NotImplementedError,
-            match=rf"support yet: ec_role='{role}' .*Remove --ec-transfer-config",
-        ):
-            _validate_ec_transfer_config(self._config(**kwargs))
+    def test_a_supported_config_passes(self, ec_connector, ec_role):
+        _validate_ec_transfer_config(
+            self._config(ec_connector=ec_connector, ec_role=ec_role)
+        )
 
 
 class TestMmEncoderOnlyConfigValidation:
@@ -2193,7 +2189,10 @@ class TestMmEncoderOnlyConfigValidation:
         _validate_mm_encoder_only_config(SimpleNamespace(is_mm_encoder_only=False))
 
     def test_an_encoder_only_instance_is_rejected(self):
-        with pytest.raises(NotImplementedError, match="Remove --mm-encoder-only"):
+        with pytest.raises(
+            NotImplementedError,
+            match="Remove --mm-encoder-only or the ec_producer role",
+        ):
             _validate_mm_encoder_only_config(SimpleNamespace(is_mm_encoder_only=True))
 
 

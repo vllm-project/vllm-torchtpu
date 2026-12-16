@@ -764,15 +764,12 @@ def _validate_ec_transfer_config(vllm_config: "VllmConfig") -> None:
         ),
     }
     rejected = [setting for setting, hit in unsupported.items() if hit]
-    # TODO: Lift per EC role as TPUModelRunner learns to drive the connector.
-    rejected.append(
-        f"ec_role={ec_transfer_config.ec_role!r} (TPUModelRunner does not load "
-        "or publish encoder outputs)"
-    )
-    raise NotImplementedError(
-        "Encoder-cache transfer (--ec-transfer-config) on TPU does not support "
-        f"yet: {'; '.join(rejected)}. Remove --ec-transfer-config."
-    )
+    if rejected:
+        raise NotImplementedError(
+            "Encoder-cache transfer (--ec-transfer-config) on TPU does not support "
+            f"yet: {'; '.join(rejected)}. Change these, or remove "
+            "--ec-transfer-config."
+        )
 
 
 def _validate_mm_encoder_only_config(vllm_config: "VllmConfig") -> None:
@@ -782,9 +779,10 @@ def _validate_mm_encoder_only_config(vllm_config: "VllmConfig") -> None:
     if vllm_config.is_mm_encoder_only:
         # TODO: Lift once an encoder-only model runner exists.
         raise NotImplementedError(
-            "An encoder-only instance (--mm-encoder-only) is not supported on "
-            "TPU yet: TPUModelRunner needs the language model. Remove "
-            "--mm-encoder-only."
+            "An encoder-only instance (--mm-encoder-only, or "
+            "ec_role='ec_producer') is not supported on TPU yet: "
+            "TPUModelRunner needs the language model. Remove --mm-encoder-only "
+            "or the ec_producer role."
         )
 
 
