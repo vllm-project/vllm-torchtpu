@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.fx as fx
 import vllm.envs as vllm_envs
+from torch.utils._pytree import tree_flatten
 from vllm.distributed import get_pp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import set_forward_context
@@ -120,6 +121,54 @@ def _input_meta(value: Any) -> Any:
     return type(value).__name__
 
 
+def _group_signature(graph: fx.GraphModule, inputs: list[Any]) -> tuple | None:
+    """Match flat Dynamo programs by dataflow, ignoring layer-specific names."""
+    indices = {}
+    nodes = []
+    for node in graph.graph.nodes:
+        if node.op not in ("placeholder", "call_function", "call_method", "output"):
+            # Module state and get_attr constants are not positional inputs.
+            return None
+        indices[node] = len(indices)
+        target = None if node.op == "placeholder" else node.target
+        leaves, spec = tree_flatten((node.args, node.kwargs))
+        args: list[tuple[type, int | str]] = []
+        for value in leaves:
+            if isinstance(value, fx.Node):
+                args.append((fx.Node, indices[value]))
+            elif type(value) is slice and all(
+                v is None or type(v) is int
+                for v in (value.start, value.stop, value.step)
+            ):
+                args.append((slice, repr(value)))
+            elif type(value) in (
+                bool,
+                int,
+                float,
+                str,
+                type(None),
+                type(Ellipsis),
+                torch.dtype,
+                torch.device,
+                torch.layout,
+                torch.memory_format,
+            ):
+                args.append((type(value), repr(value)))
+            else:
+                return None
+        nodes.append((node.op, target, spec, tuple(args)))
+
+    storages = {}
+    metadata = []
+    for x in inputs:
+        if not isinstance(x, torch.Tensor):
+            return None
+        storage = x.untyped_storage()
+        alias = storages.setdefault(storage, len(storages))
+        metadata.append((type(x), x.device, x.requires_grad, alias, _input_meta(x)))
+    return tuple(nodes), tuple(metadata)
+
+
 @dataclass
 class CachedPrefillPrep:
     sig: tuple[tuple[str, int, int], ...]
@@ -149,6 +198,7 @@ class LayeredPrefill:
         self._group_forwards: dict[
             int, Callable[..., torch.Tensor | IntermediateTensors]
         ] = {}
+        self._group_programs: dict[tuple, Callable[..., Any]] = {}
         self._gather_fn = self._make_gather_fn(eager)
         self._prefill_cache: CachedPrefillPrep | None = None
         self._cache_dir: str | None = None
@@ -195,6 +245,10 @@ class LayeredPrefill:
             from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
             from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
 
+            signature = _group_signature(graph, example_inputs)
+            if signature is not None and signature in self._group_programs:
+                return self._group_programs[signature]
+
             fingerprint = _graph_fingerprint(graph)
             if fingerprint is None:
                 return torch._dynamo.lookup_backend("tpu")(graph, example_inputs)
@@ -209,7 +263,10 @@ class LayeredPrefill:
             )
             adaptor = TpuCompilerAdaptor()
             adaptor.initialize_cache(cache_dir=group_dir)
-            return adaptor.compile_keyed(graph, example_inputs, key)
+            compiled = adaptor.compile_keyed(graph, example_inputs, key)
+            if signature is not None:
+                self._group_programs[signature] = compiled
+            return compiled
 
         compile_group.__name__ = f"tpu_layered_group_{group}"
         return compile_group
