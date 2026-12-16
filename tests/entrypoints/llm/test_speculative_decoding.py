@@ -898,8 +898,7 @@ def test_dspark_probabilistic_mixed_batch_dp_ep():
             [prompts[i] for i in sampled_rows], [params[i] for i in sampled_rows]
         )
         drafted, accepted, _ = spec_engine.spec_counters()
-        with open(spec_engine.log_path) as log:
-            server_log = log.read()
+        server_log = _read_log(spec_engine.log_path)
 
     assert "probabilistic drafting enabled" in server_log, (
         "the drafter fell back to greedy drafting"
