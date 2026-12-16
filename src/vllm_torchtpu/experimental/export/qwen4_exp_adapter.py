@@ -271,6 +271,41 @@ def apply_default_mk_env() -> None:
         os.environ.setdefault(k, v)
 
 
+def _coerce_plan_value(raw: str, current: Any) -> Any:
+    """Coerces an env string to the type of an existing ``qwen4_plan`` feature."""
+    if isinstance(current, bool):
+        return raw.strip().lower() not in ("", "0", "false", "no", "off")
+    if isinstance(current, int):
+        return int(raw)
+    if isinstance(current, float):
+        return float(raw)
+    return raw
+
+
+def _sync_env_to_qwen4_plan(qwen4_plan: Any) -> None:
+    """Pushes active ``os.environ`` flags into ``qwen4_plan._features`` and kernels.
+
+    Qwen4Exp kernel modules (``qsa_rpa``, ``pooled_qsa``, ``gdn_v3.wrapper``,
+    ``block_sparse_gqa_prefill``, ``qsa_op``, etc.) read module-local ``_OPTIONS``
+    populated by ``qwen4_plan.configure_kernels()``, not ``os.environ`` directly.
+    """
+    features = getattr(qwen4_plan, "_features", None)
+    if not isinstance(features, dict):
+        return
+    for key, current in list(features.items()):
+        raw = os.environ.get(key)
+        if raw is None:
+            continue
+        try:
+            features[key] = _coerce_plan_value(raw, current)
+        except ValueError:
+            logger.warning(
+                "Ignoring invalid env override %s=%r for qwen4_plan feature",
+                key,
+                raw,
+            )
+
+
 def _resolve_dcp_config(
     *,
     tp_size: int,
@@ -595,6 +630,7 @@ class Qwen4ExpExportableLLM:
                     plan as qwen4_plan,
                 )
 
+                _sync_env_to_qwen4_plan(qwen4_plan)
                 qwen4_plan._features["VLLM_TPU_QSA_MAIN_KV_DCP"] = (
                     self._main_kv_dcp if self._main_kv_dcp > 1 else 0
                 )
@@ -608,7 +644,7 @@ class Qwen4ExpExportableLLM:
                 if self._compressed_dcp:
                     qwen4_plan._features["VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"] = True
                 qwen4_plan._features["MOE_FUSED_EP_SORTED_GATHER"] = True
-                qwen4_plan.configure_kernels(import_all=False)
+                qwen4_plan.configure_kernels(import_all=True)
             except Exception:
                 pass
             for idx in self._qsa_layer_ids:
