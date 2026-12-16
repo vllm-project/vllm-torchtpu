@@ -16,12 +16,17 @@
 Importing the scheduler must leave vLLM's block pool, KV cache manager and
 scheduler exactly as main's same-step patch left them. The patch registry
 installs the epoch counters and then the change log, both after the same-step
-patch, and each entry is idempotent.
+patch, and each entry is idempotent. Neither installs before the same-step
+patch.
 """
 
+import functools
+import inspect
 import subprocess
 import sys
 import textwrap
+
+from vllm_torchtpu.core import prefix_change_log
 
 _SCRIPT = textwrap.dedent(
     """
@@ -30,8 +35,6 @@ _SCRIPT = textwrap.dedent(
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm_torchtpu import patch_registry
-
-    vllm_torchtpu._patch_vllm_same_step_prefix_hits()
 
     def methods():
         return (
@@ -43,11 +46,19 @@ _SCRIPT = textwrap.dedent(
             Scheduler.schedule,
         )
 
-    before = methods()
+    upstream = methods()
     import vllm_torchtpu.core.prefix_aware_scheduler  # noqa: F401
     from vllm_torchtpu.core import prefix_change_log
 
-    assert methods() == before, "importing the scheduler patched vLLM"
+    assert methods() == upstream, "importing the scheduler patched vLLM"
+    # Both layers wait for the same-step patch, which must sit inside them.
+    assert prefix_change_log.install_epoch() is False, "epoch before same-step"
+    assert prefix_change_log.install() is False, "change log before same-step"
+    assert not prefix_change_log.epoch_installed()
+    assert methods() == upstream
+
+    vllm_torchtpu._patch_vllm_same_step_prefix_hits()
+    before = methods()
     assert not prefix_change_log.epoch_installed()
     assert prefix_change_log.install() is False, "change log without epoch counters"
     assert methods() == before
@@ -81,7 +92,55 @@ def test_import_leaves_vllm_unpatched_and_the_registry_installs():
         [sys.executable, "-c", _SCRIPT],
         capture_output=True,
         text=True,
-        timeout=900,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr[-4000:]
     assert "REGISTRY-INSTALL-OK" in result.stdout
+
+
+def _put_back_upstream(monkeypatch):
+    """Puts back upstream's methods; `monkeypatch` restores the process's own
+    after the test."""
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    methods = (
+        (BlockPool, "_insert_block_hash"),
+        (BlockPool, "_remove_cached_block_hashes"),
+        (BlockPool, "reset_prefix_cache"),
+        (BlockPool, "get_cached_block"),
+        (KVCacheManager, "new_step_starts"),
+    )
+    for owner, name in methods:
+        monkeypatch.setattr(owner, name, inspect.unwrap(getattr(owner, name)))
+    return lambda: [getattr(owner, name) for owner, name in methods]
+
+
+def test_the_epoch_counters_wait_for_the_same_step_patch(monkeypatch):
+    methods = _put_back_upstream(monkeypatch)
+    upstream = methods()
+    assert prefix_change_log.install_epoch() is False
+    assert not prefix_change_log.epoch_installed()
+    assert methods() == upstream
+
+
+def test_the_change_log_waits_for_the_same_step_patch(monkeypatch):
+    """Even over epoch counters, the change log does not install while the
+    same-step patch is missing."""
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    methods = _put_back_upstream(monkeypatch)
+    for owner, name in (
+        (BlockPool, "_insert_block_hash"),
+        (BlockPool, "_remove_cached_block_hashes"),
+        (BlockPool, "reset_prefix_cache"),
+        (KVCacheManager, "new_step_starts"),
+    ):
+        counted = functools.wraps(getattr(owner, name))(lambda *a, **k: None)
+        setattr(counted, prefix_change_log._EPOCH_MARK, True)
+        monkeypatch.setattr(owner, name, counted)
+    marked = methods()
+    assert prefix_change_log.install() is False
+    assert not prefix_change_log.installed()
+    assert methods() == marked
