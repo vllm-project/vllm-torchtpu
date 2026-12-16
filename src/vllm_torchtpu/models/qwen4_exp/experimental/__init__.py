@@ -15,8 +15,10 @@
 """Experimental-tier Qwen3.8-Flash-Next model-owned kernels and ops.
 
 Model-owned kernels, ops and layers. It is its own model directory (listed in
-`models.MODEL_DIRECTORIES` after `qwen4_exp`), and it is opt-in: it serves the
-Qwen4Exp architectures only for a config that names a model plan
+`models.MODEL_DIRECTORIES` as `qwen4_exp.experimental`; core `models/qwen4_exp`
+is not listed and keeps its registration in `models/vllm.register_models()`),
+and it is opt-in: it serves the Qwen4Exp architectures only for a config that
+names a model plan
 (``--additional-config '{"model_plan": {"profile": "<name>"}}'``, see `plan`).
 Without one, core `models/qwen4_exp` serves them as before and nothing here
 is imported.
