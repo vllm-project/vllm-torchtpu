@@ -231,6 +231,16 @@ Two tests guard the marker. A test turns the real field on and checks that
 the key (`_iter_runtime_cache_key_files()`: kernels, ops, custom-op
 boundaries) reads a graph-neutral field, since that file builds a program.
 
+### Runner sampling, spec-decode and warm-up features
+
+These `SharedFeatures` fields change host-side steps of `TPUModelRunner` and
+its `InputBatch`. Each is off by default; with a field off the runner takes the
+path it takes without the field.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `sampling_params_memo` | `_padded_sampling_params` hands back the previous step's three device tensors while the requests' host temperature, top_k and top_p bytes repeat; `_sampler_topk_candidates` keeps its last result on the bytes of the requests' top_k. | Keeps up to 17 entries of device tensors; a miss uploads with blocking copies. Not with a grammar mask (top-k memo). |
+
 ## Order and overrides
 
 Model directories run after `register_models()`, in `MODEL_DIRECTORIES` order. A
