@@ -253,8 +253,12 @@ def test_attention_matches_segment_loop(window: int | None) -> None:
     np.testing.assert_allclose(_f64(out), _f64(ref_out), atol=8e-3, rtol=8e-3)
 
 
-def _kernel_case(reqs, *, heads, kv_heads, page_size, rel_extent, num_tokens, seed):
-    """Inputs with the one-token decodes first, as the runner orders them."""
+def _kernel_case(
+    reqs, *, heads, kv_heads, page_size, rel_extent, num_tokens, seed, split=True
+):
+    """Inputs with the one-token decodes first, as the runner orders them;
+    ``split=False`` leaves them in the mixed range (the mixed kernel runs them,
+    as when the decode kernel's blocks do not fit)."""
     rng = np.random.default_rng(seed)
     reqs = sorted(reqs, key=lambda r: r.query != 1)
     max_num_seqs, pages_per_seq = (
@@ -264,8 +268,7 @@ def _kernel_case(reqs, *, heads, kv_heads, page_size, rel_extent, num_tokens, se
     num_pages = max_num_seqs * pages_per_seq + 1
     tables = rng.permutation(np.arange(1, num_pages))[: max_num_seqs * pages_per_seq]
     qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
-    num_decode = sum(r.query == 1 for r in reqs)
-    dist[:2] = num_decode
+    dist[:2] = sum(r.query == 1 for r in reqs) if split else 0
     args = (
         _bf16(rng, (num_tokens, heads, _HEAD_DIM), 1.5),
         _bf16(rng, (num_tokens, kv_heads, _HEAD_DIM)),
@@ -282,6 +285,7 @@ def _kernel_case(reqs, *, heads, kv_heads, page_size, rel_extent, num_tokens, se
     return reqs, args
 
 
+@pytest.mark.parametrize("split", [True, False], ids=["decode-kernel", "mixed-only"])
 @pytest.mark.parametrize(
     "heads, kv_heads, page_size, window, rel_extent, num_tokens",
     [
@@ -293,7 +297,7 @@ def _kernel_case(reqs, *, heads, kv_heads, page_size, rel_extent, num_tokens, se
     ids=["model-sliding", "model-global", "small-sliding", "small-global"],
 )
 def test_kernel_matches_reference(
-    heads, kv_heads, page_size, window, rel_extent, num_tokens
+    heads, kv_heads, page_size, window, rel_extent, num_tokens, split
 ) -> None:
     """The Pallas kernel (interpreted) against the XLA reference: outputs, and
     the cache at every position a later step can read (with a window, the
@@ -308,7 +312,7 @@ def test_kernel_matches_reference(
     )  # fmt: skip
     reqs, args = _kernel_case(
         reqs, heads=heads, kv_heads=kv_heads, page_size=page_size,
-        rel_extent=rel_extent, num_tokens=num_tokens, seed=5,
+        rel_extent=rel_extent, num_tokens=num_tokens, seed=5, split=split,
     )  # fmt: skip
     kwargs = dict(sm_scale=_HEAD_DIM**-0.5, sliding_window=window)
     ref_out, ref_cache = attention.rel_sink_paged_attention(*args, **kwargs)
@@ -332,6 +336,35 @@ def test_kernel_matches_reference(
             np.asarray(cache[pages, slots]).view(np.uint16),
             np.asarray(ref_cache[pages, slots]).view(np.uint16),
         )
+
+
+@pytest.mark.parametrize(
+    "page_size, pages_per_seq, window, kv_heads, fits",
+    [
+        (128, 64, None, 1, True),  # the served TP8 shard
+        (128, 64, 1024, 1, True),
+        (128, 36, None, 1, True),  # max_kv not a multiple of the tile
+        (256, 20, None, 1, True),
+        (16, 24, 40, 2, True),
+        (8, 64, None, 1, True),
+        (128, 1024, None, 1, False),  # 128k context: one block does not fit
+        (128, 64, None, 8, False),  # TP1: 8 KV heads
+    ],
+)
+def test_decode_block_sizes(page_size, pages_per_seq, window, kv_heads, fits) -> None:
+    """Decode blocks hold a sequence's keys in whole lane-group tiles, within
+    the decode kernel's VMEM budget; otherwise decodes go to the mixed kernel."""
+    bs = rel_sink_attention.default_block_sizes(
+        page_size, pages_per_seq, window, decode=True, num_kv_heads=kv_heads
+    )
+    assert (bs is not None) == fits
+    if bs is None:
+        return
+    span = pages_per_seq * page_size if window is None else window + page_size - 1
+    assert bs.bkv >= span and bs.bkv % page_size == 0
+    assert bs.bkv_c % 128 == 0 and bs.bkv % bs.bkv_c == 0
+    block_bytes = 2 * bs.bkv * kv_heads * 2 * _HEAD_DIM * 2
+    assert bs.seqs >= 1 and bs.seqs * block_bytes <= 32 << 20
 
 
 def test_segment_table() -> None:

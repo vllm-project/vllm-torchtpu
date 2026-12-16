@@ -72,6 +72,10 @@ class BlockSizes:
     seqs: int = 1
 
 
+# Double-buffered KV blocks of the decode kernel's sequences.
+_DECODE_KV_BUDGET_BYTES = 32 << 20
+
+
 def default_block_sizes(
     page_size: int,
     pages_per_seq: int,
@@ -79,19 +83,22 @@ def default_block_sizes(
     *,
     decode: bool,
     num_kv_heads: int = 1,
-) -> BlockSizes:
+    head_dim: int = 128,
+) -> BlockSizes | None:
+    """None for decode when one sequence's keys do not fit the decode kernel's
+    budget as one block; its decodes then run in the mixed kernel."""
     max_kv = pages_per_seq * page_size
     if decode:
-        # One block per sequence, in whole lane groups (``_decode_kernel``); the
-        # double-buffered blocks of ``seqs`` sequences stay within 32 MiB.
+        # One block per sequence, in whole lane groups (``_decode_kernel``).
+        lanes = math.lcm(page_size, 128)
         if sliding_window is None:
-            bkv, bkv_c = max_kv, 8 * page_size
+            bkv_c = _align(8 * page_size, lanes)
+            bkv = _align(max_kv, bkv_c)
         else:
-            bkv = _align(sliding_window + page_size - 1, math.lcm(page_size, 128))
-            bkv_c = bkv
-        block_bytes = 2 * bkv * num_kv_heads * 2 * 128 * 2
-        seqs = max(1, min(8, (32 << 20) // block_bytes))
-        return BlockSizes(1, bkv, bkv_c, decode=True, seqs=seqs)
+            bkv = bkv_c = _align(sliding_window + page_size - 1, lanes)
+        block_bytes = 2 * bkv * num_kv_heads * 2 * head_dim * 2
+        seqs = min(8, _DECODE_KV_BUDGET_BYTES // block_bytes)
+        return BlockSizes(1, bkv, bkv_c, decode=True, seqs=seqs) if seqs else None
     bq = 128
     if sliding_window is not None:
         # Pages spanned by the keys of one query block.
@@ -911,26 +918,25 @@ def rel_sink_ragged_paged_attention(
     cu_q_lens = query_start_loc.astype(jnp.int32)
     num_decode = request_distribution[0].astype(jnp.int32)
     num_seqs = request_distribution[2].astype(jnp.int32)
-    calls = (
-        (
-            decode_block_sizes
-            or default_block_sizes(
-                page_size,
-                pages_per_seq,
-                sliding_window,
-                decode=True,
-                num_kv_heads=num_kv_heads,
-            ),
-            jnp.stack([jnp.int32(0), num_decode]),
-        ),
-        (
-            mixed_block_sizes
-            or default_block_sizes(
-                page_size, pages_per_seq, sliding_window, decode=False
-            ),
-            jnp.stack([num_decode, num_seqs]),
-        ),
+    decode_bs = decode_block_sizes or default_block_sizes(
+        page_size,
+        pages_per_seq,
+        sliding_window,
+        decode=True,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
     )
+    mixed_bs = mixed_block_sizes or default_block_sizes(
+        page_size, pages_per_seq, sliding_window, decode=False
+    )
+    if decode_bs is None:
+        num_decode = jnp.int32(0)
+        calls = ((mixed_bs, jnp.stack([num_decode, num_seqs])),)
+    else:
+        calls = (
+            (decode_bs, jnp.stack([jnp.int32(0), num_decode])),
+            (mixed_bs, jnp.stack([num_decode, num_seqs])),
+        )
     for bs, seq_range in calls:
         out, kv_cache = _call(
             out,
