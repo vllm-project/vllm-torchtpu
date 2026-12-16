@@ -1360,6 +1360,13 @@ def _fused_moe_decode(
         compiler_params=pltpu.CompilerParams(
             collective_id=0 if n_ranks > 1 else None,
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
+            # Every DMA index is bounded by construction (expert ids come from
+            # the scan over [0, E), ring slots are taken mod nb, peers from
+            # range(n_ranks)) and every semaphore is waited as often as it is
+            # signalled; the run-time checks cost scalar work on the path to
+            # the first routed transfer.
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}{'_fold' if fold else ''}"
         f"{'_1hop' if _one_shot(m, n_ranks, rows) else ''}"
