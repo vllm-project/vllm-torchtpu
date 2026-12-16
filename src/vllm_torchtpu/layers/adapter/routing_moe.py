@@ -102,6 +102,22 @@ def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     ]
 
 
+def _gmm_plan():
+    """routing_gmm's tile plan with a lowered VMEM budget, or None for the default.
+
+    Experiment knob, envs.RMOE_GMM_VMEM_USAGE_FRACTION (unset = tokamax's default
+    of 0.9). On v7x, with 16 local experts of hidden 8192 and fp8 weights, the
+    default plan overflows VMEM at 2,048 and 4,096 tokens (the compiler's register
+    spill slots are not budgeted); 0.8 fits.
+    """
+    from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
+
+    fraction = envs.RMOE_GMM_VMEM_USAGE_FRACTION
+    if fraction is None:
+        return None
+    return tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=fraction)
+
+
 def _moe_config(mesh, activation: str, moe_plan, use_sp: bool):
     """tokamax's static layer config: the partition specs and kernel options."""
     # Imported here, where TPU_USE_ROUTING_MOE has asked for the kernel: this
@@ -115,7 +131,9 @@ def _moe_config(mesh, activation: str, moe_plan, use_sp: bool):
         use_sp=use_sp,
         reduce_output=True,
         activation=activation,
-        plan=tk_plan.ResolvedMoEPlan.create(moe_plan, x_dtype=jnp.bfloat16),
+        plan=tk_plan.ResolvedMoEPlan.create(
+            moe_plan, x_dtype=jnp.bfloat16, gmm_plan=_gmm_plan()
+        ),
         mesh=mesh,
         # The FP8 MoE scales are [E, blocks, 1, N]; without TP their specs
         # depend only on the rank.
@@ -163,6 +181,7 @@ def _moe_fn(mesh, cfg, moe_plan, mesh_expert_order: tuple[int, ...] | None):
             use_sp=cfg.use_sp,
             reduce_output=cfg.reduce_output,
             moe_plan=moe_plan,
+            gmm_plan=_gmm_plan(),
             ep_shard_idx=ep_shard_idx,
         )
 

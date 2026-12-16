@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
+    RMOE_GMM_VMEM_USAGE_FRACTION: float | None = None
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -908,6 +909,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run expert-parallel MoE layers with tokamax's routing_moe kernel
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
+    # Experiment: VMEM budget fraction for routing_gmm's tile plan (unset keeps
+    # tokamax's default, 0.9). The default plan can overflow v7x VMEM for large
+    # experts because compiler register spills are not budgeted.
+    "RMOE_GMM_VMEM_USAGE_FRACTION": lambda: (
+        float(v) if (v := os.getenv("RMOE_GMM_VMEM_USAGE_FRACTION")) else None
+    ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.
