@@ -58,7 +58,11 @@ import vllm_torchtpu
 import vllm_torchtpu.env_override
 from vllm_torchtpu.compilation import shape_variants, tpu_compiler
 from vllm_torchtpu.compilation.shape_variants import unsupported_reason
-from vllm_torchtpu.layers.adapter import small_all_reduce_op
+from vllm_torchtpu.layers.adapter import (
+    sequence_parallel,
+    small_all_reduce_op,
+    token_padding,
+)
 
 if not hasattr(vllm, "__version__"):  # namespace-package quirk in the CPU image
     import importlib.metadata
@@ -207,6 +211,27 @@ class SmallCombineModel(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = small_all_reduce_op.dp_combine_or(_small_collective_input(x), WAVE)
         return y.float()[:, :HIDDEN]
+
+
+# The stand-in row threshold of sequence-parallel MoE: a step of at least this
+# many rows is sliced over TP, a smaller one runs replicated.
+SP_ROWS = 4096
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class RowGatedPaddingModel(nn.Module):
+    """A sequence-parallel MoE layer's padding mask under row gating: a sliced
+    step reads this TP rank's shard of the step's mask, a replicated one the
+    whole mask. The model branches on the token count, as the Qwen3.5 patch
+    does, and the sliced side has two wave ops."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        waves = 2 if x.shape[0] >= SP_ROWS else 1
+        x = token_padding.mask_router_logits_for_padding(x, is_sequence_parallel=True)
+        return torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
 
 
 @dataclasses.dataclass
@@ -1783,3 +1808,84 @@ def test_small_collective_row_fork_hands_buckets_over(tmp_path, model_name, reta
             retain,
         )
     )
+
+
+def _run_step_form(model, config, num_tokens):
+    """``run``, after recording the step's form as the runner does before each
+    step (``sequence_parallel.set_active``)."""
+    sequence_parallel.set_active(num_tokens >= SP_ROWS)
+    return run(model, config, num_tokens)
+
+
+class _BucketRowsBackend(FakeTpuBackend):
+    """FakeTpuBackend, with the rows taken from the inputs no longer than the
+    largest bucket: the padding mask buffer is longer than every bucket."""
+
+    def __call__(self, graph: fx.GraphModule, example_inputs):
+        rows = max(
+            t.shape[0]
+            for t in example_inputs
+            if isinstance(t, torch.Tensor) and t.dim() and t.shape[0] <= BUCKETS[-1]
+        )
+        waves = sum(1 for node in graph.graph.nodes if "wave" in str(node.target))
+        self.compiled.append((rows, waves))
+        return FakeExecutable(rows, waves, _tensor_shapes(example_inputs))
+
+
+def _row_gated_padding_hands_buckets_over(cache_root, retain):
+    config, _ = prepare(cache_root)
+    backend = _BucketRowsBackend()
+    tpu_compiler._tpu_backend = backend
+    if not retain:
+        token_padding._retain_rank = lambda state, mask: mask
+    # TP rank 1 of 2; the mask covers a sliced step of the largest bucket.
+    token_padding.set_padding_state(
+        token_padding.TokenPaddingState.create(
+            MAX_TOKENS, "cpu", sequence_parallel_rank=1, sequence_parallel_size=2
+        )
+    )
+    remembered = []
+    remember = shape_variants.remember
+
+    def recording(cache_dir, key, graph, runnable):
+        remembered.append(shape_variants._inputs(graph))
+        remember(cache_dir, key, graph, runnable)
+
+    shape_variants.remember = recording
+    model = build(RowGatedPaddingModel, config)
+    step = partial(_run_step_form, model, config)
+    with set_current_vllm_config(config):
+        if not retain:
+            # Positive control: the replicated trace lifts no rank, so the
+            # buckets it compiled cannot be handed to the sliced trace.
+            with pytest.raises(
+                shape_variants.ShapeSpecializationError,
+                match="sequence_parallel_rank",
+            ):
+                shape_variants.warmup_pass(model, config, BUCKETS, step)
+            return
+        session = shape_variants.warmup_pass(model, config, BUCKETS, step)
+    assert session.traces == 1
+    # 16 and 2048 rows ran replicated (one wave op), 4096 sliced (two).
+    assert backend.compiled == [(16, 1), (2048, 1), (4096, 2)]
+    # Every compiled graph takes the rank as a named graph input.
+    assert remembered
+    for inputs in remembered:
+        assert any(
+            i.graph_input and "sequence_parallel_rank" in i.name for i in inputs
+        ), [i.name for i in inputs]
+    CALLS.clear()
+    ARG_ORDER.clear()
+    for num_tokens in BUCKETS:
+        assert step(num_tokens).shape[0] == num_tokens
+    assert CALLS == [(16, 1), (2048, 1), (4096, 2)]
+    assert all(in_order for _, _, in_order in ARG_ORDER), ARG_ORDER
+
+
+@pytest.mark.parametrize("retain", [True, False], ids=["retain", "no_retain"])
+def test_row_gated_padding_mask_hands_buckets_over(tmp_path, retain):
+    """Sequence-parallel MoE with a row threshold: the replicated and sliced
+    step forms are two traces. With retain, the replicated side reads the TP
+    rank too, both lift the same buffers, and the warmup hands the replicated
+    buckets to the sliced trace; without it, the hand-over is refused."""
+    in_child(partial(_row_gated_padding_hands_buckets_over, str(tmp_path), retain))

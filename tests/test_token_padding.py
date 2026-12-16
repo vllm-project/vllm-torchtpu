@@ -453,6 +453,55 @@ def test_sequence_parallel_mask_is_one_graph_for_every_rank():
     assert fingerprints[0] == fingerprints[1]
 
 
+@pytest.mark.parametrize("warmup", [True, False], ids=["warmup", "serving"])
+def test_replicated_step_lifts_the_rank_only_in_the_warmup(monkeypatch, warmup):
+    """In the warmup a replicated step's mask reads the TP rank, as a sliced
+    step's does, so the two forms' traces lift the same buffers and the warmup
+    can hand a bucket from one to the other; outside it the replicated graph
+    takes no rank. The mask is the whole step's either way."""
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.layers.adapter import sequence_parallel
+
+    monkeypatch.setattr(shape_variants, "in_warmup", lambda: warmup)
+    # A 6-row step with 4 valid rows, over 2 TP ranks; this is rank 1.
+    state = TokenPaddingState.create(
+        12, device="cpu", sequence_parallel_rank=1, sequence_parallel_size=2
+    )
+    state.update(local_valid_tokens=4, local_padded_tokens=6)
+    lifted = []  # the graph inputs of each form, replicated first
+
+    def backend(gm, example_inputs):
+        lifted.append([n.name for n in gm.graph.nodes if n.op == "placeholder"])
+        return gm.forward
+
+    def masked(logits):
+        return token_padding.mask_router_logits_for_padding(
+            logits, is_sequence_parallel=True
+        )
+
+    rows = {False: 6, True: 3}  # replicated: the whole step; sliced: a shard
+    padded = {False: [False] * 4 + [True] * 2, True: [False, True, True]}
+    token_padding.set_padding_state(state)
+    try:
+        for active in (False, True):
+            monkeypatch.setattr(sequence_parallel, "_ACTIVE", active)
+            torch._dynamo.reset()
+            compiled = torch.compile(masked, backend=backend, fullgraph=True)
+            logits = compiled(torch.ones((rows[active], 2)))
+            assert torch.isnan(logits).all(dim=1).tolist() == padded[active]
+    finally:
+        token_padding.set_padding_state(None)
+        torch._dynamo.reset()
+
+    def rank_inputs(names):
+        return [name for name in names if "sequence_parallel_rank" in name]
+
+    assert len(lifted) == 2, lifted
+    replicated, sliced = (rank_inputs(names) for names in lifted)
+    assert len(sliced) == 1, lifted
+    assert replicated == (sliced if warmup else []), lifted
+
+
 def test_sequence_parallel_mask_rejects_a_short_mask_and_a_missing_rank():
     ids = torch.zeros((4, 2), dtype=torch.int32)
     weights = torch.ones((4, 2))
