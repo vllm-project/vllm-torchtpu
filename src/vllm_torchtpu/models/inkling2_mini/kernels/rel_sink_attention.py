@@ -226,9 +226,15 @@ def _kernel(
     ring_rows = g.block_kv_prefill
     if not g.decode_groups:
         ring_rows = max(ring_rows, g.block_kv_decode)
-    kv_buf[: g.kv_slots, :ring_rows] = jnp.zeros(
-        (g.kv_slots, ring_rows, *kv_buf.shape[2:]), kv_buf.dtype
-    )
+    if interpret:
+        kv_buf[: g.kv_slots, :ring_rows] = jnp.zeros(
+            (g.kv_slots, ring_rows, *kv_buf.shape[2:]), kv_buf.dtype
+        )
+    else:
+        # Through the packed-word view: a token's row of packed K/V is one
+        # sublane there, but a whole tile in the cache dtype's view.
+        rows = ring_rows * g.kv_rows
+        kv_words[: g.kv_slots, :rows] = jnp.zeros((g.kv_slots, rows, D), jnp.uint32)
     # The zeros the padded tokens are written from.
     out_buf[0] = jnp.zeros(out_buf.shape[1:], out_buf.dtype)
     for i in range(counters_ref.shape[0]):
