@@ -28,6 +28,8 @@ from vllm_torchtpu.kernels.experimental.mkb.tools import cases as C
 
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
 NL = int(os.environ.get("WS_NL", "4"))
+SPLIT = int(os.environ.get("WS_SPLIT", "1"))
+HOOK = None  # D2-MK: callable(k, o) -> ws_period.WsHook | None (set by the bench driver)
 FIRST = int(os.environ.get("WS_FIRST", "4"))
 AR = os.environ.get("WS_AR", "form")
 # EP stream weight slots per T (a DMA pipeline depth: same bits). One program holds the attention persist + the Kernel A
@@ -183,12 +185,23 @@ def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep,
                  pre=None):
     from vllm_torchtpu.kernels.experimental.mkb import ws_period
     nxt_ops = dict(nw2=r("nxt_nw2", h), wq=o["nxt_wq_stk"], sq=r("nxt_sq", nq))
-    period = ws_period.Period(nl=4, n=nl // 4, rows0=tuple(M._row0(cfg, j) for j in range(4)))
-    qkv, res, kv, idx, sc = ws_period.ws_period_call(
-        plan, meta, o["qkv"], o["residual"], o["cos_sin"], o["qkt_stk"], kv, idx, sc, o["wo_stk"],
-        r("so", h), s_table, me, ep_ops, nxt_ops, period=period, geom=geom, ep=ep, ar_tab=tab,
-        interpret=cfg.interpret, alias_caches=cfg.interpret, ka_barrier_skip=bskip, ka_pre=pre)
-    out = {"qkv": qkv, "residual": res, "kv_stk": kv, "idx_stk": idx, f"{sn}_stk": sc}
+    # WS_SPLIT=K (D2-MK mb0): the step as K sequential programs of nl / K layers (Period.base offsets), qkv / residual
+    # carried between them; HOOK(k, o) -> ws_period.WsHook | None threads extra work through program k.
+    k_n = SPLIT
+    assert (nl // 4) % k_n == 0, (nl, k_n)
+    per = nl // 4 // k_n
+    qkv, res = o["qkv"], o["residual"]
+    extra = {}
+    for k in range(k_n):
+        period = ws_period.Period(nl=4, n=per, rows0=tuple(M._row0(cfg, j) for j in range(4)), base=4 * per * k)
+        got = ws_period.ws_period_call(
+            plan, meta, qkv, res, o["cos_sin"], o["qkt_stk"], kv, idx, sc, o["wo_stk"],
+            r("so", h), s_table, me, ep_ops, nxt_ops, period=period, geom=geom, ep=ep, ar_tab=tab,
+            interpret=cfg.interpret, alias_caches=cfg.interpret, ka_barrier_skip=bskip, ka_pre=pre,
+            hook=HOOK(k, o) if HOOK is not None else None)
+        qkv, res, kv, idx, sc = got[:5]
+        extra.update({f"hook{k}_{i}": x for i, x in enumerate(got[5:])})
+    out = {"qkv": qkv, "residual": res, "kv_stk": kv, "idx_stk": idx, f"{sn}_stk": sc, **extra}
     if not cfg.interpret:
         out = dict(zip(out, lax.optimization_barrier(tuple(out.values()))))
     return out

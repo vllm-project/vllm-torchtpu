@@ -85,6 +85,24 @@ KA_PRE = ((2, "nw"), (3, "bias"), (5, "s1"), (6, "s2"), (12, "nw2"), (14, "sq"))
 
 
 @dataclasses.dataclass(frozen=True)
+class WsHook:
+    """Extra work threaded through one ws program (see ws_period_call's hook)."""
+    operands: tuple = ()   # ANY inputs (HBM; keep them out of VMEM: scoped VMEM is full at T64)
+    alias: tuple = ()      # indices into operands aliased in -> out (returned after the program's outputs)
+    scratch: tuple = ()    # extra scratch shapes (e.g. pltpu.SemaphoreType.DMA((n,)) send / recv)
+    at_layer: object = lambda lay, j, h: None
+    at_end: object = lambda h: None
+
+
+@dataclasses.dataclass
+class WsHookRefs:
+    ins: list              # refs of WsHook.operands, in order
+    outs: list             # refs of the aliased outputs (same buffers as ins[alias[k]])
+    scratch: list          # refs of WsHook.scratch
+    me: object             # SMEM [1] i32: this rank
+
+
+@dataclasses.dataclass(frozen=True)
 class Period:
     nl: int                # static layer bodies per period (even: the residual carry ping-pongs)
     n: int                 # periods (fori_loop trip count)
@@ -119,7 +137,7 @@ def _onebar_on(spec, t):
 
 def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ep_ops, nxt_ops,
                    *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, ka_barrier_skip=None,
-                   ka_pre=None, aux_rows=()):
+                   ka_pre=None, aux_rows=(), hook=None):
     """period.layers c32 decode layers per rank in one call. plan / meta / cos_sin / s_table / me as
     c32_split_layer; qkv0 [T, Nq] bf16 the first layer's qkv, res0 [T, H] bf16 its residual; qk_tab [L, 11, D] f32,
     kv / idx [L, ...], sc [L / sc_share, ...] the layer-major caches; o_w [L, Hl D, H] e4m3, o_s [L, 1, H] f32;
@@ -129,7 +147,12 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     sq [L, 1, Nq] f32); ep: ep_layer.EpMoe built with nq = Nq (qkvn); ar_tab: its AR layout table (hier / RH).
     aux_rows: stack rows after which the layer's residual stream (the served aux hidden state with qkvn: residual) is
     also written out, in order: then a last output aux [len(aux_rows), T, H] bf16.
-    Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc[, aux])."""
+    hook: an optional WsHook (D2-MK: prefill collectives issued from inside the decode program). Its operands are
+    extra ANY inputs (the ones in hook.alias are aliased in -> out and returned last), its scratch is appended to
+    the call's, hook.at_layer(lay, j, h) runs at every layer entry (lay traced, j static: guard with pl.when) and
+    hook.at_end(h) after the last layer; h = WsHookRefs. Remote DMAs must start after the program entry round (any
+    layer entry is) and complete before at_end returns (a recv semaphore is call-scope scratch).
+    Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc[, aux][, *hook outputs])."""
     g, P = geom, period
     t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
     nrows = lanes * t
@@ -233,6 +256,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     any_ops = [*smem_tabs, *staged, *tab_ops, plan.itable, plan.atable,
                *c32_layer.hbm_caches((kv_st, idx_st, sc_st), alias), qk_tab.astype(F32), o_w, o_s.astype(F32),
                s_table, *ep_list, *nxt_list]
+    n_main = len(any_ops)
+    hk_ops = list(hook.operands) if hook is not None else []
+    hk_alias = tuple(hook.alias) if hook is not None else ()
+    any_ops += hk_ops
     cache_at = 1 + len(smem_tabs) + n_staged + len(tab_ops) + 2
 
     def parent(*refs):
@@ -246,9 +273,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         ep_h = dict(zip(names, take(len(names))))
         nx_h = dict(zip(NXT_NAMES, take(len(NXT_NAMES))))
         src_h = {**ep_h, **nx_h}
+        hk_in = take(len(hk_ops))
         qkv_out, res_out = take(2)
         kv_r0, idx_r0, sc_r0 = take(3) if alias else (kv_in, idx_in, sc_in)
         aux_out = take(1)[0] if aux_rows else None
+        hk_out = take(len(hk_alias))
         # persistent scratch
         tabs_v = take(len(smem_tabs))
         (qkv_v, cs_v, pa_v, fa_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v, res_a, mask_v) = take(n_staged)
@@ -267,6 +296,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         ka_scr = [stage.Given(ka_p[i]) if i in ka_p else s_ for i, s_ in enumerate(parts.scratch)]
         jit_s = take(1)[0] if jit_max else None
         snap_v = take(1)[0] if negctl else None
+        hk = WsHookRefs(hk_in, hk_out, take(len(hook.scratch)) if hook is not None else [], me_s) \
+            if hook is not None else None
 
         def _bitsum(ref):  # per lane and per row slab: small temporaries (scoped VMEM is full at T64)
             tot = jnp.int32(0)
@@ -326,6 +357,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         def layer(lay, j):
             sc = msa_dcp_fused._Scopes(c32_layer._SCOPES and not interpret)
             sc.enter("mk_s00_layer_entry")
+            if hk is not None:  # after the previous layer's AR2 (or the entry round): outside every AR window
+                hook.at_layer(lay, j, hk)
             r0 = P.rows0[j]
             wp, fp = wps[r0], fps[r0]
             kr = P.row("kv", lay)
@@ -513,6 +546,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 layer(P.base + p * P.nl + j, j)
             return carry
         lax.fori_loop(0, P.n, period_body, 0)
+        if hk is not None:
+            hook.at_end(hk)
         out = [pltpu.make_async_copy(qkv_v, qkv_out, psem.at[0]), pltpu.make_async_copy(res_a, res_out, psem.at[1])]
         for c in out:
             c.start()
@@ -557,6 +592,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
                + [pltpu.SemaphoreType.DMA((len(KA_PRE),))]) if ka_pre else []
     scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + fused_pers + ka_pers + dbg_scr
+    scratch += list(hook.scratch) if hook is not None else []
     persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers) + _bytes(fused_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4 + ((nrows * plan.width * 4 + cp["vmem_bytes"]) if SCORES_SCOPED else 0)
@@ -580,13 +616,17 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv_st, idx_st, sc_st)]
     if aux_rows:
         t_out.append(jax.ShapeDtypeStruct((len(aux_rows), t, g.h), BF16))
+    n_tout = len(t_out)
+    t_out += [jax.ShapeDtypeStruct(hk_ops[i].shape, hk_ops[i].dtype) for i in hk_alias]
+    aliases = {cache_at + i: 2 + i for i in range(3)} if alias else {}
+    aliases.update({1 + n_main + i: n_tout + k for k, i in enumerate(hk_alias)})
     call = pl.pallas_call(
         parent,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1, grid=(1,), in_specs=[anyspec] * len(any_ops),
             out_specs=[anyspec] * len(t_out), scratch_shapes=scratch),
         out_shape=t_out,
-        input_output_aliases={cache_at + i: 2 + i for i in range(3)} if alias else {},
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(collective_id=None if interpret else parts.collective_id,
                                              vmem_limit_bytes=min(vmem, VMEM_CAP),
                                              disable_bounds_checks=True),
@@ -597,5 +637,5 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     )
     res = call(me_op, *any_ops)
     caches = list(res[2:5]) if alias else [kv_st, idx_st, sc_st]
-    return (res[0], res[1], *caches, *((res[-1],) if aux_rows else ()))
+    return (res[0], res[1], *caches, *((res[n_tout - 1],) if aux_rows else ()), *res[n_tout:])
 

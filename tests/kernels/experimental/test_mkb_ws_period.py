@@ -81,3 +81,54 @@ def test_ws_period_case_shapes():
     assert shp["kv_stk"][0] == 8 and shp["wo_stk"][0] == 8 and shp["ep_w13_stk"][:2] == (8, 18)
     assert shp["nxt_wq_stk"] == (8, 6144, 1536)
     assert ws_mb._cfg(cfg).first_layer % 4 == 0
+
+
+@pytest.mark.xfail(reason="the Pallas TPU interpreter of this jax fails the ws program (BitcastTransform has no "
+                   "indices; test_ws_period_matches_layer_chain fails the same way since before 7127eeb76d): "
+                   "validate WS_SPLIT / the hook on TPU (mb: WS_SPLIT=2 vs 1 bitwise)", strict=False)
+def test_ws_period_split_and_hook(served_interp, monkeypatch):
+    # D2-MK mb0: the step as 2 programs (Period.base offsets, qkv / residual carried) equals one program bitwise; a
+    # hook's aliased operand / scratch semaphore / layer-entry DMA (started at the first layer, waited at the end)
+    # round-trips its data and leaves the program's outputs unchanged.
+    from vllm_torchtpu.kernels.experimental.mkb import ws_period
+
+    monkeypatch.setattr(ws_mb.B, "F_EP", 512)
+    cfg = C.served(layers=1, interpret=True, ctx=CTX, h=1024, is_=128)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pool = harness.Pool(mesh, seed=0)
+    one = _run(ws_mb.ws_period(32, cfg, nl=8), mesh, pool)
+
+    def hook(k, o):
+        src = o["residual"] + 1
+        base = 4 * k
+
+        def at_layer(lay, j, h):
+            if j == 0:
+                @pl.when(lay == base)
+                def _():
+                    pltpu.make_async_copy(h.ins[0], h.outs[0], h.scratch[0].at[0]).start()
+
+        def at_end(h):
+            pltpu.make_async_copy(h.ins[0], h.outs[0], h.scratch[0].at[0]).wait()
+
+        return ws_period.WsHook(operands=(src, jax.numpy.zeros_like(src)), alias=(1,),
+                                scratch=(pltpu.SemaphoreType.DMA((1,)),), at_layer=at_layer, at_end=at_end)
+
+    monkeypatch.setattr(ws_mb, "SPLIT", 2)
+    monkeypatch.setattr(ws_mb, "HOOK", hook)
+    case = ws_mb.ws_period(32, cfg, nl=8)
+    fn = case.fn
+    outs = list(case.outputs)
+
+    def fn2(o, **kw):
+        r = fn(o, **kw)
+        assert set(r) >= {"hook0_0", "hook1_0"}, sorted(r)
+        d0 = r["hook0_0"] - (o["residual"] + 1)
+        return {**{k: r[k] for k in outs}, "hook_ok": jax.numpy.max(jax.numpy.abs(d0.astype(jax.numpy.float32))).reshape(1)}
+
+    case = C.Case(case.name, case.t, case.cfg, case.operands, fn2, (*outs, "hook_ok"), case.carry,
+                  compare=case.compare, family=case.family, meta=case.meta)
+    two = _run(case, mesh, pool)
+    for k in ("qkv", "residual", "kv_stk", "idx_stk"):
+        assert np.array_equal(_bits(one[k]), _bits(two[k])), k
+    assert float(np.max(np.asarray(two["hook_ok"]))) == 0.0
