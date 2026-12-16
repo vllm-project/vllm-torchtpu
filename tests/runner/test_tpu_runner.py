@@ -2677,12 +2677,19 @@ class TestInitializeAttentionKernelsThreshold:
         else:
             runner.drafter = SimpleNamespace(_draft_attn_layer_names=set(draft_names))
         runner.speculative_config = SimpleNamespace(draft_tensor_parallel_size=draft_tp)
+        # verify_prefill_stage.stage_len reads these; head_dim 128 keeps MIXED.
+        runner._static_verify_q_len = None
+        runner._static_verify_from_stage = False
+        runner._verify_prefill_stage_refused = False
+        runner.pcp_manager = None
+        runner._megakernel = None
         runner._initialize_attention_kernels = (
             TPUModelRunner._initialize_attention_kernels.__get__(runner)
         )
         layers = {}
         for name, width in widths.items():
             impl = MagicMock(spec=PallasAttentionBackendImpl)
+            impl.head_size = 128
             impl.decode_query_size = width
             # The pool layout the impl resolved at construction.
             impl._bm_kernel = block_major
@@ -2835,6 +2842,221 @@ class TestInitializeAttentionKernelsThreshold:
         runner, layers = self._make_runner({})
         self._run(runner, layers)
         assert runner.reorder_batch_threshold == 1
+
+
+class TestVerifyWindowsPrefillStage:
+    """`_initialize_attention_kernels` gives a head_dim 64 target's attention
+    kernels a PREFILL stage of 1 + K queries and routes full verify windows to
+    it (`verify_prefill_stage`) only when every kernel reading the target's
+    request distribution has that stage; otherwise it rebuilds the target
+    kernels without one.
+
+    The `fixed_length_stage` stub reports the stage the impl was built with;
+    the real method is tested in tests/layers/adapter/test_rpa_prefill_stage.py.
+    """
+
+    K = 7
+
+    def _make_runner(
+        self,
+        layer_specs,
+        *,
+        static_verify_q_len=None,
+        pp=1,
+        pcp_manager=None,
+        head_size=64,
+    ):
+        """`layer_specs`: name -> (is_draft, decode_query_size, built stage
+        length, or "non-pallas")."""
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+
+        runner = MagicMock(spec=TPUModelRunner)
+        runner._attention_kernels_initialized = False
+        runner.model = None
+        runner.mesh = MagicMock()
+        runner.vllm_config = MagicMock()
+        runner.parallel_config = SimpleNamespace(
+            tensor_parallel_size=2, pipeline_parallel_size=pp
+        )
+        runner.reorder_batch_threshold = 1
+        draft_names = {name for name, spec in layer_specs.items() if spec[0]}
+        runner.drafter = SimpleNamespace(_draft_attn_layer_names=draft_names)
+        runner.speculative_config = SimpleNamespace(
+            draft_tensor_parallel_size=2, num_speculative_tokens=self.K
+        )
+        runner._static_verify_q_len = static_verify_q_len
+        runner._static_verify_from_stage = False
+        runner._verify_prefill_stage_refused = False
+        runner.pcp_manager = pcp_manager
+        runner._megakernel = None
+        runner._initialize_attention_kernels = (
+            TPUModelRunner._initialize_attention_kernels.__get__(runner)
+        )
+        layers = {}
+        for name, (_, width, stage_len) in layer_specs.items():
+            if stage_len == "non-pallas":
+                layers[name] = SimpleNamespace(impl=MagicMock())
+                continue
+            impl = MagicMock(spec=PallasAttentionBackendImpl)
+            impl.head_size = head_size
+            impl.decode_query_size = width
+            impl._bm_kernel = False
+            impl._pool_is_seq_along_lane = False
+            impl.chunk_prefill_size = stage_len
+
+            def stage(q_len, impl=impl):
+                return "prefill" if impl.chunk_prefill_size == q_len else None
+
+            impl.fixed_length_stage.side_effect = stage
+            layers[name] = SimpleNamespace(impl=impl)
+        return runner, layers
+
+    def _run(self, runner, layers, force=False, chip=None):
+        from jax.experimental.pallas import tpu as pltpu
+
+        with (
+            patch(
+                "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+                return_value=layers,
+            ),
+            patch("vllm_torchtpu.runner.tpu_runner.set_vllm_model_wrapper_context"),
+            patch(
+                "vllm_torchtpu.runner.verify_prefill_stage.get_chip_version",
+                return_value=chip or pltpu.ChipVersion.TPU_7X,
+            ),
+        ):
+            runner._initialize_attention_kernels(force=force)
+
+    def _dflash_on_hd64(self, draft_stage=K + 1, **kwargs):
+        # gpt-oss + DFlash: 1-wide target and draft tiles, and a draft built
+        # with a PREFILL stage of one draft block.
+        return self._make_runner(
+            {
+                "t0": (False, 1, None),
+                "t1": (False, 1, None),
+                "d0": (True, 1, draft_stage),
+            },
+            **kwargs,
+        )
+
+    def test_dflash_on_hd64_routes_verify_windows_to_prefill(self):
+        runner, layers = self._dflash_on_hd64()
+        self._run(runner, layers)
+        assert runner._static_verify_q_len == self.K + 1
+        assert runner._static_verify_from_stage
+        for name in ("t0", "t1"):
+            assert layers[name].impl.chunk_prefill_size == self.K + 1
+            layers[name].impl.initialize_kernel.assert_called_once()
+
+    def test_forced_rebuild_keeps_the_stage(self):
+        runner, layers = self._dflash_on_hd64()
+        self._run(runner, layers)
+        runner._attention_kernels_initialized = True
+        self._run(runner, layers, force=True)
+        assert runner._static_verify_q_len == self.K + 1
+        assert layers["t0"].impl.chunk_prefill_size == self.K + 1
+        assert layers["t0"].impl.initialize_kernel.call_count == 2
+
+    def test_forced_rebuild_checks_the_draft_again(self):
+        """A forced rebuild re-checks every kernel: here the draft comes back
+        without the stage, so the target drops it too."""
+        runner, layers = self._dflash_on_hd64()
+        self._run(runner, layers)
+        assert runner._static_verify_q_len == self.K + 1
+        layers["d0"].impl.chunk_prefill_size = self.K
+        runner._attention_kernels_initialized = True
+        self._run(runner, layers, force=True)
+        assert runner._static_verify_q_len is None
+        assert layers["t0"].impl.chunk_prefill_size is None
+
+    def test_megakernel_created_after_the_first_build_drops_the_stage(self):
+        """`load_model` builds the kernels before it creates the megakernel,
+        whose steps build their own request distributions."""
+        runner, layers = self._dflash_on_hd64()
+        self._run(runner, layers)
+        assert runner._static_verify_q_len == self.K + 1
+        runner._megakernel = object()
+        runner._attention_kernels_initialized = True
+        self._run(runner, layers, force=True)
+        assert runner._static_verify_q_len is None
+        assert not runner._static_verify_from_stage
+        assert layers["t0"].impl.chunk_prefill_size is None
+
+    def test_draft_without_the_stage_keeps_mixed(self):
+        """Dense-layout DSpark's draft block is K, not K + 1: its kernel would
+        skip verify windows routed to PREFILL, so the target is rebuilt
+        without the stage, once."""
+        runner, layers = self._dflash_on_hd64(draft_stage=self.K)
+        self._run(runner, layers)
+        assert runner._static_verify_q_len is None
+        for name in ("t0", "t1"):
+            assert layers[name].impl.chunk_prefill_size is None
+            assert layers[name].impl.initialize_kernel.call_count == 2
+        runner._attention_kernels_initialized = True
+        self._run(runner, layers, force=True)
+        assert runner._static_verify_q_len is None
+        assert layers["t0"].impl.chunk_prefill_size is None
+        assert layers["t0"].impl.initialize_kernel.call_count == 3
+
+    def test_wide_decode_tile_keeps_verify_in_decode(self):
+        """With a K + 1 wide DECODE tile the windows already run in DECODE."""
+        runner, layers = self._make_runner(
+            {"t0": (False, self.K + 1, None), "d0": (True, self.K + 1, self.K + 1)}
+        )
+        self._run(runner, layers)
+        assert runner.reorder_batch_threshold == self.K + 1
+        assert runner._static_verify_q_len is None
+        assert layers["t0"].impl.chunk_prefill_size is None
+
+    def test_head_dim_128_keeps_mixed(self):
+        """RPA v3 launches a separate PREFILL kernel per layer; unmeasured."""
+        runner, layers = self._dflash_on_hd64(head_size=128)
+        self._run(runner, layers)
+        assert runner._static_verify_q_len is None
+        assert layers["t0"].impl.chunk_prefill_size is None
+        layers["t0"].impl.initialize_kernel.assert_called_once()
+
+    def test_other_chips_keep_mixed(self):
+        """Measured on TPU v7x only."""
+        from jax.experimental.pallas import tpu as pltpu
+
+        runner, layers = self._dflash_on_hd64()
+        self._run(runner, layers, chip=pltpu.ChipVersion.TPU_V6E)
+        assert runner._static_verify_q_len is None
+        assert layers["t0"].impl.chunk_prefill_size is None
+
+    def test_non_pallas_attention_layer_keeps_mixed(self):
+        runner, layers = self._make_runner(
+            {"t0": (False, 1, None), "gdn": (False, 1, "non-pallas")}
+        )
+        self._run(runner, layers)
+        assert runner._static_verify_q_len is None
+        assert layers["t0"].impl.chunk_prefill_size is None
+        layers["t0"].impl.initialize_kernel.assert_called_once()
+
+    def test_length_from_model_ops_is_left_alone(self):
+        """DeepSeek-V4 sets the length from its own ops."""
+        runner, layers = self._dflash_on_hd64(static_verify_q_len=self.K + 1)
+        self._run(runner, layers)
+        assert runner._static_verify_q_len == self.K + 1
+        assert not runner._static_verify_from_stage
+        assert layers["t0"].impl.chunk_prefill_size is None
+
+    @pytest.mark.parametrize(
+        "attrs", [dict(pp=2), dict(pcp_manager=MagicMock())], ids=["pp", "pcp"]
+    )
+    def test_pp_and_pcp_keep_mixed(self, attrs):
+        runner, layers = self._dflash_on_hd64(**attrs)
+        self._run(runner, layers)
+        assert runner._static_verify_q_len is None
+        assert layers["t0"].impl.chunk_prefill_size is None
+
+    def test_env_off_keeps_mixed(self):
+        runner, layers = self._dflash_on_hd64()
+        with patch.object(tpu_runner.envs, "TPU_SPEC_STATIC_VERIFY", False):
+            self._run(runner, layers)
+        assert runner._static_verify_q_len is None
+        assert layers["t0"].impl.chunk_prefill_size is None
 
 
 class TestMambaSlotReadOffsets:
