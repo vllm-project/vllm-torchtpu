@@ -331,6 +331,7 @@ def _run_c(
     xmerge: bool = False,
     xreq: int = 0,
     thr_fast: str = "",
+    union_split: int = 0,
     key_mp: int = 0,
     fast_thr: bool = False,
     R: int = 2,
@@ -407,6 +408,7 @@ def _run_c(
         **(dict(xmerge=True) if xmerge else {}),
         **(dict(xreq_prefetch=xreq) if xreq else {}),
         **(dict(thr_fast=thr_fast) if thr_fast else {}),
+        **(dict(union_split=union_split) if union_split else {}),
     )
     spec = wholestep_spec(
         g_,
@@ -1616,3 +1618,73 @@ def test_xreq_stream_bit_is_refused():
     """Bit 0 (the union tile stream across requests) is not ported."""
     with pytest.raises(AssertionError):
         _run_c(long=True, union=True, shard=True, loop=True, xreq=1)
+
+
+def _assert_split_close(base: tuple, run: tuple) -> None:
+    """The union-split kernel against the unsplit one: residual to f32 combine
+    rounding (the main-KV DCP test's bound), same selection."""
+    dd = np.abs(run[0] - base[0])
+    assert np.isfinite(run[0]).all()
+    assert dd.max() < 1e-2 * float(np.abs(base[1]).mean()), dd.max()
+    np.testing.assert_array_equal(run[7], base[7])
+
+
+@pytest.mark.parametrize(
+    "ways,kw",
+    [
+        (2, dict()),
+        # The served main-call form: request loop, request-loop loads, physical ids,
+        # merged exchange, idle request slots skipped; ragged unions (empty, one tile,
+        # full).
+        (
+            2,
+            dict(
+                loop=True,
+                B=32,
+                ctx=[3001, 100, 3, 2000, 0, 0, 0, 0],
+                async_dma=True,
+                xreq=2,
+                phys=True,
+                xmerge=True,
+                skip_idle=True,
+            ),
+        ),
+        (
+            4,
+            dict(
+                loop=True,
+                B=32,
+                ctx=[3001, 100, 3, 2000, 0, 0, 0, 0],
+                async_dma=True,
+                xreq=2,
+                phys=True,
+                xmerge=True,
+                skip_idle=True,
+            ),
+        ),
+    ],
+)
+def test_union_split_attention_matches_unsplit(ways, kw):
+    """VLLM_TPU_MK_QSA_UNION_SPLIT (R = `ways` ranks sharing one KV head, unsplit
+    pool): each rank attends every rank's heads over its run of every request's union
+    tiles and the group combines by LSE. Matches the unsplit union kernel to f32
+    combine rounding; grouping ranks that do not share a KV head (each attends the
+    others' heads with its own K / V) is caught. Ported from
+    dongruizi/qwen3.8-flash-next-r10-setup tests/megakernel/test_wholestep.py."""
+    # One KV head shared by all `ways` ranks, as served (R = 4 needs heads % 4 == 0)
+    geom = dataclasses.replace(G, NH=8 if ways == 4 else G.NH, NKV=1)
+    base_kw = dict(
+        long=True,
+        rank_ids=True,
+        union=True,
+        shard=True,
+        shared_kv=True,
+        R=ways,
+        geom=geom,
+        **kw,
+    )
+    base = _run_c(**base_kw)
+    _assert_split_close(base, _run_c(**base_kw, union_split=ways))
+    base_kw["shared_kv"] = False
+    with pytest.raises(AssertionError):
+        _assert_split_close(_run_c(**base_kw), _run_c(**base_kw, union_split=ways))

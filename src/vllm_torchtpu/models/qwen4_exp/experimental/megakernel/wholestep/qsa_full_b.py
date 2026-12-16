@@ -102,6 +102,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         xmerge: bool = False,
         xreq_prefetch: int = 0,
         thr_fast: str = "",
+        union_split: int = 0,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -248,6 +249,17 @@ class QSAFullIndexedBlock(QSAFullBlock):
             "main-KV DCP is implemented on the union path"
         )
         self.compressed_dcp = compressed_dcp
+        # `union_split` = S in (2, 4) (VLLM_TPU_MK_QSA_UNION_SPLIT, stage C; needs
+        # `union_attn`, no main-KV DCP): the S ranks of an aligned group (`me ^ j`,
+        # j < S; they share one KV head and each holds all of it) split every
+        # request's union tiles into S runs (`union_attn.split_tiles`); each attends
+        # every group rank's heads over its run and the group combines the partials by
+        # LSE, as main-KV DCP does over its token halves. 0 = off.
+        self.union_split = int(union_split) if int(union_split) > 1 else 0
+        assert self.union_split in (0, 2, 4), union_split
+        assert not self.union_split or (union_attn and self.dcp == 1), (
+            "union split: union attention over an unsplit main KV"
+        )
         # `xmerge` (VLLM_TPU_MK_QSA_XMERGE; `shard_index` + `union_attn`, not
         # `compressed_dcp`, stage C): the selection rows and the union of each request
         # go out in one all-gather per QSA layer (`_exchange_merged`) instead of two.

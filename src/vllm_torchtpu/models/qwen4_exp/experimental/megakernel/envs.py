@@ -537,6 +537,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (after the KV pool). Not bit-identical: a moved expert's output joins another
     # rank's BF16-rounded partial (tolerance-level change). 0: no copies; < E / R.
     "VLLM_TPU_MK_EXPERT_COPIES": env_nonnegative_int("VLLM_TPU_MK_EXPERT_COPIES", 0),
+    # Whole-step QSA union attention (main call) without main-KV DCP: 2 or 4 ranks
+    # sharing a KV head split each request's union tiles and combine their partials
+    # by LSE (`union_split`; the main-KV DCP combine's math). 0 = off. Not bit-exact:
+    # f32 rounding of the combine.
+    "VLLM_TPU_MK_QSA_UNION_SPLIT": env_nonnegative_int(
+        "VLLM_TPU_MK_QSA_UNION_SPLIT", 0
+    ),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -619,6 +626,7 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
         "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
         "VLLM_TPU_MK_QSA_THR_FAST",
         "VLLM_TPU_MK_EXPERT_COPIES",
+        "VLLM_TPU_MK_QSA_UNION_SPLIT",
         "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )

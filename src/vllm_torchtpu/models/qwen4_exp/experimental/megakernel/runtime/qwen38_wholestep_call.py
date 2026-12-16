@@ -429,6 +429,13 @@ def main_call_options() -> dict[str, Any]:
     thr_fast = str(envs.VLLM_TPU_MK_QSA_THR_FAST or "")
     if thr_fast not in ("", "0"):
         out["thr_fast"] = thr_fast
+    # VLLM_TPU_MK_QSA_UNION_SPLIT: union tiles split over the ranks sharing a KV head
+    # (union attention over an unsplit main KV only; a no-op under main-KV DCP).
+    split = int(envs.VLLM_TPU_MK_QSA_UNION_SPLIT)
+    if split > 1 and UNION_ATTN and main_kv_dcp() == 1:
+        if split not in (2, 4):
+            raise ValueError(f"VLLM_TPU_MK_QSA_UNION_SPLIT={split}: 0, 2 or 4")
+        out["union_split"] = split
     return out
 
 
@@ -463,7 +470,8 @@ def _with_main_call_options(indexed: dict[str, Any]) -> dict[str, Any]:
     if other:
         raise ValueError(
             f"whole-step QSA options {sorted(main)} (VLLM_TPU_MK_WHOLE_SKIP_IDLE / "
-            "QSEL_ASYNC / QSA_XMERGE / QSA_XREQ_PREFETCH / QSA_THR_FAST) are "
+            "QSEL_ASYNC / QSA_XMERGE / QSA_XREQ_PREFETCH / QSA_THR_FAST / "
+            "QSA_UNION_SPLIT) are "
             "implemented on the stock "
             f"stage-C block only, but the indexed options {other} select another block "
             "class; unset one of them"

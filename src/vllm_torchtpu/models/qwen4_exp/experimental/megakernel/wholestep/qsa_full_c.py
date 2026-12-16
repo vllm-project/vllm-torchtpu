@@ -240,6 +240,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             + (self._shard_scratch(ex) if self.shard_index else [])
             + (self._union_scratch(ex) if self.union_attn else [])
             + (self._dcp_scratch(g, ex) if self.dcp > 1 else [])
+            + (self._split_scratch(g, ex) if self.union_split else [])
         )
 
     def _dcp_scratch(self, g: Any, ex: ExecSpec) -> list[ScratchReq]:
@@ -264,6 +265,111 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             for i in range(3)
             for k in "sr"
         ]
+
+    def _split_scratch(self, g: Any, ex: ExecSpec) -> list[ScratchReq]:
+        """`union_split` over a group of `S` ranks (`me ^ j`, j < S): peer `me ^ j`'s q
+        (`qs_q[j - 1]`), this rank's partial over its own heads (`qs_o` / `qs_l`), the
+        partial over peer `me ^ j`'s heads sent to it (`qs_os[j - 1]` / `qs_ls[j - 1]`)
+        and the one peer `me ^ j` computed for this rank's heads (`qs_or[j - 1]` /
+        `qs_lr[j - 1]`). Partials are head-major `[nh, MB, HD]` and a row's lse of head
+        `h` sits in lane `h` of `[MB, 128]`: dense tiles to exchange, and the combine
+        works on whole `[MB, HD]` heads (`qf_gh`: the gates, head-major). Separate
+        from the main-KV DCP scratch (`_dcp_scratch`), which is unchanged."""
+        S = self.union_split
+        # The group must share one KV head: rank r holds head r // (R / NKV).
+        assert (ex.R // g.NKV) % S == 0, (ex.R, g.NKV, S)
+        nh, P = self.nh(g, ex), S - 1
+        assert nh <= 128, nh
+        o, lse = pltpu.VMEM((nh, ex.MB, g.HD), F32), pltpu.VMEM((ex.MB, 128), F32)
+        po = pltpu.VMEM((P, nh, ex.MB, g.HD), F32)
+        plse = pltpu.VMEM((P, ex.MB, 128), F32)
+        return [
+            ScratchReq("qs_q", pltpu.VMEM((P, ex.MB, nh, g.HD), F32)),
+            ScratchReq("qf_gh", o),
+            ScratchReq("qs_o", o),
+            ScratchReq("qs_l", lse),
+            ScratchReq("qs_os", po),
+            ScratchReq("qs_ls", plse),
+            ScratchReq("qs_or", po),
+            ScratchReq("qs_lr", plse),
+        ] + [
+            ScratchReq(f"qs_{k}sem{i}", pltpu.SemaphoreType.DMA((P,)))
+            for i in range(3)
+            for k in "sr"
+        ]
+
+    def _split_group(self, ctx: Any, src: Any, dst: Any, i: int) -> list:
+        """Copies `src(j)` -> `dst[j - 1]` of group peer `me ^ j` (j = 1 .. S - 1):
+        every rank's slot `j - 1` receives from its peer `me ^ j` (XOR is symmetric)."""
+        scr, me = ctx.scr, ctx.me
+        return [
+            pltpu.make_async_remote_copy(
+                src_ref=src(j),
+                dst_ref=dst.at[j - 1],
+                send_sem=scr[f"qs_ssem{i}"].at[j - 1],
+                recv_sem=scr[f"qs_rsem{i}"].at[j - 1],
+                device_id=(me ^ j,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            for j in range(1, self.union_split)
+        ]
+
+    def _split_attend(self, ctx: Any, l: Any, zeros: tuple, qx: list) -> None:  # noqa: E741
+        """`union_split`: the group's q (`qx`, started after the projection) landed,
+        then the union attention over this rank's tiles for every group rank's heads
+        (partials into `qs_o` / `qs_l` and, for the peers, `qs_os` / `qs_ls`), then one
+        partial exchange."""
+        scr, sc = ctx.scr, ctx.stream.sc
+        with sc("qsa_split_qx", 2):
+            for d in qx:
+                d.wait_recv()
+            for d in qx:
+                d.wait_send()
+        self._attend_unions(ctx, l, zeros)
+        with sc("qsa_split_px", 2):
+            ctx.comm.exchange(
+                self._split_group(
+                    ctx, lambda j: scr["qs_os"].at[j - 1], scr["qs_or"], 1
+                )
+                + self._split_group(
+                    ctx, lambda j: scr["qs_ls"].at[j - 1], scr["qs_lr"], 2
+                )
+            )
+
+    def _split_combine(self, ctx: Any) -> list[jax.Array]:
+        """This rank's heads: the group's partials merged by LSE (own first, then peer
+        `me ^ j` for j = 1 .. S - 1), then gated (`dcp_combine`'s math and rounding,
+        extended left to right past two partials; rows with no token stay 0). `nh`
+        `[MB, HD]` F32, every row of a head at once. Under `skip_idle` idle requests'
+        partials are never written: their rows stay 0."""
+        ex, scr, g = ctx.ex, ctx.scr, ctx.g
+        nh, P = self.nh(g, ex), self.union_split - 1
+        n_rows = self._n_live(ctx) * ex.T if self.skip_idle else ex.MB
+        live = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0) < n_rows
+        lses = [scr["qs_l"][...]] + [scr["qs_lr"][j] for j in range(P)]
+        outs = []
+        for h in range(nh):
+            ls = [x[:, h : h + 1] for x in lses]
+            os_ = [scr["qs_o"][h]] + [scr["qs_or"][j, h] for j in range(P)]
+            top = functools.reduce(jnp.maximum, ls)
+            fin = top > -jnp.inf
+            safe = jnp.where(fin, top, 0.0)
+            ws = [jnp.where(fin, jnp.exp(x - safe), 0.0) for x in ls]
+            tot = functools.reduce(jnp.add, ws)
+            num = functools.reduce(jnp.add, [w * x for w, x in zip(ws, os_)])
+            o = num / jnp.where(tot > 0, tot, 1.0)
+            gated = (
+                (
+                    o.astype(BF16).astype(F32)
+                    * jax.nn.sigmoid(scr["qf_gh"][h].astype(F32))
+                    .astype(BF16)
+                    .astype(F32)
+                )
+                .astype(BF16)
+                .astype(F32)
+            )
+            outs.append(jnp.where(live & fin, gated, 0.0))
+        return outs
 
     def _dcp_owned(self, ctx: Any, pos: Any) -> Any:
         """Whether this rank owns token positions `pos` (main-KV DCP: `(pos // B)
@@ -1319,6 +1425,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         part = (grp == n_r) & (tail > 0)
         full = (grp == ga) & (ga < n_r) & (scr["qc_sga"][r] > 0)
         ok = (r < ex.B) & (pos <= p_r) & (part | full)
+        if self.union_split:  # the last group rank (the fewest tiles) attends it
+            return ok & (jax.lax.rem(ctx.me, self.union_split) == self.union_split - 1)
         return ok & self._dcp_owned(ctx, pos) if self.dcp > 1 else ok
 
     def _attend_unions(
@@ -1369,7 +1477,17 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                         )
                         return carry
 
-                    jax.lax.fori_loop(0, (n_u + 127) // 128, chunk, 0)
+                    if self.union_split:  # only the chunks of this rank's tiles
+                        S = self.union_split
+                        t0, nt = ua.split_tiles(n_u, jax.lax.rem(ctx.me, S), S)
+                        c_lo = t0 * ua.GROUPS_PER_TILE // 128
+                        c_hi = jnp.minimum(
+                            ((t0 + nt) * ua.GROUPS_PER_TILE + 127) // 128,
+                            (n_u + 127) // 128,
+                        )
+                        jax.lax.fori_loop(c_lo, c_hi, chunk, 0)
+                    else:
+                        jax.lax.fori_loop(0, (n_u + 127) // 128, chunk, 0)
                     src = scr["qu_pv"]
                 cs = [
                     pltpu.make_async_copy(
@@ -1399,12 +1517,26 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     else self._group_q(ctx, r)
                     for r in rs
                 ]
+            elif self.union_split:  # every group rank's heads, this rank's first
+                qs = [
+                    jnp.concatenate(
+                        [scr["qf_q"][r]]
+                        + [scr["qs_q"][j, r] for j in range(self.union_split - 1)],
+                        axis=0,
+                    )
+                    for r in rs
+                ]
             else:
                 qs = [scr["qf_q"][r] for r in rs]
+            split_kw = (
+                {"split": (jax.lax.rem(ctx.me, self.union_split), self.union_split)}
+                if self.union_split
+                else {}
+            )
             with sc("qsa_u_attend", 2):
                 res = ua.attend_request(
                     T=T,
-                    nh=nh * self.dcp,
+                    nh=nh * (self.union_split or self.dcp),
                     pool=ctx.extra[POOL],
                     ring=scr["qf_ring"],
                     sems=scr["qf_ring_sem"],
@@ -1425,7 +1557,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     phys=self.union_phys,
                     dcp=self.dcp,
                     sc=ctx.stream.sc,
+                    **split_kw,
                 )
+            if self.union_split:
+                self._split_stage(rs, res, nh, scr)
+                return outs
             if self.dcp > 1:
                 for r, (att, lse) in zip(rs, res) if self.dcp == 2 else ():
                     lse = jnp.broadcast_to(lse, (2 * nh, 128))
@@ -1463,6 +1599,28 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         if self.skip_idle:  # idle request slots keep their zero rows
             n_act = jnp.minimum(self._n_live(ctx), n_act)
         return list(jax.lax.fori_loop(0, n_act, req, zeros))
+
+    def _split_stage(self, rs: list, res: list, nh: int, scr: Any) -> None:
+        """`union_split`: one request's partials, group rank `j`'s heads being rows
+        `[j * nh, (j + 1) * nh)` of `att` / `lse`: this rank's into `qs_o` / `qs_l`,
+        peer `me ^ j`'s into `qs_os[j - 1]` / `qs_ls[j - 1]` (head h: lse lane h)."""
+        S = self.union_split
+        lane = jax.lax.broadcasted_iota(I32, (1, 128), 1)
+        for r, (att, lse) in zip(rs, res):
+            lse = jnp.broadcast_to(lse, (S * nh, 128))
+            rr = pl.ds(r, 1)
+            for j in range(S):
+                lrow = jnp.zeros((1, 128), F32)
+                for h in range(nh):
+                    lrow = jnp.where(lane == h, lse[j * nh + h : j * nh + h + 1], lrow)
+                if j == 0:
+                    for h in range(nh):
+                        scr["qs_o"][h, rr] = att[h : h + 1]
+                    scr["qs_l"][rr] = lrow
+                    continue
+                for h in range(nh):
+                    scr["qs_os"][j - 1, h, rr] = att[j * nh + h : j * nh + h + 1]
+                scr["qs_ls"][j - 1, rr] = lrow
 
     def _n_live(self, ctx: Any) -> Any:
         """`skip_idle`: requests up to the last one with a context (live requests come
@@ -1573,6 +1731,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         sc = ctx.stream.sc
         with sc("qsa_proj"):
             kv = self._project(ctx, l, slot)
+        qx: list = []
+        if self.union_split:  # the group's q, in flight under the selection
+            qx = self._split_group(ctx, lambda j: scr["qf_q"], scr["qs_q"], 0)
+            for d in qx:
+                d.start()
         with sc("qsa_select"):
             self._select(ctx, l, slot)
         rows = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0)
@@ -1625,7 +1788,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
         zeros = tuple(jnp.zeros((ex.MB, g.HD), F32) for _ in range(nh))
         with sc("qsa_attend"):
-            if self.dcp > 1:
+            if self.union_split:
+                self._split_attend(ctx, l, zeros, qx)
+                with sc("qsa_split_combine", 2):
+                    outs = self._split_combine(ctx)
+            elif self.dcp > 1:
                 self._dcp_attend(ctx, l, zeros)
                 with sc("qsa_dcp_combine", 2):
                     outs = self._dcp_combine(ctx)

@@ -221,6 +221,22 @@ def physical_ids(
     return jnp.transpose(jnp.broadcast_to(phys, (128, 128)))[0:1, :]
 
 
+def union_tiles(n_union: Any) -> Any:
+    """Ring tiles of a union of `n_union` groups."""
+    return (n_union * MICRO + TILE - 1) // TILE
+
+
+def split_tiles(n_union: Any, rank: Any, ways: int) -> tuple[Any, Any]:
+    """`(first tile, tiles)` of group rank `rank`'s share of a union's tiles
+    (`union_split`, VLLM_TPU_MK_QSA_UNION_SPLIT): consecutive runs of
+    ceil(ntiles / ways) tiles rounded up to even (each run's first id starts a
+    128-lane chunk), the last ranks' runs shorter or empty."""
+    ntiles = union_tiles(n_union)
+    run = ((ntiles + ways - 1) // ways + 1) // 2 * 2
+    t0 = rank * run
+    return t0, jnp.clip(ntiles - t0, 0, run)
+
+
 def attend_request(
     *,
     T: int,
@@ -249,6 +265,7 @@ def attend_request(
     fast: bool = False,
     # q38 L2-UAISSUE end
     unpack: bool = False,
+    split: Any = None,
 ) -> list[Any]:
     """Gated sparse attention of one request's `T` rows over their union: `T` `[nh,
     256]` F32.
@@ -280,6 +297,10 @@ def attend_request(
     `fast` (UAISSUE stage b, needs `phys`): `union_issue`'s copies and sized wait.
     `unpack` (UAUNPACK): the tile body reads its slot with `union_unpack.unpack_kv`
     (head pair 0, static `off` 0).
+    `split = (rank, ways)` (`union_split`; `rank` traced): only this group rank's
+    share of the union's tiles (`split_tiles`) is streamed and scored, and, as under
+    `dcp` = 2, each row returns its ungated partial `(attn, lse)` for the group's LSE
+    combine; the caller masks the recent tile to one group rank.
     """
     sc = sc or (lambda *_: contextlib.nullcontext())
     per_page = pool.shape[1] // MICRO
@@ -290,6 +311,11 @@ def attend_request(
     cshift = shift + dcp.bit_length() - 1
     length = n_union * MICRO
     ntiles = (length + TILE - 1) // TILE
+    t0: Any = 0
+    if split is not None:
+        assert not fast and not unpack, "union_split: the plain tile issue only"
+        t0, ntiles = split_tiles(n_union, *split)
+    partial_out = dcp > 1 or split is not None
     read_kv = _unpack_kv
     if unpack:
         from .union_unpack import check_offset, unpack_kv
@@ -342,11 +368,15 @@ def attend_request(
         else:
             pltpu.make_async_copy(ring.at[s], ring.at[s], sems.at[s]).wait()
 
+    def tix(t: Any) -> Any:
+        """Union tile of stream position `t` (`split`: this rank's run from `t0`)."""
+        return t if split is None else t0 + t
+
     for k in range(nslots - 1):
 
         @pl.when(k < ntiles)
         def _(k=k):
-            start(k, k)
+            start(tix(k), k)
 
     # A tile's 64 group codes sit in one half of an aligned 128-lane window; expanding
     # the whole
@@ -371,14 +401,14 @@ def attend_request(
     def tile(t: Any, carry: Any) -> Any:
         s = jax.lax.rem(t, nslots)
         with sc("u_wait", 3):
-            wait(t, s)
+            wait(tix(t), s)
         ahead = t + nslots - 1
 
         @pl.when(ahead < ntiles)
         def _():
-            start(ahead, jax.lax.rem(ahead, nslots))
+            start(tix(ahead), jax.lax.rem(ahead, nslots))
 
-        return _tile_body(t, s, carry)
+        return _tile_body(tix(t), s, carry)
 
     def _tile_body(t: Any, s: Any, carry: Any) -> Any:
         with sc("u_unpack", 3):
@@ -494,7 +524,7 @@ def attend_request(
         acc = acc * alpha + jnp.dot(p, rval, preferred_element_type=F32)
         safe_l = jnp.where(l_sum > 0, l_sum, 1.0)
         attn = acc / safe_l
-        if dcp > 1:
+        if partial_out:
             pos_l = l_sum > 0
             attn_out = jnp.where(pos_l, attn, 0.0)
             lse = jnp.where(pos_l, m_new + jnp.log(safe_l), -jnp.inf)
@@ -520,7 +550,7 @@ def attend_request(
         return out_fast
     if stack:
         state = tuple(tuple(x[r * nh : (r + 1) * nh] for x in state) for r in range(T))
-    if dcp > 1:
+    if partial_out:
         partial = []
     out = []
     for r in range(T):
@@ -537,7 +567,7 @@ def attend_request(
         l_sum = l_sum * alpha + jnp.sum(p, axis=-1, keepdims=True)
         acc = acc * alpha + jnp.dot(p, rval, preferred_element_type=F32)
         attn = acc / jnp.where(l_sum > 0, l_sum, 1.0)
-        if dcp > 1:
+        if partial_out:
             lse = jnp.where(
                 l_sum > 0, m_new + jnp.log(jnp.where(l_sum > 0, l_sum, 1.0)), -jnp.inf
             )
@@ -553,7 +583,7 @@ def attend_request(
         )
         row_has = has[r] | (jnp.max(jnp.where(ok, 1, 0)) > 0)
         out.append(jnp.where(row_has, gated, 0.0))
-    return partial if dcp > 1 else out
+    return partial if partial_out else out
 
 
 # ===================================================================== q38 L2-UAPIPE
