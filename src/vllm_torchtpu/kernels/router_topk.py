@@ -98,3 +98,69 @@ def select(
 def router_topk(scores: jax.Array, topk: int) -> tuple[jax.Array, jax.Array]:
     """``select`` with a jax_op-compatible signature (arrays, then statics)."""
     return select(scores, topk)
+
+
+def _select_gather_kernel(c_ref, s_ref, w_ref, i_ref, *, topk: int, n: int):
+    """``_select_kernel`` on ``choice``, returning ``scores`` at the chosen
+    columns instead of the maxima.
+
+    Each pass's result is merged into a lane-dense row accumulator and both
+    outputs are stored once: per-column stores into the ``topk``-wide outputs
+    are masked partial writes.
+    """
+    x = jnp.where(c_ref[...] > NEG, c_ref[...], NEG)
+    s = s_ref[...]
+    masked = jnp.finfo(x.dtype).min
+    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    col = jax.lax.broadcasted_iota(jnp.int32, (x.shape[0], 128), 1)
+    w_acc = jnp.zeros((x.shape[0], 128), s.dtype)
+    i_acc = jnp.zeros((x.shape[0], 128), jnp.int32)
+    for j in range(topk):
+        m = jnp.max(x, axis=1, keepdims=True)
+        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1, keepdims=True)
+        hit = iota == idx
+        # Exactly one column hits, so the max is that column's score.
+        w = jnp.max(jnp.where(hit, s, -jnp.inf), axis=1, keepdims=True)
+        w_acc = jnp.where(col == j, w, w_acc)
+        i_acc = jnp.where(col == j, idx, i_acc)
+        x = jnp.where(hit, masked, x)
+    w_ref[...] = w_acc[:, :topk]
+    i_ref[...] = i_acc[:, :topk]
+
+
+def select_gather(
+    choice: jax.Array, scores: jax.Array, topk: int, interpret: bool = False
+) -> tuple[jax.Array, jax.Array]:
+    """Top-k of ``choice`` (``select``'s indices), with ``scores`` gathered at
+    them: ``(take_along_axis(scores, idx), idx)`` in one kernel.
+
+    The bias-corrected routers select on ``scores + bias`` and weight by
+    ``scores``. The separate XLA gather of those weights cost more than the
+    selection at decode sizes.
+    """
+    rows, n = choice.shape
+    if scores.shape != choice.shape:
+        raise ValueError(f"scores {scores.shape} and choice {choice.shape} differ")
+    if topk > 128:
+        raise ValueError(f"topk {topk} exceeds one lane row")
+    block = min(MAX_BLOCK_ROWS, rows)
+    row_block = pl.BlockSpec((block, n), lambda i: (i, 0))
+    out_block = pl.BlockSpec((block, topk), lambda i: (i, 0))
+    return pl.pallas_call(
+        functools.partial(_select_gather_kernel, topk=topk, n=n),
+        grid=(pl.cdiv(rows, block),),
+        in_specs=[row_block, row_block],
+        out_specs=[out_block, out_block],
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, topk), scores.dtype),
+            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+        ],
+        interpret=interpret,
+    )(choice, scores)
+
+
+def router_topk_gather(
+    choice: jax.Array, scores: jax.Array, topk: int
+) -> tuple[jax.Array, jax.Array]:
+    """``select_gather`` with a jax_op-compatible signature."""
+    return select_gather(choice, scores, topk)
