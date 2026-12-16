@@ -379,14 +379,17 @@ class Inkling2Attention(nn.Module):
             rel = (rel.float() * tau[:, None, None]).to(dtype)
 
         k, _ = self.wk_dv(xk)
-        k = conv_state.conv(
-            k, self.k_taps, ConvStream.KEY, self._dynamic_taps(self.k_dyn_proj, xk)
+        v, _ = self.wv_dv(xv)
+        dyn_taps = None
+        if not self.is_local:
+            dyn_taps = (
+                self._dynamic_taps(self.k_dyn_proj, xk),
+                self._dynamic_taps(self.v_dyn_proj, xv),
+            )
+        k, v = conv_state.conv_pair(
+            (k, v), (self.k_taps, self.v_taps), ConvStream.KEY, dyn_taps
         )
         k = l2_clip(k.view(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(dtype)
-        v, _ = self.wv_dv(xv)
-        v = conv_state.conv(
-            v, self.v_taps, ConvStream.VALUE, self._dynamic_taps(self.v_dyn_proj, xv)
-        )
         v = rms_norm(v.view(num_tokens, self.num_kv_heads, -1), None, self.eps, dtype)
         sink, _ = self.attn_sink_proj(xq)
 

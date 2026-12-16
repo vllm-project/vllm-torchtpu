@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""One short-conv stream of a small step (decode), carried state included.
+"""Short-conv streams of a small step (decode), carried state included.
 
+The streams own adjacent pool channels and share one state window per
+request, so one call runs all of them (a layer's key and value convs).
 Every row is computed from static shifts of ``x``; the first ``K - 1`` rows of
 each request are then recomputed with its state rows, which are read from the
 pool by DMA, and each kept request's new state rows are written back to the
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import functools
 import math
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -83,26 +86,29 @@ def _kernel(
     read_slots_ref,
     write_slots_ref,
     total_ref,
-    x_ref,
-    weights_ref,
-    pool_ref,
-    y_ref,
-    pool_out_ref,
-    ext_ref,
-    acc_ref,
-    old_ref,
-    new_ref,
-    read_sems,
-    write_sems,
-    *,
+    *refs,
     norm: float,
     chan_offset: int,
     per_token: bool,
+    num_streams: int,
 ):
-    del pool_out_ref  # Aliases pool_ref.
-    num_tokens, channels = x_ref.shape
+    # Per stream an x and a weights input and a y output; the pool output
+    # (after the y outputs) aliases pool_ref.
+    x_refs = refs[:num_streams]
+    weights_refs = refs[num_streams : 2 * num_streams]
+    pool_ref = refs[2 * num_streams]
+    y_refs = refs[2 * num_streams + 1 : 3 * num_streams + 1]
+    ext_ref, acc_ref, old_ref, new_ref, read_sems, write_sems = refs[
+        3 * num_streams + 2 :
+    ]
+    num_tokens = x_refs[0].shape[0]
+    lanes = []  # each stream's channel slice of the concatenated streams
+    for x_ref in x_refs:
+        start = lanes[-1].stop if lanes else 0
+        lanes.append(slice(start, start + x_ref.shape[1]))
+    channels = lanes[-1].stop
     num_seqs, pool_rows, _ = old_ref.shape
-    kernel_size = weights_ref.shape[0]
+    kernel_size = weights_refs[0].shape[0]
     history = kernel_size - 1
     # Rows past the state in each written window are zeroed.
     spare_rows = pool_rows - history
@@ -125,17 +131,20 @@ def _kernel(
     def weight(lag, rows):
         """fp32 weights of tap `lag` for the rows `rows` (a slice)."""
         if per_token:
-            return weights_ref[lag, rows]
-        return weights_ref[lag : lag + 1].astype(jnp.float32)
+            parts = [w[lag, rows] for w in weights_refs]
+        else:
+            parts = [w[lag : lag + 1].astype(jnp.float32) for w in weights_refs]
+        return parts[0] if num_streams == 1 else jnp.concatenate(parts, axis=-1)
 
     ext_ref[:_HALO] = jnp.zeros((_HALO, channels), jnp.float32)
-    ext_ref[_HALO:] = x_ref[...].astype(jnp.float32)
+    for x_ref, lane in zip(x_refs, lanes):
+        ext_ref[_HALO:, lane] = x_ref[...].astype(jnp.float32)
     token = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, channels), 0)
 
     def store_y(acc):
-        y_ref[...] = jnp.where(token < total_ref[0], acc / norm, 0.0).astype(
-            y_ref.dtype
-        )
+        y = jnp.where(token < total_ref[0], acc / norm, 0.0)
+        for y_ref, lane in zip(y_refs, lanes):
+            y_ref[...] = y[:, lane].astype(y_ref.dtype)
 
     # A decode step (each request 0 or 1 token, token r of request r) runs
     # dense; any other step recomputes each request's first rows one by one.
@@ -243,9 +252,9 @@ def _kernel(
 
 
 def short_conv_step(
-    x: jax.Array,
+    xs: Sequence[jax.Array],
     pool: jax.Array,
-    weights: jax.Array,
+    weights: Sequence[jax.Array],
     starts: jax.Array,
     query_lens: jax.Array,
     read_slots: jax.Array,
@@ -255,57 +264,79 @@ def short_conv_step(
     num_tap_sets: int,
     chan_offset: int,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
-    """``(y [T, C], pool)`` of one stream over a whole step in one tile.
+) -> tuple[tuple[jax.Array, ...], jax.Array]:
+    """``(ys, pool)`` of streams at adjacent pool channels over a whole step,
+    in one tile.
 
     ``y_t = (x_t + sum_lag w[lag] * x_{t - lag}) / sqrt(num_tap_sets * K + 1)``
-    in fp32, inputs before a request's first token taken from its state rows.
+    in fp32 per stream, inputs before a request's first token taken from its
+    state rows. The streams share one state window per request, so one call
+    moves them all.
 
     Args:
-      x: ``[T, C]``.
-      pool: ``[num_slots, R, D_total]``; the stream owns channels
-        ``[chan_offset, chan_offset + C)``, the first ``K - 1`` of the R rows
-        hold the state, and the kernel zeroes the rest of each window it
+      xs: per stream ``[T, C_i]``.
+      pool: ``[num_slots, R, D_total]``; stream i owns the channels after
+        stream i - 1's, from ``chan_offset``; the first ``K - 1`` of the R
+        rows hold the state, and the kernel zeroes the rest of each window it
         writes.
-      weights: taps by lag, ``[K, C]`` (any float dtype, used in fp32), or fp32
-        per-token weights ``[K, T, C]``.
+      weights: per stream, taps by lag ``[K, C_i]`` (any float dtype, used in
+        fp32), or fp32 per-token weights ``[K, T, C_i]``; all one kind.
       starts, query_lens: ``[S]`` int32 token range of each request.
       read_slots: ``[S]`` int32 slot of each request's state, -1 for none
         (zero state); write_slots: ``[S]`` slot that takes the request's new
         state rows, -1 for none. Distinct where non-negative.
       total: ``[1]`` int32 count of real tokens; later rows of y are 0.
     """
-    num_tokens, channels = x.shape
+    num_streams = len(xs)
+    num_tokens = xs[0].shape[0]
+    channels = sum(x.shape[1] for x in xs)
     num_seqs = starts.shape[0]
-    history = weights.shape[0] - 1
-    per_token = weights.ndim == 3
-    if pool.shape[1] < history or weights.shape[-1] != channels:
-        raise ValueError(f"Weights {weights.shape} do not fit x {x.shape}.")
-    if not step_fits(
-        num_tokens, channels, num_seqs, history, pool.dtype, weights.shape
+    history = weights[0].shape[0] - 1
+    per_token = weights[0].ndim == 3
+    if (
+        len(weights) != num_streams
+        or pool.shape[1] < history
+        or any(x.shape[0] != num_tokens for x in xs)
+        or any(
+            w.shape[0] != history + 1 or w.ndim != weights[0].ndim or w.shape[-1] != c
+            for w, c in zip(weights, (x.shape[1] for x in xs))
+        )
     ):
         raise ValueError(
-            f"short_conv_step does not take x {x.shape} with {num_seqs} requests "
-            f"and pool {pool.shape}; check step_fits first."
+            f"Weights {[w.shape for w in weights]} and pool {pool.shape} do not "
+            f"fit xs {[x.shape for x in xs]}."
+        )
+    weights_shape = (*weights[0].shape[:-1], channels)
+    if not step_fits(
+        num_tokens, channels, num_seqs, history, pool.dtype, weights_shape
+    ):
+        raise ValueError(
+            f"short_conv_step does not take {channels} channels of {num_tokens} "
+            f"tokens with {num_seqs} requests and pool {pool.shape}; check "
+            "step_fits first."
         )
     kernel = functools.partial(
         _kernel,
         norm=math.sqrt(num_tap_sets * (history + 1) + 1),
         chan_offset=chan_offset,
         per_token=per_token,
+        num_streams=num_streams,
     )
     whole = lambda shape: pl.BlockSpec(shape, lambda i, *_: (0,) * len(shape))  # noqa: E731
-    return pl.pallas_call(
+    *ys, pool = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
             grid=(1,),
             in_specs=[
-                whole(x.shape),
-                whole(weights.shape),
+                *(whole(x.shape) for x in xs),
+                *(whole(w.shape) for w in weights),
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
-            out_specs=[whole(x.shape), pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=[
+                *(whole(x.shape) for x in xs),
+                pl.BlockSpec(memory_space=pl.ANY),
+            ],
             scratch_shapes=[
                 pltpu.VMEM((_HALO + num_tokens, channels), jnp.float32),
                 pltpu.VMEM((num_tokens, channels), jnp.float32),
@@ -316,11 +347,11 @@ def short_conv_step(
             ],
         ),
         out_shape=(
-            jax.ShapeDtypeStruct(x.shape, x.dtype),
+            *(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in xs),
             jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         ),
-        # The pool follows the 5 scalar-prefetch operands, x and the weights.
-        input_output_aliases={7: 1},
+        # The pool follows the 5 scalar-prefetch operands, the xs and weights.
+        input_output_aliases={5 + 2 * num_streams: num_streams},
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT_BYTES),
         interpret=interpret,
     )(
@@ -329,7 +360,8 @@ def short_conv_step(
         read_slots.astype(jnp.int32),
         write_slots.astype(jnp.int32),
         total.reshape(1).astype(jnp.int32),
-        x,
-        weights,
+        *xs,
+        *weights,
         pool,
     )
+    return tuple(ys), pool

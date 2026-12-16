@@ -136,3 +136,32 @@ class Inkling2ConvState(nn.Module, MambaBase):
             seq_lens=metadata.seq_lens,
             chan_offset=self.channel_offsets[stream],
         )
+
+    def conv_pair(
+        self,
+        xs: tuple[torch.Tensor, torch.Tensor],
+        taps: tuple[torch.Tensor, torch.Tensor],
+        stream: int,
+        dyn_taps: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``conv`` of streams ``stream`` and ``stream + 1`` (adjacent pool
+        channels) in one op."""
+        metadata = runtime_metadata(self.prefix)
+        if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
+            # Profile run: no state pool yet.
+            return xs
+        assert metadata.mamba_state_indices is not None
+        assert self.channel_offsets[stream + 1] == (
+            self.channel_offsets[stream] + xs[0].shape[-1]
+        )
+        return sconv.inkling2_short_conv_pair(
+            xs,
+            self.kv_cache[0],
+            taps,
+            dyn_taps=dyn_taps,
+            state_indices=metadata.mamba_state_indices,
+            query_start_loc=metadata.query_start_loc,
+            request_distribution=metadata.request_distribution,
+            seq_lens=metadata.seq_lens,
+            chan_offset=self.channel_offsets[stream],
+        )

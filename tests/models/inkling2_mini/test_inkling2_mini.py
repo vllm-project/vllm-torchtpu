@@ -789,11 +789,7 @@ def _step_metadata(context: int, num_tokens: int) -> SimpleNamespace:
 
 def _allocate_caches(model) -> None:
     config = model.config
-    hidden, kv_heads, head_dim = (
-        config.hidden_size,
-        config.num_key_value_heads,
-        config.head_dim,
-    )
+    kv_heads = config.num_key_value_heads
     for visit in model.model.visits:
         # [pages, page_size, 2 * kv_heads / packing, packing (2 for bf16),
         # head_dim padded to 128 lanes].
@@ -801,9 +797,7 @@ def _allocate_caches(model) -> None:
             _PAGES_PER_SEQ + 1, _PAGE_SIZE, kv_heads, 2, 128, dtype=BF16
         )
         visit.conv_state.kv_cache = (
-            torch.zeros(
-                _MAX_NUM_SEQS, 3, 2 * kv_heads * head_dim + 2 * hidden, dtype=BF16
-            ),
+            torch.zeros(_MAX_NUM_SEQS, *visit.conv_state.state_shape, dtype=BF16),
         )
 
 

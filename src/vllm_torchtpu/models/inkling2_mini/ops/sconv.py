@@ -33,6 +33,7 @@ oldest first (later rows are spare). A request's slot is
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -89,71 +90,159 @@ def ragged_short_conv(
       chan_offset: first pool channel of this stream.
       interpret: run the Pallas kernels in interpret mode (CPU tests).
     """
-    num_tokens, channels = x.shape
-    kernel_size = taps.shape[0]
+    (y,), pool = ragged_short_convs(
+        (x,),
+        pool,
+        (taps,),
+        None if dyn_taps is None else (dyn_taps,),
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        chan_offset=chan_offset,
+        interpret=interpret,
+    )
+    return y, pool
+
+
+def ragged_short_convs(
+    xs: Sequence[jax.Array],
+    pool: jax.Array,
+    taps: Sequence[jax.Array],
+    dyn_taps: Sequence[jax.Array] | None,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    *,
+    chan_offset: int,
+    interpret: bool = False,
+) -> tuple[tuple[jax.Array, ...], jax.Array]:
+    """``ragged_short_conv`` of streams that own adjacent pool channels, the
+    first from ``chan_offset``; small steps run all of them in one kernel
+    call. Returns ``(ys, updated pool)``."""
+    num_tokens = xs[0].shape[0]
+    kernel_size = taps[0].shape[0]
     history = kernel_size - 1
     num_slots = pool.shape[0]
     max_num_seqs = state_indices.shape[0]
-    if taps.shape != (kernel_size, channels) or pool.shape[1] < history:
+    offsets = [chan_offset]
+    for i, (x, stream_taps) in enumerate(zip(xs, taps, strict=True)):
+        if (
+            x.shape[0] != num_tokens
+            or stream_taps.shape != (kernel_size, x.shape[1])
+            or pool.shape[1] < history
+        ):
+            raise ValueError(
+                f"Taps {stream_taps.shape} and pool {pool.shape} do not fit x "
+                f"{x.shape}."
+            )
+        if dyn_taps is not None:
+            heads = dyn_taps[i].shape[1]
+            if dyn_taps[i].shape != (num_tokens, heads, kernel_size) or (
+                x.shape[1] % heads
+            ):
+                raise ValueError(f"Bad dyn_taps {dyn_taps[i].shape} for x {x.shape}.")
+        offsets.append(offsets[-1] + x.shape[1])
+    if offsets[-1] > pool.shape[2]:
         raise ValueError(
-            f"Taps {taps.shape} and pool {pool.shape} do not fit x {x.shape}."
+            f"Channels [{chan_offset}, {offsets[-1]}) exceed the pool width "
+            f"{pool.shape[2]}."
         )
-    if chan_offset + channels > pool.shape[2]:
-        raise ValueError(
-            f"Channels [{chan_offset}, {chan_offset + channels}) exceed the pool "
-            f"width {pool.shape[2]}."
-        )
+    channels = offsets[-1] - chan_offset
 
     num_valid_seqs, qsl, query_lens = clip_query_start_loc(
         query_start_loc, request_distribution
     )
     total_tokens = jnp.minimum(qsl[-1], num_tokens)
-    token = jnp.arange(num_tokens, dtype=jnp.int32)
-    starts = qsl[:-1]
-
     seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
     valid_slot = (state_indices >= 0) & (state_indices < num_slots)
     active = valid_slot & (seq < num_valid_seqs)
     use_state = active & (seq_lens > query_lens)
     keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
-    static_taps = taps.astype(jnp.float32)
-    if dyn_taps is not None:
-        heads = dyn_taps.shape[1]
-        if dyn_taps.shape != (num_tokens, heads, kernel_size) or channels % heads:
-            raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
     step_weights_shape = (
-        taps.shape if dyn_taps is None else (kernel_size, num_tokens, channels)
+        (kernel_size, channels)
+        if dyn_taps is None
+        else (kernel_size, num_tokens, channels)
     )
-    if num_tokens <= _STEP_KERNEL_MAX_TOKENS and step_fits(
+    if num_tokens > _STEP_KERNEL_MAX_TOKENS or not step_fits(
         num_tokens, channels, max_num_seqs, history, pool.dtype, step_weights_shape
     ):
-        # Each slot takes the new rows of the first kept request that owns it.
-        earlier = seq[None, :] < seq[:, None]
-        shadowed = jnp.any(
-            earlier
-            & keep[None, :]
-            & (state_indices[None, :] == state_indices[:, None]),
-            axis=1,
-        )
-        if dyn_taps is None:
-            weights = taps
-        else:
-            per_channel = jnp.repeat(dyn_taps.astype(jnp.float32), channels // heads, 1)
-            weights = static_taps[:, None, :] + jnp.transpose(per_channel, (2, 0, 1))
-        return short_conv_step(
-            x,
-            pool,
-            weights,
-            starts,
-            query_lens,
-            jnp.where(use_state, state_indices, -1),
-            jnp.where(keep & ~shadowed, state_indices, -1),
-            total_tokens,
-            num_tap_sets=1 if dyn_taps is None else 2,
-            chan_offset=chan_offset,
-            interpret=interpret,
-        )
+        ys = []
+        for i, x in enumerate(xs):
+            y, pool = _xla_short_conv(
+                x,
+                pool,
+                taps[i],
+                None if dyn_taps is None else dyn_taps[i],
+                state_indices,
+                qsl,
+                query_lens,
+                total_tokens,
+                use_state,
+                keep,
+                chan_offset=offsets[i],
+                interpret=interpret,
+            )
+            ys.append(y)
+        return tuple(ys), pool
 
+    # Each slot takes the new rows of the first kept request that owns it.
+    earlier = seq[None, :] < seq[:, None]
+    shadowed = jnp.any(
+        earlier & keep[None, :] & (state_indices[None, :] == state_indices[:, None]),
+        axis=1,
+    )
+    weights = list(taps)
+    if dyn_taps is not None:
+        for i, (x, dyn) in enumerate(zip(xs, dyn_taps)):
+            per_channel = jnp.repeat(
+                dyn.astype(jnp.float32), x.shape[1] // dyn.shape[1], 1
+            )
+            weights[i] = taps[i].astype(jnp.float32)[:, None, :] + jnp.transpose(
+                per_channel, (2, 0, 1)
+            )
+    return short_conv_step(
+        xs,
+        pool,
+        weights,
+        qsl[:-1],
+        query_lens,
+        jnp.where(use_state, state_indices, -1),
+        jnp.where(keep & ~shadowed, state_indices, -1),
+        total_tokens,
+        num_tap_sets=1 if dyn_taps is None else 2,
+        chan_offset=chan_offset,
+        interpret=interpret,
+    )
+
+
+def _xla_short_conv(
+    x: jax.Array,
+    pool: jax.Array,
+    taps: jax.Array,
+    dyn_taps: jax.Array | None,
+    state_indices: jax.Array,
+    qsl: jax.Array,
+    query_lens: jax.Array,
+    total_tokens: jax.Array,
+    use_state: jax.Array,
+    keep: jax.Array,
+    *,
+    chan_offset: int,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """One stream of ``ragged_short_convs`` in XLA, for steps the step kernel
+    does not take."""
+    num_tokens, channels = x.shape
+    kernel_size = taps.shape[0]
+    history = kernel_size - 1
+    num_slots = pool.shape[0]
+    max_num_seqs = state_indices.shape[0]
+    token = jnp.arange(num_tokens, dtype=jnp.int32)
+    starts = qsl[:-1]
+    static_taps = taps.astype(jnp.float32)
+    heads = None if dyn_taps is None else dyn_taps.shape[1]
     channel_slice = slice(chan_offset, chan_offset + channels)
     state = (slice(None), slice(history), channel_slice)
     slot = jnp.where(use_state, state_indices, 0)
@@ -375,6 +464,87 @@ def _dynamic_conv_op(
     return pool, y
 
 
+def inkling2_short_conv_pair(
+    xs: tuple[torch.Tensor, torch.Tensor],
+    pool: torch.Tensor,
+    taps: tuple[torch.Tensor, torch.Tensor],
+    *,
+    dyn_taps: tuple[torch.Tensor, torch.Tensor] | None = None,
+    state_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    seq_lens: torch.Tensor,
+    chan_offset: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``inkling2_short_conv`` of two streams at adjacent pool channels, the
+    first from ``chan_offset``, in one op; updates ``pool`` in place."""
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    if dyn_taps is None:
+        new_pool, *ys = _static_conv_pair_op(pool, *xs, *taps, *metadata, chan_offset)
+    else:
+        new_pool, *ys = _dynamic_conv_pair_op(
+            pool, *xs, *taps, *dyn_taps, *metadata, chan_offset
+        )
+    pool.copy_(new_pool)
+    return ys[0], ys[1]
+
+
+@pallas.jax_op("pallas::inkling2_mini_short_conv_pair", donate_argnums=(0,))
+def _static_conv_pair_op(
+    pool: jax.Array,
+    x0: jax.Array,
+    x1: jax.Array,
+    taps0: jax.Array,
+    taps1: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ys, pool = ragged_short_convs(
+        (x0, x1),
+        pool,
+        (taps0, taps1),
+        None,
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        chan_offset=chan_offset,
+    )
+    return pool, *ys
+
+
+@pallas.jax_op("pallas::inkling2_mini_dynamic_short_conv_pair", donate_argnums=(0,))
+def _dynamic_conv_pair_op(
+    pool: jax.Array,
+    x0: jax.Array,
+    x1: jax.Array,
+    taps0: jax.Array,
+    taps1: jax.Array,
+    dyn_taps0: jax.Array,
+    dyn_taps1: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ys, pool = ragged_short_convs(
+        (x0, x1),
+        pool,
+        (taps0, taps1),
+        (dyn_taps0, dyn_taps1),
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        chan_offset=chan_offset,
+    )
+    return pool, *ys
+
+
 def _fake_conv(
     pool: torch.Tensor, x: torch.Tensor, *args: object
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -382,5 +552,14 @@ def _fake_conv(
     return torch.empty_like(pool), torch.empty_like(x)
 
 
+def _fake_conv_pair(
+    pool: torch.Tensor, x0: torch.Tensor, x1: torch.Tensor, *args: object
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del args
+    return torch.empty_like(pool), torch.empty_like(x0), torch.empty_like(x1)
+
+
 _static_conv_op.register_fake(_fake_conv)
 _dynamic_conv_op.register_fake(_fake_conv)
+_static_conv_pair_op.register_fake(_fake_conv_pair)
+_dynamic_conv_pair_op.register_fake(_fake_conv_pair)

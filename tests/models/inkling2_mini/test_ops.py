@@ -580,6 +580,48 @@ def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
     )
 
 
+@pytest.mark.parametrize("heads", [None, 1], ids=["static", "dynamic"])
+@pytest.mark.parametrize(
+    "num_tokens",
+    [32, sconv._STEP_KERNEL_MAX_TOKENS + 32],
+    ids=["step_kernel", "xla"],
+)
+def test_short_convs_match_one_stream_each(heads: int | None, num_tokens: int) -> None:
+    """Two streams at adjacent channels in one call (the key and value convs)
+    give bitwise what one call per stream gives."""
+    rng = np.random.default_rng(2)
+    channels, width, num_slots, max_num_seqs = 16, 40, 12, 10
+    reqs = _CONV_REQS
+    state_indices = np.zeros(max_num_seqs, np.int32)
+    state_indices[: len(reqs)] = rng.permutation(num_slots)[: len(reqs)]
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    metadata = tuple(map(jnp.asarray, (state_indices, qsl, dist, seq_lens)))
+    pool = jnp.asarray(_bf16(rng, (num_slots, _KERNEL, width)))
+    xs = [jnp.asarray(_bf16(rng, (num_tokens, channels))) for _ in range(2)]
+    taps = [jnp.asarray(_bf16(rng, (_KERNEL, channels))) for _ in range(2)]
+    dyns = None
+    if heads is not None:
+        dyns = [jnp.asarray(_bf16(rng, (num_tokens, heads, _KERNEL))) for _ in range(2)]
+
+    def one_each(pool: jax.Array):
+        ys = []
+        for i in range(2):
+            y, pool = sconv.ragged_short_conv(
+                xs[i], pool, taps[i], None if dyns is None else dyns[i], *metadata,
+                chan_offset=8 + i * channels, interpret=True,
+            )  # fmt: skip
+            ys.append(y)
+        return tuple(ys), pool
+
+    both = functools.partial(sconv.ragged_short_convs, chan_offset=8, interpret=True)
+    ys_a, pool_a = jax.jit(one_each)(pool)
+    ys_b, pool_b = jax.jit(both)(xs, pool, taps, dyns, *metadata)
+    for a, b in zip([*ys_a, pool_a], [*ys_b, pool_b], strict=True):
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint16), np.asarray(b).view(np.uint16)
+        )
+
+
 def test_short_conv_step_vmem_gate() -> None:
     """The step kernel stages every request's state rows: it serves the
     README's 32 sequences at the 2304-channel streams, not 256."""
@@ -594,9 +636,9 @@ def test_short_conv_step_vmem_gate() -> None:
     assert not fits(16, kv, 32, weights_shape=(_KERNEL, kv), history=8)
     with pytest.raises(ValueError, match="step_fits"):
         short_conv_step.short_conv_step(
-            jnp.zeros((16, hidden), jnp.bfloat16),
+            (jnp.zeros((16, hidden), jnp.bfloat16),),
             jnp.zeros((257, _KERNEL - 1, hidden), jnp.bfloat16),
-            jnp.zeros((_KERNEL, hidden), jnp.float32),
+            (jnp.zeros((_KERNEL, hidden), jnp.float32),),
             *(jnp.zeros(256, jnp.int32) for _ in range(4)),
             jnp.zeros(1, jnp.int32),
             num_tap_sets=1,
@@ -669,3 +711,12 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             )  # fmt: skip
             assert y.shape == x.shape
             assert y.dtype == x.dtype
+        for dyn in (None, torch.empty(t, 1, _KERNEL)):
+            k, v = sconv.inkling2_short_conv_pair(
+                (x, x), pool, (torch.empty(_KERNEL, 32),) * 2,
+                dyn_taps=None if dyn is None else (dyn, dyn),
+                state_indices=torch.empty(seqs, dtype=torch.int32),
+                chan_offset=0, **meta,
+            )  # fmt: skip
+            assert k.shape == v.shape == x.shape
+            assert k.dtype == v.dtype == x.dtype
