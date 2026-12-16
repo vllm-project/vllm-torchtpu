@@ -51,7 +51,8 @@ KA_BARRIER_SKIP = os.environ.get("MKB_WS_KA_BARRIER_SKIP", "0") == "1"
 # MKB_WS_BORROW_OW_MIN_T (TP MoE): from this T the v5 stream's x_all lives in the o_w buffer (bf16 view), dead from the
 # o_proj until the next layer's o_w lands; the o_w(l+1) prefetch then starts after Kernel A(l) instead of after o_proj(l)
 # (still hidden: waited at o_proj(l+1), after the whole attention). T96: the scoped region is ~6 MiB over without it.
-BORROW_OW_MIN_T = int(os.environ.get("MKB_WS_BORROW_OW_MIN_T", "128"))  # T96 fits with qkvn_late (62, 12-16)
+BORROW_OW_MIN_T = int(os.environ.get("MKB_WS_BORROW_OW_MIN_T", "128"))
+BORROW_OW_MIN_T_EP = int(os.environ.get("MKB_WS_BORROW_OW_MIN_T_EP", "96"))  # EP tail: T96 needs it (AOT 12-16)  # T96 fits with qkvn_late (62, 12-16)
 VMEM_CAP = int(float(os.environ.get("MKB_WS_VMEM_CAP_MIB", "63.9")) * (1 << 20))
 
 
@@ -358,7 +359,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             else:
                 er = P.row("w13", lay)
                 hook = ep_layer.routed_hook(ep, e["w13"].at[er], e["s13"].at[er], e["w2"].at[er],
-                                            e["s2e"].at[er], e["moves"].at[er], ovl=ovl)
+                                            e["s2e"].at[er], e["moves"].at[er], ovl=ovl,
+                                            x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
             kern = functools.partial(parts.kern, routed=hook)
             vm = [xa_v, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
             if ka_pre:
@@ -435,11 +437,12 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         pltpu.SemaphoreType.REGULAR((4,)),                 # barrier rounds: gather, all-to-all, fused, Kernel A
     ]
     skip = KA_BARRIER_SKIP if ka_barrier_skip is None else bool(ka_barrier_skip)
-    borrow = tp and t >= BORROW_OW_MIN_T
+    # borrow: the routed stage's gathered-rows buffer (v5 x_all / the EP stream lhs, ep_layer x_buf) in the o_w buffer
+    borrow = t >= (BORROW_OW_MIN_T if tp else BORROW_OW_MIN_T_EP)
     if borrow:
-        xr = ws_moe_tp.x_rows(ep.cfg)
+        xr = ws_moe_tp.x_rows(ep.cfg) if tp else -(-ep.geom.rows // 16) * 16
         ow1_ = o_w[0]
-        assert ow1_.dtype.itemsize == 1 and ow1_.shape[0] // 2 >= xr and ow1_.shape[1] == ep.cfg.k, (ow1_.shape, xr)
+        assert ow1_.dtype.itemsize == 1 and ow1_.shape[0] // 2 >= xr and ow1_.shape[1] == g.h, (ow1_.shape, xr)
     ka_idx = ka_remote_scratch(parts) if skip else []
     ka_pers = [parts.scratch[i] for i in ka_idx]
     pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
@@ -458,8 +461,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         for b_, sh, dt in big:
             print(f"WS_VMEM   {b_ / 2**20:.2f} MiB {sh} {dt}", flush=True)
     ka_bytes = ep.vmem_scoped if tp else parts.vmem_used + ep.sparts["vmem_bytes"]
-    if borrow:
-        ka_bytes -= ws_moe_tp.moe_bytes(ep.cfg)["y_all"]  # x_all (same size as y_all) lives in the o_w buffer
+    if borrow:  # the gathered rows live in the o_w buffer
+        ka_bytes -= ws_moe_tp.moe_bytes(ep.cfg)["y_all"] if tp else xr * g.h * 2
     vmem = persist_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"], ka_bytes) + (8 << 20)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)

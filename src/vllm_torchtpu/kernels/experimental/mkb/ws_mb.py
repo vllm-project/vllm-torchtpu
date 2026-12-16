@@ -31,7 +31,7 @@ FIRST = int(os.environ.get("WS_FIRST", "4"))
 AR = os.environ.get("WS_AR", "form")
 # EP stream weight slots per T (a DMA pipeline depth: same bits). One program holds the attention persist + the Kernel A
 # scope: T64 with the served 3 is 5.4 MiB over VMEM (AOT 12-15); WS_SLOTS="64:3" overrides.
-SLOTS = {64: 2, 96: 2}
+SLOTS = {96: 2}  # T64 fits 3 with qkvn_late (AOT 12-16)
 SLOTS.update({int(a): int(b) for a, b in (kv.split(":") for kv in os.environ.get("WS_SLOTS", "").split(",") if kv)})
 
 # per-layer operand families (name prefix -> stacked name)
@@ -168,7 +168,7 @@ def _ep_stage(o, cfg, t, h, nq, gate, form):
                            num_moves=o["ep_rx_moves_stk"].shape[1] // 2, rank_axis="x", gate_dtype=gate.dtype,
                            sw_dtype=o["sh_w1_stk"].dtype, nq=nq, scale_pairs=o["ep_s13_stk"].dtype == I32,
                            refine=1, skip_padded=True, slots=SLOTS.get(t, 3), chunk=min(1536, B.F_EP), hier=form,
-                           interpret=cfg.interpret)
+                           interpret=cfg.interpret, qkvn_late=True)
 
 
 def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq, bskip=None,
@@ -234,3 +234,8 @@ def ws_period_tp_pre(t, cfg, nl=None):
 def ws_period_tp_opt(t, cfg, nl=None):
     """ws_period_tp with the KA barrier skip + WS_KA_PRE (the current best period body)."""
     return ws_period(t, cfg, nl, moe="tp", bskip=True, pre=True, name="ws_period_tp_opt")
+
+
+def ws_period_ep_opt(t, cfg, nl=None):
+    """EP tail (Kernel A + EP routed) with the KA barrier skip + WS_KA_PRE (c32 ws MoE after the dual pivot)."""
+    return ws_period(t, cfg, nl, moe="ep", bskip=True, pre=True, name="ws_period_ep_opt")
