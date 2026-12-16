@@ -54,6 +54,9 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.util import (
 
 _NEG = float(jnp.finfo(jnp.float32).min)
 _LANES = 128
+# VMEM a global layer's two-slot KV ring may take: a context that does not fit
+# runs as several blocks.
+_GLOBAL_RING_BYTES = 16 << 20
 # Counter slots in SMEM: work-list lengths, the input / KV-consumed / output
 # slots in use, rows pending per output slot, the KV prefetch cursor (item,
 # block, slot) and the rows in flight per KV slot.
@@ -733,7 +736,11 @@ def _kernel(
 
 
 def default_block_sizes(
-    num_tokens: int, page_size: int, pages_per_seq: int, sliding_window: int | None
+    num_tokens: int,
+    page_size: int,
+    pages_per_seq: int,
+    sliding_window: int | None,
+    kv_token_bytes: int,
 ) -> tuple[int, int, int, int, int, int]:
     """``(block_q, block_kv_prefill, block_kv_decode, kv_slots, decode_group,
     decode_width_step)`` from a tpu7x sweep of the Inkling-2-Small TP16 shard.
@@ -747,7 +754,12 @@ def default_block_sizes(
     if sliding_window is None:
         block_q, block_kv_prefill, kv_slots = 512, align_to(1024, page_size), 2
         decode_group = 1  # unused: global decodes run one at a time
-        block_kv_decode = min(align_to(8192, page_size), pages_per_seq * page_size)
+        ring_keys = _GLOBAL_RING_BYTES // (kv_slots * kv_token_bytes)
+        block_kv_decode = min(
+            align_to(8192, page_size),
+            pages_per_seq * page_size,
+            max(page_size, ring_keys // page_size * page_size),
+        )
         decode_width_step = align_to(1024, page_size)
         if block_kv_decode % decode_width_step:
             decode_width_step = block_kv_decode
@@ -822,7 +834,10 @@ def rel_sink_paged_attention(
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}.")
     pages_per_seq = block_tables.shape[0] // max_num_seqs
-    defaults = default_block_sizes(num_tokens, page_size, pages_per_seq, sliding_window)
+    kv_token_bytes = kv_rows * kv_packing * padded_dim * kv_cache.dtype.itemsize
+    defaults = default_block_sizes(
+        num_tokens, page_size, pages_per_seq, sliding_window, kv_token_bytes
+    )
     block_q = defaults[0] if block_q is None else block_q
     block_kv_prefill = defaults[1] if block_kv_prefill is None else block_kv_prefill
     block_kv_decode = defaults[2] if block_kv_decode is None else block_kv_decode
