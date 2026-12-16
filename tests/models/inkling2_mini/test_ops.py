@@ -339,6 +339,22 @@ def test_pallas_attention_decode_groups(window: int | None, decode_group) -> Non
     )  # fmt: skip
 
 
+@pytest.mark.parametrize("dma_pages", [1, 3, 8])
+def test_pallas_attention_decode_widths(dma_pages: int) -> None:
+    """Global decodes at and around multiples of the decode width step, beside
+    a prefill, with page copies in runs that do not divide every block."""
+    reqs = [Req(c, 1) for c in (0, 255, 256, 511, 1300, 1900)] + [Req(300, 40)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 3, 1, page_size=128, window=None, rel_extent=96,
+            num_tokens=64, kv_dtype=jnp.float8_e4m3fn,
+        ),
+        attend=_PALLAS,
+        decode_width_step=256,
+        dma_pages=dma_pages,
+    )  # fmt: skip
+
+
 def test_segment_table() -> None:
     """Segments split requests at the chunk grid and at request starts."""
     qsl = jnp.asarray([0, 3, 3, 10, 11, 11], jnp.int32)
