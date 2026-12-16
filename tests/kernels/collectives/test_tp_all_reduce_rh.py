@@ -111,11 +111,13 @@ def _ranks():
     return np.arange(N, dtype=np.int32).reshape(N, 1)
 
 
-def _run_rh(parts, order, mode, nparts=1, balanced=True, q_group_min_rows=None):
+def _run_rh(parts, order, mode, nparts=1, balanced=True, q_group_min_rows=None,
+            xchg=False):
     tab = rh.layout_table(_devices(order), balanced)
     rows = parts.shape[1]
     f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts,
-                                          q_group_min_rows=q_group_min_rows), 2)
+                                          q_group_min_rows=q_group_min_rows,
+                                          xchg=xchg), 2)
     out = f(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
     return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
 
@@ -173,17 +175,18 @@ def test_flat_kernel_exact_at_large_rows(interpret, rows, direct_rows):
         np.testing.assert_array_equal(got[i], want)
 
 
+@pytest.mark.parametrize("xchg", (False, True))
 @pytest.mark.parametrize("mode", ("f32", "bf16"))
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(8, 1), (16, 2), (24, 3)])
-def test_rh_integer_sums_are_exact(interpret, mode, order, rows, nparts):
+def test_rh_integer_sums_are_exact(interpret, mode, order, rows, nparts, xchg):
     """Every chunk part lands in its place on every core."""
     hidden = 3072
     d = np.arange(N)[:, None, None]
     r = np.arange(rows)[None, :, None]
     c = np.arange(hidden)[None, None, :] // 128
     parts = (((d + 1) * 3 + r * 5 + c * 7) % 11 - 5).astype(np.float32)
-    out = _run_rh(parts, order, mode, nparts)
+    out = _run_rh(parts, order, mode, nparts, xchg=xchg)
     for i in range(N):
         np.testing.assert_array_equal(out[i], parts.sum(0))
 
@@ -212,12 +215,14 @@ def _tree_ref(parts, order, mode, balanced=True):
     return out
 
 
+@pytest.mark.parametrize("xchg", (False, True))
 @pytest.mark.parametrize("mode", ("f32", "bf16"))
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(32, 1), (96, 2)])
-def test_rh_bits_follow_the_tree(interpret, mode, order, rows, nparts):
+def test_rh_bits_follow_the_tree(interpret, mode, order, rows, nparts, xchg):
+    """xchg: the third-level exchange sums the same pairs, the same bits."""
     parts = _random_parts(rows, H, seed=rows + 3)
-    got = _run_rh(parts, order, mode, nparts)
+    got = _run_rh(parts, order, mode, nparts, xchg=xchg)
     want = _tree_ref(parts, order, mode)
     for i in range(N):
         np.testing.assert_array_equal(got[i], want)
