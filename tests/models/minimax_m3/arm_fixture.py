@@ -3,7 +3,7 @@
 0 of the served TP8 / DCP2 / EP8 topology under a served env, runs the server's load-time post-processing and arms
 the MKB, so a load-time refusal or attribute error shows up on CPU instead of after a TPU GSM job's weight load.
 
-    python tests/models/minimax_m3/arm_fixture.py <env-file> [--layers N] [KEY=VALUE ...]
+    python tests/models/minimax_m3/arm_fixture.py <env-file> [--layers N] [--trace] [KEY=VALUE ...]
 
 <env-file>: any text holding the server env as KEY=VALUE items, e.g. the `sub_v2.py <sha> sc ws3b gsm --dry` print
 (a `cdk job create ...` line); parsed with mkb/tools/env_gate.parse_env. Extra KEY=VALUE items override it. The vLLM
@@ -40,6 +40,22 @@ with the result:
   5. pallas_all_reduce._ARMED: a rank-ordered record over a ("x",) JAX mesh of the 8 CPU devices (the server
      builds it in pallas_all_reduce.arm with collectives and TPU self-tests). armed_for / armed_rank are the real
      functions reading it.
+  6. --trace only: after arm, every torch tensor reachable from the model / plan / KV caches / vllm_torchtpu
+     module-level holders becomes a storage-less FakeTensor on device "tpu" (model code dispatches on
+     device.type == "tpu"); the step inputs are fake "tpu" tensors. Traced collectives are vLLM's own custom ops
+     (torch.ops.vllm.all_reduce / all_gather / reduce_scatter, whose fakes give the shapes). The jax_op
+     registrations a TPU load makes eagerly but a CPU load skips (moe_redundant assign / moves ops, gated on the
+     weights' device; tpu_runner._initialize_quantization_kernels' matmul ops) are made before the trace.
+
+--trace: for the served decode buckets inside the MKB window (mkb_range_window) plus one below and one above,
+Dynamo traces MiniMaxM3Model.forward with torch.compile(fullgraph=True, dynamic=False) and input_ids /
+positions dim 0 marked dynamic (vLLM _mark_dynamic_inputs; backed_size_oblivious when compile_sizes has 1). The
+forward context holds tpu_runner._dummy_run's warmup batch (pre-KV-init AttentionMetadata: T zeros, one token per
+request, pure decode, num_reqs as num_reqs_max_model_len); the KV caches are bound as allocate_layer_kv_stacks
+stacks of --blocks pages. The backend runs AOTAutograd over the graph (fake tensors: the jax_op fakes run) and
+never executes it. A bucket passes when its graph and guards are built; a pinned token dim raises
+ConstraintViolationError ("Constraints violated"). Every bucket is reported; exit 1 if any fails.
+
 Not run: profile_run / KV cache allocation (arm runs before them; the KV caches are the empty placeholders, as at
 the real arm), the DSpark draft model (only its config: decode rows, aux layers), torch.compile, TPU compiles.
 
@@ -169,6 +185,10 @@ def vllm_args(text: str, env: dict) -> dict:
         kv_offload=env.get("KV_OFFLOAD", "") == "true",
         max_model_len=int(env.get("MAX_MODEL_LEN", "262144") or 262144),
         ep=(env.get("ENABLE_EXPERT_PARALLEL", "true") or "true") == "true",
+        # recipe: MAX_NUM_SEQS, else the largest client concurrency
+        max_num_seqs=int(env.get("MAX_NUM_SEQS", "") or max(
+            [int(c) for c in re.split(r"[,+ ]", env.get("CLIENT_CONCURRENCIES", "") or "") if c.isdigit()] or [256])),
+        max_num_batched_tokens=int(env.get("MAX_NUM_BATCHED_TOKENS", "8192") or 8192),
     )
 
 
@@ -241,8 +261,29 @@ class _FakeGroup:
     def last_rank(self):
         return self.ranks[-1]
 
+    # Traced collectives (--trace): vLLM's own custom ops (GroupCoordinator's use_custom_op_call form), whose
+    # registered fakes give the shapes; the graph is never run.
+    def all_reduce(self, x):
+        import torch
+
+        return x if self.world_size == 1 else torch.ops.vllm.all_reduce(x, group_name=self.unique_name)
+
+    def all_gather(self, x, dim: int = -1):
+        import torch
+
+        if self.world_size == 1:
+            return x
+        return torch.ops.vllm.all_gather(x, dim % x.dim(), self.world_size, group_name=self.unique_name)
+
+    def reduce_scatter(self, x, dim: int = -1):
+        import torch
+
+        if self.world_size == 1:
+            return x
+        return torch.ops.vllm.reduce_scatter(x, dim % x.dim(), self.world_size, group_name=self.unique_name)
+
     def __getattr__(self, name):
-        raise RuntimeError(f"arm_fixture: _FakeGroup({self.unique_name}).{name} is not stubbed (a collective at load?)")
+        raise RuntimeError(f"arm_fixture: _FakeGroup({self.unique_name}).{name} is not stubbed")
 
 
 class _FakePG:
@@ -402,7 +443,8 @@ def fake_jax_op_cpu_calls() -> None:
     def call(self, *args, **kwargs):
         ts = [t for a in (*args, *kwargs.values()) for t in (a if isinstance(a, (list, tuple)) else (a,))
               if isinstance(t, torch.Tensor)]
-        if not ts or any(t.device.type != "cpu" for t in ts) or self._abstract_fn is None:
+        if (torch.compiler.is_compiling() or not ts or any(t.device.type != "cpu" for t in ts)
+                or self._abstract_fn is None):
             return orig(self, *args, **kwargs)
         norm_args = tuple(pallas._normalize_caller_arg(a) for a in args)
         norm_kwargs = {k: pallas._normalize_caller_arg(v) for k, v in kwargs.items()}
@@ -438,7 +480,8 @@ def build_vllm_config(model_dir: str, draft_dir: str, a: dict):
               decode_context_parallel_size=a["dcp"], cp_kv_cache_interleave_size=a["interleave"],
               enable_expert_parallel=a["ep"], kv_cache_dtype=a["kv_dtype"], block_size=128,
               max_model_len=a["max_model_len"], skip_tokenizer_init=True, trust_remote_code=True,
-              load_format="dummy", max_num_seqs=256, max_num_batched_tokens=8192, enforce_eager=True,
+              load_format="dummy", max_num_seqs=a["max_num_seqs"],
+              max_num_batched_tokens=a["max_num_batched_tokens"], enforce_eager=True,
               language_model_only=True)
     if a["spec_k"]:
         kw["speculative_config"] = {"method": "dspark", "model": draft_dir, "num_speculative_tokens": a["spec_k"]}
@@ -450,7 +493,7 @@ def build_vllm_config(model_dir: str, draft_dir: str, a: dict):
 
 
 # ------------------------------------------------------------------------------------------------ main
-def run(text: str, extra=(), layers: int = 12) -> int:
+def run(text: str, extra=(), layers: int = 12, trace: bool = False, aot: bool = True, blocks: int = 64) -> int:
     env = served_env(text, extra)
     a = vllm_args(text, env)
     os.environ.update({k: v for k, v in env.items()})
@@ -484,7 +527,341 @@ def run(text: str, extra=(), layers: int = 12) -> int:
         return 1
     print(f"[arm_fixture] jax_op CPU calls (shape-only): {JAX_OP_CALLS}")
     print(f"[arm_fixture] ARM OK: {n} MKB layers, {time.perf_counter() - t0:.1f} s; stubs: " + "; ".join(STUBS))
+    if not trace:
+        return 0
+    t1 = time.perf_counter()
+    try:
+        done = trace_stage(model, vllm_config, a, aot=aot, blocks=blocks)
+    except Exception:
+        print(f"[arm_fixture] TRACE FAILED after {time.perf_counter() - t1:.1f} s (buckets traced OK: {TRACED})",
+              flush=True)
+        traceback.print_exc(limit=2)
+        return 1
+    print(f"[arm_fixture] TRACE OK: buckets {done} ({'aot_eager' if aot else 'eager'}, fullgraph, dim 0 dynamic), "
+          f"{time.perf_counter() - t1:.1f} s")
     return 0
+
+
+# ------------------------------------------------------------------------------------------- --trace stage
+TRACED: list[int] = []
+FAILED: list = []
+
+
+def _user_frame(e: BaseException) -> str:
+    """The innermost src/ frame of the error's user stack (Dynamo's "User stack" / "from user code" text)."""
+    import re
+
+    text = str(e)
+    hits = re.findall(r'File "([^"]+/src/vllm_torchtpu/[^"]+)", line (\d+), in (\w+)', text)
+    if not hits:
+        return "?"
+    f, line, fn = hits[-1]
+    return f"{f.split('/src/')[-1]}:{line} ({fn})"
+
+
+class _Traced(Exception):
+    """Raised by the trace backend's compiled callable: Dynamo finished the trace and its guards (the dim-0
+    constraint check included) and is about to run the graph, which the fixture does not (no TPU kernels)."""
+
+
+def bind_kv_stacks(vllm_config, blocks: int) -> dict:
+    """The KV cache manager's binding at `blocks` pages: every MiniMax-M3 cache module of the static forward
+    context with a kv_stack tag goes into allocate_layer_kv_stacks (others get a per-layer zeros cache), then
+    tpu_bind_kv_cache binds them by layer name, as KVCacheManager.initialize_kv_cache does."""
+    import torch
+
+    from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3Cache
+    from vllm_torchtpu.runner.kv_cache_manager import allocate_layer_kv_stacks
+    from vllm_torchtpu.utils import tpu_bind_kv_cache
+
+    ctx = vllm_config.compilation_config.static_forward_context
+    entries, caches = {}, {}
+    for i, (name, mod) in enumerate(ctx.items()):
+        if not isinstance(mod, MiniMaxM3Cache):
+            continue
+        spec = mod.get_kv_cache_spec(vllm_config)
+        shape = mod.kv_cache_shape(blocks)
+        if shape is None:
+            shape = (blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
+        if mod.kv_stack is not None:
+            kind, row, share = mod.kv_stack
+            entries[name] = (kind, row, share, tuple(shape), spec.dtype, (i, 0))
+        else:
+            caches[name] = torch.zeros(shape, dtype=spec.dtype)
+    if entries:
+        caches.update(allocate_layer_kv_stacks(entries, "cpu"))
+    tpu_bind_kv_cache(caches, ctx, [])
+    return caches
+
+
+class FakeTpu:
+    """Stub 6 (--trace only): the traced program sees "tpu" tensors, as on the server: model code dispatches on
+    tensor.device.type == "tpu" (Pallas kernels vs CPU reference paths, e.g. moe_redundant.remap_ids). After arm,
+    every torch tensor reachable from the model (parameters, buffers, plain / container module attributes, the
+    plan), the bound KV caches and the module-level tensor holders of vllm_torchtpu (mkb_layout / norm_hoist
+    stacks, ...) is replaced by a FakeTensor of the same shape / dtype / strides on device "tpu" (no storage);
+    tensors that alias stay aliased. The step inputs are built as fake "tpu" tensors too."""
+
+    def __init__(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        self.mode = FakeTensorMode(allow_non_fake_inputs=True)
+        self.memo: dict = {}
+        self.seen: set = set()
+        self.count = 0
+
+    def tensor(self, t):
+        import torch
+
+        from torch._subclasses.fake_tensor import FakeTensor
+
+        if isinstance(t, FakeTensor) or t.device.type == "meta":
+            return t
+        got = self.memo.get(id(t))
+        if got is not None:
+            return got[1]
+        with self.mode:
+            f = torch.empty_strided(tuple(t.shape), tuple(t.stride()), dtype=t.dtype, device="tpu")
+        if isinstance(t, torch.nn.Parameter):
+            f = torch.nn.Parameter(f, requires_grad=False)
+        self.memo[id(t)] = (t, f)  # keep t alive: ids stay unique
+        self.count += 1
+        return f
+
+    def walk(self, x, depth: int = 0):
+        """x with every reachable torch tensor faked (containers rebuilt, objects / modules updated in place)."""
+        import dataclasses
+
+        import torch
+
+        if isinstance(x, torch.Tensor):
+            return self.tensor(x)
+        if depth > 8 or isinstance(x, (str, bytes, int, float, bool, type(None), type)) or callable(x) and \
+                not isinstance(x, torch.nn.Module):
+            return x
+        if isinstance(x, (list, tuple)):
+            out = [self.walk(v, depth + 1) for v in x]
+            if all(o is v for o, v in zip(out, x)):
+                return x
+            return type(x)(out) if not hasattr(x, "_fields") else type(x)(*out)
+        if isinstance(x, dict):
+            for k in list(x):
+                v = x[k]
+                n = self.walk(v, depth + 1)
+                if n is not v:
+                    x[k] = n
+            return x
+        if id(x) in self.seen:
+            return x
+        self.seen.add(id(x))
+        if isinstance(x, torch.nn.Module):
+            for d in (x._parameters, x._buffers):
+                for k, v in list(d.items()):
+                    if v is not None:
+                        d[k] = self.tensor(v)
+            for k, v in list(vars(x).items()):
+                if k in ("_parameters", "_buffers", "_modules"):
+                    continue
+                n = self.walk(v, depth + 1)
+                if n is not v:
+                    x.__dict__[k] = n
+            for m in x._modules.values():
+                if m is not None:
+                    self.walk(m, depth + 1)
+            return x
+        if dataclasses.is_dataclass(x) or hasattr(x, "__dict__") and type(x).__module__.startswith(
+                ("vllm_torchtpu", "vllm.")):
+            for k, v in list(getattr(x, "__dict__", {}).items()):
+                n = self.walk(v, depth + 1)
+                if n is not v:
+                    try:
+                        object.__setattr__(x, k, n)
+                    except (AttributeError, TypeError):
+                        pass
+        return x
+
+    def globals_(self) -> None:
+        """Module-level tensors / tensor containers of vllm_torchtpu (stacks, tables, cached index tensors)."""
+        import torch
+
+        for name, mod in list(sys.modules.items()):
+            if not name.startswith("vllm_torchtpu") or mod is None:
+                continue
+            for k, v in list(vars(mod).items()):
+                if isinstance(v, torch.Tensor) or isinstance(v, (dict, list)) and _holds_tensor(v):
+                    n = self.walk(v)
+                    if n is not v:
+                        setattr(mod, k, n)
+
+
+def _holds_tensor(x, depth: int = 0) -> bool:
+    import torch
+
+    if isinstance(x, torch.Tensor):
+        return True
+    if depth > 3:
+        return False
+    if isinstance(x, dict):
+        return any(_holds_tensor(v, depth + 1) for v in x.values())
+    if isinstance(x, (list, tuple)):
+        return any(_holds_tensor(v, depth + 1) for v in x)
+    return False
+
+
+def decode_metadata(vllm_config, a: dict, num_tokens: int, fake=None) -> tuple:
+    """tpu_runner._dummy_run's warmup batch (pre-KV-init AttentionMetadata form): input ids / positions of
+    `num_tokens` zeros, one token per request for min(T, num_reqs) requests, pure-decode request_distribution,
+    seq_lens 1, a zero block table of num_reqs x blocks-per-request; num_reqs as the runner's
+    num_reqs_max_model_len (SMEM page budget, max_num_reqs, max_num_tokens)."""
+    import torch
+    from vllm.utils.math_utils import cdiv
+
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend, page_table_entry_bytes
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.runner.utils import MIN_NUM_SEQS
+
+    pads = token_paddings(vllm_config)
+    blocks_per_req = cdiv(vllm_config.model_config.max_model_len, vllm_config.cache_config.block_size)
+    num_reqs = min(PallasAttentionBackend.get_max_num_seqs_for_pages(blocks_per_req,
+                                                                     page_table_entry_bytes(vllm_config)),
+                   max(a["max_num_seqs"], MIN_NUM_SEQS), pads[-1])
+    actual = min(num_tokens, num_reqs)
+    input_ids = torch.zeros(num_tokens, dtype=torch.int32)
+    positions = torch.zeros(num_tokens, dtype=torch.int32)
+    qsl = torch.cumsum(torch.tensor([0] + [1] * actual + [0] * (num_reqs - actual), dtype=torch.int32), 0,
+                       dtype=torch.int32)
+    md = AttentionMetadata(input_positions=positions,
+                           block_tables=torch.zeros(num_reqs * blocks_per_req, dtype=torch.int32),
+                           seq_lens=torch.ones(num_reqs, dtype=torch.int32), query_start_loc=qsl,
+                           request_distribution=torch.tensor([actual] * 3, dtype=torch.int32))
+    if fake is not None:
+        input_ids, positions = fake.tensor(input_ids), fake.tensor(positions)
+        md = AttentionMetadata(input_positions=positions, block_tables=fake.tensor(md.block_tables),
+                               seq_lens=fake.tensor(md.seq_lens), query_start_loc=fake.tensor(md.query_start_loc),
+                               request_distribution=fake.tensor(md.request_distribution))
+    return input_ids, positions, md, num_reqs
+
+
+def tpu_load_prebuilds(vllm_config) -> None:
+    """The jax_op registrations a TPU load makes eagerly and the CPU load skips (gated on the weights' device being
+    "tpu", or done by runner pieces the fixture does not run): moe_redundant's assign / moves ops (its
+    process-weights hook: `if device.type == "tpu"`), tpu_runner._initialize_quantization_kernels (the quantized
+    matmul ops). Dynamo cannot trace a registration, so the trace needs them built first, as on TPU."""
+    from vllm.config import set_current_vllm_config
+
+    from vllm_torchtpu.layers.adapter import moe_redundant
+    from vllm_torchtpu.layers.adapter.linear_common import _get_quantized_matmul_fp4_op, _get_quantized_matmul_op
+
+    if moe_redundant.ENABLED:
+        moe_redundant._get_assign_op()
+        if moe_redundant.FAST:
+            moe_redundant._get_assign_fast_op()
+        if moe_redundant.MOVES:
+            moe_redundant._get_moves_op()
+    with set_current_vllm_config(vllm_config):
+        _get_quantized_matmul_op()
+        _get_quantized_matmul_fp4_op()
+
+
+def trace_buckets(pads) -> list:
+    """The served decode buckets in the MKB window (applies' open interval) plus the bucket below and above."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    lo, hi = mb.mkb_range_window(paddings=pads)
+    inside = [p for p in pads if lo < p < hi]
+    below = [p for p in pads if p <= lo][-1:]
+    above = [p for p in pads if p >= hi][:1]
+    return below + inside + above
+
+
+def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 64) -> list:
+    """For each bucket: torch.compile(fullgraph=True, dynamic=False) of MiniMaxM3Model.forward with input_ids /
+    positions dim 0 marked dynamic (vLLM _mark_dynamic_inputs; backed_size_oblivious when compile_sizes has 1,
+    as TpuPlatform switches it), under the step's forward context. The backend runs AOTAutograd over the graph
+    (fake tensors: every jax_op's registered fake runs) and returns a callable that raises _Traced, so a bucket
+    passes once Dynamo produced its graph and guards (a pinned dynamic dim raises ConstraintViolationError)."""
+    import contextlib
+
+    import torch
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+    from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3Model
+
+    inner = model.model
+    tpu_load_prebuilds(vllm_config)
+    caches = bind_kv_stacks(vllm_config, blocks)
+    pads = token_paddings(vllm_config)
+    if tuple(mb.PADDINGS["p"]) != tuple(pads):
+        raise RuntimeError(f"mkb_backbone.PADDINGS {mb.PADDINGS['p']} != the runner paddings {pads} "
+                           "(arm_route_large records them)")
+    buckets = trace_buckets(pads)
+    fake = FakeTpu()
+    fake.walk(model)
+    fake.walk(vllm_config.compilation_config.static_forward_context)
+    fake.globals_()
+    STUBS.append(f"--trace: {fake.count} tensors (model, plan, KV caches, vllm_torchtpu module-level holders) "
+                 "replaced by fake 'tpu' tensors; traced collectives = vLLM's custom ops (fakes)")
+    caches = {k: fake.tensor(v) for k, v in caches.items()}
+    shapes = {k: list(v.shape) for k, v in caches.items() if k.endswith(".0.self_attn.attn") or ".0." in k}
+    print(f"[arm_fixture] trace: paddings {pads}; buckets {buckets}; KV {len(caches)} caches bound, layer 0 "
+          f"{shapes}", flush=True)
+    sizes = vllm_config.compilation_config.compile_sizes or []
+    fx_patch = (torch.fx.experimental._config.patch(backed_size_oblivious=True) if 1 in sizes
+                else contextlib.nullcontext())
+    graphs = {}
+
+    def backend(gm, example_inputs):
+        graphs["gm"] = gm
+        if aot:
+            from torch._dynamo.backends.debugging import aot_eager
+
+            aot_eager(gm, example_inputs)  # AOTAutograd over fake tensors (custom ops' fakes)
+
+        def run(*args):
+            raise _Traced()
+
+        return run
+
+    def fwd(input_ids, positions):
+        return MiniMaxM3Model.forward(inner, input_ids, positions)
+
+    for t in buckets:
+        torch._dynamo.reset()
+        input_ids, positions, md, num_reqs = decode_metadata(vllm_config, a, t, fake)
+        per_layer = {name: md for name in caches}
+        torch._dynamo.mark_dynamic(input_ids, 0)
+        torch._dynamo.mark_dynamic(positions, 0)
+        ws = mb.ws_step(mb.plan_of(inner), t) if mb.plan_of(inner) is not None else False
+        compiled = torch.compile(fwd, fullgraph=True, dynamic=False, backend=backend)
+        t0 = time.perf_counter()
+        try:
+            with set_current_vllm_config(vllm_config), set_forward_context(per_layer, vllm_config, num_tokens=0), \
+                    fx_patch:
+                try:
+                    compiled(input_ids, positions)
+                    raise RuntimeError(f"arm_fixture: T{t} ran without the trace backend (no graph compiled?)")
+                except _Traced:
+                    pass
+        except Exception as e:  # report every bucket; the first one's traceback in full
+            where = _user_frame(e)
+            FAILED.append((t, f"{type(e).__name__}: {str(e).splitlines()[0][:200]}", where))
+            print(f"[arm_fixture] trace T{t} FAILED ({num_reqs} reqs, ws step {ws}): {FAILED[-1][1]} at {where}",
+                  flush=True)
+            if len(FAILED) == 1:
+                traceback.print_exc()
+            continue
+        n_ops = sum(1 for nd in graphs["gm"].graph.nodes if nd.op == "call_function")
+        mkb_ops = sorted({str(nd.target).split(".")[1] for nd in graphs["gm"].graph.nodes
+                          if nd.op == "call_function" and "mkb" in str(nd.target)})
+        print(f"[arm_fixture] trace T{t} OK ({num_reqs} reqs, ws step {ws}): {n_ops} graph ops, MKB ops "
+              f"{mkb_ops}, {time.perf_counter() - t0:.1f} s", flush=True)
+        TRACED.append(t)
+    if FAILED:
+        raise RuntimeError(f"trace failed at buckets {[f[0] for f in FAILED]}: " +
+                           "; ".join(f"T{t}: {m} at {w}" for t, m, w in FAILED))
+    return buckets
 
 
 def load_model(vllm_config):
@@ -545,8 +922,12 @@ def main(argv=None) -> int:
     p.add_argument("env_file")
     p.add_argument("extra", nargs="*", help="KEY=VALUE overrides")
     p.add_argument("--layers", type=int, default=12)
-    args = p.parse_args(argv)
-    return run(open(args.env_file).read(), args.extra, args.layers)
+    p.add_argument("--trace", action="store_true", help="after arm: Dynamo-trace the decode forward per bucket")
+    p.add_argument("--trace-backend", choices=("aot_eager", "eager"), default="aot_eager")
+    p.add_argument("--blocks", type=int, default=64, help="KV pages per stack for --trace")
+    args = p.parse_intermixed_args(argv)
+    return run(open(args.env_file).read(), args.extra, args.layers, trace=args.trace,
+               aot=args.trace_backend == "aot_eager", blocks=args.blocks)
 
 
 if __name__ == "__main__":
