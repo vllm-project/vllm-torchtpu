@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
     TPU_MOE_REPLICA_SPLIT_MIN_TOKENS: int = 0
+    TPU_MOE_REPLICA_ASSIGN_COST: bool = False
     TPU_MOE_ROUTE_SELECT_MAX_TOKENS: int = 512
     TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS: int = 512
     TPU_MOE_ROUTE_SELECT_FOLD: bool = True
@@ -1983,6 +1984,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_REPLICA_SPLIT_MIN_TOKENS": env_nonnegative_int(
         "TPU_MOE_REPLICA_SPLIT_MIN_TOKENS", 0
     ),
+    # With TPU_MOE_REPLICA_ASSIGN_MOVES: weigh each touched expert by the
+    # folded decode MoE kernel's time for its routed rows instead of one per
+    # expert (kernels/moe_replica_assign.py move_costs; its table is the
+    # MiniMax-M3.1 EP8 kernel on tpu7x: 1x a weight read up to 16 rows, up to
+    # 3.6x for a 128-row tile, per tile above), and walk the copies twice,
+    # moving an expert across when the two ranks' load gap is at least its
+    # weight (cost_walk). Changes which rank computes an expert, not the math.
+    "TPU_MOE_REPLICA_ASSIGN_COST": env_bool("TPU_MOE_REPLICA_ASSIGN_COST"),
     # NVFP4 MoE steps of at most this many tokens run the top-k, renorm,
     # padding mask and replica moves as one kernel (kernels/moe_route_select.py,
     # same output) when routing is exactly that chain: a sigmoid router with a
