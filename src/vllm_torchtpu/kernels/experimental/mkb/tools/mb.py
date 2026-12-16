@@ -377,7 +377,8 @@ def _prof_one(one, args, feed, tag, hlo_text, calls):
            "one_busy_union_us": round(med[3], 1), "one_idle_us": round(med[0] - med[3], 1),
            "one_segs_us": {k: round(v, 2) for k, v in sorted(med[1].items())},
            "one_segops_us": {k: round(v, 2) for k, v in sorted(med[2].items(), key=lambda kv: -kv[1])[:top]}}
-    if os.environ.get("MB_PROF_SEQ"):
+    seq = os.environ.get("MB_PROF_SEQ", "")
+    if seq == "1" or tag.rsplit("_T", 1)[0] in seq.split(","):
         ms = med[4]
         out["one_seq"] = [f"{(a0 - ms) / 1e3:.2f} {(a1 - a0) / 1e3:.2f} {sg} {_opkey(nm)}"
                           for a0, a1, nm, sg in sorted(med[5]) if a1 - a0 >= 300][:400]
