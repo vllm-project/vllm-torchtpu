@@ -4152,9 +4152,11 @@ class _GreedyProcessor:
 
     def __init__(self):
         self.calls = []
+        self.biases = []
 
-    def get_top_tokens(self, lm_head, hidden):
+    def get_top_tokens(self, lm_head, hidden, embedding_bias=None):
         self.calls.append((lm_head, tuple(hidden.shape)))
+        self.biases.append(embedding_bias)
         return hidden[:, 1].to(torch.int64)
 
 
@@ -4288,6 +4290,90 @@ def test_fused_loop_proposes_every_step_with_the_greedy_head():
     assert stacked.dtype == torch.int32
     assert stacked.tolist() == [[7, 8, 9], [3, 4, 5]]
     assert len(owner.logits_processor.calls) == 3
+
+
+def _fused_loop_tokens(owner, hidden):
+    from vllm_torchtpu.spec_decode.mtp_fused_loop import _MtpFusedLoop
+
+    class _Mtp(torch.nn.Module):
+        def forward(
+            self,
+            input_ids,
+            positions,
+            hidden_states,
+            intermediate_tensors=None,
+            inputs_embeds=None,
+            spec_step_idx=0,
+        ):
+            return hidden_states
+
+        compute_logits = staticmethod(_no_compute_logits)
+
+    loop = _MtpFusedLoop(
+        vllm_config=SimpleNamespace(),
+        prefix="mtp_fused_loop_k2",
+        mtp=_Mtp(),
+        num_steps=1,
+        greedy_head_owner=owner,
+    )
+    rows = hidden.shape[0]
+    zeros = torch.zeros(rows, dtype=torch.int32)
+    return loop(None, zeros, hidden, zeros)
+
+
+def _step_tokens(owner, hidden):
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_model = SimpleNamespace(
+        draft_id_to_target_id=None, compute_logits=_no_compute_logits
+    )
+    proposer._draft_greedy_head_owner = owner
+    return Eagle3Proposer._draft_propose_token.__wrapped__.__wrapped__(proposer, hidden)
+
+
+@pytest.mark.parametrize("path", ["per_step", "fused_loop"])
+def test_draft_greedy_head_passes_the_head_bias(path):
+    """The draft's greedy tokens take the head's bias, as the runner's
+    greedy_top_tokens.top_tokens does, on the per-step programs and in the
+    fused loop: resolve_head_owner admits a biased head."""
+    owner = _greedy_head_owner()
+    bias = torch.tensor([0.5, -0.5])
+    owner.lm_head.bias = bias
+    hidden = torch.tensor([[0.0, 7.0], [0.0, 3.0]])
+
+    run = _step_tokens if path == "per_step" else _fused_loop_tokens
+    tokens = run(owner, hidden)
+
+    assert tokens.dtype == torch.int32
+    assert owner.logits_processor.biases
+    assert all(b is bias for b in owner.logits_processor.biases)
+
+
+@pytest.mark.parametrize("path", ["per_step", "fused_loop"])
+def test_draft_greedy_head_under_lora_takes_the_wrappers_logits(monkeypatch, path):
+    """A LoRA logits processor has no get_top_tokens of its own (the call
+    would reach the base layer and drop the head's LoRA delta), so the draft
+    takes the argmax of the wrapper's logits, as the runner does."""
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    class _LoraProcessor:
+        def __call__(self, lm_head, hidden, bias):
+            # Logits whose argmax is column 0's value as an index.
+            return torch.nn.functional.one_hot(hidden[:, 0].long(), 9).float()
+
+        def get_top_tokens(self, *_a, **_k):
+            raise AssertionError("the base layer drops the LoRA delta")
+
+    monkeypatch.setattr(greedy_top_tokens, "LogitsProcessorWithLoRA", _LoraProcessor)
+    owner = SimpleNamespace(
+        logits_processor=_LoraProcessor(), lm_head=SimpleNamespace()
+    )
+    hidden = torch.tensor([[5.0, 7.0], [2.0, 3.0]])
+
+    run = _step_tokens if path == "per_step" else _fused_loop_tokens
+    tokens = run(owner, hidden)
+
+    assert tokens.dtype == torch.int32
+    assert tokens.reshape(2, -1)[:, 0].tolist() == [5, 2]
 
 
 class _TpuTypedTensor(torch.Tensor):

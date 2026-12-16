@@ -43,6 +43,8 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.runner import greedy_top_tokens
+
 
 class MtpDraftModel(Protocol):
     """What the loop calls on the MTP draft. The draft is an nn.Module, but
@@ -78,9 +80,12 @@ class _MtpFusedLoop(nn.Module):
         """The greedy draft token of each row, [p] int32."""
         owner = self.greedy_head_owner
         if owner is not None:
-            return owner.logits_processor.get_top_tokens(
-                owner.lm_head, hidden_states
-            ).to(torch.int32)
+            # The runner's rule: the head's bias, and a LoRA wrapper's logits.
+            return (
+                greedy_top_tokens.top_tokens(owner, hidden_states)
+                .view(-1)
+                .to(torch.int32)
+            )
         return self.mtp.compute_logits(hidden_states).argmax(dim=-1).to(torch.int32)
 
     def forward(

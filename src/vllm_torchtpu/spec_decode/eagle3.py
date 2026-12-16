@@ -56,6 +56,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -500,8 +501,6 @@ class Eagle3Proposer:
             or getattr(draft_model, "draft_id_to_target_id", None) is not None
         ):
             return
-        from vllm_torchtpu.runner import greedy_top_tokens
-
         try:
             owner = greedy_top_tokens.resolve_head_owner(
                 draft_model, self.runner._dp_lockstep_enabled()
@@ -1515,12 +1514,10 @@ class Eagle3Proposer:
             owner = self._draft_greedy_head_owner
             if owner is not None:
                 # Greedy top tokens: the vocab-parallel argmax over the
-                # draft's BF16 head.
-                # torch's Module.__getattr__ stub types the owner's
-                # logits_processor submodule as Module | Tensor.
-                # pyrefly: ignore[missing-attribute]
-                tokens = owner.logits_processor.get_top_tokens(owner.lm_head, hidden)
-                return tokens.to(torch.int32)
+                # draft's BF16 head, with the runner's rule for the head's
+                # bias and a LoRA wrapper.
+                tokens = greedy_top_tokens.top_tokens(owner, hidden)
+                return tokens.view(-1).to(torch.int32)
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
