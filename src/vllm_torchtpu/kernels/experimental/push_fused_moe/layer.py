@@ -53,6 +53,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
 from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
     DECODE_HEIGHT_RUNGS,
     DECODE_PUSH_TOKENS,
+    PREFILL_HEIGHT_RUNGS,
     build_combine_decode_kernel,
     build_combine_fs_kernel,
     build_push_moe_kernel,
@@ -456,6 +457,7 @@ def fused_ep_moe_push(
     own_rows_direct=False,
     rowquant_kernel=False,
     shared_prequant=False,
+    prefill_ladder=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -589,6 +591,10 @@ def fused_ep_moe_push(
     quantize the activations for the shared expert
     (shared_expert.quantize_rows), so the shared expert reads FP8 rows instead
     of reading and quantizing the bf16 ones itself. Same outputs.
+
+    `prefill_ladder` gives a four-bit build of more than DECODE_PUSH_TOKENS
+    rows a shard, at the default tile height and ladder, the tile heights
+    kernel.PREFILL_HEIGHT_RUNGS instead of HEIGHT_RUNGS' two. Same outputs.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -814,6 +820,15 @@ def fused_ep_moe_push(
         # drafter's tuning) keeps the build it asked for.
         height_rungs_override = DECODE_HEIGHT_RUNGS
         hbm_staging = False
+    elif (
+        prefill_ladder
+        and height_rungs_override == 0
+        and capacity == PREFILL_HEIGHT_RUNGS[-1]
+        and weight_format == WeightFormat.FP4
+    ):
+        # Measured on four-bit weights only, whose widening is the visit's
+        # fixed cost (kernel.PREFILL_HEIGHT_RUNGS).
+        height_rungs_override = PREFILL_HEIGHT_RUNGS
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
     # The routing payload and the exchange kernel's row order in one kernel
     # (plan_kernel.build_local_route) where the exchange copies the rows.
@@ -1962,6 +1977,7 @@ def fused_ep_moe_push(
         bool(own_rows_direct),
         bool(rowquant_kernel),
         bool(shared_prequant),
+        bool(prefill_ladder),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

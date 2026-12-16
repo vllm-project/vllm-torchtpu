@@ -77,7 +77,8 @@ logger = init_logger(__name__)
 # meta row (host.push_dispatch_segments).
 N_DISPATCH_TABLES = 2
 # Tile heights the FFN body is emitted at (v2's HEIGHT_RUNGS, chosen for
-# this build). Each rung is a full copy of the body in the program text: at
+# this build) where no ladder below applies. Each rung is a full copy of the
+# body in the program text: at
 # the DP16 g25 shape four rungs are 47.0k LLO bundles and two 25.7k, and the
 # larger program costs more than the rows the finer ladder saves (kernel
 # slope at the served g25 / g9 shapes on eight shards: 271 -> 257 and
@@ -91,6 +92,14 @@ HEIGHT_RUNGS = 2
 # heavier tiles of a full 64-row bucket where they were.
 DECODE_PUSH_TOKENS = 64
 DECODE_HEIGHT_RUNGS = (16, 64, 128)
+# A four-bit prefill-sized build at the same tile height gets one more rung
+# below 64: a 1024-token chunk on eight shards puts ~16 rows on an expert
+# (6 x 1024 / 384), and the 32-row body's block-scale sums and matmul cost
+# less per visit than the 64-row one's while the weight widening stays the
+# same (the visit is compute-bound: its weights land before its first block
+# is read). Measured at the served DSv4.1 dims (FP4, 52 slots a shard, EP8);
+# a fourth rung (16, 32, 64, 128) lost more to program size than it saved.
+PREFILL_HEIGHT_RUNGS = (32, 64, 128)
 
 
 def tile_height_rungs(tile_m, override=0):

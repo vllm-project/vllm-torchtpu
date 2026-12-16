@@ -160,6 +160,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT: bool = True
     MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_SHARED_PREQUANT: bool = True
+    MOE_FUSED_EP_PUSH_PREFILL_LADDER: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
@@ -1275,6 +1276,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the bf16 ones. Same outputs.
     "MOE_FUSED_EP_PUSH_SHARED_PREQUANT": env_bool(
         "MOE_FUSED_EP_PUSH_SHARED_PREQUANT", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with four-bit expert weights, steps of
+    # more than 64 tokens a shard: the expert kernel's tile heights 32/64/128
+    # (kernel.PREFILL_HEIGHT_RUNGS) instead of 64/128, so lightly routed
+    # experts run the 32-row body. Same outputs.
+    "MOE_FUSED_EP_PUSH_PREFILL_LADDER": env_bool(
+        "MOE_FUSED_EP_PUSH_PREFILL_LADDER", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
     # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64
