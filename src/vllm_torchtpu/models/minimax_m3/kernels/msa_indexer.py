@@ -63,8 +63,36 @@ if DEFAULT_PAGES_PER_STEP <= 0 or DEFAULT_PAGES_PER_STEP % 32:
 # The block_q class (decode, MTP verify) runs the v3 DMA ring; 128 pages per
 # step keep more bytes in flight (j-dba77583: 32 req x 8 tokens at 128K,
 # 1.95 -> 1.66 ms). The large prefill class keeps DEFAULT_PAGES_PER_STEP.
-DEFAULT_SMALL_PAGES_PER_STEP = 128
+# TPU_MINIMAX_M3_INDEXER_SMALL_PAGES_PER_STEP (default 128): the block_q class's pages per step, a multiple of 32.
+# A work item costs a fixed ~1.3 us (its 128 predicated page-copy descriptors, q tile, flush, output block) whatever
+# its live pages; c32 split decode scores <= 64 pages per request part, so 128-page groups are mostly empty there.
+# Bit-identical scores (each page maximum is one dot).
+SMALL_PAGES_PER_STEP_ENV = "TPU_MINIMAX_M3_INDEXER_SMALL_PAGES_PER_STEP"
+DEFAULT_SMALL_PAGES_PER_STEP = int(os.environ.get(SMALL_PAGES_PER_STEP_ENV, "128"))
+if DEFAULT_SMALL_PAGES_PER_STEP <= 0 or DEFAULT_SMALL_PAGES_PER_STEP % 32:
+    raise ValueError(
+        f"{SMALL_PAGES_PER_STEP_ENV} must be a positive multiple of 32, got {DEFAULT_SMALL_PAGES_PER_STEP}"
+    )
 DEFAULT_KERNEL = "v3"
+
+
+class _IdxScopes:
+    """MKB_IDX_SCOPES=1 (profiling only): consecutive named scopes over the v3 decode body's pieces (mk_s06*_; trace
+    regions under --xla_enable_custom_call_region_trace). Same code otherwise."""
+
+    def __init__(self):
+        self.on, self.cur = os.environ.get("MKB_IDX_SCOPES", "") == "1", None
+
+    def enter(self, name):
+        self.close()
+        if self.on:
+            self.cur = jax.named_scope(name)
+            self.cur.__enter__()
+
+    def close(self):
+        if self.cur is not None:
+            self.cur.__exit__(None, None, None)
+            self.cur = None
 # Rows per token-major query tile of the block_q class (see `block_scores`).
 _SMALL_TILE_Q = 64
 # Folded 4-bit and fp8 pages are scored transposed (`_chunk_maxima_t`), whose
@@ -1055,6 +1083,8 @@ def _kernel_v3(
     if mode == "grid":
         pl.when(step == 0)(first_step)
 
+    _isc = _IdxScopes()
+    _isc.enter("mk_s06p_pre")
     base, live = group(step)
     next_base, next_live = ahead_group(step + ahead)
     if defer:
@@ -1063,6 +1093,7 @@ def _kernel_v3(
         entry = work_ref[step]
         row0 = pl.multiple_of((entry >> _TILE_SHIFT) * block_q, _ROW_ALIGN)
         col0 = pl.multiple_of((entry & _GROUP_MASK) * pages_per_step, pages_per_step)
+    _isc.enter("mk_s06q_q")
     if quad:
         q = q_load().astype(jnp.float32)
         amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
@@ -1083,6 +1114,7 @@ def _kernel_v3(
     else:
         q_pair = _paired_query(q_load().astype(jnp.bfloat16))
         row_scale = None
+    _isc.close()
     num_chunks = pages_per_step // chunk
     # The ahead group's descriptors, spread over the first `issue_chunks`
     # chunks' page pairs (in one chunk they crowd its scalar slots; with
@@ -1358,7 +1390,9 @@ def _kernel_v3(
         """Score the group's first `scored` chunks; the rest are past the
         request's last page (their scores are never read) and only issue
         their share of the ahead group's descriptors."""
+        _isc.enter("mk_s06w_wait")
         wait_pages(live, slot)
+        _isc.close()
         if super_n:
             super_body(slot, scored, next_full)
             return
@@ -1367,7 +1401,9 @@ def _kernel_v3(
         if defer:
             # The previous step's last chunk (a dummy at step 0: chunk 0's
             # own maxima overwrite it below).
+            _isc.enter("mk_s06f_flush")
             flush_pending()
+        _isc.enter("mk_s06c_chunks")
         for c in range(num_chunks):
             pages = range(
                 min(c * share, pages_per_step), min((c + 1) * share, pages_per_step)
@@ -1394,6 +1430,7 @@ def _kernel_v3(
                     )
             else:
                 start(next_base, next_live, pages, (slot + ahead) % slots, next_full)
+        _isc.enter("mk_s06o_out")
         if lane_maxima:
             # Lanes of chunks past the request's end (never read) and of the
             # deferred chunk (filled in by the next step's flush) stay zero.
@@ -1410,6 +1447,12 @@ def _kernel_v3(
                 axis=1,
             ) if len(done) * chunk < pages_per_step else jnp.concatenate(done, axis=1)
             o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = blk
+
+    _body = body
+
+    def body(*a, **k):  # closes the body's last scope
+        _body(*a, **k)
+        _isc.close()
 
     # One straight-line body per slot and count of scored chunks, so that a
     # chunk's matmuls overlap the previous chunk's maxima.

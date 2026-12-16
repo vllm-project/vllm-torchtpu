@@ -39,7 +39,7 @@ C32_ENV = {
     "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT": "1",
     "TPU_MINIMAX_M3_INDEXER_BSL": "st4",
     "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP": "1",
-    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer+lanes+ds+spread+pages256+even",
+    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer+lanes+ds+spread+pages128+even",  # ws default (served c32: pages256; same bits, -2.3 us/layer T64)
     "TPU_MINIMAX_M3_INDEXER_K20": "ds+fb",
     "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP": "64",
     "TPU_MINIMAX_M3_INDEX_FOLD_OPT": "gather+compose+lookup+heads",
@@ -81,6 +81,8 @@ C32_MKB_TRACE_ENV = ";".join(
 if not CS_MODE:
     for _k, _v in {**C32_ENV, **C32_OPROJ_ENV}.items():
         os.environ[_k] = _v
+    if os.environ.get("C32A_DOPT"):  # microbench only: the decode indexer options under test (e.g. pages128)
+        os.environ["TPU_MINIMAX_M3_INDEXER_DECODE_OPT"] = os.environ["C32A_DOPT"]
 MKB_FUSED_OPT = "rows+mt+pk+rp+et+cs" if CS_MODE else "pair+rows+mt+rls+one+pv1+g32+pk"
 
 import jax  # noqa: E402
