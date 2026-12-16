@@ -208,7 +208,7 @@ def group_all_to_all(x, cfg):
     return tar.group_exchange(x, me, cfg.n, DCP, False)
 
 
-def served_c32_front(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, cfg):
+def served_c32_front(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, cfg, stk=None):
     """served_attention_c32 up to the fused call: (rotated q [8, T, D], the lanes' candidate lists cand
     [lanes, T, 2K], kv, idx, scale pages)."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4, qk_norm_rope
@@ -221,11 +221,12 @@ def served_c32_front(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, cfg):
     heads = group_gather(iq[:, None], cfg)               # [g, T, 1, D]
     index_q = jnp.transpose(heads[:, :, 0], (1, 0, 2))   # [T, g, D]
     kv, idx, sc_v = msa_dcp.msa_write_dcp(k[:, None], v[:, None], ik, kv, idx, sl, bt, cu, rank=dr, dcp=DCP,
-                                          scale_cache=msa_fp4.with_row0(sc, row0), interpret=cfg.interpret)
+                                          scale_cache=msa_fp4.with_row0(sc, row0), interpret=cfg.interpret,
+                                          **(stk or {}))
     parts = msa_dcp.split_candidates(index_q, idx, sl, bt, cu, dist, topk=TOPK,
                                      init_blocks=C.FROM["init_blocks"], local_blocks=C.FROM["local_blocks"],
                                      rank=dr, part=lane, parts=index_q.shape[1], dcp=DCP, cache_heads=1,
-                                     scale_cache=sc_v, interpret=cfg.interpret)  # [g, T, 2K]
+                                     scale_cache=sc_v, interpret=cfg.interpret, **(stk or {}))  # [g, T, 2K]
     g = parts.shape[0]
     mine = group_all_to_all(parts.reshape(g, 1, t, -1), cfg)
     cand = mine[:, 0]                                    # [lanes, T, 2K]
@@ -234,7 +235,7 @@ def served_c32_front(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, cfg):
     return qr, cand, kv, idx, sc
 
 
-def served_c32_fused(dr, qr, kv, cand, sc, row0, meta, had, cfg, axis=None):
+def served_c32_fused(dr, qr, kv, cand, sc, row0, meta, had, cfg, axis=None, stk=None):
     """The c32 served fused call (OPT ...+ip: the lanes' lists merged in the call) -> o [T, Hl D]. axis: the
     DCP axis (default cases._attn_axis(cfg))."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_fp4
@@ -243,7 +244,7 @@ def served_c32_fused(dr, qr, kv, cand, sc, row0, meta, had, cfg, axis=None):
     assert msa_dcp_fused.takes_parts(t), msa_dcp_fused.effective_opt(t)
     o = msa_dcp_fused.fused_attend_and_merge(
         dr, qr, kv, cand, sl, bt, cu, msa_fp4.with_row0(sc, row0), had, axis=axis or C._attn_axis(cfg), dcp=DCP,
-        sm_scale=D ** -0.5, topk=TOPK, interpret=cfg.interpret)
+        sm_scale=D ** -0.5, topk=TOPK, interpret=cfg.interpret, **(stk or {}))
     return o.reshape(t, -1)
 
 
@@ -273,6 +274,25 @@ def served_c32(t, cfg):
         xa = served_c32_oproj(att, o["wo_00"], o["so_00"], cfg)
         return {"xa": xa, "residual": o["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
     return _case("served_c32", t, cfg, fn, pages)
+
+
+def served_c32_stk(t, cfg):
+    """served_c32 on the KV_STACK stacks (the served ops' layer= / scale_share=, row STK_AT): pair on xa."""
+    ops, pages = _stk_operands(t, cfg)
+    sn = C._scale_name(cfg, 0)
+
+    def fn(o):
+        meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+        stk = dict(layer=jnp.int32(STK_AT), scale_share=4)
+        qr, cand, kv, idx, sc = served_c32_front(o["qkv"], o["cos_sin"], o["qkt_00"], o["kv_00_stk"], o["idx_00_stk"],
+                                                 o[sn + "_stk"], _row0(cfg), meta, cfg, stk=stk)
+        att = served_c32_fused(C._dcp_rank(), qr, kv, cand, sc, _row0(cfg), meta, o["hadamard"], cfg, stk=stk)
+        xa = served_c32_oproj(att, o["wo_00"], o["so_00"], cfg)
+        return {"xa": xa, "residual": o["residual"], "kv_00_stk": kv, "idx_00_stk": idx, sn + "_stk": sc}
+    outs = ("xa", "residual", "kv_00_stk", "idx_00_stk", sn + "_stk")
+    carry = {"xa": "residual", "kv_00_stk": "kv_00_stk", "idx_00_stk": "idx_00_stk", sn + "_stk": sn + "_stk"}
+    return C.Case("served_c32_stk", t, cfg, ops, fn, outs, carry, compare=("xa",), family="c32attn",
+                  meta=dict(pages=pages, layers=1))
 
 
 # ---- the served c32 NON-split composition (T > INDEX_SPLIT_MAX_TOKENS, e.g. T256 / T288) ---------------------------
