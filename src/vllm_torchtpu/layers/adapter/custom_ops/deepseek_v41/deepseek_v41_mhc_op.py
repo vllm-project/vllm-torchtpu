@@ -16,6 +16,12 @@ _post_pre_rms_op = None
 # Decode-size seams take x and the gates wherever their producers left them:
 # at these sizes an eviction to HBM right before the call is not hidden.
 _VMEM_SEAM_MAX_TOKENS = 128
+# The routed-row quantizer reads the value (the MoE input) only in whole blocks
+# of this many rows (push_fused_moe/rowquant.BLOCK_ROWS), and the fused shared
+# expert only at 512/1024 rows: at those sizes it is handed on in their row
+# tiles. Elsewhere no Pallas reader needs them, and a measured variant that
+# also re-tiled the 320-row draft seam slowed its router dot (twin j-ff6c5f5f).
+_PREFILL_ROW_BLOCK = 256
 
 
 def _post_pre_rms_jax(
@@ -91,7 +97,7 @@ def _post_pre_rms_jax(
         )
         value = (normalized * norm_weight.astype(jnp.float32)).astype(value.dtype)
         return residual, next_post, next_comb, value, next_pre
-    return shifted_post_pre_rms.shifted_post_pre_rms(
+    outputs = shifted_post_pre_rms.shifted_post_pre_rms(
         x.reshape(flat.shape[0], -1).astype(flat.dtype),
         flat,
         post,
@@ -110,6 +116,11 @@ def _post_pre_rms_jax(
         unpinned_seam_inputs=flat.shape[0] <= _VMEM_SEAM_MAX_TOKENS,
         **_gate_layout(),
     )
+    if tokens % _PREFILL_ROW_BLOCK:
+        return outputs
+    residual, next_post, next_comb, value, next_pre = outputs
+    value = shifted_post_pre_rms.in_pallas_row_tiles(value)
+    return residual, next_post, next_comb, value, next_pre
 
 
 def _kernel_admits(tokens: int, mult: int, dim: int) -> bool:
