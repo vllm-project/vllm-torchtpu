@@ -325,3 +325,92 @@ def test_ep_weight_filter_is_realigned_to_chip_block(monkeypatch) -> None:
     )
     moe_hierarchical.align_ep_weight_filter()
     assert default_loader.compute_local_expert_ids(224, 8, 0) == chip
+
+
+def _flat_ep16(ep_rank: int):
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    return FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=1,
+        ep_size=16,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=ep_rank,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="naive",
+        enable_eplb=False,
+    )
+
+
+def test_expert_tp_split_pairs_consecutive_ep_ranks(monkeypatch) -> None:
+    """Each expert group is ``expert_tp_size`` consecutive EP ranks, and the
+    groups together hold every (expert block, intermediate slice) once."""
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    seen = set()
+    for rank in range(16):
+        monkeypatch.setattr(
+            FusedMoEParallelConfig,
+            "make",
+            staticmethod(lambda *a, r=rank, **k: _flat_ep16(r)),
+        )
+        with moe_hierarchical.expert_tp_parallel_config(2):
+            got = FusedMoEParallelConfig.make()
+        split = (got.ep_size, got.ep_rank, got.tp_size, got.tp_rank)
+        assert split == (8, rank // 2, 2, rank % 2)
+        assert got.use_ep and got.dp_size == 1
+        seen.add((got.ep_rank, got.tp_rank))
+    assert seen == {(ep, tp) for ep in range(8) for tp in range(2)}
+
+
+def test_expert_tp_split_refuses_an_uneven_ep_world(monkeypatch) -> None:
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    monkeypatch.setattr(
+        FusedMoEParallelConfig, "make", staticmethod(lambda *a, **k: _flat_ep16(0))
+    )
+    with (
+        moe_hierarchical.expert_tp_parallel_config(3),
+        pytest.raises(ValueError, match="Cannot split each expert"),
+    ):
+        FusedMoEParallelConfig.make()
+
+
+def test_moe_parallel_split_carries_the_split(monkeypatch) -> None:
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    monkeypatch.setattr(
+        FusedMoEParallelConfig, "make", staticmethod(lambda *a, **k: _flat_ep16(11))
+    )
+    original = FusedMoEParallelConfig.make
+    with moe_hierarchical.moe_parallel_split((8, 5, 2, 1)):
+        got = FusedMoEParallelConfig.make()
+    assert FusedMoEParallelConfig.make is original
+    assert (got.ep_size, got.ep_rank, got.tp_size, got.tp_rank) == (8, 5, 2, 1)
+    assert got.use_ep and got.dp_size == 1
+
+
+def test_moe_parallel_split_refuses_a_split_of_another_world(monkeypatch) -> None:
+    """A split that does not cover the EP ranks would leave experts unowned."""
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    monkeypatch.setattr(
+        FusedMoEParallelConfig, "make", staticmethod(lambda *a, **k: _flat_ep16(0))
+    )
+    with (
+        moe_hierarchical.moe_parallel_split((4, 0, 2, 0)),
+        pytest.raises(ValueError, match="does not cover"),
+    ):
+        FusedMoEParallelConfig.make()

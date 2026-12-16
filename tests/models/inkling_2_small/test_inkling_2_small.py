@@ -196,6 +196,16 @@ def test_conv_state_shape_at_tp16(tmp_path):
     )
 
 
+def test_experts_split_over_rank_pairs_on_whole_lane_tiles():
+    """Each expert's intermediate halves onto whole 128-lane tiles and whole
+    MXFP8 scale blocks, so EP x TP needs no padding."""
+    split = model_mod.Inkling2ForConditionalGeneration.moe_expert_tp_size
+    assert split == 2
+    released = json.loads((Path(__file__).parent / "released_config.json").read_text())
+    intermediate = released["text_config"]["intermediate_size"]
+    mini_quant_mod._check_shard(intermediate // split, mini_quant_mod.MXFP8_BLOCK)
+
+
 def test_fp8_kv_token_takes_the_bytes_of_a_bf16_one_at_tp16():
     """One KV head per rank: K and V are 2 rows, padded to the packing (2 for
     bf16, 4 for e4m3), so an fp8 cache saves no bytes at this layout."""

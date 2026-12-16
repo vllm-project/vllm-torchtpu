@@ -43,6 +43,7 @@ owns that cache. Vision tower and MTP weights are skipped.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import cast
@@ -76,6 +77,8 @@ from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backend import AttentionType
+
+from vllm_torchtpu.layers.adapter.moe_hierarchical import expert_tp_parallel_config
 
 from . import variants  # noqa: F401  (the supported variants)
 from .conv_state import (
@@ -444,9 +447,16 @@ class Inkling2Attention(nn.Module):
 class Inkling2MoE(nn.Module):
     """Routed experts, top-k by sigmoid score + bias (fp32 router), the
     renormalized weights scaled by ``route_scale``, and the softcapped SwiGLU
-    ``softcap(g, 4) * sigmoid(g) * softcap(u, 25)`` (the GMM "situ" act)."""
+    ``softcap(g, 4) * sigmoid(g) * softcap(u, 25)`` (the GMM "situ" act).
 
-    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
+    Under expert parallelism each expert's intermediate dimension is split
+    over ``expert_tp_size`` ranks, and the experts are placed over the groups
+    of them (``moe_hierarchical.expert_tp_parallel_config``).
+    """
+
+    def __init__(
+        self, vllm_config: VllmConfig, prefix: str, expert_tp_size: int = 1
+    ) -> None:
         super().__init__()
         config = _config(vllm_config)
         if config.n_shared_experts or not config.use_gate_bias:
@@ -471,23 +481,29 @@ class Inkling2MoE(nn.Module):
             requires_grad=False,
         )
         self.gate.register_parameter("e_score_correction_bias", e_score_correction_bias)
-        self.experts = FusedMoEFactory(
-            gate=self.gate,
-            num_experts=config.n_routed_experts,
-            top_k=config.num_experts_per_tok,
-            hidden_size=config.hidden_size,
-            intermediate_size=config.intermediate_size,
-            renormalize=True,
-            quant_config=vllm_config.quant_config,
-            scoring_func="sigmoid",
-            e_score_correction_bias=e_score_correction_bias,
-            routed_scaling_factor=config.route_scale,
-            activation="situ",
-            activation_situ_beta=config.mlp_gate_softcap,
-            activation_situ_linear_beta=config.mlp_up_softcap,
-            router_logits_dtype=self.gate.out_dtype,
-            prefix=f"{prefix}.experts",
+        split = (
+            expert_tp_parallel_config(expert_tp_size)
+            if expert_tp_size > 1 and vllm_config.parallel_config.enable_expert_parallel
+            else contextlib.nullcontext()
         )
+        with split:
+            self.experts = FusedMoEFactory(
+                gate=self.gate,
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                renormalize=True,
+                quant_config=vllm_config.quant_config,
+                scoring_func="sigmoid",
+                e_score_correction_bias=e_score_correction_bias,
+                routed_scaling_factor=config.route_scale,
+                activation="situ",
+                activation_situ_beta=config.mlp_gate_softcap,
+                activation_situ_linear_beta=config.mlp_up_softcap,
+                router_logits_dtype=self.gate.out_dtype,
+                prefix=f"{prefix}.experts",
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Given a gate, the runner computes the router logits from x itself.
@@ -537,7 +553,13 @@ class Inkling2MessageGate(nn.Module):
 class Inkling2DecoderLayer(nn.Module):
     """One decoder layer's weights; its caches come per visit."""
 
-    def __init__(self, vllm_config: VllmConfig, layer_id: int, prefix: str) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        layer_id: int,
+        prefix: str,
+        moe_expert_tp_size: int = 1,
+    ) -> None:
         super().__init__()
         config = _config(vllm_config)
         self.is_local = layer_id in config.local_layer_ids
@@ -558,7 +580,7 @@ class Inkling2DecoderLayer(nn.Module):
         taps_shape = (config.sconv_kernel_size, hidden)
         self.attn_taps = _parameter(taps_shape, dtype, _load_conv_taps)
         self.mlp_taps = _parameter(taps_shape, dtype, _load_conv_taps)
-        self.mlp = Inkling2MoE(vllm_config, f"{prefix}.mlp")
+        self.mlp = Inkling2MoE(vllm_config, f"{prefix}.mlp", moe_expert_tp_size)
         # Block attention-residual queries (fp32); layer 0 has no input mix.
         self.attn_query = (
             _parameter((len(input_norms), hidden), torch.float32, _load_query)
@@ -632,7 +654,9 @@ class Inkling2DecoderLayer(nn.Module):
 class Inkling2LoopModel(nn.Module):
     """The looped decoder stack; returns the final-normed hidden states."""
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    def __init__(
+        self, *, vllm_config: VllmConfig, prefix: str = "", moe_expert_tp_size: int = 1
+    ) -> None:
         super().__init__()
         config = _config(vllm_config)
         # Keys the compile cache directory (see
@@ -649,7 +673,12 @@ class Inkling2LoopModel(nn.Module):
         )
         self.embed_norm = Inkling2RMSNorm(hidden, self.eps)
         self.layers = nn.ModuleList(
-            Inkling2DecoderLayer(vllm_config, idx, prefix=f"{prefix}.layers.{idx}")
+            Inkling2DecoderLayer(
+                vllm_config,
+                idx,
+                prefix=f"{prefix}.layers.{idx}",
+                moe_expert_tp_size=moe_expert_tp_size,
+            )
             for idx in range(config.num_hidden_layers)
         )
         # The decoder layer of each visit, in execution order.
@@ -726,6 +755,8 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
     are not served."""
 
     variant = "default"
+    # Ranks each routed expert is split over under expert parallelism.
+    moe_expert_tp_size = 1
 
     # Checkpoint name pieces -> parameter name pieces, applied in order.
     _renames = (
@@ -774,7 +805,9 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         config = _config(vllm_config)
         self.config = config
         self.model = Inkling2LoopModel(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+            vllm_config=vllm_config,
+            prefix=maybe_prefix(prefix, "model"),
+            moe_expert_tp_size=self.moe_expert_tp_size,
         )
         self.lm_head = ParallelLMHead(
             config.padded_vocab_size,

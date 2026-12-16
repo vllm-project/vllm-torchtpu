@@ -31,3 +31,8 @@ class Inkling2ForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     """Inkling2 text model; ``Inkling2TextConfig`` refuses a loop."""
 
     variant = "default"
+    # At any TP width under EP the experts sit on TP / 2 groups of 2 ranks
+    # (TP16: 8 groups), each rank holding half of every group expert's
+    # intermediate (2304 // 2, whole 128-lane tiles): the same per-rank weight
+    # bytes as flat EP, with the busiest group's work shared by two ranks.
+    moe_expert_tp_size = 2

@@ -559,7 +559,8 @@ def _gate_up(decoded_w13):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize(
-    "ep_rank,ep_size,tp", [(0, 1, (0, 1)), (3, 4, (0, 1)), (0, 1, (1, 2))]
+    "ep_rank,ep_size,tp",
+    [(0, 1, (0, 1)), (3, 4, (0, 1)), (0, 1, (1, 2)), (1, 2, (1, 2))],
 )
 def test_loaders_keep_this_ranks_experts_as_gate_then_up(fmt, ep_rank, ep_size, tp):
     """The rank's experts (EP) and intermediate shard (TP) of the stacked
