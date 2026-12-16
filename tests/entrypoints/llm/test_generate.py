@@ -30,6 +30,7 @@ For MoE tests, see test_generate_tp_moe.py.
 Run with: pytest tests/entrypoints/llm/test_generate.py -v
 """
 
+import math
 import weakref
 
 import pytest
@@ -174,6 +175,58 @@ def test_logprobs(llm: LLM):
     for output in outputs:
         assert output.outputs[0].logprobs is not None
         assert len(output.outputs[0].logprobs) > 0
+
+    # Pure `logprob_token_ids`: use non-zero IDs so any leaked padded token 0 fails.
+    requested_ids = [10, 20, 30]
+    custom_outputs = llm.generate(
+        PROMPTS,
+        sampling_params=SamplingParams(
+            temperature=0.0, max_tokens=4, logprob_token_ids=requested_ids
+        ),
+    )
+    assert len(PROMPTS) == len(custom_outputs)
+    compared = 0
+    for topk_out, custom_out in zip(outputs, custom_outputs):
+        topk_comp = topk_out.outputs[0]
+        custom_comp = custom_out.outputs[0]
+        assert custom_comp.logprobs is not None
+        assert len(custom_comp.logprobs) == len(custom_comp.token_ids)
+        for idx, (token_id, entry) in enumerate(
+            zip(custom_comp.token_ids, custom_comp.logprobs)
+        ):
+            assert set(entry.keys()) == set(requested_ids) | {token_id}
+            assert all(math.isfinite(lp.logprob) for lp in entry.values())
+            if idx < len(topk_comp.token_ids) and topk_comp.token_ids[idx] == token_id:
+                compared += 1
+                assert entry[token_id].logprob == pytest.approx(
+                    topk_comp.logprobs[idx][token_id].logprob, abs=0.05
+                )
+    assert compared > 0
+
+    # Mixed batch: heterogeneous `logprob_token_ids` lengths (including token 0
+    # and len < top-k), top-k, logprobs=0, and empty [] together.
+    hetero_ids = [0, 10]
+    mixed_outputs = llm.generate(
+        PROMPTS,
+        sampling_params=[
+            SamplingParams(temperature=0.0, max_tokens=4, logprob_token_ids=hetero_ids),
+            SamplingParams(temperature=0.0, max_tokens=4, logprobs=5),
+            SamplingParams(temperature=0.0, max_tokens=4, logprobs=0),
+            SamplingParams(temperature=0.0, max_tokens=4, logprob_token_ids=[]),
+        ],
+    )
+    comp0, comp1, comp2, comp3 = (o.outputs[0] for o in mixed_outputs)
+    assert comp0.logprobs is not None
+    for token_id, entry in zip(comp0.token_ids, comp0.logprobs):
+        assert set(entry.keys()) == set(hetero_ids) | {token_id}
+        assert all(math.isfinite(lp.logprob) for lp in entry.values())
+    assert comp1.logprobs is not None
+    for token_id, entry in zip(comp1.token_ids, comp1.logprobs):
+        assert token_id in entry and len(entry) in (5, 6)
+    assert comp2.logprobs is not None
+    for token_id, entry in zip(comp2.token_ids, comp2.logprobs):
+        assert set(entry.keys()) == {token_id}
+    assert comp3.logprobs is None
 
 
 def test_prompt_logprobs(llm: LLM):

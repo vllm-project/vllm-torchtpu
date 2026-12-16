@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order,
 )
@@ -30,6 +31,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 )
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import (
+    SUBST_INDEX_CACHE_SIZE,
     TPUModelRunner,
     _padded_substitution_indices,
 )
@@ -51,7 +53,7 @@ def _runner_with_async_state(
         speculative_config=None,
         _last_sequence_layout_plan=sequence_layout_plan,
         pcp_manager=None,
-        _async_subst_prep_cache={},
+        _async_subst_prep_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
     )
 
 
@@ -175,6 +177,30 @@ def test_prefill_only_new_request_ignores_disjoint_prior_async_results():
 
     assert cur_indices.tolist() == []
     assert src_indices.tolist() == []
+
+
+def test_cached_index_arrays_are_kept_apart_by_the_source_stride():
+    """After a speculative step a request's source span starts at
+    `position * (1 + K)`, after a plain step at `position`: the same requests
+    and token counts must not reuse the other stride's cached index arrays."""
+    runner = _runner_with_async_state(["a", "b"], {"a": 0, "b": 1})
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+
+    def indices(rejected):
+        runner._pre_async_results.spec_decode_num_rejected_tokens = rejected
+        cur, src = TPUModelRunner._prepare_async_token_substitution_indices(
+            runner,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=np.array([1, 1], dtype=np.int32),
+        )
+        return cur.tolist(), src.tolist()
+
+    plain = indices(None)
+    spec = indices(torch.zeros(2, dtype=torch.int32))
+    assert (plain, spec) == (([0, 1], [0, 1]), ([0, 1], [0, 3]))
+    assert indices(None) == plain
+    assert len(runner._async_subst_prep_cache) == 2
 
 
 def test_decode_only_rank0_indices_match_pcp_local_layout_when_aligned():
@@ -388,7 +414,7 @@ def _substitution_runner(fast):
         ),
         _registered_h2d_sources=set(),
         _unfenced_h2d_sources=[],
-        _async_subst_dev_cache={},
+        _async_subst_dev_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
         _cached_subst_key=None,
         _cached_substitution_indices=None,
     )
@@ -414,6 +440,32 @@ def test_async_substitution_uploads_one_index_tensor(fast):
     # The uncached path stages each temporary host source until the next
     # input-staging fence; the cached path uploads synchronously.
     assert len(runner._unfenced_h2d_sources) == (0 if fast else 2)
+
+
+def test_without_the_flag_a_tpu_engine_stages_each_index_upload(monkeypatch):
+    """VLLM_TPU_FAST_TOKEN_SUBSTITUTION alone turns the index cache on, as on
+    main: without it a TPU engine stages a fresh upload every step and caches
+    nothing. (The device below is only a stand-in for a TPU device; the cached
+    path's synchronous `.to(device)` would reject it.)"""
+    num_tokens, (cur_indices, src_indices) = _substitution_case("mixed_prefill_decode")
+    runner = _substitution_runner(fast=False)
+    runner.device = SimpleNamespace(type="tpu")
+    staged = []
+
+    def stage(runner_, host):
+        staged.append(host)
+        return host
+
+    monkeypatch.setattr(tpu_runner, "stage_h2d_upload", stage)
+    input_ids = torch.zeros(num_tokens, dtype=torch.int32)
+    with patch.object(tpu_runner, "_substitute_placeholder_token") as kernel:
+        for _ in range(2):
+            TPUModelRunner._apply_async_token_substitution(
+                runner, input_ids, cur_indices, src_indices
+            )
+    assert kernel.call_count == 2 and len(staged) == 2
+    assert len(runner._async_subst_dev_cache) == 0
+    assert runner._cached_substitution_indices is None
 
 
 def test_async_substitution_cache_hits_each_layout_and_evicts_in_insertion_order():

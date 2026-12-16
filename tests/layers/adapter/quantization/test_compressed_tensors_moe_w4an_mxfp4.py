@@ -135,7 +135,11 @@ def test_mxfp4_create_weights_and_process():
     ) as mock_prebuild:
         method.process_weights_after_loading(layer)
     mock_prebuild.assert_called_once_with(
-        topk=2, activation="silu", use_ep=False, skip_padded_tokens=True
+        topk_weights_float32=False,
+        topk=2,
+        activation="silu",
+        use_ep=False,
+        skip_padded_tokens=True,
     )
 
     # Validate output
@@ -640,7 +644,7 @@ def test_preselected_routes_keep_padding_and_skip_router(monkeypatch):
         w13_weight_scale=None,
         w2_weight_scale=None,
         _experts_start=28,
-        moe_config=SimpleNamespace(experts_per_token=2),
+        moe_config=SimpleNamespace(experts_per_token=2, is_sequence_parallel=False),
     )
     x = torch.ones(4, 128, dtype=torch.bfloat16)
     ids = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]])
@@ -649,11 +653,12 @@ def test_preselected_routes_keep_padding_and_skip_router(monkeypatch):
     monkeypatch.setattr(
         module.moe_routing,
         "route",
-        lambda *args: (calls.append("router") or (weights, ids)),
+        lambda *args, **kwargs: (calls.append("router") or (weights, ids)),
     )
 
-    def mask(ids, weights, is_local_tensor):
+    def mask(ids, weights, is_local_tensor, is_sequence_parallel=False):
         assert not is_local_tensor
+        assert not is_sequence_parallel
         weights = weights.clone()
         weights[-1] = 0
         return ids, weights

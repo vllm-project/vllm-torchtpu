@@ -21,8 +21,10 @@ Inputs, tiled along rows in VMEM:
   q_w, k_w [D] f32            the norm weights, already ``1 + w``
   cos_sin  [rows, R]          the rope cache rows: [cos (R/2) | sin (R/2)]
 
-Returns q and k normed in f32 and rotated on their first R dims, and the
-pre-sigmoid gate, all in the input dtype.
+Returns q and k normed in f32 and rounded to the input dtype, as vLLM's
+eager per-head norm returns them, then rotated in f32 on their first R dims
+(main's TPU rope also rotates in f32); and the pre-sigmoid gate; all in the
+input dtype.
 """
 
 import functools
@@ -31,6 +33,8 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.models.qwen3_5.kernels.row_tiles import pad_rows, row_tile, trim_rows
 
 
 def _norm(x, w, eps):
@@ -72,35 +76,42 @@ def _kernel(
     for h in range(heads):
         q = qg_ref[:, h * 2 * dim : h * 2 * dim + dim].astype(jnp.float32)
         g = qg_ref[:, h * 2 * dim + dim : (h + 1) * 2 * dim]
-        q = _rope(_norm(q, qw, eps), cos, sin, rot)
+        q = _norm(q, qw, eps).astype(q_out.dtype).astype(jnp.float32)
+        q = _rope(q, cos, sin, rot)
         q_out[:, h * dim : (h + 1) * dim] = q.astype(q_out.dtype)
         g_out[:, h * dim : (h + 1) * dim] = g.astype(g_out.dtype)
     for h in range(kv_heads):
         k = k_ref[:, h * dim : (h + 1) * dim].astype(jnp.float32)
-        k = _rope(_norm(k, kw, eps), cos, sin, rot)
+        k = _norm(k, kw, eps).astype(k_out.dtype).astype(jnp.float32)
+        k = _rope(k, cos, sin, rot)
         k_out[:, h * dim : (h + 1) * dim] = k.astype(k_out.dtype)
 
 
-# The largest q output block (tile x heads x dim elements) one grid step takes.
-# The step's q-side blocks (the q_gate input, twice this, and the q and gate
-# outputs) then hold 4 x 2**20 elements, 8 MiB in bf16 or 16 MiB double
-# buffered; the k and rope blocks add at most 3 MiB at the served geometries.
-# With 16 heads of 256 (TP2), a 1024-row tile needed 73.6M of VMEM against
-# 63.9M available; the cap gives it 256 rows (TP1: 128, TP8: the 1024-row
-# default).
-MAX_Q_BLOCK_ELEMENTS = 1 << 20
+# The largest q output block (tile x heads x dim x itemsize bytes) one grid
+# step takes, 2 MiB (2**20 bf16 elements). The step's q-side blocks (the q_gate
+# input, twice this, and the q and gate outputs) then hold 8 MiB, 16 MiB double
+# buffered. With 16 heads of 256 in bf16 (TP2), a 1024-row tile needed 73.6M of
+# VMEM against 63.9M available; this bound gives it 256 rows (TP1: 128, TP8:
+# the 1024-row default). An f32 step gets half the rows.
+MAX_Q_BLOCK_BYTES = 2 << 20
+
+# VMEM all of one grid step's double-buffered blocks may take: q_gate, k and
+# the f32 rope rows in; q, k and gate out (the two norm weights are one row
+# each). The kernel sets no vmem_limit_bytes, so it runs under the backend's
+# default scoped limit, 32 MiB in current libtpu (the default varies by Mosaic
+# version); this leaves 8 MiB of that for the kernel's own f32 temporaries. At
+# the served bf16 geometries the q-side bound above is the smaller one.
+TILE_VMEM_BUDGET_BYTES = 24 << 20
 
 
-def legal_tile(rows: int, cap: int) -> int:
-    """The largest multiple of 8 up to ``cap`` dividing ``rows``, else ``rows``.
-
-    A block equal to the full dimension is always legal, which covers row
-    counts such as 13 or 36 that have no multiple-of-8 divisor.
-    """
-    for t in range(min(cap, rows), 7, -1):
-        if rows % t == 0 and t % 8 == 0:
-            return t
-    return rows
+def row_cap(heads: int, kv_heads: int, dim: int, rot: int, itemsize: int) -> int:
+    """The most rows one grid step may take: the q output block within
+    ``MAX_Q_BLOCK_BYTES`` and all the step's double-buffered blocks within
+    ``TILE_VMEM_BUDGET_BYTES``, for activations of ``itemsize`` bytes; at
+    least 8."""
+    q_rows = MAX_Q_BLOCK_BYTES // (max(heads * dim, 1) * itemsize)
+    row_bytes = 2 * (itemsize * (4 * heads + 2 * kv_heads) * dim + 4 * rot)
+    return max(8, min(q_rows, TILE_VMEM_BUDGET_BYTES // row_bytes))
 
 
 @functools.partial(
@@ -123,17 +134,18 @@ def qk_norm_rope_gate(
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     tokens = q_gate.shape[0]
-    vmem_tile_cap = max(8, MAX_Q_BLOCK_ELEMENTS // max(heads * dim, 1))
-    tile = legal_tile(tokens, min(tile, vmem_tile_cap))
+    vmem_tile_cap = row_cap(heads, kv_heads, dim, rot, jnp.dtype(q_gate.dtype).itemsize)
+    tile, rows = row_tile(tokens, min(tile, vmem_tile_cap))
+    q_gate, k, cos_sin = pad_rows(rows, q_gate, k, cos_sin)
     kernel = functools.partial(
         _kernel, heads=heads, kv_heads=kv_heads, dim=dim, rot=rot, eps=eps
     )
     out_shape = (
-        jax.ShapeDtypeStruct((tokens, heads * dim), q_gate.dtype),
-        jax.ShapeDtypeStruct((tokens, kv_heads * dim), k.dtype),
-        jax.ShapeDtypeStruct((tokens, heads * dim), q_gate.dtype),
+        jax.ShapeDtypeStruct((rows, heads * dim), q_gate.dtype),
+        jax.ShapeDtypeStruct((rows, kv_heads * dim), k.dtype),
+        jax.ShapeDtypeStruct((rows, heads * dim), q_gate.dtype),
     )
-    if tile == tokens:
+    if tile == rows:
         vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
         call = pl.pallas_call(
             kernel,
@@ -149,7 +161,7 @@ def qk_norm_rope_gate(
         k_out_spec = pl.BlockSpec((tile, kv_heads * dim), lambda i: (i, 0))
         call = pl.pallas_call(
             kernel,
-            grid=(tokens // tile,),
+            grid=(rows // tile,),
             out_shape=out_shape,
             in_specs=[
                 pl.BlockSpec((tile, heads * 2 * dim), lambda i: (i, 0)),
@@ -163,19 +175,22 @@ def qk_norm_rope_gate(
             name="qk_norm_rope_gate",
             interpret=pltpu.InterpretParams() if interpret else False,
         )
-    return call(
+    outs = call(
         q_gate,
         k,
         q_w.reshape(1, dim).astype(jnp.float32),
         k_w.reshape(1, dim).astype(jnp.float32),
         cos_sin.astype(jnp.float32),
     )
+    q, k_out, gate = trim_rows(tokens, *outs)
+    return q, k_out, gate
 
 
 def reference(
     q_gate, k, q_w, k_w, cos_sin, *, heads, kv_heads, dim, rot, eps
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The eager split, Gemma norm per head in f32 and NeoX rope, in jnp."""
+    """The eager split, Gemma norm per head in f32 rounded to the input dtype,
+    and NeoX rope in f32, in jnp."""
     t = q_gate.shape[0]
     qg = q_gate.reshape(t, heads, 2 * dim)
     q, g = qg[:, :, :dim], qg[:, :, dim:]
@@ -194,6 +209,8 @@ def reference(
         x1, x2, rest = x[..., :half], x[..., half:rot], x[..., rot:]
         return jnp.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], -1)
 
-    q = rope(norm(q, q_w)).astype(q_gate.dtype).reshape(t, heads * dim)
-    kk = rope(norm(kk, k_w)).astype(k.dtype).reshape(t, kv_heads * dim)
+    q = norm(q, q_w).astype(q_gate.dtype).astype(jnp.float32)
+    kk = norm(kk, k_w).astype(k.dtype).astype(jnp.float32)
+    q = rope(q).astype(q_gate.dtype).reshape(t, heads * dim)
+    kk = rope(kk).astype(k.dtype).reshape(t, kv_heads * dim)
     return q, kk, g.reshape(t, heads * dim)

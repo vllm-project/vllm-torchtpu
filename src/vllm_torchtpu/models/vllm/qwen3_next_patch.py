@@ -19,7 +19,7 @@ Qwen3Next classes, so the patch replaces them there.
 What `maybe_patch_qwen3_next` installs depends on the model (a Qwen3.5 rule):
 - A Qwen3.5 MoE target, the model and device the patch was measured on (a
   `models/qwen3_5/settings.ARCHITECTURES` model with Qwen3.5-397B-A17B's
-  checkpoint shape on TPU7x, `models/qwen3_5/kernels/measured`), gets the FP8
+  checkpoint shape on TPU7x, `models/qwen3_5/hooks._is_calibrated`), gets the FP8
   fusions below with their post-load setup, the patched forwards (the MTP
   step-0 post-attention gather needs them even without sequence
   parallelism), and, under TPU_MOE_SEQUENCE_PARALLEL=1, row gating
@@ -31,6 +31,10 @@ What `maybe_patch_qwen3_next` installs depends on the model (a Qwen3.5 rule):
   trace-stable forwards that chunk the rows at model entry, unchanged. The
   drafter forwards stay as they are, nothing below is installed, and every
   sequence-parallel step stays sliced.
+- Under TPU_ATTN_MOE_OVERLAP=1 a Qwen3.5 target is treated like any other
+  model: the overlap's decoder-layer forward (`qwen3_5_patch`) calls the
+  router gate and the experts itself, so it needs the separate router gate
+  and shared-expert weights that the fused setup below deletes.
 
 FP8 fusions, installed for a Qwen3.5 target:
 - Fused attention output sigmoid-gate + per-token FP8 quantization
@@ -98,6 +102,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.model_loader import base_loader
 from vllm.model_executor.models import qwen3_next, qwen3_next_mtp
@@ -117,8 +122,8 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen3_5 import hooks as qwen3_5_hooks
 from vllm_torchtpu.models.qwen3_5 import settings as qwen3_5_settings
-from vllm_torchtpu.models.qwen3_5.kernels import measured
 from vllm_torchtpu.models.qwen3_5.kernels.sigmoid_gate_quant import (
     pallas_sigmoid_gate_quant,
     sigmoid_gate_quant_reference,
@@ -329,7 +334,7 @@ def _forward_qwen3_next_attn_from_qkv(
 def patched_qwen3_next_attn_forward(
     self: Any,
     positions: torch.Tensor,
-    hidden_states: torch.Tensor,
+    hidden_states: torch.Tensor | QuantizedActivation,
     prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     if prequant is None:
@@ -1486,7 +1491,7 @@ def patched_mtp_forward(
 def _is_qwen3_5_target(model_config: Any) -> bool:
     """Whether the engine serves the model this patch was measured on: a
     Qwen3.5 architecture (``settings.is_qwen3_5``) with Qwen3.5-397B-A17B's
-    checkpoint shape on TPU7x (``measured.is_measured_checkpoint``). Every
+    checkpoint shape on TPU7x (``hooks._is_calibrated``). Every
     other Qwen3.5 checkpoint (main's CI model, Qwen3.5-35B-A3B, among them) or
     device is not a target and gets main's behaviour, as does a config without
     ``architectures`` (the stand-ins callers hand the patch registry)."""
@@ -1494,7 +1499,7 @@ def _is_qwen3_5_target(model_config: Any) -> bool:
         return False
     if not qwen3_5_settings.is_qwen3_5(model_config):
         return False
-    if measured.is_measured_checkpoint(model_config):
+    if qwen3_5_hooks._is_calibrated(model_config):
         return True
     logger.info_once(
         "Qwen3.5 model patch (FP8 fusions, fused pre- and post-attention norms, "
@@ -1605,6 +1610,22 @@ def entry_chunk_decoder_layer_forward(
     return hidden_states, residual
 
 
+def all_gather_sharded_stream(
+    hidden_states: torch.Tensor,
+    aux_hidden_states: list[torch.Tensor],
+    num_tokens: int,
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """All-gather a TP-sharded output and its sharded aux captures together."""
+    if not aux_hidden_states:
+        hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
+        return hidden_states.narrow(0, 0, num_tokens), []
+    hidden_size = hidden_states.shape[-1]
+    stacked = torch.cat([hidden_states, *aux_hidden_states], dim=-1)
+    stacked = tensor_model_parallel_all_gather(stacked, 0)
+    hidden_states, *aux = stacked.narrow(0, 0, num_tokens).split(hidden_size, dim=-1)
+    return hidden_states, list(aux)
+
+
 def entry_chunk_model_forward(
     self,
     input_ids: torch.Tensor | None,
@@ -1654,15 +1675,9 @@ def entry_chunk_model_forward(
         )
     hidden_states, _ = self.norm(hidden_states, residual)
     if self.use_sequence_parallel:
-        if aux_hidden_states:
-            hidden_size = hidden_states.shape[-1]
-            hidden_states = torch.cat([hidden_states, *aux_hidden_states], dim=-1)
-            hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
-            hidden_states = hidden_states.narrow(0, 0, full_num_tokens)
-            hidden_states, *aux_hidden_states = hidden_states.split(hidden_size, dim=-1)
-        else:
-            hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
-            hidden_states = hidden_states.narrow(0, 0, full_num_tokens)
+        hidden_states, aux_hidden_states = all_gather_sharded_stream(
+            hidden_states, aux_hidden_states, full_num_tokens
+        )
     if aux_hidden_states:
         return hidden_states, aux_hidden_states
     return hidden_states
@@ -1670,8 +1685,9 @@ def entry_chunk_model_forward(
 
 def maybe_patch_qwen3_next(model_config: "ModelConfig | None" = None) -> bool | None:
     """Install the model patch for the engine's model (see the module
-    docstring): everything on a Qwen3.5 target; for any other model only the
-    model-entry forwards, and only when TPU_MOE_SEQUENCE_PARALLEL=1.
+    docstring): everything on a Qwen3.5 target unless TPU_ATTN_MOE_OVERLAP=1;
+    for any other model, or under the overlap, only the model-entry forwards,
+    and only when TPU_MOE_SEQUENCE_PARALLEL=1.
 
     Off sequence-parallel the patched forwards match upstream except for the
     MTP step-0 post-attention gather. Returns False until a model config is
@@ -1680,6 +1696,13 @@ def maybe_patch_qwen3_next(model_config: "ModelConfig | None" = None) -> bool | 
     if model_config is None:
         return False
     is_qwen3_5 = _is_qwen3_5_target(model_config)
+    if is_qwen3_5 and envs.TPU_ATTN_MOE_OVERLAP:
+        logger.info_once(
+            "Qwen3.5 model patch not used: TPU_ATTN_MOE_OVERLAP=1 runs the "
+            "router gate and the experts in its own decoder-layer forward; this "
+            "engine keeps main's forwards."
+        )
+        is_qwen3_5 = False
     if not is_qwen3_5:
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             qwen3_next.Qwen3NextDecoderLayer.forward = entry_chunk_decoder_layer_forward

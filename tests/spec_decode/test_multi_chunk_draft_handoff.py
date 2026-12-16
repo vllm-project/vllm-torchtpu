@@ -26,7 +26,8 @@ import numpy as np
 import pytest
 import torch
 
-from tests.spec_decode.test_eagle3 import _make_chunk, _make_proposer
+from tests.spec_decode.proposer_test_utils import make_proposer
+from tests.spec_decode.test_eagle3 import _make_chunk
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
@@ -51,7 +52,7 @@ def _proposer(monkeypatch, num_reqs: list[int]) -> Eagle3Proposer:
     """An MTP proposer with a TP-sharded draft (draft TP 2) whose draft model
     is replaced by stand-ins: chunk ``c``'s request ``r`` drafts
     ``_draft_code(c, r) + s`` at draft step ``s``."""
-    proposer = _make_proposer(draft_tp=2, target_tp=2, method="mtp")
+    proposer = make_proposer(draft_tp=2, target_tp=2, method="mtp")
     proposer.speculative_config.num_speculative_tokens = K
     proposer.draft_model = SimpleNamespace()
     proposer.runner = SimpleNamespace(
@@ -100,7 +101,7 @@ def _proposer(monkeypatch, num_reqs: list[int]) -> Eagle3Proposer:
 
     monkeypatch.setattr(Eagle3Proposer, "_prepare_draft_inputs", prepare)
     monkeypatch.setattr(Eagle3Proposer, "_forward_draft", forward)
-    monkeypatch.setattr(Eagle3Proposer, "_draft_gather_carries", gather)
+    monkeypatch.setattr(Eagle3Proposer, "_draft_gather_rows", gather)
     monkeypatch.setattr(Eagle3Proposer, "_draft_propose_token", propose_token)
     proposer.draft_chunks = [
         _make_chunk(

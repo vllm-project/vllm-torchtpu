@@ -28,7 +28,8 @@
 # loads are the regime of the known SparseCore idle-trap (build 187),
 # so the nightly measures the saturated operating point.
 # Sized for decode batch 512 (64 / device across 8 devices per host).
-# Throughput/chip = throughput / 16 (TPxDP recorded in config.json).
+# TPxDP = 16 devices (recorded in config.json) on 8 physical v7x chips, so
+# throughput per chip = throughput / 8.
 MODEL="zai-org/GLM-5.2-FP8"
 # v7x-16 hosts have no attached disk, so weights stream from GCS via
 # --load-format runai_streamer.

@@ -14,7 +14,4 @@
 """Re-exports the real GDN construction fixtures of ``gdn_fixtures.py`` to the
 GDN attention tests in this directory."""
 
-from tests.layers.adapter.gdn_fixtures import (  # noqa: F401
-    _empty_shared_gdn_ops,
-    make_gdn_attention,
-)
+from tests.layers.adapter.gdn_fixtures import make_gdn_attention  # noqa: F401
