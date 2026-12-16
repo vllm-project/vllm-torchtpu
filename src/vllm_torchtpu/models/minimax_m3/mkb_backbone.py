@@ -363,8 +363,17 @@ def ws_step(plan: Any, num_tokens: int) -> bool:
 
 def ws_applies(model: Any, num_tokens: int) -> bool:
     """applies() and ws_step(): the step runs the whole-step program (host side: tally, warmup check)."""
-    plan = select(model, num_tokens)
+    plan = chosen_plan(model, num_tokens)
     return plan is not None and ws_step(plan, num_tokens)
+
+
+def chosen_plan(model: Any, num_tokens: int) -> Any:
+    """Host side (tally, warmup checks): the plan the step runs, or None. applies() decides (one call site to patch
+    in tests); the plan is the main one unless extra plans exist (then select())."""
+    if not applies(model, num_tokens):
+        return None
+    plans = plans_of(model)
+    return select(model, num_tokens) if len(plans) > 1 else (plans[0] if plans else None)
 
 
 def ws_refusals(buckets, paddings, *, min_tokens: int, max_tokens: int, skip, ops=None,
@@ -421,12 +430,12 @@ def note_warmup(model: Any, num_tokens: int) -> None:
     holder = plan_holder(model)
     if holder is None:
         return
-    plan = select(holder, num_tokens)
+    plan = chosen_plan(holder, num_tokens)
     if plan is None:
         return
     if ws_step(plan, num_tokens):
         _WS_WARM.add(int(num_tokens))
-    if plan.spec is not None:
+    if getattr(plan, "spec", None) is not None:
         _PLAN_WARM.add((plan.spec.tag, int(num_tokens)))
 
 
@@ -856,13 +865,13 @@ def tally(model: Any, num_tokens: int, max_q_len: int | None = None) -> None:
     plan = None if holder is None else plan_of(holder)
     if plan is None:
         return
-    chosen = select(holder, num_tokens)
+    chosen = chosen_plan(holder, num_tokens)
     mk = chosen is not None
     side = _TALLY["mkb" if mk else "served"]
     side[num_tokens] = side.get(num_tokens, 0) + 1
     if mk and ws_step(chosen, num_tokens):
         _TALLY["ws"][num_tokens] = _TALLY["ws"].get(num_tokens, 0) + 1
-    if mk and chosen.spec is not None:  # an extra plan (TPU_MINIMAX_M3_MK_BACKBONE_PLANS)
+    if mk and getattr(chosen, "spec", None) is not None:  # an extra plan (TPU_MINIMAX_M3_MK_BACKBONE_PLANS)
         ex = _TALLY.setdefault("plans", {})
         ex[num_tokens] = ex.get(num_tokens, 0) + 1
     if mk and max_q_len is not None:
