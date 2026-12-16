@@ -155,6 +155,135 @@ def ragged_short_conv(
     return y, pool
 
 
+def exchange_rows(
+    x_shard: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    rank: jax.Array,
+    *,
+    tp_size: int,
+    history: int,
+) -> jax.Array:
+    """The rows of a token-sharded conv input that other ranks need, zero
+    where another rank owns them, so that their sum over the ranks holds
+    every one of them.
+
+    Rank ``r`` owns rows ``[r * S, (r + 1) * S)`` of the ``T = tp_size * S``
+    tokens. Returns ``[(tp_size - 1 + max_num_seqs) * history, C]``: first the
+    last ``history`` rows of ranks ``0 .. tp_size - 2`` (the rows the lags of
+    the next rank's first tokens read), then the last ``history`` rows of each
+    request (its next carried state), oldest first.
+    """
+    shard_rows = x_shard.shape[0]
+    _, qsl, _ = clip_query_start_loc(query_start_loc, request_distribution)
+    lag_rows = jnp.arange(history, dtype=jnp.int32) - history
+    shard_ends = jnp.arange(1, tp_size, dtype=jnp.int32) * shard_rows
+    rows = jnp.concatenate(
+        [
+            (shard_ends[:, None] + lag_rows).reshape(-1),
+            (qsl[1:, None] + lag_rows).reshape(-1),
+        ]
+    )
+    local = rows - rank[0] * shard_rows
+    mine = (local >= 0) & (local < shard_rows)
+    picked = x_shard[jnp.clip(local, 0, shard_rows - 1)]
+    return jnp.where(mine[:, None], picked, 0).astype(x_shard.dtype)
+
+
+def sharded_short_conv(
+    x_shard: jax.Array,
+    exchanged: jax.Array,
+    pool: jax.Array,
+    taps: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    rank: jax.Array,
+    *,
+    tp_size: int,
+    chan_offset: int,
+) -> tuple[jax.Array, jax.Array]:
+    """``ragged_short_conv`` (static taps) of this rank's token shard
+    ``[S, C]`` of a ``tp_size * S``-token step.
+
+    ``exchanged`` is the sum over the ranks of ``exchange_rows``: the rows the
+    shard's first lags read from the previous rank, and each request's last
+    inputs, which every rank writes to the (replicated) pool.
+    """
+    shard_rows, channels = x_shard.shape
+    kernel_size = taps.shape[0]
+    history = kernel_size - 1
+    num_slots = pool.shape[0]
+    max_num_seqs = state_indices.shape[0]
+    if taps.shape != (kernel_size, channels) or pool.shape[1] != history:
+        raise ValueError(
+            f"Taps {taps.shape} and pool {pool.shape} do not fit x {x_shard.shape}."
+        )
+    if exchanged.shape != ((tp_size - 1 + max_num_seqs) * history, channels):
+        raise ValueError(f"Bad exchanged rows {exchanged.shape} for x {x_shard.shape}.")
+
+    num_valid_seqs, qsl, query_lens = clip_query_start_loc(
+        query_start_loc, request_distribution
+    )
+    total_tokens = jnp.minimum(qsl[-1], tp_size * shard_rows)
+    first = rank[0] * shard_rows
+    token = first + jnp.arange(shard_rows, dtype=jnp.int32)
+    starts = qsl[1:max_num_seqs]
+    sequence_ids = jnp.sum(starts[None, :] <= token[:, None], axis=1, dtype=jnp.int32)
+    offset = token - qsl[sequence_ids]
+
+    seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
+    valid_slot = (state_indices >= 0) & (state_indices < num_slots)
+    active = valid_slot & (seq < num_valid_seqs)
+    use_state = active & (seq_lens > query_lens)
+    channel_slice = slice(chan_offset, chan_offset + channels)
+    window = jnp.where(
+        use_state[:, None, None],
+        pool[jnp.where(use_state, state_indices, 0), :, channel_slice],
+        0,
+    )
+
+    halos, tails = jnp.split(exchanged, [(tp_size - 1) * history])
+    # Rank 0 reads no previous rows: a lag before row 0 precedes every request.
+    previous = jax.lax.dynamic_slice_in_dim(
+        halos, jnp.maximum(rank[0] - 1, 0) * history, history
+    )
+    rows = jnp.concatenate([previous, x_shard])
+    weights = taps.astype(jnp.float32)
+    acc = x_shard.astype(jnp.float32)
+    for lag in range(kernel_size):
+        from_x = rows[history - lag : history - lag + shard_rows]
+        state_row = jnp.clip(history - lag + offset, 0, history - 1)
+        shifted = jnp.where(
+            (offset >= lag)[:, None], from_x, window[sequence_ids, state_row]
+        ).astype(jnp.float32)
+        acc = acc + weights[lag] * shifted
+    y = acc / math.sqrt(kernel_size + 1)
+    y = jnp.where((token < total_tokens)[:, None], y, 0).astype(x_shard.dtype)
+
+    # As ragged_short_conv, with each request's last inputs from `tails`.
+    row = jnp.arange(history, dtype=jnp.int32)
+    local = query_lens[:, None] - history + row
+    from_window = jnp.take_along_axis(
+        window, jnp.clip(query_lens[:, None] + row, 0, history - 1)[..., None], 1
+    )
+    new_window = jnp.where(
+        (local >= 0)[..., None], tails.reshape(max_num_seqs, history, -1), from_window
+    )
+    keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
+    owner = keep[None, :] & (
+        state_indices[None, :] == jnp.arange(num_slots, dtype=jnp.int32)[:, None]
+    )
+    updated = jnp.where(
+        owner.any(axis=1)[:, None, None],
+        new_window[jnp.argmax(owner, axis=1)].astype(pool.dtype),
+        pool[:, :, channel_slice],
+    )
+    pool = pool.at[:, :, channel_slice].set(updated)
+    return y, pool
+
+
 def inkling2_short_conv(
     x: torch.Tensor,
     pool: torch.Tensor,
@@ -239,3 +368,116 @@ def _fake_conv(
 
 _static_conv_op.register_fake(_fake_conv)
 _dynamic_conv_op.register_fake(_fake_conv)
+
+
+def inkling2_exchange_rows(
+    x_shard: torch.Tensor,
+    *,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    rank: torch.Tensor,
+    tp_size: int,
+    history: int,
+) -> torch.Tensor:
+    """Torch entry of ``exchange_rows``; ``rank`` is a 1-element int32 tensor."""
+    return _exchange_rows_op(
+        x_shard, query_start_loc, request_distribution, rank, tp_size, history
+    )
+
+
+def inkling2_sharded_short_conv(
+    x_shard: torch.Tensor,
+    exchanged: torch.Tensor,
+    pool: torch.Tensor,
+    taps: torch.Tensor,
+    *,
+    state_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    seq_lens: torch.Tensor,
+    rank: torch.Tensor,
+    tp_size: int,
+    chan_offset: int,
+) -> torch.Tensor:
+    """Torch entry of ``sharded_short_conv``; updates ``pool`` in place."""
+    new_pool, y = _sharded_conv_op(
+        pool,
+        x_shard,
+        exchanged,
+        taps,
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        rank,
+        tp_size,
+        chan_offset,
+    )
+    pool.copy_(new_pool)
+    return y
+
+
+@pallas.jax_op("pallas::inkling2_mini_exchange_rows")
+def _exchange_rows_op(
+    x_shard: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    rank: jax.Array,
+    tp_size: int,
+    history: int,
+) -> jax.Array:
+    return exchange_rows(
+        x_shard,
+        query_start_loc,
+        request_distribution,
+        rank,
+        tp_size=tp_size,
+        history=history,
+    )
+
+
+@_exchange_rows_op.register_fake
+def _(
+    x_shard: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    rank: torch.Tensor,
+    tp_size: int,
+    history: int,
+) -> torch.Tensor:
+    del request_distribution, rank
+    rows = (tp_size - 1 + query_start_loc.shape[0] - 1) * history
+    return x_shard.new_empty((rows, x_shard.shape[1]))
+
+
+@pallas.jax_op("pallas::inkling2_mini_sharded_short_conv", donate_argnums=(0,))
+def _sharded_conv_op(
+    pool: jax.Array,
+    x_shard: jax.Array,
+    exchanged: jax.Array,
+    taps: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    rank: jax.Array,
+    tp_size: int,
+    chan_offset: int,
+) -> tuple[jax.Array, jax.Array]:
+    y, pool = sharded_short_conv(
+        x_shard,
+        exchanged,
+        pool,
+        taps,
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        rank,
+        tp_size=tp_size,
+        chan_offset=chan_offset,
+    )
+    return pool, y
+
+
+_sharded_conv_op.register_fake(_fake_conv)

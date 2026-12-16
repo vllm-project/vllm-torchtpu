@@ -41,3 +41,7 @@ class Inkling2ForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     # MoE all-reduce waits less for the busiest group. Costs half again the
     # expert weights in HBM (the KV pool shrinks by as much).
     moe_replicated_fraction = 0.5
+    # Mixed steps of the served 8192-token bucket keep the residual stream
+    # sharded by token: the attention-residual mixes and output convs run on
+    # T / TP rows, and each sublayer's all-reduce becomes a reduce-scatter.
+    sequence_parallel = True

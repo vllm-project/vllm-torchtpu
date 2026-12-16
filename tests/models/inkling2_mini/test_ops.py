@@ -680,6 +680,67 @@ def test_short_conv_adjacent_streams_in_one_call(heads: int | None, impl: str) -
     )
 
 
+# Requests whose rows cross shard boundaries of 8 rows (tp 4, 32 tokens): a
+# 2-row request across one, a 9-row request across two, decodes in shard 0.
+_SHARDED_CONV_REQS = [
+    Req(5, 1),
+    Req(0, 1),
+    Req(2, 1),
+    Req(4, 6),
+    Req(1, 2),
+    Req(7, 3),
+    Req(0, 9),
+    Req(3, 2),
+]
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("num_reqs", [8, 4], ids=["full", "padded"])
+def test_sharded_short_conv_matches_full(tp_size: int, num_reqs: int) -> None:
+    """Each rank's shard convolved with the summed exchange rows equals its
+    rows of the unsharded conv, and every rank writes the unsharded pool."""
+    rng = np.random.default_rng(4)
+    channels, chan_offset, width, num_slots = 16, 8, 40, 12
+    max_num_seqs, num_tokens = 10, 32
+    reqs = _SHARDED_CONV_REQS[:num_reqs]
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    state_indices = np.zeros(max_num_seqs, np.int32)
+    state_indices[: len(reqs)] = rng.permutation(num_slots)[: len(reqs)]
+    meta = tuple(map(jnp.asarray, (state_indices, qsl, dist, seq_lens)))
+    pool = _bf16(rng, (num_slots, _KERNEL - 1, width))
+    x = _bf16(rng, (num_tokens, channels))
+    taps = jnp.asarray(rng.standard_normal((_KERNEL, channels)), jnp.float32)
+    full = jax.jit(sconv.ragged_short_conv, static_argnames="chan_offset")
+    expected_y, expected_pool = full(
+        x, pool, taps, None, *meta, chan_offset=chan_offset
+    )
+
+    shards = jnp.split(x, tp_size)
+    ranks = [jnp.asarray([r], jnp.int32) for r in range(tp_size)]
+    exchange = jax.jit(sconv.exchange_rows, static_argnames=("tp_size", "history"))
+    exchanged = sum(
+        exchange(s, meta[1], meta[2], r, tp_size=tp_size, history=_KERNEL - 1)
+        for s, r in zip(shards, ranks, strict=True)
+    )
+    sharded = jax.jit(
+        sconv.sharded_short_conv, static_argnames=("tp_size", "chan_offset")
+    )
+    ys = []
+    for s, r in zip(shards, ranks, strict=True):
+        y, new_pool = sharded(
+            s, exchanged, pool, taps, *meta, r, tp_size=tp_size, chan_offset=chan_offset
+        )
+        np.testing.assert_array_equal(
+            np.asarray(new_pool).view(np.uint16),
+            np.asarray(expected_pool).view(np.uint16),
+        )
+        ys.append(y)
+    np.testing.assert_array_equal(
+        np.asarray(jnp.concatenate(ys)).view(np.uint16),
+        np.asarray(expected_y).view(np.uint16),
+    )
+
+
 def test_taps_by_lag() -> None:
     """HF nn.Conv1d weights put the current token last; lag 0 is current."""
     weight = torch.randn(6, 1, _KERNEL)
@@ -745,3 +806,19 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             )  # fmt: skip
             assert y.shape == x.shape
             assert y.dtype == x.dtype
+
+        tp_size, rank = 4, torch.empty(1, dtype=torch.int32)
+        shard = torch.empty(t // tp_size, 32, dtype=torch.bfloat16)
+        exchanged = sconv.inkling2_exchange_rows(
+            shard, query_start_loc=meta["query_start_loc"],
+            request_distribution=meta["request_distribution"], rank=rank,
+            tp_size=tp_size, history=_KERNEL - 1,
+        )  # fmt: skip
+        assert exchanged.shape == ((tp_size - 1 + seqs) * (_KERNEL - 1), 32)
+        y = sconv.inkling2_sharded_short_conv(
+            shard, exchanged, pool, torch.empty(_KERNEL, 32),
+            state_indices=torch.empty(seqs, dtype=torch.int32), rank=rank,
+            tp_size=tp_size, chan_offset=32, **meta,
+        )  # fmt: skip
+        assert y.shape == shard.shape
+        assert y.dtype == shard.dtype
