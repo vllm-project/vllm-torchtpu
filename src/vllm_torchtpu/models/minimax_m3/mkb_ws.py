@@ -112,7 +112,9 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     if not envs_kv_stack():
         raise RuntimeError("MODE=ws: needs TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK=1")
     offs.append(("kv", 0, 1, None))
-    share = int(getattr(a0, "_scale_page_share", 4))
+    share = int(a0._scale_page_share(a0.layer_id))  # the method (layers per scale page), as mb._kv_rows
+    if any(int(ly.self_attn._scale_page_share(ly.self_attn.layer_id)) != share for ly in prog):
+        raise RuntimeError("MODE=ws: program layers disagree on the scale page share")
     qk = [_norm_row(ly.self_attn, norm_hoist.QK_TABLE) for ly in prog]
     qk_keys = {k for k, _ in qk if k is not None} if all(qk) else set()
     if len(qk_keys) != 1:
