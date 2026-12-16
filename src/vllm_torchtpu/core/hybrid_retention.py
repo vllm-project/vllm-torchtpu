@@ -99,7 +99,6 @@ import time
 from collections import OrderedDict
 from typing import Any, NamedTuple
 
-from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock
@@ -114,8 +113,9 @@ from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
 
 from vllm_torchtpu.core.scheduler_utils import format_counts, is_waiting_status
+from vllm_torchtpu.logger import init_logger
 
-logger = init_logger("vllm." + __name__)
+logger = init_logger(__name__)
 
 _LOG_EVERY = 1000
 # Give up pinning when decode has gone this many Mamba blocks past the prompt

@@ -46,6 +46,7 @@ from vllm_torchtpu.core.hybrid_retention import (
     retention_wanted,
 )
 from vllm_torchtpu.core.scheduler_utils import is_waiting_status
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen3_5.retention import SAFE_TAIL_OFFSET
 
 # Every retention in this file runs with Qwen3.5's safe-tail offset (4).
@@ -843,6 +844,13 @@ def test_retention_is_for_a_kv_producer():
     assert not retention_wanted(cfg("kv_consumer"))
     assert not retention_wanted(cfg("kv_both"))
     assert not retention_wanted(cfg(None))
+
+
+def test_logs_through_vllm_torchtpus_logger():
+    """As the other core/ modules do; the logger keeps the "vllm." name
+    vLLM's logging configuration covers."""
+    assert type(hybrid_retention.logger) is type(init_logger("probe"))
+    assert hybrid_retention.logger.name == "vllm.vllm_torchtpu.core.hybrid_retention"
 
 
 def test_default_bounds():
