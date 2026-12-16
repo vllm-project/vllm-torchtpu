@@ -131,7 +131,13 @@ def _kernel(
 
     `prologue()` runs first when there are runs, and ``first_page(i)``, if
     given, is the page of run ``i < _DEPTH`` for the copies started before
-    `stage` (`write_fp4_runs`: its run tables are still in flight then)."""
+    `stage` (`write_fp4_runs`: its run tables are still in flight then).
+
+    Every index is in bounds by construction (run pages are the valid ones
+    the run finders keep, slots stay in the page, staging reads in its
+    rows), so the calls drop Mosaic's per-copy bounds checks: scalar issue
+    slots on each run's six page copies (T128 decode, 16 runs on this rank:
+    6.1 -> 5.3 us per call on one tpu7x TensorCore)."""
     num_rows = sum(isinstance(s, _RowsSpec) for s in specs)
     staged = stage is not None
     no_rows = staged or source is not None
@@ -504,6 +510,7 @@ def write_runs(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+            disable_bounds_checks=True,  # in bounds: see `_kernel`
         ),
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
@@ -734,6 +741,7 @@ def write_fp4_runs(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+            disable_bounds_checks=True,  # in bounds: see `_kernel`
         ),
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
@@ -1237,6 +1245,7 @@ def write_fp4_packed_runs(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+            disable_bounds_checks=True,  # in bounds: see `_kernel`
         ),
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
@@ -1334,6 +1343,7 @@ def write_fp4_window_runs(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+            disable_bounds_checks=True,  # in bounds: see `_kernel`
         ),
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
