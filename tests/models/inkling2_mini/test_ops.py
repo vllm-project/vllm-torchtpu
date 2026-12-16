@@ -28,6 +28,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
+from vllm_torchtpu.models.inkling2_mini.kernels import short_conv
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 
 _HEAD_DIM = 128
@@ -292,6 +293,13 @@ _CONV_REQS = [
 ]
 
 
+# The XLA reference and the Pallas kernel the TPU entry points run (interpreted).
+_CONV_IMPLS = {
+    "reference": sconv.ragged_short_conv,
+    "kernel": functools.partial(short_conv.short_conv, interpret=True),
+}
+
+
 def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
     """The last K-1 inputs, oldest first, zero-padded on the left."""
     rows = np.zeros((_KERNEL - 1, channels), history.dtype)
@@ -301,8 +309,9 @@ def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
     return rows
 
 
+@pytest.mark.parametrize("impl", list(_CONV_IMPLS))
 @pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
-def test_short_conv_mixed_batch(heads: int | None) -> None:
+def test_short_conv_mixed_batch(heads: int | None, impl: str) -> None:
     rng = np.random.default_rng(0)
     channels, chan_offset, width, num_slots = 16, 8, 40, 12
     reqs, max_num_seqs, num_tokens = _CONV_REQS, 10, 32
@@ -337,9 +346,8 @@ def test_short_conv_mixed_batch(heads: int | None) -> None:
             # A new request ignores the stale state left in its slot.
             pool[slots[i], :, ch] = np.asarray(_bf16(rng, (_KERNEL - 1, channels)))
 
-    y, new_pool = jax.jit(
-        functools.partial(sconv.ragged_short_conv, chan_offset=chan_offset)
-    )(
+    conv = functools.partial(_CONV_IMPLS[impl], chan_offset=chan_offset)
+    y, new_pool = jax.jit(conv)(
         jnp.asarray(x), jnp.asarray(pool), jnp.asarray(taps),
         None if dyn is None else jnp.asarray(dyn),
         jnp.asarray(state_indices), jnp.asarray(qsl), jnp.asarray(dist),
@@ -352,8 +360,9 @@ def test_short_conv_mixed_batch(heads: int | None) -> None:
     )
 
 
+@pytest.mark.parametrize("impl", list(_CONV_IMPLS))
 @pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
-def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
+def test_short_conv_two_steps_equal_one(heads: int | None, impl: str) -> None:
     """State carried across steps of 1/2/3/>3 tokens reproduces one long step."""
     rng = np.random.default_rng(1)
     channels, num_slots = 16, 4
@@ -366,7 +375,7 @@ def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
         for n in lengths
     ]
     slots = jnp.asarray([2, 0, 3, 1], jnp.int32)
-    conv = jax.jit(functools.partial(sconv.ragged_short_conv, chan_offset=0))
+    conv = jax.jit(functools.partial(_CONV_IMPLS[impl], chan_offset=0))
 
     def step(reqs: list[Req], parts: list[slice], pool: jax.Array):
         qsl, seq_lens, dist = _metadata(reqs, len(reqs))
@@ -405,6 +414,58 @@ def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
     np.testing.assert_array_equal(
         np.asarray(pool_b).view(np.uint16), np.asarray(pool_one).view(np.uint16)
     )
+
+
+_BLOCK_REQS = [Req(9, 1)] * 3 + [Req(0, 300), Req(3, 2), Req(40, 251), Req(1, 1)]
+
+
+@pytest.mark.parametrize(
+    "heads,channels,num_tokens",
+    [
+        (None, 256, 768),
+        (1, 128, 768),
+        (None, 2304, 48),  # Inkling-2-Mini's hidden size: one block, 384-lane passes
+        (None, 2304, 768),
+        (None, 4608, 768),  # Inkling-2-Small's: three channel blocks
+    ],
+)
+def test_short_conv_kernel_token_blocks(
+    heads: int | None, channels: int, num_tokens: int
+) -> None:
+    """The kernel against the reference over token and channel blocks:
+    requests that cross a block edge, short requests with state, padded
+    tokens, and a request whose slot is out of range."""
+    rng = np.random.default_rng(2)
+    chan_offset, num_slots, max_num_seqs = 128, 12, 10
+    width = chan_offset + channels
+    reqs = _BLOCK_REQS if num_tokens > 256 else _CONV_REQS
+    reqs = reqs + [Req(0, 2)]
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    state_indices = np.zeros(max_num_seqs, np.int32)
+    state_indices[: len(reqs)] = rng.permutation(num_slots)[: len(reqs)]
+    state_indices[2] = num_slots
+    args = (
+        _bf16(rng, (num_tokens, channels)),
+        _bf16(rng, (num_slots, _KERNEL - 1, width)),
+        jnp.asarray(rng.standard_normal((_KERNEL, channels)), jnp.float32),
+        None if heads is None else _bf16(rng, (num_tokens, heads, _KERNEL)),
+        jnp.asarray(state_indices),
+        jnp.asarray(qsl),
+        jnp.asarray(dist),
+        jnp.asarray(seq_lens),
+    )
+    want_y, want_pool = jax.jit(
+        functools.partial(sconv.ragged_short_conv, chan_offset=chan_offset)
+    )(*args)
+    y, pool = jax.jit(
+        functools.partial(_CONV_IMPLS["kernel"], chan_offset=chan_offset)
+    )(*args)
+    np.testing.assert_array_equal(
+        np.asarray(pool).view(np.uint16), np.asarray(want_pool).view(np.uint16)
+    )
+    # Bit-exact on TPU; the CPU interpreter may contract a multiply-add.
+    np.testing.assert_allclose(_f64(y), _f64(want_y), rtol=2**-7, atol=1e-6)
+    assert not np.any(_f64(y[qsl[-1] :])), "padded tokens must return zeros"
 
 
 def test_taps_by_lag() -> None:

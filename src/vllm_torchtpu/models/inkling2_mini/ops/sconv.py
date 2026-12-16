@@ -39,6 +39,7 @@ import torch
 from torch.tpu import pallas
 
 from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
+from vllm_torchtpu.models.inkling2_mini.kernels.short_conv import short_conv
 from vllm_torchtpu.models.inkling2_mini.ops.ragged import token_sequence_ids
 
 
@@ -60,7 +61,8 @@ def ragged_short_conv(
     *,
     chan_offset: int,
 ) -> tuple[jax.Array, jax.Array]:
-    """Returns ``(y [T, C] in x.dtype, updated pool)``.
+    """Returns ``(y [T, C] in x.dtype, updated pool)``. The XLA reference of
+    ``kernels/short_conv.py``, which the TPU entry points run.
 
     Args:
       x: ``[T, C]`` inputs; tokens past the active requests are padding.
@@ -187,7 +189,7 @@ def _static_conv_op(
     seq_lens: jax.Array,
     chan_offset: int,
 ) -> tuple[jax.Array, jax.Array]:
-    y, pool = ragged_short_conv(
+    y, pool = short_conv(
         x,
         pool,
         taps,
@@ -213,7 +215,7 @@ def _dynamic_conv_op(
     seq_lens: jax.Array,
     chan_offset: int,
 ) -> tuple[jax.Array, jax.Array]:
-    y, pool = ragged_short_conv(
+    y, pool = short_conv(
         x,
         pool,
         taps,
