@@ -958,12 +958,26 @@ def moe_gmm(
         group_sizes[:combine_experts].shape[0],
         use_ep=use_ep and use_sparse_core,
         onehot=argsort_revert_indices.size <= onehot_moe_permute_threshold,
-        shared=shared is not None and reduce_scatter is None,
+        # The routed-only combine (shared None) takes column blocks only on
+        # the TensorCore combine path below.
+        tc_combine=reduce_scatter is None
+        and (
+            shared is not None
+            or (
+                envs.TPU_MOE_TC_COMBINE
+                and tc_combine_mod.supported(
+                    num_tokens,
+                    w2.shape[-1],
+                    topk,
+                    group_sizes[:combine_experts].shape[0],
+                    jnp.bfloat16,
+                )
+            )
+        ),
         rhs_quant_dtype=rhs_quant_dtype,
         x_scale=x_scale,
     )
     if down_blocks > 1:
-        act, ws, wscale, routed_scale = shared
         downs = _routed_mlp_col_blocks(
             x,
             w1,
@@ -976,20 +990,16 @@ def moe_gmm(
             lhs_scale=x_scale,
         )
         combine_sizes = group_sizes[:combine_experts]
+        common = (argsort_revert_indices, topk_weights_flat, valid_mask_flat)
         blocks = [
-            tc_combine_mod.tc_combine_shared(
+            _tc_combine_block(
                 down,
-                argsort_revert_indices,
-                topk_weights_flat,
-                valid_mask_flat,
+                *common,
                 combine_sizes,
-                act,
-                ws,
-                wscale,
-                topk=topk,
-                routed_scale=routed_scale,
-                fallback=False,
-                col_block=(j, down_blocks),
+                shared,
+                topk,
+                (j, down_blocks),
+                narrow=True,
             ).astype(out_dtype)
             for j, down in enumerate(downs)
         ]
@@ -1197,22 +1207,21 @@ def moe_gmm(
                 ).astype(out_dtype)
             pieces = _combine_pieces(num_tokens, tc_args)
             col_blocks = combine_col_blocks(num_tokens, gmm2_res.shape[-1])
-            if shared is not None and pieces == 1 and col_blocks > 1:
-                act, ws, wscale, routed_scale = shared
+            # e4m3 rows without the shared expert (an SP step whose shared
+            # expert ran on the rank's own rows) are combined in column blocks
+            # too, for the same per-block reduce-scatter.
+            blocked = shared is not None or x_scale is not None
+            if blocked and pieces == 1 and col_blocks > 1:
+                common = (argsort_revert_indices, topk_weights_flat, valid_mask_flat)
                 blocks = [
-                    tc_combine_mod.tc_combine_shared(
+                    _tc_combine_block(
                         gmm2_res,
-                        argsort_revert_indices,
-                        topk_weights_flat,
-                        valid_mask_flat,
+                        *common,
                         combine_sizes,
-                        act,
-                        ws,
-                        wscale,
-                        topk=topk,
-                        routed_scale=routed_scale,
-                        fallback=False,
-                        col_block=(j, col_blocks),
+                        shared,
+                        topk,
+                        (j, col_blocks),
+                        narrow=False,
                     ).astype(out_dtype)
                     for j in range(col_blocks)
                 ]
@@ -1293,6 +1302,43 @@ def moe_gmm(
     return token_topk_hidden.sum(axis=1).astype(out_dtype)
 
 
+def _tc_combine_block(
+    x, pos, weights, valid, group_sizes, shared, topk, col_block, *, narrow
+):
+    """Column block ``col_block`` (j, n) of the TensorCore combine, with the
+    shared expert's down projection when ``shared`` (act, w, scale,
+    routed_scale). ``narrow``: ``x`` holds only the block's columns (else all
+    of them)."""
+    if shared is None:
+        # The routed-only kernel sizes the block from x: a block-wide x is the
+        # whole combine of its columns.
+        return tc_combine_mod.tc_combine(
+            x,
+            pos,
+            weights,
+            valid,
+            group_sizes,
+            topk=topk,
+            fallback=False,
+            col_block=(0, 1) if narrow else col_block,
+        )
+    act, ws, wscale, routed_scale = shared
+    return tc_combine_mod.tc_combine_shared(
+        x,
+        pos,
+        weights,
+        valid,
+        group_sizes,
+        act,
+        ws,
+        wscale,
+        topk=topk,
+        routed_scale=routed_scale,
+        fallback=False,
+        col_block=col_block,
+    )
+
+
 def _down_col_blocks(
     num_tokens: int,
     w1: jax.Array,
@@ -1304,12 +1350,13 @@ def _down_col_blocks(
     *,
     use_ep: bool,
     onehot: bool,
-    shared: bool,
+    tc_combine: bool,
     rhs_quant_dtype: jnp.dtype | None,
     x_scale: jax.Array | None,
 ) -> int:
     """Column blocks in which moe_gmm runs the down projection as well as
-    the shared-in-combine TensorCore combine (TPU_MOE_COMBINE_COL_BLOCKS_DOWN):
+    the TensorCore combine (TPU_MOE_COMBINE_COL_BLOCKS_DOWN), shared-in-combine
+    or routed-only (``tc_combine``):
     the EP SparseCore path's combine in column blocks (`combine_col_blocks`,
     not in row pieces) after `gmm_v2_mlp`'s two calls (native fp4, e4m3
     rows). 1 = the down projection runs as one call."""
@@ -1319,7 +1366,7 @@ def _down_col_blocks(
         envs.TPU_MOE_COMBINE_COL_BLOCKS_DOWN
         and use_ep
         and not onehot
-        and shared
+        and tc_combine
         and x_scale is not None
         and _fp4_mlp(w1, w2, w1_bias, w2_bias, rhs_quant_dtype)
         and _combine_pieces(num_tokens, tc_args) == 1

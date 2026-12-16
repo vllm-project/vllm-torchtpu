@@ -492,7 +492,9 @@ def _kernel(
         output_pass(lambda cols: acc[:, cols])
 
 
-@functools.partial(jax.jit, static_argnames=("topk", "fallback", "interpret"))
+@functools.partial(
+    jax.jit, static_argnames=("topk", "fallback", "col_block", "interpret")
+)
 def tc_combine(
     x: jax.Array,
     pos: jax.Array,
@@ -502,6 +504,7 @@ def tc_combine(
     *,
     topk: int,
     fallback: bool = True,
+    col_block: tuple[int, int] = (0, 1),
     interpret=False,
 ) -> jax.Array:
     """out[t] = sum_j where(valid, weights * x[pos], 0) over j < topk, f32
@@ -515,9 +518,10 @@ def tc_combine(
     ``fallback=False`` drops the gather fallback for rows out of token order
     (a caller whose routes come from a stable sort by expert never takes
     it): the plain kernel call lets XLA overlap an async collective with it,
-    which it does not across the conditional."""
+    which it does not across the conditional. ``col_block`` as
+    `tc_combine_shared`'s."""
     return _tc_combine(
-        x, pos, weights, valid, group_sizes, None, topk, interpret, fallback
+        x, pos, weights, valid, group_sizes, None, topk, interpret, fallback, col_block
     )
 
 

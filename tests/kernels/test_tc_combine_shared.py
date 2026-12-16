@@ -156,6 +156,28 @@ def test_column_blocks_are_bitwise_the_whole_call(n, narrow_x):
     )
 
 
+@pytest.mark.parametrize("narrow_x", [False, True])
+def test_routed_only_column_blocks_are_bitwise_the_whole_call(narrow_x):
+    """`tc_combine` (no shared expert) in column blocks gives the whole
+    call's bits: n ``col_block`` calls on the whole x, or the plain call on
+    each block's columns of x."""
+    y, pos, w, valid, gs = _inputs(768, 16, 2048, 384, seed=7)[:5]
+    common = dict(topk=TOPK, fallback=False, interpret=True)
+    whole = K.tc_combine(y, pos, w, valid, gs, **common)
+    n = 4
+    cols = y.shape[1] // n
+    blocks = [
+        K.tc_combine(y[:, j * cols : (j + 1) * cols], pos, w, valid, gs, **common)
+        if narrow_x
+        else K.tc_combine(y, pos, w, valid, gs, col_block=(j, n), **common)
+        for j in range(n)
+    ]
+    np.testing.assert_array_equal(
+        np.asarray(jnp.concatenate(blocks, axis=1)).view(np.uint16),
+        np.asarray(whole).view(np.uint16),
+    )
+
+
 def test_column_block_rejects_bad_split():
     args = _inputs(512, 16, 1024, 384, seed=6)
     with pytest.raises(ValueError):
