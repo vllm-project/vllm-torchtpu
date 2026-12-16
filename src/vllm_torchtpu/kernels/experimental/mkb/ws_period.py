@@ -179,7 +179,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     jit_spec = os.environ.get("TPU_MKB_WS_ATT_JITTER", "")
     jit_max, jit_seed = (int(x) for x in jit_spec.split(":")) if jit_spec else (0, 0)
     negctl = os.environ.get("TPU_MKB_WS_ATT_NEGCTL", "0") == "1" and not interpret
-    dbg_scr = ([pltpu.SMEM((1,), I32)] if jit_max else []) + ([pltpu.VMEM((lanes, t, 2 * topk), F32)] if negctl else [])
+    dbg_scr = ([pltpu.SMEM((1,), I32)] if jit_max else []) + ([pltpu.SMEM((1,), I32)] if negctl else [])
     v3 = plan.v3_kwargs()
     oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
     oscale = oproj_stage.kernel_scale(oform)
@@ -242,6 +242,13 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         ka_scr = [stage.Given(ka_p[i]) if i in ka_p else s_ for i, s_ in enumerate(parts.scratch)]
         jit_s = take(1)[0] if jit_max else None
         snap_v = take(1)[0] if negctl else None
+
+        def _bitsum(ref):  # per lane and per 8-row slab: small temporaries (scoped VMEM is full at T64)
+            tot = jnp.int32(0)
+            for a in range(ref.shape[0]):
+                for r in range(0, ref.shape[1], 8):
+                    tot = tot + jnp.sum(lax.bitcast_convert_type(ref[a, pl.ds(r, 8), :], I32))
+            return tot
 
         def jitter(lay, site):
             if not jit_max:
@@ -379,8 +386,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                               fscr, lead=tuple(fsp), bufs=fbufs)
             finally:
                 msa_dcp_fused.BARRIER_SKIP[0] = False
-            if negctl:
-                snap_v[...] = a2a_out[...]
+            if negctl:  # fingerprint (wrapping int32 sum of the bits) instead of a copy: VMEM at T64
+                snap_v[0] = _bitsum(a2a_out)
             sc.enter("mk_s13_oproj")
             # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
             pf[0].wait()
@@ -435,7 +442,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 mk.BARRIER_SKIP[0] = False
             jitter(lay, 3)
             if negctl:
-                cnt = jnp.sum((a2a_out[...] != snap_v[...]).astype(I32))
+                cnt = (_bitsum(a2a_out) != snap_v[0]).astype(I32)
                 rn = res_c[1 - j % 2]
                 row = rn[pl.ds(0, 1), :]
                 rn[pl.ds(0, 1), :] = jnp.where(cnt > 0, row + jnp.asarray(1, row.dtype), row)

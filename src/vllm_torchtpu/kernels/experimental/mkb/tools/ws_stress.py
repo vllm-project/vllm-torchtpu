@@ -52,6 +52,7 @@ def main(argv=None):
     p.add_argument("--jitter", type=int, default=20000, help="max spin iterations per site")
     p.add_argument("--jseeds", default="1,2", help="jitter seeds for the jitter settings")
     p.add_argument("--settings", default="ref,ref_j,onebar,onebar_j,neg_ref,neg")
+    p.add_argument("--neg-tokens", default="32", help="T for the NEGCTL settings (its fingerprint does not fit VMEM at T64)")
     a = p.parse_args(argv)
 
     import jax
@@ -73,6 +74,8 @@ def main(argv=None):
         for t in [int(x) for x in a.tokens.split(",")]:
             ref = None
             for name in a.settings.split(","):
+                if name.startswith("neg") and str(t) not in a.neg_tokens.split(","):
+                    continue
                 st = SETTINGS[name]
                 for js in ([int(x) for x in a.jseeds.split(",")] if st["jit"] else [0]):
                     for k, v in st.items():
