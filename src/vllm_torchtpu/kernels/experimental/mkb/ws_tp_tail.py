@@ -27,6 +27,10 @@ from vllm_torchtpu.kernels.experimental.mkb import stage, ws_moe_tp as wm
 from vllm_torchtpu.kernels.experimental.mkb.ep_layer import _routed_placeholder
 
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
+# v5 weight-ring depth per T (a DMA pipeline depth: same bits). T96: the stream is compute-bound there (da) and one ring
+# slot (3.75 MiB) is what the program's scoped region lacks; MKB_WS_V5_AHEAD="96:2,128:2" overrides.
+AHEAD = {96: 2, 128: 2}
+AHEAD.update({int(a): int(b) for a, b in (kv.split(":") for kv in os.environ.get("MKB_WS_V5_AHEAD", "").split(",") if kv)})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -46,7 +50,7 @@ class TpMoe:
 
 def tp_stage(*, n, t, h, e, is2, f, rank_axis, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai", nq=0,
              qkvn_eps=1e-6, gate_dtype=F32, sw_dtype=jnp.float8_e4m3fn, hier=None, interpret=False,
-             router_prec="bf16", ahead=3):
+             router_prec="bf16", ahead=None):
     """Kernel A parts (routed on) + the v5 stream config. f: the per-rank expert intermediate slice (F / n)."""
     mp = mk.padded_rows(t)
     assert mp == t, "TP MoE stage: T a multiple of the row alignment"
@@ -58,12 +62,14 @@ def tp_stage(*, n, t, h, e, is2, f, rank_axis, topk=4, routed_scale=2.0, eps=1e-
                       jnp.dtype(sw_dtype), bool(interpret), os.environ.get("MKB_KA_PROBE") or None, hier, 1, True, 0,
                       False, None, 1, rank_axis, frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True,
                       routed=_routed_placeholder)
+    ahead = AHEAD.get(t, 3) if ahead is None else int(ahead)
     cfg = wm.MoeCfg(t=t, topk=topk, e=e, k=h, f=f, ahead=ahead, fuse_act=act)
     return TpMoe(ka_parts=parts, cfg=cfg, rank_axis=rank_axis, hier=hier)
 
 
-def tp_hook(tm: TpMoe, refs, l):
-    """The routed= callable of Kernel A's step 5 for layer l (traced ok): refs = ws_moe_tp.MoeRefs of the HBM stacks."""
+def tp_hook(tm: TpMoe, refs, l, x_buf=None):
+    """The routed= callable of Kernel A's step 5 for layer l (traced ok): refs = ws_moe_tp.MoeRefs of the HBM stacks.
+    x_buf: a parent VMEM buffer dead during the stream, bf16 [x_rows, K], lent to v5 as x_all (borrow_x)."""
     c = tm.cfg
     t, r = c.t, c.t * c.topk
 
@@ -75,14 +81,14 @@ def tp_hook(tm: TpMoe, refs, l):
             idc_v[...] = ids_col[:r]
             idr_v[...] = ids_col[:r].reshape(1, r)
             wr_v[...] = w_col[:r].reshape(1, r)
-            s = wm.MoeScr(c, scr)
+            s = wm.MoeScr(c, scr, x_buf=x_buf)
             num = wm.route(refs, s, l, xn_v.at[pl.ds(0, t)], idc_v, idr_v, wr_v)
             wm.prime(refs, s, l, num)
             wm.run(refs, s, l, num)
             wm.combine(refs, s, l, out_v, idc_v, wr_v)
             part[pl.ds(0, t), :] = (part[pl.ds(0, t), :].astype(F32) + out_v[...].astype(F32)).astype(BF16)
         pl.run_scoped(region, pltpu.VMEM((r, 1), I32), pltpu.VMEM((1, r), I32), pltpu.VMEM((1, r), F32),
-                      pltpu.VMEM((t, c.k), BF16), *wm.moe_scratch(c))
+                      pltpu.VMEM((t, c.k), BF16), *wm.moe_scratch(c, borrow_x=x_buf is not None))
     hook.takes_shared = False
     return hook
 

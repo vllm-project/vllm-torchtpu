@@ -48,6 +48,10 @@ _bytes = c32_layer._bytes
 # still be in the previous call).
 KA_BARRIER_SKIP = os.environ.get("MKB_WS_KA_BARRIER_SKIP", "0") == "1"
 # vmem limit cap: physical 63.94 MiB (one program: no XLA prefetch needs room next to it)
+# MKB_WS_BORROW_OW_MIN_T (TP MoE): from this T the v5 stream's x_all lives in the o_w buffer (bf16 view), dead from the
+# o_proj until the next layer's o_w lands; the o_w(l+1) prefetch then starts after Kernel A(l) instead of after o_proj(l)
+# (still hidden: waited at o_proj(l+1), after the whole attention). T96: the scoped region is ~6 MiB over without it.
+BORROW_OW_MIN_T = int(os.environ.get("MKB_WS_BORROW_OW_MIN_T", "96"))
 VMEM_CAP = int(float(os.environ.get("MKB_WS_VMEM_CAP_MIB", "63.9")) * (1 << 20))
 
 
@@ -290,16 +294,20 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             pf[1].wait()
             xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
 
-            @pl.when(lay + 1 < P.base + P.layers)
-            def _():
-                for c in ow_copy(lay + 1):
-                    c.start()
+            def next_ow():
+                @pl.when(lay + 1 < P.base + P.layers)
+                def _():
+                    for c in ow_copy(lay + 1):
+                        c.start()
+            if not borrow:
+                next_ow()
 
             sc.enter("mk_s14_moe_block")
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
             e = ep_h
             if tp:
-                hook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), lay)
+                hook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), lay,
+                                          x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
             else:
                 hook = ep_layer.routed_hook(ep, e["w13"].at[lay], e["s13"].at[lay], e["w2"].at[lay],
                                             e["s2e"].at[lay], e["moves"].at[lay], ovl=ovl)
@@ -330,6 +338,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                               scope="mk_s20_ka_copyin")
             finally:
                 mk.BARRIER_SKIP[0] = False
+            if borrow:  # the o_w buffer held v5's x_all until here
+                next_ow()
             sc.close()
 
         def period_body(p, carry):
@@ -370,6 +380,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         pltpu.SemaphoreType.REGULAR((4,)),                 # barrier rounds: gather, all-to-all, fused, Kernel A
     ]
     skip = KA_BARRIER_SKIP if ka_barrier_skip is None else bool(ka_barrier_skip)
+    borrow = tp and t >= BORROW_OW_MIN_T
+    if borrow:
+        xr = ws_moe_tp.x_rows(ep.cfg)
+        ow1_ = o_w[0]
+        assert ow1_.dtype.itemsize == 1 and ow1_.shape[0] // 2 >= xr and ow1_.shape[1] == ep.cfg.k, (ow1_.shape, xr)
     ka_idx = ka_remote_scratch(parts) if skip else []
     ka_pers = [parts.scratch[i] for i in ka_idx]
     pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
@@ -378,7 +393,18 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
+    if os.environ.get("MKB_WS_VMEM_DEBUG") == "1":
+        big = sorted(((_bytes([x]), getattr(x, "shape", None), str(getattr(x, "dtype", ""))) for x in scratch),
+                     key=lambda z: -z[0])[:14]
+        print(f"WS_VMEM t{t} persist {persist_bytes / 2**20:.2f} MiB idx {idx_bytes / 2**20:.2f} fused "
+              f"{max(f.vmem_limit for f in fps.values()) / 2**20:.2f} cand {cp['vmem_bytes'] / 2**20:.2f} "
+              f"ka {(ep.vmem_scoped if tp else 0) / 2**20:.2f} ka_used {parts.vmem_used / 2**20:.2f} "
+              f"moe {ws_moe_tp.moe_bytes(ep.cfg) if tp else None}", flush=True)
+        for b_, sh, dt in big:
+            print(f"WS_VMEM   {b_ / 2**20:.2f} MiB {sh} {dt}", flush=True)
     ka_bytes = ep.vmem_scoped if tp else parts.vmem_used + ep.sparts["vmem_bytes"]
+    if borrow:
+        ka_bytes -= ws_moe_tp.moe_bytes(ep.cfg)["y_all"]  # x_all (same size as y_all) lives in the o_w buffer
     vmem = persist_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"], ka_bytes) + (8 << 20)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
