@@ -1,0 +1,40 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Qwen3.5-35B-A3B on vLLM-TorchTPU, bf16 weights and KV cache: the control.
+# Sharding follows the TP8 + EP serving config of this model.
+backend: vllm_torchtpu
+weights:
+  path: Qwen/Qwen3.5-35B-A3B
+engine_args:
+  tensor_parallel_size: 8
+  enable_expert_parallel: true
+  max_model_len: 65536
+  max_num_batched_tokens: 2048
+  max_num_seqs: 64
+  block_size: 256
+  # Routed-experts capture requires prefix caching; prompt_logprobs requests
+  # never read the prefix cache, so scores are unaffected by cache hits.
+  enable_prefix_caching: true
+  language_model_only: true
+  limit_mm_per_prompt: {image: 0, video: 0}
+  gpu_memory_utilization: 0.85
+  kv_cache_dtype: auto
+env:
+  USE_MOE_SPARSE_CORE: "1"
+scoring:
+  modes: [prefill]
+  top_k: 20
+  routed_experts: true
+  batch_size: 8

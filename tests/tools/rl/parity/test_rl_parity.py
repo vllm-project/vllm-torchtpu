@@ -18,6 +18,7 @@ Scores are synthetic, so every metric has a value known in closed form.
 
 import gzip
 import json
+import math
 import pathlib
 import struct
 
@@ -35,6 +36,7 @@ from tools.rl.parity.core.schema import (
     score_file_name,
     to_bf16_bits,
 )
+from tools.rl.parity.sampler import score as sampler_backend
 
 TOP_K = 4
 NUM_LAYERS = 3
@@ -331,6 +333,101 @@ def _traj(n, mask, turn_spans=()):
     return Trajectory(
         id="t", token_ids=list(range(n)), loss_mask=mask, turn_spans=list(turn_spans)
     )
+
+
+def test_assistant_turns_from_spans_or_mask():
+    assert sampler_backend.assistant_turns(
+        _traj(10, [0, 0, 1, 1, 0, 0, 1, 1, 1, 0])
+    ) == [(2, 4), (6, 9)]
+    assert sampler_backend.assistant_turns(_traj(6, [0, 0, 0, 1, 1, 1])) == [(3, 6)]
+    spans = [[2, 5], [7, 9]]
+    assert sampler_backend.assistant_turns(_traj(10, [0] * 10, spans)) == [
+        (2, 5),
+        (7, 9),
+    ]
+    with pytest.raises(ValueError, match="overlaps"):
+        sampler_backend.assistant_turns(_traj(10, [0] * 10, [[2, 5], [4, 6]]))
+    with pytest.raises(ValueError, match="empty"):
+        sampler_backend.assistant_turns(_traj(10, [0] * 10, [[0, 3]]))
+
+
+def test_forced_waves_decode_and_replay(tmp_path):
+    trajectories = [
+        Trajectory(
+            id="a",
+            token_ids=list(range(12)),
+            loss_mask=[0] * 12,
+            turn_spans=[[2, 4], [6, 8], [10, 12]],
+        ),
+        Trajectory(
+            id="b", token_ids=list(range(8)), loss_mask=[0] * 8, turn_spans=[[3, 5]]
+        ),
+    ]
+    dataset = save_dataset(tmp_path / "ds.jsonl", trajectories, "none")
+    decode = sampler_backend.forced_waves(dataset, "decode")
+    assert len(decode) == 1 and len(decode[0]) == 4
+    salts = [r.cache_salt for r in decode[0]]
+    assert len(set(salts)) == 4
+    replay = sampler_backend.forced_waves(dataset, "replay")
+    assert [[(r.traj, r.start, r.end) for r in w] for w in replay] == [
+        [(0, 2, 4), (1, 3, 5)],
+        [(0, 6, 8)],
+        [(0, 10, 12)],
+    ]
+    assert {r.cache_salt for w in replay for r in w if r.traj == 0} == {"a"}
+    with pytest.raises(ValueError, match="forced mode"):
+        sampler_backend.forced_waves(dataset, "prefill")
+
+
+def test_decode_scores_ranks_and_checks_trace():
+    # The forced token 9 is outside the top-2 at the first step.
+    rows = [
+        {9: _Lp(-5.0, 7), 1: _Lp(-0.1, 1), 2: _Lp(-2.5, 2)},
+        {3: _Lp(-0.2, 1), 4: _Lp(-1.9, 2)},
+    ]
+    lp, ids, top = sampler_backend.decode_scores(_Completion([9, 3], rows), [9, 3], 2)
+    np.testing.assert_allclose(lp, [-5.0, -0.2])
+    np.testing.assert_array_equal(ids, [[1, 2], [3, 4]])
+    np.testing.assert_allclose(top, [[-0.1, -2.5], [-0.2, -1.9]])
+    with pytest.raises(RuntimeError, match="trace_decode_token_ids"):
+        sampler_backend.decode_scores(_Completion([1, 3], rows), [9, 3], 2)
+
+
+def test_decode_routed_rows():
+    routed = np.arange(3 * NUM_LAYERS * EXPERTS_PER_TOKEN).reshape(
+        3, NUM_LAYERS, EXPERTS_PER_TOKEN
+    )
+    out = sampler_backend.decode_routed(_Completion([], [], routed), 10, 14)
+    assert out.dtype == np.uint16 and out.shape[0] == 3
+    with pytest.raises(RuntimeError, match="expected 4"):
+        sampler_backend.decode_routed(_Completion([], [], routed), 10, 15)
+
+
+def test_forced_mode_ignores_unscored_positions(tmp_path):
+    dataset = _dataset(tmp_path)
+    lp = _base_logprob(dataset)
+    decode = _scores(dataset, "decode", lp)
+    decode.token_logprob[~dataset.loss_mask.astype(bool)] = np.nan
+    decode.topk_ids[~dataset.loss_mask.astype(bool)] = -1
+    m = compare.compare(
+        dataset,
+        {"decode": decode},
+        _scores(dataset, "teacher_forced", lp),
+        compare.Band(),
+    )["modes"]["decode"]
+    assert m["output"]["top1_flip_rate"] == 0 and m["output"]["abs_max"] == 0
+    assert m["prompt"]["num_scored"] == 0
+    assert math.isnan(m["prompt"]["top1_flip_rate"])
+    assert m["sequence"]["is_oob_ratio"] == 0
+
+
+def test_cache_summary():
+    log = [
+        {"trajectory": "a", "start": 100, "end": 120, "num_cached_tokens": 0},
+        {"trajectory": "a", "start": 300, "end": 320, "num_cached_tokens": 256},
+    ]
+    total = sampler_backend.cache_summary(log)["total"]
+    assert total["prompt_tokens"] == 400 and total["cached_tokens"] == 256
 
 
 def test_metric_definitions_documented():
