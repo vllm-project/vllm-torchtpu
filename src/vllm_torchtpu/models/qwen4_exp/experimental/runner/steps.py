@@ -105,18 +105,12 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
       unchanged rows;
     - VLLM_TPU_PREFLAT_FWD_ARGS: decode/verify-sized steps point the mask at
       an owned device buffer built once per (valid, padded) key instead of a
-      host build and a synchronous H2D.
-
-    A state that also tracks the valid-token count (main's MoE skip policy)
-    keeps the shared write, which updates both."""
+      host build and a synchronous H2D."""
 
     _last_key: tuple[int, int] | None = None
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask."""
-        if self.local_valid_tokens is not None:
-            super().update(local_valid_tokens, local_padded_tokens)
-            return
         key = (local_valid_tokens, local_padded_tokens)
         if plan.value("VLLM_TPU_PREFLAT_FWD_ARGS") and self._preflat_swap(key):
             return
@@ -145,9 +139,6 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
         tensor of the same shape, e.g. Eagle3Proposer._device_constant) rather
         than a host build and a synchronous H2D. Keeps the REUSE and PREFLAT
         bookkeeping update() keeps (VLLM_TPU_MTP_DRAFT_PADDING_MASK)."""
-        if self.local_valid_tokens is not None:
-            self.update(local_valid_tokens, local_padded_tokens)
-            return
         key = (local_valid_tokens, local_padded_tokens)
         if plan.value("VLLM_TPU_PREFLAT_FWD_ARGS") and self._preflat_swap(key):
             return
@@ -271,7 +262,6 @@ class RunnerSteps(ModelHooks):
         ):
             runner._token_padding_state = SkipUnchangedTokenPaddingState(
                 local_padding_mask=state.local_padding_mask,
-                local_valid_tokens=state.local_valid_tokens,
                 sequence_parallel_rank=state.sequence_parallel_rank,
                 sequence_parallel_size=state.sequence_parallel_size,
             )
