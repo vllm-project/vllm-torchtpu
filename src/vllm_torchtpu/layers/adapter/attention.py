@@ -1717,8 +1717,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             skip_kv_update=skip_kv_update,
             block_major=self._bm_kernel,
         )
-        # Only RPA v3 entries take kv_update_only; the hd64 kernel and the
-        # bundled block-major path do not.
+        # Only RPA v3 entries take kv_update_only, so hd64 layers keep the full
+        # call. Block-major pools (`_bm_kernel`) keep it too: forward rejects
+        # the flag on the bundled block-major path, and the block-major kernel
+        # variant is not built or tested with it.
         self.has_kv_update_only_kernel = (
             self.kv_update_only_requested
             and not skip_kv_update
@@ -1805,8 +1807,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 "forward(kv_update_only=True) needs the RPA v3 kernel's "
                 "kv_update_only mode: set kv_update_only_requested before "
                 "initialize_kernel(), and check has_kv_update_only_kernel (it "
-                "is False for hd64, batched RPA, PCP, DCP and KV-sharing "
-                "layers, which must run a normal forward instead)."
+                "is False for hd64, batched RPA, block-major, PCP, non-draft "
+                "DCP and KV-sharing layers, which must run a normal forward "
+                "instead)."
             )
 
         # For determine_available_memory case.
