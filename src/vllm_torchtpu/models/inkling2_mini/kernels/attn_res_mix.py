@@ -206,7 +206,8 @@ def _kernel(
                 mn_scr[o][row_slice, :] = (m * inv_rms(m)).astype(mn_scr[o].dtype)
             return carry
 
-        jax.lax.fori_loop(0, block_tokens // rows, row_body, 0)
+        # Unrolled: the scheduler overlaps one chunk's reductions with the next.
+        jax.lax.fori_loop(0, block_tokens // rows, row_body, 0, unroll=True)
         if not gated:
             return
 

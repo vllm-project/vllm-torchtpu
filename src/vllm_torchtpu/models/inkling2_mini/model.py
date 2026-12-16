@@ -656,6 +656,7 @@ class Inkling2DecoderLayer(nn.Module):
             partial_terms = [a]
         else:
             partial_terms = [h, a]
+        partial = functools.reduce(torch.add, (t.float() for t in partial_terms))
         if fused:
             (mlp_in,) = self._fused_inputs(
                 blocks=blocks,
@@ -668,7 +669,6 @@ class Inkling2DecoderLayer(nn.Module):
                 kinds=MESSAGE_KINDS[3:],
             )
         else:
-            partial = functools.reduce(torch.add, (t.float() for t in partial_terms))
             (mlp_x,) = attn_res.block_attn_res(
                 blocks, partial, self.mlp_query, self.eps
             )
@@ -678,7 +678,6 @@ class Inkling2DecoderLayer(nn.Module):
             mlp_in = self.mlp_norm(mlp_x, dtype)
         out = self.mlp(mlp_in)
         out = caches.conv_state.conv(out, self.mlp_taps, ConvStream.MLP_OUT)
-        partial = functools.reduce(torch.add, (t.float() for t in partial_terms))
         return (partial + out.float()).to(dtype)
 
     def _fused_inputs(
