@@ -29,7 +29,9 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
+from vllm_torchtpu.models.inkling2_mini import model as model_mod
 from vllm_torchtpu.models.inkling2_mini.kernels import (
+    attn_res_mix,
     rel_sink_attention,
     short_conv_rows,
     short_conv_step,
@@ -709,6 +711,134 @@ def test_block_attn_res(num_queries: int, num_blocks: int) -> None:
         np.testing.assert_allclose(out.numpy(), exp, atol=1e-5, rtol=1e-5)
 
 
+def _host_layer_input_ops(monkeypatch: pytest.MonkeyPatch, block_tokens: int) -> None:
+    """Runs ``attn_res.fused_layer_input``'s jax ops on the host, interpreted."""
+    monkeypatch.setattr(
+        attn_res,
+        "attn_res_mix",
+        functools.partial(
+            attn_res_mix.attn_res_mix, interpret=True, block_tokens=block_tokens
+        ),
+    )
+
+    def host(fn):
+        def call(*args):
+            dtype = args[4].dtype
+            out = fn(
+                *(
+                    jnp.asarray(a.float().numpy()).astype(
+                        jnp.bfloat16 if a.dtype == torch.bfloat16 else a.numpy().dtype
+                    )
+                    if isinstance(a, torch.Tensor)
+                    else a
+                    for a in args
+                )
+            )
+            outs = out if isinstance(out, tuple) else (out,)
+            outs = tuple(
+                torch.from_numpy(np.asarray(o.astype(jnp.float32))).to(dtype)
+                for o in outs
+            )
+            return outs if isinstance(out, tuple) else outs[0]
+
+        return call
+
+    for name in ("norm1", "norm3", "gated1", "gated3"):
+        monkeypatch.setattr(
+            attn_res, f"_{name}_op", host(getattr(attn_res, f"_{name}"))
+        )
+
+
+@pytest.mark.parametrize(
+    "num_blocks,num_partial,num_queries,num_outputs,gated",
+    [
+        (2, 1, 1, 1, False),  # local layer input
+        (3, 1, 3, 3, False),  # global layer input
+        (4, 2, 1, 1, False),  # MoE input after a block boundary's blocks
+        (3, 1, 1, 3, True),  # local input of a core pass >= 1
+        (3, 1, 3, 3, True),  # global input of a core pass >= 1
+        (3, 2, 1, 1, True),  # MoE input of a core pass >= 1
+    ],
+)
+def test_fused_layer_input_matches_torch(
+    monkeypatch: pytest.MonkeyPatch,
+    num_blocks: int,
+    num_partial: int,
+    num_queries: int,
+    num_outputs: int,
+    gated: bool,
+) -> None:
+    """Mix, message gates and norms in one kernel against the torch path, over
+    three 16-row tiles: whole, part real and past the real tokens (zeros)."""
+    _host_layer_input_ops(monkeypatch, block_tokens=16)
+    gen = torch.Generator().manual_seed(0)
+    tokens, real, hidden, rank, eps = 48, 27, 256, 64, 1e-6
+
+    def randn(*shape, scale=1.0, dtype=torch.bfloat16):
+        return (torch.randn(*shape, generator=gen) * scale).to(dtype)
+
+    blocks = [randn(tokens, hidden, scale=i + 1) for i in range(num_blocks)]
+    partial = [randn(tokens, hidden, scale=1.5) for _ in range(num_partial)]
+    queries = randn(num_queries, hidden, scale=0.05, dtype=torch.float32)
+    weights = [1 + randn(hidden, scale=0.1) for _ in range(num_outputs)]
+    xs = attn_res.block_attn_res(blocks, sum(p.float() for p in partial), queries, eps)
+    inputs = [xs[o if num_queries > 1 else 0] for o in range(num_outputs)]
+    gates = None
+    if gated:
+        offset = 0 if num_outputs == 3 else 3
+        message_blocks = [randn(tokens, hidden, scale=2.0)]
+        last = randn(tokens, hidden, scale=0.7)
+        message_queries = randn(4, hidden, scale=0.05, dtype=torch.float32)
+        modules = []
+        for _ in range(num_outputs):
+            gate = model_mod.Inkling2MessageGate(hidden, rank, eps, torch.bfloat16)
+            gate.down_weight.data = randn(rank, 2 * hidden, scale=(2 * hidden) ** -0.5)
+            gate.forget_gain.data = randn(2 * hidden, rank, scale=0.3)
+            modules.append(gate)
+        messages = attn_res.block_attn_res(message_blocks, last, message_queries, eps)
+        inputs = [
+            gate(x, messages[offset + o])
+            for o, (gate, x) in enumerate(zip(modules, inputs, strict=True))
+        ]
+        gates = attn_res.MessageGates(
+            blocks=message_blocks,
+            last=last,
+            queries=message_queries,
+            query_offset=offset,
+            down=[g.down_weight for g in modules],
+            forget_gain=[g.forget_gain for g in modules],
+        )
+    total = torch.tensor([real], dtype=torch.int32)
+    outs = attn_res.fused_layer_input(
+        blocks, partial, queries, weights, total, eps, gates
+    )
+    assert len(outs) == num_outputs
+    for out, x, w in zip(outs, inputs, weights, strict=True):
+        expected = model_mod.rms_norm(x, w, eps, torch.bfloat16)
+        assert out.dtype == torch.bfloat16
+        assert torch.all(out[real:] == 0)
+        torch.testing.assert_close(
+            out[:real].float(), expected[:real].float(), atol=2e-2, rtol=2e-2
+        )
+
+
+def test_real_tokens() -> None:
+    qsl = torch.tensor([0, 5, 9, 9, 9], dtype=torch.int32)
+    dist = torch.tensor([0, 1, 2], dtype=torch.int32)
+    assert attn_res.real_tokens(qsl, dist, 16, qsl.device).tolist() == [9]
+    assert attn_res.real_tokens(qsl, dist, 8, qsl.device).tolist() == [8]
+    assert attn_res.real_tokens(None, None, 16, qsl.device).tolist() == [16]
+    # Traced with a dynamic token count, as the model's forward is.
+    traced = torch.compile(
+        lambda h: attn_res.real_tokens(qsl, dist, h.shape[0], h.device),
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    assert traced(torch.empty(16, 4)).tolist() == [9]
+    assert traced(torch.empty(8, 4)).tolist() == [8]
+
+
 # --- torch entry points under Dynamo's fake tensors ----------------------------
 
 
@@ -751,3 +881,23 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             )  # fmt: skip
             assert k.shape == v.shape == x.shape
             assert k.dtype == v.dtype == x.dtype
+
+        h = torch.empty(t, 256, dtype=torch.bfloat16)
+        total = torch.empty(1, dtype=torch.int32)
+        w = torch.empty(256, dtype=torch.bfloat16)
+        for num_outputs in (1, 3):
+            gates = attn_res.MessageGates(
+                blocks=[h],
+                last=h,
+                queries=torch.empty(4, 256),
+                query_offset=0,
+                down=[torch.empty(64, 512, dtype=torch.bfloat16)] * num_outputs,
+                forget_gain=[torch.empty(512, 64, dtype=torch.bfloat16)] * num_outputs,
+            )
+            for g in (None, gates):
+                outs = attn_res.fused_layer_input(
+                    [h, h], [h], torch.empty(num_outputs, 256), [w] * num_outputs,
+                    total, 1e-6, g,
+                )  # fmt: skip
+                assert [o.shape for o in outs] == [h.shape] * num_outputs
+                assert all(o.dtype == h.dtype for o in outs)

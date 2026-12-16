@@ -212,6 +212,28 @@ def _kv_head_linear(
     return layer
 
 
+def _fused_inputs_supported(config: Inkling2LoopTextConfig) -> bool:
+    """Whether ``attn_res``'s fused ops take every layer input of the model:
+    the most blocks an input mixes (the MoE input of a block boundary also
+    mixes the layer input ``h``) and the most message blocks, as
+    ``Inkling2LoopModel.forward`` builds them."""
+    core = config.loop_core_layers
+    blocks = message_blocks = most_blocks = most_message_blocks = 0
+    pre_loop = None
+    for i in config.visit_layer_ids:
+        if core and i == core.start:
+            if pre_loop is None:
+                pre_loop = blocks
+            else:
+                message_blocks, blocks = blocks - pre_loop - 1, pre_loop
+        boundary = i % config.n_layers_per_attn_res_block == 0
+        most_blocks = max(most_blocks, blocks + boundary)
+        if pre_loop is not None and message_blocks and i in core:
+            most_message_blocks = max(most_message_blocks, message_blocks)
+        blocks += boundary
+    return attn_res.supports(config.hidden_size, most_blocks, most_message_blocks)
+
+
 class Inkling2RMSNorm(nn.Module):
     """Holds an RMSNorm weight; ``rms_norm`` applies it."""
 
@@ -558,6 +580,7 @@ class Inkling2DecoderLayer(nn.Module):
             else None
         )
         self.mlp_query = _parameter((1, hidden), torch.float32, _load_query)
+        self.fusable = _fused_inputs_supported(config)
         self.message_gates = (
             nn.ModuleDict(
                 {
@@ -586,10 +609,12 @@ class Inkling2DecoderLayer(nn.Module):
         pass >= 1 reads its (q, k, v, mlp) messages from ``message_source``
         (the previous pass's blocks and output) with ``message_queries``."""
         dtype = h.dtype
-        fused = attn_res.use_fused(h.shape[0])
         gates = self.message_gates
         if message_source is not None:
             assert gates is not None and message_queries is not None
+        fused = self.fusable and (
+            message_source is not None or attn_res.use_fused(h.shape[0])
+        )
         norms = list(self.input_norms.values())
         messages = None
         if message_source is not None and not fused:
@@ -598,9 +623,15 @@ class Inkling2DecoderLayer(nn.Module):
             )
         if fused and self.attn_query is not None:
             xq, xk, xv = self._fused_inputs(
-                blocks, [h], self.attn_query, norms, num_tokens,
-                message_source, message_queries, MESSAGE_KINDS[:3],
-            )  # fmt: skip
+                blocks=blocks,
+                partial=[h],
+                queries=self.attn_query,
+                norms=norms,
+                num_tokens=num_tokens,
+                message_source=message_source,
+                message_queries=message_queries,
+                kinds=MESSAGE_KINDS[:3],
+            )
         else:
             if self.attn_query is None:
                 inputs = [h] * len(norms)
@@ -627,9 +658,15 @@ class Inkling2DecoderLayer(nn.Module):
             partial_terms = [h, a]
         if fused:
             (mlp_in,) = self._fused_inputs(
-                blocks, partial_terms, self.mlp_query, [self.mlp_norm],
-                num_tokens, message_source, message_queries, MESSAGE_KINDS[3:],
-            )  # fmt: skip
+                blocks=blocks,
+                partial=partial_terms,
+                queries=self.mlp_query,
+                norms=[self.mlp_norm],
+                num_tokens=num_tokens,
+                message_source=message_source,
+                message_queries=message_queries,
+                kinds=MESSAGE_KINDS[3:],
+            )
         else:
             partial = functools.reduce(torch.add, (t.float() for t in partial_terms))
             (mlp_x,) = attn_res.block_attn_res(
@@ -664,7 +701,7 @@ class Inkling2DecoderLayer(nn.Module):
         if message_source is not None:
             assert self.message_gates is not None and message_queries is not None
             modules = [self.message_gates[kind] for kind in kinds]
-            gates = attn_res.Gates(
+            gates = attn_res.MessageGates(
                 blocks=message_source[0],
                 last=message_source[1],
                 queries=message_queries,
@@ -719,6 +756,7 @@ class Inkling2LoopModel(nn.Module):
         )
         self.norm = Inkling2RMSNorm(hidden, self.eps)
         self.output_query = _parameter((1, hidden), torch.float32, _load_query)
+        self.fusable = _fused_inputs_supported(config)
         # The (q, k, v, mlp) message queries of each core layer.
         self.message_queries = (
             _parameter(
@@ -788,7 +826,7 @@ class Inkling2LoopModel(nn.Module):
             if layers[i].is_block_boundary:
                 blocks = [*blocks, h]
             h = out
-        if attn_res.use_fused(h.shape[0]):
+        if self.fusable and attn_res.use_fused(h.shape[0]):
             (final,) = attn_res.fused_layer_input(
                 blocks, [h], self.output_query, [self.norm.weight], num_tokens, self.eps
             )

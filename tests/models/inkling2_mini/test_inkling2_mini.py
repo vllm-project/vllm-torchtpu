@@ -775,6 +775,19 @@ def _host_short_conv(x, pool, taps, *, dyn_taps=None, chan_offset, **meta):
     return _to_torch(y, x.dtype)
 
 
+def _host_jax_op(fn):
+    """A layer-input jax op body on the host; its outputs take p0's dtype."""
+
+    def call(*args):
+        dtype = args[4].dtype
+        out = fn(*(_to_jax(a) if isinstance(a, torch.Tensor) else a for a in args))
+        if isinstance(out, tuple):
+            return tuple(_to_torch(o, dtype) for o in out)
+        return _to_torch(out, dtype)
+
+    return call
+
+
 def _step_metadata(context: int, num_tokens: int) -> SimpleNamespace:
     """One request of ``num_tokens`` new tokens after ``context`` cached ones,
     as the TPU runner pads it; pages 1.. of every visit's cache are its own."""
@@ -878,6 +891,14 @@ def _build_tiny(build_model, monkeypatch, text_config):
             module.quant_method.process_weights_after_loading(module)
     monkeypatch.setattr(attention, "inkling2_attention", _host_attention)
     monkeypatch.setattr(sconv, "inkling2_short_conv", _host_short_conv)
+    monkeypatch.setattr(
+        attn_res,
+        "attn_res_mix",
+        functools.partial(attn_res_mix.attn_res_mix, interpret=True),
+    )
+    for name in ("norm1", "norm3", "gated1", "gated3"):
+        op = _host_jax_op(getattr(attn_res, f"_{name}"))
+        monkeypatch.setattr(attn_res, f"_{name}_op", op)
     routes: list[torch.Tensor] = []
     picked: list[torch.Tensor] = []
     monkeypatch.setattr(
@@ -970,40 +991,29 @@ def test_chunked_prefill_and_decode_carry_every_visits_caches(tiny_model):
     assert cos.min() > 0.999, cos
 
 
-def _host_jax_op(fn):
-    """A layer-input jax op body on the host; its outputs take p0's dtype."""
-
-    def call(*args):
-        dtype = args[4].dtype
-        out = fn(*(_to_jax(a) if isinstance(a, torch.Tensor) else a for a in args))
-        if isinstance(out, tuple):
-            return tuple(_to_torch(o, dtype) for o in out)
-        return _to_torch(out, dtype)
-
-    return call
-
-
-def test_fused_layer_inputs_match_the_xla_path(tiny_model, monkeypatch):
-    """The fused mix / message gate / norm kernel (interpreted) on every layer
-    input, prefill and decode steps alike, matches transformers and the XLA
-    path it replaces on the large buckets."""
+def test_fused_ungated_layer_inputs_match_the_xla_path(tiny_model, monkeypatch):
+    """The fused mix / norm kernel (interpreted) on the ungated layer inputs
+    too, as on the large buckets, prefill and decode steps alike, matches
+    transformers and the torch path the small buckets keep. (The message-gated
+    inputs run the kernel at every size, in every tiny-model test.)"""
     _, reference, run = tiny_model
     steps = ([24], [11, 6, 1, 1, 1, 1, 1, 1, 1])
     xla = [run(chunks) for chunks in steps]
     monkeypatch.setattr(attn_res, "FUSED_MIN_TOKENS", 1)
-    monkeypatch.setattr(
-        attn_res,
-        "attn_res_mix",
-        functools.partial(attn_res_mix.attn_res_mix, interpret=True),
-    )
-    for name in ("norm1", "norm3", "gated1", "gated3"):
-        op = _host_jax_op(getattr(attn_res, f"_{name}"))
-        monkeypatch.setattr(attn_res, f"_{name}_op", op)
     for chunks, expected in zip(steps, xla, strict=True):
         fused = run(chunks)
         _assert_matches_transformers(reference, fused)
         cos = _visit_cosines(fused.visit_outputs, expected.visit_outputs)
         assert cos[:_TIGHT_VISITS].min() > 0.999, cos
+
+
+def test_unfused_layer_inputs_match_transformers(tiny_model, monkeypatch):
+    """The torch path of every layer input, the one a model the kernel does
+    not take keeps, matches transformers too."""
+    model, reference, run = tiny_model
+    for layer in model.model.layers:
+        monkeypatch.setattr(layer, "fusable", False)
+    _assert_matches_transformers(reference, run([24]))
 
 
 def test_messages_reach_the_output(tiny_model):

@@ -63,7 +63,15 @@ class MessageGates(NamedTuple):
     forget_gain: Sequence[jax.Array]
 
 
+def supports(hidden: int) -> bool:
+    """Whether the kernel takes this hidden size (whole lane tiles)."""
+    return hidden % 128 == 0
+
+
 def _row_chunk(block_tokens: int) -> int:
+    # A decode-sized tile runs as one chunk (one loop step, no loop overhead).
+    if block_tokens <= 2 * _ROW_CHUNK:
+        return block_tokens
     for rows in (_ROW_CHUNK, 8):
         if block_tokens % rows == 0:
             return rows
@@ -202,8 +210,7 @@ def _kernel(
         if not gated:
             return
 
-        columns = min(_GATE_COLUMNS, hidden)
-        assert hidden % columns == 0
+        columns = _GATE_COLUMNS if hidden % _GATE_COLUMNS == 0 else hidden
         for o in range(num_outputs):
             q = mix_of(o)
             down = down_refs[o]
@@ -298,7 +305,7 @@ def attn_res_mix(
       norm_weights: the ``[H]`` RMSNorm weight of each output.
       total: int32 count of real tokens; later rows of every output are 0.
       gates: the message gates of a core layer's pass >= 1, or None.
-      block_tokens: token rows per grid step.
+      block_tokens: token rows per grid step (at most the token count).
     """
     num_tokens, hidden = partial[0].shape
     num_queries = queries.shape[0]
@@ -306,6 +313,7 @@ def attn_res_mix(
     if num_queries not in (1, num_outputs):
         raise ValueError(f"{num_queries} queries for {num_outputs} outputs.")
     out_dtype = partial[0].dtype
+    # A last tile past the tokens computes padding rows, whose writes are dropped.
     block_tokens = min(block_tokens, num_tokens)
     grid = (pl.cdiv(num_tokens, block_tokens),)
 

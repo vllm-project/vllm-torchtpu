@@ -17,14 +17,13 @@ Each query mixes the unweighted-RMS-normalized sources (the block states and
 the partial block) with softmax weights of ``query . normed / sqrt(hidden)``
 over the sources, in fp32. ``block_attn_res`` is plain torch, traced into the
 model graph; ``fused_layer_input`` runs a layer input's mix, message gates and
-RMSNorms as one Pallas kernel (``kernels/attn_res_mix.py``) on the large
-(prefill-carrying) buckets.
+RMSNorms as one Pallas kernel (``kernels/attn_res_mix.py``): message-gated
+inputs on every bucket, ungated ones on the large buckets.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import NamedTuple
 
 import jax
 import torch
@@ -35,10 +34,14 @@ from vllm_torchtpu.models.inkling2_mini.kernels.attn_res_mix import (
     MessageGates,
     attn_res_mix,
 )
+from vllm_torchtpu.models.inkling2_mini.kernels.attn_res_mix import (
+    supports as attn_res_mix_supports,
+)
 
-# Steps of at least this many tokens run the fused kernel. On the decode
-# buckets (16, 32 tokens) a call's fixed cost exceeds the XLA fusions it
-# replaces for the ungated layer inputs.
+# Ungated layer inputs of at least this many tokens run the fused kernel. On
+# the decode buckets (16, 32 tokens) a call's fixed cost exceeds the few XLA
+# fusions of an ungated input; a gated input (four messages, three gates and
+# their projections) is cheaper fused at every size.
 FUSED_MIN_TOKENS = 64
 # Block sources the fused ops take (Mini's layers read at most 4 blocks);
 # unused slots carry a dummy the kernel never reads.
@@ -81,23 +84,19 @@ def block_attn_res(
     return tuple(out.unbind(1))
 
 
+def supports(hidden: int, max_blocks: int, max_message_blocks: int) -> bool:
+    """Whether the fused ops take a model's layer inputs."""
+    return (
+        attn_res_mix_supports(hidden)
+        and max_blocks <= _MAX_BLOCKS
+        and max_message_blocks <= _MAX_MESSAGE_BLOCKS
+    )
+
+
 def use_fused(num_tokens: int | torch.SymInt) -> bool:
-    """Whether a step of ``num_tokens`` (padded) runs the fused kernel."""
+    """Whether an ungated layer input of ``num_tokens`` (padded) runs the
+    fused kernel; message-gated ones always do."""
     return shape_variants.can_branch_on_token_count() and num_tokens >= FUSED_MIN_TOKENS
-
-
-class Gates(NamedTuple):
-    """A core layer visit's message gates: the message sources (the previous
-    pass's blocks and output), its message queries ``[4, H]`` with the first
-    gate's row at ``query_offset``, and one ``Inkling2MessageGate`` per
-    output (``down_weight``, ``forget_gain``)."""
-
-    blocks: Sequence[torch.Tensor]
-    last: torch.Tensor
-    queries: torch.Tensor
-    query_offset: int
-    down: Sequence[torch.Tensor]
-    forget_gain: Sequence[torch.Tensor]
 
 
 def real_tokens(
@@ -124,14 +123,15 @@ def fused_layer_input(
     norm_weights: Sequence[torch.Tensor],
     total: torch.Tensor,
     eps: float,
-    gates: Gates | None = None,
+    gates: MessageGates | None = None,
 ) -> list[torch.Tensor]:
     """``rms_norm(gate(block_attn_res(blocks, sum(partial), queries)), w)``,
     one ``[T, H]`` per norm weight, in ``partial``'s dtype; rows past
     ``total`` are 0.
 
     ``partial`` (one or two tensors, summed in fp32) is the last source;
-    output ``o`` takes mix ``o``, or mix 0 with one query.
+    output ``o`` takes mix ``o``, or mix 0 with one query. ``gates`` holds
+    torch tensors here.
     """
     if len(blocks) > _MAX_BLOCKS or len(partial) not in (1, 2):
         raise ValueError(f"{len(blocks)} blocks, {len(partial)} partial terms")
