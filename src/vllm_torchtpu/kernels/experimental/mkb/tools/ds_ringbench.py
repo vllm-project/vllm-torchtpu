@@ -75,5 +75,64 @@ def main():
     print("RING_DONE", flush=True)
 
 
+
+
+# ---- does a weight DMA stream in flight delay the in-kernel TP all-reduce? (8 cores) ----
+
+def ar_dma_call(x, w, *, nar, stream, ar_on=True):
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat
+    from vllm_torchtpu.kernels.experimental.mkb import stage
+    m, h = x.shape
+    arp = flat.parts(8, m, h)
+    tiles, k, tn = w.shape
+
+    def body(rank_ref, x_ref, w_hbm, o_ref, buf, sems, a_v, b_v):
+        cps = [pltpu.make_async_copy(w_hbm.at[i], buf.at[i], sems.at[i]) for i in range(tiles)]
+        if stream:
+            for c in cps:
+                c.start()
+        a_v[...] = x_ref[...]
+        if ar_on:
+            for j in range(nar):
+                stage.run(arp.kern, [a_v if j % 2 == 0 else b_v], [b_v if j % 2 == 0 else a_v], arp.scratch,
+                          lead=(rank_ref,))
+        if stream:
+            for c in cps:
+                c.wait()
+        o_ref[...] = a_v[...] + buf[0, :m, :h].astype(BF16) if stream else a_v[...]
+
+    vm, anyspec = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        body, out_shape=jax.ShapeDtypeStruct((m, h), BF16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1, grid=(1,), in_specs=[vm, anyspec],
+                                               out_specs=vm,
+                                               scratch_shapes=[pltpu.VMEM((tiles, k, tn), BF16),
+                                                               pltpu.SemaphoreType.DMA((tiles,)),
+                                                               pltpu.VMEM((m, h), BF16), pltpu.VMEM((m, h), BF16)]),
+        compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20),
+        name="ardma")(lax.axis_index("x").astype(jnp.int32).reshape(1), x, w)
+
+
+def main_ar():
+    import numpy as np
+    from jax.sharding import Mesh, PartitionSpec as P
+    from vllm_torchtpu.kernels.experimental.mkb.tools import mb
+    devs = mb._devices(8)
+    mesh = Mesh(np.array(devs), ("x",))
+    for m in (16, 32):
+        x = jnp.ones((8 * m, 6144), BF16)
+        # 36 MB stream per rank: 6 tiles of [6144, 512] (gu-like ring depth); h=6144 cols >= x cols
+        w = jnp.ones((8 * 6, 6144, 512), BF16)
+        for nar, stream, ar_on, var in ((10, False, True, "ar10"), (10, True, False, "dma36MB"),
+                                        (10, True, True, "ar10+dma36MB"), (1, False, True, "ar1"),
+                                        (1, True, True, "ar1+dma36MB")):
+            f = jax.shard_map(functools.partial(ar_dma_call, nar=nar, stream=stream, ar_on=ar_on), mesh=mesh,
+                              in_specs=(P("x"), P("x")), out_specs=P("x"), check_vma=False)
+            us = bench(f, x, w, iters=100)
+            print("ARDMA " + json.dumps(dict(m=m, var=var, us=round(us, 1))), flush=True)
+    print("RING_DONE", flush=True)
+
+
 if __name__ == "__main__":
-    main()
+    import os
+    main_ar() if os.environ.get("RB", "") == "ar" else main()
