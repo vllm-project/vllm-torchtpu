@@ -3164,8 +3164,10 @@ def _sorted_unions_v2(x):
 # `_work_list_kernel` v2: unions by one sort and a compaction
 # (`_sorted_unions_v2`), group words a 128-group block at a time
 # (`_group_words_by_owner`), page ids from head 0's windows and one gather
-# pattern per 8 rows (`_packed_work_ids`). The same words, bit for bit;
-# False keeps the v1 code.
+# pattern per 8 rows (`_packed_work_ids`). The same words, bit for bit, except
+# that with ``sort_steps`` v2 also sorts steps holding a tile of several groups
+# (`_sorted_step_starts`; v1 keeps their order, which `_pair_loop` runs
+# correctly, only without sets); False keeps the v1 code.
 _WORK_LIST_V2 = True
 
 
@@ -3318,7 +3320,8 @@ def _group_words_by_owner(
     start at or before it. A block's tiles start past ``G * t`` and at or
     before it, so only tiles ``[128 b / G, 128 b + 128)`` are compared: the
     [tiles, groups] arrays of `_work_list_kernel` held ~400 vregs at 224
-    tiles. The same words, bit for bit."""
+    tiles. The same words, bit for bit (with ``sort_steps``, for steps whose
+    tiles hold one group each; v1 leaves the other steps unsorted)."""
     i32 = jnp.int32
     tiles_p = pages_col.shape[0]
     if sort_steps:
