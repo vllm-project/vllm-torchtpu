@@ -89,6 +89,12 @@ _ONE_SHOT_ROW_FRACTIONS = (4, 2)
 # Up to this many local experts the active-expert scan is fully unrolled; above
 # it, a loop keeps the code small.
 _STATIC_SCAN_MAX_EXPERTS = 128
+# Up to this many padded rows, BF16 router logits pick their top-k with tokens
+# on lanes (_bf16_expert_set): one lane-wide tile of tokens. Its [n, 128] f32
+# selection scratch, at most _TRANSPOSED_TOPK_MAX_EXPERTS rows (256 KiB), sits
+# inside _VMEM_RESERVE.
+_TRANSPOSED_TOPK_MAX_ROWS = 128
+_TRANSPOSED_TOPK_MAX_EXPERTS = 512
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -574,6 +580,7 @@ def _folded_kernel(
     routed_scale,
     gated,
     route=None,
+    transposed_topk=False,
     **kwargs,
 ):
     """_kernel behind the routing prologue (`_routing_prologue`), so the call
@@ -588,7 +595,8 @@ def _folded_kernel(
     experts. With `gated`, gate [1, h]: w_g, the shared expert's gate is
     sigmoid(x . w_g). The routed weights, output and scratch are _kernel's,
     then coeff [m, E padded to 128] f32, shared gate [m, 128] f32, and the
-    SMEM / VMEM copies of the inputs above with their DMA semaphores [5].
+    SMEM / VMEM copies of the inputs above with their DMA semaphores [5], and
+    with `transposed_topk` the top-k selection [n, 128] f32 (_bf16_expert_set).
 
     From top-k routes each value is the one _routing_prologue computes, by
     the same f32 ops (every route adds its weight to +0: a row routes to an
@@ -604,6 +612,9 @@ def _folded_kernel(
     route_hbm, refs = refs[:n_routes], refs[n_routes:]
     gate_hbm, refs = (refs[0], refs[1:]) if gated else (None, refs)
     hbm, out_ref, scratch = refs[:8], refs[8], refs[9:]
+    sel_ref, scratch = (
+        (scratch[-1], scratch[:-1]) if transposed_topk else (None, scratch)
+    )
     *route_vmem, gate_ref, io_sem = scratch[-n_routes - 2 :]
     *scratch, coeff_ref, shared_gate_ref, rank_ref, x_ref = scratch[: -n_routes - 2]
     if route is None:
@@ -628,8 +639,9 @@ def _folded_kernel(
         for copy in early:
             copy.wait()
         epad = coeff_ref.shape[1]
-        lanes = lax.broadcasted_iota(jnp.int32, (m, epad), 1)
         live_rows = None
+        if transposed_topk:
+            return expert_set_prologue()
         if route is None:
             ids, w = ti_ref[...], tw_ref[...]
             weights = [w[:, r : r + 1] for r in range(w.shape[1])]
@@ -641,14 +653,7 @@ def _folded_kernel(
                 else _routes_from_logits
             )
             weights, ids, valid = routes(logits_ref[...], *route, x_ref.dtype)
-        coeff = jnp.zeros((m, epad), f32)
-        for w, e in zip(weights, ids):
-            if expert_parallel:
-                e = e - rank_ref[1]
-            if routed_scale != 1.0:
-                w = w * f32(routed_scale)
-            coeff = coeff + jnp.where((e == lanes) & (lanes < experts), w, 0.0)
-        coeff_ref[...] = coeff
+        coeff = write_coeff(weights, ids)
 
         # The active mask as scalars: a vector reduces to a scalar, a vector
         # element cannot be read as one.
@@ -667,7 +672,53 @@ def _folded_kernel(
             live_rows = jnp.max(jnp.where(valid, row, 0).astype(f32)).astype(jnp.int32)
         return _ActiveBits(groups), live_rows
 
+    def write_coeff(weights, ids):
+        lanes = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
+        coeff = jnp.zeros(coeff_ref.shape, f32)
+        for w, e in zip(weights, ids):
+            if expert_parallel:
+                e = e - rank_ref[1]
+            if routed_scale != 1.0:
+                w = w * f32(routed_scale)
+            coeff = coeff + jnp.where((e == lanes) & (lanes < experts), w, 0.0)
+        coeff_ref[...] = coeff
+        return coeff
+
+    deferred_coeff = []  # set by expert_set_prologue: the weight table, for x_ready
+
+    def expert_set_prologue():
+        """The prologue from BF16 logits when the ring need not wait on the
+        route weights: the active experts come from the top-k ids alone, and
+        the weight table is written in x_ready, under the first transfers."""
+        valid_lane, routes = _bf16_expert_set(
+            logits_ref[...], *route, x_ref.dtype, sel_ref
+        )
+        start = pl.multiple_of(rank_ref[1], 8) if expert_parallel else 0
+        act = jnp.max(sel_ref[pl.ds(start, experts), :], axis=1, keepdims=True)
+        # A valid row whose rounded weight is exactly 0 still marks its expert
+        # active here (one transfer for nothing: accumulate masks coeff == 0).
+        deferred_coeff.append(lambda: write_coeff(*routes()[:2]))
+        # The active mask as scalars, from experts on sublanes.
+        row = lax.broadcasted_iota(jnp.int32, (experts, 1), 0)
+        groups = []
+        for j in range(-(-experts // 16)):
+            inside = (row >= 16 * j) & (row < 16 * j + 16)
+            bit = jnp.left_shift(jnp.int32(1), jnp.where(inside, row - 16 * j, 0))
+            groups.append(
+                jnp.sum(jnp.where(inside, act * bit.astype(f32), 0.0)).astype(jnp.int32)
+            )
+        live_rows = None
+        if kwargs["one_shot"]:
+            # 1 + the last token with finite logits; padded rows are NaN.
+            lane = lax.broadcasted_iota(jnp.int32, valid_lane.shape, 1) + 1
+            live_rows = jnp.max(jnp.where(valid_lane, lane, 0).astype(f32)).astype(
+                jnp.int32
+            )
+        return _ActiveBits(groups), live_rows
+
     def x_ready():
+        for write in deferred_coeff:
+            write()
         for copy in late:
             copy.wait()
         if gated:
@@ -715,24 +766,45 @@ def _routes_from_bf16_logits(logits, topk, renormalize, dtype):
     1.0f it is a normal positive f32 that orders as the key. Keys are
     distinct: the larger logit wins and equal logits go to the lowest id, as
     kernels/router_topk.py breaks ties."""
+    x, iota, key, _ = _bf16_route_keys(logits)
+    ids = []
+    for _ in range(topk):
+        best = jnp.max(key, axis=1, keepdims=True)
+        ids.append(_bf16_route_id(best, logits.shape[1]))
+        key = jnp.where(key == best, 0.0, key)
+    top = jnp.max(x, axis=1, keepdims=True)
+    return _bf16_route_weights(x, top, iota, ids, renormalize, dtype), ids, top == top
+
+
+def _bf16_route_keys(logits):
+    """(x f32, expert iota, distinct order keys, NaN mask) of BF16 logits
+    [m, n], for _routes_from_bf16_logits and _bf16_expert_set."""
     f32, i32 = jnp.float32, jnp.int32
-    n = logits.shape[1]
-    b = max(1, (n - 1).bit_length())
+    b = max(1, (logits.shape[1] - 1).bit_length())
     x = logits.astype(f32) + 0.0  # -0 -> +0: equal logits must tie
     bits = lax.bitcast_convert_type(x, i32)
     order = jnp.where(bits < 0, bits ^ jnp.int32(0x7FFFFFFF), bits)
     hi = lax.shift_right_arithmetic(order, 16) + 32768  # 0 .. 65535
     iota = lax.broadcasted_iota(i32, x.shape, 1)
     low = jnp.int32((1 << b) - 1)
-    one = jnp.int32(0x3F800000)
-    key = lax.bitcast_convert_type(one + ((hi << b) | (low - iota)), f32)
-    ids = []
-    for _ in range(topk):
-        best = jnp.max(key, axis=1, keepdims=True)
-        code = (lax.bitcast_convert_type(best, i32) - one) & low
-        ids.append(low - code)
-        key = jnp.where(key == best, 0.0, key)
-    top = jnp.max(x, axis=1, keepdims=True)
+    key = lax.bitcast_convert_type(_KEY_ONE + ((hi << b) | (low - iota)), f32)
+    # A NaN orders above +inf (hi 0xFF80) or below -inf (hi 0x7F).
+    return x, iota, key, (hi > 0xFF80) | (hi < 0x7F)
+
+
+_KEY_ONE = 0x3F800000  # the bits of 1.0f: keys are normal positive floats
+
+
+def _bf16_route_id(best, n):
+    """The expert id a route key encodes."""
+    low = jnp.int32((1 << max(1, (n - 1).bit_length())) - 1)
+    return low - ((lax.bitcast_convert_type(best, jnp.int32) - _KEY_ONE) & low)
+
+
+def _bf16_route_weights(x, top, iota, ids, renormalize, dtype):
+    """_routes_from_bf16_logits' route weights for its ids [m, 1] per route,
+    from x [m, n] f32 and its row max top [m, 1]."""
+    f32 = jnp.float32
     e = jnp.exp(x - top)
     p = e / jnp.sum(e, axis=1, keepdims=True)
     weights = [
@@ -742,8 +814,45 @@ def _routes_from_bf16_logits(logits, topk, renormalize, dtype):
         total = jnp.maximum(sum(weights[1:], weights[0]), 1e-20)
         weights = [v / total for v in weights]
     valid = top == top
-    weights = [jnp.where(valid, v.astype(dtype).astype(f32), 0.0) for v in weights]
-    return weights, ids, valid
+    return [jnp.where(valid, v.astype(dtype).astype(f32), 0.0) for v in weights]
+
+
+def _bf16_expert_set(logits, topk, renormalize, dtype, sel_ref):
+    """_routes_from_bf16_logits' top-k with tokens on lanes and experts on
+    sublanes, for m <= 128 rows: each route's max is then a reduction over
+    sublanes, not a cross-lane one, so the serial chain of k maxima is short.
+    Writes sel_ref [n, 128] f32: 1 where token (lane) t routes to expert e
+    (row) and t's logits are all finite, else 0. Returns the tokens' validity
+    [1, 128] (False past m) and a function of nothing that returns
+    _routes_from_bf16_logits(logits, ...) as (weights, ids, valid), bit for
+    bit, in the tokens-on-sublanes layout."""
+    i32 = jnp.int32
+    m, n = logits.shape
+    x, iota, key, nan = _bf16_route_keys(logits)
+
+    def lanes(a, fill):  # [m, n] -> [n, 128], tokens on lanes
+        if m < 128:
+            a = jnp.concatenate([a, jnp.full((128 - m, n), fill, a.dtype)], axis=0)
+        return a.T
+
+    keys = lanes(key, 0.0)
+    nan_t = lanes(jnp.where(nan, 1.0, 0.0), 1.0)
+    valid_lane = jnp.max(nan_t, axis=0, keepdims=True) == 0.0
+    rows = []
+    for _ in range(topk):
+        best = jnp.max(keys, axis=0, keepdims=True)
+        rows.append(_bf16_route_id(best, n))
+        keys = jnp.where(keys == best, 0.0, keys)  # keys are never 0
+    sel_ref[...] = jnp.where((keys == 0.0) & valid_lane, 1.0, 0.0)
+
+    def routes():
+        ids_t = jnp.concatenate(rows + [jnp.zeros((128 - topk, 128), i32)]).T
+        ids = [ids_t[:m, r : r + 1] for r in range(topk)]
+        top = jnp.max(x, axis=1, keepdims=True)
+        weights = _bf16_route_weights(x, top, iota, ids, renormalize, dtype)
+        return weights, ids, top == top
+
+    return valid_lane, routes
 
 
 def _routes_from_logits(logits, topk, renormalize, dtype):
@@ -1156,12 +1265,25 @@ def _fused_moe_decode(
     )
     fold_scratch: list = []
     if fold:
+        n_global = routes[0].shape[1]
+        transposed_topk = (
+            route is not None
+            and routes[0].dtype == jnp.bfloat16
+            and m <= _TRANSPOSED_TOPK_MAX_ROWS
+            and n_global % 128 == 0
+            and n_global <= _TRANSPOSED_TOPK_MAX_EXPERTS
+            # The rank's experts are a sublane-aligned slice of the selection:
+            # every rank holds the same count, a multiple of 8.
+            and (expert_start is None or experts * n_ranks == n_global)
+            and experts % 8 == 0
+        )
         kernel = functools.partial(
             _folded_kernel,
             expert_parallel=expert_start is not None,
             routed_scale=routed_scale,
             gated=shared_gate_weight is not None,
             route=route,
+            transposed_topk=transposed_topk,
             **kernel_kwargs,
         )
         num_scalar_prefetch = 0
@@ -1191,6 +1313,8 @@ def _fused_moe_decode(
             ),
             pltpu.SemaphoreType.DMA((5,)),
         ]
+        if transposed_topk:
+            fold_scratch.append(pltpu.VMEM((routes[0].shape[1], 128), jnp.float32))
     else:
         kernel = functools.partial(_kernel, **kernel_kwargs)
         num_scalar_prefetch = 2
