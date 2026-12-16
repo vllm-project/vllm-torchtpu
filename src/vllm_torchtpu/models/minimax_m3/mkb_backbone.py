@@ -1647,9 +1647,11 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
 
 
 def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, residual: torch.Tensor | None,
-            aux_hidden_states: list) -> torch.Tensor:
+            aux_hidden_states: list, step: dict | None = None) -> torch.Tensor:
     """Layers plan.first.. of a decode step. `hidden_states` / `residual`: the served stream entering layer
-    plan.first (its input norm not yet applied). Returns the model's final normed hidden states."""
+    plan.first (its input norm not yet applied). Returns the model's final normed hidden states. `step`: MODE=ws,
+    the step's begin_step dict (prologue tables C32_PLAN_OUT + meta) the layers < first already used; None in the
+    other modes."""
     from vllm.forward_context import get_forward_context
 
     from vllm_torchtpu.layers.adapter import mkb_layout

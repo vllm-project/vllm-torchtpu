@@ -713,7 +713,8 @@ class MiniMaxM3Model(nn.Module):
                     # MODE=ws takes the served stream (input norm not applied), not a folded qkv.
                     assert not (qkv_in and mkb.mode == "ws"), "MODE=ws first layer reached with a folded qkv"
                     out = mkb_backbone.forward(
-                        self, positions, hidden_states, residual, aux_hidden_states
+                        self, positions, hidden_states, residual, aux_hidden_states,
+                        step=kwargs.get("mkb_step"),
                     )
                     if not isinstance(out, tuple):
                         hidden_states = out
