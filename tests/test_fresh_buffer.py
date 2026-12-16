@@ -15,8 +15,8 @@
 
 import pytest
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 
+from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu.utils import fresh_buffer
 
 FLOAT8_DTYPES = [
@@ -44,18 +44,6 @@ def test_fresh_buffer_keeps_every_float8_code(dtype):
     assert torch.isnan(got.float()[nan]).all()
 
 
-class _RecordOps(TorchDispatchMode):
-    """Records the name of every aten op dispatched while active."""
-
-    def __init__(self):
-        super().__init__()
-        self.ops = []
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        self.ops.append(str(func.overloadpacket))
-        return func(*args, **(kwargs or {}))
-
-
 @pytest.mark.tpu_test
 def test_fresh_buffer_float8_never_adds():
     """Float8 never reaches `aten.add`, which torch_tpu rejects for float8 after
@@ -63,7 +51,7 @@ def test_fresh_buffer_float8_never_adds():
     The input is a transposed view, like the FP8 linear weight in `fp8.py`."""
     w = torch.randn(8, 4).to(torch.float8_e4m3fn)
     x = w.to("tpu").t()
-    with _RecordOps() as rec:
+    with RecordOps() as rec:
         out = fresh_buffer(x)
     assert "aten.add" not in rec.ops, rec.ops
     assert out.shape == (4, 8)

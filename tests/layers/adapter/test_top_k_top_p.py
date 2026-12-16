@@ -19,6 +19,7 @@ import torch
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter.sample import top_k_top_p as sampling
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -195,6 +196,15 @@ def test_topk_mask_max_k_parity_with_ties():
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+def _pack_candidates(rows):
+    """Packed candidates, one float32 row per `(candidate logits, candidate
+    ids)` pair: the logits, then the ids."""
+    return torch.tensor(
+        [list(logits) + [float(i) for i in ids] for logits, ids in rows],
+        dtype=torch.float32,
+    )
+
+
 def _fused_candidates_cpu(rows, draft_ids, temps, accept_u, u_all):
     """Run the fused candidate verify-and-sample program eagerly on packed
     candidates: request i's draft row is `rows[i]`, its bonus row
@@ -202,10 +212,7 @@ def _fused_candidates_cpu(rows, draft_ids, temps, accept_u, u_all):
     from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
 
     batch = len(draft_ids)
-    packed = torch.tensor(
-        [list(logits) + [float(i) for i in ids] for logits, ids in rows],
-        dtype=torch.float32,
-    )
+    packed = _pack_candidates(rows)
     num_cand = packed.shape[1] // 2
     return rs._fused_spec_verify_and_sample_candidates._torchdynamo_orig_callable(
         packed,
@@ -287,3 +294,113 @@ def test_fused_candidates_greedy_row_recovers_the_first_argmax():
         [[0.5] * 4, [0.5] * 4, [0.99, 0.01, 0.5, 0.5], [0.5] * 4],
     )
     assert out == [[3, -1], [20, 30]]
+
+
+def test_fused_candidates_synthetic_draws_follow_the_acceptance_schedule():
+    """A synthetic sampler accepts or rejects each draft by its draw against
+    the acceptance schedule (0.5) alone. Request 0's draft has no target mass
+    and is accepted (draw 0.1), so its bonus follows. The other two reject
+    (draw 0.9): request 1's target is one-hot at the draft, which leaves no
+    recovery mass, so it recovers the draft itself; request 2 rejects its
+    target's top candidate and recovers the only other one with mass."""
+    sampler = RejectionSampler(
+        SimpleNamespace(
+            rejection_sample_method="synthetic", synthetic_acceptance_rates=[0.5]
+        ),
+        torch.device("cpu"),
+    )
+    rows = [
+        ([10.0, 0.0, 0.0, 0.0], [20, 21, 22, 23]),  # targets
+        ([0.0, 10.0, 0.0, 0.0], [40, 41, 42, 43]),
+        ([10.0, 9.0, 0.0, 0.0], [50, 51, 52, 53]),
+        ([10.0, 0.0, 0.0, 0.0], [30, 31, 32, 33]),  # bonus rows
+        ([10.0, 0.0, 0.0, 0.0], [30, 31, 32, 33]),
+        ([10.0, 0.0, 0.0, 0.0], [30, 31, 32, 33]),
+    ]
+    with torch.compiler.set_stance("force_eager"):
+        out = sampler.fused_verify_and_sample_candidates(
+            logits=_pack_candidates(rows),
+            draft_token_ids=torch.tensor([22, 41, 50], dtype=torch.int32),
+            num_draft_tokens=torch.ones(3, dtype=torch.int32),
+            bonus_logits_indices=torch.tensor([3, 4, 5], dtype=torch.int32),
+            target_logits_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
+            segment_ids=torch.arange(3, dtype=torch.int64),
+            group_indices=torch.zeros(3, dtype=torch.int32),
+            max_draft_tokens=1,
+            req_temperatures=torch.ones((3, 1)),
+            req_top_k=torch.tensor([[1], [1], [2]], dtype=torch.int32),
+            req_top_p=torch.ones((3, 1)),
+            accept_u=torch.tensor([0.1, 0.9, 0.9]),
+            u_all=torch.full((6, 4), 0.5),
+            topk_candidates=0,
+        )
+    assert sampler.synthetic_mode
+    assert out.tolist() == [[22, 30], [41, -1], [51, -1]]
+
+
+def _fused_candidates_without_draws(rows, draft_ids, top_k):
+    """Run `fused_verify_and_sample_candidates` eagerly on packed candidates
+    with no draws (`accept_u` and `u_all` None), as serving and warm-up call
+    it: request i's draft row is `rows[i]` and its bonus row
+    `rows[batch + i]`, at T = 1 and the given top_k."""
+    batch = len(draft_ids)
+    with torch.compiler.set_stance("force_eager"):
+        out = RejectionSampler().fused_verify_and_sample_candidates(
+            logits=_pack_candidates(rows),
+            draft_token_ids=torch.tensor(draft_ids, dtype=torch.int32),
+            num_draft_tokens=torch.ones(batch, dtype=torch.int32),
+            bonus_logits_indices=torch.arange(batch, 2 * batch, dtype=torch.int32),
+            target_logits_indices=torch.arange(batch, dtype=torch.int32),
+            segment_ids=torch.arange(batch, dtype=torch.int64),
+            group_indices=torch.zeros(batch, dtype=torch.int32),
+            max_draft_tokens=1,
+            req_temperatures=torch.ones((batch, 1)),
+            req_top_k=torch.full((batch, 1), top_k, dtype=torch.int32),
+            req_top_p=torch.ones((batch, 1)),
+            accept_u=None,
+            u_all=None,
+            topk_candidates=0,
+        )
+    return out.tolist()
+
+
+def test_fused_candidates_without_draws_on_dominant_rows():
+    """With no draws given, the program draws its own; at top_k = 1 the
+    tokens do not depend on them. Request 0's draft is its target's token
+    and is accepted; request 1's is not a candidate and recovers it."""
+    out = _fused_candidates_without_draws(
+        [_SAMPLED_DRAFT, _SAMPLED_DRAFT, _SAMPLED_BONUS, _SAMPLED_BONUS],
+        [20, 99],
+        top_k=1,
+    )
+    assert out == [[20, 30], [20, -1]]
+
+
+def test_fused_candidates_without_draws_draw_uniforms():
+    """The program's own draws are uniform: one accept draw per draft, apart
+    from the candidates' noise. Each target row has two candidates at 1/2
+    and the draft is the first, so a draw accepts it half the time and the
+    request otherwise recovers the second. Each bonus row has two candidates
+    at 1/2 too, and an accepted request gets either half the time."""
+    n = 4096
+    halves = [0.0, 0.0, -50.0, -50.0]
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        out = torch.tensor(
+            _fused_candidates_without_draws(
+                [(halves, [20, 21, 22, 23])] * n + [(halves, [30, 31, 32, 33])] * n,
+                [20] * n,
+                top_k=2,
+            )
+        )
+    assert set(map(tuple, out.tolist())) <= {(20, 30), (20, 31), (21, -1)}
+    accepted = out[:, 0] == 20
+    assert abs(accepted.float().mean().item() - 0.5) < 0.05
+    assert abs((out[accepted, 1] == 30).float().mean().item() - 0.5) < 0.05
+
+
+def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
+    u = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
+    g = sampling.gumbel_noise_from_uniform(u)
+    assert torch.isfinite(g).all()
+    assert float(g[0]) < float(g[1]) < float(g[2])

@@ -32,8 +32,8 @@ const COMMAND_DATA = {
         }
     },
     "source": {
-        cmd: `# 1. Clone vllm-torchtpu and create a virtual environment:\ngit clone https://github.com/vllm-project/vllm-torchtpu.git\ncd vllm-torchtpu\nuv venv --python 3.12 --seed\nsource .venv/bin/activate\nexport UV_TORCH_BACKEND=cpu\n\n# 2. Install in editable mode with vllm and test dependencies:\nVLLM_TARGET_DEVICE=empty uv pip install -e . --group vllm --group test\n\n# 3. (Optional) Editable vllm checkout for cross-repo development:\ngit clone --branch v0.33.0 --depth 1 https://github.com/vllm-project/vllm.git ../vllm\nVLLM_TARGET_DEVICE=empty uv pip install -e ../vllm --no-deps`,
-        inst: "For development or debugging, install <code>vllm-torchtpu</code> in editable mode with <code>--group vllm --group test</code>. Optionally mount an editable <code>vllm</code> checkout."
+        cmd: `# 1. Clone vllm-torchtpu and create a virtual environment:\ngit clone https://github.com/vllm-project/vllm-torchtpu.git\ncd vllm-torchtpu\nuv venv --python 3.12 --seed\nsource .venv/bin/activate\nexport UV_TORCH_BACKEND=cpu\n\n# 2. Install in editable mode with vllm and test dependencies:\nVLLM_TARGET_DEVICE=empty uv pip install -e '.[multimodal]' --group vllm --group test\n\n# 3. (Optional) Editable vllm checkout for cross-repo development:\ngit clone --branch v0.34.0 --depth 1 https://github.com/vllm-project/vllm.git ../vllm\nVLLM_TARGET_DEVICE=empty uv pip install -e ../vllm --no-deps`,
+        inst: "For development or debugging, install <code>vllm-torchtpu</code> in editable mode with the <code>multimodal</code> extra and <code>--group vllm --group test</code>. Optionally mount an editable <code>vllm</code> checkout."
     }
 };
 
@@ -100,12 +100,9 @@ function updateCommandGenerator() {
 
 const PROVISION_DATA = {
     "v7x": {
-        runtime: "v2-alpha-tpuv7x",
         zone: "us-central1-c",
-        accel_prefix: "tpu7x-",
-        uses_core_count: true,
         supports_flex: true,
-        valid_chips: [1, 4, 8, 16, 32, 64]
+        valid_chips: [4]
     },
     "v6e": {
         runtime: "v2-alpha-tpuv6e",
@@ -213,8 +210,13 @@ function updateProvisionGenerator() {
 
         containerEl.style.display = 'block';
 
-        if (hw === 'v6e' || hw === 'v5p') {
-            const machineType = hw === 'v6e' ? `ct6e-standard-${chips}t` : `ct5p-hightpu-${chips}t`;
+        if (hw === 'v7x' || hw === 'v6e' || hw === 'v5p') {
+            const machineType = {
+                v7x: `tpu7x-standard-${chips}t`,
+                v6e: `ct6e-standard-${chips}t`,
+                v5p: `ct5p-hightpu-${chips}t`,
+            }[hw];
+            const imageFamily = hw === 'v7x' ? 'ubuntu-accel-2404-amd64-tpu-tpu7x' : 'ubuntu-accel-2204-amd64-tpu-v5e-v5p-v6e';
             const gceNote = hw === 'v6e' ? ' <em>(Note: 16+ chip topologies require multi-host MIGs or GKE)</em>' : ' <em>(Note: 8+ chip topologies require multi-host MIGs or GKE)</em>';
             if (model === 'flex_start') {
                 cmdEl.innerHTML = highlightShell(`gcloud compute instances create my-tpu-vm \\
@@ -226,7 +228,7 @@ function updateProvisionGenerator() {
   --max-run-duration=4h \\
   --instance-termination-action=DELETE \\
   --image-project=ubuntu-os-accelerator-images \\
-  --image-family=ubuntu-accel-2204-amd64-tpu-v5e-v5p-v6e \\
+  --image-family=${imageFamily} \\
   --maintenance-policy=TERMINATE`);
                 instEl.innerHTML = `Provision a discounted <strong>${chips}-chip TPU ${hw.toUpperCase()}</strong> VM instance using Compute Engine (GCE) with Flex-start (DWS). Replace <code>PROJECT_ID</code> and <code>ZONE</code> with your values.${gceNote}`;
             } else {
@@ -235,7 +237,7 @@ function updateProvisionGenerator() {
   --zone=ZONE \\
   --machine-type=${machineType} \\
   --image-project=ubuntu-os-accelerator-images \\
-  --image-family=ubuntu-accel-2204-amd64-tpu-v5e-v5p-v6e \\
+  --image-family=${imageFamily} \\
   --maintenance-policy=TERMINATE`);
                 instEl.innerHTML = `Provision a standard <strong>${chips}-chip TPU ${hw.toUpperCase()}</strong> VM instance using Compute Engine (GCE). Replace <code>PROJECT_ID</code> and <code>ZONE</code> with your values.${gceNote}`;
             }
@@ -246,9 +248,6 @@ function updateProvisionGenerator() {
                 const cores = parseInt(chips, 10) * 2;
                 accelerator = data.accel_prefix + cores;
                 coreNote = ` (${cores} TensorCores)`;
-                if (parseInt(chips, 10) === 1) {
-                    coreNote += ` — <em>Note: minimum standard slice for ${hw.toUpperCase()} is 4 chips (${data.accel_prefix}8)</em>`;
-                }
             } else {
                 accelerator = data.accel_prefix + chips;
             }

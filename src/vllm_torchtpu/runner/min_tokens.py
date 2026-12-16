@@ -52,6 +52,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
+
 if TYPE_CHECKING:
     from vllm import SamplingParams
 
@@ -108,9 +110,11 @@ class MinTokensTracker:
         """The batch rows still below min_tokens. ``num_output_tokens`` must
         count settled tokens for the requests in the batch (None for a request
         that is gone); in-batch requests at or past min_tokens are dropped.
-        Requests outside the batch are kept as they are: a preempted request
-        can still hold unsettled placeholders, and resuming restores its
-        output."""
+        Requests still in the runner but outside the batch are kept as they
+        are: they can still hold unsettled placeholders. A preempted request
+        leaves the runner's requests, so ``num_output_tokens`` returns None and
+        this drops it; when it resumes, ``add`` registers it again and its
+        rebuilt output counts toward min_tokens."""
         state: MinTokensState = {}
         for req_id, req in list(self.requests.items()):
             num_output = num_output_tokens(req_id)
@@ -228,7 +232,7 @@ def apply_stop_table(
     return masked
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def mask_stop_tokens(logits: torch.Tensor, stop_ids: torch.Tensor) -> torch.Tensor:
     return _mask_stop_tokens(logits, stop_ids)
 
@@ -248,7 +252,7 @@ def _mask_stop_tokens(logits: torch.Tensor, stop_ids: torch.Tensor) -> torch.Ten
     return logits.scatter(1, index, values)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def restore_all_masked_rows(
     logits: torch.Tensor, masked: torch.Tensor, restore: torch.Tensor
 ) -> torch.Tensor:

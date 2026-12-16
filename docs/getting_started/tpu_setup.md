@@ -95,8 +95,8 @@ For TPU pricing information, see [Cloud TPU pricing](https://cloud.google.com/tp
 
 Google Cloud supports two primary APIs for provisioning TPUs:
 
-- **[Compute Engine API](https://cloud.google.com/tpu/docs/tpus-in-compute-engine) (`gcloud compute instances create`)**: Used for **TPU v6e (Trillium)** and **TPU v5p**.
-- **[Cloud TPU API](https://cloud.google.com/tpu/docs/queued-resources) (`gcloud alpha compute tpus queued-resources create`)**: Used for **TPU v7x (Ironwood)**, **TPU v5e**, and **TPU v4**.
+- **[Compute Engine API](https://cloud.google.com/tpu/docs/tpus-in-compute-engine) (`gcloud compute instances create`)**: Used for **TPU v7x (Ironwood)**, **TPU v6e (Trillium)**, and **TPU v5p**.
+- **[Cloud TPU API](https://cloud.google.com/tpu/docs/queued-resources) (`gcloud alpha compute tpus queued-resources create`)**: Used for **TPU v5e** and **TPU v4**. It is deprecated for TPU v7x.
 
 You can also choose between two capacity models:
 
@@ -145,16 +145,16 @@ Select your target TPU generation, chip count, and provisioning model below to g
 | `PROJECT_ID` | Your Google Cloud project ID. |
 | `ZONE` | The Google Cloud zone where you have TPU quota (e.g., `us-central1-c`, `us-east5-a`, `europe-west4-a`, `us-central2-b`). See [TPU regions and zones](https://cloud.google.com/tpu/docs/regions-zones) for availability. |
 | `SERVICE_ACCOUNT` | The email address for your service account, found in the Cloud Console under IAM Service Accounts (e.g., `tpu-service-account@<your_project_ID>.iam.gserviceaccount.com`). Optional for Cloud TPU API (queued resources) commands; if you omit `--service-account`, the Compute Engine default service account is used. |
-| `RUNTIME_VERSION` | Automatically populated by the generator above based on your selected TPU hardware generation. |
+| `RUNTIME_VERSION` | Automatically populated by the generator above based on your selected TPU hardware generation. Used only by Cloud TPU API (queued resources) commands; Compute Engine commands select the OS image with `--image-family` instead. |
 
 !!! note "TPU v7x dual-core architecture"
-    Each physical **TPU v7x (Ironwood)** chip exposes **2 logical TensorCore devices** to PyTorch and JAX. A single 4-chip TPU v7x host (`tpu7x-8`) provides **8 logical TPU devices** (`--tensor-parallel-size=8`) and 768 GB of total HBM.
+    Each physical **TPU v7x (Ironwood)** chip exposes **2 logical TensorCore devices** to PyTorch and JAX. A single 4-chip TPU v7x host (`tpu7x-standard-4t`) provides **8 logical TPU devices** (`--tensor-parallel-size=8`) and 768 GB of total HBM.
 
 ## Connecting and Checking Status
 
 Once your queued resource or GCE instance reaches the `ACTIVE` / `RUNNING` state, SSH into the host.
 
-### Compute Engine (TPU v6e, v5p)
+### Compute Engine (TPU v7x, v6e, v5p)
 
 Check the status of your instance:
 
@@ -172,7 +172,7 @@ gcloud compute ssh my-tpu-vm \
   --zone=ZONE
 ```
 
-### Queued Resources (TPU v7x, v5e, v4)
+### Queued Resources (TPU v5e, v4)
 
 Check the status of your queued resource:
 
@@ -209,7 +209,7 @@ tpu-info
 
 To avoid incurring unnecessary charges when you are finished, delete your TPU resources:
 
-### Compute Engine (TPU v6e, v5p)
+### Compute Engine (TPU v7x, v6e, v5p)
 
 ```bash
 gcloud compute instances delete my-tpu-vm \
@@ -217,7 +217,7 @@ gcloud compute instances delete my-tpu-vm \
   --zone=ZONE
 ```
 
-### Queued Resources (TPU v7x, v5e, v4)
+### Queued Resources (TPU v5e, v4)
 
 ```bash
 gcloud alpha compute tpus queued-resources delete my-queued-resource \
