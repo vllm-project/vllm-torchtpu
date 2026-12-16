@@ -91,7 +91,7 @@ class Period:
 
 def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ep_ops, nxt_ops,
                    *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, ka_barrier_skip=None,
-                   ka_pre=None):
+                   ka_pre=None, aux_rows=()):
     """period.layers c32 decode layers per rank in one call. plan / meta / cos_sin / s_table / me as
     c32_split_layer; qkv0 [T, Nq] bf16 the first layer's qkv, res0 [T, H] bf16 its residual; qk_tab [L, 11, D] f32,
     kv / idx [L, ...], sc [L / sc_share, ...] the layer-major caches; o_w [L, Hl D, H] e4m3, o_s [L, 1, H] f32;
@@ -99,7 +99,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     gate [L, E, H], w1s [L, H, 2 Is], w2s [L, Is, H], w13 / s13 / w2 / s2e [L, G, ...], moves [L, 2 M] i32);
     nxt_ops: NXT_NAMES stacks, row l = the qkvn weights of the layer after l (nw2 [L, 1, H] f32, wq [L, H, Nq],
     sq [L, 1, Nq] f32); ep: ep_layer.EpMoe built with nq = Nq (qkvn); ar_tab: its AR layout table (hier / RH).
-    Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc)."""
+    aux_rows: stack rows after which the layer's residual stream (the served aux hidden state with qkvn: residual) is
+    also written out, in order: then a last output aux [len(aux_rows), T, H] bf16.
+    Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc[, aux])."""
     g, P = geom, period
     t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
     nrows = lanes * t
@@ -182,6 +184,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         src_h = {**ep_h, **nx_h}
         qkv_out, res_out = take(2)
         kv_r0, idx_r0, sc_r0 = take(3) if alias else (kv_in, idx_in, sc_in)
+        aux_out = take(1)[0] if aux_rows else None
         # persistent scratch
         tabs_v = take(len(smem_tabs))
         (qkv_v, cs_v, pa_v, fa_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v, res_a, mask_v) = take(n_staged)
@@ -191,6 +194,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         (q_v, k_v, v_v, iq_v, ik_v, gat_v, qrows_v, scores_v, cand_v, a2a_in, a2a_out, qrot_v, attn_v, xa_v,
          ow_v, os_v, stab_v, psem, gsend, grecv, asend, arecv, bar) = take(23)
         fbufs = take(len(fused_bufs)) if interpret else None
+        (asem,) = take(1)
         if ka_pre:
             pre_v = take(len(KA_PRE))
             (pre_sem,) = take(1)
@@ -340,6 +344,12 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 mk.BARRIER_SKIP[0] = False
             if borrow:  # the o_w buffer held v5's x_all until here
                 next_ow()
+            for k, row in enumerate(aux_rows):  # the served aux hidden state after this layer (qkvn: the residual)
+                @pl.when(lay == row)
+                def _(k=k):
+                    c = pltpu.make_async_copy(res_c[1 - j % 2], aux_out.at[k], asem.at[0])
+                    c.start()
+                    c.wait()
             sc.close()
 
         def period_body(p, carry):
@@ -389,7 +399,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     ka_pers = [parts.scratch[i] for i in ka_idx]
     pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
                + [pltpu.SemaphoreType.DMA((len(KA_PRE),))]) if ka_pre else []
-    scratch = staged_scratch + persist + list(fused_bufs) + pre_scr + ka_pers
+    scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + ka_pers
     persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
@@ -411,6 +421,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     t_out = [jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, g.h), BF16)]
     if alias:
         t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv_st, idx_st, sc_st)]
+    if aux_rows:
+        t_out.append(jax.ShapeDtypeStruct((len(aux_rows), t, g.h), BF16))
     call = pl.pallas_call(
         parent,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -427,5 +439,5 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     )
     res = call(me_op, *any_ops)
     caches = list(res[2:5]) if alias else [kv_st, idx_st, sc_st]
-    return (res[0], res[1], *caches)
+    return (res[0], res[1], *caches, *((res[-1],) if aux_rows else ()))
 
