@@ -240,7 +240,10 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> ModelRunnerOutput:
         ctx = (
-            self._stage_timing.perfetto_stage("async_get_output")
+            self._stage_timing.perfetto_stage(
+                "async_get_output",
+                tid=f"host-stage-rank-{self._stage_timing.rank}-async-output",
+            )
             if self._stage_timing is not None
             else contextlib.nullcontext()
         )

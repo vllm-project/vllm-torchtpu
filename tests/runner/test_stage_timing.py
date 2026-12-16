@@ -510,7 +510,10 @@ def test_async_output_emits_async_get_output_span(events, monkeypatch):
         stage_timing=timing,
     )
     assert async_out.get_output() is out_obj
-    assert lines == ["host-stage: name=async_get_output ts=77000 dur=18 rank=0\n"]
+    assert lines == [
+        "host-stage: name=async_get_output ts=77000 dur=18 "
+        "rank=0 tid=host-stage-rank-0-async-output\n"
+    ]
 
     # Without stage_timing (e.g. sync mode / existing callers), nothing emits.
     plain_out = AsyncTPUModelRunnerOutput(
@@ -520,3 +523,14 @@ def test_async_output_emits_async_get_output_span(events, monkeypatch):
     )
     assert plain_out.get_output() is out_obj
     assert len(lines) == 1
+
+    # Disabled RunnerStageTiming returns _NULL_CONTEXT even with explicit tid.
+    disabled = stage_timing.RunnerStageTiming(
+        0, emit_perfetto=False, perfetto_sink=lines.append
+    )
+    assert (
+        disabled.perfetto_stage(
+            "async_get_output", tid="host-stage-rank-0-async-output"
+        )
+        is stage_timing._NULL_CONTEXT
+    )

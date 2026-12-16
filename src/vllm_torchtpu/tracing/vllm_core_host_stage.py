@@ -129,6 +129,22 @@ _TARGETS: tuple[_CorePatchTarget, ...] = (
         "EngineCore",
     ),
     _CorePatchTarget(
+        "vllm.v1.executor.uniproc_executor",
+        "UniProcExecutor",
+        "execute_model",
+        "exec_execute_model",
+        "core",
+        "EngineCore",
+    ),
+    _CorePatchTarget(
+        "vllm.v1.executor.uniproc_executor",
+        "UniProcExecutor",
+        "sample_tokens",
+        "exec_sample_tokens",
+        "core",
+        "EngineCore",
+    ),
+    _CorePatchTarget(
         "vllm.v1.executor.abstract",
         "Executor",
         "execute_model",

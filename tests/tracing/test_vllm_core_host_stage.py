@@ -44,6 +44,7 @@ def _install_fake_vllm(monkeypatch):
         "vllm.v1.core.sched.scheduler",
         "vllm.v1.executor",
         "vllm.v1.executor.multiproc_executor",
+        "vllm.v1.executor.uniproc_executor",
         "vllm.v1.executor.abstract",
     ):
         mod = ModuleType(mod_name)
@@ -99,6 +100,13 @@ def _install_fake_vllm(monkeypatch):
         def sample_tokens(self, *args, **kwargs):
             return "mp_sample"
 
+    class UniProcExecutor(Executor):
+        def execute_model(self, *args, **kwargs):
+            return "uni_exec"
+
+        def sample_tokens(self, *args, **kwargs):
+            return "uni_sample"
+
     class InputProcessor:
         def process_inputs(self, prompt):
             return f"tok:{prompt}"
@@ -122,6 +130,7 @@ def _install_fake_vllm(monkeypatch):
     created["vllm.v1.executor.multiproc_executor"].MultiprocExecutor = (
         MultiprocExecutor
     )
+    created["vllm.v1.executor.uniproc_executor"].UniProcExecutor = UniProcExecutor
     created["vllm.v1.engine.input_processor"].InputProcessor = InputProcessor
     created["vllm.v1.engine.output_processor"].OutputProcessor = OutputProcessor
     created["vllm.v1.engine.core_client"].AsyncMPClient = AsyncMPClient
@@ -179,6 +188,9 @@ def test_enabled_wraps_targets_emits_without_pid_and_ignores_rank0_only(monkeypa
     assert mods["vllm.v1.engine.output_processor"].OutputProcessor().process_outputs(
         "o"
     ) == "detok:o"
+    uniproc = mods["vllm.v1.executor.uniproc_executor"].UniProcExecutor()
+    assert uniproc.execute_model() == "uni_exec"
+    assert uniproc.sample_tokens() == "uni_sample"
 
     # Never emit pid= so tracegen.go keeps default <processName>:host grouping.
     assert all("pid=" not in line for line in lines)
@@ -192,6 +204,8 @@ def test_enabled_wraps_targets_emits_without_pid_and_ignores_rank0_only(monkeypa
         "name=frontend_input_process",
         "name=zmq_client_send_input",
         "name=frontend_output_process",
+        "name=exec_execute_model",
+        "name=exec_sample_tokens",
     ]
     assert f"rank=core tid=EngineCore-{pid}\n" in lines[0]
     assert f"rank=core tid=EngineCore-{pid}\n" in lines[3]
@@ -200,6 +214,8 @@ def test_enabled_wraps_targets_emits_without_pid_and_ignores_rank0_only(monkeypa
     assert f"rank=frontend tid=AsyncLLM-{pid}\n" in lines[6]
     assert f"rank=frontend tid=AsyncLLM-{pid}\n" in lines[7]
     assert f"rank=frontend tid=AsyncLLM-{pid}\n" in lines[8]
+    assert f"rank=core tid=EngineCore-{pid}\n" in lines[9]
+    assert f"rank=core tid=EngineCore-{pid}\n" in lines[10]
 
 
 def test_exception_still_emits_span_and_propagates(monkeypatch):

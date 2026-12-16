@@ -75,32 +75,41 @@ class RunnerStageTiming:
             )
         self._perfetto_sink: Callable[[str], Any] | None = perfetto_sink
 
-    def _emit_perfetto_span(self, stage: str, ts_us: int, dur_us: int) -> None:
+    @property
+    def rank(self) -> str:
+        return self._rank
+
+    def _emit_perfetto_span(
+        self, stage: str, ts_us: int, dur_us: int, *, tid: str | None = None
+    ) -> None:
         emit_host_stage_span(
             stage,
             ts_us,
             dur_us,
             self._rank,
+            tid=tid,
             sink=self._perfetto_sink,
         )
 
     @contextlib.contextmanager
-    def _perfetto_stage_cm(self, stage: str) -> Iterator[None]:
+    def _perfetto_stage_cm(
+        self, stage: str, *, tid: str | None = None
+    ) -> Iterator[None]:
         ts_us = time.time_ns() // 1000
         t0_ns = time.perf_counter_ns()
         try:
             yield
         finally:
             dur_us = max(0, (time.perf_counter_ns() - t0_ns) // 1000)
-            self._emit_perfetto_span(stage, ts_us, dur_us)
+            self._emit_perfetto_span(stage, ts_us, dur_us, tid=tid)
 
     def perfetto_stage(
-        self, stage: str
+        self, stage: str, *, tid: str | None = None
     ) -> contextlib.AbstractContextManager[None]:
         """Record a Perfetto-only host span without TpuEvents or CPU samples."""
         if not self._emit_perfetto:
             return _NULL_CONTEXT
-        return self._perfetto_stage_cm(stage)
+        return self._perfetto_stage_cm(stage, tid=tid)
 
     @contextlib.contextmanager
     def host_stage(self, stage: str) -> Iterator[None]:
