@@ -97,10 +97,14 @@ from __future__ import annotations
 import dataclasses
 import time
 from collections import OrderedDict
-from typing import Any, NamedTuple
+from collections.abc import Iterable
+from typing import Any, NamedTuple, cast
 
+from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator, SpecGroup
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -157,9 +161,9 @@ class _ConvLRUEntry(NamedTuple):
     first_hash: Any
     boundary_idx: int
     boundary_hash: Any
-    blocks: list[Any]
+    blocks: list[KVCacheBlock]
     hit: int
-    full_blocks: tuple[Any, ...] = ()
+    full_blocks: tuple[KVCacheBlock, ...] = ()
     is_prior: bool = False
     is_root: bool = False
     # Token count of ``full_blocks``' boundary and the request's block hash
@@ -173,7 +177,7 @@ class _ForkLRUEntry(NamedTuple):
     req_id: str
     boundary_idx: int
     boundary_hash: Any
-    blocks: list[Any]
+    blocks: list[KVCacheBlock]
     hit: int
 
 
@@ -351,12 +355,14 @@ def retention_kv_cache_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
     return dataclasses.replace(kv_cache_config, kv_cache_groups=groups)
 
 
-def retention_wanted(vllm_config: Any) -> bool:
+def retention_wanted(vllm_config: VllmConfig) -> bool:
     """Whether a scheduler should keep hybrid-state snapshots: on a KV producer
     (a prefill leg). ``HybridStateRetention.enabled`` then also requires
     a Mamba group, a full-attention group and prefix caching."""
-    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-    return getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None:
+        return False
+    return kv_transfer_config.kv_role == "kv_producer"
 
 
 class HybridStateRetention:
@@ -365,7 +371,7 @@ class HybridStateRetention:
 
     def __init__(
         self,
-        kv_cache_manager: Any,
+        kv_cache_manager: KVCacheManager,
         *,
         safe_tail_offset: int,
         max_conversations: int | None = None,
@@ -378,9 +384,18 @@ class HybridStateRetention:
         is ``models.qwen3_5.retention.SAFE_TAIL_OFFSET``); 0 keeps vLLM's tail
         checkpoints as they are."""
         self.kvm = kv_cache_manager
-        coordinator = getattr(kv_cache_manager, "coordinator", None)
-        groups = list(getattr(coordinator, "attention_groups", None) or ())
-        self.coordinator: Any = coordinator
+        coordinator = kv_cache_manager.coordinator
+        # Only vLLM's hybrid coordinator, which a model with more than one KV
+        # cache spec type gets, groups the specs. The unitary coordinator
+        # (one spec type) and the one without prefix caching have no Mamba
+        # group beside full attention, so retention stays off with them.
+        groups: list[SpecGroup] = (
+            coordinator.attention_groups
+            if isinstance(coordinator, HybridKVCacheCoordinator)
+            else []
+        )
+        # Read only while ``enabled``, which needs the hybrid coordinator.
+        self.coordinator = cast(HybridKVCacheCoordinator, coordinator)
         self.mamba_groups = [g for g in groups if isinstance(g.spec, MambaSpec)]
         self.attn_group_ids = [
             gid
@@ -389,11 +404,11 @@ class HybridStateRetention:
             for gid in g.group_ids
         ]
         self.enabled = bool(
-            getattr(kv_cache_manager, "enable_caching", False)
+            kv_cache_manager.enable_caching
             and self.mamba_groups
             and self.attn_group_ids
         )
-        self.block_pool: Any = getattr(coordinator, "block_pool", None)
+        self.block_pool: BlockPool = coordinator.block_pool
         if max_conversations is None:
             max_conversations = _MAX_CONVERSATIONS
         self.max_conversations = max(0, int(max_conversations))
@@ -407,11 +422,11 @@ class HybridStateRetention:
         self.safe_tail_offset = max(0, int(safe_tail_offset))
 
         # request_id -> (pinned snapshot blocks, snapshot hit length)
-        self._pinned: dict[str, tuple[list[Any], int]] = {}
+        self._pinned: dict[str, tuple[list[KVCacheBlock], int]] = {}
         # request_id -> (pinned pre-final/fork blocks, fork hit length)
-        self._fork_pinned: dict[str, tuple[list[Any], int]] = {}
+        self._fork_pinned: dict[str, tuple[list[KVCacheBlock], int]] = {}
         # request_id -> (pinned blocks at vLLM's lookup junction, its length)
-        self._junction_pinned: dict[str, tuple[list[Any], int]] = {}
+        self._junction_pinned: dict[str, tuple[list[KVCacheBlock], int]] = {}
         # request_id -> the junction vLLM set from the request's prefix lookup,
         # recorded when prepare_prefill_split moved it to the fork checkpoint
         # after the prefill passed it (dropped when the request is freed).
@@ -422,7 +437,9 @@ class HybridStateRetention:
         # request_id -> {(gid, boundary_tokens): (block, boundary_tokens)}
         # populated by HybridRetentionMambaManager (track_block and
         # replace_tracked_block).
-        self._tracked_blocks: dict[str, dict[tuple[int, int], tuple[Any, int]]] = {}
+        self._tracked_blocks: dict[
+            str, dict[tuple[int, int], tuple[KVCacheBlock, int]]
+        ] = {}
         # Cross-turn conversation LRU: conv_key -> _ConvLRUEntry
         self._conv_lru: OrderedDict[Any, _ConvLRUEntry] = OrderedDict()
         # Cross-turn fork/root junction LRU: fork_key -> _ForkLRUEntry
@@ -490,12 +507,18 @@ class HybridStateRetention:
     def _mamba_group_ids(self) -> list[int]:
         return [gid for group in self.mamba_groups for gid in group.group_ids]
 
+    def _mamba_manager(self, gid: int) -> HybridRetentionMambaManager:
+        """Mamba group ``gid``'s manager; ``enabled`` needs every Mamba group
+        to use ``HybridRetentionMambaManager`` (``_stock_mamba_groups``)."""
+        return cast(
+            HybridRetentionMambaManager, self.coordinator.single_type_managers[gid]
+        )
+
     def _attach_mamba_managers(self) -> None:
         """Makes each Mamba group's HybridRetentionMambaManager report to this
         retention."""
-        managers = self.coordinator.single_type_managers
         for gid in self._mamba_group_ids():
-            managers[gid].retention = self
+            self._mamba_manager(gid).retention = self
 
     def _stock_mamba_groups(self) -> list[int]:
         """The Mamba KV cache groups whose manager is not
@@ -528,17 +551,21 @@ class HybridStateRetention:
 
     # --------------------------------------------- partial-tail tracking
     def track_block(
-        self, request_id: str, gid: int, block: Any, boundary_tokens: int
+        self, request_id: str, gid: int, block: KVCacheBlock, boundary_tokens: int
     ) -> None:
         """Records ``block``, which vLLM keyed at ``boundary_tokens`` for
         ``request_id`` in Mamba group ``gid``."""
-        if block is None or getattr(block, "is_null", False):
+        if block.is_null:
             return
         per_req = self._tracked_blocks.setdefault(request_id, {})
         per_req[(gid, boundary_tokens)] = (block, boundary_tokens)
 
     def replace_tracked_block(
-        self, request_id: str, gid: int, old_block: Any, new_block: Any
+        self,
+        request_id: str,
+        gid: int,
+        old_block: KVCacheBlock,
+        new_block: KVCacheBlock,
     ) -> None:
         """Follows a copy-on-write that moved ``old_block``'s key to
         ``new_block``."""
@@ -553,8 +580,10 @@ class HybridStateRetention:
         """Guard BlockPool.get_new_blocks (and KVCacheManager.allocate_slots /
         reset_prefix_cache) so cross-turn Mamba pins, then running requests'
         pins, are released when the pool is short of blocks."""
-        pool = self.block_pool
-        if pool is not None and not getattr(pool, "_hybrid_retention_guarded", False):
+        # The guards rebind methods on these vLLM instances, so they are
+        # handled untyped here.
+        pool: Any = self.block_pool
+        if not getattr(pool, "_hybrid_retention_guarded", False):
             pool._hybrid_retention_guarded = True
             orig_get_new_blocks = pool.get_new_blocks
 
@@ -578,10 +607,10 @@ class HybridStateRetention:
 
             pool.reset_prefix_cache = _guarded_reset_prefix_cache
 
-        kvm = self.kvm
-        if kvm is not None and not getattr(kvm, "_hybrid_retention_guarded", False):
+        kvm: Any = self.kvm
+        if not getattr(kvm, "_hybrid_retention_guarded", False):
             kvm._hybrid_retention_guarded = True
-            coordinator = self.coordinator
+            coordinator: Any = self.coordinator
             orig_need = coordinator.get_num_blocks_to_allocate
 
             def _recorded_need(
@@ -645,7 +674,7 @@ class HybridStateRetention:
         return res
 
     def _classify_allocate_none(
-        self, request: Any, kwargs: dict[str, Any]
+        self, request: Request, kwargs: dict[str, Any]
     ) -> tuple[str, int, int]:
         """Returns (reason, required blocks, free blocks) for a None from
         allocate_slots; mirrors the two refusal checks in vLLM's
@@ -658,7 +687,7 @@ class HybridStateRetention:
             return "unknown", 0, free
         watermark = 0
         if kwargs.get("has_scheduled_reqs", True) and is_waiting_status(request):
-            watermark = int(getattr(self.kvm, "watermark_blocks", 0) or 0)
+            watermark = self.kvm.watermark_blocks
         required = need + watermark
         if required > free:
             return "no_blocks", required, free
@@ -667,18 +696,19 @@ class HybridStateRetention:
             return "inflight_reserve", required, free
         return "unknown", required, free
 
-    def _same_step_hit(self, new_computed_blocks: Any) -> bool:
+    def _same_step_hit(self, new_computed_blocks: KVCacheBlocks | None) -> bool:
         """Returns whether the hit's last Mamba block was cached earlier this step."""
-        blocks = getattr(new_computed_blocks, "blocks", None)
+        if new_computed_blocks is None:
+            return False
+        blocks = new_computed_blocks.blocks
         if not blocks:
             return False
-        managers = self.coordinator.single_type_managers
         for group in self.mamba_groups:
             for gid in group.group_ids:
                 if gid >= len(blocks) or not blocks[gid]:
                     continue
-                cached = getattr(managers[gid], "cached_blocks_this_step", None)
-                if cached and getattr(blocks[gid][-1], "block_hash", None) in cached:
+                cached = self._mamba_manager(gid).cached_blocks_this_step
+                if cached and blocks[gid][-1].block_hash in cached:
                     return True
         return False
 
@@ -689,12 +719,9 @@ class HybridStateRetention:
         self.step_async_admits = 0
 
     def _get_num_free_blocks(self) -> int:
-        pool = self.block_pool
-        if pool is None:
-            return 0
-        return int(pool.get_num_free_blocks())
+        return self.block_pool.get_num_free_blocks()
 
-    def _pinned_block_lists(self) -> list[list[Any]]:
+    def _pinned_block_lists(self) -> list[list[KVCacheBlock]]:
         return [
             *(e.blocks for e in self._conv_lru.values()),
             *(e.blocks for e in self._fork_lru.values()),
@@ -714,10 +741,7 @@ class HybridStateRetention:
         only retention holds (``num_pinned_blocks()`` unless a request also
         holds one)."""
         return sum(
-            1
-            for blocks in self._pinned_block_lists()
-            for b in blocks
-            if getattr(b, "ref_cnt", 0) == 1
+            1 for blocks in self._pinned_block_lists() for b in blocks if b.ref_cnt == 1
         )
 
     def _release_one_pin(self) -> bool:
@@ -736,11 +760,7 @@ class HybridStateRetention:
             if pins:
                 rid = next(iter(pins))
                 blocks, _ = pins.pop(rid)
-                to_free = [
-                    b
-                    for b in blocks
-                    if not getattr(b, "is_null", False) and getattr(b, "ref_cnt", 0) > 0
-                ]
+                to_free = [b for b in blocks if not b.is_null and b.ref_cnt > 0]
                 if to_free:
                     self.block_pool.free_blocks(to_free)
                 self._pending_partial.discard(rid)
@@ -761,13 +781,10 @@ class HybridStateRetention:
 
     # ---------------------------------------------- prefill split coordination
     def _mamba_block_size(self) -> int:
-        gid = self.mamba_groups[0].group_ids[0]
-        return int(self.coordinator.single_type_managers[gid].block_size)
+        return self._mamba_manager(self.mamba_groups[0].group_ids[0]).block_size
 
     def _alignment_tokens(self) -> int:
-        alignment = int(
-            getattr(self.coordinator, "_cache_hit_alignment_tokens", 0) or 0
-        )
+        alignment = self.coordinator._cache_hit_alignment_tokens
         return alignment if alignment > 0 else self._mamba_block_size()
 
     def _max_retained_blocks_per_turn(self) -> int:
@@ -793,7 +810,7 @@ class HybridStateRetention:
         and the block pool's hash lookahead, as vLLM's scheduler and
         ``MambaManager`` compute it."""
         gid = self.mamba_groups[0].group_ids[0]
-        drop = self.coordinator.single_type_managers[gid].drop_eagle_checkpoint_block
+        drop = self._mamba_manager(gid).drop_eagle_checkpoint_block
         return get_mamba_prefill_checkpoint_position(
             num_tokens,
             block_size,
@@ -820,7 +837,7 @@ class HybridStateRetention:
             eff=eff, fine=fine, full=full, fork=full - bs, raw_fine=raw_fine
         )
 
-    def _is_fork_candidate(self, request: Any, start: int = 0) -> bool:
+    def _is_fork_candidate(self, request: Request, start: int = 0) -> bool:
         """Return whether ``request`` should checkpoint its pre-final full block
         (``tail.fork``) as a shared fork junction.
 
@@ -830,11 +847,11 @@ class HybridStateRetention:
         """
         if not self.smart_fork:
             return False
-        rid = str(getattr(request, "request_id", "") or "")
+        rid = request.request_id
         decision = self._fork_decision.get(rid)
         if decision is not None:
             return decision
-        prompt = int(getattr(request, "num_prompt_tokens", 0) or 0)
+        prompt = request.num_prompt_tokens
         if start >= prompt:
             return False
         decision = start <= 0
@@ -844,7 +861,7 @@ class HybridStateRetention:
         return decision
 
     def prepare_prefill_split(
-        self, request: Any, start: int, num_new_tokens: int
+        self, request: Request, start: int, num_new_tokens: int
     ) -> None:
         """Configure ``request.shared_prefix_boundary`` before
         ``Scheduler._mamba_block_aligned_split`` so ``MambaManager.cache_blocks``
@@ -852,13 +869,13 @@ class HybridStateRetention:
         full block when the safe prompt moves it below vLLM's own."""
         if not self.enabled:
             return
-        prompt = int(getattr(request, "num_prompt_tokens", 0) or 0)
+        prompt = request.num_prompt_tokens
         if prompt <= 0 or start >= prompt or num_new_tokens <= 0:
             return
         bs = self._mamba_block_size()
         tail = self.prompt_tail(prompt)
         full_boundary = tail.full
-        cur_spb = int(getattr(request, "shared_prefix_boundary", 0) or 0)
+        cur_spb = request.shared_prefix_boundary
 
         if (
             self.smart_fork
@@ -877,7 +894,7 @@ class HybridStateRetention:
                 cur_spb == 0 or cur_spb <= start or cur_spb > pre_full
             ):
                 if 0 < cur_spb <= start:
-                    rid = str(getattr(request, "request_id", "") or "")
+                    rid = request.request_id
                     if (
                         rid not in self._lookup_junction
                         and len(self._lookup_junction) >= _MAX_FORK_DECISIONS
@@ -900,13 +917,13 @@ class HybridStateRetention:
         ):
             request.shared_prefix_boundary = full_boundary
 
-    def prefill_checkpoint_stops(self, request: Any, start: int) -> list[int]:
+    def prefill_checkpoint_stops(self, request: Request, start: int) -> list[int]:
         """Mamba state checkpoints this module needs past ``start``:
         ``tail.fork`` (smart-fork candidates), ``tail.full`` and
         ``tail.fine``."""
         if not self.enabled:
             return []
-        prompt = int(getattr(request, "num_prompt_tokens", 0) or 0)
+        prompt = request.num_prompt_tokens
         if prompt <= 0 or start >= prompt:
             return []
         bs = self._mamba_block_size()
@@ -925,7 +942,7 @@ class HybridStateRetention:
             stops.append(tail.fine)
         return [s for s in stops if s > start]
 
-    def adjust_prefill_split(self, request: Any, start: int, aligned: int) -> int:
+    def adjust_prefill_split(self, request: Request, start: int, aligned: int) -> int:
         """Clip ``aligned`` prefill chunk tokens so the chunk stops at the
         Mamba state checkpoints this module needs (``tail.fork``,
         ``tail.full`` and ``tail.fine``)."""
@@ -938,14 +955,16 @@ class HybridStateRetention:
         return aligned
 
     # ------------------------------------------------------------------ probes
-    def _probe(self, request: Any, max_length: int) -> tuple[list[Any], int]:
+    def _probe(
+        self, request: Request, max_length: int
+    ) -> tuple[list[KVCacheBlock], int]:
         """Return (snapshot blocks of every Mamba group, hit length) for the
         longest retained snapshot at or below ``max_length`` (0 if none)."""
         if max_length <= 0:
             return [], 0
         coordinator = self.coordinator
         alignment = coordinator._cache_hit_alignment_tokens
-        states: list[Any] = []
+        states: list[KVCacheBlock] = []
         hit = max_length
         for group in self.mamba_groups:
             mgr = coordinator.single_type_managers[group.group_ids[0]]
@@ -957,8 +976,8 @@ class HybridStateRetention:
                 kv_cache_spec=group.spec,
                 drop_eagle_block=False,
                 alignment_tokens=alignment,
-                dcp_world_size=getattr(mgr, "dcp_world_size", 1),
-                pcp_world_size=getattr(mgr, "pcp_world_size", 1),
+                dcp_world_size=mgr.dcp_world_size,
+                pcp_world_size=mgr.pcp_world_size,
             )
             if group_hit <= 0:
                 return [], 0
@@ -969,14 +988,14 @@ class HybridStateRetention:
         return states, hit
 
     def _probe_own_states_with_full(
-        self, request: Any
-    ) -> tuple[list[Any], int, tuple[Any, ...], int]:
+        self, request: Request
+    ) -> tuple[list[KVCacheBlock], int, tuple[KVCacheBlock, ...], int]:
         """Probe both the full Mamba block boundary (``tail.full``) and the
         fine partial-tail boundary (up to the safe prompt), plus any tracked
         CoW partial-tail blocks, returning ``(states, hit, full_blocks,
         full_hit)``: ``full_hit`` is the token count of ``full_blocks``'
         boundary (0 without one)."""
-        raw_prompt = int(getattr(request, "num_prompt_tokens", 0) or 0)
+        raw_prompt = request.num_prompt_tokens
         if raw_prompt <= 0:
             return [], 0, (), 0
         tail = self.prompt_tail(raw_prompt)
@@ -985,14 +1004,14 @@ class HybridStateRetention:
             return [], 0, (), 0
         bs = self._mamba_block_size()
 
-        states: list[Any] = []
-        full_blocks: list[Any] = []
+        states: list[KVCacheBlock] = []
+        full_blocks: list[KVCacheBlock] = []
         seen_ids: set[int] = set()
         full_ids: set[int] = set()
         hit = 0
         full_hit = 0
 
-        def take(found: list[Any], at: int) -> None:
+        def take(found: list[KVCacheBlock], at: int) -> None:
             nonlocal full_hit
             for b in found:
                 if id(b) not in seen_ids:
@@ -1028,9 +1047,8 @@ class HybridStateRetention:
         if tracked:
             for (_, _), (b, b_tokens) in sorted(tracked.items()):
                 if (
-                    b is not None
-                    and not getattr(b, "is_null", False)
-                    and getattr(b, "block_hash", None) is not None
+                    not b.is_null
+                    and b.block_hash is not None
                     and self._is_own_boundary(request, b_tokens)
                 ):
                     take([b], b_tokens)
@@ -1045,22 +1063,22 @@ class HybridStateRetention:
             full_hit = 0
         return states, hit, tuple(full_blocks), full_hit
 
-    def _probe_own_states(self, request: Any) -> tuple[list[Any], int]:
+    def _probe_own_states(self, request: Request) -> tuple[list[KVCacheBlock], int]:
         states, hit, _, _ = self._probe_own_states_with_full(request)
         return states, hit
 
-    def _probe_fork_states(self, request: Any) -> tuple[list[Any], int]:
+    def _probe_fork_states(self, request: Request) -> tuple[list[KVCacheBlock], int]:
         """Probe the pre-final full block (``tail.fork``) or explicit
         ``request.shared_prefix_boundary`` when ``smart_fork`` is enabled."""
         if not self.smart_fork:
             return [], 0
-        raw_prompt = int(getattr(request, "num_prompt_tokens", 0) or 0)
+        raw_prompt = request.num_prompt_tokens
         if raw_prompt <= 0:
             return [], 0
         bs = self._mamba_block_size()
         tail = self.prompt_tail(raw_prompt)
         full_boundary = tail.full
-        spb = int(getattr(request, "shared_prefix_boundary", 0) or 0)
+        spb = request.shared_prefix_boundary
         spb_aligned = (spb // bs) * bs
 
         fork_target = 0
@@ -1078,7 +1096,9 @@ class HybridStateRetention:
             return fork_states, fork_hit
         return [], 0
 
-    def _probe_lookup_junction(self, request: Any) -> tuple[list[Any], int]:
+    def _probe_lookup_junction(
+        self, request: Request
+    ) -> tuple[list[KVCacheBlock], int]:
         """Probe the junction vLLM set from ``request``'s prefix lookup, which
         ``prepare_prefill_split`` recorded before moving it to the fork
         checkpoint (``_lookup_junction``), block-floored as
@@ -1087,7 +1107,7 @@ class HybridStateRetention:
         to the fork checkpoint."""
         if not self.smart_fork:
             return [], 0
-        rid = str(getattr(request, "request_id", "") or "")
+        rid = request.request_id
         bs = self._mamba_block_size()
         target = (self._lookup_junction.get(rid, 0) // bs) * bs
         if target < bs:
@@ -1097,26 +1117,26 @@ class HybridStateRetention:
             return states, hit
         return [], 0
 
-    def _is_own_boundary(self, request: Any, hit: int) -> bool:
+    def _is_own_boundary(self, request: Request, hit: int) -> bool:
         # This turn's snapshots end above its fork checkpoint (one Mamba block
         # below the full boundary, both from vLLM's checkpoint position: at
         # most eff - bs - 1 with the EAGLE block drop off, at most eff - 2 * bs
         # with it on); the fork checkpoint and anything older are shared-prefix
         # junctions, not this turn's snapshot.
-        raw_prompt = int(getattr(request, "num_prompt_tokens", 0) or 0)
+        raw_prompt = request.num_prompt_tokens
         return hit > 0 and hit > self.prompt_tail(raw_prompt).fork
 
     # --------------------------------------- conversation & fork-anchor LRUs
-    def _conv_key(self, request: Any) -> Any:
-        block_hashes = getattr(request, "block_hashes", None)
+    def _conv_key(self, request: Request) -> Any:
+        block_hashes = request.block_hashes
         if block_hashes:
             return ("hash", len(block_hashes), block_hashes[-1])
-        return ("id", str(getattr(request, "request_id", "") or ""))
+        return ("id", request.request_id)
 
-    def _claim_from_conv_lru_if_sole_owner(self, block: Any) -> bool:
+    def _claim_from_conv_lru_if_sole_owner(self, block: KVCacheBlock) -> bool:
         """If ``block`` is currently held solely by ``_conv_lru`` or
         ``_fork_lru`` (ref_cnt == 1), transfer its +1 ref out to the caller."""
-        if getattr(block, "ref_cnt", 0) != 1:
+        if block.ref_cnt != 1:
             return False
         for key, entry in list(self._conv_lru.items()):
             for idx, b in enumerate(entry.blocks):
@@ -1151,16 +1171,12 @@ class HybridStateRetention:
         keep_full = [
             b
             for b in entry.blocks
-            if id(b) in full_set
-            and not getattr(b, "is_null", False)
-            and getattr(b, "ref_cnt", 0) > 0
+            if id(b) in full_set and not b.is_null and b.ref_cnt > 0
         ]
         drop_partial = [
             b
             for b in entry.blocks
-            if id(b) not in full_set
-            and not getattr(b, "is_null", False)
-            and getattr(b, "ref_cnt", 0) > 0
+            if id(b) not in full_set and not b.is_null and b.ref_cnt > 0
         ]
         if drop_partial:
             self.block_pool.free_blocks(drop_partial)
@@ -1211,9 +1227,7 @@ class HybridStateRetention:
         drop_partial = [
             b
             for b in entry.blocks
-            if id(b) not in full_set
-            and not getattr(b, "is_null", False)
-            and getattr(b, "ref_cnt", 0) > 0
+            if id(b) not in full_set and not b.is_null and b.ref_cnt > 0
         ]
         if drop_partial:
             self.block_pool.free_blocks(drop_partial)
@@ -1223,13 +1237,13 @@ class HybridStateRetention:
             self._conv_lru.pop(conv_key, None)
             self._n_conv_evicted += 1
 
-    def _evict_matching_conv_entries(self, request: Any) -> bool:
+    def _evict_matching_conv_entries(self, request: Request) -> bool:
         """Evict or compact old entries in ``_conv_lru`` for ``request``'s
         conversation beyond ``keep_prior`` turns (default 1 compacted turn).
         An entry belongs to ``request``'s conversation when ``request`` extends
         its retained prefix (block hash at the entry's boundary matches).
         Returns True if ``request`` had no prior conversation match (root turn)."""
-        block_hashes = list(getattr(request, "block_hashes", None) or ())
+        block_hashes = request.block_hashes
         keep_prior = self._get_keep_prior_turns()
 
         if not self._conv_lru:
@@ -1291,11 +1305,7 @@ class HybridStateRetention:
         entry = self._conv_lru.pop(conv_key, None)
         if entry is None:
             return False
-        to_free = [
-            b
-            for b in entry.blocks
-            if not getattr(b, "is_null", False) and getattr(b, "ref_cnt", 0) > 0
-        ]
+        to_free = [b for b in entry.blocks if not b.is_null and b.ref_cnt > 0]
         if to_free:
             self.block_pool.free_blocks(to_free)
         self._n_conv_evicted += 1
@@ -1306,11 +1316,7 @@ class HybridStateRetention:
         entry = self._fork_lru.pop(fork_key, None)
         if entry is None:
             return False
-        to_free = [
-            b
-            for b in entry.blocks
-            if not getattr(b, "is_null", False) and getattr(b, "ref_cnt", 0) > 0
-        ]
+        to_free = [b for b in entry.blocks if not b.is_null and b.ref_cnt > 0]
         if to_free:
             self.block_pool.free_blocks(to_free)
         self._n_fork_evicted += 1
@@ -1388,7 +1394,9 @@ class HybridStateRetention:
             if not self._evict_for_cap():
                 break
 
-    def _store_in_fork_lru(self, request: Any, blocks: list[Any], hit: int) -> None:
+    def _store_in_fork_lru(
+        self, request: Request, blocks: list[KVCacheBlock], hit: int
+    ) -> None:
         if (
             not self.smart_fork
             or self.max_conversations <= 0
@@ -1401,14 +1409,12 @@ class HybridStateRetention:
         candidates = [
             b
             for b in blocks[-num_mamba_gids:]
-            if not getattr(b, "is_null", False)
-            and getattr(b, "block_hash", None) is not None
-            and getattr(b, "ref_cnt", 0) == 0
+            if not b.is_null and b.block_hash is not None and b.ref_cnt == 0
         ]
         if not candidates:
             return
-        rid = str(getattr(request, "request_id", "") or "")
-        block_hashes = list(getattr(request, "block_hashes", None) or ())
+        rid = request.request_id
+        block_hashes = request.block_hashes
         hb = self._alignment_tokens()
         boundary_idx = hit // hb - 1
         boundary_hash = (
@@ -1427,9 +1433,7 @@ class HybridStateRetention:
         retainable = [
             b
             for b in candidates
-            if not getattr(b, "is_null", False)
-            and getattr(b, "block_hash", None) is not None
-            and getattr(b, "ref_cnt", 0) == 0
+            if not b.is_null and b.block_hash is not None and b.ref_cnt == 0
         ]
         if not retainable:
             return
@@ -1452,10 +1456,10 @@ class HybridStateRetention:
 
     def _store_in_conv_lru(
         self,
-        request: Any,
-        blocks: list[Any],
+        request: Request,
+        blocks: list[KVCacheBlock],
         hit: int,
-        full_blocks: tuple[Any, ...] = (),
+        full_blocks: tuple[KVCacheBlock, ...] = (),
         full_hit: int = 0,
     ) -> None:
         if (
@@ -1469,9 +1473,7 @@ class HybridStateRetention:
         candidates = [
             b
             for b in blocks[-max_blocks:]
-            if not getattr(b, "is_null", False)
-            and getattr(b, "block_hash", None) is not None
-            and getattr(b, "ref_cnt", 0) == 0
+            if not b.is_null and b.block_hash is not None and b.ref_cnt == 0
         ]
         if not candidates:
             return
@@ -1482,9 +1484,7 @@ class HybridStateRetention:
         retainable = [
             b
             for b in candidates
-            if not getattr(b, "is_null", False)
-            and getattr(b, "block_hash", None) is not None
-            and getattr(b, "ref_cnt", 0) == 0
+            if not b.is_null and b.block_hash is not None and b.ref_cnt == 0
         ]
         if not retainable:
             return
@@ -1493,8 +1493,8 @@ class HybridStateRetention:
         retained_full = tuple(b for b in full_blocks if id(b) in retainable_ids)
 
         self.block_pool.touch(retainable)
-        rid = str(getattr(request, "request_id", "") or "")
-        block_hashes = list(getattr(request, "block_hashes", None) or ())
+        rid = request.request_id
+        block_hashes = request.block_hashes
         first_hash = block_hashes[0] if block_hashes else None
         hb = self._alignment_tokens()
         boundary_idx = hit // hb - 1
@@ -1565,7 +1565,7 @@ class HybridStateRetention:
             format_counts(self.alloc_none_evicted),
         )
 
-    def pin_running(self, running: Any) -> None:
+    def pin_running(self, running: Iterable[Request]) -> None:
         """Pin released boundary, partial-tail, and fork-junction snapshots of
         decoding requests. Call once per schedule() before allocation. The
         pins count against ``max_pinned_blocks``: retained entries are evicted
@@ -1594,8 +1594,8 @@ class HybridStateRetention:
             cur_pinned = list(cur_pinned)
             cur_ids = {id(b) for b in cur_pinned}
             n_prev = len(cur_pinned)
-            to_touch: list[Any] = []
-            still_unreleased: list[Any] = []
+            to_touch: list[KVCacheBlock] = []
+            still_unreleased: list[KVCacheBlock] = []
 
             for b in states:
                 if id(b) in cur_ids:
@@ -1686,7 +1686,9 @@ class HybridStateRetention:
                 self._gave_up.add(rid)
 
     # ------------------------------------------------------------------- free
-    def snapshot_attention_blocks(self, request: Any) -> list[tuple[int, list[Any]]]:
+    def snapshot_attention_blocks(
+        self, request: Request
+    ) -> list[tuple[int, list[KVCacheBlock]]]:
         """Copy the request's full-attention block lists before they are freed."""
         if not self.enabled:
             return []
@@ -1700,7 +1702,7 @@ class HybridStateRetention:
         return out
 
     def on_request_freed(
-        self, request: Any, attn_blocks: list[tuple[int, list[Any]]]
+        self, request: Request, attn_blocks: list[tuple[int, list[KVCacheBlock]]]
     ) -> None:
         """Call right after the scheduler freed a request's blocks (finish,
         abort or preemption; all go through ``_free_request_blocks``)."""
@@ -1710,8 +1712,7 @@ class HybridStateRetention:
         self._missed.pop(rid, None)
         self._gave_up.discard(rid)
         self._pending_partial.discard(rid)
-        is_finished = getattr(request, "is_finished", None)
-        if not callable(is_finished) or is_finished():
+        if request.is_finished():
             # Preempted requests keep their first-chunk fork decision.
             self._fork_decision.pop(rid, None)
         queue = self.block_pool.free_block_queue

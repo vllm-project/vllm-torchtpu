@@ -22,6 +22,11 @@ import pytest
 import torch
 from vllm import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_coordinator import (
+    HybridKVCacheCoordinator,
+    KVCacheCoordinatorNoPrefixCache,
+    UnitaryKVCacheCoordinator,
+)
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -76,6 +81,31 @@ class SpecGroup(NamedTuple):
     group_ids: list
     manager_cls: type
     use_eagle: bool
+
+
+class _Req(SimpleNamespace):
+    """A Request stand-in with the attributes the retention reads: no
+    shared-prefix junction unless a test sets one, and finished when freed."""
+
+    def __init__(self, **attrs):
+        attrs.setdefault("shared_prefix_boundary", 0)
+        super().__init__(**attrs)
+
+    def is_finished(self) -> bool:
+        return True
+
+
+class _FakeHybridCoordinator(HybridKVCacheCoordinator):
+    """A HybridKVCacheCoordinator with only the attributes the retention
+    reads (vLLM's constructor is not run), for tests whose managers and pool
+    are stand-ins."""
+
+    # vLLM derives it from the block sizes; 0 makes the retention use the
+    # Mamba block size. The stand-ins set their own.
+    _cache_hit_alignment_tokens = 0
+
+    def __init__(self, **attrs):
+        self.__dict__.update(attrs)
 
 
 class Block:
@@ -156,6 +186,9 @@ class _FakeRetentionMambaManager(HybridRetentionMambaManager):
     def __init__(self, **attrs):
         self.retention = None
         self.drop_eagle_checkpoint_block = False
+        self.dcp_world_size = 1
+        self.pcp_world_size = 1
+        self.cached_blocks_this_step = set()
         self.__dict__.update(attrs)
 
 
@@ -218,7 +251,7 @@ def _setup(
     if mamba:
         groups.append(SpecGroup(_mamba_spec(), [1], FakeMambaManager, False))
         managers.append(mamba_mgr)
-    coord = SimpleNamespace(
+    coord = _FakeHybridCoordinator(
         attention_groups=groups,
         single_type_managers=managers,
         block_pool=pool,
@@ -227,10 +260,13 @@ def _setup(
         get_num_blocks_to_allocate=_no_blocks_needed,
     )
     kvm = SimpleNamespace(
-        coordinator=coord, enable_caching=True, allocate_slots=_never_allocates
+        coordinator=coord,
+        enable_caching=True,
+        watermark_blocks=0,
+        allocate_slots=_never_allocates,
     )
     total = prompt + osl
-    req = SimpleNamespace(
+    req = _Req(
         request_id="r",
         num_prompt_tokens=prompt,
         num_tokens=total,
@@ -409,7 +445,7 @@ def test_cross_turn_lru_replaces_old_turn_and_auto_evicts_on_get_new_blocks():
     # Turn 2 of convA finishes at a deeper boundary: state1 is unpinned, state2 is
     # retained.
     prompt2, total2 = 2000, 2400
-    req2 = SimpleNamespace(
+    req2 = _Req(
         request_id="convA_turn2",
         num_prompt_tokens=prompt2,
         num_tokens=total2,
@@ -491,7 +527,7 @@ def test_smart_fork_checkpoints_pre_final_block_and_promotes_root_anchor():
     # is promoted into _fork_lru rather than unpinned.
     for t_idx, prm in [(1, 21200), (2, 22500)]:
         tot = prm + 200
-        req_t = SimpleNamespace(
+        req_t = _Req(
             request_id=f"req-{t_idx}",
             num_prompt_tokens=prm,
             num_tokens=tot,
@@ -529,7 +565,7 @@ def test_compact_prior_turn_retains_full_block_and_frees_partial_tail():
     # Turn 1 is compacted in-place -> partial1 is freed (ref_cnt=0), full1 stays
     # pinned (ref_cnt=1).
     prm2, tot2 = 1440, 1640
-    req2 = SimpleNamespace(
+    req2 = _Req(
         request_id="convB_turn2",
         num_prompt_tokens=prm2,
         num_tokens=tot2,
@@ -570,7 +606,7 @@ def _fork_setup(prompt=6500, bs=640):
 
 def _req(rid, prompt, osl=200, hashes=None):
     tot = prompt + osl
-    return SimpleNamespace(
+    return _Req(
         request_id=rid,
         num_prompt_tokens=prompt,
         num_tokens=tot,
@@ -711,7 +747,7 @@ class _GuardKVM:
             SimpleNamespace(spec=_attn_spec(640), group_ids=[0]),
             SimpleNamespace(spec=_mamba_spec(640), group_ids=[1]),
         ]
-        self.coordinator = SimpleNamespace(
+        self.coordinator = _FakeHybridCoordinator(
             attention_groups=groups,
             single_type_managers=[SimpleNamespace(block_size=640), self.mamba_mgr],
             block_pool=self.pool,
@@ -835,6 +871,14 @@ def test_retention_guard_counts_async_admission_and_running_refusals():
     assert ret.step_waiting_none == []
 
 
+def _no_caching_kvm() -> SimpleNamespace:
+    """A KVCacheManager stand-in without prefix caching, whose coordinator
+    vLLM does not group by spec type."""
+    return SimpleNamespace(
+        enable_caching=False, coordinator=SimpleNamespace(block_pool=None)
+    )
+
+
 def test_retention_is_for_a_kv_producer():
     def cfg(role):
         kv = None if role is None else SimpleNamespace(kv_role=role)
@@ -846,6 +890,58 @@ def test_retention_is_for_a_kv_producer():
     assert not retention_wanted(cfg(None))
 
 
+def test_a_kv_transfer_config_without_kv_role_raises():
+    """The role is read from vLLM's KVTransferConfig directly: a renamed
+    field fails instead of reading as "not a producer"."""
+    with pytest.raises(AttributeError, match="kv_role"):
+        retention_wanted(SimpleNamespace(kv_transfer_config=SimpleNamespace()))
+
+
+@pytest.mark.parametrize(
+    ("owner", "field"),
+    [
+        ("kvm", "coordinator"),
+        ("kvm", "enable_caching"),
+        ("coordinator", "attention_groups"),
+        ("coordinator", "block_pool"),
+    ],
+)
+def test_a_missing_vllm_field_fails_at_construction(owner, field):
+    """The constructor reads vLLM's KVCacheManager and hybrid coordinator
+    fields directly, so a renamed one fails here instead of leaving retention
+    off with nothing logged."""
+    kvm = _GuardKVM(free=100, need=1)
+    delattr(kvm if owner == "kvm" else kvm.coordinator, field)
+    with pytest.raises(AttributeError, match=field):
+        _retention(kvm, max_conversations=256)
+
+
+@pytest.mark.parametrize("groups", ["attention_only", "no_prefix_caching"])
+def test_retention_stays_off_where_vllm_has_no_hybrid_coordinator(groups):
+    """vLLM's unitary coordinator (one spec type) and its coordinator without
+    prefix caching have no attention_groups; retention is off with them and
+    reads nothing more."""
+    specs = [KVCacheGroupSpec(["full"], _attn_spec(_REAL_BS))]
+    if groups == "no_prefix_caching":
+        specs.append(KVCacheGroupSpec(["mamba"], _mamba_spec(_REAL_BS)))
+    cfg = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=specs)
+    kvm = KVCacheManager(
+        retention_kv_cache_config(cfg),
+        max_model_len=4096,
+        scheduler_block_size=_REAL_BS,
+        hash_block_size=_REAL_BS,
+        enable_caching=groups == "attention_only",
+    )
+    expected = {
+        "attention_only": UnitaryKVCacheCoordinator,
+        "no_prefix_caching": KVCacheCoordinatorNoPrefixCache,
+    }[groups]
+    assert type(kvm.coordinator) is expected
+    ret = _retention(kvm)
+    assert not ret.enabled
+    assert ret.block_pool is kvm.block_pool
+
+
 def test_logs_through_vllm_torchtpus_logger():
     """As the other core/ modules do; the logger keeps the "vllm." name
     vLLM's logging configuration covers."""
@@ -854,7 +950,7 @@ def test_logs_through_vllm_torchtpus_logger():
 
 
 def test_default_bounds():
-    ret = _retention(SimpleNamespace(enable_caching=False, coordinator=None))
+    ret = _retention(_no_caching_kvm())
     assert (ret.max_conversations, ret.max_pinned_blocks) == (96, 360)
     assert (ret.smart_fork, ret.safe_tail_offset) == (True, 4)
     assert ret._get_keep_prior_turns() == 1
@@ -960,7 +1056,7 @@ def test_retention_kv_cache_config_swaps_only_align_mamba_specs():
 
 def test_safe_tail_offset_is_required():
     """The offset is the model's chat template's, so a caller must name it."""
-    kvm = SimpleNamespace(enable_caching=False, coordinator=None)
+    kvm = _no_caching_kvm()
     with pytest.raises(TypeError, match="safe_tail_offset"):
         HybridStateRetention(kvm)
     assert HybridStateRetention(kvm, safe_tail_offset=0).safe_tail_offset == 0
@@ -1273,7 +1369,7 @@ def test_running_pin_waits_for_room_under_the_cap():
     # Two running requests, each with a released boundary state, and a
     # 1-block cap: the second is not pinned, and gives up after three tries.
     r, pool, req, attn, state, _ = _setup(max_pinned_blocks=1)
-    req2 = SimpleNamespace(**{**vars(req), "request_id": "r2"})
+    req2 = _Req(**{**vars(req), "request_id": "r2"})
     req2.block_hashes = [("r2", i) for i in range(len(req.block_hashes))]
     state2 = Block(101, block_hash=("s2", 0))
     pool.cached[(req2.block_hashes[1000 // HB - 1], 1)] = state2
