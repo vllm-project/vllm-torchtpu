@@ -406,14 +406,9 @@ class Eagle3Proposer:
         )
 
     def _loop_rows_sliced(self) -> bool:
-        """The row form of the loop programs (`_mtp_fused_loop`,
-        `_mtp_loop_model`) at every loop bucket.
-
-        Their one trace runs outside the warm-up's per-side traces
-        (`shape_variants.outside_warmup`), so it serves every loop bucket with
-        one form: sliced when even the smallest loop bucket reaches
-        `min_rows`, else replicated, which is correct at any row count.
-        """
+        """The one row form of the loop programs at every loop bucket: sliced
+        when even the smallest loop bucket reaches `min_rows`, else replicated,
+        which is correct at any row count."""
         return self._draft_sequence_parallel and self._draft_rows_sliced(
             self._padded_loop_bucket(1)
         )
@@ -421,10 +416,8 @@ class Eagle3Proposer:
     def _trace_loop_program(
         self, program: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> None:
-        """Trace and compile a loop program on its first call: once, outside the
-        warm-up's per-side traces, so no loop bucket is left to a retrace that
-        never comes. Warns once when that one form keeps rows replicated at
-        loop buckets that reach `min_rows`."""
+        """Trace a loop program once, outside the warm-up's per-side traces,
+        so no loop bucket waits for a retrace that never comes."""
         if (
             self._draft_sequence_parallel
             and not self._loop_rows_sliced()

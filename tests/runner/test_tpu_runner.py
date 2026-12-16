@@ -1251,8 +1251,7 @@ def test_spec_warmup_traces_the_draft_for_its_decode_bucket_before_smaller_promp
 def test_spec_warmup_builds_draft_buckets_only_batched_steps_reach(monkeypatch):
     """A bucket above max_model_len is reached only by a step of several
     requests. When no trace built it, the warm-up retraces the draft and runs
-    one first pass of that many tokens; before, the bucket stayed a raising
-    closure for the first such live step."""
+    one first pass of that many tokens."""
     runner, draft = _sided_draft_runner(
         monkeypatch,
         [8, 16, 32, 64],
@@ -1516,8 +1515,7 @@ def test_mtp_prefill_warmup_starts_when_no_step_reaches_the_other_side(monkeypat
     """A context-parallel producer whose steps never reach min_rows per rank:
     a step of 512 tokens puts 256 on each of 2 ranks, so the draft's trace at
     the replicated side refuses the 512-row bucket, which no step reaches.
-    The start goes on; before, it was refused with advice (raise
-    max_model_len) that could not help."""
+    The start goes on."""
     paddings = [128, 256, 512]
     runner, draft = _sided_draft_runner(
         monkeypatch,
@@ -1710,9 +1708,8 @@ def test_mtp_prefill_warmup_retraces_at_the_bucket_the_planner_pads_to(
 def test_mtp_prefill_warmup_builds_a_side_only_short_prompts_reach(monkeypatch):
     """2 ranks dealt 512-token chunks, buckets [256, 512, 1024, 2048], a draft
     sliced from 512 rows. A prompt of bucket x 2 = 512 tokens is all on rank 0,
-    so the sweep's first prompt ran bucket 512 and no prompt ran 256: the
-    start was refused with advice (raise max_model_len) that could not help.
-    A 256-token prompt now runs it, and the draft gets a trace per side."""
+    so a 256-token prompt runs bucket 256, and the draft gets a trace per
+    side."""
     paddings = [256, 512, 1024, 2048]
     runner, draft, ran = _planner_draft_runner(
         monkeypatch,
@@ -1904,7 +1901,7 @@ def test_mtp_prefill_warmup_traces_a_sided_draft_per_side(monkeypatch, varies):
     min_rows sweeps its prompts in shape_variants.warmup() and retraces the
     draft at the first per-rank bucket on the other side. One whose draft
     keeps one form (the measured prefill legs, without sequence-parallel
-    MoE) sweeps as before, outside any window, with one trace."""
+    MoE) sweeps outside any window, with one trace."""
     paddings = [512, 1024, 2048]
     runner, draft = _sided_draft_runner(
         monkeypatch,

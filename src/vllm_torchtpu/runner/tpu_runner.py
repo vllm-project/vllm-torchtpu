@@ -10788,9 +10788,7 @@ class TPUModelRunner(GPUModelRunner):
 
         The prompt lengths fill every per-rank token bucket
         (``num_tokens_paddings`` are per rank; a context-parallel step
-        spreads the prompt over the ranks, and each bucket's prompt is the
-        longest that puts at most that many tokens on any rank,
-        _longest_prompt_for_rank_bucket), so no live prompt is the first to
+        spreads the prompt over the ranks), so no live prompt is the first to
         run its bucket. The KV profile never runs the draft, so the largest
         bucket is where the draft's own program temporaries, such as an MoE
         token gather, first have to fit.
@@ -10798,12 +10796,7 @@ class TPUModelRunner(GPUModelRunner):
         Under a pipeline every stage runs the synthetic prefills, since the
         last stage's forward takes its input from the hand-off, and there is
         no retry: a stage retrying alone would leave the others waiting.
-
-        A draft whose sequence-parallel MoE slices token buckets at or above
-        min_rows and keeps smaller ones replicated (a context-parallel
-        producer; sequence-parallel MoE excludes pipelines) gets one trace per
-        side, as in _warmup_spec_decode: the sweep runs in
-        shape_variants.warmup() and retraces the draft at a refused bucket.
+        A draft whose form varies with its rows gets one trace per side.
         """
         if not envs.SPEC_WARMUP:
             if not self.enforce_eager:
@@ -11527,17 +11520,9 @@ class TPUModelRunner(GPUModelRunner):
     def _check_draft_buckets_built(
         self, buckets: shape_variants.BucketExecutables
     ) -> None:
-        """Refuse to start when the draft's warm-up left a reachable token
-        bucket to a trace that never came: it would stay a raising closure
-        and fail the first live step that pads to it. A bucket no step
-        reaches (_draft_bucket_reachable) is only reported.
-
-        Without context parallelism (the spec-decode warm-up) such a bucket
-        is one whose synthetic step failed. A context-parallel producer's
-        warm-up runs every per-rank bucket one prompt reaches and refuses the
-        start at a failed step, so such a bucket is one that only a step of
-        several prompts reaches, when max_model_len is below the token
-        budget."""
+        """Refuse to start when the draft's warm-up left a token bucket some
+        live step reaches to a trace that never came (it would fail that
+        step); a bucket no step reaches is only reported."""
         if not buckets.refused:
             return
         budget = int(self.scheduler_config.max_num_batched_tokens)

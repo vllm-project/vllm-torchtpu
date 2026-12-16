@@ -964,29 +964,11 @@ def _materialize(tensor: torch.Tensor) -> None:
 
 
 class _VocabParallelDraftHead(torch.nn.Module):
-    """The draft's BF16 greedy head split over all DP x TP ranks.
-
-    Under EP-DP lockstep every DP engine's TP group holds the same TP shard
-    of the head, so each draft pass streams ``vocab / tp`` rows per rank (at
-    DP4 x TP2: 124,160 x 4,096 BF16, ~1 GB) for that engine's own few rows.
-    Here DP rank ``d`` of TP rank ``t`` keeps only the ``d``-th of ``dp``
-    equal slices of its TP shard, i.e. global vocabulary slice
-    ``t * dp + d``. A pass all-gathers every engine's hidden rows over DP,
-    computes its slice's logits for all of them with the head's own quant
-    method (the same BF16 matmul, mask and local max as the per-TP-group
-    path), all-gathers the ``(value, index)`` pairs over the EP group
-    (= DP x TP), puts them in vocabulary order and keeps this engine's rows.
-    The argmax over slices in vocabulary order takes the first maximum, so
-    ties resolve to the lowest token id, as ``torch.argmax`` does over the
-    full logits. Each rank streams ``1 / dp`` of the bytes.
-
-    Every rank must run each pass, with the same row count: true under
-    EP-DP lockstep for a TP-sharded draft, where busy and idle engines run
-    the same ``_draft_propose_token`` programs at the step's coordinated loop
-    bucket (``Eagle3Proposer._loop_bucket``).
-    Rank-specific values (vocab start, padding, DP rank) are tensor buffers
-    so every rank compiles the same program.
-    """
+    """The draft's BF16 greedy head split into ``dp * tp`` vocabulary slices,
+    one per EP rank (DP rank ``d`` of TP rank ``t`` holds slice
+    ``t * dp + d``). Every rank must run each pass at the same row count, as
+    under EP-DP lockstep; rank-specific values are buffers, so all ranks
+    compile one program."""
 
     def __init__(
         self,
