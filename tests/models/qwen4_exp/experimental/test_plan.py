@@ -243,6 +243,15 @@ def test_graph_neutral_shared_features_stay_out_of_the_compile_key(
         paw_skip_full: bool = False
 
     monkeypatch.setattr(model_features, "SharedFeatures", Features)
+    # The fields' entries come with the PRs that add them (#3992, #4003).
+    monkeypatch.setattr(
+        plan,
+        "SHARED_FEATURES",
+        {
+            "segment_tokenize": "VLLM_TPU_SEGMENT_TOKENIZE",
+            "paw_skip_full": "VLLM_TPU_PAW_SKIP_FULL",
+        },
+    )
     monkeypatch.setattr(plan, "configure_kernels", lambda **kw: None)
     # The factor `compute_tpu_compilation_hash` hashes once the runner
     # registers `compile_key_factors` as this model's env_factors.
@@ -267,13 +276,13 @@ def test_graph_neutral_shared_features_stay_out_of_the_compile_key(
 def test_shared_feature_plan_values_only_feed_shared_features():
     # `compile_key_factors` may leave a graph-neutral field's plan feature out
     # only because no model code reads it: it only turns on the shared field.
-    names = re.compile(
-        r"\b(?:" + "|".join(map(re.escape, plan.SHARED_FEATURES.values())) + r")\b"
-    )
+    shared = plan.SHARED_FEATURES.values()
+    names = re.compile(r"\b(?:" + "|".join(map(re.escape, shared)) + r")\b")
     readers = [
         path.relative_to(E).as_posix()
         for path in sorted(E.rglob("*.py"))
-        if path.name not in ("plan.py", "variants.py", "profiles.py")
+        if shared
+        and path.name not in ("plan.py", "variants.py", "profiles.py")
         and names.search(path.read_text())
     ]
     assert not readers
