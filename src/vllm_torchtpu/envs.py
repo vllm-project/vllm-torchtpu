@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
+    TPU_SPARSE_MLA_UNIFIED_CACHE: bool = True
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_P2P_WAIT_PULL_TIMEOUT: int = 120
     TPU_RAIDEN_STAGE3_STATUS_PROBE_S: float = 1.0
@@ -558,6 +559,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPARSE_MLA_ROPE_LAYOUT": env_with_choices(
         "TPU_SPARSE_MLA_ROPE_LAYOUT", "sparsecore", ["sparsecore", "tensorcore"]
     ),
+    # Pack 512B NoPE + 64B RoPE into a single 576B (144-word) SparseCore KV
+    # cache tensor `uint32[pages, page_size * 9 // 8, 128]` when both NoPE and
+    # RoPE use the SparseCore layout. Keeps 0% HBM overhead while halving KV
+    # scatter latency and enabling single-table indirect gather. Set 0 to keep
+    # the split (nope, rope) caches.
+    "TPU_SPARSE_MLA_UNIFIED_CACHE": env_bool(
+        "TPU_SPARSE_MLA_UNIFIED_CACHE", default=True
+    ),
     # JAX platform selection (e.g., "tpu", "cpu", "proxy")
     "JAX_PLATFORMS": lambda: os.getenv("JAX_PLATFORMS", "").lower(),
     # TPU accelerator type (e.g., "v5litepod-16", "v4-8")
@@ -612,9 +621,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable the blockwise Pallas quantized matmul kernel for dense linears.
     "ENABLE_QUANTIZED_MATMUL_KERNEL": env_bool("ENABLE_QUANTIZED_MATMUL_KERNEL"),
     # Runtime block size for dense linear weight requantization.
-    "REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # Runtime dtype for dense linear weight requantization.
     "REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
@@ -641,9 +652,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MOE_FUSED_EP_ENABLE_W4A8 use the kernel's smallest supported block.
     # Selecting MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically.
     # Other MoE paths retain their default, including explicit requantization.
-    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # Float32 bytes one load-time MoE requantization chunk materializes on
     # the device. The quantized chunk, its scales and the formatting
     # temporaries come on top. A chunk always holds at least one expert.
@@ -876,9 +889,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MLA_MASKED_DENSE_MAX_KV_LEN"
     ),
     # Most model length cap for TPU compile bucketing
-    "VLLM_TPU_MOST_MODEL_LEN": lambda: int(val)
-    if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None
-    else None,
+    "VLLM_TPU_MOST_MODEL_LEN": lambda: (
+        int(val) if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None else None
+    ),
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
@@ -1049,18 +1062,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every verify window on the mixed pass.
     "TPU_SPEC_STATIC_VERIFY": env_bool("TPU_SPEC_STATIC_VERIFY", default=True),
     # Preserve the SGL-JAX kernel flags used by existing launch scripts.
-    "FUSED_MOE_V2_PAD_TOPK_TO_128": lambda: os.getenv(
-        "FUSED_MOE_V2_PAD_TOPK_TO_128", "1"
-    )
-    .strip()
-    .lower()
-    in ("1", "true", "t", "yes", "y", "on"),
-    "FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY": lambda: os.getenv(
-        "FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY", ""
-    )
-    .strip()
-    .lower()
-    in ("1", "true", "t", "yes", "y", "on"),
+    "FUSED_MOE_V2_PAD_TOPK_TO_128": lambda: (
+        os.getenv("FUSED_MOE_V2_PAD_TOPK_TO_128", "1").strip().lower()
+        in ("1", "true", "t", "yes", "y", "on")
+    ),
+    "FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY": lambda: (
+        os.getenv("FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY", "").strip().lower()
+        in ("1", "true", "t", "yes", "y", "on")
+    ),
     "SGLJAX_SKIP_PREQUANT": lambda: bool(os.getenv("SGLJAX_SKIP_PREQUANT")),
     # Use the block selector on the full-width GLM DCP2 verify branch.
     "TPU_GLM_DCP_BLOCK_TOPK": env_bool("TPU_GLM_DCP_BLOCK_TOPK", default=False),
@@ -1152,16 +1161,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 = the arithmetic device-order layout (the one every disaggregated
     # Raiden pair was verified with before #587; also the only option on a
     # torch_tpu older than 2026-08-13, which lacks the API).
-    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1")
-    .strip()
-    .lower()
-    not in ("0", "false", "off", "no"),
+    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: (
+        os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1").strip().lower()
+        not in ("0", "false", "off", "no")
+    ),
     # Pipelined double-buffered DMA staging in ragged_kv_cache_update and fused
     # query DMA layout in RPA v3.
-    "USE_RPA_PIPELINED_DMA_STAGING": lambda: env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_PIPELINED_DMA_STAGING")(),
-    "USE_PIPELINED_DMA_STAGING": lambda: env_bool("USE_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_RPA_PIPELINED_DMA_STAGING")(),
+    "USE_RPA_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_PIPELINED_DMA_STAGING")()
+    ),
+    "USE_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+    ),
     # Enables the block-major KV cache layout for Raiden offloading. Bundles all
     # attention layer fragments into a single contiguous array in HBM, collapsing
     # per-block transfers from F independent DMAs into a single hardware DMA.

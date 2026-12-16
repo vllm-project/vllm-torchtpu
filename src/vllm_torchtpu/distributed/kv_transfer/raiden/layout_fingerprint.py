@@ -34,6 +34,7 @@ from .pool_manifest import (
     TAG_FA,
     TAG_GDN_CONV,
     TAG_GDN_SSM,
+    TAG_MLA_KV,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
     PoolManifest,
@@ -414,6 +415,12 @@ def _measure_packed_row_layouts(
         if page_tokens is not None:
             if tag == TAG_MLA_NOPE:
                 page_rows_tokens = rows
+            elif word_rows and tag == TAG_MLA_KV:
+                page_rows_tokens = (
+                    (rows * width * int(tensor.element_size())) // 576
+                    if (rows * width * int(tensor.element_size())) % 576 == 0
+                    else 0
+                )
             elif word_rows and tag == TAG_MLA_ROPE:
                 page_rows_tokens = rows * (page_tokens // rows) if rows else 0
             else:
