@@ -790,13 +790,80 @@ def test_qwen35_mtp_correctness_greedy_multi_step(
     )
 
 
-def _build_qwen_vl_prompt(question: str) -> str:
+def _build_qwen_vl_prompt(question: str, assistant_prefix: str = "") -> str:
     return (
         "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
         "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
         f"{question}<|im_end|>\n"
-        "<|im_start|>assistant\n"
+        f"<|im_start|>assistant\n{assistant_prefix}"
     )
+
+
+def _run_mm_spec_correctness(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    model_name: str,
+    speculative_config: dict[str, Any],
+    label: str,
+    extra_kwargs: dict[str, Any],
+    assistant_prefix: str = "",
+    num_prompts: int = 5,
+) -> None:
+    """Greedy outputs on image prompts must match the no-spec baseline.
+
+    By default uses 5 identical prompts so ``_assert_no_spec_divergence`` has a
+    strict majority even if a TPU batch row hits a bf16 near-tie argmax flip.
+    Models whose batched rows disagree more than that should pass
+    ``num_prompts=1`` with ``max_num_seqs=1`` for an exact comparison.
+    """
+    image = convert_image_mode(ImageAsset("cherry_blossom").pil_image, "RGB")
+    question = "What is the content of this image?"
+    prompt_texts = [_build_qwen_vl_prompt(question, assistant_prefix)] * num_prompts
+    mm_inputs = [
+        {
+            "prompt": prompt,
+            "multi_modal_data": {"image": image},
+            "multi_modal_uuids": {"image": f"{label}-{i}"},
+        }
+        for i, prompt in enumerate(prompt_texts)
+    ]
+    sampling = _make_sampling_config(temperature=0, max_tokens=64)
+    kwargs = {
+        "max_model_len": 2048,
+        "max_num_batched_tokens": 2048,
+        "max_num_seqs": 8,
+        "enable_prefix_caching": False,
+        "limit_mm_per_prompt": {"image": 1},
+        "mm_processor_kwargs": {
+            "size": {"longest_edge": 262144, "shortest_edge": 3136},
+            "fps": 1,
+        },
+        "compilation_config": {
+            "cudagraph_mm_encoder": True,
+            "cudagraph_capture_sizes": [],
+        },
+        "disable_log_stats": False,
+        **extra_kwargs,
+    }
+
+    with monkeypatch.context():
+        with _engine(model_name, None, kwargs) as ref_engine:
+            ref_texts = ref_engine.generate(mm_inputs, sampling)
+
+        with _engine(model_name, speculative_config, kwargs) as spec_engine:
+            spec_texts = spec_engine.generate(mm_inputs, sampling)
+            num_draft_tokens, num_accepted_tokens, _ = spec_engine.spec_counters()
+
+    print(f"{label}: accepted={num_accepted_tokens} drafted={num_draft_tokens}")
+    assert num_draft_tokens > 0, "no draft tokens proposed"
+    assert num_accepted_tokens > 0, "no draft tokens accepted"
+    for text in spec_texts:
+        assert text.strip(), "spec decode produced empty output"
+    assert any(
+        kw in spec_texts[0].lower()
+        for kw in ("cherry", "blossom", "flower", "tree", "tower", "pink", "sky")
+    ), f"output does not appear to describe the image: {spec_texts[0]!r}"
+    _assert_no_spec_divergence(prompt_texts, ref_texts, spec_texts)
 
 
 @pytest.mark.timeout(1800)
@@ -816,66 +883,67 @@ def test_qwen3_vl_eagle3_multimodal_correctness_greedy(
     Pairs an external Eagle3 draft (aux hidden states, M-RoPE, and
     draft_vocab_size != vocab_size) with a Qwen3-VL target, covering [3, N]
     M-RoPE positions through the draft loop and, with async_scheduling, the
-    on-device rejected-token position correction. Uses 5 identical prompts so
-    ``_assert_no_spec_divergence`` has a strict majority even if a TPU batch row
-    hits a bf16 near-tie argmax flip.
+    on-device rejected-token position correction.
     """
-    model_name = "Qwen/Qwen3-VL-8B-Instruct"
-    speculative_config = {
-        "method": "eagle3",
-        "model": "taobao-mnn/Qwen3-VL-8B-Instruct-Eagle3",
-        "num_speculative_tokens": 3,
-        "draft_tensor_parallel_size": 1,
-    }
-    image = convert_image_mode(ImageAsset("cherry_blossom").pil_image, "RGB")
-    prompt_texts = [_build_qwen_vl_prompt("What is the content of this image?")] * 5
-    mm_inputs = [
-        {
-            "prompt": prompt,
-            "multi_modal_data": {"image": image},
-            "multi_modal_uuids": {"image": f"mm-eagle3-{i}"},
-        }
-        for i, prompt in enumerate(prompt_texts)
-    ]
-    sampling = _make_sampling_config(temperature=0, max_tokens=64)
-    kwargs = {
-        "max_model_len": 2048,
-        "max_num_batched_tokens": 2048,
-        "max_num_seqs": 8,
-        "tensor_parallel_size": _get_tensor_parallel_size(),
-        "gpu_memory_utilization": 0.6,
-        "enable_prefix_caching": False,
-        "async_scheduling": async_scheduling,
-        "limit_mm_per_prompt": {"image": 1},
-        "mm_processor_kwargs": {
-            "size": {"longest_edge": 262144, "shortest_edge": 3136},
-            "fps": 1,
+    _run_mm_spec_correctness(
+        monkeypatch,
+        model_name="Qwen/Qwen3-VL-8B-Instruct",
+        speculative_config={
+            "method": "eagle3",
+            "model": "taobao-mnn/Qwen3-VL-8B-Instruct-Eagle3",
+            "num_speculative_tokens": 3,
+            "draft_tensor_parallel_size": 1,
         },
-        "compilation_config": {
-            "cudagraph_mm_encoder": True,
-            "cudagraph_capture_sizes": [],
+        label="mm-eagle3",
+        extra_kwargs={
+            "tensor_parallel_size": _get_tensor_parallel_size(),
+            "gpu_memory_utilization": 0.6,
+            "async_scheduling": async_scheduling,
         },
-        "disable_log_stats": False,
-    }
+    )
 
-    with monkeypatch.context():
-        with _engine(model_name, None, kwargs) as ref_engine:
-            ref_texts = ref_engine.generate(mm_inputs, sampling)
 
-        with _engine(model_name, speculative_config, kwargs) as spec_engine:
-            spec_texts = spec_engine.generate(mm_inputs, sampling)
-            num_draft_tokens, num_accepted_tokens, _ = spec_engine.spec_counters()
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "async_scheduling",
+    [
+        pytest.param(False, id="sync"),
+        pytest.param(True, id="async"),
+    ],
+)
+def test_qwen35_dflash_multimodal_correctness_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+    async_scheduling: bool,
+):
+    """Multimodal image inputs under DFlash must match no-spec greedy output.
 
-    print(f"mm+eagle3: accepted={num_accepted_tokens} drafted={num_draft_tokens}")
-    assert num_draft_tokens > 0, "no draft tokens proposed"
-    assert num_accepted_tokens > 0, "no draft tokens accepted"
-    for text in spec_texts:
-        assert text.strip(), "spec decode produced empty output"
-    assert any(
-        kw in spec_texts[0].lower()
-        for kw in ("cherry", "blossom", "flower", "tree", "tower", "pink", "sky")
-    ), f"output does not appear to describe the image: {spec_texts[0]!r}"
-    _assert_no_spec_divergence(prompt_texts, ref_texts, spec_texts)
+    Qwen3.5 uses M-RoPE while its DFlash draft uses 1D RoPE, so the draft takes
+    the target's first M-RoPE axis for both the context KV projection and the
+    query block. With async_scheduling, the rejected-token correction runs on
+    the [3, N] positions before that projection.
+    """
+    _require_chips_for_dp(1, DFLASH_DP_TP_SIZE)
+    monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+    _run_mm_spec_correctness(
+        monkeypatch,
+        model_name=QWEN35_MTP_DP_MODEL,
+        speculative_config=_qwen35_dflash_speculative_config(),
+        label="mm-dflash",
+        extra_kwargs={
+            "tensor_parallel_size": DFLASH_DP_TP_SIZE,
+            "enable_expert_parallel": True,
+            "kv_cache_dtype": "fp8",
+            "async_scheduling": async_scheduling,
+            # Batched rows of this FP8 MoE target disagree with each other on
+            # long image descriptions even without speculation, so compare
+            # one request exactly instead of voting across a batch.
+            "max_num_seqs": 1,
+        },
+        # Skip Qwen3.5's thinking preamble so the answer describes the image.
+        assistant_prefix="<think>\n\n</think>\n\n",
+        num_prompts=1,
+    )
 
 
 def _generated_logprobs(output) -> list[tuple[int, float, int]]:
