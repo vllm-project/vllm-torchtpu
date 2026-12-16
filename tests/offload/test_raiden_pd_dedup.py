@@ -526,7 +526,7 @@ def test_store_chunk_index_range_filters_write_through_path():
     assert isinstance(s._raiden_manager, RaidenOffloadingManager)
 
 
-def test_scheduler_get_num_new_matched_tokens_prefetches_gates_and_acquires_step(
+def test_scheduler_get_num_new_matched_tokens_prefetches_and_gates(
     monkeypatch,
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
@@ -548,13 +548,12 @@ def test_scheduler_get_num_new_matched_tokens_prefetches_gates_and_acquires_step
         request_id="p1",
         skip_reading_prefix_cache=False,
         block_hashes=[b"b0", b"b1", b"b2"],
+        kv_transfer_params=None,
     )
     saw_cache_active = []
-    saw_step_acquired = []
 
     def fake_base(self, request, num_computed_tokens, *args, **kwargs):
         saw_cache_active.append(mgr._lookup_cache is not None)
-        saw_step_acquired.append(self._step_region is not None)
         return (0, False)
 
     # 1. Request with in-flight transfer_jobs must NOT prefetch.
@@ -566,7 +565,8 @@ def test_scheduler_get_num_new_matched_tokens_prefetches_gates_and_acquires_step
     assert saw_cache_active == [False]
     assert mgr._l3_stats is None
 
-    # 2. max_num_new_tokens=0 must NOT prefetch.
+    # 2. max_num_new_tokens=0 (or kv_transfer_params max_load_tokens=0) must
+    # NOT prefetch.
     s._req_status["p1"] = SimpleNamespace(transfer_jobs=set())
     with patch.object(
         OffloadingConnectorScheduler, "get_num_new_matched_tokens", fake_base
@@ -575,21 +575,39 @@ def test_scheduler_get_num_new_matched_tokens_prefetches_gates_and_acquires_step
     assert saw_cache_active == [False, False]
     assert mgr._l3_stats is None
 
-    # 3. Normal eligible request acquires step region, prefetches (capped by
-    # max_num_new_tokens), and clears cache in finally.
+    req_zero_cap = SimpleNamespace(
+        request_id="p1",
+        skip_reading_prefix_cache=False,
+        block_hashes=[b"b0", b"b1", b"b2"],
+        kv_transfer_params={"max_load_tokens": 0},
+    )
+    with patch.object(
+        OffloadingConnectorScheduler, "get_num_new_matched_tokens", fake_base
+    ):
+        assert s.get_num_new_matched_tokens(req_zero_cap, 0) == (0, False)
+    assert saw_cache_active == [False, False, False]
+    assert mgr._l3_stats is None
+
+    # 3. Normal eligible request prefetches (capped by max_num_new_tokens /
+    # kv_transfer_params.max_load_tokens) without requiring `_acquire_step`,
+    # and clears cache in finally.
     store.calls.clear()
+    req_capped = SimpleNamespace(
+        request_id="p1",
+        skip_reading_prefix_cache=False,
+        block_hashes=[b"b0", b"b1", b"b2"],
+        kv_transfer_params={"max_load_tokens": 256},
+    )
     with patch.object(
         OffloadingConnectorScheduler, "get_num_new_matched_tokens", fake_base
     ):
         # _scheduler uses tokens_per_chunk=128: cap=256 -> 2 chunks * 4 = 8 sub-hashes.
-        assert s.get_num_new_matched_tokens(req, 0, 256) == (0, False)
+        assert s.get_num_new_matched_tokens(req_capped, 0) == (0, False)
 
     assert saw_cache_active[-1] is True
-    assert saw_step_acquired[-1] is True
     assert mgr._lookup_cache is None
     assert mgr._l3_stats["prefetch_calls"] == 1
     assert len(store.calls_named("lookup")[0].args[0]) == 8
-    s._release_step()
 
 
 def test_unstaged_build_connector_meta_submits_loads_before_urgent_stores(monkeypatch):

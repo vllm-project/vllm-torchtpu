@@ -81,7 +81,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
-    RequestOffloadState,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
@@ -1406,9 +1405,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         ):
             arg_max = args[0] if args else kwargs.get("max_num_new_tokens")
             req_status = self._req_status.get(request.request_id)
+            params = request.kv_transfer_params
+            raw_req_max = (
+                params.get("max_load_tokens") if isinstance(params, Mapping) else None
+            )
             req_max = (
-                req_status.max_load_tokens
-                if isinstance(req_status, RequestOffloadState)
+                raw_req_max
+                if type(raw_req_max) is int and raw_req_max >= 0
                 else None
             )
             max_caps = [c for c in (arg_max, req_max) if c is not None]
@@ -1422,7 +1425,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     if cap is not None:
                         keys = keys[: cap // tokens_per_chunk]
                     if keys:
-                        self._acquire_step()
                         self._raiden_manager.prefetch_lookup_prefix(keys)
                         prefetched = True
         try:
