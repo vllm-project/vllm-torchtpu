@@ -4388,6 +4388,10 @@ class TPUModelRunner(GPUModelRunner):
             List of multimodal embedding tensors for inputs processed by the
             encoder.
         """
+        if scheduler_output.scheduled_encoder_inputs:
+            # The encoder's TP all-reduces are over patches, not this step's
+            # tokens; the decoder forward writes the counts again.
+            token_padding.clear_token_counts()
         with chunked_video_encoding(self.model, self.model_config):
             return super()._execute_mm_encoder(scheduler_output)
 
@@ -4968,6 +4972,8 @@ class TPUModelRunner(GPUModelRunner):
                 chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
 
             self._record_input_staging_fence()
+            # Before the embedding, whose TP all-reduce reads the counts too.
+            self._token_padding_update(input_ids.shape[0])
             if self._pp_is_first:
                 input_ids, inputs_embeds = self._get_model_inputs(
                     input_ids, chunk_mm_inputs
@@ -4984,7 +4990,6 @@ class TPUModelRunner(GPUModelRunner):
             sizing_input = input_ids if input_ids is not None else inputs_embeds
             assert sizing_input is not None
             num_tokens_padded = sizing_input.shape[0]
-            self._token_padding_update(num_tokens_padded)
             intermediate_tensors = None
             if self._pp_handoff is not None:
                 intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
@@ -6931,6 +6936,8 @@ class TPUModelRunner(GPUModelRunner):
                 max_padded_tokens,
                 self.device,
                 track_valid_tokens=self._bf16_moe_skip_policy.enabled,
+                # Read by the low-latency TP all-reduce, armed after this.
+                track_token_counts=bool(envs.TPU_LOW_LATENCY_ALL_REDUCE),
                 **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
