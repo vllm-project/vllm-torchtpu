@@ -624,6 +624,64 @@ def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads(head_v):
         )
 
 
+def test_pooled_kda_rejects_unaligned_wide_state_sizes():
+    """A wide-head state whose conv region is not whole 512-byte granules
+    (here 3 x 288 fp32 words) is rejected before the in-place path."""
+    geo = dataclasses.replace(OLMO, head_k=16, head_v=256)
+    inputs = _inputs(np.random.default_rng(0), [1], [4], geo)
+    pool = jnp.zeros(
+        (geo.num_blocks, geo.block_size, *geo.pool_row()), dtype=jnp.bfloat16
+    )
+    with pytest.raises(ValueError, match="granule-aligned state sizes"):
+        _run_pooled(
+            inputs,
+            pool,
+            [1],
+            jnp.asarray([1, 1, 1], dtype=jnp.int32),
+            pool_block_tokens=geo.pool_block_tokens(),
+            geo=geo,
+        )
+
+
+@pytest.mark.parametrize(
+    ("pool_shape", "split", "match"),
+    [
+        ((OLMO.num_blocks, OLMO.block_size, 1, 1, 256), 1, "expects packing axis"),
+        ((OLMO.num_blocks, OLMO.block_size, 1, 2, 256), 2, "not divisible by split"),
+    ],
+    ids=["packing", "split"],
+)
+def test_in_place_pooled_kda_rejects_bad_pool_shapes(pool_shape, split, match):
+    """The in-place path checks the pool's packing axis against its dtype and
+    that the kernel block count divides into manager blocks."""
+    inputs = _inputs(np.random.default_rng(0), [1], [4], OLMO)
+    with pytest.raises(ValueError, match=match):
+        kda_attention_op._run_in_place_pooled_kda(
+            inputs["mixed_qkv"],
+            inputs["raw_gate"],
+            inputs["beta"],
+            inputs["output_gate"],
+            jnp.zeros(pool_shape, dtype=jnp.bfloat16),
+            inputs["conv_weight"],
+            inputs["a_log"],
+            inputs["dt_bias"],
+            inputs["norm_weight"],
+            inputs["query_start_loc"],
+            jnp.asarray([1], dtype=jnp.int32),
+            inputs["seq_lens"],
+            jnp.asarray([1, 1, 1], dtype=jnp.int32),
+            manager_rows=OLMO.block_size * split,
+            split=split,
+            num_heads=OLMO.num_heads,
+            head_k=OLMO.head_k,
+            head_v=OLMO.head_v,
+            conv_dtype=jnp.float32,
+            lower_bound=LOWER_BOUND,
+            eps=EPS,
+            beta_scale=OLMO.beta_scale,
+        )
+
+
 class _GatherCalled(Exception):
     pass
 
