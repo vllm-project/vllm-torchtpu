@@ -284,7 +284,12 @@ _SMALL_BLOCKS = dict(block_q=16, block_kv_prefill=128, block_kv_decode=256)
 @pytest.mark.parametrize("window", [64, None], ids=["sliding", "global"])
 @pytest.mark.parametrize(
     "kv_heads,heads,kv_dtype",
-    [(1, 3, jnp.float8_e4m3fn), (2, 6, jnp.float8_e4m3fn), (2, 6, jnp.bfloat16)],
+    [
+        (1, 3, jnp.float8_e4m3fn),
+        (1, 3, jnp.bfloat16),
+        (2, 6, jnp.float8_e4m3fn),
+        (2, 6, jnp.bfloat16),
+    ],
 )
 @pytest.mark.parametrize("blocks", [{}, _SMALL_BLOCKS], ids=["default", "small"])
 def test_pallas_attention(
