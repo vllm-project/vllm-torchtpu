@@ -47,8 +47,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _NEG = float(jnp.finfo(jnp.float32).min)
-# Lanes of the per-token auxiliary rows (rel_states_split, then the sink), which
-# travel beside the query rows: the head dim.
+# Lanes of the per-token auxiliary rows (bias lanes, then the sink). They travel
+# beside the query rows, so the kernels need head_dim == _AUX_LANES.
 _AUX_LANES = 128
 
 
@@ -107,8 +107,11 @@ def default_block_sizes(
         bkv = min(pages * page_size, max_kv)
         bkv_c = min(2 * page_size, bkv)
     else:
-        bkv = min(32 * page_size, 4096, max_kv)
-        bkv_c = min(8 * page_size, 1024, bkv)
+        # Capped in tokens (not below a page) for large pages and many KV heads.
+        bkv = min(32 * page_size, max(4096, page_size), max_kv)
+        bkv_c = min(8 * page_size, max(1024, page_size), bkv)
+    # The largest whole-page tile dividing the block: uneven widths (e.g. 640
+    # keys) when max_model_len is short.
     while bkv % bkv_c:
         bkv_c -= page_size
     return BlockSizes(bq=bq, bkv=bkv, bkv_c=bkv_c)
@@ -563,7 +566,7 @@ def _decode_kernel(
     q_ref,  # [2, n, Hkv, 2, 8, 128] f32: rows are heads, padded to a sublane tile
     o_ref,  # [n, Hkv, G, D] f32
     s_ref,  # [n, Hkv, 8, bkv] f32 scores
-    sems,  # DMA [5, 2]: kv, q, -, o, kv write
+    sems,  # DMA [4, 2]: kv, q, o, kv write
     *,
     sm_scale: float,
     sliding_window: int | None,
@@ -649,13 +652,13 @@ def _decode_kernel(
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(qi, 1)],
                 out_cache_hbm_ref.at[page, pl.ds(pos % page_size, 1)],
-                sems.at[4, 0],
+                sems.at[3, 0],
             ).start()
 
     def o_copy(seq, slot):
         _, _, qi, _, _ = info(seq)
         return pltpu.make_async_copy(
-            o_ref.at[slot], o_hbm_ref.at[:, :, qi], sems.at[3, 0]
+            o_ref.at[slot], o_hbm_ref.at[:, :, qi], sems.at[2, 0]
         )
 
     def out_dma(seq, slot, *, wait):
@@ -803,7 +806,7 @@ def _decode_kernel(
         @pl.loop(start_seq, end_seq)
         def _(seq):
             row = out_cache_hbm_ref.at[0, pl.ds(0, 1)]
-            pltpu.make_async_copy(row, row, sems.at[4, 0]).wait()
+            pltpu.make_async_copy(row, row, sems.at[3, 0]).wait()
 
 
 def _call(
@@ -837,7 +840,7 @@ def _call(
             pltpu.VMEM((2, bs.seqs, num_kv_heads, 2, heads, 128), qa.dtype),
             pltpu.VMEM((bs.seqs, num_kv_heads, group, head_dim), jnp.float32),
             pltpu.VMEM((bs.seqs, num_kv_heads, heads, bs.bkv), jnp.float32),
-            pltpu.SemaphoreType.DMA((5, 2)),
+            pltpu.SemaphoreType.DMA((4, 2)),
         ]
     else:
         kernel_fn = _kernel
