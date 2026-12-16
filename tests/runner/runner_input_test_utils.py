@@ -406,6 +406,7 @@ def _make_sample_runner(
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,
         _thinking_budget=tracker,
+        _trace_replay=None,
         _repetition_penalty=repetition_penalty.RepetitionPenaltyTracker(
             vocab_size,
             max_num_reqs,
@@ -472,6 +473,7 @@ def _make_sample_runner(
         TPUModelRunner._park_async_spec_source,
         TPUModelRunner._sample_chunk_logits,
         TPUModelRunner._sample_plain_chunk,
+        TPUModelRunner._plain_chunk_processors,
         TPUModelRunner._sample_spec_verify_chunk,
         TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
@@ -505,6 +507,8 @@ def attention_layer_mock(backend=PallasAttentionBackend, **attrs):
     """
     layer = MagicMock(spec=Attention)
     layer.get_attn_backend.return_value = backend
+    # A real layer always has an impl; a plain one keeps its KV DCP-sharded.
+    layer.impl = None
     if attrs:
         defaults = {
             "attn_type": AttentionType.DECODER,

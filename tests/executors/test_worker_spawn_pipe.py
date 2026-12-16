@@ -194,7 +194,7 @@ def patched_spawn(monkeypatch):
             raising=False,
         )
 
-        def binding(pc, rank, local_rank, env):
+        def binding(pc, rank, local_rank, env, layout=None):
             return SimpleNamespace(
                 as_env=lambda: {"RANK": str(rank)},
                 rank=rank,
@@ -228,7 +228,9 @@ def test_the_spawn_wrapper_keeps_the_real_os_for_one_worker(patched_spawn):
         return "handle"
 
     spawn = install(make_worker_process)
-    config = SimpleNamespace(parallel_config=SimpleNamespace(local_world_size=1))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(local_world_size=1), additional_config={}
+    )
     assert spawn(config, 0, 0) == "handle"
 
     assert seen == [os]
@@ -245,7 +247,9 @@ def test_the_spawn_patch_swaps_os_only_during_the_spawn(patched_spawn, raises):
         return "handle"
 
     spawn = install(make_worker_process)
-    config = SimpleNamespace(parallel_config=SimpleNamespace(local_world_size=8))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(local_world_size=8), additional_config={}
+    )
     if raises:
         with pytest.raises(RuntimeError):
             spawn(config, 0, 0)
@@ -277,7 +281,9 @@ def test_spawns_from_several_threads_take_turns(patched_spawn):
         return rank
 
     spawn = install(make_worker_process)
-    config = SimpleNamespace(parallel_config=SimpleNamespace(local_world_size=8))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(local_world_size=8), additional_config={}
+    )
     results = [None] * 8
     threads = [
         threading.Thread(target=lambda i=i: results.__setitem__(i, spawn(config, i, i)))
@@ -316,7 +322,9 @@ def test_the_spawn_env_is_restored_after_the_spawn(
         return "handle"
 
     spawn = install(make_worker_process)
-    config = SimpleNamespace(parallel_config=SimpleNamespace(local_world_size=8))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(local_world_size=8), additional_config={}
+    )
     if raises:
         with pytest.raises(RuntimeError):
             spawn(config, 3, 3)
@@ -325,3 +333,52 @@ def test_the_spawn_env_is_restored_after_the_spawn(
 
     assert seen == ["3"]
     assert os.environ.get("RANK") == before
+
+
+def test_the_spawn_binds_a_worker_of_a_sliced_pipeline_into_its_slices_world(
+    monkeypatch,
+):
+    """PP16 of one device a stage over two slices of one host each: engine
+    rank 12, local rank 4 of host 1, starts as rank 4 of its slice's world of
+    eight ranks, through the real binding."""
+    from vllm.config import ParallelConfig
+
+    seen = {}
+
+    def make_worker_process(vllm_config, local_rank, rank, *args, **kwargs):
+        names = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE")
+        seen.update({name: os.environ.get(name) for name in names})
+        return "handle"
+
+    monkeypatch.setattr(
+        multiproc_executor.WorkerProc,
+        "make_worker_process",
+        staticmethod(make_worker_process),
+    )
+    monkeypatch.setattr(
+        multiproc_executor.WorkerProc,
+        "_tpu_global_rank_env_patch",
+        False,
+        raising=False,
+    )
+    for name in ("TORCH_TPU_DP_SIZE", "TPU_LOCAL_RANK_OFFSET", "VLLM_TPU_DEVICE_ORDER"):
+        monkeypatch.delenv(name, raising=False)
+    vllm_torchtpu._patch_multiproc_worker_global_rank_env()
+    parallel_config = ParallelConfig(
+        pipeline_parallel_size=16,
+        nnodes=2,
+        node_rank=1,
+        master_addr="10.0.0.1",
+        distributed_executor_backend="mp",
+    )
+    config = SimpleNamespace(
+        parallel_config=parallel_config, additional_config={"pp_slices": 2}
+    )
+    spawn = multiproc_executor.WorkerProc.make_worker_process
+    assert spawn(config, 4, 12) == "handle"
+    assert seen == {
+        "RANK": "4",
+        "LOCAL_RANK": "4",
+        "WORLD_SIZE": "8",
+        "LOCAL_WORLD_SIZE": "8",
+    }

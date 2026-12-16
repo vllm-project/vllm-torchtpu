@@ -16,7 +16,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
-import functools
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -31,6 +30,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -54,51 +54,13 @@ from vllm_torchtpu.spec_decode.utils import (
 )
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
+if TYPE_CHECKING:
+    from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutDescriptor
+
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
 # the async runner's INVALID_TOKEN_ID.
 INVALID_TOKEN_ID = -1
-
-
-def _static_shape_args(fn):
-    """Strip dynamo dynamic-dim marks from a compiled region's tensor args.
-
-    vLLM's `@support_torch_compile` marks the model's `input_ids`/`positions`
-    dynamic on every forward (`vllm/compilation/decorators.py:585`), and
-    `torch._dynamo.mark_dynamic` records that by stamping a
-    `_dynamo_dynamic_indices` attribute onto the tensor *object*. The stamp
-    outlives the forward that applied it, and it has strictly higher precedence
-    than `dynamic=False` -- `mark_static` is documented as the lower-precedence
-    of the pair, so it cannot undo it. Hand such a tensor to one of the draft's
-    static regions and dynamo lifts a SymInt into the graph, which torch-tpu
-    rejects outright (`torch_tpu/_internal/compile/_backend.py:_raise_on_symint`
-    -> "TPU backend: does not support dynamic shape").
-
-    That is how `propose` used to die on its first draft step: `_forward_draft`
-    runs the draft model on `positions`, marking it, and the very next line
-    passed the same object to `_draft_gather_rows`. It presented as flaky and
-    rank-dependent only because a warm compile cache short-circuits the backend
-    call, so whether it fired depended on cache state rather than on shapes.
-
-    A view is a distinct Python object and carries no stamp, so aliasing is
-    enough; it copies nothing. Tensors that were never marked are passed through
-    untouched.
-    """
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        def unmark(a):
-            if isinstance(a, torch.Tensor) and getattr(
-                a, "_dynamo_dynamic_indices", None
-            ):
-                return a[:]
-            return a
-
-        return fn(
-            *[unmark(a) for a in args], **{k: unmark(v) for k, v in kwargs.items()}
-        )
-
-    return wrapper
 
 
 def _maybe_pad_dim0(t: torch.Tensor, target_len: int) -> torch.Tensor:
@@ -1203,7 +1165,7 @@ class Eagle3Proposer:
             indexer_names,
         )
 
-    @_static_shape_args
+    @static_shape_args_owned
     @tpu_compile
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
         # Draft lm-head + greedy argmax, wrapped in one tpu_compile region
@@ -1226,7 +1188,7 @@ class Eagle3Proposer:
         ).argmax(dim=-1)
         return (draft_id + d2t[draft_id]).to(torch.int32)
 
-    @_static_shape_args
+    @static_shape_args_owned
     @tpu_compile
     def _draft_gather_rows(
         self,
@@ -1252,7 +1214,7 @@ class Eagle3Proposer:
             torch.index_select(y, 0, indices),
         )
 
-    @_static_shape_args
+    @static_shape_args_owned
     @tpu_compile
     def _draft_combine_hidden_states(
         self, aux0: torch.Tensor, aux1: torch.Tensor, aux2: torch.Tensor
@@ -1269,7 +1231,7 @@ class Eagle3Proposer:
             torch.cat((aux0, aux1, aux2), dim=-1)
         )
 
-    @_static_shape_args
+    @static_shape_args_owned
     @tpu_compile
     def _draft_seed_input_ids(
         self,
@@ -1423,11 +1385,12 @@ class Eagle3Proposer:
             hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
                 hidden, positions, last_hidden, safe_gather_indices
             )
-            last_hidden_carry = (
-                chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
-                    last_hidden_carry, owner_mask
+            if chunk.pcp_draft_layout is not None:
+                last_hidden_carry = (
+                    chunk.pcp_draft_layout.aggregate_request_aligned_tensor(
+                        last_hidden_carry, owner_mask
+                    )
                 )
-            )
             hidden_carry_per_chunk.append(hidden_carry)
             positions_carry_per_chunk.append(positions_carry)
             with set_model_tag("eagle_head"):
@@ -1805,13 +1768,14 @@ class Eagle3Proposer:
             else:
                 gather_indices = last_token_indices
 
-        draft_input_ids, gather_indices = (
-            chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                draft_input_ids,
-                gather_indices,
-                num_valid_gathers=num_reqs,
+        if chunk.pcp_draft_layout is not None:
+            draft_input_ids, gather_indices = (
+                chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                    draft_input_ids,
+                    gather_indices,
+                    num_valid_gathers=num_reqs,
+                )
             )
-        )
 
         return (draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out)
 
@@ -2334,19 +2298,26 @@ class Eagle3Proposer:
                 synchronize_tensors(out)
                 logger.info("  -- drafter combine num_tokens: %d", num_tokens)
 
+    def _seed_token_paddings(self) -> list[int]:
+        runner = self.runner
+        pcp_manager = runner.pcp_manager
+        if pcp_manager is not None:
+            pcp_size = pcp_manager.sharding_plan.pcp_size
+            return [int(t) * pcp_size for t in runner.num_tokens_paddings]
+        return list(runner.num_tokens_paddings)
+
     def _precompile_draft_seed(self) -> None:
         runner = self.runner
-        # input_ids length = first-pass token bucket; index length = p =
-        # pad(num_reqs), bounded by the loop bucket pad(max_num_reqs). Mirror the
-        # bucket selection in _precompile_compute_logits so every sync first-pass
-        # (T, p) shape-key is a startup cache hit.
+        # T is the global bucket (local bucket * pcp_size under PcpManager);
+        # index length p stays bounded by the loop bucket pad(max_num_reqs).
         max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
+        seed_token_paddings = self._seed_token_paddings()
         with runner._precompile_timed("drafter seed_input_ids"):
-            for T in runner.num_tokens_paddings:
+            for T in seed_token_paddings:
                 for p in idx_sizes:
                     if p > T:
                         continue
@@ -2411,6 +2382,19 @@ class Eagle3Proposer:
         # collectives have fired before it moves on.
         synchronize_tensors(toks)
 
+    def _dp_dummy_sequence_layout_descriptor(
+        self, *, bucket: int, num_reqs: int
+    ) -> SequenceLayoutDescriptor:
+        runner = self.runner
+        if runner.pcp_manager is not None:
+            return runner.pcp_manager.sequence_layout_descriptor
+        assert runner.sequence_layout_planner is not None
+        return runner.sequence_layout_planner.prepare_dummy(
+            num_tokens=bucket,
+            num_reqs=num_reqs,
+            kv_cache_initialized=runner.kv_cache_config is not None,
+        ).descriptor
+
     def _build_dp_dummy_draft(self) -> _DpDummyDraft:
         """Inputs for EP-DP padding chunks at the step's coordinated shapes,
         shared by every padding chunk and draft step."""
@@ -2440,6 +2424,9 @@ class Eagle3Proposer:
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
+        sequence_layout_descriptor = self._dp_dummy_sequence_layout_descriptor(
+            bucket=bucket, num_reqs=num_reqs
+        )
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,
@@ -2456,6 +2443,7 @@ class Eagle3Proposer:
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
+            sequence_layout_descriptor=sequence_layout_descriptor,
         )
         chunk = DraftChunkInputs(
             input_ids=input_ids,

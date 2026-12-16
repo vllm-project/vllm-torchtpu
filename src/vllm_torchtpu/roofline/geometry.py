@@ -1302,7 +1302,7 @@ def _extract_geometry_for_identity(
 
 
 def _from_hf_config_dry_run(config: Mapping[str, object]) -> ModelGeometry:
-    """Private dry-run extractor for audit_hf_config on blocked unlisted configs."""
+    """Extract ModelGeometry from an unlisted config without allowlist checks."""
     _validate_structural_support(config)
     text_cfg = _validate_text_config(config)
     scopes = (text_cfg, config) if text_cfg is not config else (text_cfg,)

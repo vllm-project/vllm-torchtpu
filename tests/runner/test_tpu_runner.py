@@ -76,16 +76,19 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
+from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _dflash_proposer_cls
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncPreResults,
     AsyncTPUModelRunnerOutput,
 )
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
@@ -1017,6 +1020,113 @@ def test_only_the_last_pipeline_stage_hosts_a_drafter():
     TPUModelRunner._init_speculative_decoding(middle)
     assert middle.drafter is None and middle.rejection_sampler is None
     assert middle._static_verify_q_len is None
+
+
+@pytest.mark.parametrize(
+    "archs, expected_cls",
+    [
+        (["DFlash2DraftModel"], DFlash2Proposer),
+        (["DFlash2BeamDraftModel"], DFlash2Proposer),
+        (["DFlash2DraftModel", "DFlash2BeamDraftModel"], DFlash2Proposer),
+        (["DFlashQwen3ForCausalLM"], DFlashProposer),
+        ([], DFlashProposer),
+        (None, DFlashProposer),
+    ],
+)
+def test_dflash_proposer_cls_dispatches_by_architecture(archs, expected_cls):
+    assert _dflash_proposer_cls(archs) is expected_cls
+
+
+@pytest.mark.parametrize(
+    "archs",
+    [
+        ["DFlash2RicursiveDraftModel"],
+        ["LiLiCorrDraftModel"],
+        ["DFlash2DraftModel", "LiLiCorrDraftModel"],
+        ["DFlash2BeamDraftModel", "DFlashQwen3ForCausalLM"],
+    ],
+)
+def test_dflash_proposer_cls_rejects_unsupported_and_mixed_dflash2(archs):
+    with pytest.raises(NotImplementedError, match="DFlash2"):
+        _dflash_proposer_cls(archs)
+
+
+def test_init_speculative_decoding_dispatches_dflash_and_dspark(monkeypatch):
+    monkeypatch.setattr(tpu_runner, "RejectionSampler", MagicMock())
+    dflash_cls = MagicMock()
+    dflash2_cls = MagicMock()
+    dspark_cls = MagicMock()
+    monkeypatch.setattr(tpu_runner, "DFlashProposer", dflash_cls)
+    monkeypatch.setattr(tpu_runner, "DFlash2Proposer", dflash2_cls)
+    monkeypatch.setattr(tpu_runner, "DSparkProposer", dspark_cls)
+
+    def _run(method, draft_cfg):
+        spec = SimpleNamespace(
+            method=method,
+            draft_model_config=draft_cfg,
+            num_speculative_tokens=4,
+            enable_adaptive_verification=False,
+        )
+        runner = SimpleNamespace(
+            speculative_config=spec,
+            vllm_config=SimpleNamespace(speculative_config=spec, model_config=None),
+            _pp_is_last=True,
+            device="cpu",
+        )
+        TPUModelRunner._init_speculative_decoding(runner)
+        return runner.drafter
+
+    assert (
+        _run("dflash", SimpleNamespace(architectures=["DFlash2DraftModel"]))
+        is dflash2_cls.return_value
+    )
+    assert (
+        _run("dflash", SimpleNamespace(architectures=["DFlashQwen3ForCausalLM"]))
+        is dflash_cls.return_value
+    )
+    assert _run("dflash", None) is dflash_cls.return_value
+    assert (
+        _run("dspark", SimpleNamespace(architectures=["DFlashQwen3ForCausalLM"]))
+        is dspark_cls.return_value
+    )
+    with pytest.raises(NotImplementedError, match="DFlash2"):
+        _run("dflash", SimpleNamespace(architectures=["LiLiCorrDraftModel"]))
+
+
+def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        tpu_runner.utils, "estimate_kv_connector_hbm_reserve", lambda _cfg: 0
+    )
+    monkeypatch.setattr(
+        tpu_runner.routed_experts, "hbm_reserve_bytes", lambda *_, **__: 0
+    )
+
+    def _reserves(drafter):
+        runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(),
+            num_tokens_paddings=[8],
+            max_num_reqs=4,
+            num_reqs_max_model_len=1,
+            lora_slot_write_hbm_bytes=lambda: 0,
+            pp_handoff_hbm_reserve_bytes=lambda: 0,
+            megakernel_hbm_reserve_bytes=lambda: 0,
+            drafter=drafter,
+        )
+        return TPUModelRunner.post_profile_hbm_reserves(runner)
+
+    assert _reserves(None).draft_step == 0
+    mock_drafter = MagicMock()
+    mock_drafter.draft_step_hbm_bytes.return_value = 999
+    assert _reserves(mock_drafter).draft_step == 0
+
+    dflash1 = object.__new__(DFlashProposer)
+    assert _reserves(dflash1).draft_step == 0
+
+    dflash2 = object.__new__(DFlash2Proposer)
+    dflash2.draft_step_hbm_bytes = lambda: 12345
+    assert _reserves(dflash2).draft_step == 12345
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():
@@ -2876,6 +2986,7 @@ class TestUnifiedReadOffsetMigration:
             "_pad_dev_to_bucket",
             "_expand_pool_split",
             "_spec_seed_sources",
+            "_spec_seed_copies",
             "_mamba_column_stride",
         ):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -3460,6 +3571,23 @@ class TestInputStagingFence:
             (4, torch.int32): [b1],
             (16, torch.int32): [b3],
         }
+
+    def test_dummy_run_forward_runs_with_the_megakernel_suppressed(self, monkeypatch):
+        """A dummy run (warmup, idle DP) runs the stock forward: the megakernel
+        is suppressed inside `forward_model` and released after `_dummy_run`."""
+        from vllm_torchtpu.megakernel import adapter as megakernel_adapter
+
+        seen = []
+
+        def forward_model(**kw):
+            seen.append(megakernel_adapter.is_suppressed(runner))
+            return torch.zeros((4, 8), dtype=torch.float32), None
+
+        runner = _dummy_run_stand_in(monkeypatch, forward_model)
+        assert not megakernel_adapter.is_suppressed(runner)
+        TPUModelRunner._dummy_run(runner, num_tokens=16, num_reqs=4, num_blocks=4)
+        assert seen == [True]
+        assert not megakernel_adapter.is_suppressed(runner)
 
     def test_dummy_run_fences_its_uploads_before_the_forward(self, monkeypatch):
         """Warmup and idle-DP dummy runs stage block tables too: each run must
@@ -5055,6 +5183,152 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
     assert seen["mask"].tolist() == [False, True, True] + [False] * 5
     [(source, _)] = runner._unfenced_h2d_sources
     assert source is seen["mask"]
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
+    spec = FullAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    cleaned = []
+    seen = []
+
+    def execute_model(so):
+        raise RuntimeError("warmup step failed")
+
+    class Hooks(ModelHooks):
+        def warmup_failure_is_fatal(self, runner, exc, *, will_retry=False):
+            seen.append(exc)
+            return fatal
+
+    runner = SimpleNamespace(
+        max_model_len=40960,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
+        model_hooks=Hooks(),
+        requests=_warmup_requests(),
+    )
+    if fatal:
+        with pytest.raises(RuntimeError, match="warmup step failed"):
+            TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+    else:
+        assert not TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+    assert len(seen) == 1 and isinstance(seen[0], RuntimeError)
+    assert len(cleaned) == 1  # torn down either way
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_spec_batch_warmup_failure_hook_decides_whether_to_raise(fatal):
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    cleaned = []
+    seen = []
+
+    def execute_model(so):
+        raise RuntimeError("batched warmup step failed")
+
+    class Hooks(ModelHooks):
+        def warmup_failure_is_fatal(self, runner, exc, *, will_retry=False):
+            seen.append(exc)
+            return fatal
+
+    runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
+        model_hooks=Hooks(),
+        requests=_warmup_requests(),
+    )
+    if fatal:
+        with pytest.raises(RuntimeError, match="batched warmup step failed"):
+            TPUModelRunner._warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
+    else:
+        TPUModelRunner._warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
+    assert len(seen) == 1 and isinstance(seen[0], RuntimeError)
+    assert len(cleaned) == 1  # torn down either way
+
+
+def test_spec_warmup_failure_is_not_fatal_by_default():
+    assert ModelHooks().warmup_failure_is_fatal(object(), RuntimeError()) is False
+
+
+@pytest.mark.parametrize("fatal_on", ["never", "last", "always"])
+def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
+    """`_warmup_spec_decode` retries a failed one-request warmup once: the
+    hook hears will_retry=True on the first attempt and False on the retry,
+    so a model that is fatal only on the last attempt keeps the retry."""
+    import contextlib
+
+    spec = FullAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    seen = []
+
+    def execute_model(so):
+        raise RuntimeError("warmup step failed")
+
+    class Hooks(ModelHooks):
+        def warmup_failure_is_fatal(self, runner, exc, *, will_retry=False):
+            seen.append(will_retry)
+            return fatal_on == "always" or (fatal_on == "last" and not will_retry)
+
+    monkeypatch.setattr(tpu_runner.envs, "SPEC_WARMUP", True)
+    runner = SimpleNamespace(
+        enforce_eager=False,
+        _is_async_drafter=True,
+        input_batch=SimpleNamespace(num_reqs=0),
+        num_xla_graphs=0,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        num_tokens_paddings=[256],
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+        max_model_len=40960,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        model_hooks=Hooks(),
+        requests=_warmup_requests(),
+    )
+    runner._warmup_one_spec_request = TPUModelRunner._warmup_one_spec_request.__get__(
+        runner
+    )
+    if fatal_on == "never":
+        TPUModelRunner._warmup_spec_decode(runner)
+        # Greedy and sampling, each a first attempt and its retry.
+        assert seen == [True, False, True, False]
+    else:
+        with pytest.raises(RuntimeError, match="warmup step failed"):
+            TPUModelRunner._warmup_spec_decode(runner)
+        assert seen == ([True] if fatal_on == "always" else [True, False])
 
 
 # A K=7 drafter at max_num_seqs 48: the served token
