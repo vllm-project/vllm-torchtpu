@@ -99,7 +99,9 @@ def ar_dma_call(x, w, *, nar, stream, ar_on=True):
         if stream:
             for c in cps:
                 c.wait()
-        o_ref[...] = a_v[...] + buf[0, :m, :h].astype(BF16) if stream else a_v[...]
+        o_ref[...] = a_v[...]
+        if stream:
+            o_ref[:, :128] = a_v[:, :128] + buf[0, :m, :128]
 
     vm, anyspec = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
     return pl.pallas_call(
@@ -123,9 +125,9 @@ def main_ar():
         x = jnp.ones((8 * m, 6144), BF16)
         # 36 MB stream per rank: 6 tiles of [6144, 512] (gu-like ring depth); h=6144 cols >= x cols
         w = jnp.ones((8 * 6, 6144, 512), BF16)
-        for nar, stream, ar_on, var in ((10, False, True, "ar10"), (10, True, False, "dma36MB"),
-                                        (10, True, True, "ar10+dma36MB"), (1, False, True, "ar1"),
-                                        (1, True, True, "ar1+dma36MB")):
+        for nar, stream, ar_on, var in ((1, False, True, "ar1"), (10, False, True, "ar10"), (40, False, True, "ar40"),
+                                        (1, True, False, "dma36MB"), (1, True, True, "ar1+dma36MB"),
+                                        (10, True, True, "ar10+dma36MB"), (40, True, True, "ar40+dma36MB")):
             f = jax.shard_map(functools.partial(ar_dma_call, nar=nar, stream=stream, ar_on=ar_on), mesh=mesh,
                               in_specs=(P("x"), P("x")), out_specs=P("x"), check_vma=False)
             us = bench(f, x, w, iters=100)
