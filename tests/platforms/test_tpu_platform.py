@@ -549,6 +549,22 @@ class TestTpuPlatform:
         mock_apply_patches.assert_not_called()
 
     @pytest.mark.parametrize(
+        "section",
+        [{"greedy_top_tokens": 1}, {"greedy_top_token": True}, ["greedy_top_tokens"]],
+        ids=["int", "typo", "list"],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_check_and_update_config_refuses_a_bad_draft_path_section(
+        self, mock_apply_patches, vllm_config, section
+    ):
+        """The tpu_draft_path section is parsed at the config check, before
+        any worker starts, as the tpu_runner section is."""
+        vllm_config.additional_config = {"tpu_draft_path": section}
+        with pytest.raises(ValueError, match="tpu_draft_path"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize(
         ("mamba_cache_mode", "speculative_config", "async_scheduling", "message"),
         [
             ("all", None, False, "mamba_cache_mode='align'"),

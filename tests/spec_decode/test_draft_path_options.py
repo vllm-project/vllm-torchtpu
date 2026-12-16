@@ -220,17 +220,6 @@ def test_a_malformed_section_fails_at_the_platform_check(section):
         draft_path_options.validate(config)
 
 
-def test_the_platform_check_validates_the_section():
-    """TpuPlatform.check_and_update_config calls validate (structural: the
-    platform check needs a full engine config)."""
-    import inspect
-
-    from vllm_torchtpu.platforms import tpu_platform
-
-    src = inspect.getsource(tpu_platform.TpuPlatform.check_and_update_config)
-    assert "draft_path_options.validate(vllm_config)" in src
-
-
 def test_the_section_is_part_of_the_compile_key():
     """The options change compiled programs, so the section is not one of the
     additional_config keys the compile-cache key ignores."""
