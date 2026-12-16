@@ -32,7 +32,15 @@ _load_custom_logitsprocs returns [] and the plugin and FQCN loaders it called
 are removed. worker/gpu_input_batch.py and sample/metadata.py drop upstream's
 ThinkingBudgetStateHolder (and InputBatch's reasoning_config parameter):
 TPUModelRunner enforces thinking_token_budget with
-runner/thinking_budget_tracker.py.
+runner/thinking_budget_tracker.py. worker/gpu_input_batch.py's
+_make_sampling_metadata also refreshes the device sampling buffers with
+runner/sampling_copies.py copy_slice_whole when
+SharedFeatures.sampling_copies_whole is on (default off): a TPU fix for the
+slice-write program TorchTPU compiles once per live request count, mid-serving.
+Its refresh_metadata keeps the previous sampling_metadata when
+SharedFeatures.skip_device_sampling_metadata is on (default off): the TPU
+samplers read the CPU sampling tensors, so the rebuild uploads device copies
+TPU does not read.
 
 TPUModelRunner applies no custom logits processors, so config-time
 logits_processors are rejected (platforms/tpu_platform.py
