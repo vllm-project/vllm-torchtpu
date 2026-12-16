@@ -343,7 +343,7 @@ def _largest_divisor(n, cap, multiple):
 def default_config(tokens: int, rank: int, heads: int) -> QBRopeConfig:
     """Shape-derived block sizes; ``tokens`` must already be a multiple of 32."""
     tb = tokens if tokens <= 512 else _largest_divisor(tokens, 512, _ROW_ALIGN)
-    quant_fragment = _largest_divisor(tb or 0, 64, _ROW_ALIGN)
+    quant_fragment = _largest_divisor(tb or 0, 128, _ROW_ALIGN)
     assert tb is not None and quant_fragment is not None  # 32 always divides
     hb = next(h for h in (16, 8, 4) if heads % h == 0)
     while hb > 4 and heads // hb * (tokens // tb) < 2:
