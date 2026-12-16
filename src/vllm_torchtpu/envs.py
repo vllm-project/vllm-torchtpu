@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED: bool = True
     MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT: bool = True
     MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL: bool = True
+    MOE_FUSED_EP_PUSH_SHARED_PREQUANT: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
@@ -1267,6 +1268,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reading the activations once, instead of three XLA passes. Same rows.
     "MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL": env_bool(
         "MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push, prefill-sized steps with the rowquant
+    # kernel and the fused shared expert: the same kernel also quantizes the
+    # activations for the shared expert, which then reads FP8 rows instead of
+    # the bf16 ones. Same outputs.
+    "MOE_FUSED_EP_PUSH_SHARED_PREQUANT": env_bool(
+        "MOE_FUSED_EP_PUSH_SHARED_PREQUANT", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
     # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64

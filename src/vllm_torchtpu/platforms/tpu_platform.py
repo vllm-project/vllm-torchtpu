@@ -474,6 +474,7 @@ class TpuPlatform(Platform):
         "MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED",
         "MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT",
         "MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL",
+        "MOE_FUSED_EP_PUSH_SHARED_PREQUANT",
     ]
 
     # The "Platform" base class has import_kernels() that tries to import

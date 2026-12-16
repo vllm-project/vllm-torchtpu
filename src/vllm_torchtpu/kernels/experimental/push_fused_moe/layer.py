@@ -455,6 +455,7 @@ def fused_ep_moe_push(
     exchange_done_in_shared=False,
     own_rows_direct=False,
     rowquant_kernel=False,
+    shared_prequant=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -582,6 +583,12 @@ def fused_ep_moe_push(
     (the prefill buckets) in one kernel that reads the activations once
     (rowquant.rowquant_fp8_rows), instead of XLA's row max, scaled convert
     and row relayout. Same rows and scales.
+
+    `shared_prequant`, where that kernel runs and the fused shared expert
+    copies the sorted rows (`shared_row_copies`), has the same kernel also
+    quantize the activations for the shared expert
+    (shared_expert.quantize_rows), so the shared expert reads FP8 rows instead
+    of reading and quantizing the bf16 ones itself. Same outputs.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -946,8 +953,11 @@ def fused_ep_moe_push(
             operands,
         )
 
-    def quantize_local(x_l, rank_l, gate_l, hash_l):
-        """v2's: split this shard's rows out of a replica group, quantize."""
+    def quantize_local(x_l, rank_l, gate_l, hash_l, shared=False):
+        """v2's: split this shard's rows out of a replica group, quantize.
+
+        With `shared`, also the rows quantized for the fused shared expert
+        where the rowquant kernel serves them, else None."""
         me = rank_l[0, 0]
         x_l = token_layout.split(x_l, me)
         gate_l = token_layout.split(gate_l, me, fill_value=-jnp.inf)
@@ -960,13 +970,14 @@ def fused_ep_moe_push(
         rows_bf16 = x_l.astype(jnp.bfloat16)
         quantized = form.quantized_activations
         if quantized and rowquant_kernel and rowquant_applies(rows_bf16):
-            return (gate_l, hash_l, *rowquant_fp8_rows(rows_bf16))
+            q_l, row_scale_l, *shared_q = rowquant_fp8_rows(rows_bf16, shared=shared)
+            return gate_l, hash_l, q_l, row_scale_l, tuple(shared_q) or None
         if quantized:
             q_l, row_scale_l = rowquant_fp8(rows_bf16)
         else:
             q_l, row_scale_l = rows_bf16, None
         q_l = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
-        return gate_l, hash_l, q_l, row_scale_l
+        return gate_l, hash_l, q_l, row_scale_l, None
 
     def select_local(gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l):
         """v2's: top-k, router weights, and this shard's routing payload."""
@@ -1600,18 +1611,6 @@ def fused_ep_moe_push(
             shared_l,
             bias_it,
         ) = unpack_operands(scales_gating_biases)
-        gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
-        (
-            topk_weights,
-            packed,
-            local_blocks,
-            block_hist,
-            row_routes,
-            local_ranks,
-            early_sort,
-        ) = select_local(
-            gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
-        )
         pre_tables = None
         exchange_slab = None
         copy_moved = None
@@ -1640,6 +1639,29 @@ def fused_ep_moe_push(
             and not split_shared
             and not pair_shared
             and shared_expert_fused(x_l, *shared_l)
+        )
+        gate_l, hash_l, q_l, row_scale_l, shared_q = quantize_local(
+            x_l,
+            rank_l,
+            gate_l,
+            hash_l,
+            shared=bool(
+                shared_prequant and rows_in_shared and len(token_layout.groups[0]) == 1
+            ),
+        )
+        if shared_q is not None:
+            # fused_shared_expert takes the (rows, scales) pair as its x.
+            shared_in = shared_q
+        (
+            topk_weights,
+            packed,
+            local_blocks,
+            block_hist,
+            row_routes,
+            local_ranks,
+            early_sort,
+        ) = select_local(
+            gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
         )
         gate_up, mlp = fp8_swiglu_gate_up, fp8_swiglu_mlp
         if pair_shared:
@@ -1939,6 +1961,7 @@ def fused_ep_moe_push(
         bool(exchange_done_in_shared),
         bool(own_rows_direct),
         bool(rowquant_kernel),
+        bool(shared_prequant),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

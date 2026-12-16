@@ -77,12 +77,32 @@ def _row_scale(maximum):
     return jnp.where(s == 0, 1.0, s)
 
 
+def quantize_row_scale(maximum):
+    """The activation row scale of quantize_rows from a row's max |x| (f32)."""
+    return _row_scale(maximum)
+
+
+def quantize_with_scale(x, scale):
+    """Elements of x quantized against their row's quantize_row_scale."""
+    return jnp.clip(x.astype(jnp.float32) / scale, -_FP8_MAX, _FP8_MAX).astype(
+        jnp.float8_e4m3fn
+    )
+
+
+def quantize_rows(x):
+    """x's rows as the fused kernel quantizes its activations: (FP8 rows, f32
+    row scales). Row-wise, so any block of rows quantizes the same."""
+    s = quantize_row_scale(
+        jnp.max(jnp.abs(x.astype(jnp.float32)), axis=1, keepdims=True)
+    )
+    return quantize_with_scale(x, s), s
+
+
 def _quantize_rows(x, q, scale, *, rows):
     def block(start, size):
-        a = x[pl.ds(start, size), :].astype(jnp.float32)
-        s = _row_scale(jnp.max(jnp.abs(a), axis=1, keepdims=True))
-        q[pl.ds(start, size), :] = jnp.clip(a / s, -_FP8_MAX, _FP8_MAX).astype(q.dtype)
-        scale[pl.ds(start, size), :] = s
+        q[pl.ds(start, size), :], scale[pl.ds(start, size), :] = quantize_rows(
+            x[pl.ds(start, size), :]
+        )
 
     @pl.loop(0, x.shape[0] // rows, unroll=False)
     def body(i):
@@ -110,16 +130,24 @@ def _kernel(
     limit,
     n_copies=0,
     scatter_rows=False,
+    prequantized=False,
 ):
     if n_copies:
         # The row copies' table rides scalar prefetch, their source and
         # destination after the weights and the output.
-        idx_sm, x, rows_hbm, w13, s13, w2, s2, out, rows_out, *scratch = refs
+        idx_sm, *refs = refs
+    # The activations: bf16 rows, or (prequantized) their FP8 rows and scales.
+    n_x = 2 if prequantized else 1
+    x, refs = tuple(refs[:n_x]), refs[n_x:]
+    if n_copies:
+        rows_hbm, w13, s13, w2, s2, out, rows_out, *scratch = refs
         *scratch, rsem = scratch
         copies = (idx_sm, rows_hbm, rows_out, rsem)
     else:
-        x, w13, s13, w2, s2, out, *scratch = refs
+        w13, s13, w2, s2, out, *scratch = refs
         copies = None
+    if prequantized:
+        scratch = [None, *scratch]  # no bf16 staging buffer
     _mlp(
         x, w13, s13, w2, s2, out, *scratch,
         copies=copies, n_copies=n_copies, scatter_rows=scatter_rows,
@@ -236,16 +264,27 @@ def _mlp(
         pltpu.make_async_copy(s13, s13b, ssem.at[0]),
         pltpu.make_async_copy(s2, s2b, ssem.at[1]),
     )
+    # x is (bf16 rows,) staged in xb and quantized here, or (FP8 rows, row
+    # scales) quantized ahead of the call, which land in q and xs directly.
+    inputs = tuple(
+        pltpu.make_async_copy(src, dst, xsem)
+        for src, dst in zip(x, (xb,) if xb is not None else (q, xs))
+    )
+    # The scales go first: issued behind the weight windows they landed
+    # ~2.3 us after quantized rows did (T1024), a wait in front of the dots.
     with jax.named_scope("se_input_issue"):
-        pltpu.make_async_copy(x, xb, xsem).start()
-        for i in range(depth):
-            start(i)
         for c in scales:
             c.start()
+        for c in inputs:
+            c.start()
+        for i in range(depth):
+            start(i)
     with jax.named_scope("se_input_wait"):
-        pltpu.make_async_copy(x, xb, xsem).wait()
-    with jax.named_scope("se_quant_x"):
-        _quantize_rows(xb, q, xs, rows=quant_rows)
+        for c in inputs:
+            c.wait()
+    if xb is not None:
+        with jax.named_scope("se_quant_x"):
+            _quantize_rows(xb, q, xs, rows=quant_rows)
     for c in scales:
         c.wait()
 
@@ -267,7 +306,7 @@ def _mlp(
     def gate_up_epilogue(i):
         zs = [
             ((zb[i % 2, c] * xs[...]) * s13b[pl.ds(col, width)][None, :]).astype(
-                x.dtype
+                out.dtype
             )
             for c, col in enumerate((i * width, inter + i * width))
         ]
@@ -320,7 +359,7 @@ def _mlp(
 
 
 def fused_shared_expert(
-    x: jax.Array,
+    x: jax.Array | tuple[jax.Array, jax.Array],
     w13: jax.Array,
     s13: jax.Array,
     w2: jax.Array,
@@ -344,7 +383,28 @@ def fused_shared_expert(
     copied[j] = rows[row_map[j]], or with `scatter_rows`
     copied[m & 0xFFFF] = rows[m >> 16] for each m in row_map (the push MoE
     routing exchange's two row-map forms, plan_kernel._issue_row_copies).
+
+    `x` may also be the bf16 activations already quantized by
+    `quantize_rows`, as (FP8 rows [t, k], f32 row scales [t, 1]); the kernel
+    then reads those instead of quantizing, with the same result.
     """
+    prequantized = isinstance(x, tuple)
+    if prequantized:
+        xq, xsc = x
+        if (
+            xq.ndim != 2
+            or xq.dtype != jnp.float8_e4m3fn
+            or xsc.shape != (xq.shape[0], 1)
+            or xsc.dtype != jnp.float32
+        ):
+            raise ValueError("quantized activations are quantize_rows' (rows, scales)")
+        # The rows are read from HBM, where the quantizing kernel writes them:
+        # left to XLA, they were prefetched into VMEM and the routed rows
+        # evicted. The scales are read wherever they are.
+        x_args = (pltpu.with_memory_space_constraint(xq, pltpu.HBM), xsc)
+        x = jax.ShapeDtypeStruct(xq.shape, jnp.bfloat16)  # what was quantized
+    else:
+        x_args = (x,)
     if not is_supported(x, w13, s13, w2, s2):
         raise ValueError("Fused shared expert requires qualified v7 inputs")
     t, k = x.shape
@@ -373,9 +433,9 @@ def fused_shared_expert(
         limit=limit,
         n_copies=n_copies,
         scatter_rows=scatter_rows,
+        prequantized=prequantized,
     )
-    scratch_shapes = (
-        pltpu.VMEM((t, k), x.dtype),  # xb
+    scratch_shapes = (() if prequantized else (pltpu.VMEM((t, k), x.dtype),)) + (  # xb
         pltpu.VMEM((t, k), w13.dtype),  # q
         pltpu.VMEM((t, 1), jnp.float32),  # xs
         pltpu.VMEM((t, inter), x.dtype),  # h
@@ -411,7 +471,7 @@ def fused_shared_expert(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
-                in_specs=(any_spec, any_spec) + (hbm_spec,) * 4,
+                in_specs=(any_spec,) * (1 + len(x_args)) + (hbm_spec,) * 4,
                 out_specs=(hbm_spec, hbm_spec),
                 scratch_shapes=scratch_shapes + (pltpu.SemaphoreType.DMA,),
                 grid=(),
@@ -422,13 +482,14 @@ def fused_shared_expert(
             ),
             compiler_params=compiler_params,
             cost_estimate=_cost_estimate(x, w13, s13, w2, s2),
-            name=f"fused_shared_expert_fp8_rows{n_copies}",
-        )(row_map.astype(jnp.int32), x, rows, w13, s13, w2, s2)
+            name=f"fused_shared_expert_fp8_rows{n_copies}"
+            + ("_q" if prequantized else ""),
+        )(row_map.astype(jnp.int32), *x_args, rows, w13, s13, w2, s2)
         return out, copied
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((t, k), x.dtype),
-        in_specs=(any_spec,) + (hbm_spec,) * 4,
+        in_specs=(any_spec,) * len(x_args) + (hbm_spec,) * 4,
         out_specs=hbm_spec,
         scratch_shapes=scratch_shapes,
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_budget),
@@ -437,8 +498,8 @@ def fused_shared_expert(
         # where nothing overlaps it, instead of under the SparseCore pre-push
         # the XLA gate/up matmul it replaces used to cover.
         cost_estimate=_cost_estimate(x, w13, s13, w2, s2),
-        name="fused_shared_expert_fp8",
-    )(x, w13, s13, w2, s2)
+        name="fused_shared_expert_fp8" + ("_q" if prequantized else ""),
+    )(*x_args, w13, s13, w2, s2)
 
 
 def _cost_estimate(x, w13, s13, w2, s2):

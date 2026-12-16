@@ -203,3 +203,39 @@ def test_fused_shared_expert_row_copies(tokens, scatter):
     )(rows, row_map, *args)
     assert jnp.array_equal(plain.view(jnp.int16), out.view(jnp.int16))
     assert jnp.array_equal(copied.view(jnp.uint8), expected.view(jnp.uint8))
+
+
+@pytest.mark.parametrize("tokens", [512, 1024])
+def test_fused_shared_expert_prequantized(tokens):
+    """Activations quantized ahead by quantize_rows (the push MoE layer's
+    shared_prequant, rows and row copies included) give the kernel's own
+    output bit for bit; rows of widely spread scale, a zero row and rows
+    holding inf or NaN."""
+    if se.get_tpu_version() != 7:
+        pytest.skip("the prefill rows of SHARED_EXPERT_TUNING are v7 only")
+    keys = jax.random.split(jax.random.PRNGKey(tokens), 8)
+    w13 = jnp.clip(jax.random.normal(keys[0], (HIDDEN, 2 * INTER)) * 64, -448, 448)
+    w2 = jnp.clip(jax.random.normal(keys[1], (INTER, HIDDEN)) * 64, -448, 448)
+    s13 = (jax.random.uniform(keys[2], (2 * INTER,)) + 0.5) * 1e-3
+    s2 = (jax.random.uniform(keys[3], (HIDDEN,)) + 0.5) * 1e-3
+    x = jax.random.normal(keys[4], (tokens, HIDDEN)) * jnp.exp(
+        jax.random.normal(keys[5], (tokens, 1)) * 4
+    )
+    x = x.at[1].set(0.0).at[2, 7].set(jnp.inf).at[3, 9].set(jnp.nan)
+    x = x.astype(jnp.bfloat16)
+    w = (w13.astype(jnp.float8_e4m3fn), s13, w2.astype(jnp.float8_e4m3fn), s2)
+    rows = jnp.clip(jax.random.normal(keys[6], (tokens, 40, 128)) * 64, -448, 448)
+    rows = rows.astype(jnp.float8_e4m3fn)
+    row_map = jax.random.randint(keys[7], (6 * tokens,), 0, tokens, jnp.int32)
+    plain = jax.jit(lambda x, *w: se.fused_shared_expert(x, *w, limit=LIMIT))(x, *w)
+    pre = jax.jit(
+        lambda x, *w: se.fused_shared_expert(se.quantize_rows(x), *w, limit=LIMIT)
+    )(x, *w)
+    out, copied = jax.jit(
+        lambda x, r, m, *w: se.fused_shared_expert(
+            se.quantize_rows(x), *w, limit=LIMIT, rows=r, row_map=m
+        )
+    )(x, rows, row_map, *w)
+    for got in (pre, out):
+        assert jnp.array_equal(plain.view(jnp.int16), got.view(jnp.int16))
+    assert jnp.array_equal(copied.view(jnp.uint8), rows[row_map].view(jnp.uint8))
