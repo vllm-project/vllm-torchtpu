@@ -101,8 +101,12 @@ def _kernel(
 ):
     del pool_out_ref  # Aliases pool_ref.
     num_tokens, channels = x_ref.shape
-    num_seqs, history, _ = old_ref.shape
-    kernel_size = history + 1
+    num_seqs, pool_rows, _ = old_ref.shape
+    kernel_size = weights_ref.shape[0]
+    history = kernel_size - 1
+    # Rows past the state in each written window are zeroed.
+    spare_rows = pool_rows - history
+    spare = [jnp.zeros((spare_rows, channels), new_ref.dtype)] if spare_rows else []
 
     def window(slot):
         return pool_ref.at[slot, :, pl.ds(chan_offset, channels)]
@@ -172,6 +176,8 @@ def _kernel(
         for k in range(history - 1):
             new_ref[:rows, k, :] = state_row(k + 1)[:rows].astype(new_ref.dtype)
         new_ref[:rows, history - 1, :] = xf[:rows].astype(new_ref.dtype)
+        for k in range(history, pool_rows):
+            new_ref[:rows, k, :] = jnp.zeros((rows, channels), new_ref.dtype)
 
     @pl.when(jnp.logical_not(is_decode))
     def _():
@@ -218,7 +224,7 @@ def _kernel(
                     local = query_len - history + k
                     last = jnp.clip(start + local, 0, num_tokens - 1)
                     from_x = ext_ref[pl.ds(_HALO + last, 1)]
-                    from_old = old[history - 1 :]
+                    from_old = old[history - 1 : history]
                     for kk in range(history - 1):
                         from_old = jnp.where(
                             jnp.clip(query_len + k, 0, history - 1) == kk,
@@ -226,7 +232,9 @@ def _kernel(
                             from_old,
                         )
                     rows.append(jnp.where(local >= 0, from_x, from_old))
-                new_ref[r] = jnp.concatenate(rows).astype(new_ref.dtype)
+                new_ref[r] = jnp.concatenate(
+                    [jnp.concatenate(rows).astype(new_ref.dtype), *spare]
+                )
 
     for r in range(num_seqs):
         pl.when(write_slots_ref[r] >= 0)(write(r).start)
@@ -255,8 +263,10 @@ def short_conv_step(
 
     Args:
       x: ``[T, C]``.
-      pool: ``[num_slots, K - 1, D_total]``; the stream owns channels
-        ``[chan_offset, chan_offset + C)``.
+      pool: ``[num_slots, R, D_total]``; the stream owns channels
+        ``[chan_offset, chan_offset + C)``, the first ``K - 1`` of the R rows
+        hold the state, and the kernel zeroes the rest of each window it
+        writes.
       weights: taps by lag, ``[K, C]`` (any float dtype, used in fp32), or fp32
         per-token weights ``[K, T, C]``.
       starts, query_lens: ``[S]`` int32 token range of each request.
@@ -267,9 +277,9 @@ def short_conv_step(
     """
     num_tokens, channels = x.shape
     num_seqs = starts.shape[0]
-    history = pool.shape[1]
+    history = weights.shape[0] - 1
     per_token = weights.ndim == 3
-    if weights.shape[0] != history + 1 or weights.shape[-1] != channels:
+    if pool.shape[1] < history or weights.shape[-1] != channels:
         raise ValueError(f"Weights {weights.shape} do not fit x {x.shape}.")
     if not step_fits(
         num_tokens, channels, num_seqs, history, pool.dtype, weights.shape
@@ -299,8 +309,8 @@ def short_conv_step(
             scratch_shapes=[
                 pltpu.VMEM((_HALO + num_tokens, channels), jnp.float32),
                 pltpu.VMEM((num_tokens, channels), jnp.float32),
-                pltpu.VMEM((num_seqs, history, channels), pool.dtype),
-                pltpu.VMEM((num_seqs, history, channels), pool.dtype),
+                pltpu.VMEM((num_seqs, pool.shape[1], channels), pool.dtype),
+                pltpu.VMEM((num_seqs, pool.shape[1], channels), pool.dtype),
                 pltpu.SemaphoreType.DMA((num_seqs,)),
                 pltpu.SemaphoreType.DMA((num_seqs,)),
             ],

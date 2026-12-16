@@ -22,10 +22,11 @@ in fp32, where ``w_t = taps`` (``n = 1``) or, for the dynamic convolution,
 Inputs before this step come from the request's carried state, and are zero
 for a request with no context before this step.
 
-The state of every stream of a layer lives in one pool ``[num_slots, K - 1,
-D_total]``: a stream owns channels ``[chan_offset, chan_offset + C)`` and its
-rows hold the request's last ``K - 1`` inputs, oldest first. A request's slot
-is ``state_indices[r]``. Per-token taps are why this does not reuse
+The state of every stream of a layer lives in one pool ``[num_slots, R,
+D_total]``, ``R >= K - 1``: a stream owns channels ``[chan_offset, chan_offset
++ C)`` and its first ``K - 1`` rows hold the request's last ``K - 1`` inputs,
+oldest first (later rows are spare). A request's slot is
+``state_indices[r]``. Per-token taps are why this does not reuse
 ``layers/core/causal_conv1d.py``, whose taps are per channel.
 """
 
@@ -77,7 +78,7 @@ def ragged_short_conv(
 
     Args:
       x: ``[T, C]`` inputs; tokens past the active requests are padding.
-      pool: ``[num_slots, K - 1, D_total]`` carried inputs.
+      pool: ``[num_slots, R >= K - 1, D_total]`` carried inputs.
       taps: ``[K, C]`` static taps by lag.
       dyn_taps: ``[T, H, K]`` per-token taps by lag shared by the ``C / H``
         channels of each head, or None.
@@ -93,7 +94,7 @@ def ragged_short_conv(
     history = kernel_size - 1
     num_slots = pool.shape[0]
     max_num_seqs = state_indices.shape[0]
-    if taps.shape != (kernel_size, channels) or pool.shape[1] != history:
+    if taps.shape != (kernel_size, channels) or pool.shape[1] < history:
         raise ValueError(
             f"Taps {taps.shape} and pool {pool.shape} do not fit x {x.shape}."
         )
@@ -154,11 +155,12 @@ def ragged_short_conv(
         )
 
     channel_slice = slice(chan_offset, chan_offset + channels)
+    state = (slice(None), slice(history), channel_slice)
     slot = jnp.where(use_state, state_indices, 0)
     # Each request's carried rows, as one row gather from the pool's channels
     # in (history row, slot) order: a gather of [K - 1, C] slot windows from
     # the 3-D pool lowers to a loop over requests on TPU.
-    pool_rows = jnp.swapaxes(pool[:, :, channel_slice], 0, 1)
+    pool_rows = jnp.swapaxes(pool[state], 0, 1)
     window = _split(
         jnp.where(
             jnp.tile(use_state, history)[:, None],
@@ -245,8 +247,8 @@ def ragged_short_conv(
         jnp.concatenate([h * max_num_seqs + first_owner for h in range(history)])
     ]
     owned_rows = jnp.swapaxes(owned_rows.reshape(history, num_slots, channels), 0, 1)
-    updated = jnp.where(owned, owned_rows.astype(pool.dtype), pool[:, :, channel_slice])
-    pool = pool.at[:, :, channel_slice].set(updated)
+    updated = jnp.where(owned, owned_rows.astype(pool.dtype), pool[state])
+    pool = pool.at[state].set(updated)
     return y, pool
 
 

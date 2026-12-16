@@ -250,11 +250,12 @@ def test_hook_rejects_unsupported_configs(tmp_path, overrides, match):
 
 
 def test_conv_state_shape_at_tp8(tmp_path):
-    """One KV head per rank: 3 rows of [k 128 | v 128 | attn 2304 | mlp 2304]."""
+    """One KV head per rank: 3 state rows and a spare one of
+    [k 128 | v 128 | attn 2304 | mlp 2304]."""
     vllm_config = _hook_config(tmp_path)
     cls = model_mod.Inkling2LoopForConditionalGeneration
     assert cls.get_mamba_state_shape_from_config(vllm_config) == (
-        (3, 2 * 128 + 2 * 2304),
+        (4, 2 * 128 + 2 * 2304),
     )
 
 

@@ -42,8 +42,16 @@ def conv_state_shape(
     *, kv_channels: int, hidden_size: int, kernel_size: int
 ) -> tuple[int, int]:
     """One slot: the last ``kernel_size - 1`` inputs of every stream, with
-    channels ``[key | value | attention output | MoE output]``."""
-    return kernel_size - 1, 2 * kv_channels + 2 * hidden_size
+    channels ``[key | value | attention output | MoE output]``, in an even
+    number of rows (a spare last row when ``kernel_size - 1`` is odd).
+
+    bf16 packs rows in pairs. With an odd row count the pool's default TPU
+    layout makes the slot axis the second-minor one, which the step kernel
+    cannot take, so XLA relayouts the whole pool before and after each
+    layer's convs; an even count keeps the row-major layout the kernel takes.
+    """
+    rows = kernel_size - 1
+    return rows + rows % 2, 2 * kv_channels + 2 * hidden_size
 
 
 def runtime_metadata(layer_name: str) -> AttentionMetadata | None:
@@ -64,7 +72,7 @@ class Inkling2ConvState(nn.Module, MambaBase):
     """Holds a layer's conv states in a runner-slot pool and runs its convs.
 
     A mamba-style layer of type LINEAR, so on the compact layout the TPU runner
-    gives it one ``[kernel_size - 1, channels]`` slot per running request
+    gives it one ``conv_state_shape`` slot per running request
     (``AttentionMetadata.mamba_state_indices``) and no scheduler blocks.
     The states are inputs of bf16 activations, so bf16 storage is exact.
     """

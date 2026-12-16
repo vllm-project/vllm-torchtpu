@@ -446,10 +446,11 @@ def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
 @pytest.mark.parametrize(
     "reqs", [_CONV_REQS, _CONV_DECODE_REQS], ids=["mixed", "decode"]
 )
+@pytest.mark.parametrize("pool_rows", [_KERNEL - 1, _KERNEL], ids=["rows3", "rows4"])
 def test_short_conv_mixed_batch(
-    heads: int | None, num_tokens: int, reqs: list[Req]
+    heads: int | None, num_tokens: int, reqs: list[Req], pool_rows: int
 ) -> None:
-    _check_short_conv(heads, num_tokens, reqs, max_num_seqs=10)
+    _check_short_conv(heads, num_tokens, reqs, max_num_seqs=10, pool_rows=pool_rows)
 
 
 @pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
@@ -460,7 +461,12 @@ def test_short_conv_decode_bucket_below_max_num_seqs(heads: int | None) -> None:
 
 
 def _check_short_conv(
-    heads: int | None, num_tokens: int, reqs: list[Req], *, max_num_seqs: int
+    heads: int | None,
+    num_tokens: int,
+    reqs: list[Req],
+    *,
+    max_num_seqs: int,
+    pool_rows: int = _KERNEL - 1,
 ) -> None:
     rng = np.random.default_rng(0)
     channels, chan_offset, width, num_slots = 16, 8, 40, 12
@@ -470,7 +476,7 @@ def _check_short_conv(
     state_indices[-1] = -1
     qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
 
-    pool = np.array(_bf16(rng, (num_slots, _KERNEL - 1, width)))
+    pool = np.array(_bf16(rng, (num_slots, pool_rows, width)))
     expected_pool = pool.copy()
     x = np.asarray(_bf16(rng, (num_tokens, channels)))
     taps = rng.standard_normal((_KERNEL, channels)).astype(np.float32)
@@ -481,7 +487,7 @@ def _check_short_conv(
     for i, req in enumerate(reqs):
         tok = slice(qsl[i], qsl[i + 1])
         history = np.asarray(_bf16(rng, (req.context, channels)))
-        pool[slots[i], :, ch] = _state_of(history, channels)
+        pool[slots[i], : _KERNEL - 1, ch] = _state_of(history, channels)
         full = np.concatenate([history, x[tok]])
         dyn_full = None
         if dyn is not None:
@@ -489,11 +495,13 @@ def _check_short_conv(
                 [np.zeros((req.context, heads, _KERNEL)), dyn[tok]]
             )
         expected_y[tok] = reference.short_conv(full, taps, dyn_full)[req.context :]
-        expected_pool[slots[i], :, ch] = _state_of(full, channels)
+        expected_pool[slots[i], : _KERNEL - 1, ch] = _state_of(full, channels)
     for i, req in enumerate(reqs):
         if req.context == 0:
             # A new request ignores the stale state left in its slot.
-            pool[slots[i], :, ch] = np.asarray(_bf16(rng, (_KERNEL - 1, channels)))
+            pool[slots[i], : _KERNEL - 1, ch] = np.asarray(
+                _bf16(rng, (_KERNEL - 1, channels))
+            )
 
     y, new_pool = jax.jit(
         functools.partial(
@@ -507,8 +515,11 @@ def _check_short_conv(
     )  # fmt: skip
     assert y.dtype == jnp.bfloat16
     np.testing.assert_allclose(_f64(y), expected_y, **_CONV_TOL)
+    # Rows past the state are spare: only the state rows are checked.
+    state = (slice(None), slice(_KERNEL - 1))
     np.testing.assert_array_equal(
-        np.asarray(new_pool).view(np.uint16), expected_pool.view(np.uint16)
+        np.asarray(new_pool)[state].view(np.uint16),
+        expected_pool[state].view(np.uint16),
     )
 
 
