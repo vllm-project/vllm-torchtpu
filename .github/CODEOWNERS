@@ -89,12 +89,12 @@
 /tests/model_loader/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
 
 # Existing model directories (mamba keeps prior umbrella owners)
-/src/vllm_torchtpu/models/bailing_moe_v3/ @sixiang-google
-/tests/models/test_bailing_moe_v3.py @sixiang-google
+/src/vllm_torchtpu/models/bailing_moe_v3/ @sixiang-google @qizzzh @Nanfang-Li @QiliangCui
+/tests/models/test_bailing_moe_v3.py @sixiang-google @qizzzh @Nanfang-Li @QiliangCui
 /src/vllm_torchtpu/models/mamba/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
 /tests/models/mamba/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
-/src/vllm_torchtpu/models/vllm/kimi_k3/ @yiw-wang
-/tests/models/vllm/test_kimi_k3.py @yiw-wang
+/src/vllm_torchtpu/models/vllm/kimi_k3/ @yiw-wang @qizzzh @Nanfang-Li @QiliangCui
+/tests/models/vllm/test_kimi_k3.py @yiw-wang @qizzzh @Nanfang-Li @QiliangCui
 
 # Kernels: Umbrella Fallback
 /src/vllm_torchtpu/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter
