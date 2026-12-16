@@ -17,8 +17,8 @@ plan snapshots. Each names the implementation it selects as a
 
 VARIANTS = {
     "attention": {
-        # The XLA reference attention (rel bias + sink over the paged KV cache).
-        "xla_reference": {
+        # The Pallas rel-bias + sink ragged paged attention (ops.attention entry).
+        "pallas_kernel": {
             "op": "vllm_torchtpu.models.inkling2_mini.ops.attention:inkling2_attention",
         },
     },

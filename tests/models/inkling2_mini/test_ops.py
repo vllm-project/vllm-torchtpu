@@ -24,11 +24,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
-from vllm_torchtpu.models.inkling2_mini.kernels import short_conv_step
+from vllm_torchtpu.models.inkling2_mini.kernels import (
+    rel_sink_attention,
+    short_conv_step,
+)
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 
 _HEAD_DIM = 128
@@ -247,6 +251,87 @@ def test_attention_matches_segment_loop(window: int | None) -> None:
         np.asarray(cache).view(np.uint16), np.asarray(ref_cache).view(np.uint16)
     )
     np.testing.assert_allclose(_f64(out), _f64(ref_out), atol=8e-3, rtol=8e-3)
+
+
+def _kernel_case(reqs, *, heads, kv_heads, page_size, rel_extent, num_tokens, seed):
+    """Inputs with the one-token decodes first, as the runner orders them."""
+    rng = np.random.default_rng(seed)
+    reqs = sorted(reqs, key=lambda r: r.query != 1)
+    max_num_seqs, pages_per_seq = (
+        len(reqs) + 2,
+        max(math.ceil(r.seq_len / page_size) for r in reqs),
+    )
+    num_pages = max_num_seqs * pages_per_seq + 1
+    tables = rng.permutation(np.arange(1, num_pages))[: max_num_seqs * pages_per_seq]
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    num_decode = sum(r.query == 1 for r in reqs)
+    dist[:2] = num_decode
+    args = (
+        _bf16(rng, (num_tokens, heads, _HEAD_DIM), 1.5),
+        _bf16(rng, (num_tokens, kv_heads, _HEAD_DIM)),
+        _bf16(rng, (num_tokens, kv_heads, _HEAD_DIM)),
+        jnp.asarray(rng.standard_normal((num_tokens, heads, _D_REL)) * 2, jnp.float32),
+        jnp.asarray(rng.standard_normal((_D_REL, rel_extent)), jnp.bfloat16),
+        jnp.asarray(rng.standard_normal((num_tokens, heads)) * 2, jnp.float32),
+        _bf16(rng, (num_pages, page_size, kv_heads, 2, _HEAD_DIM)),
+        jnp.asarray(tables, jnp.int32),
+        jnp.asarray(seq_lens),
+        jnp.asarray(qsl),
+        jnp.asarray(dist),
+    )
+    return reqs, args
+
+
+@pytest.mark.parametrize(
+    "heads, kv_heads, page_size, window, rel_extent, num_tokens",
+    [
+        (3, 1, 128, 1024, 1024, 512),  # the TP8 shard of the real model
+        (3, 1, 128, None, 1024, 512),
+        (4, 2, 16, 40, 48, 256),
+        (4, 2, 16, None, 24, 256),
+    ],
+    ids=["model-sliding", "model-global", "small-sliding", "small-global"],
+)
+def test_kernel_matches_reference(
+    heads, kv_heads, page_size, window, rel_extent, num_tokens
+) -> None:
+    """The Pallas kernel (interpreted) against the XLA reference: outputs, and
+    the cache at every position a later step can read (with a window, the
+    keys of the last query block's window)."""
+    big = page_size == 128
+    reqs = (
+        [Req(5190, 1), Req(900, 1), Req(1023, 1), Req(1024, 1), Req(0, 1),
+         Req(0, 300), Req(1500, 130)]
+        if big
+        else [Req(70, 1), Req(5, 1), Req(0, 1), Req(130, 1), Req(0, 150),
+              Req(40, 37), Req(63, 2)]
+    )  # fmt: skip
+    reqs, args = _kernel_case(
+        reqs, heads=heads, kv_heads=kv_heads, page_size=page_size,
+        rel_extent=rel_extent, num_tokens=num_tokens, seed=5,
+    )  # fmt: skip
+    kwargs = dict(sm_scale=_HEAD_DIM**-0.5, sliding_window=window)
+    ref_out, ref_cache = attention.rel_sink_paged_attention(*args, **kwargs)
+    out, cache = rel_sink_attention.rel_sink_ragged_paged_attention(
+        *args, **kwargs, interpret=pltpu.InterpretParams()
+    )
+    np.testing.assert_allclose(_f64(out), _f64(ref_out), atol=2e-2, rtol=2e-2)
+
+    tables = np.asarray(args[7]).reshape(len(reqs) + 2, -1)
+    bq = rel_sink_attention.default_block_sizes(
+        page_size, tables.shape[1], window, decode=False
+    ).bq
+    for i, req in enumerate(reqs):
+        first = req.context
+        if window is not None:
+            last_block = req.context + (req.query - 1) // bq * bq
+            first = max(first, max(last_block - window + 1, 0) // page_size * page_size)
+        pos = np.arange(first, req.seq_len)
+        pages, slots = tables[i, pos // page_size], pos % page_size
+        np.testing.assert_array_equal(
+            np.asarray(cache[pages, slots]).view(np.uint16),
+            np.asarray(ref_cache[pages, slots]).view(np.uint16),
+        )
 
 
 def test_segment_table() -> None:

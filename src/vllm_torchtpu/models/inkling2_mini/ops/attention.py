@@ -13,6 +13,10 @@
 # limitations under the License.
 """Paged attention with Inkling2's relative position bias and per-token sink.
 
+``inkling2_attention`` runs the Pallas kernel
+(``kernels/rel_sink_attention.py``); ``rel_sink_paged_attention`` below is the
+XLA reference it is tested against.
+
 Per layer, ``inkling2_attention`` writes this step's K/V into the layer's
 Pallas paged KV cache and returns the attention output of every token:
 
@@ -51,6 +55,9 @@ from torch.tpu import pallas
 
 from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import merge_kv
 from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
+from vllm_torchtpu.models.inkling2_mini.kernels.rel_sink_attention import (
+    rel_sink_ragged_paged_attention,
+)
 from vllm_torchtpu.models.inkling2_mini.ops.ragged import (
     rank_positions,
     token_sequence_ids,
@@ -342,8 +349,8 @@ def inkling2_attention(
     sm_scale: float,
     sliding_window: int | None,
 ) -> torch.Tensor:
-    """Torch entry of ``rel_sink_paged_attention``; updates
-    ``kv_cache`` in place and returns the attention output."""
+    """Torch entry of the attention; updates ``kv_cache`` in place and returns
+    the attention output."""
     new_kv_cache, out = _attention_op(
         kv_cache,
         q,
@@ -380,7 +387,7 @@ def _attention_op(
     sm_scale: float,
     sliding_window: int,
 ) -> tuple[jax.Array, jax.Array]:
-    out, kv_cache = rel_sink_paged_attention(
+    out, kv_cache = rel_sink_ragged_paged_attention(
         q,
         k,
         v,

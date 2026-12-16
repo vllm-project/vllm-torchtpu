@@ -20,5 +20,5 @@ loader resolves the name, so no knob needs its own environment variable."""
 DEFAULT_PROFILE = "baseline"
 
 PROFILES = {
-    "baseline": {"attention": "xla_reference"},
+    "baseline": {"attention": "pallas_kernel"},
 }
