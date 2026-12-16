@@ -1725,7 +1725,10 @@ def export(
         xla_options = {**xla_options, **dict(compile_env_fn())}
     libtpu_args_fn = getattr(model, "libtpu_init_args", None)
     if callable(libtpu_args_fn):
-        for token in libtpu_args_fn():
+        libtpu_args = [tok for raw in libtpu_args_fn() if (tok := str(raw).strip())]
+        if libtpu_args:
+            metadata_doc["libtpu_init_args"] = libtpu_args
+        for token in libtpu_args:
             if not token.startswith("--xla_"):
                 continue
             name, sep, value = token.removeprefix("--").partition("=")
