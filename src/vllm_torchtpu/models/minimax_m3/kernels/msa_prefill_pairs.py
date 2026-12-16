@@ -86,7 +86,8 @@ _TURN = 48
 # one copy when their pages are consecutive in the cache (the head-parallel
 # rounds' buffer pages of a request's blocks are, and every context page is
 # a segment of a long chunk), else page by page; one wait takes them all.
-_RUN = 8
+# Runs of 16 ran 0-2% faster than runs of 8 (32: no better than 16).
+_RUN = 16
 # Turns ahead that a block's page copy starts: one turn left the copies'
 # latency exposed (two turns ahead: -12% a call; three: no better).
 _AHEAD = 2
@@ -1420,7 +1421,10 @@ def _kernel(
         for t in range(_AHEAD):  # the copies started for the turns after the last
             wait_turn((turns + t) % (_AHEAD + 1) * _TURN)
 
-    if identity_table:  # runs of keys are runs of pages, found cheaply
+    if identity_table:
+        # A run of keys is a run of pages, told from two keys: copied by
+        # page, sparse selections too (1.2-1.4 blocks a segment) ran 2-3%
+        # faster than block by block.
         by_pages()
     else:
         by_page = turns * _TURN >= _PAGE_COPY_MIN_BLOCKS * num_pages
@@ -1650,8 +1654,10 @@ def msa_sparse_attention_lse_pairs(
     / ``v_scale_row + 2 g``, its queries heads ``[g Hg, (g + 1) Hg)``, its
     outputs those rows of ``out [G * Hg, T, D]``, as G calls concatenated
     would. ``plan``: `plan_pairs` of the same arguments (default: planned
-    here). ``identity_table``: the caller's ``page_table`` maps every key to
-    itself (the kernel reads keys as pages). Needs the max-free softmax
+    here). ``identity_table``: the caller guarantees that ``page_table`` maps
+    every key to itself; the kernel then reads keys as pages and never
+    reads the table (another table gives wrong pages). Needs the max-free
+    softmax
     (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
