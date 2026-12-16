@@ -387,6 +387,24 @@ class Eagle3Proposer:
         (`shape_variants.warmup()` with retraces)."""
         return self._draft_sequence_parallel and sequence_parallel.min_rows() > 0
 
+    def draft_needs_per_bucket_traces(self) -> bool:
+        """Whether the draft's compiled forward branches on its token count,
+        so its first trace takes one trace per side in shape_variants.warmup():
+        its sequence-parallel MoE slices some buckets and keeps others
+        replicated (draft_form_varies_with_rows), or its step-0 post-attention
+        gather runs on 4 or 8 rows at the small buckets
+        (qwen3_next_patch._step0_effective_gather_indices)."""
+        if self.draft_form_varies_with_rows():
+            return True
+        from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+            is_step0_post_attn_gather_installed,
+        )
+
+        return (
+            is_step0_post_attn_gather_installed(self.draft_model)
+            and self._padded_loop_bucket(self.runner.max_num_reqs) > 4
+        )
+
     def _loop_rows_sliced(self) -> bool:
         """The row form of the loop programs (`_mtp_fused_loop`,
         `_mtp_loop_model`) at every loop bucket.

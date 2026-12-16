@@ -1145,6 +1145,8 @@ def _sided_draft_runner(
     drafter = object.__new__(Eagle3Proposer)
     drafter.draft_model = draft
     drafter.draft_vllm_config = None
+    # The draft branches on its token count, so the sweep runs in the window.
+    drafter.draft_needs_per_bucket_traces = lambda: True
     decode = tpu_runner._get_padded_token_len(paddings, 1 + k)
 
     def one(P, idx, quiet=False, greedy=True):
@@ -1267,6 +1269,38 @@ def test_spec_warmup_builds_draft_buckets_only_batched_steps_reach(monkeypatch):
     ]
     for bucket in (8, 16, 32, 64):
         draft(bucket)
+
+
+@pytest.mark.parametrize("per_bucket", [False, True])
+def test_spec_warmup_opens_the_window_only_for_a_draft_that_branches(
+    monkeypatch, per_bucket
+):
+    """A draft whose forward does not branch on its token count (an EAGLE
+    draft, or an MTP draft without sequence-parallel thresholds or the step-0
+    gather's row slice) traces as outside a warm-up: no AOT trace tag, and no
+    model branches on the token count. Only a draft that branches gets the
+    window."""
+    seen = []
+    runner, draft = _sided_draft_runner(
+        monkeypatch, [8, 16, 32], lambda n: 0, k=3, max_model_len=4096, max_num_seqs=4
+    )
+    runner.drafter.draft_needs_per_bucket_traces = lambda: per_bucket
+    real = runner._warmup_one_spec_request.side_effect
+
+    def recording(P, idx, quiet=False, greedy=True):
+        seen.append(
+            (
+                tpu_runner.shape_variants.in_warmup(),
+                tpu_runner.shape_variants.aot_cache_tag() is not None,
+            )
+        )
+        if per_bucket:
+            return real(P, idx, quiet=quiet, greedy=greedy)
+        return True
+
+    runner._warmup_one_spec_request = MagicMock(side_effect=recording)
+    _run_spec_warmup(runner)
+    assert seen and set(seen) == {(per_bucket, per_bucket)}
 
 
 def test_spec_warmup_refuses_to_start_when_a_retraced_bucket_fails_twice(

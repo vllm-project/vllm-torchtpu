@@ -11371,19 +11371,30 @@ class TPUModelRunner(GPUModelRunner):
             # (1) First-pass / first-decode shapes depend on the prompt length:
             # sweep one synthetic request per prompt-token bucket at nr=1. Each
             # runs the REAL two-phase propose+verify+sampling dispatch, so
-            # torch-tpu emits the same fused programs serving will hit. The
-            # draft's forward may branch on its token count (the step-0
-            # gather's row slice, the sequence-parallel row threshold), so the
-            # sweep runs in shape_variants.warmup(): a bucket the draft's
-            # current trace refused gets a retrace. The loop programs keep one
-            # trace (Eagle3Proposer._trace_loop_program).
-            with shape_variants.warmup() as buckets:
+            # torch-tpu emits the same fused programs serving will hit. A
+            # draft whose forward branches on its token count
+            # (Eagle3Proposer.draft_needs_per_bucket_traces) runs the sweep in
+            # shape_variants.warmup(): a bucket the draft's current trace
+            # refused gets a retrace. Any other draft traces as outside a
+            # warm-up. The loop programs keep one trace
+            # (Eagle3Proposer._trace_loop_program).
+            drafter = self.drafter
+            per_bucket = (
+                isinstance(drafter, Eagle3Proposer)
+                and drafter.draft_model is not None
+                and drafter.draft_needs_per_bucket_traces()
+            )
+            with (
+                shape_variants.warmup() if per_bucket else contextlib.nullcontext()
+            ) as buckets:
                 for i, P in warmup_buckets.prompt_buckets(
                     self.num_tokens_paddings,
                     self.speculative_config.num_speculative_tokens,
                     self.max_model_len,
                 ):
                     if int(P) > self.max_model_len:
+                        if buckets is None:
+                            continue
                         # A single request's prompt can't exceed max_model_len
                         # (its prompt would overflow token_ids_cpu), so only a
                         # batched step reaches this bucket. Run the draft's
@@ -11418,7 +11429,7 @@ class TPUModelRunner(GPUModelRunner):
                                     "side's graph"
                                 )
                         continue
-                    retraced = buckets.needs_retrace(P)
+                    retraced = buckets is not None and buckets.needs_retrace(P)
                     if retraced:
                         self._retrace_eagle_draft()
                     # Greedy and non-greedy (do_sampling=True) verify+sample are
@@ -11445,7 +11456,8 @@ class TPUModelRunner(GPUModelRunner):
                                 "start a server whose draft would serve that "
                                 "bucket with the other side's graph"
                             )
-                self._check_draft_buckets_built(buckets)
+                if buckets is not None:
+                    self._check_draft_buckets_built(buckets)
             # (2) Batched spec steps. A bucketed-draft proposer depends on no
             # exact request count, so one count per program-bucket combination
             # (`_spec_warmup_bucket_grid`), each with a short decode run and a
