@@ -11,10 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Temporary Draft-PR stub for DeepSeek-V4.1 cache helpers (PR-10/12a/12b).
+"""Temporary stub for DeepSeek-V4.1 cache helpers, for DSpark review only.
 
-Drop this commit on rebase once the full ``deepseek_v41`` cache, metadata, and
-attention modules land on ``main`` (``git rebase --onto origin/main <commit1>``).
+Replaced by the real ``deepseek_v41/cache.py`` (``DsV41CacheMixin``, paged SWA
+cache rows) when this PR is rebased onto it; do not import it from anything else.
 """
 
 from __future__ import annotations

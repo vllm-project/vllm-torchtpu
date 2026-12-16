@@ -15,7 +15,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+import re
+from collections.abc import Callable, Iterable, Sequence
 from copy import copy
 from typing import cast
 
@@ -23,17 +24,19 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.qwen3_dspark import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
 )
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.models.deepseek_v41.nvidia import dspark as upstream_dspark
 from vllm.models.deepseek_v41.nvidia import model as upstream
+from vllm.transformers_utils.config import get_hf_text_config
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -56,6 +59,27 @@ logger = init_logger(__name__)
 type ContextSlotMeta = Tensor | AttentionMetadata | None
 _DEFAULT_DSPARK_LAYERS: int = 3
 _LAYER_PARAM_PREFIX = "model.layers."
+_MTP_NAME_RE = re.compile(r"mtp\.(\d+)\.(.*)")
+# Routed-expert scale names; their suffix depends on the expert dtype (fp4
+# experts register ``.weight_scale``, block-fp8 experts ``.weight_scale_inv``).
+_EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
+# Decoder-layer params whose checkpoint shards stack into one fused param:
+# (param_name, ckpt_shard_name, shard_id).
+_STACKED_PARAMS_MAPPING: tuple[tuple[str, str, int], ...] = (
+    ("gate_up_proj", "w1", 0),
+    ("gate_up_proj", "w3", 1),
+    ("attn.fused_wqa_wkv", "attn.wq_a", 0),
+    ("attn.fused_wqa_wkv", "attn.wkv", 1),
+)
+# Head-stack params that live at model level (main_proj / main_norm under
+# mtp.0, the rest under the last stage) rather than under model.layers.{i}.
+_HEAD_STACK_PREFIXES: tuple[str, ...] = (
+    "main_proj.",
+    "main_norm.",
+    "norm.",
+    "markov_head.",
+    "confidence_head.",
+)
 
 
 _TARGET_LAYER_ID_KEYS: tuple[str, ...] = (
@@ -98,6 +122,38 @@ def _resolve_draft_target_layers(hf_config: object) -> tuple[int, ...]:
             "eagle_aux_hidden_state_layer_ids must be 1-based layer indices (>= 1)."
         )
     return resolved
+
+
+def _draft_layer_index(name: str) -> int:
+    """Draft layer index of a ``model.layers.{i}.*`` param name.
+
+    Not ``extract_layer_index``: routed-expert names (``...experts.{e}...``)
+    carry a second integer.
+    """
+    return int(name.removeprefix(_LAYER_PARAM_PREFIX).split(".", 1)[0])
+
+
+def _make_draft_model_config(
+    model_config: ModelConfig, hf_config: object
+) -> ModelConfig:
+    """Shallow-copy the target ``model_config`` and rebind it to the draft config.
+
+    The copy keeps the target's TPU-normalized fields (dtype, quantization,
+    overrides), which ``spec_config.draft_model_config`` does not get. Besides
+    ``hf_config``, ``hf_text_config`` must be rebound too: ModelConfig derives
+    it once in ``__post_init__`` and ``get_model_arch_config()`` reads it, so a
+    plain copy would rebuild the *target's* arch config for the draft. (DSV4.1
+    drafts reuse the target's config.json today, so the two arch configs match;
+    the draft depth comes from ``n_mtp_layers``, not ``num_hidden_layers``.)
+    """
+    draft_model_config = copy(model_config)
+    draft_model_config.hf_config = hf_config
+    if isinstance(draft_model_config, ModelConfig):
+        draft_model_config.hf_text_config = get_hf_text_config(hf_config)
+        draft_model_config.model_arch_config = (
+            draft_model_config.get_model_arch_config()
+        )
+    return draft_model_config
 
 
 def _insert_context_kv(
@@ -171,14 +227,10 @@ class DSparkDeepseekV41Model(nn.Module):
         # Rebind draft hf_config onto a shallow VllmConfig copy without mutating
         # the caller's target config; DeepseekV41MoE selects dspark_* expert
         # counts for layer indices >= num_hidden_layers.
-        draft_model_config = copy(vllm_config.model_config)
         draft_vllm_config = copy(vllm_config)
-        draft_model_config.hf_config = hf_config
-        if isinstance(draft_model_config, ModelConfig):
-            draft_model_config.model_arch_config = (
-                draft_model_config.get_model_arch_config()
-            )
-        draft_vllm_config.model_config = draft_model_config
+        draft_vllm_config.model_config = _make_draft_model_config(
+            vllm_config.model_config, hf_config
+        )
 
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         topk_buffer = torch.empty(max_tokens, hf_config.index_topk, dtype=torch.int32)
@@ -322,16 +374,26 @@ class DSparkDeepseekV41Model(nn.Module):
         return collapse(mhc_post(hidden, residual, post_mix, res_mix), pre_mix)
 
 
-class DSparkDeepseekV41ForCausalLM(
-    upstream_dspark.DSparkDeepseekV4ForCausalLM,
-    upstream.DeepseekV4MixtureOfExperts,
-):
-    """Registry entry for ``architectures=["DSparkV41DraftModel"]`` on TPU."""
+class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExperts):
+    """Registry entry for ``architectures=["DSparkV41DraftModel"]`` on TPU.
 
+    Implements the DFlash/DSpark proposer hooks and the ``mtp.{i}.*`` weight
+    loading itself rather than subclassing vLLM's NVIDIA
+    ``DSparkDeepseekV4ForCausalLM`` (as ``deepseek_v4/dspark.py`` does), so GPU
+    internals and their changes across vLLM versions do not leak in.
+    """
+
+    # Draft weights ship in the target checkpoint (mtp.*) without embed/head;
+    # the proposer aliases the target's embed_tokens / lm_head after load.
+    has_own_embed_tokens = False
+    has_own_lm_head = False
+    # Full-vocab draft: draft ids are target ids, no d2t remapping.
+    draft_id_to_target_id = None
+    # Opt into DFlashProposer's model-native context-KV path.
     owns_context_kv = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        nn.Module.__init__(self)
+        super().__init__()
         validate_draft_tp(vllm_config)
         assert vllm_config.speculative_config is not None
         draft_model_config = vllm_config.speculative_config.draft_model_config
@@ -348,19 +410,19 @@ class DSparkDeepseekV41ForCausalLM(
             isinstance(self.quant_config, Fp8Config)
             and self.quant_config.weight_block_size is not None
         )
-        # pyrefly: ignore[bad-override-mutable-attribute]
-        self.model: DSparkDeepseekV41Model = DSparkDeepseekV41Model(
+        self.model = DSparkDeepseekV41Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        # pyrefly: ignore[bad-override-mutable-attribute]
+        # Aliased to the target's lm_head by the proposer's sharing utility.
         self.lm_head: nn.Module | None = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
-        # Checkpoint ``mtp.{i}`` stages seen across (possibly chunked)
-        # load_weights calls; validated once in process_weights_after_loading.
-        # ``_load_weights_called`` tells a real load that found no draft stage
-        # apart from a dummy / random-init load, which never calls it.
-        self._loaded_mtp_stages: set[int] = set()
+        # Load bookkeeping across (possibly chunked) load_weights calls,
+        # checked once in process_weights_after_loading. _load_weights_called
+        # tells a real load apart from a dummy / random-init one, which never
+        # calls load_weights.
         self._load_weights_called = False
+        self._loaded_mtp_stages: set[int] = set()
+        self._loaded_confidence_head = False
         self.set_moe_parameters()
 
     def set_moe_parameters(self) -> None:
@@ -368,10 +430,21 @@ class DSparkDeepseekV41ForCausalLM(
             self, self.model.layers, self.parallel_config, self.config
         )
 
+    # --- Hooks consumed by DFlashProposer / DSparkProposer -----------------
+
+    def embed_input_ids(self, input_ids: Tensor) -> Tensor:
+        return self.model.embed_input_ids(input_ids)
+
+    def combine_hidden_states(self, aux_hidden_states: Tensor) -> Tensor:
+        return self.model.combine_hidden_states(aux_hidden_states)
+
     def get_draft_attn_causal(self) -> list[bool]:
         return [False] * len(self.model.layers)
 
-    # pyrefly: ignore[bad-override]
+    def get_draft_kv_cache_layer_names(self) -> list[str]:
+        layers = cast(Iterable[DeepseekV41DecoderLayer], self.model.layers)
+        return [layer.attn.swa_cache_layer.prefix for layer in layers]
+
     def precompute_and_store_context_kv(
         self,
         context_states: Tensor,
@@ -382,72 +455,229 @@ class DSparkDeepseekV41ForCausalLM(
             context_states, context_positions, context_slot_mappings
         )
 
+    def forward(
+        self,
+        input_ids: Tensor,
+        positions: Tensor,
+        inputs_embeds: Tensor | None = None,
+    ) -> Tensor:
+        """Return the pre-norm collapsed head hidden ``[T, hidden_size]``."""
+        return self.model(input_ids, positions, inputs_embeds)
+
+    def compute_logits(self, hidden_states: Tensor) -> Tensor:
+        """Base logits = lm_head(norm(pre-norm head hidden))."""
+        if self.lm_head is None:
+            raise RuntimeError(
+                "DSpark lm_head is not set; the proposer shares the target's "
+                "lm_head after load (has_own_lm_head=False)."
+            )
+        return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
+
+    def compute_draft_logits(self, hidden_states: Tensor) -> Tensor:
+        # Full-vocab draft: base logits, no d2t scatter.
+        return self.compute_logits(hidden_states)
+
     def map_draft_to_target(self, draft_ids: Tensor) -> Tensor:
         return draft_ids.to(torch.int32)
+
+    def markov_embed(self, token_ids: Tensor) -> Tensor:
+        return self.model.markov_head.embed(token_ids)
+
+    def markov_bias(self, markov_embed: Tensor) -> Tensor:
+        return self.model.markov_head.bias(markov_embed, self.logits_processor)
+
+    def compute_confidence(self, head_hidden: Tensor, markov_embed: Tensor) -> Tensor:
+        """Per-position acceptance probability for each drafted token."""
+        assert self.model.confidence_head is not None
+        return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
+
+    # --- Weight loading ----------------------------------------------------
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Skip non-``mtp.*`` target and vision checkpoint weights before fetch."""
         return self._remap_dspark_name(name) is None
 
     def _remap_dspark_name(self, name: str) -> str | None:
-        # vllm>=0.34 upstream load_weights also yields every draft wkv as
-        # ``context_wkv_proj.*`` for its fused GPU projection; the TPU drafter
-        # projects context KV per layer, so drop those duplicates.
-        if name.endswith("ffn.gate.bias_vl") or name.startswith("context_wkv_proj."):
+        """Map a checkpoint ``mtp.{i}.*`` name to this model's parameter path.
+
+        Returns None for weights the drafter does not own: non-``mtp`` names
+        (target model), the vision-only ``ffn.gate.bias_vl``, and the
+        confidence head when it is disabled.
+        """
+        match = _MTP_NAME_RE.fullmatch(name)
+        if match is None or name.endswith(".ffn.gate.bias_vl"):
             return None
-        return super()._remap_dspark_name(name)
+        stage, rest = int(match.group(1)), match.group(2)
+        if rest.startswith("confidence_head.") and self.model.confidence_head is None:
+            return None
+        # The checkpoint calls the Markov head's factors embed/head;
+        # DSparkMarkovHead registers them as markov_w1/markov_w2.
+        if rest.startswith("markov_head.embed."):
+            return "model.markov_head.markov_w1." + rest.removeprefix(
+                "markov_head.embed."
+            )
+        if rest.startswith("markov_head.head."):
+            return "model.markov_head.markov_w2." + rest.removeprefix(
+                "markov_head.head."
+            )
+        if rest.startswith(_HEAD_STACK_PREFIXES):
+            return f"model.{rest}"
+        return f"{_LAYER_PARAM_PREFIX}{stage}.{rest}"
+
+    def _expert_params_mapping(self) -> list[tuple[str, str, int, str]]:
+        # Draft MoE layers use the dspark_* expert counts, not the backbone's.
+        num_experts = int(
+            getattr(self.config, "dspark_n_routed_experts", 0)
+            or self.config.n_routed_experts
+        )
+        first_ffn = cast(DeepseekV41DecoderLayer, self.model.layers[0]).ffn
+        if getattr(first_ffn, "use_native_mega_moe", False):
+            return upstream.make_deepseek_v4_expert_params_mapping(num_experts)
+        return fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="w1",
+            ckpt_down_proj_name="w2",
+            ckpt_up_proj_name="w3",
+            num_experts=num_experts,
+        )
+
+    def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
+        """Load the ``mtp.{i}.*`` draft weights from the target checkpoint.
+
+        Non-``mtp`` weights belong to the target model and are skipped;
+        embed_tokens / lm_head are aliased from the target. Stages and the
+        confidence head are tracked across calls and checked once in
+        ``process_weights_after_loading``.
+        """
+        self._load_weights_called = True
+        params_dict = dict(self.named_parameters())
+        expert_mapping = self._expert_params_mapping()
+        loaded_params: set[str] = set()
+        with torch.no_grad():
+            for ckpt_name, ckpt_weight in weights:
+                name = self._remap_dspark_name(ckpt_name)
+                if name is None:
+                    continue
+                if name.startswith(_LAYER_PARAM_PREFIX):
+                    self._loaded_mtp_stages.add(_draft_layer_index(name))
+                elif name.startswith("model.confidence_head."):
+                    self._loaded_confidence_head = True
+                loaded_params |= self._load_param(
+                    params_dict, expert_mapping, name, ckpt_weight
+                )
+        return loaded_params
+
+    def _load_param(
+        self,
+        params_dict: dict[str, nn.Parameter],
+        expert_mapping: list[tuple[str, str, int, str]],
+        name: str,
+        loaded_weight: Tensor,
+    ) -> set[str]:
+        """Load one remapped checkpoint tensor; return the param names it filled."""
+        # .scale -> the scale param name registered by the quant method.
+        if name.endswith(".scale"):
+            if _EXPERT_SCALE_RE.search(name):
+                expert_fp4 = getattr(self.config, "expert_dtype", "fp4") == "fp4"
+                suffix = ".weight_scale" if expert_fp4 else ".weight_scale_inv"
+            else:
+                suffix = f".{self.linear_scale_name}"
+            name = name.removesuffix(".scale") + suffix
+
+        if ".shared_experts." in name:
+            layer = cast(
+                DeepseekV41DecoderLayer, self.model.layers[_draft_layer_index(name)]
+            )
+            experts = getattr(layer.ffn, "experts", None)
+            if experts is not None and getattr(
+                experts, "has_fused_shared_experts", False
+            ):
+                return {experts.load_shared_expert_weight(name, loaded_weight)}
+            name = name.replace(".shared_experts.w2", ".shared_experts.down_proj")
+            if self.pad_shared_expert:
+                loaded_weight = upstream.DeepseekV4Model._pad_shared_expert_weight(
+                    self.quant_config, name, loaded_weight
+                )
+        elif ".experts." in name:
+            return self._load_routed_expert(
+                params_dict, expert_mapping, name, loaded_weight
+            )
+
+        # Stacked rules apply only to decoder-layer weights; head-stack params
+        # load directly (e.g. markov_w1 must not hit the w1 shard rule).
+        if name.startswith(_LAYER_PARAM_PREFIX):
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
+                if weight_name in name:
+                    name = name.replace(weight_name, param_name)
+                    param = params_dict[name]
+                    param.weight_loader(param, loaded_weight, shard_id)
+                    return {name}
+        if name.endswith(".ffn.gate.bias"):
+            name = name.replace(".ffn.gate.bias", ".ffn.gate.e_score_correction_bias")
+        param = params_dict[name]
+        getattr(param, "weight_loader", default_weight_loader)(param, loaded_weight)
+        return {name}
+
+    @staticmethod
+    def _load_routed_expert(
+        params_dict: dict[str, nn.Parameter],
+        expert_mapping: list[tuple[str, str, int, str]],
+        name: str,
+        loaded_weight: Tensor,
+    ) -> set[str]:
+        # E8M0 expert scales: keep the raw exponent bytes.
+        if "weight_scale" in name and loaded_weight.dtype == torch.float8_e8m0fnu:
+            loaded_weight = loaded_weight.view(torch.uint8)
+        loaded: set[str] = set()
+        # A checkpoint expert can map to several local physical replicas, so
+        # load every match; experts owned by other EP ranks return False.
+        for param_name, weight_name, expert_id, shard_id in expert_mapping:
+            if weight_name not in name:
+                continue
+            mapped = name.replace(weight_name, param_name)
+            param = params_dict[mapped]
+            if param.weight_loader(
+                param,
+                loaded_weight,
+                mapped,
+                shard_id=shard_id,
+                expert_id=expert_id,
+                return_success=True,
+            ):
+                loaded.add(mapped)
+        return loaded
 
     def process_weights_after_loading(self) -> None:
-        """Validate loaded DSpark stages, then finalize mHC broadcast weights.
+        """Validate the loaded checkpoint, then finalize mHC broadcast weights.
 
         Called once by the vLLM model loader after every ``load_weights`` call,
-        so the stage check also covers chunked loading.
+        so the checks also cover chunked loading.
         """
-        self._validate_loaded_mtp_stages()
+        if self._load_weights_called:
+            self._validate_loaded_mtp_stages()
+            if (
+                self.model.confidence_head is not None
+                and not self._loaded_confidence_head
+            ):
+                # Uninitialized weights would score drafts at random; without
+                # the head the proposer verifies every draft.
+                logger.warning(
+                    "DSpark checkpoint has no confidence_head weights; disabling "
+                    "the confidence head."
+                )
+                self.model.confidence_head = None
         self.model.finalize_mhc_broadcast_weights()
 
     def _validate_loaded_mtp_stages(self) -> None:
-        if not self._load_weights_called:
-            # vLLM's DummyModelLoader (random-init) never calls load_weights.
-            # Any real load reaches load_weights, even one whose checkpoint has
-            # no mtp.* decoder weights; that case falls through and raises.
-            return
         expected_stages = set(range(len(self.model.layers)))
         if self._loaded_mtp_stages != expected_stages:
             # With FP8 checkpoints the model loader skips its own
             # weights-not-loaded check, so a missing stage (at the end or in
-            # the middle) would otherwise leave a draft layer uninitialized
-            # without any error.
+            # the middle, or all of them) would otherwise leave draft layers
+            # uninitialized without any error.
             raise ValueError(
                 "DSpark checkpoint provides decoder weights for mtp stage(s) "
                 f"{sorted(self._loaded_mtp_stages)} but the config builds "
                 f"draft layers {sorted(expected_stages)} (n_mtp_layers / "
                 "num_nextn_predict_layers); they must match."
             )
-
-    def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
-        """Record ``mtp.{i}`` decoder stages, then defer to the upstream loader.
-
-        Only names that map to ``model.layers.{i}`` count as stage ``i``, so a
-        stage that only contributes head-stack weights (``norm``,
-        ``markov_head``, ``confidence_head``) is not mistaken for a loaded
-        decoder layer. Stages accumulate across calls and are validated once in
-        ``process_weights_after_loading``. Note: vllm v0.33.0 upstream drops
-        ``confidence_head`` if a single call sees no confidence weights, so it
-        assumes one ``load_weights`` call per load (true for the current
-        ``DefaultModelLoader`` path); vllm>=0.34 removed that behaviour.
-        """
-
-        def _record_stages(
-            named_weights: Iterable[tuple[str, Tensor]],
-        ) -> Iterator[tuple[str, Tensor]]:
-            for name, weight in named_weights:
-                mapped = self._remap_dspark_name(name)
-                if mapped is not None and mapped.startswith(_LAYER_PARAM_PREFIX):
-                    stage = mapped.removeprefix(_LAYER_PARAM_PREFIX).split(".", 1)[0]
-                    self._loaded_mtp_stages.add(int(stage))
-                yield name, weight
-
-        self._load_weights_called = True
-        with torch.no_grad():
-            return super().load_weights(_record_stages(weights))

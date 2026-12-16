@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -488,16 +490,17 @@ def test_dspark_context_kv_placeholder_warns_at_init_and_compiles_fullgraph(
     """
     _patch_stub_dspark_submodules(monkeypatch)
     warnings: list[str] = []
-    monkeypatch.setattr(
-        dspark_mod.logger,
-        "warning_once",
-        lambda msg, *args, **kwargs: warnings.append(msg),
-        raising=False,
-    )
     cfg = _make_stub_dspark_vllm_config()
-    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    # Scope only the logger patch; the submodule stubs stay in place.
+    with monkeypatch.context() as m:
+        m.setattr(
+            dspark_mod.logger,
+            "warning_once",
+            lambda msg, *args, **kwargs: warnings.append(msg),
+            raising=False,
+        )
+        dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
     assert len(warnings) == 1 and "placeholder" in warnings[0]
-    monkeypatch.undo()
 
     aux = torch.zeros((2, 32), dtype=torch.float32)
     pos = torch.arange(2, dtype=torch.int32)
@@ -630,6 +633,69 @@ def test_dspark_rejects_load_without_mtp_decoder_weights(
         assert dspark._loaded_mtp_stages == set()
         with pytest.raises(ValueError, match=r"stage\(s\) \[\].*must match"):
             dspark.process_weights_after_loading()
+
+
+def test_dspark_confidence_head_tracked_across_chunked_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confidence weights in a later chunk keep the head enabled."""
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config(enable_confidence_head=True)
+    sink = torch.zeros(4, dtype=torch.float32)
+
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    conf_head = cast(_StubConfidenceHead, dspark.model.confidence_head)
+    conf_w = torch.full_like(conf_head.proj.weight, 0.5)
+    for stage in range(3):  # first chunks carry no confidence weights
+        dspark.load_weights([(f"mtp.{stage}.attn.attn_sink", sink.clone())])
+    loaded = dspark.load_weights([("mtp.2.confidence_head.proj.weight", conf_w)])
+    assert loaded == {"model.confidence_head.proj.weight"}
+    dspark.process_weights_after_loading()
+    assert dspark.model.confidence_head is conf_head
+    torch.testing.assert_close(conf_head.proj.weight, conf_w)
+
+    # A random-init (dummy) load never calls load_weights: keep the head.
+    dummy = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    dummy.process_weights_after_loading()
+    assert dummy.model.confidence_head is not None
+
+
+def test_make_draft_model_config_rebinds_hf_text_config(tmp_path: Path) -> None:
+    """The draft ModelConfig copy must describe the draft, not the target.
+
+    ``ModelConfig.get_model_arch_config()`` reads ``hf_text_config``, which
+    ``__post_init__`` derives once; rebinding only ``hf_config`` on a shallow
+    copy would rebuild the target's arch config.
+    """
+    from transformers import LlamaConfig
+    from vllm.config import ModelConfig
+
+    target_hf = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "num_hidden_layers": 2,
+        "vocab_size": 128,
+        "max_position_embeddings": 256,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(target_hf))
+    target = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True, dtype="float32")
+    # Real DSV4.1 drafts reuse the target's config.json, so both report the
+    # same num_hidden_layers (the draft depth comes from n_mtp_layers). Make
+    # the draft differ here only so a stale hf_text_config is observable.
+    draft_hf = LlamaConfig(**{**target_hf, "num_hidden_layers": 5})
+
+    draft = dspark_mod._make_draft_model_config(target, draft_hf)
+
+    assert draft.hf_config is draft_hf
+    assert draft.hf_text_config is draft_hf
+    assert draft.model_arch_config.total_num_hidden_layers == 5
+    # The caller's target config is untouched.
+    assert target.hf_text_config is target.hf_config
+    assert target.model_arch_config.total_num_hidden_layers == 2
 
 
 def test_dspark_target_layers_match_proposer_normalization(
@@ -1014,7 +1080,7 @@ def test_dspark_inputs_embeds_positional_and_keyword_without_embed_tokens(
     )
 
 
-def test_dspark_inherited_logit_markov_and_confidence_hooks(
+def test_dspark_logit_markov_and_confidence_hooks(
     cpu_dist_ctx: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     del cpu_dist_ctx
@@ -1041,7 +1107,7 @@ def test_dspark_inherited_logit_markov_and_confidence_hooks(
     )
     hidden = dspark(ids, pos, embeds)
     assert dspark.lm_head is None
-    with pytest.raises(AttributeError):
+    with pytest.raises(RuntimeError, match="lm_head is not set"):
         dspark.compute_draft_logits(hidden)
 
     dspark.lm_head = target_lm_head
@@ -1233,10 +1299,15 @@ def test_dspark_load_weights_populates_broadcast_and_forwards_exact(
     assert all("bias_vl" not in k and not k.startswith("layers.") for k in loaded)
     if include_confidence:
         assert "model.confidence_head.proj.weight" in loaded
-        assert dspark.model.confidence_head is not None
     assert first_layer.hc_attn_fn_broadcast is None
     dspark.process_weights_after_loading()
     assert first_layer.hc_attn_fn_broadcast is not None
+    # A checkpoint without confidence weights disables the head instead of
+    # leaving it uninitialized (vLLM >= 0.34 upstream no longer does this).
+    if include_confidence:
+        assert dspark.model.confidence_head is not None
+    else:
+        assert dspark.model.confidence_head is None
 
     out_2d = dspark(ids, pos)
     torch.testing.assert_close(out_2d, out_3d, rtol=1e-4, atol=1e-4)
