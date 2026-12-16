@@ -358,12 +358,13 @@ def layer_refusal(layer: Any, n: int) -> str | None:
 
 def layer_geom(layer: Any, n: int) -> tuple[int, int, int]:
     """(num_experts, native experts per rank, slots per rank) of an EP layer."""
-    from vllm_torchtpu.layers.adapter import moe_redundant
+    from vllm_torchtpu.layers.adapter import mkb_layout, moe_redundant
 
     routed = layer.block_sparse_moe.experts.routed_experts
     e = int(layer.block_sparse_moe.gate.weight.shape[0])
     local = moe_redundant.native_experts(routed) or e // n
-    return e, int(local), int(routed.w13_weight.shape[0])
+    # restack_ep drops routed.w13_weight (the [L, ...] stacks hold it): read the slot count through ep_operands
+    return e, int(local), int(mkb_layout.ep_operands(routed)[0].shape[-3])
 
 
 def cfg_for(layer: Any, axis: str, n: int, forms: Mapping[int, EpForm]) -> EpCfg:

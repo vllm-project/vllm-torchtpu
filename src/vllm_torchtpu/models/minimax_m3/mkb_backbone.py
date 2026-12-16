@@ -601,6 +601,10 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     items (KV cache dtype, DCP size); None skips them (arm checks the built model instead). One line per missing
     item; empty = OK."""
     out = []
+    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "").strip() == "ws" and env.get(
+            "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK", "1").strip().lower() in ("0", "false", "off"):
+        out.append("MODE=ws needs TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=1: the runner skips mkb_layout.arm under RESTACK=0, "
+                   "so the ws stack copies (oproj / qkv / shared / EP) are never built")
     mode_ = env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") or "full"
     if env.get("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "") in C32_KINDS and \
             env.get("TPU_MINIMAX_M3_SP_A2A_OPROJ", "") == "replicate":
