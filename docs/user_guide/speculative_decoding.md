@@ -75,8 +75,9 @@ Four programs of the draft path, all off on main, are chosen per engine in the
   `fast_token_substitution` and `fused_draft_loop` to `true`. Any other model,
   checkpoint or device keeps them `false`. The Qwen3.5 setting
   `additional_config["qwen3_5"]["quantize_target_lm_head"]` sets
-  `quantize_target_lm_head`; it is refused at engine start off that
-  checkpoint and device.
+  `quantize_target_lm_head` when the section leaves it unset; it is refused at
+  engine start off that checkpoint and device, and when the section sets the
+  key to the other value.
 - **Compile cache.** The section changes compiled programs, so it is part of
   the compile-cache key.
 - **Log line.** At runner start an engine with a drafter logs

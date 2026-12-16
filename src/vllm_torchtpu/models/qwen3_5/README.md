@@ -64,7 +64,7 @@ runner-side code that runs before the first compile, such as the runner's
 | --- | --- | --- | --- |
 | `fused_gdn_norm_quant` | bool or null | null: on on the validation entries' legs, off elsewhere and with LoRA | `true` computes the GDN layers' gated norm and the out_proj's FP8 quantization in one kernel, and out_proj's FP8 linear contracts its rows, on any Qwen3.5 engine (refused at engine start with LoRA; loading raises on a GDN layer the kernel cannot serve); `false` keeps `RMSNormGated` and the FP8 linear. See [Fused kernels](#fused-kernels). |
 | `fused_qk_norm_rope` | bool or null | null: on on the validation entries' legs, off elsewhere | `true` runs the attention layers' gated q split, q/k norms and rope as one kernel on any Qwen3.5 engine; `false` keeps vLLM's eager path. See [Fused kernels](#fused-kernels). |
-| `quantize_target_lm_head` | bool | `false` | The target computes its logits with a W8A8 FP8 copy of its LM head while the MTP draft keeps the BF16 head (sets `tpu_draft_path.quantize_target_lm_head`; see docs/user_guide/speculative_decoding.md). A quality/speed trade-off, on in the trade-offs-on validation configurations; refused off Qwen3.5-397B-A17B on TPU7x. |
+| `quantize_target_lm_head` | bool | `false` | The target computes its logits with a W8A8 FP8 copy of its LM head while the MTP draft keeps the BF16 head (sets `tpu_draft_path.quantize_target_lm_head` when that key is unset, and is refused at engine start when the key is set to the other value; see docs/user_guide/speculative_decoding.md). A quality/speed trade-off, on in the trade-offs-on validation configurations; refused off Qwen3.5-397B-A17B on TPU7x. |
 
 Each change that adds a setting adds its row here.
 

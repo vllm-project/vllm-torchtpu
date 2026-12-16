@@ -332,13 +332,47 @@ _MTP_DRAFT_PATH_DEFAULTS = {
 }
 
 
+def _refuse_conflicting_target_head_settings(vllm_config: VllmConfig) -> None:
+    """The setting ``quantize_target_lm_head`` and the section's key of that
+    name, when the user set both, must agree: the setting only fills the key,
+    so a disagreeing key would otherwise win without a word.
+
+    Raises:
+      ValueError: both are set and differ.
+    """
+    additional = vllm_config.additional_config
+    if not isinstance(additional, dict):
+        return
+    setting = additional.get(settings.SECTION)
+    section = additional.get(draft_path_options.SECTION)
+    key = "quantize_target_lm_head"
+    if (
+        isinstance(setting, dict)
+        and isinstance(section, dict)
+        and key in setting
+        and key in section
+        and setting[key] != section[key]
+    ):
+        raise ValueError(
+            f"additional_config[{settings.SECTION!r}][{key!r}] is "
+            f"{setting[key]!r} but additional_config"
+            f"[{draft_path_options.SECTION!r}][{key!r}] is {section[key]!r}; "
+            "set one of them, or the same value in both."
+        )
+
+
 def apply_serving_defaults(vllm_config: VllmConfig) -> None:
     """Write the Qwen3.5 serving defaults into the keys the user left unset
     in ``tpu_draft_path``: the draft-path programs where
     :func:`mtp_draft_path` holds, and the setting
     ``quantize_target_lm_head`` as the runner's field of that name. Runs when
     the engine's config is built, before it is hashed and sent to the
-    workers, so every process reads the same section."""
+    workers, so every process reads the same section.
+
+    Raises:
+      ValueError: the setting and the section's key disagree.
+    """
+    _refuse_conflicting_target_head_settings(vllm_config)
     if mtp_draft_path(vllm_config):
         draft_path_options.fill_unset(vllm_config, _MTP_DRAFT_PATH_DEFAULTS)
     if settings.get(vllm_config).quantize_target_lm_head:

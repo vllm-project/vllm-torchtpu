@@ -270,7 +270,6 @@ def _engine_options(qwen3_5=None, draft_path=None):
         (None, None, False),
         ({"quantize_target_lm_head": True}, None, True),
         ({"quantize_target_lm_head": False}, None, False),
-        ({"quantize_target_lm_head": True}, {"quantize_target_lm_head": False}, False),
         (None, {"quantize_target_lm_head": True}, True),
     ],
 )
@@ -286,6 +285,40 @@ def test_the_qwen3_5_setting_reaches_the_runner_field(
     config = _engine_options(qwen3_5, draft_path)
     hooks.apply_serving_defaults(config)
     assert draft_path_options.get(config).quantize_target_lm_head is expected
+
+
+@pytest.mark.parametrize(
+    ("qwen3_5", "draft_path"),
+    [
+        ({"quantize_target_lm_head": True}, {"quantize_target_lm_head": False}),
+        ({"quantize_target_lm_head": False}, {"quantize_target_lm_head": True}),
+    ],
+    ids=["setting_on_key_off", "setting_off_key_on"],
+)
+def test_a_setting_and_a_section_key_that_disagree_are_refused(
+    monkeypatch, qwen3_5, draft_path
+):
+    """When the user sets both the Qwen3.5 setting and the runner's key and
+    they differ, the engine start fails and names both, instead of the key
+    winning without a word."""
+    from vllm_torchtpu.models.qwen3_5 import hooks
+
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "tpu7x-8")
+    config = _engine_options(qwen3_5, draft_path)
+    with pytest.raises(ValueError, match="qwen3_5.*tpu_draft_path"):
+        hooks.apply_serving_defaults(config)
+
+
+def test_a_setting_and_a_section_key_that_agree_are_accepted(monkeypatch):
+    from vllm_torchtpu.models.qwen3_5 import hooks
+    from vllm_torchtpu.spec_decode import draft_path_options
+
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "tpu7x-8")
+    config = _engine_options(
+        {"quantize_target_lm_head": True}, {"quantize_target_lm_head": True}
+    )
+    hooks.apply_serving_defaults(config)
+    assert draft_path_options.get(config).quantize_target_lm_head is True
 
 
 def test_the_runner_quantizes_after_the_draft_binds_its_head():
