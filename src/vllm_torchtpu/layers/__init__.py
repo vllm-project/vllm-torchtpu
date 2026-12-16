@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from vllm_torchtpu import patch_registry
+from vllm_torchtpu import dtype_utils, patch_registry
 
 # Imported for their registration side effects; the out-of-tree
 # RowParallelLinear in `linear` and GateLinear in `gate_linear` only affect
@@ -26,6 +26,7 @@ from vllm_torchtpu.tokenizers import register_tokenizers
 
 
 def register_layers() -> None:
+    dtype_utils.register_builtin_kv_cache_dtypes()
     patch_registry.apply("plugin_load")
     register_models()
     register_model_directories()
