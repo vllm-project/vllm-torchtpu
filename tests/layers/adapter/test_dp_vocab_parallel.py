@@ -197,6 +197,82 @@ def test_lm_head_logits_match_unsharded(dp, tp, rows):
         )
 
 
+@pytest.mark.parametrize("rows", [3, 8])
+@pytest.mark.parametrize("dp, tp", [(4, 2), (2, 1)])
+def test_lm_head_top_tokens_match_unsharded(dp, tp, rows):
+    torch.manual_seed(7)
+    table = torch.randn(VOCAB, HIDDEN)
+    ranks = _layout(dp, tp)
+    heads = _build(ParallelLMHead, ranks, table)
+    processor = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+    hidden = [torch.randn(rows, HIDDEN) for _ in range(dp)]
+    # Force an exact tie on row 0 across two shards (token 5 vs token 100) to
+    # verify ties resolve to the lowest token id, matching torch.argmax.
+    table[100] = table[5]
+    heads = _build(ParallelLMHead, ranks, table)
+
+    out = _run_ranks(
+        ranks,
+        lambda r: dp_vocab_parallel.get_top_tokens(
+            processor, hidden[r.dp_rank], heads[ranks.index(r)], None
+        ),
+    )
+
+    for r, got in zip(ranks, out, strict=True):
+        ref = (hidden[r.dp_rank] @ table.T).argmax(dim=-1).to(torch.int32)
+        assert got.dtype == torch.int32
+        assert got.shape == (rows,)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+def test_draft_top_tokens_applies_deepseek_shared_head_norm():
+    """DeepSeek/GLM-5.2 MTP drafts keep RMSNorm on shared_head; draft_top_tokens
+    must apply shared_head(hidden) before projecting onto the DP-sharded head."""
+    dp, tp, rows = 4, 2, 4
+    torch.manual_seed(11)
+    table = torch.randn(VOCAB, HIDDEN)
+    ranks = _layout(dp, tp)
+    heads = _build(ParallelLMHead, ranks, table)
+    processor = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+    # Non-uniform affine scaling so skipping shared_head would change argmax.
+    scale_vec = torch.linspace(0.2, 3.0, HIDDEN)
+
+    class _SharedHead(torch.nn.Module):
+        def __init__(self, head):
+            super().__init__()
+            self.head = head
+
+        def forward(self, x):
+            return x * scale_vec
+
+    class _Layer(torch.nn.Module):
+        def __init__(self, head):
+            super().__init__()
+            self.shared_head = _SharedHead(head)
+
+    drafts = [
+        SimpleNamespace(
+            model=SimpleNamespace(
+                mtp_start_layer_idx=78,
+                num_mtp_layers=1,
+                layers=torch.nn.ModuleDict({"78": _Layer(heads[i])}),
+                logits_processor=processor,
+            )
+        )
+        for i in range(len(ranks))
+    ]
+    hidden = [torch.randn(rows, HIDDEN) for _ in range(dp)]
+    out = _run_ranks(
+        ranks,
+        lambda r: dp_vocab_parallel.draft_top_tokens(
+            drafts[ranks.index(r)], hidden[r.dp_rank], spec_step_idx=2
+        ),
+    )
+    for r, got in zip(ranks, out, strict=True):
+        ref = ((hidden[r.dp_rank] * scale_vec) @ table.T).argmax(dim=-1).to(torch.int32)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
 def test_lm_head_projects_each_engines_rows_once_per_tp_index():
     """An engine's TP ranks hold the same rows, so each rank projects the rows
     of the DP x 1 ranks sharing its TP index, not of all DP x TP ranks."""
@@ -408,13 +484,13 @@ def _group_for(
         pytest.param({"config": _config(ep=False)}, None, id="no_ep"),
         pytest.param({"config": _config(pp=2)}, None, id="pipeline_parallelism"),
         pytest.param({"config": _config(pcp=2)}, None, id="prefill_context_parallel"),
-        pytest.param({"config": _config(dcp=2)}, None, id="decode_context_parallel"),
-        pytest.param({"config": _config(spec=object())}, None, id="spec_decoding"),
+        pytest.param({"config": _config(dcp=2)}, "ep", id="decode_context_parallel"),
+        pytest.param({"config": _config(spec=object())}, "ep", id="spec_decoding"),
         pytest.param({"config": _config(lora=object())}, None, id="lora"),
         pytest.param({"config": _config(runner="pooling")}, None, id="pooling_model"),
         pytest.param({"config": _config(mm=True)}, None, id="multimodal_model"),
         pytest.param(
-            {"env": [("TPU_GREEDY_TOP_TOKENS", "1")]}, None, id="greedy_top_tokens"
+            {"env": [("TPU_GREEDY_TOP_TOKENS", "1")]}, "ep", id="greedy_top_tokens"
         ),
         # 250 rows pad to 256 (padding_size 64): 8 ranks split it, 6 do not.
         pytest.param({"dp_size": 3}, None, id="vocab_does_not_split_over_dp_x_tp"),
@@ -482,6 +558,28 @@ def test_patched_init_marks_layers_built_over_the_dp_group(monkeypatch):
     assert group_for.call_count == 2
     for layer in untouched:
         assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+
+
+def test_patched_init_lm_head_only_keeps_embedding_on_tp(monkeypatch):
+    """Under TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=1, only ParallelLMHead shards
+    over the EP group; untied VocabParallelEmbedding stays on the TP group."""
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", "1")
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY", "1")
+    vpe = "vllm.model_executor.layers.vocab_parallel_embedding"
+    ranks = _layout(2, 1)
+    with (
+        patch.object(
+            dp_vocab_parallel, "group_for_new_layer", return_value=ranks[0].ep
+        ) as group_for,
+        patch(f"{vpe}.get_tensor_model_parallel_rank", return_value=0),
+        patch(f"{vpe}.get_tensor_model_parallel_world_size", return_value=1),
+    ):
+        embed = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.float32)
+        head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32)
+    assert not getattr(embed, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+    assert getattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+    assert head.parallel_group is ranks[0].ep
+    assert group_for.call_count == 1
 
 
 def test_patched_init_skips_the_dp_check_with_the_flag_off(monkeypatch):

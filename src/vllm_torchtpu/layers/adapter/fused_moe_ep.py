@@ -229,7 +229,8 @@ def _build_op(
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
         # softmax runs in f32 on this path anyway.
-        # The SGL decode tile is tuned for 24 distinct verify rows per EP rank.
+        # The SGL decode tiles are tuned for 24 distinct verify rows (T=48) and
+        # 8 distinct MTP loop rows (T=16) per EP rank under DP16 x TP2.
         # Leave prefill, different placements and other routers on the native op.
         if (
             envs.TPU_GLM52_SGL_MOE_DECODE
@@ -242,7 +243,7 @@ def _build_op(
             and sorted_gather is None
             and mesh.size == 32
             and w1.shape == (256, 6144, 4096)
-            and x.shape == (48 * 32, 6144)
+            and x.shape in ((48 * 32, 6144), (16 * 32, 6144))
             and token_replica_groups
             and all(len(group) == 2 for group in token_replica_groups)
         ):

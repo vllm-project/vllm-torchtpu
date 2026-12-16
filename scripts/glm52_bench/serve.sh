@@ -41,6 +41,8 @@ case "${1:-}" in
     hosts=4; local_dp=4
     export TPU_DCP_INDEXER_LOCAL_WINDOW=49152 TPU_STREAMIDX_SMALL_BUCKET_BQ=32 TPU_STREAMIDX_SMALL_BUCKET_BKVP=16
     export USE_MOE_FUSED_EP_KERNEL=1 MOE_FUSED_EP_KERNEL_MIN_TOKENS=0 TPU_GLM52_SGL_MOE_DECODE=1
+    export TPU_DP_VOCAB_PARALLEL=1 TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=1
+    export TPU_GREEDY_TOP_TOKENS=1 VLLM_TPU_FUSED_DRAFT_LOOP=1
     args+=(--tensor-parallel-size 2 --decode-context-parallel-size 2 --cp-kv-cache-interleave-size 4
       --data-parallel-size 16 --async-scheduling --scheduler-cls decode_scheduler.RecordingScheduler
       --speculative-config '{"method":"mtp","num_speculative_tokens":5}'
