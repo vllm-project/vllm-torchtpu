@@ -227,6 +227,18 @@ def embed_rows(table, ids, start, vs):
     return jnp.where(ok[:, None], e, jnp.zeros_like(e))
 
 
+def pair_all_gather(q, n):
+    """head_group.all_gather(q, dim=1) over the DCP pair (r, r ^ 1): XLA all-gather [2, T, H, D] -> [T, 2H, D]."""
+    groups = [[j, j + 1] for j in range(0, n, 2)]
+    try:
+        g2 = lax.all_gather(q, "x", axis=0, axis_index_groups=groups)       # [2, T, H, D]
+    except Exception:  # noqa: BLE001  (no axis_index_groups support: one collective permute)
+        peer = lax.ppermute(q, "x", [(j, j ^ 1) for j in range(n)])
+        r = lax.axis_index("x") % 2
+        return jnp.where(r == 0, jnp.concatenate([q, peer], 1), jnp.concatenate([peer, q], 1))
+    return jnp.concatenate([g2[0], g2[1]], axis=1)
+
+
 def mm(x, w):
     return jnp.dot(x, w, preferred_element_type=F32).astype(x.dtype)
 
@@ -279,8 +291,10 @@ def head_program(o, hidden, g: Geom, t, interpret):
             gl = lax.all_gather(shard, "x", axis=0, tiled=True)  # [n T, vs]
             full = gl.reshape(n, t, g.vs).transpose(1, 0, 2).reshape(t, n * g.vs)[:, :g.vocab]
             # spec_row_gather_in_bounds (its own served program)
-            bonus = full[o["bonus_idx"]]
-            target = full[o["target_idx"]]
+            # spec_gather_bonus_and_target_logits as served at T8: torch index_select, an out-of-bounds filling
+            # gather (the census pallas program: pad_maximum [8, vocab] + vocab-chunk gathers), not the in-bounds op
+            bonus = jnp.take(full, o["bonus_idx"], axis=0, mode="fill", fill_value=0)
+            target = jnp.take(full, o["target_idx"], axis=0, mode="fill", fill_value=0)
         return bonus, target
     with _scope("glue"):
         bshard = jnp.take(shard, o["bonus_idx"], axis=0)                  # [8, vs]
@@ -412,7 +426,22 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret):
     rows = reqs * kq
     r = _rank()
     with _scope("glue"):
-        anchor = next_ids[:, 0]
+        # dflash._build_inputs_next_tokens (GLUE_FOLD: positions from the target lengths), traced in the program
+        nt = next_ids.astype(I32)
+        num_reqs = o["num_reqs"][0]
+        ridx = jnp.arange(reqs, dtype=I32)
+        safe = jnp.minimum(ridx, jnp.maximum(num_reqs - 1, 0))
+        valid = (ridx < num_reqs).astype(I32)[:, None]
+        tq = o["ctx_qsl"]
+        lengths = o["ctx_seq_lens"][safe]
+        start_pos = (lengths - (tq[safe + 1] - tq[safe]))[:, None] * valid
+        last_pos = (lengths - 1)[:, None]
+        num_valid = jnp.sum((nt != -1).astype(I32), axis=1)
+        base = jnp.take_along_axis(nt, (jnp.maximum(num_valid, 1) - 1)[:, None], axis=1)[:, 0]
+        anchor = jnp.where(base == -1, o["mask_id"][0], base)
+        is_verify = (o["draft_lengths"][safe][:, None] > 0).astype(I32)
+        base_pos = is_verify * (start_pos + num_valid[:, None]) + (1 - is_verify) * ((last_pos + 1) * valid)
+        draft_seq_lens = jnp.minimum(base_pos[:, 0] + kq, g.max_pos - 1)
         # the block's distinct tokens: each request's anchor and the mask token (served: 2 rows at R1, broadcast)
         uniq = embed_rows(o["emb"], jnp.concatenate([anchor, o["mask_id"][:1]]), r * g.vs, g.vs)  # [R + 1, h]
         sel = np.array([[i] + [reqs] * (kq - 1) for i in range(reqs)], np.int32).reshape(rows)
@@ -421,7 +450,7 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret):
     with _scope("ar"):
         res = draft_all_reduce(emb, n, interpret)
     with _scope("glue"):
-        cs = rope_rows(o["rope"], o["draft_seq_lens"] - kq, kq, t)
+        cs = rope_rows(o["rope"], jnp.minimum(base_pos[:, 0], g.max_pos - kq), kq, t)
     dcp_rank = r % g.dcp
     meta = jnp.stack([r ^ 1, dcp_rank]).reshape(1, 2)
     hsum = None
@@ -439,10 +468,9 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret):
             v = qkv[:, g.q + d:].reshape(t, 1, d)
             q, k = rope(q, cs), rope(k, cs)
         with _scope("attn"):
-            peer = lax.ppermute(q, "x", [(j, j ^ 1) for j in range(n)])
-            q_all = jnp.where(dcp_rank == 0, jnp.concatenate([q, peer], 1), jnp.concatenate([peer, q], 1))
+            q_all = pair_all_gather(q, n)
             out, lse = cda.attend_cached(
-                q_all, new_caches[i], o["draft_seq_lens"], o["block_tables"], o["draft_qsl"],
+                q_all, new_caches[i], draft_seq_lens, o["block_tables"], o["draft_qsl"],
                 head_ranks=g.head_ranks, max_query_len=kq, sliding_window=g.window, sm_scale=d ** -0.5,
                 dcp=g.dcp, rank=dcp_rank, uniform_blocks=True, raw=True, opt=frozenset({"pagemask", "pf3"}),
                 interpret=interpret)
@@ -534,7 +562,8 @@ def operands(t, cfg, g: Geom):
         # draft
         O("emb", (g.vs, g.h), BF16, True, C.normal(0.02), weight=True),
         O("mask_id", (1,), I32, False, np.array([200000], np.int32)),
-        O("draft_seq_lens", (reqs,), I32, False, ctx + g.k),
+        O("num_reqs", (1,), I32, False, np.array([reqs], np.int32)),
+        O("draft_lengths", (reqs,), I32, False, np.full((reqs,), g.k, np.int32)),
         O("draft_qsl", (reqs + 1,), I32, False, (np.arange(reqs + 1) * g.k).astype(np.int32)),
         O("nw_final", (g.h,), F32, False, C.normal(0.05, 1.0)),
         O("lm_head", (g.vs, g.h), BF16, True, C.normal(g.h ** -0.5), weight=True),
