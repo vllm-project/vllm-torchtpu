@@ -124,15 +124,20 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _assemble_async_prefill_bootstrap=lambda *_args: async_source,
         _update_placeholder=lambda *_args: {"r0": 0},
         _stage_timing=MagicMock(),
+        _token_copy_handoff=None,
     )
     runner._stage_timing.take_samples.return_value = ([], [])
     runner._async_drafter = runner.drafter
-    for name in ("maybe_wait_for_kv_save", "get_finished_kv_transfers"):
+    for name in (
+        "_sample_tokens",
+        "maybe_wait_for_kv_save",
+        "get_finished_kv_transfers",
+    ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
 
 
-def _host_copy(chunks, lengths, spec_logprobs=None):
+def _host_copy(chunks, lengths, spec_logprobs=None, handoff=None):
     return AsyncTPUCopyState(
         chunks_cpu=chunks,
         chunk_real_lens=lengths,
@@ -224,7 +229,7 @@ def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async):
         assert wait is False
         events.append("fence")
 
-    def host_copy(chunks, lengths, spec_logprobs=None):
+    def host_copy(chunks, lengths, spec_logprobs=None, handoff=None):
         state = _host_copy(chunks, lengths, spec_logprobs)
         state.fence_pending_device_work = lambda: events.append("rearm")
         return state
@@ -269,7 +274,7 @@ def test_dspark_producer_context_writes_gate_first_token(is_async, register_ahea
         assert tensors is None
         events.append(f"sync(wait={wait})")
 
-    def host_copy(chunks, lengths, spec_logprobs=None):
+    def host_copy(chunks, lengths, spec_logprobs=None, handoff=None):
         state = _host_copy(chunks, lengths, spec_logprobs)
         state.fence_pending_device_work = lambda: events.append("rearm")
         return state
