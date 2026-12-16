@@ -344,3 +344,36 @@ def test_sequence_parallel_mask_rejects_a_short_mask_and_a_missing_rank():
             )
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_token_counts_follow_updates():
+    state = TokenPaddingState.create(8, "cpu", track_token_counts=True)
+    assert state.local_valid_tokens is None
+    state.update(3, 16)
+    assert state.local_token_counts.tolist() == [(16 << 16) | 3]
+    state.update(0, 8)
+    assert state.local_token_counts.tolist() == [8 << 16]
+    token_padding.set_padding_state(state)
+    try:
+        assert token_padding.get_local_token_counts() is state.local_token_counts
+    finally:
+        token_padding.set_padding_state(None)
+    assert token_padding.get_local_token_counts() is None
+    assert TokenPaddingState.create(8, "cpu").local_token_counts is None
+
+
+def test_cleared_token_counts_are_written_again():
+    state = TokenPaddingState.create(8, "cpu", track_token_counts=True)
+    state.update(3, 16)
+    state.clear_token_counts()
+    assert state.local_token_counts.tolist() == [0]
+    # The mask is untouched, and the same (valid, padded) writes the counts.
+    assert state.get_local_padding_mask(8).tolist() == [False] * 3 + [True] * 5
+    state.update(3, 16)
+    assert state.local_token_counts.tolist() == [(16 << 16) | 3]
+
+
+def test_pack_token_counts_saturates():
+    assert token_padding.pack_token_counts(5, 16) == (16 << 16) | 5
+    assert token_padding.pack_token_counts(70000, 70000) == (0x7FFF << 16) | 0xFFFF
+    assert token_padding.pack_token_counts(70000, 70000) < 2**31

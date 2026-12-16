@@ -21,7 +21,10 @@ kernel of a compiled module has to share, so it needs the EP group to be the
 TP group and the whole world. One torch op serves every token bucket: inside
 the exported JAX function the row count is static, and
 `kernels/collectives/low_latency_all_reduce.all_reduce` picks the kernel for
-it, or `lax.psum`, the XLA all-reduce the group would have run.
+it, or `lax.psum`, the XLA all-reduce the group would have run. The op also
+reads the step's (valid, padded) token counts from the token padding state
+(`layers/adapter/token_padding.py`), so the one-shot kernel sends only the
+rows that hold valid tokens; without that state it sends every row.
 """
 
 import faulthandler
@@ -40,8 +43,8 @@ OP_NAME = "pallas::low_latency_all_reduce"
 _MAX_RANKS = 4
 # A wrong rank or mesh hangs the kernel's barrier: dump every stack and exit.
 SELFTEST_TIMEOUT_S = 300
-# The self-test's row counts: one per kernel.
-_SELFTEST_ROWS = (16, 64)
+# The self-test's (rows, valid rows): one per kernel and one-shot fold.
+_SELFTEST_ROWS = ((16, 16), (16, 4), (16, 8), (64, 64))
 
 
 class _Armed(NamedTuple):
@@ -50,6 +53,8 @@ class _Armed(NamedTuple):
     # This rank's mesh index, int32 [1, 1]: data, so every rank traces the
     # same program.
     rank: torch.Tensor
+    # The step's packed token counts, int32 [1], updated in place.
+    counts: torch.Tensor
 
 
 _ARMED: _Armed | None = None
@@ -96,18 +101,18 @@ def _build_op(mesh: Any, axis: str) -> Any:
 
     from vllm_torchtpu.kernels.collectives import low_latency_all_reduce as kernel
 
-    specs = (P(axis), P(axis))
+    specs = (P(axis), P(axis), P(axis))
     body = functools.partial(kernel.all_reduce, axis=axis, n=int(mesh.size))
     sharded = jax.shard_map(
         body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
     )
 
     # torch_tpu reads the operand types from these annotations.
-    def fn(x: jax.Array, rank: jax.Array) -> jax.Array:
+    def fn(x: jax.Array, rank: jax.Array, counts: jax.Array) -> jax.Array:
         return sharded(
             *(
                 jax.device_put(a, NamedSharding(mesh, s))
-                for a, s in zip((x, rank), specs)
+                for a, s in zip((x, rank, counts), specs)
             )
         )
 
@@ -119,25 +124,31 @@ def _build_op(mesh: Any, axis: str) -> Any:
         output_partition_specs=P(axis),
     )
     # vLLM traces with a dynamic token dimension; rows in == rows out.
-    op.register_fake(lambda x, rank: torch.empty_like(x))
+    op.register_fake(lambda x, rank, counts: torch.empty_like(x))
     return op
 
 
 def _selftest(op: Any, rank: torch.Tensor, n: int, index: int, hidden: int) -> bool:
     """All-reduces of integer partials whose sums are exact in bf16 and differ
-    by rank, row and column block; whether this rank got every exact sum."""
+    by rank, row and column block; whether this rank got every exact sum of
+    a valid row."""
+    from vllm_torchtpu.layers.adapter.token_padding import pack_token_counts
+
     ok = True
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
-        for m in _SELFTEST_ROWS:
+        for m, valid in _SELFTEST_ROWS:
             rows = np.arange(m)[:, None]
             cols = np.arange(hidden)[None, :] // 128
             parts = np.stack(
                 [((d + 1) * 3 + rows * 5 + cols * 7) % 11 - 5 for d in range(n)]
             ).astype(np.float32)
             mine = torch.from_numpy(parts[index]).to(torch.bfloat16).to(rank.device)
-            out = op(mine, rank).to(torch.float32).cpu().numpy()
-            ok = ok and bool(np.array_equal(out, parts.sum(0)))
+            counts = torch.tensor(
+                [pack_token_counts(valid, m)], dtype=torch.int32, device=rank.device
+            )
+            out = op(mine, rank, counts).to(torch.float32).cpu().numpy()
+            ok = ok and bool(np.array_equal(out[:valid], parts.sum(0)[:valid]))
     finally:
         faulthandler.cancel_dump_traceback_later()
     return ok
@@ -165,6 +176,7 @@ def prebuild_low_latency_all_reduce(device: torch.device, hidden: int) -> bool:
         _gather_reasons,
     )
     from vllm_torchtpu.kernels.collectives.low_latency_all_reduce import MAX_ROWS
+    from vllm_torchtpu.layers.adapter import token_padding
 
     reason = _agreed_reason(_unsupported_world_reason())
     if reason is not None:
@@ -180,14 +192,22 @@ def prebuild_low_latency_all_reduce(device: torch.device, hidden: int) -> bool:
     if any(seen):
         raise RuntimeError(f"low_latency_all_reduce: the self-test failed: {seen}")
     tp = parallel_state.get_tp_group()
-    _ARMED = _Armed(op=op, ranks=tuple(int(r) for r in tp.ranks), rank=rank)
+    counts = token_padding.get_local_token_counts()
+    # Padded 0 matches no partial's rows: every row is sent.
+    valid_rows = counts is not None
+    if counts is None:
+        counts = torch.zeros(1, dtype=torch.int32, device=device)
+    _ARMED = _Armed(
+        op=op, ranks=tuple(int(r) for r in tp.ranks), rank=rank, counts=counts
+    )
     logger.info(
         "TP all-reduces of up to %d bf16 rows run on the low-latency kernels: "
-        "%d devices %s, mesh index %d.",
+        "%d devices %s, mesh index %d, %s.",
         MAX_ROWS,
         int(mesh.size),
         [int(d.id) for d in mesh.devices.flat],
         index,
+        "valid rows only" if valid_rows else "every row (no token padding state)",
     )
     return True
 
@@ -202,4 +222,4 @@ def low_latency_all_reduce(ranks: Any, x: torch.Tensor) -> torch.Tensor | None:
         return None
     if x.dim() != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 128:
         return None
-    return armed.op(x, armed.rank)
+    return armed.op(x, armed.rank, armed.counts)

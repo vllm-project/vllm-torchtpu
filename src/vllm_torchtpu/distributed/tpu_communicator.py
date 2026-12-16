@@ -151,6 +151,8 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             self.all2all_manager = TpuNullAll2AllManager(self.cpu_group)
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        # The low-latency path may drop padding rows: see the contract in
+        # kernels/collectives/low_latency_all_reduce.py.
         installed = _model_all_reduce
         out = None
         if installed is not None and tuple(self.ranks) == installed.ranks:

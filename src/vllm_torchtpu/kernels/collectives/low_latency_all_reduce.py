@@ -22,11 +22,21 @@ instead of n - 1), or `lax.psum`. One-shot: every rank sends its whole partial
 to every other rank in one round of remote DMAs, then sums the n slots locally,
 in f32 and in mesh order, so every rank computes the same sum.
 
+Rows past the step's valid tokens are padding. `counts` packs the step's
+(valid, padded) token counts as `layers/adapter/token_padding.pack_token_counts`
+does (padded << 16 | valid). When padded is the partial's row count m and valid <= m / k
+for a fold factor k, the one-shot kernel sends only the first m / k rows, as one
+[m, h / k] matrix q[j * m / k + r, x] = p[r, j * h / k + x] (the largest such k),
+and rows >= valid come out +0; otherwise it sends and sums all m rows. So
+every partial whose row count is the step's padded count must hold the step's
+tokens, valid ones first: true of the decoder's activations, which are the
+partials the TP group all-reduces while a step runs.
+
 Protocol: every rank signals the barrier semaphore once on every rank, self
-included, and waits for n signals before its first remote copy, so every peer
-is inside the kernel and its receive scratch is live. Rank r's copy lands in
-slot r of each peer's scratch and counts on that peer's semaphore r. Every send
-is waited before exit, so every semaphore ends at 0.
+included, at entry, and waits for n signals before its first remote copy, so
+every peer is inside the kernel and its receive scratch is live. Rank r's copy
+lands in slot r of each peer's scratch and counts on that peer's semaphore r.
+Every send is waited before exit, so every semaphore ends at 0.
 """
 
 import functools
@@ -44,11 +54,25 @@ COLLECTIVE_ID = 0
 # 10.5. One-shot sends (n - 1) partials per rank, so it loses as m grows.
 ONE_SHOT_MAX_ROWS = 16
 MAX_ROWS = 64
-# The one-shot receive scratch (n partials) stays far inside the default scoped
-# VMEM limit at this size.
+# The one-shot receive scratch (n partials, full and folded) stays far inside
+# the default scoped VMEM limit at this size.
 _ONE_SHOT_MAX_SCRATCH_BYTES = 4 << 20
+# One-shot fold factors, largest first: k sends m / k rows as [m, h / k].
+_FOLDS = (4, 2)
 _LANES = 128
 _MESH = pl.DeviceIdType.MESH
+
+
+def _folds(n: int, m: int, h: int, dtype) -> tuple[int, ...]:
+    """The fold factors whose receive scratch fits beside the full one."""
+    slot_row_bytes = n * m * jnp.dtype(dtype).itemsize
+    room = _ONE_SHOT_MAX_SCRATCH_BYTES - slot_row_bytes * h
+    folds = []
+    for k in _FOLDS:
+        if m % k == 0 and h % (k * _LANES) == 0 and slot_row_bytes * h // k <= room:
+            folds.append(k)
+            room -= slot_row_bytes * h // k
+    return tuple(folds)
 
 
 def supported(n: int, m: int, h: int, dtype) -> bool:
@@ -79,55 +103,121 @@ def _two_shot(n: int, m: int, h: int, dtype):
     return all_reduce.standalone(all_reduce.make_spec(n, m, h))
 
 
-def _kernel(rank_ref, x_ref, out_ref, recv, send_sem, recv_sem, *, n):
+def _fold(p, k):
+    """[m, h] f32 -> [m, h / k] f32 whose row j * m / k + r is row r's lane
+    block j (rows >= m / k of p are dropped)."""
+    m, h = p.shape
+    r, w = m // k, h // k
+    row = lax.broadcasted_iota(jnp.int32, (m, w), 0)
+    q = p[:, :w]
+    for j in range(1, k):
+        blk = pltpu.roll(p[:, j * w : (j + 1) * w], j * r, 0)
+        q = jnp.where(row >= j * r, blk, q)
+    return q
+
+
+def _unfold(q, k, nv, out_ref):
+    """Inverse of _fold into out_ref ([m, h]); rows >= nv are +0."""
+    m, w = q.shape
+    r = m // k
+    row = lax.broadcasted_iota(jnp.int32, (m, w), 0)
+    for j in range(k):
+        blk = q if j == 0 else pltpu.roll(q, m - j * r, 0)
+        out_ref[:, j * w : (j + 1) * w] = jnp.where(row < nv, blk, 0.0).astype(
+            out_ref.dtype
+        )
+
+
+def _kernel(rank_ref, counts_ref, x_ref, out_ref, *scratch, n, folds):
+    """One path per call, picked by the valid rows nv: fold k when
+    m / (previous k) < nv <= m / k, else every row."""
+    recv, fold_recv = scratch[0], scratch[1 : 1 + len(folds)]
+    send_sem, recv_sem = scratch[1 + len(folds) :]
     me = rank_ref[0]
+    m = x_ref.shape[0]
     barrier = pltpu.get_barrier_semaphore()
     for d in range(n):
         pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-    pl.semaphore_wait(barrier, n)
-    sends = []
-    for step in range(1, n):
-        copy = pltpu.make_async_remote_copy(
-            x_ref,
-            recv.at[me],
-            send_sem.at[step],
-            recv_sem.at[me],
-            device_id=(lax.rem(me + step, n),),
-            device_id_type=_MESH,
-        )
-        copy.start()
-        sends.append(copy)
-    for step in range(1, n):
-        peer = lax.rem(me + n - step, n)
-        pltpu.make_async_copy(
-            recv.at[peer], recv.at[peer], recv_sem.at[peer]
-        ).wait_recv()
-    own = x_ref[...].astype(jnp.float32)
-    acc = jnp.zeros(own.shape, jnp.float32)
-    for slot in range(n):
-        acc = acc + jnp.where(me == slot, own, recv[slot].astype(jnp.float32))
-    out_ref[...] = acc.astype(out_ref.dtype)
-    for copy in sends:
-        copy.wait_send()
+    counts = counts_ref[0]
+    nv = jnp.where(counts >> 16 == m, counts & 0xFFFF, m)
+
+    def exchange(src, slots):
+        """src -> slot `me` of every peer's `slots`; the f32 sum of the n
+        slots in mesh order, src standing in for my own (never written)."""
+        pl.semaphore_wait(barrier, n)
+        sends = []
+        for step in range(1, n):
+            copy = pltpu.make_async_remote_copy(
+                src,
+                slots.at[me],
+                send_sem.at[step],
+                recv_sem.at[me],
+                device_id=(lax.rem(me + step, n),),
+                device_id_type=_MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        for step in range(1, n):
+            peer = lax.rem(me + n - step, n)
+            pltpu.make_async_copy(
+                slots.at[peer], slots.at[peer], recv_sem.at[peer]
+            ).wait_recv()
+        own = src[...].astype(jnp.float32)
+        acc = jnp.zeros(own.shape, jnp.float32)
+        for slot in range(n):
+            acc = acc + jnp.where(me == slot, own, slots[slot].astype(jnp.float32))
+        return acc, sends
+
+    above = None  # rows the previous (larger) fold could not hold
+    for k, slots in zip(folds, fold_recv):
+        rows = m // k
+        take = nv <= rows if above is None else (nv > above) & (nv <= rows)
+
+        @pl.when(take)
+        def _fold_path(k=k, slots=slots):
+            # The own slot of `slots` is never written by a peer: stage there.
+            slots[me] = _fold(x_ref[...].astype(jnp.float32), k).astype(slots.dtype)
+            acc, sends = exchange(slots.at[me], slots)
+            _unfold(acc, k, nv, out_ref)
+            for copy in sends:
+                copy.wait_send()
+
+        above = rows
+
+    def full_path():
+        acc, sends = exchange(x_ref, recv)
+        out_ref[...] = acc.astype(out_ref.dtype)
+        for copy in sends:
+            copy.wait_send()
+
+    if above is None:
+        full_path()
+    else:
+        pl.when(nv > above)(full_path)
 
 
 @functools.cache
 def one_shot_all_reduce(n: int, m: int, h: int, dtype=jnp.bfloat16):
-    """pallas_call(rank, x) -> the sum of x over the n ranks.
+    """pallas_call(rank, counts, x) -> the sum of x over the n ranks.
 
     rank: int32 [1], this device's index in the 1-D mesh (the same order on
-    every rank); x: [m, h] of `dtype`. Call under shard_map over that mesh.
+    every rank); counts: int32 [1], the step's packed token counts (module
+    docstring), the same on every rank; x: [m, h] of `dtype`. Call under
+    shard_map over that mesh.
     """
     if not supported(n, m, h, dtype):
         raise ValueError(f"one-shot all-reduce of {dtype}[{m}, {h}] over {n} ranks")
+    folds = _folds(n, m, h, dtype)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     return pl.pallas_call(
-        functools.partial(_kernel, n=n),
+        functools.partial(_kernel, n=n, folds=folds),
         out_shape=jax.ShapeDtypeStruct((m, h), dtype),
-        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), vmem],
+        in_specs=[smem, smem, vmem],
         out_specs=vmem,
         scratch_shapes=[
             pltpu.VMEM((n, m, h), dtype),
+            *[pltpu.VMEM((n, m, h // k), dtype) for k in folds],
             pltpu.SemaphoreType.DMA((n,)),
             pltpu.SemaphoreType.DMA((n,)),
         ],
@@ -136,13 +226,18 @@ def one_shot_all_reduce(n: int, m: int, h: int, dtype=jnp.bfloat16):
     )
 
 
-def all_reduce(x: jax.Array, rank: jax.Array, *, axis: str, n: int) -> jax.Array:
+def all_reduce(
+    x: jax.Array, rank: jax.Array, counts: jax.Array, *, axis: str, n: int
+) -> jax.Array:
     """`x` ([m, h]) summed over mesh axis `axis` of n devices, inside
     shard_map: one-shot when `supported`, else two-shot up to MAX_ROWS, else
-    `lax.psum`. rank: this device's index on the axis, one int32 of any shape."""
+    `lax.psum`. rank: this device's index on the axis, one int32 of any shape;
+    counts: the step's packed token counts, one int32 of any shape (see the
+    module docstring; only the one-shot kernel reads them)."""
     m, h = x.shape
     if supported(n, m, h, x.dtype):
-        return one_shot_all_reduce(n, m, h, x.dtype)(rank.reshape(1), x)
+        call = one_shot_all_reduce(n, m, h, x.dtype)
+        return call(rank.reshape(1), counts.reshape(1), x)
     two_shot = _two_shot(n, m, h, x.dtype)
     if two_shot is not None:
         # meta = (n_valid, rank): every row is valid, the full-matrix path.
