@@ -975,6 +975,94 @@ class Qwen38Segments(nn.Module):
         return self._run(kind, hidden, hidden, w, self._gdn_meta(ids))
 
 
+class MtpTail(nn.Module):
+    """The MTP draft layer after attention (o_proj, both HCs, MoE) as one tail-kernel
+    call (`VLLM_TPU_MEGAKERNEL=...,mtp=1`).
+
+    Its own op (`MtpTailKind`): the draft reaches the tail at every rows count it
+    is traced at, and counts past the buckets run in largest-bucket chunks.
+    Owns the draft layer's packed operands as buffers. `greedy_kind`
+    (`VLLM_TPU_MEGAKERNEL=...,mtpgreedy=1`): `greedy(...)` also runs the draft's final
+    HC mixer, lm_head and greedy pick in the same call (the fused loop's steps). With
+    VLLM_TPU_DRAFT_LM_HEAD_FP8 its head is FP8 with per-column scales against BF16
+    activations (the stock FP8 head also quantizes the activations per token), so
+    near-tie picks can differ from the stock loop's: acceptance only.
+    Ported from dongruizi/qwen3.8-flash-next-r10-setup@d510473042.
+    """
+
+    kind: Any
+    greedy_kind: Any
+
+    def __init__(
+        self,
+        draft: Any,
+        g: Any,
+        mesh: Any,
+        kind: Any,
+        buckets: tuple[int, ...],
+        greedy_kind: Any = None,
+    ):
+        super().__init__()
+        object.__setattr__(self, "kind", kind)
+        object.__setattr__(self, "greedy_kind", greedy_kind)
+        self.buckets = buckets
+        R = mesh.size
+        ex = ExecSpec(
+            R=R, B=buckets[0], T=T_VERIFY, ctx=128, tiles=segment_tiles(buckets[0])
+        )
+        boundary = kind.flat_smalls  # small operands round-tripped, flat "smalls"
+        ops = pack_segment_operands(
+            draft,
+            g,
+            -1,
+            qwen38.segment_spec(g, R, L=1, head=False),
+            ex,
+            layer_ids=[0],
+            boundary=boundary,
+        )
+        ops = Qwen38Segments._own(ops, "MTP tail")
+        self.n_w = len(ops)
+        for i, t in enumerate(ops):
+            self.register_buffer(f"w_{i}", t, persistent=False)
+        self.n_gw = 0
+        if greedy_kind is not None:
+            assert greedy_kind.tail is not None
+            tail = (
+                draft.model.hyper_connection_mixer,
+                draft.lm_head,
+                greedy_kind.tail["vocab_shard"],
+            )
+            gops = pack_segment_operands(
+                draft,
+                g,
+                -1,
+                qwen38.segment_spec(g, R, L=1, head=False, tail=greedy_kind.tail),
+                ex,
+                layer_ids=[0],
+                boundary=boundary,
+                tail=tail,
+            )
+            gops = Qwen38Segments._own(gops, "MTP greedy tail")
+            self.n_gw = len(gops)
+            for i, t in enumerate(gops):
+                self.register_buffer(f"gw_{i}", t, persistent=False)
+
+    def forward(self, hidden: torch.Tensor, attention: torch.Tensor) -> torch.Tensor:
+        w = [getattr(self, f"w_{i}") for i in range(self.n_w)]
+        (res,) = self.kind.op(hidden, attention, w)
+        return res
+
+    def greedy(
+        self, hidden: torch.Tensor, attention: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(residual, greedy tokens int32)`: `forward`, then the final mixer's output
+        through `lm_head` and `argmax` over the vocab, in one call."""
+        assert self.greedy_kind is not None
+        w = [getattr(self, f"gw_{i}") for i in range(self.n_gw)]
+        res, tokens = self.greedy_kind.op(hidden, attention, w)
+        return res, tokens
+
+
 class Qwen38SegmentDriver:
     """Routes uniform verify steps to `Qwen4ExpSegmentModel`."""
 
@@ -1452,6 +1540,10 @@ class Qwen38SegmentDriver:
             self._attach_whole(runner)
         if envs.VLLM_TPU_MK_DRAFT:
             self._attach_mk_draft(runner)
+        # MK draft step 0 never reaches the tail; the stock loop steps of
+        # VLLM_TPU_MK_DRAFT_FUSED_LOOP (and stock step 0) do.
+        if self.mtp and not (envs.VLLM_TPU_MK_DRAFT and envs.VLLM_TPU_MK_DRAFT_LOOP):
+            self._attach_mtp_tail(runner)
         if self.check_left > 0:
             shadow_seg = Qwen38Segments(
                 runner.model,
@@ -2650,6 +2742,93 @@ class Qwen38SegmentDriver:
             "operands)",
             "FP8" if envs.VLLM_TPU_DRAFT_LM_HEAD_FP8 else "BF16",
             mk.n_w,
+        )
+
+    def _attach_mtp_tail(self, runner: Any) -> None:
+        """Route the MTP draft layer's post-attention half to the tail kernel
+        (`VLLM_TPU_MEGAKERNEL=...,mtp=1`; `mtpgreedy=1`: plus the final mixer, lm_head
+        and greedy pick of the fused loop's steps).
+
+        Must run before the draft's first trace; the draft keeps its stock
+        layer whenever this refuses."""
+        from vllm_torchtpu.models.qwen4_exp.experimental.mtp import Qwen4ExpMTP
+
+        from .qwen38_mtp_tail import MtpTailKind
+
+        if not (envs.VLLM_TPU_MTP_DRAFT_ROWS and envs.VLLM_TPU_FUSED_DRAFT_LOOP):
+            # Without draft rows, step 0's all-token draft call could carry a
+            # prefill-sized chunk, which the tail kernel does not take.
+            logger.warning(
+                "Qwen3.8 MTP tail: needs MTP draft rows and the fused draft loop"
+            )
+            return
+        draft = getattr(getattr(runner, "drafter", None), "draft_model", None)
+        if not isinstance(draft, Qwen4ExpMTP):
+            logger.warning(
+                "Qwen3.8 MTP tail: no Qwen4ExpMTP draft model (%s)", type(draft)
+            )
+            return
+        draft_attn: Any = draft.model.layers[0].self_attn
+        o_proj = draft_attn.o_proj.weight
+        if self.g.NH // self.mesh.size * self.g.HD not in tuple(o_proj.shape):
+            logger.warning(
+                "Qwen3.8 MTP tail: draft o_proj %s is not TP-sharded like the target",
+                tuple(o_proj.shape),
+            )
+            return
+        if envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY and (
+            getattr(draft_attn, "_selection_source", None) is None
+            or getattr(draft_attn, "main_kv_dcp", 1) > 1
+        ):
+            _mk_fail(
+                "Qwen3.8 MTP tail: VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY needs the draft "
+                "bound to the target's selection (VLLM_TPU_QSA_DRAFT_SHARED_SELECTION) "
+                "and whole-page main KV (no VLLM_TPU_QSA_MTP_KV_DCP)"
+            )
+            return
+        chunk = min(max(self.buckets), KERNEL_ROWS)
+        flat = bool(envs.VLLM_TPU_MK_OWN_OPERANDS)
+        try:
+            kind = MtpTailKind(
+                self.mesh,
+                self.g,
+                self.segments.layout,
+                self.segments.write_ckpts,
+                chunk,
+                flat_smalls=flat,
+            )
+            greedy_kind = None
+            if self.mtp_greedy:
+                lm, lp = draft.lm_head, draft.logits_processor
+                V = int(lm.weight.shape[0])
+                if V * self.mesh.size != int(getattr(lm, "org_vocab_size", 0) or 0):
+                    raise ValueError(
+                        f"draft lm_head shards {V} x {self.mesh.size} != vocab "
+                        f"{getattr(lm, 'org_vocab_size', None)} (padded vocab rows "
+                        "would be picked)"
+                    )
+                if lp.soft_cap is not None or lp.scale != 1.0:
+                    raise ValueError("the greedy tail picks unscaled, uncapped logits")
+                greedy_kind = MtpTailKind(
+                    self.mesh,
+                    self.g,
+                    self.segments.layout,
+                    self.segments.write_ckpts,
+                    chunk,
+                    tail=dict(vocab_shard=V, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8),
+                    flat_smalls=flat,
+                )
+            tail = MtpTail(draft, self.g, self.mesh, kind, self.buckets, greedy_kind)
+        except Exception as exc:
+            _mk_fail("Qwen3.8 MTP tail: packing failed; draft stays stock", exc)
+            return
+        draft.model.mk_tail = tail
+        logger.info(
+            "Qwen3.8 MTP draft tail kernel attached, rows buckets %s%s",
+            self.buckets,
+            " (loop steps: + final mixer, lm_head and greedy pick)"
+            if greedy_kind is not None
+            else "",
         )
 
     def _shadow_step(

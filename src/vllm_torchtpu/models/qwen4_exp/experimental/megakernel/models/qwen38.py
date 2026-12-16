@@ -273,17 +273,25 @@ def segment_spec(
     head: bool = True,
     pool_gdn: bool = False,
     gdn_prefetch: bool = False,
+    tail: dict[str, Any] | None = None,
 ) -> ModelSpec:
     """`ModelSpec` of a head-group kernel (`L` linear-attention + MoE layers).
 
-    Only `head=True` (the pure-GDN layers before the first QSA layer in
-    `whole=1` serving) is supported; non-head QSA segments were replaced by
-    `wholestep_spec`.
+    `head=True`: the pure-GDN layers before the first QSA layer in `whole=1`
+    serving. `head=False` only at `L = 1`: the MTP draft tail (`qwen38_mtp_tail`),
+    the QSA layer's output projection of an attention computed outside the kernel
+    (`QSAOutBlock` under an HC sublayer without mix) and the MoE; `tail`
+    (`GreedyHead` options) adds the final HC mixer, `lm_head` and the per-rank
+    greedy top token. Multi-layer QSA segments were replaced by `wholestep_spec`.
     """
     if not head:
-        raise NotImplementedError(
-            "Segment-mode QSA (head=False) was removed; use wholestep_spec (whole=1)."
-        )
+        if L != 1:
+            raise NotImplementedError(
+                "Segment-mode QSA (head=False, L > 1) was removed; use wholestep_spec "
+                "(whole=1). Only the L = 1 MTP draft tail remains."
+            )
+        return _mtp_tail_spec(g, R, tail)
+    assert tail is None, "the greedy tail is the MTP draft's L=1 segment"
     if pool_gdn:
         from .qwen38_gdn_pool import Qwen38PoolGDN
 
@@ -303,6 +311,28 @@ def segment_spec(
         name=QWEN38_SEGMENT,
         config=Qwen38ResidualGeometry(L=L, H=g.NHC * g.H, eps=g.eps),
         layer_type=LayerType(name=QWEN38_SEGMENT, slots=(mixer, moe)),
+    )
+
+
+def _mtp_tail_spec(g: Qwen38Geometry, R: int, tail: dict[str, Any] | None) -> ModelSpec:
+    """`segment_spec(head=False, L=1)`: the MTP draft layer after attention."""
+    from .qwen38_qsa_out import QSAOutBlock
+
+    gi = g.inner(R, 1, False)
+    hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
+    mixer = HCSublayer(QSAOutBlock(), mix=False, ar_slot=0, **hc)
+    moe = HCSublayer(
+        Qwen38MoE(geometry=gi, moe_tp=False), ar_slot=1, emit_residual=True, **hc
+    )
+    slots: tuple = (mixer, moe)
+    if tail is not None:
+        from ..wholestep.tail import GreedyHead
+
+        slots = slots + (HCSublayer(GreedyHead(**tail), allreduce=False, **hc),)
+    return ModelSpec(
+        name=QWEN38_SEGMENT,
+        config=Qwen38ResidualGeometry(L=1, H=g.NHC * g.H, eps=g.eps),
+        layer_type=LayerType(name=QWEN38_SEGMENT, slots=slots),
     )
 
 

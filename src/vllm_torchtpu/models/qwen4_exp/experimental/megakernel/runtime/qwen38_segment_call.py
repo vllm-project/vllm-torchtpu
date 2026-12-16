@@ -336,6 +336,7 @@ def build_segment_call(
     flat_smalls: bool = False,
     gdn_shared: bool = False,
     defer_scatter: bool = False,
+    tail: dict[str, Any] | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`(fn, in_specs, out_specs, donate_argnums)` of segment kind `L` at `B` rows.
 
@@ -383,8 +384,20 @@ def build_segment_call(
         head=head,
         pool_gdn=pool_gdn,
         gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
+        **({"tail": tail} if tail is not None else {}),
     )
-    fn, _, _, n_w = make_flat_segment_step(mesh, spec, ex)
+    greedy = None
+    if tail is not None:  # the MTP draft tail's final mixer, lm_head and greedy pick
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (  # noqa: E501
+            TOP,
+            mesh_greedy_tokens,
+        )
+
+        assert not has_gdn, "the greedy tail is the MTP draft's L=1 segment"
+        greedy = mesh_greedy_tokens(mesh)
+        fn, _, _, n_w = make_flat_segment_step(mesh, spec, ex, extra_outs=(TOP,))
+    else:
+        fn, _, _, n_w = make_flat_segment_step(mesh, spec, ex)
     # `flat_smalls`: the packer passed "smalls" as `[L * S / 128, 128]` (no
     # size-1 tiling dim, so torch_tpu does not re-lay it out on every call).
     smalls_at = None
@@ -484,6 +497,8 @@ def build_segment_call(
             named["moe_valid_rows"] = jnp.asarray([B], jnp.int32)
         xs = tuple(named[k] for k in fn.extra_names)
         outs = fn(pos, x, *xs, *w, *states)
+        if greedy is not None:
+            return unpad(outs[0]), greedy(outs[1])[:B]
         if not has_gdn:
             return (unpad(outs[0]),)
         res, conv_ck, rec_ck = outs
@@ -502,7 +517,7 @@ def build_segment_call(
         if defer_scatter:
             return call, in_specs, (tp, tp, tp, rep), ()
         return call, in_specs, (tp, tp), (n_lead + n_w,)
-    return call, in_specs, (tp,), ()
+    return call, in_specs, (tp,) if greedy is None else (tp, rep), ()
 
 
 GDN_SHARED = 3  # read offsets, query start loc, seq lens: shared across GDN layers
