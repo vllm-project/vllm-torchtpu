@@ -213,20 +213,25 @@ def test_matches_full_logits_argmax_and_pair_path(monkeypatch, dp, tp, rows, voc
 
 def test_ties_resolve_to_the_lowest_token_id_across_slices(monkeypatch):
     # dp 4, tp 2, 64 tokens -> 8 slices of 8. Slice k (vocab order) lives on
-    # tp = k // 4, dp = k % 4, so EP order (dp-major) differs from vocab order.
+    # tp = k // 4, dp = k % 4, so on EP rank 2 (k % 4) + k // 4: EP order
+    # (dp-major) is slices 0, 4, 1, 5, 2, 6, 3, 7, not vocab order.
     dp, tp = 4, 2
-    weight = torch.zeros(64, 4, dtype=torch.bfloat16)
+    weight = torch.zeros(64, 5, dtype=torch.bfloat16)
     weight[[9, 41], 0] = 2.0  # slice 1 (ep rank 2) vs slice 5 (ep rank 3)
     weight[[50, 17], 1] = 2.0  # slice 6 vs slice 2: lowest is 17
     weight[[33, 34], 2] = 2.0  # inside slice 4
+    # Slice 1 (ep rank 2) vs slice 4 (ep rank 1): the lower slice sits at the
+    # higher EP rank, so taking the first maximum in EP order would give 33.
+    weight[[33, 9], 4] = 2.0
+    eye = torch.eye(5, dtype=torch.bfloat16)
     hiddens = [
-        torch.eye(4, dtype=torch.bfloat16)[[0, 1]],
-        torch.eye(4, dtype=torch.bfloat16)[[2, 3]],  # row 3: every logit 0
-        torch.eye(4, dtype=torch.bfloat16)[[1, 0]],
-        torch.eye(4, dtype=torch.bfloat16)[[3, 2]],
+        eye[[0, 1, 4]],
+        eye[[2, 3, 4]],  # row 3: every logit 0
+        eye[[1, 0, 4]],
+        eye[[3, 2, 4]],
     ]
     tokens, _ = _run_vp(monkeypatch, weight, hiddens, dp, tp)
-    expect = {0: [9, 17], 1: [33, 0], 2: [17, 9], 3: [0, 33]}
+    expect = {0: [9, 17, 9], 1: [33, 0, 9], 2: [17, 9, 9], 3: [0, 33, 9]}
     for (d, _t), got in tokens.items():
         assert got.tolist() == expect[d]
         assert torch.equal(got, _full_argmax(weight, hiddens[d]))
