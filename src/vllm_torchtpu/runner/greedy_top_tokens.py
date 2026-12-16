@@ -1089,7 +1089,11 @@ def vocab_parallel_draft_owner(owner: torch.nn.Module) -> torch.nn.Module:
     dp, ep, tp = get_dp_group(), get_ep_group(), get_tp_group()
     dp_size, tp_size = int(dp.world_size), int(tp.world_size)
     reason = None
-    if dp_size <= 1:
+    if getattr(head, "bias", None) is not None:
+        # The slices carry the weight only; top_tokens passes the head's bias,
+        # which the per-TP-group head applies and the slices would drop.
+        reason = "the head has a bias"
+    elif dp_size <= 1:
         reason = "a single DP engine"
     elif int(head.tp_size) != tp_size:
         reason = f"head tp_size {head.tp_size} != TP group {tp_size}"

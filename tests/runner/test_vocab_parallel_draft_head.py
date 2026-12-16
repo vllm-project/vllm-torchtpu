@@ -326,6 +326,27 @@ def test_owner_gating(monkeypatch):
     assert vp.logits_processor.processor is owner.logits_processor
 
 
+def test_a_biased_draft_head_keeps_the_per_tp_group_head(monkeypatch):
+    """The vocabulary slices carry the head's weight only, so a draft head
+    with a bias keeps the per-TP-group head, which applies it, on every rank
+    of a layout that would otherwise take the slices."""
+    shards = _tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)
+    biased = _Owner(shards[0])
+    biased.lm_head.bias = torch.zeros(shards[0].weight.shape[0])
+    warnings = []
+    monkeypatch.setattr(gtt.logger, "warning", lambda msg, *a: warnings.append(msg % a))
+    for d in range(4):
+        _patch_groups(monkeypatch, 4, 2, d, 0, None, None)
+        assert gtt.vocab_parallel_draft_owner(biased) is biased
+    assert all("bias" in w for w in warnings) and len(warnings) == 4
+    # The same head without the bias takes the slices.
+    _patch_groups(monkeypatch, 4, 2, 0, 0, None, None)
+    plain = _Owner(_tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)[0])
+    assert isinstance(
+        gtt.vocab_parallel_draft_owner(plain).lm_head, gtt._VocabParallelDraftHead
+    )
+
+
 def test_the_proxy_processor_owns_the_vocab_parallel_argmax(monkeypatch):
     """The draft reaches the vocab-parallel argmax through its owner proxy's
     processor; the patched LogitsProcessor.get_top_tokens, which every model
