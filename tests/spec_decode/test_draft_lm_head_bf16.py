@@ -321,32 +321,172 @@ def test_a_setting_and_a_section_key_that_agree_are_accepted(monkeypatch):
     assert draft_path_options.get(config).quantize_target_lm_head is True
 
 
-def test_the_runner_quantizes_after_the_draft_binds_its_head():
-    """load_model quantizes the target's head after the drafter loads and binds
-    it, and only with the field on (structural: load_model needs a chip)."""
-    import ast
-    import inspect
-    import textwrap
+def _quantizing_runner(target, draft):
+    """A stand-in runner for TPUModelRunner._quantize_target_lm_head."""
+    return SimpleNamespace(
+        model=target,
+        _is_async_drafter=draft is not None,
+        _async_drafter=SimpleNamespace(draft_model=draft),
+    )
 
+
+@pytest.mark.parametrize("draft", ["bound", "none"])
+def test_the_runner_quantizes_the_target_head_and_names_who_keeps_bf16(
+    monkeypatch, draft
+):
+    """TPUModelRunner._quantize_target_lm_head gives the target its FP8 copy.
+    A draft that bound the BF16 head keeps that module; the log line says
+    whether a draft holds it."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    if draft == "bound":
+        held, target = _shared_draft()
+    else:
+        held, target = None, _Target()
+    bf16 = target.lm_head
+    lines = []
+    monkeypatch.setattr(
+        tpu_runner.logger, "info", lambda msg, *a, **k: lines.append(msg % a)
+    )
+
+    tpu_runner.TPUModelRunner._quantize_target_lm_head(_quantizing_runner(target, held))
+
+    assert target.lm_head is not bf16
+    assert target.lm_head._quant_mode == "fp8"
+    if held is not None:
+        assert held.lm_head is bf16
+        assert gtt.head_precision(held.lm_head) == "bf16"
+    expected = (
+        "keeps the BF16 head it bound"
+        if held is not None
+        else "does not hold the BF16 head, which is freed"
+    )
+    assert [line for line in lines if line.startswith("Target lm_head: ")] == [
+        f"Target lm_head: w8a8; the draft {expected}."
+    ]
+
+
+def _load_model_runner(monkeypatch, quantize, pp_is_last):
+    """A CPU stand-in on which the real TPUModelRunner.load_model runs, as in
+    tests/runner/test_model_hooks.py: the loader returns a _Target, and the
+    drafter's load binds the target's BF16 head to a _Draft."""
+    import contextlib
+
+    from vllm_torchtpu import model_loader_patches, rope_in_graph_flag
+    from vllm_torchtpu.layers.adapter import (
+        dp_vocab_parallel,
+        expert_placement,
+        moe_skip_policy,
+    )
+    from vllm_torchtpu.runner import distributed_sampling, tpu_runner
+
+    nullctx = lambda *a, **k: contextlib.nullcontext()  # noqa: E731
+    real_device = torch.device
+    monkeypatch.setattr(
+        tpu_runner.torch,
+        "device",
+        lambda dev, *a, **k: real_device("cpu" if dev == "tpu" else dev, *a, **k),
+    )
+    monkeypatch.setattr(tpu_runner, "get_tpu_quantization_config", lambda cfg: None)
+    monkeypatch.setattr(tpu_runner, "set_vllm_model_wrapper_context", nullctx)
+    monkeypatch.setattr(tpu_runner, "set_current_vllm_config", nullctx)
+    monkeypatch.setattr(moe_skip_policy, "bf16_policy_scope", nullctx)
+    monkeypatch.setattr(expert_placement, "reset_model_state", lambda: None)
+    monkeypatch.setattr(expert_placement, "check_routers_permuted", lambda: None)
+    target = _Target()
+    monkeypatch.setattr(
+        tpu_runner,
+        "get_model_loader",
+        lambda cfg: SimpleNamespace(load_model=lambda **kw: target),
+    )
+    monkeypatch.setattr(tpu_runner, "validate_online_fp8", lambda *a: None)
+    monkeypatch.setattr(
+        dp_vocab_parallel, "check_layers_sharded_over_dp", lambda m: False
+    )
+    monkeypatch.setattr(
+        distributed_sampling, "get_vocab_parallel_sampling_config", lambda c: None
+    )
+    monkeypatch.setattr(rope_in_graph_flag, "in_graph_enabled", lambda c: False)
+    monkeypatch.setattr(
+        model_loader_patches, "evict_loaded_weights_page_cache", lambda: None
+    )
+    monkeypatch.setattr(tpu_runner.megakernel_adapter, "maybe_create", lambda r: None)
+    for flag in (
+        "TPU_GREEDY_TOP_TOKENS",
+        "TPU_ROPE_CACHE_TRUNCATE",
+        "TPU_ROPE_CACHE_ROW_MAJOR",
+        "TPU_MOE_HASH_TABLE_ROW_MAJOR",
+        "FUSED_MOE_DECODE_KERNEL",
+        "TPU_MOE_SKIP_PADDED_TOKENS",
+        "USE_MOE_TP_DECODE_KERNEL",
+    ):
+        monkeypatch.setattr(tpu_runner.envs, flag, False)
+
+    def load_async_drafter():
+        draft = _Draft()
+        utils.maybe_share_lm_head(
+            draft, runner.model, draft_replicated=False, tp_layout_matches=True
+        )
+        runner._async_drafter = runner.drafter = SimpleNamespace(draft_model=draft)
+
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DraftHeadStandInForCausalLM", quantization=None
+        ),
+        kv_cache_manager=SimpleNamespace(),
+        device_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            additional_config={"tpu_draft_path": {"quantize_target_lm_head": quantize}},
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+        ),
+        load_config=None,
+        mesh=None,
+        lora_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        is_pooling_model=False,
+        _pp_is_last=pp_is_last,
+        _is_async_drafter=True,
+        _get_sampling_generator=lambda: None,
+        _resolve_bf16_moe_skip_policy=lambda: None,
+        _prompt_logprobs_unsupported_reason=lambda: None,
+        _load_async_drafter=load_async_drafter,
+        _relayout_tables=lambda model: None,
+        _initialize_pallas_kernels=lambda: None,
+        _install_model_all_reduce=lambda: None,
+        _arm_hier_reduce_scatter=lambda: None,
+        _update_num_xla_graphs=lambda case: None,
+    )
+    runner._quantize_target_lm_head = (
+        lambda: tpu_runner.TPUModelRunner._quantize_target_lm_head(runner)
+    )
+    return runner, target
+
+
+@pytest.mark.parametrize(
+    ("quantize", "pp_is_last", "quantized"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+    ids=["on", "off", "not_last_stage"],
+)
+def test_load_model_quantizes_the_target_head_after_the_draft_binds_it(
+    monkeypatch, quantize, pp_is_last, quantized
+):
+    """load_model quantizes the target's head only with the field on and on
+    the last pipeline stage, and only after the drafter loaded: the draft
+    binds the BF16 head, and the target gets the FP8 copy."""
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(TPUModelRunner.load_model)))
-    calls = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            calls.setdefault(node.func.attr, node.lineno)
-    assert calls["_quantize_target_lm_head"] > calls["_load_async_drafter"]
-    assert calls["_quantize_target_lm_head"] > calls["bind_draft"]
-    guard = next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.If)
-        and any(
-            isinstance(c, ast.Call)
-            and isinstance(c.func, ast.Attribute)
-            and c.func.attr == "_quantize_target_lm_head"
-            for c in n.body
-            for c in ast.walk(c)
-        )
-    )
-    assert "quantize_target_lm_head" in ast.unparse(guard.test)
+    runner, target = _load_model_runner(monkeypatch, quantize, pp_is_last)
+    bf16 = target.lm_head
+
+    TPUModelRunner.load_model(runner)
+
+    draft = runner._async_drafter.draft_model
+    assert runner.model is target
+    assert draft.lm_head is bf16
+    assert getattr(bf16, "_quant_mode", None) is None
+    assert gtt.head_precision(draft.lm_head) == "bf16"
+    if quantized:
+        assert target.lm_head is not bf16
+        assert target.lm_head._quant_mode == "fp8"
+    else:
+        assert target.lm_head is bf16
