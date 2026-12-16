@@ -227,6 +227,16 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
         for c in ow_copy(P.base):
             c.start()
+        # Program entry round on the call's BARRIER semaphore (collective id): the only semaphore a peer may signal
+        # while this rank is still in a previous program (a scratch REGULAR sem is live only inside the call; a
+        # signal into it from a peer's later call can land in whatever this rank's earlier kernel keeps there: 0c,
+        # ONEBAR st2 hang). After it every rank is inside this program, so the per-stage scratch rounds and the
+        # Kernel A skip (all layers) are safe.
+        if not interpret:
+            bsem = pltpu.get_barrier_semaphore()
+            for dev in range(g.n):
+                pl.semaphore_signal(bsem, inc=1, device_id=(dev,), device_id_type=pl.DeviceIdType.MESH)
+            pl.semaphore_wait(bsem, g.n)
         for c in cps:
             c.wait()
         vrank_s, *rest = tabs_v
@@ -349,7 +359,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 else:
                     ops.append(None)
             if skip:
-                mk.BARRIER_SKIP[0] = lay != P.base
+                mk.BARRIER_SKIP[0] = True  # the program entry round covers the first layer and the cross-call case
             try:
                 with barrier(mk, bar.at[3]):
                     stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], ka_scr, lead=(None, tab_s),
@@ -444,7 +454,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             out_specs=[anyspec] * len(t_out), scratch_shapes=scratch),
         out_shape=t_out,
         input_output_aliases={cache_at + i: 2 + i for i in range(3)} if alias else {},
-        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, VMEM_CAP),
+        compiler_params=pltpu.CompilerParams(collective_id=None if interpret else parts.collective_id,
+                                             vmem_limit_bytes=min(vmem, VMEM_CAP),
                                              disable_bounds_checks=True),
         # Kernel A's barrier rounds signal remote devices: the TPU-semantic interpreter (the discharge one has no
         # remote signal)
