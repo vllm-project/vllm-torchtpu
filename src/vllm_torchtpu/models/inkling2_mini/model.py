@@ -445,7 +445,8 @@ class Inkling2Attention(nn.Module):
             dtype
         )
         if not reduce:
-            assert self.wo_ud.quant_method is not None
+            # The partial sum of the matmul alone: wo_ud has no bias to add.
+            assert self.wo_ud.quant_method is not None and self.wo_ud.bias is None
             return self.wo_ud.quant_method.apply(self.wo_ud, out, None)
         out, _ = self.wo_ud(out)
         return out
@@ -549,6 +550,11 @@ class Inkling2MoE(nn.Module):
                 # a reduce-scatter in a sequence-parallel step.
                 reduce_results=False,
                 prefix=f"{prefix}.experts",
+            )
+        if not self.experts.moe_config.skip_final_all_reduce:
+            raise NotImplementedError(
+                "Inkling2 sums the MoE output in the decoder layer, but this "
+                "parallel config (all2all kernels) has vLLM reduce it too."
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -837,9 +843,17 @@ class Inkling2LoopModel(nn.Module):
         layers = cast(Sequence[Inkling2DecoderLayer], self.layers)
         visits = cast(Sequence[Inkling2VisitCaches], self.visits)
         core = self.config.loop_core_layers
-        shard = self._token_shard(positions.shape[0])
+        num_tokens = positions.shape[0]
+        shard = self._token_shard(num_tokens)
         if shard is not None:
             inputs_embeds = shard.split(inputs_embeds)
+        elif self.sequence_parallel:
+            # Lifts the same graph inputs (the token count and tp_rank) as the
+            # split, so the replicated and sharded traces can hand buckets to
+            # each other (compilation/shape_variants).
+            inputs_embeds = dense_sequence_parallel.replicated_tokens(
+                inputs_embeds, num_tokens, self.tp_rank
+            )
         h, blocks = inputs_embeds, []
         pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
         message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None

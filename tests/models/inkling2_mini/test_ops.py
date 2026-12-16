@@ -694,11 +694,13 @@ _SHARDED_CONV_REQS = [
 ]
 
 
-@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("tp_size", [2, 4, 16])
 @pytest.mark.parametrize("num_reqs", [8, 4], ids=["full", "padded"])
 def test_sharded_short_conv_matches_full(tp_size: int, num_reqs: int) -> None:
     """Each rank's shard convolved with the summed exchange rows equals its
-    rows of the unsharded conv, and every rank writes the unsharded pool."""
+    rows of the unsharded conv (the reference, and so the kernel), and every
+    rank writes the unsharded pool. At tp 16 a shard (2 rows) is shorter
+    than the history, so a lag reads two shards back."""
     rng = np.random.default_rng(4)
     channels, chan_offset, width, num_slots = 16, 8, 40, 12
     max_num_seqs, num_tokens = 10, 32

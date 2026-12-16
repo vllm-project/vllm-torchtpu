@@ -25,14 +25,17 @@ import jax
 import jax.numpy as jnp
 
 
-def token_sequence_ids(query_start_loc: jax.Array, num_tokens: int) -> jax.Array:
-    """Sequence of each token: the number of interior starts at or below it.
+def token_sequence_ids(
+    query_start_loc: jax.Array, num_tokens: int, first: jax.Array | int = 0
+) -> jax.Array:
+    """Sequence of each of the tokens ``first .. first + num_tokens - 1``: the
+    number of interior starts at or below it.
 
     Zero-length sequences repeat a start and so advance the index past
     themselves; tokens past the last sequence map to the last index.
     """
     num_seqs = query_start_loc.shape[0] - 1
-    token = jnp.arange(num_tokens, dtype=jnp.int32)
+    token = first + jnp.arange(num_tokens, dtype=jnp.int32)
     starts = query_start_loc[1:num_seqs]
     return jnp.sum(starts[None, :] <= token[:, None], axis=1, dtype=jnp.int32)
 

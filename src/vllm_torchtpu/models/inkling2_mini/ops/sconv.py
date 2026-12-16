@@ -220,6 +220,11 @@ def sharded_short_conv(
         raise ValueError(
             f"Taps {taps.shape} and pool {pool.shape} do not fit x {x_shard.shape}."
         )
+    if chan_offset + channels > pool.shape[2]:
+        raise ValueError(
+            f"Channels [{chan_offset}, {chan_offset + channels}) exceed the pool "
+            f"width {pool.shape[2]}."
+        )
     if exchanged.shape != ((tp_size - 1 + max_num_seqs) * history, channels):
         raise ValueError(f"Bad exchanged rows {exchanged.shape} for x {x_shard.shape}.")
 
@@ -229,8 +234,7 @@ def sharded_short_conv(
     total_tokens = jnp.minimum(qsl[-1], tp_size * shard_rows)
     first = rank[0] * shard_rows
     token = first + jnp.arange(shard_rows, dtype=jnp.int32)
-    starts = qsl[1:max_num_seqs]
-    sequence_ids = jnp.sum(starts[None, :] <= token[:, None], axis=1, dtype=jnp.int32)
+    sequence_ids = token_sequence_ids(qsl, shard_rows, first)
     offset = token - qsl[sequence_ids]
 
     seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
