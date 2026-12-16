@@ -446,6 +446,9 @@ class _StagedWalk:
     with the host inputs they were derived from."""
 
     packed: np.ndarray
+    # Leading rows of each group's region copied from the block tables; the
+    # rest of `packed` is zeros.
+    num_rows: int
     mamba_rows: bytes
     prefill_ckpt_offsets: torch.Tensor | None
     staged_block_tables: dict[int, torch.Tensor]
@@ -467,34 +470,50 @@ def _mamba_rows(
     if ctx.seq_lens_cpu is None:
         return None
     seq_lens = ctx.seq_lens_cpu[:num_reqs_padded].numpy().astype(np.int64)
-    cols = [
-        np.where(seq_lens > 0, np.clip((seq_lens - 1) // bs, 0, t - 1), -1)
-        for _, t, bs, _ in mamba_geom
-    ]
-    return np.concatenate(cols).tobytes()
+    block_sizes = np.array([[bs] for _, _, bs, _ in mamba_geom], dtype=np.int64)
+    last_cols = np.array([[t - 1] for _, t, _, _ in mamba_geom], dtype=np.int64)
+    cols = (seq_lens - 1) // block_sizes
+    np.maximum(cols, 0, out=cols)
+    np.minimum(cols, last_cols, out=cols)
+    cols[:, seq_lens <= 0] = -1
+    return cols.tobytes()
 
 
 def _reusable_walk(
     runner: Any,
     ctx: AttentionMetadataBuilderContext,
     key: tuple,
-    flat: torch.Tensor,
+    tables: list[tuple[Any, int]],
+    num_reqs_padded: int,
+    num_rows: int,
     mamba_rows: bytes | None,
 ) -> _StagedWalk | None:
     """The walk `key` staged last, when it read exactly what this one would:
-    the same packed tables, mamba rows and prefill checkpoint offsets (one
-    device tensor while unchanged, `_upload_unless_unchanged`). Dummy walks
-    (`position_ids_override`) never reuse."""
+    the same block-table rows (the first `num_rows` of each `(block table,
+    width)` region of `num_reqs_padded` rows, the rest zeros), mamba rows
+    and prefill checkpoint offsets (one device tensor while unchanged,
+    `_upload_unless_unchanged`). Compared against the block tables directly,
+    so a reused walk fills no buffer. Dummy walks (`position_ids_override`)
+    never reuse."""
     if ctx.position_ids_override is not None or mamba_rows is None:
         return None
     cached = runner._staged_walks.get(key)
     if (
         cached is None
+        or cached.num_rows != num_rows
         or cached.mamba_rows != mamba_rows
         or cached.prefill_ckpt_offsets is not ctx.mamba_prefill_ckpt_offsets
-        or not np.array_equal(cached.packed, flat.numpy())
     ):
         return None
+    offset = 0
+    for block_table_obj, width in tables:
+        if num_rows:
+            source = block_table_obj.get_cpu_tensor().numpy()
+            rows = source[ctx.start_index : ctx.start_index + num_rows, :width]
+            staged = cached.packed[offset : offset + num_rows * width]
+            if not np.array_equal(staged, rows.reshape(-1)):
+                return None
+        offset += num_reqs_padded * width
     runner._staged_walks.move_to_end(key)
     return cached
 
@@ -504,6 +523,7 @@ def _remember_walk(
     ctx: AttentionMetadataBuilderContext,
     key: tuple,
     flat: torch.Tensor,
+    num_rows: int,
     mamba_rows: bytes | None,
 ) -> None:
     if ctx.position_ids_override is not None or mamba_rows is None:
@@ -515,6 +535,7 @@ def _remember_walk(
         walks.popitem(last=False)
     walks[key] = _StagedWalk(
         packed=flat.numpy().copy(),
+        num_rows=num_rows,
         mamba_rows=mamba_rows,
         prefill_ckpt_offsets=ctx.mamba_prefill_ckpt_offsets,
         staged_block_tables=ctx.staged_block_tables,
@@ -885,26 +906,14 @@ def stage_block_table_uploads(
         return
 
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
-    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
-    # drains, so a later chunk or draft walk must not refill a shared scratch
-    # (see `stage_h2d_upload`).
-    flat = zeros_h2d_source(runner, total)
-
-    # Head-tail PCP layers read block tables inside pcp_metadata.
-    if ctx.position_ids_override is None and (
-        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
-    ):
-        offset = 0
-        for _, block_table_obj, target_num_blocks in entries:
-            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
-                num_reqs_padded, target_num_blocks
-            )
-            source = block_table_obj.get_cpu_tensor()
-            rows[: ctx.num_reqs] = source[
-                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
-            ]
-            offset += num_reqs_padded * target_num_blocks
-    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
+    # Head-tail PCP layers read block tables inside pcp_metadata, and dummy
+    # runs keep a zeroed buffer: same staged layout, null blocks.
+    num_rows = (
+        ctx.num_reqs
+        if ctx.position_ids_override is None
+        and (runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata)
+        else 0
+    )
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices
@@ -946,14 +955,30 @@ def stage_block_table_uploads(
         ctx.mamba_ckpt_window,
     )
     mamba_rows = _mamba_rows(ctx, num_reqs_padded, mamba_geom)
-    reused = _reusable_walk(runner, ctx, walk_key, flat, mamba_rows)
+    tables = [(block_table_obj, tnb) for _, block_table_obj, tnb in entries]
+    reused = _reusable_walk(
+        runner, ctx, walk_key, tables, num_reqs_padded, num_rows, mamba_rows
+    )
     if reused is not None:
-        if id(flat) in runner._registered_h2d_sources:
-            # Never uploaded: back to the pool now.
-            release_h2d_source(runner, flat)
         ctx.staged_block_tables = reused.staged_block_tables
         ctx.staged_mamba_products = reused.staged_mamba_products
         return
+
+    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
+    # drains, so a later chunk or draft walk must not refill a shared scratch
+    # (see `stage_h2d_upload`).
+    flat = zeros_h2d_source(runner, total)
+    if num_rows:
+        offset = 0
+        for _, block_table_obj, target_num_blocks in entries:
+            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
+                num_reqs_padded, target_num_blocks
+            )
+            source = block_table_obj.get_cpu_tensor()
+            rows[:num_rows] = source[
+                ctx.start_index : ctx.start_index + num_rows, :target_num_blocks
+            ]
+            offset += num_reqs_padded * target_num_blocks
 
     staged_dev = stage_h2d_upload(runner, flat)
 
@@ -964,7 +989,7 @@ def stage_block_table_uploads(
         gid, _, target_num_blocks = entries[0]
         length = num_reqs_padded * target_num_blocks
         ctx.staged_block_tables = {gid: staged_dev[:length]}
-        _remember_walk(runner, ctx, walk_key, flat, mamba_rows)
+        _remember_walk(runner, ctx, walk_key, flat, num_rows, mamba_rows)
         return
 
     walk = (
@@ -1009,4 +1034,4 @@ def stage_block_table_uploads(
                 ckpts[j],
                 prefill_ckpt,
             )
-    _remember_walk(runner, ctx, walk_key, flat, mamba_rows)
+    _remember_walk(runner, ctx, walk_key, flat, num_rows, mamba_rows)
