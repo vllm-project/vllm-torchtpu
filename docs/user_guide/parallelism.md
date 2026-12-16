@@ -144,7 +144,7 @@ Requirements:
 - A sparse MLA model.
 - `--decode-context-parallel-size` equal to `--prefill-context-parallel-size` x `--tensor-parallel-size`.
 - `--cp-kv-cache-interleave-size` a multiple of `4` (vLLM defaults to `1`).
-- Experimental features. Do not support speculative decoding, LoRA, pipeline parallelism, data parallelism, multimodal inputs, pooling models, and KV connectors (`--kv-transfer-config`, including disaggregated serving and KV offloading) right now.
+- Experimental features on the sparse MLA plan. Do not support speculative decoding, LoRA, pipeline parallelism, data parallelism, multimodal inputs, pooling models, and KV connectors (`--kv-transfer-config`, including disaggregated serving and KV offloading) right now.
 - MoE models also need `--enable-expert-parallel`.
 
 Sizing:
