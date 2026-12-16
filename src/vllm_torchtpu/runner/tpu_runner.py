@@ -11623,7 +11623,9 @@ class TPUModelRunner(GPUModelRunner):
             group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, cap + 1)
             for group in self.kv_cache_config.kv_cache_groups
         ]
-        nblk = max(group_nblks)
+        # A request's groups take back-to-back ranges (_spec_warmup_block_ids),
+        # so ids stay disjoint across groups and requests.
+        nblk = sum(group_nblks)
         if int(self.kv_cache_config.num_blocks) <= len(lens) * nblk + 1:
             logger.warning(
                 "skip spec-decode warmup first pass of %d tokens: not enough kv blocks",
@@ -11641,9 +11643,7 @@ class TPUModelRunner(GPUModelRunner):
                     mm_features=[],
                     sampling_params=SamplingParams(temperature=0.0),
                     pooling_params=None,
-                    block_ids=tuple(
-                        list(range(1 + j * nblk, 1 + j * nblk + g)) for g in group_nblks
-                    ),
+                    block_ids=_spec_warmup_block_ids(group_nblks, 1 + j * nblk),
                     num_computed_tokens=0,
                     lora_request=None,
                 )
