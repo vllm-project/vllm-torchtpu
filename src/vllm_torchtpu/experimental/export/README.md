@@ -58,9 +58,12 @@ In order of precedence:
    without the target TPU.
 3. Otherwise, when the exporter loads the model itself: the device's HBM limit
    times `--gpu-memory-utilization` (default 0.9), minus the HBM in use after
-   loading the dummy weights and the recurrent state bytes, divided by the
-   bytes per KV block. Every rank computes this and all take the minimum,
-   because rank 0's artifact serves every rank.
+   loading the dummy weights, minus `--runtime-reserve-gib` (default 4.0 GiB per
+   device for runtime helper executables and temporary buffers, recorded in
+   `serving_config.hbm_reserve_bytes_per_device`; not subtracted when
+   `--kv-cache-memory-bytes` is given), and minus any fixed recurrent state
+   bytes, divided by the bytes per KV block. Every rank computes this and all
+   take the minimum, because rank 0's artifact serves every rank.
 
 Bytes per KV block come from the KV state tensors the artifact declares, so
 they include the attention backend's padding.
@@ -109,9 +112,20 @@ from 3 to 6 int32 elements: the first three are the attention kernel's request
 distribution (see [Attention request distribution](#attention-request-distribution)),
 and the last three are the recurrent kernels' distribution, in which a
 request's verify window counts as one windowed segment. Without windows
-`req_dist` keeps its 3 elements. These layers keep this per-layer layout rather than vLLM's unified KV
-block pool, and the export runs with prefix caching off. The recurrent state
-bytes come off the KV budget before it is divided among KV blocks.
+`req_dist` keeps its 3 elements. By default these layers keep this per-layer
+layout (`num_state_slots`) with prefix caching off, and the fixed recurrent
+state bytes come off the KV budget before it is divided among KV blocks.
+
+Passing `--unified-hybrid-pool` switches hybrid models to a single unified
+physical page pool shared between attention KV blocks and recurrent state slots:
+only attention KV state tensors (`[num_blocks, ...]`) are exported, each
+recurrent slot occupies `serving_config.recurrent_pages_per_slot` physical pages
+(mutually exclusive with `num_state_slots`), and the forward graphs take
+`mamba_state_blocks[max_num_seqs, P]` (plus `mamba_ckpt_blocks[max_num_seqs, W, P]`
+and `mamba_slot_read_offsets[num_blocks]` when `W > 1`). The exporter gathers
+active recurrent slots before the model forward and scatters updated states back
+into the donated KV pool afterward, enabling unified LRU prefix caching without
+a separate snapshot pool.
 
 ### Attention request distribution
 

@@ -52,6 +52,7 @@ from vllm_torchtpu.executors.kv_block_override import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
+from vllm_torchtpu.tpu_info import get_num_chips
 from vllm_torchtpu.utils import get_dp_size
 from vllm_torchtpu.worker.tpu_rank_binding import slice_binding_env
 
@@ -106,6 +107,67 @@ class _SliceHostLayout:
     host_order: list[str]
     chips_per_host: dict[str, int]
     sb_host_by_ip: dict[str, str]
+
+
+def _order_bundles_by_slice(
+    bundle_to_node_id: list[tuple[int, str, str]],
+    host_order: list[str],
+) -> list[tuple[int, str, str]]:
+    """Sort (bundle_idx, node_id, node_ip) into the slice's host order.
+
+    vLLM's get_bundles_sorted_by_node puts the driver's node first and the
+    other nodes in Ray node ID order, which changes on every `ray start`.
+    TORCH_TPU_SLICEBUILDER_ADDRESSES and slice_rank follow host_order, so
+    sorting on it makes worker rank follow slice rank: the TP collectives then
+    run in the slice's own device order rather than a random host permutation
+    of it, which on a 4-host slice can double their time. The sort is stable,
+    so bundles on one host keep their relative order.
+    """
+    host_index = {ip: i for i, ip in enumerate(host_order)}
+    unknown = sorted({ip for _, _, ip in bundle_to_node_id} - host_index.keys())
+    if unknown:
+        raise RuntimeError(
+            f"Placement group bundles are on {unknown}, which are not among "
+            f"the TPU slice hosts {host_order} resolved from ray.nodes(), so "
+            "worker ranks cannot be mapped to slice ranks. Every node in the "
+            "placement group must be alive and advertise the TPU resource."
+        )
+    return sorted(bundle_to_node_id, key=lambda b: host_index[b[2]])
+
+
+def _validate_driver_ray_tpu_device_count(device_str: str) -> None:
+    """Fail fast when Ray counts more TPU devices on this node than it has.
+
+    TODO(https://github.com/ray-project/ray/issues/68548): remove once Ray
+    excludes SR-IOV physical functions and ICI management VFs on bare-metal TPU
+    hosts. Ray counts them as TPU devices, so a privileged bare-metal pod
+    reports more TPU resources than it has compute devices, and the slice this
+    executor builds from Ray's counts would be wrong.
+
+    Checks only the node this process runs on: `get_num_chips()` counts local
+    devices, and other hosts may hold a different number of them. Does nothing
+    when `get_num_chips()` finds no device.
+    """
+    local_usable_devices = get_num_chips()
+    if local_usable_devices <= 0:
+        return
+    driver_node_id = ray.get_runtime_context().get_node_id()
+    for node in ray.nodes():
+        if node.get("NodeID") != driver_node_id:
+            continue
+        reported_devices = int(node.get("Resources", {}).get(device_str, 0))
+        if reported_devices > local_usable_devices:
+            resources_arg = f'{{"{device_str}": {local_usable_devices}}}'
+            raise ValueError(
+                f"Ray reports {reported_devices} {device_str} devices on node "
+                f"{node.get('NodeManagerAddress')}, but only "
+                f"{local_usable_devices} usable TPU compute devices were found "
+                "there. Restart Ray on that host with "
+                f"`ray start --resources '{resources_arg}'`. Other hosts are "
+                "not checked: start Ray with an explicit count on each "
+                "bare-metal TPU host."
+            )
+        return
 
 
 class RayDistributedExecutorV2(RayExecutorV2):
@@ -358,7 +420,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
              TORCH_TPU_SLICEBUILDER_ADDRESSES, etc.) as part of the worker's
              env_vars.
 
-        TODO(ranlihao): Eventually, we should add a hook in the upstream vLLM
+        TODO: Eventually, we should add a hook in the upstream vLLM
         RayExecutorV2 to customize/extend the placement group creation and
         the worker env_vars. This will allow us to completely delete this
         duplicated _init_executor and reuse the upstream implementation.
@@ -396,7 +458,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
         # Step 2: Build bundle assignments for worker rank placement while
         # respecting VLLM_RAY_BUNDLE_INDICES. If it specifies a complete 1:1
         # rank-to-bundle mapping (len == world_size), respect it; otherwise
-        # fall back to all placement group bundles sorted by node. The
+        # fall back to all placement group bundles in slice host order. The
         # placement group holds only this engine's bundles, so these ranks are
         # per-engine; the slice-global view is derived from the cluster in
         # Step 7.
@@ -408,7 +470,12 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     placement_group, indices
                 )
         if bundle_to_node_id is None:
-            bundle_to_node_id = get_bundles_sorted_by_node(placement_group)
+            bundle_to_node_id = _order_bundles_by_slice(
+                get_bundles_sorted_by_node(placement_group),
+                self._resolve_slice_host_layout(
+                    current_platform.ray_device_key
+                ).host_order,
+            )
 
         bundle_assignments = self._get_bundle_assignments(
             placement_group, bundle_to_node_id
@@ -764,6 +831,9 @@ class RayDistributedExecutorV2(RayExecutorV2):
         """Initialize Ray and select this engine's placement group."""
         # Check if placement group is already provided (e.g., by ray.serve.llm)
         if self.parallel_config.placement_group is not None:
+            # _init_executor builds the slice from Ray's device counts on this
+            # path too.
+            _validate_driver_ray_tpu_device_count(current_platform.ray_device_key)
             logger.info(
                 "Using existing placement group: %s",
                 self.parallel_config.placement_group,
@@ -798,6 +868,8 @@ class RayDistributedExecutorV2(RayExecutorV2):
             len(nodes_with_device),
             len(ray_nodes),
         )
+
+        _validate_driver_ray_tpu_device_count(device_str)
 
         dp_size, dp_rank, _ = self._get_dp_geometry()
         if pp_size == 1 and dp_size > 1:
