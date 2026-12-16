@@ -450,6 +450,34 @@ def _score_and_select_candidates(
     )
 
 
+def _drop_unread_pages(
+    pages: jax.Array,
+    lengths: jax.Array,
+    requests: jax.Array,
+    query_start_loc: jax.Array,
+    page_size: int,
+) -> jax.Array:
+    """Mark page-table entries past every row of their request as -1.
+
+    Block tables repeat the null page there, and resident key tiles load whole:
+    repeated reads of one page serialize. The scorer spreads -1 entries over
+    distinct pages and scores them -inf, as it does every key past a row's
+    length. A row counts toward its request by `requests` and by
+    `query_start_loc`, so the bound holds whichever the scorer follows.
+    """
+    groups = pages.shape[0]
+    rows = jnp.arange(lengths.shape[0], dtype=jnp.int32)
+    by_offsets = jnp.minimum(
+        (query_start_loc[None, 1:] <= rows[:, None]).sum(1, dtype=jnp.int32),
+        groups - 1,
+    )
+    ids = jnp.arange(groups, dtype=jnp.int32)
+    owned = (requests[None, :] == ids[:, None]) | (by_offsets[None, :] == ids[:, None])
+    longest = jnp.max(jnp.where(owned, lengths[None, :], 0), axis=1)
+    columns = jnp.arange(pages.shape[1], dtype=jnp.int32) * page_size
+    return jnp.where(columns[None, :] < longest[:, None], pages, -1)
+
+
 def _select_fp8_indexer_jax(
     q: jax.Array,
     banks: tuple[jax.Array, ...],
@@ -561,6 +589,12 @@ def _select_fp8_indexer_jax(
     )
     if query_start_loc.shape != (page_table.shape[0] + 1,):
         raise ValueError("query_start_loc needs one entry per page-table row, plus one")
+    if reuse_keys:
+        # Only resident tiles load whole: streamed tiles (decode included)
+        # already skip pages past each row.
+        pages = _drop_unread_pages(
+            pages, lengths, safe_requests, query_start_loc, layout.page_size
+        )
     # Trailing padding rows belong to the last request, as in safe_requests.
     query_offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
     query_offsets = query_offsets.at[-1].set(tokens)
