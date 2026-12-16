@@ -67,7 +67,10 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning, worker_options
 from vllm_torchtpu.worker.numa_bind import bind_to_chip_numa_node
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
-from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+from vllm_torchtpu.worker.tpu_rank_binding import (
+    TpuWorkerBinding,
+    get_tpu_worker_binding,
+)
 
 if TYPE_CHECKING:
     from vllm_torchtpu.weight_sync.raiden_worker_sync import (
@@ -381,25 +384,25 @@ class TPUWorker(WorkerBase):
         self.cache_config.num_gpu_blocks = num_gpu_blocks
         self.cache_config.num_cpu_blocks = num_cpu_blocks
 
-    def _maybe_bind_numa(
-        self, native_local_rank: int, dp_size: int, local_rank_offset: int = 0
-    ) -> None:
+    def _maybe_bind_numa(self, binding: TpuWorkerBinding) -> None:
         """Bind this worker to its chip's NUMA node when
-        ``tpu_worker.numa_bind`` is on. The host's workers are this engine's
-        local ranks times its host-local DP engines.
+        ``tpu_worker.numa_bind`` is on. The host's workers are the binding's
+        ``slice_local_world_size``: this engine's local ranks times its
+        host-local DP engines, also for dense DP, where vLLM sets each
+        engine's local DP size to 1.
 
         The bind assumes rank r runs on the host's r-th TPU device. A setting
         that moves ranks to other devices (``_device_remap``) would make it
         pick the wrong node, so then placement is left unchanged."""
         if not worker_options.get(self.vllm_config).numa_bind:
             return
-        remap = _device_remap(local_rank_offset)
+        remap = _device_remap(binding.local_rank_offset)
         if remap is not None:
             logger.info("NUMA bind: %s; placement unchanged", remap)
             return
-        pc = self.parallel_config
-        dp_size_local = (pc.data_parallel_size_local or dp_size) if dp_size > 1 else 1
-        bind_to_chip_numa_node(native_local_rank, pc.local_world_size * dp_size_local)
+        bind_to_chip_numa_node(
+            binding.native_local_rank, binding.slice_local_world_size
+        )
 
     def init_device(self):
         # vLLM's MultiprocExecutor passes per-engine rank/local_rank as
@@ -441,9 +444,7 @@ class TPUWorker(WorkerBase):
             self.profile_rank = self.rank
             self.profile_world_size = pc.world_size
         # Before the runtime starts, so its threads and buffers follow.
-        self._maybe_bind_numa(
-            binding.native_local_rank, dp_size, binding.local_rank_offset
-        )
+        self._maybe_bind_numa(binding)
         if dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank

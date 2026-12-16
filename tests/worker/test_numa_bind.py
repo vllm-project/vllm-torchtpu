@@ -27,6 +27,14 @@ from vllm_torchtpu.worker import cpu_pinning, numa_bind, worker_options
 _NODE1_CPUS = "56-111,168-223"
 
 
+@pytest.fixture(autouse=True)
+def _no_platform_device_count():
+    """The platform counts no device unless a test says so, so the host's
+    devices are its TPU PCI functions, one device each (tpu7x)."""
+    with patch.object(numa_bind, "get_num_chips", return_value=0):
+        yield
+
+
 def _bind(inherited, node=1, node_cpulist=_NODE1_CPUS, cdll=None):
     """Bind on a one-chip host whose chip sits on `node`; returns the CPU sets
     applied. `cdll` stands in for ctypes.CDLL (by default libnuma is missing)."""
@@ -176,23 +184,50 @@ def test_chip_without_numa_node_is_left_alone():
 
 
 @pytest.mark.parametrize(
-    "local_ranks, num_chips, expected",
+    "local_ranks, num_chips, num_devices, expected",
     [
-        (8, 4, [0, 0, 1, 1, 2, 2, 3, 3]),  # two ranks per TPU PCI function
-        (8, 8, list(range(8))),  # tpu7x: one PCI function per device
-        (4, 4, [0, 1, 2, 3]),
-        (1, 1, [0]),
-        (6, 4, [None] * 6),  # ranks do not divide over the chips
-        (4, 0, [None] * 4),  # no TPU found in sysfs
+        (8, 4, 8, [0, 0, 1, 1, 2, 2, 3, 3]),  # two devices per TPU PCI function
+        (8, 8, 8, list(range(8))),  # tpu7x: one PCI function per device
+        (4, 4, 4, [0, 1, 2, 3]),
+        (1, 1, 1, [0]),
+        # TP4 on half of a host with two devices per function: its ranks run
+        # on devices 0-3, which are functions 0 and 1, not 0-3.
+        (4, 4, 8, [None] * 4),
+        (6, 4, 6, [None] * 6),  # devices do not divide over the chips
+        (4, 0, 4, [None] * 4),  # no TPU found in sysfs
     ],
 )
-def test_chip_for_local_rank(local_ranks, num_chips, expected):
+def test_chip_for_local_rank(local_ranks, num_chips, num_devices, expected):
     chips = [
-        numa_bind.chip_for_local_rank(r, local_ranks, num_chips)
+        numa_bind.chip_for_local_rank(r, local_ranks, num_chips, num_devices)
         for r in range(local_ranks)
     ]
     assert chips == expected
-    assert numa_bind.chip_for_local_rank(local_ranks, local_ranks, num_chips) is None
+    assert (
+        numa_bind.chip_for_local_rank(local_ranks, local_ranks, num_chips, num_devices)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "platform_count, num_chips, expected",
+    [
+        (8, 8, 8),  # tpu7x: one device per TPU PCI function
+        (8, 4, 8),  # two devices per function
+        (4, 8, 8),  # a count below the functions: still one per function
+        (0, 8, 8),  # no count from the platform
+    ],
+)
+def test_host_device_count_is_the_platforms_but_one_per_function_at_least(
+    platform_count, num_chips, expected
+):
+    with patch.object(numa_bind, "get_num_chips", return_value=platform_count):
+        assert numa_bind.host_tpu_device_count(num_chips) == expected
+
+
+def test_host_device_count_without_a_readable_device_list():
+    with patch.object(numa_bind, "get_num_chips", side_effect=PermissionError()):
+        assert numa_bind.host_tpu_device_count(8) == 8
 
 
 def test_rank_past_the_chips_is_left_unbound():
@@ -207,12 +242,35 @@ def test_rank_past_the_chips_is_left_unbound():
 
 
 def test_rank_binds_to_its_chips_node():
+    """Eight ranks on a host with 8 devices on 4 TPU PCI functions: rank 5
+    runs on device 5, which is on the third function."""
     with (
         patch.object(numa_bind, "tpu_pci_devices", return_value=["a", "b", "c", "d"]),
+        patch.object(numa_bind, "get_num_chips", return_value=8),
         patch.object(numa_bind, "pci_numa_node", return_value=None) as node,
     ):
         numa_bind.bind_to_chip_numa_node(5, 8)
     node.assert_called_once_with("c")
+
+
+def test_half_host_ranks_with_two_devices_per_function_stay_unbound():
+    """TP4 on a host whose 4 TPU PCI functions hold 8 devices: its ranks run
+    on devices 0-3 (functions 0 and 1), so mapping rank r to function r would
+    put ranks 2 and 3 on functions 2 and 3, possibly on the other node."""
+    with (
+        patch.object(numa_bind, "tpu_pci_devices", return_value=["a", "b", "c", "d"]),
+        patch.object(numa_bind, "get_num_chips", return_value=8),
+        patch.object(numa_bind, "pci_numa_node") as node,
+        patch("os.sched_setaffinity") as setaffinity,
+        patch.object(numa_bind, "logger") as log,
+    ):
+        for rank in range(4):
+            numa_bind.bind_to_chip_numa_node(rank, 4)
+    node.assert_not_called()
+    setaffinity.assert_not_called()
+    assert [c.args[1:] for c in log.info.call_args_list] == [
+        (rank, 4, 8, 4) for rank in range(4)
+    ]
 
 
 def test_chip_lookup_orders_tpu_functions_by_pci_address(tmp_path):
@@ -240,13 +298,16 @@ def test_chip_lookup_orders_tpu_functions_by_pci_address(tmp_path):
         assert numa_bind.pci_numa_node("0000:ff:00.0") is None
 
 
-def _worker(section, *, local_world_size=4, dp_local=None):
+def _worker(section):
     additional = {} if section is None else {"tpu_worker": section}
+    return SimpleNamespace(vllm_config=SimpleNamespace(additional_config=additional))
+
+
+def _binding(native_local_rank=3, slice_local_world_size=4, local_rank_offset=0):
     return SimpleNamespace(
-        vllm_config=SimpleNamespace(additional_config=additional),
-        parallel_config=SimpleNamespace(
-            local_world_size=local_world_size, data_parallel_size_local=dp_local
-        ),
+        native_local_rank=native_local_rank,
+        slice_local_world_size=slice_local_world_size,
+        local_rank_offset=local_rank_offset,
     )
 
 
@@ -255,27 +316,51 @@ def test_bind_is_off_by_default(section):
     from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
     with patch("vllm_torchtpu.worker.tpu_worker.bind_to_chip_numa_node") as bind:
-        TPUWorker._maybe_bind_numa(_worker(section), 3, dp_size=1)
+        TPUWorker._maybe_bind_numa(_worker(section), _binding())
     bind.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "dp_size, dp_local, expected_ranks",
+    "tp, dp, dp_local, expert_parallel, env, expected",
     [
-        (1, None, 4),  # one engine: its local ranks
-        (2, 2, 8),  # two host-local DP engines share the host's chips
-        # DP4 over two hosts: this host runs two of the four DP engines.
-        (4, 2, 8),
-        (4, None, 16),  # DP size stands in for an unset local DP size
+        # One engine: its local ranks.
+        (4, 1, None, False, {}, (1, 4)),
+        # Two host-local EP DP engines share the host's chips.
+        (4, 2, 2, True, {}, (5, 8)),
+        # DP4 over two hosts: this host runs two of the four EP DP engines.
+        (4, 4, 2, True, {}, (5, 8)),
+        # Two dense DP engines on one host: vLLM runs each as an independent
+        # engine with DP size 1 and local DP size 1, and TORCH_TPU_DP_SIZE
+        # keeps the DP size; the host still runs both engines' 8 workers.
+        (4, 1, 1, False, {"TORCH_TPU_DP_SIZE": "2"}, (5, 8)),
     ],
+    ids=["tp4", "ep_dp2", "ep_dp4_two_hosts", "dense_dp2"],
 )
-def test_bind_counts_the_hosts_workers(dp_size, dp_local, expected_ranks):
+def test_bind_counts_the_hosts_workers(
+    monkeypatch, tp, dp, dp_local, expert_parallel, env, expected
+):
+    """The bind gets the worker's native local rank and the binding's count
+    of the host's workers, for the second DP engine's local rank 1."""
+    from vllm.config import ParallelConfig
+
+    from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
     from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
-    worker = _worker({"numa_bind": True}, dp_local=dp_local)
+    for key in _INIT_DEVICE_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    local = {} if dp_local is None else {"data_parallel_size_local": dp_local}
+    pc = ParallelConfig(
+        tensor_parallel_size=tp,
+        data_parallel_size=dp,
+        enable_expert_parallel=expert_parallel,
+        **local,
+    )
+    pc.data_parallel_index = 1 if dp > 1 or env else 0
+    pc.data_parallel_rank_local = 1 if dp > 1 else None
+    binding = get_tpu_worker_binding(pc, 1, 1, env={**env, "LOCAL_RANK": "1"})
     with patch("vllm_torchtpu.worker.tpu_worker.bind_to_chip_numa_node") as bind:
-        TPUWorker._maybe_bind_numa(worker, 3, dp_size=dp_size)
-    bind.assert_called_once_with(3, expected_ranks)
+        TPUWorker._maybe_bind_numa(_worker({"numa_bind": True}), binding)
+    bind.assert_called_once_with(*expected)
 
 
 _INIT_DEVICE_ENV_KEYS = (
@@ -438,7 +523,7 @@ def test_bind_leaves_an_engine_with_a_rank_offset_alone():
 
     worker = _worker({"numa_bind": True})
     with patch("vllm_torchtpu.worker.tpu_worker.bind_to_chip_numa_node") as bind:
-        TPUWorker._maybe_bind_numa(worker, 3, dp_size=1, local_rank_offset=4)
+        TPUWorker._maybe_bind_numa(worker, _binding(local_rank_offset=4))
     bind.assert_not_called()
 
 
@@ -468,7 +553,7 @@ def test_bind_leaves_an_engine_with_moved_ranks_alone(monkeypatch, env):
         patch("vllm_torchtpu.worker.tpu_worker.bind_to_chip_numa_node") as bind,
         patch("vllm_torchtpu.worker.tpu_worker.logger") as logger,
     ):
-        TPUWorker._maybe_bind_numa(worker, 3, dp_size=1)
+        TPUWorker._maybe_bind_numa(worker, _binding())
     bind.assert_not_called()
     (call,) = logger.info.call_args_list
     assert call.args[1] == "{}={}".format(*next(iter(env.items())))
@@ -478,7 +563,7 @@ def test_bind_leaves_an_engine_with_moved_ranks_alone(monkeypatch, env):
     "local_ranks, num_devices",
     [
         (4, 8),  # TP4 on half of an 8-device host
-        (2, 8),  # a dense-model DP engine: vLLM sets its local DP size to 1
+        (2, 8),  # TP2 on a quarter of it
     ],
 )
 def test_ranks_on_part_of_a_host_are_left_unbound(local_ranks, num_devices):

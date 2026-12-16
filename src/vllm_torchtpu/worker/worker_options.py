@@ -35,12 +35,12 @@ class WorkerOptions:
     """Before the TPU runtime starts, narrow each worker's CPU set to the NUMA
     node its chip is attached to and prefer that node's memory (see
     ``vllm_torchtpu.worker.numa_bind``). The node of each TPU device is read
-    from sysfs, so no per-host node list is needed. Ranks are spread evenly
-    over the host's TPU devices, which assumes this engine and its host-local
-    DP engines use the whole host. A rank that does not map onto a device
-    (an engine on part of a host, or a dense-model DP engine, which vLLM runs
-    as an independent engine) is left alone, and so is an engine whose ranks
-    are moved to other devices (TPU_LOCAL_RANK_OFFSET,
+    from sysfs, so no per-host node list is needed. Rank r runs on the host's
+    r-th TPU device, so the bind applies only when this engine and its
+    host-local DP engines (dense or expert-parallel) run one worker on each
+    of the host's devices: the platform's device count, but at least one per
+    TPU PCI function. An engine on part of a host is left alone, and so is an
+    engine whose ranks are moved to other devices (TPU_LOCAL_RANK_OFFSET,
     DEBUG_TPU_LOCAL_RANK_OFFSET, VLLM_TPU_DEVICE_ORDER, or
     TPU_MULTIHOST_BACKEND=ray, which runs each worker on the chip Ray assigned
     it). The inherited CPU set is only ever narrowed. Cannot be combined with
