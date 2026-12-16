@@ -28,16 +28,17 @@ MMLU-with-prefix-caching parity; this file pins the block-selection logic
 directly and cheaply.
 """
 
-import contextlib
 import inspect
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
 import vllm_torchtpu.runner.tpu_runner as runner_mod
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
+from vllm_torchtpu.runner import spec_seed_rows
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 BLOCK_SIZE = 256
@@ -47,6 +48,15 @@ NUM_BLOCKS = 32
 _HAS_SPLIT = "_pool_block_split" in inspect.getsource(
     TPUModelRunner._collect_mamba_state_seed_copies
 )
+
+
+@pytest.fixture(autouse=True, params=[False, True], ids=["eager_seed", "fused_seed"])
+def spec_seed_rows_compiled(request, monkeypatch):
+    """Every selection test runs with SharedFeatures.spec_seed_rows_compiled
+    off (the default, eager per-group selection) and on (one program per
+    buffer set): both must stage the same pairs."""
+    turn_on(monkeypatch, spec_seed_rows_compiled=request.param)
+    return request.param
 
 
 def _table(block_rows, num_rows=16, num_cols=8):
@@ -129,6 +139,7 @@ def _make_self(
         "_pad_dev_to_bucket",
         "_expand_pool_split",
         "_spec_seed_sources",
+        "_spec_seed_copies",
         "_copy_mamba_state_blocks",
         "_mamba_column_stride",
     ):
@@ -832,6 +843,98 @@ def test_new_and_live_owners_share_checkpoint_selection_path(offset):
     ]
 
 
+def _live_crossing(offset):
+    """`_spec_self`'s live crossing: its window (10, 11, 12) names three
+    blocks, so the group is not uniform. Returns the runner, the step and
+    the destinations."""
+    fake, _ = _spec_self(offset)
+    return fake, _sched({"a": 1}), [11]
+
+
+def _new_and_live_crossings(offset):
+    """A new owner and a live owner crossing in one group (window 4); the
+    live row makes the group not uniform."""
+    offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    offsets[10] = offsets[20] = offset
+    fake, _ = _make_self(
+        ["new", "live"],
+        [384, 384],
+        [[[10, 11, 12, 13, 14], [20, 21, 22, 23, 24]]],
+        state_block_size=384,
+        ckpt_window=4,
+        read_offsets=offsets,
+    )
+    fake._mamba_offset_seeded.remove("new")
+    return fake, _sched({"new": 1, "live": 1}), [11, 21]
+
+
+@pytest.mark.parametrize("offset", [1, 2])
+@pytest.mark.parametrize(
+    "crossings", [_live_crossing, _new_and_live_crossings], ids=["live", "new_live"]
+)
+def test_the_fused_tpu_spec_seed_stages_what_the_cpu_path_stages(
+    monkeypatch, crossings, offset, spec_seed_rows_compiled
+):
+    """On TPU, the crossings of one group that is not uniform take one fused
+    program (`_spec_seed_and_rollback`): the gather of the resumed
+    checkpoints and the reset of the destinations' read offsets, with no
+    separate reset. A device that reads as TPU drives that branch here on
+    CPU, with the uploads kept on the host. It must stage the CPU path's
+    (src, dst) copies, padding included (null-block self-copies), reset the
+    same destinations, and leave every read offset as the CPU path does.
+    The destinations start with a stale offset, and the null block 0 with
+    one too, so a pad row that gathered a live block would show."""
+    if spec_seed_rows_compiled:
+        pytest.skip("eager path: the compiled seed rows replace this program")
+    fused, resets = [], []
+    real_fused = runner_mod._spec_seed_and_rollback
+    real_reset = runner_mod._rollback_offsets_seed
+
+    def spy_fused(read_offsets, state_t, ckpt_t, rollback_dst_t):
+        fused.append(rollback_dst_t.tolist())
+        return real_fused(read_offsets, state_t, ckpt_t, rollback_dst_t)
+
+    def spy_reset(read_offsets, dst_t):
+        resets.append(dst_t.tolist())
+        real_reset(read_offsets, dst_t)
+
+    monkeypatch.setattr(runner_mod, "_spec_seed_and_rollback", spy_fused)
+    monkeypatch.setattr(runner_mod, "_rollback_offsets_seed", spy_reset)
+
+    def run(on_tpu):
+        fake, sched, dsts = crossings(offset)
+        fake.mamba_slot_read_offsets[[0, *dsts]] = 2
+        if on_tpu:
+            fake.device = SimpleNamespace(type="tpu")
+        _collect(fake, sched)
+        return fake, dsts
+
+    cpu, dsts = run(on_tpu=False)
+    assert fused == []
+    cpu_resets = resets[:]
+    padded_dsts = TPUModelRunner._pad_to_bucket(dsts)
+    assert cpu_resets == [padded_dsts]
+    resets.clear()
+
+    monkeypatch.setattr(runner_mod, "stage_h2d_upload", lambda _runner, host: host)
+    tpu, _ = run(on_tpu=True)
+    # rollback_dst_t is built from spec_dsts, the CPU path's reset
+    # destinations, and spec_dsts.clear() skips the separate reset.
+    assert fused == [padded_dsts]
+    assert resets == []
+
+    assert len(tpu._pending_mamba_state_copies) == 1
+    assert len(cpu._pending_mamba_state_copies) == 1
+    _, tpu_src, tpu_dst = tpu._pending_mamba_state_copies[0]
+    _, cpu_src, cpu_dst = cpu._pending_mamba_state_copies[0]
+    assert torch.equal(tpu_src, cpu_src) and torch.equal(tpu_dst, cpu_dst)
+    pairs = list(zip(tpu_src.tolist(), tpu_dst.tolist()))
+    assert len(pairs) == len(padded_dsts)
+    assert pairs[len(dsts) :] == [(0, 0)] * (len(padded_dsts) - len(dsts))
+    assert torch.equal(tpu.mamba_slot_read_offsets, cpu.mamba_slot_read_offsets)
+    assert all(int(tpu.mamba_slot_read_offsets[d]) == 0 for d in dsts)
+
+
 def test_new_owner_without_crossing_leaves_source_selection_to_forward_reset():
     fake, _ = _spec_self(3, window=4, row=(10, 11, 12, 13, 14))
     fake._mamba_offset_seeded.clear()
@@ -1112,17 +1215,250 @@ def test_prefill_checkpoint_block_is_never_a_seed_copy_operand(layout, window):
             assert all(ckpt not in pair for pair in pairs)
 
 
+@pytest.mark.parametrize("split", [1, 2, 3])
+@pytest.mark.parametrize("num_crossings", [1, 5, 9])
+def test_spec_seed_copies_split_lands_on_bucket_ladder(split, num_crossings):
+    offsets = torch.zeros(128, dtype=torch.int32)
+    offsets[10] = 2
+    fake, _ = _spec_self(0, window=3, split=split)
+    fake.mamba_slot_read_offsets = offsets
+    rows = []
+    expected_pairs = []
+    for i in range(num_crossings):
+        base = 10 + 4 * i
+        new_owner = int(i % 2 == 1)
+        dst = base + 3
+        ckpts = [base, base + 1, base + 2]
+        rows.append([base, new_owner, 1, dst, *ckpts])
+        picked = ckpts[0] if new_owner else ckpts[int(offsets[base])]
+        for j in range(split):
+            expected_pairs.append((picked * split + j, dst * split + j))
+
+    src_t, dst_t = fake._spec_seed_copies(rows, window=3)
+    expected_len = TPUModelRunner._bucket_len(num_crossings * split)
+    assert src_t.shape == (expected_len,)
+    assert dst_t.shape == (expected_len,)
+    actual_pairs = [(s, d) for s, d in zip(src_t.tolist(), dst_t.tolist()) if s or d]
+    assert actual_pairs == expected_pairs
+
+
+def _seed_rows_case(split):
+    """Read offsets, packed rows and out_len of a live and a new owner."""
+    offsets = torch.zeros(32, dtype=torch.int32)
+    offsets[5] = 2
+    offsets[10] = 1
+    rows = [
+        spec_seed_rows.spec_row(5, False, 8, [5, 6, 7]),  # offset 2 -> block 7
+        spec_seed_rows.spec_row(10, True, 13, [10, 11, 12]),  # new owner -> 10
+    ]
+    out_len = TPUModelRunner._bucket_len(len(rows) * split)
+    packed = spec_seed_rows.pack_rows(rows, out_len, split, window=3)
+    assert tuple(packed.shape) == spec_seed_rows.packed_shape(out_len, split, 3)
+    return offsets, packed, out_len
+
+
+@pytest.mark.parametrize("split", [1, 2, 3])
+def test_spec_seed_rows_impl_fullgraph_compile(split):
+    offsets, packed, out_len = _seed_rows_case(split)
+    ref_src, ref_dst = spec_seed_rows.spec_seed_rows_impl(
+        offsets, packed, split, out_len
+    )
+    compiled = torch.compile(
+        spec_seed_rows.spec_seed_rows_impl,
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    got_src, got_dst = compiled(offsets, packed, split, out_len)
+    assert torch.equal(got_src, ref_src)
+    assert torch.equal(got_dst, ref_dst)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2])
+def test_spec_seed_rows_compiled_on_tpu_matches_reference(split):
+    import torch_tpu  # noqa: F401
+
+    offsets, packed, out_len = _seed_rows_case(split)
+    ref_src, ref_dst = spec_seed_rows.spec_seed_rows_impl(
+        offsets, packed, split, out_len
+    )
+    device = torch.device("tpu")
+    got_src, got_dst = runner_mod._spec_seed_rows_compiled(
+        offsets.to(device), packed.to(device), split, out_len
+    )
+    assert torch.equal(got_src.cpu(), ref_src)
+    assert torch.equal(got_dst.cpu(), ref_dst)
+
+
+@pytest.mark.parametrize("split", [1, 2, 3])
+def test_precompile_mamba_rollback_helpers_warms_spec_seed_ladder(
+    monkeypatch, split, spec_seed_rows_compiled
+):
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import tpu_runner
+
+    warmed_spec_shapes: set[tuple[tuple[int, int], int, int]] = set()
+    monkeypatch.setattr(
+        tpu_runner,
+        "_rollback_offsets_seed_compiled",
+        lambda offsets, dst: None,
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "_rollback_offsets_migrate_compiled",
+        lambda offsets, src, dst: None,
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "_spec_seed_rows_compiled",
+        lambda offsets, packed, sp, out_len: warmed_spec_shapes.add(
+            (tuple(packed.shape), sp, out_len)
+        ),
+    )
+
+    window = 3
+    max_num_reqs = 6
+    fake, _ = _spec_self(0, window=window, split=split)
+    fake.mamba_slot_read_offsets = torch.zeros(128, dtype=torch.int32)
+    fake.max_num_reqs = max_num_reqs
+    fake.kv_cache_config = None
+    fake._precompile_timed = lambda _label: nullcontext()
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+    if not spec_seed_rows_compiled:
+        # Off: the program is never built, so nothing is warmed for it.
+        assert warmed_spec_shapes == set()
+        return
+
+    num_groups = len(fake._mamba_copy_plan)
+    observed_shapes: set[tuple[tuple[int, int], int, int]] = set()
+    monkeypatch.setattr(
+        spec_seed_rows,
+        "spec_seed_rows_impl",
+        lambda offsets, packed, sp, out_len: (
+            observed_shapes.add((tuple(packed.shape), sp, out_len))
+            or (
+                torch.zeros(out_len, dtype=torch.int32),
+                torch.zeros(out_len, dtype=torch.int32),
+            )
+        ),
+    )
+    for count in range(1, num_groups * max_num_reqs + 1):
+        rows = [[10, 0, 1, 13, 10, 11, 12] for _ in range(count)]
+        fake._spec_seed_copies(rows, window=window)
+
+    assert observed_shapes <= warmed_spec_shapes
+
+
+def test_precompile_mamba_rollback_helpers_skips_spec_seed_ladder_without_plan(
+    monkeypatch, spec_seed_rows_compiled
+):
+    """Outside align mode the copy plan is empty and the collector returns
+    before any selection, so the warm-up builds no seed-row program."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import tpu_runner
+
+    warmed = []
+    monkeypatch.setattr(tpu_runner, "_rollback_offsets_seed_compiled", lambda *a: None)
+    monkeypatch.setattr(
+        tpu_runner, "_rollback_offsets_migrate_compiled", lambda *a: None
+    )
+    monkeypatch.setattr(
+        tpu_runner, "_spec_seed_rows_compiled", lambda *a: warmed.append(a)
+    )
+    fake, _ = _spec_self(0, window=3)
+    fake._mamba_copy_plan = []
+    fake.mamba_slot_read_offsets = torch.zeros(128, dtype=torch.int32)
+    fake.max_num_reqs = 6
+    fake.kv_cache_config = None
+    fake._precompile_timed = lambda _label: nullcontext()
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+    assert warmed == []
+
+
+def test_spec_seed_rows_join_groups_on_one_buffer_set(spec_seed_rows_compiled):
+    """Feature on: two mamba groups on the same raw buffers are selected by
+    one `_spec_seed_copies` call holding both groups' rows, and the eager
+    `_spec_seed_sources` never runs."""
+    if not spec_seed_rows_compiled:
+        pytest.skip("feature-on path")
+    read_offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    read_offsets[10] = 2
+    fake, raws = _make_self(
+        ["a"],
+        [BLOCK_SIZE],
+        [[[10, 11, 12, 13]], [[20, 21, 22, 23]]],
+        state_pos={"a": 0},
+        ckpt_window=3,
+        read_offsets=read_offsets,
+    )
+    shared = [raws[0]]
+    fake._mamba_copy_plan = [(1, shared), (2, shared)]
+    calls = []
+    real = fake._spec_seed_copies
+
+    def record(rows, window):
+        calls.append([list(r) for r in rows])
+        return real(rows, window)
+
+    def eager(*_args):
+        raise AssertionError("eager selection ran with the feature on")
+
+    fake._spec_seed_copies = record
+    fake._spec_seed_sources = eager
+    _collect(fake, _sched({"a": 1}))
+    assert calls == [
+        [
+            spec_seed_rows.spec_row(10, False, 11, [10, 11, 12]),
+            spec_seed_rows.spec_row(20, False, 21, [20, 21, 22]),
+        ]
+    ]
+    assert len(fake._pending_mamba_state_copies) == 1
+    staged_raws, *_ = fake._pending_mamba_state_copies[0]
+    assert staged_raws is shared
+    assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(12, 11), (20, 21)]
+
+
+def test_spec_seed_source_read_before_destination_offset_reset():
+    """A crossing whose state block is another crossing's destination reads
+    its offset before `_rollback_offsets_seed` zeroes that destination, on
+    both paths (the eager path selects inside the group loop)."""
+    read_offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    read_offsets[11] = 2
+    fake, _ = _make_self(
+        ["a", "b"],
+        [BLOCK_SIZE, BLOCK_SIZE],
+        [[[10, 11, 12, 13], [11, 20, 21, 22]]],
+        state_pos={"a": 0, "b": 0},
+        ckpt_window=3,
+        read_offsets=read_offsets,
+    )
+    _collect(fake, _sched({"a": 1, "b": 1}))
+    # a: offset 0 on block 10 -> source 10; b: offset 2 on block 11 -> 21.
+    assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(10, 11), (21, 20)]
+    assert int(fake.mamba_slot_read_offsets[11]) == 0
+
+
 @pytest.mark.parametrize(
-    "window, split, warms_spec_seed",
-    [(3, 1, True), (1, 1, False), (3, 2, False)],
+    "window, split, device_type, warms_spec_seed",
+    [
+        (3, 1, "tpu", True),
+        (1, 1, "tpu", False),
+        (3, 2, "tpu", False),
+        (3, 1, "cpu", False),
+    ],
 )
 def test_rollback_warmup_compiles_the_fused_spec_seed_program(
-    monkeypatch, window, split, warms_spec_seed
+    monkeypatch, window, split, device_type, warms_spec_seed
 ):
     # Synthetic warmup requests never cross a block, so serving would compile
     # the fused spec-seed gather + rollback reset on the first crossing unless
     # warmup runs it at every bucket length, with the checkpoint width,
     # dtypes, distinct state/rollback tensors and grad mode serving uses.
+    # Serving takes it on TPU only, so a CPU host never compiles it (that
+    # would open a TPU device).
     calls = []
 
     def fused(offsets, state_t, ckpt_t, rollback_dst_t):
@@ -1141,6 +1477,9 @@ def test_rollback_warmup_compiles_the_fused_spec_seed_program(
         return torch.zeros(state_t.shape[0], dtype=torch.int32)
 
     monkeypatch.setattr(runner_mod, "_spec_seed_and_rollback_compiled", fused)
+    # The compiled seed rows, which the warm-up builds when the file's
+    # fixture turns SharedFeatures.spec_seed_rows_compiled on.
+    monkeypatch.setattr(runner_mod, "_spec_seed_rows_compiled", lambda *_a: None)
     monkeypatch.setattr(
         runner_mod,
         "_rollback_offsets_seed_compiled",
@@ -1154,14 +1493,17 @@ def test_rollback_warmup_compiles_the_fused_spec_seed_program(
     monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_a, **_k: None)
     fake = SimpleNamespace(
         mamba_slot_read_offsets=torch.zeros(NUM_BLOCKS, dtype=torch.int32),
+        device=SimpleNamespace(type=device_type),
         _mamba_ckpt_window=window,
         _pool_block_split=split,
         _mamba_copy_plan=[(0, [])],
         kv_cache_config=None,
         max_num_reqs=10,
         _bucket_len=TPUModelRunner._bucket_len,
-        _precompile_timed=lambda _label: contextlib.nullcontext(),
+        _update_num_xla_graphs=lambda _name: None,
     )
+    # The real pass timer, which runs the warm-up under no_grad, as serving.
+    fake._precompile_timed = TPUModelRunner._precompile_timed.__get__(fake)
 
     TPUModelRunner._precompile_mamba_rollback_helpers(fake)
 

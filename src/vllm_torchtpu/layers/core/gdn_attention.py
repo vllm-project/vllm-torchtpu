@@ -846,7 +846,7 @@ def run_jax_gdn_attention_pooled_local(
     d_v: int,
     kernel_size: int,
     pool_block_tokens: int,
-    recurrent_state_dtype: jnp.dtype = jnp.float32,
+    recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
@@ -913,7 +913,7 @@ def run_jax_gdn_attention_pooled(
     kernel_size: int,
     pool_block_tokens: int,
     mesh: jax.sharding.Mesh,
-    recurrent_state_dtype: jnp.dtype = jnp.float32,
+    recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
@@ -1078,7 +1078,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     pcp_size: int,
     interleave_size: int,
     mesh: jax.sharding.Mesh,
-    recurrent_state_dtype: jnp.dtype = jnp.float32,
+    recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:

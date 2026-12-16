@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -33,12 +34,15 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu.bounded_cache import BoundedCache
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     DEFAULT_SEQUENCE_LAYOUT_PROTOCOL,
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
+    is_pcp_streaming_attention_metadata,
 )
 
 
@@ -56,6 +60,44 @@ def attention_block_table_width(
         pages * getattr(block_table, "blocks_per_kv_block", 1),
         block_table.max_num_blocks_per_req,
     )
+
+
+@dataclass(frozen=True)
+class HostScheduleSnapshot:
+    """Immutable host-side scheduling tuples for host-side planning.
+
+    Carried on `AttentionMetadata.host_schedule` and excluded from JAX pytree
+    leaves via `drop_fields`. Intended strictly for host code running outside
+    Dynamo/XLA-compiled forwards (reading per-step tuples inside compiled code
+    would specialize on batch values and trigger recompilation) and before any
+    JAX pytree flatten/unflatten boundary.
+    """
+
+    # Cumulative query token offsets in the flattened batch; length
+    # `target_num_reqs + 1`, with padding slots repeating the last end offset.
+    query_start_loc: tuple[int, ...]
+    # Total sequence lengths after this step (`num_computed + scheduled`);
+    # length `target_num_reqs`, zero-padded for inactive slots. Under
+    # `async_scheduling` with speculative decoding, holds the optimistic host
+    # `seq_lens_np` prior to device-side rejected-token subtraction.
+    seq_lens: tuple[int, ...]
+    # Original prompt lengths (excluding generated tokens); length
+    # `target_num_reqs`, zero-padded for inactive slots.
+    prompt_lens: tuple[int, ...]
+    # 0-based token positions where SWA bounded replay starts (0 when inactive);
+    # length `target_num_reqs`, zero-padded for inactive slots.
+    replay_starts: tuple[int, ...]
+
+    @classmethod
+    def zeros(cls, num_reqs: int) -> HostScheduleSnapshot:
+        """Return an all-zero snapshot representing 0 active requests."""
+        zeros = (0,) * num_reqs
+        return cls(
+            query_start_loc=(0,) * (num_reqs + 1),
+            seq_lens=zeros,
+            prompt_lens=zeros,
+            replay_starts=zeros,
+        )
 
 
 @functools.partial(
@@ -78,8 +120,9 @@ def attention_block_table_width(
         "sequence_layout_kind",
         "sequence_layout_protocol",
         "sequence_layout_version",
+        "use_pcp_streaming",
     ],
-    drop_fields=["query_start_loc_cpu", "seq_lens_cpu"],
+    drop_fields=["query_start_loc_cpu", "seq_lens_cpu", "host_schedule"],
 )
 @dataclass
 class AttentionMetadata:
@@ -136,9 +179,23 @@ class AttentionMetadata:
     sequence_layout_kind: str = SequenceLayoutKind.ALL.value
     sequence_layout_protocol: str = DEFAULT_SEQUENCE_LAYOUT_PROTOCOL
     sequence_layout_version: int = 1
+    use_pcp_streaming: bool = False
 
     query_start_loc_cpu: Any = field(init=False)
     seq_lens_cpu: Any = field(init=False)
+    # Host-side scheduling snapshot on SequenceLayoutKind.ALL steps and idle
+    # dp_lockstep ALL-layout dummy runs (all-zero) for HostScheduleModel;
+    # init=False so dataclasses.replace() (e.g. Eagle3 draft loops) resets it
+    # to None instead of copying a stale target snapshot, and drop_fields
+    # excludes it across JAX pytree flatten/unflatten.
+    host_schedule: HostScheduleSnapshot | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        # Transitional bridge: derive use_pcp_streaming from legacy
+        # sequence_layout_* fields until all callers set it directly and the
+        # legacy fields are removed.
+        if not self.use_pcp_streaming:
+            self.use_pcp_streaming = is_pcp_streaming_attention_metadata(self)
 
 
 @dataclass
@@ -150,7 +207,8 @@ class AttentionMetadataBuilderContext:
     the parent runner (seq_lens / query_start_loc) live in TPU's own _cpu
     staging tensors, not parent's CpuGpuBuffers) or that have no
     `CommonAttentionMetadata` equivalent (num_reqs, use_max_model_len,
-    start_index, request_distribution, position_ids_override) live here.
+    start_index, request_distribution, position_ids_override, host_schedule)
+    live here.
     """
 
     num_reqs: int
@@ -160,6 +218,7 @@ class AttentionMetadataBuilderContext:
     query_start_loc: torch.Tensor
     request_distribution: torch.Tensor
     position_ids_override: torch.Tensor | None = None
+    host_schedule: HostScheduleSnapshot | None = None
     # Compact-mamba per-request recurrent-slot ids (device int32, length =
     # target_num_reqs). Only the mamba group's builder reads it; None when the
     # model has no mamba layers. See AttentionMetadata.mamba_state_indices.
@@ -184,6 +243,10 @@ class AttentionMetadataBuilderContext:
     sequence_layout_descriptor: SequenceLayoutDescriptor = (
         DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
+    # Explicit streaming-PCP flag forwarded to AttentionMetadata; while False,
+    # AttentionMetadata.__post_init__ still falls back to
+    # sequence_layout_descriptor.
+    use_pcp_streaming: bool = False
     # Per-chunk cache of the shared mamba row-offset plan, keyed by
     # (target_block_size, target_num_blocks) -> (state_index, ckpt_index,
     # ckpt_in_row). Valid only because every context is constructed fresh
@@ -208,8 +271,11 @@ class AttentionMetadataBuilderContext:
     # indices (the staged-products cache) whenever every active request's
     # state block column `(seq_len - 1) // block_size` is invariant across
     # `[seq_lens_hi - max_rejected, seq_lens_hi]`. Block-table reuse comes from
-    # the content compare in `_stage_unless_unchanged`, not from this bound.
+    # the content compare in `upload_unless_unchanged`, not from this bound.
     mamba_seq_lens_bounds: tuple[Any, ...] | None = None
+    # Every host value of `mamba_prefill_ckpt_offsets` is 0 (decode steps):
+    # its gathered checkpoint ids are then all -1, whatever the tables.
+    mamba_prefill_ckpt_offsets_zero: bool = False
     # The walk's mamba group state indices, for the runner's read-offset reset
     # to reuse: one [G, num_reqs] tensor stacked from several groups, or the
     # single group's [num_reqs] tensor; and the ids of the per-group tensors.
@@ -302,7 +368,7 @@ def _staged_walk_products(
     return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts) + stacked
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -323,11 +389,14 @@ def _staged_walk_products_compiled(
       for declaring groups if prefill_ckpt_offsets is given) + (the states
       stacked as one `[G, num_reqs]` tensor when G > 1).
 
-    Issued for every staged walk that misses the runner's caches, dummy runs
-    included; `stage_block_table_uploads` skips it when an unchanged upload
-    hits the table-view or staged-products cache. A hit depends on each rank's
-    own tables, so lockstep ranks may dispatch different program sequences,
-    which is safe because the program has no collectives.
+    Under DP lockstep it is issued for every staged walk, dummy runs
+    included, as on main: a cache hit depends on the rank's own tables, and a
+    program main issues on every lockstep step stays unconditional (the rule
+    of `TPUModelRunner._reset_read_offsets_for_new_requests`). Without
+    lockstep `stage_block_table_uploads` skips it when an unchanged upload
+    hits the table-view or staged-products cache; the ranks running it are
+    then one engine's TP ranks, which see the same tables and skip it
+    together.
     """
     return _staged_walk_products(
         staged_dev,
@@ -345,9 +414,12 @@ def _staged_walk_products_compiled(
 # compact Mamba slot indices in `_build_mamba_state_indices`). With MTP /
 # speculative decoding (`num_speculative_tokens` up to ~5), one decode step runs
 # 1 target walk + up to (K + 1) draft walks (+ 1 optional DP dummy walk) ~= 8
-# walks (16 buffers). Because draft walks run after the step's input-staging
-# fence is recorded, two consecutive decode steps can hold buffers in flight or
-# in the free list at once (~32 buffers); 64 gives a 2x generous upper bound.
+# walks (16 buffers). When `SamplingParams.logprob_token_ids` is active,
+# `token_id_logprobs.stage_chunk_inputs` registers 2-3 more buffers per chunk
+# (`target_ids`, `valid_mask`, and optional `use_custom`), up to ~19 buffers
+# per step. Because draft walks run after the step's input-staging fence is
+# recorded, two consecutive decode steps can hold buffers in flight or in the
+# free list at once (~38 buffers); 64 still provides comfortable headroom.
 #
 # TODO: Extract this non-blocking H2D host-buffer staging, fence-lifetime
 # tracking, and recycling pool into a dedicated standalone class/module in a
@@ -355,13 +427,8 @@ def _staged_walk_products_compiled(
 # `attention_metadata`.
 _DEFAULT_MAX_H2D_BUFFERS = 64
 
-# Entries of the runner's staged-products cache (`stage_block_table_uploads`)
-# before it is cleared. The key holds the identity of the walk's staged
-# upload, and a changed block table gives a new upload, so only entries for
-# the current upload can hit (one per walk layout and state-block column
-# set); older ones are dead. The cap only stops dead entries, each a few small
-# device index tensors plus the upload they keep alive, from piling up; it is
-# not a tuned value.
+# Staged-products entries per upload slot (`stage_block_table_uploads`); the
+# oldest is evicted first. Not a tuned value.
 STAGED_PRODUCTS_CACHE_SIZE = 8
 
 
@@ -397,6 +464,42 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
     return host.to(runner.device, non_blocking=True)
+
+
+def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Keep `host` alive until the runner's next input-staging fence has been
+    synchronized, for a host tensor that code outside the runner may upload
+    with `non_blocking=True` (see `stage_h2d_upload`)."""
+    runner._unfenced_h2d_sources.append((host, _noop_release))
+
+
+def upload_unless_unchanged(
+    reuse: dict[str, tuple[tuple, torch.Tensor, torch.Tensor]],
+    slot: str,
+    host: torch.Tensor,
+    upload: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, bool]:
+    """`upload(host)`, or `slot`'s previous upload in `reuse` when its values
+    are the same. Returns the device tensor and whether `upload` ran.
+
+    The key is a copy of the values (with dtype and shape), so recycling
+    `host` later cannot change it. The entry keeps `host` alive with its
+    upload.
+    """
+    key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
+    prev = reuse.get(slot)
+    if prev is not None and prev[0] == key:
+        return prev[1], False
+    dev = upload(host)
+    reuse[slot] = (key, dev, host)
+    return dev, True
+
+
+def recycle_unsent_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Return a `zeros_h2d_source` buffer that no transfer read to the free
+    list at once; any other tensor is left alone."""
+    if id(host) in runner._registered_h2d_sources:
+        runner._free_h2d_sources.setdefault((host.numel(), host.dtype), []).append(host)
 
 
 def zeros_h2d_source(
@@ -601,10 +704,10 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             # table whose upload is still in flight (see `stage_h2d_upload`).
             flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
             block_tables = flat.view(target_num_reqs, target_num_blocks)
-            # PCP currently only read block table inside pcpmetadata
-            # TODO(weiyulin): Evaluate if we want to derive split/replicated block
+            # Head-tail PCP layers read block tables inside pcp_metadata.
+            # TODO: Evaluate if we want to derive split/replicated block
             # tables for pcpmanager from md.blocktable
-            if runner.pcp_manager is None:
+            if runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata:
                 source_block_tables = block_table_obj.get_cpu_tensor()
                 block_tables[: ctx.num_reqs, :target_num_blocks] = source_block_tables[
                     ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
@@ -716,7 +819,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 target_num_blocks=target_num_blocks,
             )
 
-        return AttentionMetadata(
+        metadata = AttentionMetadata(
             input_positions=input_positions,
             block_tables=block_tables_dev,
             seq_lens=ctx.seq_lens,
@@ -732,37 +835,14 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
             sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
             sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
-
-
-def _stage_unless_unchanged(runner: Any, slot: str, host: torch.Tensor) -> torch.Tensor:
-    """`stage_h2d_upload(runner, host)`, reusing `slot`'s previous upload when
-    the values have not changed.
-
-    The same reuse as `TPUModelRunner._upload_unless_unchanged`, sharing its
-    `_h2d_reuse` entries, but a changed upload goes through `stage_h2d_upload`
-    so `host` stays alive until the input-staging fence (a walk's per-call
-    buffer can be refilled by a later chunk or draft walk otherwise). The key
-    is a copy of the values, so recycling `host` afterwards cannot change it.
-    An unchanged `host` never starts a transfer, so a buffer from
-    `zeros_h2d_source` goes straight back to the free list.
-    """
-    key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
-    prev = runner._h2d_reuse.get(slot)
-    if prev is not None and prev[0] == key:
-        if id(host) in runner._registered_h2d_sources:
-            runner._free_h2d_sources.setdefault((host.numel(), host.dtype), []).append(
-                host
-            )
-        return prev[1]
-    dev = stage_h2d_upload(runner, host)
-    runner._h2d_reuse[slot] = (key, dev, host)
-    return dev
+        metadata.host_schedule = ctx.host_schedule
+        return metadata
 
 
 def _stage_products_key(
     ctx: AttentionMetadataBuilderContext,
-    staged_dev: torch.Tensor,
     num_reqs_padded: int,
     table_geom: list[tuple[int, int, int]],
     entries: list[tuple[int, Any, int]],
@@ -774,14 +854,18 @@ def _stage_products_key(
     column `(seq_len - 1) // block_size` (and `seq_len > 0`). When the runner
     bounds every active request's length to `[hi - max_rejected, hi]` and that
     column is the same at both ends for every mamba group, the products of an
-    earlier walk over the same upload are still exact. Steps that carry
-    prefill checkpoint offsets always recompute.
+    earlier walk over the same upload are still exact. A step with a nonzero
+    prefill checkpoint offset recomputes; all-zero offsets gather constant
+    checkpoint ids (-1), so they only need their own key entry.
     """
     if (
         not mamba_geom
         or ctx.position_ids_override is not None
         or ctx.mamba_seq_lens_bounds is None
-        or ctx.mamba_prefill_ckpt_offsets is not None
+        or (
+            ctx.mamba_prefill_ckpt_offsets is not None
+            and not ctx.mamba_prefill_ckpt_offsets_zero
+        )
     ):
         return None
     bounds = ctx.mamba_seq_lens_bounds
@@ -818,13 +902,13 @@ def _stage_products_key(
         seen_t_bs[t_bs] = q_bytes
         per_group_q.append(q_bytes)
     return (
-        id(staged_dev),
         num_reqs_padded,
         n,
         tuple(table_geom),
         tuple(gid for gid, _, _ in entries),
         int(ctx.mamba_ckpt_window),
         tuple(mamba_geom),
+        ctx.mamba_prefill_ckpt_offsets is not None,
         tuple(per_group_q),
     )
 
@@ -872,8 +956,10 @@ def stage_block_table_uploads(
     # (see `stage_h2d_upload`).
     flat = zeros_h2d_source(runner, total)
 
-    # The PCP manager's layers read block tables inside pcp_metadata.
-    if ctx.position_ids_override is None and runner.pcp_manager is None:
+    # Head-tail PCP layers read block tables inside pcp_metadata.
+    if ctx.position_ids_override is None and (
+        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
+    ):
         offset = 0
         for _, block_table_obj, target_num_blocks in entries:
             rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
@@ -896,7 +982,11 @@ def stage_block_table_uploads(
     slot = "staged_block_tables"
     if gids is not None:
         slot += ":" + ",".join(str(gid) for gid, _, _ in entries)
-    staged_dev = _stage_unless_unchanged(runner, slot, flat)
+    staged_dev, uploaded = upload_unless_unchanged(
+        runner._h2d_reuse, slot, flat, functools.partial(stage_h2d_upload, runner)
+    )
+    if not uploaded:
+        recycle_unsent_h2d_source(runner, flat)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices
@@ -935,8 +1025,14 @@ def stage_block_table_uploads(
         ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
+    if uploaded:
+        # The slot's cached walk outputs derive from its previous upload.
+        runner._stage_products_cache.pop(slot, None)
+        runner._staged_block_table_views.pop(slot, None)
+    # See `_staged_walk_products_compiled`: no rank-local skip under lockstep.
+    may_reuse = not runner._dp_lockstep_enabled()
     bt_views_key = None
-    if not mamba_geom:
+    if not mamba_geom and may_reuse:
         bt_views_key = (
             id(staged_dev),
             tuple(table_geom),
@@ -947,15 +1043,15 @@ def stage_block_table_uploads(
             ctx.staged_block_tables = cached_views[2]
             return
 
-    products_key = _stage_products_key(
-        ctx, staged_dev, num_reqs_padded, table_geom, entries, mamba_geom
+    products_key = (
+        _stage_products_key(ctx, num_reqs_padded, table_geom, entries, mamba_geom)
+        if may_reuse
+        else None
     )
-    cache_dict = runner._stage_products_cache
+    slot_products = runner._stage_products_cache.get(slot)
     cached = None
-    if products_key is not None:
-        hit = cache_dict.get(products_key)
-        if hit is not None:
-            cached = hit[1]
+    if products_key is not None and slot_products is not None:
+        cached = slot_products.get(products_key)
 
     if cached is not None:
         products = cached
@@ -974,17 +1070,17 @@ def stage_block_table_uploads(
             ctx.mamba_prefill_ckpt_offsets,
         )
         if products_key is not None and staged_dev.device.type == "tpu":
-            if len(cache_dict) >= STAGED_PRODUCTS_CACHE_SIZE:
-                cache_dict.clear()
-            cache_dict[products_key] = (staged_dev, products)
+            if slot_products is None:
+                slot_products = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
+                runner._stage_products_cache[slot] = slot_products
+            slot_products.put(products_key, products)
 
     n_tables = len(entries)
     n_mamba = len(mamba_geom)
     ctx.staged_block_tables = {
         gid: products[i] for i, (gid, _, _) in enumerate(entries)
     }
-    if not mamba_geom:
-        assert bt_views_key is not None
+    if bt_views_key is not None:
         runner._staged_block_table_views[slot] = (
             bt_views_key,
             staged_dev,

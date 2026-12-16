@@ -14,7 +14,4 @@
 """Shared fixtures of the Qwen3.5 model tests."""
 
 # The real GDN layer fixtures, for the fused gated-norm op's tests.
-from tests.layers.adapter.gdn_fixtures import (  # noqa: F401
-    _empty_shared_gdn_ops,
-    make_gdn_attention,
-)
+from tests.layers.adapter.gdn_fixtures import make_gdn_attention  # noqa: F401
