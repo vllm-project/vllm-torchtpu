@@ -123,6 +123,7 @@ def _capture_kernel(monkeypatch):
         use_pcp_streaming,
         cp_kv_cache_interleave_size,
         block_major=False,
+        kv_update_only=False,
     ):
         captured["build"] = {
             "q_scale": q_scale,
@@ -132,6 +133,7 @@ def _capture_kernel(monkeypatch):
             "use_pcp_streaming": use_pcp_streaming,
             "cp_kv_cache_interleave_size": cp_kv_cache_interleave_size,
             "block_major": block_major,
+            "kv_update_only": kv_update_only,
         }
 
         def fake_kernel(*args):
@@ -283,6 +285,7 @@ def test_initialize_kernel_prebuilds_streaming_variant_for_native_pcp(
         use_pcp_streaming=False,
         cp_kv_cache_interleave_size=0,
         block_major=False,
+        kv_update_only=False,
     ):
         calls.append((use_pcp_streaming, cp_kv_cache_interleave_size))
         return MagicMock()
