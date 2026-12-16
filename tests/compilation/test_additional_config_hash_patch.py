@@ -36,6 +36,7 @@ from vllm_torchtpu.runner.utils import (
     PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
     PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
     RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
+    RUNNER_OPTIONS_SECTION,
     TPU_ARTIFACT_STORE_KEY,
     TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
@@ -228,6 +229,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        RUNNER_OPTIONS_SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
@@ -263,6 +265,20 @@ def test_defer_kv_connector_init_setting_reuses_compile_cache(
     baseline = patched_compile_factors(_StubVllmConfig())
     assert (
         patched_compile_factors(_StubVllmConfig({DEFER_KV_CONNECTOR_INIT_KEY: False}))
+        == baseline
+    )
+
+
+def test_runner_options_section_does_not_change_the_hash(patched_compile_factors):
+    """The runner's host-side options never change a compiled program, so
+    turning one on must not force a recompile."""
+    baseline = patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
+    assert (
+        patched_compile_factors(
+            _StubVllmConfig(
+                {"some_plugin_knob": 1, RUNNER_OPTIONS_SECTION: {"stage_timing": True}}
+            )
+        )
         == baseline
     )
 

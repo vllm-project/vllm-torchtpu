@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import numpy as np
 import pytest
 import torch
@@ -40,10 +42,68 @@ def test_owned_alias_reaches_an_in_place_program():
     pre_idx = torch.tensor([0, 1, -1, -1], dtype=torch.int64)
     next_tok = torch.tensor([101, 202], dtype=torch.int64)
     with torch.compiler.set_stance("force_eager"):
-        out = _owned_substitute(x, cur_idx, pre_idx, next_tok)
+        out = _owned_substitute(x, torch.stack([cur_idx, pre_idx]), next_tok)
     # The caller gets its own tensor back, updated in place.
     assert out is x
     assert out.tolist() == [101, 10, 202, 20]
+
+
+# The runner's compiled programs whose tensor arguments a model forward may
+# have stamped dynamic. Each strips the stamps through static_shape_args_owned,
+# not through a copy of it. Changes that add such programs extend this list.
+OWNED_ARG_PROGRAMS = [
+    ("runner.tpu_runner", "_substitute_and_extract_draft_token_ids"),
+    ("runner.tpu_runner_async_output", "_compiled_pad_non_spec_next_tokens"),
+]
+
+
+@pytest.mark.parametrize(("module", "name"), OWNED_ARG_PROGRAMS)
+def test_the_runner_programs_take_owned_static_args(module, name):
+    program = getattr(importlib.import_module(f"vllm_torchtpu.{module}"), name)
+    # Every function static_shape_args_owned returns runs its one wrapper.
+    assert program.__code__ is static_shape_args_owned(lambda: None).__code__
+
+
+@pytest.mark.parametrize("stamp", ["mark_dynamic", "propagated"])
+def test_the_fused_substitution_writes_and_returns_the_callers_tensor(
+    monkeypatch, stamp
+):
+    """The fused substitution and draft extraction as the runner calls it: a
+    stamped input_ids (marked dynamic by a model forward, or the output of a
+    dynamic graph) reaches the program stamp-free and on the caller's
+    storage, the substitution lands in the caller's tensor, and the caller
+    gets that tensor back."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    seen = []
+    body = tpu_runner._substitute_placeholder_token_impl
+
+    def recording_body(input_ids, *args):
+        seen.append(input_ids)
+        return body(input_ids, *args)
+
+    monkeypatch.setattr(
+        tpu_runner, "_substitute_placeholder_token_impl", recording_body
+    )
+    x = torch.tensor([-1, 10, -1, 20], dtype=torch.int32)
+    if stamp == "mark_dynamic":
+        torch._dynamo.mark_dynamic(x, 0)
+    else:
+        x._dynamo_propagated_dynamic_indices = {0}
+    assert is_stamped(x)
+    indices = torch.tensor([[0, 2, 1, 3], [0, 1, -1, -1]])
+    next_tok = torch.tensor([101, 202], dtype=torch.int64)
+    with torch.compiler.set_stance("force_eager"):
+        out, drafts = tpu_runner._substitute_and_extract_draft_token_ids(
+            x, indices, next_tok, torch.tensor([0, 1, 2, 3]), torch.tensor([0, 1])
+        )
+    (alias,) = seen
+    assert alias is not x and not is_stamped(alias) and is_owned(alias)
+    assert alias.data_ptr() == x.data_ptr()
+    assert out is x
+    assert x.tolist() == [101, 10, 202, 20]
+    # The drafts read the substituted input at logits_indices[t + 1].
+    assert drafts.tolist() == [10, 202]
 
 
 # The compiled-path tests open the TPU, so each runs in a spawned child: a
@@ -72,8 +132,7 @@ def _verify_compiled_writes_stamped_buffer() -> None:
             torch._dynamo.mark_dynamic(x, 0)
         out = _owned_substitute(
             x,
-            torch.from_numpy(cur_np).to(device),
-            torch.from_numpy(pre_np).to(device),
+            torch.from_numpy(np.stack([cur_np, pre_np])).to(device),
             torch.from_numpy(next_np).to(device),
         )
         assert out is x
@@ -112,8 +171,7 @@ def _verify_compiled_copies_stamped_view() -> None:
     torch._dynamo.mark_dynamic(view, 0)
     out = _owned_substitute(
         view,
-        torch.from_numpy(cur_np).to(device),
-        torch.from_numpy(pre_np).to(device),
+        torch.from_numpy(np.stack([cur_np, pre_np])).to(device),
         torch.from_numpy(next_np).to(device),
     )
     assert out is not view

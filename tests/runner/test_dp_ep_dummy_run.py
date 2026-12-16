@@ -72,6 +72,11 @@ def test_should_populate_dp_metadata_and_clamp_idle_logits_indices_in_dummy_run(
     runner.vocab_size = 128
     runner.model_config = SimpleNamespace(get_hidden_size=lambda: 8)
     runner._hidden_states_dtype = torch.bfloat16
+    # No drafter: the logits lengths are the request buckets.
+    runner._is_async_drafter = False
+    runner._selected_logits_lengths = types.MethodType(
+        TPUModelRunner._selected_logits_lengths, runner
+    )
     runner._precompile_timed = lambda *_args: contextlib.nullcontext()
     runner._profile_input = types.MethodType(TPUModelRunner._profile_input, runner)
     runner.maybe_select_dummy_loras = lambda *_args, **_kwargs: contextlib.nullcontext()
@@ -229,6 +234,11 @@ def test_dp_ep_dummy_run_tpu_zero_recompilation(device, monkeypatch):
     runner.is_pooling_model = False
     runner.model_config = SimpleNamespace(get_hidden_size=lambda: 8)
     runner._hidden_states_dtype = torch.bfloat16
+    # No drafter: the logits lengths are the request buckets.
+    runner._is_async_drafter = False
+    runner._selected_logits_lengths = types.MethodType(
+        TPUModelRunner._selected_logits_lengths, runner
+    )
     runner._precompile_timed = lambda *_args: contextlib.nullcontext()
     lm_weight = torch.zeros((8, 16), dtype=torch.bfloat16).to(device)
     runner.model = SimpleNamespace(compute_logits=lambda x: x @ lm_weight)

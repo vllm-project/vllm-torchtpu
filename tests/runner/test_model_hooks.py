@@ -308,6 +308,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         "_precompile_sampling_copies",
         "_precompile_rejection_sampler",
         "_precompile_verify",
+        "_precompile_non_spec_chunk_padding",
         "_precompile_spec_logprobs",
         "_precompile_async_spec_glue",
     ):

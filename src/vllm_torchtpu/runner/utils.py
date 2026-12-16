@@ -31,6 +31,7 @@ from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.additional_config_flags import DEFER_KV_CONNECTOR_INIT_KEY
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
+from vllm_torchtpu.runner import runner_options
 from vllm_torchtpu.weight_sync.raiden_worker_sync import (
     RAIDEN_RL_AUTO_H2D_KEY,
     RAIDEN_RL_BIND_IP_KEY,
@@ -69,12 +70,16 @@ VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 # Where compiled buckets are looked up (the TPU artifact store, see
 # TpuCompilerAdaptor._store_path), not what is compiled.
 TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
+# Host-only section: the runner's host-side options (`runner_options`, which
+# owns the name) never change a compiled program.
+RUNNER_OPTIONS_SECTION = runner_options.SECTION
 
 # Keys that steer profiling, caching, scheduling, telemetry, host CPU pinning,
-# standalone sampling subgraphs, startup host-side loading, or RL weight-sync
-# runtime options and do not directly change the compiled backbone graph (any
-# downstream KV block-count shift is hashed through cache_config.num_gpu_blocks),
-# so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
+# standalone sampling subgraphs, the runner's host-side work, startup
+# host-side loading, or RL weight-sync runtime options and do not directly
+# change the compiled backbone graph (any downstream KV block-count shift is
+# hashed through cache_config.num_gpu_blocks), so
+# `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
@@ -93,6 +98,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        RUNNER_OPTIONS_SECTION,
     }
 )
 

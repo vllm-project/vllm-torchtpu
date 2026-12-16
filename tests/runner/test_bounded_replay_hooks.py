@@ -48,6 +48,7 @@ def test_should_track_and_evict_replay_starts_in_update_states() -> None:
     sched_out = SimpleNamespace(
         finished_req_ids={"finished_req"},
         preempted_req_ids={"preempted_req"},
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
         kv_cache_block_copies=None,
         scheduled_new_reqs=[
             SimpleNamespace(

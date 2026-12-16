@@ -13,7 +13,9 @@
 # limitations under the License.
 import pytest
 import torch
+from torch.utils import _pytree as pytree
 
+from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 
@@ -52,6 +54,86 @@ def test_update_skips_the_copy_only_when_counts_repeat():
         expected[valid:padded] = True
         assert torch.equal(state.local_padding_mask, expected)
     assert len(copies) == 4
+
+
+def test_update_writes_the_zero_mask_once_across_unpadded_steps():
+    """An unpadded step after another unpadded one leaves the mask as it is;
+    the padded step after them still writes its own suffix."""
+    state = TokenPaddingState.create(8, device="cpu")
+    copies = []
+    real_copy = state.local_padding_mask.copy_
+
+    def counting_copy(src):
+        copies.append(src.clone())
+        return real_copy(src)
+
+    state.local_padding_mask.copy_ = counting_copy
+    writes = []
+    for valid, padded in [(3, 6), (4, 4), (5, 5), (2, 6), (6, 6)]:
+        before = len(copies)
+        state.update(valid, padded)
+        writes.append(len(copies) - before)
+        expected = torch.zeros(8, dtype=torch.bool)
+        expected[valid:padded] = True
+        assert torch.equal(state.local_padding_mask, expected), (valid, padded)
+    # (5, 5) follows the unpadded (4, 4), so it writes nothing.
+    assert writes == [1, 1, 0, 1, 1]
+
+
+class _DeviceOps(RecordOps):
+    """RecordOps, keeping only the ops that read or write a tensor on
+    `device_type`."""
+
+    def __init__(self, device_type):
+        super().__init__()
+        self.device_type = device_type
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if any(
+            isinstance(t, torch.Tensor) and t.device.type == self.device_type
+            for t in pytree.tree_leaves((args, kwargs, out))
+        ):
+            self.ops.append(str(func.overloadpacket))
+        return out
+
+
+def test_update_only_uploads_and_copies_on_the_device():
+    """update builds each mask and count on the host, uploads it and copies
+    it into the state's tensors, and runs no other op on the device. On TPU
+    any other device op runs as a program of its own, compiled the first time
+    it runs, so an op that only some steps reach (such as the first unpadded
+    step after a padded one) would compile after warmup. A meta device
+    stands in for the TPU."""
+    state = TokenPaddingState.create(8, device="meta", track_valid_tokens=True)
+    with _DeviceOps("meta") as recorded:
+        for valid, padded in [(0, 8), (3, 8), (8, 8), (5, 8), (6, 6), (2, 8)]:
+            state.update(valid, padded)
+    # The uploads (Tensor.to, and torch.tensor with a device) and the copies.
+    assert set(recorded.ops) == {"aten._to_copy", "aten.copy_"}
+
+
+def test_a_full_mask_cache_admits_a_new_pair_by_evicting_the_oldest(monkeypatch):
+    """A count pair seen after the cache filled is cached too, so its next
+    appearance reuses the device mask instead of uploading again."""
+    monkeypatch.setattr(token_padding, "MASK_CACHE_SIZE", 2)
+    monkeypatch.setattr(token_padding, "VALID_CACHE_SIZE", 2)
+    state = TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool),
+        local_valid_tokens=torch.zeros(1, dtype=torch.int32),
+    )
+    for counts in ((1, 4), (2, 4), (3, 4)):
+        state.update(*counts)
+    assert list(state._mask_cache) == [(2, 4), (3, 4)]
+    assert list(state._valid_cache) == [2, 3]
+    cached = state._mask_cache.get((3, 4))
+    state.update(1, 2)
+    state.update(3, 4)
+    assert state._mask_cache.get((3, 4)) is cached
+    assert (
+        state.get_local_padding_mask(8).tolist() == [False] * 3 + [True] + [False] * 4
+    )
+    assert state.get_local_valid_tokens().tolist() == [3]
 
 
 def test_the_valid_count_is_kept_for_the_step():

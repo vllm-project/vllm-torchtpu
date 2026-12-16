@@ -123,7 +123,7 @@ def _make_self(
         # the runner is constructed).
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
         block_size=BLOCK_SIZE,
-        device="cpu",
+        device=torch.device("cpu"),
         mamba_slot_read_offsets=read_offsets,
         _pending_mamba_state_copies=[],
         _unfenced_h2d_sources=[],
@@ -587,6 +587,30 @@ def test_spec_crossing_offset_past_the_row_falls_back_to_the_state_block():
     assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(10, 11)]
 
 
+def test_spec_crossing_uniform_candidates_skip_spec_seed_sources_and_reset_offset():
+    # Prefix-cache resume (no prior state_pos) with ckpt_window=3 builds
+    # uniform candidate rows [src, src, src]; the CPU fast path must skip
+    # _spec_seed_sources while still resetting the destination read offset.
+    read_offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    read_offsets[11] = 2
+    fake, _ = _make_self(
+        ["a"],
+        [2 * BLOCK_SIZE],
+        [[[9, 10, 11, 12]]],
+        state_pos={},
+        ckpt_window=3,
+        read_offsets=read_offsets,
+    )
+    # A prefix-cache resume is a new owner: its offsets are not seeded yet.
+    fake._mamba_offset_seeded.clear()
+    called = []
+    fake._spec_seed_sources = lambda *a, **k: called.append(a)
+    _collect(fake, _sched({"a": BLOCK_SIZE}))
+    assert called == []
+    assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(10, 11)]
+    assert int(fake.mamba_slot_read_offsets[11]) == 0
+
+
 @pytest.mark.skipif(
     not _HAS_SPLIT, reason="split expansion only exists on the batched-RPA PR"
 )
@@ -819,6 +843,98 @@ def test_new_and_live_owners_share_checkpoint_selection_path(offset):
     ]
 
 
+def _live_crossing(offset):
+    """`_spec_self`'s live crossing: its window (10, 11, 12) names three
+    blocks, so the group is not uniform. Returns the runner, the step and
+    the destinations."""
+    fake, _ = _spec_self(offset)
+    return fake, _sched({"a": 1}), [11]
+
+
+def _new_and_live_crossings(offset):
+    """A new owner and a live owner crossing in one group (window 4); the
+    live row makes the group not uniform."""
+    offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    offsets[10] = offsets[20] = offset
+    fake, _ = _make_self(
+        ["new", "live"],
+        [384, 384],
+        [[[10, 11, 12, 13, 14], [20, 21, 22, 23, 24]]],
+        state_block_size=384,
+        ckpt_window=4,
+        read_offsets=offsets,
+    )
+    fake._mamba_offset_seeded.remove("new")
+    return fake, _sched({"new": 1, "live": 1}), [11, 21]
+
+
+@pytest.mark.parametrize("offset", [1, 2])
+@pytest.mark.parametrize(
+    "crossings", [_live_crossing, _new_and_live_crossings], ids=["live", "new_live"]
+)
+def test_the_fused_tpu_spec_seed_stages_what_the_cpu_path_stages(
+    monkeypatch, crossings, offset, spec_seed_rows_compiled
+):
+    """On TPU, the crossings of one group that is not uniform take one fused
+    program (`_spec_seed_and_rollback`): the gather of the resumed
+    checkpoints and the reset of the destinations' read offsets, with no
+    separate reset. A device that reads as TPU drives that branch here on
+    CPU, with the uploads kept on the host. It must stage the CPU path's
+    (src, dst) copies, padding included (null-block self-copies), reset the
+    same destinations, and leave every read offset as the CPU path does.
+    The destinations start with a stale offset, and the null block 0 with
+    one too, so a pad row that gathered a live block would show."""
+    if spec_seed_rows_compiled:
+        pytest.skip("eager path: the compiled seed rows replace this program")
+    fused, resets = [], []
+    real_fused = runner_mod._spec_seed_and_rollback
+    real_reset = runner_mod._rollback_offsets_seed
+
+    def spy_fused(read_offsets, state_t, ckpt_t, rollback_dst_t):
+        fused.append(rollback_dst_t.tolist())
+        return real_fused(read_offsets, state_t, ckpt_t, rollback_dst_t)
+
+    def spy_reset(read_offsets, dst_t):
+        resets.append(dst_t.tolist())
+        real_reset(read_offsets, dst_t)
+
+    monkeypatch.setattr(runner_mod, "_spec_seed_and_rollback", spy_fused)
+    monkeypatch.setattr(runner_mod, "_rollback_offsets_seed", spy_reset)
+
+    def run(on_tpu):
+        fake, sched, dsts = crossings(offset)
+        fake.mamba_slot_read_offsets[[0, *dsts]] = 2
+        if on_tpu:
+            fake.device = SimpleNamespace(type="tpu")
+        _collect(fake, sched)
+        return fake, dsts
+
+    cpu, dsts = run(on_tpu=False)
+    assert fused == []
+    cpu_resets = resets[:]
+    padded_dsts = TPUModelRunner._pad_to_bucket(dsts)
+    assert cpu_resets == [padded_dsts]
+    resets.clear()
+
+    monkeypatch.setattr(runner_mod, "stage_h2d_upload", lambda _runner, host: host)
+    tpu, _ = run(on_tpu=True)
+    # rollback_dst_t is built from spec_dsts, the CPU path's reset
+    # destinations, and spec_dsts.clear() skips the separate reset.
+    assert fused == [padded_dsts]
+    assert resets == []
+
+    assert len(tpu._pending_mamba_state_copies) == 1
+    assert len(cpu._pending_mamba_state_copies) == 1
+    _, tpu_src, tpu_dst = tpu._pending_mamba_state_copies[0]
+    _, cpu_src, cpu_dst = cpu._pending_mamba_state_copies[0]
+    assert torch.equal(tpu_src, cpu_src) and torch.equal(tpu_dst, cpu_dst)
+    pairs = list(zip(tpu_src.tolist(), tpu_dst.tolist()))
+    assert len(pairs) == len(padded_dsts)
+    assert pairs[len(dsts) :] == [(0, 0)] * (len(padded_dsts) - len(dsts))
+    assert torch.equal(tpu.mamba_slot_read_offsets, cpu.mamba_slot_read_offsets)
+    assert all(int(tpu.mamba_slot_read_offsets[d]) == 0 for d in dsts)
+
+
 def test_new_owner_without_crossing_leaves_source_selection_to_forward_reset():
     fake, _ = _spec_self(3, window=4, row=(10, 11, 12, 13, 14))
     fake._mamba_offset_seeded.clear()
@@ -851,6 +967,7 @@ def test_async_rejections_seed_only_at_actual_state_crossing(
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a")],
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
         spec_decode_num_rejected_tokens=torch.tensor([rejected]),
@@ -882,6 +999,7 @@ def test_async_state_seed_away_from_boundary_does_not_wait():
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a")],
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
         spec_decode_num_rejected_tokens=torch.tensor([3]),
@@ -904,6 +1022,7 @@ def test_async_state_seed_uses_previous_request_order():
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a"), (1, None, 0, "b")],
         req_id_to_index_copy={"a": 0, "b": 1},
         num_draft_per_req={0: 3, 1: 3},
         wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1], [77, 88, 99, 11]]),
@@ -912,6 +1031,35 @@ def test_async_state_seed_uses_previous_request_order():
     _collect(fake, _sched({"a": 4, "b": 4}))
     assert fake._pending_mamba_state_copies == []
     np.testing.assert_array_equal(fake.input_batch.num_computed_tokens_cpu, before)
+
+
+def test_async_state_seed_reads_the_previous_batch_row_not_the_source_position():
+    """A later chunk's substitution source position counts the padded rows of
+    the chunks before it, while the previous step's draft counts and sampled
+    rows are keyed by batch row."""
+    fake, _ = _make_self(
+        ["a"],
+        [383],
+        [[[5, 6, 7, 8, 9]]],
+        state_pos={"a": 0},
+        state_block_size=384,
+        ckpt_window=4,
+        read_offsets=torch.zeros(NUM_BLOCKS, dtype=torch.int32),
+    )
+    fake.scheduler_config = SimpleNamespace(async_scheduling=True)
+    fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    # In the previous step's batch "a" sits at row 1, the first row of a
+    # second chunk behind a chunk padded to 8 rows: its source position is 8,
+    # the first chunk's padded length, while its batch row is 1.
+    fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "b"), (1, None, 0, "a")],
+        req_id_to_index_copy={"b": 0, "a": 8},
+        num_draft_per_req={0: 0, 1: 3},
+        wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1], [77, -1, -1, -1]]),
+    )
+    _collect(fake, _sched({"a": 4}))
+    assert fake._pending_mamba_state_copies == []
+    assert fake._mamba_state_pos["a"] == 0
 
 
 def test_async_state_seed_can_return_to_previous_column_after_rejection():
@@ -928,6 +1076,7 @@ def test_async_state_seed_can_return_to_previous_column_after_rejection():
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a")],
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
         wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1]]),
@@ -955,6 +1104,7 @@ def test_async_state_seed_keeps_actual_crossing_when_all_drafts_accepted():
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a")],
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
         wait_for_copy=lambda: torch.tensor([[77, 88, 99, 11]]),
@@ -1289,3 +1439,76 @@ def test_spec_seed_source_read_before_destination_offset_reset():
     # a: offset 0 on block 10 -> source 10; b: offset 2 on block 11 -> 21.
     assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(10, 11), (21, 20)]
     assert int(fake.mamba_slot_read_offsets[11]) == 0
+
+
+@pytest.mark.parametrize(
+    "window, split, device_type, warms_spec_seed",
+    [
+        (3, 1, "tpu", True),
+        (1, 1, "tpu", False),
+        (3, 2, "tpu", False),
+        (3, 1, "cpu", False),
+    ],
+)
+def test_rollback_warmup_compiles_the_fused_spec_seed_program(
+    monkeypatch, window, split, device_type, warms_spec_seed
+):
+    # Synthetic warmup requests never cross a block, so serving would compile
+    # the fused spec-seed gather + rollback reset on the first crossing unless
+    # warmup runs it at every bucket length, with the checkpoint width,
+    # dtypes, distinct state/rollback tensors and grad mode serving uses.
+    # Serving takes it on TPU only, so a CPU host never compiles it (that
+    # would open a TPU device).
+    calls = []
+
+    def fused(offsets, state_t, ckpt_t, rollback_dst_t):
+        calls.append(
+            (
+                tuple(state_t.shape),
+                state_t.dtype,
+                tuple(ckpt_t.shape),
+                ckpt_t.dtype,
+                tuple(rollback_dst_t.shape),
+                rollback_dst_t.dtype,
+                state_t is rollback_dst_t,
+                torch.is_grad_enabled(),
+            )
+        )
+        return torch.zeros(state_t.shape[0], dtype=torch.int32)
+
+    monkeypatch.setattr(runner_mod, "_spec_seed_and_rollback_compiled", fused)
+    # The compiled seed rows, which the warm-up builds when the file's
+    # fixture turns SharedFeatures.spec_seed_rows_compiled on.
+    monkeypatch.setattr(runner_mod, "_spec_seed_rows_compiled", lambda *_a: None)
+    monkeypatch.setattr(
+        runner_mod,
+        "_rollback_offsets_seed_compiled",
+        runner_mod._rollback_offsets_seed_impl,
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_rollback_offsets_migrate_compiled",
+        runner_mod._rollback_offsets_migrate_impl,
+    )
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_a, **_k: None)
+    fake = SimpleNamespace(
+        mamba_slot_read_offsets=torch.zeros(NUM_BLOCKS, dtype=torch.int32),
+        device=SimpleNamespace(type=device_type),
+        _mamba_ckpt_window=window,
+        _pool_block_split=split,
+        _mamba_copy_plan=[(0, [])],
+        kv_cache_config=None,
+        max_num_reqs=10,
+        _bucket_len=TPUModelRunner._bucket_len,
+        _update_num_xla_graphs=lambda _name: None,
+    )
+    # The real pass timer, which runs the warm-up under no_grad, as serving.
+    fake._precompile_timed = TPUModelRunner._precompile_timed.__get__(fake)
+
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+
+    expected = [
+        ((n,), torch.long, (n, window), torch.int32, (n,), torch.long, False, False)
+        for n in (8, 32)
+    ]
+    assert calls == (expected if warms_spec_seed else [])

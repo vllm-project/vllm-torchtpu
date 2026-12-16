@@ -23,13 +23,19 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
 from vllm_torchtpu.runner import bounded_replay, min_tokens, repetition_penalty
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import (
+    DP_TOKENS_CACHE_SIZE,
+    PREPARE_INPUTS_CACHE_SIZE,
+    UNIFORM_SCHED_CACHE_SIZE,
+    TPUModelRunner,
+)
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
 from vllm_torchtpu.structured_decoding.structured_decoding_manager import (
     StructuredDecodingManager,
@@ -180,6 +186,16 @@ def _make_runner(
     runner._cached_logits_indices = None
     runner._cached_request_distribution = None
     runner._h2d_reuse = {}
+    runner._fast_token_substitution = False
+    runner._static_verify_q_len = None
+    runner._uniform_sched_arr_cache = BoundedCache(UNIFORM_SCHED_CACHE_SIZE)
+    runner._prepare_inputs_idx_cache = BoundedCache(PREPARE_INPUTS_CACHE_SIZE)
+    runner._comb_views_cache = BoundedCache(PREPARE_INPUTS_CACHE_SIZE)
+    runner._cached_comb_key = None
+    runner._cached_comb_views = None
+    runner._stage_products_cache = {}
+    runner._staged_block_table_views = {}
+    runner._dp_tokens_cpu_cache = BoundedCache(DP_TOKENS_CACHE_SIZE)
     runner._upload_unless_unchanged = types.MethodType(
         TPUModelRunner._upload_unless_unchanged, runner
     )
@@ -218,6 +234,9 @@ def _make_runner(
         TPUModelRunner._collect_mamba_state_seed_copies.__get__(runner)
     )
     runner._token_padding_update = TPUModelRunner._token_padding_update.__get__(runner)
+    runner._order_prefills_and_publish_swaps = (
+        TPUModelRunner._order_prefills_and_publish_swaps.__get__(runner)
+    )
     runner._bounded_replay = bounded_replay.BoundedReplayTracker()
     runner._needs_host_schedule = False
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
@@ -274,6 +293,7 @@ def _make_runner(
         token_ids_cpu=token_ids_cpu.numpy(),
         token_ids_cpu_tensor=token_ids_cpu,
         block_table=[_BlockTable(block_tables)],
+        refresh_metadata=lambda: None,
     )
     runner.input_batch = input_batch
 
@@ -405,6 +425,7 @@ def _make_sample_runner(
         _registered_h2d_sources=set(),
         _pre_async_results=None,
         _dp_step_other_decode=False,
+        _ZERO_PLACEHOLDERS=TPUModelRunner._ZERO_PLACEHOLDERS,
         _min_tokens=min_tracker,
         _thinking_budget=tracker,
         _repetition_penalty=repetition_penalty.RepetitionPenaltyTracker(

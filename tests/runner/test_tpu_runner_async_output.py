@@ -31,6 +31,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
+    _compiled_pad_non_spec_next_tokens,
     assemble_spec_next_tokens,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
@@ -157,6 +158,20 @@ def test_extract_draft_token_ids(device, extract_draft_token_ids):
     assert torch.equal(out, expected)
 
 
+def test_the_earlier_helper_names_are_the_compiled_helpers():
+    """Later PRs still import the two helpers by their earlier names."""
+    from vllm_torchtpu.runner import tpu_runner_async_output as async_output
+
+    assert (
+        async_output._compiled_subtract_num_rejected_tokens
+        is compiled_subtract_num_rejected_tokens
+    )
+    assert (
+        async_output._compiled_extract_draft_token_ids
+        is compiled_extract_draft_token_ids
+    )
+
+
 @pytest.mark.tpu_test
 def test_compute_num_rejected(device):
     # K=3. req0: 3 accepted + bonus (4 valid) -> 0 rejected; req1: 1 accepted +
@@ -185,6 +200,32 @@ def test_compute_num_rejected_variable_draft(device):
     out = compute_num_rejected(next_tokens, num_draft)
 
     assert out.tolist() == [0, 1]
+
+
+def _assert_pads_draft_free_tokens(device):
+    """`_compiled_pad_non_spec_next_tokens` on `device`. In a spec step, a
+    chunk with no drafts samples `[rows, 1]` int64 tokens; the padding makes
+    them rows like the verify chunks' `[rows, k + 1]` int32 rows: the token,
+    then INVALID_TOKEN_ID in every draft column."""
+    k = 3
+    tokens = [7, 151_000, 0, 42]
+    selected = torch.tensor(tokens, dtype=torch.int64, device=device).reshape(-1, 1)
+    out = _compiled_pad_non_spec_next_tokens(selected, k)
+    assert out.device.type == device.type
+    assert out.dtype == torch.int32
+    assert out.cpu().tolist() == [[t] + [INVALID_TOKEN_ID] * k for t in tokens]
+
+
+def test_draft_free_chunk_padding_puts_the_token_first():
+    """The padding program's output, run eagerly on CPU."""
+    with torch.compiler.set_stance("force_eager"):
+        _assert_pads_draft_free_tokens(torch.device("cpu"))
+
+
+@pytest.mark.tpu_test
+def test_draft_free_chunk_padding_puts_the_token_first_on_tpu(device):
+    """The compiled padding program on TPU gives the same rows."""
+    _assert_pads_draft_free_tokens(device)
 
 
 # Spec-decode logprobs. A verify chunk of 3 real requests padded to 4, K=3:

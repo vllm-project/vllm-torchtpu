@@ -135,6 +135,7 @@ def _metadata_runner(adapter):
         _registered_h2d_sources=set(),
         _unified_kv_layout=False,
         pcp_manager=None,
+        _h2d_reuse={},
     )
     bt = MagicMock()
     bt.max_num_blocks_per_req = 4

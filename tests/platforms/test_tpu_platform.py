@@ -42,6 +42,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
@@ -524,6 +525,26 @@ class TestTpuPlatform:
         vllm_config.model_config.is_moe = is_moe
         vllm_config.parallel_config.tensor_parallel_size = 8
         with pytest.raises(error, match="small_all_reduce"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({"stage_timeing": False}, "stage_timeing"),
+            ({"stage_timing": 0}, "stage_timing"),
+            ("off", "tpu_runner"),
+        ],
+        ids=["unknown_key", "wrong_type", "not_a_mapping"],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_check_and_update_config_refuses_a_bad_runner_section(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """The tpu_runner section is parsed at the config check, before any
+        worker starts, as the tpu_collectives section is."""
+        vllm_config.additional_config = {"tpu_runner": section}
+        with pytest.raises(ValueError, match=match):
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
 
@@ -2370,6 +2391,84 @@ def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", wait)
     with pytest.raises(ValueError, match="TPU_PRECOMPILE_PEER_WAIT_S"):
         _validate_peer_replay_config()
+
+
+def test_set_additional_forward_context_caches_dp_num_tokens_tpu_tensor(monkeypatch):
+    """Repeated calls with the same num_tokens_across_dp tuple reuse the cached
+    device tensor instead of calling .to('tpu') on every forward context, for
+    one DP rank's count and for the per-rank counts of DP > 1."""
+    monkeypatch.setattr(TpuPlatform, "_dp_tokens_tpu_cache", BoundedCache(512))
+    to_calls = []
+
+    class FakeCpuTensor:
+        def __init__(self, vals, dtype=torch.int32):
+            self.device = SimpleNamespace(type="cpu")
+            self.dtype = dtype
+            self._vals = list(vals)
+
+        def numel(self):
+            return len(self._vals)
+
+        def item(self):
+            # As torch: only a one-element tensor converts to a number.
+            if len(self._vals) != 1:
+                raise RuntimeError(
+                    f"a Tensor with {len(self._vals)} elements cannot be "
+                    "converted to Scalar"
+                )
+            return self._vals[0]
+
+        def tolist(self):
+            return list(self._vals)
+
+        def to(self, device):
+            to_calls.append((tuple(self._vals), device, self.dtype))
+            return SimpleNamespace(dtype=self.dtype, vals=tuple(self._vals))
+
+    dp_metadata_1 = SimpleNamespace(num_tokens_across_dp_cpu=FakeCpuTensor([64]))
+    dp_metadata_2 = SimpleNamespace(num_tokens_across_dp_cpu=FakeCpuTensor([64]))
+    dp_metadata_3 = SimpleNamespace(num_tokens_across_dp_cpu=FakeCpuTensor([16]))
+
+    TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata_1)
+    TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata_2)
+    assert dp_metadata_1.num_tokens_across_dp_cpu.vals == (64,)
+    assert (
+        dp_metadata_2.num_tokens_across_dp_cpu is dp_metadata_1.num_tokens_across_dp_cpu
+    )
+    assert to_calls == [((64,), "tpu", torch.int32)]
+
+    TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata_3)
+    assert dp_metadata_3.num_tokens_across_dp_cpu.vals == (16,)
+    assert len(to_calls) == 2
+
+    # The same counts in another dtype get their own entry, reused after.
+    for _ in range(2):
+        dp_metadata = SimpleNamespace(
+            num_tokens_across_dp_cpu=FakeCpuTensor([64], dtype=torch.int64)
+        )
+        TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata)
+        assert dp_metadata.num_tokens_across_dp_cpu.dtype == torch.int64
+    assert to_calls[2:] == [((64,), "tpu", torch.int64)]
+
+    # DP > 1: one count per rank. The same counts reuse one device tensor;
+    # counts that differ in any rank, the first one's included, do not.
+    multi = [
+        SimpleNamespace(num_tokens_across_dp_cpu=FakeCpuTensor(vals))
+        for vals in ([64, 32], [64, 32], [64, 16], [32, 64])
+    ]
+    for dp_metadata in multi:
+        TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata)
+    assert multi[0].num_tokens_across_dp_cpu.vals == (64, 32)
+    assert multi[1].num_tokens_across_dp_cpu is multi[0].num_tokens_across_dp_cpu
+    assert [d.num_tokens_across_dp_cpu.vals for d in multi[2:]] == [
+        (64, 16),
+        (32, 64),
+    ]
+    assert to_calls[3:] == [
+        ((64, 32), "tpu", torch.int32),
+        ((64, 16), "tpu", torch.int32),
+        ((32, 64), "tpu", torch.int32),
+    ]
 
 
 def test_peer_replay_scheduler_validation(monkeypatch):

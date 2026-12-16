@@ -1024,7 +1024,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _flush_mamba_state_seed_copies=lambda: None,
         _reset_read_offsets_for_new_requests=lambda *_a: None,
         input_ids=torch.zeros(4, dtype=torch.int32),
-        _apply_async_token_substitution=lambda ids, *_a: ids,
+        _apply_async_token_substitution=lambda ids, *_a, **_kw: ids,
         _record_input_staging_fence=lambda: None,
         _get_model_inputs=lambda ids, _mm: (ids, None),
         _token_padding_update=lambda _n: None,
