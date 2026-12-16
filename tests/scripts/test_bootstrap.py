@@ -977,6 +977,60 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(rendered, 'priority: 12\nif: \'"1" == "1"\'\n')
 
+    def test_add_record_env(self) -> None:
+        bp = self.bp
+        steps: list[Any] = [
+            {
+                "group": "g",
+                "steps": [
+                    {"key": "unit", "command": "run.sh pytest"},
+                    {"key": "smoke", "command": "run.sh", "env": {"ARTIFACTS_DIR": ""}},
+                ],
+            },
+            "wait",
+            {"block": "Release"},
+            {"key": "plugin_only", "plugins": [{"docker#v5": {}}]},
+        ]
+        self.assertEqual(bp._add_record_env(steps), 3)
+        on = {"CI_DIFF_AWARE_RECORD": "1"}
+        # Every command step records, and a step's own env is kept.
+        self.assertEqual(steps[0]["steps"][0]["env"], on)
+        self.assertEqual(steps[0]["steps"][1]["env"], {"ARTIFACTS_DIR": "", **on})
+        self.assertEqual(steps[3]["env"], on)
+        # A group, a wait and a block are left as they were.
+        self.assertNotIn("env", steps[0])
+        self.assertEqual(steps[1:3], ["wait", {"block": "Release"}])
+        # A step env the agent would not take as a mapping is an error, which
+        # upload_with_priority turns into an unrecorded upload.
+        with self.assertRaises(ValueError):
+            bp._add_record_env([{"key": "odd", "command": "c", "env": ["A=1"]}])
+
+    def test_records_diff_aware_only_for_a_nightly_of_main(self) -> None:
+        bp = self.bp
+        nightly = {
+            "NIGHTLY": "1",
+            "BUILDKITE_SOURCE": "schedule",
+            "BUILDKITE_BRANCH": "main",
+        }
+        for env, expected in (
+            (nightly, True),
+            ({**nightly, "BUILDKITE_SOURCE": "ui"}, True),
+            ({"CI_SUITE": "functional", "BUILDKITE_BRANCH": "main"}, True),
+            # Another branch, a release, or post-merge on main.
+            ({**nightly, "BUILDKITE_BRANCH": "exp/foo"}, False),
+            ({"NIGHTLY": "1", "BUILDKITE_BRANCH": "releases/v0.32.0"}, False),
+            ({"CI_SUITE": "functional", "BUILDKITE_BRANCH": "exp/foo"}, False),
+            ({"BUILDKITE_BRANCH": "main", "BUILDKITE_SOURCE": "webhook"}, False),
+            # A pull request, even one with NIGHTLY=1 on a branch named main.
+            ({**nightly, "BUILDKITE_PULL_REQUEST": "42"}, False),
+            # Another vLLM commit's code.
+            ({**nightly, "VLLM_COMMIT_HASH_OVERRIDE": "abc123"}, False),
+        ):
+            with self.subTest(env=env):
+                ctx = bp.BuildContext.from_env(env)
+                self.assertEqual(bp.records_diff_aware(ctx), expected)
+        self.assertEqual(bp.DIFF_AWARE_RECORD_LANES, {"tests", "integration"})
+
     def test_add_fail_fast(self) -> None:
         bp = self.bp
         tests_plugin = f"{bp._TESTS_PLUGIN_SOURCE}#v1.0.0"
@@ -2647,6 +2701,76 @@ class TestBootstrapUnits(unittest.TestCase):
                 bp._diff_aware_skips(env),
                 {"unit_tests_general_pr": bp.select_pr_tests.SKIP_REASON},
             )
+
+    def test_orchestration_diff_aware_recording(self) -> None:
+        def recording(rec: _RunRecorder) -> dict[str, tuple[int, int]]:
+            """Lane -> (command steps set to record, command steps), for the
+            tests and integration uploads. No other upload may mention it."""
+            out: dict[str, tuple[int, int]] = {}
+            for tag, rendered, _ in rec.uploads:
+                lane = tag.split(":")[0]  # "tests:v7x" -> "tests"
+                if lane not in ("tests", "integration"):
+                    self.assertNotIn("CI_DIFF_AWARE_RECORD", rendered, msg=tag)
+                    continue
+                steps = [
+                    s
+                    for g in json.loads(rendered)["steps"]
+                    if isinstance(g, dict)
+                    for s in g.get("steps", [g])
+                    if isinstance(s, dict)
+                    and {"command", "commands", "plugins"} & s.keys()
+                ]
+                on = sum(
+                    (s.get("env") or {}).get("CI_DIFF_AWARE_RECORD") == "1"
+                    for s in steps
+                )
+                out[lane] = (on, len(steps))
+            return out
+
+        # The scheduled Nightly of main and a functional build of main: every
+        # tests and integration step records, and no perf step does.
+        nightly = self._run_bootstrap(
+            {"NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule", "BUILDKITE_BRANCH": "main"}
+        )
+        functional = self._run_bootstrap(
+            {
+                "CI_SUITE": "functional",
+                "BUILDKITE_SOURCE": "schedule",
+                "BUILDKITE_BRANCH": "main",
+            }
+        )
+        for fx in (nightly, functional):
+            self.assertIn("perf:v7x", [u[0] for u in fx.uploads])
+            got = recording(fx)
+            self.assertEqual(set(got), {"tests", "integration"})
+            for lane, (on, total) in got.items():
+                self.assertGreater(total, 0, msg=lane)
+                self.assertEqual(on, total, msg=lane)
+
+        # Off main, a release, post-merge on main, and a pull request (whose
+        # tests lane goes up in stage 2) record nothing.
+        off_main = self._run_bootstrap(
+            {"NIGHTLY": "1", "BUILDKITE_SOURCE": "ui", "BUILDKITE_BRANCH": "exp/foo"}
+        )
+        release = self._run_bootstrap({"BUILDKITE_BRANCH": "releases/v0.32.0"})
+        post_merge = self._run_bootstrap(
+            {
+                "BUILDKITE_BRANCH": "main",
+                "BUILDKITE_SOURCE": "webhook",
+                "BUILDKITE_MESSAGE": "feat: land change (#100)",
+            }
+        )
+        pr = self._run_bootstrap(
+            {
+                "BUILDKITE_PULL_REQUEST": "42",
+                "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com",
+            }
+        )
+        pr_stage2 = self._run_next_stage(pr)
+        self.assertIn("tests:v7x", [u[0] for u in pr_stage2.uploads])
+        for fx in (off_main, release, post_merge, pr, pr_stage2):
+            for lane, (on, _) in recording(fx).items():
+                self.assertEqual(on, 0, msg=lane)
 
     def test_orchestration_diff_aware_selection(self) -> None:
         bp = self.bp
