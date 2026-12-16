@@ -201,7 +201,9 @@ def _engine(num_experts: int, additional) -> SimpleNamespace:
     text = SimpleNamespace(
         num_experts=num_experts, hidden_size=4096, num_hidden_layers=60
     )
-    model_config = SimpleNamespace(architectures=[QWEN35], hf_text_config=text)
+    model_config = SimpleNamespace(
+        architecture=QWEN35, architectures=[QWEN35], hf_text_config=text
+    )
     return SimpleNamespace(model_config=model_config, additional_config=additional)
 
 

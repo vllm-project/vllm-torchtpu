@@ -4696,6 +4696,9 @@ def test_draft_loop_padding_state_holds_the_whole_step_mask(monkeypatch, path):
         sequence_parallel_size=2,
     )
     proposer._loop_bucket = lambda _num_reqs: 8
+    # Every loop bucket reaches the row threshold, so the loop programs'
+    # one form is sliced (Eagle3Proposer._loop_rows_sliced).
+    proposer._padded_loop_bucket = lambda _num_reqs: 8
     monkeypatch.setattr(e3.sequence_parallel, "min_rows", lambda: 8)
     chunk = SimpleNamespace(num_reqs=3)
     if path == "fused_loop":

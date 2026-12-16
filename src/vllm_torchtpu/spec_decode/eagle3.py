@@ -590,11 +590,11 @@ class Eagle3Proposer:
             # whole DP x TP group. The draft then holds the split head in
             # place of the one it sliced, so that one lives only as long as
             # the target holds it.
-            base_head = owner.lm_head
+            base_head = cast(torch.nn.Module, owner.lm_head)
             owner = greedy_top_tokens.vocab_parallel_draft_owner(owner)
             if owner.lm_head is not base_head:
                 greedy_top_tokens.rebind_submodule(
-                    draft_model, base_head, owner.lm_head
+                    draft_model, base_head, cast(torch.nn.Module, owner.lm_head)
                 )
         self._draft_greedy_head_owner = owner
         logger.info(

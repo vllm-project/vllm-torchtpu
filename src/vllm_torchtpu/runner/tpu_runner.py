@@ -11371,6 +11371,7 @@ class TPUModelRunner(GPUModelRunner):
             # refused gets a retrace. Any other draft traces as outside a
             # warm-up. The loop programs keep one trace
             # (Eagle3Proposer._trace_loop_program).
+            assert self.speculative_config is not None
             drafter = self.drafter
             per_bucket = (
                 isinstance(drafter, Eagle3Proposer)
@@ -11624,6 +11625,7 @@ class TPUModelRunner(GPUModelRunner):
                 NewRequestData(
                     req_id=rid,
                     prompt_token_ids=[0] * n,
+                    prefill_token_ids=[0] * n,
                     mm_features=[],
                     sampling_params=SamplingParams(temperature=0.0),
                     pooling_params=None,

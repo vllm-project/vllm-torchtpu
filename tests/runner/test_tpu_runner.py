@@ -620,10 +620,13 @@ def test_mtp_prefill_warmup_retries_once(outcomes, raises_after_retry):
         enforce_eager=False,
         speculative_config=object(),
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=1, prefill_context_parallel_size=1
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
         input_batch=SimpleNamespace(num_reqs=0),
+        pcp_manager=None,
         num_tokens_paddings=[4096],
         max_model_len=262144,
         num_xla_graphs=7,
@@ -665,10 +668,13 @@ def test_mtp_prefill_warmup_on_a_pipeline_runs_once_on_every_stage(succeeds):
         enforce_eager=False,
         speculative_config=object(),
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=4, prefill_context_parallel_size=1
+            pipeline_parallel_size=4,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
         input_batch=SimpleNamespace(num_reqs=0),
+        pcp_manager=None,
         num_tokens_paddings=[4096],
         max_model_len=262144,
         num_xla_graphs=7,
@@ -6755,6 +6761,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
     runner = SimpleNamespace(
         enforce_eager=False,
         _is_async_drafter=True,
+        drafter=None,
         input_batch=SimpleNamespace(num_reqs=0),
         num_xla_graphs=0,
         _precompile_timed=lambda name: contextlib.nullcontext(),

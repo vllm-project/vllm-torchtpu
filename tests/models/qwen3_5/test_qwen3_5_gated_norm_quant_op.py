@@ -564,6 +564,7 @@ def _entry_decode_leg(lora, setting=None):
         ),
         kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
         lora_config=SimpleNamespace(max_loras=1) if lora else None,
+        speculative_config=None,
         additional_config=(
             {} if setting is None else {"qwen3_5": {"fused_gdn_norm_quant": setting}}
         ),

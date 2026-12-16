@@ -520,7 +520,9 @@ def _masked_shard_logits(
     the processor does, with the padding columns at -inf. A rank-uniform mask
     reads the head's ``num_org_vocab_padding`` buffer, so every rank compiles
     one program."""
-    logits = processor._apply_head(lm_head, hidden_states, embedding_bias)
+    logits = processor._apply_head(
+        cast("VocabParallelEmbedding", lm_head), hidden_states, embedding_bias
+    )
     if processor.soft_cap is not None:
         logits = torch.tanh(logits / processor.soft_cap) * processor.soft_cap
     if processor.scale != 1.0:
