@@ -1792,7 +1792,14 @@ def _kernel_v3_table_runs(
     def second_step():
         wait(num_steps - first, table_sems.at[1])
 
-    if mode == "prologue":
+    if mode == "prologue_a":  # split prologue (gridless MKB loop), part A: only start every table-run copy
+        jax.lax.fori_loop(0, num_steps, lambda w, c: (copy(w, table_sems.at[jnp.where(w < first, 0, 1)]).start(), c)[1],
+                          0)
+        return
+    if mode == "prologue_b":  # part B: wait the first runs, then the v3 prologue (the first page groups' copies)
+        wait(first, table_sems.at[0])
+        mode = "prologue"
+    elif mode == "prologue":
         first_step()
     elif mode == "grid":
         pl.when(step == 0)(first_step)
