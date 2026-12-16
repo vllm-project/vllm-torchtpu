@@ -21,7 +21,7 @@ import dataclasses
 import math
 import re
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import torch
@@ -74,6 +74,7 @@ from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
     check_kv_caches_cover_block_ids,
+    copy_kv_blocks,
     sparse_mla_page_size_bytes,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -120,6 +121,25 @@ class DummyKda(DummyMamba):
         return dataclasses.replace(
             super().get_kv_cache_spec(vllm_config),
             mamba_type=MambaAttentionBackendEnum.LINEAR,
+        )
+
+
+class DummyMamba2(DummyMamba):
+    """DummyMamba reporting the MAMBA2 backend, as Mamba-2 and Mamba-3 layers do."""
+
+    def __init__(self, shapes=None):
+        super().__init__()
+        self._shapes = shapes
+
+    def get_kv_cache_spec(self, vllm_config):
+        spec = super().get_kv_cache_spec(vllm_config)
+        return dataclasses.replace(
+            spec,
+            shapes=(
+                tuple(self._shapes) if self._shapes is not None else tuple(spec.shapes)
+            ),
+            dtypes=tuple(spec.dtypes),
+            mamba_type=MambaAttentionBackendEnum.MAMBA2,
         )
 
 
@@ -227,6 +247,7 @@ def test_get_kv_cache_spec_sparse_mla(monkeypatch, layout):
     runner.shared_kv_cache_layers = {}
     runner.runner_only_attn_layers = set()
     runner.speculative_config = None
+    runner.drafter = None
     runner.pcp_manager = None
     runner.kv_cache_manager = KVCacheManager(runner)
     runner.get_kv_cache_spec = TPUModelRunner.get_kv_cache_spec.__get__(runner)
@@ -314,6 +335,7 @@ def _build_mock_cpu_runner(
     runner.pcp_manager = None
     runner.lora_slot_write_hbm_bytes.return_value = 0
     runner.pp_handoff_hbm_reserve_bytes.return_value = 0
+    runner.megakernel_hbm_reserve_bytes.return_value = 0
     # Dummy values. post_profile_hbm_reserves reads them to size the
     # routed-experts reserve, which is 0 because capture is off.
     runner.num_tokens_paddings = []
@@ -569,6 +591,30 @@ def test_shared_attention_pool_rejects_mixed_hd64_under_hnd(layout):
             caches = bind.call_args.args[0]
             assert caches["full.0"] is caches["swa.0"]
             assert caches["full.0"].shape == (4, 128, 2, 256)
+
+
+def test_available_kv_cache_hbm_leaves_room_for_the_megakernel(monkeypatch):
+    """The megakernel compiles its steps and allocates its bind buffers at
+    capture_model, after the KV cache is sized: a program that reports N
+    bytes takes N bytes off the KV budget."""
+    budget = utils.HbmBudget(
+        total_limit=0, total_used=0, cap=0, available=7 * utils.GBYTES
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    runner = _build_mock_cpu_runner()
+    runner.megakernel_hbm_reserve_bytes = (
+        TPUModelRunner.megakernel_hbm_reserve_bytes.__get__(runner)
+    )
+    runner._megakernel = None
+    assert runner.post_profile_hbm_reserves().megakernel == 0
+    assert runner.kv_cache_manager._available_kv_cache_hbm() == 7 * utils.GBYTES
+    seen = []
+    runner._megakernel = SimpleNamespace(
+        hbm_reserve_bytes=lambda r: seen.append(r) or utils.GBYTES
+    )
+    assert runner.post_profile_hbm_reserves().megakernel == utils.GBYTES
+    assert runner.kv_cache_manager._available_kv_cache_hbm() == 6 * utils.GBYTES
+    assert seen == [runner, runner]
 
 
 @pytest.mark.tpu_test
@@ -1161,7 +1207,9 @@ class TestKVCacheManager:
         ids=["compact_default", "compact_pinned", "opt_out", "uniform_mamba_layout"],
     )
     @pytest.mark.parametrize(
-        "mamba_layer_cls", [DummyGdn, DummyKda], ids=["gdn", "kda"]
+        "mamba_layer_cls",
+        [DummyGdn, DummyKda, DummyMamba2],
+        ids=["gdn", "kda", "mamba2"],
     )
     @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
     @patch(
@@ -1184,10 +1232,10 @@ class TestKVCacheManager:
         pinned_blocks,
         expect_runner_slot,
     ):
-        """GDN and KDA specs reach vLLM as RunnerSlotMambaSpec by default when
-        compact-mamba sizing gave the runner its own mamba slots, including
-        under --num-gpu-blocks-override; TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=0 opts
-        out."""
+        """GDN, KDA, and Mamba-2/Mamba-3 specs reach vLLM as
+        RunnerSlotMambaSpec by default when compact-mamba sizing gave the
+        runner its own mamba slots, including under --num-gpu-blocks-override;
+        TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=0 opts out."""
         if env_value is None:
             monkeypatch.delenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", raising=False)
         else:
@@ -1214,6 +1262,213 @@ class TestKVCacheManager:
             expected = RunnerSlotMambaSpec if expect_runner_slot else MambaSpec
             assert type(spec) is expected
             assert spec.page_size_padded == 203776
+
+    @patch.object(
+        ModelConfig, "is_attention_free", new_callable=PropertyMock, return_value=True
+    )
+    @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
+    @patch(
+        "vllm_torchtpu.utils.torch.accelerator.get_memory_info",
+        return_value=(10 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024),
+    )
+    def test_attention_free_compact_mamba_sizing_and_post_profile_override(
+        self, mock_mem_info, mock_get_layers, mock_is_attn_free, monkeypatch
+    ):
+        """Attention-free Mamba-2/Mamba-3 caps both `_mamba_num_blocks` and
+        post-profile `num_gpu_blocks_override` at `max_num_reqs * stride + 1`
+        and swaps `MambaSpec` to `RunnerSlotMambaSpec`."""
+        monkeypatch.delenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", raising=False)
+        mock_get_layers.return_value = {f"mamba_{i}": DummyMamba2() for i in range(4)}
+
+        kv_cache_specs = self.runner.get_kv_cache_spec()
+
+        # Pre-profile: compact slots selected; override stays None for profile_run.
+        assert self.runner._mamba_num_blocks == 17
+        assert self.runner.cache_config.num_gpu_blocks_override is None
+        for i in range(4):
+            assert type(kv_cache_specs[f"mamba_{i}"]) is RunnerSlotMambaSpec
+
+        # Post-profile: override caps vLLM's num_blocks at 17 instead of millions.
+        km = self.runner.kv_cache_manager
+        km.size_compact_mamba_kv_cache(8 * 1024 * 1024 * 1024)
+        assert self.runner._mamba_num_blocks == 17
+        assert self.runner.cache_config.num_gpu_blocks_override == 17
+
+    @patch.object(
+        ModelConfig, "is_attention_free", new_callable=PropertyMock, return_value=True
+    )
+    @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
+    def test_attention_free_compact_mamba_pinned_override_and_uniform_fallback(
+        self, mock_get_layers, mock_is_attn_free, monkeypatch
+    ):
+        """User-pinned `num_gpu_blocks_override` raises when compact slots do not
+        fit in HBM, preserves the pin when they fit, and `_uniform_mamba_layout`
+        skips compact sizing."""
+        monkeypatch.delenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", raising=False)
+        mock_get_layers.return_value = {f"mamba_{i}": DummyMamba2() for i in range(4)}
+        mem = "vllm_torchtpu.utils.torch.accelerator.get_memory_info"
+
+        # Case 1: User-pinned blocks + over-budget HBM -> fails loudly.
+        # 4 layers * 17 slots * 66,560 B = 4,526,080 B > 1 MiB.
+        self.runner.cache_config.num_gpu_blocks_override = 32
+        with (
+            patch(mem, return_value=(1 * 1024 * 1024, 1 * 1024 * 1024)),
+            pytest.raises(ValueError, match="does not fit"),
+        ):
+            self.runner.get_kv_cache_spec()
+        assert self.runner._mamba_num_blocks is None
+
+        # Case 2: User-pinned blocks + sufficient HBM -> pin preserved, compact slots.
+        self.runner.cache_config.num_gpu_blocks_override = 32
+        with patch(mem, return_value=(10 * 1024**3, 10 * 1024**3)):
+            specs_pinned = self.runner.get_kv_cache_spec()
+            self.runner.kv_cache_manager.size_compact_mamba_kv_cache(10 * 1024**3)
+        assert self.runner._mamba_num_blocks == 17
+        assert self.runner.cache_config.num_gpu_blocks_override == 32
+        assert all(type(s) is RunnerSlotMambaSpec for s in specs_pinned.values())
+
+        # Case 3: Uniform layout skips compact sizing and keeps stock MambaSpec.
+        self.runner._mamba_num_blocks = None
+        self.runner.kv_cache_manager._compact_mamba_sizing = None
+        self.runner.cache_config.num_gpu_blocks_override = None
+        self.runner._uniform_mamba_layout = True
+        with patch(mem, return_value=(10 * 1024**3, 10 * 1024**3)):
+            specs_uniform = self.runner.get_kv_cache_spec()
+        assert self.runner._mamba_num_blocks is None
+        assert self.runner.cache_config.num_gpu_blocks_override is None
+        assert all(type(s) is MambaSpec for s in specs_uniform.values())
+
+    @patch.object(
+        ModelConfig, "is_attention_free", new_callable=PropertyMock, return_value=True
+    )
+    @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
+    def test_attention_free_compact_mamba_raises_when_budget_too_small(
+        self, mock_get_layers, mock_is_attn_free
+    ):
+        """Raise ValueError both pre-profile and post-profile when compact Mamba
+        slots exceed the KV budget."""
+        mock_get_layers.return_value = {f"mamba_{i}": DummyMamba2() for i in range(4)}
+        mem = "vllm_torchtpu.utils.torch.accelerator.get_memory_info"
+        # 4 layers * 17 slots * 66,560 B = 4,526,080 B > 2 MiB -> fails pre-profile.
+        with (
+            patch(mem, return_value=(2 * 1024 * 1024, 2 * 1024 * 1024)),
+            pytest.raises(ValueError, match="does not fit"),
+        ):
+            self.runner.get_kv_cache_spec()
+
+        # Pre-profile fits (10 GiB), but post-profile budget shrinks below 4.5 MiB.
+        with patch(mem, return_value=(10 * 1024**3, 10 * 1024**3)):
+            self.runner.get_kv_cache_spec()
+        with pytest.raises(ValueError, match="does not fit"):
+            self.runner.kv_cache_manager.size_compact_mamba_kv_cache(2 * 1024 * 1024)
+
+    @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
+    @patch(
+        "vllm_torchtpu.utils.torch.accelerator.get_memory_info",
+        return_value=(10 * 1024**3, 10 * 1024**3),
+    )
+    def test_hybrid_pp_stage_with_mamba_only_skips_attention_free_compact_mamba(
+        self, mock_mem_info, mock_get_layers, monkeypatch
+    ):
+        """A hybrid model PP stage holding only Mamba layers (`is_attention_free=False`)
+        must not enter the attention-free compact-mamba branch or set an override."""
+        monkeypatch.delenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", raising=False)
+        assert not self.runner.model_config.is_attention_free
+        mock_get_layers.return_value = {f"mamba_{i}": DummyMamba2() for i in range(4)}
+
+        kv_cache_specs = self.runner.get_kv_cache_spec()
+        self.runner.kv_cache_manager.size_compact_mamba_kv_cache(8 * 1024**3)
+
+        assert self.runner._mamba_num_blocks is None
+        assert self.runner.kv_cache_manager._compact_mamba_sizing is None
+        assert self.runner.cache_config.num_gpu_blocks_override is None
+        assert all(type(s) is MambaSpec for s in kv_cache_specs.values())
+
+    @patch.object(
+        ModelConfig, "is_attention_free", new_callable=PropertyMock, return_value=True
+    )
+    @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
+    def test_attention_free_compact_mamba_multi_page_size_groups_and_budget(
+        self, mock_get_layers, mock_is_attn_free, monkeypatch
+    ):
+        """Multi-page-size attention-free Mamba scales `num_gpu_blocks_override` by
+        the KV-cache group count `G` (`G * max_num_reqs * stride + 1`) while summing
+        exact per-layer bytes for `mamba_total_bytes`."""
+        monkeypatch.delenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", raising=False)
+        mem = "vllm_torchtpu.utils.torch.accelerator.get_memory_info"
+        large_shapes = ((8, 128), (16, 64, 32))  # 133,120 B (2x small)
+
+        # 2 small + 2 large -> G = 2 groups.
+        # Exact total: 17 * (2 * 66,560 + 2 * 133,120) = 6,789,120 B (~6.47 MiB).
+        # Max-padded overestimate would be 17 * 4 * 133,120 = 9,052,160 B (~8.63 MiB).
+        mock_get_layers.return_value = {
+            "mamba_0": DummyMamba2(),
+            "mamba_1": DummyMamba2(),
+            "mamba_2": DummyMamba2(shapes=large_shapes),
+            "mamba_3": DummyMamba2(shapes=large_shapes),
+        }
+        # 8 MiB fits exact total (6.47 MiB) even though max-padded (8.63 MiB) would not.
+        budget_8m = 8 * 1024 * 1024
+        with patch(mem, return_value=(budget_8m, budget_8m)):
+            specs = self.runner.get_kv_cache_spec()
+        assert self.runner._mamba_num_blocks == 17
+        assert self.runner.cache_config.num_gpu_blocks_override is None
+        assert all(type(s) is RunnerSlotMambaSpec for s in specs.values())
+
+        km = self.runner.kv_cache_manager
+        km.size_compact_mamba_kv_cache(budget_8m)
+        assert self.runner._mamba_num_blocks == 17
+        assert self.runner.cache_config.num_gpu_blocks_override == 2 * 16 + 1
+
+        # 6 MiB < 6,789,120 B raises ValueError.
+        with pytest.raises(ValueError, match="does not fit"):
+            km.size_compact_mamba_kv_cache(6 * 1024 * 1024)
+
+        # 3 small + 1 large -> G = 4 groups (group_size = 1).
+        self.runner._mamba_num_blocks = None
+        km._compact_mamba_sizing = None
+        self.runner.cache_config.num_gpu_blocks_override = None
+        mock_get_layers.return_value = {
+            "mamba_0": DummyMamba2(),
+            "mamba_1": DummyMamba2(),
+            "mamba_2": DummyMamba2(),
+            "mamba_3": DummyMamba2(shapes=large_shapes),
+        }
+        with patch(mem, return_value=(10 * 1024**3, 10 * 1024**3)):
+            self.runner.get_kv_cache_spec()
+        km.size_compact_mamba_kv_cache(10 * 1024**3)
+        assert self.runner._mamba_num_blocks == 17
+        assert self.runner.cache_config.num_gpu_blocks_override == 4 * 16 + 1
+
+    @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
+    @patch(
+        "vllm_torchtpu.runner.tpu_runner.PallasAttentionBackend.get_kv_cache_page_size_bytes",
+        return_value=4096,
+    )
+    @patch(
+        "vllm_torchtpu.utils.torch.accelerator.get_memory_info",
+        return_value=(10 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024),
+    )
+    def test_get_kv_cache_spec_hybrid_mamba2_gets_runner_slot_spec(
+        self, mock_mem_info, mock_get_page_size, mock_get_layers, monkeypatch
+    ):
+        """Hybrid Attention + MAMBA2 models swap MAMBA2 specs to RunnerSlotMambaSpec."""
+        monkeypatch.delenv("TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", raising=False)
+        mock_attn = _attention_layer_mock()
+        mock_attn.attn_type = AttentionType.DECODER
+        mock_attn.num_kv_heads = 2
+        mock_attn.head_size = 128
+        mock_attn.kv_sharing_target_layer_name = None
+        mock_attn.sliding_window = None
+        layers = {"attn_0": mock_attn}
+        layers.update({f"mamba_{i}": DummyMamba2() for i in range(3)})
+        mock_get_layers.return_value = layers
+
+        kv_cache_specs = self.runner.get_kv_cache_spec()
+        assert self.runner._mamba_num_blocks == 17
+        assert type(kv_cache_specs["attn_0"]) is FullAttentionSpec
+        for i in range(3):
+            assert type(kv_cache_specs[f"mamba_{i}"]) is RunnerSlotMambaSpec
 
     @patch.object(
         TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
@@ -3851,3 +4106,121 @@ def test_draft_kv_under_dcp_shares_the_target_group_with_its_own_page():
             )
         ), name
         assert caches[name].nbytes == num_blocks * page, name
+
+
+@pytest.mark.parametrize("unified", [False, True], ids=["per-layer", "unified"])
+def test_initialize_kv_cache_defers_connector_registration(unified):
+    """Both per-layer and unified initialize_kv_cache paths stash pending
+    caches when a KV connector is active, deferring registration until
+    register_kv_connector_caches() runs inside set_current_vllm_config."""
+    num_blocks = 4
+    block_size = 16
+    per_layer_shape = (block_size, 4, 1, 128)
+    per_layer_bytes = 16384
+    layer_names = ["attn.0", "attn.1"]
+    attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+        page_size_padded=per_layer_bytes,
+    )
+    kv_cache_groups = [
+        KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=attn_spec)
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=per_layer_bytes * num_blocks,
+                layers=[layer_name],
+                layer_stride=per_layer_bytes,
+                block_stride=per_layer_bytes,
+            )
+            for layer_name in layer_names
+        ],
+        kv_cache_groups=kv_cache_groups,
+    )
+
+    runner = _build_mock_cpu_runner(block_size=block_size)
+    runner._unified_kv_layout = unified
+    runner._resolve_tpu_group_backend.return_value = PallasAttentionBackend
+    runner.vllm_config.compilation_config.static_forward_context = {}
+    runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        block_table=[
+            SimpleNamespace(
+                max_num_blocks_per_req=num_blocks,
+                get_cpu_tensor=lambda: runner.block_table_cpu,
+            )
+        ]
+    )
+    runner.register_kv_connector_caches = (
+        TPUModelRunner.register_kv_connector_caches.__get__(runner)
+    )
+
+    calls: list[tuple[str, object, object]] = []
+
+    class FakeConnector:
+        def register_kv_caches(self, caches):
+            calls.append(
+                ("register_kv_caches", caches, get_current_vllm_config_or_none())
+            )
+
+        def set_host_xfer_buffer_ops(self, op):
+            calls.append(
+                ("set_host_xfer_buffer_ops", op, get_current_vllm_config_or_none())
+            )
+
+        def register_runner(self, reg_runner):
+            calls.append(
+                ("register_runner", reg_runner, get_current_vllm_config_or_none())
+            )
+
+    connector = FakeConnector()
+    with (
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+        ),
+        patch.object(
+            PallasAttentionBackend,
+            "get_kv_cache_shape",
+            return_value=(num_blocks,) + per_layer_shape,
+        ),
+        patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_transfer_group",
+            return_value=connector,
+        ),
+    ):
+        runner.initialize_kv_cache(kv_cache_config)
+        bound_kv_caches = mock_bind.call_args.args[0]
+        assert calls == []
+        assert runner.kv_cache_manager._pending_kv_caches is bound_kv_caches
+        assert runner.kv_cache_manager.has_pending_kv_connector_caches is True
+        assert TPUModelRunner.has_pending_kv_connector_caches.fget(runner) is True
+
+        runner.register_kv_connector_caches()
+        assert runner.kv_cache_manager._pending_kv_caches is None
+        assert runner.kv_cache_manager.has_pending_kv_connector_caches is False
+        assert TPUModelRunner.has_pending_kv_connector_caches.fget(runner) is False
+        # Subsequent calls are no-ops once pending caches have been consumed.
+        runner.register_kv_connector_caches()
+
+    assert [name for name, _, _ in calls] == [
+        "register_kv_caches",
+        "set_host_xfer_buffer_ops",
+        "register_runner",
+    ]
+    assert calls[0][1] is bound_kv_caches
+    assert calls[1][1] is copy_kv_blocks
+    assert calls[2][1] is runner
+    assert all(cfg is runner.vllm_config for _, _, cfg in calls)
+    runner._update_num_xla_graphs.assert_called_once_with(
+        "register_kv_connector_caches"
+    )

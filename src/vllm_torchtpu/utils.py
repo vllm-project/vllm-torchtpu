@@ -236,6 +236,10 @@ class HbmReserves(NamedTuple):
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
       routed_experts:  what the routed-experts capture tables take.
+      megakernel:      what the megakernel's compiled steps and bind buffers
+                       take (allocated at capture_model).
+      draft_step:      the transients of a DFlash2 draft step, whose warmup
+                       runs only after the KV cache is sized.
       draft_probs:     what probabilistic DSpark drafting holds: the buffer
                        of draft distributions q, kept from precompile on,
                        and while a step runs, one chunk's q, noise and draft
@@ -246,7 +250,9 @@ class HbmReserves(NamedTuple):
     lora_slot_write: int
     pp_handoff: int
     routed_experts: int
-    draft_probs: int
+    megakernel: int = 0
+    draft_step: int = 0
+    draft_probs: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:

@@ -419,19 +419,17 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
     def configure_kv_cache(self, kv_cache_config: Any) -> None:
         self.set_page_size(mla_kv_page_size(kv_cache_config))
 
-    def padded_num_tokens(
+    def chunk_local_padded_num_tokens(
         self,
         *,
         runner: Any,
         scheduler_output: Any,
+        start_index: int,
+        num_scheduled_tokens_per_req: Any,
     ) -> int:
-        num_reqs = runner.input_batch.num_reqs
-        q_lens = [
-            int(scheduler_output.num_scheduled_tokens[req_id])
-            for req_id in runner.input_batch.req_ids[:num_reqs]
-            if req_id is not None
-        ]
-        if not q_lens or sum(q_lens) <= 0:
+        del scheduler_output, start_index
+        q_lens = [int(n) for n in num_scheduled_tokens_per_req if int(n) > 0]
+        if not q_lens:
             return 0
         is_split = list(self.split_mask(q_lens))
         local_max = max(
@@ -442,10 +440,7 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
                 f"PCP step needs {local_max} tokens on a rank, exceeding "
                 f"max_local_num_tokens={self._max_local_num_tokens}."
             )
-        return (
-            round_up_to_bucket(runner.num_tokens_paddings, max(1, local_max))
-            * self.pcp_size
-        )
+        return round_up_to_bucket(runner.num_tokens_paddings, max(1, local_max))
 
     def _rep_window_size(self, target_num_reqs: int) -> int:
         """Decode window rows: `min(target_num_reqs, max_num_seqs)` rounded up
@@ -492,11 +487,10 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
         num_reqs: int,
         num_scheduled_tokens_per_req: Any,
         total_num_scheduled_tokens: int,
-        use_max_model_len: bool,
         target_num_reqs: int,
         padded_num_reqs: int,
     ) -> None:
-        del scheduler_output, use_max_model_len
+        del scheduler_output
         self._reset_step_state()
         num_tokens = int(total_num_scheduled_tokens)
         q_lens = [int(n) for n in num_scheduled_tokens_per_req[:num_reqs]]
