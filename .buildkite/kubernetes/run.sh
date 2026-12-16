@@ -63,6 +63,12 @@ IN_POD='
   [ -n "${ARTIFACTS_DIR:-}" ] && mkdir -p "$ARTIFACTS_DIR"
   "$@"
   rc=$?
+  # Set by record_env.sh once the recorder is armed. Unlike the artifacts
+  # below, a lost recording only warns: recording must never fail a step.
+  if [ -n "${diff_aware_upload:-}" ]; then
+    buildkite-agent artifact upload "$diff_aware_upload/**/*" \
+      || echo "WARNING: could not upload the diff-aware recordings" >&2
+  fi
   if [ -n "${ARTIFACTS_DIR:-}" ] && [ -n "$(ls -A "$ARTIFACTS_DIR" 2>/dev/null)" ]; then
     # A rig that points a `latest_*` symlink at a run directory leaves it
     # dangling once that directory is gone, and the upload globs it, opens it

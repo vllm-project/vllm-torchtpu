@@ -32,18 +32,23 @@ import unittest
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _RECORDER_DIR = _REPO_ROOT / ".buildkite/scripts/diff_aware"
 _RECORD_ENV = ".buildkite/scripts/diff_aware/record_env.sh"
+_UNSET = "<unset>"
 
 
 def _source_record_env(
     env: dict[str, str], cwd: pathlib.Path
-) -> subprocess.CompletedProcess:
-    """Source record_env.sh in a fresh bash and print what it exported."""
-    script = (
-        f". {_REPO_ROOT / _RECORD_ENV}\n"
-        'echo "OUT=${FNREC_OUT:-}"\n'
-        'echo "ROOT=${FNREC_ROOT:-}"\n'
-        'echo "PKG=${FNREC_PACKAGE:-}"\n'
-        'echo "ARTIFACTS=${ARTIFACTS_DIR:-}"\n'
+) -> subprocess.CompletedProcess[str]:
+    """Source record_env.sh in a fresh bash and print what it left set."""
+    names = (
+        "FNREC_OUT",
+        "FNREC_ROOT",
+        "FNREC_PACKAGE",
+        "FNREC_TESTS_ROOT",
+        "ARTIFACTS_DIR",
+        "diff_aware_upload",
+    )
+    script = f". {_REPO_ROOT / _RECORD_ENV}\n" + "".join(
+        f'echo "{name}=${{{name}-{_UNSET}}}"\n' for name in names
     )
     return subprocess.run(
         ["bash", "-c", script],
@@ -55,7 +60,7 @@ def _source_record_env(
     )
 
 
-def _exports(proc: subprocess.CompletedProcess) -> dict[str, str]:
+def _left_set(proc: subprocess.CompletedProcess[str]) -> dict[str, str]:
     return dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
 
 
@@ -64,72 +69,106 @@ class RecordEnvTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = pathlib.Path(tmp.name)
-        # A stub python3 stands in for install.py, so the test never writes
-        # into this interpreter's site-packages.
+        # Stubs stand in for python3 (install.py) and buildkite-agent, so the
+        # test never writes into this interpreter's site-packages. PATH holds
+        # only the stubs and the system tools, so a real buildkite-agent on
+        # the machine cannot leak in.
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        self.base_env = {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}
+        self.base_env = {"PATH": os.pathsep.join([str(self.bin), "/usr/bin", "/bin"])}
 
-    def _stub_python(self, body: str) -> None:
-        stub = self.bin / "python3"
+    def _stub(self, name: str, body: str) -> None:
+        stub = self.bin / name
         stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
         stub.chmod(0o755)
 
     def test_off_unless_switch_is_1(self) -> None:
-        self._stub_python("echo should-not-run; exit 1")
+        self._stub("python3", "echo should-not-run; exit 1")
+        self._stub("buildkite-agent", "exit 0")
         for value in (None, "", "0", "true"):
             env = dict(self.base_env)
             if value is not None:
                 env["CI_DIFF_AWARE_RECORD"] = value
-            got = _exports(_source_record_env(env, self.tmp))
-            self.assertEqual(got["OUT"], "", value)
-            self.assertEqual(got["ROOT"], "", value)
-            self.assertEqual(got["ARTIFACTS"], "", value)
+            got = _left_set(_source_record_env(env, self.tmp))
+            for name in ("FNREC_OUT", "FNREC_ROOT", "diff_aware_upload"):
+                self.assertEqual(got[name], _UNSET, (value, name))
+        self.assertFalse((self.tmp / "diff_aware_recordings").exists())
 
-    def test_on_arms_the_recorder_under_artifacts_dir(self) -> None:
-        self._stub_python("echo /fake/vllm_torchtpu")
-        env = {
-            **self.base_env,
-            "CI_DIFF_AWARE_RECORD": "1",
-            "ARTIFACTS_DIR": "artifacts",
-            "BUILDKITE_STEP_KEY": "unit_tests_general_pr",
-            "BUILDKITE_PARALLEL_JOB": "2",
-        }
-        got = _exports(_source_record_env(env, self.tmp))
-        expected = self.tmp.resolve() / "artifacts/fnrec/unit_tests_general_pr/2"
-        self.assertEqual(pathlib.Path(got["OUT"]).resolve(), expected)
-        self.assertTrue(expected.is_dir())
-        self.assertEqual(got["ROOT"], "/fake/vllm_torchtpu")
-        self.assertEqual(got["PKG"], "vllm_torchtpu")
+    def test_on_arms_the_recorder_and_leaves_artifacts_dir_alone(self) -> None:
+        self._stub("python3", "echo /fake/vllm_torchtpu")
+        self._stub("buildkite-agent", "exit 0")
+        for artifacts in (None, "", "results"):
+            with self.subTest(artifacts=artifacts):
+                env = {
+                    **self.base_env,
+                    "CI_DIFF_AWARE_RECORD": "1",
+                    "BUILDKITE_STEP_KEY": "unit_tests_general_pr",
+                    "BUILDKITE_PARALLEL_JOB": "2",
+                }
+                if artifacts is not None:
+                    env["ARTIFACTS_DIR"] = artifacts
+                got = _left_set(_source_record_env(env, self.tmp))
+                expected = (
+                    self.tmp.resolve()
+                    / "diff_aware_recordings/fnrec/unit_tests_general_pr/2"
+                )
+                self.assertEqual(pathlib.Path(got["FNREC_OUT"]).resolve(), expected)
+                self.assertTrue(expected.is_dir())
+                self.assertEqual(got["FNREC_ROOT"], "/fake/vllm_torchtpu")
+                self.assertEqual(got["FNREC_PACKAGE"], "vllm_torchtpu")
+                self.assertEqual(
+                    pathlib.Path(got["FNREC_TESTS_ROOT"]).resolve(),
+                    (self.tmp / "tests").resolve(),
+                )
+                self.assertEqual(got["diff_aware_upload"], "diff_aware_recordings")
+                self.assertEqual(
+                    got["ARTIFACTS_DIR"], _UNSET if artifacts is None else artifacts
+                )
 
-    def test_on_without_artifacts_dir_sets_one_so_it_is_uploaded(self) -> None:
-        self._stub_python("echo /fake/vllm_torchtpu")
-        env = {**self.base_env, "CI_DIFF_AWARE_RECORD": "1"}
-        got = _exports(_source_record_env(env, self.tmp))
-        self.assertEqual(got["ARTIFACTS"], "diff_aware_artifacts")
-        self.assertTrue((self.tmp / "diff_aware_artifacts/fnrec/step/0").is_dir())
+    def test_no_buildkite_agent_runs_unrecorded(self) -> None:
+        # The prod image has no buildkite-agent, so nothing could upload.
+        self._stub("python3", "echo /fake/vllm_torchtpu")
+        env = {**self.base_env, "CI_DIFF_AWARE_RECORD": "1", "ARTIFACTS_DIR": ""}
+        proc = _source_record_env(env, self.tmp)
+        got = _left_set(proc)
+        for name in ("FNREC_OUT", "FNREC_ROOT", "diff_aware_upload"):
+            self.assertEqual(got[name], _UNSET, name)
+        self.assertEqual(got["ARTIFACTS_DIR"], "")
+        self.assertIn("no buildkite-agent", proc.stderr)
 
     def test_failed_install_warns_and_leaves_the_recorder_off(self) -> None:
-        self._stub_python("exit 1")
+        self._stub("python3", "exit 1")
+        self._stub("buildkite-agent", "exit 0")
         env = {**self.base_env, "CI_DIFF_AWARE_RECORD": "1"}
         proc = _source_record_env(env, self.tmp)
-        got = _exports(proc)
-        self.assertEqual(got["OUT"], "")
-        self.assertEqual(got["ROOT"], "")
+        got = _left_set(proc)
+        for name in ("FNREC_OUT", "FNREC_ROOT", "diff_aware_upload", "ARTIFACTS_DIR"):
+            self.assertEqual(got[name], _UNSET, name)
         self.assertIn("could not arm the diff-aware recorder", proc.stderr)
 
 
 class WiringTest(unittest.TestCase):
-    def test_pod_program_sources_record_env_and_names_no_process_to_kill(self) -> None:
+    def _pod_program(self) -> str:
         text = (_REPO_ROOT / ".buildkite/kubernetes/run.sh").read_text(encoding="utf-8")
         match = re.search(r"^IN_POD='(.*?)^'", text, flags=re.M | re.S)
         self.assertIsNotNone(match)
-        program = match.group(1)
+        assert match is not None
+        return match.group(1)
+
+    def test_pod_program_sources_record_env_and_names_no_process_to_kill(self) -> None:
+        program = self._pod_program()
         self.assertIn(f". {_RECORD_ENV}", program)
         # The integration scripts kill -9 every process whose command line
         # names python or vllm; the pod program's own command line is this.
         self.assertNotIn("python", program.lower())
         self.assertNotIn("vllm", program.lower())
+
+    def test_lost_recordings_never_fail_the_step(self) -> None:
+        program = self._pod_program()
+        upload = re.search(
+            r'artifact upload "\$diff_aware_upload/\*\*/\*" \\\n\s*\|\| echo', program
+        )
+        self.assertIsNotNone(upload, "the recordings upload must only warn")
 
     def test_switch_is_forwarded_into_the_pod(self) -> None:
         text = (_REPO_ROOT / ".buildkite/kubernetes/common.sh").read_text(
@@ -137,68 +176,95 @@ class WiringTest(unittest.TestCase):
         )
         match = re.search(r"^FORWARD=\((.*?)^\)", text, flags=re.M | re.S)
         self.assertIsNotNone(match)
+        assert match is not None
         names = re.sub(r"#.*", "", match.group(1)).split()
         self.assertIn("CI_DIFF_AWARE_RECORD", names)
 
 
 @unittest.skipIf(sys.version_info < (3, 12), "fnrec needs sys.monitoring")
 class RecorderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.pkg = self.root / "fakepkg"
+        self.pkg.mkdir()
+        (self.pkg / "__init__.py").write_text(
+            textwrap.dedent(
+                """\
+                def entered():
+                    return 1
+
+
+                def never_called():
+                    return 2
+                """
+            ),
+            encoding="utf-8",
+        )
+        self.tests_dir = self.root / "mytests"
+        self.tests_dir.mkdir()
+        (self.tests_dir / "helper_mod.py").write_text(
+            "def helper_fn():\n    return 3\n", encoding="utf-8"
+        )
+        self.out = self.root / "out"
+        self.env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("FNREC_")
+        }
+        self.env["PYTHONPATH"] = os.pathsep.join(
+            [str(_RECORDER_DIR), str(self.root), str(self.tests_dir)]
+        )
+
+    def _run(self, code: str, **fnrec: str) -> None:
+        subprocess.run(
+            [sys.executable, "-c", f"import fnrec\n{code}"],
+            env={**self.env, **fnrec},
+            check=True,
+        )
+
+    def _record_body(self) -> str:
+        records = list(self.out.glob("fn.*.txt"))
+        self.assertEqual(len(records), 1, sorted(p.name for p in self.out.iterdir()))
+        text = records[0].read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("#start"))
+        # The header line carries argv, which names the functions called;
+        # check the records after it.
+        return text.split("\n", 1)[1]
+
     def test_records_the_functions_a_process_enters(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            pkg = root / "fakepkg"
-            pkg.mkdir()
-            (pkg / "__init__.py").write_text(
-                textwrap.dedent(
-                    """\
-                    def entered():
-                        return 1
+        self._run(
+            "import fakepkg\nfakepkg.entered()",
+            FNREC_PACKAGE="fakepkg",
+            FNREC_OUT=str(self.out),
+            FNREC_ROOT=str(self.pkg),
+        )
+        body = self._record_body()
+        self.assertIn(f"{self.pkg / '__init__.py'}\tentered\t1", body)
+        self.assertNotIn("never_called", body)
 
+    def test_records_functions_under_the_tests_root(self) -> None:
+        self._run(
+            "import fakepkg, helper_mod\nfakepkg.entered()\nhelper_mod.helper_fn()",
+            FNREC_PACKAGE="fakepkg",
+            FNREC_OUT=str(self.out),
+            FNREC_ROOT=str(self.pkg),
+            FNREC_TESTS_ROOT=str(self.tests_dir),
+        )
+        body = self._record_body()
+        self.assertIn(f"#tests\t{self.tests_dir}{os.sep}", body)
+        self.assertIn(f"{self.tests_dir / 'helper_mod.py'}\thelper_fn\t1", body)
 
-                    def never_called():
-                        return 2
-                    """
-                ),
-                encoding="utf-8",
-            )
-            out = root / "out"
-            env = {
-                **os.environ,
-                "PYTHONPATH": os.pathsep.join([str(_RECORDER_DIR), str(root)]),
-                "FNREC_PACKAGE": "fakepkg",
-                "FNREC_OUT": str(out),
-                "FNREC_ROOT": str(pkg),
-            }
-            subprocess.run(
-                [sys.executable, "-c", "import fnrec, fakepkg; fakepkg.entered()"],
-                env=env,
-                check=True,
-            )
-            records = list(out.glob("fn.*.txt"))
-            self.assertEqual(len(records), 1, sorted(p.name for p in out.iterdir()))
-            text = records[0].read_text(encoding="utf-8")
-            self.assertTrue(text.startswith("#start"))
-            # The header line carries argv, which names `entered`; check the
-            # records after it.
-            body = text.split("\n", 1)[1]
-            self.assertIn("entered", body)
-            self.assertNotIn("never_called", body)
-
-    def test_does_nothing_without_its_settings(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            out = pathlib.Path(tmp) / "out"
-            env = {
-                key: value
-                for key, value in os.environ.items()
-                if not key.startswith("FNREC_")
-            }
-            env["PYTHONPATH"] = str(_RECORDER_DIR)
-            subprocess.run(
-                [sys.executable, "-c", "import fnrec, json; json.dumps(1)"],
-                env=env,
-                check=True,
-            )
-            self.assertFalse(out.exists())
+    def test_stays_off_without_fnrec_root(self) -> None:
+        # Every Python process of a recorded pod loads fnrec; with only
+        # FNREC_OUT set it must not arm, nor create the directory.
+        self._run(
+            "import fakepkg\nfakepkg.entered()",
+            FNREC_PACKAGE="fakepkg",
+            FNREC_OUT=str(self.out),
+        )
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

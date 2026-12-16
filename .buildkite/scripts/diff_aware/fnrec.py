@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -19,6 +19,9 @@ buildkite/ci_selector/recorders/fnrec/fnrec.py at ec20a876f0b9. Changes:
     vllm-torchtpu sets it to `vllm_torchtpu`.
   * FNREC_TESTS_ROOT: the tests directory, for repos whose tests/ is not an
     importable package (upstream reads it off the `tests` module only).
+Otherwise kept as upstream, so a few comments describe upstream's setup:
+here recording starts on the first FNREC_PACKAGE (vllm_torchtpu) import, and
+no test pins _LIBS to a handwritten list.
 
 The selector only asks one bit per function: did this job enter it? Line
 coverage answers that but records every line to do so, which is where its
