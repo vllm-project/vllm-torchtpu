@@ -21,7 +21,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, create_autospec, patch
+from unittest.mock import MagicMock, call, create_autospec, patch
 
 import pytest
 import torch
@@ -804,7 +804,10 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     worker.model_runner = MagicMock(is_pooling_model=False, model_adapter=None)
     # No KV connector, no LoRA and no buffered hand-off, so nothing is reserved.
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=0, pp_handoff=0, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
     )
     return worker
 
@@ -845,7 +848,10 @@ def test_determine_available_memory_leaves_room_for_lora_slot_write(monkeypatch)
         peer=7 * utils.GBYTES,
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=utils.GBYTES, pp_handoff=0, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=utils.GBYTES,
+        pp_handoff=0,
+        routed_experts=0,
     )
 
     assert worker.determine_available_memory() == 6 * utils.GBYTES
@@ -858,7 +864,10 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
         monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=0, pp_handoff=utils.GBYTES, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=utils.GBYTES,
+        routed_experts=0,
     )
 
     assert worker.determine_available_memory() == 6 * utils.GBYTES
@@ -900,7 +909,10 @@ def test_determine_available_memory_takes_the_model_adapter_budget(
         monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=utils.GBYTES, lora_slot_write=0, pp_handoff=0, routed_experts=0
+        kv_connector=utils.GBYTES,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
     )
 
     class Adapter(ModelAdapter):
@@ -943,6 +955,7 @@ def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
     assert "total_hbm_used_gb=18.0GiB" in message
     assert "lora_slot_write_hbm_gb=2.0GiB" in message
     assert "pp_handoff_hbm_reserve_gb=0.0GiB" in message
+    assert "draft_step_hbm_reserve_gb=0.0GiB" in message
     assert "by 1.0GiB" in message
     assert "--max-loras" in message
     assert "--max-num-seqs" not in message
@@ -1006,6 +1019,55 @@ def test_out_of_memory_error_shows_the_megakernel_reserve(monkeypatch):
     assert "by 1.0GiB" in message
     assert "turning the megakernel off" in message
     assert "--max-loras" not in message
+
+
+def test_determine_available_memory_logs_and_reserves_draft_step(monkeypatch):
+    """The draft-step reserve is subtracted from available HBM and logged."""
+    from tests.utils.logging import captured_report
+
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_step=utils.GBYTES,
+    )
+
+    with captured_report() as logs:
+        assert worker.determine_available_memory() == 6 * utils.GBYTES
+    assert any("draft_step_hbm_reserve_gb=1.0GiB" in msg for msg in logs)
+
+
+def test_out_of_memory_error_shows_the_draft_step_reserve(monkeypatch):
+    """Only the draft-step reserve pushes the budget below zero."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_step=2 * utils.GBYTES,
+    )
+
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    message = str(error.value)
+    assert "draft_step_hbm_reserve_gb=2.0GiB" in message
+    assert "by 1.0GiB" in message
+    assert "num_speculative_tokens" in message
 
 
 def test_shutdown_stops_the_routed_experts_connector():
@@ -1169,7 +1231,29 @@ def test_kv_connector_handshake_metadata_uses_pp_tp_rank_key(
     get_group.return_value.get_handshake_metadata.return_value = metadata
     get_pp_group.return_value.rank_in_group = 2
     worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = SimpleNamespace(has_pending_kv_connector_caches=False)
 
+    assert worker.get_kv_connector_handshake_metadata() == {(2, 3): metadata}
+
+
+@patch("vllm_torchtpu.worker.tpu_worker.get_pp_group")
+@patch("vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank", return_value=3)
+@patch("vllm_torchtpu.worker.tpu_worker.get_kv_transfer_group")
+@patch("vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group", return_value=True)
+def test_kv_connector_handshake_metadata_raises_while_registration_pending(
+    _has_group, get_group, _get_tp_rank, get_pp_group
+):
+    """Fail fast at handshake time if deferred registration never ran."""
+    metadata = object()
+    get_group.return_value.get_handshake_metadata.return_value = metadata
+    get_pp_group.return_value.rank_in_group = 2
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = SimpleNamespace(has_pending_kv_connector_caches=True)
+
+    with pytest.raises(RuntimeError, match="register_kv_connector_caches"):
+        worker.get_kv_connector_handshake_metadata()
+
+    worker.model_runner.has_pending_kv_connector_caches = False
     assert worker.get_kv_connector_handshake_metadata() == {(2, 3): metadata}
 
 
@@ -1445,6 +1529,225 @@ def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
     monkeypatch.setattr(tpu_worker.ctypes, "CDLL", lambda name: FakeProcess())
     tpu_worker._release_free_host_heap()
     assert calls == [0]
+
+
+def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registration(
+    monkeypatch,
+):
+    """Deferred KV connector registration runs after capture_model(),
+    post-compile heap release, and a world CPU barrier, and before
+    freeze_gc_heap()."""
+    from vllm_torchtpu.worker import tpu_worker
+
+    monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
+    events: list[str] = []
+    cpu_group = object()
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            capture_model=lambda: events.append("capture_model"),
+            register_kv_connector_caches=lambda: events.append(
+                "register_kv_connector_caches"
+            ),
+        ),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config={}),
+    )
+
+    with (
+        patch.object(
+            tpu_worker.CacheArtifactManager,
+            "clear",
+            side_effect=lambda: events.append("cache_clear"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs",
+            side_effect=lambda: events.append("drop_traced_refs"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.gc.collect",
+            side_effect=lambda: events.append("gc_collect"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._release_free_host_heap",
+            side_effect=lambda: events.append("release_free_host_heap"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch("torch.distributed.is_available", return_value=True),
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.get_world_group",
+            return_value=SimpleNamespace(world_size=8, cpu_group=cpu_group),
+        ),
+        patch(
+            "torch.distributed.barrier",
+            side_effect=lambda group=None: events.append(
+                f"cpu_barrier:{group is cpu_group}"
+            ),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.freeze_gc_heap",
+            side_effect=lambda: events.append("freeze_gc_heap"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback",
+            side_effect=lambda: events.append("gc_debug_callback"),
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+
+    assert events == [
+        "capture_model",
+        "cache_clear",
+        "drop_traced_refs",
+        "gc_collect",
+        "release_free_host_heap",
+        "cpu_barrier:True",
+        "register_kv_connector_caches",
+        "freeze_gc_heap",
+        "gc_debug_callback",
+        "release_free_host_heap",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("additional_config", "elastic_ep", "expect_eager"),
+    [
+        pytest.param({}, "0", False, id="default-deferred"),
+        pytest.param(
+            {"tpu_defer_kv_connector_init": True},
+            "0",
+            False,
+            id="explicit-deferred",
+        ),
+        pytest.param(
+            {"tpu_defer_kv_connector_init": False},
+            "0",
+            True,
+            id="opt-out-eager",
+        ),
+        pytest.param(
+            {"tpu_defer_kv_connector_init": True},
+            "1",
+            True,
+            id="elastic-ep-scale-up-eager",
+        ),
+    ],
+)
+def test_initialize_from_config_defers_or_eagerly_registers_kv_connector(
+    monkeypatch, additional_config, elastic_ep, expect_eager
+):
+    """initialize_from_config defers connector registration by default, but
+    registers eagerly when opted out via additional_config or under
+    VLLM_ELASTIC_EP_SCALE_UP_LAUNCH."""
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", elastic_ep)
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.cache_config = MagicMock(num_gpu_blocks=None)
+    worker.vllm_config = MagicMock(additional_config=additional_config)
+    worker.model_runner = MagicMock()
+    kv_cache_config = MagicMock(num_blocks=2048)
+
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.helper_cache.configure_if_enabled"),
+        patch("vllm_torchtpu.worker.tpu_worker.ensure_kv_transfer_initialized"),
+    ):
+        worker.initialize_from_config(kv_cache_config)
+
+    if expect_eager:
+        assert worker.model_runner.mock_calls == [
+            call.initialize_kv_cache(kv_cache_config),
+            call.register_kv_connector_caches(),
+        ]
+    else:
+        assert worker.model_runner.mock_calls == [
+            call.initialize_kv_cache(kv_cache_config),
+        ]
+
+
+def test_defer_kv_connector_init_flag_defaults_and_rejects_non_bool():
+    """tpu_defer_kv_connector_init defaults to True and rejects non-bool values."""
+    from vllm_torchtpu.additional_config_flags import (
+        DEFER_KV_CONNECTOR_INIT_KEY,
+        defer_kv_connector_init_enabled,
+    )
+
+    assert defer_kv_connector_init_enabled(None) is True
+    assert (
+        defer_kv_connector_init_enabled(SimpleNamespace(additional_config={})) is True
+    )
+    assert (
+        defer_kv_connector_init_enabled(
+            SimpleNamespace(additional_config={DEFER_KV_CONNECTOR_INIT_KEY: False})
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match=DEFER_KV_CONNECTOR_INIT_KEY):
+        defer_kv_connector_init_enabled(
+            SimpleNamespace(additional_config={DEFER_KV_CONNECTOR_INIT_KEY: "0"})
+        )
+
+
+@pytest.mark.parametrize(
+    ("has_kv", "additional_config", "elastic_ep"),
+    [
+        pytest.param(False, {}, "0", id="no-kv-connector"),
+        pytest.param(
+            True,
+            {"tpu_defer_kv_connector_init": False},
+            "0",
+            id="defer-disabled",
+        ),
+        pytest.param(
+            True,
+            {"tpu_defer_kv_connector_init": True},
+            "1",
+            id="elastic-ep-scale-up",
+        ),
+    ],
+)
+def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
+    monkeypatch, has_kv, additional_config, elastic_ep
+):
+    """Skip pre-registration GC, heap release, barrier, and registration when
+    deferred KV connector initialization does not apply."""
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", elastic_ep)
+    register_kv_connector_caches = MagicMock()
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            capture_model=MagicMock(),
+            register_kv_connector_caches=register_kv_connector_caches,
+        ),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config=additional_config),
+    )
+
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.gc.collect") as gc_collect,
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch("vllm_torchtpu.worker.tpu_worker._release_free_host_heap") as release,
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._barrier_before_kv_connector_registration"
+        ) as barrier,
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group",
+            return_value=has_kv,
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+
+    gc_collect.assert_not_called()
+    barrier.assert_not_called()
+    register_kv_connector_caches.assert_not_called()
+    release.assert_called_once_with()
 
 
 if __name__ == "__mp_main__":

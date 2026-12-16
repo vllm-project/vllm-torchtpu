@@ -305,6 +305,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # export is chosen from their source, so an edit here has to invalidate
     # the compiled executables like any other kernel change.
     "vllm_torchtpu/layers/adapter/fused_moe_ep.py",
+    "vllm_torchtpu/layers/adapter/fused_moe_ep_v3.py",
     # Same for the TP decode MoE op, whose body this module builds.
     "vllm_torchtpu/layers/adapter/moe_tp_decode.py",
     # And the fused MoE decode op (`pallas::fused_moe_decode`), whose kernel
@@ -587,9 +588,6 @@ def compute_tpu_compilation_hash(
         # are hashed only through the outcome, so changing one of them without
         # flipping the gate keeps the cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),
-        # Read when the quantize kernels are traced, and set by a model's
-        # numerics rule rather than by the config, so hash its value.
-        "quantize_reciprocal_scale": quantized_matmul_util.RECIPROCAL_SCALE,
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,
             "max_num_batched_tokens": scheduler_config.max_num_batched_tokens,
@@ -610,6 +608,12 @@ def compute_tpu_compilation_hash(
     features = model_features.non_default()
     if features:
         factors["model_features"] = features
+    # The reciprocal-scale quantize is read when the quantize kernels are
+    # traced and set by a model's numerics rule, not by the config. Like the
+    # shared features above it enters the key only when on, so every model
+    # that leaves it off keeps the key it has without the flag.
+    if quantized_matmul_util.RECIPROCAL_SCALE:
+        factors["quantize_reciprocal_scale"] = True
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
