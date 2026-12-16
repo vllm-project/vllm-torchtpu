@@ -204,6 +204,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_WORKER_HOSTNAMES",
     # Host VFIO device node selection; does not change the compiled XLA program.
     "TPU_VISIBLE_DEVICE_PATHS",
+    # Explicit local chip-count override; does not change the compiled XLA program.
+    "VLLM_TPU_NUM_CHIPS",
     # Pod/host orchestration identity under Kubernetes LeaderWorkerSet; varies
     # across hosts and deployments without changing the compiled XLA program.
     "LWS_WORKER_INDEX",

@@ -528,6 +528,22 @@ def test_get_num_chips_unknown_google_pci_id_warns_and_falls_back(monkeypatch):
     assert tpu_info.get_num_chips() == 0
 
 
+def test_get_num_chips_honors_vllm_tpu_num_chips_override(monkeypatch):
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 0)
+    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "4")
+    assert tpu_info.get_num_chips() == 4
+
+    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "")
+    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: ["/dev/accel0"])
+    monkeypatch.setattr(tpu_info.os.path, "isdir", lambda path: False)
+    assert tpu_info.get_num_chips() == 1
+
+    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "0")
+    with pytest.raises(ValueError, match="VLLM_TPU_NUM_CHIPS"):
+        _ = tpu_info.get_num_chips()
+
+
 def test_env_override_sc_offload_resolves_vfio_tpu_type(monkeypatch):
     monkeypatch.delenv("SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES", raising=False)
     monkeypatch.delenv("TPU_ACCELERATOR_TYPE", raising=False)

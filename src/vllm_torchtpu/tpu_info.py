@@ -253,6 +253,8 @@ def _accel_device_files() -> list[str]:
 
 
 def get_num_chips() -> int:
+    if envs.VLLM_TPU_NUM_CHIPS is not None:
+        return envs.VLLM_TPU_NUM_CHIPS
     accel_files = _accel_device_files()
     if accel_files:
         return len(accel_files)

@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     TPU_WORKER_ID: str | None = None
     TPU_WORKER_HOSTNAMES: str = ""
     TPU_VISIBLE_DEVICE_PATHS: str = ""
+    VLLM_TPU_NUM_CHIPS: int | None = None
     LWS_WORKER_INDEX: int | None = None
     LWS_LEADER_ADDRESS: str = ""
     TPU_MULTIHOST_BACKEND: str = ""
@@ -574,6 +575,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_WORKER_HOSTNAMES": env_str("TPU_WORKER_HOSTNAMES", ""),
     # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
     "TPU_VISIBLE_DEVICE_PATHS": env_str("TPU_VISIBLE_DEVICE_PATHS", ""),
+    # Unset (None) by default so /dev/accel* and /dev/vfio* auto-detection is
+    # normally used. Operational/debug escape hatch overriding the local TPU
+    # chip count returned by tpu_info.get_num_chips() when host device node
+    # visibility does not match the slice allocated to this process.
+    "VLLM_TPU_NUM_CHIPS": env_positive_int_or_none("VLLM_TPU_NUM_CHIPS"),
     # 0-indexed pod ordinal injected by Kubernetes LeaderWorkerSet (LWS)
     "LWS_WORKER_INDEX": env_optional_nonnegative_int("LWS_WORKER_INDEX"),
     # Leader pod DNS address injected by Kubernetes LeaderWorkerSet (LWS)
