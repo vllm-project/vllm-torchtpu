@@ -84,6 +84,7 @@ def main(argv=None):
                     os.environ["TPU_MKB_WS_ATT_JITTER"] = f"{a.jitter}:{js}" if st["jit"] else ""
                     case = cases.resolve(a.arm)(t, cfg)
                     args = pool.args(case)
+                    in_dig = _digest([np.asarray(x) for x in args])  # the chain must start from the same operands
                     _, chain, outs, _ = harness.programs(case, mesh)
                     out_pos = {k: i for i, k in enumerate(outs)}
                     t0 = time.perf_counter()
@@ -99,7 +100,7 @@ def main(argv=None):
                     fails += 0 if ok or name == "neg" else 1
                     periods = a.reps * case.meta["layers"] // 4
                     print(f"STRESS t={t} seed={seed} setting={name} jseed={js} reps={a.reps} periods={periods} "
-                          f"digest={dig} match_ref={match} expect_match={want} {'OK' if ok else 'UNEXPECTED'} "
+                          f"in={in_dig} digest={dig} match_ref={match} expect_match={want} {'OK' if ok else 'UNEXPECTED'} "
                           f"secs={secs:.1f}", flush=True)
     print(f"STRESS_DONE fails={fails}", flush=True)
 
