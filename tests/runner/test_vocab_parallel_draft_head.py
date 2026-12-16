@@ -323,7 +323,28 @@ def test_owner_gating(monkeypatch):
 
     vp = gtt.vocab_parallel_draft_owner(owner)
     assert isinstance(vp.lm_head, gtt._VocabParallelDraftHead)
-    assert vp.logits_processor is owner.logits_processor
+    assert vp.logits_processor.processor is owner.logits_processor
+
+
+def test_the_proxy_processor_owns_the_vocab_parallel_argmax(monkeypatch):
+    """The draft reaches the vocab-parallel argmax through its owner proxy's
+    processor; the patched LogitsProcessor.get_top_tokens, which every model
+    uses, does not know the draft head type."""
+    import inspect
+
+    assert "_VocabParallelDraftHead" not in inspect.getsource(gtt.tpu_get_top_tokens)
+    shards = _tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)
+    _patch_groups(monkeypatch, 4, 2, 0, 0, None, None)
+    vp = gtt.vocab_parallel_draft_owner(_Owner(shards[0]))
+    routed = []
+    monkeypatch.setattr(
+        gtt,
+        "_vocab_parallel_draft_top_tokens",
+        lambda processor, head, hidden, bias: routed.append((processor, head)) or 7,
+    )
+    hidden = torch.randn(3, 8).to(torch.bfloat16)
+    assert vp.logits_processor.get_top_tokens(vp.lm_head, hidden) == 7
+    assert routed == [(vp.logits_processor.processor, vp.lm_head)]
 
 
 def test_vocab_parallel_head_materializes_its_slice(monkeypatch):
