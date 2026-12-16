@@ -1375,26 +1375,10 @@ class TpuPlatform(Platform):
         # TPUModelRunner. These are the exact shapes PiecewiseBackend
         # will compile for.
         if compilation_config.compile_sizes is None:
-            scheduler_config = vllm_config.scheduler_config
-            budget = scheduler_config.max_num_batched_tokens
-            extra_bucket_sizes = list(envs.TPU_TOKEN_BUCKET_EXTRA)
-            if envs.TPU_TOKEN_BUCKET_LINEAR:
-                extra_bucket_sizes += _get_linear_token_paddings(
-                    budget,
-                    vllm_config.model_config.max_model_len
-                    + scheduler_config.max_num_seqs,
-                )
-            max_token_size = budget
-            if is_interleaved_pcp_manager_enabled(vllm_config):
-                max_token_size = max(
-                    max_token_size, pcp_streaming_local_token_multiple()
-                )
             compilation_config.compile_sizes = cast(
                 list[int | str],
-                _get_token_paddings(
-                    min_token_size=16,
-                    max_token_size=max_token_size,
-                    extra_bucket_sizes=extra_bucket_sizes,
+                default_token_paddings(
+                    vllm_config, linear=envs.TPU_TOKEN_BUCKET_LINEAR
                 ),
             )
         else:
@@ -1980,6 +1964,28 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
         )
     scheduler_config.scheduler_cls = SCHEDULER_CLS
     patch_engine_core_for_pp_chunks(vllm_config)
+
+
+def default_token_paddings(vllm_config: VllmConfig, linear: bool) -> list[int]:
+    """The token buckets compiled when no compile_sizes are given: the
+    power-of-two ladder up to the token budget, TPU_TOKEN_BUCKET_EXTRA and,
+    with ``linear``, _get_linear_token_paddings."""
+    scheduler_config = vllm_config.scheduler_config
+    budget = scheduler_config.max_num_batched_tokens
+    extra_bucket_sizes = list(envs.TPU_TOKEN_BUCKET_EXTRA)
+    if linear:
+        extra_bucket_sizes += _get_linear_token_paddings(
+            budget,
+            vllm_config.model_config.max_model_len + scheduler_config.max_num_seqs,
+        )
+    max_token_size = budget
+    if is_interleaved_pcp_manager_enabled(vllm_config):
+        max_token_size = max(max_token_size, pcp_streaming_local_token_multiple())
+    return _get_token_paddings(
+        min_token_size=16,
+        max_token_size=max_token_size,
+        extra_bucket_sizes=extra_bucket_sizes,
+    )
 
 
 def _get_token_paddings(
