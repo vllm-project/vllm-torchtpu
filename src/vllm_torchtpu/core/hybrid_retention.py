@@ -925,11 +925,7 @@ class HybridStateRetention:
         if (
             prompt // bs * bs > full_boundary >= bs
             and start < full_boundary
-            and (
-                cur_spb == 0
-                or cur_spb <= start
-                or (cur_spb == full_boundary - bs and start >= full_boundary - bs)
-            )
+            and (cur_spb == 0 or cur_spb <= start)
         ):
             request.shared_prefix_boundary = full_boundary
 
@@ -1596,6 +1592,9 @@ class HybridStateRetention:
             rid = request.request_id
             if rid in self._gave_up:
                 continue
+            # A pinned request is probed again only while it waits for its
+            # partial tail, so a fork or junction pin that found no room
+            # under the cap is not tried again.
             if rid in self._pinned and rid not in self._pending_partial:
                 continue
             prompt = request.num_prompt_tokens
