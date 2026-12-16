@@ -11,6 +11,9 @@ Operand / output entries: a ref the body can use as is (already in the memory sp
 = the body expects VMEM, the parent holds it elsewhere (HBM, a stacked-weight slice ref.at[l], ...)."""
 
 import dataclasses
+import os
+
+import jax
 
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -40,7 +43,7 @@ def shapes(operands, outputs, scratch):
             + [pltpu.SemaphoreType.DMA((max(len(ins) + len(outs), 1),))] + [x for x in scratch if not isinstance(x, Given)])
 
 
-def run(kern, operands, outputs, scratch, *, lead=(), bufs=None):
+def run(kern, operands, outputs, scratch, *, lead=(), bufs=None, scope=None):
     """kern(*lead, *operands, *outputs, *scratch). lead: leading refs passed as is (scalar refs, rank, ...).
     bufs: the parent's own refs for shapes(...) instead of pl.run_scoped (the CPU interpreter loses the grid
     context inside run_scoped, so a body calling pl.program_id needs parent-level scratch there)."""
@@ -53,11 +56,17 @@ def run(kern, operands, outputs, scratch, *, lead=(), bufs=None):
         if any(isinstance(x, Given) for x in scratch):  # re-interleave the parent's refs in scratch order
             it = iter(scr)
             scr = [x.ref if isinstance(x, Given) else next(it) for x in scratch]
+        sc = None
+        if scope and os.environ.get("MKB_KA_SCOPES", "") == "1":  # profiling only: the operand copy-in
+            sc = jax.named_scope(scope)
+            sc.__enter__()
         cps = [pltpu.make_async_copy(operands[i].ref, v, sem.at[j]) for j, (i, v) in enumerate(zip(ins, in_v))]
         for c in cps:
             c.start()
         for c in cps:
             c.wait()
+        if sc is not None:
+            sc.__exit__(None, None, None)
         ops, dst = list(operands), list(outputs)
         for i, v in zip(ins, in_v):
             ops[i] = v

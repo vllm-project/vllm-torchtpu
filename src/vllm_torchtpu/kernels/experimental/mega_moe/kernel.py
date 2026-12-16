@@ -74,6 +74,26 @@ BARRIER_SKIP = [False]
 PRESTAGE = [None]
 
 
+class KaScopes:
+    """MKB_KA_SCOPES=1 (profiling only): consecutive named scopes over Kernel A's body (mk_s2x_*; Mosaic trace regions
+    under --xla_enable_custom_call_region_trace, read by mkb.tools.mb --prof). Same code otherwise."""
+
+    def __init__(self):
+        import os
+        self.on, self.cur = os.environ.get("MKB_KA_SCOPES", "") == "1", None
+
+    def enter(self, name):
+        self.close()
+        if self.on:
+            self.cur = jax.named_scope(name)
+            self.cur.__enter__()
+
+    def close(self):
+        if self.cur is not None:
+            self.cur.__exit__(None, None, None)
+            self.cur = None
+
+
 def _barrier_semaphore():
     return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
 
@@ -112,7 +132,7 @@ def _ar2l_split(ar2l, cw):
 # ---- rh: kernels/collectives/tp_all_reduce_rh's recursive-halving protocol in-kernel ------------------------------
 # The AR form travels in the `hier` slot of _build as "rh_<mode>[@parts]" (mode bf16 | i8 | i8rs, parts default 2 =
 # TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS); its layout table (tp_all_reduce_rh.layout_table) is the tab_ref lead.
-RH_MODES = ("bf16", "i8", "i8rs")
+RH_MODES = ("bf16", "i8", "i8rs", "i8q1")
 RH_DEFAULT_PARTS = 2
 # The `hier` tuple of mega_moe() (and LayerGeom.moe_hier / ep_stage hier) also takes the bare "rh": the served RH
 # kernel's default form, rh_bf16@RH_DEFAULT_PARTS.
@@ -145,7 +165,7 @@ def rh_normalize(form, mp, h, n):
     mode, parts = rh_form(form)
     if n != rh_ar._N or not rh_ar.supported(mp, h):
         raise ValueError(f"rh all-reduce: unsupported n={n} [{mp}, {h}]")
-    if mode in rh_ar.Q_MODES and not rh_ar.q_supported(mp):
+    if mode in rh_ar.Q_MODES and not rh_ar.q_supported(mp, mode):
         mode = "bf16"
     return f"rh_{mode}@{parts}"
 
@@ -153,6 +173,9 @@ def rh_normalize(form, mp, h, n):
 def _rh_sem_rows(mode):
     """(name, count) per semaphore group of one rh all-reduce, each count x parts DMA semaphores (the served
     kernel's, 1:1)."""
+    if mode == "i8q1":  # _call1_q1's: rs / agq (role, int8 | scales), ag_send (7 x 2) flattened
+        return (("s1_send", 4), ("s1_recv", 4), ("rs_send", 6), ("rs_recv", 6), ("ag_send", 14),
+                ("ag_recv", rh_ar._N), ("agq_recv", 6))
     if mode == "bf16":
         return (("s1_send", 4), ("s1_recv", 4), ("s2_send", 2), ("s2_recv", 2), ("s3_send", 1), ("s3_recv", 1),
                 ("ag_send", 7), ("ag_recv", rh_ar._N))
@@ -166,6 +189,14 @@ def _rh_nsem(mode, parts):
 
 def _rh_scratch(mode, mp, cw):
     """Per rh all-reduce, the buffers beyond the flat protocol's recv [n, mp, cw] / red [mp, cw] (reused)."""
+    if mode == "i8q1":  # _call1_q1's buffers (s1_in = recv[0:4]); scale rows per tp_all_reduce_rh._q1_groups
+        R, I8 = rh_ar._ROLES, jnp.int8
+        _, sp = rh_ar._q1_groups(mp, rh_ar.q1_group_rows())
+        return [pltpu.VMEM((R, mp, cw), I8), pltpu.VMEM((R, sp, cw), F32),  # src
+                pltpu.VMEM((mp, cw), F32),  # keep
+                pltpu.VMEM((R, mp, cw), I8), pltpu.VMEM((R, sp, cw), F32),  # in
+                pltpu.VMEM((mp, cw), I8), pltpu.VMEM((sp, cw), F32),  # red
+                pltpu.VMEM((R, mp, cw), I8), pltpu.VMEM((R, sp, cw), F32)]  # all-gather slots
     if mode == "bf16":
         return [pltpu.VMEM((5, mp, cw), BF16)]  # s2_keep x2, s3_src, s3_keep, s3_in
     S, I8 = rh_ar.QSCALE_ROWS, jnp.int8
@@ -187,6 +218,123 @@ def _rh_bytes(mode, mp, cw):
     return sum(_nbytes(s.shape, s.dtype) for s in _rh_scratch(mode, mp, cw))
 
 
+def _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under=None, on_chunk=None):
+    """tp_all_reduce_rh._call1_q1 (mode i8q1: the 1hop transport, int8 reduce-scatter round + int8 all-gather, scales
+    per TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS rows) on Kernel A's buffers: the same partners (DIAG = P2 of P3,
+    tp_all_reduce_rh.onehop_table's row, read from the layout table here), send order, column parts and arithmetic, so
+    the served kernel's bits. src [mp, h] VMEM summed over the 8 ranks into dst [mp, h]; returns the sends to wait.
+    recv: [8, mp, cw] (s1_in = recv[0:4]); xs: _rh_scratch("i8q1"). No barrier round (the call's entry barrier).
+    under: issued once the stage-1 sends are in flight. on_chunk(k): once per chunk k of dst as its final bf16 values
+    land (own, the 3 role chunks, then the sibling's 4)."""
+    T = rh_ar
+    mp, h = src.shape
+    w = h // T._N
+    parts = T.parts_for(w, parts)
+    wp = w // parts
+    S, _ = T._q1_groups(mp, T.q1_group_rows())
+    base, off = {}, 0
+    for name, cnt in _rh_sem_rows("i8q1"):
+        base[name] = off
+        off += cnt
+
+    def sem(name, i, p):
+        return sems.at[(base[name] + i) * parts + p]
+
+    src_q, src_s, keep, in_q, in_s, red_q, red_s, agq, ags = xs
+    sib = tab_ref[T.SIB, me]
+    p3 = tab_ref[T.P3, me]
+    peers = (tab_ref[T.P2, p3], tab_ref[T.P2, me], p3)  # role order D, P2, P3 (D = P2 of P3: onehop_table)
+    own = tab_ref[T.OWN, me]
+    sends = []
+
+    def col(ref, k, p):
+        return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
+
+    def part(ref, p):
+        return ref.at[:, pl.ds(p * wp, wp)]
+
+    def sc_part(sref, p):  # the S live scale rows of column part p
+        return sref.at[pl.ds(0, S), pl.ds(p * wp, wp)]
+
+    def remote(s_, d_, ssem, rsem, dev):
+        c = pltpu.make_async_remote_copy(s_, d_, ssem, rsem, device_id=(dev,), device_id_type=_MESH)
+        c.start()
+        sends.append(c)
+
+    def wait(ref, s_):
+        pltpu.make_async_copy(ref, ref, s_).wait_recv()
+
+    def put_q(v, qref, sref, p):
+        q, s_ = T.quantize(v, S)
+        part(qref, p)[...] = q
+        sc_part(sref, p)[...] = s_
+
+    def get_q(qref, sref, p):
+        return T.dequantize(part(qref, p)[...], sc_part(sref, p)[...])
+
+    def send_q(qsrc, ssrc, qdst, sdst, sname, rname, a, p, dev):  # int8 part + its (padded) scale tile
+        remote(part(qsrc, p), part(qdst, p), sem(sname, 2 * a, p), sem(rname, 2 * a, p), dev)
+        remote(part(ssrc, p), part(sdst, p), sem(sname, 2 * a + 1, p), sem(rname, 2 * a + 1, p), dev)
+
+    def wait_q(qref, sref, rname, a, p):
+        wait(part(qref, p), sem(rname, 2 * a, p))
+        wait(part(sref, p), sem(rname, 2 * a + 1, p))
+
+    s1_in = lambda j: recv.at[j]  # noqa: E731
+    # 1. d2d stage: the sibling's 4 chunks in its order.
+    for i in range(4):
+        k = tab_ref[T.SIBORDER + i, me]
+        for p in range(parts):
+            remote(col(src, k, p), part(s1_in(lax.rem(k, 4)), p), sem("s1_send", i, p),
+                   sem("s1_recv", lax.rem(k, 4), p), sib)
+    if under is not None:
+        under()
+    # 2. pairs: the 3 role chunks quantized and sent to their owners, the own pair kept in f32.
+    for i in range(4):
+        k = tab_ref[T.ORDER + i, me]
+        j = lax.rem(k, 4)
+        for p in range(parts):
+            wait(part(s1_in(j), p), sem("s1_recv", j, p))
+            v = (src[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)].astype(F32)
+                 + s1_in(j)[:, pl.ds(p * wp, wp)].astype(F32))
+            if i < T._ROLES:
+                put_q(v, src_q.at[i], src_s.at[i], p)
+                send_q(src_q.at[i], src_s.at[i], in_q.at[i], in_s.at[i], "rs_send", "rs_recv", i, p, peers[i])
+            else:
+                part(keep, p)[...] = v
+    # 3. owner reduce (P2, P3, D order), one quantization, int8 all-gather + own bf16 to the sibling.
+    for p in range(parts):
+        v = keep[:, pl.ds(p * wp, wp)]
+        for r in (1, 2, 0):
+            wait_q(in_q.at[r], in_s.at[r], "rs_recv", r, p)
+            v = v + get_q(in_q.at[r], in_s.at[r], p)
+        put_q(v, red_q, red_s, p)
+        col(dst, own, p)[...] = get_q(red_q, red_s, p).astype(BF16)
+        for a, dev in enumerate(peers):
+            send_q(red_q, red_s, agq.at[a], ags.at[a], "ag_send", "agq_recv", a, p, dev)
+        remote(col(dst, own, p), col(dst, own, p), sem("ag_send", 6, p), sem("ag_recv", own, p), sib)
+    if on_chunk is not None:
+        on_chunk(own)
+    # 4. the 3 role chunks (dequantized), forwarded in bf16 to the sibling.
+    for i in range(T._ROLES):
+        k = tab_ref[T.ORDER + i, me]
+        for p in range(parts):
+            got = col(dst, k, p)
+            wait_q(agq.at[i], ags.at[i], "agq_recv", i, p)
+            got[...] = get_q(agq.at[i], ags.at[i], p).astype(BF16)
+            remote(got, got, sem("ag_send", 8 + 2 * i, p), sem("ag_recv", k, p), sib)
+        if on_chunk is not None:
+            on_chunk(k)
+    # 5. the sibling's half (bf16).
+    for i in range(4):
+        k = tab_ref[T.SIBORDER + i, me]
+        for p in range(parts):
+            wait(col(dst, k, p), sem("ag_recv", k, p))
+        if on_chunk is not None:
+            on_chunk(k)
+    return sends
+
+
 def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, under=None, on_chunk=None):
     """tp_all_reduce_rh's protocol on Kernel A's buffers: src [mp, h] (VMEM) summed over the 8 ranks into dst
     [mp, h]; returns the sends to wait. Mode bf16 = the served `_call` (mode bf16), i8 / i8rs = `_call_q` (q_ag /
@@ -198,6 +346,8 @@ def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, unde
     final bf16 values land (the owned chunk once its all-gather sends are issued, then the stage-3 partner's, the
     stage-2 partner's two, the sibling's four), so the qkvn epilogue overlaps the remaining receives."""
     T = rh_ar
+    if mode == "i8q1":
+        return _rh1q1_all_reduce(src, dst, recv, xs, sems, tab_ref, me, parts, under, on_chunk)
 
     def landed(k):
         if on_chunk is not None:
@@ -592,6 +742,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     # rank_axis: this rank's mesh index from the device id (lax.axis_index), no scalar-prefetch operand.
     me = rank_ref[0] if rank_axis is None else lax.axis_index(rank_axis)
     mp, h = xa_ref.shape
+    _sc = KaScopes()
+    _sc.enter("mk_s21_bar")
     cw = h // n
     f2 = 2 * fs
 
@@ -823,10 +975,12 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 wcp[0].wait()
             gate_cast()
 
+    _sc.enter("mk_s22_ar1")
     sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, sib1, "ar1_local" in probe, shot1,
                        under1 if (gate_pre and router_prec != "f32") or (wdma and wdma_at == "ar1") else None)
 
     # 2. residual add (rounded) + Gemma RMSNorm in f32.
+    _sc.enter("mk_s23_norm")
     if "norm_off" in probe:
         xn = y1[...]
         resout_ref[...] = xn
@@ -840,7 +994,9 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
 
     lane0 = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
     if wdma and not (gate_pre and router_prec != "f32"):  # gate_pre waited for it under the first all-reduce
+        _sc.enter("mk_s24_gwait")
         wcp[0].wait()
+    _sc.enter("mk_s25_router")
     if "router_off" in probe:  # timing only: hit list = experts 0..nfix-1, constant weights
         row0 = lax.broadcasted_iota(jnp.int32, (mp, e), 0)
         g = jnp.where((lane0 < nfix) & (lax.rem(lane0, mp) == row0), 0.25, 0.0).astype(F32)
@@ -978,6 +1134,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
 
     defer_shared = routed is not None and getattr(routed, "takes_shared", False)
     if not defer_shared:
+        _sc.enter("mk_s25s_shared")
         shared("all", xn)
     if debug:
         dbg_sh[...] = part[...]
@@ -997,6 +1154,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             ids_col = ids_col + jnp.dot(sel, idxs[j].astype(BF16), preferred_element_type=F32)
             w_col = w_col + jnp.dot(sel, wks[j].astype(BF16), preferred_element_type=F32)
         ids_col = ids_col.astype(jnp.int32)
+        _sc.enter("mk_s26_routed")
         if defer_shared:
             routed(ids_col, w_col, xn_v, part, shared=shared)
         else:
@@ -1054,10 +1212,13 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             dbg_rt[...] = routed
 
     # 6. all-reduce of shared + routed into the output.
+    _sc.enter("mk_s27_ar2")
     if qkvn is None:
         sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, "ar2_local" in probe, shot2)
+        _sc.enter("mk_s29_drain")
         for c in sends:
             c.wait_send()
+        _sc.close()
         return
     # qkvn: the next layer's input (residual add + Gemma RMSNorm) and its qkv projection, chunk by chunk as the
     # second all-reduce's all-gather lands (out_ref is a VMEM scratch here). Per row, RMSNorm's rsqrt is a scalar
@@ -1084,12 +1245,15 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             st["acc"][j] = st["acc"][j] + jnp.dot(xs, wq_v[cols, pl.ds(j * cn, cn)], preferred_element_type=F32)
 
     sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk)
+    _sc.enter("mk_s28_qkvout")
     rs = lax.rsqrt(st["ss"] * (1.0 / h) + qkvn_eps)
     for j in range(nq // cn):
         q = (st["acc"][j] * rs).astype(BF16).astype(F32) * sq_ref[:, j * cn:(j + 1) * cn]
         qkv_out[:, j * cn:(j + 1) * cn] = q.astype(BF16)
+    _sc.enter("mk_s29_drain")
     for c in sends:
         c.wait_send()
+    _sc.close()
 
 
 def _scalars(kern, has_rank, has_tab, *refs, **kw):
@@ -1198,7 +1362,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     if rh is not None:
         assert ar_shot == 0, "rh all-reduce: no ar_shot"
         assert n == rh_ar._N and rh_ar.supported(mp, h), ("rh all-reduce layout", n, mp, h)
-        assert rh[0] not in rh_ar.Q_MODES or rh_ar.q_supported(mp), ("rh int8 mode: rows % 64 (rh_normalize)", mp)
+        assert rh[0] not in rh_ar.Q_MODES or rh_ar.q_supported(mp, rh[0]), ("rh int8 mode: rows % 64 (rh_normalize)", mp)
     assert not qkvn or (layers == 1 and not debug and not ar_shot & 2 and ar2l is None
                         and not parse_probe(probe)[0]), "qkvn: one layer, no one-shot second all-reduce, no probe"
     k = h
