@@ -18,6 +18,7 @@ with qkv_next (Kernel A's forms): the reference is the chain of those per-layer 
 """
 
 import dataclasses
+import os
 import functools
 from math import prod
 
@@ -45,6 +46,10 @@ EP_NAMES = ("nw", "bias", "s1", "s2", "gate", "w1s", "w2s", "w13", "s13", "w2", 
 # TP-only MoE (ws_tp_tail.TpMoe): the expert stacks are ws_moe_tp's [L, E, ...] (the stream indexes the layer itself)
 TP_NAMES = ("nw", "bias", "s1", "s2", "gate", "w1s", "w2s", "tw1", "ts1", "tw2", "ts2")
 NXT_NAMES = ("nw2", "wq", "sq")
+# WS_KA_PRE=1: Kernel A's small VMEM operands (nw, bias, s1, s2, nw2, sq; stage.run would copy them in serially at
+# Kernel A entry, ~2.2 us/layer exposed) are DMA'd into persistent scratch at layer entry, under the attention stages,
+# and only waited right before Kernel A. Same bytes, same bits. (Kernel A operand index, stack source.)
+KA_PRE = ((2, "nw"), (3, "bias"), (5, "s1"), (6, "s2"), (12, "nw2"), (14, "sq"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,7 +66,7 @@ class Period:
 
 
 def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ep_ops, nxt_ops,
-                   *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None):
+                   *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, ka_pre=None):
     """period.layers c32 decode layers per rank in one call. plan / meta / cos_sin / s_table / me as
     c32_split_layer; qkv0 [T, Nq] bf16 the first layer's qkv, res0 [T, H] bf16 its residual; qk_tab [L, 11, D] f32,
     kv / idx [L, ...], sc [L / sc_share, ...] the layer-major caches; o_w [L, Hl D, H] e4m3, o_s [L, 1, H] f32;
@@ -120,6 +125,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     hbm_kind = [s is not None and getattr(s, "memory_space", None) in (pltpu.HBM, pl.ANY) for s in parts.in_specs]
     ovl = epr.overlap_knobs(ovl, t)
     has_tab = ep.hier is not None
+    ka_pre = os.environ.get("WS_KA_PRE", "0") == "1" if ka_pre is None else bool(ka_pre)
+    stk_of = {**ep_ops, **nxt_ops}
+    assert not ka_pre or not any(hbm_kind[i] for i, _ in KA_PRE), "WS_KA_PRE: an operand Kernel A takes from HBM"
 
     me_op = me.reshape(1).astype(I32)
     smem_tabs = [plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col_rows,
@@ -146,6 +154,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         itab, atab, kv_in, idx_in, sc_in, qt_h, ow_h, os_h, st_h = take(9)
         ep_h = dict(zip(names, take(len(names))))
         nx_h = dict(zip(NXT_NAMES, take(len(NXT_NAMES))))
+        src_h = {**ep_h, **nx_h}
         qkv_out, res_out = take(2)
         kv_r0, idx_r0, sc_r0 = take(3) if alias else (kv_in, idx_in, sc_in)
         # persistent scratch
@@ -157,6 +166,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         (q_v, k_v, v_v, iq_v, ik_v, gat_v, qrows_v, scores_v, cand_v, a2a_in, a2a_out, qrot_v, attn_v, xa_v,
          ow_v, os_v, stab_v, psem, gsend, grecv, asend, arecv, bar) = take(23)
         fbufs = take(len(fused_bufs)) if interpret else None
+        if ka_pre:
+            pre_v = take(len(KA_PRE))
+            (pre_sem,) = take(1)
 
         # ---- once per call: step tables (SMEM), staged operands, AR layout table ----
         cps = [pltpu.make_async_copy(h, v, ssem.at[i]) for i, (h, v) in
@@ -188,6 +200,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             r0 = P.rows0[j]
             wp, fp = wps[r0], fps[r0]
             kv_r, idx_r, sc_r = kv_r0.at[lay], idx_r0.at[lay], sc_r0.at[lay // P.sc_share]
+            if ka_pre:  # this layer's Kernel A small operands, under the attention stages
+                pre_cp = [pltpu.make_async_copy(src_h[k].at[lay], v, pre_sem.at[i])
+                          for i, ((_, k), v) in enumerate(zip(KA_PRE, pre_v))]
+                for c in pre_cp:
+                    c.start()
             # o_w / o_s / qk_tab of this layer (started one layer ahead)
             pf = ow_copy(lay)
             pf[2].wait()
@@ -265,6 +282,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                                             e["s2e"].at[lay], e["moves"].at[lay], ovl=ovl)
             kern = functools.partial(parts.kern, routed=hook)
             vm = [xa_v, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
+            if ka_pre:
+                for (i, _), v in zip(KA_PRE, pre_v):
+                    vm[i] = v
+                for c in pre_cp:
+                    c.wait()
             hb = [None, None, e["nw"].at[lay], e["bias"].at[lay], None, e["s1"].at[lay], e["s2"].at[lay],
                   e["gate"].at[lay], e["w1s"].at[lay], e["w2s"].at[lay], None, None,
                   nx_h["nw2"].at[lay], nx_h["wq"].at[lay], nx_h["sq"].at[lay]]  # HBM stack rows
@@ -319,8 +341,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         *gpart.scratch, *apart.scratch,
         pltpu.SemaphoreType.REGULAR((4,)),                 # barrier rounds: gather, all-to-all, fused, Kernel A
     ]
-    scratch = staged_scratch + persist + list(fused_bufs)
-    persist_bytes = _bytes(staged) + _bytes(persist)
+    pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
+               + [pltpu.SemaphoreType.DMA((len(KA_PRE),))]) if ka_pre else []
+    scratch = staged_scratch + persist + list(fused_bufs) + pre_scr
+    persist_bytes = _bytes(staged) + _bytes(persist) + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * ka_pre
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
     ka_bytes = ep.vmem_scoped if tp else parts.vmem_used + ep.sparts["vmem_bytes"]
     vmem = persist_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"], ka_bytes) + (8 << 20)
