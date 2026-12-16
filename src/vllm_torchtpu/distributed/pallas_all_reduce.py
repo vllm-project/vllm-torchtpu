@@ -129,9 +129,11 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0, estimate: bool = False):
+          rh_max_rows: int = 0, estimate: bool = False, rh_xchg_min_rows: int = 0):
     """``estimate``: the flat and RH kernel calls state their duration to XLA
-    (`kernel.cost_estimate`; the two-level kernel always does)."""
+    (`kernel.cost_estimate`; the two-level kernel always does). The RH
+    kernel's bf16 / f32 calls of at least ``rh_xchg_min_rows`` > 0 rows
+    exchange both partials at the third level (`rh_xchg`)."""
 
     def body(x, rank):
         rows, hidden = x.shape
@@ -163,7 +165,7 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
             out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate,
-                                   RH_Q_GROUP_MIN_ROWS)
+                                   RH_Q_GROUP_MIN_ROWS, rh_xchg(rows, rh_xchg_min_rows))
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if hier:
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
@@ -174,6 +176,12 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         return _qdq(out) if qdq else out
 
     return body
+
+
+def rh_xchg(rows: int, min_rows: int) -> bool:
+    """Whether the RH kernel's bf16 / f32 call of [rows, ...] runs the
+    third-level exchange (TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS)."""
+    return 0 < min_rows <= rows
 
 
 def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int = 0,
@@ -214,7 +222,8 @@ def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
     elif rh_mode == "bf16":
         rh_max_rows = min(rh_max_rows, RH_EXT_BF16_MAX_ROWS)
         ok = True
-        vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False)
+        xchg = rh_xchg(rows, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS)
+        vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False, xchg)
     else:
         return False
     return (ok and 0 < rh_min_rows <= rows <= rh_max_rows and n == 8
@@ -351,7 +360,8 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
                  rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0), estimate)
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0), estimate,
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS)
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,

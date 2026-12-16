@@ -177,6 +177,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS: int = 128
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1746,6 +1747,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) = the byte cap only.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", 0
+    ),
+    # The recursive-halving kernel's bf16 / f32 calls of at least this many
+    # rows exchange both kept partials at the third level
+    # (kernels/collectives/tp_all_reduce_rh.py `_rh_stages` xchg): one
+    # dependent hop fewer, the same bytes and bits. Measured faster from 128
+    # rows, not at 64. 0 = off.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS": env_nonnegative_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS", 128
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore

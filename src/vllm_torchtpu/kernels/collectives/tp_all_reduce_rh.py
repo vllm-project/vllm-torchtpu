@@ -143,12 +143,13 @@ def parts_for(w: int, parts: int) -> int:
     return next(p for p in range(max(parts, 1), 0, -1) if w % (p * _LANES) == 0)
 
 
-def vmem_bytes(m: int, h: int, mode: str, fused: bool) -> int:
+def vmem_bytes(m: int, h: int, mode: str, fused: bool, xchg: bool = False) -> int:
     w = h // _N
     a = 4 if mode == "f32" else 2
     total = 2 * m * h * 2  # x, y
     total += 4 * m * w * 2  # stage-1 receive slots
-    total += 6 * m * w * a + 3 * m * w * a  # stage 2 (src, keep, in) and 3
+    total += 6 * m * w * a  # stage 2 (src, keep, in)
+    total += (4 if xchg else 3) * m * w * a  # stage 3 (src, keep, in, in2)
     total += m * w * 2  # red
     if fused:
         total += 3 * m * h * 2 + h * 4  # res, normed, r, w
@@ -188,8 +189,8 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
     RH_SEND_POINTS send points (i = 0, 1, ...), before the waits that follow.
     ``xchg`` = (s3_in2 [m, w], send sems, recv sems): the third level exchanges
     both kept partials with p3, so each core sums both chunks (the same f32 adds,
-    commuted) and the all-gather to p3 goes; same bytes per link, one dependent
-    hop fewer."""
+    commuted) and the all-gather no longer sends to p3; same bytes per link,
+    one dependent hop fewer."""
     hooked = []
 
     def sent(i):
@@ -417,9 +418,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=(vmem_bytes(m, h, mode, fused)
-                              + (m * w * jnp.dtype(acc_t).itemsize if xchg else 0)
-                              + (4 << 20)),
+            vmem_limit_bytes=vmem_bytes(m, h, mode, fused, xchg) + (4 << 20),
         ),
         cost_estimate=(
             flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
@@ -1279,7 +1278,9 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
     Modes i8 / i8rs need q_supported(rows, q_group_min_rows) too; other rows
-    run mode bf16. estimate: give the bf16 / f32 call `tp_all_reduce.cost_estimate`."""
+    run mode bf16. estimate: give the bf16 / f32 call `tp_all_reduce.cost_estimate`.
+    xchg: the bf16 / f32 call exchanges both partials at the third level
+    (`_rh_stages`); the int8 modes' call ignores it."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
