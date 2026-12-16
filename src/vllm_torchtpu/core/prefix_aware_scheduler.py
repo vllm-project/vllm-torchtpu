@@ -452,23 +452,9 @@ class PrefixAwareScheduler(AsyncScheduler):
         """The scheduler's KV cache block size in tokens."""
         return self.block_size
 
-    def _get_num_free_blocks(self) -> int | None:
-        """Return free HBM blocks from BlockPool if available as an int."""
-        block_pool = getattr(
-            getattr(self, "kv_cache_manager", None), "block_pool", None
-        )
-        if block_pool is None:
-            return None
-        get_free = getattr(block_pool, "get_num_free_blocks", None)
-        if not callable(get_free):
-            return None
-        try:
-            free_blocks = get_free()
-        except Exception:
-            return None
-        if isinstance(free_blocks, int) and not isinstance(free_blocks, bool):
-            return free_blocks
-        return None
+    def _get_num_free_blocks(self) -> int:
+        """The free KV cache blocks of vLLM's block pool."""
+        return self.kv_cache_manager.block_pool.get_num_free_blocks()
 
     def _get_prefix_cache_epoch(self) -> int | None:
         """Return the prefix-cache mutation epoch of the block pool, or None
