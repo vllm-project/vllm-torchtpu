@@ -548,7 +548,13 @@ def expert_ffn_int8(
 
 
 def _all_pairs_barrier(ep):
-    """Barrier over every shard: transport peers are not only neighbours."""
+    """Barrier over every shard: transport peers are not only neighbours.
+
+    Two phases on purpose: a build without the tail barrier lets a peer that
+    finishes call N early signal the barrier semaphore for call N + 1; the
+    second phase keeps that signal from satisfying a slower shard's
+    first-phase wait of call N.
+    """
     barrier_sem = pltpu.get_barrier_semaphore()
     for i in range(ep):
         pl.semaphore_signal(
@@ -626,12 +632,23 @@ def _build_fused_ep_moe_kernel(
     pad_scale_rows=False,
     logical_intermediate_size=None,
     packed_tables=False,
+    tail_barrier=True,
 ):
     """Build the pallas_call and the function that invokes it.
 
     packed_tables: the routing tables arrive as the routing plan kernel's
     packed [G, 128] output (plan_kernel.py) and its [N_COUNTS, 128] count
     table, two scalar-memory copies at the kernel's head instead of eight.
+
+    tail_barrier=False drops the all-pairs barrier after the transport
+    drain. Every write a peer makes into this shard during the call is
+    counted by an exact wait in the drain (arrival rows, mirror sublanes,
+    own-destination hops) and this shard's own sends are drained, so the
+    barrier waits for nothing the call still owes. A peer that leaves first
+    writes here again only from the next call, whose entry barrier holds it
+    until this shard has entered that call too, or from a kernel behind an
+    XLA collective. Only a caller that knows no barrier-less remote-DMA
+    kernel (pcp_streaming_rpa's round 0) can follow directly may drop it.
 
     `pad_scale_rows` takes the four-bit scale tables as [G, rows, N] with
     rows = host.fp4_scale_rows(K, rhs_qb, padded=True): K / rhs_qb blocks
@@ -2322,7 +2339,8 @@ def _build_fused_ep_moe_kernel(
                     lax.rem(carry_end[0], jnp.int32(2)),
                 )
 
-        _all_pairs_barrier(ep)
+        if tail_barrier:
+            _all_pairs_barrier(ep)
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     # The VMEM buffers come from the same list the VMEM accounting sums, in

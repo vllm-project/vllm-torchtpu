@@ -206,6 +206,7 @@ def _build_op(
     row_score_bias=False,
     dspark_draft=False,
     shared_limit: float | None = None,
+    tail_barrier=True,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -228,7 +229,7 @@ def _build_op(
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
 
     moe_layer = fused_ep_moe_v2
-    impl_kw = {}
+    impl_kw = {} if tail_barrier else {"tail_barrier": False}
     if envs.MOE_FUSED_EP_KERNEL_IMPL == "push":
         # Same operands and admission as v2; only the dispatch differs. The
         # push build's own knobs are read here, never inside kernels/.
@@ -1046,6 +1047,9 @@ def prebuild_fused_moe_ep(
         row_score_bias=row_score_bias,
         dspark_draft=bool(getattr(layer, DSPARK_DRAFT_MOE_ATTR, False)),
         shared_limit=shared_limit,
+        # Under PCP the attention's streaming kernel can follow this op with no
+        # collective in between and opens with no barrier of its own.
+        tail_barrier=pcp > 1,
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
