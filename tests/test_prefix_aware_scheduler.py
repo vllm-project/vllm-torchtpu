@@ -515,6 +515,52 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     assert "min_steps=0" in text and "min_stops=-" in text
 
 
+@pytest.mark.parametrize("chunk", [0, 640])
+def test_a_zero_mamba_aligned_chunk_is_the_waiting_stop(monkeypatch, chunk):
+    """The override returns vLLM's block-aligned chunk with every argument
+    passed on, and names ``align0`` as the step's waiting stop only when that
+    chunk is 0 tokens."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
+
+    def base_split(self, *args):
+        seen.append(args)
+        return chunk
+
+    monkeypatch.setattr(Scheduler, "_mamba_block_aligned_split", base_split)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s._is_kv_consumer = True
+    s._step_wait_event = None
+    request = SimpleNamespace(status=RequestStatus.WAITING)
+    assert s._mamba_block_aligned_split(request, 1000, 64, 128) == chunk
+    assert seen == [(request, 1000, 64, 128)]
+    assert s._step_wait_event == (None if chunk else "align0")
+
+
+@pytest.mark.parametrize("chunk", [0, 640])
+def test_a_zero_lookahead_chunk_is_the_waiting_stop(monkeypatch, chunk):
+    """The override returns vLLM's chunk after the MTP lookahead reserve with
+    every argument passed on, and names ``lookahead0`` as the step's waiting
+    stop only when that chunk is 0 tokens."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
+
+    def base_reserve(self, *args):
+        seen.append(args)
+        return chunk
+
+    monkeypatch.setattr(Scheduler, "_reserve_prefill_lookahead", base_reserve)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s._is_kv_consumer = True
+    s._step_wait_event = None
+    request = SimpleNamespace(status=RequestStatus.WAITING)
+    assert s._reserve_prefill_lookahead(request, 2048, 1000) == chunk
+    assert seen == [(request, 2048, 1000)]
+    assert s._step_wait_event == (None if chunk else "lookahead0")
+
+
 def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
     """vLLM 0.33 passes ``max_cache_hit_length`` (an aux-output connector's
     bound); the override must take it, pass it on, and never reuse a memo
