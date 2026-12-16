@@ -164,11 +164,48 @@ class WiringTest(unittest.TestCase):
         self.assertNotIn("vllm", program.lower())
 
     def test_lost_recordings_never_fail_the_step(self) -> None:
+        """Runs the pod program with the recorder armed and an upload that
+        fails: the step's own exit code must come through unchanged."""
         program = self._pod_program()
-        upload = re.search(
-            r'artifact upload "\$diff_aware_upload/\*\*/\*" \\\n\s*\|\| echo', program
-        )
-        self.assertIsNotNone(upload, "the recordings upload must only warn")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # The program sources record_env.sh by its repo-relative path.
+            target = root / _RECORD_ENV
+            target.parent.mkdir(parents=True)
+            target.write_text(
+                (_REPO_ROOT / _RECORD_ENV).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            stubs = {
+                # Stands in for install.py, which prints the package root.
+                "python3": "echo /fake/vllm_torchtpu",
+                "buildkite-agent": '[ "$1 $2" = "artifact upload" ] && exit 1\nexit 0',
+            }
+            for name, body in stubs.items():
+                stub = bin_dir / name
+                stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env = {
+                "PATH": os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]),
+                "CI_DIFF_AWARE_RECORD": "1",
+            }
+            for command, expected in ((["true"], 0), (["sh", "-c", "exit 3"], 3)):
+                with self.subTest(command=command):
+                    proc = subprocess.run(
+                        ["bash", "-c", program, "--", *command],
+                        cwd=root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, expected, proc.stderr)
+                    self.assertIn("Diff-aware recording on", proc.stdout)
+                    self.assertIn(
+                        "could not upload the diff-aware recordings", proc.stderr
+                    )
 
     def test_switch_is_forwarded_into_the_pod(self) -> None:
         text = (_REPO_ROOT / ".buildkite/kubernetes/common.sh").read_text(
