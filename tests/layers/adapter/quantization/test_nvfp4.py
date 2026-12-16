@@ -866,3 +866,86 @@ class TestNvfp4MoEMethod:
             out = method.apply_monolithic(layer, x, router_logits)
             assert torch.equal(out, torch.ones(4, 64))
             mock_pipe.assert_called_once()
+
+    def test_process_weights_arms_routing_moe(self):
+        layer = FakeRoutedExperts(use_ep=True)
+        E, two_i, H, group_size = 2, 32, 64, 16
+        inter = two_i // 2
+        layer.w13_weight = torch.nn.Parameter(
+            torch.empty(E, two_i, H // 2, dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.empty(E, H, inter // 2, dtype=torch.uint8), requires_grad=False
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.ones(E, two_i, H // group_size), requires_grad=False
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            torch.ones(E, H, inter // group_size), requires_grad=False
+        )
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            torch.ones(E, 2), requires_grad=False
+        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(torch.ones(E), requires_grad=False)
+
+        method = VllmNvfp4MoEMethod(
+            MagicMock(group_size=group_size),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+        sentinel_op = object()
+
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4",
+                side_effect=lambda t: t,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.validate_linear_ep_placement"
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.routing_moe.prebuild_routing_moe",
+                return_value=sentinel_op,
+            ) as mock_prebuild_routing,
+        ):
+            method.process_weights_after_loading(layer)
+            mock_prebuild_routing.assert_called_once_with(layer, activation="silu")
+            assert method.supports_internal_mk is True
+
+    def test_apply_monolithic_routing_moe(self):
+        layer = FakeRoutedExperts(use_ep=True)
+        layer.w13_weight = torch.empty(0)
+        layer.w2_weight = torch.empty(0)
+        layer.w13_weight_scale = torch.empty(0)
+        layer.w2_weight_scale = torch.empty(0)
+
+        x = torch.randn(4, 64)
+        router_logits = torch.randn(4, 4)
+        input_ids = torch.tensor([1, 2, 3, 4])
+        topk_weights = torch.full((4, 2), 0.5)
+        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=torch.int32)
+
+        method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
+        method._tpu_activation_str = "silu"
+        method._routing_moe_op = object()
+
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.route",
+                return_value=(topk_weights, topk_ids),
+            ) as mock_route,
+            patch(
+                "vllm_torchtpu.layers.adapter.routing_moe.routing_moe",
+                return_value=torch.ones(4, 64),
+            ) as mock_routing_moe,
+        ):
+            out = method.apply_monolithic(layer, x, router_logits, input_ids=input_ids)
+            assert torch.equal(out, torch.ones(4, 64))
+            mock_route.assert_called_once_with(
+                layer, x, router_logits, input_ids, topk_weights_float32=False
+            )
+            mock_routing_moe.assert_called_once_with(
+                method, layer, x, topk_weights, topk_ids
+            )

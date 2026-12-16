@@ -15,11 +15,12 @@
 
 import logging
 import re
+from unittest.mock import MagicMock, patch
 
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu import tpu_info
+from vllm_torchtpu import env_override, tpu_info
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +41,12 @@ def _uncached_chip_version():
         ("v6e", pltpu.ChipVersion.TPU_V6E),
         ("v6e-8", pltpu.ChipVersion.TPU_V6E),
         ("v5litepod-8", pltpu.ChipVersion.TPU_V5E),
+        ("tpu8i", pltpu.ChipVersion.TPU_8I),
+        ("v8i-4", pltpu.ChipVersion.TPU_8I),
+        ("tpu8t", pltpu.ChipVersion.TPU_8T),
+        ("tpu8t-16", pltpu.ChipVersion.TPU_8T),
+        ("v8t-16", pltpu.ChipVersion.TPU_8T),
+        (" TPU8T-16\n", pltpu.ChipVersion.TPU_8T),
     ],
 )
 def test_an_accelerator_type_names_its_chip(accelerator_type, chip):
@@ -77,3 +84,14 @@ def test_get_num_cores_per_chip_does_not_cache_the_import_time_chip(monkeypatch)
 
     monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "v6e-8")
     assert tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E
+
+
+def test_metadata_requests_pass_bounded_timeout():
+    resp = MagicMock(status_code=200, text="tpu8t-16")
+    with patch("vllm_torchtpu.tpu_info.requests.get", return_value=resp) as mock_get:
+        assert tpu_info.get_tpu_metadata("accelerator-type") == "tpu8t-16"
+        assert mock_get.call_args.kwargs["timeout"] == 2.0
+
+    with patch("requests.get", return_value=resp) as mock_env_get:
+        assert env_override._fetch_tpu_type_from_metadata() == "tpu8t-16"
+        assert mock_env_get.call_args.kwargs["timeout"] == 2.0

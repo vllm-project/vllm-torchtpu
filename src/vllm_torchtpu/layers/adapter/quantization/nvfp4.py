@@ -344,11 +344,13 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # We need to take control of collective communication (AllGather/ReduceScatter)
         # to pipeline them with MoE computation when chunking is enabled.
         from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+        from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 
         return (
             enable_pipelined_collective_and_compute()
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
+            or routing_moe_supported(self)
         )
 
     def get_fused_moe_quant_config(self, layer):
@@ -517,10 +519,21 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             self._adaptive_fused_moe_op = op
         else:
             setattr(self, FUSED_MOE_EP_OP_ATTR, op)
+        from vllm_torchtpu.layers.adapter.routing_moe import (
+            ROUTING_MOE_OP_ATTR,
+            prebuild_routing_moe,
+        )
+
+        routing_op = prebuild_routing_moe(layer, activation=activation_str)
+        setattr(self, ROUTING_MOE_OP_ATTR, routing_op)
         if op is not None:
             register_score_bias_buffer(layer)
             register_fused_scale_buffers(layer)
             logger.info_once("NVFP4 fused EP W4A8 enabled: block-%d", requant_block)
+        elif routing_op is not None:
+            logger.info_once(
+                "NVFP4 routing_moe enabled: block-%d", requant_block or self.group_size
+            )
         else:
             logger.info_once(
                 "NVFP4 GMM W4A16 enabled: block-%d", requant_block or self.group_size
@@ -566,6 +579,20 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 score_bias_operand(layer),
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
+        from vllm_torchtpu.layers.adapter.routing_moe import (
+            routing_moe,
+            routing_moe_supported,
+        )
+
+        if routing_moe_supported(self):
+            topk_weights, topk_ids = moe_routing.route(
+                layer,
+                x,
+                router_logits,
+                input_ids,
+                topk_weights_float32=self._tpu_topk_weights_float32,
+            )
+            return routing_moe(self, layer, x, topk_weights, topk_ids)
 
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
