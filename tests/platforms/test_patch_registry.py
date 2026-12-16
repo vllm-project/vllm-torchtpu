@@ -257,7 +257,10 @@ def test_manifest_preserves_lifecycle_dependencies():
         stage: [p.target.split(":")[-1] for p in reg.PATCHES if stage in p.stages]
         for stage in get_args(reg.Stage)
     }
-    assert stages["plugin_load"] == ["_patch_vllm_gqa_dcp_limit"]
+    assert stages["plugin_load"] == [
+        "_patch_vllm_gqa_dcp_limit",
+        "register_mamba3_config",
+    ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
@@ -270,6 +273,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (
@@ -282,6 +286,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
         "maybe_patch_gemma4_dense_sequence_parallel",
+        "maybe_patch_bailing_moe_v3",
     ]
     gemma4_patch_entry = next(
         p

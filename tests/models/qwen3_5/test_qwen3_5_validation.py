@@ -297,7 +297,8 @@ def test_every_point_leg_stores_the_record_trees_bf16_ssm_state(path):
 def test_prefill_leg_passes_the_block_size_this_tree_runs(path):
     """Each prefill leg passes 2304 tokens with the bf16 SSM state: the GDN
     state's own size, which the platform keeps. The record's 2176 would be
-    raised to it at startup, and to 4352 with the float32 SSM state."""
+    raised to it at startup, and to 4352 with the float32 SSM state, as the
+    leg's 2304 is in the gates' tradeoffs_off arm."""
     args = entries.point(path)["legs"]["prefill"]["serve_args"]
     assert _arg(args, "--mamba-ssm-cache-dtype") == "bfloat16"
     assert _arg(args, "--block-size") == "2304"
@@ -312,6 +313,69 @@ def test_prefill_leg_passes_the_block_size_this_tree_runs(path):
     assert platform_block_size(**leg, block_size=2304, ssm_dtype="bfloat16") == 2304
     assert platform_block_size(**leg, block_size=2176, ssm_dtype="bfloat16") == 2304
     assert platform_block_size(**leg, block_size=2176, ssm_dtype="float32") == 4352
+    assert platform_block_size(**leg, block_size=2304, ssm_dtype="float32") == 4352
+
+
+# What the runner compiles for each point's prefill leg at startup (the
+# validation README, "Record tree and main: the GDN state"): the record's
+# compile sizes plus the pipeline chunk sizes, for the 2304-token block of the
+# bf16 SSM state and the 4352-token block of the float32 state.
+CHUNK_SIZES_ADDED = {2304: [2304, 4608, 6912], 4352: []}
+PREFILL_COMPILE_SIZES = {
+    (1, 2304): 20,
+    (8, 2304): 7,
+    (1, 4352): 17,
+    (8, 4352): 4,
+}
+
+
+@pytest.mark.parametrize("block_size", [2304, 4352], ids=["bf16", "float32"])
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_prefill_legs_compile_the_record_sizes_and_the_chunk_sizes(path, block_size):
+    """Each prefill leg keeps the record run's compile sizes, which hold the
+    multiples of the record's 2176-token block below the 8192-token step and
+    the step itself. At startup the runner adds a size at every multiple of
+    the leg's block below the step, the pipeline chunk scheduler's chunk
+    sizes: 2304, 4608 and 6912 with the bf16 SSM state, none with the float32
+    state."""
+    from unittest.mock import MagicMock
+
+    from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    entry = _load(path)
+    args = entry["legs"]["prefill"]["serve_args"]
+    record = json.loads(_arg(args, "--compilation-config"))["compile_sizes"]
+    assert record == sorted(record)
+    assert {2176, 4352, 6528, 8192} <= set(record)
+    assert record[-1] == int(_arg(args, "--max-num-batched-tokens")) == 8192
+    # The runner as it stands once the KV block size is final: the record's
+    # sizes as its token buckets, no chunk granule yet, the platform's
+    # pipeline chunk scheduler on this PP > 1 leg, which names none.
+    assert "--scheduler-cls" not in args
+    runner = MagicMock(spec=TPUModelRunner)
+    runner._pcp_enabled = False
+    runner.num_tokens_paddings = list(record)
+    runner.max_num_tokens = record[-1]
+    runner._pp_chunk_granularity = None
+    runner.drafter = None
+    runner.kv_cache_config = SimpleNamespace(has_mamba_layers=True)
+    runner.cache_config = SimpleNamespace(
+        block_size=block_size, mamba_cache_mode=_arg(args, "--mamba-cache-mode")
+    )
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=int(_arg(args, "--pipeline-parallel-size"))
+        ),
+        scheduler_config=SimpleNamespace(scheduler_cls=SCHEDULER_CLS),
+        compilation_config=SimpleNamespace(compile_sizes=list(record)),
+    )
+    TPUModelRunner._add_pipeline_chunk_buckets(runner)
+    compiled = runner.vllm_config.compilation_config.compile_sizes
+    assert runner._pp_chunk_granularity == block_size
+    assert compiled == sorted(set(record) | set(CHUNK_SIZES_ADDED[block_size]))
+    base = entry.get("base_point", entry["point"])
+    assert len(compiled) == PREFILL_COMPILE_SIZES[base, block_size]
 
 
 @pytest.mark.parametrize("path", GATES, ids=lambda p: p.stem)
@@ -443,29 +507,58 @@ def test_point_legs_host_the_reshard_store_in_process(path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "page,expected",
-    [(None, {1: 2560, 8: 640}), (128, {1: 2560, 8: 640}), (256, {1: 2560, 8: 768})],
-    ids=["unset", "page128", "page256"],
+    "point,ssm_dtype,page,expected",
+    [
+        (1, "bfloat16", None, 2560),
+        (8, "bfloat16", None, 640),
+        (1, "float32", None, 4608),
+        (8, "float32", None, 1152),
+        (1, "bfloat16", 128, 2560),
+        (8, "bfloat16", 128, 640),
+        (1, "float32", 128, 4608),
+        (8, "float32", 128, 1152),
+        (1, "bfloat16", 256, 2560),
+        (8, "bfloat16", 256, 768),
+        (1, "float32", 256, 4608),
+        (8, "float32", 256, 1280),
+    ],
+    ids=[
+        "p01-bf16-unset",
+        "p08-bf16-unset",
+        "p01-float32-unset",
+        "p08-float32-unset",
+        "p01-bf16-page128",
+        "p08-bf16-page128",
+        "p01-float32-page128",
+        "p08-float32-page128",
+        "p01-bf16-page256",
+        "p08-bf16-page256",
+        "p01-float32-page256",
+        "p08-float32-page256",
+    ],
 )
-def test_decode_legs_run_their_state_size_under_hnd(page, expected):
-    """Validation README, "Record tree and main": under HND a decode leg's page
-    holds 512 bytes per token, so p01's decode leg runs 2560 tokens (its 1280
-    is raised) and the TP8 decode legs run their 640. A kernel page pinned
-    with tpu_kv_transfer rounds the block up to a multiple of it: 256 turns
-    the TP8 decode leg's 640 into 768, 20% more per block and GDN state slot,
-    and 128 keeps it."""
-    for point, want in expected.items():
-        args = entries.point(entries.point_path(point))["legs"]["decode"]["serve_args"]
-        block = platform_block_size(
-            tp=int(_arg(args, "--tensor-parallel-size")),
-            attention_backend=_arg(args, "--attention-backend"),
-            block_size=int(_arg(args, "--block-size")),
-            ssm_dtype=_arg(args, "--mamba-ssm-cache-dtype"),
-            kv_cache_dtype=_arg(args, "--kv-cache-dtype"),
-            num_speculative_tokens=json.loads(_arg(args, "--speculative-config"))[
-                "num_speculative_tokens"
-            ],
-            kv_cache_layout="LBHNC",
-            kernel_page_tokens=page,
-        )
-        assert block == want, (point, page, block)
+def test_decode_legs_run_their_state_size_under_hnd(point, ssm_dtype, page, expected):
+    """Validation README, "Record tree and main" and "Launching an entry":
+    under HND a decode leg's page holds 512 bytes per token. With the points'
+    bf16 SSM state p01's decode leg runs 2560 tokens (its 1280 is raised) and
+    the TP8 decode legs run their 640. With the float32 state of the gates'
+    tradeoffs_off arm (main's "auto", the checkpoint's dtype) they run 4608
+    and 1152. A kernel page pinned with tpu_kv_transfer rounds the block up to
+    a multiple of it: 256 turns the TP8 decode leg's 640 into 768 (20% more
+    per block and GDN state slot) and its float32 1152 into 1280, and 128
+    keeps every one of them."""
+    args = entries.point(entries.point_path(point))["legs"]["decode"]["serve_args"]
+    assert _arg(args, "--mamba-ssm-cache-dtype") == "bfloat16"
+    block = platform_block_size(
+        tp=int(_arg(args, "--tensor-parallel-size")),
+        attention_backend=_arg(args, "--attention-backend"),
+        block_size=int(_arg(args, "--block-size")),
+        ssm_dtype=ssm_dtype,
+        kv_cache_dtype=_arg(args, "--kv-cache-dtype"),
+        num_speculative_tokens=json.loads(_arg(args, "--speculative-config"))[
+            "num_speculative_tokens"
+        ],
+        kv_cache_layout="LBHNC",
+        kernel_page_tokens=page,
+    )
+    assert block == expected, (point, ssm_dtype, page, block)

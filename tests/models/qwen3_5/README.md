@@ -7,6 +7,7 @@ AgentX submission points (`scripts/vllm/benchmark/inferencex/qwen3.5/agentx/`)
 run on CPU.
 
 - **Owners**: `@mshrihari3`, `@benliangw`, `@caojx-google`,
-  `@kyuyeunk`
+  `@kyuyeunk`, `@xuefgu`, `@lxhfirenking`, `@Caslyn`, `@Lumosis`,
+  `@patemotter`, `@hmhsu`
 - **Tracking issue**:
   [#3210](https://github.com/vllm-project/vllm-torchtpu/issues/3210)
