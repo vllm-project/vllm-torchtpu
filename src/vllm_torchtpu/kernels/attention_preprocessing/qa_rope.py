@@ -71,6 +71,7 @@ def _qa_rope_kernel(
     eps,
     emit_qr,
     resident,
+    row_blocks,
 ):
     refs = list(refs)
     gamma_qr_ref: Any = refs.pop(0) if emit_qr else None
@@ -100,48 +101,66 @@ def _qa_rope_kernel(
             for c in range(chunks):
                 weight_copy(c).start(priority=1)
 
-    encoded, row_scale = _quantize_rows(x_ref[...])
+    def process(rows, first_tile):
+        encoded, row_scale = _quantize_rows(x_ref[rows, :])
 
-    def project(columns, product):
-        projected = product * row_scale * scale_ref[columns][None, :]
-        # Preserve the linear layer's BF16 output boundary before normalization.
-        projected_ref[:, columns] = projected.astype(jnp.bfloat16).astype(jnp.float32)
+        def project(columns, product):
+            projected = product * row_scale * scale_ref[columns][None, :]
+            # Preserve the linear layer's BF16 output boundary before
+            # normalization.
+            projected_ref[rows, columns] = projected.astype(jnp.bfloat16).astype(
+                jnp.float32
+            )
 
-    # Only the first tile waits, chunk by chunk, so its matmul starts after
-    # 1.25 MiB instead of the whole weight. Later tiles run one full-width dot
-    # (control flow between chunks would drain the MXU per chunk).
+        if first_tile:
+            # Only the first tile waits, chunk by chunk, so its matmul starts
+            # after 1.25 MiB instead of the whole weight.
+            for c in range(chunks):
+                columns = pl.ds(c * chunk, chunk)
+                if not resident:
+                    weight_copy(c).wait()
+                project(
+                    columns,
+                    jnp.dot(
+                        encoded,
+                        weight_ref[:, columns],
+                        preferred_element_type=jnp.float32,
+                    ),
+                )
+        else:
+            # Later tiles run one full-width dot (control flow between chunks
+            # would drain the MXU per chunk).
+            project(
+                pl.ds(0, width),
+                jnp.dot(encoded, weight_ref[...], preferred_element_type=jnp.float32),
+            )
+
+        kv_start = rank if emit_qr else 0
+        if emit_qr:
+            qr_out_ref[rows, :] = native_rms_norm(
+                projected_ref[rows, :rank], gamma_qr_ref[...][None, :], eps
+            )
+        kv = native_rms_norm(
+            projected_ref[rows, kv_start:], gamma_kv_ref[...][None, :], eps
+        )
+        if kv_out_ref.shape[-1] > _LANE:
+            kv_out_ref[rows, :-_LANE] = kv[:, :-_LANE]
+        cos, sin = rope_gather.coefficients(rope_rows_ref[rows, :])
+        tail = kv[:, -_LANE:].astype(jnp.float32)
+        partner = _lane_gather(tail, jnp.arange(_LANE) ^ 1)
+        kv_out_ref[rows, -_LANE:] = (tail * cos + partner * sin).astype(jnp.bfloat16)
+
+    tb = x_ref.shape[0]
+    block = tb // row_blocks
+
     @pl.when(tile == 0)
     def _():
-        for c in range(chunks):
-            columns = pl.ds(c * chunk, chunk)
-            if not resident:
-                weight_copy(c).wait()
-            project(
-                columns,
-                jnp.dot(
-                    encoded, weight_ref[:, columns], preferred_element_type=jnp.float32
-                ),
-            )
+        process(pl.ds(0, tb), True)
 
     @pl.when(tile != 0)
     def _():
-        project(
-            pl.ds(0, width),
-            jnp.dot(encoded, weight_ref[...], preferred_element_type=jnp.float32),
-        )
-
-    kv_start = rank if emit_qr else 0
-    if emit_qr:
-        qr_out_ref[...] = native_rms_norm(
-            projected_ref[:, :rank], gamma_qr_ref[...][None, :], eps
-        )
-    kv = native_rms_norm(projected_ref[:, kv_start:], gamma_kv_ref[...][None, :], eps)
-    if kv_out_ref.shape[-1] > _LANE:
-        kv_out_ref[:, :-_LANE] = kv[:, :-_LANE]
-    cos, sin = rope_gather.coefficients(rope_rows_ref[...])
-    tail = kv[:, -_LANE:].astype(jnp.float32)
-    partner = _lane_gather(tail, jnp.arange(_LANE) ^ 1)
-    kv_out_ref[:, -_LANE:] = (tail * cos + partner * sin).astype(jnp.bfloat16)
+        for start in range(0, tb, block):
+            process(pl.ds(start, block), False)
 
 
 def _largest_divisor(n, cap, multiple):
@@ -172,6 +191,9 @@ def check_config(config: QARopeConfig, tokens: int, width: int) -> None:
     problems = []
     if tb <= 0 or tb % _ROW_ALIGN or tokens % tb:
         problems.append(f"token_block {tb} must be a multiple of 16 dividing {tokens}")
+    blocks = config.row_blocks
+    if blocks <= 0 or tb % (blocks * _ROW_ALIGN):
+        problems.append(f"row_blocks {blocks} must split token_block {tb} by 16s")
     if chunk <= 0 or chunk % _LANE or width % chunk:
         problems.append(
             f"weight_chunk {chunk} must be a lane multiple dividing {width}"
@@ -289,6 +311,7 @@ def fused_qa_kv_norm_rope(
             eps=eps,
             emit_qr=emit_qr,
             resident=resident,
+            row_blocks=config.row_blocks,
         ),
         grid_spec=grid_spec,
         out_shape=tuple(out_shape),
