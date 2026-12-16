@@ -100,32 +100,35 @@ def router_topk(scores: jax.Array, topk: int) -> tuple[jax.Array, jax.Array]:
     return select(scores, topk)
 
 
+# Elements per block of `select_gather`: 2048 rows of 128 experts, the fastest
+# of 512 / 1024 / 2048 rows at 8192 rows on tpu7x (24.6 / 23.9 / 23.3 us).
+GATHER_BLOCK_ELEMENTS = 2048 * 128
+
+
 def _select_gather_kernel(c_ref, s_ref, w_ref, i_ref, *, topk: int, n: int):
     """``_select_kernel`` on ``choice``, returning ``scores`` at the chosen
-    columns instead of the maxima.
+    columns instead of the maxima, transposed: output row ``j`` is pass ``j``.
 
-    Each pass's result is merged into a lane-dense row accumulator and both
-    outputs are stored once: per-column stores into the ``topk``-wide outputs
-    are masked partial writes.
+    The block is transposed first, so experts sit on sublanes and rows on
+    lanes: each pass's reductions over experts are elementwise across vregs
+    plus one sublane reduce instead of cross-lane reductions, and each pass
+    stores one lane-dense output row.
     """
-    x = jnp.where(c_ref[...] > NEG, c_ref[...], NEG)
-    s = s_ref[...]
+    c = c_ref[...].T
+    s = s_ref[...].T
+    x = jnp.where(c > NEG, c, NEG)
     masked = jnp.finfo(x.dtype).min
-    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
-    col = jax.lax.broadcasted_iota(jnp.int32, (x.shape[0], 128), 1)
-    w_acc = jnp.zeros((x.shape[0], 128), s.dtype)
-    i_acc = jnp.zeros((x.shape[0], 128), jnp.int32)
+    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
     for j in range(topk):
-        m = jnp.max(x, axis=1, keepdims=True)
-        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1, keepdims=True)
+        m = jnp.max(x, axis=0, keepdims=True)
+        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=0, keepdims=True)
         hit = iota == idx
-        # Exactly one column hits, so the max is that column's score.
-        w = jnp.max(jnp.where(hit, s, -jnp.inf), axis=1, keepdims=True)
-        w_acc = jnp.where(col == j, w, w_acc)
-        i_acc = jnp.where(col == j, idx, i_acc)
+        # Exactly one expert hits, so the max is that expert's score.
+        w_ref[j : j + 1, :] = jnp.max(
+            jnp.where(hit, s, -jnp.inf), axis=0, keepdims=True
+        )
+        i_ref[j : j + 1, :] = idx
         x = jnp.where(hit, masked, x)
-    w_ref[...] = w_acc[:, :topk]
-    i_ref[...] = i_acc[:, :topk]
 
 
 def select_gather(
@@ -141,22 +144,22 @@ def select_gather(
     rows, n = choice.shape
     if scores.shape != choice.shape:
         raise ValueError(f"scores {scores.shape} and choice {choice.shape} differ")
-    if topk > 128:
-        raise ValueError(f"topk {topk} exceeds one lane row")
-    block = min(MAX_BLOCK_ROWS, rows)
+    # A partial block's rows are output lanes: whole 128-lane tiles.
+    block = min(rows, max(128, GATHER_BLOCK_ELEMENTS // n // 128 * 128))
     row_block = pl.BlockSpec((block, n), lambda i: (i, 0))
-    out_block = pl.BlockSpec((block, topk), lambda i: (i, 0))
-    return pl.pallas_call(
+    out_block = pl.BlockSpec((topk, block), lambda i: (0, i))
+    w, idx = pl.pallas_call(
         functools.partial(_select_gather_kernel, topk=topk, n=n),
         grid=(pl.cdiv(rows, block),),
         in_specs=[row_block, row_block],
         out_specs=[out_block, out_block],
         out_shape=[
-            jax.ShapeDtypeStruct((rows, topk), scores.dtype),
-            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+            jax.ShapeDtypeStruct((topk, rows), scores.dtype),
+            jax.ShapeDtypeStruct((topk, rows), jnp.int32),
         ],
         interpret=interpret,
     )(choice, scores)
+    return w.T, idx.T
 
 
 def router_topk_gather(
