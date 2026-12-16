@@ -40,6 +40,7 @@ import jax
 import jax.numpy as jnp
 import torch
 from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
@@ -186,6 +187,22 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
     return moe
 
 
+def _moe_plan(remote_scatter: bool):
+    """The kernel's plan: remote scatter and the routing_gmm VMEM budget when
+    asked for, None to leave every choice to tokamax."""
+    fraction = envs.RMOE_GMM_VMEM_USAGE_FRACTION
+    gmm_plan = (
+        None
+        if fraction is None
+        else tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=fraction)
+    )
+    if not remote_scatter and gmm_plan is None:
+        return None
+    return tk_plan.RoutingMoEPlan(
+        remote_scatter=True if remote_scatter else None, gmm_plan=gmm_plan
+    )
+
+
 @functools.cache
 def _build_op(
     mesh,
@@ -194,7 +211,7 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
 ):
-    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=True) if remote_scatter else None
+    moe_plan = _moe_plan(remote_scatter)
     spec = _moe_spec(mesh, activation, use_sp)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
