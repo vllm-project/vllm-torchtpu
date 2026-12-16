@@ -246,6 +246,7 @@ def _build_op(
     split_exchange=False,
     shared_limit: float | None = None,
     shared_output_scale: float | None = None,
+    tail_barrier=True,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -274,6 +275,8 @@ def _build_op(
     moe_layer = fused_ep_moe_v2
     # v2's own knob, read here like the push build's below.
     impl_kw: dict[str, Any] = {"plan_kernel": envs.MOE_FUSED_EP_V2_PLAN_KERNEL}
+    if not tail_barrier:
+        impl_kw["tail_barrier"] = False
     if envs.MOE_FUSED_EP_KERNEL_IMPL == "push":
         # Same operands and admission as v2; only the dispatch differs. The
         # push build's own knobs are read here, never inside kernels/.
@@ -1127,6 +1130,9 @@ def prebuild_fused_moe_ep(
         split_exchange=bool(getattr(layer, SPLIT_EXCHANGE_MOE_ATTR, False)),
         shared_limit=shared_limit,
         shared_output_scale=shared_output_scale,
+        # Under PCP the attention's streaming kernel can follow this op with no
+        # collective in between and opens with no barrier of its own.
+        tail_barrier=pcp > 1,
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
