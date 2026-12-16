@@ -4762,6 +4762,40 @@ def test_the_declined_chunk_program_is_built_at_load(monkeypatch, max_p, builds)
     assert proposer._mtp_loop_model is (program if builds else None)
 
 
+@pytest.mark.parametrize("draft_sp", [False, True])
+@pytest.mark.parametrize("min_rows", [0, 4])
+@pytest.mark.parametrize("gather", [False, True])
+@pytest.mark.parametrize("max_loop_bucket", [4, 8])
+def test_the_draft_trace_predicates_follow_the_row_form_and_the_gather(
+    monkeypatch, draft_sp, min_rows, gather, max_loop_bucket
+):
+    """The real predicates the spec warm-up reads: the draft's form varies
+    with its row count only for a sequence-parallel draft under a row
+    threshold, and the draft needs one trace per side of its branch then, or
+    when the step-0 post-attention gather is installed and the loop bucket
+    goes above the gather's 4-row form."""
+    import vllm_torchtpu.models.vllm.qwen3_next_patch as qwen3_next_patch
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    proposer = make_proposer(draft_tp=2, target_tp=2, method="mtp")
+    proposer._draft_sequence_parallel = draft_sp
+    proposer.draft_model = object()
+    proposer.runner = SimpleNamespace(max_num_reqs=max_loop_bucket)
+    monkeypatch.setattr(e3.sequence_parallel, "min_rows", lambda: min_rows)
+    monkeypatch.setattr(
+        qwen3_next_patch,
+        "is_step0_post_attn_gather_installed",
+        lambda m: gather and m is proposer.draft_model,
+    )
+    monkeypatch.setattr(proposer, "_padded_loop_bucket", lambda n: n)
+
+    varies = draft_sp and min_rows > 0
+    assert proposer.draft_form_varies_with_rows() is varies
+    assert proposer.draft_needs_per_bucket_traces() is (
+        varies or (gather and max_loop_bucket > 4)
+    )
+
+
 def _seed_precompile_pairs(monkeypatch, *, lockstep, dp_step_max_reqs):
     """Run _precompile_draft_seed with its compiled programs replaced by
     recorders, and return the (request bucket, loop bucket) pairs it warms the
