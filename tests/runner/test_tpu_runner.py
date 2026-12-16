@@ -89,6 +89,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
@@ -1093,7 +1094,7 @@ def test_init_speculative_decoding_dispatches_dflash_and_dspark(monkeypatch):
         _run("dflash", SimpleNamespace(architectures=["LiLiCorrDraftModel"]))
 
 
-def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
+def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
     monkeypatch,
 ):
     monkeypatch.setattr(
@@ -1117,16 +1118,27 @@ def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
         return TPUModelRunner.post_profile_hbm_reserves(runner)
 
     assert _reserves(None).draft_step == 0
+    assert _reserves(None).draft_probs == 0
     mock_drafter = MagicMock()
     mock_drafter.draft_step_hbm_bytes.return_value = 999
+    mock_drafter.probabilistic_hbm_reserve_bytes.return_value = 777
     assert _reserves(mock_drafter).draft_step == 0
+    assert _reserves(mock_drafter).draft_probs == 0
 
     dflash1 = object.__new__(DFlashProposer)
     assert _reserves(dflash1).draft_step == 0
+    assert _reserves(dflash1).draft_probs == 0
 
     dflash2 = object.__new__(DFlash2Proposer)
     dflash2.draft_step_hbm_bytes = lambda: 12345
     assert _reserves(dflash2).draft_step == 12345
+    assert _reserves(dflash2).draft_probs == 0
+
+    # The q buffer reserve, which the KV cache would otherwise take.
+    dspark = object.__new__(DSparkProposer)
+    dspark.probabilistic_hbm_reserve_bytes = lambda: 777
+    assert _reserves(dspark).draft_probs == 777
+    assert _reserves(dspark).draft_step == 0
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():

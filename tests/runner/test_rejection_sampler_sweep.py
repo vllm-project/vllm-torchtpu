@@ -304,7 +304,8 @@ def test_rotated_sweep_holds_no_collective(
     and with torch.distributed's collectives raising if called eagerly.
     optional_paths also warms the greedy top-token verify and the top-k
     candidate sampling path. A probabilistic drafter also warms the random
-    path with q."""
+    path with q; its q gather is a CPU stub here, so the sweep covers the
+    sampler's graph with q but not the gather's own graph."""
     graphs: list[torch.fx.GraphModule] = []
     sampler_graphs: dict[str, list[torch.fx.GraphModule]] = {}
     for name in (

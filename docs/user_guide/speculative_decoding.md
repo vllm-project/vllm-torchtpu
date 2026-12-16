@@ -137,7 +137,7 @@ Limits:
 
 ##### HBM reserve
 
-The startup memory profile never drafts, so the server sets HBM aside for probabilistic drafting before it sizes the KV cache, and logs it as `draft_probs_hbm_reserve_gb` in the `Memory statistics` line. With vocabulary V, K = `num_speculative_tokens`, R = `--max-num-seqs`, B the query block (K tokens for a dense checkpoint, K + 1 for a speculators-format one), `rows` the largest draft bucket's tokens divided by B, and L the longest verify chunk's padded logits length, the reserve holds:
+The startup memory profile never drafts, so the server sets HBM aside for probabilistic drafting before it sizes the KV cache, and logs it as `draft_probs_hbm_reserve_gb` in the `Memory statistics` line. With vocabulary V, K = `num_speculative_tokens`, R = `--max-num-seqs` (raised to 8 if lower), B the query block (K tokens for a dense checkpoint, K + 1 for a speculators-format one), `rows` the largest draft bucket's tokens divided by B, and L the longest verify chunk's padded logits length, the reserve holds:
 
 | Term | Shape | dtype |
 |---|---|---|
