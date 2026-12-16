@@ -86,6 +86,7 @@ def _qb_rope_kernel(
     window, tile = pl.program_id(0), pl.program_id(1)
     slots = obuf_ref.shape[0]
     step = window * tiles + tile
+    last_step = windows * tiles - 1
     last = windows * tiles * pairs - 1
     tail_start = head_dim - _LANE
     out_words = out_hbm.bitcast(jnp.uint32)  # [tokens, heads/2, head_dim]
@@ -179,7 +180,7 @@ def _qb_rope_kernel(
     # and output streams), each pair's output DMA starts as soon as it can.
     defer = tiles > 1 and slots >= 2 * pairs - 1
 
-    def pipeline(first_step):
+    def pipeline(first_step, defer):
         first = step * pairs  # global index of this step's pair 0
         posted = range(0 if first_step else -1, pairs - 1)  # pairs first + j
 
@@ -288,10 +289,18 @@ def _qb_rope_kernel(
                 [low_tail, high_tail], packed_dtype=jnp.bfloat16
             )
 
-    pl.when(step == 0)(lambda: pipeline(first_step=True))
-    pl.when(step > 0)(lambda: pipeline(first_step=False))
+    pl.when(step == 0)(lambda: pipeline(first_step=True, defer=defer))
+    if defer:
+        # The last step starts each output DMA as soon as it can, so they do
+        # not all trail the kernel.
+        pl.when(jnp.logical_and(step > 0, step < last_step))(
+            lambda: pipeline(first_step=False, defer=True)
+        )
+        pl.when(step == last_step)(lambda: pipeline(first_step=False, defer=False))
+    else:
+        pl.when(step > 0)(lambda: pipeline(first_step=False, defer=False))
 
-    @pl.when(step == windows * tiles - 1)
+    @pl.when(step == last_step)
     def finish():
         if last >= slots:  # reclaim(last)
             dma(jnp.int32(last - slots), "wait")
