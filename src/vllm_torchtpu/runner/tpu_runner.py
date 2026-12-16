@@ -3009,6 +3009,15 @@ class TPUModelRunner(GPUModelRunner):
         token_in_tpu_pre_next_tokens_indices: np.ndarray,
     ) -> torch.Tensor:
         """Apply async token substitution if needed."""
+        if model_features.current().subst_fresh_ids:
+            fresh = spec_step_glue.substitute_fresh_ids(
+                self,
+                input_ids,
+                token_in_tpu_cur_input_indices,
+                token_in_tpu_pre_next_tokens_indices,
+            )
+            if fresh is not None:
+                return fresh
         if len(token_in_tpu_cur_input_indices) == 0:
             return input_ids
 
@@ -3021,17 +3030,10 @@ class TPUModelRunner(GPUModelRunner):
         if getattr(self, "_fast_token_substitution", False):
             # Fast path 1: Direct device token slicing for 1:1 steady-state decode
             # Bypasses the _substitute_placeholder_token kernel entirely when unpadded
-            n_subst = len(token_in_tpu_cur_input_indices)
-            if (
-                n_subst == len(input_ids)
-                and np.array_equal(
-                    token_in_tpu_cur_input_indices,
-                    np.arange(len(input_ids), dtype=np.int32),
-                )
-                and np.array_equal(
-                    token_in_tpu_pre_next_tokens_indices,
-                    np.arange(len(input_ids), dtype=np.int32),
-                )
+            if spec_step_glue.is_identity_substitution(
+                len(input_ids),
+                token_in_tpu_cur_input_indices,
+                token_in_tpu_pre_next_tokens_indices,
             ):
                 next_tpu = self._pre_async_results.next_tokens_tpu.flatten().to(
                     input_ids.dtype
@@ -8535,6 +8537,8 @@ class TPUModelRunner(GPUModelRunner):
                     logger.info(
                         "  -- num_tokens: %d, next_len: %d", num_tokens, shape[0]
                     )
+        if model_features.current().subst_fresh_ids:
+            spec_step_glue.precompile_subst_fresh_ids(self)
 
     def _precompile_rejection_sampler(self) -> None:
         """Warm the spec-decode verify path so it doesn't recompile at runtime.

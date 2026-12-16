@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Async spec-decode shared feature spec_tail_compiled (default off == main)."""
+"""Async spec-decode shared features (default off == main): spec_tail_compiled
+and subst_fresh_ids."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -110,6 +112,217 @@ def test_spec_tail_matches_per_chunk_assembly(monkeypatch, bucketed):
     assert drafts == t_drafts == {0: 2, 1: 2}
 
 
+@pytest.mark.parametrize("src_dtype", [torch.int32, torch.int64])
+def test_subst_programs_match_eager_substitution(src_dtype):
+    """int32 sources (exact-count drafters) keep the dtype, so only `clone`
+    keeps the output off the parked source."""
+    source = torch.arange(20, dtype=src_dtype)
+    ids = spec_step_glue.subst_prefix_impl(source, 6, torch.int32)
+    assert ids.dtype == torch.int32
+    assert ids.tolist() == list(range(6))
+    assert ids.data_ptr() != source.data_ptr()
+
+
+def _subst_runner(next_tokens_tpu):
+    runner = SimpleNamespace(
+        _fast_token_substitution=True,
+        _is_async_drafter=True,
+        _pre_async_results=SimpleNamespace(next_tokens_tpu=next_tokens_tpu),
+    )
+    return _bind(runner, "_apply_async_token_substitution")
+
+
+class _TpuSource:
+    """A parked source that reports a TPU device (the fast path only runs
+    on TPU); the compiled programs are replaced with their eager bodies."""
+
+    device = SimpleNamespace(type="tpu")
+
+    def __init__(self, values: torch.Tensor):
+        self.values = values
+
+    def numel(self) -> int:
+        return self.values.numel()
+
+
+def test_subst_fresh_ids_path(monkeypatch):
+    _features(monkeypatch, subst_fresh_ids=True)
+    monkeypatch.setattr(
+        spec_step_glue,
+        "subst_prefix_compiled",
+        lambda src, n, dtype: spec_step_glue.subst_prefix_impl(src.values, n, dtype),
+    )
+    runner = _subst_runner(_TpuSource(torch.arange(12)))
+    n = 4
+    idx = np.arange(n, dtype=np.int32)
+    out = runner._apply_async_token_substitution(
+        torch.zeros(n, dtype=torch.int32), idx, idx
+    )
+    assert out.tolist() == [0, 1, 2, 3]
+    # The input ids' dtype, not the int64 source's: the warmed target dtype.
+    assert out.dtype == torch.int32
+
+
+def test_subst_fresh_ids_default_off_never_runs(monkeypatch):
+    _features(monkeypatch)
+    runner = _subst_runner(_TpuSource(torch.arange(12)))
+
+    def fail(*args):
+        raise AssertionError("fresh-ids path ran with the feature off")
+
+    monkeypatch.setattr(spec_step_glue, "substitute_fresh_ids", fail)
+    input_ids = torch.zeros(4, dtype=torch.int32)
+    empty = np.zeros(0, dtype=np.int32)
+    assert runner._apply_async_token_substitution(input_ids, empty, empty) is (
+        input_ids
+    )
+
+
+def _no_fast_substitution(runner):
+    runner._fast_token_substitution = False
+
+
+def _no_async_drafter(runner):
+    runner._is_async_drafter = False
+
+
+def _no_parked_results(runner):
+    runner._pre_async_results = None
+
+
+def _no_parked_source(runner):
+    runner._pre_async_results.next_tokens_tpu = None
+
+
+def _cpu_source(runner):
+    runner._pre_async_results.next_tokens_tpu = torch.arange(12)
+
+
+def _short_source(runner):
+    runner._pre_async_results.next_tokens_tpu = _TpuSource(torch.arange(3))
+
+
+@pytest.mark.parametrize(
+    "unmet",
+    [
+        _no_fast_substitution,
+        _no_async_drafter,
+        _no_parked_results,
+        _no_parked_source,
+        _cpu_source,
+        _short_source,
+    ],
+)
+def test_subst_fresh_ids_falls_back(monkeypatch, unmet):
+    """Each unmet condition returns None, so the shared substitution runs;
+    with every condition met the compiled slice runs."""
+    _features(monkeypatch, subst_fresh_ids=True)
+    monkeypatch.setattr(
+        spec_step_glue,
+        "subst_prefix_compiled",
+        lambda src, n, dtype: spec_step_glue.subst_prefix_impl(src.values, n, dtype),
+    )
+    idx = np.arange(4, dtype=np.int32)
+    runner = _subst_runner(_TpuSource(torch.arange(12)))
+    assert (
+        spec_step_glue.substitute_fresh_ids(runner, torch.zeros(4), idx, idx)
+        is not None
+    )
+    unmet(runner)
+    assert spec_step_glue.substitute_fresh_ids(runner, torch.zeros(4), idx, idx) is None
+
+
+def test_subst_fresh_ids_falls_back_on_a_shifted_step(monkeypatch):
+    """A non-1:1 step returns None: the shared substitution runs."""
+    _features(monkeypatch, subst_fresh_ids=True)
+    runner = _subst_runner(_TpuSource(torch.arange(12)))
+    idx = np.arange(4, dtype=np.int32)
+    shifted = idx + 1
+    assert (
+        spec_step_glue.substitute_fresh_ids(runner, torch.zeros(4), idx, shifted)
+        is None
+    )
+
+
+def test_precompile_subst_fresh_ids_warms_the_parked_length(monkeypatch):
+    """A step split into chunks parks more than max_num_reqs rows
+    (`_async_spec_source_rows`); the warm-up uses that parked length, both
+    source dtypes and every token bucket up to it."""
+    _features(monkeypatch, subst_fresh_ids=True)
+    warmed = []
+    monkeypatch.setattr(
+        spec_step_glue,
+        "subst_prefix_compiled",
+        lambda src, n, dtype: warmed.append((src.numel(), src.dtype, n, dtype))
+        or src[:n],
+    )
+    runner = SimpleNamespace(
+        _fast_token_substitution=True,
+        _is_async_drafter=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        max_num_reqs=4,
+        _async_spec_source_rows=lambda: 6,
+        num_tokens_paddings=[8, 16, 64],
+        device=torch.device("cpu"),
+        _precompile_timed=lambda name: nullcontext(),
+    )
+    spec_step_glue.precompile_subst_fresh_ids(runner)
+    span = 6 * (1 + K)
+    assert warmed == [
+        (span, src_dtype, n, torch.int32)
+        for n in (8, 16)
+        for src_dtype in (torch.int32, torch.int64)
+    ]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_placeholder_warmup_calls_subst_fresh_ids_warmup_only_when_on(
+    monkeypatch, enabled
+):
+    """`TPUModelRunner._precompile_substitute_placeholder_token` is the
+    caller of `precompile_subst_fresh_ids`: with the field on it calls the
+    warm-up once, with it off it does not."""
+    _features(monkeypatch, subst_fresh_ids=enabled)
+    calls = []
+    monkeypatch.setattr(spec_step_glue, "precompile_subst_fresh_ids", calls.append)
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        num_reqs_paddings=[],
+        num_tokens_paddings=[],
+        _is_async_drafter=False,
+        _precompile_timed=lambda name: nullcontext(),
+    )
+    TPUModelRunner._precompile_substitute_placeholder_token(runner)
+    assert calls == ([runner] if enabled else [])
+
+
+def test_identity_substitution_rule():
+    """The one 1:1 test both substitution paths use."""
+    ident = np.arange(4, dtype=np.int32)
+    assert spec_step_glue.is_identity_substitution(4, ident, ident)
+    assert not spec_step_glue.is_identity_substitution(5, ident, ident)
+    assert not spec_step_glue.is_identity_substitution(4, ident, ident[::-1].copy())
+    assert not spec_step_glue.is_identity_substitution(
+        4, np.array([0, 1, 3, 2], dtype=np.int32), ident
+    )
+
+
+@pytest.mark.parametrize("fast, drafter", [(False, True), (True, False)])
+def test_precompile_subst_fresh_ids_needs_fast_substitution_and_drafter(
+    monkeypatch, fast, drafter
+):
+    """Without fast token substitution (whose eager slice the program
+    replaces) or without an async drafter nothing is warmed; the first case
+    warns that the field has no effect."""
+    _features(monkeypatch, subst_fresh_ids=True)
+    warnings = []
+    monkeypatch.setattr(spec_step_glue.logger, "warning_once", warnings.append)
+    runner = SimpleNamespace(_fast_token_substitution=fast, _is_async_drafter=drafter)
+    # Would raise AttributeError (no speculative_config) past the gates.
+    spec_step_glue.precompile_subst_fresh_ids(runner)
+    assert len(warnings) == (0 if fast else 1)
+
+
 @pytest.mark.parametrize("drafter, prefill_only", [(False, False), (True, True)])
 def test_precompile_spec_tail_skips_workers_that_do_not_verify(drafter, prefill_only):
     """A pipeline stage before the last keeps speculative_config but never
@@ -139,14 +352,16 @@ def _num_compilations() -> int:
 
 
 def _warmup_runner(max_num_reqs: int = 4):
-    """What `precompile_spec_tail` and the served calls read, on TPU, with
-    the runner's real `_precompile_timed` (no_grad, as serving runs)."""
+    """What `precompile_spec_tail`, `precompile_subst_fresh_ids` and the
+    served calls read, on TPU, with the runner's real `_precompile_timed`
+    (no_grad, as serving runs)."""
     runner = SimpleNamespace(
         device=torch.device("tpu"),
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         scheduler_config=SimpleNamespace(async_scheduling=True),
         _is_async_drafter=True,
         _mtp_prefill_only=False,
+        _fast_token_substitution=True,
         # Exact-count drafts (Eagle3 / MTP): `[num_reqs, K]` int32.
         drafter=_ExactDrafter(),
         max_num_reqs=max_num_reqs,
@@ -154,9 +369,16 @@ def _warmup_runner(max_num_reqs: int = 4):
         check_recompilation=False,
         enforce_eager=False,
         _adaptive_verification=None,
+        _pre_async_results=None,
         _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
+        _async_spec_source_rows=lambda: max_num_reqs,
     )
-    return _bind(runner, "_precompile_timed", "_update_num_xla_graphs")
+    return _bind(
+        runner,
+        "_precompile_timed",
+        "_update_num_xla_graphs",
+        "_park_async_spec_source",
+    )
 
 
 def _bucketed_draft_rows(num_reqs: int) -> list[int]:
@@ -224,3 +446,36 @@ def test_spec_tail_warmup_covers_a_served_step(monkeypatch, bucketed):
     )
     assert torch.equal(src, ref_src)
     assert torch.equal(num_rejected[:num_reqs], ref_rejected[:num_reqs])
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("src_dtype", [torch.int32, torch.int64])
+def test_subst_fresh_ids_warmup_covers_a_served_step(monkeypatch, src_dtype):
+    """After `precompile_subst_fresh_ids`, a served 1:1 steady-decode
+    substitution from the source `_park_async_spec_source` parks (int32 from
+    exact-count drafters, int64 from bucketed ones) traces no new graph and
+    compiles no new XLA program."""
+    _features(monkeypatch, subst_fresh_ids=True)
+    runner = _warmup_runner()
+    spec_step_glue.precompile_subst_fresh_ids(runner)
+    graphs = _dynamo_graphs()
+
+    n = 8
+    # Three live requests: the park pads the source to the 4-row bound.
+    sampled = torch.arange(3 * (1 + K), dtype=src_dtype).to(runner.device)
+    parked, _ = runner._park_async_spec_source(
+        sampled, torch.zeros(3, dtype=torch.int32).to(runner.device)
+    )
+    runner._pre_async_results = SimpleNamespace(next_tokens_tpu=parked)
+    input_ids = torch.zeros(n, dtype=torch.int32).to(runner.device)
+    served = [parked, input_ids]
+    synchronize_tensors(served)
+    compiles = _num_compilations()
+    ident = np.arange(n, dtype=np.int32)
+    with torch.no_grad():
+        ids = spec_step_glue.substitute_fresh_ids(runner, input_ids, ident, ident)
+    assert ids is not None
+    synchronize_tensors([ids])
+    assert _num_compilations() == compiles
+    assert ids.cpu().tolist() == list(range(n))
+    assert _dynamo_graphs() == graphs

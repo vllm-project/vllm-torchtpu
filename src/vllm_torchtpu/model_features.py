@@ -137,6 +137,15 @@ class SharedFeatures:
     # model shows no startup or step-time regression.
     spec_tail_compiled: bool = False
 
+    # Runner (async spec decode, fast token substitution): a 1:1 steady-decode
+    # substitution is one compiled slice of the parked source
+    # (runner/spec_step_glue.py) instead of an eager view.
+    # Off by default: it adds compiled programs, timed only on the models
+    # that ask for it. TODO(DRZDONG): make it the default and remove this
+    # field once a same-rig TPU run of a second async spec-decode model with
+    # fast token substitution shows no regression.
+    subst_fresh_ids: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
