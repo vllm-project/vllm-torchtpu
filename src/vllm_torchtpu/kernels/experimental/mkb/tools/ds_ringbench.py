@@ -111,7 +111,8 @@ def ar_dma_call(x, w, *, nar, stream, ar_on=True):
                                                scratch_shapes=[pltpu.VMEM((tiles, k, tn), BF16),
                                                                pltpu.SemaphoreType.DMA((tiles,)),
                                                                pltpu.VMEM((m, h), BF16), pltpu.VMEM((m, h), BF16)]),
-        compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20),
+        compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id if ar_on else None,
+                                             vmem_limit_bytes=62 << 20),
         name="ardma")(lax.axis_index("x").astype(jnp.int32).reshape(1), x, w)
 
 
@@ -125,9 +126,9 @@ def main_ar():
         x = jnp.ones((8 * m, 6144), BF16)
         # 36 MB stream per rank: 6 tiles of [6144, 512] (gu-like ring depth); h=6144 cols >= x cols
         w = jnp.ones((8 * 6, 6144, 512), BF16)
-        for nar, stream, ar_on, var in ((1, False, True, "ar1"), (10, False, True, "ar10"), (40, False, True, "ar40"),
+        for nar, stream, ar_on, var in ((1, False, True, "ar1"), (40, False, True, "ar40"),
                                         (1, True, False, "dma36MB"), (1, True, True, "ar1+dma36MB"),
-                                        (10, True, True, "ar10+dma36MB"), (40, True, True, "ar40+dma36MB")):
+                                        (40, True, True, "ar40+dma36MB")):
             f = jax.shard_map(functools.partial(ar_dma_call, nar=nar, stream=stream, ar_on=ar_on), mesh=mesh,
                               in_specs=(P("x"), P("x")), out_specs=P("x"), check_vma=False)
             us = bench(f, x, w, iters=100)
