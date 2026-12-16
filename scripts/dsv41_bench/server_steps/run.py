@@ -292,7 +292,8 @@ def main() -> None:
             MOE_FUSED_EP_KERNEL_IMPL="push",
             MOE_FUSED_EP_PUSH_SC_PREPUSH="2",
             MOE_FUSED_EP_PUSH_TC_EXCHANGE="1",
-            TPU_MOE_EPLB_DYNAMIC="1",
+            # DSV41_EPLB_DYNAMIC=0 serves a static expert layout (TPU_EXPERT_PLACEMENT) instead.
+            TPU_MOE_EPLB_DYNAMIC=os.environ.get("DSV41_EPLB_DYNAMIC", "1"),
             TPU_MOE_EPLB_MODE="decode_only",
             TPU_RECLAIM_COMPILE_MEMORY="1",
             LD_PRELOAD="",

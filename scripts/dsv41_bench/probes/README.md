@@ -33,3 +33,19 @@ Prefix hit reaches 94.6% (minutes 30-40) with the 4x window. Tying InferenceX's 
 disaggregated curve takes p near 0.45; the plan is 0.25. The next loss is balance: while P has a
 backlog only about 6 of its 8 engines have work, because the proxy keeps each session on one rank
 (`PROXY_PREFIX_MIGRATE_FACTOR` moves it).
+
+## Decode on a v7x-16, measured (12-16, 147K context)
+
+`d16.env` is the best decode setup: the colocated recipe's decode flags, the BF16 head with the
+FP8 LM head, and the balanced 25-slot static expert layout with dynamic EPLB off. The workbench
+sources it for the DP16 server-step sweep.
+
+| Probe | Change (one at a time) | ms per step at 12 / 16 / 32 / 48 per rank |
+|---|---|---|
+| pdD5 | decode-only EP16 baseline | 16.96 / 17.34 / 22.33 / 28.26 |
+| pdD6b | + recipe decode flags | 16.23 / - / - / 28.30 |
+| pdD8 | + BF16 head, FP8 LM head | 15.81 / 16.63 / 21.86 / 28.43 |
+| pdD9 | + 25-slot static layout, EPLB off | 15.49 / 16.29 / 21.68 / 29.46 |
+
+The static layout loses 3.6% at 48 per rank, where expert load is less even; above 32 per rank
+keep dynamic EPLB (`DSV41_EPLB_DYNAMIC=1`).
