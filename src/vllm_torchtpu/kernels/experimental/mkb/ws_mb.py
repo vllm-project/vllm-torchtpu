@@ -80,8 +80,11 @@ def _operands(t, cfg, nl, stacked, moe="ep"):
     sn = C._scale_name(cfg, 0)
     ops = [o for o in shared if o.name != sn]
     (sco,) = [o for o in shared if o.name == sn]
-    ops.append(C.Operand(f"{sn}_stk", (1, *sco.shape), sco.dtype, sco.sharded, None, stacked=True, stack=(sco,),
-                         donate=True))
+    # one scale row per 4 layers (the program reads row kv_row // 4): a 1-row stack made period >= 1 read / write past
+    # the stack (no bounds checks) -> garbage, NaN and slice failures at WS_NL >= 8
+    nsc = -(-nl // 4)
+    ops.append(C.Operand(f"{sn}_stk", (nsc, *sco.shape), sco.dtype, sco.sharded, None, stacked=True,
+                         stack=(sco,) * nsc, donate=True))
     for j, b in enumerate(per[0]):
         fam = b.name[:-3]
         ops.append(C.Operand(f"{fam}_stk", (nl, *b.shape), b.dtype, b.sharded, None, weight=b.weight,

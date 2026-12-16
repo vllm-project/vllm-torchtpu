@@ -138,6 +138,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     alias = interpret if alias_caches is None else alias_caches
     sl, bt, cu = meta
     kv_st, idx_st, sc_st = kv, idx, sc
+    # the scale row is kv_row // sc_share and the kernel runs without bounds checks: the stack must cover every KV row
+    assert sc.shape[0] * P.sc_share >= kv.shape[0], (sc.shape, kv.shape, P.sc_share)
     kv1, idx1, sc1 = kv[0], idx[0], sc[0]
     page = msa.page_size(kv1)
     topk = g.topk
