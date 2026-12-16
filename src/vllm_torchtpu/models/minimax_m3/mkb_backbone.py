@@ -602,6 +602,10 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     item; empty = OK."""
     out = []
     mode_ = env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") or "full"
+    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "") in C32_KINDS and \
+            env.get("TPU_MINIMAX_M3_SP_A2A_OPROJ", "") == "replicate":
+        out.append("ATTN_KIND c32split / c32ns need the 2-D o_proj weight: TPU_MINIMAX_M3_SP_A2A_OPROJ=replicate stores it "
+                   "[n, hl, H] (use gather)")
     # local_index_q.refusals on the env (raised at model load otherwise)
     if (env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q", "") or "0") not in ("0", "false", "") and \
             (env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "") or "0") != "0":
@@ -2052,7 +2056,8 @@ def _c32_step_refusals(n: int, kind: str = "c32split") -> list[str]:
                        "(TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS)")
     if envs.TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV.strip():
         out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV is set (c16 kind only; {kind} traces the served env)")
-    if mkb_layout.has("oproj_w") or mkb_layout.has("oproj_s"):
+    # MODE=ws keeps every layer's own o_proj weight (its XLA stacks are MKB-only copies, mkb_layout ws_mode)
+    if (mkb_layout.has("oproj_w") or mkb_layout.has("oproj_s")) and mode() != "ws":
         out.append(f"o_proj in the XLA stacks ({kind} reads each layer's own o_proj weight)")
     return out
 
