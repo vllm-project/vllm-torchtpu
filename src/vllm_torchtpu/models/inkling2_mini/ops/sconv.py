@@ -39,7 +39,14 @@ import torch
 from torch.tpu import pallas
 
 from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
-from vllm_torchtpu.models.inkling2_mini.ops.ragged import token_sequence_ids
+from vllm_torchtpu.models.inkling2_mini.kernels.scatter_row_pairs import (
+    scatter_row_pairs,
+)
+
+# Up to this many tokens (and for odd counts), the head outputs are merged with
+# a gather over all tokens; past it, written in place by one DMA per row pair
+# holding a head.
+_GATHER_MERGE_MAX_TOKENS = 128
 
 
 def taps_by_lag(conv_weight: torch.Tensor) -> torch.Tensor:
@@ -59,6 +66,7 @@ def ragged_short_conv(
     seq_lens: jax.Array,
     *,
     chan_offset: int,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Returns ``(y [T, C] in x.dtype, updated pool)``.
 
@@ -73,6 +81,7 @@ def ragged_short_conv(
       request_distribution: ``[3]``, active request count at index 2.
       seq_lens: ``[max_num_seqs]`` lengths including this step's tokens.
       chan_offset: first pool channel of this stream.
+      interpret: run the Pallas row scatter in interpret mode (CPU tests).
     """
     num_tokens, channels = x.shape
     kernel_size = taps.shape[0]
@@ -94,63 +103,137 @@ def ragged_short_conv(
     )
     total_tokens = jnp.minimum(qsl[-1], num_tokens)
     token = jnp.arange(num_tokens, dtype=jnp.int32)
-    sequence_ids = token_sequence_ids(qsl, num_tokens)
-    offset = token - qsl[sequence_ids]
+    starts = qsl[:-1]
 
     seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
     valid_slot = (state_indices >= 0) & (state_indices < num_slots)
     active = valid_slot & (seq < num_valid_seqs)
     use_state = active & (seq_lens > query_lens)
     channel_slice = slice(chan_offset, chan_offset + channels)
-    window = jnp.where(
-        use_state[:, None, None],
-        pool[jnp.where(use_state, state_indices, 0), :, channel_slice],
-        0,
-    )
+    slot = jnp.where(use_state, state_indices, 0)
+    # window[h]: [max_num_seqs, C], row h of each request's carried inputs.
+    # Row gathers of 2-D slices; a gather of [K - 1, C] slot windows from the
+    # 3-D pool lowers to a loop over requests on TPU.
+    window = [
+        jnp.where(use_state[:, None], pool[:, h, channel_slice][slot], 0)
+        for h in range(history)
+    ]
 
-    weights = taps.astype(jnp.float32)
+    static_taps = taps.astype(jnp.float32)
     if dyn_taps is not None:
         heads = dyn_taps.shape[1]
         if dyn_taps.shape != (num_tokens, heads, kernel_size) or channels % heads:
             raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
-        per_channel = jnp.repeat(dyn_taps.astype(jnp.float32), channels // heads, 1)
-        weights = weights.T[None] + per_channel  # [T, C, K]
-    acc = x.astype(jnp.float32)
-    for lag in range(kernel_size):
-        from_x = jnp.pad(x, ((lag, 0), (0, 0)))[:num_tokens]
-        # Row history - lag + offset of the window precedes the request's first
-        # token by lag - offset rows; it is read only while offset < lag.
-        state_row = jnp.clip(history - lag + offset, 0, history - 1)
-        shifted = jnp.where(
-            (offset >= lag)[:, None], from_x, window[sequence_ids, state_row]
-        ).astype(jnp.float32)
-        tap = weights[lag] if dyn_taps is None else weights[:, :, lag]
-        acc = acc + tap * shifted
+
+    def tap_weights(rows: jax.Array | None) -> list[jax.Array]:
+        """Per-lag fp32 weights of the tokens ``rows`` (all tokens if None)."""
+        if dyn_taps is None:
+            return [static_taps[lag] for lag in range(kernel_size)]
+        dyn = dyn_taps if rows is None else dyn_taps[rows]
+        per_channel = jnp.repeat(dyn.astype(jnp.float32), channels // heads, 1)
+        return [static_taps[lag] + per_channel[:, :, lag] for lag in range(kernel_size)]
+
     num_tap_sets = 1 if dyn_taps is None else 2
-    y = acc / math.sqrt(num_tap_sets * kernel_size + 1)
+    norm = math.sqrt(num_tap_sets * kernel_size + 1)
+
+    def conv(current: jax.Array, shifted: list[jax.Array], weights) -> jax.Array:
+        acc = current.astype(jnp.float32)
+        for lag in range(kernel_size):
+            acc = acc + weights[lag] * shifted[lag].astype(jnp.float32)
+        return acc / norm
+
+    # Tokens at least K - 1 past their request's start read only x.
+    y = conv(
+        x,
+        [jnp.pad(x, ((lag, 0), (0, 0)))[:num_tokens] for lag in range(kernel_size)],
+        tap_weights(None),
+    )
     y = jnp.where((token < total_tokens)[:, None], y, 0).astype(x.dtype)
 
+    # The first K - 1 tokens of each request ("heads", offset j) also read the
+    # window: lag `lag` of head j is x row j - lag, or window row
+    # K - 1 - lag + j while j < lag.
+    head_rows = [jnp.clip(starts + j, 0, num_tokens - 1) for j in range(history)]
+    x_head = [x[rows] for rows in head_rows]
+    head_y = []
+    for j in range(history):
+        shifted = [
+            x_head[j - lag] if j >= lag else window[history - lag + j]
+            for lag in range(kernel_size)
+        ]
+        head_y.append(
+            conv(x_head[j], shifted, tap_weights(head_rows[j])).astype(x.dtype)
+        )
+    head_valid = [
+        (j < query_lens) & (starts + j < total_tokens) for j in range(history)
+    ]
+    y = _merge_heads(y, head_y, head_valid, qsl, total_tokens, interpret=interpret)
+
     # The last `history` inputs of [window, x] for each request.
-    row = jnp.arange(history, dtype=jnp.int32)
-    local = query_lens[:, None] - history + row
-    from_x = x[jnp.clip(qsl[:-1, None] + local, 0, num_tokens - 1)]
-    from_window = jnp.take_along_axis(
-        window, jnp.clip(query_lens[:, None] + row, 0, history - 1)[..., None], 1
-    )
-    new_window = jnp.where((local >= 0)[..., None], from_x, from_window)
     keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
     # Each slot takes the window of the kept request that owns it, if any; a
     # gather and a static-slice update instead of a scatter (see ragged.py).
     owner = keep[None, :] & (
         state_indices[None, :] == jnp.arange(num_slots, dtype=jnp.int32)[:, None]
     )
-    updated = jnp.where(
-        owner.any(axis=1)[:, None, None],
-        new_window[jnp.argmax(owner, axis=1)].astype(pool.dtype),
-        pool[:, :, channel_slice],
-    )
-    pool = pool.at[:, :, channel_slice].set(updated)
+    owned = owner.any(axis=1)[:, None]
+    first_owner = jnp.argmax(owner, axis=1)
+    for h in range(history):
+        local = query_lens - history + h
+        from_x = x[jnp.clip(starts + local, 0, num_tokens - 1)]
+        window_row = jnp.clip(query_lens + h, 0, history - 1)
+        from_window = window[history - 1]
+        for k in range(history - 1):
+            from_window = jnp.where((window_row == k)[:, None], window[k], from_window)
+        new_row = jnp.where((local >= 0)[:, None], from_x, from_window)
+        updated = jnp.where(
+            owned, new_row[first_owner].astype(pool.dtype), pool[:, h, channel_slice]
+        )
+        pool = pool.at[:, h, channel_slice].set(updated)
     return y, pool
+
+
+def _merge_heads(
+    y: jax.Array,
+    head_y: list[jax.Array],
+    head_valid: list[jax.Array],
+    qsl: jax.Array,
+    total_tokens: jax.Array,
+    *,
+    interpret: bool,
+) -> jax.Array:
+    """``y`` with token ``qsl[r] + j`` replaced by ``head_y[j][r]`` wherever
+    ``head_valid[j][r]``: the tokens at offset ``j < len(head_y)`` of their
+    request."""
+    num_tokens = y.shape[0]
+    history = len(head_y)
+    num_seqs = qsl.shape[0] - 1
+    table = jnp.concatenate(head_y)  # row j * num_seqs + r
+
+    def merged(token: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Whether each of ``token`` is a head, and its merged output."""
+        sequence_ids = jnp.sum(
+            qsl[None, 1:num_seqs] <= token[:, None], axis=1, dtype=jnp.int32
+        )
+        offset = token - qsl[sequence_ids]
+        # The same tokens as head_valid, indexed by token instead of (j, r).
+        is_head = (offset < history) & (token < total_tokens)
+        index = jnp.clip(offset, 0, history - 1) * num_seqs + sequence_ids
+        return is_head, jnp.where(is_head[:, None], table[index], y[token])
+
+    if num_tokens <= _GATHER_MERGE_MAX_TOKENS or num_tokens % 2:
+        return merged(jnp.arange(num_tokens, dtype=jnp.int32))[1]
+    # Heads in request order, so the two heads sharing a pair are adjacent;
+    # the pair is written once, by its first head.
+    head = jnp.stack([qsl[:-1] + j for j in range(history)], axis=1).reshape(-1)
+    valid = jnp.stack(head_valid, axis=1).reshape(-1)
+    first_row = head - head % 2
+    is_head, rows = merged(jnp.stack([first_row, first_row + 1], axis=1).reshape(-1))
+    first_is_head = is_head.reshape(-1, 2)[:, 0]
+    write = valid & ((head % 2 == 0) | ~first_is_head)
+    return scatter_row_pairs(
+        y, rows, jnp.where(write, head // 2, -1), interpret=interpret
+    )
 
 
 def inkling2_short_conv(

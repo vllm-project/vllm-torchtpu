@@ -284,10 +284,15 @@ def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
 
 
 @pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
-def test_short_conv_mixed_batch(heads: int | None) -> None:
+@pytest.mark.parametrize(
+    "num_tokens",
+    [32, sconv._GATHER_MERGE_MAX_TOKENS + 32],
+    ids=["gather_merge", "dma_merge"],
+)
+def test_short_conv_mixed_batch(heads: int | None, num_tokens: int) -> None:
     rng = np.random.default_rng(0)
     channels, chan_offset, width, num_slots = 16, 8, 40, 12
-    reqs, max_num_seqs, num_tokens = _CONV_REQS, 10, 32
+    reqs, max_num_seqs = _CONV_REQS, 10
     slots = rng.permutation(num_slots)[: len(reqs)]
     state_indices = np.zeros(max_num_seqs, np.int32)  # padded rows alias slot 0
     state_indices[: len(reqs)] = slots
@@ -320,7 +325,9 @@ def test_short_conv_mixed_batch(heads: int | None) -> None:
             pool[slots[i], :, ch] = np.asarray(_bf16(rng, (_KERNEL - 1, channels)))
 
     y, new_pool = jax.jit(
-        functools.partial(sconv.ragged_short_conv, chan_offset=chan_offset)
+        functools.partial(
+            sconv.ragged_short_conv, chan_offset=chan_offset, interpret=True
+        )
     )(
         jnp.asarray(x), jnp.asarray(pool), jnp.asarray(taps),
         None if dyn is None else jnp.asarray(dyn),
