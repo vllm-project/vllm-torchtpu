@@ -918,14 +918,28 @@ class TestLifecyclePreemptionAndChunkedPrefill:
 
         # Admit 5 concurrent budgeted requests across waves of size <= 2.
         budgets = {"r0": 2, "r1": 1, "r2": 0, "r3": 2, "r4": 1}
+        saved_outputs: dict[str, list[int]] = {}
 
         def schedule_wave(
             wave_ids: list[str], new_ids: list[str], preempted: set[str]
         ) -> None:
+            for rid in preempted:
+                saved_outputs[rid] = list(runner.requests[rid].output_token_ids)
             so = SchedulerOutput.make_empty()
             so.preempted_req_ids = preempted
+            # In vLLM v0.34+, preempted requests are dropped from runner.requests
+            # and re-enter via scheduled_new_reqs with prefill_token_ids carrying
+            # their settled outputs.
+            entering = [
+                rid for rid in wave_ids if rid in new_ids or rid not in runner.requests
+            ]
             so.num_scheduled_tokens = {
-                rid: (len(prompt) if rid in new_ids else 1) for rid in wave_ids
+                rid: (
+                    len(prompt) + len(saved_outputs.get(rid, []))
+                    if rid in entering
+                    else 1
+                )
+                for rid in wave_ids
             }
             so.total_num_scheduled_tokens = sum(so.num_scheduled_tokens.values())
             so.scheduled_new_reqs = [
@@ -940,11 +954,11 @@ class TestLifecyclePreemptionAndChunkedPrefill:
                     block_ids=([1],),
                     num_computed_tokens=0,
                     lora_request=None,
-                    prefill_token_ids=list(prompt),
+                    prefill_token_ids=[*prompt, *saved_outputs.get(rid, [])],
                 )
-                for rid in new_ids
+                for rid in entering
             ]
-            cached = [rid for rid in wave_ids if rid not in new_ids]
+            cached = [rid for rid in wave_ids if rid not in entering]
             if cached:
                 so.scheduled_cached_reqs = CachedRequestData(
                     req_ids=cached,
@@ -984,7 +998,7 @@ class TestLifecyclePreemptionAndChunkedPrefill:
         # Wave 3: preempt r2, r3 & admit r4 (5th live request!) alongside
         # cold-reentering r0.
         schedule_wave(["r4", "r0"], ["r4"], {"r2", "r3"})
-        assert len(runner.requests) == 5 and len(tracker.requests) == 5
+        assert set(runner.requests) == {"r4", "r0"} and len(tracker.requests) == 5
         # r0 already has [20] (1/2 budget used): next token [21] hits 2/2, then forces!
         assert decode_wave(["r4", "r0"], [60, 21]) == [60, 21]
         assert decode_wave(["r4", "r0"], [61, 22]) == [GEMMA4_END[0], GEMMA4_END[0]]
