@@ -1465,3 +1465,167 @@ class TestStagingPathLog(unittest.TestCase):
             self.assertEqual(len(calls), 1, (kv, dma))
             self.assertIn(text, calls[0].args[0] % calls[0].args[1:])
             self.assertEqual(lay.dma, dma and kv != 192)
+
+
+# -- KV stacks (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): rows of [L, NB, ...] -----
+
+_STACK_LAYERS = 5
+
+
+def _stacks(rng):
+    """c32-shaped layer-major stacks: K/V and index for 5 layers, shared
+    scales for layers 0 and 4 (the served share of one in four)."""
+    return [
+        _random_pool((_STACK_LAYERS, NUM_BLOCKS, 16, 4, 256), "uint8", rng),
+        _random_pool((_STACK_LAYERS, NUM_BLOCKS, 17, 4, 128), "uint8", rng),
+        _random_pool((2, NUM_BLOCKS, 8, 128), "float32", rng),
+    ]
+
+
+def _stack_layout(stacks, rows, dma):
+    """The registration order of `register_kv_caches`: every row of each
+    stack, stack after stack."""
+    members = tuple((b, r) for b, s in enumerate(stacks) for r in range(s.shape[0]))
+
+    def geom(shape, a):
+        return rs.PoolGeometry(tuple(shape), str(a.dtype), a.itemsize)
+
+    return rs.StagingLayout(
+        num_blocks=NUM_BLOCKS,
+        rows=rows,
+        pools=tuple(geom(stacks[b].shape[1:], stacks[b]) for b, _ in members),
+        dma=dma,
+        members=members,
+        bases=tuple(geom(s.shape, s) for s in stacks),
+    )
+
+
+def _flat(stacks):
+    """The same arrays as one owning array per row (the non-stacked path)."""
+    return [np.ascontiguousarray(s[r]) for s in stacks for r in range(s.shape[0])]
+
+
+@pytest.mark.parametrize("dma", [False, True])
+def test_stack_rows_stage_like_separate_arrays(dma):
+    rng = np.random.default_rng(7)
+    stacks, dst = _stacks(rng), _stacks(rng)
+    src_blocks, dst_blocks = [3, 0, 11, 5, 7], [9, 2, 4, 10, 1]
+    slots = [100 + i for i in range(len(src_blocks))]
+    flat_layout = rs.StagingLayout(
+        num_blocks=NUM_BLOCKS,
+        rows=8,
+        pools=_stack_layout(stacks, 8, dma).pools,
+        dma=dma,
+    )
+    path = _DmaStagedPath if dma else _StagedPath
+    flat = path.__new__(path)
+    _StagedPath.__init__(flat, _flat(stacks), 8, layout=flat_layout)
+    stacked = path.__new__(path)
+    _StagedPath.__init__(stacked, stacks, 8, layout=_stack_layout(stacks, 8, dma))
+    if dma:
+        for p in (flat, stacked):
+            pack, unpack = rs.make_dma_programs(p.layout, interpret=True)
+            p.pack, p.unpack = jax.jit(pack), jax.jit(unpack)
+    flat.save(_flat(stacks), src_blocks, slots, [4, 3, 2, 1, 0])
+    stacked.save(stacks, src_blocks, slots, [4, 3, 2, 1, 0])
+    # Same row bytes in the host store ...
+    for s in slots:
+        assert stacked.host[s] == flat.host[s]
+    want = flat.load(_flat(dst), slots, dst_blocks, [7, 6, 5, 4, 3])
+    got = stacked.load(dst, slots, dst_blocks, [7, 6, 5, 4, 3])
+    # ... and the same bytes land in every row of every stack; the rest of
+    # each stack (other blocks) is untouched.
+    assert [g.tobytes() for g in _flat(got)] == [w.tobytes() for w in want]
+    for g, d in zip(_flat(got), _flat(dst)):
+        keep = [b for b in range(NUM_BLOCKS) if b not in dst_blocks]
+        assert g[keep].tobytes() == d[keep].tobytes()
+
+
+def test_stack_negative_control_wrong_row_is_caught():
+    rng = np.random.default_rng(8)
+    stacks = _stacks(rng)
+    layout = _stack_layout(stacks, 8, False)
+    swapped = list(layout.members)
+    swapped[0], swapped[1] = swapped[1], swapped[0]  # rows 0/1 of the K/V stack
+    bad = rs.StagingLayout(
+        num_blocks=NUM_BLOCKS, rows=8, pools=layout.pools,
+        members=tuple(swapped), bases=layout.bases,
+    )
+    good_path = _StagedPath(stacks, 8, layout=layout)
+    bad_path = _StagedPath(stacks, 8, layout=bad)
+    good_path.save(stacks, [3], [100], [0])
+    bad_path.save(stacks, [3], [100], [0])
+    assert good_path.host[100] != bad_path.host[100]
+
+
+def test_layout_from_tensors_resolves_stack_rows():
+    kv = torch.zeros((_STACK_LAYERS, NUM_BLOCKS, 16, 4, 256), dtype=torch.uint8)
+    sc = torch.zeros((2, NUM_BLOCKS, 8, 128), dtype=torch.float32)
+    own = torch.zeros((NUM_BLOCKS, 17, 4, 128), dtype=torch.uint8)
+    pools = [rs.StackRow(kv, r) for r in range(_STACK_LAYERS)] + [own] + [
+        rs.StackRow(sc, r) for r in range(2)
+    ]
+    for dma in (False, True):
+        lay = rs.layout_from_tensors(pools, NUM_BLOCKS, 8, dma=dma)
+        want = tuple((0, r) for r in range(5)) + ((1, -1), (2, 0), (2, 1))
+        assert lay.members == want
+        assert [b.shape for b in lay.bases] == [kv.shape, own.shape, sc.shape]
+        flat = rs.layout_from_tensors(
+            [kv[r] for r in range(5)] + [own] + [sc[r] for r in range(2)],
+            NUM_BLOCKS, 8, dma=dma,
+        )
+        assert flat.members == () and lay.pools == flat.pools
+        assert lay.row_bytes == flat.row_bytes and lay.dma == flat.dma == dma
+        assert lay.dma_plan == flat.dma_plan
+        assert lay.signature() != flat.signature()
+    geoms, members, bases, tensors = rs.resolve_pools(pools)
+    assert [t is x for t, x in zip(tensors, (kv, own, sc))] == [True] * 3
+
+
+def test_layout_rejects_member_outside_its_base():
+    g = rs.PoolGeometry((NUM_BLOCKS, 8, 128), "float32", 4)
+    base = rs.PoolGeometry((2, NUM_BLOCKS, 8, 128), "float32", 4)
+    with pytest.raises(ValueError, match="not in base"):
+        rs.StagingLayout(
+            num_blocks=NUM_BLOCKS, rows=2, pools=(g,), members=((0, 2),), bases=(base,)
+        )
+    with pytest.raises(ValueError, match="go together"):
+        rs.StagingLayout(num_blocks=NUM_BLOCKS, rows=2, pools=(g,), members=((0, 0),))
+
+
+def test_init_staging_takes_stack_rows_and_checks_bases():
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    kv = torch.zeros((_STACK_LAYERS, NUM_BLOCKS, 16, 4, 256), dtype=torch.uint8)
+    sc = torch.zeros((2, NUM_BLOCKS, 8, 128), dtype=torch.float32)
+    pools = [rs.StackRow(kv, r) for r in range(_STACK_LAYERS)] + [
+        rs.StackRow(sc, r) for r in range(2)
+    ]
+    conn = object.__new__(TPURaidenOffloadingConnector)
+    conn._staging_blocks = 4
+    conn.connector_worker = SimpleNamespace(kv_cache_config=SimpleNamespace())
+    conn._vllm_config = None
+    real = rs.StagingBuffer
+    made = {}
+
+    def cpu_buffer(*args, **kwargs):
+        made["buf"] = real(*args, programs=_torch_programs, **kwargs)
+        return made["buf"]
+
+    with (
+        patch("vllm_torchtpu.offload.raiden_connector.StagingBuffer", cpu_buffer),
+        patch("vllm_torchtpu.offload.raiden_connector.kv_cache_config_leaves"),
+        patch(
+            "vllm_torchtpu.offload.raiden_connector.staging_hbm_reserve_bytes",
+            return_value=1 << 40,
+        ),
+        patch("vllm_torchtpu.utils.synchronize_tensors"),
+    ):
+        canonical = conn._init_staging(pools, NUM_BLOCKS)
+    buf = made["buf"]
+    assert buf.pools[0] is kv and buf.pools[1] is sc and len(buf.pools) == 2
+    assert canonical.page_size_bytes == buf.layout.row_bytes
+    # A stack that does not own its storage (a view into a bigger buffer) is refused.
+    big = torch.zeros((_STACK_LAYERS + 1, NUM_BLOCKS, 16, 4, 256), dtype=torch.uint8)
+    with pytest.raises(AssertionError, match="own its storage"):
+        conn._init_staging([rs.StackRow(big[1:], 0)], NUM_BLOCKS)

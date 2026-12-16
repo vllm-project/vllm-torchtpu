@@ -101,12 +101,14 @@ from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.raiden_staging import (
+    StackRow,
     StagedStepOutput,
     StagedTransferScheduler,
     StagingBuffer,
     kv_cache_config_leaves,
     layout_from_tensors,
     padded_row_bytes,
+    resolve_pools,
     staging_hbm_reserve_bytes,
 )
 from vllm_torchtpu.offload.raiden_store import (
@@ -1730,7 +1732,10 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                         tensor=int8_view, page_size_bytes=page_size_bytes
                     )
                 )
-                pool_natives[(stack.untyped_storage().data_ptr(), r)] = stack[r]
+                # Staging addresses the row inside the stack (the programs take
+                # the stack once), never a row slice of it.
+                key = (stack.untyped_storage().data_ptr(), r)
+                pool_natives[key] = StackRow(stack, r)
 
         # Retain pool tensor references to dispatch their writes during save fences.
         self._pool_sync_tensors = [pool_tensor.tensor for pool_tensor in pool_tensors]
@@ -1758,11 +1763,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         )
 
     def _init_staging(
-        self, pools: list[torch.Tensor], num_blocks: int
+        self, pools: list[torch.Tensor | StackRow], num_blocks: int
     ) -> CanonicalKVCacheTensor:
         """Allocates the staging rows, compiles their programs, and returns
-        them as the one canonical tensor Raiden registers."""
-        for pool in pools:
+        them as the one canonical tensor Raiden registers. `pools` are KV
+        arrays or `StackRow`s (rows of layer-major KV stacks); each base array
+        (an array, or a whole stack) must own its storage."""
+        bases = resolve_pools(pools)[3]
+        for pool in bases:
             storage_bytes = pool.untyped_storage().nbytes()
             assert (
                 pool.is_contiguous()
@@ -1791,14 +1799,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             pools,
             num_blocks=num_blocks,
             rows=self._staging_blocks,
-            device=pools[0].device,
+            device=bases[0].device,
         )
 
         from vllm_torchtpu.utils import synchronize_tensors
 
         with torch.no_grad():
             staging.precompile()
-        synchronize_tensors([staging.tensor, *pools])
+        synchronize_tensors([staging.tensor, *staging.pools])
         self._staging = staging
         logger.info(
             "TPURaidenOffloadingConnector: staged offload on: %d staging rows "
