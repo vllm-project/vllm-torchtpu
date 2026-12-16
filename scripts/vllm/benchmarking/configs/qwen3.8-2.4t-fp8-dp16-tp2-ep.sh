@@ -55,10 +55,10 @@ EVAL_TOLERANCE="0.02"
 
 # Active serving and kernel optimization flags (each overrides envs.py default).
 # Remove each line once its path becomes default-on for this model/topology.
-# Enable fused expert-parallel MoE v2 kernel.
-export USE_MOE_FUSED_EP_KERNEL="1"
-# Shard MoE v2 routing plan across EP ranks.
-export MOE_FUSED_EP_V2_SHARDED_PLAN="1"
+# Enable routing MoE kernel (mutually exclusive with USE_MOE_FUSED_EP_KERNEL).
+export TPU_USE_ROUTING_MOE="1"
+# Skip padded tokens in MoE dispatch.
+export TPU_MOE_SKIP_PADDED_TOKENS="1"
 # Keep SparseCore MoE off until validated at DP16xTP2.
 export USE_MOE_SPARSE_CORE="0"
 # Use compact-mamba KV pool layout (prefix caching is off here).
@@ -77,9 +77,10 @@ export LIBTPU_INIT_ARGS="--xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_
 
 # Required on Ray multi-host runs so non-VLLM_* exports reach remote workers
 # and DP engine actors instead of being silently dropped.
-export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="USE_MOE_FUSED_EP_KERNEL,MOE_FUSED_EP_V2_SHARDED_PLAN,USE_MOE_SPARSE_CORE,TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL,TPU_DP_VOCAB_PARALLEL,TPU_GDN_QKVZ_KERNEL_LAYOUT,TPU_USE_TOKAMAX_GDN,TPU_TOKEN_BUCKET_EXTRA,LIBTPU_INIT_ARGS"
+export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="TPU_USE_ROUTING_MOE,TPU_MOE_SKIP_PADDED_TOKENS,USE_MOE_SPARSE_CORE,TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL,TPU_DP_VOCAB_PARALLEL,TPU_GDN_QKVZ_KERNEL_LAYOUT,TPU_USE_TOKAMAX_GDN,TPU_TOKEN_BUCKET_EXTRA,LIBTPU_INIT_ARGS"
 
 # Compact no-space JSON so run_benchmarks.sh and multihost_lib.sh word-split cleanly.
 # Explicit --block-size 128 avoids falling back to 32-token pages when
-# TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 disables preferred hybrid page sizing.
-EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:+$EXTRA_SERVE_ARGS }--block-size 128 --additional-config {\"tpu_online_fp8\":{\"enabled\":true,\"weight_scheme\":\"per_block\",\"weight_block_size\":[1,512],\"targets\":[\"*.self_attn.qkv_proj\",\"*.self_attn.o_proj\",\"*.linear_attn.in_proj_*\",\"*.linear_attn.out_proj\",\"*.mlp.shared_expert.gate_up_proj\",\"*.mlp.shared_expert.down_proj\"]}}"
+# TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 disables preferred hybrid page sizing;
+# tpu_moe_remote_scatter uses per-device tokens directly because DP > 1.
+EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:+$EXTRA_SERVE_ARGS }--block-size 128 --additional-config {\"tpu_moe_remote_scatter\":true,\"tpu_online_fp8\":{\"enabled\":true,\"weight_scheme\":\"per_block\",\"weight_block_size\":[1,512],\"targets\":[\"*.self_attn.qkv_proj\",\"*.self_attn.o_proj\",\"*.linear_attn.in_proj_*\",\"*.linear_attn.out_proj\",\"*.mlp.shared_expert.gate_up_proj\",\"*.mlp.shared_expert.down_proj\"]}}"

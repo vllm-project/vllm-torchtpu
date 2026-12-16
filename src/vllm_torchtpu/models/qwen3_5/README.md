@@ -51,7 +51,7 @@ runner-side code that runs before the first compile, such as the runner's
 | C2: long context | Not defined yet | None |
 | C3: disaggregated | Qwen3.5-397B-A17B-FP8, 1 prefill + 1 decode | `.buildkite/kubernetes/manifests/workloads/qwen3.5-397b-1p1d.yaml` (nightly perf) |
 | C4: Qwen3.8 AgentX | Qwen3.8-2.4T-A95B-FP8, 16 chips (32 devices), TP32 / DCP8 / DP1 + EP32, 256k prefix-cached, routing MoE + remote scatter + SP + MTP k=3 | `scripts/vllm/benchmarking/configs/qwen3.8-2.4t-fp8-tp32-dcp8-ep-agentx.sh` (AgentX perf and eval) |
-| C5: Qwen3.8 8k/1k | Qwen3.8-2.4T-A95B-FP8, 16 chips (32 devices), DP16 x TP2 + EP32, 8k/1k throughput | `scripts/vllm/benchmarking/configs/qwen3.8-2.4t-fp8-dp16-tp2-ep.sh` (8k/1k perf and eval) |
+| C5: Qwen3.8 8k/1k | Qwen3.8-2.4T-A95B-FP8, 16 chips (32 devices), DP16 x TP2 + EP32, 8k/1k throughput, routing MoE + remote scatter | `scripts/vllm/benchmarking/configs/qwen3.8-2.4t-fp8-dp16-tp2-ep.sh` (8k/1k perf and eval) |
 
 Optimizations are folded into these configs once their end-to-end results are
 validated, rather than kept as separate benchmark profiles.
@@ -64,4 +64,4 @@ Check and claim work items on
 before starting bring-up or optimization work. Changes that need hooks in shared core
 directories (`runner/`, `platforms/`, `layers/`, `core/`, `distributed/`,
 `offload/`) land first as standalone shared PRs; this directory holds only
-Qwen3.5-specific code.
+Qwen3.5/Qwen3.8-specific code.
