@@ -871,6 +871,7 @@ def moe_gmm(
     combine_experts: int | None = None,
     reduce_scatter: tuple | None = None,
     x_scale: jax.Array | None = None,
+    row_pieces: tuple[int, int] | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -881,6 +882,8 @@ def moe_gmm(
     ``shared``: the TensorCore combine and the row reduce-scatter of its
     output over the TP mesh run as one kernel, and the result is this
     rank's [num_tokens / 8, H] rows of the sum over ranks.
+
+    ``row_pieces``: `fused_moe_func`'s, with ``shared``.
 
     ``combine_experts``: the TensorCore combine takes only the first that
     many groups (the trailing ones are known empty); None = all.
@@ -1104,16 +1107,34 @@ def moe_gmm(
                     routed_scale=routed_scale,
                     parts=spec.parts,
                 ).astype(out_dtype)
-            pieces = _combine_pieces(num_tokens, tc_args)
+            revert, weights, valid, act = (
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                None if shared is None else shared[0],
+            )
+            if row_pieces is None:
+                pieces = _combine_pieces(num_tokens, tc_args)
+            else:
+                pieces = row_pieces[1]
+                if not tc_combine_mod.supported(num_tokens // pieces, *tc_args):
+                    raise ValueError(f"no TensorCore combine of {row_pieces} pieces")
+                # Token-major operands in the pieces' order, so each piece is
+                # a contiguous run.
+                revert, weights, valid = (
+                    _piece_major(v, *row_pieces) for v in (revert, weights, valid)
+                )
+                if act is not None:
+                    act = _piece_major(act, *row_pieces)
             per = num_tokens // pieces
             out = []
             for i in range(pieces):
                 routes = slice(i * per * topk, (i + 1) * per * topk)
                 common = (
                     gmm2_res,
-                    argsort_revert_indices[routes],
-                    topk_weights_flat[routes],
-                    valid_mask_flat[routes],
+                    revert[routes],
+                    weights[routes],
+                    valid[routes],
                     combine_sizes,
                 )
                 # The routes are sorted stably by expert, so each expert's
@@ -1127,7 +1148,7 @@ def moe_gmm(
                         *common, topk=topk, fallback=False
                     )
                 else:
-                    act, ws, wscale, routed_scale = shared
+                    _, ws, wscale, routed_scale = shared
                     routed = tc_combine_mod.tc_combine_shared(
                         *common,
                         act[i * per : (i + 1) * per],
@@ -1185,6 +1206,14 @@ def moe_gmm(
 # combine call, and with 2 pieces every piece keeps >= 2048 tokens, like the
 # SP row pieces it feeds (TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS).
 _COMBINE_PIECES_MIN_TOKENS = 4096
+
+
+def _piece_major(x: jax.Array, blocks: int, pieces: int) -> jax.Array:
+    """Token-major ``x`` (leading dim: tokens, or tokens x topk routes) in
+    `fused_moe_func` ``row_pieces``' order: piece i holds the i-th part of
+    each of the `blocks` equal blocks, in block order."""
+    parts = x.reshape(blocks, pieces, -1, *x.shape[1:])
+    return jnp.swapaxes(parts, 0, 1).reshape(x.shape)
 
 
 def _combine_pieces(num_tokens: int, tc_args: tuple) -> int:
@@ -1302,6 +1331,7 @@ def _tc_shared_applies(
         "shared_routed_scale",
         "native_experts",
         "reduce_scatter",
+        "row_pieces",
     ),
 )
 def fused_moe_func(
@@ -1332,6 +1362,7 @@ def fused_moe_func(
     rs_rank: jax.Array | None = None,
     hidden_scale: jax.Array | None = None,
     fold_plan: tuple[jax.Array, ...] | None = None,
+    row_pieces: tuple[int, int] | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -1349,6 +1380,13 @@ def fused_moe_func(
     reduce-scatter of its output (``combine_reduce_scatter``) and the result
     is this rank's [T / 8, H] rows of the sum over ranks; a step that would
     take another path raises.
+
+    ``row_pieces`` (static, (blocks, n)), on the shared-in-combine TensorCore
+    combine: the result's rows come in n pieces, piece i holding the i-th
+    part of each of the token rows' `blocks` equal blocks (an SP step's TP
+    shards), each combined by its own kernel call, so a consumer of piece i
+    (its reduce-scatter) can run while piece i + 1 is combined. A step that
+    would take another combine raises.
 
     ``fold_plan``: `moe_route_plan.fold_plan`'s outputs for these ids and
     weights, made by the routing kernel (moe_route_select); a step that takes
@@ -1694,10 +1732,10 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
     ) and padded_hidden_size == hidden_size
-    if reduce_scatter is not None and not tc_shared:
+    if (reduce_scatter is not None or row_pieces is not None) and not tc_shared:
         raise ValueError(
-            "the fused combine reduce-scatter needs the shared-in-combine "
-            "TensorCore combine"
+            "the fused combine reduce-scatter and row pieces need the "
+            "shared-in-combine TensorCore combine"
         )
     x = moe_gmm(
         x,
@@ -1724,6 +1762,7 @@ def fused_moe_func(
         combine_experts=combine_experts,
         reduce_scatter=None if reduce_scatter is None else (rs_rank, reduce_scatter),
         x_scale=x_scale,
+        row_pieces=row_pieces,
     )
     if reduce_scatter is not None:
         return x

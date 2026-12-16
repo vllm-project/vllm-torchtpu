@@ -144,6 +144,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: int = 1024
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
+    TPU_MINIMAX_M3_MOE_RS_PIECES: int = 1
+    TPU_MINIMAX_M3_MOE_RS_PIECES_MIN_TOKENS: int = 8192
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -1380,6 +1382,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS", 8192
+    ),
+    # SP steps of at least TPU_MINIMAX_M3_MOE_RS_PIECES_MIN_TOKENS tokens whose
+    # MoE routes before its gather (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER) combine
+    # the MoE output in this many row pieces (piece i: every rank's i-th row
+    # block of its shard) and reduce-scatter each piece on its own, so a
+    # piece's reduce-scatter runs while the next piece is combined. Every
+    # rank's piece must be whole combine token blocks (256 rows), else 1.
+    # Per-token math unchanged; only the reduce-scatter's row split
+    # differs. 1 = off.
+    "TPU_MINIMAX_M3_MOE_RS_PIECES": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MOE_RS_PIECES", 1
+    ),
+    "TPU_MINIMAX_M3_MOE_RS_PIECES_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MOE_RS_PIECES_MIN_TOKENS", 8192
     ),
     # "full" SP: instead of reduce-scattering o_proj's per-rank partial sums
     # (bf16 [T, hidden]), all-to-all the attention output (bf16 [T, heads/TP x

@@ -46,6 +46,7 @@ from vllm.model_executor.models.utils import (
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import pallas_all_reduce
+from vllm_torchtpu.kernels.megablox import tc_combine
 from vllm_torchtpu.layers.adapter import moe_permutation, token_padding
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import (
@@ -518,6 +519,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 return shard, ffn(
                     gathered.rows, route=gathered.route, reduce_scatter=armed
                 )
+            pieces = _moe_rs_pieces(shard.shape[0], tp)
+            if pieces > 1:
+                # Output rows piece-major, combined piece by piece: piece i's
+                # reduce-scatter runs while piece i + 1 is combined.
+                out = ffn(
+                    gathered.rows, route=gathered.route, row_pieces=(tp, pieces)
+                )
+                return shard, torch.cat(
+                    [_reduce_scatter_rows(o) for o in out.chunk(pieces)]
+                )
             out = ffn(gathered.rows, route=gathered.route)
             return shard, _reduce_scatter_rows(out)
         if n == 1:
@@ -606,6 +617,21 @@ def _ffn_pieces(shard_rows: int, tp_size: int) -> int:
         pieces <= 1
         or shard_rows * tp_size < min_tokens
         or shard_rows % (pieces * _PIECE_ROW_TILE)
+    ):
+        return 1
+    return pieces
+
+
+def _moe_rs_pieces(shard_rows: int, tp_size: int) -> int:
+    """Row pieces of a routed SP MoE layer's output
+    (TPU_MINIMAX_M3_MOE_RS_PIECES on steps of at least
+    TPU_MINIMAX_M3_MOE_RS_PIECES_MIN_TOKENS tokens); 1 unless every rank's
+    piece is whole combine token blocks."""
+    pieces = envs.TPU_MINIMAX_M3_MOE_RS_PIECES
+    if (
+        pieces <= 1
+        or shard_rows * tp_size < envs.TPU_MINIMAX_M3_MOE_RS_PIECES_MIN_TOKENS
+        or shard_rows % (pieces * tc_combine.TOKEN_BLOCK)
     ):
         return 1
     return pieces

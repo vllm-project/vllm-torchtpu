@@ -47,6 +47,7 @@ import torch
 import vllm.model_executor.kernels.linear as linear_kernels
 import vllm.model_executor.layers.quantization.modelopt as modelopt_module
 from vllm.config.quantization import QuantSpec
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
 from vllm.model_executor.layers.linear import (
@@ -574,13 +575,19 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                     with_plan=True,
                 )
             if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
-                prebuild_fused_moe_shared_kernel(
+                shared_kw = dict(
                     topk=layer.moe_config.experts_per_token,
                     activation=activation_str,
                     use_ep=layer.moe_config.moe_parallel_config.use_ep,
                     tp_dense=moe_tp_dense.active(layer),
                     native_experts=moe_redundant.native_experts(layer),
                 )
+                prebuild_fused_moe_shared_kernel(**shared_kw)
+                if envs.TPU_MINIMAX_M3_MOE_RS_PIECES > 1:
+                    # The SP layers' row-piece combine (minimax_m3 model.py).
+                    tp = get_tensor_model_parallel_world_size()
+                    pieces = (tp, envs.TPU_MINIMAX_M3_MOE_RS_PIECES)
+                    prebuild_fused_moe_shared_kernel(**shared_kw, row_pieces=pieces)
 
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = op
@@ -773,6 +780,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         picks: tuple[torch.Tensor, torch.Tensor] | None = None,
         reduce_scatter=None,
         x_scale: torch.Tensor | None = None,
+        row_pieces: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
@@ -780,7 +788,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         ``reduce_scatter`` as `fused_moe_gmm_shared`'s (its op built by
         `prebuild_shared_rs`). ``x_scale``: f32 [T, 1] row scales when ``x``
         holds e4m3 rows (only with ``picks``: the router never reads ``x``
-        then)."""
+        then). ``row_pieces``: as `fused_moe_func`'s."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
@@ -807,6 +815,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             native_experts=moe_redundant.native_experts(layer),
             reduce_scatter=reduce_scatter,
             hidden_scale=x_scale,
+            row_pieces=row_pieces,
         )
 
 

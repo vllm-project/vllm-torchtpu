@@ -289,6 +289,7 @@ class MiniMaxM3MoE(nn.Module):
         hidden_states: Rows | list[Rows],
         route: GatherRoute | None = None,
         reduce_scatter=None,
+        row_pieces: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         """``hidden_states`` may come as e4m3 rows with per-row f32 scales (an
         SP step's e4m3 all-gather): the router and the experts (shared expert
@@ -298,12 +299,15 @@ class MiniMaxM3MoE(nn.Module):
         pieces as a list (`_join_pieces`). ``route``: the gathered rows' routing from
         `route_before_gather`, which replaces the router here.
         ``reduce_scatter``: `combine_rs_armed`'s record, with ``route``: the
-        output is then this rank's TP reduce-scattered rows of the sum."""
+        output is then this rank's TP reduce-scattered rows of the sum.
+        ``row_pieces`` (tp, n), with ``route``: the output rows in n pieces,
+        piece i every one of the tp row blocks' i-th part, combined piece by
+        piece (`fused_moe_func`'s ``row_pieces``)."""
         if route is not None:
             return self._forward_shared_in_combine(
-                None, None, hidden_states, route, reduce_scatter
+                None, None, hidden_states, route, reduce_scatter, row_pieces
             )
-        if reduce_scatter is not None:
+        if reduce_scatter is not None or row_pieces is not None:
             raise ValueError("the fused combine reduce-scatter takes routed rows")
         rows = None
         router_logits = None
@@ -496,6 +500,7 @@ class MiniMaxM3MoE(nn.Module):
         rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         route: GatherRoute | None = None,
         reduce_scatter=None,
+        row_pieces: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         """The runner's unreduced shared + routed sum, with the shared
         down_proj run inside the TensorCore combine (same roundings).
@@ -520,6 +525,7 @@ class MiniMaxM3MoE(nn.Module):
                 picks=(route.weights, route.ids),
                 reduce_scatter=reduce_scatter,
                 x_scale=row_scale,
+                row_pieces=row_pieces,
             )
         down = self.shared_experts.down_proj
         act = self.shared_experts.activation(hidden_states if rows is None else rows)

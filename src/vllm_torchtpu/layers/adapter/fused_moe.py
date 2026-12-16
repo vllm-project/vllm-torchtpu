@@ -385,6 +385,7 @@ def _get_fused_moe_shared_custom_op(
     skip_padded_tokens: bool | None = None,
     tp_dense: bool = False,
     native_experts: int | None = None,
+    row_pieces: tuple[int, int] | None = None,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -396,6 +397,7 @@ def _get_fused_moe_shared_custom_op(
         skip_padded_tokens,
         tp_dense,
         native_experts,
+        row_pieces,
     )
     op = _fused_moe_shared_kernel_cache.get(cache_key)
     if op is not None:
@@ -411,6 +413,7 @@ def _get_fused_moe_shared_custom_op(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
+        row_pieces=row_pieces,
     )
     op = pallas.jax_op(f"pallas::fused_moe_shared_kernel_{kernel_instance_id}", wrapped_fn)
 
@@ -590,6 +593,7 @@ def _fused_moe_shared_func(
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
     native_experts: int | None = None,
+    row_pieces: tuple[int, int] | None = None,
 ) -> jax.Array:
     """The shared-in-combine op's function (annotated: jax_op builds the op
     schema from these annotations)."""
@@ -616,6 +620,7 @@ def _fused_moe_shared_func(
         shared_scale=shared_scale,
         native_experts=native_experts,
         hidden_scale=hidden_scale,
+        row_pieces=row_pieces,
     )
 
 
@@ -642,6 +647,7 @@ def _fused_moe_shared_tp_dense_func(
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
     native_experts: int | None = None,
+    row_pieces: tuple[int, int] | None = None,
 ) -> jax.Array:
     """`_fused_moe_shared_func` for a layer that also holds the TP-dense
     decode copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS). The copy is taken and not
@@ -672,6 +678,7 @@ def _fused_moe_shared_tp_dense_func(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
+        row_pieces=row_pieces,
     )
 
 
@@ -921,6 +928,7 @@ def fused_moe_gmm_shared(
     native_experts: int | None = None,
     reduce_scatter=None,
     hidden_scale: torch.Tensor | None = None,
+    row_pieces: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` (no biases) plus the shared expert's down projection
     ``bf16(shared_act @ bf16(shared_w)) * shared_scale``, added with the
@@ -932,9 +940,13 @@ def fused_moe_gmm_shared(
     step: the result is then this rank's reduce-scattered rows of the sum
     over ranks, from one fused combine + reduce-scatter kernel.
     ``hidden_scale``: f32 [T, 1] row scales of e4m3 ``hidden_states`` (or
-    their int32 words [T, H / 4], fused_moe_func); the result is bf16."""
+    their int32 words [T, H / 4], fused_moe_func); the result is bf16.
+    ``row_pieces``: as `fused_moe_func`'s (its op prebuilt by
+    `prebuild_fused_moe_shared_kernel`)."""
     use_ep = experts_start is not None
     if reduce_scatter is not None:
+        if row_pieces is not None:
+            raise ValueError("row_pieces: not with the fused combine reduce-scatter")
         if not use_ep or hidden_scale is None:
             raise ValueError(
                 "the fused combine reduce-scatter needs expert parallelism "
@@ -972,6 +984,7 @@ def fused_moe_gmm_shared(
         skip_padded_tokens=skip_padded_tokens,
         tp_dense=tp_dense is not None,
         native_experts=native_experts,
+        row_pieces=row_pieces,
     )
     if experts_start is None:
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)

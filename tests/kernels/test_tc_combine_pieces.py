@@ -14,7 +14,8 @@
 """TPU_MOE_TC_COMBINE_PIECES: the TensorCore MoE combine run on consecutive
 row pieces of the tokens (one call each, no gather fallback) equals one call
 over all of them bit for bit, alone and through `fused_moe_gmm.moe_gmm`
-(interpret mode)."""
+(interpret mode); and `moe_gmm`'s ``row_pieces`` (pieces made of one part of
+every row block) equals one call with its rows reordered, bit for bit."""
 
 import functools
 
@@ -120,7 +121,7 @@ def test_env_default(monkeypatch):
     assert envs.environment_variables["TPU_MOE_TC_COMBINE_PIECES"]() == 1
 
 
-def _run_moe(monkeypatch, pieces, shared):
+def _run_moe(monkeypatch, pieces, shared, row_pieces=None):
     t, h, local = 1024, 256, 16
     a = _inputs(t, local, h, seed=11)
     rows = t * TOPK
@@ -166,6 +167,7 @@ def _run_moe(monkeypatch, pieces, shared):
         use_sparse_core=True,
         onehot_moe_permute_threshold=0,
         shared=(a["act"], a["ws"], a["scale"], 1.0) if shared else None,
+        row_pieces=row_pieces,
     )
     return out, calls
 
@@ -177,4 +179,29 @@ def test_moe_gmm_combine_pieces_bitwise(monkeypatch, shared):
     name = "tc_combine_shared" if shared else "tc_combine"
     assert calls1 == [(name, 1024 * TOPK, False)]
     assert calls2 == [(name, 512 * TOPK, False)] * 2
+    np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
+def test_piece_major():
+    x = jnp.arange(32).reshape(16, 2)
+    got = fused_moe_gmm._piece_major(x, 2, 2)
+    # block 0: rows 0..7 (parts 0..3, 4..7); block 1: rows 8..15.
+    want = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15]
+    np.testing.assert_array_equal(got, np.asarray(x)[want])
+    routes = jnp.arange(16 * TOPK)  # token-major, TOPK routes per token
+    got = fused_moe_gmm._piece_major(routes, 2, 2).reshape(16, TOPK)[:, 0]
+    np.testing.assert_array_equal(got, np.array(want) * TOPK)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("blocks,pieces", [(2, 2), (1, 4), (4, 1)])
+def test_moe_gmm_row_pieces_bitwise(monkeypatch, shared, blocks, pieces):
+    """1024 tokens in `blocks` row blocks, each split in `pieces` parts of
+    whole 256-token blocks: one combine call per piece, and the result is the
+    one-call result in piece-major row order."""
+    want, _ = _run_moe(monkeypatch, 1, shared)
+    got, calls = _run_moe(monkeypatch, 1, shared, row_pieces=(blocks, pieces))
+    name = "tc_combine_shared" if shared else "tc_combine"
+    assert calls == [(name, 1024 // pieces * TOPK, False)] * pieces
+    want = fused_moe_gmm._piece_major(want, blocks, pieces)
     np.testing.assert_array_equal(_bits(got), _bits(want))
