@@ -309,6 +309,43 @@ def test_pairs_need_max_free(prefill_config):
         )
 
 
+@pytest.mark.parametrize("pool", [None, 20])
+def test_pairs_identity_table(prefill_config, pool):
+    """With an identity page table the kernel reads keys as pages and copies
+    runs of consecutive pages at once: the same outputs, bit for bit, as
+    through the table, on runs that are whole, broken by unselected pages
+    (``pool``) and cut by the local pages' start."""
+    x = _inputs(1, 384, seed=11, pool=pool)
+    x["table"] = np.arange(PAGES, dtype=np.int32)
+    pos = x["pos"]
+    args = (
+        x["q"],
+        x["kv"],
+        x["sel"][:, 0],
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        jnp.asarray(x["table"]),
+    )
+    attend = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
+    )
+    out, lse = attend(*args)
+    out_id, lse_id = attend(*args, identity_table=True)
+    np.testing.assert_array_equal(np.asarray(out_id), np.asarray(out))
+    np.testing.assert_array_equal(np.asarray(lse_id), np.asarray(lse))
+    ref_out, ref_lse = _reference(x)
+    np.testing.assert_allclose(
+        np.asarray(out_id.astype(jnp.float32)),
+        ref_out,
+        atol=1e-2 * np.abs(ref_out).max(),
+    )
+    seen = np.isfinite(ref_lse)
+    np.testing.assert_allclose(np.asarray(lse_id)[seen], ref_lse[seen], atol=2e-3)
+
+
 @pytest.mark.parametrize("heads", [4, 12])
 def test_pairs_few_query_heads(prefill_config, heads):
     """Fewer query heads than the kernel's row alignment (head-parallel calls
