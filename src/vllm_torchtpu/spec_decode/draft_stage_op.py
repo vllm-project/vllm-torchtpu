@@ -68,6 +68,7 @@ class DraftStage:
     kn: torch.Tensor            # [L, d] f32
     attns: list                 # the draft layers' Attention modules (caches, metadata key)
     rotary: object
+    ref: dict = dataclasses.field(default_factory=dict)  # f32 reference inputs (CHECK=f32): ws, lm_head, geometry
 
     def serves(self, rows: int) -> bool:
         return rows in self.buckets
@@ -83,6 +84,86 @@ class DraftStage:
         return self.op(
             emb.contiguous(), cs, md.seq_lens, md.block_tables, md.query_start_loc, self.dcp_rank, self.meta,
             self.rank, self.wt, self.nw_in, self.nw_post, self.qn, self.kn, [a.kv_cache for a in self.attns])
+
+
+def _mm32(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x [t, k] f32 @ w [k, n] bf16 to f32 accuracy whatever the dot precision: x as three bf16-exact parts, w's
+    values exact in f32 (products exact, f32 accumulation)."""
+    wf = w.to(torch.float32)
+    hi = x.to(torch.bfloat16).to(torch.float32)
+    r = x - hi
+    mid = r.to(torch.bfloat16).to(torch.float32)
+    lo = (r - mid).to(torch.bfloat16).to(torch.float32)
+    return hi @ wf + mid @ wf + lo @ wf
+
+
+def _norm32(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    return x * torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + eps) * w
+
+
+def ref32_logits(stage: "DraftStage", emb: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """TPU_DSPARK_DRAFT_STAGE_CHECK=f32: the stage's computation with f32 activations and accumulation (residual,
+    norms, rope, act, all-reduces, lm_head in f32; dots to f32 accuracy). The attention is the served op
+    (layer.self_attn.attn) on bf16 q / k / v, as in both bf16 paths. [t, vs] f32."""
+    from vllm.distributed import tensor_model_parallel_all_reduce as ar
+
+    g = stage.ref
+    eps, rd, hq, d = g["eps"], g["rd"], g["hq"], g["d"]
+    limit, alpha, beta = g["swiglu"]
+    t = emb.shape[0]
+    cs = stage.rotary.cos_sin_cache.index_select(0, positions.to(torch.int64)).to(torch.float32)
+    half = rd // 2
+    cos, sin = cs[:, None, :half], cs[:, None, half:rd]
+
+    def rope(x):
+        x1, x2 = x[..., :half], x[..., half:rd]
+        return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, x[..., rd:]], dim=-1)
+
+    res = emb.to(torch.float32)
+    for i, (wqkv, wo, wgu, wd) in enumerate(g["ws"]):
+        h = _norm32(res, stage.nw_in[i], eps)
+        qkv = _mm32(h, wqkv)
+        q = qkv[:, : hq * d].reshape(t, hq, d)
+        k = qkv[:, hq * d: (hq + 1) * d].reshape(t, 1, d)
+        v = qkv[:, (hq + 1) * d:]
+        q = rope(_norm32(q, stage.qn[i], eps)).reshape(t, hq * d)
+        k = rope(_norm32(k, stage.kn[i], eps)).reshape(t, d)
+        a = stage.attns[i](q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16))
+        res = res + ar(_mm32(a.to(torch.float32), wo))
+        h2 = _norm32(res, stage.nw_post[i], eps)
+        y = _mm32(h2, wgu)
+        ff = y.shape[-1] // 2
+        gate = torch.clamp(y[:, :ff], max=limit)
+        up = torch.clamp(y[:, ff:], min=-limit, max=limit)
+        res = res + ar(_mm32(gate * torch.sigmoid(alpha * gate) * (up + beta), wd))
+    hf = _norm32(res, stage.nw_in[len(g["ws"])], eps)
+    lm = g["lm_head"]                         # [vs, h] bf16
+    step = -(-lm.shape[0] // 8)
+    return torch.cat([_mm32(hf, lm[j: j + step].t()) for j in range(0, lm.shape[0], step)], dim=-1)
+
+
+def ref32_drafts(dm, logits: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
+    """The vocab-parallel Markov K-step loop (dspark._dflash_forward_and_sample) on f32 logits [R, K, vs], the
+    Markov bias in f32. [R, K] target ids."""
+    import torch.nn.functional as F
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    from vllm_torchtpu.spec_decode.vocab_parallel_argmax import reduce_shard_argmax_pairs, shard_argmax_pair
+
+    w2 = dm.markov_w2_shard.to(torch.float32)
+    out = []
+    for i in range(logits.shape[1]):
+        e = dm.markov_embed(prev)
+        if dm._markov_cast_dtype is not None:
+            e = e.to(dm._markov_cast_dtype)
+        scores = logits[:, i] + F.linear(e.to(torch.float32), w2)
+        if dm.vocab_shard_pad_mask is not None:
+            scores = scores.masked_fill(dm.vocab_shard_pad_mask, float("-inf"))
+        pair = shard_argmax_pair(scores, dm.vocab_shard_start)
+        ids = reduce_shard_argmax_pairs(tensor_model_parallel_all_gather(pair, dim=-1), dm.lm_head.tp_size)
+        prev = dm.map_draft_to_target(ids)
+        out.append(prev)
+    return torch.stack(out, dim=1)
 
 
 def _make_op(mesh, cfg: dict):
@@ -223,6 +304,9 @@ def arm(draft_model, block_size: int):
                        meta=attns[0].draft_pair_meta.reshape(1, 2).to(torch.int32),
                        dcp_rank=attns[0].draft_dcp_rank.reshape(1).to(torch.int32), wt=wt, nw_in=nw_in,
                        nw_post=nw_post, qn=qn, kn=kn, attns=attns, rotary=a0.rotary_emb)
+    if envs.TPU_DSPARK_DRAFT_STAGE_CHECK == "f32":
+        stage.ref = dict(ws=ws, lm_head=draft_model.lm_head.weight, eps=cfg["eps"], rd=cfg["rd"], hq=hq,
+                         d=cfg["d"], swiglu=cfg["swiglu"])
     logger.info("TPU_DSPARK_DRAFT_STAGE: draft stage armed for draft buckets %s (mesh index %d, %d layers, stream "
                 "%d tiles = %.0f MiB, AR %s)", buckets, me, len(layers), wt.shape[0],
                 wt.numel() * 2 / 2**20, [ar_mode(b) for b in buckets])

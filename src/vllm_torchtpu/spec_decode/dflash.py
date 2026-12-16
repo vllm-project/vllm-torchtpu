@@ -858,7 +858,7 @@ class DFlashProposer:
                 )
                 draft_logits_per_chunk.append(draft_tokens_chunk)
                 self._observe_draft_aux(draft_aux, i, chunk)
-                self._observe_stage_check(draft_aux)
+                self._observe_stage_check(draft_aux, chunk)
                 continue
             input_ids, positions, seq_lens = self._prepare_dflash_inputs(
                 chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
@@ -892,7 +892,7 @@ class DFlashProposer:
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
             self._observe_draft_aux(draft_aux, i, chunk)
-            self._observe_stage_check(draft_aux)
+            self._observe_stage_check(draft_aux, chunk)
         for _ in range(extra_chunks):
             self._dp_dummy_forward()
 
@@ -1693,12 +1693,44 @@ class DFlashProposer:
         seq_lens_buffer.copy_(seq_lens)
         return self._fold_step_body(self, input_ids, positions, block_size)
 
-    def _observe_stage_check(self, aux) -> None:
+    def _observe_stage_check(self, aux, chunk=None) -> None:
         """TPU_DSPARK_DRAFT_STAGE_CHECK: accumulate the stage step's (differing drafts, drafts, differing first
-        drafts) and log them (host sync per step: a check run, not a perf run)."""
+        drafts) and log them (host sync per step: a check run, not a perf run). CHECK=f32: per-request rows of
+        stage / XLA / f32-reference comparisons (spec_decode/dspark.py), real requests only, per request count."""
         if not envs.TPU_DSPARK_DRAFT_STAGE_CHECK or getattr(self, "_draft_stage", None) is None:
             return
-        if aux is None or aux.dim() != 1 or aux.numel() != 3:
+        if aux is None:
+            return
+        if envs.TPU_DSPARK_DRAFT_STAGE_CHECK == "f32":
+            if aux.dim() != 2 or aux.shape[1] != 8 or aux.dtype != torch.float32:
+                return  # not a stage bucket
+            nreq = aux.shape[0] if chunk is None else min(int(chunk.num_reqs), aux.shape[0])
+            rows = aux[:nreq].cpu().tolist()
+            accs = getattr(self, "_stage_check_f32", None)
+            if accs is None:
+                accs = self._stage_check_f32 = {"steps": 0}
+            accs["steps"] += 1
+            for key in (nreq, "all"):
+                a = accs.setdefault(key, [0, 0.0] + [0.0] * 8)
+                a[0] += nreq
+                a[1] += nreq * self.block_size
+                for r in rows:
+                    for c in range(8):
+                        a[2 + c] += r[c]
+            if accs["steps"] <= 3 or accs["steps"] % 200 == 0:
+                for key, a in sorted(accs.items(), key=lambda kv: str(kv[0])):
+                    if key == "steps":
+                        continue
+                    n, nd = max(a[0], 1), max(a[1], 1)
+                    logger.info(
+                        "TPU_DSPARK_DRAFT_STAGE_CHECK=f32: steps=%d reqs=%s rows=%d drafts=%d | per-slot "
+                        "stage/xla %.4f%% stage/f32 %.4f%% xla/f32 %.4f%% | first-slot stage/xla %.4f%% "
+                        "stage/f32 %.4f%% xla/f32 %.4f%% | mean|dlogit| vs f32 stage %.5f xla %.5f",
+                        accs["steps"], key, a[0], a[1], 100 * a[2] / nd, 100 * a[3] / nd, 100 * a[4] / nd,
+                        100 * a[5] / n, 100 * a[6] / n, 100 * a[7] / n, a[8] / n, a[9] / n,
+                    )
+            return
+        if aux.dim() != 1 or aux.numel() != 3:
             return  # not a stage bucket
         acc = getattr(self, "_stage_check_acc", None)
         if acc is None:

@@ -317,12 +317,40 @@ class DSparkProposer(DFlashProposer):
                 hidden[: padded_num_reqs * block_size]
             ).view(padded_num_reqs, block_size, -1)
             ref = self.draft_model.markov_draft_fused(ref_logits, prev)
+            if check != "f32":
+                counts = torch.stack(
+                    [
+                        (drafts != ref).sum().to(torch.int64),
+                        torch.tensor(drafts.numel(), dtype=torch.int64, device=drafts.device),
+                        (drafts[:, 0] != ref[:, 0]).sum().to(torch.int64),
+                    ]
+                )
+                return drafts, counts
+            # CHECK=f32: both bf16 drafts against the f32-activation reference
+            # (draft_stage_op.ref32_logits): the noise floor of the XLA draft.
+            from vllm_torchtpu.spec_decode import draft_stage_op
+
+            l32 = draft_stage_op.ref32_logits(
+                stage, self._block_input_embeds(input_ids, block_size), positions
+            )[: padded_num_reqs * block_size].view(padded_num_reqs, block_size, -1)
+            r32 = draft_stage_op.ref32_drafts(self.draft_model, l32, prev)
+            # Per request [R, 8] (the host drops the padding requests):
+            # differing drafts stage/xla, stage/f32, xla/f32; the same for the
+            # first slot; mean |logit - f32 logit| of stage and xla.
+            f = lambda m: m.to(torch.float32).sum(dim=-1)
+            g = lambda m: m.to(torch.float32)
             counts = torch.stack(
                 [
-                    (drafts != ref).sum().to(torch.int64),
-                    torch.tensor(drafts.numel(), dtype=torch.int64, device=drafts.device),
-                    (drafts[:, 0] != ref[:, 0]).sum().to(torch.int64),
-                ]
+                    f(drafts != ref),
+                    f(drafts != r32),
+                    f(ref != r32),
+                    g(drafts[:, 0] != ref[:, 0]),
+                    g(drafts[:, 0] != r32[:, 0]),
+                    g(ref[:, 0] != r32[:, 0]),
+                    (req_logits.float() - l32).abs().mean(dim=(1, 2)),
+                    (ref_logits.float() - l32).abs().mean(dim=(1, 2)),
+                ],
+                dim=1,
             )
             return drafts, counts
         hidden = self.draft_model.model(
