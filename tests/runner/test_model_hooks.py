@@ -311,6 +311,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         "_precompile_non_spec_chunk_padding",
         "_precompile_spec_logprobs",
         "_precompile_async_spec_glue",
+        "_precompile_async_spec_assembly",
     ):
         setattr(runner, name, step(name))
     runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
