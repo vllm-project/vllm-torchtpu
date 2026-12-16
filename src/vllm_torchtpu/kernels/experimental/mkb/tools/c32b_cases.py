@@ -269,18 +269,19 @@ def routed_explicit(x, w, phys, w13, s13, w2, s2, experts_start, *, g: Geom, int
     return (comb @ out).astype(BF16)
 
 
-def routed_fused(x, w, phys, w13, s13, w2, s2, experts_start, *, g: Geom):
+def routed_fused(x, w, phys, w13, s13, w2, s2, experts_start, *, g: Geom, layer=None):
     """layers/core/fused_moe_gmm.fused_moe_func with nvfp4.apply_monolithic's kwargs (TPU only)."""
     from vllm_torchtpu import envs
     from vllm_torchtpu.layers.core import fused_moe_gmm as fmg
     return fmg.fused_moe_func(
         x, w13, w2, s13, s2, None, None, w, phys, experts_start, topk=TOPK, activation="swigluoai", use_ep=True,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE, onehot_moe_permute_threshold=fmg.resolve_onehot_permute_threshold(),
-        skip_padded_tokens=bool(envs.TPU_MOE_NVFP4_SKIP_PADDED), native_experts=g.local)
+        skip_padded_tokens=bool(envs.TPU_MOE_NVFP4_SKIP_PADDED), native_experts=g.local,
+        **({} if layer is None else {"layer": jnp.full((1,), layer, jnp.int32)}))
 
 
 def served_ep_c32_fn(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, mv, *, t,
-                     valid=None, g: Geom = Geom(), interpret=False, routed_impl=None):
+                     valid=None, g: Geom = Geom(), interpret=False, routed_impl=None, layer=None):
     """The served c32 EP MoE block of one layer, per rank (call under shard_map over the 8-rank mesh "x").
 
     xa [T, H] bf16 (this rank's o_proj partial, pre-AR), residual [T, H] bf16; norm_w [H] f32 (hoisted 1 + w),
@@ -304,7 +305,7 @@ def served_ep_c32_fn(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh
         routed = jnp.zeros_like(shared)
     elif routed_impl == "fused":
         assert not interpret, "C32B_ROUTED=fused: TPU only (gmm_v2 has no interpret mode)"
-        routed = routed_fused(x, w, phys, w13, s13, w2, s2, start, g=g)
+        routed = routed_fused(x, w, phys, w13, s13, w2, s2, start, g=g, layer=layer)
     else:
         routed = routed_explicit(x, w, phys, w13, s13, w2, s2, start, g=g, interpret=interpret)  # rows 10-18
     y = shared + routed                                                       # row 20 (bf16 add)
@@ -393,3 +394,29 @@ def served_ep_c32(t, cfg, valid=None, routed_impl=None):
 
 
 served_ep_c32_fused = functools.partial(served_ep_c32, routed_impl="fused")  # fused_moe_func itself (TPU only)
+
+EP_STK = ("ep_w13", "ep_s13", "ep_w2", "ep_s2")
+STK_L = int(os.environ.get("MKB_STK_L", "8"))
+STK_AT = int(os.environ.get("MKB_STK_AT", "5"))
+
+
+def served_ep_c32_fused_stk(t, cfg, valid=None):
+    """served_ep_c32_fused with RESTACK EP stacks: the expert weights / bf16-pair scales as [MKB_STK_L, ...] stacks
+    (every row = the per-layer operand), fused_moe_func(layer=MKB_STK_AT): pairs bitwise with served_ep_c32_fused."""
+    g = geom(cfg)
+    ops = []
+    for o in operands(t, cfg, g):
+        base = o.name[:-3]
+        if base in EP_STK:
+            o = dataclasses.replace(o, name=base + "_stk", shape=(STK_L, *o.shape), init=None, stacked=True,
+                                    stack=(o,) * STK_L)
+        ops.append(o)
+
+    def fn(o):
+        w = [o[f"{nm}_stk"] if nm in EP_STK else o[f"{nm}_00"] for nm in W_NAMES]
+        out, res = served_ep_c32_fn(o["xa"], o["residual"], *w, t=t, valid=valid, g=g, interpret=cfg.interpret,
+                                    routed_impl="fused", layer=STK_AT)
+        return {"moe_out": out, "residual": res}
+
+    return link(C.Case("served_ep_c32_fused_stk", t, cfg, ops, fn, ("moe_out", "residual"), CARRY,
+                       compare=("moe_out", "residual"), family="c32b_ep", meta=dict(layers=1, routed="fused_stk")))
