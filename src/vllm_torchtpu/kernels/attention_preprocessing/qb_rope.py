@@ -55,6 +55,8 @@ def _qb_rope_kernel(
     head_dim,
     tb,
     pairs,
+    windows,
+    tiles,
     quant_fragment,
     post_fragment,
     token_offset,
@@ -82,7 +84,6 @@ def _qb_rope_kernel(
         *row_pads,
     ) = refs
     window, tile = pl.program_id(0), pl.program_id(1)
-    windows, tiles = pl.num_programs(0), pl.num_programs(1)
     slots = obuf_ref.shape[0]
     step = window * tiles + tile
     last = windows * tiles * pairs - 1
@@ -106,8 +107,9 @@ def _qb_rope_kernel(
     # Weights stream per head pair on their own DMA priority, so row loads and
     # output copies (priority 0) never queue behind them. Window 0 is issued
     # up front (past the pairs the resident head holds); window w+1 is issued
-    # pair by pair during window w's first tile.
+    # during window w's first tile.
     head_pairs = 0 if head_ref is None else head_ref.shape[1] // (2 * head_dim)
+    assert head_ref is None or tiles == 1  # only a one-tile call reads a head
 
     @pl.when(step == 0)
     def prologue():
@@ -154,8 +156,8 @@ def _qb_rope_kernel(
 
     def dma(g, action):
         """Start or wait pair g's output DMA (a ragged last tile copies fewer rows)."""
-        if last_rows == tb:
-            getattr(copy(g), action)()
+        if last_rows == tb or tiles == 1:
+            getattr(copy(g, last_rows), action)()
             return
         last = (g // pairs) % tiles == tiles - 1
 
@@ -167,59 +169,88 @@ def _qb_rope_kernel(
         def _():
             getattr(copy(g), action)()
 
-    def reclaim(*targets):
-        """Wait for the DMAs that last used the slots of pairs ``targets``."""
-        for g in targets:
+    # The pair pipeline is straight-line code: a branch ends an LLO basic
+    # block, so every decision that is static for the first step or for the
+    # later ones is made here. A DMA start or wait between two matmuls also
+    # drains the MXU, so a multi-tile (MXU-bound) call waits for the output
+    # DMAs whose slots a step reuses at the step start and starts the step's
+    # own at its end. With 2*pairs - 1 slots each slot is reused a step after
+    # its DMA started; with fewer, or in a one-tile call (bound by its weight
+    # and output streams), each pair's output DMA starts as soon as it can.
+    defer = tiles > 1 and slots >= 2 * pairs - 1
 
-            @pl.when(g - slots >= 0)
-            def _(g=g):
-                dma(g - slots, "wait")
+    def pipeline(first_step):
+        first = step * pairs  # global index of this step's pair 0
+        posted = range(0 if first_step else -1, pairs - 1)  # pairs first + j
 
-    def matmul(pair, parity):
-        """FP32 products of this step's head pair into its parity buffer."""
+        def reclaim(js):
+            """Wait for the output DMAs whose slots pairs ``first + js`` reuse."""
+            # Pair first + j - slots exists from step ceil((slots - j) / pairs).
+            later = {}
+            for j in js:
+                since = -(-(slots - j) // pairs)
+                if since <= (0 if first_step else 1):
+                    dma(first + j - slots, "wait")
+                elif not first_step:
+                    later.setdefault(since, []).append(j)
+            for since, group in sorted(later.items()):
 
-        # Later tiles of a window find its weights already resident.
-        @pl.when(tile == 0)
-        def _():
-            @pl.when(window + 1 < windows)
+                @pl.when(step >= since)
+                def _(group=group):
+                    for j in group:
+                        dma(first + j - slots, "wait")
+
+        if not first_step:
+
+            @pl.when(tile == 0)
             def _():
-                weight_copy(window + 1, pair).start(priority=1)
+                @pl.when(window + 1 < windows)
+                def _():
+                    for pair in range(pairs):
+                        weight_copy(window + 1, pair).start(priority=1)
 
-            if head_ref is None:
+                if tiles > 1:  # later tiles of a window find its weights resident
+                    for pair in range(pairs):
+                        weight_copy(window, pair).wait()
+
+            if defer:
+                reclaim(posted)
+
+        def matmul(pair):
+            """FP32 products of this step's head pair into its parity buffer."""
+            if first_step:  # window 0, tile 0
+                if windows > 1:
+                    weight_copy(1, pair).start(priority=1)
+                if pair >= head_pairs:
+                    weight_copy(0, pair).wait()
+            elif tiles == 1:  # every step is its window's first tile
                 weight_copy(window, pair).wait()
+            if first_step and pair < head_pairs:
+                weights = head_ref.at[:, pl.ds(pair * 2 * head_dim, 2 * head_dim)]
             else:
-                streamed = jnp.logical_or(window > 0, pair >= head_pairs)
-                pl.when(streamed)(weight_copy(window, pair).wait)
-
-        tokens = pl.ds(token_start, tb)
-
-        def project(weights):
+                weights = weight_ref.at[window % 2, pair]
+            tokens = pl.ds(token_start, tb)
             for half in range(2):
-                products[parity][half] = jnp.dot(
+                products[pair % 2][half] = jnp.dot(
                     encoded_ref[tokens, :],
                     weights[:, pl.ds(half * head_dim, head_dim)],
                     preferred_element_type=jnp.float32,
                 )
 
-        if head_ref is None:
-            project(weight_ref.at[window % 2, pair])
-        else:
-            resident = jnp.logical_and(window == 0, pair < head_pairs)
-            columns = pl.ds(
-                pl.multiple_of(
-                    jnp.minimum(pair, head_pairs - 1) * 2 * head_dim, 2 * head_dim
-                ),
-                2 * head_dim,
-            )
-            pl.when(resident)(lambda: project(head_ref.at[:, columns]))
-            pl.when(jnp.logical_not(resident))(
-                lambda: project(weight_ref.at[window % 2, pair])
-            )
+        for pair in range(pairs):
+            if not defer and pair - 1 in posted:
+                reclaim([pair - 1])
+            matmul(pair)  # beside the previous pair's epilogue
+            if pair - 1 in posted:
+                post(first + pair - 1, (pair - 1) % 2)
+                if not defer:
+                    dma(first + pair - 1, "start")
+        if defer:
+            for j in posted:
+                dma(first + j, "start")
 
     def post(g, parity):
-        """Scale, round, rotate and pack global pair g, then start its DMA."""
-        valid = g >= 0
-        g = jnp.maximum(g, 0)  # step 0's "previous pair": compute on safe rows
+        """Scale, round, rotate and pack global pair g into its output slot."""
         t, q = g // pairs, g % pairs
         rows0 = pl.multiple_of((t % tiles) * tb, _ROW_ALIGN)
         head0 = ((t // tiles) * pairs + q) * 2
@@ -257,36 +288,17 @@ def _qb_rope_kernel(
                 [low_tail, high_tail], packed_dtype=jnp.bfloat16
             )
 
-        @pl.when(valid)
-        def _():
-            dma(g, "start")
-
-    first = step * pairs  # global index of this step's pair 0
-
-    # Prologue: pair 0's matmul beside the previous step's last (odd) pair.
-    reclaim(first - 1)
-    matmul(0, 0)
-    post(first - 1, 1)
-
-    def body(k, _):
-        odd = 2 * k + 1
-        reclaim(first + odd - 1, first + odd)
-        matmul(odd, 1)  # beside the even pair before it
-        post(first + odd - 1, 0)
-        matmul(odd + 1, 0)  # beside the odd pair
-        post(first + odd, 1)
-
-    jax.lax.fori_loop(0, (pairs - 2) // 2, body, None)
-    reclaim(first + pairs - 2)
-    matmul(pairs - 1, 1)
-    post(first + pairs - 2, 0)
+    pl.when(step == 0)(lambda: pipeline(first_step=True))
+    pl.when(step > 0)(lambda: pipeline(first_step=False))
 
     @pl.when(step == windows * tiles - 1)
     def finish():
-        reclaim(last)
-        post(last, 1)
+        if last >= slots:  # reclaim(last)
+            dma(jnp.int32(last - slots), "wait")
+        post(jnp.int32(last), (pairs - 1) % 2)
+        dma(jnp.int32(last), "start")
         for back in range(slots):
-            dma(last - back, "wait")
+            dma(jnp.int32(last - back), "wait")
 
 
 def vmem_bytes(
@@ -327,7 +339,8 @@ def default_config(tokens: int, rank: int, heads: int) -> QBRopeConfig:
     return QBRopeConfig(
         token_block=tb,
         head_block=hb,
-        output_slots=max(2, min(8, pairs_total)),
+        # 2*pairs - 1 slots let a multi-tile call defer its output DMAs.
+        output_slots=min(hb - 1 if tokens > tb else 8, pairs_total),
         quant_fragment=quant_fragment,
         post_fragment=32,
     )
@@ -468,6 +481,8 @@ def _segment_call(
         head_dim=head_dim,
         tb=tb,
         pairs=hb // 2,
+        windows=heads // hb,
+        tiles=tiles,
         quant_fragment=config.quant_fragment,
         post_fragment=config.post_fragment,
         token_offset=offset,
