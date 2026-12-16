@@ -39,8 +39,6 @@ from . import mxfp8
 # Sorted rows copied into VMEM at a time; only blocks holding computed rows
 # are copied.
 BLOCK_ROWS = 32
-# Hidden columns per inner step.
-_CHUNK = 512
 _LANES = 128
 # The FP32 accumulator holds every token's output in VMEM.
 MAX_TOKENS = 64
@@ -159,15 +157,8 @@ def _route_dispatch_kernel(
             routed = jnp.where(revert[:, k : k + 1] == cols, 1.0, routed)
         onehot = routed.T.astype(jnp.bfloat16)
 
-        def copy_rows(c, carry):
-            cs = pl.ds(pl.multiple_of(c * _CHUNK, _CHUNK), _CHUNK)
-            gathered = jnp.dot(
-                onehot, x_quant_ref[:, cs], preferred_element_type=jnp.float32
-            )
-            rows_ref[:, cs] = gathered.astype(rows_ref.dtype)
-            return carry
-
-        jax.lax.fori_loop(0, hidden // _CHUNK, copy_rows, 0)
+        gathered = jnp.dot(onehot, x_quant_ref[...], preferred_element_type=jnp.float32)
+        rows_ref[...] = gathered.astype(rows_ref.dtype)
         pltpu.sync_copy(rows_ref, rows_hbm.at[pl.ds(start, block_rows)])
         return carry
 
@@ -270,34 +261,16 @@ def _norm_combine_kernel(
             )
         combine_parts = _split3(combine)
 
-        def rows_f32(c):
-            # Rows past the computed ones were never written and may hold
-            # anything, NaN included.
-            y = y_ref[:, pl.ds(pl.multiple_of(c * _CHUNK, _CHUNK), _CHUNK)]
-            return jnp.where(valid, y.astype(jnp.float32), 0.0)
-
-        def sum_squares(c, total):
-            y = rows_f32(c)
-            return total + y * y
-
-        squares = jax.lax.fori_loop(
-            0,
-            hidden // _CHUNK,
-            sum_squares,
-            jnp.zeros((block_rows, _CHUNK), jnp.float32),
-        )
-        mean = jnp.sum(squares, axis=1, keepdims=True) / hidden
-        rstd = jax.lax.rsqrt(mean + eps)
-
-        def normalize_and_combine(c, carry):
-            cs = pl.ds(pl.multiple_of(c * _CHUNK, _CHUNK), _CHUNK)
-            row_scale = _dot((expert_onehot,), _split3(norm_scale_ref[:, cs]))
-            routes = (rows_f32(c) * rstd * row_scale).astype(jnp.bfloat16)
-            routes = jnp.where(valid, routes, 0)
-            acc_ref[:, cs] += _dot(combine_parts, (routes,))
-            return carry
-
-        jax.lax.fori_loop(0, hidden // _CHUNK, normalize_and_combine, 0)
+        # Whole rows at a time: the MXU calls below are latency-bound at
+        # these shapes, so fewer and larger ones are faster.
+        # Rows past the computed ones were never written and may hold
+        # anything, NaN included.
+        y = jnp.where(valid, y_ref[...].astype(jnp.float32), 0.0)
+        rstd = jax.lax.rsqrt(jnp.sum(y * y, axis=1, keepdims=True) / hidden + eps)
+        row_scale = _dot((expert_onehot,), _split3(norm_scale_ref[...]))
+        routes = (y * rstd * row_scale).astype(jnp.bfloat16)
+        routes = jnp.where(valid, routes, 0)
+        acc_ref[...] += _dot(combine_parts, (routes,))
         return carry
 
     jax.lax.fori_loop(0, pl.cdiv(num_rows, block_rows), block, 0)
