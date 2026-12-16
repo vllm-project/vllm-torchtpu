@@ -73,6 +73,20 @@ if [[ -n "${CI_IMAGE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
   exit 0
 fi
 
+# CI_IMAGE_PROD=<image> (the prod target only): the same for the prod image, so
+# a build qualifies that exact prod image (vllm-torchtpu-nightly passes the
+# candidate prod digest it promotes) rather than building its own.
+if [[ -n "${CI_IMAGE_PROD:-}" && "${TARGET}" == "prod" ]]; then
+  if ! docker manifest inspect "${CI_IMAGE_PROD}" >/dev/null 2>&1; then
+    echo "[FATAL] CI_IMAGE_PROD=${CI_IMAGE_PROD} is not in the registry." >&2
+    exit 1
+  fi
+  echo "--- Image given: ${CI_IMAGE_PROD}"
+  buildkite-agent meta-data set "CI_IMAGE_TAG-prod" "${CI_IMAGE_PROD}"
+  echo "--- Done setup_docker_env.sh"
+  exit 0
+fi
+
 # A single-leg build accepts at most one wheel version override.
 if [[ -n "${TORCH_TPU_VERSION_OVERRIDE:-}" && -n "${TPU_SYNC_TORCH_VERSION_OVERRIDE:-}" ]]; then
   echo "[FATAL] Both TORCH_TPU_VERSION_OVERRIDE and TPU_SYNC_TORCH_VERSION_OVERRIDE are set; set only one version override per build." >&2
