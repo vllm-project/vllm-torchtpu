@@ -132,6 +132,38 @@ def test_fp8_weight_converted_in_kernel_is_bitwise_bf16():
     )
 
 
+@pytest.mark.parametrize("narrow_x", [False, True])
+@pytest.mark.parametrize("n", [2, 4])
+def test_column_blocks_are_bitwise_the_whole_call(n, narrow_x):
+    """n column-block calls give the whole call's bits; x may hold all
+    columns or only the block's."""
+    y, pos, w, valid, gs, act, ws, scale = _inputs(768, 16, 2048, 384, seed=5)
+    common = dict(topk=TOPK, routed_scale=2.0, fallback=False, interpret=True)
+    whole = K.tc_combine_shared(y, pos, w, valid, gs, act, ws, scale, **common)
+    cols = y.shape[1] // n
+    blocks = []
+    for j in range(n):
+        x = y[:, j * cols : (j + 1) * cols] if narrow_x else y
+        blocks.append(
+            K.tc_combine_shared(
+                x, pos, w, valid, gs, act, ws, scale, col_block=(j, n), **common
+            )
+        )
+    assert all(b.shape == (768, cols) for b in blocks)
+    np.testing.assert_array_equal(
+        np.asarray(jnp.concatenate(blocks, axis=1)).view(np.uint16),
+        np.asarray(whole).view(np.uint16),
+    )
+
+
+def test_column_block_rejects_bad_split():
+    args = _inputs(512, 16, 1024, 384, seed=6)
+    with pytest.raises(ValueError):
+        K.tc_combine_shared(
+            *args, topk=TOPK, fallback=False, col_block=(0, 3), interpret=True
+        )
+
+
 def _routes(t, local, h, topk, seed):
     """Expert-sorted rows for `topk` routes per token (NaN past the prefix)."""
     rng = np.random.default_rng(seed)

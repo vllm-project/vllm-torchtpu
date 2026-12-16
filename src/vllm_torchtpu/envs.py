@@ -161,6 +161,8 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE: bool = False
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
+    TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: int = 0
+    TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS: int = 6144
     TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 0
     TPU_TP_AR_QDQ_ROWS: int = 0
     TPU_TP_QAR_MIN_TOKENS: int = 0
@@ -177,6 +179,9 @@ if TYPE_CHECKING:
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
     TPU_MOE_TC_COMBINE_PIECES: int = 1
+    TPU_MOE_COMBINE_COL_BLOCKS: int = 4
+    TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS: int = 2048
+    TPU_MOE_COMBINE_COL_BLOCKS_DOWN: bool = True
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     TPU_MOE_TC_COMBINE_MIN_TOKENS: int = 0
     TPU_MOE_V3_PAYLOAD_SORT: bool = False
@@ -1616,6 +1621,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PAIR_REDUCE_SCATTER_WIRE": env_with_choices(
         "TPU_TP_PAIR_REDUCE_SCATTER_WIRE", "bf16", ["bf16", "int8"]
     ),
+    # MiniMax M3 SP MoE steps whose output reduce-scatters per hidden-column
+    # block (TPU_MOE_COMBINE_COL_BLOCKS): the last this many blocks take the
+    # chip-pairs-first Pallas reduce-scatter (pair_reduce_scatter, bf16 wire) on
+    # the TensorCore, which idles behind the earlier blocks' XLA (SparseCore)
+    # reduce-scatters, so the two engines move the output at once. Needs the
+    # Pallas all-reduce armed on a rank-ordered tpu7x 2x2x1 TP8 mesh; arming
+    # refuses others. Bits differ from XLA's sum (bf16 partial sums). 0: off.
+    "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS", 0
+    ),
+    # Smallest step it applies to (cdk microbench, k=1: -0.6..-0.9% step at
+    # 6144-8192 tokens, +0.8..1.0% at 2048-3072 where the TensorCore's own
+    # down/combine work already keeps pace with the SparseCore).
+    "TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS", 6144
+    ),
     # Pallas TP all-reduce on the activation's own [rows, hidden] layout when
     # rows is a multiple of this value (0, default: off). Off, the kernel runs
     # on a [16, w] view, and the relayout into the view (and back) is a copy
@@ -1727,6 +1748,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # piece's reduce-scatter, TPU_MINIMAX_M3_SP_FFN_PIECES) can start while
     # the next is combined. Per-token math unchanged: same bits. 1 = off.
     "TPU_MOE_TC_COMBINE_PIECES": env_nonnegative_int("TPU_MOE_TC_COMBINE_PIECES", 1),
+    # The shared-in-combine TensorCore combine on steps of at least
+    # TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS tokens: one call per block of the
+    # hidden columns, and MiniMax M3's SP reduce-scatter of the MoE output per
+    # column block, so a block's reduce-scatter (SparseCore) runs under the
+    # next block's combine. Same bits. 1 = one call.
+    "TPU_MOE_COMBINE_COL_BLOCKS": env_nonnegative_int("TPU_MOE_COMBINE_COL_BLOCKS", 4),
+    "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS", 2048
+    ),
+    # With those column blocks, the routed experts' down projection (native
+    # fp4 gmm_v2 on e4m3 rows) runs per column block too, so a block's
+    # reduce-scatter also runs under the next block's down projection.
+    "TPU_MOE_COMBINE_COL_BLOCKS_DOWN": env_bool(
+        "TPU_MOE_COMBINE_COL_BLOCKS_DOWN", default=True
+    ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.

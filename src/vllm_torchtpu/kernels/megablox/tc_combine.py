@@ -46,7 +46,7 @@ _TILES_PER_CHUNK = _CHUNK_ROWS // TILE_ROWS
 TOKEN_BLOCK = 256
 _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 # Output pass: columns per MXU product / store (routed and shared products).
-_SHARED_N_CHUNK = 256
+SHARED_N_CHUNK = 256
 # Blocks of up to this many chunks take the straight-line (unrolled) path.
 _FUSED_MAX_CHUNKS = 2
 # Shared expert's product computed before the block's tile wait (overlaps the
@@ -97,7 +97,7 @@ def supported_shared(
     and double-buffered activation blocks."""
     if not supported(num_tokens, hidden, topk, num_experts, dtype):
         return False
-    if shared_k % 128 or hidden % _SHARED_N_CHUNK:
+    if shared_k % 128 or hidden % SHARED_N_CHUNK:
         return False
     tiles = max_tiles(TOKEN_BLOCK, topk, num_experts)
     vmem = (
@@ -227,7 +227,11 @@ def _kernel(
     routed_scale: float = 1.0,
     early: bool = False,
     convert_w: bool = False,
+    x_cols: tuple[int, int] | None = None,
+    w_cols: tuple[int, int] | None = None,
 ):
+    # x_cols / w_cols: (first, count) of the block's columns in x / in the
+    # shared weight, for a call that writes one column block of the output.
     sbuf = None
     ws_stage = None
     if shared and convert_w:
@@ -243,6 +247,14 @@ def _kernel(
         out_ref, buf, acc, sems = rest
     b = pl.program_id(0)
     nb = pl.num_programs(0)
+
+    def x_rows(start, size):
+        if x_cols is None:
+            return x_hbm.at[pl.ds(start, size)]
+        return x_hbm.at[pl.ds(start, size), pl.ds(*x_cols)]
+
+    if shared and w_cols is not None:
+        ws_hbm = ws_hbm.at[:, pl.ds(*w_cols)]
 
     if shared:
         # The shared expert's down weight stays in VMEM for the whole grid
@@ -271,7 +283,7 @@ def _kernel(
     def tile_copy(block, i, parity):
         t = tiles_ref[block * maxt + i]
         return pltpu.make_async_copy(
-            x_hbm.at[pl.ds(pl.multiple_of(t * TILE_ROWS, TILE_ROWS), TILE_ROWS)],
+            x_rows(pl.multiple_of(t * TILE_ROWS, TILE_ROWS), TILE_ROWS),
             buf.at[parity, pl.ds(pl.multiple_of(i * TILE_ROWS, TILE_ROWS), TILE_ROWS)],
             sems.at[parity],
         )
@@ -308,7 +320,7 @@ def _kernel(
         # A DMA semaphore counts bytes: one wait for k same-sized tiles.
         def body(i, c):
             pltpu.make_async_copy(
-                x_hbm.at[pl.ds(0, k * TILE_ROWS)],
+                x_rows(0, k * TILE_ROWS),
                 buf.at[parity, pl.ds(0, k * TILE_ROWS)],
                 sems.at[parity],
             ).wait()
@@ -322,8 +334,8 @@ def _kernel(
         wait_shared_weight()
 
         act0 = act_ref[...]
-        for n0 in range(0, buf.shape[-1], _SHARED_N_CHUNK):
-            sl0 = slice(n0, n0 + _SHARED_N_CHUNK)
+        for n0 in range(0, buf.shape[-1], SHARED_N_CHUNK):
+            sl0 = slice(n0, n0 + SHARED_N_CHUNK)
             s0 = jnp.dot(act0, ws_vmem[:, sl0], preferred_element_type=jnp.float32)
             sbuf[:, sl0] = s0.astype(jnp.bfloat16) * wscale_ref[:, sl0]
 
@@ -411,8 +423,8 @@ def _kernel(
         """Writes the block's output from `routed(cols)`, its f32 combine
         for a column slice."""
         if not shared:
-            for n0 in range(0, hidden, _SHARED_N_CHUNK):
-                sl = slice(n0, n0 + _SHARED_N_CHUNK)
+            for n0 in range(0, hidden, SHARED_N_CHUNK):
+                sl = slice(n0, n0 + SHARED_N_CHUNK)
                 out_ref[:, sl] = routed(sl).astype(out_ref.dtype)
             return
         # Shared expert down projection fused into the output pass, rounded
@@ -421,8 +433,8 @@ def _kernel(
         # out = bf16(routed + shared).
         if not early:
             act = act_ref[...]
-        for n0 in range(0, hidden, _SHARED_N_CHUNK):
-            sl = slice(n0, n0 + _SHARED_N_CHUNK)
+        for n0 in range(0, hidden, SHARED_N_CHUNK):
+            sl = slice(n0, n0 + SHARED_N_CHUNK)
             if early:
                 s = sbuf[:, sl]
             else:
@@ -511,7 +523,14 @@ def tc_combine(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("topk", "routed_scale", "early", "fallback", "interpret"),
+    static_argnames=(
+        "topk",
+        "routed_scale",
+        "early",
+        "fallback",
+        "col_block",
+        "interpret",
+    ),
 )
 def tc_combine_shared(
     x: jax.Array,
@@ -527,6 +546,7 @@ def tc_combine_shared(
     routed_scale: float = 1.0,
     early: bool | None = None,
     fallback: bool = True,
+    col_block: tuple[int, int] = (0, 1),
     interpret=False,
 ) -> jax.Array:
     """`tc_combine` with the shared expert's down projection in its output
@@ -536,7 +556,12 @@ def tc_combine_shared(
 
     `shared_act` [T, Ks] bf16, `shared_w` [Ks, H] (fp8 is converted to bf16
     in VMEM, once), and `shared_scale` [H]. The shared [T, H] partial never
-    round-trips HBM."""
+    round-trips HBM.
+
+    ``col_block`` (j, n): only the output columns [j H / n, (j + 1) H / n),
+    as [T, H / n]; `x` holds all H columns or just these. Each element is
+    computed as in the whole call (same bits), so n calls give the output in
+    column blocks, each ready for its consumer while the next is combined."""
     shared = (
         shared_act.astype(jnp.bfloat16),
         shared_w if shared_w.dtype in _FP8_WEIGHTS else shared_w.astype(jnp.bfloat16),
@@ -544,9 +569,8 @@ def tc_combine_shared(
         float(routed_scale),
         _SHARED_EARLY if early is None else bool(early),
     )
-    return _tc_combine(
-        x, pos, weights, valid, group_sizes, shared, topk, interpret, fallback
-    )
+    args = (x, pos, weights, valid, group_sizes, shared, topk, interpret)
+    return _tc_combine(*args, fallback, col_block)
 
 
 def _shared_epilogue(routed, shared):
@@ -561,10 +585,28 @@ def _shared_epilogue(routed, shared):
 
 
 def _tc_combine(
-    x, pos, weights, valid, group_sizes, shared, topk, interpret, fallback=True
+    x,
+    pos,
+    weights,
+    valid,
+    group_sizes,
+    shared,
+    topk,
+    interpret,
+    fallback=True,
+    col_block=(0, 1),
 ):
     num_tokens = pos.shape[0] // topk
-    hidden = x.shape[1]
+    j, n = col_block
+    full = x.shape[1] if shared is None else shared[1].shape[1]
+    if not 0 <= j < n or (n > 1 and full % (n * SHARED_N_CHUNK)):
+        raise ValueError(f"column block {col_block} of {full} columns")
+    if n > 1 and fallback:
+        raise ValueError("a column block takes no gather fallback")
+    hidden = full // n
+    if x.shape[1] not in (full, hidden):
+        raise ValueError(f"x has {x.shape[1]} columns for block {col_block}")
+    x_cols = (j * hidden, hidden) if x.shape[1] != hidden else None
     num_experts = group_sizes.shape[0]
     token_block = TOKEN_BLOCK
     nb = num_tokens // token_block
@@ -591,14 +633,14 @@ def _tc_combine(
     ]
     operands = [tiles, counts, valid_rows, rows, w, x]
     vmem_limit = _VMEM_LIMIT_BYTES
-    kernel_kw = {"maxt": maxt, "topk": topk}
+    kernel_kw = {"maxt": maxt, "topk": topk, "x_cols": x_cols}
     if shared is not None:
         act, ws, wscale, routed_scale, early = shared
         shared_k = act.shape[1]
         in_specs += [
             pl.BlockSpec((token_block, shared_k), lambda b, *_: (b, 0)),
             pl.BlockSpec(memory_space=pl.ANY),
-            pl.BlockSpec((1, hidden), lambda b, *_: (0, 0)),
+            pl.BlockSpec((1, hidden), lambda b, *_: (0, j)),
         ]
         scratch += [
             pltpu.VMEM((shared_k, hidden), jnp.bfloat16),
@@ -615,6 +657,7 @@ def _tc_combine(
             routed_scale=routed_scale,
             early=early,
             convert_w=ws.dtype != jnp.bfloat16,
+            w_cols=(j * hidden, hidden) if n > 1 else None,
         )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3,

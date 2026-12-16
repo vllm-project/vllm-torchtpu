@@ -519,7 +519,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                     gathered.rows, route=gathered.route, reduce_scatter=armed
                 )
             out = ffn(gathered.rows, route=gathered.route)
-            return shard, _reduce_scatter_rows(out)
+            blocks = ffn.output_col_blocks(*out.shape)
+            return shard, _reduce_scatter_col_blocks(out, blocks)
         if n == 1:
             return shard, _reduce_scatter_rows(ffn(gathered))
         # The MoE's padding mask is indexed by row: give it piece-major rows.
@@ -659,6 +660,29 @@ def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
         if out is not None:
             return out
     return tensor_model_parallel_reduce_scatter(x, 0)
+
+
+def _reduce_scatter_col_blocks(x: torch.Tensor, blocks: int) -> torch.Tensor:
+    """`_reduce_scatter_rows` of ``x`` per column block: a block's
+    reduce-scatter needs only that block, so it overlaps the producer's
+    next block (`MiniMaxM3MoE.output_col_blocks`). The last
+    TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS blocks of a step of at least
+    TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS tokens take the TensorCore's Pallas
+    reduce-scatter instead, beside the earlier blocks' SparseCore ones."""
+    if blocks == 1:
+        return _reduce_scatter_rows(x)
+    pair_blocks = envs.TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS
+    if x.shape[0] < envs.TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS:
+        pair_blocks = 0
+    first_pair = blocks - min(pair_blocks, blocks)
+    ranks = get_tp_group().ranks
+    parts = [
+        pallas_all_reduce.moe_pair_reduce_scatter(ranks, b)
+        if j >= first_pair
+        else _reduce_scatter_rows(b)
+        for j, b in enumerate(x.chunk(blocks, dim=1))
+    ]
+    return torch.cat(parts, dim=1)
 
 
 _FP8_MAX = 448.0

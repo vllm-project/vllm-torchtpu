@@ -462,3 +462,42 @@ def test_gmm_v2_int4_packed_matches_reference():
 
     assert actual.shape == (batch_size, out_size)
     _assert_allclose(actual, expected, atol=3e-1, rtol=3e-1)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "packed_scale,w8a8", [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("n", [2, 3, 4])
+def test_gmm_n_block_is_bitwise_the_whole_call(n, packed_scale, w8a8, monkeypatch):
+    """n_block column blocks of an fp4 down projection (f32 or bf16-pair
+    block-128 scales, ragged groups summing below M) give the whole call's
+    bits on every computed row. With TPU_GMM_FP8_W8A8 the blocks within one
+    half of the columns widen their half of the pair words in place; the
+    block of n=3 across the halfway column unpacks to f32."""
+    _require_tpu()
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    if w8a8:
+        monkeypatch.setenv("TPU_GMM_FP8_W8A8", "1")
+    groups, k, width = 6, 1024, 3072
+    m = 4096 if w8a8 else 512  # fp8 x fp8 buckets need prefill-sized calls
+    rng = np.random.default_rng(n)
+    sizes = np.array([0, 70, 33, 0, 151, 90], np.int32) * (m // 512)
+    lhs = jnp.asarray(rng.standard_normal((m, k)), jnp.bfloat16)
+    rhs = jnp.asarray(rng.integers(-6, 7, (groups, k, width)) / 2, jnp.float4_e2m1fn)
+    scale = 2.0 ** rng.integers(-8, -4, (groups, k // 128, 1, width))
+    scale = jnp.asarray(scale, jnp.float32)
+    if packed_scale:
+        scale = scale_pairs.pack(scale)
+    common = dict(zero_initialize=False, preferred_element_type=jnp.bfloat16)
+    whole = gmm_v2(lhs, rhs, jnp.asarray(sizes), rhs_scale=scale, **common)
+    blocks = [
+        gmm_v2(lhs, rhs, jnp.asarray(sizes), rhs_scale=scale, n_block=(j, n), **common)
+        for j in range(n)
+    ]
+    rows = int(sizes.sum())
+    got = np.asarray(jnp.concatenate(blocks, axis=1)[:rows])
+    np.testing.assert_array_equal(
+        got.view(np.uint16), np.asarray(whole[:rows]).view(np.uint16)
+    )

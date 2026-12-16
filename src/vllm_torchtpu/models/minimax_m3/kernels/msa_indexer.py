@@ -345,7 +345,7 @@ class PrefillOpt(NamedTuple):
     # Pages per dot (0: `_v3_chunk`'s default).
     chunk: int = 0
     # Query tiles of one request scored per grid step on the fp8 tiles of
-    # folded 4-bit pages (0: `_FP8_TILES_PER_STEP`).
+    # folded 4-bit pages (0: `fp8_tiles_per_step`'s default).
     tiles: int = 0
 
 
@@ -387,8 +387,10 @@ def prefill_opt() -> PrefillOpt:
 
 # TPU_MINIMAX_M3_INDEXER_K20 items (unpaired and fp8 prefill tiles of kernel v3, all
 # bitwise): "ds" = one kernel body for all ring slots (traced slot index)
-# instead of one per slot; "fb" = bodies specialised on a full ahead group,
-# which start its page copies without a per-page predicate. "fb" alone
+# instead of one per slot, and on the multi-tile fp8 prefill tiles the last
+# page group of a request in a chunk loop (`_kernel_v3`'s `tail_loop`);
+# "fb" = bodies specialised on a full ahead group, which start its page
+# copies without a per-page predicate. "fb" alone
 # doubles the per-slot bodies and fell off an instruction-overlay cliff
 # (~5x slower); with "ds" the body count stays below it.
 _K20_ITEMS = ("ds", "fb")
@@ -967,6 +969,7 @@ def _kernel_v3(
     half_issue=False,
     initial_pages=None,
     after_initial=None,
+    tail_loop=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -992,7 +995,8 @@ def _kernel_v3(
     split rows ``[2 D, Bq]`` and this ref their scales ``[1, Bq]``. `prologue` runs
     in every step after step 0 issues its first page copies. `lead_only`
     (with `row_scale_ref` and `dyn_slot`, a traced bool): a full group's
-    scores are needed for the first `lead_only_rows` query rows only.
+    (with `tail_loop`, any group's) scores are needed for the first
+    `lead_only_rows` query rows only.
 
     `scale_bcast_ref` (``[2, chunk, S, 128]`` bf16, fp8 queries on folded
     pages): each step's first chunk scales its scores by its pages' slot
@@ -1001,11 +1005,24 @@ def _kernel_v3(
     the body start, they held up the first chunk's maxima, whose popped
     scores spilled meanwhile.
 
+    `tail_loop` (with `dyn_slot`): one straight-line body, for full
+    groups; a group past its request's last full group, and every
+    `lead_only` group, scores its live pages in a loop of half-chunk
+    dots (`tail_body`). Each count's body cost the kernel's code more than
+    its time: past the instruction memory, a call re-fetches its code (a
+    32K-bundle kernel ran 6.2 us slower after other programs' code).
+
     `initial_pages` (SMEM ``[(R - 1) * pages_per_step]``): the page ids of the
     first ``R - 1`` work items, which step 0 copies from it instead of from
     `block_tables_ref`; `after_initial()` runs once those copies are issued.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
+    # `tail_body` scores as `body` does on the fp8 prefill tiles only.
+    assert not tail_loop or (
+        dyn_slot
+        and row_scale_ref is not None
+        and not (defer or lane_maxima or tail or full_bodies or half_issue)
+    ), "tail_loop needs dyn_slot and the fp8 prefill tiles' options"
     ahead = slots - 1
     block_q = q_ref.shape[0 if row_scale_ref is None else 1]
     folded = msa_fp4.scales_in_page(rows, cache_ref.dtype)
@@ -1122,16 +1139,17 @@ def _kernel_v3(
         k_base, k_live = group(jnp.minimum(k, num_steps - 1))
         return k_base, jnp.where(k < num_steps, k_live, 0)
 
-    def chunk_scale_cols(slot, first, live, keep=True):
-        """Pages ``[first, first + chunk)``'s slot scales ``[S, chunk]`` f32;
-        stale VMEM past the request's end and unwritten slots get scale 0."""
+    def chunk_scale_cols(slot, first, live, keep=True, size=None):
+        """Pages ``[first, first + size)``'s (default a chunk) slot scales
+        ``[S, size]`` f32; stale VMEM past the request's end and unwritten
+        slots get scale 0."""
         scale_rows = jnp.concatenate(
             [
                 pltpu.bitcast(buf[slot, first + j, rows - 1 :], jnp.float32)
-                for j in range(chunk)
+                for j in range(chunk if size is None else size)
             ],
             axis=0,
-        )  # [chunk, S]
+        )  # [size, S]
         page = first + jax.lax.broadcasted_iota(jnp.int32, scale_rows.shape, 0)
         keep = jnp.isfinite(scale_rows) & (page < live) & keep
         return jnp.where(keep, scale_rows, 0.0).T
@@ -1231,7 +1249,7 @@ def _kernel_v3(
         bcast=None,
     ):
         """Score pages ``[first, first + size)`` (default a chunk), issuing
-        the ahead group's descriptors `share` among the first page pairs of
+        the ahead group's descriptors `share` (None: none) among the first page pairs of
         the chunk (`start`); `pair_off` is the first page pair's index in
         the chunk when a chunk runs as several smaller dots. `lead_rows`
         (split query rows in `q_ref`): score only the first rows."""
@@ -1239,7 +1257,7 @@ def _kernel_v3(
 
         def issue(j):
             j += pair_off
-            if j < chunk // 2:
+            if j < chunk // 2 and share is not None:
                 start(
                     next_base,
                     next_live,
@@ -1287,12 +1305,14 @@ def _kernel_v3(
             else:
                 o_ref[pl.ds(first, size), :] = m.T
             return
-        assert size == chunk, "split chunks need transposed scores"
+        assert size == chunk or row_scale_ref is not None, (
+            "split chunks need transposed scores or split query rows"
+        )
 
         if folded and bcast is None:
             # Each page's slot scales as a column of one transpose for the
             # chunk.
-            scale_cols = chunk_scale_cols(slot, first, live)  # [S, chunk]
+            scale_cols = chunk_scale_cols(slot, first, live, size=size)  # [S, size]
             if not fp8_q and not token_scores:
                 scale_cols = scale_cols.astype(jnp.bfloat16)
 
@@ -1318,10 +1338,14 @@ def _kernel_v3(
             maxima = _chunk_maxima_unpaired if unpaired else _chunk_maxima
         cols = pl.ds(0, lead_rows or block_q)
         if bcast is not None:
-            m = maxima(q_ref[:, cols], page_keys, chunk, scale_bcast=bcast, q_t=True)
+            m = maxima(q_ref[:, cols], page_keys, size, scale_bcast=bcast, q_t=True)
         elif row_scale_ref is not None:
             m = maxima(
-                q_ref[:, cols], page_keys, chunk, scale_cols if folded else None, q_t=True
+                q_ref[:, cols],
+                page_keys,
+                size,
+                scale_cols if folded else None,
+                q_t=True,
             )
         else:
             m = maxima(
@@ -1335,9 +1359,9 @@ def _kernel_v3(
         elif row_scale is not None:
             m = m * row_scale.T
         if transposed:
-            o_ref[:, pl.ds(first, chunk)] = m.T
+            o_ref[:, pl.ds(first, size)] = m.T
         else:
-            o_ref[pl.ds(first, chunk), cols] = m
+            o_ref[pl.ds(first, size), cols] = m
             return m
 
     def flush_pending():
@@ -1454,10 +1478,54 @@ def _kernel_v3(
             # (Past the grid: no pages, the broadcast is never read.)
             prep_scales(next1_slot, next1_live, (step + 1) % 2, after=gate_m)
 
+    def tail_body(slot, scored, lead_rows=0):
+        """`body` for a group of `scored` (traced) live chunks, below
+        `num_chunks` unless `lead_rows` (the first query rows only, as
+        `score_chunk`'s): its first `dot` pages as `body` scores chunk 0,
+        issuing that chunk's share of the ahead group's descriptors, then the
+        other shares (the copies' traced page indices in a loop cost 0.4 us
+        per group), then the other live pages `dot` per loop step. `dot` is
+        half a chunk (whole 8-page blocks of maxima, `_SUBLANES`): a group's
+        last pages score at most that many dead pages, where a group of 1-8
+        live pages scored 16. The next step's scale broadcasts follow the
+        loop (no `after=` ordering needed)."""
+        if scale_bcast_ref is None:
+            wait_pages(live, slot)
+        else:
+            next1_slot = (step + 1) % slots
+            next1_live = ahead_group(step + 1)[1]
+            wait_pages(next1_live, next1_slot)
+
+        dot = chunk // 2 if chunk % (2 * _SUBLANES) == 0 else chunk
+
+        def score(c, carry):
+            score_chunk(
+                slot, pl.multiple_of(c * dot, dot), None, size=dot, lead_rows=lead_rows
+            )
+            return carry
+
+        score_chunk(
+            slot,
+            0,
+            range(share),
+            size=dot,
+            lead_rows=lead_rows,
+            bcast=None if scale_bcast_ref is None else scale_bcast_ref.at[step % 2],
+        )
+        start(
+            next_base, next_live, range(share, pages_per_step), (slot + ahead) % slots
+        )
+        live_pages = jnp.minimum(live, scored * chunk)
+        jax.lax.fori_loop(1, -(-live_pages // dot), score, 0)
+        if scale_bcast_ref is not None:
+            prep_scales(next1_slot, next1_live, (step + 1) % 2)
+
     # One straight-line body per slot and count of scored chunks, so that a
     # chunk's matmuls overlap the previous chunk's maxima.
     counts = sorted({num_chunks} | {2**k for k in range(1, 8) if 2**k < num_chunks})
-    if every_count:
+    if tail_loop:
+        counts = [num_chunks]
+    elif every_count:
         counts = list(range(1, num_chunks + 1))
     elif even_counts:
         counts = sorted({num_chunks} | set(range(2, num_chunks, 2)))
@@ -1469,10 +1537,23 @@ def _kernel_v3(
         # instruction overlays the grid steps can keep resident.
         slot = step % slots
         next_half = next_live <= pages_per_step // 2
+        if tail_loop:
+            in_tail = live_chunks < num_chunks
+            if lead_only is not None:
+                # Every group of a lead tile with no follower: its rows only.
+                pl.when(lead_only)(
+                    functools.partial(
+                        tail_body, slot, live_chunks, lead_rows=lead_only_rows
+                    )
+                )
+                in_tail = in_tail & jnp.logical_not(lead_only)
+            pl.when(in_tail)(functools.partial(tail_body, slot, live_chunks))
         for i, n in enumerate(counts):
-            lo = counts[i - 1] if i else 0
+            lo = counts[i - 1] if i else (num_chunks - 1 if tail_loop else 0)
             cond = (live_chunks > lo) & (live_chunks <= n)
-            if lead_only is not None and n == num_chunks:
+            if tail_loop and lead_only is not None:
+                cond = cond & jnp.logical_not(lead_only)
+            elif lead_only is not None and n == num_chunks:
                 # Full groups of a lead tile with no follower tile score
                 # only its rows (one extra body, for the most common count).
                 pl.when(cond & lead_only)(
@@ -1516,8 +1597,12 @@ def _kernel_v3(
 # Query tiles per grid step of the fp8 tiles of folded 4-bit pages (prefill):
 # each step's straight-line body pays its MXU fill and the query split once
 # for this many tiles' rows. VMEM grows with it (the query block, the staged
-# scores and, with a fixed `chunk<N>`, each dot's product).
-_FP8_TILES_PER_STEP = 2
+# scores and, with a fixed `chunk<N>`, each dot's product). Four tiles halve
+# the grid steps of two; the kernel's code grows from ~18K to ~30K bundles
+# and still runs faster after other programs' code (`_kernel_v3_tiles`).
+_FP8_TILES_PER_STEP = 4
+# Most query rows a step of more than 2 default tiles scores (4 x 1024).
+_FP8_MAX_STEP_ROWS = 4096
 
 
 def _kernel_v3_tiles(
@@ -1559,7 +1644,8 @@ def _kernel_v3_tiles(
     rows past the last one read the buffers' zero second halves. The rows
     are split into fp8 terms once per lead tile, at its first step, for all
     of its page groups' steps. A lead tile without followers (the request's
-    last, of an odd count) scores its full page groups with its rows only."""
+    last, of an odd count) scores its full page groups (with `tail_loop`,
+    all of them) with its rows only."""
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     pages_per_step = buf.shape[1]
     rows = q_buf.shape[1] // 2
@@ -1686,7 +1772,13 @@ def fp8_tiles_per_step(
         or block_q % _SPLIT_ROWS
     ):
         return 1
-    tiles = prefill_opt().tiles or _FP8_TILES_PER_STEP
+    tiles = prefill_opt().tiles
+    if not tiles:
+        # The default's rows a step, and its one-count body (K20 "ds"):
+        # per-count bodies of that many rows would multiply the code.
+        tiles = _FP8_TILES_PER_STEP if "ds" in k20_opt() else 2
+        while tiles > 2 and tiles * block_q > _FP8_MAX_STEP_ROWS:
+            tiles //= 2
     while tiles > 1 and tiles * block_q > num_rows:
         tiles //= 2
     return tiles
@@ -2117,6 +2209,7 @@ def _class_scores(
         # K20 levers on the unpaired and the fp8 prefill tiles (default
         # DecodeOpt there).
         k20 = k20_opt() if popt.unpair or v3_fp8_q else ()
+        dyn_slot = "ds" in k20 or dopt.dyn_slot
         if "fb" in k20 and tiles_per_step == 1:
             # (Multi-tile bodies are several times longer: twice as many
             # of them would leave the instruction overlays resident.)
@@ -2170,7 +2263,10 @@ def _class_scores(
             and not (dopt.tail or dopt.quad or dopt.token_scores),
             unpaired=popt.unpair,
             max_chunk=popt.chunk,
-            dyn_slot="ds" in k20 or dopt.dyn_slot,
+            dyn_slot=dyn_slot,
+            # The multi-tile fp8 prefill bodies are the kernel's code: one
+            # count's body, the rest of a request's last group in a loop.
+            tail_loop=dyn_slot and tiles_per_step > 1,
             # The multi-tile fp8 prefill bodies' first chunks are short of
             # scalar slots for both their matmuls and all of the ahead group's
             # descriptors (AOT, 4-chunk body: 9555 -> 9377 bundles spread over

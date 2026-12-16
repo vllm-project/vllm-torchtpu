@@ -33,7 +33,10 @@ from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
 from vllm_torchtpu.kernels.megablox import tc_combine
 from vllm_torchtpu.layers.adapter import moe_permute, moe_route_select, moe_routing
-from vllm_torchtpu.layers.core.fused_moe_gmm import tc_combine_min_tokens
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    combine_col_blocks,
+    tc_combine_min_tokens,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv
 from vllm_torchtpu.models.minimax_m3.kernels import shared_gate_up
@@ -454,6 +457,14 @@ class MiniMaxM3MoE(nn.Module):
         ):
             return None
         return armed
+
+    def output_col_blocks(self, num_tokens: int, hidden: int) -> int:
+        """Hidden-column blocks in which the shared-in-combine combine writes
+        this step's output (`combine_col_blocks`), each of which the caller
+        may reduce-scatter as soon as it is written; 1 on any other path."""
+        if not self._shared_in_combine(num_tokens):
+            return 1
+        return combine_col_blocks(num_tokens, hidden)
 
     def _shared_in_combine(self, num_tokens: int) -> bool:
         """TPU_MINIMAX_M3_SHARED_IN_COMBINE on a step whose layer reduces the

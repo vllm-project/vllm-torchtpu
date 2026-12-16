@@ -423,7 +423,7 @@ def _tiles_widen_packed_scale(cfgs: "GmmConfigs") -> bool:
     """
     # Only the NVFP4 requant writes bf16 pairs; no other scale is int32.
     assert cfgs.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn, cfgs.rhs_cfgs
-    if _widens_whole_row_scale(cfgs):
+    if cfgs.scale_half >= 0 or _widens_whole_row_scale(cfgs):
         return True
     return cfgs.fuse_act is not None and _k1_body_mode(cfgs) in (
         None,
@@ -521,6 +521,14 @@ class GmmConfigs:
     fuse_act: str | None
     # lhs holds e4m3 codes with f32 per-row scales (gmm_v2's lhs_scale).
     lhs_row_scale: bool = False
+    # First rhs column of a call that computes the dims.size_n columns from
+    # there (gmm_v2's n_block); rhs refs are windowed to them.
+    n_offset: int = 0
+    # With n_block and bf16-pair scales: the window lies in one half of the
+    # columns, whose scales are this half (0 low, 1 high) of words
+    # [scale_offset, scale_offset + size_n); -1: no such window.
+    scale_half: int = -1
+    scale_offset: int = 0
 
     @property
     def work_dtype(self) -> jnp.dtype:
@@ -666,7 +674,8 @@ def generate_block_specs(
     if cfgs.rhs_cfgs.has_scale:
         scale_cols = cfgs.tiles.tile_n
         if cfgs.rhs_cfgs.packed_scale and cfgs.fuse_act is None:
-            scale_cols //= 2  # bf16-pair words, one per column pair
+            if cfgs.scale_half < 0:
+                scale_cols //= 2  # bf16-pair words, one per column pair
         rhs_scale_block_spec = pl.BlockSpec(
             (None, cfgs.num_quant_blocks_per_tile_k, 1, scale_cols),
             index_map.rhs_scale_index_map,
@@ -741,6 +750,10 @@ def inner_kernel(
         )
         if isinstance(tiled_rhs_ref, FusedWeightsRef) and not halves:
             scale_buf_ref[...] = tiled_rhs_ref.get_scale()
+        elif cfgs.scale_half >= 0:
+            scale_pairs.widen_half_into(
+                tiled_rhs_ref.scale, scale_buf_ref, bool(cfgs.scale_half)
+            )
         else:
             words_ref = tiled_rhs_ref.gate.scale if halves else tiled_rhs_ref.scale
             scale_pairs.widen_into(words_ref, scale_buf_ref)
@@ -1681,6 +1694,16 @@ def run_gmm_pipeline(
     if cfgs.rhs_cfgs.should_unpack:
         rhs_weight = rhs_ref.weight.bitcast(cfgs.rhs_cfgs.quant_dtype)
         rhs_ref = dataclasses.replace(rhs_ref, weight=rhs_weight)
+    if cfgs.n_offset:
+        window = slice(cfgs.n_offset, cfgs.n_offset + cfgs.dims.size_n)
+        scale = rhs_ref.scale
+        if cfgs.scale_half >= 0:
+            words = slice(cfgs.scale_offset, cfgs.scale_offset + cfgs.dims.size_n)
+            scale = scale.at[..., words]
+            rhs_ref = dataclasses.replace(rhs_ref, scale=None)
+        rhs_ref = jax.tree.map(lambda x: x.at[..., window], rhs_ref)
+        if cfgs.scale_half >= 0:
+            rhs_ref = dataclasses.replace(rhs_ref, scale=scale)
 
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
@@ -1743,6 +1766,7 @@ def run_gmm_pipeline(
         assert (
             cfgs.fuse_act is not None
             or not cfgs.rhs_cfgs.packed_scale
+            or cfgs.scale_half >= 0
             or _widens_whole_row_scale(cfgs)
         )
         rhs_tile_n = cfgs.tiles.tile_n * (2 if cfgs.fuse_act is not None else 1)
@@ -2425,6 +2449,10 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     cfgs_dict = dataclasses.asdict(cfgs)
     if not cfgs.lhs_row_scale:
         del cfgs_dict["lhs_row_scale"]  # calls without lhs scales keep their key
+    if not cfgs.n_offset:
+        del cfgs_dict["n_offset"]  # whole-rhs calls keep their key
+    if cfgs.scale_half < 0:
+        del cfgs_dict["scale_half"], cfgs_dict["scale_offset"]
     ret = {}
     for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
         key = jax.tree_util.keystr(path, simple=True, separator=".")
@@ -2475,6 +2503,7 @@ def metadata_scratch_shape(cfgs: GmmConfigs) -> MetadataRef:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "n_block",
     ]
 )
 def gmm_v2(
@@ -2495,6 +2524,7 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     lhs_scale: jax.Array | None = None,  # f32[size_m, 1]
+    n_block: tuple[int, int] = (0, 1),
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -2525,6 +2555,14 @@ def gmm_v2(
             (TPU_GMM_FP8_W8A8) contract as is in place of their per-row lhs
             quantization. Every bucket of the call must run fp8 x fp8. The
             output defaults to bf16.
+        n_block: (j, n): only output columns [j N / n, (j + 1) N / n) (no
+            fused activation), read from that column window of rhs, its
+            scale and bias in place; with bf16-pair scales the window must
+            lie in one half of the columns, whose scale half each fp8 x fp8
+            step widens in place (other calls unpack them to f32 first).
+            Each element is computed as in the whole call while the
+            window tiles K as the whole call does (the K accumulation order
+            follows tile_k; tests/kernels/test_gmm_v2.py checks the bits).
 
     Returns:
         Output of shape [size_m, size_n].
@@ -2557,11 +2595,33 @@ def gmm_v2(
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
+    block, num_blocks = n_block
+    scale_half = -1
+    if num_blocks > 1:
+        assert fuse_act is None, "column blocks of a fused activation"
+        width = rhs.shape[-1] // num_blocks
+        assert width * num_blocks == rhs.shape[-1] and 0 <= block < num_blocks
+        half = rhs.shape[-1] // 2
+        first, last = block * width // half, (block * width + width - 1) // half
+        if rhs_scale is not None and scale_pairs.is_packed(rhs_scale):
+            # A block across the halfway column unpacks to f32 below.
+            scale_half = first if first == last else -1
+    rhs_full, rhs_bias_full = rhs, rhs_bias
+
+    def n_window(x, pair_words: bool = False):
+        if x is None or num_blocks == 1:
+            return x
+        cols = width // 2 if pair_words else width
+        return jax.ShapeDtypeStruct((*x.shape[:-1], cols), x.dtype)
+
+    def scale_window(scale):
+        return n_window(scale, scale is not None and scale_pairs.is_packed(scale))
+
     make_cfgs = functools.partial(
         make_gmm_configs,
         lhs,
-        rhs,
-        rhs_bias=rhs_bias,
+        n_window(rhs),
+        rhs_bias=n_window(rhs_bias),
         group_sizes=group_sizes,
         group_offset=group_offset,
         tile_info=tile_info,
@@ -2574,10 +2634,31 @@ def gmm_v2(
         rhs_quant_dtype=rhs_quant_dtype,
         lhs_row_scale=lhs_row_scale,
     )
-    cfgs = make_cfgs(rhs_scale=rhs_scale)
-    if cfgs.rhs_cfgs.packed_scale and not _tiles_widen_packed_scale(cfgs):
+
+    def windowed(cfgs):
+        if num_blocks == 1:
+            return cfgs
+        cfgs = dataclasses.replace(cfgs, n_offset=block * width)
+        # Any fp8 x fp8 bucket forces every bucket onto the widened f32
+        # scale buffer (_k1_body_mode), which each step refills.
+        if scale_half < 0 or not (cfgs.rhs_cfgs.packed_scale and _w8a8_buckets(cfgs)):
+            return cfgs  # bf16-pair scales without fp8 x fp8 buckets: f32 below
+        return dataclasses.replace(
+            cfgs,
+            scale_half=scale_half,
+            scale_offset=block * width - scale_half * (rhs.shape[-1] // 2),
+        )
+
+    cfgs = windowed(make_cfgs(rhs_scale=scale_window(rhs_scale)))
+    # A column window not in place (scale_half < 0) never widens whole pair
+    # words: they would pair its columns with the wrong ones.
+    whole_words = num_blocks == 1 or cfgs.scale_half >= 0
+    if cfgs.rhs_cfgs.packed_scale and not (
+        whole_words and _tiles_widen_packed_scale(cfgs)
+    ):
         rhs_scale = _f32_scale(rhs_scale, rhs)
-        cfgs = make_cfgs(rhs_scale=rhs_scale)
+        cfgs = windowed(make_cfgs(rhs_scale=scale_window(rhs_scale)))
+    rhs, rhs_bias = rhs_full, rhs_bias_full
     dims = cfgs.dims
     if lhs_row_scale and _w8a8_buckets(cfgs) != cfgs.tiles.bucket_sizes:
         raise ValueError(
