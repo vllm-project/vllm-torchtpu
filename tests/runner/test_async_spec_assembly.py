@@ -309,7 +309,9 @@ def test_compiled_assembly_parks_at_the_source_rows(monkeypatch):
     parked_src, parked_rejected = TPUModelRunner._park_async_spec_source(
         runner, chunks[0], rejected
     )
-    assert parked_src is chunks[0] and parked_rejected is rejected
+    # Nothing to pad: the parked tensors are the assembled ones, value for value.
+    assert parked_src.shape == chunks[0].shape and torch.equal(parked_src, chunks[0])
+    assert parked_rejected is rejected
 
 
 @pytest.mark.parametrize("draft_rows", [4, 8])
