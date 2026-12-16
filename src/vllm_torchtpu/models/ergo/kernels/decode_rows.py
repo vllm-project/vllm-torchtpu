@@ -221,6 +221,11 @@ def route_dispatch(
             pltpu.VMEM((num_tokens, hidden), x.dtype),
             pltpu.VMEM((BLOCK_ROWS, hidden), x.dtype),
         ],
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=mxfp8.small_vmem_limit(
+                (2 * num_tokens + BLOCK_ROWS) * hidden * x.dtype.itemsize
+            )
+        ),
         name="ergo_route_dispatch",
     )(jnp.reshape(experts_start, (1,)).astype(jnp.int32), topk_ids, topk_ids, x)
     rows = pltpu.with_memory_space_constraint(rows, pltpu.HBM)
@@ -349,6 +354,11 @@ def expert_norm_combine(
             pltpu.VMEM((BLOCK_ROWS, hidden), y.dtype),
             pltpu.VMEM((num_tokens, hidden), jnp.float32),
         ],
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=mxfp8.small_vmem_limit(
+                (num_tokens * 6 + BLOCK_ROWS * 2 + norm_scale.shape[0] * 4) * hidden
+            )
+        ),
         name="ergo_expert_norm_combine",
     )(
         num_rows,

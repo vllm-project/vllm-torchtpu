@@ -96,6 +96,14 @@ def _kernel(x_ref, o_ref):
 
 # Sublanes of a BF16 tile.
 _BF16_ROWS = 16
+_MIB = 1024 * 1024
+
+
+def small_vmem_limit(buffer_bytes: int) -> int:
+    """Scoped VMEM for a kernel whose buffers take `buffer_bytes`: twice that,
+    at least 4 MiB. Without a limit a call reserves the default 32 MiB, which
+    XLA then cannot use to prefetch the next layer's weights across it."""
+    return max(4 * _MIB, -(-2 * buffer_bytes // _MIB) * _MIB)
 
 
 def _block_shape(rows: int, cols: int) -> tuple[int, int] | None:
@@ -128,12 +136,16 @@ def mxfp8_quant_dequant(x: jax.Array) -> jax.Array:
     assert fits(x), (x.dtype, x.shape)
     block_rows, block_cols = _block_shape(*x.shape)
     spec = pl.BlockSpec((block_rows, block_cols), lambda i, j: (i, j))
+    vmem_limit = None
+    if block_rows < BLOCK_ROWS:  # a decode bucket: in and out, double-buffered
+        vmem_limit = small_vmem_limit(4 * block_rows * block_cols * x.dtype.itemsize)
     return pl.pallas_call(
         _kernel,
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
         grid=(x.shape[0] // block_rows, x.shape[1] // block_cols),
         in_specs=[spec],
         out_specs=spec,
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit),
         name="ergo_mxfp8_qdq",
     )(x)
 
@@ -202,6 +214,11 @@ def relu2_quant_dequant_rows(x: jax.Array, num_rows: jax.Array) -> jax.Array:
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=[pltpu.VMEM((_RELU2_SMALL_BLOCK_ROWS, x.shape[1]), x.dtype)],
             input_output_aliases={1: 0},
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=small_vmem_limit(
+                    _RELU2_SMALL_BLOCK_ROWS * x.shape[1] * x.dtype.itemsize
+                )
+            ),
             name="ergo_relu2_mxfp8_qdq_rows",
         )(num_rows, pltpu.with_memory_space_constraint(x, pltpu.HBM))
 
