@@ -63,7 +63,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 )
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import norm_hoist, sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import norm_hoist, sp_local_shared, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -650,6 +650,9 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         if getattr(layer, sp_o_proj.PREPARE_ATTR, False):
             # Only o_proj modules marked by TPU_MINIMAX_M3_SP_A2A_OPROJ.
             sp_o_proj.prepare(layer)
+        if getattr(layer, sp_local_shared.PREPARE_ATTR, False):
+            # Only shared-expert linears marked by TPU_MINIMAX_M3_SP_LOCAL_SHARED.
+            sp_local_shared.prepare(layer)
         plan = _kernel_plan(layer)
         stream = layer.__dict__.get(STREAM_WIDE_ATTR, False)
         if plan:
@@ -714,8 +717,10 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         if layer.weight.dtype != torch.float8_e4m3fn:
             return VllmUnquantizedLinearMethod().apply(layer, x, bias)
-        # The weight itself unless TPU_MINIMAX_M3_SP_A2A_OPROJ=replicate.
+        # The weight itself unless replicated (TPU_MINIMAX_M3_SP_A2A_OPROJ=
+        # replicate, TPU_MINIMAX_M3_SP_LOCAL_SHARED).
         w8 = sp_o_proj.local_weight(layer)
+        w_scale = sp_local_shared.local_scale(layer)
         rows = math.prod(x.shape[:-1])
         if (
             max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
@@ -724,35 +729,35 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             and x.dtype == torch.bfloat16
         ):
             # Rows are static at trace time, so each bucket picks one path.
-            return quantized_matmul(x, w8, layer.weight_scale)
+            return quantized_matmul(x, w8, w_scale)
         if x.dtype == torch.bfloat16 and _split_takes(layer, rows):
             plan = layer.__dict__.get(_PLAN_ATTR) if w8.dim() == 2 else None
             if plan:
                 stream = layer.__dict__.get(STREAM_WIDE_ATTR, False)
-                return _PLANNED_OPS[plan, stream](x, w8, layer.weight_scale)
+                return _PLANNED_OPS[plan, stream](x, w8, w_scale)
             if _vmem_dot_applies(layer, w8, rows):
-                return _split_e4m3_vmem(x, w8, layer.weight_scale)
+                return _split_e4m3_vmem(x, w8, w_scale)
             if envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16:
-                return _split_e4m3_bf16(x, w8, layer.weight_scale)
-            return _split_e4m3(x, w8, layer.weight_scale)
+                return _split_e4m3_bf16(x, w8, w_scale)
+            return _split_e4m3(x, w8, w_scale)
         if x.dtype == torch.float8_e4m3fn:
             # Already cast by its producer (fused_add_rms_norm_e4m3).
-            return _fp8_cast_linear(x, w8, layer.weight_scale)
+            return _fp8_cast_linear(x, w8, w_scale)
         if x.dtype == torch.bfloat16 and _fp8_cast_applies(layer, rows):
             if envs.TPU_MINIMAX_M3_FP8_CAST_IN_TORCH:
                 # Cast outside the jax_op, so XLA can fuse it into x's
                 # producer (the op boundary kept it a separate pass).
                 x = x.clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
-            return _fp8_cast_linear(x, w8, layer.weight_scale)
+            return _fp8_cast_linear(x, w8, w_scale)
         widen = layer.__dict__.get(_WIDEN_ATTR) if w8.dim() == 2 else None
         if widen and widen[1] <= rows <= widen[2] and x.dtype == torch.bfloat16:
-            return _WIDEN_OPS[widen[0]](x, w8, layer.weight_scale)
+            return _WIDEN_OPS[widen[0]](x, w8, w_scale)
         if rows >= _UPCAST_MIN_ROWS and x.dtype == torch.bfloat16:
             weight = _materialized_bf16(w8)
         else:
             weight = w8.to(x.dtype)
         # The scale is a power of two, so this rounds once, like x @ bf16(W).
-        return torch.matmul(x, weight) * layer.weight_scale
+        return torch.matmul(x, weight) * w_scale
 
     def apply_normed_rows(self, layer: torch.nn.Module, x: NormedRows) -> torch.Tensor:
         """``apply`` of the rows `x` normalizes to, in the widening kernel
@@ -760,7 +765,7 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         plan = layer.__dict__[_WIDEN_ATTR][0]
         w8 = sp_o_proj.local_weight(layer)
         op = _WIDEN_NORM_OPS[plan]
-        return op(x.rows, x.inv_rms, x.weight, w8, layer.weight_scale)
+        return op(x.rows, x.inv_rms, x.weight, w8, sp_local_shared.local_scale(layer))
 
     def apply_e4m3_rows(
         self,
@@ -780,7 +785,8 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
                 raise ValueError("output columns and weight views need an e4m3 weight")
             return self.apply(layer, (q.float() * row_scale).to(torch.bfloat16))
         if weights is None:
-            w8, w_scale = sp_o_proj.local_weight(layer), layer.weight_scale
+            w8 = sp_o_proj.local_weight(layer)
+            w_scale = sp_local_shared.local_scale(layer)
         else:
             w8, w_scale = weights
         if cols is not None:
@@ -794,7 +800,8 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         must read them earlier than that call (graph input order) passes
         these as its ``weights``."""
         w8 = sp_o_proj.local_weight(layer)
-        return w8.view(w8.shape), layer.weight_scale.view(layer.weight_scale.shape)
+        w_scale = sp_local_shared.local_scale(layer)
+        return w8.view(w8.shape), w_scale.view(w_scale.shape)
 
 
 class MiniMaxM3Nvfp4MoEMethod(VllmNvfp4MoEMethod):

@@ -350,9 +350,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         update: torch.Tensor | None,
         fp8: bool,
         e4m3_out: bool = False,
-        route: Callable[[torch.Tensor, torch.Tensor], GatherRoute | None] | None = (
-            None
-        ),
+        route: Callable[..., GatherRoute | None] | None = None,
         words: bool = False,
         shard_rows: bool = False,
     ) -> tuple[torch.Tensor, object]:
@@ -360,8 +358,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         over the shard when it feeds an e4m3 gather and an update is pending,
         the first writing only what the gather sends (`__init__`).
         ``e4m3_out`` returns the gathered e4m3 rows and their scales;
-        ``route`` maps this rank's e4m3 rows and scales to their routing (or
-        None), which is gathered with the scales into a `_RoutedRows`.
+        ``route`` maps this rank's e4m3 rows and scales (and its residual
+        rows, keyword ``residual``) to their routing (or None), which is
+        gathered with the scales into a `_RoutedRows`; a routing that carries
+        a residual (`GatherRoute.residual`) replaces the returned shard.
         ``words`` (with ``route``, `MiniMaxM3MoE.gathers_words`): those rows
         are gathered as int32 words [T, H / 4] (`sp_norm.col_words`); with
         TPU_MINIMAX_M3_SP_FP4_GATHER they travel in `fp4_rows`' 4-bit format
@@ -382,9 +382,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
                     shard, update, weight
                 )
                 row_scale = scale
-            local = route(q, scale)
+            local = route(q, scale, residual=shard)
             if local is None:  # declined on the layer's weights: e4m3 rows
                 return shard, _gather_rows_e4m3(q, scale)
+            if local.residual is not None:
+                shard = local.residual
             payload, row_scale, (weights, ids) = _gather_rows_e4m3_with(
                 payload, row_scale, (local.weights, local.ids)
             )
@@ -405,8 +407,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             q, scale = _quantize_rows(normed)
         if shard_rows:
             return shard, sp_ag_qkv.ShardRows(q, scale)
-        local = route(q, scale) if route is not None and e4m3_out else None
+        local = (
+            route(q, scale, residual=shard) if route is not None and e4m3_out else None
+        )
         if local is not None:
+            if local.residual is not None:
+                shard = local.residual
             q, scale, (weights, ids) = _gather_rows_e4m3_with(
                 q, scale, (local.weights, local.ids)
             )
@@ -511,6 +517,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
         )
         if isinstance(gathered, _RoutedRows):
+            if gathered.route.residual is not None:
+                # TPU_MINIMAX_M3_SP_LOCAL_SHARED: the shared expert's output is
+                # in ``shard`` already; the update is the routed experts'.
+                out = ffn(gathered.rows, route=gathered.route)
+                blocks = ffn.output_col_blocks(*out.shape)
+                return shard, _reduce_scatter_col_blocks(out, blocks)
             armed = ffn.combine_rs_armed(
                 gathered.rows, gathered.route, get_tp_group().ranks
             )

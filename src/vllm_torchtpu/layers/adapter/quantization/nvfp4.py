@@ -87,9 +87,11 @@ from vllm_torchtpu.layers.adapter import (
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
+    fused_moe_gmm_rows,
     fused_moe_gmm_shared,
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
+    prebuild_fused_moe_rows_kernel,
     prebuild_fused_moe_shared_kernel,
     prebuild_fused_moe_shared_rs_kernel,
     requant_load_kmajor_fp4,
@@ -581,6 +583,13 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                     tp_dense=moe_tp_dense.active(layer),
                     native_experts=moe_redundant.native_experts(layer),
                 )
+            if envs.TPU_MINIMAX_M3_SP_LOCAL_SHARED and layer._experts_start is not None:
+                prebuild_fused_moe_rows_kernel(
+                    topk=layer.moe_config.experts_per_token,
+                    activation=activation_str,
+                    use_ep=True,
+                    native_experts=moe_redundant.native_experts(layer),
+                )
 
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = op
@@ -807,6 +816,39 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             native_experts=moe_redundant.native_experts(layer),
             reduce_scatter=reduce_scatter,
             hidden_scale=x_scale,
+        )
+
+    def apply_monolithic_rows(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        x_scale: torch.Tensor,
+        picks: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """apply_monolithic's GMM path, expert parallel, on e4m3 rows ``x``
+        (or their int32 words) with f32 row scales ``x_scale`` [T, 1] and
+        the caller's ``picks`` (`_gmm_route_ids`'s): the routed experts of an
+        SP step whose shared expert ran on the rank's own rows
+        (TPU_MINIMAX_M3_SP_LOCAL_SHARED). bf16 [T, H]."""
+        layer = cast("TpuRoutedExperts", layer)
+        activation_str = self._tpu_activation_str
+        assert activation_str is not None
+        if layer._experts_start is None:
+            raise ValueError("apply_monolithic_rows needs expert parallelism")
+        topk_weights, topk_ids = self._gmm_route(layer, x, None, picks)
+        return fused_moe_gmm_rows(
+            x,
+            x_scale,
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            experts_start=layer._experts_start,
+            topk=layer.moe_config.experts_per_token,
+            activation=activation_str,
+            native_experts=moe_redundant.native_experts(layer),
         )
 
 

@@ -130,6 +130,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE: bool = False
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
+    TPU_MINIMAX_M3_SP_LOCAL_SHARED: bool = False
+    TPU_MINIMAX_M3_SP_LOCAL_SHARED_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_COMBINE_RS: bool = False
     TPU_MINIMAX_M3_SP_GATHER_WORDS: bool = True
     TPU_MINIMAX_M3_SP_FP4_GATHER: bool = False
@@ -1275,6 +1277,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gathered row after it. Row-local math: the same picks.
     "TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER": env_bool(
         "TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER", default=True
+    ),
+    # SP steps routed before their FFN all-gather (above) of at least
+    # TPU_MINIMAX_M3_SP_LOCAL_SHARED_MIN_TOKENS tokens: the shared expert
+    # runs on this rank's own rows, with every rank's shard of its weights
+    # replicated at load (+7/8 of its weights per MoE layer), while the rows
+    # are in flight; its output is added to the rank's residual rows instead
+    # of running in the combine on the gathered rows
+    # (models/minimax_m3/sp_local_shared.py).
+    "TPU_MINIMAX_M3_SP_LOCAL_SHARED": env_bool(
+        "TPU_MINIMAX_M3_SP_LOCAL_SHARED", default=False
+    ),
+    "TPU_MINIMAX_M3_SP_LOCAL_SHARED_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_LOCAL_SHARED_MIN_TOKENS", 8192
     ),
     # SP steps whose MoE runs the shared-in-combine TensorCore combine on
     # routed rows (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER) and whose row

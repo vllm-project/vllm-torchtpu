@@ -43,7 +43,11 @@ def get_words_gate_up_act_op(
     op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
     op.register_fake(
         lambda words, row_scale, w, w_scale: row_scale.new_empty(
-            (row_scale.shape[0], w.shape[1] // 2), dtype=torch.bfloat16
+            (
+                row_scale.shape[0],
+                w.shape[-1] // 2 * (w.shape[0] if w.dim() == 3 else 1),
+            ),
+            dtype=torch.bfloat16,
         )
     )
     return op
