@@ -22,6 +22,7 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.runner.tpu_runner import (
     TPUModelRunner,
+    _PredictedPositions,
     _PredictedSubstitution,
     _substitute_placeholder_token,
 )
@@ -221,3 +222,52 @@ def test_no_substitution_drops_the_prediction():
     assert out is input_ids
     assert runner._predicted_substitution is None
     assert runner._chunk_substitution is None
+
+
+def test_top_tokens_program_predicts_the_next_positions():
+    """One decode chunk: the top-tokens program also advances its positions
+    and seq_lens by one for each live token and request, and records the host
+    values they then hold."""
+    calls = []
+
+    def program(*args):
+        calls.append(args)
+        hidden, indices, input_ids, cur, pre, pos, pos_d, seq, seq_d = args
+        return torch.zeros(4, 1), input_ids + 1, pos + pos_d, seq + seq_d
+
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        _advance_delta_cache={},
+        _top_tokens_substitute_shapes={(8, 4, 6)},
+        compute_selected_top_tokens_and_substitute=program,
+    )
+    runner._advance_deltas = lambda *a: TPUModelRunner._advance_deltas(runner, *a)
+    host_positions = np.array([[5, 6, 7, 0, 0, 0, 0, 0]] * 3, dtype=np.int32)
+    host_seq_lens = np.array([6, 7, 8, 9, 9, 9], dtype=np.int32)
+    positions = torch.from_numpy(host_positions.copy())
+    seq_lens = torch.from_numpy(host_seq_lens.copy())
+    input_ids = torch.zeros(8, dtype=torch.int32)
+    runner._chunk_substitution = ((8,), input_ids, None, None)
+    runner._chunk_positions = (
+        positions,
+        seq_lens,
+        host_positions,
+        host_seq_lens,
+        3,
+        3,
+    )
+
+    TPUModelRunner._compute_top_tokens_and_predict(
+        runner, torch.zeros(8, 2), torch.zeros(4, dtype=torch.int32), 1
+    )
+
+    assert len(calls) == 1
+    assert runner._chunk_positions is None
+    predicted = runner._predicted_positions
+    assert isinstance(predicted, _PredictedPositions)
+    want_positions = np.array([[6, 7, 8, 0, 0, 0, 0, 0]] * 3, dtype=np.int32)
+    want_seq_lens = np.array([7, 8, 9, 9, 9, 9], dtype=np.int32)
+    assert np.array_equal(predicted.host_positions, want_positions)
+    assert np.array_equal(predicted.host_seq_lens, want_seq_lens)
+    assert np.array_equal(predicted.positions.numpy(), want_positions)
+    assert np.array_equal(predicted.seq_lens.numpy(), want_seq_lens)
