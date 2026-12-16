@@ -163,7 +163,9 @@ class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
         with _accept_uniform_full_attention():
             super().__init__(*args, **kwargs)
         if self._lazy_mode:
-            self._target_free = lazy_window_blocks(self.vllm_config, self.kv_cache_config)
+            # Probe knob (Probe BC): store window in multiples of one max-length request.
+            scale = int(os.environ.get("VLLM_TPU_HOST_KV_WINDOW_SCALE", "1"))
+            self._target_free = scale * lazy_window_blocks(self.vllm_config, self.kv_cache_config)
 
     def _prepare_lazy_store_specs(self):
         """Store the cacheable blocks among the next `_target_free` to be evicted.
