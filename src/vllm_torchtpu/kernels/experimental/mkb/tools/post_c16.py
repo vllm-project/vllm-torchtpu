@@ -457,13 +457,15 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret, pk=frozenset())
         emb = jnp.concatenate([uniq[j:j + 1] for j in sel], 0)
         emb = jnp.pad(emb, ((0, t - rows), (0, 0))) + z.astype(BF16)
     with _scope("ar"):
-        res = emb if ("seg" in pk or "segT" in pk or "seg2" in pk) else draft_all_reduce(emb, n, interpret)
+        res = emb if ("seg" in pk or "segT" in pk or "seg2" in pk or "full" in pk) else draft_all_reduce(emb, n, interpret)
     with _scope("glue"):
         cs = rope_rows(o["rope"], jnp.minimum(base_pos[:, 0], g.max_pos - kq), kq, t)
     dcp_rank = r % g.dcp
     meta = jnp.stack([r ^ 1, dcp_rank]).reshape(1, 2)
     hsum = None
     new_caches = list(caches)
+    if "full" in pk:
+        return _draft_full(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs)
     if "seg2" in pk:
         return _draft_layers_seg2(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs)
     if "seg" in pk or "segT" in pk:
@@ -619,6 +621,41 @@ def _draft_layers_seg2(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_ran
     return drafts, caches, logits
 
 
+def _draft_full(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs):
+    """F1 v2: the draft layers + lm_head as ONE draft_stage.full_call (attention in-kernel), markov after. Weights =
+    the pre-tiled step stream dsf (random): timing + composition only."""
+    from vllm_torchtpu.kernels.collectives import markov_argmax
+    from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
+    from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
+    mp, ar_mode, tab = _seg_common(g, t)
+    pad = lambda x: jnp.pad(x, ((0, mp - x.shape[0]), (0, 0))) if x.shape[0] != mp else x
+    r = _rank()
+    with _scope("glue"):
+        half = g.rope_dim // 2
+        c = jnp.concatenate([cs[:, :half], cs[:, :half]], 1).astype(F32)
+        s_ = jnp.concatenate([cs[:, half:], cs[:, half:]], 1).astype(F32)
+        c = jnp.pad(c, ((0, 0), (0, g.d - g.rope_dim)))
+        s_ = jnp.pad(s_, ((0, 0), (0, g.d - g.rope_dim)))
+        scal, ncol = cda.window_scalars(draft_seq_lens, o["block_tables"], o["draft_qsl"], max_query_len=g.k,
+                                        sliding_window=g.window, page_size=g.page, dcp=g.dcp,
+                                        head_ranks=g.head_ranks, rank=dcp_rank)
+        nw_in = jnp.stack([o[f"nw_in_{i}"] for i in range(g.layers)] + [o["nw_final"]])
+        nw_post = jnp.stack([o[f"nw_post_{i}"] for i in range(g.layers)])
+        qn = jnp.stack([o[f"qn_{i}"] for i in range(g.layers)])
+        kn = jnp.stack([o[f"kn_{i}"] for i in range(g.layers)])
+    with _scope("seg"):
+        y = DS.full_call(t=t, rows=mp, h=g.h, hq=g.hq, d=g.d, ff=g.ff, vs=g.vs, n=g.n, layers=g.layers,
+                         ar_mode=ar_mode, eps=EPS, swiglu=SWIGLU, rd=g.rope_dim, emb=pad(emb), cos2=c[:t], sin2=s_[:t],
+                         nw_in=nw_in, nw_post=nw_post, qn=qn, kn=kn, wt=o["dsf"], caches=caches, meta=meta,
+                         scalars=scal, num_cols=ncol, window=g.window, sm_scale=g.d ** -0.5, rank=r, tab=tab)
+    logits = y[:rows]
+    with _scope("markov"):
+        lg = logits.reshape(reqs, g.k, g.vs)
+        drafts = markov_argmax.markov_argmax(lg, anchor, o["mk_w1"], o["mk_w2p"], r.reshape(1),
+                                             (r * g.vs).reshape(1), g.n, g.vs, lanes=True)
+    return drafts, caches, logits
+
+
 def small_programs(o, nxt, drafts, g: Geom, t):
     """pad / idx / sub / strided: the next step's token handoff (copies of their few int ops)."""
     with _scope("glue"):
@@ -719,6 +756,10 @@ def _case(name, t, cfg, progs, barrier=True, pk=frozenset()):
     assert t % 8 == 0 and 8 <= t <= 64, t
     ops = operands(t, cfg, g)
     nl = g.layers
+    if "full" in pk:   # v2 pre-tiled step stream
+        from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
+        nt = DS.full_tiles(layers=nl, h=g.h, q=g.q, ff=g.ff, qkv=g.qkv, vs=g.vs)
+        ops.append(C.Operand("dsf", (nt, DS.SLOT_K, DS.SLOT_N), BF16, True, C.normal(g.h ** -0.5), weight=True))
     if "seg2" in pk:   # v1 pre-tiled segment streams [tiles, 6144, 512]
         from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
         sk, sn = DS.SLOT_K, DS.SLOT_N
@@ -848,3 +889,4 @@ post_c16_dpk_all = _dpk("mm", "lmh", "norm", "qkn", "rope", "act")
 post_c16_dseg = _dpk("seg")
 post_c16_dsegT = _dpk("segT")
 post_c16_dseg2 = _dpk("seg2")
+post_c16_dfull = _dpk("full")

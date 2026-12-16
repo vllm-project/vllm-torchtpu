@@ -419,3 +419,155 @@ def seg2_call(kind, *, rows, h, q, ff, nnext, n, ar_mode, eps, swiglu, x_in, wt,
         compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20),
         name=f"ds_seg2_{kind}-r{rows}-{ar_mode}-n{nnext}",
     )(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab, jnp.int32), *ins)
+
+
+# ---- in-kernel DCP-pair q all-gather (head_group.all_gather(q, dim=1) over (r, r ^ 1)) ----
+
+def pair_gather(me, q_ref, qall_ref, bar_sem, send_sem, recv_sem, loc_sem, *, heads):
+    """q_ref [T, H, D] (this rank's heads) -> qall_ref [T, 2H, D] ordered by DCP rank (r % 2): the pair's heads
+    concatenated, as XLA's all-gather over the pair. Pure data movement (bits equal by construction). bar_sem: a
+    REGULAR semaphore used by this collective alone (same scratch address on both ranks)."""
+    peer = me ^ 1
+    off = (me % 2) * heads
+    pl.semaphore_signal(bar_sem, inc=1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(bar_sem, 1)           # the peer is in this stage: its qall_ref is live
+    cp = pltpu.make_async_remote_copy(q_ref, qall_ref.at[:, pl.ds(off, heads), :], send_sem, recv_sem,
+                                      device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+    cp.start()
+    loc = pltpu.make_async_copy(q_ref, qall_ref.at[:, pl.ds(off, heads), :], loc_sem)   # DMA: off is 0 or H (unaligned)
+    loc.start()
+    loc.wait()
+    cp.wait_send()
+    cp.wait_recv()
+
+
+# ---- v2: the whole draft layer stack (+ lm_head) in one kernel ----
+#
+# One pre-tiled stream for the step: qkv_0, then per layer (o, gu, d, next) with next = qkv_{i+1} or the lm_head.
+# Per layer, between the qkv and the o tiles: q / k norm + rope (per head), the DCP-pair q all-gather, the served
+# draft attention body (attend_in_parent) and the served pair merge body (block_parts) — the stream keeps going
+# under all of it. Collectives: AR = the call barrier (collective_id); pair gather and pair merge each own a REGULAR
+# semaphore. Markov stays a separate call.
+
+def full_plan(*, layers, h, q, ff, qkv, vs):
+    plan = [("qkv0", matrix_plan(h, qkv))]
+    for i in range(layers):
+        nx = (h, vs) if i == layers - 1 else (h, qkv)
+        plan += [(f"o{i}", matrix_plan(q, h)), (f"gu{i}", matrix_plan(h, 2 * ff)), (f"d{i}", matrix_plan(ff, h)),
+                 (f"nx{i}", matrix_plan(*nx))]
+    return plan
+
+
+def full_tiles(**kw):
+    return sum(len(t) for _, t in full_plan(**kw))
+
+
+def _rope_vals(x, c, s, rd):
+    """post_c16.rope on one head's rows: x [T, D] bf16, c / s [T, D] f32 = (cos|cos|0..), (sin|sin|0..)."""
+    xf = x.astype(F32)
+    half = rd // 2
+    lane = lax.broadcasted_iota(jnp.int32, xf.shape, 1)
+    fwd = pltpu.roll(xf, xf.shape[1] - half, 1)
+    bwd = pltpu.roll(xf, half, 1)
+    out = jnp.where(lane < half, xf * c - fwd * s, xf * c + bwd * s).astype(x.dtype)
+    return jnp.where(lane < rd, out, x)
+
+
+def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts, *refs, layers, t, hq, d, rd, eps,
+               swiglu, arp, hier, ag, mparts, plan, total, nreq):
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
+    from vllm_torchtpu.kernels.experimental.mkb import dense_stage, layer as mkl, stage
+    from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
+    emb, cos2, sin2, nw_in, nw_post, qn, kn, wt = refs[:8]
+    caches = refs[8:8 + layers]
+    logits = refs[8 + layers]
+    (buf, sems, res_v, xa_v, s_v, gu_v, act_v, qkv_v, a_v, q_v, k_v, v_v, qall_v, att_v, lse_v, o_v,
+     pg_bar, pg_send, pg_recv, mg_bar, pg_loc) = refs[9 + layers:30 + layers]
+    rest = refs[30 + layers:]
+    att_scr, mg_scr = rest[:6], rest[6:]
+    st = _Stream(wt, buf, sems, total)
+    st.prime()
+    lead = (rank_ref, tab_ref) if hier else (rank_ref,)
+    me = rank_ref[0]
+    tl = dict(plan)
+    scal = (pages, blocks, clens, qlens, qstarts)
+
+    def ar(src, dst):
+        stage.run(arp.kern, [src], [dst], arp.scratch, lead=lead)
+
+    def nrm(x, w):
+        return _norm_rows(x, w, eps).astype(BF16)
+
+    a_v[...] = jnp.zeros(a_v.shape, a_v.dtype)
+    ar(emb, res_v)
+    j = st.dot(0, tl["qkv0"], nrm(res_v[...], nw_in[0:1, :]), qkv_v)
+    c, s = cos2[...], sin2[...]
+    for i in range(layers):
+        for hh in range(hq):
+            x = qkv_v[0:t, hh * d:(hh + 1) * d]
+            q_v[:, hh, :] = _rope_vals(nrm(x, qn[i:i + 1, :]), c, s, rd)
+        k_v[...] = _rope_vals(nrm(qkv_v[0:t, hq * d:(hq + 1) * d], kn[i:i + 1, :]), c, s, rd)
+        v_v[...] = qkv_v[0:t, (hq + 1) * d:(hq + 2) * d]
+        pair_gather(me, q_v, qall_v, pg_bar, pg_send, pg_recv, pg_loc, heads=hq)
+        cda.attend_in_parent(ag, nreq, scal, qall_v, caches[i], att_v, lse_v, scratch=att_scr)
+        with mkl.barrier(plm, mg_bar):
+            mparts.kern(meta_ref, att_v, lse_v, q_v, k_v, v_v, o_v, *mg_scr)
+        for hh in range(hq):
+            a_v[0:t, hh * d:(hh + 1) * d] = o_v[:, hh, :]
+        j = st.dot(j, tl[f"o{i}"], a_v[...], xa_v)
+        ar(xa_v, s_v)
+        r = (s_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
+        res_v[...] = r
+        j = st.dot(j, tl[f"gu{i}"], nrm(r, nw_post[i:i + 1, :]), gu_v)
+        act_v[...] = dense_stage.ref_act(gu_v[...], *swiglu).astype(BF16)
+        j = st.dot(j, tl[f"d{i}"], act_v[...], xa_v)
+        ar(xa_v, s_v)
+        r = (s_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
+        res_v[...] = r
+        last = i == layers - 1
+        j = st.dot(j, tl[f"nx{i}"], nrm(r, nw_in[i + 1:i + 2, :]), logits if last else qkv_v)
+
+
+def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd, emb, cos2, sin2, nw_in, nw_post,
+              qn, kn, wt, caches, meta, scalars, num_cols, window, sm_scale, rank, tab, depth=6):
+    """v2 per rank: the draft layers + lm_head in one call. emb [rows, h] (pre-AR), cos2 / sin2 [t, d] f32,
+    nw_in [layers + 1, h] f32 (last = final norm), nw_post [layers, h], qn / kn [layers, d], wt [tiles, SLOT_K,
+    SLOT_N], caches: layers paged e4m3 caches, meta i32 [2] (peer, dcp rank), scalars: window_scalars' 5 arrays.
+    Returns logits [rows, vs] bf16."""
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
+    from vllm_torchtpu.kernels.experimental.mkb import dense_stage
+    from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
+    q = hq * d
+    qkv = q + 2 * d
+    plan = full_plan(layers=layers, h=h, q=q, ff=ff, qkv=qkv, vs=vs)
+    total = sum(len(x) for _, x in plan)
+    assert wt.shape == (total, SLOT_K, SLOT_N), (wt.shape, total)
+    nreq = t // 8
+    arp = dense_stage.ar_parts(rows, h, n, ar_mode)
+    ag = cda.attend_geom((t, 2 * hq, d), BF16, caches[0].shape, caches[0].dtype, num_cols, max_query_len=7, dcp=2,
+                         head_ranks=2, sliding_window=window, sm_scale=sm_scale, opt=frozenset({"pagemask", "pf3"}))
+    mparts = plm.block_parts((t, 2 * hq, d), BF16, nreq, 7, sm_scale, False, None, None, jnp.float8_e4m3fn)
+    scratch = [pltpu.VMEM((depth, SLOT_K, SLOT_N), wt.dtype), pltpu.SemaphoreType.DMA((depth,)),
+               pltpu.VMEM((rows, h), BF16), pltpu.VMEM((rows, h), BF16), pltpu.VMEM((rows, h), BF16),
+               pltpu.VMEM((rows, 2 * ff), BF16), pltpu.VMEM((rows, ff), BF16), pltpu.VMEM((rows, qkv), BF16),
+               pltpu.VMEM((rows, q), BF16), pltpu.VMEM((t, hq, d), BF16), pltpu.VMEM((t, d), BF16),
+               pltpu.VMEM((t, d), BF16), pltpu.VMEM((t, 2 * hq, d), BF16), pltpu.VMEM((t, 2 * hq, d), BF16),
+               pltpu.VMEM((nreq, 1, 7 * 2 * hq), F32), pltpu.VMEM((t, hq, d), BF16),
+               pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(()), pltpu.SemaphoreType.DMA(()),
+               pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(())] + list(cda.attend_scratch(ag)) + list(mparts.scratch)
+    vm, anyspec = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
+    ins = [emb, cos2, sin2, nw_in.astype(F32), nw_post.astype(F32), qn.astype(F32), kn.astype(F32), wt, *caches]
+    specs = [vm] * 7 + [anyspec] * (1 + layers)
+    sc = [rank.reshape(1).astype(jnp.int32), jnp.asarray(tab, jnp.int32), meta.reshape(2).astype(jnp.int32),
+          *[x.astype(jnp.int32) for x in scalars]]
+    return pl.pallas_call(
+        functools.partial(_full_body, layers=layers, t=t, hq=hq, d=d, rd=rd, eps=float(eps), swiglu=tuple(swiglu),
+                          arp=arp, hier=ar_mode != "flat", ag=ag, mparts=mparts,
+                          plan=tuple((nm, tuple(tuple(c) for c in x)) for nm, x in plan), total=total, nreq=nreq),
+        out_shape=jax.ShapeDtypeStruct((rows, vs), BF16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=len(sc), grid=(1,), in_specs=specs,
+                                               out_specs=vm, scratch_shapes=scratch),
+        compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20,
+                                             disable_bounds_checks=True),
+        name=f"ds_full-t{t}-{ar_mode}",
+    )(*sc, *ins)
