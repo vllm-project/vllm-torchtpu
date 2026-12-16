@@ -423,6 +423,8 @@ class RecorderTest(unittest.TestCase):
             check=True,
         )
         self.assertEqual(pathlib.Path(installed.stdout.strip()), pkg)
+        # Tells a step whose plugin never installed from one that ran no pytest.
+        self.assertTrue((self.out / "pytest.installed").is_file())
         (tests_dir / "test_fake.py").write_text(
             "import fakepkg\n\n\ndef test_entered():\n"
             "    assert fakepkg.entered() == 1\n",
