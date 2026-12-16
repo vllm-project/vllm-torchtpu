@@ -224,7 +224,7 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
+from vllm_torchtpu.runner.stage_timing import make_stage_timing
 from vllm_torchtpu.runner.tpu_pooling import (
     StaticPoolerChunkOutput,
     StaticPoolerSpec,
@@ -1392,7 +1392,8 @@ class TPUModelRunner(GPUModelRunner):
         self._subst_extract_out: torch.Tensor | None = None
 
         self._init_phased_profiling()
-        self._stage_timing = RunnerStageTiming(profiler_rank)
+        # stage_timing_needs_sink / stage_timing_host_only pick the variant.
+        self._stage_timing = make_stage_timing(profiler_rank)
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging

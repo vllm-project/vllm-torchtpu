@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Metadata/input shared features (default off == main): steady_decode_metadata
-(runner/steady_decode_metadata.py), zero_padded_seq_lens and
-block_table_upload_reuse."""
+(runner/steady_decode_metadata.py), zero_padded_seq_lens,
+block_table_upload_reuse and the stage timing variants."""
 
 import dataclasses
 import random
@@ -34,8 +34,8 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
 )
+from vllm_torchtpu.runner import stage_timing, tpu_runner
 from vllm_torchtpu.runner import steady_decode_metadata as steady_md
-from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.speculative_decoding_manager import SpeculativeDecodingManager
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncPreResults
@@ -369,6 +369,54 @@ def test_block_table_upload_reuse_through_builders(monkeypatch, enabled, method)
     assert len(uploads) == (2 if enabled else 3)
     assert not torch.equal(changed, first)
     assert int(changed.reshape(-1)[0]) == 77
+
+
+@pytest.mark.parametrize(
+    "needs_sink, host_only, expected",
+    [
+        (False, False, stage_timing.RunnerStageTiming),
+        (True, False, stage_timing.SinkStageTiming),
+        (False, True, stage_timing.HostOnlyStageTiming),
+        (True, True, stage_timing._SinkHostOnlyStageTiming),
+    ],
+)
+def test_make_stage_timing_follows_the_shared_features(
+    monkeypatch, needs_sink, host_only, expected
+):
+    turn_on(
+        monkeypatch,
+        stage_timing_needs_sink=needs_sink,
+        stage_timing_host_only=host_only,
+    )
+    assert type(stage_timing.make_stage_timing(0)) is expected
+
+
+def test_host_only_stage_timing_records_host_samples(monkeypatch):
+    turn_on(monkeypatch, stage_timing_host_only=True)
+    host_only = stage_timing.make_stage_timing(0)
+    with host_only.stage("s"):
+        pass
+    cpu, device = host_only.take_samples()
+    assert [s[1] for s in cpu] == ["s"] and device == []
+
+
+@pytest.mark.parametrize("host_only", [False, True])
+def test_sink_stage_timing_records_only_with_a_connector(monkeypatch, host_only):
+    events = MagicMock()
+    monkeypatch.setattr(stage_timing, "TpuEvent", events)
+    sink = {"on": False}
+    monkeypatch.setattr(stage_timing, "has_kv_transfer_group", lambda: sink["on"])
+    turn_on(monkeypatch, stage_timing_needs_sink=True, stage_timing_host_only=host_only)
+    timing = stage_timing.make_stage_timing(0)
+    with timing.stage("a"), timing.host_stage("b"):
+        pass
+    assert timing.take_samples() == ([], [])
+    sink["on"] = True
+    with timing.stage("a"):
+        pass
+    cpu, _ = timing.take_samples()
+    assert [s[1] for s in cpu] == ["a"]
+    assert events.called is (not host_only)
 
 
 def test_key_rejects_non_steady_chunks():
