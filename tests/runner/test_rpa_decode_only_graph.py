@@ -755,6 +755,7 @@ def test_capture_model_eager_logs_rpa_decode_only_warning(monkeypatch):
         _add_pipeline_chunk_buckets=lambda: None,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         _pp_handoff=None,
+        _megakernel=None,
     )
     TPUModelRunner.capture_model(cast(Any, runner))
     assert len(warnings) == 1
