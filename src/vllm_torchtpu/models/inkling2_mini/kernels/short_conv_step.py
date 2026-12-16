@@ -125,6 +125,10 @@ def _kernel(
         slot = jnp.maximum(write_slots_ref[r], 0)
         return pltpu.make_async_copy(new_ref.at[r], window(slot), write_sems.at[r])
 
+    def start_writes():
+        for r in range(num_seqs):
+            pl.when(write_slots_ref[r] >= 0)(write(r).start)
+
     for r in range(num_seqs):
         pl.when(read_slots_ref[r] >= 0)(read(r).start)
 
@@ -176,17 +180,19 @@ def _kernel(
             return old
 
         xf = ext_ref[_HALO:]
-        acc = xf
-        for lag in range(kernel_size):
-            src = xf if lag == 0 else state_row(history - lag)
-            acc = acc + weight(lag, slice(0, num_tokens)) * src
-        store_y(acc)
-        # The new state of a one-token request: its state rows 1.. and the token.
+        # The new state of a one-token request: its state rows 1.. and the
+        # token. Written before y is computed, so the writes overlap it.
         for k in range(history - 1):
             new_ref[:rows, k, :] = state_row(k + 1)[:rows].astype(new_ref.dtype)
         new_ref[:rows, history - 1, :] = xf[:rows].astype(new_ref.dtype)
         for k in range(history, pool_rows):
             new_ref[:rows, k, :] = jnp.zeros((rows, channels), new_ref.dtype)
+        start_writes()
+        acc = xf
+        for lag in range(kernel_size):
+            src = xf if lag == 0 else state_row(history - lag)
+            acc = acc + weight(lag, slice(0, num_tokens)) * src
+        store_y(acc)
 
     @pl.when(jnp.logical_not(is_decode))
     def _():
@@ -245,8 +251,8 @@ def _kernel(
                     [jnp.concatenate(rows).astype(new_ref.dtype), *spare]
                 )
 
-    for r in range(num_seqs):
-        pl.when(write_slots_ref[r] >= 0)(write(r).start)
+        start_writes()
+
     for r in range(num_seqs):
         pl.when(write_slots_ref[r] >= 0)(write(r).wait)
 
