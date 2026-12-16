@@ -1548,6 +1548,7 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
             register_kv_connector_caches=lambda: events.append(
                 "register_kv_connector_caches"
             ),
+            _megakernel=None,
         ),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         vllm_config=SimpleNamespace(additional_config={}),
@@ -1723,6 +1724,7 @@ def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
         model_runner=SimpleNamespace(
             capture_model=MagicMock(),
             register_kv_connector_caches=register_kv_connector_caches,
+            _megakernel=None,
         ),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         vllm_config=SimpleNamespace(additional_config=additional_config),
