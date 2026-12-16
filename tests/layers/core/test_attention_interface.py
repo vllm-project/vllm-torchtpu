@@ -690,3 +690,39 @@ def test_sparsecore_gather_ring_plumbing(entry_point: str, ring: bool):
     expected = sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS if ring else 0
     assert ring_slots
     assert set(ring_slots) == {expected}
+
+
+@pytest.mark.parametrize("kv_update_only", [True, False])
+def test_attention_forwards_kv_update_only_to_rpa_v3(kv_update_only: bool):
+    """`attention` hands RPA v3 `kv_update_only=True` only when asked to."""
+    x = jnp.zeros((2, 1, 128), jnp.bfloat16)
+    ints = jnp.zeros((2,), jnp.int32)
+    seen: list[bool] = []
+
+    def spy(q, k, v, kv_cache, *args, **kwargs):
+        del k, v, args
+        seen.append(kwargs.get("kv_update_only", False))
+        return q, kv_cache
+
+    md = AttentionMetadata(
+        input_positions=None,
+        block_tables=ints,
+        seq_lens=ints[:1],
+        query_start_loc=ints,
+        request_distribution=jnp.zeros((3,), jnp.int32),
+    )
+    # The `rpa_func is ragged_paged_attention` checks read the module global.
+    with mock.patch.object(attention_interface, "ragged_paged_attention", spy):
+        attention_interface.attention(
+            x,
+            x,
+            x,
+            x,
+            md,
+            None,
+            rpa_func=spy,
+            shard=False,
+            kv_update_only=kv_update_only,
+        )
+
+    assert seen == [kv_update_only]
