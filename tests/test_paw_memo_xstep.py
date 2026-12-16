@@ -369,6 +369,37 @@ def test_a_trimmed_change_log_keeps_memos_exact(monkeypatch):
     assert not s._memo_still_exact(memo(2, {"h3"}), 5)
 
 
+def test_a_trim_inside_one_epoch_keeps_memos_exact(monkeypatch):
+    """Every mutation logs several entries under one epoch, so the trim
+    usually cuts inside an epoch. The base is then that epoch: a memo from
+    below it is refused, and a memo at it is checked only against the
+    entries of later epochs, the kept entries of its own epoch included."""
+    monkeypatch.setattr(PrefixAwareScheduler, "_MEMO_LOG_CAP", 7)
+    pool = SimpleNamespace()
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = SimpleNamespace(block_pool=pool)
+    log = [(1, "a1"), (2, "b1"), (2, "b2"), (2, "b3"), (2, "b4"), (2, "b5")]
+    log += [(3, "c1"), (4, "d1")]
+    pool.__dict__[prefix_change_log.LOG] = log
+    s._memo_trim_log()
+    assert log == [(2, "b4"), (2, "b5"), (3, "c1"), (4, "d1")]
+    assert pool.__dict__[prefix_change_log.BASE] == 2
+
+    def memo(epoch, probes):
+        return (epoch, 0, None, 0, frozenset(probes), 0)
+
+    # Below the base: refused, though no kept entry names its probe.
+    assert not s._memo_still_exact(memo(1, {"x"}), 4)
+    # At the base: the entries of its own epoch, kept or dropped, came before
+    # it; every later one is checked.
+    for probe in ("b1", "b5", "x"):
+        assert s._memo_still_exact(memo(2, {probe}), 4)
+    for probe in ("c1", "d1"):
+        assert not s._memo_still_exact(memo(2, {probe}), 4)
+    assert s._memo_still_exact(memo(3, {"c1"}), 4)
+    assert not s._memo_still_exact(memo(3, {"d1"}), 4)
+
+
 def test_change_log_install_is_idempotent_over_the_same_step_patch(patched_pool):
     assert prefix_change_log.install() is None
     wrapped = BlockPool._insert_block_hash
