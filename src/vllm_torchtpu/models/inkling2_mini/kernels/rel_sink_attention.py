@@ -81,6 +81,7 @@ class _Geometry:
     block_kv_decode: int
     kv_slots: int
     decode_group: int
+    decode_width_step: int
     sm_scale: float
     compute_dtype: jnp.dtype
     bias_dtype: jnp.dtype
@@ -117,6 +118,17 @@ class _Geometry:
         larger block computes faster alone, its V rows zeroed once instead of
         masked per request."""
         return self.window is not None and self.single_block(1, self.block_kv_decode)
+
+    @property
+    def decode_widths(self) -> tuple[int, ...]:
+        """Static key counts a single-block ring decode computes over: the
+        smallest one holding its context runs, so a short context does not pay
+        for the whole block."""
+        return tuple(
+            range(
+                self.decode_width_step, self.block_kv_decode + 1, self.decode_width_step
+            )
+        )
 
     @property
     def anchor(self) -> int:
@@ -496,14 +508,28 @@ def _kernel(
                     k0 = k_first + b * block_kv
                     fetch_ahead()
                     wait_kv(kv_slot)
-                    key_pos = k0 + lax.broadcasted_iota(jnp.int32, (rows, block_kv), 1)
-                    dist = row_pos - key_pos
+                    if not (single_block and block_q == 1):
+                        attend_keys(kv_slot, k0, block_kv, near)
+                        return
+                    keys = pos0 + 1 - k0
+                    lo = 0
+                    for width in g.decode_widths:
+                        pl.when((keys > lo) & (keys <= width))(
+                            functools.partial(attend_keys, kv_slot, k0, width, near)
+                        )
+                        lo = width
+
+                def attend_keys(kv_slot, k0, width, near):
+                    """Online-softmax update with the slot's first ``width``
+                    keys, from ``k0``."""
+                    key_pos = k0 + lax.broadcasted_iota(jnp.int32, (rows, width), 1)
+                    dist = row_pos[:, :width] - key_pos
                     mask = (dist >= 0) if near else None
                     if g.window is not None:
                         in_window = dist < g.window
                         mask = in_window if mask is None else mask & in_window
                     for kh in range(g.num_kv_heads):
-                        k, v = load_kv(kv_slot, kh, block_kv)
+                        k, v = load_kv(kv_slot, kh, width)
                         s = lax.dot_general(
                             qs[kh],
                             k,
@@ -512,7 +538,7 @@ def _kernel(
                         )
                         s = s * g.sm_scale
                         if near:
-                            s = s + rel_bias(rels[kh], pos0, k0, block_q, block_kv)
+                            s = s + rel_bias(rels[kh], pos0, k0, block_q, width)
                         if mask is not None:
                             s = jnp.where(mask, s, _NEG)
                         m_prev = m_ref[kh, :rows]
@@ -691,24 +717,37 @@ def _kernel(
 
 def default_block_sizes(
     num_tokens: int, page_size: int, pages_per_seq: int, sliding_window: int | None
-) -> tuple[int, int, int, int, int]:
-    """``(block_q, block_kv_prefill, block_kv_decode, kv_slots, decode_group)``
-    from a tpu7x sweep of the Inkling-2-Small TP16 shard. Each KV block has a
-    fixed cost, so blocks are large: a local layer's block covers its whole
-    window (a decode row's keys; a 384-query block's), a global decode reads
-    its context in one block. Local layers prefetch two prefill blocks ahead
-    and run decodes in pairs; global ones lose more to zeroing a third slot
-    or masking V per request than they hide."""
+) -> tuple[int, int, int, int, int, int]:
+    """``(block_q, block_kv_prefill, block_kv_decode, kv_slots, decode_group,
+    decode_width_step)`` from a tpu7x sweep of the Inkling-2-Small TP16 shard.
+    Each KV block has a fixed cost, so blocks are large: a local layer's block
+    covers its whole window (a decode row's keys; a 384-query block's), a
+    global decode reads its context in one block and computes the smallest
+    multiple of ``decode_width_step`` keys that holds it. Local layers
+    prefetch two prefill blocks ahead and run decodes in pairs; global ones
+    lose more to zeroing a third slot or masking V per request than they
+    hide."""
     if sliding_window is None:
         block_q, block_kv_prefill, kv_slots = 512, align_to(1024, page_size), 2
         decode_group = 1  # unused: global decodes run one at a time
         block_kv_decode = min(align_to(8192, page_size), pages_per_seq * page_size)
+        decode_width_step = align_to(1024, page_size)
+        if block_kv_decode % decode_width_step:
+            decode_width_step = block_kv_decode
     else:
         block_q, kv_slots, decode_group = 384, 3, 2
         block_kv_prefill = align_to(sliding_window + block_q - 2, page_size) + page_size
         block_kv_decode = align_to(sliding_window - 1, page_size) + page_size
+        decode_width_step = block_kv_decode  # unused: local decodes run in groups
     block_q = min(block_q, align_to(num_tokens, 8))
-    return block_q, block_kv_prefill, block_kv_decode, kv_slots, decode_group
+    return (
+        block_q,
+        block_kv_prefill,
+        block_kv_decode,
+        kv_slots,
+        decode_group,
+        decode_width_step,
+    )
 
 
 def rel_sink_paged_attention(
@@ -731,6 +770,7 @@ def rel_sink_paged_attention(
     block_kv_decode: int | None = None,
     kv_slots: int | None = None,
     decode_group: int | None = None,
+    decode_width_step: int | None = None,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Returns ``(out [T, Hq, D] in q.dtype, updated kv_cache)``; arguments as
@@ -770,11 +810,20 @@ def rel_sink_paged_attention(
     block_kv_decode = defaults[2] if block_kv_decode is None else block_kv_decode
     kv_slots = defaults[3] if kv_slots is None else kv_slots
     decode_group = defaults[4] if decode_group is None else decode_group
+    if decode_width_step is None:
+        decode_width_step = defaults[5]
+        if block_kv_decode % decode_width_step:
+            decode_width_step = block_kv_decode
     for size in (block_kv_prefill, block_kv_decode):
         if size % page_size:
             raise ValueError(f"KV block {size} is not a whole number of pages.")
     if kv_slots < 2 or decode_group < 1:
         raise ValueError(f"Bad kv_slots {kv_slots} or decode_group {decode_group}.")
+    if decode_width_step % page_size or block_kv_decode % decode_width_step:
+        raise ValueError(
+            f"decode_width_step {decode_width_step} is not whole pages dividing the "
+            f"decode block {block_kv_decode}."
+        )
 
     geo = _Geometry(
         num_tokens=num_tokens,
@@ -795,6 +844,7 @@ def rel_sink_paged_attention(
         block_kv_decode=block_kv_decode,
         kv_slots=kv_slots,
         decode_group=decode_group,
+        decode_width_step=decode_width_step,
         sm_scale=sm_scale,
         compute_dtype=k.dtype,
         bias_dtype=jnp.bfloat16 if rel_states.dtype == jnp.bfloat16 else jnp.float32,
