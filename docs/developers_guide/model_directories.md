@@ -120,14 +120,14 @@ Before opening a PR that checks in a **new** model directory or scaffold under
   [coding_guidance.md](coding_guidance.md)); when using a private tracker, note
   in the PR description that a private tracking issue exists and covers the
   items below so a reviewer can verify it privately.
-- Include all three items in the tracking issue (and link the issue in the PR
-  description):
-  - **Executable plan**: concrete implementation, testing, and rollout steps.
-  - **Target date**: the planned date for executing the plan.
-  - **DRI**: the directly responsible individual who owns the work.
+- Include all three items in the tracking issue (and link a public issue in the
+  PR description):
+    - **Executable plan**: concrete implementation, testing, and rollout steps.
+    - **Target date**: the planned date for executing the plan.
+    - **DRI**: the directly responsible individual who owns the work.
 - Notify the team to update the model tracker.
-- Obtain approval from a `/src/vllm_torchtpu/models/` code owner (`@qizzzh`,
-  `@Nanfang-Li`, or `@QiliangCui` in `.github/CODEOWNERS`).
+- Obtain approval from a `/src/vllm_torchtpu/models/` code owner (`@kyuyeunk`,
+  `@qizzzh`, or `@Nanfang-Li` in `.github/CODEOWNERS`).
 
 PRs that add a new model without an executable plan, target date, DRI, and team
 notification to update the model tracker will not be merged. Moving an existing
@@ -140,7 +140,7 @@ Once the plan is tracked and shared:
    registered in `models/vllm.register_models()` moves its entries here.
 2. Add the package name to `MODEL_DIRECTORIES` in `models/__init__.py`. This is
    the one line outside the model directory, and the `models/` code owners
-   (`@qizzzh`, `@Nanfang-Li`, or `@QiliangCui`) review it.
+   (`@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li`) review it.
 
 A folder under `models/` that is not listed is never imported at plugin load,
 so a model directory can hold code before it registers anything.
