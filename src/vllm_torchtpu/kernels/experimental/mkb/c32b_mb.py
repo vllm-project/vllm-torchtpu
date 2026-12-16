@@ -57,17 +57,70 @@ def _pairs_init(lo, hi):
     return init
 
 
-def ep32_operands(cfg):
+# WS_SERVED_PLACEMENT=1 (default): the EP operands carry the served c32 placement and routing skew, so the per-rank
+# imbalance matches serving (offline: max-mean ~1.06 hit slots / rank at T32 with MOVES + refine 1):
+#   ep_rx_moves: the served rx2 copies of the layer (moe_placements/minimax_m31_agentx_perm_rx2.json, slot ids under the
+#                served expert permutation) as moe_redundant.moves_tensor builds them;
+#   bias:        +1 on the slots one real decode step of the c32 AgentX route trace hit at this layer and T bucket
+#                (tools/c32_served_routing.json), 0 elsewhere. Bias is selection-only (choice = sigmoid + bias; the
+#                weights renormalize the unbiased scores), so the synthetic router routes into that set and the mb sees
+#                the trace's per-rank hit counts (steps picked offline so the mb's simulated mean / max-mean match).
+# The layer is the served id (cfg.first_layer + l). "0": the old arbitrary moves32 table and normal(0.01) bias.
+SERVED = os.environ.get("WS_SERVED_PLACEMENT", "1") == "1"
+_RX2 = ("layers", "adapter", "moe_placements", "minimax_m31_agentx_perm_rx2.json")
+_ROUTING = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "c32_served_routing.json")
+
+
+@functools.lru_cache(maxsize=None)
+def _json(path):
+    import json
+    with open(path) as f:
+        return json.load(f)
+
+
+def served_moves(layer, n):
+    """The served replica-moves table of served layer `layer` (EP8 rx2), or None (no table for this geometry)."""
+    import vllm_torchtpu
+    from vllm_torchtpu.kernels import moe_replica_assign as rxa
+    red = G32 - LOCAL32
+    tab = _json(os.path.join(os.path.dirname(os.path.abspath(vllm_torchtpu.__file__)), *_RX2)).get(f"L{layer}")
+    if tab is None or n * LOCAL32 != E32 or len(tab["rep"]) != n * red:
+        return None
+    ph = [r * G32 + LOCAL32 + j for r in range(n) for j in range(red)]  # LayerPlacement.alt_physical
+    return np.asarray(rxa.moves_table(tab["rep"], ph, n, red), np.int32)
+
+
+def served_bias(t, layer):
+    """The router bias [E32] f32 of served layer `layer` at T (nearest trace bucket >= T), or None."""
+    tab = _json(_ROUTING)
+    buckets = sorted(int(k[1:]) for k in tab if k.startswith("T"))
+    b = next((x for x in buckets if x >= t), buckets[-1])
+    hit = tab[f"T{b}"].get(f"L{layer}")
+    if hit is None:
+        return None
+    out = np.zeros((E32,), np.float32)
+    out[np.asarray(hit, np.int64)] = 1.0
+    return out
+
+
+def ep32_operands(cfg, t=None, l=0):
+    """One EP layer's operands (layer l of the case: served id cfg.first_layer + l). t: the case's T (the served
+    routing bias needs it; None = the old synthetic bias)."""
     h, e, f, g = cfg.h, E32, F_EP, G32
+    layer = cfg.first_layer + l
+    moves = served_moves(layer, cfg.n) if SERVED else None
+    bias = served_bias(t, layer) if SERVED and t is not None and cfg.n * LOCAL32 == E32 else None
+    moves = moves32(cfg.n) if moves is None else moves
     ops = [o for o in C.ka_operands(cfg, 0, gate_dtype=F32) if not o.name.startswith(("tw_", "ts_"))]
     ops = [C.Operand(o.name, (e, h), o.dtype, o.sharded, o.init, weight=o.weight) if o.name == "gate_w_00" else
-           C.Operand(o.name, (e,), o.dtype, o.sharded, o.init, weight=o.weight) if o.name == "bias_00" else o
+           C.Operand(o.name, (e,), o.dtype, o.sharded, o.init if bias is None else bias, weight=o.weight)
+           if o.name == "bias_00" else o
            for o in ops]
     ops += [C.Operand("ep_w13_00", (g, h, 2 * f), C.FP4, True, C.normal(2.0), weight=True),
             C.Operand("ep_s13_00", (g, h // 128, 1, f), I32, True, _pairs_init(0.002, 0.008), weight=True),
             C.Operand("ep_w2_00", (g, f, h), C.FP4, True, C.normal(2.0), weight=True),
             C.Operand("ep_s2_00", (g, f // 128, 1, h // 2), I32, True, _pairs_init(0.002, 0.008), weight=True),
-            C.Operand("ep_rx_moves_00", (2 * cfg.n * (g - LOCAL32),), I32, False, moves32(cfg.n))]
+            C.Operand("ep_rx_moves_00", (2 * cfg.n * (g - LOCAL32),), I32, False, moves)]
     return ops
 
 
@@ -124,7 +177,7 @@ def mkb_ep_fn(ops, cfg, *, seq=False):
 
 def _case(name, t, cfg, fn):
     ops, pages = M._operands(t, cfg)
-    ops = ops + ep32_operands(cfg)
+    ops = ops + ep32_operands(cfg, t)
     sn = C._scale_name(cfg, 0)
     outs = ("moe_out", "residual", "kv_00", "idx_00", sn)
     carry = {"moe_out": "residual", "kv_00": "kv_00", "idx_00": "idx_00", sn: sn}

@@ -11,7 +11,8 @@ Outputs (qkv of the layer after the last, residual, caches); qkv / residual carr
   mb --arms vllm_torchtpu.kernels.experimental.mkb.ws_mb:ws_seq,vllm_torchtpu.kernels.experimental.mkb.ws_mb:ws_period \\
      --pairs ws_seq:ws_period --tokens 32,64
 Env: WS_NL (layers, default 4), WS_FIRST (served id of layer 0, default 4; must be % 4 == 0), WS_AR ("form" = the
-served Kernel A AR form per T via c32b_mb.ka_form, default; "flat").
+served Kernel A AR form per T via c32b_mb.ka_form, default; "flat"), WS_SERVED_PLACEMENT (default "1": served rx2
+moves + trace routing bias per served layer, c32b_mb.ep32_operands; "0" = the old synthetic moves / bias).
 """
 
 import dataclasses
@@ -49,10 +50,11 @@ def _ren(o, l):
 TP_F = 384  # TP-only expert slice per rank (F 3072 / 8)
 
 
-def tp_operands(cfg):
-    """Kernel A's block operands (as ep32) + the TP-only expert slices of one layer (ws_moe_tp layout, wide w13)."""
+def tp_operands(cfg, t=None, l=0):
+    """Kernel A's block operands (as ep32, same router bias) + the TP-only expert slices of one layer (ws_moe_tp
+    layout, wide w13)."""
     h, e, f = cfg.h, B.E32, TP_F
-    ops = [o for o in B.ep32_operands(cfg) if not o.name.startswith("ep_")]
+    ops = [o for o in B.ep32_operands(cfg, t, l) if not o.name.startswith("ep_")]
     ops += [C.Operand("tw1_00", (e, 2 * f, h), C.FP4, True, C.normal(2.0), weight=True),
             C.Operand("ts1_00", (e, 2 * f // 128, 1, h), F32, True, C.uniform(0.002, 0.008), weight=True),
             C.Operand("tw2_00", (e, f, h), C.FP4, True, C.normal(2.0), weight=True),
@@ -64,7 +66,7 @@ def _layer_ops(t, cfg, base_ops, l, moe="ep"):
     """Layer l's per-layer operands (attention + MoE block + its qkvn weights)."""
     nq = (M.HQ + 4) * M.D
     att = [_ren(o, l) for o in base_ops if o.name in ("qkt_00", "wo_00", "so_00", "kv_00", "idx_00")]
-    ep = [_ren(o, l) for o in (tp_operands(cfg) if moe == "tp" else B.ep32_operands(cfg))]
+    ep = [_ren(o, l) for o in (tp_operands(cfg, t, l) if moe == "tp" else B.ep32_operands(cfg, t, l))]
     nxt = [C.Operand(f"nxt_nw2_{l:02d}", (cfg.h,), F32, False, C.normal(0.1, 1.0)),
            C.Operand(f"nxt_wq_{l:02d}", (cfg.h, nq), C.E4M3, True, C.normal(64.0), weight=True),
            C.Operand(f"nxt_sq_{l:02d}", (nq,), F32, True, C.const(2.0 ** -12))]
