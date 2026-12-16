@@ -3261,7 +3261,6 @@ class TPUModelRunner(GPUModelRunner):
             self._thinking_budget.update_states(scheduler_output, self.requests)
         if self._trace_replay is not None:
             self._trace_replay.update_states(scheduler_output)
-        # Copy after the base zeroes new blocks (the CoW dst is one of them).
         if use_page_local_copy:
             self._apply_kv_cache_block_copies(copies)
         elif use_dense_copy:
