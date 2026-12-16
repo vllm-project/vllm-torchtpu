@@ -31,14 +31,17 @@ D = 128
 PAGE = 128
 
 
-def _inputs(rng, heads, hg, reqs, pages_per_seq, pool):
+def _inputs(rng, heads, hg, reqs, pages_per_seq, pool, wide=()):
     """8-row requests; each request's rows pick from a pool of `pool` of its
     `pages_per_seq` page keys (as served: a request's rows share most
     blocks). The table maps key -> page and is ``reqs * pages_per_seq``
-    long (>= one 16-row window of 2048 words when pages_per_seq is big)."""
+    long (>= one 16-row window of 2048 words when pages_per_seq is big).
+    Requests in `wide` pick from 4x the pool, every row 16 keys (tiles of
+    more than one 16-page group)."""
     tokens = reqs * 8
     keys = reqs * pages_per_seq
-    pages = min(keys, reqs * pool + 8)
+    pools_n = [4 * pool if r in wide else pool for r in range(reqs)]
+    pages = min(keys, sum(pools_n) + 8)
     # Keys a request may select map to distinct pages; the rest to page 0.
     table = np.zeros(keys, np.int32)
     seq = np.arange(tokens) // 8
@@ -47,13 +50,13 @@ def _inputs(rng, heads, hg, reqs, pages_per_seq, pool):
     at = 0
     pools = []
     for r in range(reqs):
-        p = np.sort(rng.choice(pages_per_seq, pool, replace=False))
-        table[r * pages_per_seq + p] = perm[at : at + pool] % pages
-        at += pool
+        p = np.sort(rng.choice(pages_per_seq, pools_n[r], replace=False))
+        table[r * pages_per_seq + p] = perm[at : at + pools_n[r]] % pages
+        at += pools_n[r]
         pools.append(r * pages_per_seq + p)
     for t in range(tokens):
         for h in range(heads):
-            n = rng.integers(1, min(pool, TOPK) + 1)
+            n = TOPK if seq[t] in wide else rng.integers(1, min(pool, TOPK) + 1)
             sel[t, h, :n] = rng.choice(pools[seq[t]], n, replace=False)
     local = np.array([pools[s][-1] for s in seq], np.int32)
     limit = rng.integers(1, PAGE + 1, tokens).astype(np.int32)
@@ -237,7 +240,7 @@ def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
     ref = _run(args, pps, served, "", msa_dcp.DECODE_STEP_WIDTHS)
     calls = []
     # v1 or v2 work lists (`_WORK_LIST_V2`): either sorts the sets.
-    for name in ("_sorted_step_tiles", "_sorted_step_groups"):
+    for name in ("_sorted_step_starts", "_sorted_step_groups"):
         orig = getattr(msa_attention_lse, name)
 
         def spy(*a, _orig=orig, **k):
@@ -247,6 +250,53 @@ def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
         served.setattr(msa_attention_lse, name, spy)
     got = _run(args, pps, served, "pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS)
     assert calls, "the paired work list must sort its sets"
+    _same(ref, got)
+
+
+@pytest.mark.parametrize(
+    "reqs,wide",
+    [
+        (6, (2,)),  # 48 tokens: 4 KV heads' 24 tiles one step, 1 wide tile a head
+        (8, (0, 5)),  # 64 tokens: 32 tiles one step, 2 wide tiles a head
+        (16, (15,)),  # 128 tokens: a head's 16 tiles a step, the last one wide
+    ],
+)
+def test_pair_sorted_mixed_steps_same_bits(served, reqs, wide):
+    """A paired step with a tile of two groups runs its one-group tiles first, in
+    sets (`_sorted_step_starts`, `_pair_loop`), and the wide tile's groups one by
+    one: the bits of the unpaired call."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 13), 4, 16, reqs, rows, 6, wide)
+    base = jnp.asarray((np.arange(reqs * 8) // 8) * rows, jnp.int32)
+    sel = np.asarray(args[2])
+    for r in wide:  # the wide requests' tiles hold more than one 16-page group
+        assert len(np.unique(sel[r * 8 : r * 8 + 8, 0])) > 16
+    sets = []
+    orig = msa_attention_lse._pair_loop
+
+    def spy(*a, **k):
+        sets.append(k.get("sorted_sets"))
+        return orig(*a, **k)
+
+    def run(opt, widths):
+        if opt:
+            served.setenv(msa_attention_lse.DECODE_OPT_ENV, opt)
+        else:
+            served.delenv(msa_attention_lse.DECODE_OPT_ENV, raising=False)
+        jax.clear_caches()
+        q, kv, sel, local, limit, table, sc = args
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+            scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+            step_widths=widths, token_base=base, row_words=rows,
+        )  # fmt: skip
+
+    ref = run("", msa_dcp.DECODE_STEP_WIDTHS)
+    served.setattr(msa_attention_lse, "_pair_loop", spy)
+    got = run("pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE)
+    assert sets == [True], "the paired call must run sorted sets"
     _same(ref, got)
 
 

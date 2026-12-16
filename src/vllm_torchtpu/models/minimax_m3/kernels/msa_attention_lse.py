@@ -2108,7 +2108,9 @@ def _pair_loop(
     instead of running back to back (one 8-token tile's body is latency
     bound, ~2.5 ops per bundle); the set's rows fill whole packed output
     tiles, so they store at once instead of each merging into a shared one.
-    Other steps run their groups one by one. Pages stream through a ring of
+    A step with a tile of several groups (`sorted_sets`: its one-group tiles
+    first) runs its leading one-group tiles in such sets and the rest one by
+    one (without `sorted_sets`, all one by one). Pages stream through a ring of
     ``2 * n_par`` group slots, group ``g`` in slot ``g % (2 * n_par)``: before
     the groups ``[w, w + n_par)`` run, groups ``w + n_par .. w + 2 * n_par -
     1`` start (`n_par` groups in flight ahead of the running ones).
@@ -2400,16 +2402,31 @@ def _pair_loop(
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
         return
     paired = hi - lo == tiles_per_step
+    n_sets = jnp.where(paired, sets, 0)
+    if sorted_sets:
+        # The work list puts a step's one-group tiles first
+        # (`_sorted_step_starts`): in a step with a tile of several groups, the
+        # leading ones run in sets as a paired step's, the rest one by one.
+        def one_group(g, carry):
+            n, lead = carry
+            both = msa_attention._FIRST_BIT | msa_attention._LAST_BIT
+            lead = lead & ((work_meta_ref[g] & both) == both)
+            return n + lead.astype(jnp.int32), lead
+
+        singles, _ = jax.lax.fori_loop(
+            lo, jnp.where(paired, lo, hi), one_group, (jnp.int32(0), True)
+        )
+        n_sets = jnp.where(paired, sets, singles // n_par)
+    jax.lax.fori_loop(0, n_sets, n_at_a_time, 0)
 
     @pl.when(paired)
     def _pairs():
-        jax.lax.fori_loop(0, sets, n_at_a_time, 0)
         if rest:  # the step's last 2-6 tiles (`_attention_call` keeps `rest` even)
             run_set(lo + n_par * sets, rest, sets)
 
     @pl.when(jnp.logical_not(paired))
     def _singles():
-        jax.lax.fori_loop(lo, hi, one_by_one, 0)
+        jax.lax.fori_loop(lo + n_sets * n_par, hi, one_by_one, 0)
 
 
 def _store_lse_heads(lse_ref, lse, tile):
@@ -3304,24 +3321,24 @@ def _group_words_by_owner(
     tiles. The same words, bit for bit."""
     i32 = jnp.int32
     tiles_p = pages_col.shape[0]
-    tile_col, word_pages = tile_sub, pages_col
     if sort_steps:
-        tile_col, word_pages = _sorted_step_tiles(
+        starts_col = _sorted_step_starts(
             pages_col, starts_col, groups_col, tile_sub, real,
-            num_tiles=num_tiles, tiles_per_step=tiles_per_step,
+            tiles_per_step=tiles_per_step,
         )  # fmt: skip
     tile_bits = max(num_tiles - 1, 1).bit_length()
     page_bits = max(n, 1).bit_length()
-    word = (
-        tile_col | (word_pages << tile_bits) | (starts_col << (tile_bits + page_bits))
-    )
+    word = tile_sub | (pages_col << tile_bits) | (starts_col << (tile_bits + page_bits))
     # Padding tiles (no groups) start at `total`: never a group's tile.
     first = jnp.where(real, starts_col, jnp.iinfo(i32).max)
     width = _round_up(num_tiles * groups_per_tile, 128)
     lane = jax.lax.broadcasted_iota(i32, (1, 128), 1)
+    # A tile starts at or after its step's first tile, at most G * tile (+ its
+    # step's other tiles when sorted): only tiles that can start in block b.
+    reach = tiles_per_step if sort_steps else 0
     for b in range(width // 128):
-        lo = (128 * b // groups_per_tile) // 8 * 8
-        hi = min(tiles_p, 128 * b + 128)
+        lo = max(128 * b // groups_per_tile - reach, 0) // 8 * 8
+        hi = min(tiles_p, 128 * b + 128 + reach)
         w = lane + 128 * b
         own = jnp.max(
             jnp.where(first[lo:hi] <= w, word[lo:hi], 0), axis=0, keepdims=True
@@ -3347,37 +3364,41 @@ def _group_words_by_owner(
         o_ref[:, at : at + 128] = count
 
 
-def _sorted_step_tiles(
-    pages_col, starts_col, groups_col, tile_sub, real, *, num_tiles, tiles_per_step,
+def _sorted_step_starts(
+    pages_col, starts_col, groups_col, tile_sub, real, *, tiles_per_step,
 ):
-    """`_sorted_step_groups` as each tile's (tile, pages) columns: the tile
-    whose one group lands on this tile's group, where the step sorts."""
+    """`_group_words_by_owner`'s ``sort_steps``: each tile's first group when
+    every grid step runs its one-group tiles first, in descending page count
+    (ties in tile order), then its tiles of several groups in tile order, so
+    `_pair_loop` runs sets of similar widths over the leading one-group tiles
+    (also of steps that hold a wider tile). Tiles on sublanes."""
     i32 = jnp.int32
     tiles_p = pages_col.shape[0]
     lane = jax.lax.broadcasted_iota(i32, (tiles_p, tiles_p), 1)
     sub = jax.lax.broadcasted_iota(i32, (tiles_p, tiles_p), 0)
-    tile_row = lane[0:1]
     pages_row = jnp.sum(jnp.where(sub == lane, pages_col, 0), axis=0, keepdims=True)
-    same = sub // tiles_per_step == lane // tiles_per_step
-    single = (groups_col == 1) | jnp.logical_not(real)  # [tiles_p, 1]
-    # A step sorts when every tile of it holds one group.
-    whole = jnp.sum(jnp.where(same & ~single, 1, 0), axis=0, keepdims=True) == 0
-    before = (pages_col > pages_row) | ((pages_col == pages_row) & (sub < lane))
-    rank = jnp.sum(jnp.where(same & before, 1, 0), axis=0, keepdims=True)
+    single = (groups_col == 1) & real  # [tiles_p, 1]
+    single_row = jnp.sum(
+        jnp.where((sub == lane) & single, 1, 0), axis=0, keepdims=True
+    )
+    groups_row = jnp.sum(jnp.where(sub == lane, groups_col, 0), axis=0, keepdims=True)
+    same = sub // tiles_per_step == lane // tiles_per_step  # [tile t, tile u]
+    # The step's first group: its first tile's, which no sort moves.
     starts_row = jnp.sum(jnp.where(sub == lane, starts_col, 0), axis=0, keepdims=True)
-    moved = whole & (tile_row < num_tiles)  # [1, tiles_p]
-    dest = starts_row - tile_row % tiles_per_step + rank
-    tile_bits = max(tiles_p - 1, 1).bit_length()
-    word = 1 | (tile_row << 1) | (pages_row << (1 + tile_bits))
-    # Tile u's group lands on tile t's: dest[u] == starts[t].
-    hit = jnp.sum(
-        jnp.where(moved & (dest == starts_col), word, 0), axis=1, keepdims=True
+    step_first = jnp.min(
+        jnp.where(same, starts_row, jnp.iinfo(i32).max), axis=1, keepdims=True
     )
-    taken = hit > 0
-    return (
-        jnp.where(taken, (hit >> 1) & ((1 << tile_bits) - 1), tile_sub),
-        jnp.where(taken, hit >> (1 + tile_bits), pages_col),
+    before = (pages_row > pages_col) | ((pages_row == pages_col) & (lane < sub))
+    rank = jnp.sum(
+        jnp.where(same & before & (single_row > 0), 1, 0), axis=1, keepdims=True
     )
+    singles = jnp.sum(jnp.where(same & (single_row > 0), 1, 0), axis=1, keepdims=True)
+    wide_before = jnp.sum(
+        jnp.where(same & (single_row == 0) & (lane < sub), groups_row, 0), axis=1,
+        keepdims=True,
+    )
+    moved = jnp.where(single, step_first + rank, step_first + singles + wide_before)
+    return jnp.where(real, moved, starts_col)
 
 
 def _sorted_step_groups(
@@ -4909,8 +4930,8 @@ def decode_heads_per_step(tiles: int, num_heads: int) -> int:
     """KV heads per grid step of a sorted one-call decode call of `tiles`
     tiles a head (`_one_call_heads`), within `DECODE_TILES_PER_STEP` tiles. A
     step's tiles run in `_DECODE_TILES_PER_BODY`-tile sets in page-count
-    order, but a step with a tile of two groups runs all its groups one by
-    one (`_pair_loop`), so every head a step adds puts its tiles at that risk.
+    order; a step with a tile of two groups runs that tile's groups (and the
+    one-group tiles left over from whole sets) one by one (`_pair_loop`).
 
     Heads of 5-8 tiles (one set or less) take the most heads: their sets
     get tiles of closer page counts (decode microbenchmark, 4 KV heads:
