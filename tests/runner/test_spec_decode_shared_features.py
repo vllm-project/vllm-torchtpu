@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Async spec-decode shared features (default off == main): spec_tail_compiled,
-subst_fresh_ids, subst_extract_fused, seed_copies_late and
-extract_after_forward."""
+subst_fresh_ids, subst_extract_fused, seed_copies_late, extract_after_forward and
+host_token_lists."""
 
 import contextlib
 from contextlib import nullcontext
@@ -25,12 +25,16 @@ import torch
 from model_features_test_utils import turn_on
 from runner_input_test_utils import _make_runner, _scheduler_output
 from runner_output_test_utils import step_runner
+from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_torchtpu.runner import spec_step_glue, tpu_runner
 from vllm_torchtpu.runner import tpu_runner_async_output as async_output
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
+    AsyncPreResults,
+    AsyncTPUCopyState,
+    AsyncTPUModelRunnerOutput,
     extract_draft_token_ids,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -604,6 +608,91 @@ def test_execute_model_seed_copies_late_and_extract_after_forward(
     # The draft rows (target rows + 1) of the substituted ids.
     assert md.draft_token_ids is extracted[0]
     assert md.draft_token_ids.tolist() == [11, 13]
+
+
+def test_valid_token_lists_match_torch_split():
+    tokens = torch.tensor([[1, 2, -1], [3, -1, -1], [4, 5, 6]])
+    mask = tokens != INVALID_TOKEN_ID
+    expected = [seq.tolist() for seq in tokens[mask].split(mask.sum(dim=1).tolist())]
+    assert async_output.valid_token_lists(tokens) == expected
+
+
+def _copy_state(tokens: torch.Tensor) -> AsyncTPUCopyState:
+    return AsyncTPUCopyState(
+        chunks_cpu=[tokens],
+        chunk_real_lens=[tokens.shape[0]],
+        copy_ready_event=SimpleNamespace(synchronize=lambda: None),
+    )
+
+
+def _spy_token_lists(monkeypatch) -> list:
+    """Counts `valid_token_lists` calls from the runner and the async output."""
+    calls = []
+    real = async_output.valid_token_lists
+
+    def spy(tokens):
+        calls.append(1)
+        return real(tokens)
+
+    monkeypatch.setattr(async_output, "valid_token_lists", spy)
+    monkeypatch.setattr(tpu_runner, "valid_token_lists", spy)
+    return calls
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_host_token_lists_output(monkeypatch, enabled):
+    _features(monkeypatch, host_token_lists=enabled)
+    calls = _spy_token_lists(monkeypatch)
+    tokens = torch.tensor([[1, 2, -1], [3, -1, -1], [4, 5, 6]])
+    out = AsyncTPUModelRunnerOutput(
+        model_runner_output=ModelRunnerOutput(req_ids=["a", "b", "c"]),
+        copy_state=_copy_state(tokens),
+        discard_sampled_tokens_req_indices=[1],
+    ).get_output()
+    assert out.sampled_token_ids == [[1, 2], [], [4, 5, 6]]
+    assert len(calls) == int(enabled)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_host_token_lists_in_modify_prev_results(monkeypatch, enabled):
+    """`_modify_prev_results` builds the previous step's per-request token
+    lists the same way with host_token_lists on or off."""
+    _features(monkeypatch, host_token_lists=enabled)
+    calls = _spy_token_lists(monkeypatch)
+    # Step results: request a accepted one draft, b none, c two; b's tokens
+    # are discarded (e.g. a chunked prefill), so b keeps its placeholder.
+    tokens = torch.tensor([[1, 2, -1], [3, -1, -1], [4, 5, 6]])
+    req_ids = ["a", "b", "c"]
+    num_draft = {0: 2, 1: 2, 2: 2}
+    requests = {r: SimpleNamespace(output_token_ids=[9, -1, -1, -1]) for r in req_ids}
+    runner = SimpleNamespace(
+        _pre_async_results=AsyncPreResults(
+            req_ids=req_ids,
+            next_tokens_tpu=tokens,
+            request_seq_lens=[(i, requests[r], 0, r) for i, r in enumerate(req_ids)],
+            discard_sampled_tokens_req_indices=[1],
+            req_id_to_index_copy={r: i for i, r in enumerate(req_ids)},
+            copy_state=_copy_state(tokens),
+            num_draft_per_req=num_draft,
+        ),
+        requests=requests,
+        input_batch=SimpleNamespace(
+            req_id_to_index={r: i for i, r in enumerate(req_ids)},
+            token_ids_cpu=np.zeros((3, 8), dtype=np.int32),
+            num_tokens_no_spec=np.array([4, 4, 4]),
+        ),
+    )
+    _bind(runner, "_modify_prev_results")
+    runner._modify_prev_results()
+    assert [requests[r].output_token_ids for r in req_ids] == [
+        [9, 1, 2],
+        [9, -1, -1, -1],
+        [9, 4, 5, 6],
+    ]
+    assert runner.input_batch.num_tokens_no_spec.tolist() == [3, 4, 4]
+    assert runner.input_batch.token_ids_cpu[0, 1:3].tolist() == [1, 2]
+    assert runner.input_batch.token_ids_cpu[2, 1:4].tolist() == [4, 5, 6]
+    assert len(calls) == int(enabled)
 
 
 def _dynamo_graphs() -> int:

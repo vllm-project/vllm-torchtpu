@@ -166,6 +166,14 @@ class SharedFeatures:
     # regression.
     extract_after_forward: bool = False
 
+    # Runner: per-request sampled-token lists built in plain Python
+    # (valid_token_lists) instead of four torch CPU ops.
+    # Off by default: faster only for the few rows of a decode step; not
+    # timed on large batches. TODO(DRZDONG): make it the default and remove
+    # this field once a host-time run at the largest served batch shows no
+    # regression.
+    host_token_lists: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
