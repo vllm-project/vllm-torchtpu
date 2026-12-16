@@ -105,9 +105,10 @@ def default_block_sizes(
         # Pages spanned by the keys of one query block.
         pages = _cdiv(sliding_window + bq - 1 + page_size - 1, page_size)
         bkv = min(pages * page_size, max_kv)
+        bkv_c = min(2 * page_size, bkv)
     else:
-        bkv = min(16 * page_size, max_kv)
-    bkv_c = min(2 * page_size, bkv)
+        bkv = min(32 * page_size, 4096, max_kv)
+        bkv_c = min(8 * page_size, 1024, bkv)
     while bkv % bkv_c:
         bkv_c -= page_size
     return BlockSizes(bq=bq, bkv=bkv, bkv_c=bkv_c)

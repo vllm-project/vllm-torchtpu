@@ -382,6 +382,24 @@ def test_decode_block_sizes(page_size, pages_per_seq, window, kv_heads, fits) ->
     assert bs.seqs >= 1 and bs.seqs * block_bytes <= budget
 
 
+@pytest.mark.parametrize(
+    "page_size, pages_per_seq, window, expected",
+    [
+        (128, 64, 1024, (128, 1280, 256)),  # the served TP8 shard
+        (128, 64, None, (128, 4096, 1024)),
+        (256, 64, None, (128, 4096, 1024)),
+        (16, 24, 40, (128, 192, 32)),
+    ],
+)
+def test_mixed_block_sizes(page_size, pages_per_seq, window, expected) -> None:
+    """The mixed kernel's blocks: whole pages, whole tiles, capped in tokens."""
+    bs = rel_sink_attention.default_block_sizes(
+        page_size, pages_per_seq, window, decode=False
+    )
+    assert (bs.bq, bs.bkv, bs.bkv_c) == expected
+    assert bs.bkv % page_size == 0 and bs.bkv % bs.bkv_c == 0
+
+
 def test_segment_table() -> None:
     """Segments split requests at the chunk grid and at request starts."""
     qsl = jnp.asarray([0, 3, 3, 10, 11, 11], jnp.int32)
