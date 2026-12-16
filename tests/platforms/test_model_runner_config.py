@@ -134,6 +134,22 @@ def test_tpu_allows_dflash_only_draft_architectures_under_other_methods(arch):
     _validate_tpu_runner_features(config)
 
 
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "DFlash2DraftModel",
+        "DFlash2BeamDraftModel",
+        "DFlash2RicursiveDraftModel",
+        "LiLiCorrDraftModel",
+    ],
+)
+def test_tpu_rejects_all_dflash2_draft_architectures(arch):
+    config = _config(method="dflash")
+    config.speculative_config.draft_model_config.architectures = [arch]
+    with pytest.raises(ValueError, match="DFlash candidate-head drafts"):
+        _validate_tpu_runner_features(config)
+
+
 def test_tpu_validate_model_runner_runs_the_tpu_runner_check():
     # vLLM's own runner check is where v0.33.0 ran the V1 one.
     config = _config()
@@ -153,6 +169,7 @@ def test_non_tpu_validate_model_runner_skips_the_tpu_runner_check():
     [
         ("ngram", False),
         ("draft_model", False),
+        ("gaad", False),
         ("pp", False),
         ("dflash", None),
         ("plain", None),
@@ -175,9 +192,17 @@ def test_tpu_post_init_disables_default_async_scheduling_where_unsupported(
     )
     plugin._patch_vllm_tpu_runner_validation()
 
-    method = mode if mode in ("ngram", "draft_model", "dflash") else None
+    method = (
+        "mtp"
+        if mode == "gaad"
+        else mode
+        if mode in ("ngram", "draft_model", "dflash")
+        else None
+    )
     config = _config(method=method)
-    if mode == "pp":
+    if mode == "gaad":
+        config.additional_config = {"gaad": {"draft_tokens": 3}}
+    elif mode == "pp":
         config.parallel_config.pipeline_parallel_size = 2
 
     config.__post_init__()
