@@ -238,7 +238,9 @@ def test_run_once_ends_a_hang_after_bring_up_at_the_launch_timeout(tmp_path):
         env={},
         cwd=tmp_path,
         timeout=1,
-        init_timeout=0.5,
+        # 0, so the first poll checks the bring-up records before the launch
+        # timeout stops the second.
+        init_timeout=0,
         log_path=tmp_path / "attempt.log",
     )
     assert not init_timed_out
