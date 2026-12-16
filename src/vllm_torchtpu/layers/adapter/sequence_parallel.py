@@ -47,24 +47,10 @@ DEFAULT_MIN_ROWS = 0
 STEP_FORM_MIN_ROWS = 512
 _MIN_ROWS_BY_LAYOUT: dict[tuple[int, int], int] = {(4, 2): 64, (1, 8): 512}
 _FOLLOWS_STEP_FORM = False
-
-# A speculative drafter is compiled apart from the model, so its forward and
-# MoE read whatever step form was recorded last. Only an MTP proposer that
-# records each draft forward's own form with set_active before running it
-# lets a draft run replicated rows; with any other, a draft would run on the
-# form of the target step before it. So for an engine with a drafter the row
-# threshold stays DEFAULT_MIN_ROWS (every sequence-parallel step sliced, the
-# draft included, as on main) until the proposer records the draft's form.
-# The MTP proposer records it (`spec_decode/eagle3.py`, `_draft_rows_sliced`
-# and `sequence_parallel.set_active` before each draft forward). It is the
-# only proposer that can meet the threshold: the platform admits
-# sequence-parallel MoE with no speculative method but MTP
-# (`_configure_sequence_parallel_moe`), and without sequence-parallel MoE no
-# MoE layer reads the recorded form.
-DRAFT_RECORDS_STEP_FORM = True
-# With the switch on, _HAS_DRAFTER no longer changes gates_rows(); it and
-# set_has_drafter stay with their two callers until a follow-up drops them.
-_HAS_DRAFTER = False
+# A drafter is compiled apart from the model and reads the last recorded step
+# form, so the threshold also needs each draft forward to record its own form
+# with set_active first. The MTP proposer does, and sequence-parallel MoE
+# admits no other drafter (the platform's _configure_sequence_parallel_moe).
 
 
 def parallel_layout(
@@ -102,27 +88,17 @@ def follows_step_form() -> bool:
     return _FOLLOWS_STEP_FORM
 
 
-def set_has_drafter(has_drafter: bool) -> None:
-    """Record whether the engine runs a speculative drafter. The platform's
-    sequence-parallel check records it in the engine process, and the runner
-    in each worker, before any compile size or step is sized."""
-    global _HAS_DRAFTER
-    _HAS_DRAFTER = bool(has_drafter)
-
-
 def gates_rows() -> bool:
     """Whether steps below the layout's threshold run replicated: the model
-    follows each step's form, and the engine has no drafter or one whose
-    proposer records each draft forward's form (DRAFT_RECORDS_STEP_FORM)."""
-    return _FOLLOWS_STEP_FORM and (DRAFT_RECORDS_STEP_FORM or not _HAS_DRAFTER)
+    follows each step's form."""
+    return _FOLLOWS_STEP_FORM
 
 
 def min_rows(parallel_config: ParallelConfig | None = None) -> int:
     """The row threshold for the layout of ``parallel_config``, or of this
     process's model-parallel groups when it is None: DEFAULT_MIN_ROWS until a
-    model follows each step's form (and, with a drafter, until its proposer
-    records each draft forward's form; see gates_rows), then the layout's
-    entry or STEP_FORM_MIN_ROWS."""
+    model follows each step's form (gates_rows), then the layout's entry or
+    STEP_FORM_MIN_ROWS."""
     if not gates_rows():
         return DEFAULT_MIN_ROWS
     layout = parallel_layout(parallel_config)

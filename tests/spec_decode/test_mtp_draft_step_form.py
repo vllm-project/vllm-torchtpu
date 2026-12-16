@@ -16,9 +16,7 @@
 (`Eagle3Proposer._draft_rows_sliced`, then `sequence_parallel.set_active`), so
 an engine with an MTP drafter keeps the per-layout sequence-parallel row
 thresholds the Qwen3.5 model patch measured (64 rows at DP4 x TP2, 512 at
-TP8). `sequence_parallel.DRAFT_RECORDS_STEP_FORM` declares that record;
-without it every sequence-parallel step would stay sliced and these tests
-fail."""
+TP8)."""
 
 from types import SimpleNamespace
 
@@ -36,7 +34,6 @@ def test_an_mtp_drafter_keeps_the_layouts_row_threshold(monkeypatch, layout, thr
     threshold is the layout's, and the draft path slices a draft forward's
     rows exactly from that threshold."""
     monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", True)
-    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", True)
     monkeypatch.setattr(
         sequence_parallel, "parallel_layout", lambda parallel_config=None: layout
     )

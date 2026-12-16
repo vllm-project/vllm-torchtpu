@@ -2114,9 +2114,6 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
     # vllm.platforms while it is still loading (a cycle).
     from vllm_torchtpu.layers.adapter import sequence_parallel
 
-    # With a drafter, the threshold also needs the proposer to record each
-    # draft forward's form (sequence_parallel.gates_rows); the MTP one does.
-    sequence_parallel.set_has_drafter(vllm_config.speculative_config is not None)
     # The engine's layout, not this process's groups: none exist yet here.
     min_rows = sequence_parallel.min_rows(parallel_config)
     original = [int(s) for s in cc.compile_sizes]
