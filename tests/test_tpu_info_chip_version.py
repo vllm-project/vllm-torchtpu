@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The TPU chip an accelerator type names, and whether it multiplies FP8."""
+"""The TPU chip an accelerator type names, and which dtypes its MXU multiplies."""
 
 import logging
 import re
@@ -86,7 +86,8 @@ FP8 = "float8_e4m3fn"
 
 @pytest.mark.parametrize("fp8", [FP8, jnp.float8_e4m3fn])
 @pytest.mark.parametrize(
-    "tpu_type", ["tpu7-4", "tpu7x-8", "v7x-16", "tpu8i-4", "tpu8i"]
+    "tpu_type",
+    ["tpu7-4", "tpu7x-8", "v7x-16", "tpu8i-4", "tpu8i", "tpu8t-4", "tpu8t"],
 )
 def test_a_chip_with_native_fp8_matmul(tpu_type, fp8):
     assert tpu_info.is_matmul_supported(tpu_type, fp8, fp8) is True
@@ -133,12 +134,20 @@ def test_is_matmul_supported_never_opens_the_tpu(monkeypatch):
     monkeypatch.setattr(pltpu, "get_tpu_info", fail)
     monkeypatch.setattr(xla_bridge, "backends", fail)
     monkeypatch.setattr(xla_bridge, "get_backend", fail)
-    answers = []
+    native_fp8 = set()
     for chip in pltpu.ChipVersion:
         info = pltpu.get_tpu_info_for_chip(chip, 1)
         native = info.is_matmul_supported(jnp.float8_e4m3fn, jnp.float8_e4m3fn)
-        answers.append(tpu_info.is_matmul_supported(chip.value, FP8, FP8))
+        answer = tpu_info.is_matmul_supported(chip.value, FP8, FP8)
         # Checks the wrapper's plumbing; the patched lookups above are the
         # no-TPU-client guard.
-        assert answers[-1] is bool(native), chip
-    assert any(answers)
+        assert answer is bool(native), chip
+        if answer:
+            native_fp8.add(chip)
+    # The chips JAX 0.12.0 reports with native float8_e4m3fn matmul.
+    assert native_fp8 == {
+        pltpu.ChipVersion.TPU_7,
+        pltpu.ChipVersion.TPU_7X,
+        pltpu.ChipVersion.TPU_8I,
+        pltpu.ChipVersion.TPU_8T,
+    }
