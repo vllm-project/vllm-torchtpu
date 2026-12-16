@@ -210,6 +210,23 @@ def rope(x, cs):
     return jnp.concatenate([out, x[..., 2 * half:]], axis=-1)
 
 
+def rope_rows(table, starts, per, t):
+    """The rope cache rows of `per` consecutive positions from each request's start (dynamic slices: a gather of the
+    [max_pos, rope_dim] table relayouts the whole table per call on TPU), padded to t rows."""
+    rows = [lax.dynamic_slice_in_dim(table, starts[i], per, 0) for i in range(starts.shape[0])]
+    cs = jnp.concatenate(rows, 0)
+    return jnp.pad(cs, ((0, t - cs.shape[0]), (0, 0)))
+
+
+def embed_rows(table, ids, start, vs):
+    """Vocab-parallel embedding rows of distinct ids (zero outside this rank's shard), one dynamic slice each (XLA's
+    gather of a [vs, h] table goes to a SparseCore data-format call over the whole table)."""
+    rows = [lax.dynamic_slice_in_dim(table, jnp.clip(ids[i] - start, 0, vs - 1), 1, 0) for i in range(ids.shape[0])]
+    e = jnp.concatenate(rows, 0)
+    ok = (ids >= start) & (ids < start + vs)
+    return jnp.where(ok[:, None], e, jnp.zeros_like(e))
+
+
 def mm(x, w):
     return jnp.dot(x, w, preferred_element_type=F32).astype(x.dtype)
 
@@ -370,7 +387,7 @@ def ctxkv_program(o, aux, g: Geom, t, interpret):
     with _scope("w"):
         kv = mm(ctx, o["wkv"])                                                 # [T, L * 2 * d]
     with _scope("attn"):
-        cs = jnp.take(o["rope"], o["ctx_pos"], axis=0)
+        cs = rope_rows(o["rope"], o["ctx_seq_lens"] - 8, 8, t)
         keys, vals = [], []
         for i in range(nl):
             k = kv[:, (2 * i) * d:(2 * i + 1) * d].reshape(t, 1, d)
@@ -396,16 +413,15 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret):
     r = _rank()
     with _scope("glue"):
         anchor = next_ids[:, 0]
-        ids = jnp.concatenate([anchor[:, None], jnp.full((reqs, kq - 1), o["mask_id"][0], I32)], 1).reshape(rows)
-        local = ids - r * g.vs
-        ok = (local >= 0) & (local < g.vs)
-        emb = jnp.take(o["emb"], jnp.clip(local, 0, g.vs - 1), axis=0)
-        emb = jnp.where(ok[:, None], emb, jnp.zeros_like(emb))
+        # the block's distinct tokens: each request's anchor and the mask token (served: 2 rows at R1, broadcast)
+        uniq = embed_rows(o["emb"], jnp.concatenate([anchor, o["mask_id"][:1]]), r * g.vs, g.vs)  # [R + 1, h]
+        sel = np.array([[i] + [reqs] * (kq - 1) for i in range(reqs)], np.int32).reshape(rows)
+        emb = jnp.concatenate([uniq[j:j + 1] for j in sel], 0)
         emb = jnp.pad(emb, ((0, t - rows), (0, 0))) + z.astype(BF16)
     with _scope("ar"):
         res = draft_all_reduce(emb, n, interpret)
     with _scope("glue"):
-        cs = jnp.take(o["rope"], o["draft_pos"], axis=0)
+        cs = rope_rows(o["rope"], o["draft_seq_lens"] - kq, kq, t)
     dcp_rank = r % g.dcp
     meta = jnp.stack([r ^ 1, dcp_rank]).reshape(1, 2)
     hsum = None
@@ -482,10 +498,7 @@ def operands(t, cfg, g: Geom):
     rb, kk = g.bonus_rows, g.k + 1
     ctx = np.full((reqs,), g.ctx, np.int32)
     # draft attention: R requests, K query tokens each (uniform blocks), cached length ctx
-    draft_pos = np.zeros((t,), np.int32)
-    draft_pos[: reqs * g.k] = (ctx[:, None] + np.arange(g.k)[None, :]).reshape(-1)
     # ctx-KV write: the step's T target tokens (8 per request), seq_lens include them
-    ctx_pos = (ctx[:, None] - 8 + np.arange(8)[None, :]).reshape(-1).astype(np.int32)
     rng = np.random.default_rng(3)
     seg = np.repeat(np.arange(reqs), kk).astype(np.int32)
     grp = np.tile(np.arange(kk), reqs).astype(np.int32)
@@ -515,14 +528,12 @@ def operands(t, cfg, g: Geom):
         O("nw_hidden", (g.h,), F32, False, C.normal(0.05, 1.0)),
         O("wkv", (g.h, g.kvw), BF16, True, C.normal(g.h ** -0.5), weight=True),
         O("rope", (g.max_pos, g.rope_dim), BF16, False, C.uniform(-1.0, 1.0)),
-        O("ctx_pos", (t,), I32, False, ctx_pos),
         O("ctx_seq_lens", (reqs,), I32, False, ctx),
         O("ctx_qsl", (reqs + 1,), I32, False, (np.arange(reqs + 1) * 8).astype(np.int32)),
         O("block_tables", (reqs, g.pages_per_seq), I32, False, _tables(g, reqs)),
         # draft
         O("emb", (g.vs, g.h), BF16, True, C.normal(0.02), weight=True),
         O("mask_id", (1,), I32, False, np.array([200000], np.int32)),
-        O("draft_pos", (t,), I32, False, draft_pos),
         O("draft_seq_lens", (reqs,), I32, False, ctx + g.k),
         O("draft_qsl", (reqs + 1,), I32, False, (np.arange(reqs + 1) * g.k).astype(np.int32)),
         O("nw_final", (g.h,), F32, False, C.normal(0.05, 1.0)),

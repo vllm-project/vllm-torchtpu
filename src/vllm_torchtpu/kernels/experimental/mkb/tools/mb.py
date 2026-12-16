@@ -268,8 +268,87 @@ def run_arm(spec, t, cfg, mesh, pool, a):
             rec.update(p)
         except Exception as e:  # noqa: BLE001
             rec["prof_err"] = repr(e)[:300]
+        if os.environ.get("MB_PROF_ONE"):
+            try:
+                rec.update(_prof_one(one, args, feed, f"{case.name}_T{t}_one",
+                                     one.lower(*args).compile().as_text(), int(os.environ["MB_PROF_ONE"])))
+            except Exception as e:  # noqa: BLE001
+                rec["one_prof_err"] = repr(e)[:300]
     del args
     return rec, cmp
+
+
+def _prof_one(one, args, feed, tag, hlo_text, calls):
+    """Per-execution device time of `one` (MB_PROF_ONE=<calls> back-to-back calls, each its own program run, as the
+    served programs run): median XLA module duration on TPU:0, and per call the op time per seg_<x> scope, the op
+    busy union and its idle, plus the op sequence of the median call (MB_PROF_SEQ=1)."""
+    import jax
+    hsegs = _hlo_segs(hlo_text)
+    d = f"/tmp/mkb_prof/{tag}"
+    shutil.rmtree(d, ignore_errors=True)
+    for _ in range(3):
+        r = one(*args)
+        feed(r)
+    jax.block_until_ready(r)
+    jax.profiler.start_trace(d)
+    for _ in range(calls):
+        r = one(*args)
+        feed(r)
+    jax.block_until_ready(r)
+    jax.profiler.stop_trace()
+    files = glob.glob(f"{d}/**/*.xplane.pb", recursive=True)
+    if not files:
+        return {"one_prof_err": "no xplane"}
+    from xprof import profile_data
+    pd = profile_data.ProfileData.from_serialized_xspace(open(files[0], "rb").read())
+    mods, ops = [], []
+    for plane in pd.planes:
+        if not plane.name.startswith("/device:TPU:0") or "SparseCore" in plane.name:
+            continue
+        for ln in plane.lines:
+            if ln.name == "XLA Modules":
+                mods += [(e.start_ns, e.duration_ns) for e in ln.events]
+            elif ln.name == "XLA Ops":
+                ops += [(e.start_ns, e.duration_ns, e.name) for e in ln.events]
+        break
+    mods.sort()
+    ops.sort()
+    if not mods:
+        return {"one_prof_err": "no modules"}
+    per = []
+    for ms, md in mods:
+        segs, segops, iv = {}, {}, []
+        for s0, du, nm in ops:
+            if s0 < ms or s0 >= ms + md:
+                continue
+            m = re.match(r"%?([\w.\-]+)", nm)
+            sg = hsegs.get(m.group(1) if m else "", "other")
+            segs[sg] = segs.get(sg, 0.0) + du / 1e3
+            k = f"{sg}|{_opkey(nm)}"
+            segops[k] = segops.get(k, 0.0) + du / 1e3
+            iv.append((s0, s0 + du, nm, sg))
+        union, end = 0.0, None
+        for a0, a1, _, _ in sorted(iv):
+            if end is None or a0 >= end:
+                union += a1 - a0
+                end = a1
+            elif a1 > end:
+                union += a1 - end
+                end = a1
+        per.append((md / 1e3, segs, segops, union / 1e3, ms, iv))
+    per.sort(key=lambda x: x[0])
+    med = per[len(per) // 2]
+    top = int(os.environ.get("MB_PROF_TOP", "14"))
+    out = {"one_calls": len(per), "one_device_us": round(med[0], 1),
+           "one_device_us_all": [round(x[0], 1) for x in per][:40],
+           "one_busy_union_us": round(med[3], 1), "one_idle_us": round(med[0] - med[3], 1),
+           "one_segs_us": {k: round(v, 2) for k, v in sorted(med[1].items())},
+           "one_segops_us": {k: round(v, 2) for k, v in sorted(med[2].items(), key=lambda kv: -kv[1])[:top]}}
+    if os.environ.get("MB_PROF_SEQ"):
+        ms = med[4]
+        out["one_seq"] = [f"{(a0 - ms) / 1e3:.2f} {(a1 - a0) / 1e3:.2f} {sg} {_opkey(nm)}"
+                          for a0, a1, nm, sg in sorted(med[5]) if a1 - a0 >= 300][:400]
+    return out
 
 
 def main(argv=None):
