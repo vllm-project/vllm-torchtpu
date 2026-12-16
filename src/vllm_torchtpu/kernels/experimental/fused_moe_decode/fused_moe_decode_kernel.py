@@ -86,6 +86,9 @@ _ONE_SHOT_MAX_ROWS = 32
 # the padded rows, are refolded lane-dense to [m, h * rows / m] before they go
 # on the wire, so the bytes per peer scale with the live rows (4 of 16 at c4).
 _ONE_SHOT_ROW_FRACTIONS = (4, 2)
+# Up to this many local experts the active-expert scan is fully unrolled; above
+# it, a loop keeps the code small.
+_STATIC_SCAN_MAX_EXPERTS = 128
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -232,10 +235,18 @@ def _kernel(
     def compact(e, count):
         # Branch-free: slot `count` is overwritten until an active expert
         # claims it, and count <= e keeps the store in bounds.
-        ids_ref[count] = e
+        ids_ref[count] = jnp.int32(e) if isinstance(e, int) else e
         return count + (active_ref[e] != 0).astype(jnp.int32)
 
-    count = lax.fori_loop(0, experts, compact, jnp.int32(0), unroll=16)
+    # The first routed transfer waits on this scan. Unrolled with static
+    # expert ids it is a few scalar ops per expert; a loop index makes every
+    # flag read select its 16-flag group at run time.
+    count = jnp.int32(0)
+    if experts <= _STATIC_SCAN_MAX_EXPERTS:
+        for e in range(experts):
+            count = compact(e, count)
+    else:
+        count = lax.fori_loop(0, experts, compact, count, unroll=16)
     # Ring units: one per active expert, or nblk per active expert (blocked).
     units = count if ib is None else count * nblk
 
@@ -538,6 +549,8 @@ class _ActiveBits:
         self.groups = groups
 
     def __getitem__(self, e):
+        if isinstance(e, int):
+            return lax.shift_right_logical(self.groups[e // 16], jnp.int32(e % 16)) & 1
         g = self.groups[0]
         for j in range(1, len(self.groups)):
             g = jnp.where(e >= 16 * j, self.groups[j], g)
