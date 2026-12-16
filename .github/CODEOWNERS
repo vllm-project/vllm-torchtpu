@@ -258,5 +258,5 @@
 /tests/weight_sync/ @wenxindongwork @pv97 @sierraisland
 
 # RL Logprob Parity Harness
-/tools/rl/parity/ @wenxindongwork @pv97 @sierraisland
-/tests/tools/rl/parity/ @wenxindongwork @pv97 @sierraisland
+/tools/rl/parity/ @wenxindongwork @pv97 @sierraisland @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
+/tests/tools/rl/parity/ @wenxindongwork @pv97 @sierraisland @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li

@@ -58,6 +58,8 @@ cpu_only:
   - .buildkite/pipeline_nightly_image.yml
   # Read only by the CPU typecheck step.
   - .pyrefly-baseline-full.json
+  # RL parity harness: run by hand on TPU hosts; its tests have no TPU marker.
+  - tools/rl/
 
 # Integration scripts run by exactly these steps, including through another
 # listed script (the 2tp2dp script execs the p4d2 one) or a JobSet manifest
