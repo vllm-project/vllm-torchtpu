@@ -22,8 +22,6 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.rope import (
     LANE,
-    CosSinRef,
-    cos_sin_lanes,
     largest_divisor,
     rotate_gptj,
 )
@@ -36,117 +34,25 @@ def _default_vmem_limit_bytes() -> int:
     return int(pltpu.get_tpu_info().vmem_capacity_bytes) * 3 // 4
 
 
-def _cos_sin_body(
-    cos_sin_ref: jax.Ref,
-    out_ref: jax.Ref,
-    *,
-    rotary_dim: int,
-    inverse: bool,
-    out_dtype: jax.typing.DTypeLike,
-) -> None:
-    cos, sin = cos_sin_lanes(cos_sin_ref[...], rotary_dim=rotary_dim, inverse=inverse)
-    out_ref[...] = jnp.concatenate([cos, sin], axis=-1).astype(out_dtype)
+def expand_cos_sin(cos_sin: jax.Array, *, inverse: bool = False) -> jax.Array:
+    """Packs `[T, rotary_dim]` cos/sin into `[T, 2 * LANE]` fp32 as `[cos | sin]`.
 
-
-def _cos_sin_kernel(
-    positions_ref: jax.Ref,
-    cos_sin_cache_hbm_ref: jax.Ref,
-    out_hbm_ref: jax.Ref,
-    *,
-    num_tiles: int,
-    tile_n: int,
-    rotary_dim: int,
-    inverse: bool,
-    cos_sin_dtype: jnp.dtype,
-    out_dtype: jax.typing.DTypeLike,
-) -> None:
-    cos_sin_spec = pl.BlockSpec(
-        block_shape=(tile_n, rotary_dim),
-        memory_space=pltpu.VMEM,
-        index_map=lambda i: (i, 0),
-    )
-    out_spec = pl.BlockSpec(
-        block_shape=(tile_n, 2 * LANE),
-        memory_space=pltpu.VMEM,
-        index_map=lambda i: (i, 0),
-    )
-    cos_sin_alloc = CosSinRef.from_block_spec(
-        spec=cos_sin_spec, dtype=cos_sin_dtype, buffer_count=2, tile_n=tile_n
-    )
-
-    pipeline = pltpu.emit_pipeline(
-        functools.partial(
-            _cos_sin_body,
-            rotary_dim=rotary_dim,
-            inverse=inverse,
-            out_dtype=out_dtype,
-        ),
-        grid=(num_tiles,),
-        in_specs=[cos_sin_spec],
-        out_specs=[out_spec],
-    )
-    allocations = (
-        cos_sin_alloc,
-        pltpu.BufferedRef.output(out_spec, out_dtype, buffer_count=2),
-    )
-
-    @pl.with_scoped(allocations=allocations)
-    def _run(allocations: tuple[CosSinRef, pltpu.BufferedRef]) -> None:
-        pipeline(
-            (cos_sin_cache_hbm_ref, positions_ref),
-            out_hbm_ref,
-            allocations=allocations,
-        )
-
-    _run()
-
-
-@functools.partial(
-    jax.jit,
-    static_argnames=("inverse", "out_dtype", "name", "interpret"),
-)
-def gather_cos_sin(
-    positions: jax.Array,
-    cos_sin_cache: jax.Array,
-    *,
-    inverse: bool = False,
-    out_dtype: jax.typing.DTypeLike = jnp.float32,
-    name: str = "gather_cos_sin",
-    interpret: bool = False,
-) -> jax.Array:
-    """Gather ``cos_sin_cache[positions]`` and expand to ``[T, 2 * LANE]``."""
-    assert positions.ndim == 1
-    assert cos_sin_cache.ndim == 2
-
-    num_tokens = positions.shape[0]
-    rotary_dim = cos_sin_cache.shape[1]
+    Leading `LANE - rotary_dim` NoPE lanes are filled with `1.0` (cos) and `0.0`
+    (sin); avoids `lax.gather` so XLA does not emit an HBM gather fusion.
+    """
+    assert cos_sin.ndim == 2
+    rotary_dim = cos_sin.shape[1]
     assert rotary_dim % 2 == 0 and rotary_dim <= LANE
-
-    tile_n = largest_divisor(num_tokens, cap=128)
-
-    return pl.pallas_call(
-        functools.partial(
-            _cos_sin_kernel,
-            num_tiles=num_tokens // tile_n,
-            tile_n=tile_n,
-            rotary_dim=rotary_dim,
-            inverse=inverse,
-            cos_sin_dtype=cos_sin_cache.dtype,
-            out_dtype=out_dtype,
-        ),
-        out_shape=jax.ShapeDtypeStruct((num_tokens, 2 * LANE), out_dtype),
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
-            in_specs=(pl.BlockSpec(memory_space=pltpu.HBM),),
-            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-        ),
-        compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=_default_vmem_limit_bytes(),
-            disable_bounds_checks=True,
-        ),
-        name=name,
-        interpret=interpret,
-    )(positions, cos_sin_cache)
+    half = rotary_dim // 2
+    nope = LANE - rotary_dim
+    cos = jnp.repeat(cos_sin[:, :half], 2, axis=-1)
+    sin = jnp.repeat(cos_sin[:, half:], 2, axis=-1)
+    if inverse:
+        sin = -sin
+    if nope > 0:
+        cos = jnp.pad(cos, ((0, 0), (nope, 0)), constant_values=1.0)
+        sin = jnp.pad(sin, ((0, 0), (nope, 0)), constant_values=0.0)
+    return jnp.concatenate([cos, sin], axis=-1).astype(jnp.float32)
 
 
 def _rope_heads(
@@ -343,8 +249,7 @@ def wo_a_projection(
 )
 def fused_reverse_rope_wo_a_projection(
     x: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     wo_a: jax.Array,
     wo_a_scale: jax.Array,
     *,
@@ -357,22 +262,19 @@ def fused_reverse_rope_wo_a_projection(
     name: str = "wo_a_projection",
     interpret: bool = False,
 ) -> jax.Array:
-    """Gather ``cos_sin`` by ``positions`` and run fused RoPE + ``wo_a`` matmul."""
+    """Run fused RoPE + ``wo_a`` matmul on per-token ``cos_sin: f32[T, rotary_dim]``."""
     assert x.ndim == 3
     assert x.shape[2] == head_dim
-
-    cos_sin = gather_cos_sin(
-        positions,
-        cos_sin_cache,
-        inverse=inverse,
-        name=f"{name}_gather_cos_sin",
-        interpret=interpret,
+    assert cos_sin.ndim == 2 and cos_sin.shape[0] == x.shape[0], (
+        f"cos_sin must be per-token [T, rotary_dim] rows, got {cos_sin.shape}"
     )
+
+    expanded_cos_sin = expand_cos_sin(cos_sin, inverse=inverse)
     return wo_a_projection(
         x,
         wo_a,
         wo_a_scale,
-        cos_sin,
+        expanded_cos_sin,
         tile_t=tile_t,
         tile_r=tile_r,
         sub_t=sub_t,
@@ -386,7 +288,7 @@ __all__ = [
     "FP8_E4M3_MAX",
     "HEADS_PER_GROUP",
     "LANE",
+    "expand_cos_sin",
     "fused_reverse_rope_wo_a_projection",
-    "gather_cos_sin",
     "wo_a_projection",
 ]

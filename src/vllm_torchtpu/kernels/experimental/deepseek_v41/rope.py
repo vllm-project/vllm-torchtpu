@@ -13,9 +13,7 @@
 # limitations under the License.
 """DeepSeek-V4.1 Pallas in-place trailing-channel GPT-J RoPE kernel."""
 
-import dataclasses
 import functools
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -35,72 +33,6 @@ def largest_divisor(value: int, cap: int) -> int:
         if value % candidate == 0:
             return candidate
     return 1
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class CosSinRef(pltpu.BufferedRef):
-    """Per-token async HBM-to-VMEM gather of ``cos_sin_cache`` rows."""
-
-    tile_n: int = dataclasses.field(metadata=dict(static=True))
-
-    @classmethod
-    def from_block_spec(
-        cls,
-        *,
-        spec: pl.BlockSpec,
-        dtype: jnp.dtype,
-        buffer_count: int,
-        tile_n: int,
-    ) -> "CosSinRef":
-        standard_ref = pltpu.BufferedRef.create(
-            spec=spec,
-            dtype_or_type=dtype,
-            buffer_type=pltpu.BufferType.INPUT,
-            buffer_count=buffer_count,
-            grid_rank=1,
-            use_lookahead=False,
-        )
-        return cls(
-            tile_n=tile_n,
-            **{
-                f.name: getattr(standard_ref, f.name)
-                for f in dataclasses.fields(pltpu.BufferedRef)
-            },
-        )
-
-    def copy_in(
-        self,
-        src_ref: tuple[jax.Ref, jax.Ref],
-        grid_indices: tuple[int | jax.Array, ...],
-    ) -> None:
-        assert self.sem_recvs is not None
-        assert self.window_ref is not None
-        cos_sin_cache_ref, positions_ref = src_ref
-        slot = self.current_copy_in_slot
-        sem = self.sem_recvs.at[slot]
-        pid = grid_indices[0]
-
-        dest_ref = cast(jax.Ref, self.window_ref.at[slot])
-        width = self.window_ref.shape[-1]
-
-        @pl.loop(0, self.tile_n, unroll=True)
-        def _(i: jax.Array) -> None:
-            position = positions_ref[pid * self.tile_n + i]
-            src = cos_sin_cache_ref.at[position, pl.ds(0, width)]
-            pltpu.make_async_copy(src, dest_ref.at[i, :], sem).start()
-
-    def wait_in(
-        self,
-        src_ref: tuple[jax.Ref, jax.Ref],
-        grid_indices: tuple[int | jax.Array, ...],
-    ) -> None:
-        del src_ref, grid_indices
-        assert self.sem_recvs is not None
-        assert self.window_ref is not None
-        slot = self.current_wait_in_slot
-        vmem_ref = self.window_ref.at[slot]
-        pltpu.make_async_copy(vmem_ref, vmem_ref, self.sem_recvs.at[slot]).wait()
 
 
 def _lane_gather(operand: jax.Array, indices: jax.Array) -> jax.Array:
@@ -166,9 +98,8 @@ def _rope_body(
 
 
 def _rope_kernel(
-    positions_ref: jax.Ref,
     x_hbm_ref: jax.Ref,
-    cos_sin_cache_hbm_ref: jax.Ref,
+    cos_sin_hbm_ref: jax.Ref,
     out_hbm_ref: jax.Ref,
     *,
     num_tiles: int,
@@ -196,9 +127,7 @@ def _rope_kernel(
         memory_space=pltpu.VMEM,
         index_map=lambda i: (i, 0),
     )
-    cos_sin_alloc = CosSinRef.from_block_spec(
-        spec=cos_sin_spec, dtype=cos_sin_dtype, buffer_count=2, tile_n=tile_n
-    )
+    cos_sin_alloc = pltpu.BufferedRef.input(cos_sin_spec, cos_sin_dtype, buffer_count=2)
     x_alloc = pltpu.BufferedRef.input_output(x_spec, out_dtype, buffer_count=2)
 
     pipeline = pltpu.emit_pipeline(
@@ -214,12 +143,8 @@ def _rope_kernel(
     )
 
     @pl.with_scoped(allocations=(x_alloc, cos_sin_alloc))
-    def _run(allocations: tuple[pltpu.BufferedRef, CosSinRef]) -> None:
-        pipeline(
-            out_hbm_ref,
-            (cos_sin_cache_hbm_ref, positions_ref),
-            allocations=allocations,
-        )
+    def _run(allocations: tuple[pltpu.BufferedRef, pltpu.BufferedRef]) -> None:
+        pipeline(out_hbm_ref, cos_sin_hbm_ref, allocations=allocations)
 
     _run()
 
@@ -231,8 +156,7 @@ def _rope_kernel(
 )
 def rope(
     x: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     *,
     inverse: bool = False,
     name: str = "rope",
@@ -240,18 +164,20 @@ def rope(
 ) -> jax.Array:
     """Apply GPT-J RoPE in place to the trailing ``rotary_dim`` channels of ``x``.
 
-    Expects ``x: (T, D)`` or ``(T, H, D)`` with ``D % 128 == 0``,
-    ``positions: int[T]``, and ``cos_sin_cache: f32[max_pos, rotary_dim]``.
+    Expects ``x: (T, D)`` or ``(T, H, D)`` with ``D % 128 == 0`` and
+    ``cos_sin: f32[T, rotary_dim]``, the per-token ``[cos | sin]`` rows packed
+    side by side (``rotary_dim // 2`` columns each).
     """
     if x.ndim not in (2, 3):
         raise ValueError(f"x must be rank 2 or 3, got {x.shape}")
-    assert positions.ndim == 1 and positions.shape[0] == x.shape[0]
-    assert cos_sin_cache.ndim == 2
+    assert cos_sin.ndim == 2 and cos_sin.shape[0] == x.shape[0], (
+        f"cos_sin must be per-token [T, rotary_dim] rows, got {cos_sin.shape}"
+    )
 
     num_tokens = x.shape[0]
     head_dim = x.shape[-1]
     rows_per_token = x.shape[1] if x.ndim == 3 else 1
-    rotary_dim = cos_sin_cache.shape[1]
+    rotary_dim = cos_sin.shape[1]
 
     assert head_dim % LANE == 0
     assert rotary_dim % 2 == 0 and rotary_dim <= LANE
@@ -269,11 +195,10 @@ def rope(
         rotary_dim=rotary_dim,
         inverse=inverse,
         out_dtype=x.dtype,
-        cos_sin_dtype=cos_sin_cache.dtype,
+        cos_sin_dtype=cos_sin.dtype,
     )
 
-    grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
+    grid_spec = pl.GridSpec(
         in_specs=(
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
@@ -285,18 +210,17 @@ def rope(
         kernel,
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
         grid_spec=grid_spec,
-        input_output_aliases={1: 0},
+        input_output_aliases={0: 0},
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=_default_vmem_limit_bytes(),
             disable_bounds_checks=True,
         ),
         name=name,
         interpret=interpret,
-    )(positions, x, cos_sin_cache)
+    )(x, cos_sin)
 
 
 __all__ = [
-    "CosSinRef",
     "LANE",
     "cos_sin_lanes",
     "largest_divisor",
