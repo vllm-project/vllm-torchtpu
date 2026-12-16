@@ -132,7 +132,9 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 ### MoE remote scatter
 
-`--additional-config '{"tpu_moe_remote_scatter": true}'` (default `false`) enables tokamax routing MoE's `remote_scatter` mode under `TPU_USE_ROUTING_MOE=1`, sending each routed expert output row straight to the rank that owns its token. Whether that is faster depends on the TPU generation, so it is opt-in. It requires per-device tokens (`TPU_MOE_SEQUENCE_PARALLEL=1` or `DP > 1`); replicated-token layouts fail at model load. A non-bool value fails at startup. Without `TPU_USE_ROUTING_MOE=1`, startup logs a warning and ignores the setting.
+`--additional-config '{"tpu_moe_remote_scatter": true}'` (default `false`) builds Qwen4Exp's routed MoE with tokamax's `RoutingMoEPlan(remote_scatter=True)`, which sends each routed expert output row straight to the rank that owns its token. Whether that is faster depends on the TPU generation, so it is opt-in. It requires pure expert parallelism with sequence parallelism: `--tensor-parallel-size > 1`, `--enable-expert-parallel`, and `--enable-hc-sp`; other Qwen4Exp parallel layouts fail at model load. A non-bool value fails at startup. Other models log a warning and ignore the setting.
+
+Under `TPU_USE_ROUTING_MOE=1`, the routing MoE layers of any model read the setting too, without the warning. There it requires per-device tokens (`TPU_MOE_SEQUENCE_PARALLEL=1` or `DP > 1`); replicated-token layouts fail at model load.
 
 ### MoE reference parity
 
