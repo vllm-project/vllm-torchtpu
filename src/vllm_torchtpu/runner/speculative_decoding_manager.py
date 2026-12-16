@@ -127,6 +127,10 @@ class SpecDecodeMetadata:
     # TPU_SPEC_SYNTHETIC_HEAD_FUSION: the chunk's rejection output, already
     # sampled by the fused verify head in execute_model.
     synthetic_output: torch.Tensor | None = None
+    # TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS: this rank's block of the bonus rows'
+    # logits when the chunk's logits hold only this rank's block of the
+    # verify rows (`compute_verify_logit_rows`).
+    row_scoped_bonus_logits: torch.Tensor | None = None
     # TPU_SPEC_VERIFY_COARSE_PAD: the row count the token buckets pad this
     # chunk's verify rows to (padded_logits_length is the coarse one). Eager
     # uniforms over the verify rows are drawn at this length and zero-padded,

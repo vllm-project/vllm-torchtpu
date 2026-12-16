@@ -578,6 +578,13 @@ def gather_group_kv(
     )
 
 
+def _projected_group_rows(rows: torch.Tensor, dcp: int, kv_head_replicas: int) -> bool:
+    """Whether rows ``[T, h, D]`` already hold every KV head of the DCP group
+    (TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: this rank's qkv_proj projected them),
+    so there is nothing to gather."""
+    return rows.shape[1] == dcp // kv_head_replicas > 1
+
+
 def _gather_group_rows(
     tensors: tuple[torch.Tensor, ...],
     group: Any,
@@ -595,7 +602,11 @@ def _gather_group_rows(
     heads ``[T, Hl, D]``, `gather_op` from ``_get_dcp_rows_gather_op(dcp,
     True)`` on a Pallas step whose tokens split over the replicas) the same
     call also gathers the group's heads ``[T, dcp * Hl, D]`` (a head-major
-    view), returned last."""
+    view), returned last. Rows this rank projected for the whole group
+    (`_projected_group_rows`) are handed on as they are."""
+    if _projected_group_rows(tensors[0], dcp, kv_head_replicas):
+        assert q is None, "projected group rows carry no query heads"
+        return tensors
     num_tokens, _, head_dim = tensors[0].shape
     n = len(tensors)
     pallas = gather_op is not None and msa_dcp_gather.routes(route, num_tokens)
@@ -959,7 +970,10 @@ def gather_group_kv_head_major(
     rank sends its part in the 4-bit form instead (`msa_write.pack_kv4_rows`:
     K/V as the cache's nibbles and scales): ``[dcp, kv4_packed_rows(T /
     replicas), D]``, whose width (not a multiple of 3) tells its readers
-    (`msa_write.is_kv4_packed`)."""
+    (`msa_write.is_kv4_packed`). Rows this rank projected for the whole
+    group (`_projected_group_rows`) are only relaid out."""
+    if _projected_group_rows(k, dcp, kv_head_replicas):
+        return torch.cat((k, v, index_q), dim=-1).transpose(0, 1).contiguous()
     num_tokens, _, head_dim = k.shape
     reps = kv_head_replicas
     if num_tokens % reps:
@@ -2151,6 +2165,17 @@ def _get_msa_dcp_fp4_op(
             # every trace takes the same inputs in the same order. A (1,)
             # int op; the value of dcp_rank is unchanged.
             dcp_rank = dcp_rank + dcp_lane * 0
+        projected = _projected_group_rows(k, dcp, kv_head_replicas)
+        if projected:
+            # TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: nothing to gather, but the
+            # rows and then dcp_rank are read first, where the gathers read
+            # them: the decode and head-parallel traces then take the compiled
+            # region's inputs in one order (shape_variants;
+            # tests/utils/placeholder_signature.py). Slices of the concat
+            # are its operands, so XLA keeps no copy.
+            rows = torch.cat((k, v, index_q), dim=-1)
+            k, v, index_q = rows.split(k.shape[-1], dim=-1)
+            dcp_rank = dcp_rank.clone()
         if not reuse:
             index_reuse = None
         # A Full layer's attention op of an index-reuse step (the fused call
@@ -2220,8 +2245,10 @@ def _get_msa_dcp_fp4_op(
         # prologue would otherwise wait for the SparseCore query gather; a
         # Full layer's gather has its indexer to hide under.
         shared_rides = shared and msa_dcp_gather.routes("skvq", num_tokens)
+        # Projected group rows cross no gather for the heads to ride.
         q_rides_rows = (
             rows_q_gather_op is not None
+            and not projected
             and q_all is None
             and q_dec is None
             and (msa_dcp_gather.routes("kvq", num_tokens) or shared_rides)
@@ -2243,7 +2270,8 @@ def _get_msa_dcp_fp4_op(
             and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
             else q
         )
-        owner_write = bool(owner_ops) and owner_write_takes(
+        # Projected group rows are written where they are, as gathered ones.
+        owner_write = bool(owner_ops) and not projected and owner_write_takes(
             num_tokens,
             k,
             index_k,

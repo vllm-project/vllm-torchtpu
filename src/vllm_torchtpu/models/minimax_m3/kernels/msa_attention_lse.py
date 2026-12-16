@@ -732,6 +732,7 @@ def _kernel(
     lean: bool = False,
     q_ready=None,
     lse_heads: bool = False,
+    heads_per_step: int = 1,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -782,7 +783,8 @@ def _kernel(
 
     With `tiles_per_head`, the call's tiles run over every KV head
     (`_one_call_heads`): a group's cache-row KV head is its tile //
-    `tiles_per_head`, not `head_ref[0]`.
+    `tiles_per_head`, not `head_ref[0]`; with `heads_per_step` > 1 a grid
+    step's blocks hold that many heads' rows (`_attention_call`).
 
     With `table_rows` ``(rows_ref, sems, window_ref)`` (streamed pages),
     `page_table_ref` is the table outside SMEM (a whole table in SMEM costs
@@ -795,6 +797,7 @@ def _kernel(
     assert q_ready is None or pair, "q_ready: `_pair_loop` waits for the query block"
     assert not lse_heads or not transposed, "lse_heads: rows on sublanes (`attend`)"
     fp4 = fp4_rows is not None
+    assert heads_per_step == 1 or lse_heads, "several heads a step: lse_heads"
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
     bfc_ref = refs[-1] if bf16_cache else None
@@ -977,8 +980,20 @@ def _kernel(
 
         if tiles_per_step > 1:
             tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
-            bq = q_ref.shape[1] // tiles_per_step
             at = tile % tiles_per_step if step_first is None else tile - step_first
+            if heads_per_step > 1:
+                # The step's blocks hold `heads_per_step` KV heads' query
+                # heads and selections: the tile's head and its row block.
+                step_tiles = tiles_per_step // heads_per_step
+                local_head, at = at // step_tiles, at % step_tiles
+                hg = q_ref.shape[0] // heads_per_step
+                heads = pl.ds(pl.multiple_of(local_head * hg, hg), hg)
+                q_ref, o_ref = q_ref.at[heads], o_ref.at[heads]
+                selected_ref = selected_ref.at[local_head]
+                lse_ref = lse_ref.at[heads]
+            else:
+                step_tiles = tiles_per_step
+            bq = q_ref.shape[1] // step_tiles
             start = at * bq
             rows = pl.ds(pl.multiple_of(start, bq), bq)
             q_ref = q_ref.at[:, rows, :]
@@ -1508,6 +1523,14 @@ def _kernel(
             `single` group (the tile's only one) needs no carried state.
             `from_bf16`: 4-bit pages read from the unpacked bf16 cache.
             The tile's query heads run in `row_split` independent parts."""
+            for _ in attend_steps(width, single, from_bf16):
+                pass
+
+        def attend_steps(width, single, from_bf16=False):
+            """`attend` as a generator: max-free 4-bit groups (`k16_levers`
+            "pv1") pause once their first QK dot is issued, so a caller can
+            issue other tiles' dots before this tile's softmax and p @ v
+            (`_pair_loop`); other groups run through."""
             # int4 and fp8 pages unpack in slot order; bf16 in the bitcast's order.
             row_slots = (
                 jax.lax.broadcasted_iota(jnp.int32, (page_size, 1), 0)
@@ -1689,6 +1712,8 @@ def _kernel(
                             q, k_c, (((1,), (1,)), ((), ())),
                             preferred_element_type=jnp.float32,
                         )
+                        if k16_pv1 and part == 0 and g0 == 0:
+                            yield
                         s_c = s_c * k_scale[:, cols]
                         tm = row_mask(g0, g1, part_heads)
                         p_c = jnp.exp2(jnp.where(tm, s_c, -jnp.inf))
@@ -1978,7 +2003,8 @@ def _kernel(
 
         if mode != "full":
             return types.SimpleNamespace(
-                attend=attend, count=count, single=first & last,
+                attend=attend, attend_steps=attend_steps, count=count,
+                single=first & last,
                 run_widths=run_widths, empty=empty,
             )
         run_widths()
@@ -2318,14 +2344,15 @@ def _pair_loop(
             for j in range(n)
         ]
         count = functools.reduce(jnp.maximum, [g.count for g in gs])
-        block_q = o_ref.shape[1] // tiles_per_step
-        rows = pl.ds(
-            pl.multiple_of(n_par * i * block_q, math.gcd(n, n_par) * block_q), n * block_q
-        )
 
         def store():
             if sorted_sets:  # each tile stored its own rows
                 return
+            block_q = o_ref.shape[1] // tiles_per_step
+            rows = pl.ds(
+                pl.multiple_of(n_par * i * block_q, math.gcd(n, n_par) * block_q),
+                n * block_q,
+            )
             o_ref[:, rows, :] = jnp.concatenate(
                 [out.pop() for out in outs], axis=1
             ).astype(o_ref.dtype)
@@ -2341,8 +2368,19 @@ def _pair_loop(
                 if lean:
                     for j in range(n):
                         wait(w + j, width)
-                for g in gs:
-                    g.attend(width, True)
+                # Each tile's QK dot is issued `_DECODE_QK_AHEAD` tiles ahead
+                # of its softmax and p @ v, so the MXUs have the next tiles'
+                # scores to compute while the VPU runs a tile's softmax (lean
+                # sets only: the 32-token calls' plain 4-tile sets measured
+                # +1.6..3.7% a step with it in the decode microbenchmark).
+                steps = [g.attend_steps(width, True) for g in gs]
+                ahead = min(_DECODE_QK_AHEAD, n) if lean else 0
+                for j in range(n + ahead):
+                    if j < n:
+                        next(steps[j], None)
+                    if j >= ahead:
+                        for _ in steps[j - ahead]:
+                            pass
                 store()
 
             pl.when(fits)(all_of)
@@ -2522,8 +2560,12 @@ def _attention_call(
             b, q_hbm = pl.program_id(0), refs[3]
 
             def q_copy(step):
-                first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
-                heads = pl.ds(step // steps_per_head * num_heads, num_heads)
+                if heads_per_step > 1:
+                    first = 0
+                    heads = pl.ds(step * step_heads, step_heads)
+                else:
+                    first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
+                    heads = pl.ds(step // steps_per_head * num_heads, num_heads)
                 src = q_hbm.at[heads, pl.ds(first, q_rows)]
                 slot = step % 2
                 return pltpu.make_async_copy(src, q_buf.at[slot], q_sem.at[slot])
@@ -2546,13 +2588,28 @@ def _attention_call(
         )
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
+    # One-call calls whose grid step takes several KV heads' tiles
+    # (`_one_call_heads` `heads_per_step`): a step's blocks hold those heads'
+    # rows of every token.
+    heads_per_step = (
+        tiles_per_step // tiles_per_head
+        if tiles_per_head and tiles_per_step > tiles_per_head
+        else 1
+    )
+    assert heads_per_step == 1 or tiles_per_step % tiles_per_head == 0
+    step_heads = num_heads * heads_per_step
+    step_rows = tiles_per_step // heads_per_step * block_q
 
     def tile_block(b, *prefetch):  # (packed, [table], heads, offset)
+        if heads_per_step > 1:
+            return (0, 0)
         if steps_per_head:
             return (b % steps_per_head, 0)
         return (prefetch[-1][0] // tiles_per_step + b, 0)
 
     def head_major_block(w, *prefetch):
+        if heads_per_step > 1:
+            return (w, 0, 0)
         if steps_per_head:
             return (w // steps_per_head, *tile_block(w, *prefetch))
         return (prefetch[-2][1], *tile_block(w, *prefetch))
@@ -2629,12 +2686,14 @@ def _attention_call(
     # `pair` one-call calls with q in HBM copy each grid step's query block
     # themselves, the first after the call's first page copies start and the
     # next one a step ahead, instead of the pipeline's copy ahead of the body.
-    q_rows = tiles_per_step * block_q
+    q_rows = step_rows
     # A paired one-call decode call (a KV head's tiles one grid step) writes
     # its lse as [G, tiles, Hg * Bq]: the block spans the tile axis, so it
     # needs no unit sublane axis, whose squeeze XLA ran as a reduce after the
     # call (decode twin: 0.6-0.7 us a layer at 16 / 32 / 64 tokens).
-    lse_unit = not (pair and steps_per_head == 1 and not aliased)
+    lse_unit = not (
+        pair and (steps_per_head == 1 or heads_per_step > 1) and not aliased
+    )
     # Such a call writes its lse head-major, [G * Hg, T], the layout the DCP
     # head merge reads: no relayout of the [G, tiles, Hg * Bq] rows after it
     # (served decode capture: four XLA copies, 0.57 us a layer at T=128).
@@ -2649,9 +2708,11 @@ def _attention_call(
     lse_cols = (
         num_tokens if num_tokens <= _LANES else pl.cdiv(num_tokens, _LANES) * _LANES
     )
+    assert heads_per_step == 1 or lse_heads, "several heads a step: lse_heads"
     q_manual = bool(
-        _DECODE_Q_MANUAL and pair and q_in_hbm and steps_per_head
-        and (steps_per_head == 1 or q_rows % 32 == 0)
+        _DECODE_Q_MANUAL and pair and q_in_hbm
+        and (steps_per_head or heads_per_step > 1)
+        and (steps_per_head == 1 or heads_per_step > 1 or q_rows % 32 == 0)
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3 if table_any else 4,
@@ -2659,23 +2720,22 @@ def _attention_call(
         in_specs=[
             pl.BlockSpec(memory_space=pl.ANY)
             if q_manual
-            else pl.BlockSpec(
-                (num_heads, tiles_per_step * block_q, head_dim), head_major_block
+            else pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
+            pl.BlockSpec(
+                (None if heads_per_step == 1 else heads_per_step, step_rows, topk),
+                head_major_block,
             ),
-            pl.BlockSpec((None, tiles_per_step * block_q, topk), head_major_block),
-            pl.BlockSpec((tiles_per_step * block_q, 1), tile_block),
-            pl.BlockSpec((tiles_per_step * block_q, 1), tile_block),
+            pl.BlockSpec((step_rows, 1), tile_block),
+            pl.BlockSpec((step_rows, 1), tile_block),
             *((pl.BlockSpec(memory_space=pl.ANY),) if table_any else ()),
             pl.BlockSpec(memory_space=pl.ANY),
             *(pl.BlockSpec(memory_space=pl.ANY) for _ in scale_inputs),
             *in_place,
         ],
         out_specs=[
+            pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
             pl.BlockSpec(
-                (num_heads, tiles_per_step * block_q, head_dim), head_major_block
-            ),
-            pl.BlockSpec(
-                (num_heads, lse_cols)
+                (step_heads, lse_cols)
                 if lse_heads
                 else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
                 lse_block,
@@ -2715,7 +2775,7 @@ def _attention_call(
             ),
             *(
                 (
-                    pltpu.VMEM((2, num_heads, q_rows, head_dim), q.dtype),
+                    pltpu.VMEM((2, step_heads, q_rows, head_dim), q.dtype),
                     pltpu.SemaphoreType.DMA((2,)),
                 )
                 if q_manual
@@ -2745,6 +2805,7 @@ def _attention_call(
             packed_ids=pair_ids,
             lean=bool(pair) and num_tokens >= _LEAN_MIN_TOKENS,
             lse_heads=lse_heads,
+            heads_per_step=heads_per_step,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -4374,6 +4435,11 @@ _Q_IN_HBM_MIN_TOKENS = 128
 # -2..-8%; 480 / 512 tokens -9.7 / -9.8% once their heads run one grid step,
 # `DECODE_TILES_PER_STEP`).
 _DECODE_TILES_PER_BODY = 8
+# Tiles of a lean paired decode set (`_LEAN_MIN_TOKENS`) whose QK dots run
+# ahead of the softmax and p @ v of the set's earlier tiles (`_pair_loop`; the
+# 4-bit max-free "pv1" groups of decode calls, `attend_steps`); 0 = one tile
+# at a time.
+_DECODE_QK_AHEAD = 1
 # `pair` + `rows` decode calls of at least this many tokens scalar-prefetch
 # the whole table instead of streaming its rows: the prefetch's fixed cost
 # (~4 us for a 256 KiB table) is below the rows' per-group cost from 128
@@ -4381,9 +4447,11 @@ _DECODE_TILES_PER_BODY = 8
 _PAIR_TABLE_MIN_TOKENS = 128
 # `pair` decode calls of at least this many tokens run `_pair_loop`'s `lean`
 # sets and the 6-page paired width (kernel bench at DCP 8: -6.4% a 192-token
-# call, -6.0% at 384; on the 8-tile schedule -2.2% at 64, -4.4% at 96; at 32 /
-# 48 tokens the extra code was slower in the full-model microbenchmark).
-_LEAN_MIN_TOKENS = 64
+# call, -6.0% at 384; on the 8-tile schedule -2.2% at 64, -4.4% at 96). With
+# 48 tokens' sets filled to 8 tiles (`decode_heads_per_step`): -8.2% at 48
+# (4 KV heads, attention op). 32-token calls keep 4-tile sets, where the
+# extra code was slower in the full-model microbenchmark.
+_LEAN_MIN_TOKENS = 48
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
@@ -4821,6 +4889,48 @@ def _finish(out, num_tokens, block_q, head_major):
     return out.transpose(1, 0, 2)[:num_tokens], lse[:num_tokens]
 
 
+def _sorted_heads_steps(call, q_per_head: int, block_q: int) -> bool:
+    """Whether the sorted one-call decode `call` (an `_attention_call`
+    partial) runs `_pair_loop` sets and writes its lse head-major (16-head
+    blocks of 8-row tiles), as grid steps of several KV heads need."""
+    kw = call.keywords
+    fp4 = kw.get("scale_rows") is not None
+    return (
+        bool(kw.get("pair"))
+        and kw.get("row_split", 1) == 1
+        and (fp4 or block_q < msa_attention.DEFAULT_BLOCK_Q)  # not transposed
+        and _DECODE_LSE_HEADS
+        and q_per_head * block_q == _LANES
+        and q_per_head % 8 == 0
+    )
+
+
+def decode_heads_per_step(tiles: int, num_heads: int) -> int:
+    """KV heads per grid step of a sorted one-call decode call of `tiles`
+    tiles a head (`_one_call_heads`), within `DECODE_TILES_PER_STEP` tiles. A
+    step's tiles run in `_DECODE_TILES_PER_BODY`-tile sets in page-count
+    order, but a step with a tile of two groups runs all its groups one by
+    one (`_pair_loop`), so every head a step adds puts its tiles at that risk.
+
+    Heads of 5-8 tiles (one set or less) take the most heads: their sets
+    get tiles of closer page counts (decode microbenchmark, 4 KV heads:
+    -1.8% a step at 48 tokens, -2.5% at 64). Larger heads take the fewest
+    whose tiles fill whole sets (a short set's body costs about a full one:
+    its dependency chains no longer interleave); all four heads a step cost
+    +1.3% at 128 tokens (one step in six ran one by one). Heads of up to 4
+    tiles keep one head a step: two or four cost +3.7% / +2.3% at 32."""
+    if tiles <= _DECODE_TILES_PER_BODY // 2:
+        return 1
+    fits = [
+        n
+        for n in range(1, num_heads + 1)
+        if num_heads % n == 0 and n * tiles <= DECODE_TILES_PER_STEP
+    ]
+    if tiles <= _DECODE_TILES_PER_BODY:
+        return max(fits, default=1)
+    return next((n for n in fits if n * tiles % _DECODE_TILES_PER_BODY == 0), 1)
+
+
 def _one_call_heads(
     call,
     q,
@@ -4859,6 +4969,12 @@ def _one_call_heads(
     keys = selected.reshape(1, num_heads * step, topk)
     offsets = None
     if num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV):
+        if (
+            sort_steps
+            and tiles_per_step == tiles
+            and _sorted_heads_steps(call, q.shape[0] // num_heads, block_q)
+        ):
+            tiles_per_step *= decode_heads_per_step(tiles, num_heads)
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")
         ids = None
         if table_rows is not None:

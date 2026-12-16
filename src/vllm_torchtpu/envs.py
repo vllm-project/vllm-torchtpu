@@ -272,6 +272,7 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_ROW_SPLIT: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: int = 0
     TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
+    TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -445,6 +446,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
+    TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = (
@@ -1668,7 +1670,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pallas TP all-reduces (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES) of at most
     # this many rows run the two-level kernel on a tpu7x 2x2x1 TP8 group
     # (kernels/collectives/tp_all_reduce_hier.py), which sends each chip's
-    # data over ICI once instead of once per core. 0 (default) = off.
+    # data over ICI once instead of once per core; also rows in the RH
+    # kernel's range (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS) when within the
+    # byte cap. 0 (default) = off.
     "TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", 0
     ),
@@ -1695,7 +1699,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # range is [this, the 4 MiB kernel cap] of [rows, 6144]-like shapes (rows
     # a multiple of 8, hidden a multiple of 1024), independent of
     # TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES (which needs > 0 to arm); qar
-    # (TPU_TP_QAR_MIN_TOKENS) still comes first. 0 (default) = off.
+    # (TPU_TP_QAR_MIN_TOKENS) still comes first, and so does the two-level
+    # kernel on the rows it takes (TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS within
+    # that byte cap). 0 (default) = off.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", 0
     ),
@@ -1715,10 +1721,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS", 2
     ),
-    # Modes i8 / i8rs (multiples of 64 rows) and bf16 (capped at 384 rows):
+    # Modes i8 / i8rs (multiples of 64 rows) and bf16 (capped at 512 rows):
     # that kernel takes every bucket up to this many rows, also above its
     # 4 MiB byte cap (336 rows of 6144), VMEM within 48 MiB (e.g. 512 for
-    # i8, 384 for bf16), ahead of qar_all_reduce
+    # i8 and bf16), ahead of qar_all_reduce
     # (TPU_TP_QAR_MIN_TOKENS keeps every other bucket from its minimum).
     # 0 (default) = the byte cap only.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
@@ -2305,6 +2311,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole tensor when rows / tp is not a multiple of 8. Same values.
     "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE", default=False
+    ),
+    # Under TPU_SAMPLER_KEYED_ROW_SPLIT, the non-greedy verify's LM head sends
+    # each rank only the logits rows its sampler reads (its block of the
+    # verify rows and of the bonus rows) in one all-to-all of the vocab
+    # shards, instead of all-gathering every row and gathering the target and
+    # bonus rows from the result; the bonus tokens are all-gathered with the
+    # verify rows' results. Same values. Takes the unfused LM head shard, not
+    # TPU_LM_HEAD_STREAM_A2A's fused head.
+    "TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS", default=False
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
@@ -3262,6 +3278,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ~0.18 ms per layer at c64 DCP8 8K steps). Default off.
     "TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR": env_bool(
         "TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR", default=False
+    ),
+    # MiniMax M3 MSA DCP over several KV heads (G per DCP group): every
+    # rank's qkv_proj projects the K/V/index-query rows of all G KV heads of
+    # its DCP group, not only its own (+3 * (G - 1) * head_dim columns), so
+    # those rows need no all-gather over the group before the cache writes
+    # and the scoring (`ops.msa.gather_group_kv`). Default off.
+    "TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ": env_bool(
+        "TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ", default=False
     ),
     # MiniMax M3 DCP attention over several KV heads (`msa_dcp_heads`): steps
     # of at most this many rows merge the ranks' partials by one all-to-all

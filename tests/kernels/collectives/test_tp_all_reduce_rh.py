@@ -728,8 +728,9 @@ def test_no_races(monkeypatch, kind, rows):
         (96, 589824, 64, "rh"),  # rh range does not depend on the byte cap
         (256, 589824, 64, "rh"),
         (32, 589824, 64, "hier"),  # below the rh minimum
-        (64, 589824, 64, "rh"),
-        (64, 4194304, 64, "rh"),  # rh before hier
+        (64, 589824, 64, "rh"),  # above the hier kernel's byte cap
+        (64, 4194304, 64, "hier"),  # hier before rh in both ranges
+        (72, 4194304, 64, "rh"),  # above HIER_ROWS
         (312, 589824, 64, "rh"),
         (320, 589824, 64, "qar"),  # qar first
         (100, 589824, 64, "psum"),  # rows not a multiple of 8
@@ -760,11 +761,12 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
     [
         (320, "i8", 0, "qar"),  # off: unchanged
         (320, "f32", 512, "qar"),  # f32 does not extend
-        (320, "bf16", 512, "rh"),  # bf16 extends up to 384 rows
+        (320, "bf16", 512, "rh"),  # bf16 extends up to 512 rows
         (336, "bf16", 384, "rh"),
         (384, "bf16", 512, "rh"),
-        (448, "bf16", 512, "qar"),  # above the bf16 cap
-        (512, "bf16", 512, "qar"),
+        (448, "bf16", 512, "rh"),
+        (512, "bf16", 512, "rh"),
+        (576, "bf16", 576, "qar"),  # above the bf16 cap
         (384, "bf16", 320, "qar"),  # above RH_MAX_ROWS
         (320, "i8", 512, "rh"),  # ahead of qar
         (384, "i8", 512, "rh"),
@@ -801,7 +803,8 @@ def test_rh_extended_vmem_fallback():
     # VMEM above the scoped budget: falls back (qar / psum route).
     assert not par.rh_extended(1024, H, N, 64, 1024, "i8")
     assert par.rh_extended(384, H, N, 64, 512, "bf16")
-    assert not par.rh_extended(512, H, N, 64, 512, "bf16")
+    assert par.rh_extended(512, H, N, 64, 512, "bf16")
+    assert not par.rh_extended(576, H, N, 64, 576, "bf16")
     assert not par.rh_extended(320, H, N, 64, 512, "f32")
 
 
@@ -849,6 +852,15 @@ def test_rh_int8_group_rows_gate(rows, want):
     assert rh.q_supported(rows, par.RH_Q_GROUP_MIN_ROWS) == want
     assert rh.q_supported(rows) == (rows % 64 == 0)
     assert rh.qscale_rows(rows) == (rh.QSCALE_ROWS if rows % 64 == 0 else rows // 32)
+
+
+def test_rh_barrier_weights_identify_the_partner():
+    """Each staged wait of `_rh_stages` passes only once its own partner signalled: no
+    subset of the lighter partners' signals reaches a heavier partner's weight. (The
+    waits' placement is guarded by test_no_races.)"""
+    heavy_first = (rh._SIB_SIGNAL, rh._P2_SIGNAL, rh._P3_SIGNAL)
+    for i, w in enumerate(heavy_first):
+        assert sum(heavy_first[i + 1:]) < w
 
 
 def test_rh_kernel_cap():

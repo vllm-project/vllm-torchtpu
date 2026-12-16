@@ -156,37 +156,47 @@ def _kernel_plan(layer: torch.nn.Module) -> str:
 
 
 def _planned_split_matmul(
-    x: jax.Array, w: jax.Array, w_scale: jax.Array, plan: str, bf16: bool
+    x: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array,
+    plan: str,
+    bf16: bool,
+    stream: bool = False,
 ) -> jax.Array:
     """`split_e4m3_matmul` through the VMEM-weight split dot when a row range
     of `plan` (`_kernel_plan`) holds this bucket and the call fits its VMEM
-    limit, else the XLA split (`bf16`: TPU_MINIMAX_M3_FP8_SPLIT_BF16). Same
-    e4m3 terms either way."""
+    limit, with `stream` through the streamed split dot when it does not,
+    else the XLA split (`bf16`: TPU_MINIMAX_M3_FP8_SPLIT_BF16). Same e4m3
+    terms either way."""
     k, n = w.shape
     rows = math.prod(x.shape[:-1])
-    for span in plan.split(";"):
-        lo, _, hi = span.partition("-")
-        if (
-            int(lo) <= rows <= int(hi)
-            and e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
-        ):
+    if plan_holds(plan, rows):
+        if e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT:
             return split_e4m3_dot_matmul(x, w, w_scale, e4m3_dot.split_dot)
+        if stream and e4m3_dot.split_dot_streamed_applies(rows, k, n):
+            dot = e4m3_dot.split_dot_streamed
+            return split_e4m3_dot_matmul(x, w, w_scale, dot)
     return split_e4m3_matmul(x, w, w_scale, bf16=bf16)
 
 
 # One op per distinct plan, built when the weights load: torch_tpu cannot
 # create a jax_op inside a traced forward.
-_PLANNED_OPS: dict[str, Any] = {}
+_PLANNED_OPS: dict[tuple[str, bool], Any] = {}
 # Module attribute (set outside parameters) holding a linear's kernel plan.
 _PLAN_ATTR = "_minimax_m3_split_plan"
+# Module attribute: True on a linear whose planned split dot streams its
+# weight from HBM in column blocks where the whole weight does not fit VMEM
+# (a group-KV qkv_proj, TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ); other linears fall
+# back to the XLA split there.
+STREAM_WIDE_ATTR = "_minimax_m3_stream_wide"
 
 
-def _planned_op(plan: str):
-    if plan not in _PLANNED_OPS:
+def _planned_op(plan: str, stream: bool = False):
+    if (plan, stream) not in _PLANNED_OPS:
         bf16 = envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16
 
         def matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
-            return _planned_split_matmul(x, w, w_scale, plan, bf16)
+            return _planned_split_matmul(x, w, w_scale, plan, bf16, stream)
 
         op = pallas.jax_op(
             f"pallas::minimax_m3_split_e4m3_planned_{len(_PLANNED_OPS)}", matmul
@@ -196,8 +206,8 @@ def _planned_op(plan: str):
                 (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
             )
         )
-        _PLANNED_OPS[plan] = op
-    return _PLANNED_OPS[plan]
+        _PLANNED_OPS[plan, stream] = op
+    return _PLANNED_OPS[plan, stream]
 
 
 # Module attribute (set outside parameters) holding a linear's widening plan:
@@ -641,8 +651,9 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             # Only o_proj modules marked by TPU_MINIMAX_M3_SP_A2A_OPROJ.
             sp_o_proj.prepare(layer)
         plan = _kernel_plan(layer)
+        stream = layer.__dict__.get(STREAM_WIDE_ATTR, False)
         if plan:
-            _planned_op(plan)
+            _planned_op(plan, stream)
             layer.__dict__[_PLAN_ATTR] = plan
             logger.info_once("MiniMax M3 split-e4m3 kernel plan %s", plan)
         widen = _widen_plan(layer)
@@ -717,7 +728,8 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         if x.dtype == torch.bfloat16 and _split_takes(layer, rows):
             plan = layer.__dict__.get(_PLAN_ATTR) if w8.dim() == 2 else None
             if plan:
-                return _PLANNED_OPS[plan](x, w8, layer.weight_scale)
+                stream = layer.__dict__.get(STREAM_WIDE_ATTR, False)
+                return _PLANNED_OPS[plan, stream](x, w8, layer.weight_scale)
             if _vmem_dot_applies(layer, w8, rows):
                 return _split_e4m3_vmem(x, w8, layer.weight_scale)
             if envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16:

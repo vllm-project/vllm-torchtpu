@@ -331,6 +331,12 @@ class DecodeOpt(NamedTuple):
     # page is live or not). The twins are `ds` bodies; without `ds` only
     # step 0's copies change.
     half: bool = False
+    # Score the decode tiles as one stream of 32-page chunks over all
+    # requests, this many chunks per grid step (`_kernel_v3_flat`; 0: off),
+    # when the class has at least `flat_min_rows` query rows (tokens x
+    # folded index heads). Not with `quad`, `tail` or `tm`/`tm8`.
+    flat: int = 0
+    flat_min_rows: int = 0
 
 
 _DECODE_OPT_LOGGED = False
@@ -477,6 +483,10 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(dyn_slot=True)
         elif item == "spread":
             opt = opt._replace(spread=True)
+        elif item.startswith("flat") and item[4:] in ("4", "8"):
+            opt = opt._replace(flat=int(item[4:]))
+        elif item.startswith("flatmin") and item[7:].isdigit():
+            opt = opt._replace(flat_min_rows=int(item[7:]))
         elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
             opt = opt._replace(pages=int(item[5:]))
         elif item in ("tm", "tm8"):
@@ -495,7 +505,7 @@ def decode_opt() -> DecodeOpt:
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s vout=%s "
-            "half=%s.",
+            "half=%s flat=%d flatmin=%d.",
             spec,
             opt.issue,
             opt.slots,
@@ -514,6 +524,8 @@ def decode_opt() -> DecodeOpt:
             opt.one_class,
             opt.vmem_out,
             opt.half,
+            opt.flat,
+            opt.flat_min_rows,
         )
     return opt
 
@@ -1906,6 +1918,255 @@ def first_group_pages(
     return jnp.concatenate(parts).astype(jnp.int32)
 
 
+# Pages per chunk of `_kernel_v3_flat`: one paired transposed dot.
+_FLAT_CHUNK = 32
+# Largest f32 query block `_kernel_v3_flat` keeps whole in VMEM (a decode
+# step's at most 64 requests x 8 tokens x 4 index heads: ~1 MiB).
+_FLAT_MAX_Q_BYTES = 4 << 20
+
+
+def _kernel_v3_flat(
+    # Scalar prefetch
+    work_ref,  # [items] tile << _TILE_SHIFT | page group within the request
+    tile_seq_ref,  # [tiles] query row << _ROW_SHIFT | request of each tile
+    seq_pages_ref,  # [max_num_seqs] pages of each request
+    counts_ref,  # [4] work items, chunks, (item, chunk) of chunk `R - 1` steps in
+    first_pages_ref,  # [R - 1, step pages] page ids of the first steps' chunks
+    # In
+    q_ref,  # [rows, D] f32 query rows, whole in VMEM
+    cache_ref,  # [pages, S / p, p, D] index cache, left in HBM
+    table_hbm,  # [max_num_seqs * pages_per_seq] block table, left in HBM
+    # Out
+    o_ref,  # [tiles * Bq, P] scores, whole in VMEM
+    # Scratch
+    buf,  # [R, step pages, S / p, D] ring of pages as 32-bit words
+    sems,  # DMA [R + 2]: one per ring slot, then one per half of step 0's pages
+    table_ref,  # SMEM, the table's layout: only the work items' runs are filled
+    table_sems,  # DMA [1]
+    walk_ref,  # SMEM [4]: (item, chunk) of the next scored chunk, of the next copied
+    *,
+    block_q,
+    group,
+):
+    """`_kernel_v3_table_runs`' lane maxima of the decode tiles as one stream
+    of `_FLAT_CHUNK`-page chunks over all work items, a fixed number per
+    grid step, instead of one grid step per work item: every step runs the
+    same straight-line body, and a request's chunks end at its last live
+    chunk rather than at an even chunk count.
+
+    Work item `w` has ``ceil(live / _FLAT_CHUNK)`` chunks. Each step scores
+    its chunks against their own requests' query rows and copies every page
+    of the chunks ``R - 1`` steps ahead: a page past its request's live
+    pages copies some page (one page read by all of them serialized their
+    copies) and its maxima land in columns past the request's pages, never
+    read; the last step's chunks past the last chunk repeat that chunk
+    (the same values in the same place). The live pages' maxima are
+    `_kernel_v3`'s, bit for bit."""
+    slots, step_pages, rows, head_dim = buf.shape
+    ahead = slots - 1
+    cps = step_pages // _FLAT_CHUNK
+    folded = msa_fp4.scales_in_page(rows, cache_ref.dtype)
+    page_size = _page_tokens(rows, cache_ref.dtype)
+    pages_per_seq = page_table_lib.num_keys(table_ref) // seq_pages_ref.shape[0]
+    step, num_steps = pl.program_id(0), pl.num_programs(0)
+    num_chunks = counts_ref[1]
+    num_pages = cache_ref.shape[0]
+    words = cache_ref.bitcast(jnp.uint32).reshape(num_pages, rows, head_dim)
+    run_words = -(-group // _TABLE_RUN_WORDS) * _TABLE_RUN_WORDS
+    slot = step % slots
+
+    def item(w):
+        """(tile, first block-table entry, first column, live pages) of item `w`."""
+        entry = work_ref[w]
+        tile = entry >> _TILE_SHIFT
+        seq = tile_seq_ref[tile] & _SEQ_MASK
+        first = (entry & _GROUP_MASK) * group
+        live = jnp.clip(seq_pages_ref[seq] - first, 1, group)
+        return tile, seq * pages_per_seq + first, first, live
+
+    def advance(w, k, idx):
+        """The (item, chunk) after chunk `idx` = (`w`, `k`); the last stays."""
+        live = item(w)[3]
+        more = (k + 1) * _FLAT_CHUNK < live
+        last = idx + 1 >= num_chunks
+        # (`where(last | more, ...)` instead measured +7% per call, T=128..512.)
+        return (
+            jnp.where(last, w, jnp.where(more, w, w + 1)),
+            jnp.where(last, k, jnp.where(more, k + 1, 0)),
+        )
+
+    def chunk_copy(w, k, dst_slot, pos):
+        """Page `g`'s copy descriptor of chunk (`w`, `k`) into ring slot
+        `dst_slot` at chunk position `pos`."""
+        _, base, _, live = item(w)
+        chunk_live = live - k * _FLAT_CHUNK
+        chunk_base = base + k * _FLAT_CHUNK
+
+        def copy(g):
+            # (A dead page's table entry, read and dropped, is in its run.)
+            page = jnp.where(
+                g < chunk_live,
+                page_table_lib.load(table_ref, chunk_base + g),
+                min(pos * _FLAT_CHUNK + g, num_pages - 1),
+            )
+            return pltpu.make_async_copy(
+                words.at[page],
+                buf.at[dst_slot, pos * _FLAT_CHUNK + g],
+                sems.at[dst_slot],
+            )
+
+        return copy
+
+    def run_copy(w):
+        _, key, _, _ = item(w)
+        n = _TABLE_RUN_WORDS
+        word = pl.multiple_of(page_table_lib.run_start(table_ref, key)[0] // n * n, n)
+        return pltpu.make_async_copy(
+            table_hbm.at[pl.ds(word, run_words)],
+            table_ref.at[pl.ds(word, run_words)],
+            table_sems.at[0],
+        )
+
+    def wait(pages, sem):
+        pltpu.make_async_copy(
+            words.at[pl.ds(0, pages)], buf.at[slot, pl.ds(0, pages)], sems.at[sem]
+        ).wait()
+
+    @pl.when(step == 0)
+    def _():
+        def start_run(w, carry):
+            run_copy(w).start()
+            return carry
+
+        def wait_run(_, carry):
+            run_copy(0).wait()
+            return carry
+
+        num_items = counts_ref[0]
+        jax.lax.fori_loop(0, num_items, start_run, 0)
+        # The first steps' pages from `first_pages_ref` while the runs land.
+        for s in range(ahead):
+
+            @pl.when(num_steps > s)
+            def _(s=s):
+                for p in range(step_pages):
+                    pltpu.make_async_copy(
+                        words.at[first_pages_ref[s, p]],
+                        buf.at[s, p],
+                        sems.at[slots + 2 * p // step_pages if s == 0 else s],
+                    ).start(priority=p % 2)
+
+        jax.lax.fori_loop(0, num_items, wait_run, 0)
+        walk_ref[0] = 0
+        walk_ref[1] = 0
+        walk_ref[2] = counts_ref[2]
+        walk_ref[3] = counts_ref[3]
+
+    next_slot = (step + ahead) % slots
+    issue_on = step + ahead < num_steps
+
+    def run(first_step):
+        """The step's chunks. Step 0 waits for each half of its pages before
+        its chunks (no earlier step hid their copies); a later step waits for
+        all of them first (a wait between chunks drains the MXU)."""
+        if not first_step:
+            wait(step_pages, slot)
+        w, k = walk_ref[0], walk_ref[1]
+        nw, nk = walk_ref[2], walk_ref[3]
+        lane = jax.lax.broadcasted_iota(jnp.int32, (block_q, 128), 1)
+        for pos in range(cps):
+            if first_step and pos % (cps // 2) == 0:
+                wait(step_pages // 2, slots + 2 * pos // cps)
+            tile, _, first, _ = item(w)
+            copy = chunk_copy(nw, nk, next_slot, pos)
+
+            def issue(j, copy=copy):
+                for g in (2 * j, 2 * j + 1):
+                    pl.when(issue_on)(functools.partial(copy(g).start, priority=g % 2))
+
+            q_row = pl.multiple_of(tile_seq_ref[tile] >> _ROW_SHIFT, _ROW_ALIGN)
+            q_pair = _paired_query(q_ref[pl.ds(q_row, block_q), :].astype(jnp.bfloat16))
+            acc = jnp.zeros((block_q, 128), jnp.float32)
+            s = _chunk_maxima_t(
+                q_pair,
+                buf.at[slot],
+                pos * _FLAT_CHUNK,
+                _FLAT_CHUNK,
+                _FLAT_CHUNK,
+                issue,
+                dtype=cache_ref.dtype,
+                folded=folded,
+                reduce=False,
+                lanes_acc=acc,
+            )
+            # The chunk's maxima at each chunk position of its 128-lane block.
+            m = _fold_maxima_lanes(acc, s, _FLAT_CHUNK // 2, page_size, mod=_FLAT_CHUNK)
+            col = first + k * _FLAT_CHUNK
+            out_rows = pl.ds(pl.multiple_of(tile * block_q, _ROW_ALIGN), block_q)
+            out_lanes = pl.ds(pl.multiple_of(col // 128 * 128, 128), 128)
+            hit = lane // _FLAT_CHUNK == (col % 128) // _FLAT_CHUNK
+            o_ref[out_rows, out_lanes] = jnp.where(hit, m, o_ref[out_rows, out_lanes])
+            idx = step * cps + pos
+            w, k = advance(w, k, idx)
+            nw, nk = advance(nw, nk, idx + ahead * cps)
+        walk_ref[0] = w
+        walk_ref[1] = k
+        walk_ref[2] = nw
+        walk_ref[3] = nk
+
+    pl.when(step == 0)(functools.partial(run, True))
+    pl.when(step != 0)(functools.partial(run, False))
+
+
+def flat_first_pages(
+    block_tables: jax.Array,
+    work: jax.Array,
+    tile_info: jax.Array,
+    tile_pages: jax.Array,
+    num_items: jax.Array,
+    num_chunks: jax.Array,
+    *,
+    pages_per_seq: int,
+    group: int,
+    steps: int,
+    step_pages: int,
+    num_pages: int,
+) -> tuple[jax.Array, jax.Array]:
+    """`_kernel_v3_flat`'s `first_pages_ref` (the page ids of its first
+    `steps` steps' chunks, ``[steps, step_pages]``, as the kernel copies
+    them) and its `counts_ref`."""
+    n = steps * step_pages // _FLAT_CHUNK
+    w = jnp.arange(work.shape[0], dtype=jnp.int32)
+    entry_tile = work >> _TILE_SHIFT
+    first = (work & _GROUP_MASK) * group
+    live = jnp.clip(lookup(tile_pages, entry_tile) - first, 1, group)
+    chunks = jnp.where(w < num_items, -(-live // _FLAT_CHUNK), 0)
+    start = jnp.cumsum(chunks) - chunks
+    base = (lookup(tile_info, entry_tile) & _SEQ_MASK) * pages_per_seq + first
+
+    def at(c):
+        """(item, chunk within it) of stream chunks `c`; the last past it."""
+        c = jnp.clip(c, 0, jnp.maximum(num_chunks - 1, 0))
+        item = jnp.sum((start[None, :] <= c[:, None]) & (w < num_items)[None, :], 1)
+        item = jnp.maximum(item - 1, 0)
+        return item, c - lookup(start, item)
+
+    item, k = at(jnp.arange(n, dtype=jnp.int32))
+    col = k[:, None] * _FLAT_CHUNK + jnp.arange(_FLAT_CHUNK, dtype=jnp.int32)
+    item_live = lookup(live, item)[:, None]
+    pages = block_tables.reshape(-1)[
+        lookup(base, item)[:, None] + jnp.minimum(col, item_live - 1)
+    ]
+    dead = jnp.minimum(
+        jnp.arange(n * _FLAT_CHUNK, dtype=jnp.int32).reshape(n, -1) % step_pages,
+        num_pages - 1,
+    )
+    pages = jnp.where(col < item_live, pages, dead).reshape(steps, step_pages)
+    ahead_item, ahead_chunk = at(jnp.array([n], jnp.int32))
+    counts = jnp.stack([num_items, num_chunks, ahead_item[0], ahead_chunk[0]])
+    return pages.astype(jnp.int32), counts.astype(jnp.int32)
+
+
 _KERNELS = {"v1": _kernel_v1, "v2": _kernel_v2}
 
 
@@ -2286,6 +2547,7 @@ def _class_scores(
             pltpu.SemaphoreType.DMA((dopt.slots,)),
         ]
         q_spec = grid_spec.in_specs[0]
+        grid = grid_spec.grid
         if tiles_per_step > 1:
             if token_major or not v3_fp8_q or not folded:
                 raise NotImplementedError(
@@ -2321,6 +2583,67 @@ def _class_scores(
             # copy and XLA staging it into VMEM cost ~17 us per 8K-token
             # layer (j-b32b5f2c), where the kernel copies only its tiles.
             q_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+        elif (
+            token_major
+            and dopt.flat
+            and not (dopt.quad or dopt.tail or dopt.token_scores)
+            and num_tokens >= dopt.flat_min_rows
+            and q_rows.size * 4 <= _FLAT_MAX_Q_BYTES
+            and folded
+            and _scores_transposed(block_q, rows_per_page, index_cache.dtype)
+            and table_runs_fit(table, pages_per_seq, pages_per_step)
+            and out_shape.shape[0] * out_shape.shape[1] * 4 <= _VMEM_OUT_MAX_BYTES
+        ):
+            # Every decode tile's pages as one chunk stream (`_kernel_v3_flat`).
+            step_pages = dopt.flat * _FLAT_CHUNK
+            num_chunks = jnp.sum(
+                jnp.where(in_use, -(-jnp.maximum(tile_pages, 1) // _FLAT_CHUNK), 0)
+            )
+            first_pages, counts = flat_first_pages(
+                block_tables,
+                work,
+                tile_info,
+                tile_pages,
+                group_ends[-1],
+                num_chunks,
+                pages_per_seq=pages_per_seq,
+                group=pages_per_step,
+                steps=dopt.slots - 1,
+                step_pages=step_pages,
+                num_pages=index_cache.shape[0],
+            )
+            kernel_fn = functools.partial(
+                _kernel_v3_flat, block_q=block_q, group=pages_per_step
+            )
+            num_prefetch, in_specs = 5, [pl.BlockSpec(memory_space=pl.ANY)] * 2
+            q_spec = out_specs = pl.BlockSpec(memory_space=pltpu.VMEM)
+            ring_scratch = [
+                pltpu.VMEM(
+                    (dopt.slots, step_pages, rows_per_page, head_dim), jnp.uint32
+                ),
+                pltpu.SemaphoreType.DMA((dopt.slots + 2,)),
+                pltpu.SMEM(table.shape, table.dtype),
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SMEM((4,), jnp.int32),
+            ]
+            defer_scratch = []
+            ring = dopt.slots * step_pages * rows_per_page * head_dim * 4
+            params = pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                disable_bounds_checks=True,
+                vmem_limit_bytes=ring + (16 << 20),
+            )
+            grid = (jnp.maximum(-(-num_chunks // dopt.flat), 1),)
+            operands = (
+                work,
+                tile_info,
+                seq_pages,
+                counts,
+                first_pages,
+                q_rows,
+                index_cache,
+                table,
+            )
         # Decode tiles copy their table runs; prefill tiles (many work items
         # per run: groups of 32-64 pages, several tiles per request) and
         # tables the runs do not fit scalar-prefetch the whole table.
@@ -2357,7 +2680,7 @@ def _class_scores(
             kernel_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=num_prefetch,
-                grid=grid_spec.grid,
+                grid=grid,
                 in_specs=[q_spec, *in_specs],
                 out_specs=out_specs,
                 scratch_shapes=[*ring_scratch, *defer_scratch],

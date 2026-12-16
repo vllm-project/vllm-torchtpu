@@ -149,7 +149,9 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         qdq = 0 < qdq_min_rows <= rows
         if qdq:
             x = _qdq(x)
-        if rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
+        hier = hier_takes(rows, hidden, n, max_bytes, direct_rows, hier_tab, hier_rows,
+                          hier_min_rows)
+        if not hier and rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
             if (rows not in _RH_EXT_TRACED
                     and (rows * hidden * 2 > kernel.MAX_VIEW_BYTES
                          or (qar_tab is not None and 0 < qar_min_rows <= rows))
@@ -163,8 +165,7 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
             out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate,
                                    RH_Q_GROUP_MIN_ROWS)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
-            if (hier_tab is not None and rows >= hier_min_rows
-                    and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
+            if hier:
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
                 out = kernel.all_reduce(x, rank, n, direct_rows, estimate)
@@ -193,7 +194,7 @@ def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: in
 # TensorCore has 64 MiB).
 RH_EXT_VMEM_BYTES = 48 << 20
 # Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows.
-RH_EXT_BF16_MAX_ROWS = 384
+RH_EXT_BF16_MAX_ROWS = 512
 # The int8 modes also take the decode buckets that are multiples of 32 but not
 # 64 rows from this many rows (288, 352, 480: 32-row scale groups), which ran
 # mode bf16 or qar_all_reduce; smaller ones (96) keep mode bf16.
@@ -234,6 +235,17 @@ def _rh_table(mesh, n: int) -> np.ndarray | None:
     except ValueError as e:
         logger.warning("tp_all_reduce_rh: not armed: %s", e)
         return None
+
+
+def hier_takes(rows: int, hidden: int, n: int, max_bytes: int, direct_rows: int,
+               hier_tab: np.ndarray | None, hier_rows: int, hier_min_rows: int) -> bool:
+    """Whether `_body` runs the two-level kernel on [rows, hidden]: armed, rows in
+    [hier_min_rows, hier_rows] within the Pallas byte cap. It comes before the RH
+    kernel where both ranges hold: at 64 rows of 6144 it took 15.8 us per call
+    against the RH kernel's 16.9-17.4 on an 8-TensorCore tpu7x bench."""
+    return (hier_tab is not None and rows >= hier_min_rows
+            and 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes
+            and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows))
 
 
 def hier_applies_ar(rows: int, hidden: int, n: int, hier_rows: int,
@@ -824,7 +836,14 @@ def arm(hidden: int, device: torch.device) -> bool:
         )
     if rh_tab is not None:
         rh_rows = max(-(-envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS // 8) * 8, 8)
-        if not rh_applies(rh_rows, hidden, n, rh_rows):
+        hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
+        # Test the RH kernel on the first rows `_body` gives it, past the
+        # two-level kernel's range where the two overlap.
+        rh_min = rh_rows
+        while hier_takes(rh_rows, hidden, n, max_bytes, direct_rows, hier_tab, hier_rows,
+                         envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS):
+            rh_rows += 8
+        if not rh_applies(rh_rows, hidden, n, rh_min):
             logger.warning(
                 "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS=%d unused: [%d, %d]"
                 " is above the kernel cap %d or not 8 lane-aligned chunks",
@@ -872,10 +891,10 @@ def arm(hidden: int, device: torch.device) -> bool:
                                            envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
                 logger.warning(
                     "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
-                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to 384"
+                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to %d"
                     " rows, VMEM <= %d B)",
                     envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_Q_GROUP_MIN_ROWS,
-                    RH_EXT_VMEM_BYTES)
+                    RH_EXT_BF16_MAX_ROWS, RH_EXT_VMEM_BYTES)
             elif ext > 0:
                 seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
                 ext_bound = 0.03 if quantized else 0.01
@@ -1392,11 +1411,15 @@ def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
     qar, not qdq), else None: for kernels that run that same all-reduce with
     an epilogue (models/minimax_m3/ar_norm.py). The int8 modes take only
     `rh_ar.q_supported` rows; other rows run mode bf16 (`rh_ar.all_reduce`)."""
-    mesh, _max_bytes, _direct, qdq_min_rows, qar_min_rows, _hier, rh_tab = armed.op_args
+    mesh, max_bytes, direct, qdq_min_rows, qar_min_rows, hier_tab, rh_tab = armed.op_args
     mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
     if rh_tab is None or 0 < qdq_min_rows <= rows:
         return None
     n = int(mesh.size)
+    hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
+    if hier_takes(rows, hidden, n, max_bytes, direct, hier_tab, hier_rows,
+                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS):
+        return None
     rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0)
     rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
     if 0 < qar_min_rows <= rows and not rh_extended(rows, hidden, n, rh_min, rh_max, mode):

@@ -166,6 +166,38 @@ def test_planned_split_dispatch(monkeypatch, plan, rows, k, n, want):
     assert took == [want] and out.shape == (rows, n)
 
 
+@pytest.mark.parametrize(
+    "rows,n,stream,want",
+    [
+        (64, 2688, True, "split_dot_streamed"),  # a group-KV qkv_proj
+        (64, 2688, False, "xla"),  # unmarked: as before
+        (48, 2688, True, "split_dot"),  # the whole weight fits
+        (32, 2688, True, "xla"),  # outside the plan
+    ],
+)
+def test_planned_split_dispatch_streams_marked_wide_weights(
+    monkeypatch, rows, n, stream, want
+):
+    """A marked linear (`quant.STREAM_WIDE_ATTR`) whose weight does not fit
+    takes the streamed split dot in its planned buckets."""
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    took = []
+    monkeypatch.setattr(
+        quant, "split_e4m3_dot_matmul",
+        lambda x, w, s, dot: took.append(dot.__name__) or jnp.zeros((rows, n), x.dtype),
+    )
+    monkeypatch.setattr(
+        quant, "split_e4m3_matmul",
+        lambda x, w, s, bf16: took.append("xla") or jnp.zeros((rows, n), x.dtype),
+    )
+    x = jnp.zeros((rows, 6144), jnp.bfloat16)
+    w = jnp.zeros((6144, n), jnp.float8_e4m3fn)
+    s = jnp.ones((n,), jnp.bfloat16)
+    out = quant._planned_split_matmul(x, w, s, "48-96", False, stream)
+    assert took == [want] and out.shape == (rows, n)
+
+
 def _tpu7x_topology():
     from jax.experimental import topologies
 
@@ -193,5 +225,28 @@ def test_split_dot_compiles_for_tpu7x(rows):
     f = jax.jit(
         lambda x, w, s: fp8_split.split_e4m3_dot_matmul(x, w, s, e4m3_dot.split_dot)
     )
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        f.lower(x, w, s).compile()
+
+
+@pytest.mark.parametrize("rows", [64, 96])
+def test_split_dot_streamed_compiles_for_tpu7x(rows):
+    """Mosaic lowers the streamed split dot deviceless for tpu7x at the
+    group-KV qkv weight shape (TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ, TP8 / DCP8:
+    6144 x 2688), where the VMEM split dot does not fit."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    topo = _tpu7x_topology()
+    mesh = jax.sharding.Mesh(np.array(topo.devices[:1]), ("x",))
+    sh = NamedSharding(mesh, P())
+    k, n = 6144, 2688
+    assert e4m3_dot.vmem_limit_bytes(rows, k, n) > e4m3_dot.MAX_VMEM_LIMIT
+    assert e4m3_dot.split_dot_streamed_applies(rows, k, n)
+    x = jax.ShapeDtypeStruct((rows, k), jnp.bfloat16, sharding=sh)
+    w = jax.ShapeDtypeStruct((k, n), jnp.float8_e4m3fn, sharding=sh)
+    s = jax.ShapeDtypeStruct((n,), jnp.bfloat16, sharding=sh)
+    dot = e4m3_dot.split_dot_streamed
+    f = jax.jit(lambda x, w, s: fp8_split.split_e4m3_dot_matmul(x, w, s, dot))
     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
         f.lower(x, w, s).compile()

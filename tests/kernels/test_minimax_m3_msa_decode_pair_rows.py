@@ -308,6 +308,97 @@ def test_pair_tail_unsorted_same_bits(served):
     _same(ref, got)
 
 
+def test_decode_heads_per_step_policy():
+    """Heads of up to 4 tiles keep one KV head a grid step; of 5-8 the most
+    heads whose tiles fit `DECODE_TILES_PER_STEP`; larger heads the fewest
+    whose tiles fill whole sets."""
+    hps = msa_attention_lse.decode_heads_per_step
+    assert [hps(t, 4) for t in (2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36, 64)] == [
+        1, 1, 4, 4, 2, 1, 2, 1, 2, 1, 1, 1
+    ]
+    assert hps(6, 2) == 2
+
+
+def _run_one_call(served, args, reqs, rows, ids, **patch):
+    for name, value in patch.items():
+        served.setattr(msa_attention_lse, name, value)
+    served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
+    jax.clear_caches()
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    q, kv, sel, local, limit, table, sc = args
+    kw = {}
+    if ids:
+        kw = dict(
+            token_base=jnp.asarray((np.arange(reqs * 8) // 8) * rows, jnp.int32),
+            row_words=rows,
+        )
+    return msa_attention_lse.msa_sparse_attention_lse_heads(
+        q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+        scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+        step_widths=msa_dcp.DECODE_PAIR_STEP_WIDTHS, **kw,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("ids", [False, True])
+@pytest.mark.parametrize("reqs", [6, 8, 12])
+def test_heads_per_step_same_bits(served, reqs, ids):
+    """Paired one-call calls whose KV head's tiles leave a set short take
+    several heads' tiles a grid step (`decode_heads_per_step`; 4 KV heads at
+    16 / 32 / 48 / 96 tokens): the bits of one head a step, with the table
+    rows streamed or the pages from the work list."""
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 13 + ids), 4, 16, reqs, rows, 10)
+    steps = []
+    orig = msa_attention_lse._attention_call
+
+    def spy(*a, **k):
+        steps.append(a[9][2])  # tiles per grid step
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_attention_call", spy)
+    policy = msa_attention_lse.decode_heads_per_step
+    ref = _run_one_call(
+        served, args, reqs, rows, ids, decode_heads_per_step=lambda t, h: 1
+    )
+    got = _run_one_call(served, args, reqs, rows, ids, decode_heads_per_step=policy)
+    assert steps == [reqs, reqs * policy(reqs, 4)]
+    assert steps[1] > steps[0]
+    _same(ref, got)
+
+
+def test_heads_per_step_needs_sorted_work_list(served):
+    """Without the work-list kernel (unsorted sets) a paired one-call call
+    keeps one KV head a grid step."""
+    served.delenv(msa_attention_lse.WORK_LIST_KERNEL_ENV)
+    args = _inputs(np.random.default_rng(4), 4, 16, 6, 512, 10)
+    steps = []
+    orig = msa_attention_lse._attention_call
+
+    def spy(*a, **k):
+        steps.append(a[9][2])
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_attention_call", spy)
+    ref = _run(args, 16, served, "")
+    got = _run_one_call(served, args, 6, 512, False)
+    assert steps[-1] == 6, steps
+    _same(ref, got)
+
+
+@pytest.mark.parametrize("reqs", [6, 12, 16, 22])
+def test_qk_ahead_same_bits(served, reqs):
+    """Lean paired sets issue each tile's QK dot `_DECODE_QK_AHEAD` tiles ahead
+    of its softmax and p @ v: the bits of one tile at a time."""
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 17), 4, 16, reqs, rows, 12)
+    ref = _run_one_call(served, args, reqs, rows, True, _DECODE_QK_AHEAD=0)
+    for ahead in (1, 3):
+        _same(ref, _run_one_call(
+            served, args, reqs, rows, True, _DECODE_QK_AHEAD=ahead
+        ))  # fmt: skip
+
+
 # 4-bit max-free decode calls run p @ v as a chain of per-page dots
 # (`msa_attention_lse.DECODE_PRECISION`): every decode call takes the lever,
 # paired and unpaired calls keep each other's bits, and the output stays
