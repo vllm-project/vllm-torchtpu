@@ -214,16 +214,18 @@ class DFlashProposer:
         return self._static_attn_tensors_cache[padded_num_reqs]
 
     def _draft_prefill_stage_size(self) -> int:
-        """chunk_prefill_size to request for the draft's RPA v3 kernels.
+        """chunk_prefill_size to request for the draft's RPA v3 and hd64
+        kernels.
 
         The same kernels run the context-KV update on the target's verify
         metadata, whose PREFILL segment holds the 1 + K token static verify
         windows when the target has them (DeepSeek-V4). Without a stage of
-        exactly that length, RPA v3 skips that segment and the hd64 kernel
-        reads it wrong, so the verify windows would not reach the draft KV
-        cache correctly; their length wins. Otherwise
-        every draft request holds exactly one block of queries, so the stage
-        is one block long and the draft forward can use it too.
+        exactly that length, RPA v3 skips that segment, and an hd64 kernel
+        built with a stage of another length reads it wrong. The verify
+        windows would then not reach the draft KV cache correctly, so their
+        length wins. Otherwise every draft request holds exactly one block of
+        queries, so the stage is one block long and the draft forward can use
+        it too.
         """
         verify_len = static_verify_q_len(self.vllm_config)
         return self.block_size if verify_len is None else verify_len

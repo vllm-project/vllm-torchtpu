@@ -1310,7 +1310,7 @@ def _v3(chunk_prefill_size, **kwargs):
     ],
     ids=["v3_sharded", "hd64", "replicated_local"],
 )
-def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
+def test_draft_forward_takes_prefill_stage(impls):
     proposer = _make_proposer()  # K = 4, so 5 queries per request.
     _set_draft_impls(proposer, impls)
     assert proposer._draft_fixed_length_stage() == "prefill"

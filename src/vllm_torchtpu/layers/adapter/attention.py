@@ -1110,7 +1110,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
 
         A request routed to a stage the kernel lacks is skipped silently, so
         callers that route rows by stage must ask this. RPA v3 has a PREFILL
-        stage of `chunk_prefill_size` queries when that is set.
+        stage of `chunk_prefill_size` queries when that is set, and so does
+        the hd64 kernel that `sharded_ragged_paged_attention` runs for
+        head_dim 64.
         """
         if self.rpa_kernel is None:
             return None
