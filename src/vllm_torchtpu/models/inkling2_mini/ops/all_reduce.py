@@ -37,9 +37,10 @@ logger = init_logger(__name__)
 
 OP_NAME = "pallas::inkling2_mini_direct_all_reduce"
 # Largest row count served by the kernel. bf16 [rows, 2304] over the 8 cores
-# of a tpu7x 2x2x1, per call: 16 rows 8.0-8.7 us vs 14.7-15.4 for XLA's
-# all-reduce, 32 rows 8.9-10.6 vs 15.6-16.0, 128 rows 20.5-20.9 vs 20.8-21.0
-# (a tie, so 128 rows and prefill chunks stay on XLA's).
+# of a tpu7x 2x2x1, per call: 16 rows 6.8-7.1 us vs 15.1-15.4 for XLA's
+# all-reduce, 32 rows 8.4-8.9 vs 15.9-16.3; at 128 rows the kernel without its
+# split handshake tied XLA (20.5-20.9 vs 20.8-21.0), so 128 rows and prefill
+# chunks stay on XLA's.
 MAX_ROWS = 32
 # The kernel's bf16 row tile, and its halves of the width in lane tiles.
 _ROW_TILE = 16
@@ -79,7 +80,8 @@ def _chip_pairs_reason(mesh: Any) -> str | None:
     return None
 
 
-# One op per mesh: torch registers an op name once per process.
+# torch registers an op name once per process, so a process builds one op
+# (setup() runs per load_model, always over the same EP mesh).
 @functools.cache
 def _build_op(mesh: Any, axis_name: str) -> Any:
     import jax

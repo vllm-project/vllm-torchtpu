@@ -25,6 +25,10 @@ rounds, each to direct peers, with device ``2c + b`` core ``b`` of chip ``c``:
              order;
     return   each core sends the reduced half to its partner core.
 
+The reduce-scatter/all-gather all-reduce of kernels/experimental/moe_tp_decode
+needs the width to split into whole lane tiles per device, which 2304 over 8
+devices does not.
+
 Each half's chip sum is computed on one core and the chip sums are added in
 chip order, so every core gets the same result. Each add is fp32; the chip
 sums travel in the input dtype (an fp32 wire measured 1.1-2.4 us slower per
@@ -68,13 +72,21 @@ def _kernel(
     def same_core_on(offset):
         return jax.lax.rem(chip + offset, num_chips) * 2 + core
 
-    # Every peer this core writes into has entered the call, so its scratch
-    # is live; peers write here only after this core has signalled them.
-    peers = [partner] + [same_core_on(k) for k in range(1, num_chips)]
+    # A core writes into a peer's scratch only once the peer has entered the
+    # call, which the peer signals on the barrier semaphore. The partner
+    # signals with a weight the other chips' signals cannot reach together,
+    # so the swap starts as soon as the partner is in, and the wait for the
+    # other chips overlaps it. No peer can signal for its next call before
+    # this core has sent it this call's data, so the counts never mix calls.
+    others = [same_core_on(k) for k in range(1, num_chips)]
+    partner_weight = len(others) + 1
     barrier = pltpu.get_barrier_semaphore()
-    for peer in peers:
+    pl.semaphore_signal(
+        barrier, partner_weight, device_id=partner, device_id_type=logical
+    )
+    for peer in others:
         pl.semaphore_signal(barrier, 1, device_id=peer, device_id_type=logical)
-    pl.semaphore_wait(barrier, len(peers))
+    pl.semaphore_wait(barrier, partner_weight)
 
     half = o_ref.shape[1] // 2
     own_cols = pl.ds(pl.multiple_of(core * half, _LANES), half)
@@ -97,6 +109,8 @@ def _kernel(
         own[...].astype(jnp.float32) + partner_half[...].astype(jnp.float32)
     ).astype(chip_sums.dtype)
 
+    if others:
+        pl.semaphore_wait(barrier, len(others))
     # Offset k sends through semaphore slot k, so the receiver's slot k holds
     # the push of the chip k behind it.
     pushes = [
@@ -105,7 +119,7 @@ def _kernel(
             chip_sums.at[chip],
             push_send_sems.at[k],
             push_recv_sems.at[k],
-            device_id=same_core_on(k),
+            device_id=others[k - 1],
             device_id_type=logical,
         )
         for k in range(1, num_chips)
