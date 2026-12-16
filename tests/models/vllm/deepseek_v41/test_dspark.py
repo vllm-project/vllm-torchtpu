@@ -25,7 +25,8 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from vllm.config import KernelConfig, set_current_vllm_config
+from transformers import LlamaConfig
+from vllm.config import KernelConfig, ModelConfig, set_current_vllm_config
 from vllm.distributed import parallel_state as ps_mod
 from vllm.model_executor.kernels.mhc.torch import mhc_post_torch
 from vllm.model_executor.layers.linear import (
@@ -118,7 +119,11 @@ class _StubConfidenceHead(nn.Module):
 
 class _StubRoutedExperts(nn.Module):
     def __init__(
-        self, num_experts: int, intermediate_size: int, hidden_size: int
+        self,
+        num_experts: int,
+        intermediate_size: int,
+        hidden_size: int,
+        expert_dtype: str = "fp8",
     ) -> None:
         super().__init__()
         self.w13_weight = nn.Parameter(
@@ -129,8 +134,22 @@ class _StubRoutedExperts(nn.Module):
             torch.empty(num_experts, hidden_size, intermediate_size),
             requires_grad=False,
         )
-        self.w13_weight.weight_loader = self._load_expert_weight  # type: ignore[attr-defined]
-        self.w2_weight.weight_loader = self._load_expert_weight  # type: ignore[attr-defined]
+        # One scale per expert / shard, named like the real quant methods:
+        # fp4 (MXFP4, E8M0 bytes) registers weight_scale, block-fp8
+        # registers weight_scale_inv.
+        fp4 = expert_dtype == "fp4"
+        suffix = "weight_scale" if fp4 else "weight_scale_inv"
+        scale_dtype = torch.uint8 if fp4 else torch.float32
+        w13_scale = nn.Parameter(
+            torch.zeros(num_experts, 2, 1, dtype=scale_dtype), requires_grad=False
+        )
+        w2_scale = nn.Parameter(
+            torch.zeros(num_experts, 1, dtype=scale_dtype), requires_grad=False
+        )
+        self.register_parameter(f"w13_{suffix}", w13_scale)
+        self.register_parameter(f"w2_{suffix}", w2_scale)
+        for param in (self.w13_weight, self.w2_weight, w13_scale, w2_scale):
+            param.weight_loader = self._load_expert_weight  # type: ignore[attr-defined]
 
     @staticmethod
     def _load_expert_weight(
@@ -161,12 +180,13 @@ class _StubSwiGLUExperts(nn.Module):
         top_k: int,
         hidden_size: int,
         intermediate_size: int,
+        expert_dtype: str = "fp8",
     ) -> None:
         super().__init__()
         self.num_experts = num_experts
         self.top_k = top_k
         self.routed_experts = _StubRoutedExperts(
-            num_experts, intermediate_size, hidden_size
+            num_experts, intermediate_size, hidden_size, expert_dtype
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -225,6 +245,12 @@ class _StubDsparkMoE(nn.Module):
             top_k=top_k,
             hidden_size=int(hf_cfg.hidden_size),
             intermediate_size=int(hf_cfg.moe_intermediate_size),
+            expert_dtype=str(getattr(hf_cfg, "expert_dtype", "fp8")),
+        )
+        # The checkpoint's ffn.gate.bias loads into e_score_correction_bias.
+        self.gate = nn.Module()
+        self.gate.e_score_correction_bias = nn.Parameter(
+            torch.zeros(n_routed), requires_grad=False
         )
 
     def forward(
@@ -271,6 +297,16 @@ class _StubDsparkAttention(nn.Module):
         )
         self.ctx_proj = nn.Linear(dim, dim, bias=False)
         self.q_proj = nn.Linear(dim, dim, bias=False)
+        # Checkpoint attn.wq_a (shard 0) and attn.wkv (shard 1) stack here.
+        self.fused_wqa_wkv = nn.Linear(dim, 2 * dim, bias=False)
+        self.fused_wqa_wkv.weight.weight_loader = self._load_fused_wqa_wkv  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _load_fused_wqa_wkv(
+        param: nn.Parameter, loaded_weight: torch.Tensor, shard_id: int
+    ) -> None:
+        rows = param.shape[0] // 2
+        param.data[shard_id * rows : (shard_id + 1) * rows].copy_(loaded_weight)
 
     def project_context_kv(self, main_hidden: torch.Tensor) -> torch.Tensor:
         return self.ctx_proj(main_hidden)
@@ -667,9 +703,6 @@ def test_make_draft_model_config_rebinds_hf_text_config(tmp_path: Path) -> None:
     ``__post_init__`` derives once; rebinding only ``hf_config`` on a shallow
     copy would rebuild the target's arch config.
     """
-    from transformers import LlamaConfig
-    from vllm.config import ModelConfig
-
     target_hf = {
         "architectures": ["LlamaForCausalLM"],
         "model_type": "llama",
@@ -715,6 +748,66 @@ def test_dspark_target_layers_match_proposer_normalization(
     assert dspark.model.target_layer_ids == proposer_ids == (3, 2)
 
 
+@pytest.mark.parametrize("expert_dtype", ["fp8", "fp4"])
+def test_dspark_loader_name_rules(
+    monkeypatch: pytest.MonkeyPatch, expert_dtype: str
+) -> None:
+    """Every loader rename lands in the right param with the right bytes."""
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    cfg.model_config.hf_config.expert_dtype = expert_dtype
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    layer0 = cast(DeepseekV41DecoderLayer, dspark.model.layers[0])
+    attn = cast(_StubDsparkAttention, layer0.attn)
+    ffn = cast(_StubDsparkMoE, layer0.ffn)
+    routed = ffn.experts.routed_experts
+
+    wq_a = torch.full((16, 16), 1.0)
+    wkv = torch.full((16, 16), 2.0)
+    gate_bias = torch.arange(4, dtype=torch.float32)
+    if expert_dtype == "fp4":
+        # E8M0 scales must keep their raw exponent bytes (2**3 -> 130).
+        w1_scale = torch.full((1, 1), 8.0).to(torch.float8_e8m0fnu)
+        w2_scale = torch.full((1,), 0.5).to(torch.float8_e8m0fnu)
+        scale_suffix = "weight_scale"
+    else:
+        w1_scale = torch.full((1, 1), 0.25)
+        w2_scale = torch.full((1,), 0.5)
+        scale_suffix = "weight_scale_inv"
+
+    loaded = dspark.load_weights(
+        [
+            ("mtp.0.attn.wq_a.weight", wq_a),
+            ("mtp.0.attn.wkv.weight", wkv),
+            ("mtp.0.ffn.gate.bias", gate_bias),
+            ("mtp.0.ffn.experts.1.w1.scale", w1_scale),
+            ("mtp.0.ffn.experts.1.w2.scale", w2_scale),
+        ]
+    )
+
+    prefix = "model.layers.0"
+    assert loaded == {
+        f"{prefix}.attn.fused_wqa_wkv.weight",
+        f"{prefix}.ffn.gate.e_score_correction_bias",
+        f"{prefix}.ffn.experts.routed_experts.w13_{scale_suffix}",
+        f"{prefix}.ffn.experts.routed_experts.w2_{scale_suffix}",
+    }
+    fused = attn.fused_wqa_wkv.weight
+    assert torch.equal(fused[:16], wq_a) and torch.equal(fused[16:], wkv)
+    assert torch.equal(ffn.gate.e_score_correction_bias, gate_bias)
+    w13_scale = getattr(routed, f"w13_{scale_suffix}")
+    w2_scale_param = getattr(routed, f"w2_{scale_suffix}")
+    if expert_dtype == "fp4":
+        assert w13_scale.dtype == torch.uint8
+        assert w13_scale[1, 0].item() == w1_scale.view(torch.uint8).item() == 130
+        assert w2_scale_param[1].item() == w2_scale.view(torch.uint8).item()
+    else:
+        assert w13_scale[1, 0].item() == 0.25
+        assert w2_scale_param[1].item() == 0.5
+    # Expert 0 was not in the checkpoint batch and stays untouched.
+    assert w13_scale[0].abs().sum().item() == 0
+
+
 @pytest.mark.parametrize(
     ("enable_confidence", "ckpt_name", "expected"),
     [
@@ -740,8 +833,7 @@ def test_dspark_target_layers_match_proposer_normalization(
         ),
         (False, "mtp.2.confidence_head.proj.weight", None),
         (True, "mtp.1.ffn.gate.bias_vl", None),
-        # vllm>=0.34 upstream loader duplicates wkv into the fused GPU-only
-        # context_wkv_proj; the TPU drafter must drop those names.
+        # Not an mtp.{i}.* name, so the drafter does not own it.
         (True, "context_wkv_proj.weight", None),
         (True, "layers.0.attn.wq_a.weight", None),
         (True, "embed.weight", None),

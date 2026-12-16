@@ -41,6 +41,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.deepseek_v4.model import _HostStagedParams
 from vllm_torchtpu.spec_decode.utils import _resolve_target_layer_ids
 
 from .attention import DeepseekV41Attention
@@ -374,13 +375,26 @@ class DSparkDeepseekV41Model(nn.Module):
         return collapse(mhc_post(hidden, residual, post_mix, res_mix), pre_mix)
 
 
+class _StagedParamsDict:
+    """``named_parameters()`` lookup that hands loaders host-staged stand-ins."""
+
+    def __init__(
+        self, params: dict[str, nn.Parameter], staged: _HostStagedParams
+    ) -> None:
+        self._params = params
+        self._staged = staged
+
+    def __getitem__(self, name: str) -> nn.Parameter:
+        return self._staged.stage(name, self._params[name])
+
+
 class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExperts):
     """Registry entry for ``architectures=["DSparkV41DraftModel"]`` on TPU.
 
     Implements the DFlash/DSpark proposer hooks and the ``mtp.{i}.*`` weight
-    loading itself rather than subclassing vLLM's NVIDIA
-    ``DSparkDeepseekV4ForCausalLM`` (as ``deepseek_v4/dspark.py`` does), so GPU
-    internals and their changes across vLLM versions do not leak in.
+    loading itself (as ``deepseek_v4/dspark.py`` does) rather than subclassing
+    vLLM's NVIDIA ``DSparkDeepseekV4ForCausalLM``, so GPU internals and their
+    changes across vLLM versions do not leak in.
     """
 
     # Draft weights ship in the target checkpoint (mtp.*) without embed/head;
@@ -530,9 +544,6 @@ class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExpert
             getattr(self.config, "dspark_n_routed_experts", 0)
             or self.config.n_routed_experts
         )
-        first_ffn = cast(DeepseekV41DecoderLayer, self.model.layers[0]).ffn
-        if getattr(first_ffn, "use_native_mega_moe", False):
-            return upstream.make_deepseek_v4_expert_params_mapping(num_experts)
         return fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="w1",
@@ -550,26 +561,35 @@ class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExpert
         ``process_weights_after_loading``.
         """
         self._load_weights_called = True
-        params_dict = dict(self.named_parameters())
         expert_mapping = self._expert_params_mapping()
         loaded_params: set[str] = set()
-        with torch.no_grad():
-            for ckpt_name, ckpt_weight in weights:
-                name = self._remap_dspark_name(ckpt_name)
-                if name is None:
-                    continue
-                if name.startswith(_LAYER_PARAM_PREFIX):
-                    self._loaded_mtp_stages.add(_draft_layer_index(name))
-                elif name.startswith("model.confidence_head."):
-                    self._loaded_confidence_head = True
-                loaded_params |= self._load_param(
-                    params_dict, expert_mapping, name, ckpt_weight
-                )
+        # Loaders write per expert / shard / TP-rank slices, and a slice copy_()
+        # into a device tensor leaks HBM on this backend; stage every write on
+        # the host and flush each param with one whole-tensor copy_ (see
+        # _HostStagedParams in deepseek_v4/model.py).
+        staged = _HostStagedParams()
+        params_dict = _StagedParamsDict(dict(self.named_parameters()), staged)
+        try:
+            with torch.no_grad():
+                for ckpt_name, ckpt_weight in weights:
+                    name = self._remap_dspark_name(ckpt_name)
+                    if name is None:
+                        continue
+                    if name.startswith(_LAYER_PARAM_PREFIX):
+                        self._loaded_mtp_stages.add(_draft_layer_index(name))
+                    elif name.startswith("model.confidence_head."):
+                        self._loaded_confidence_head = True
+                    loaded_params |= self._load_param(
+                        params_dict, expert_mapping, name, ckpt_weight
+                    )
+        finally:
+            with torch.no_grad():
+                staged.flush_all()
         return loaded_params
 
     def _load_param(
         self,
-        params_dict: dict[str, nn.Parameter],
+        params_dict: _StagedParamsDict,
         expert_mapping: list[tuple[str, str, int, str]],
         name: str,
         loaded_weight: Tensor,
@@ -585,14 +605,6 @@ class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExpert
             name = name.removesuffix(".scale") + suffix
 
         if ".shared_experts." in name:
-            layer = cast(
-                DeepseekV41DecoderLayer, self.model.layers[_draft_layer_index(name)]
-            )
-            experts = getattr(layer.ffn, "experts", None)
-            if experts is not None and getattr(
-                experts, "has_fused_shared_experts", False
-            ):
-                return {experts.load_shared_expert_weight(name, loaded_weight)}
             name = name.replace(".shared_experts.w2", ".shared_experts.down_proj")
             if self.pad_shared_expert:
                 loaded_weight = upstream.DeepseekV4Model._pad_shared_expert_weight(
@@ -620,7 +632,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExpert
 
     @staticmethod
     def _load_routed_expert(
-        params_dict: dict[str, nn.Parameter],
+        params_dict: _StagedParamsDict,
         expert_mapping: list[tuple[str, str, int, str]],
         name: str,
         loaded_weight: Tensor,
