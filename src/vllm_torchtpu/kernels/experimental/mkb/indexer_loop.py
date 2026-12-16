@@ -93,14 +93,19 @@ def block_scores_loop_body(work_s, tile_info_s, seq_pages_s, nwork_s, q_v, index
         mi._kernel_v3_table_runs(work_s, tile_info_s, seq_pages_s, q_tile(w), index_cache_hbm, table_hbm, out_ref,
                                  *scratch, step=w, num_steps=nwork, mode=mode, **v3_options)
 
+    sc = mi._IdxScopes()
+    sc.enter("mk_s06x_prologue")
     run(0, "prologue")  # grid step 0's blocks
+    sc.close()
 
     def step(w, carry):
         run(w, "step")
         return carry
 
     jax.lax.fori_loop(0, nwork, step, 0)
+    sc.enter("mk_s06y_final")
     run(nwork - 1, "flush")  # the last grid step's flush
+    sc.close()
 
 
 def vmem_bytes(index_cache_shape, index_cache_dtype, table_shape, table_dtype, *, num_q_rows, max_tiles,
