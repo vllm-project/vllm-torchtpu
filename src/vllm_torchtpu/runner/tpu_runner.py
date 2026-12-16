@@ -23,7 +23,7 @@ import dataclasses
 import math
 import os
 import time
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -1309,7 +1309,9 @@ class TPUModelRunner(GPUModelRunner):
         self._cached_request_distribution: torch.Tensor | None = None
         # Last upload per `_upload_unless_unchanged` slot:
         # (key, device tensor, host source).
-        self._h2d_reuse: dict[str, tuple[tuple, torch.Tensor, torch.Tensor]] = {}
+        self._h2d_reuse: dict[
+            Hashable, tuple[tuple, torch.Tensor, torch.Tensor | None]
+        ] = {}
 
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
@@ -2119,7 +2121,16 @@ class TPUModelRunner(GPUModelRunner):
         if ctx.staged_block_tables is None:
             # One batched H2D for every group's block table (zero-filled for
             # dummy runs); see `stage_block_table_uploads`.
-            stage_block_table_uploads(self, ctx, effective_num_reqs_padded)
+            stage_block_table_uploads(
+                self,
+                ctx,
+                effective_num_reqs_padded,
+                stage=(
+                    self._stage_block_tables
+                    if model_features.current().block_table_upload_reuse
+                    else None
+                ),
+            )
 
         common = SimpleNamespace(num_reqs=effective_num_reqs_padded)
         per_layer_attn_metadata: dict[str, AttentionMetadata] = {}
@@ -2134,6 +2145,28 @@ class TPUModelRunner(GPUModelRunner):
                 for layer_name in group.layer_names:
                     per_layer_attn_metadata[layer_name] = built
         return per_layer_attn_metadata, None
+
+    def _stage_block_tables(
+        self, walk: tuple[int, ...], host: torch.Tensor
+    ) -> torch.Tensor:
+        """`stage_block_table_uploads`'s upload with
+        `SharedFeatures.block_table_upload_reuse`: reuse ``walk``'s previous
+        upload while its packed block tables repeat (they change only when a
+        request gains or loses a block). The device tables are only read
+        downstream. One `_upload_unless_unchanged` slot per walk."""
+        return self._upload_unless_unchanged(
+            ("block_tables", *walk),
+            host,
+            upload=lambda h: stage_h2d_upload(self, h),
+            on_hit=self._free_unread_h2d_source,
+        )
+
+    def _free_unread_h2d_source(self, host: torch.Tensor) -> None:
+        """A reused upload leaves its `zeros_h2d_source` staging buffer
+        unread: hand it back for the next upload of that size."""
+        if id(host) in self._registered_h2d_sources:
+            free_key = (host.numel(), host.dtype)
+            self._free_h2d_sources.setdefault(free_key, []).append(host)
 
     def build_attention_metadata_for_layers(
         self,
@@ -2174,6 +2207,11 @@ class TPUModelRunner(GPUModelRunner):
                     ).kv_cache_group_id
                     for group, _ in selected_groups
                 },
+                stage=(
+                    self._stage_block_tables
+                    if model_features.current().block_table_upload_reuse
+                    else None
+                ),
             )
         common = SimpleNamespace(num_reqs=num_reqs_padded)
         metadata: dict[str, AttentionMetadata] = {}
@@ -4546,10 +4584,12 @@ class TPUModelRunner(GPUModelRunner):
 
     def _upload_unless_unchanged(
         self,
-        slot: str,
+        slot: Hashable,
         host: torch.Tensor,
         non_blocking: bool = True,
         values: bytes | None = None,
+        upload: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        on_hit: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
         """`host.to(self.device)`, reusing `slot`'s previous upload when the
         values have not changed.
@@ -4563,16 +4603,25 @@ class TPUModelRunner(GPUModelRunner):
         `non_blocking=False`.
 
         `values` replaces the key bytes `host.numpy().tobytes()`, for dtypes
-        numpy cannot view (bfloat16).
+        numpy cannot view (bfloat16). `upload` replaces the plain
+        `host.to(device)` (e.g. `stage_h2d_upload`); `on_hit(host)` runs when
+        the previous upload is handed back instead.
         """
         if values is None:
             values = host.numpy().tobytes()
         key = (host.dtype, tuple(host.shape), values)
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
+            if on_hit is not None:
+                on_hit(host)
             return prev[1]
-        dev = host.to(self.device, non_blocking=non_blocking)
-        self._h2d_reuse[slot] = (key, dev, host)
+        if upload is None:
+            dev = host.to(self.device, non_blocking=non_blocking)
+            self._h2d_reuse[slot] = (key, dev, host)
+        else:
+            # `upload` keeps its own source alive (stage_h2d_upload).
+            dev = upload(host)
+            self._h2d_reuse[slot] = (key, dev, None)
         return dev
 
     def _execute_mm_encoder(
