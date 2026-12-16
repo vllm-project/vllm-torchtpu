@@ -248,18 +248,20 @@ class RecorderTest(unittest.TestCase):
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith("FNREC_")
+            if not key.startswith("FNREC_") and key != "PYTEST_PLUGINS"
         }
         self.env["PYTHONPATH"] = os.pathsep.join(
             [str(_RECORDER_DIR), str(self.root), str(self.tests_dir)]
         )
 
-    def _run(self, code: str, **fnrec: str) -> None:
-        subprocess.run(
+    def _run(self, code: str, **fnrec: str) -> str:
+        return subprocess.run(
             [sys.executable, "-c", f"import fnrec\n{code}"],
             env={**self.env, **fnrec},
+            capture_output=True,
+            text=True,
             check=True,
-        )
+        ).stdout
 
     def _record_body(self) -> str:
         records = list(self.out.glob("fn.*.txt"))
@@ -271,8 +273,9 @@ class RecorderTest(unittest.TestCase):
         return text.split("\n", 1)[1]
 
     def test_records_the_functions_a_process_enters(self) -> None:
-        self._run(
-            "import fakepkg\nfakepkg.entered()",
+        stdout = self._run(
+            "import os, fakepkg\nfakepkg.entered()\n"
+            "print(os.environ.get('PYTEST_PLUGINS'))",
             FNREC_PACKAGE="fakepkg",
             FNREC_OUT=str(self.out),
             FNREC_ROOT=str(self.pkg),
@@ -280,6 +283,7 @@ class RecorderTest(unittest.TestCase):
         body = self._record_body()
         self.assertIn(f"{self.pkg / '__init__.py'}\tentered\t1", body)
         self.assertNotIn("never_called", body)
+        self.assertEqual(stdout.strip(), "fnrec_pytest")
 
     def test_records_functions_under_the_tests_root(self) -> None:
         self._run(
@@ -293,15 +297,22 @@ class RecorderTest(unittest.TestCase):
         self.assertIn(f"#tests\t{self.tests_dir}{os.sep}", body)
         self.assertIn(f"{self.tests_dir / 'helper_mod.py'}\thelper_fn\t1", body)
 
-    def test_stays_off_without_fnrec_root(self) -> None:
-        # Every Python process of a recorded pod loads fnrec; with only
-        # FNREC_OUT set it must not arm, nor create the directory.
-        self._run(
-            "import fakepkg\nfakepkg.entered()",
-            FNREC_PACKAGE="fakepkg",
-            FNREC_OUT=str(self.out),
+    def test_stays_off_unless_out_and_root_are_both_set(self) -> None:
+        # Every Python process of a recorded pod loads fnrec; with only one of
+        # the two set it must not arm its import trigger, name its pytest
+        # plugin or create the directory.
+        probe = (
+            "import os, sys\n"
+            "print(os.environ.get('PYTEST_PLUGINS', '-'))\n"
+            "print(any(type(f).__name__ == '_VllmImportTrigger'"
+            " for f in sys.meta_path))\n"
+            "import fakepkg\nfakepkg.entered()"
         )
-        self.assertFalse(self.out.exists())
+        for only in ({"FNREC_OUT": str(self.out)}, {"FNREC_ROOT": str(self.pkg)}):
+            with self.subTest(only=sorted(only)):
+                stdout = self._run(probe, FNREC_PACKAGE="fakepkg", **only)
+                self.assertEqual(stdout.split(), ["-", "False"])
+                self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

@@ -343,10 +343,14 @@ runs every step. To route source changes too, steps can record which
 (forwarded into the pod, off by default), `kubernetes/run.sh` sources
 `scripts/diff_aware/record_env.sh` before the step's command. That installs
 `scripts/diff_aware/fnrec.py`, a function recorder adapted from
-vllm-project/ci-infra. In every Python process of the pod, subprocesses
-included, it records each `vllm_torchtpu` and `tests/` function the process
-enters and the lines of them that run (each once per process), plus which
-installed packages it entered. Recordings land under
+vllm-project/ci-infra. Each Python process of the pod, subprocesses
+included, starts recording at its first `vllm_torchtpu` import. From then on
+it records each `vllm_torchtpu` and `tests/` function the process enters and
+the lines of them that run (each once per process), plus which installed
+packages it entered. A process that never imports `vllm_torchtpu` records
+nothing, and `tests/` code that runs before that import (such as
+`conftest.py` module-level code) is not recorded; changes under `tests/` are
+routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
 build artifacts after the step; a failed upload only warns. `ARTIFACTS_DIR`
 is left alone. A pod without `buildkite-agent` (the prod image), or one where
