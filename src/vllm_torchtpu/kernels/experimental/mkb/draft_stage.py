@@ -174,7 +174,9 @@ class _Ring:
 
     def _copy(self, i):
         s, w = i % self.slots, self._width(i)
-        if self.trans:
+        if len(self.src.shape) == 3:                       # pre-tiled [tiles, K, tn]: one contiguous DMA per tile
+            src, dst = self.src.at[i], self.buf.at[s]
+        elif self.trans:
             src, dst = self.src.at[pl.ds(i * self.tn, w), :], self.buf.at[s, pl.ds(0, w), :]
         else:
             src, dst = self.src.at[:, pl.ds(i * self.tn, w)], self.buf.at[s, :, pl.ds(0, w)]
@@ -258,13 +260,18 @@ def seg_call(kind, *, rows, h, n, ar_mode, eps, swiglu, x_in, res=None, nw_post=
         mats = [("o", wo, False), ("gu", wgu, False), ("d", wd, False), (nk, wnext, next_trans)]
     rings_cfg, scratch_bufs = [], []
     for nm, w, tr in mats:
+        if w.ndim == 3:                                     # pre-tiled [tiles, K, tn]
+            k, nn, t_ = w.shape[1], w.shape[0] * w.shape[2], w.shape[2]
+            rings_cfg.append(dict(tn=t_, n=nn, trans=False))
+            scratch_bufs.append(pltpu.VMEM((slots[nm], k, t_), w.dtype))
+            continue
         k, nn = (w.shape[1], w.shape[0]) if tr else w.shape
         t_ = min(tn[nm], nn)
         rings_cfg.append(dict(tn=t_, n=nn, trans=tr))
         scratch_bufs.append(pltpu.VMEM((slots[nm],) + ((t_, k) if tr else (k, t_)), w.dtype))
     sems = [pltpu.SemaphoreType.DMA((slots[nm],)) for nm, _, _ in mats]
-    nnext = wnext.shape[0] if next_trans else wnext.shape[1]
-    ff2 = wgu.shape[1] if wgu is not None else 256
+    nnext = wnext.shape[0] if next_trans else (wnext.shape[0] * wnext.shape[2] if wnext.ndim == 3 else wnext.shape[1])
+    ff2 = (wgu.shape[0] * wgu.shape[2] if wgu.ndim == 3 else wgu.shape[1]) if wgu is not None else 256
     scratch = scratch_bufs + sems + [pltpu.VMEM((rows, h), BF16), pltpu.VMEM((rows, h), BF16),
                                      pltpu.VMEM((rows, ff2), BF16), pltpu.VMEM((rows, ff2 // 2), BF16)]
     vm, anyspec = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)

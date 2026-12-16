@@ -457,15 +457,16 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret, pk=frozenset())
         emb = jnp.concatenate([uniq[j:j + 1] for j in sel], 0)
         emb = jnp.pad(emb, ((0, t - rows), (0, 0))) + z.astype(BF16)
     with _scope("ar"):
-        res = emb if "seg" in pk else draft_all_reduce(emb, n, interpret)
+        res = emb if ("seg" in pk or "segT" in pk) else draft_all_reduce(emb, n, interpret)
     with _scope("glue"):
         cs = rope_rows(o["rope"], jnp.minimum(base_pos[:, 0], g.max_pos - kq), kq, t)
     dcp_rank = r % g.dcp
     meta = jnp.stack([r ^ 1, dcp_rank]).reshape(1, 2)
     hsum = None
     new_caches = list(caches)
-    if "seg" in pk:
-        return _draft_layers_seg(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs)
+    if "seg" in pk or "segT" in pk:
+        return _draft_layers_seg(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs,
+                                 pretiled="segT" in pk)
     for i in range(g.layers):
         with _scope("w"):
             if hsum is None:
@@ -535,7 +536,7 @@ def _attn_block(o, cache, qkv, cs, draft_seq_lens, meta, dcp_rank, g, t, i):
     return a.reshape(t, g.q)
 
 
-def _draft_layers_seg(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs):
+def _draft_layers_seg(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs, pretiled=False):
     """F1 v0: the draft layers as 1 + L draft_stage.seg_call segments (weights streamed in-kernel), attention between
     them as served. emb = the pre-AR draft input [t, h]."""
     from vllm_torchtpu.kernels.collectives import markov_argmax
@@ -550,16 +551,21 @@ def _draft_layers_seg(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank
     tab = np.zeros((16, g.n), np.int32) if tab is None else np.asarray(tab, np.int32)
     r = _rank()
     kw = dict(rows=mp, h=g.h, n=g.n, ar_mode=ar_mode, eps=EPS, swiglu=SWIGLU, rank=r, tab=tab)
+    TN = dict(o=1024, gu=512, d=1024, qkv=256)
+    # pretiled: the [K, N] weight buffer read as [N / tn, K, tn] (a free row-major reshape; the load-time layout a
+    # served stage would store). Values differ from the [K, N] reading, so bits are meaningless: timing only.
+    W = (lambda nm, w, key: o[key + "_t"]) if pretiled else (lambda nm, w, key: w)
     with _scope("seg"):
-        res, qkv = DS.seg_call("pre", x_in=pad(emb), nw_in=o["nw_in_0"], wnext=o["wqkv_0"], **kw)
+        res, qkv = DS.seg_call("pre", x_in=pad(emb), nw_in=o["nw_in_0"], wnext=W("qkv", o["wqkv_0"], "wqkv_0"), **kw)
     for i in range(g.layers):
         a = _attn_block(o, caches[i], qkv[:t], cs, draft_seq_lens, meta, dcp_rank, g, t, i)
         last = i == g.layers - 1
         with _scope("seg"):
             res, y = DS.seg_call(
                 "mid", x_in=pad(a), res=res, nw_post=o[f"nw_post_{i}"],
-                nw_in=o["nw_final"] if last else o[f"nw_in_{i + 1}"], wo=o[f"wo_{i}"], wgu=o[f"wgu_{i}"],
-                wd=o[f"wd_{i}"], wnext=o["lm_head"] if last else o[f"wqkv_{i + 1}"], next_trans=last,
+                nw_in=o["nw_final"] if last else o[f"nw_in_{i + 1}"], wo=W("o", o[f"wo_{i}"], f"wo_{i}"), wgu=W("gu", o[f"wgu_{i}"], f"wgu_{i}"),
+                wd=W("d", o[f"wd_{i}"], f"wd_{i}"),
+                wnext=o["lm_head"] if last else W("qkv", o[f"wqkv_{i + 1}"], f"wqkv_{i + 1}"), next_trans=last,
                 tn=dict(lmh=512), **kw)
         if not last:
             qkv = y
@@ -671,6 +677,14 @@ def _case(name, t, cfg, progs, barrier=True, pk=frozenset()):
     assert t % 8 == 0 and 8 <= t <= 64, t
     ops = operands(t, cfg, g)
     nl = g.layers
+    if "segT" in pk:   # pre-tiled copies [N / tn, K, tn] of the layer weights (load-time layout of a served stage)
+        tn = dict(wqkv=256, wo=1024, wgu=512, wd=1024)
+        for op in list(ops):
+            base = op.name.rsplit("_", 1)[0]
+            if base in tn:
+                k, nn = op.shape
+                ops.append(C.Operand(op.name + "_t", (nn // tn[base], k, tn[base]), op.dtype, True,
+                                     C.normal(k ** -0.5), weight=True))
 
     def fn(o):
         out = {}
@@ -781,3 +795,4 @@ post_c16_dpk_act = _dpk("act")
 post_c16_dpk_act16 = _dpk("act16")
 post_c16_dpk_all = _dpk("mm", "lmh", "norm", "qkn", "rope", "act")
 post_c16_dseg = _dpk("seg")
+post_c16_dsegT = _dpk("segT")
