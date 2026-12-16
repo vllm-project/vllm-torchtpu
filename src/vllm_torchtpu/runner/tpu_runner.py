@@ -124,9 +124,6 @@ from vllm_torchtpu.gdn_pool_layout import (
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
-from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
-    pcp_local_token_counts,
-)
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter import (
     dp_vocab_parallel,
@@ -269,7 +266,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
-from vllm_torchtpu.spec_decode import draft_path_options
+from vllm_torchtpu.spec_decode import draft_path_options, warmup_buckets
 from vllm_torchtpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     StepCostTable,
@@ -10817,9 +10814,12 @@ class TPUModelRunner(GPUModelRunner):
         longest = min(
             self.max_model_len, int(self.scheduler_config.max_num_batched_tokens)
         )
+        cp_split = self._cp_split()
         prompt_lens = sorted(
             {
-                self._longest_prompt_for_rank_bucket(int(bucket), longest)
+                warmup_buckets.longest_prompt_for_rank_bucket(
+                    int(bucket), longest, *cp_split
+                )
                 for bucket in self.num_tokens_paddings
             }
         )
@@ -10842,7 +10842,8 @@ class TPUModelRunner(GPUModelRunner):
                 # The draft runs at the step's per-rank token bucket.
                 if buckets is not None and buckets.needs_retrace(
                     _get_padded_token_len(
-                        self.num_tokens_paddings, self._rank_step_tokens(P)
+                        self.num_tokens_paddings,
+                        warmup_buckets.rank_step_tokens(P, *cp_split),
                     )
                 ):
                     self._retrace_eagle_draft()
@@ -11377,13 +11378,23 @@ class TPUModelRunner(GPUModelRunner):
             # current trace refused gets a retrace. The loop programs keep one
             # trace (Eagle3Proposer._trace_loop_program).
             with shape_variants.warmup() as buckets:
-                for i, P in self._spec_warmup_prompt_buckets():
+                for i, P in warmup_buckets.prompt_buckets(
+                    self.num_tokens_paddings,
+                    self.speculative_config.num_speculative_tokens,
+                    self.max_model_len,
+                ):
                     if int(P) > self.max_model_len:
                         # A single request's prompt can't exceed max_model_len
                         # (its prompt would overflow token_ids_cpu), so only a
                         # batched step reaches this bucket. Run the draft's
                         # first pass there only if no trace has built it.
-                        total = self._spec_step_total(P)
+                        total = warmup_buckets.step_total(
+                            P,
+                            self.num_tokens_paddings,
+                            int(self.scheduler_config.max_num_batched_tokens),
+                            int(self.scheduler_config.max_num_seqs),
+                            self.max_model_len,
+                        )
                         if buckets.needs_retrace(P) and total is not None:
                             self._retrace_eagle_draft()
                             # The first attempt cold-compiles the retraced
@@ -11469,92 +11480,18 @@ class TPUModelRunner(GPUModelRunner):
                         self._warmup_spec_batch(R, prompt_buckets[-1], greedy=False)
         logger.info("spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0)
 
-    def _spec_warmup_prompt_buckets(self) -> list[tuple[int, int]]:
-        """(index, token bucket) pairs of the nr=1 prompt sweep, in sweep
-        order: the bucket of a one-request decode step (1 + K tokens) first,
-        then the rest ascending. Every request's decode steps run the draft at
-        that bucket, so the first trace builds it, and a request whose own
-        trace refuses it later finds it handed over."""
-        assert self.speculative_config is not None
-        paddings = [int(P) for P in self.num_tokens_paddings]
-        order = list(enumerate(paddings))
-        decode = _get_padded_token_len(
-            paddings, 1 + self.speculative_config.num_speculative_tokens
-        )
-        if decode <= self.max_model_len:
-            order.insert(0, order.pop(paddings.index(decode)))
-        return order
-
-    def _spec_step_total(self, bucket: int) -> int | None:
-        """The most tokens one step's prompts can schedule that still pad to
-        `bucket`, or None when no step reaches it: a step schedules at most
-        max_num_batched_tokens tokens, and each of at most max_num_seqs
-        requests at most max_model_len - 1 prompt tokens."""
-        total = min(
-            bucket,
-            int(self.scheduler_config.max_num_batched_tokens),
-            int(self.scheduler_config.max_num_seqs) * (self.max_model_len - 1),
-        )
-        return total if total > self._token_bucket_below(bucket) else None
-
-    def _token_bucket_below(self, bucket: int) -> int:
-        """The largest token bucket below `bucket`, 0 below the smallest: a
-        step pads to `bucket` exactly when its token count is above this one
-        and at most `bucket`."""
-        return max(
-            (int(size) for size in self.num_tokens_paddings if size < bucket),
-            default=0,
-        )
-
-    def _rank_step_tokens(self, num_tokens: int) -> int:
-        """The most tokens one rank holds of a step of `num_tokens` tokens, as
-        serving splits them: the sequence layout planner deals a step's tokens
-        as one stream in cp_kv_cache_interleave_size chunks from rank 0
-        (pcp_local_token_counts), so rank 0 holds the most whatever the
-        prompts. Without context parallelism the rank holds them all. The PCP
-        manager refuses speculative decoding (validate_pcp_manager_config), so
-        no drafter's warm-up meets it."""
+    def _cp_split(self) -> tuple[int, int]:
+        """(prefill_context_parallel_size, cp_kv_cache_interleave_size): how
+        the sequence layout planner splits a step over the context-parallel
+        ranks (spec_decode/warmup_buckets.py). The PCP manager refuses
+        speculative decoding (validate_pcp_manager_config), so a drafter's
+        warm-up never meets it."""
         assert self.pcp_manager is None
-        pcp = int(self.parallel_config.prefill_context_parallel_size)
-        return int(
-            pcp_local_token_counts(
-                [num_tokens], pcp, int(self.parallel_config.cp_kv_cache_interleave_size)
-            ).max()
+        parallel = self.parallel_config
+        return (
+            max(1, int(parallel.prefill_context_parallel_size)),
+            int(parallel.cp_kv_cache_interleave_size),
         )
-
-    def _longest_prompt_for_rank_bucket(self, bucket: int, longest: int) -> int:
-        """The longest prompt of at most `longest` tokens that puts at most
-        `bucket` tokens on any rank (_rank_step_tokens): the MTP prefill
-        warm-up's prompt for that per-rank token bucket. A rank holds at most
-        the whole prompt and at least 1/prefill_context_parallel_size of it,
-        and its share never shrinks as the prompt grows, so the length lies
-        between `bucket` and `bucket` times that size."""
-        pcp = max(1, int(self.parallel_config.prefill_context_parallel_size))
-        lo, hi = min(bucket, longest), min(bucket * pcp, longest)
-        if lo == hi or self._rank_step_tokens(hi) <= bucket:
-            return hi
-        while lo < hi - 1:
-            mid = (lo + hi) // 2
-            if self._rank_step_tokens(mid) <= bucket:
-                lo = mid
-            else:
-                hi = mid
-        return lo
-
-    def _max_rank_step_tokens(self) -> int:
-        """The most tokens one step puts on this rank: a step of
-        max_num_batched_tokens tokens as the sequence layout planner splits it
-        (_rank_step_tokens); all of it without context parallelism."""
-        return self._rank_step_tokens(int(self.scheduler_config.max_num_batched_tokens))
-
-    def _draft_bucket_reachable(self, bucket: int, max_rank_tokens: int) -> bool:
-        """Whether a live step can run the draft at token bucket `bucket` on
-        this rank: some step's token count on this rank (at most
-        `max_rank_tokens`, _max_rank_step_tokens) pads to it, and, above
-        max_model_len, several prompts can fill it (_spec_step_total)."""
-        if self._token_bucket_below(bucket) >= max_rank_tokens:
-            return False
-        return bucket <= self.max_model_len or self._spec_step_total(bucket) is not None
 
     def _retrace_eagle_draft(self) -> None:
         """Give the MTP/EAGLE draft a fresh trace inside shape_variants.warmup()
@@ -11579,11 +11516,19 @@ class TPUModelRunner(GPUModelRunner):
         budget."""
         if not buckets.refused:
             return
-        max_rank_tokens = self._max_rank_step_tokens()
+        budget = int(self.scheduler_config.max_num_batched_tokens)
+        max_rank_tokens = warmup_buckets.rank_step_tokens(budget, *self._cp_split())
         unreachable = sorted(
             b
             for b in buckets.refused
-            if not self._draft_bucket_reachable(b, max_rank_tokens)
+            if not warmup_buckets.draft_bucket_reachable(
+                b,
+                max_rank_tokens,
+                self.num_tokens_paddings,
+                budget,
+                int(self.scheduler_config.max_num_seqs),
+                self.max_model_len,
+            )
         )
         if unreachable:
             logger.warning(

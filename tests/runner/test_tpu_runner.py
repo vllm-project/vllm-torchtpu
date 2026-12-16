@@ -99,6 +99,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
 )
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
+from vllm_torchtpu.spec_decode import warmup_buckets
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
@@ -1054,13 +1055,7 @@ def test_only_the_last_pipeline_stage_hosts_a_drafter():
 
 
 _SPEC_WARMUP_HELPERS = (
-    "_spec_warmup_prompt_buckets",
-    "_spec_step_total",
-    "_token_bucket_below",
-    "_rank_step_tokens",
-    "_longest_prompt_for_rank_bucket",
-    "_max_rank_step_tokens",
-    "_draft_bucket_reachable",
+    "_cp_split",
     "_retrace_eagle_draft",
     "_check_draft_buckets_built",
     "_require_draft_traces_per_side",
@@ -1219,12 +1214,7 @@ def _run_spec_warmup(runner):
     ],
 )
 def test_spec_warmup_sweeps_the_decode_bucket_first(paddings, k, order):
-    runner = SimpleNamespace(
-        num_tokens_paddings=paddings,
-        max_model_len=4096,
-        speculative_config=SimpleNamespace(num_speculative_tokens=k),
-    )
-    pairs = TPUModelRunner._spec_warmup_prompt_buckets(runner)
+    pairs = warmup_buckets.prompt_buckets(paddings, k, 4096)
     assert [P for _, P in pairs] == order
     assert all(paddings[i] == P for i, P in pairs)
 
@@ -1375,15 +1365,10 @@ def test_spec_step_total_stays_within_the_token_budget():
     """Four prompts of max_model_len - 1 tokens would be 76 tokens, but a step
     holds at most max_num_batched_tokens (24): bucket 32 takes a step of 24,
     and no step pads to 64."""
-    runner = SimpleNamespace(
-        num_tokens_paddings=[8, 16, 32, 64],
-        max_model_len=20,
-        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=24),
-    )
-    _bind_spec_warmup_helpers(runner)
-    assert runner._spec_step_total(16) == 16
-    assert runner._spec_step_total(32) == 24
-    assert runner._spec_step_total(64) is None
+    paddings = [8, 16, 32, 64]
+    assert warmup_buckets.step_total(16, paddings, 24, 4, 20) == 16
+    assert warmup_buckets.step_total(32, paddings, 24, 4, 20) == 24
+    assert warmup_buckets.step_total(64, paddings, 24, 4, 20) is None
 
 
 def test_spec_warmup_first_pass_stays_within_the_token_budget(monkeypatch):
@@ -1557,16 +1542,10 @@ def _planner_draft_runner(monkeypatch, paddings, side, *, interleave, **kwargs):
 )
 def test_rank_step_tokens_counts_the_fullest_rank_as_the_planner_does(pcp, interleave):
     paddings = [128, 256, 512, 1024, 2048, 4096]
-    runner = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=pcp, cp_kv_cache_interleave_size=interleave
-        ),
-        pcp_manager=None,
-    )
-    _bind_spec_warmup_helpers(runner)
     for prompt_len in (1, 7, 128, 300, 511, 512, 513, 1000, 1024, 1536, 2049, 4096):
         expected = _planner_rank_tokens(pcp, interleave, prompt_len, paddings)[0]
-        assert runner._rank_step_tokens(prompt_len) == expected, prompt_len
+        got = warmup_buckets.rank_step_tokens(prompt_len, pcp, interleave)
+        assert got == expected, prompt_len
 
 
 @pytest.mark.parametrize(
@@ -6961,9 +6940,9 @@ def test_the_earlier_stack_signature_calls_the_tuple_program(monkeypatch):
     assert torch.equal(out, torch.stack([g0, g1], dim=0))
 
 
-def test_the_spec_warmup_bucket_helpers_never_meet_a_pcp_manager():
+def test_the_spec_warmup_never_meets_a_pcp_manager():
     """The PCP manager refuses speculative decoding, so a drafter's warm-up
-    never runs with one; the helpers assert it rather than count its split."""
+    never runs with one; the runner asserts it rather than count its split."""
     runner = SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=4, cp_kv_cache_interleave_size=1
@@ -6972,4 +6951,4 @@ def test_the_spec_warmup_bucket_helpers_never_meet_a_pcp_manager():
     )
     _bind_spec_warmup_helpers(runner)
     with pytest.raises(AssertionError):
-        runner._rank_step_tokens(128)
+        runner._cp_split()
