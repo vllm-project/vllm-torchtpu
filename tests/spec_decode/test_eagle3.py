@@ -1475,6 +1475,72 @@ def test_fused_loop_is_not_built_under_dp_lockstep(monkeypatch, lockstep):
     assert len(built) == (0 if lockstep else 1)
 
 
+@pytest.mark.parametrize("installed", [False, True], ids=["no_gather", "gather"])
+def test_fused_loop_takes_the_step0_gather_form(monkeypatch, installed):
+    """With the step-0 post-attention gather installed, the fused MTP loop
+    program takes step 0's carry at one fixed row count: it is built without
+    a dynamic hidden_states dim, and its max p is the loop bucket of
+    max_num_reqs. Without it, the program keeps the draft's dims and max p is
+    0. Either way its lm-head is the greedy draft head."""
+    import vllm_torchtpu.models.vllm.qwen3_next_patch as qwen3_next_patch
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    import vllm_torchtpu.spec_decode.mtp_fused_loop as mtp_fused_loop
+
+    monkeypatch.setattr(e3.envs, "VLLM_TPU_FUSED_DRAFT_LOOP", True)
+    built = []
+    program = torch.nn.Identity()
+
+    def build(**kwargs):
+        built.append(kwargs)
+        return program
+
+    monkeypatch.setattr(mtp_fused_loop, "build_mtp_fused_loop", build)
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
+    draft_dims = {"input_ids": 0, "positions": 0, "hidden_states": 0}
+    draft = SimpleNamespace(_dynamic_arg_dims=dict(draft_dims))
+    monkeypatch.setattr(
+        qwen3_next_patch,
+        "is_step0_post_attn_gather_installed",
+        lambda model: installed and model is draft,
+    )
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer.draft_model = draft
+    owner = SimpleNamespace()
+    proposer._draft_greedy_head_owner = owner
+    # Loop bucket of 12 requests: 16, not max_num_reqs itself.
+    proposer.runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: False,
+        mesh=None,
+        max_num_reqs=12,
+        num_reqs_paddings=[8],
+        num_tokens_paddings=[8, 16, 32, 64],
+    )
+    proposer._get_loop_vllm_config = lambda: SimpleNamespace()
+
+    proposer._build_mtp_fused_loop()
+
+    gather = installed
+    assert proposer._mtp_fused_loop is program
+    assert len(built) == 1
+    (kwargs,) = built
+    assert kwargs["mtp"] is draft
+    assert kwargs["num_steps"] == 2
+    assert kwargs["greedy_head_owner"] is owner
+    expected_dims = dict(draft_dims)
+    if gather:
+        del expected_dims["hidden_states"]
+    assert kwargs["dynamic_arg_dims"] == expected_dims
+    # The draft's own dims are not changed for its per-step forwards.
+    assert draft._dynamic_arg_dims == draft_dims
+    assert proposer._mtp_fused_loop_max_p == (16 if gather else 0)
+
+
 @pytest.mark.parametrize("lockstep", [False, True])
 def test_load_model_skips_step0_gather_loop_model_under_dp_lockstep(
     monkeypatch, lockstep
