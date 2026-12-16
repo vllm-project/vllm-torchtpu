@@ -151,6 +151,22 @@ def bias_operands(
     )
 
 
+def packed_kv(k: jax.Array, v: jax.Array) -> jax.Array:
+    """``[T, Hkv, 1, D]`` u32: a bf16 (k, v) pair per word, k in the low half,
+    the bits of a cache row ``[Hkv, 2, D]``. Unlike a concatenation of k and v,
+    it needs no relayout of k and v from their lane-dense layout."""
+
+    def bits(x):
+        return lax.bitcast_convert_type(x, jnp.uint16).astype(jnp.uint32)
+
+    return (bits(k) | bits(v) << 16)[:, :, None, :]
+
+
+def _as_kv(ref, kv_dtype):
+    """``ref`` viewed with the element type of the ``kv`` operand."""
+    return ref.bitcast(jnp.uint32) if kv_dtype == jnp.uint32 else ref
+
+
 def _kernel(
     # Scalar prefetch.
     kv_lens_ref,  # [max_num_seqs]
@@ -159,7 +175,7 @@ def _kernel(
     seq_range_ref,  # [2]: this call's sequences
     # Inputs.
     qa_hbm_ref,  # [Hkv, 2, G, T, 128] f32: q, then the auxiliary lanes
-    kv_hbm_ref,  # [T, Hkv, 2, D]
+    kv_hbm_ref,  # [T, Hkv, 2, D], or ``packed_kv`` [T, Hkv, 1, D] u32
     kv_cache_hbm_ref,  # [pages, page_size, Hkv, 2, D]
     rel_ref,  # [K, E + 2 pad (+)] f32, ``bias_operands``
     # Outputs.
@@ -250,7 +266,7 @@ def _kernel(
         new_start = q_start + jnp.maximum(start - ctx, 0)
         pltpu.make_async_copy(
             kv_hbm_ref.at[pl.ds(new_start, n_new)],
-            vmem.at[pl.ds(n_cache, n_new)],
+            _as_kv(bkv_x2_ref, kv_hbm_ref.dtype).at[buf, pl.ds(n_cache, n_new)],
             sem,
         ).start()
         return start, n_cache, n_new
@@ -555,7 +571,7 @@ def _decode_kernel(
     seq_range_ref,  # [2]: this call's sequences, all one-token decodes
     # Inputs.
     qa_hbm_ref,  # [Hkv, 2, G, T, 128] f32: q, then the auxiliary lanes
-    kv_hbm_ref,  # [T, Hkv, 2, D]
+    kv_hbm_ref,  # [T, Hkv, 2, D], or ``packed_kv`` [T, Hkv, 1, D] u32
     kv_cache_hbm_ref,  # [pages, page_size, Hkv, 2, D]
     rel_ref,  # [K, E + 2 pad (+)] f32, ``bias_operands``
     # Outputs.
@@ -656,7 +672,7 @@ def _decode_kernel(
                 lax.fori_loop(0, _cdiv(n_cache, dma_group * page_size), pages, 0)
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(qi, 1)],
-                kv_ref.at[buf, slot, pl.ds(n_cache, 1)],
+                _as_kv(kv_ref, kv_hbm_ref.dtype).at[buf, slot, pl.ds(n_cache, 1)],
                 sems.at[0, buf],
             ).start()
 
@@ -706,7 +722,9 @@ def _decode_kernel(
             page = page_indices_ref[s * pages_per_seq + pos // page_size]
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(qi, 1)],
-                out_cache_hbm_ref.at[page, pl.ds(pos % page_size, 1)],
+                _as_kv(out_cache_hbm_ref, kv_hbm_ref.dtype).at[
+                    page, pl.ds(pos % page_size, 1)
+                ],
                 sems.at[3, 0],
             ).start()
             zero_tail(buf, slot, pos - first + 1, n_tiles * bkv_c)
@@ -1031,7 +1049,10 @@ def rel_sink_ragged_paged_attention(
     if 3 * num_rel >= _AUX_LANES or head_dim != _AUX_LANES:
         raise NotImplementedError(f"d_rel={num_rel}, head_dim={head_dim}")
 
-    kv = jnp.concatenate([k, v], axis=-1).reshape(num_tokens, num_kv_heads, 2, head_dim)
+    if interpret:  # The interpreter has no ref bitcast; same bytes.
+        kv = jnp.concatenate([k, v], -1).reshape(num_tokens, num_kv_heads, 2, head_dim)
+    else:
+        kv = packed_kv(k, v)
     seq_lens = seq_lens.astype(jnp.int32)
     page_indices = block_tables.astype(jnp.int32)
     cu_q_lens = query_start_loc.astype(jnp.int32)
