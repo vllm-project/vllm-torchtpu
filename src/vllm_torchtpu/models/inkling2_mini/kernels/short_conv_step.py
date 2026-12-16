@@ -1,0 +1,231 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""One short-conv stream of a small step (decode), carried state included.
+
+Every row is computed from static shifts of ``x``; the first ``K - 1`` rows of
+each request are then recomputed with its state rows, which are read from the
+pool by DMA, and each kept request's new state rows are written back to the
+pool by DMA (the output aliases the pool), so no XLA gather or pool update is
+left around the step.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+# Rows above x in the fp32 staging buffer: one fp32 sublane tile, more than the
+# K - 1 rows any shift reads (they are only read by rows recomputed later).
+_HALO = 8
+
+
+def _kernel(
+    starts_ref,
+    query_lens_ref,
+    read_slots_ref,
+    write_slots_ref,
+    total_ref,
+    x_ref,
+    weights_ref,
+    pool_ref,
+    y_ref,
+    pool_out_ref,
+    ext_ref,
+    acc_ref,
+    old_ref,
+    new_ref,
+    read_sems,
+    write_sems,
+    *,
+    norm: float,
+    chan_offset: int,
+    per_token: bool,
+):
+    del pool_out_ref  # Aliases pool_ref.
+    num_tokens, channels = x_ref.shape
+    num_seqs, history, _ = old_ref.shape
+    kernel_size = history + 1
+
+    def window(slot):
+        return pool_ref.at[slot, :, pl.ds(chan_offset, channels)]
+
+    def read(r):
+        slot = jnp.maximum(read_slots_ref[r], 0)
+        return pltpu.make_async_copy(window(slot), old_ref.at[r], read_sems.at[r])
+
+    def write(r):
+        slot = jnp.maximum(write_slots_ref[r], 0)
+        return pltpu.make_async_copy(new_ref.at[r], window(slot), write_sems.at[r])
+
+    for r in range(num_seqs):
+        pl.when(read_slots_ref[r] >= 0)(read(r).start)
+
+    def weight(lag, rows):
+        """fp32 weights of tap `lag` for the rows `rows` (a slice)."""
+        if per_token:
+            return weights_ref[lag, rows]
+        return weights_ref[lag : lag + 1].astype(jnp.float32)
+
+    ext_ref[:_HALO] = jnp.zeros((_HALO, channels), jnp.float32)
+    ext_ref[_HALO:] = x_ref[...].astype(jnp.float32)
+    every = slice(0, num_tokens)
+    acc = ext_ref[_HALO:]
+    for lag in range(kernel_size):
+        acc = acc + weight(lag, every) * ext_ref[_HALO - lag : _HALO - lag + num_tokens]
+    acc_ref[...] = acc
+
+    for r in range(num_seqs):
+        pl.when(read_slots_ref[r] >= 0)(read(r).wait)
+
+    def old_rows(r):
+        """Request r's carried rows in fp32, zero without state."""
+        old = old_ref[r].astype(jnp.float32)
+        return jnp.where(read_slots_ref[r] >= 0, old, 0.0)
+
+    for r in range(num_seqs):
+        start, query_len = starts_ref[r], query_lens_ref[r]
+        for offset in range(history):
+            t = start + offset
+
+            @pl.when((offset < query_len) & (t < num_tokens))
+            def _(r=r, offset=offset, t=t):
+                old = old_rows(r)
+                row = pl.ds(t, 1)
+                out = ext_ref[pl.ds(_HALO + t, 1)]
+                for lag in range(kernel_size):
+                    if lag <= offset:
+                        src = ext_ref[pl.ds(_HALO + t - lag, 1)]
+                    else:
+                        k = history - lag + offset
+                        src = old[k : k + 1]
+                    out = out + weight(lag, row) * src
+                acc_ref[row] = out
+
+    token = jax.lax.broadcasted_iota(jnp.int32, acc_ref.shape, 0)
+    y_ref[...] = jnp.where(token < total_ref[0], acc_ref[...] / norm, 0.0).astype(
+        y_ref.dtype
+    )
+
+    for r in range(num_seqs):
+
+        @pl.when(write_slots_ref[r] >= 0)
+        def _(r=r):
+            start, query_len = starts_ref[r], query_lens_ref[r]
+            old = old_rows(r)
+            rows = []
+            for k in range(history):
+                local = query_len - history + k
+                last = jnp.clip(start + local, 0, num_tokens - 1)
+                from_x = ext_ref[pl.ds(_HALO + last, 1)]
+                from_old = old[history - 1 :]
+                for kk in range(history - 1):
+                    from_old = jnp.where(
+                        jnp.clip(query_len + k, 0, history - 1) == kk,
+                        old[kk : kk + 1],
+                        from_old,
+                    )
+                rows.append(jnp.where(local >= 0, from_x, from_old))
+            new_ref[r] = jnp.concatenate(rows).astype(new_ref.dtype)
+            write(r).start()
+
+    for r in range(num_seqs):
+        pl.when(write_slots_ref[r] >= 0)(write(r).wait)
+
+
+def short_conv_step(
+    x: jax.Array,
+    pool: jax.Array,
+    weights: jax.Array,
+    starts: jax.Array,
+    query_lens: jax.Array,
+    read_slots: jax.Array,
+    write_slots: jax.Array,
+    total: jax.Array,
+    *,
+    num_tap_sets: int,
+    chan_offset: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """``(y [T, C], pool)`` of one stream over a whole step in one tile.
+
+    ``y_t = (x_t + sum_lag w[lag] * x_{t - lag}) / sqrt(num_tap_sets * K + 1)``
+    in fp32, inputs before a request's first token taken from its state rows.
+
+    Args:
+      x: ``[T, C]``.
+      pool: ``[num_slots, K - 1, D_total]``; the stream owns channels
+        ``[chan_offset, chan_offset + C)``.
+      weights: taps by lag, ``[K, C]`` (any float dtype, used in fp32), or fp32
+        per-token weights ``[K, T, C]``.
+      starts, query_lens: ``[S]`` int32 token range of each request.
+      read_slots: ``[S]`` int32 slot of each request's state, -1 for none
+        (zero state); write_slots: ``[S]`` slot that takes the request's new
+        state rows, -1 for none. Distinct where non-negative.
+      total: ``[1]`` int32 count of real tokens; later rows of y are 0.
+    """
+    num_tokens, channels = x.shape
+    num_seqs = starts.shape[0]
+    history = pool.shape[1]
+    per_token = weights.ndim == 3
+    if weights.shape[0] != history + 1 or weights.shape[-1] != channels:
+        raise ValueError(f"Weights {weights.shape} do not fit x {x.shape}.")
+    kernel = functools.partial(
+        _kernel,
+        norm=math.sqrt(num_tap_sets * (history + 1) + 1),
+        chan_offset=chan_offset,
+        per_token=per_token,
+    )
+    whole = lambda shape: pl.BlockSpec(shape, lambda i, *_: (0,) * len(shape))  # noqa: E731
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=5,
+            grid=(1,),
+            in_specs=[
+                whole(x.shape),
+                whole(weights.shape),
+                pl.BlockSpec(memory_space=pl.ANY),
+            ],
+            out_specs=[whole(x.shape), pl.BlockSpec(memory_space=pl.ANY)],
+            scratch_shapes=[
+                pltpu.VMEM((_HALO + num_tokens, channels), jnp.float32),
+                pltpu.VMEM((num_tokens, channels), jnp.float32),
+                pltpu.VMEM((num_seqs, history, channels), pool.dtype),
+                pltpu.VMEM((num_seqs, history, channels), pool.dtype),
+                pltpu.SemaphoreType.DMA((num_seqs,)),
+                pltpu.SemaphoreType.DMA((num_seqs,)),
+            ],
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct(x.shape, x.dtype),
+            jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        ),
+        # The pool follows the 5 scalar-prefetch operands, x and the weights.
+        input_output_aliases={7: 1},
+        interpret=interpret,
+    )(
+        starts.astype(jnp.int32),
+        query_lens.astype(jnp.int32),
+        read_slots.astype(jnp.int32),
+        write_slots.astype(jnp.int32),
+        total.reshape(1).astype(jnp.int32),
+        x,
+        weights,
+        pool,
+    )

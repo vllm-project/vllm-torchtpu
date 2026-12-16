@@ -286,8 +286,8 @@ def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
 @pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
 @pytest.mark.parametrize(
     "num_tokens",
-    [32, sconv._GATHER_MERGE_MAX_TOKENS + 32],
-    ids=["gather_merge", "dma_merge"],
+    [32, sconv._STEP_KERNEL_MAX_TOKENS + 32, sconv._STEP_KERNEL_MAX_TOKENS + 33],
+    ids=["step_kernel", "pair_merge", "gather_merge"],
 )
 def test_short_conv_mixed_batch(heads: int | None, num_tokens: int) -> None:
     rng = np.random.default_rng(0)
@@ -355,7 +355,9 @@ def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
         for n in lengths
     ]
     slots = jnp.asarray([2, 0, 3, 1], jnp.int32)
-    conv = jax.jit(functools.partial(sconv.ragged_short_conv, chan_offset=0))
+    conv = jax.jit(
+        functools.partial(sconv.ragged_short_conv, chan_offset=0, interpret=True)
+    )
 
     def step(reqs: list[Req], parts: list[slice], pool: jax.Array):
         qsl, seq_lens, dist = _metadata(reqs, len(reqs))

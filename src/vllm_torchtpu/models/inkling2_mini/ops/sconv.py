@@ -42,11 +42,12 @@ from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
 from vllm_torchtpu.models.inkling2_mini.kernels.scatter_row_pairs import (
     scatter_row_pairs,
 )
+from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_step import (
+    short_conv_step,
+)
 
-# Up to this many tokens (and for odd counts), the head outputs are merged with
-# a gather over all tokens; past it, written in place by one DMA per row pair
-# holding a head.
-_GATHER_MERGE_MAX_TOKENS = 128
+# Steps of up to this many tokens (decode) run as one Pallas kernel per stream.
+_STEP_KERNEL_MAX_TOKENS = 128
 
 
 def taps_by_lag(conv_weight: torch.Tensor) -> torch.Tensor:
@@ -81,7 +82,7 @@ def ragged_short_conv(
       request_distribution: ``[3]``, active request count at index 2.
       seq_lens: ``[max_num_seqs]`` lengths including this step's tokens.
       chan_offset: first pool channel of this stream.
-      interpret: run the Pallas row scatter in interpret mode (CPU tests).
+      interpret: run the Pallas kernels in interpret mode (CPU tests).
     """
     num_tokens, channels = x.shape
     kernel_size = taps.shape[0]
@@ -109,6 +110,40 @@ def ragged_short_conv(
     valid_slot = (state_indices >= 0) & (state_indices < num_slots)
     active = valid_slot & (seq < num_valid_seqs)
     use_state = active & (seq_lens > query_lens)
+    keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
+    if num_tokens <= _STEP_KERNEL_MAX_TOKENS:
+        # Each slot takes the new rows of the first kept request that owns it.
+        earlier = seq[None, :] < seq[:, None]
+        shadowed = jnp.any(
+            earlier
+            & keep[None, :]
+            & (state_indices[None, :] == state_indices[:, None]),
+            axis=1,
+        )
+        if dyn_taps is None:
+            weights = taps
+        else:
+            heads = dyn_taps.shape[1]
+            if dyn_taps.shape != (num_tokens, heads, kernel_size) or channels % heads:
+                raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
+            per_channel = jnp.repeat(dyn_taps.astype(jnp.float32), channels // heads, 1)
+            weights = taps.astype(jnp.float32)[:, None, :] + jnp.transpose(
+                per_channel, (2, 0, 1)
+            )
+        return short_conv_step(
+            x,
+            pool,
+            weights,
+            starts,
+            query_lens,
+            jnp.where(use_state, state_indices, -1),
+            jnp.where(keep & ~shadowed, state_indices, -1),
+            total_tokens,
+            num_tap_sets=1 if dyn_taps is None else 2,
+            chan_offset=chan_offset,
+            interpret=interpret,
+        )
+
     channel_slice = slice(chan_offset, chan_offset + channels)
     slot = jnp.where(use_state, state_indices, 0)
     # Each request's carried rows, as one row gather from the pool's channels
@@ -187,7 +222,6 @@ def ragged_short_conv(
     y = _merge_heads(y, head_y, head_valid, qsl, total_tokens, interpret=interpret)
 
     # The last `history` inputs of [window, x] for each request.
-    keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
     # Each slot takes the window of the kept request that owns it, if any; a
     # gather and a static-slice update instead of a scatter (see ragged.py).
     owner = keep[None, :] & (
@@ -247,7 +281,7 @@ def _merge_heads(
         index = jnp.clip(offset, 0, history - 1) * num_seqs + sequence_ids
         return is_head, jnp.where(is_head[:, None], table[index], y[token])
 
-    if num_tokens <= _GATHER_MERGE_MAX_TOKENS or num_tokens % 2:
+    if num_tokens % 2:  # Row pairs need an even token count.
         return merged(jnp.arange(num_tokens, dtype=jnp.int32))[1]
     # Heads in request order, so the two heads sharing a pair are adjacent;
     # the pair is written once, by its first head.
