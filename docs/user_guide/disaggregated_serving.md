@@ -99,7 +99,8 @@ With `--attention-backend CUSTOM` and the seq-along-lane KV cache layout
 attention kernel page, and vLLM picks the largest supported page that divides
 each engine's block size: 128 or 256 tokens, or up to 4096 tokens on an engine
 with prefill context parallelism. The setting below applies only to an engine
-with a KV transfer config, this backend and this layout; any other engine logs a
+with a KV transfer config (`--kv-transfer-config`, or the one vLLM builds from
+`--kv-offloading-size`), this backend and this layout; any other engine logs a
 warning and keeps vLLM's page. An engine that applies it refuses at startup a
 page outside its list and, with prefill context parallelism, a page that
 `--cp-kv-cache-interleave-size` does not divide; a prefill (`kv_producer`)

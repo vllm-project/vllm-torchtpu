@@ -754,7 +754,9 @@ class TestTpuPlatform:
         ):
             TpuPlatform.check_and_update_config(vllm_config)
         (call,) = mock_logger.warning_once.call_args_list
-        assert call.args[3] == "the engine has no kv_transfer_config"
+        assert call.args[3] == (
+            "the engine has no kv_transfer_config and no --kv-offloading-size"
+        )
 
     @pytest.mark.parametrize(
         "custom,use_mla,expected",

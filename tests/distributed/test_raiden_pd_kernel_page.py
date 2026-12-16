@@ -575,6 +575,91 @@ def test_a_page_another_attention_backend_ignores_is_logged(
         logger.warning_once.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "custom,layout,page,outcome",
+    [
+        (True, "HND", 512, "refused"),
+        (True, "HND", 128, "applied"),
+        # The default backend runs only the head-along-sublane layout.
+        (False, "NHD", 128, "the PallasAttentionBackend attention backend"),
+    ],
+)
+def test_a_kv_offloading_engine_checks_its_page_at_startup(
+    monkeypatch, custom, layout, page, outcome
+):
+    """vLLM builds the KV transfer config of --kv-offloading-size only after
+    the platform's check_and_update_config, and the engine then applies the
+    page. Building the engine's config therefore refuses a page its kernel
+    lacks, does not log an applied page as ignored, and logs a page that
+    another attention backend ignores for that reason."""
+    from vllm import envs as vllm_envs
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.config.attention import AttentionConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+
+    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    # The stubs _engine explains.
+    monkeypatch.setattr(patch_registry, "apply", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        TpuPlatform, "_prepare_singlehost_tpu_env", lambda *args, **kwargs: None
+    )
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", layout)
+    logger = Mock()
+    monkeypatch.setattr(attention, "logger", logger)
+
+    def build():
+        return VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            attention_config=(
+                AttentionConfig(backend=AttentionBackendEnum.CUSTOM)
+                if custom
+                else AttentionConfig()
+            ),
+            cache_config=CacheConfig(kv_offloading_size=4.0),
+            additional_config={"tpu_kv_transfer": {"kernel_page_tokens": page}},
+        )
+
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        if outcome == "refused":
+            with pytest.raises(ValueError, match=r"supported pages: \[128, 256\]"):
+                build()
+            return
+        config = build()
+        page_logs = [
+            call
+            for call in logger.warning_once.call_args_list
+            if "kernel_page_tokens" in str(call.args[0])
+        ]
+        # vLLM added the offloading connector after the check above.
+        assert config.kv_transfer_config is not None
+        assert config.kv_transfer_config.kv_role == "kv_both"
+        if outcome == "applied":
+            assert page_logs == []
+            resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+            with set_current_vllm_config(config):
+                assert BATCHED.get_supported_kernel_block_sizes() == [page]
+        else:
+            (call,) = page_logs
+            assert call.args[3].startswith(outcome)
+    finally:
+        # As kv_layout_vllm_config does: restore the environment before the
+        # cache comes back.
+        monkeypatch.undo()
+        if was_cached:
+            vllm_envs.enable_envs_cache()
+
+
 def test_a_page_the_kernel_lacks_is_refused(monkeypatch):
     engine = _engine(
         monkeypatch,
