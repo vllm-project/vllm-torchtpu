@@ -280,6 +280,20 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
+_PERFETTO_NULL_CONTEXT: contextlib.AbstractContextManager[None] = (
+    contextlib.nullcontext()
+)
+
+
+def _perfetto_stage(
+    runner: Any, stage: str
+) -> contextlib.AbstractContextManager[None]:
+    """Return a Perfetto-only host span context, tolerating partial test fakes."""
+    stage_timing = getattr(runner, "_stage_timing", None)
+    if stage_timing is None:
+        return _PERFETTO_NULL_CONTEXT
+    return stage_timing.perfetto_stage(stage)
+
 
 @dataclass
 class ExecuteModelState:
@@ -3286,83 +3300,85 @@ class TPUModelRunner(GPUModelRunner):
         if self._pre_async_results is None:
             return
 
-        pre_req_ids = self._pre_async_results.req_ids
-        pre_request_seq_lens = self._pre_async_results.request_seq_lens
-        pre_discard_sampled_tokens_req_indices = (
-            self._pre_async_results.discard_sampled_tokens_req_indices
-        )
-        # Per-request draft count from the previous step (keyed by the
-        # request_seq_lens index); sizes the optimistic-placeholder rollback
-        # below. None/absent -> 0 drafts (non-spec or a non-spec mixed chunk).
-        pre_num_draft_per_req = self._pre_async_results.num_draft_per_req
-
-        # Wait even when there is nothing to roll back: every caller drops or
-        # replaces these results afterwards, and on non-output TP ranks they can
-        # be the only owner of the in-flight D2H copy.
-        pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
-        assert pre_next_tokens_cpu is not None
-
-        pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
-        max_gen_len = pre_next_tokens_cpu.shape[-1]
-
-        if max_gen_len == 1:
-            valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
-        else:
-            valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
-            gen_lens = valid_mask.sum(dim=1).tolist()
-            valid_sampled_token_ids = [
-                seq.tolist() for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
-            ]
-
-        for i in pre_discard_sampled_tokens_req_indices:
-            valid_sampled_token_ids[i].clear()
-
-        for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
-            sampled_ids = valid_sampled_token_ids[pre_req_idx]
-            if not sampled_ids:
-                continue
-
-            # The previous step optimistically appended (1 + num_draft)
-            # placeholder tokens to output_token_ids, assuming every draft was
-            # accepted. Now that the true acceptance is known, drop the entire
-            # optimistic guess and append the actual sampled tokens.
-            n_placeholder = 1 + (
-                pre_num_draft_per_req.get(pre_req_idx, 0)
-                if pre_num_draft_per_req
-                else 0
+        with _perfetto_stage(self, "wait_prev_async"):
+            pre_req_ids = self._pre_async_results.req_ids
+            pre_request_seq_lens = self._pre_async_results.request_seq_lens
+            pre_discard_sampled_tokens_req_indices = (
+                self._pre_async_results.discard_sampled_tokens_req_indices
             )
-            # At most (1 bonus + num_draft) tokens can commit this step, so the
-            # optimistic placeholder count must cover the real sampled count.
-            # num_sampled_tokens <= pre_num_placeholder_tokens guard.
-            assert len(sampled_ids) <= n_placeholder, (
-                f"req {req_id}: sampled {len(sampled_ids)} tokens > "
-                f"{n_placeholder} optimistic placeholders -- output_token_ids "
-                "rollback would drop the wrong elements"
-            )
-            del req_state.output_token_ids[-n_placeholder:]
-            req_state.output_token_ids.extend(sampled_ids)
+            # Per-request draft count from the previous step (keyed by the
+            # request_seq_lens index); sizes the optimistic-placeholder rollback
+            # below. None/absent -> 0 drafts (non-spec or a non-spec mixed chunk).
+            pre_num_draft_per_req = self._pre_async_results.num_draft_per_req
 
-            if req_id not in self.input_batch.req_id_to_index:
-                continue
+            # Wait even when there is nothing to roll back: every caller drops or
+            # replaces these results afterwards, and on non-output TP ranks they can
+            # be the only owner of the in-flight D2H copy.
+            pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
+            assert pre_next_tokens_cpu is not None
 
-            req_idx = self.input_batch.req_id_to_index[req_id]
+            pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
+            max_gen_len = pre_next_tokens_cpu.shape[-1]
 
-            # num_tokens_no_spec was advanced to (start_tok_idx + n_placeholder)
-            # optimistically; roll back the over-count (= num_rejected) so it
-            # reflects the real committed length (start_idx + len(sampled_ids)).
-            end_idx = self.input_batch.num_tokens_no_spec[req_idx]
-            start_idx = end_idx - n_placeholder
-            end_tok_idx = start_idx + len(sampled_ids)
-            self.input_batch.num_tokens_no_spec[req_idx] = end_tok_idx
+            if max_gen_len == 1:
+                valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
+            else:
+                valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
+                gen_lens = valid_mask.sum(dim=1).tolist()
+                valid_sampled_token_ids = [
+                    seq.tolist()
+                    for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
+                ]
 
-            target_slice = slice(start_idx, end_tok_idx)
-            # The committed tokens must fit within token_ids_cpu
-            # ([num_reqs, max_model_len]); writing past the end is a sizing bug.
-            assert end_tok_idx <= self.input_batch.token_ids_cpu.shape[1], (
-                f"req {req_id}: write end {end_tok_idx} exceeds max_model_len "
-                f"{self.input_batch.token_ids_cpu.shape[1]}"
-            )
-            self.input_batch.token_ids_cpu[req_idx, target_slice] = sampled_ids
+            for i in pre_discard_sampled_tokens_req_indices:
+                valid_sampled_token_ids[i].clear()
+
+            for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
+                sampled_ids = valid_sampled_token_ids[pre_req_idx]
+                if not sampled_ids:
+                    continue
+
+                # The previous step optimistically appended (1 + num_draft)
+                # placeholder tokens to output_token_ids, assuming every draft was
+                # accepted. Now that the true acceptance is known, drop the entire
+                # optimistic guess and append the actual sampled tokens.
+                n_placeholder = 1 + (
+                    pre_num_draft_per_req.get(pre_req_idx, 0)
+                    if pre_num_draft_per_req
+                    else 0
+                )
+                # At most (1 bonus + num_draft) tokens can commit this step, so the
+                # optimistic placeholder count must cover the real sampled count.
+                # num_sampled_tokens <= pre_num_placeholder_tokens guard.
+                assert len(sampled_ids) <= n_placeholder, (
+                    f"req {req_id}: sampled {len(sampled_ids)} tokens > "
+                    f"{n_placeholder} optimistic placeholders -- output_token_ids "
+                    "rollback would drop the wrong elements"
+                )
+                del req_state.output_token_ids[-n_placeholder:]
+                req_state.output_token_ids.extend(sampled_ids)
+
+                if req_id not in self.input_batch.req_id_to_index:
+                    continue
+
+                req_idx = self.input_batch.req_id_to_index[req_id]
+
+                # num_tokens_no_spec was advanced to (start_tok_idx + n_placeholder)
+                # optimistically; roll back the over-count (= num_rejected) so it
+                # reflects the real committed length (start_idx + len(sampled_ids)).
+                end_idx = self.input_batch.num_tokens_no_spec[req_idx]
+                start_idx = end_idx - n_placeholder
+                end_tok_idx = start_idx + len(sampled_ids)
+                self.input_batch.num_tokens_no_spec[req_idx] = end_tok_idx
+
+                target_slice = slice(start_idx, end_tok_idx)
+                # The committed tokens must fit within token_ids_cpu
+                # ([num_reqs, max_model_len]); writing past the end is a sizing bug.
+                assert end_tok_idx <= self.input_batch.token_ids_cpu.shape[1], (
+                    f"req {req_id}: write end {end_tok_idx} exceeds max_model_len "
+                    f"{self.input_batch.token_ids_cpu.shape[1]}"
+                )
+                self.input_batch.token_ids_cpu[req_idx, target_slice] = sampled_ids
 
     def _update_placeholder(
         self,
@@ -4736,7 +4752,7 @@ class TPUModelRunner(GPUModelRunner):
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
         # Update cached state
-        with self._stage_timing.perfetto_stage("update_states"):
+        with _perfetto_stage(self, "update_states"):
             self._update_states(scheduler_output)
         if self._routed_experts is not None:
             # Before the zero-token return below: a step that schedules no
@@ -4759,8 +4775,7 @@ class TPUModelRunner(GPUModelRunner):
                 # num_computed_tokens and num_output_tokens; results still
                 # pending then would subtract them again. No forward overlaps
                 # the wait here.
-                with self._stage_timing.perfetto_stage("wait_prev_async"):
-                    self._modify_prev_results()
+                self._modify_prev_results()
                 self._pre_async_results = None
             if not has_kv_transfer_group():
                 return EMPTY_MODEL_RUNNER_OUTPUT
@@ -4805,7 +4820,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 // self.pcp_manager.sharding_plan.pcp_size
             )
-        with self._stage_timing.perfetto_stage("dp_coord"):
+        with _perfetto_stage(self, "dp_coord"):
             self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
                 dp_local_num_tokens,
                 local_num_chunks,
@@ -4950,7 +4965,7 @@ class TPUModelRunner(GPUModelRunner):
                 chunk_index += 1
                 continue
 
-            with self._stage_timing.perfetto_stage("prepare_inputs"):
+            with _perfetto_stage(self, "prepare_inputs"):
                 (
                     attn_metadata,
                     logits_indices,
@@ -5205,7 +5220,7 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 )
             else:
-                with self._stage_timing.perfetto_stage("compute_logits"):
+                with _perfetto_stage(self, "compute_logits"):
                     if can_use_distributed:
                         chunk_dist_mode = distributed_sampling.select_chunk_mode(
                             self.input_batch, start_index, end_index, self.vocab_size
@@ -5838,8 +5853,7 @@ class TPUModelRunner(GPUModelRunner):
                 # Deliberate stall: this waits for the previous step's D2H copy
                 # before any of this step's sampling is enqueued. Bounded to the
                 # few steps per request where min_tokens falls in this window.
-                with self._stage_timing.perfetto_stage("wait_prev_async"):
-                    self._modify_prev_results()
+                self._modify_prev_results()
                 self._pre_async_results = None
                 return
 
@@ -6342,8 +6356,7 @@ class TPUModelRunner(GPUModelRunner):
                 if self._thinking_budget.needs_output_reseed(
                     r for r in req_ids if r in in_flight
                 ):
-                    with self._stage_timing.perfetto_stage("wait_prev_async"):
-                        self._modify_prev_results()
+                    self._modify_prev_results()
                     self._pre_async_results = None
             tb_step = self._thinking_budget.step_state(
                 req_ids, self.requests, discard_sampled_tokens_req_ids
@@ -6589,8 +6602,7 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if self.scheduler_config.async_scheduling:
-            with self._stage_timing.perfetto_stage("wait_prev_async"):
-                self._modify_prev_results()
+            self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
         # (mirrors the tpu-inference reference, where a single
@@ -6694,7 +6706,7 @@ class TPUModelRunner(GPUModelRunner):
         # this step rather than the next. Note that state.kv_save_nan_check
         # snapshots only the target forward chunks from execute_model(), not
         # the drafter's KV writes above.
-        with self._stage_timing.perfetto_stage("kv_save_poll"):
+        with _perfetto_stage(self, "kv_save_poll"):
             self.maybe_wait_for_kv_save(state.kv_save_nan_check)
             kv_connector_output = self._build_kv_connector_output(scheduler_output)
 
@@ -6823,7 +6835,7 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if not self.scheduler_config.async_scheduling:
-            with self._stage_timing.perfetto_stage("sync_get_output"):
+            with _perfetto_stage(self, "sync_get_output"):
                 final_output = async_output.get_output()
             if not self.is_pooling_model:
                 for i, req_state, seq_len, req_id in request_seq_lens:

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import sys
 import time
 from collections import deque
@@ -28,6 +29,15 @@ from torch_tpu._internal.stream.streams import TpuEvent
 from vllm_torchtpu import envs
 
 _NULL_CONTEXT: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+
+
+def _format_stage_name(stage: str) -> str:
+    """Format a stage name for single-line key=value Perfetto log lines."""
+    if stage and not any(
+        ch.isspace() or ch in ('"', "\\") or ord(ch) < 0x20 for ch in stage
+    ):
+        return stage
+    return json.dumps(stage)
 
 
 @dataclass
@@ -59,13 +69,13 @@ class RunnerStageTiming:
             if emit_perfetto is None
             else emit_perfetto
         )
-        self._perfetto_sink: Callable[[str], Any] = (
-            sys.stderr.write if perfetto_sink is None else perfetto_sink
-        )
+        self._perfetto_sink: Callable[[str], Any] | None = perfetto_sink
 
     def _emit_perfetto_span(self, stage: str, ts_us: int, dur_us: int) -> None:
-        self._perfetto_sink(
-            f"host-stage: name={stage} ts={ts_us} dur={dur_us} rank={self._rank}\n"
+        sink = sys.stderr.write if self._perfetto_sink is None else self._perfetto_sink
+        sink(
+            f"host-stage: name={_format_stage_name(stage)} "
+            f"ts={ts_us} dur={dur_us} rank={self._rank}\n"
         )
 
     @contextlib.contextmanager
@@ -90,10 +100,12 @@ class RunnerStageTiming:
     def host_stage(self, stage: str) -> Iterator[None]:
         if not self._emit_perfetto:
             cpu_start = time.perf_counter()
-            yield
-            self._cpu_samples.append(
-                (self._rank, stage, time.perf_counter() - cpu_start)
-            )
+            try:
+                yield
+            finally:
+                self._cpu_samples.append(
+                    (self._rank, stage, time.perf_counter() - cpu_start)
+                )
             return
 
         ts_us = time.time_ns() // 1000
