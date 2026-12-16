@@ -1351,7 +1351,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     if rh is not None:
         assert ar_shot == 0, "rh all-reduce: no ar_shot"
         assert n == rh_ar._N and rh_ar.supported(mp, h), ("rh all-reduce layout", n, mp, h)
-        assert rh[0] not in rh_ar.Q_MODES or rh_ar.q_supported(mp), ("rh int8 mode: rows % 64 (rh_normalize)", mp)
+        assert rh[0] not in rh_ar.Q_MODES or rh_ar.q_supported(mp, rh[0]), ("rh int8 mode: rows % 64 (rh_normalize)", mp)
     assert not qkvn or (layers == 1 and not debug and not ar_shot & 2 and ar2l is None
                         and not parse_probe(probe)[0]), "qkvn: one layer, no one-shot second all-reduce, no probe"
     k = h
