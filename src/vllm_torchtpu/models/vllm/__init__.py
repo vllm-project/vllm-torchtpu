@@ -159,12 +159,3 @@ def register_models() -> None:
     # vLLM's Qwen3.5 checks and the Qwen3.5 settings; see models/qwen3_5/hooks.py.
     for arch in QWEN3_5_ARCHS:
         MODELS_CONFIG_MAP[arch] = TPUQwen35MoeConfig
-
-    for architecture, module in (
-        ("MuseSparkForCausalLM", "model"),
-        ("MuseSparkForConditionalGeneration", "multimodal"),
-    ):
-        ModelRegistry.register_model(
-            architecture,
-            f"vllm_torchtpu.models.vllm.muse_spark.{module}:{architecture}",
-        )

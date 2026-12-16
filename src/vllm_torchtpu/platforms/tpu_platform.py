@@ -69,6 +69,9 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.spec_decode.dflash2_architectures import (
+    CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+)
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
@@ -244,15 +247,16 @@ _dynamic_compile_unwrapped = False
 
 # Draft architectures TPUModelRunner does not implement: their feature name and
 # the speculative method under which they are rejected (None: any method).
-# XPress refiners and DFlash candidate heads exist only in vLLM's GPU
-# speculator, so TPU's DFlashProposer would serve them as plain DFlash.
+# XPress refiners exist only in vLLM's GPU speculator; DFlash candidate-head
+# drafts remain rejected until a supported TPU drafter is registered (Ricursive
+# and LiLiCorr stay rejected).
 _UNSUPPORTED_DRAFT_ARCHITECTURES: dict[str, tuple[str, str | None]] = {
     "Qwen3XPressModel": ("xpress speculative decoding", "dflash"),
     "DFlashQwen3XPressModel": ("xpress speculative decoding", "dflash"),
-    "DFlash2DraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "DFlash2BeamDraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "DFlash2RicursiveDraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "LiLiCorrDraftModel": ("DFlash candidate-head drafts", "dflash"),
+    **dict.fromkeys(
+        CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+        ("DFlash candidate-head drafts", "dflash"),
+    ),
     "ParseAuxMTPModel": ("Parse 3.5 MTP", None),
 }
 _UNSUPPORTED_ARCHITECTURES = {
@@ -1229,8 +1233,9 @@ class TpuPlatform(Platform):
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
-        # Likewise for a non-bool CPU pinning value.
+        # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
+        additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts
         # (deferred import keeps weight_sync out of early platform load).
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (
