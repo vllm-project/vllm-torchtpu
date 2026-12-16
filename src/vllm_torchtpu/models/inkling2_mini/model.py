@@ -87,6 +87,7 @@ from .conv_state import (
 )
 from .hf_config import Inkling2LoopTextConfig
 from .ops import attention, attn_res
+from .ops.all_reduce import Inkling2AllReduce
 from .ops.lm_head import Inkling2LMHeadMethod, fp32_accumulate_matmul_nt
 
 WeightLoader = Callable[[torch.Tensor, torch.Tensor], None]
@@ -924,6 +925,11 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_model_all_reduce(self) -> Inkling2AllReduce:
+        """`tpu_communicator.SupportsModelAllReduce`: the decode all-reduces
+        on the direct Pallas all-reduce."""
+        return Inkling2AllReduce()
 
     @classmethod
     def get_mamba_state_shape_from_config(

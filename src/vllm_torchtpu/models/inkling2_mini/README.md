@@ -39,6 +39,9 @@ against. Each layer input's block attention residual, loop message gates
 and RMSNorms run as one Pallas kernel (`kernels/attn_res_mix.py`, through
 `ops/attn_res.py`): message-gated inputs on every bucket, ungated ones on
 the buckets of 64 tokens or more (below, they keep the torch code).
+The TP all-reduces of decode-sized activations run a Pallas all-reduce
+(`kernels/direct_all_reduce.py`, installed by `ops/all_reduce.py` through the
+runner's model all-reduce hook); prefill chunks keep XLA's.
 
 Not supported: images (the vision tower is not loaded), MTP / speculative
 decoding, prefix caching (the conv states live in per-request runner slots),
