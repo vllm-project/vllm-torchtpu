@@ -665,10 +665,19 @@ def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
 def _reduce_scatter_col_blocks(x: torch.Tensor, blocks: int) -> torch.Tensor:
     """`_reduce_scatter_rows` of ``x`` per column block: a block's
     reduce-scatter needs only that block, so it overlaps the producer's
-    next block (`MiniMaxM3MoE.output_col_blocks`)."""
+    next block (`MiniMaxM3MoE.output_col_blocks`). The last
+    TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS blocks take the TensorCore's Pallas
+    reduce-scatter instead, beside the earlier blocks' SparseCore ones."""
     if blocks == 1:
         return _reduce_scatter_rows(x)
-    parts = [_reduce_scatter_rows(b) for b in x.chunk(blocks, dim=1)]
+    first_pair = blocks - min(envs.TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS, blocks)
+    ranks = get_tp_group().ranks
+    parts = [
+        pallas_all_reduce.moe_pair_reduce_scatter(ranks, b)
+        if j >= first_pair
+        else _reduce_scatter_rows(b)
+        for j, b in enumerate(x.chunk(blocks, dim=1))
+    ]
     return torch.cat(parts, dim=1)
 
 

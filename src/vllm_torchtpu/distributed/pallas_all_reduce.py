@@ -81,6 +81,9 @@ class _Armed:
     # (kernels that fold that reduce-scatter in, `qrs_armed_for`).
     qrs_tab: np.ndarray | None = None
     qrs_min_rows: int = 0
+    # The chip-pairs-first reduce-scatter (bf16) for the MoE output's last
+    # column blocks (TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS), or None.
+    pair_rs_op: Any = None
     # Small 32- or 16-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
     gather_op: Any = None
     # Its group forms over the DCP groups' lanes (`tp_group_exchange`): the
@@ -471,15 +474,18 @@ def _pair_rs_body(n: int, min_bytes: int, axis: str, table, wire: str):
     return body
 
 
-def _make_rs_op(mesh, min_rows: int, hier: bool = False, pair_wire: str | None = None):
+def _make_rs_op(
+    mesh, min_rows: int, hier: bool = False, pair_wire: str | None = None, tag: str = ""
+):
     """The row reduce-scatter op: qar_reduce_scatter, hierrs_tc (`hier`), or
-    with `pair_wire` the chip-pairs-first kernel from `min_rows` bytes."""
+    with `pair_wire` the chip-pairs-first kernel from `min_rows` bytes. `tag`
+    keeps the op's name apart from another op of the same kernel."""
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     if pair_wire is not None:
         table = pair_reduce_scatter.topology_table(d.id for d in mesh.devices.flat)
         body = _pair_rs_body(n, min_rows, axis, table, pair_wire)
-        name = f"pallas::tp_pair_reduce_scatter_{pair_wire}"
+        name = f"pallas::tp_pair_reduce_scatter_{pair_wire}{tag}"
     elif hier:
         body = _hier_rs_body(axis, min_rows, _chip_perm(_qar_devices(mesh)))
         name = "pallas::tp_hier_reduce_scatter"
@@ -763,6 +769,7 @@ def arm(hidden: int, device: torch.device) -> bool:
     global _ARMED
     max_bytes = min(envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES, kernel.MAX_VIEW_BYTES)
     tp = parallel_state.get_tp_group()
+    moe_pair_rs = envs.TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS > 0
     if max_bytes <= 0 or tp.world_size == 1:
         return False
     refusal = _refusal()
@@ -770,6 +777,11 @@ def arm(hidden: int, device: torch.device) -> bool:
     mesh_index = -1 if mesh is None else ep_mesh_index()
     seen = _gather(dict(refusal=refusal, mesh_index=mesh_index))
     if any(s["refusal"] for s in seen):
+        if moe_pair_rs:
+            raise RuntimeError(
+                "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: the Pallas TP collectives refuse"
+                f" this group: {[s['refusal'] for s in seen]}"
+            )
         logger.warning("tp_all_reduce: not armed: %s", [s["refusal"] for s in seen])
         return False
     if sorted(s["mesh_index"] for s in seen) != list(range(tp.world_size)):
@@ -971,6 +983,11 @@ def arm(hidden: int, device: torch.device) -> bool:
             " >= %d B (TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES); self-test at %d rows passed",
             wire, rs_min_bytes, test_rows,
         )
+    pair_rs_op = None
+    if moe_pair_rs:
+        pair_rs_op = _arm_moe_pair_rs(
+            mesh, rank, mesh_index, n, hidden, device, rank_ordered
+        )
     gather_op = a2a_op = None
     group_stride, group_ops = 0, None
     if envs.TPU_TP_PALLAS_SMALL_ALL_GATHER:
@@ -1013,6 +1030,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         rs_op=rs_op,
         qrs_tab=qrs_tab,
         qrs_min_rows=qrs_min_rows,
+        pair_rs_op=pair_rs_op,
         gather_op=gather_op,
         group_stride=group_stride,
         group_ops=group_ops,
@@ -1040,6 +1058,48 @@ def arm(hidden: int, device: torch.device) -> bool:
             hidden,
         )
     return True
+
+
+def _arm_moe_pair_rs(
+    mesh, rank, mesh_index: int, n: int, hidden: int, device, rank_ordered: bool
+):
+    """TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: the bf16 chip-pairs-first reduce-scatter
+    op for the MoE output's column blocks (hidden / TPU_MOE_COMBINE_COL_BLOCKS
+    columns), self-tested at that width. Raises where it cannot run: the knob
+    asks for it."""
+    if not rank_ordered:
+        raise RuntimeError(
+            "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS needs a rank-ordered mesh"
+            " (mesh index == TP rank)"
+        )
+    if envs.TPU_MOE_COMBINE_COL_BLOCKS <= 1:
+        raise RuntimeError(
+            "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS needs the MoE output in column blocks"
+            " (TPU_MOE_COMBINE_COL_BLOCKS > 1)"
+        )
+    width = hidden // envs.TPU_MOE_COMBINE_COL_BLOCKS
+    test_rows = n * pair_reduce_scatter.CHUNK_ROWS
+    if pair_reduce_scatter.chunk_rows(test_rows, width, n, "bf16") is None:
+        raise RuntimeError(
+            "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: pair_reduce_scatter does not take"
+            f" [{test_rows}, {width}] over {n} ranks"
+        )
+    # Raises on a mesh that is not a tpu7x 2x2x1.
+    op = _make_rs_op(mesh, 1, pair_wire="bf16", tag="_moe")
+    ok = _pair_rs_selftest(op, rank, mesh_index, n, test_rows, width, device, 0.0)
+    if not all(_gather(ok)):
+        raise RuntimeError(
+            f"moe pair reduce-scatter: self-test failed at [{test_rows}, {width}]"
+        )
+    logger.info(
+        "moe reduce-scatter: the last %d column blocks of the SP MoE output take"
+        " pair_reduce_scatter (bf16; TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS); self-test"
+        " at [%d, %d] passed",
+        envs.TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS,
+        test_rows,
+        width,
+    )
+    return op
 
 
 def draft_rh_mode(rh_mode: str) -> str:
@@ -1139,6 +1199,25 @@ def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
     if x.dtype != torch.bfloat16 or x.dim() != 2:
         return None
     return armed.rs_op(x, armed.rank)
+
+
+def moe_pair_reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor:
+    """Row reduce-scatter of bf16 x over the group of `ranks` with the armed
+    chip-pairs-first op (TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS; rank r gets rows
+    [r T/n, (r + 1) T/n) of the sum). Shapes the kernel does not take run a
+    psum_scatter inside the op. Raises when the op is not armed for this group."""
+    armed = _ARMED
+    if armed is None or armed.pair_rs_op is None or tuple(ranks) != armed.ranks:
+        raise RuntimeError(
+            "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: the pair reduce-scatter is not armed"
+            " for this group (needs TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0)"
+        )
+    if x.dtype != torch.bfloat16 or x.dim() != 2:
+        raise ValueError(
+            "pair reduce-scatter takes bf16 [rows, cols],"
+            f" got {x.dtype} {tuple(x.shape)}"
+        )
+    return armed.pair_rs_op(x.contiguous(), armed.rank)
 
 
 def armed_rank(ranks) -> torch.Tensor | None:

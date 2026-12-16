@@ -161,6 +161,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE: bool = False
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
+    TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 0
     TPU_TP_AR_QDQ_ROWS: int = 0
     TPU_TP_QAR_MIN_TOKENS: int = 0
@@ -1618,6 +1619,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # an f32 scale per row and 128 columns (half the cross-chip bytes; lossy).
     "TPU_TP_PAIR_REDUCE_SCATTER_WIRE": env_with_choices(
         "TPU_TP_PAIR_REDUCE_SCATTER_WIRE", "bf16", ["bf16", "int8"]
+    ),
+    # MiniMax M3 SP MoE steps whose output reduce-scatters per hidden-column
+    # block (TPU_MOE_COMBINE_COL_BLOCKS): the last this many blocks take the
+    # chip-pairs-first Pallas reduce-scatter (pair_reduce_scatter, bf16 wire) on
+    # the TensorCore, which idles behind the earlier blocks' XLA (SparseCore)
+    # reduce-scatters, so the two engines move the output at once. Needs the
+    # Pallas all-reduce armed on a rank-ordered tpu7x 2x2x1 TP8 mesh; arming
+    # refuses others. Bits differ from XLA's sum (bf16 partial sums). 0: off.
+    "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS", 0
     ),
     # Pallas TP all-reduce on the activation's own [rows, hidden] layout when
     # rows is a multiple of this value (0, default: off). Off, the kernel runs
