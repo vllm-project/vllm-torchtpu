@@ -152,3 +152,136 @@ def act(y, swiglu, *, op16=False, interpret=False):
         out_shape=jax.ShapeDtypeStruct((t, n2 // 2), y.dtype), in_specs=[vm], out_specs=vm,
         compiler_params=_params(), interpret=interpret, name=f"ds_act-r{t}{'-16' if op16 else ''}",
     )(y)
+
+
+# ---- v0 segment kernel: one draft layer boundary per call, weights streamed through per-matrix VMEM rings ----
+#
+# pre : emb -> AR -> res; norm(res, nw_in) -> qkv = h @ wqkv
+# mid : o = a @ wo -> AR -> add_norm(post) -> gu -> act -> d -> AR -> add_norm(in of next layer) -> next = h @ wnext
+#       (wnext = next layer's wqkv, or the lm_head [vs, h] (trans) for the last layer, after the final norm)
+# Every weight is read once as [K, tn] (or [tn, K]) tiles. Each matrix has its own ring of `slots` tiles; all rings
+# are primed at kernel entry, so the next matrices' first tiles land while the AR / norms run, and a ring slot is
+# refilled as soon as its tile is consumed. The ARs run the served TP all-reduce body (dense_stage.ar_parts).
+
+class _Ring:
+    def __init__(self, src, buf, sems, *, tn, n, trans):
+        self.src, self.buf, self.sems, self.tn, self.n, self.trans = src, buf, sems, tn, n, trans
+        self.slots = buf.shape[0]
+        self.tiles = -(-n // tn)
+
+    def _width(self, i):
+        return min(self.tn, self.n - i * self.tn)
+
+    def _copy(self, i):
+        s, w = i % self.slots, self._width(i)
+        if self.trans:
+            src, dst = self.src.at[pl.ds(i * self.tn, w), :], self.buf.at[s, pl.ds(0, w), :]
+        else:
+            src, dst = self.src.at[:, pl.ds(i * self.tn, w)], self.buf.at[s, :, pl.ds(0, w)]
+        return pltpu.make_async_copy(src, dst, self.sems.at[s])
+
+    def prime(self):
+        for i in range(min(self.slots, self.tiles)):
+            self._copy(i).start()
+
+    def dot(self, x, out_ref, col0=0):
+        """out_ref[:, col0 + tile cols] = bf16(x @ tile) for every tile, in order (one whole-K dot per tile)."""
+        for i in range(self.tiles):
+            self._copy(i).wait()
+            s, w = i % self.slots, self._width(i)
+            if self.trans:
+                y = lax.dot_general(x, self.buf[s, :w, :], (((1,), (1,)), ((), ())), preferred_element_type=F32)
+            else:
+                y = jnp.dot(x, self.buf[s, :, :w], preferred_element_type=F32)
+            out_ref[:, pl.ds(col0 + i * self.tn, w)] = y.astype(out_ref.dtype)
+            if i + self.slots < self.tiles:
+                self._copy(i + self.slots).start()
+
+
+def _norm_rows(r, w, eps):
+    rf = r.astype(F32)
+    return rf * lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps) * w
+
+
+def _seg_body(rank_ref, tab_ref, *refs, kind, arp, hier, eps, swiglu, rings_cfg):
+    from vllm_torchtpu.kernels.experimental.mkb import dense_stage, stage
+    nw = len(rings_cfg)
+    if kind == "pre":
+        (x_in, nw_in, *ws), rest = refs[:2 + nw], refs[2 + nw:]
+        res_in = nw_post = None
+    else:
+        (x_in, res_in, nw_post, nw_in, *ws), rest = refs[:4 + nw], refs[4 + nw:]
+    res_out, y_out = rest[0], rest[1]
+    bufs, sems = rest[2:2 + nw], rest[2 + nw:2 + 2 * nw]
+    xa_v, s_v, gu_v, act_v = rest[2 + 2 * nw:]
+    rings = [_Ring(w, b, s, **c) for w, b, s, c in zip(ws, bufs, sems, rings_cfg)]
+    for r in rings:
+        r.prime()
+    lead = (rank_ref, tab_ref) if hier else (rank_ref,)
+
+    def ar(src, dst):
+        stage.run(arp.kern, [src], [dst], arp.scratch, lead=lead)
+
+    if kind == "pre":
+        ar(x_in, res_out)                                                   # res = AR(emb)
+        h = _norm_rows(res_out[...], nw_in[...], eps).astype(BF16)
+        rings[0].dot(h, y_out)                                              # qkv
+        return
+    r_o, r_gu, r_d, r_nx = rings
+    r_o.dot(x_in[...], xa_v)                                                # o partial
+    ar(xa_v, s_v)                                                           # o AR
+    r = (s_v[...].astype(F32) + res_in[...].astype(F32)).astype(BF16)
+    res_out[...] = r
+    h2 = _norm_rows(r, nw_post[...], eps).astype(BF16)
+    r_gu.dot(h2, gu_v)
+    act_v[...] = dense_stage.ref_act(gu_v[...], *swiglu).astype(BF16)
+    r_d.dot(act_v[...], xa_v)                                               # down partial
+    ar(xa_v, s_v)                                                           # down AR
+    r = (s_v[...].astype(F32) + res_out[...].astype(F32)).astype(BF16)
+    res_out[...] = r
+    h = _norm_rows(r, nw_in[...], eps).astype(BF16)
+    r_nx.dot(h, y_out)                                                      # next qkv / lm_head logits
+
+
+def seg_call(kind, *, rows, h, n, ar_mode, eps, swiglu, x_in, res=None, nw_post=None, nw_in, wo=None, wgu=None,
+             wd=None, wnext, next_trans=False, rank, tab, tn=None, slots=None, interpret=False):
+    """One v0 segment per rank (inside shard_map). rows padded to 16. Returns (res [rows, h], y [rows, N_next])."""
+    tn = dict(dict(o=1024, gu=512, d=1024, qkv=256, lmh=1024), **(tn or {}))
+    slots = dict(dict(o=3, gu=3, d=3, qkv=3, lmh=3), **(slots or {}))
+    from vllm_torchtpu.kernels.experimental.mkb import dense_stage
+    arp = dense_stage.ar_parts(rows, h, n, ar_mode)
+    hier = ar_mode != "flat"
+    nk = "lmh" if next_trans else "qkv"
+    if kind == "pre":
+        mats = [(nk, wnext, next_trans)]
+    else:
+        mats = [("o", wo, False), ("gu", wgu, False), ("d", wd, False), (nk, wnext, next_trans)]
+    rings_cfg, scratch_bufs = [], []
+    for nm, w, tr in mats:
+        k, nn = (w.shape[1], w.shape[0]) if tr else w.shape
+        t_ = min(tn[nm], nn)
+        rings_cfg.append(dict(tn=t_, n=nn, trans=tr))
+        scratch_bufs.append(pltpu.VMEM((slots[nm],) + ((t_, k) if tr else (k, t_)), w.dtype))
+    sems = [pltpu.SemaphoreType.DMA((slots[nm],)) for nm, _, _ in mats]
+    nnext = wnext.shape[0] if next_trans else wnext.shape[1]
+    ff2 = wgu.shape[1] if wgu is not None else 256
+    scratch = scratch_bufs + sems + [pltpu.VMEM((rows, h), BF16), pltpu.VMEM((rows, h), BF16),
+                                     pltpu.VMEM((rows, ff2), BF16), pltpu.VMEM((rows, ff2 // 2), BF16)]
+    vm, anyspec = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
+    f32row = lambda v: v.reshape(1, h).astype(F32)
+    if kind == "pre":
+        ins, specs = [x_in, f32row(nw_in), wnext], [vm, vm, anyspec]
+    else:
+        ins = [x_in, res, f32row(nw_post), f32row(nw_in), wo, wgu, wd, wnext]
+        specs = [vm] * 4 + [anyspec] * 4
+    extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+    return pl.pallas_call(
+        functools.partial(_seg_body, kind=kind, arp=arp, hier=hier, eps=float(eps), swiglu=tuple(swiglu),
+                          rings_cfg=tuple(rings_cfg)),
+        **extra,
+        out_shape=(jax.ShapeDtypeStruct((rows, h), BF16), jax.ShapeDtypeStruct((rows, nnext), BF16)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=2, grid=(1,), in_specs=specs,
+                                               out_specs=(vm, vm), scratch_shapes=scratch),
+        compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20),
+        name=f"ds_seg_{kind}-r{rows}-{ar_mode}{'-lmh' if next_trans else ''}",
+    )(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab, jnp.int32), *ins)

@@ -457,13 +457,15 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret, pk=frozenset())
         emb = jnp.concatenate([uniq[j:j + 1] for j in sel], 0)
         emb = jnp.pad(emb, ((0, t - rows), (0, 0))) + z.astype(BF16)
     with _scope("ar"):
-        res = draft_all_reduce(emb, n, interpret)
+        res = emb if "seg" in pk else draft_all_reduce(emb, n, interpret)
     with _scope("glue"):
         cs = rope_rows(o["rope"], jnp.minimum(base_pos[:, 0], g.max_pos - kq), kq, t)
     dcp_rank = r % g.dcp
     meta = jnp.stack([r ^ 1, dcp_rank]).reshape(1, 2)
     hsum = None
     new_caches = list(caches)
+    if "seg" in pk:
+        return _draft_layers_seg(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs)
     for i in range(g.layers):
         with _scope("w"):
             if hsum is None:
@@ -511,6 +513,62 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret, pk=frozenset())
             drafts = markov_argmax.markov_argmax(lg, anchor, o["mk_w1"], o["mk_w2p"], r.reshape(1),
                                                  (r * g.vs).reshape(1), n, g.vs, lanes=True)
     return drafts, new_caches, logits
+
+
+def _attn_block(o, cache, qkv, cs, draft_seq_lens, meta, dcp_rank, g, t, i):
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge
+    from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
+    d = g.d
+    with _scope("glue"):
+        q = gemma_norm(qkv[:, :g.q].reshape(t, g.hq, d), o[f"qn_{i}"])
+        k = gemma_norm(qkv[:, g.q:g.q + d].reshape(t, 1, d), o[f"kn_{i}"])
+        v = qkv[:, g.q + d:].reshape(t, 1, d)
+        q, k = rope(q, cs), rope(k, cs)
+    with _scope("attn"):
+        q_all = pair_all_gather(q, g.n)
+        out, lse = cda.attend_cached(
+            q_all, cache, draft_seq_lens, o["block_tables"], o["draft_qsl"],
+            head_ranks=g.head_ranks, max_query_len=g.k, sliding_window=g.window, sm_scale=d ** -0.5,
+            dcp=g.dcp, rank=dcp_rank, uniform_blocks=True, raw=True, opt=frozenset({"pagemask", "pf3"}))
+        a = pair_lse_merge.exchange_block(out, lse, meta, q, k, v, q_block=g.k, sm_scale=d ** -0.5,
+                                          causal=False, cache_dtype=jnp.float8_e4m3fn)
+    return a.reshape(t, g.q)
+
+
+def _draft_layers_seg(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs):
+    """F1 v0: the draft layers as 1 + L draft_stage.seg_call segments (weights streamed in-kernel), attention between
+    them as served. emb = the pre-AR draft input [t, h]."""
+    from vllm_torchtpu.kernels.collectives import markov_argmax
+    from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
+    mp = -(-t // 16) * 16
+    pad = lambda x: jnp.pad(x, ((0, mp - x.shape[0]), (0, 0))) if x.shape[0] != mp else x
+    ar_mode = "flat" if t <= 16 else "hier_full"
+    try:
+        tab = _ar_args(g.n, g.h)[5]
+    except Exception:  # noqa: BLE001
+        tab = None
+    tab = np.zeros((16, g.n), np.int32) if tab is None else np.asarray(tab, np.int32)
+    r = _rank()
+    kw = dict(rows=mp, h=g.h, n=g.n, ar_mode=ar_mode, eps=EPS, swiglu=SWIGLU, rank=r, tab=tab)
+    with _scope("seg"):
+        res, qkv = DS.seg_call("pre", x_in=pad(emb), nw_in=o["nw_in_0"], wnext=o["wqkv_0"], **kw)
+    for i in range(g.layers):
+        a = _attn_block(o, caches[i], qkv[:t], cs, draft_seq_lens, meta, dcp_rank, g, t, i)
+        last = i == g.layers - 1
+        with _scope("seg"):
+            res, y = DS.seg_call(
+                "mid", x_in=pad(a), res=res, nw_post=o[f"nw_post_{i}"],
+                nw_in=o["nw_final"] if last else o[f"nw_in_{i + 1}"], wo=o[f"wo_{i}"], wgu=o[f"wgu_{i}"],
+                wd=o[f"wd_{i}"], wnext=o["lm_head"] if last else o[f"wqkv_{i + 1}"], next_trans=last,
+                tn=dict(lmh=512), **kw)
+        if not last:
+            qkv = y
+    logits = y[:rows]
+    with _scope("markov"):
+        lg = logits.reshape(reqs, g.k, g.vs)
+        drafts = markov_argmax.markov_argmax(lg, anchor, o["mk_w1"], o["mk_w2p"], r.reshape(1),
+                                             (r * g.vs).reshape(1), g.n, g.vs, lanes=True)
+    return drafts, caches, logits
 
 
 def small_programs(o, nxt, drafts, g: Geom, t):
@@ -722,3 +780,4 @@ post_c16_dpk_rope = _dpk("rope")
 post_c16_dpk_act = _dpk("act")
 post_c16_dpk_act16 = _dpk("act16")
 post_c16_dpk_all = _dpk("mm", "lmh", "norm", "qkn", "rope", "act")
+post_c16_dseg = _dpk("seg")
