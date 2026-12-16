@@ -181,7 +181,7 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
 
 
 # EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits): T96 needs 2 next to the program (AOT 12-16)
-EP_SLOTS = {96: 2}
+EP_SLOTS = {}  # 3 everywhere (T96 fits: see ws_period SCORES_SCOPED / SHARE_XA, bf16 gate)
 
 
 def envs_kv_stack() -> bool:

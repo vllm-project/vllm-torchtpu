@@ -31,7 +31,7 @@ FIRST = int(os.environ.get("WS_FIRST", "4"))
 AR = os.environ.get("WS_AR", "form")
 # EP stream weight slots per T (a DMA pipeline depth: same bits). One program holds the attention persist + the Kernel A
 # scope: T64 with the served 3 is 5.4 MiB over VMEM (AOT 12-15); WS_SLOTS="64:3" overrides.
-SLOTS = {96: 2}  # T64 fits 3 with qkvn_late (AOT 12-16)
+SLOTS = {}  # 3 everywhere: T96 fits with qkvn_late + borrow + scoped scores + shared xa + bf16 gate (AOT 12-16)
 SLOTS.update({int(a): int(b) for a, b in (kv.split(":") for kv in os.environ.get("WS_SLOTS", "").split(",") if kv)})
 
 # per-layer operand families (name prefix -> stacked name)
@@ -145,6 +145,9 @@ def ws_period_fn(o, cfg, nl, moe="ep", bskip=None, pre=None):
     ar, tab = _form(t, cfg)
     form = None if ar in (None, "flat") else (ar[5:] if ar.startswith("hier_") else ar)
     gate = o["gate_w_stk"]
+    if moe == "ep" and os.environ.get("WS_GATE_BF16", "1") == "1":
+        # the router reads bf16(gate) (router_prec bf16): a bf16 stack is the same bits, half the Kernel A VMEM
+        gate = gate.astype(BF16)
     r = lambda nm, n: o[f"{nm}_stk"].reshape(nl, 1, n).astype(F32)  # noqa: E731
     small = dict(nw=r("norm_w", h), bias=r("bias", gate.shape[1]), s1=r("sh_s1", o["sh_s1_stk"].shape[1]),
                  s2=r("sh_s2", h), gate=gate, w1s=o["sh_w1_stk"], w2s=o["sh_w2_stk"])

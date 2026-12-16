@@ -53,6 +53,13 @@ KA_BARRIER_SKIP = os.environ.get("MKB_WS_KA_BARRIER_SKIP", "0") == "1"
 # (still hidden: waited at o_proj(l+1), after the whole attention). T96: the scoped region is ~6 MiB over without it.
 BORROW_OW_MIN_T = int(os.environ.get("MKB_WS_BORROW_OW_MIN_T", "128"))
 BORROW_OW_MIN_T_EP = int(os.environ.get("MKB_WS_BORROW_OW_MIN_T_EP", "96"))  # EP tail: T96 needs it (AOT 12-16)  # T96 fits with qkvn_late (62, 12-16)
+# MKB_WS_SCORES_SCOPED (default on): the gathered indexer scores (f32 [lanes T, width], 1.5 MiB at T96) and the
+# candidates stage live in the indexer's scoped region instead of persistent VMEM (same bits; frees VMEM next to the
+# Kernel A scope, the largest).
+SCORES_SCOPED = os.environ.get("MKB_WS_SCORES_SCOPED", "1") == "1"
+# MKB_WS_SHARE_XA (default on): the o_proj output (Kernel A's xa, read by AR1 at its entry) is written into the buffer
+# that receives this layer's new residual at Kernel A's end (the residual ping-pong's free half): one [T, H] bf16 less.
+SHARE_XA = os.environ.get("MKB_WS_SHARE_XA", "1") == "1"
 VMEM_CAP = int(float(os.environ.get("MKB_WS_VMEM_CAP_MIB", "63.9")) * (1 << 20))
 
 
@@ -293,6 +300,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
             # 6. + 7. indexer and the folded rows' score-row gather
             def idx_region(out_v, *scr):
+                sc_v, scr = (scr[0], scr[1:]) if SCORES_SCOPED else (scores_v, scr)
                 if idx_early:  # WS_IDX_EARLY: steps 4 / 5 inside the indexer's scope, its table runs under them
                     idx_bufs[:] = [out_v, *scr]
                     sc.enter("mk_s03b_idx_runs")
@@ -303,9 +311,12 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                                                     prologue=not idx_early, **v3)
 
                 def row(i, carry):
-                    scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
+                    sc_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                     return carry
                 lax.fori_loop(0, nrows, row, 0)
+                if SCORES_SCOPED:  # 8. candidates inside the region: the gathered scores live only here
+                    sc.enter("mk_s08_candidates")
+                    stage.run(cp["kern"], [cpos_v, sc_v], [cand_v], cp["scratch"], lead=(vrank_s,))
                 if idx_early:  # the scopes opened in this region close in it
                     sc.close()
             idx_bufs = []
@@ -314,10 +325,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             if not idx_early:
                 gather_qrows()
                 sc.enter("mk_s06_indexer")
-            pl.run_scoped(idx_region, idx_out, *idx_scratch)
-            # 8. candidates
-            sc.enter("mk_s08_candidates")
-            stage.run(cp["kern"], [cpos_v, scores_v], [cand_v], cp["scratch"], lead=(vrank_s,))
+            pl.run_scoped(idx_region, idx_out, *([pltpu.VMEM((nrows, plan.width), F32)] if SCORES_SCOPED else []),
+                          *idx_scratch)
+            if not SCORES_SCOPED:  # 8. candidates
+                sc.enter("mk_s08_candidates")
+                stage.run(cp["kern"], [cpos_v, scores_v], [cand_v], cp["scratch"], lead=(vrank_s,))
             # 9. parts all-to-all
             sc.enter("mk_s09_a2a_start")
             for a in range(lanes):
@@ -340,7 +352,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
             pf[0].wait()
             pf[1].wait()
-            xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
+            xa_r = res_c[1 - j % 2] if SHARE_XA else xa_v  # SHARE_XA: o_proj out in the residual-out buffer
+            xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
 
             def next_ow():
                 @pl.when(lay + 1 < P.base + P.layers)
@@ -362,7 +375,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                                             e["s2e"].at[er], e["moves"].at[er], ovl=ovl,
                                             x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
             kern = functools.partial(parts.kern, routed=hook)
-            vm = [xa_v, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
+            vm = [xa_r, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
             if ka_pre:
                 for (i, _), v in zip(KA_PRE, pre_v):
                     vm[i] = v
@@ -422,13 +435,13 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         *[pltpu.VMEM((t, d), BF16)] * 4,                   # k, v, iq, ik
         pltpu.VMEM((lanes, t, d), BF16),                   # gathered index q
         pltpu.VMEM((nrows + plan.q_pad, d), F32),          # indexer q rows
-        pltpu.VMEM((nrows, plan.width), F32),              # gathered scores
+        pltpu.VMEM((8, 128) if SCORES_SCOPED else (nrows, plan.width), F32),  # gathered scores (scoped: a stand-in)
         pltpu.VMEM((nrows, 2 * topk), F32),                # candidates
         pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all in
         pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all out
         pltpu.VMEM((hl, t, d), BF16),                      # rotated q
         pltpu.VMEM((t, hl * d), BF16),                     # attention out
-        pltpu.VMEM((t, g.h), BF16),                        # o_proj out (xa)
+        pltpu.VMEM((8, 128) if SHARE_XA else (t, g.h), BF16),  # o_proj out (xa; SHARE_XA: a stand-in)
         pltpu.VMEM(tuple(ow1.shape), ow1.dtype),           # o_w (one layer)
         pltpu.VMEM(tuple(o_s.shape[1:]), F32),             # o_s
         pltpu.VMEM(tuple(s_table.shape), s_table.dtype),   # o_proj row-scale table
@@ -450,7 +463,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + ka_pers
     persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
-    idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
+    idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4 + ((nrows * plan.width * 4 + cp["vmem_bytes"]) if SCORES_SCOPED else 0)
     if os.environ.get("MKB_WS_VMEM_DEBUG") == "1":
         big = sorted(((_bytes([x]), getattr(x, "shape", None), str(getattr(x, "dtype", ""))) for x in scratch),
                      key=lambda z: -z[0])[:14]
