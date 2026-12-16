@@ -202,10 +202,15 @@ def prebuild() -> bool:
     return True
 
 
-def _retain_rank(out: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
-    """Keep the rank tensor lifted across shape-variant traces."""
-    value = rank[0].to(out.dtype)
-    return out + (value - value)
+def _retain_rank(x: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
+    """Keep the rank tensor lifted across shape-variant traces.
+
+    Applied to the all-reduce's input, where the zero add fuses into the op
+    that produces it; on the output of a large SparseCore all-reduce it was a
+    separate pass over the whole tensor.
+    """
+    value = rank[0].to(x.dtype)
+    return x + (value - value)
 
 
 def all_reduce_or(
@@ -235,4 +240,4 @@ def all_reduce_or(
         return fallback(x)
     if rows <= armed.max_rows:
         return armed.op(x.flatten(0, -2), armed.rank).view(x.shape)
-    return _retain_rank(fallback(x), armed.rank)
+    return fallback(_retain_rank(x, armed.rank))
