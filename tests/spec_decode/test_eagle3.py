@@ -3274,3 +3274,12 @@ def test_max_loop_bucket_is_the_padded_max_num_reqs():
     """The loop bucket p for max_num_reqs requests: the token padding that
     holds them, not max_num_reqs itself."""
     assert _loop_inputs_proposer()._max_loop_bucket() == 32
+
+
+def test_max_loop_bucket_clamps_to_largest_token_padding():
+    """Interleaved PCP narrows num_tokens_paddings below max_num_reqs;
+    _max_loop_bucket caps at the largest compiled padding instead of raising."""
+    proposer = _loop_inputs_proposer()
+    proposer.runner.num_tokens_paddings = [512]
+    proposer.runner.max_num_reqs = 1024
+    assert proposer._max_loop_bucket() == 512

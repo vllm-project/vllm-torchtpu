@@ -382,7 +382,11 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
             ):
                 crosses_boundary = True
 
-        if not q_lens_list or not any(n > 0 for n in q_lens_list):
+        if any(n < 0 for n in q_lens_list):
+            raise ValueError(
+                f"num_scheduled_tokens_per_req must be non-negative, got {q_lens_list}."
+            )
+        if not q_lens_list or all(n == 0 for n in q_lens_list):
             return None
         if crosses_boundary:
             raise NotImplementedError(
@@ -417,7 +421,9 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
         num_scheduled_tokens_per_req: Any,
     ) -> int:
         del scheduler_output
-        scheduled = np.asarray(num_scheduled_tokens_per_req, dtype=np.int32)
+        scheduled = np.asarray(num_scheduled_tokens_per_req, dtype=np.int64)
+        if scheduled.ndim != 1:
+            raise ValueError("num_scheduled_tokens_per_req must be a 1D array.")
         chunk = self._evaluate_chunk(
             runner=runner,
             start_index=start_index,

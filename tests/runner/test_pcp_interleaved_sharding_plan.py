@@ -1197,3 +1197,31 @@ def test_size_interleaved_pcp_chunk_rejects_bucket_above_max():
             max_num_tokens=16,
             dp_target_bucket=32,
         )
+
+
+@pytest.mark.parametrize(
+    ("scheduled", "match"),
+    [
+        (np.asarray(8), "1D array"),
+        ([[4, 4]], "1D array"),
+        ([-1], "non-negative"),
+        ([8, -1], "non-negative"),
+    ],
+)
+def test_chunk_local_padded_num_tokens_rejects_non_1d_and_negative(scheduled, match):
+    r = _make_runner(
+        num_computed_tokens=[0, 0],
+        prompt_tokens=[8, 8],
+        scheduled_tokens=[8, 8],
+        token_paddings=[512],
+        pcp_size=2,
+        block_size=16,
+    )
+    _attach_interleaved_manager(r, pcp_size=2, pcp_rank=0, interleave_size=4)
+    with pytest.raises(ValueError, match=match):
+        r.pcp_manager.chunk_local_padded_num_tokens(
+            runner=r,
+            scheduler_output=None,
+            start_index=0,
+            num_scheduled_tokens_per_req=scheduled,
+        )
