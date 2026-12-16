@@ -807,8 +807,12 @@ def test_delta_layers_domain_ep_shard_offsets_with_dp() -> None:
     assert probe._shard_index(ep_var) == 3  # dp_rank * tp_size + tp_rank = 1*2 + 1
     assert probe._shard_index(tp_var) == 1  # tp_rank
 
-    ep_rank_spec = {"capacity": 32, "trainer_shards": [1] * len(ep_var.global_shape)}
-    tp_rank_spec = {"capacity": 16, "trainer_shards": [1] * len(tp_var.global_shape)}
+    ep_shards = [1] * len(ep_var.global_shape)
+    ep_shards[ep_var.shard_dim] = ep_var.num_shards
+    tp_shards = [1] * len(tp_var.global_shape)
+    tp_shards[tp_var.shard_dim] = tp_var.num_shards
+    ep_rank_spec = {"capacity": 32, "trainer_shards": ep_shards}
+    tp_rank_spec = {"capacity": 16, "trainer_shards": tp_shards}
     with _patched_ws() as (ws_cls, _):
         sync = raiden_worker_sync.RaidenWorkerSync(
             "rollout",
@@ -1109,6 +1113,78 @@ def test_engine_delta_layers_init_rebind_and_metrics() -> None:
         engine.shutdown()
         engine.init_transfer_engine(engine.parse_init_info({"job_name": "rollout"}))
         assert "delta_layers" not in ws_cls.call_args.kwargs
+        engine.shutdown()
+
+
+def test_engine_delta_layers_reinit_rejects_dtype_divisibility_and_split() -> None:
+    """Re-init rejects float32, indivisible shards, and split slices pre-teardown."""
+    from vllm.config.weight_transfer import WeightTransferConfig
+
+    model = Qwen2ForCausalLM(tp_size=2)
+    model.model.norm.weight.data = model.model.norm.weight.data.float()
+    vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            eplb_config=None,
+        ),
+        model_config=SimpleNamespace(quantization=None, hf_config=None),
+        additional_config={},
+    )
+    engine = raiden_worker_sync.RaidenWeightTransferEngine(
+        WeightTransferConfig(backend="raiden"),
+        vllm_cfg,  # type: ignore[arg-type]
+        torch.device("cpu"),
+        model,
+    )
+    engine.set_sharding_coords(ShardingCoords(tp_rank=1, tp_size=2))
+    with _patched_ws() as (ws_cls, ws_inst):
+        engine.init_transfer_engine(engine.parse_init_info({"job_name": "rollout"}))
+        assert ws_cls.call_count == 1
+
+        # 1. float32 weight (4-byte element) rejected before teardown.
+        with pytest.raises(RuntimeError, match="element_size=4"):
+            engine.init_transfer_engine(
+                engine.parse_init_info(
+                    {
+                        "job_name": "rollout",
+                        "delta_layers": {
+                            "model.norm.weight": {"capacity": 8, "trainer_shards": [1]}
+                        },
+                    }
+                )
+            )
+        # 2. Global dim not evenly divisible by trainer_shards rejected before teardown.
+        with pytest.raises(RuntimeError, match="does not evenly divide"):
+            engine.init_transfer_engine(
+                engine.parse_init_info(
+                    {
+                        "job_name": "rollout",
+                        "delta_layers": {
+                            _QKV: {"capacity": 8, "trainer_shards": [3, 2]}
+                        },
+                    }
+                )
+            )
+        # 3. Local TP slice splitting a trainer shard rejected before teardown.
+        with pytest.raises(RuntimeError, match="splits trainer shard extent"):
+            engine.init_transfer_engine(
+                engine.parse_init_info(
+                    {
+                        "job_name": "rollout",
+                        "delta_layers": {
+                            _QKV: {"capacity": 8, "trainer_shards": [1, 1]}
+                        },
+                    }
+                )
+            )
+        ws_inst.shutdown.assert_not_called()
+        assert ws_cls.call_count == 1
         engine.shutdown()
 
 

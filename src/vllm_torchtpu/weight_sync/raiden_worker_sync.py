@@ -539,7 +539,8 @@ def _resolve_delta_layers(
 ) -> dict[int, dict[str, Any]]:
     """Map exact bound parameter names in ``delta_layers`` to layer indices.
 
-    Raises ``RuntimeError`` on unbound names or ``trainer_shards`` rank mismatch.
+    Raises ``RuntimeError`` on unbound names, unsupported element sizes,
+    rank/divisibility mismatches, or local slices that split a trainer shard.
     """
     exact_index = {v.name: idx for idx, v in enumerate(variables)}
 
@@ -550,19 +551,47 @@ def _resolve_delta_layers(
         if idx is None:
             missing.append(delta_name)
             continue
-        rank = len(variables[idx].global_shape)
-        if len(spec["trainer_shards"]) != rank:
+        var = variables[idx]
+        elem_size = var.tensor.element_size()
+        if elem_size not in (1, 2):
+            raise RuntimeError(
+                f"{job_name}: delta_layers[{delta_name!r}] has element_size="
+                f"{elem_size} ({var.tensor.dtype}); delta sync requires 1- or "
+                "2-byte elements."
+            )
+        global_shape = [int(d) for d in var.global_shape]
+        local_shape = [int(d) for d in var.tensor.shape]
+        trainer_shards = list(spec["trainer_shards"])
+        if len(trainer_shards) != len(global_shape):
             raise RuntimeError(
                 f"{job_name}: delta_layers[{delta_name!r}]['trainer_shards']="
-                f"{spec['trainer_shards']} has rank {len(spec['trainer_shards'])}, "
-                f"but bound weight {variables[idx].name!r} has rank {rank} "
-                f"(global shape {variables[idx].global_shape})."
+                f"{trainer_shards} has rank {len(trainer_shards)}, "
+                f"but bound weight {var.name!r} has rank {len(global_shape)} "
+                f"(global shape {global_shape})."
             )
+        offsets = _shard_offsets(var, shard_indices[idx])
+        for dim_idx, (gdim, ldim, off, nshards) in enumerate(
+            zip(global_shape, local_shape, offsets, trainer_shards, strict=True)
+        ):
+            if gdim % nshards != 0:
+                raise RuntimeError(
+                    f"{job_name}: delta_layers[{delta_name!r}]['trainer_shards']"
+                    f"[{dim_idx}]={nshards} does not evenly divide global dim "
+                    f"{gdim} (global shape {global_shape})."
+                )
+            shard_extent = gdim // nshards
+            if off % shard_extent != 0 or ldim % shard_extent != 0:
+                raise RuntimeError(
+                    f"{job_name}: delta_layers[{delta_name!r}] local slice "
+                    f"[{off}:{off + ldim}] on dim {dim_idx} splits trainer "
+                    f"shard extent {shard_extent} (global={gdim}, "
+                    f"trainer_shards={nshards})."
+                )
         native[idx] = {
             "patch_capacity": spec["capacity"],
-            "sender_shards": list(spec["trainer_shards"]),
-            "global_shape": list(variables[idx].global_shape),
-            "shard_offsets": [_shard_offsets(variables[idx], shard_indices[idx])],
+            "sender_shards": trainer_shards,
+            "global_shape": global_shape,
+            "shard_offsets": [offsets],
         }
     if missing:
         raise RuntimeError(
@@ -867,7 +896,6 @@ class RaidenWorkerSync:
                 **delta_kwargs,
             )
             if delta_kwargs:
-                delta_map = delta_kwargs["delta_layers"]
                 patch_bytes = sum(
                     sum(int(s) for s in info["segments_per_shard"])
                     * int(info["segment_words"])
@@ -882,7 +910,7 @@ class RaidenWorkerSync:
                     self.dp_size,
                     self.tp_rank,
                     self.tp_size,
-                    len(delta_map),
+                    len(delta_kwargs["delta_layers"]),
                     patch_bytes / 2**20,
                 )
         elif ptrs != self._bound_ptrs:
