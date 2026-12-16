@@ -96,8 +96,11 @@ def test_parse_table_rejects_bad_tables():
         mp.parse_table({"moe0": [0, 1]})
 
 
-def test_builtin_minimax_table_is_a_permutation_per_moe_layer():
-    data = mp._read("builtin:minimax_m31_agentx_perm_r5")
+@pytest.mark.parametrize(
+    "name", ["minimax_m31_agentx_perm_r5", "minimax_m31_agentx_perm_r6"]
+)
+def test_builtin_minimax_table_is_a_permutation_per_moe_layer(name):
+    data = mp._read(f"builtin:{name}")
     table = mp.parse_table(data)
     assert sorted(table) == list(range(3, 60))
     for perm in table.values():

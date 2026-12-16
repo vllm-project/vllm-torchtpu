@@ -114,6 +114,17 @@ def test_explicit_placement_and_fitted_builtin():
         assert len(set(plan.rep_logical)) == 64, key
 
 
+@pytest.mark.parametrize(
+    "name", ["minimax_m31_agentx_perm_r5_rx2", "minimax_m31_agentx_perm_r6_rx2"]
+)
+def test_served_two_copy_builtins_are_valid_placements(name):
+    fitted = rx._load_source(f"builtin:{name}")
+    assert set(fitted) == {f"L{i}" for i in range(3, 60)}
+    for key, value in fitted.items():
+        plan = rx.explicit_placement(128, 8, 2, value["rep"])
+        assert len(set(plan.rep_logical)) == 16, key
+
+
 # --------------------------------------------------------------------------
 # Router remap
 # --------------------------------------------------------------------------
