@@ -1333,8 +1333,9 @@ def test_wide_value_head_bf16_state_matches_fp32_on_bf16_values():
     """A wide bf16 pool state goes through the compact window like fp32.
 
     Both runs resume from the same bf16-representable states, so the bf16 run
-    stores the fp32 run's state rounded to bf16 (within 1 ULP, since the two
-    dtypes may pick different tiles) and conv state and output agree.
+    stores the fp32 run's state rounded to bf16 (within 1 ULP, or a tiny
+    absolute error near zero, since the two dtypes may pick different tiles);
+    conv state is bitwise equal and output agrees.
     """
     idx = jnp.asarray([1, 2, 3], dtype=jnp.int32)
     qsl, seq_lens, distribution = [0, 1, 2, 66], [7, 9, 96], [2, 3, 3]
