@@ -41,6 +41,9 @@ from vllm_torchtpu.kernels.attention_preprocessing.tuned_block_sizes import (
 # stored into it (token tiles, quantization fragments) must be a multiple of 32.
 _ROW_ALIGN = 32
 _BF16_ROW_TILE = 16  # rows of one BF16 (16, 128) tile
+# Rows of one matmul. Two dots per 512-row tile schedule slightly tighter than
+# one; each row's products do not depend on the split.
+_DOT_ROWS = 256
 # Headroom over the ``vmem_bytes`` estimate when the call asks only for what it
 # needs (as in qa_rope).
 _VMEM_MARGIN = 8 * 1024 * 1024
@@ -92,6 +95,7 @@ def _qb_rope_kernel(
     out_words = out_hbm.bitcast(jnp.uint32)  # [tokens, heads/2, head_dim]
     token_start = pl.multiple_of(tile * tb, tb)  # within this segment
     products = (even_ref, odd_ref)
+    dot_rows = _DOT_ROWS if tb % _DOT_ROWS == 0 else tb
 
     def weight_copy(w, pair):
         """Head pair ``pair`` of window ``w`` into half ``w % 2`` of the buffer."""
@@ -230,13 +234,13 @@ def _qb_rope_kernel(
                 weights = head_ref.at[:, pl.ds(pair * 2 * head_dim, 2 * head_dim)]
             else:
                 weights = weight_ref.at[window % 2, pair]
-            tokens = pl.ds(token_start, tb)
             for half in range(2):
-                products[pair % 2][half] = jnp.dot(
-                    encoded_ref[tokens, :],
-                    weights[:, pl.ds(half * head_dim, head_dim)],
-                    preferred_element_type=jnp.float32,
-                )
+                for rows in range(0, tb, dot_rows):
+                    products[pair % 2][half, pl.ds(rows, dot_rows), :] = jnp.dot(
+                        encoded_ref[pl.ds(token_start + rows, dot_rows), :],
+                        weights[:, pl.ds(half * head_dim, head_dim)],
+                        preferred_element_type=jnp.float32,
+                    )
 
         for pair in range(pairs):
             if not defer and pair - 1 in posted:
