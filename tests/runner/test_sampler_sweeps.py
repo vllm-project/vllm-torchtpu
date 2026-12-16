@@ -77,6 +77,7 @@ def _runner(seen, speculative=False):
         _topk_candidate_blocks=lambda: 0,
         sample_from_logits_func=lambda logits, *args, **kwargs: logits,
         gather_logprobs=lambda logits, ids: SimpleNamespace(logprobs=logits),
+        gather_sampled_logprobs=lambda logits, ids: SimpleNamespace(logprobs=logits),
         gather_logprobs_for_token_ids=lambda logits, *args: SimpleNamespace(
             logprobs=logits
         ),
@@ -234,6 +235,12 @@ def test_rotated_sweeps_hold_no_collective():
         )
     graphs += _trace(
         TPUModelRunner.gather_logprobs,
+        runner,
+        logits,
+        torch.zeros(n, 1, dtype=torch.int64),
+    )
+    graphs += _trace(
+        TPUModelRunner.gather_sampled_logprobs,
         runner,
         logits,
         torch.zeros(n, 1, dtype=torch.int64),

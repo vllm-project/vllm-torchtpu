@@ -295,7 +295,7 @@ class TestRunnerIntegration:
                 tokens.view(-1, 1), torch.zeros(1, 1), torch.zeros(1, dtype=torch.int64)
             )
 
-        runner.gather_logprobs = gather_logprobs
+        runner.gather_sampled_logprobs = gather_logprobs
         out = run_sample_tokens(runner)
         assert out.sampled_token_ids == [[2]]
         assert seen_logprob_logits[0][0, 4].item() == pytest.approx(3.0)
