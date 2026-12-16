@@ -16,8 +16,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
-import sys
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -27,17 +25,14 @@ from typing import Any
 from torch_tpu._internal.stream.streams import TpuEvent
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.runner.host_stage_emit import (
+    _format_stage_name as _format_stage_name,
+)
+from vllm_torchtpu.runner.host_stage_emit import (
+    emit_host_stage_span as emit_host_stage_span,
+)
 
 _NULL_CONTEXT: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
-
-
-def _format_stage_name(stage: str) -> str:
-    """Format a stage name for single-line key=value Perfetto log lines."""
-    if stage and not any(
-        ch.isspace() or ch in ('"', "\\") or ord(ch) < 0x20 for ch in stage
-    ):
-        return stage
-    return json.dumps(stage)
 
 
 @dataclass
@@ -58,24 +53,35 @@ class RunnerStageTiming:
         rank: int,
         *,
         emit_perfetto: bool | None = None,
+        rank0_only: bool | None = None,
         perfetto_sink: Callable[[str], Any] | None = None,
     ):
         self._rank = str(rank)
         self._cpu_samples: list[tuple[str, str, float]] = []
         # Includes active stages; saturation keeps CPU samples only.
         self._pending: deque[_PendingTiming] = deque()
-        self._emit_perfetto = (
-            bool(envs.TPU_HOST_STAGE_PERFETTO)
-            if emit_perfetto is None
-            else emit_perfetto
-        )
+        if emit_perfetto is None:
+            only_r0 = (
+                bool(envs.TPU_HOST_STAGE_PERFETTO_RANK0_ONLY)
+                if rank0_only is None
+                else rank0_only
+            )
+            self._emit_perfetto = bool(envs.TPU_HOST_STAGE_PERFETTO) and (
+                not only_r0 or rank == 0
+            )
+        else:
+            self._emit_perfetto = bool(emit_perfetto) and (
+                True if rank0_only is None else (not rank0_only or rank == 0)
+            )
         self._perfetto_sink: Callable[[str], Any] | None = perfetto_sink
 
     def _emit_perfetto_span(self, stage: str, ts_us: int, dur_us: int) -> None:
-        sink = sys.stderr.write if self._perfetto_sink is None else self._perfetto_sink
-        sink(
-            f"host-stage: name={_format_stage_name(stage)} "
-            f"ts={ts_us} dur={dur_us} rank={self._rank}\n"
+        emit_host_stage_span(
+            stage,
+            ts_us,
+            dur_us,
+            self._rank,
+            sink=self._perfetto_sink,
         )
 
     @contextlib.contextmanager

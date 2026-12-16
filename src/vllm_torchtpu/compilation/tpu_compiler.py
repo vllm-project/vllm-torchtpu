@@ -175,6 +175,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
     "TPU_HOST_STAGE_PERFETTO",
+    "TPU_HOST_STAGE_PERFETTO_RANK0_ONLY",
     "USE_PHASED_PROFILER",
     # Raiden KV-transfer orchestration/identity only; consumed at serving time
     # by the KV connector and never affect the compiled graph.

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -228,19 +229,28 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         copy_state: AsyncTPUCopyState | None,
         discard_sampled_tokens_req_indices: list[int],
         routed_experts: "PendingRoutedExperts | None" = None,
+        *,
+        stage_timing: Any = None,
     ):
         self._model_runner_output: ModelRunnerOutput = model_runner_output
         self.copy_state = copy_state
         self.discard_sampled_tokens_req_indices = discard_sampled_tokens_req_indices
         self.routed_experts = routed_experts
+        self._stage_timing = stage_timing
 
     def get_output(self) -> ModelRunnerOutput:
-        output = self._get_sampled_output()
-        if self.routed_experts is not None:
-            output.aux_output_connector_output = self.routed_experts.process_output(
-                output.sampled_token_ids
-            )
-        return output
+        ctx = (
+            self._stage_timing.perfetto_stage("async_get_output")
+            if self._stage_timing is not None
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            output = self._get_sampled_output()
+            if self.routed_experts is not None:
+                output.aux_output_connector_output = self.routed_experts.process_output(
+                    output.sampled_token_ids
+                )
+            return output
 
     def _get_sampled_output(self) -> ModelRunnerOutput:
         if self.copy_state is None:

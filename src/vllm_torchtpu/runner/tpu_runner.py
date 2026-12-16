@@ -1542,22 +1542,23 @@ class TPUModelRunner(GPUModelRunner):
     ) -> None:
         if not has_kv_transfer_group():
             return
-        kv_connector = get_kv_transfer_group()
-        assert scheduler_output.kv_connector_metadata is not None
-        # Upstream parity (gpu_model_runner calls this before every forward;
-        # base-class default is a no-op): lets connectors with async saves
-        # fence in-flight stores whose source blocks the scheduler is about
-        # to reuse (OffloadingConnector jobs_to_flush) before the forward
-        # overwrites them.
-        kv_connector.handle_preemptions(scheduler_output.kv_connector_metadata)
-        kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
-        # forward_context is unused by TPUConnector; pass None.
-        if wait_for_completion:
-            kv_connector.start_load_kv(
-                None, wait_for_completion=True, report_completion=report_completion
-            )
-        else:
-            kv_connector.start_load_kv(None)
+        with _perfetto_stage(self, "kv_setup"):
+            kv_connector = get_kv_transfer_group()
+            assert scheduler_output.kv_connector_metadata is not None
+            # Upstream parity (gpu_model_runner calls this before every forward;
+            # base-class default is a no-op): lets connectors with async saves
+            # fence in-flight stores whose source blocks the scheduler is about
+            # to reuse (OffloadingConnector jobs_to_flush) before the forward
+            # overwrites them.
+            kv_connector.handle_preemptions(scheduler_output.kv_connector_metadata)
+            kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
+            # forward_context is unused by TPUConnector; pass None.
+            if wait_for_completion:
+                kv_connector.start_load_kv(
+                    None, wait_for_completion=True, report_completion=report_completion
+                )
+            else:
+                kv_connector.start_load_kv(None)
 
     def maybe_wait_for_kv_save(self, nan_check: KVSaveNanCheck | None = None) -> None:
         if has_kv_transfer_group():
@@ -1649,18 +1650,20 @@ class TPUModelRunner(GPUModelRunner):
     def kv_connector_no_forward(
         self, scheduler_output, vllm_config
     ) -> ModelRunnerOutput:
-        # Only Raiden inline mode blocks; otherwise the no-forward step returns
-        # immediately and the scheduler re-polls get_finished each step until
-        # the loads land.
-        self.maybe_setup_kv_connector(
-            scheduler_output, wait_for_completion=dist_utils.get_raiden_inline_load()
-        )
-        kv_connector_output = self._build_kv_connector_output(scheduler_output)
-        if kv_connector_output is None:
-            return EMPTY_MODEL_RUNNER_OUTPUT
-        output = copy.copy(EMPTY_MODEL_RUNNER_OUTPUT)
-        output.kv_connector_output = kv_connector_output
-        return output
+        with _perfetto_stage(self, "kv_no_forward"):
+            # Only Raiden inline mode blocks; otherwise the no-forward step returns
+            # immediately and the scheduler re-polls get_finished each step until
+            # the loads land.
+            self.maybe_setup_kv_connector(
+                scheduler_output,
+                wait_for_completion=dist_utils.get_raiden_inline_load(),
+            )
+            kv_connector_output = self._build_kv_connector_output(scheduler_output)
+            if kv_connector_output is None:
+                return EMPTY_MODEL_RUNNER_OUTPUT
+            output = copy.copy(EMPTY_MODEL_RUNNER_OUTPUT)
+            output.kv_connector_output = kv_connector_output
+            return output
 
     def _init_speculative_decoding(self) -> None:
         self.drafter = None
@@ -4848,14 +4851,17 @@ class TPUModelRunner(GPUModelRunner):
         # tokens get plain text embeddings, and the model produces garbage.
         if self.supports_mm_inputs and self._pp_is_first:
             if self._dp_lockstep_enabled():
-                self._execute_dp_mm_encoder(scheduler_output)
+                with _perfetto_stage(self, "mm_encoder"):
+                    self._execute_dp_mm_encoder(scheduler_output)
             else:
                 has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
                 if has_encoder_inputs:
-                    synchronize_tensors()
-                self._execute_mm_encoder(scheduler_output)
-                if has_encoder_inputs:
-                    synchronize_tensors()
+                    with _perfetto_stage(self, "mm_encoder"):
+                        synchronize_tensors()
+                        self._execute_mm_encoder(scheduler_output)
+                        synchronize_tensors()
+                else:
+                    self._execute_mm_encoder(scheduler_output)
 
         step_token_store = (
             self.model_adapter.begin_step() if self.model_adapter is not None else None
@@ -4981,71 +4987,76 @@ class TPUModelRunner(GPUModelRunner):
                     scheduler_output, start_index, num_decode_reqs, num_windowed_reqs
                 )
 
-            # Seed newly-advanced mamba state blocks before the forward reads
-            # them (chunk boundaries, decode crossings, prefix-cache resumes).
-            self._flush_mamba_state_seed_copies()
+            with _perfetto_stage(self, "chunk_token_sub"):
+                # Seed newly-advanced mamba state blocks before the forward reads
+                # them (chunk boundaries, decode crossings, prefix-cache resumes).
+                self._flush_mamba_state_seed_copies()
 
-            # A recycled slot/block still carries the previous request's read
-            # offset; clear it before this chunk's forward gathers it.
-            self._reset_read_offsets_for_new_requests(start_index, num_reqs)
+                # A recycled slot/block still carries the previous request's read
+                # offset; clear it before this chunk's forward gathers it.
+                self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
-            )
-            # Async spec: the drafts the target verifies live in the substituted
-            # input_ids (host input_ids_cpu holds placeholders), so re-source the
-            # rejection sampler's draft_token_ids from the device.
-            if (
-                self.scheduler_config.async_scheduling
-                and spec_decode_metadata is not None
-                and len(cur_input_indices) > 0
-            ):
-                spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
+                input_ids = self._apply_async_token_substitution(
+                    self.input_ids, cur_input_indices, pre_next_tokens_indices
                 )
-            elif (
-                spec_decode_metadata is not None
-                and spec_decode_metadata.draft_token_ids is None
-            ):
-                # Nothing substituted this chunk, so the host drafts are real.
-                spec_decode_metadata.draft_token_ids = (
-                    spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
-                )
-            draft_input_ids_src = input_ids
+                # Async spec: the drafts the target verifies live in the substituted
+                # input_ids (host input_ids_cpu holds placeholders), so re-source the
+                # rejection sampler's draft_token_ids from the device.
+                if (
+                    self.scheduler_config.async_scheduling
+                    and spec_decode_metadata is not None
+                    and len(cur_input_indices) > 0
+                ):
+                    spec_decode_metadata.draft_token_ids = (
+                        compiled_extract_draft_token_ids(
+                            input_ids,
+                            spec_decode_metadata.final_logits_indices,
+                            spec_decode_metadata.target_logits_indices,
+                        )
+                    )
+                elif (
+                    spec_decode_metadata is not None
+                    and spec_decode_metadata.draft_token_ids is None
+                ):
+                    # Nothing substituted this chunk, so the host drafts are real.
+                    spec_decode_metadata.draft_token_ids = (
+                        spec_decode_metadata.upload_deferred_draft_token_ids(
+                            self.device
+                        )
+                    )
+                draft_input_ids_src = input_ids
 
-            # Slice the per-chunk multimodal mask/embeddings (the chunk
-            # covers requests [start_index, end_index) in req order). Offsets
-            # come from the host-side cumsum, so no per-chunk device sync.
-            chunk_mm_inputs = None
-            if is_mm_embed_full is not None:
-                assert mm_tok_cumsum is not None
-                tok_start = int(mm_tok_cumsum[start_index])
-                tok_end = int(mm_tok_cumsum[end_index])
-                is_mm_chunk = is_mm_embed_full[tok_start:tok_end]
-                if mm_cumsum_np is not None:
-                    assert mm_embeds_flat is not None
-                    mm_start = int(mm_cumsum_np[tok_start])
-                    mm_cnt = int(mm_cumsum_np[tok_end]) - mm_start
-                    chunk_embeds = (
-                        [mm_embeds_flat[mm_start : mm_start + mm_cnt]]
-                        if mm_cnt > 0
-                        else []
+                # Slice the per-chunk multimodal mask/embeddings (the chunk
+                # covers requests [start_index, end_index) in req order). Offsets
+                # come from the host-side cumsum, so no per-chunk device sync.
+                chunk_mm_inputs = None
+                if is_mm_embed_full is not None:
+                    assert mm_tok_cumsum is not None
+                    tok_start = int(mm_tok_cumsum[start_index])
+                    tok_end = int(mm_tok_cumsum[end_index])
+                    is_mm_chunk = is_mm_embed_full[tok_start:tok_end]
+                    if mm_cumsum_np is not None:
+                        assert mm_embeds_flat is not None
+                        mm_start = int(mm_cumsum_np[tok_start])
+                        mm_cnt = int(mm_cumsum_np[tok_end]) - mm_start
+                        chunk_embeds = (
+                            [mm_embeds_flat[mm_start : mm_start + mm_cnt]]
+                            if mm_cnt > 0
+                            else []
+                        )
+                    else:
+                        chunk_embeds = []
+                    chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
+
+                self._record_input_staging_fence()
+                if self._pp_is_first:
+                    input_ids, inputs_embeds = self._get_model_inputs(
+                        input_ids, chunk_mm_inputs
                     )
                 else:
-                    chunk_embeds = []
-                chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
-
-            self._record_input_staging_fence()
-            if self._pp_is_first:
-                input_ids, inputs_embeds = self._get_model_inputs(
-                    input_ids, chunk_mm_inputs
-                )
-            else:
-                # Later stages start from the previous stage's hidden
-                # states; the token ids only size the forward.
-                inputs_embeds = None
+                    # Later stages start from the previous stage's hidden
+                    # states; the token ids only size the forward.
+                    inputs_embeds = None
             # Run the decoder
             # set_forward_context: vLLM's native context for attention metadata
             # set_vllm_model_wrapper_context: TPU-specific context for mesh info
@@ -6711,86 +6722,91 @@ class TPUModelRunner(GPUModelRunner):
             kv_connector_output = self._build_kv_connector_output(scheduler_output)
 
         if self.scheduler_config.async_scheduling:
-            # A replicated (draft_tp=1) drafter proposes independently per TP
-            # rank and the proposals are not bit-identical; async verifies
-            # each rank's OWN drafts (no driver round-trip like sync), so the
-            # ranks drift apart and the output corrupts. Pin every rank to
-            # rank 0's proposal; sharded drafters skip this.
-            eagle3_drafts = self._sync_replicated_drafts_across_tp(eagle3_drafts)
+            with _perfetto_stage(self, "async_spec_park"):
+                # A replicated (draft_tp=1) drafter proposes independently per TP
+                # rank and the proposals are not bit-identical; async verifies
+                # each rank's OWN drafts (no driver round-trip like sync), so the
+                # ranks drift apart and the output corrupts. Pin every rank to
+                # rank 0's proposal; sharded drafters skip this.
+                eagle3_drafts = self._sync_replicated_drafts_across_tp(eagle3_drafts)
 
-            if (
-                eagle3_drafts is not None
-                and scheduler_output.has_structured_output_requests
-            ):
-                # The deferred grammar-bitmask will fetch these drafts via
-                # take_draft_token_ids() to replace the async scheduler's -1
-                # splaceholders. Stage after the TP pin above so the host
-                # copy matches what gets substituted on device.
-                self.spec_decode_manager.stage_draft_token_ids_for_host(
-                    eagle3_drafts, state.num_reqs_list
-                )
-
-            # Build the async substitution source from the drafts proposed
-            # above: the [bonus, draft_1..K] source + 1+K next_token_indices,
-            # and the per-request rejected count to park.
-            spec_num_rejected = None
-            num_draft_per_req = None
-            if is_spec_step:
-                (
-                    next_tokens_tpu_chunks,
-                    next_token_indices,
-                    spec_num_rejected,
-                    num_draft_per_req,
-                ) = self._assemble_async_spec_substitution(
-                    eagle3_drafts, next_tokens_per_chunk, state
-                )
-            elif self._is_async_drafter and next_tokens_tpu_chunks:
-                # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
-                # branch parked a stride-1 source (sampled token only). Rebuild
-                # it as a stride-(1+K) [bonus, draft_1..K] source carrying real
-                # prompt-context drafts so the NEXT step's verify gets real
-                # drafts instead of placeholders.
-                (
-                    next_tokens_tpu_chunks,
-                    next_token_indices,
-                    spec_num_rejected,
-                    num_draft_per_req,
-                ) = self._assemble_async_prefill_bootstrap(
-                    eagle3_drafts,
-                    combined_selected_tokens,
-                    combined_selected_tokens_real_lens,
-                )
-            req_id_to_index_copy = {}
-            if not self.is_pooling_model:
-                req_id_to_index_copy = self._update_placeholder(
-                    discard_sampled_tokens_req_indices,
-                    request_seq_lens,
-                    next_token_indices,
-                    num_draft_per_req,
-                )
-            if next_tokens_tpu_chunks:
-                if len(next_tokens_tpu_chunks) == 1:
-                    next_tokens_tpu = next_tokens_tpu_chunks[0]
-                else:
-                    next_tokens_tpu = torch.cat(next_tokens_tpu_chunks, dim=0)
-                # Spec only (stride 1+K); pure-non-spec async keeps its
-                # stride-1 source + existing precompile.
-                if spec_num_rejected is not None:
-                    next_tokens_tpu, spec_num_rejected = self._park_async_spec_source(
-                        next_tokens_tpu, spec_num_rejected
+                if (
+                    eagle3_drafts is not None
+                    and scheduler_output.has_structured_output_requests
+                ):
+                    # The deferred grammar-bitmask will fetch these drafts via
+                    # take_draft_token_ids() to replace the async scheduler's -1
+                    # splaceholders. Stage after the TP pin above so the host
+                    # copy matches what gets substituted on device.
+                    self.spec_decode_manager.stage_draft_token_ids_for_host(
+                        eagle3_drafts, state.num_reqs_list
                     )
-                self._pre_async_results = AsyncPreResults(
-                    req_ids=req_ids,
-                    next_tokens_tpu=next_tokens_tpu,
-                    request_seq_lens=request_seq_lens,
-                    discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
-                    req_id_to_index_copy=req_id_to_index_copy,
-                    copy_state=copy_state,
-                    spec_decode_num_rejected_tokens=spec_num_rejected,
-                    num_draft_per_req=num_draft_per_req,
-                )
-            else:
-                self._pre_async_results = None
+
+                # Build the async substitution source from the drafts proposed
+                # above: the [bonus, draft_1..K] source + 1+K next_token_indices,
+                # and the per-request rejected count to park.
+                spec_num_rejected = None
+                num_draft_per_req = None
+                if is_spec_step:
+                    (
+                        next_tokens_tpu_chunks,
+                        next_token_indices,
+                        spec_num_rejected,
+                        num_draft_per_req,
+                    ) = self._assemble_async_spec_substitution(
+                        eagle3_drafts, next_tokens_per_chunk, state
+                    )
+                elif self._is_async_drafter and next_tokens_tpu_chunks:
+                    # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
+                    # branch parked a stride-1 source (sampled token only). Rebuild
+                    # it as a stride-(1+K) [bonus, draft_1..K] source carrying real
+                    # prompt-context drafts so the NEXT step's verify gets real
+                    # drafts instead of placeholders.
+                    (
+                        next_tokens_tpu_chunks,
+                        next_token_indices,
+                        spec_num_rejected,
+                        num_draft_per_req,
+                    ) = self._assemble_async_prefill_bootstrap(
+                        eagle3_drafts,
+                        combined_selected_tokens,
+                        combined_selected_tokens_real_lens,
+                    )
+                req_id_to_index_copy = {}
+                if not self.is_pooling_model:
+                    req_id_to_index_copy = self._update_placeholder(
+                        discard_sampled_tokens_req_indices,
+                        request_seq_lens,
+                        next_token_indices,
+                        num_draft_per_req,
+                    )
+                if next_tokens_tpu_chunks:
+                    if len(next_tokens_tpu_chunks) == 1:
+                        next_tokens_tpu = next_tokens_tpu_chunks[0]
+                    else:
+                        next_tokens_tpu = torch.cat(next_tokens_tpu_chunks, dim=0)
+                    # Spec only (stride 1+K); pure-non-spec async keeps its
+                    # stride-1 source + existing precompile.
+                    if spec_num_rejected is not None:
+                        next_tokens_tpu, spec_num_rejected = (
+                            self._park_async_spec_source(
+                                next_tokens_tpu, spec_num_rejected
+                            )
+                        )
+                    self._pre_async_results = AsyncPreResults(
+                        req_ids=req_ids,
+                        next_tokens_tpu=next_tokens_tpu,
+                        request_seq_lens=request_seq_lens,
+                        discard_sampled_tokens_req_indices=(
+                            discard_sampled_tokens_req_indices
+                        ),
+                        req_id_to_index_copy=req_id_to_index_copy,
+                        copy_state=copy_state,
+                        spec_decode_num_rejected_tokens=spec_num_rejected,
+                        num_draft_per_req=num_draft_per_req,
+                    )
+                else:
+                    self._pre_async_results = None
 
         pooler_output: list[torch.Tensor | None] = []
         if self.is_pooling_model:
@@ -6832,6 +6848,11 @@ class TPUModelRunner(GPUModelRunner):
                 copy_state=copy_state,
                 discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
                 routed_experts=routed_experts_output,
+                stage_timing=(
+                    self._stage_timing
+                    if self.scheduler_config.async_scheduling
+                    else None
+                ),
             )
 
         if not self.scheduler_config.async_scheduling:

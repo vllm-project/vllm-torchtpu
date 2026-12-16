@@ -214,6 +214,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     TPU_HOST_STAGE_PERFETTO: bool = False
+    TPU_HOST_STAGE_PERFETTO_RANK0_ONLY: bool = True
 
 
 def env_with_choices(
@@ -1381,6 +1382,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # to stderr for Perfetto trace generation. Orthogonal to stage_timing_host_only
     # (which only disables device TpuEvent timing without emitting Perfetto traces).
     "TPU_HOST_STAGE_PERFETTO": env_bool("TPU_HOST_STAGE_PERFETTO", False),
+    # Restrict TPU runner host-stage Perfetto emissions to rank 0 (default on) to
+    # reduce log volume on multi-chip TP slices; set to 0/false to emit all ranks.
+    # Does not suppress vLLM core (EngineCore / AsyncLLM) host-stage spans.
+    "TPU_HOST_STAGE_PERFETTO_RANK0_ONLY": env_bool(
+        "TPU_HOST_STAGE_PERFETTO_RANK0_ONLY", True
+    ),
 }
 
 

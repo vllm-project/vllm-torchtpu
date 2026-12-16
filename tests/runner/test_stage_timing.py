@@ -180,6 +180,7 @@ def test_perfetto_enabled_emits_utc_ts_and_monotonic_dur(
     events, monkeypatch, env_value
 ):
     monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", env_value)
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO_RANK0_ONLY", "0")
     wall_ns = iter(
         [
             1_700_000_000_123_456_999,
@@ -225,6 +226,7 @@ def test_perfetto_enabled_emits_utc_ts_and_monotonic_dur(
 
 def test_perfetto_saturation_fallback_emits_once(events, monkeypatch):
     monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO_RANK0_ONLY", "0")
     monkeypatch.setattr(
         stage_timing.RunnerStageTiming, "MAX_IN_FLIGHT_DEVICE_TIMINGS", 1
     )
@@ -283,6 +285,7 @@ def test_perfetto_emits_span_when_stage_body_raises(events, monkeypatch):
 
 def test_perfetto_clamps_negative_monotonic_delta_to_zero(events, monkeypatch):
     monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO_RANK0_ONLY", "0")
     wall_ns = iter([5_000_000, 6_000_000, 7_000_000])
     mono_ns = iter([5_000, 1_000, 5_000, 1_000, 5_000, 1_000])
     monkeypatch.setattr(
@@ -312,6 +315,7 @@ def test_perfetto_clamps_negative_monotonic_delta_to_zero(events, monkeypatch):
 
 def test_perfetto_default_sink_writes_to_stderr_dynamically(events, monkeypatch):
     monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO_RANK0_ONLY", "0")
     monkeypatch.setattr(
         stage_timing,
         "time",
@@ -402,3 +406,117 @@ def test_host_stage_disabled_records_cpu_sample_when_body_raises(events, monkeyp
     ):
         raise ValueError("host boom")
     assert timing.take_samples() == ([("1", "output_assembly", 0.75)], [])
+
+
+def test_perfetto_rank0_only_default_suppresses_nonzero_ranks(events, monkeypatch):
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    monkeypatch.delenv("TPU_HOST_STAGE_PERFETTO_RANK0_ONLY", raising=False)
+
+    # Rank 1 must stay on the disabled fast path (no time_ns / perf_counter_ns).
+    clock = iter([1.0, 1.5])
+    monkeypatch.setattr(
+        stage_timing, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
+    rank1_lines: list[str] = []
+    timing_r1 = stage_timing.RunnerStageTiming(1, perfetto_sink=rank1_lines.append)
+    assert timing_r1.perfetto_stage("prepare_inputs") is stage_timing._NULL_CONTEXT
+    with timing_r1.host_stage("output_assembly"):
+        pass
+    assert rank1_lines == []
+
+    # Rank 0 emits normally under default RANK0_ONLY=True.
+    monkeypatch.setattr(
+        stage_timing,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: 50_000_000,
+            perf_counter_ns=iter([10_000, 35_000]).__next__,
+        ),
+    )
+    rank0_lines: list[str] = []
+    timing_r0 = stage_timing.RunnerStageTiming(0, perfetto_sink=rank0_lines.append)
+    with timing_r0.perfetto_stage("prepare_inputs"):
+        pass
+    assert rank0_lines == ["host-stage: name=prepare_inputs ts=50000 dur=25 rank=0\n"]
+
+
+def test_perfetto_rank0_only_false_emits_all_ranks(events, monkeypatch):
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO", "1")
+    monkeypatch.setenv("TPU_HOST_STAGE_PERFETTO_RANK0_ONLY", "0")
+    monkeypatch.setattr(
+        stage_timing,
+        "time",
+        SimpleNamespace(
+            time_ns=iter([10_000_000, 20_000_000]).__next__,
+            perf_counter_ns=iter([0, 4_000, 0, 9_000]).__next__,
+        ),
+    )
+    lines: list[str] = []
+    t0 = stage_timing.RunnerStageTiming(0, perfetto_sink=lines.append)
+    t3 = stage_timing.RunnerStageTiming(3, perfetto_sink=lines.append)
+    with t0.perfetto_stage("dp_coord"):
+        pass
+    with t3.perfetto_stage("dp_coord"):
+        pass
+    assert lines == [
+        "host-stage: name=dp_coord ts=10000 dur=4 rank=0\n",
+        "host-stage: name=dp_coord ts=20000 dur=9 rank=3\n",
+    ]
+
+
+def test_emit_host_stage_span_optional_pid_and_tid():
+    lines: list[str] = []
+    stage_timing.emit_host_stage_span(
+        "sched_schedule", 1000, 50, "core", tid="EngineCore-42", sink=lines.append
+    )
+    stage_timing.emit_host_stage_span(
+        "custom",
+        2000,
+        75,
+        "frontend",
+        pid="vllm:host",
+        tid="AsyncLLM thread",
+        sink=lines.append,
+    )
+    assert lines == [
+        "host-stage: name=sched_schedule ts=1000 dur=50 rank=core tid=EngineCore-42\n",
+        (
+            "host-stage: name=custom ts=2000 dur=75 rank=frontend "
+            'pid=vllm:host tid="AsyncLLM thread"\n'
+        ),
+    ]
+
+
+def test_async_output_emits_async_get_output_span(events, monkeypatch):
+    from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
+
+    monkeypatch.setattr(
+        stage_timing,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: 77_000_000,
+            perf_counter_ns=iter([1_000, 19_000]).__next__,
+        ),
+    )
+    lines: list[str] = []
+    timing = stage_timing.RunnerStageTiming(
+        0, emit_perfetto=True, perfetto_sink=lines.append
+    )
+    out_obj = SimpleNamespace(sampled_token_ids=[])
+    async_out = AsyncTPUModelRunnerOutput(
+        model_runner_output=out_obj,
+        copy_state=None,
+        discard_sampled_tokens_req_indices=[],
+        stage_timing=timing,
+    )
+    assert async_out.get_output() is out_obj
+    assert lines == ["host-stage: name=async_get_output ts=77000 dur=18 rank=0\n"]
+
+    # Without stage_timing (e.g. sync mode / existing callers), nothing emits.
+    plain_out = AsyncTPUModelRunnerOutput(
+        model_runner_output=out_obj,
+        copy_state=None,
+        discard_sampled_tokens_req_indices=[],
+    )
+    assert plain_out.get_output() is out_obj
+    assert len(lines) == 1

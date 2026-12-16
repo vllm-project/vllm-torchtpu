@@ -184,6 +184,14 @@ PATCHES = (
         "vllm_torchtpu.models.mamba.config:register_mamba3_config",
         ("plugin_load",),
     ),
+    # Host-stage Perfetto tracing for vLLM core / frontend (no-op unless
+    # TPU_HOST_STAGE_PERFETTO=1). Placed after all functional engine_core
+    # patches so it wraps the final scheduler / input_processor methods.
+    Patch(
+        "vllm_torchtpu.tracing.vllm_core_host_stage:"
+        "install_vllm_core_host_stage_patches",
+        _ENGINE,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
