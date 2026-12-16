@@ -70,21 +70,25 @@ def _safe_to_pack(new_req) -> bool:
     an ndarray. Excluded (kept as lists): multimodal (M-RoPE grid scan over
     the ids), prompt embeds / mixed inputs, thinking_token_budget (upstream
     ThinkingBudgetState compares list slices), prompt logprobs and custom
-    logits-processor args."""
-    if getattr(new_req, "mm_features", None):
+    logits-processor args.
+
+    The fields are read directly: should the pinned vLLM rename one, the
+    AttributeError turns packing off (``_maybe_pack_prompt_ids``) instead of
+    packing a request that the field would have excluded."""
+    if new_req.mm_features:
         return False
-    if getattr(new_req, "prompt_embeds", None) is not None:
+    if new_req.prompt_embeds is not None:
         return False
-    if getattr(new_req, "prompt_is_token_ids", None) is not None:
+    if new_req.prompt_is_token_ids is not None:
         return False
-    sp = getattr(new_req, "sampling_params", None)
+    sp = new_req.sampling_params
     if sp is None:
         return False
-    if getattr(sp, "thinking_token_budget", None) is not None:
+    if sp.thinking_token_budget is not None:
         return False
-    if getattr(sp, "prompt_logprobs", None) is not None:
+    if sp.prompt_logprobs is not None:
         return False
-    return not getattr(sp, "extra_args", None)
+    return not sp.extra_args
 
 
 def pack_new_request_prompt_ids(scheduler_output, min_len: int = 1024) -> int:
@@ -93,14 +97,14 @@ def pack_new_request_prompt_ids(scheduler_output, min_len: int = 1024) -> int:
     list. Only the NewRequestData attributes are replaced; the engine's Request
     keeps its own list. Returns the number of tokens packed."""
     packed = 0
-    for new_req in getattr(scheduler_output, "scheduled_new_reqs", None) or ():
-        ids = getattr(new_req, "prompt_token_ids", None)
+    for new_req in scheduler_output.scheduled_new_reqs:
+        ids = new_req.prompt_token_ids
         if type(ids) is not list or len(ids) < min_len or not _safe_to_pack(new_req):
             continue
         arr = pack_prompt_ids(ids)
         if arr is None:
             continue
-        if getattr(new_req, "prefill_token_ids", None) is ids:
+        if new_req.prefill_token_ids is ids:
             new_req.prefill_token_ids = arr
         new_req.prompt_token_ids = arr
         packed += len(arr)

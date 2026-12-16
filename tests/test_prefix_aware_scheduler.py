@@ -12,20 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+import enum
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config import KVTransferConfig
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.packed_ids import PackedPromptIds
-from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    PrefixAwareScheduler,
+    is_waiting_status,
+)
 
 
 def _make_request(
@@ -324,6 +331,17 @@ def test_epoch_cache_reuses_longest_cache_hit_and_invalidates_on_epoch_change(
     assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 4
 
 
+def test_waiting_statuses_are_vllms_waiting_and_preempted():
+    assert is_waiting_status(SimpleNamespace(status=RequestStatus.WAITING))
+    assert is_waiting_status(SimpleNamespace(status=RequestStatus.PREEMPTED))
+    assert not is_waiting_status(SimpleNamespace(status=RequestStatus.RUNNING))
+    # A member of another enum is not one of vLLM's, whatever its name.
+    other = enum.Enum("Other", ["WAITING", "PREEMPTED"])
+    assert not is_waiting_status(SimpleNamespace(status=other.WAITING))
+    with pytest.raises(AttributeError):
+        is_waiting_status(SimpleNamespace())
+
+
 def _running_request(request_id: str, prompt: int, computed: int) -> SimpleNamespace:
     return SimpleNamespace(
         request_id=request_id,
@@ -332,15 +350,21 @@ def _running_request(request_id: str, prompt: int, computed: int) -> SimpleNames
     )
 
 
+def _step_output(**fields) -> SchedulerOutput:
+    """vLLM's SchedulerOutput as its scheduler returns it, with ``fields``."""
+    out = dataclasses.replace(SchedulerOutput.make_empty(), preempted_req_ids=set())
+    return dataclasses.replace(out, **fields)
+
+
 def _make_step_scheduler(running, monkeypatch, budget=8192):
     """A PrefixAwareScheduler whose vLLM schedule() records what it saw."""
-    seen = {}
+    seen = {"out": _step_output()}
 
     def fake_schedule(self, *args, **kwargs):
         seen["order"] = [r.request_id for r in self.running]
         seen["budget"] = self.max_num_scheduled_tokens
         seen["args"] = (args, kwargs)
-        return "out"
+        return seen["out"]
 
     monkeypatch.setattr(AsyncScheduler, "schedule", fake_schedule, raising=False)
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
@@ -357,7 +381,16 @@ def _make_step_scheduler(running, monkeypatch, budget=8192):
     s._kv_prefetch_n = 0
     s._kv_prefetch_cap = None
     s._promote_warmest_switch = True
+    s.kv_cache_manager = _kv_manager_with_free_blocks(4321)
     return s, seen
+
+
+def _kv_manager_with_free_blocks(num_free: int) -> SimpleNamespace:
+    """A KV cache manager stand-in whose block pool has ``num_free`` free
+    blocks, read as vLLM's ``BlockPool.get_num_free_blocks``."""
+    return SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=lambda: num_free)
+    )
 
 
 def test_decoders_first_moves_decoders_ahead_of_partial_prefills(monkeypatch):
@@ -371,7 +404,7 @@ def test_decoders_first_moves_decoders_ahead_of_partial_prefills(monkeypatch):
     s, seen = _make_step_scheduler(running, monkeypatch)
     running_list = s.running
 
-    assert s.schedule(True) == "out"
+    assert s.schedule(True) is seen["out"]
 
     # Decoders come first in stable order; prefilling requests keep FCFS order.
     assert seen["order"] == ["d1", "d2", "p1", "new", "p2"]
@@ -379,15 +412,19 @@ def test_decoders_first_moves_decoders_ahead_of_partial_prefills(monkeypatch):
     assert seen["args"] == ((True,), {})
 
 
-def test_decoders_first_is_noop_without_a_mix(monkeypatch):
-    for running in (
+@pytest.mark.parametrize(
+    "running",
+    [
         [_running_request("d1", 10, 10), _running_request("d2", 10, 12)],
         [_running_request("p1", 10, 5), _running_request("p2", 10, 0)],
         [],
-    ):
-        s, seen = _make_step_scheduler(running, monkeypatch)
-        s.schedule()
-        assert seen["order"] == [r.request_id for r in running]
+    ],
+    ids=["all-decoding", "all-prefilling", "empty"],
+)
+def test_decoders_first_is_noop_without_a_mix(monkeypatch, running):
+    s, seen = _make_step_scheduler(running, monkeypatch)
+    s.schedule()
+    assert seen["order"] == [r.request_id for r in running]
 
 
 def test_no_step_token_cap_with_many_decoders(monkeypatch):
@@ -421,7 +458,7 @@ def test_a_decode_leg_step_ships_long_new_prompts_packed(monkeypatch):
 
     s, _ = _make_step_scheduler([], monkeypatch)
     long_req, short_req = text_request(4096), text_request(100)
-    out = SimpleNamespace(scheduled_new_reqs=[long_req, short_req])
+    out = _step_output(scheduled_new_reqs=[long_req, short_req])
     monkeypatch.setattr(
         AsyncScheduler, "schedule", lambda self, *a, **k: out, raising=False
     )
@@ -430,6 +467,85 @@ def test_a_decode_leg_step_ships_long_new_prompts_packed(monkeypatch):
     assert long_req.prefill_token_ids is long_req.prompt_token_ids
     assert long_req.prompt_token_ids.tolist() == list(range(4096))
     assert type(short_req.prompt_token_ids) is list
+
+
+def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
+    """A decode-leg step that admits the only waiting request, from
+    ``kv_holding_waiting``, counts as a step with requests waiting, and the
+    telemetry line counts decoding and prefilling requests after the step,
+    as it counts running ones."""
+    from vllm_torchtpu.core import prefix_aware_scheduler
+
+    s, _ = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s._last_sched_log_t = float("-inf")
+    loading = _make_request("loading", num_tokens=4000, num_computed_tokens=2048)
+    loading.num_prompt_tokens = 4000
+    s.kv_holding_waiting.add_request(loading)
+    out = _step_output(total_num_scheduled_tokens=96)
+
+    def fake_schedule(self, *args, **kwargs):
+        self.kv_holding_waiting.remove(loading)
+        self.running.append(loading)
+        return out
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", fake_schedule, raising=False)
+    lines = []
+    monkeypatch.setattr(
+        prefix_aware_scheduler.logger, "info", lambda msg, *a: lines.append(msg % a)
+    )
+    assert s.schedule() is out
+    (line,) = [x for x in lines if x.startswith("prefix-scheduler telemetry:")]
+    assert "running=2 waiting=0 decoding=1 prefilling=1 " in line
+    assert "stop=drained " in line
+    assert " pool_free=4321 " in line
+    assert "min_steps=1 min_small_steps_waiting=0 min_stops=drained:1" in line
+
+
+@pytest.mark.parametrize(
+    "field", ["scheduled_new_reqs", "preempted_req_ids", "total_num_scheduled_tokens"]
+)
+def test_a_decode_leg_step_reads_vllms_scheduler_output_fields(monkeypatch, field):
+    """schedule() reads the step's new requests, preempted ids and scheduled
+    tokens from vLLM's SchedulerOutput directly, so a renamed field raises
+    instead of silently turning off packing or the ``preempted`` and
+    ``budget`` stops."""
+    assert field in {f.name for f in dataclasses.fields(SchedulerOutput)}
+    s, seen = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s.kv_holding_waiting.add_request(_make_request("w", num_tokens=4000))
+    fields = vars(_step_output(total_num_scheduled_tokens=96))
+    seen["out"] = SimpleNamespace(**{k: v for k, v in fields.items() if k != field})
+    with pytest.raises(AttributeError, match=field):
+        s.schedule()
+
+
+def test_pool_free_is_read_from_vllms_block_pool():
+    """The telemetry line's ``pool_free`` is the free block count of vLLM's
+    block pool, read directly: a renamed method or a failing count raises
+    instead of logging ``pool_free=None``."""
+    assert callable(BlockPool.get_num_free_blocks)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = _kv_manager_with_free_blocks(17)
+    assert s._get_num_free_blocks() == 17
+    s.kv_cache_manager = SimpleNamespace(block_pool=SimpleNamespace())
+    with pytest.raises(AttributeError, match="get_num_free_blocks"):
+        s._get_num_free_blocks()
+
+    def failing_count():
+        raise RuntimeError("free block count failed")
+
+    s.kv_cache_manager = SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=failing_count)
+    )
+    with pytest.raises(RuntimeError, match="free block count failed"):
+        s._get_num_free_blocks()
 
 
 def test_waiting_loop_stop_reason_and_admission_telemetry():
@@ -448,10 +564,13 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s._parked_reserved_blocks = 0
     s._decode_throttle_switch = False
     s._kv_prefetch_cap = None
-    out = SimpleNamespace(total_num_scheduled_tokens=640, num_scheduled_tokens={})
+    s.kv_cache_manager = _kv_manager_with_free_blocks(250)
+    out = _step_output(total_num_scheduled_tokens=640)
 
     s._step_wait_event = None
     assert s._waiting_loop_stop_reason(out, 1) == "other"
+    preempted = _step_output(total_num_scheduled_tokens=640, preempted_req_ids={"r"})
+    assert s._waiting_loop_stop_reason(preempted, 1) == "preempted"
 
     # The first stop of a waiting request wins; running requests are ignored.
     s._note_waiting_stop(SimpleNamespace(status=RequestStatus.RUNNING), "align0")
@@ -462,7 +581,7 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
 
     s._step_wait_event = None
     assert s._waiting_loop_stop_reason(out, 1) == "other"
-    full = SimpleNamespace(total_num_scheduled_tokens=8192, num_scheduled_tokens={})
+    full = _step_output(total_num_scheduled_tokens=8192)
     assert s._waiting_loop_stop_reason(full, 1) == "budget"
     # A skipped request back in `waiting` is deferred, not unreached.
     s.deferred_waiting = set(s.waiting)
@@ -492,6 +611,7 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     text = s._admission_telemetry("lookahead0")
     assert "stop=lookahead0" in text
     assert "inflight_reserved=0" in text
+    assert " pool_free=250 " in text
     assert "min_steps=4 min_small_steps_waiting=2" in text
     assert "min_stops=lookahead0:2,drained:1" in text
     # The per-minute counters restart after each telemetry line.
@@ -515,6 +635,7 @@ def test_admission_telemetry_reads_the_throttle_not_the_prefetch_hook(monkeypatc
     s._kv_prefetch_cap = 0
     s._kv_prefetch_n = 1
     s._kv_prefetch_full_refusals = 0
+    s.kv_cache_manager = _kv_manager_with_free_blocks(0)
     assert s._inflight_prefill_reserved_blocks() == 1 << 30
     assert s._kv_prefetch_full_refusals == 1
 
@@ -522,8 +643,55 @@ def test_admission_telemetry_reads_the_throttle_not_the_prefetch_hook(monkeypatc
     assert s._kv_prefetch_full_refusals == 1
 
 
+@pytest.mark.parametrize("chunk", [0, 640])
+def test_a_zero_mamba_aligned_chunk_is_the_waiting_stop(monkeypatch, chunk):
+    """The override returns vLLM's block-aligned chunk with every argument
+    passed on, and names ``align0`` as the step's waiting stop only when that
+    chunk is 0 tokens."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
+
+    def base_split(self, *args):
+        seen.append(args)
+        return chunk
+
+    monkeypatch.setattr(Scheduler, "_mamba_block_aligned_split", base_split)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s._is_kv_consumer = True
+    s._step_wait_event = None
+    request = SimpleNamespace(status=RequestStatus.WAITING)
+    assert s._mamba_block_aligned_split(request, 1000, 64, 128) == chunk
+    assert seen == [(request, 1000, 64, 128)]
+    assert s._step_wait_event == (None if chunk else "align0")
+
+
+@pytest.mark.parametrize("chunk", [0, 640])
+def test_a_zero_lookahead_chunk_is_the_waiting_stop(monkeypatch, chunk):
+    """The override returns vLLM's chunk after the MTP lookahead reserve with
+    every argument passed on, and names ``lookahead0`` as the step's waiting
+    stop only when that chunk is 0 tokens."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
+
+    def base_reserve(self, *args):
+        seen.append(args)
+        return chunk
+
+    monkeypatch.setattr(Scheduler, "_reserve_prefill_lookahead", base_reserve)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s._is_kv_consumer = True
+    s._step_wait_event = None
+    s._kv_prefetch_in_waiting = False
+    request = SimpleNamespace(status=RequestStatus.WAITING)
+    assert s._reserve_prefill_lookahead(request, 2048, 1000) == chunk
+    assert seen == [(request, 2048, 1000)]
+    assert s._step_wait_event == (None if chunk else "lookahead0")
+
+
 def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
-    """vLLM 0.33 passes ``max_cache_hit_length`` (an aux-output connector's
+    """vLLM 0.34 passes ``max_cache_hit_length`` (an aux-output connector's
     bound); the override must take it, pass it on, and never reuse a memo
     computed for a different bound."""
     seen = []
@@ -553,15 +721,60 @@ def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
     assert seen == [500]
 
 
+def test_the_memo_skips_full_kv_event_reports_and_reads_the_event_switch(
+    monkeypatch,
+):
+    """With KV-cache events on, a request in ``full`` report mode goes to
+    vLLM's lookup, which emits its events. A request without the field (vLLM
+    sets it only for sampling requests, and reads it with the default
+    ``incremental``) reuses the memo. ``enable_kv_cache_events`` is read
+    directly, so a renamed field raises instead of serving the memo."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
+
+    def base_hit(self, request, max_cache_hit_length=None):
+        seen.append(request.request_id)
+        return "blocks", 7, 0, False
+
+    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
+    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
+    full = _make_request("full")
+    full.kv_cache_report_mode = "full"
+    pooling = _make_request("pooling")
+    s = _make_scheduler([full, pooling], {"full": 640, "pooling": 640})
+    s.connector = None
+    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
+    s.kv_cache_manager.block_pool = pool
+    s.kv_cache_manager.enable_kv_cache_events = True
+    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
+    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
+
+    assert s._prefix_warmth(full) == 640
+    assert s._prefix_warmth(pooling) == 640
+    assert s._get_local_prefix_cache_hit(full)[1] == 7
+    assert s._get_local_prefix_cache_hit(pooling)[1] == 640
+    assert seen == ["full"]
+    del s.kv_cache_manager.enable_kv_cache_events
+    with pytest.raises(AttributeError):
+        s._get_local_prefix_cache_hit(pooling)
+
+
 def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch):
     """vLLM 0.34 bounds a request's prefix cache hit by its
     ``prefix_cache_hit_limit`` (a prompt-scoring request reads only up to its
     first scored row). The memoised warmth lookup takes that bound, and the
-    admission lookup never returns a longer hit from the memo."""
+    admission lookup never returns a longer hit from the memo. The admission
+    lookup bounds the hit as ``get_computed_blocks`` does, so every bound at
+    or above the limit reuses the warmth memo, and a tighter bound goes to
+    vLLM's lookup."""
     from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
 
     def base_hit(self, request, max_cache_hit_length=None):
         # vLLM's own lookup applies the request's limit.
+        seen.append(max_cache_hit_length)
         hit = request.get_max_cache_hit_length(max_cache_hit_length)
         return "blocks", hit, 0, False
 
@@ -580,8 +793,13 @@ def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch
     s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once_with(
         r.block_hashes, 100
     )
-    assert s._get_local_prefix_cache_hit(r)[1] <= 100
-    assert s._get_local_prefix_cache_hit(r, 500)[1] <= 100
+    for bound in (None, 100, 500, 5000):
+        assert s._get_local_prefix_cache_hit(r, bound)[1] == 100
+    # Every one of them came from the memo.
+    assert seen == []
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once()
+    assert s._get_local_prefix_cache_hit(r, 50)[1] == 50
+    assert seen == [50]
 
 
 def _init_with(monkeypatch, kv_transfer_config, calls=None):

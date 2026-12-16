@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 
 from vllm_torchtpu.core import scheduler_options
@@ -40,7 +41,8 @@ def test_promote_switch(val, expect):
 @pytest.mark.parametrize("on", [True, False])
 def test_schedule_promotes_only_when_on(monkeypatch, on):
     calls = []
-    monkeypatch.setattr(AsyncScheduler, "schedule", lambda self, *a, **k: "out")
+    out = SchedulerOutput.make_empty()
+    monkeypatch.setattr(AsyncScheduler, "schedule", lambda self, *a, **k: out)
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     # On a decode leg (a KV consumer) both waiting queues are promoted.
     s._is_kv_consumer = True
@@ -54,8 +56,11 @@ def test_schedule_promotes_only_when_on(monkeypatch, on):
     s._kv_prefetch_n = 0
     s._kv_prefetch_cap = None
     s._promote_warmest_switch = on
+    s.kv_cache_manager = SimpleNamespace(
+        block_pool=SimpleNamespace(get_num_free_blocks=lambda: 0)
+    )
     s._select_waiting_queue_for_scheduling = lambda: calls.append(1)
-    assert s.schedule() == "out"
+    assert s.schedule() is out
     assert calls == ([1] if on else [])
 
 

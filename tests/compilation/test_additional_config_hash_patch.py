@@ -26,6 +26,7 @@ import pytest
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
+from vllm_torchtpu.additional_config_flags import DEFER_KV_CONNECTOR_INIT_KEY
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.scheduler_options import SECTION as SCHEDULER_OPTIONS_SECTION
 from vllm_torchtpu.runner.utils import (
@@ -39,6 +40,12 @@ from vllm_torchtpu.runner.utils import (
     TPU_ARTIFACT_STORE_KEY,
     TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
+)
+from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+    RAIDEN_RL_AUTO_H2D_KEY,
+    RAIDEN_RL_BIND_IP_KEY,
+    RAIDEN_RL_PARALLELISM_KEY,
+    RAIDEN_RL_VERIFY_WEIGHTS_KEY,
 )
 from vllm_torchtpu.worker import cpu_pinning
 
@@ -216,11 +223,26 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RUNAI_MEM_KEY,
         SAMPLING_KEY,
         STORE_KEY,
+        DEFER_KV_CONNECTOR_INIT_KEY,
         cpu_pinning.KEY,
+        RAIDEN_RL_AUTO_H2D_KEY,
+        RAIDEN_RL_PARALLELISM_KEY,
+        RAIDEN_RL_BIND_IP_KEY,
+        RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         SCHEDULER_OPTIONS_SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
+    )
+    assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
+        _StubVllmConfig(
+            {
+                RAIDEN_RL_AUTO_H2D_KEY: False,
+                RAIDEN_RL_PARALLELISM_KEY: 8,
+                RAIDEN_RL_BIND_IP_KEY: "10.0.0.1",
+                RAIDEN_RL_VERIFY_WEIGHTS_KEY: True,
+            }
+        )
     )
 
 
@@ -235,6 +257,16 @@ def test_cpu_pinning_setting_reuses_compile_cache(patched_compile_factors):
     baseline = patched_compile_factors(_StubVllmConfig())
     pinned = _StubVllmConfig({cpu_pinning.KEY: True})
     assert patched_compile_factors(pinned) == baseline
+
+
+def test_defer_kv_connector_init_setting_reuses_compile_cache(
+    patched_compile_factors,
+):
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert (
+        patched_compile_factors(_StubVllmConfig({DEFER_KV_CONNECTOR_INIT_KEY: False}))
+        == baseline
+    )
 
 
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):

@@ -283,6 +283,8 @@ def maybe_patch_qwen3_5_attn_moe_overlap(
         return False
     if envs.USE_MOE_FUSED_EP_KERNEL:
         raise ValueError("TPU_ATTN_MOE_OVERLAP requires USE_MOE_FUSED_EP_KERNEL=False")
+    if envs.TPU_USE_ROUTING_MOE:
+        raise ValueError("TPU_ATTN_MOE_OVERLAP requires TPU_USE_ROUTING_MOE=False")
     if envs.TPU_MOE_SEQUENCE_PARALLEL:
         raise ValueError(
             "TPU_ATTN_MOE_OVERLAP requires TPU_MOE_SEQUENCE_PARALLEL=False"

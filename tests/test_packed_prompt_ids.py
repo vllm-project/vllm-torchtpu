@@ -42,7 +42,7 @@ from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
 
 
 def _mq_roundtrip(obj):
-    """Pickle like vLLM 0.33's MessageQueue.enqueue and dequeue.
+    """Pickle like vLLM 0.34's MessageQueue.enqueue and dequeue.
 
     Without a tensor arena, which diverts only torch tensors: buffers under
     1 MiB inline, larger ones out of band, and torch tensors reduced to
@@ -216,6 +216,49 @@ def test_prompt_embeds_and_mixed_inputs_keep_the_list(req_kwargs):
     so = SimpleNamespace(scheduled_new_reqs=[req])
     assert pack_new_request_prompt_ids(so) == 0
     assert type(req.prompt_token_ids) is list
+
+
+# The vLLM fields the packing reads: NewRequestData's, its SamplingParams'
+# and SchedulerOutput's list of new requests.
+_REQUEST_FIELDS = (
+    "prompt_token_ids",
+    "prefill_token_ids",
+    "mm_features",
+    "prompt_embeds",
+    "prompt_is_token_ids",
+    "sampling_params",
+)
+_SAMPLING_FIELDS = ("thinking_token_budget", "prompt_logprobs", "extra_args")
+
+
+def _output_without(field):
+    """A step with one long text request, where ``field`` is missing as if
+    vLLM had renamed it."""
+    if field == "scheduled_new_reqs":
+        return SimpleNamespace()
+    fields = dict(vars(_new_req(list(range(5000)))))
+    sampling = dict.fromkeys(_SAMPLING_FIELDS)
+    sampling.pop(field, None)
+    fields["sampling_params"] = SimpleNamespace(**sampling)
+    fields.pop(field, None)
+    return SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(**fields)])
+
+
+@pytest.mark.parametrize(
+    "field", (*_REQUEST_FIELDS, *_SAMPLING_FIELDS, "scheduled_new_reqs")
+)
+def test_a_renamed_vllm_field_turns_packing_off(field):
+    """The packing reads vLLM's fields directly, so a renamed one raises, and
+    the scheduler then stops packing and leaves the ids as lists; it never
+    packs a request the missing field would have excluded."""
+    with pytest.raises(AttributeError):
+        pack_new_request_prompt_ids(_output_without(field))
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    so = _output_without(field)
+    s._maybe_pack_prompt_ids(so)
+    assert s._pack_ids is False
+    for req in getattr(so, "scheduled_new_reqs", ()):
+        assert type(getattr(req, "prompt_token_ids", [])) is list
 
 
 def test_scheduler_hook_packs():
