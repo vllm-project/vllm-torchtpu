@@ -4376,6 +4376,97 @@ def test_draft_greedy_head_under_lora_takes_the_wrappers_logits(monkeypatch, pat
     assert tokens.reshape(2, -1)[:, 0].tolist() == [5, 2]
 
 
+def _step0_loop_build_harness(monkeypatch, *, installed=True, build_raises=False):
+    """Run the real _build_mtp_step0_gather_loop_model and _get_loop_vllm_config
+    on a draft config whose compile_sizes straddle the loop bucket (16: 12
+    requests over token buckets 8, 16, 32, 64); returns the proposer, the
+    build calls and the warnings."""
+    import vllm_torchtpu.models.vllm.qwen3_next_patch as qwen3_next_patch
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    import vllm_torchtpu.spec_decode.mtp_loop_model as mtp_loop_model
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[8, 16, 32, 64],
+        num_reqs_paddings=[8],
+        max_num_reqs=12,
+        mesh=None,
+    )
+    draft_cc = SimpleNamespace(compile_sizes=[4, 8, 16, 32, 64])
+    proposer.draft_vllm_config = SimpleNamespace(compilation_config=draft_cc)
+    proposer.draft_model = SimpleNamespace(_dynamic_arg_dims={"positions": -1})
+    monkeypatch.setattr(
+        qwen3_next_patch, "is_step0_post_attn_gather_installed", lambda _m: installed
+    )
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_current_vllm_config", lambda _c: contextlib.nullcontext()
+    )
+    builds = []
+    program = object()
+
+    def build(**kw):
+        builds.append(kw)
+        if build_raises:
+            raise RuntimeError("trace failed")
+        return program
+
+    monkeypatch.setattr(mtp_loop_model, "build_mtp_loop_step_model", build)
+    warnings = []
+    monkeypatch.setattr(
+        e3.logger, "warning", lambda msg, *a, **k: warnings.append(msg % a)
+    )
+    proposer._build_mtp_step0_gather_loop_model()
+    return proposer, builds, warnings, program
+
+
+def test_step0_loop_program_compiles_only_the_loop_buckets(monkeypatch):
+    """The step-0 gather's loop-step program is built from a copy of the
+    draft config whose compile_sizes stop at the largest loop bucket, with the
+    draft's own dynamic dims; the draft's config is left as it was."""
+    proposer, builds, warnings, program = _step0_loop_build_harness(monkeypatch)
+
+    assert len(builds) == 1
+    kw = builds[0]
+    assert kw["vllm_config"].compilation_config.compile_sizes == [4, 8, 16]
+    assert kw["mtp"] is proposer.draft_model
+    assert kw["dynamic_arg_dims"] == {"positions": -1}
+    assert kw["prefix"] == "mtp_step_loop"
+    assert proposer.draft_vllm_config.compilation_config.compile_sizes == [
+        4,
+        8,
+        16,
+        32,
+        64,
+    ]
+    assert proposer._mtp_loop_model is program
+    assert proposer._mtp_loop_model_warm is False
+    assert warnings == []
+
+
+def test_step0_loop_program_falls_back_when_its_build_fails(monkeypatch):
+    """A failed build leaves no loop-step program and says so."""
+    proposer, builds, warnings, _ = _step0_loop_build_harness(
+        monkeypatch, build_raises=True
+    )
+
+    assert len(builds) == 1
+    assert proposer._mtp_loop_model is None
+    assert len(warnings) == 1 and "step-0 gather" in warnings[0]
+
+
+def test_step0_loop_program_is_not_built_without_the_gather(monkeypatch):
+    proposer, builds, warnings, _ = _step0_loop_build_harness(
+        monkeypatch, installed=False
+    )
+
+    assert builds == []
+    assert proposer._mtp_loop_model is None
+    assert warnings == []
+
+
 class _TpuTypedTensor(torch.Tensor):
     """A CPU tensor whose ``device`` reads as a TPU device, so propose takes
     its TPU-only branches (the post-step-0 bridge) on CPU."""
