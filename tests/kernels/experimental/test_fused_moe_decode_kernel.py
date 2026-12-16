@@ -558,3 +558,63 @@ def test_one_shot_all_reduce_is_bitwise_the_two_hop(setup, m, ep, fold, monkeypa
     assert np.isfinite(one_shot).all()
     assert all(np.array_equal(one_shot[0], one_shot[r]) for r in range(N))
     np.testing.assert_array_equal(one_shot, two_hop)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("m,live", [(16, 3), (16, 4), (16, 7), (16, 12), (32, 5)])
+@pytest.mark.parametrize("ep", [False, True])
+def test_one_shot_sends_only_live_rows(setup, m, live, ep, monkeypatch):
+    """With the router in the kernel, the one-hop all-reduce sends only the
+    rows up to the last row with finite logits, in buckets of a quarter or half
+    of the padded rows: those rows match the full send bitwise, and the padded
+    rows past the bucket come out 0."""
+    mesh, sh, rank, weights, shared_gate_weight = setup
+    rng = np.random.default_rng(700 + m + live)
+    n_global = N * E if ep else E
+    x = rng.normal(size=(m, H)).astype(np.float32)
+    logits = (rng.normal(size=(m, n_global)) * 2).astype(np.float32)
+    logits[live:] = np.nan
+    args = (
+        rank,
+        jax.device_put(jnp.tile(jnp.asarray(x, jnp.bfloat16), (N, 1)), sh),
+        *weights,
+        shared_gate_weight,
+        jax.device_put(jnp.tile(jnp.asarray(logits, jnp.bfloat16), (N, 1)), sh),
+    )
+
+    def in_kernel(rank, x, *rest):
+        *w, gate, lg = rest
+        rank = jnp.concatenate([rank, rank * E], axis=1).reshape(-1)
+        return fused_moe_decode_from_logits(
+            rank,
+            x,
+            *w,
+            gate,
+            lg,
+            topk=TOPK,
+            renormalize=True,
+            n_ranks=N,
+            expert_start="rank" if ep else None,
+        )
+
+    def run():
+        out = jax.jit(
+            jax.shard_map(
+                in_kernel,
+                mesh=mesh,
+                in_specs=(P("d"),) * 10 + (P(), P("d")),
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )(*args)
+        return np.asarray(out.astype(jnp.float32)).reshape(N, m, H)
+
+    sent = next((b for b in kernel_module._live_row_buckets(m, H) if live <= b), m)
+    assert sent < m or live > m // 2
+    live_rows = run()
+    monkeypatch.setattr(kernel_module, "_ONE_SHOT_ROW_FRACTIONS", ())
+    full = run()
+    assert np.isfinite(live_rows).all()
+    assert all(np.array_equal(live_rows[0], live_rows[r]) for r in range(N))
+    np.testing.assert_array_equal(live_rows[:, :sent], full[:, :sent])
+    assert not live_rows[:, sent:].any()
