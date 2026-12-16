@@ -1752,56 +1752,61 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
         ):
             wrapper.fused_conv1d_gdn(**kwargs)
 
-    def test_rejects_wide_value_heads_with_unaligned_key_heads_on_the_unified_pool(
-        self,
-    ):
+    def test_rejects_unaligned_key_heads_on_the_unified_pool(self):
         """Compact pool states are reshaped by rows, so d_k is a sublane multiple."""
         mesh = AbstractMesh(
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
-        d_k, d_v = 12, 256
-        dim = 2 * d_k + d_v
-        kwargs = self._wide_value_head_kwargs(
-            jnp.zeros((9, 64, 1, 128)),
-            d_k=d_k,
-            d_v=d_v,
-            qkv=jnp.zeros((8, dim), dtype=jnp.bfloat16),
-            a=jnp.zeros((8, d_k)),
-            dt_bias=jnp.zeros((1, d_k)),
-            conv_weight=jnp.zeros((dim, 1, 4), dtype=jnp.bfloat16),
-            conv_dtype=jnp.float32,
-            recurrent_dtype=jnp.float32,
-        )
-        with (
-            use_abstract_mesh(mesh),
-            self.assertRaisesRegex(NotImplementedError, "d_k divisible by"),
-        ):
-            wrapper.fused_conv1d_gdn(**kwargs)
+        for d_v in (128, 256):
+            with self.subTest(d_v=d_v):
+                d_k = 12
+                dim = 2 * d_k + d_v
+                kwargs = self._wide_value_head_kwargs(
+                    jnp.zeros((9, 64, 1, 128)),
+                    d_k=d_k,
+                    d_v=d_v,
+                    qkv=jnp.zeros((8, dim), dtype=jnp.bfloat16),
+                    a=jnp.zeros((8, d_k)),
+                    dt_bias=jnp.zeros((1, d_k)),
+                    conv_weight=jnp.zeros((dim, 1, 4), dtype=jnp.bfloat16),
+                    conv_dtype=jnp.float32,
+                    recurrent_dtype=jnp.float32,
+                )
+                with (
+                    use_abstract_mesh(mesh),
+                    self.assertRaisesRegex(NotImplementedError, "d_k divisible by"),
+                ):
+                    wrapper.fused_conv1d_gdn(**kwargs)
 
     def test_rejects_bf16_state_with_unaligned_packed_key_heads_on_the_unified_pool(
         self,
     ):
-        """A bf16 pool state packs d_k in pairs, so d_k // 2 is a sublane multiple."""
+        """A bf16 pool state packs d_k in pairs, so d_k must be a multiple of 16."""
         mesh = AbstractMesh(
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
-        d_k, d_v = 8, 512
-        dim = 2 * d_k + d_v
-        kwargs = self._wide_value_head_kwargs(
-            jnp.zeros((9, 64, 1, 128)),
-            d_k=d_k,
-            qkv=jnp.zeros((8, dim), dtype=jnp.bfloat16),
-            a=jnp.zeros((8, d_k)),
-            dt_bias=jnp.zeros((1, d_k)),
-            conv_weight=jnp.zeros((dim, 1, 4), dtype=jnp.bfloat16),
-            conv_dtype=jnp.float32,
-            recurrent_dtype=jnp.bfloat16,
-        )
-        with (
-            use_abstract_mesh(mesh),
-            self.assertRaisesRegex(NotImplementedError, "d_k divisible by 16"),
-        ):
-            wrapper.fused_conv1d_gdn(**kwargs)
+        for d_k in (8, 17):
+            for d_v in (128, 512):
+                with self.subTest(d_k=d_k, d_v=d_v):
+                    dim = 2 * d_k + d_v
+                    kwargs = self._wide_value_head_kwargs(
+                        jnp.zeros((9, 64, 1, 128)),
+                        d_k=d_k,
+                        d_v=d_v,
+                        qkv=jnp.zeros((8, dim), dtype=jnp.bfloat16),
+                        a=jnp.zeros((8, d_k)),
+                        dt_bias=jnp.zeros((1, d_k)),
+                        conv_weight=jnp.zeros((dim, 1, 4), dtype=jnp.bfloat16),
+                        conv_dtype=jnp.float32,
+                        recurrent_dtype=jnp.bfloat16,
+                    )
+                    with (
+                        use_abstract_mesh(mesh),
+                        self.assertRaisesRegex(
+                            NotImplementedError, "d_k divisible by 16"
+                        ),
+                    ):
+                        wrapper.fused_conv1d_gdn(**kwargs)
 
     def test_rejects_wide_value_heads_with_a_bf16_recurrent_state(self):
         """The full-row granule for d_v > 128 is only used with fp32 states."""

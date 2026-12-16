@@ -1383,15 +1383,19 @@ def test_wide_value_head_bf16_state_matches_fp32_on_bf16_values():
     ssm16, conv16, out16 = run(jnp.bfloat16)
     ssm32, conv32, out32 = run(jnp.float32)
 
+    # Per element: within 1 bf16 ULP, or a tiny absolute error near zero
+    # (where one ULP is a very small step).
     ulps = np.abs(
         _bits(ssm16).astype(np.int32)
         - _bits(ssm32.astype(jnp.bfloat16)).astype(np.int32)
     )
-    assert int(ulps.max()) <= 1, int(ulps.max())
-    for got, want in ((conv16, conv32), (out16, out32)):
-        np.testing.assert_allclose(
-            np.asarray(got, np.float32),
-            np.asarray(want, np.float32),
-            rtol=2e-2,
-            atol=2e-2,
-        )
+    abs_err = np.abs(np.asarray(ssm16, np.float32) - np.asarray(ssm32, np.float32))
+    assert np.all((ulps <= 1) | (abs_err <= 1e-6)), int(ulps.max())
+    # The conv state does not depend on the recurrent dtype.
+    np.testing.assert_array_equal(np.asarray(conv16), np.asarray(conv32))
+    np.testing.assert_allclose(
+        np.asarray(out16, np.float32),
+        np.asarray(out32, np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )

@@ -121,6 +121,7 @@ def store_compact_rows(vmem_ref: Any, rows: jax.Array) -> None:
     assert vmem_ref.dtype == jnp.uint32 and rows.dtype == jnp.uint32
     assert packing == 1 and rows.shape[-1] == num_chunks * num_lanes
     words = vmem_ref.reshape(-1, num_lanes)
+    assert words.shape[0] == rows.shape[0] * num_chunks, (words.shape, rows.shape)
     if num_chunks == 1:
         # One lane row per state row (d_v == num_lanes): a plain store.
         words[...] = rows

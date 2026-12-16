@@ -42,12 +42,12 @@ def inner_kernel(
     a_slot_ref: jax.Ref,  # [seq, chunk, 1, num_v_heads]
     conv_state_in_slot_ref: jax.Ref,  # [seq, 1, prev_kernel_size, 1, dim_size]
     recurrent_in_slot_ref: jax.Ref,  # [seq, 1, num_v_heads, kq_head, v_head]
-    # (unified pool, compact: [..., kq_head, v_head // lanes, 1, lanes])
+    # (unified pool, compact: [..., kq_head // packing, v_head // lanes, 1, lanes])
     # Outputs.
     out_slot_ref: jax.Ref,  # [seq, chunk, num_v_heads, v_head]
     conv_state_out_slot_ref: jax.Ref,  # [seq, window, prev_kernel_size, 1, dim]
     recurrent_out_slot_ref: jax.Ref,  # [seq, window, num_v_heads, kq, v]
-    # (unified pool, compact: [..., kq, v // lanes, 1, lanes])
+    # (unified pool, compact: [..., kq // packing, v // lanes, 1, lanes])
     # Scratches.
     metadata_ref: memory_ref.MetadataRef,
     weights_ref: memory_ref.WeightRefs,
@@ -582,7 +582,7 @@ def fused_conv1d_gdn(
             f"{num_lanes}; got d_v={d_v}."
         )
     recurrent_packing = 4 // jnp.dtype(recurrent_dtype).itemsize
-    if is_shared and (d_k // recurrent_packing) % num_sublanes != 0:
+    if is_shared and d_k % (recurrent_packing * num_sublanes) != 0:
         raise NotImplementedError(
             "Unified-pool recurrent states require d_k divisible by "
             f"{recurrent_packing * num_sublanes} for a {jnp.dtype(recurrent_dtype)} "
