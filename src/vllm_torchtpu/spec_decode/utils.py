@@ -35,7 +35,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import greedy_top_tokens
-from vllm_torchtpu.spec_decode import draft_path_rules
+from vllm_torchtpu.spec_decode import draft_path_options
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
@@ -56,19 +56,23 @@ _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
 
 
 def greedy_top_tokens_enabled(vllm_config: Any) -> bool:
-    """TPU_GREEDY_TOP_TOKENS when it is set, else a model-provided draft-path
-    rule (spec_decode/draft_path_rules.py). Greedy steps (all requests greedy,
-    no logprobs, no grammar) then take the vocab-parallel argmax; the tokens
-    are those of the full-logits argmax."""
+    """TPU_GREEDY_TOP_TOKENS when it is set, else the engine's
+    ``tpu_draft_path.greedy_top_tokens`` (spec_decode/draft_path_options.py).
+    Greedy steps (all requests greedy, no logprobs, no grammar) then take the
+    vocab-parallel argmax; the tokens are those of the full-logits argmax."""
     knob = envs.TPU_GREEDY_TOP_TOKENS
-    return draft_path_rules.holds(vllm_config) if knob is None else knob
+    if knob is not None:
+        return knob
+    return draft_path_options.get(vllm_config).greedy_top_tokens
 
 
 def fast_token_substitution_enabled(vllm_config: Any) -> bool:
-    """VLLM_TPU_FAST_TOKEN_SUBSTITUTION when it is set, else a model-provided
-    draft-path rule."""
+    """VLLM_TPU_FAST_TOKEN_SUBSTITUTION when it is set, else the engine's
+    ``tpu_draft_path.fast_token_substitution``."""
     knob = envs.VLLM_TPU_FAST_TOKEN_SUBSTITUTION
-    return draft_path_rules.holds(vllm_config) if knob is None else knob
+    if knob is not None:
+        return knob
+    return draft_path_options.get(vllm_config).fast_token_substitution
 
 
 def fused_draft_loop_enabled(
@@ -76,14 +80,15 @@ def fused_draft_loop_enabled(
 ) -> bool:
     """Never under EP-DP lockstep, where propose runs the per-step loop (main
     lists it as unsupported by the fused loop). Otherwise
-    VLLM_TPU_FUSED_DRAFT_LOOP when it is set, else a model-provided draft-path
-    rule, which also leaves out a draft that shares the target's KV cache."""
+    VLLM_TPU_FUSED_DRAFT_LOOP when it is set, else the engine's
+    ``tpu_draft_path.fused_draft_loop`` for a draft that does not share the
+    target's KV cache."""
     if dp_lockstep:
         return False
     knob = envs.VLLM_TPU_FUSED_DRAFT_LOOP
     if knob is not None:
         return knob
-    return draft_path_rules.holds(vllm_config) and not draft_kv_shared
+    return draft_path_options.get(vllm_config).fused_draft_loop and not draft_kv_shared
 
 
 def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:

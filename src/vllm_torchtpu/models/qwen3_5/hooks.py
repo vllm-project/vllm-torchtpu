@@ -20,9 +20,9 @@ architectures in ``settings.ARCHITECTURES``, so vLLM calls it from
 Qwen3.5 checks and validates ``additional_config["qwen3_5"]``. Engines of
 other architectures get none of this.
 
-It sets no serving default, so every Qwen3.5 engine keeps main's values. A
-default measured for this model is added here by the change that measured
-it, and fills only a value the user left unset.
+A default measured for this model is added here by the change that
+measured it, and fills only a value the user left unset
+(:func:`apply_serving_defaults`); every other value keeps main's.
 
 - The fused q/k norm + rope (setting ``fused_qk_norm_rope``): when the
   setting is unset, on exactly the validation entries' legs
@@ -33,14 +33,12 @@ it, and fills only a value the user left unset.
   validation entries' legs and off on every other engine and on any engine
   with LoRA.
 
-- The MTP draft path (``mtp_draft_path``, a rule registered in
-  ``spec_decode/draft_path_rules.py``): greedy top tokens, fast token
-  substitution and the fused MTP draft loop for an MTP draft of the
-  Qwen3.5-397B-A17B checkpoint shape on TPU7x. The rule reads only the
-  checkpoint shape and the chip, not the role or the layout. A set env key
-  still decides its own path (``TPU_GREEDY_TOP_TOKENS``,
-  ``VLLM_TPU_FAST_TOKEN_SUBSTITUTION``, ``VLLM_TPU_FUSED_DRAFT_LOOP``);
-  every other engine keeps them off unless set.
+- The MTP draft path (``additional_config["tpu_draft_path"]``,
+  ``spec_decode/draft_path_options.py``): greedy top tokens, fast token
+  substitution and the fused MTP draft loop, for an MTP draft of the
+  Qwen3.5-397B-A17B checkpoint shape on TPU7x (:func:`mtp_draft_path`),
+  written into the keys of the section the user left unset. The condition
+  reads only the checkpoint shape and the chip, not the role or the layout.
 
 The patches the Qwen3.5 kernels need are registered in ``patch_registry``
 from here as well (:func:`maybe_install_fused_qk_norm_rope`,
@@ -58,6 +56,7 @@ from vllm.model_executor.models.config import Qwen3_5ForConditionalGenerationCon
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen3_5 import settings
+from vllm_torchtpu.spec_decode import draft_path_options
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -163,12 +162,9 @@ def _fused_kernel_on(
 
 
 def mtp_draft_path(vllm_config: VllmConfig) -> bool:
-    """Qwen3.5's draft-path rule (spec_decode/draft_path_rules.py): a Qwen3.5
-    target with an MTP draft runs greedy top tokens, fast token substitution
-    and the fused MTP draft loop by default. Like every default in this file,
-    only for the checkpoint shape and device they were validated on
-    (_is_calibrated); any other Qwen3.5 engine keeps main's opt-in keys.
-    Read once at engine and drafter start, not per step."""
+    """Whether the engine takes Qwen3.5's draft-path defaults: a Qwen3.5
+    target with an MTP draft, of the checkpoint shape and on the device they
+    were validated on (:func:`_is_calibrated`)."""
     spec = vllm_config.speculative_config
     model_config = vllm_config.model_config
     if (
@@ -327,6 +323,24 @@ def maybe_install_fused_gdn_norm_quant(model_config) -> bool | None:
     return None
 
 
+# The draft-path programs an MTP draft of the calibrated checkpoint runs by
+# default (spec_decode/draft_path_options.py).
+_MTP_DRAFT_PATH_DEFAULTS = {
+    "fast_token_substitution": True,
+    "fused_draft_loop": True,
+    "greedy_top_tokens": True,
+}
+
+
+def apply_serving_defaults(vllm_config: VllmConfig) -> None:
+    """Write the Qwen3.5 serving defaults into the keys the user left unset:
+    the draft-path programs (``tpu_draft_path``) where :func:`mtp_draft_path`
+    holds. Runs when the engine's config is built, before it is hashed and
+    sent to the workers, so every process reads the same section."""
+    if mtp_draft_path(vllm_config):
+        draft_path_options.fill_unset(vllm_config, _MTP_DRAFT_PATH_DEFAULTS)
+
+
 class TPUQwen35MoeConfig(Qwen3_5ForConditionalGenerationConfig):
     """vLLM's Qwen3.5 checks and the Qwen3.5 settings."""
 
@@ -339,3 +353,4 @@ class TPUQwen35MoeConfig(Qwen3_5ForConditionalGenerationConfig):
         _refuse_fused_gdn_norm_quant_with_lora(
             vllm_config, qwen3_5_settings.fused_gdn_norm_quant
         )
+        apply_serving_defaults(vllm_config)

@@ -71,6 +71,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     update_tpu_block_size_and_slot_config,
 )
 from vllm_torchtpu.runner import runner_options
+from vllm_torchtpu.spec_decode import draft_path_options
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
@@ -1214,6 +1215,7 @@ class TpuPlatform(Platform):
         _validate_peer_replay_config(vllm_config)
         collectives_options.validate(vllm_config)
         runner_options.validate(vllm_config)
+        draft_path_options.validate(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
         # A malformed tpu_compile section fails here, where the config is first

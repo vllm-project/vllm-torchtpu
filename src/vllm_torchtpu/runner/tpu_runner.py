@@ -270,7 +270,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
-from vllm_torchtpu.spec_decode import draft_path_rules
+from vllm_torchtpu.spec_decode import draft_path_options
 from vllm_torchtpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     StepCostTable,
@@ -1574,9 +1574,9 @@ class TPUModelRunner(GPUModelRunner):
         )
         if vllm_config.speculative_config is not None:
             logger.info(
-                "Draft-path rule for this engine: %s.",
-                ", ".join(draft_path_rules.matching(vllm_config))
-                or "none (the opt-in env keys apply)",
+                "Draft-path options for this engine: %s (a set env key overrides "
+                "its option).",
+                draft_path_options.get(vllm_config),
             )
         # Sync max_num_blocks_per_req with the underlying GPUInputBatch's
         # block_table capacity if already created during super().__init__().

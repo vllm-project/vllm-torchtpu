@@ -117,14 +117,13 @@ def register_models() -> None:
         TPUOlmo35Config,
         register_olmo35_config,
     )
-    from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig, mtp_draft_path
+    from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
     from vllm_torchtpu.models.qwen3_5.settings import ARCHITECTURES as QWEN3_5_ARCHS
     from vllm_torchtpu.models.qwen4_exp.config import (
         QWEN4_MOE_ARCHITECTURES,
         TPUQwen4ExpConfig,
         register_qwen4_moe_hf_config,
     )
-    from vllm_torchtpu.spec_decode import draft_path_rules
 
     ModelRegistry.register_model("KimiLinearForCausalLM", _KIMI_MODEL)
     ModelRegistry.register_model("KimiK3ForConditionalGeneration", _KIMI_K3_MODEL)
@@ -160,4 +159,3 @@ def register_models() -> None:
     # vLLM's Qwen3.5 checks and the Qwen3.5 settings; see models/qwen3_5/hooks.py.
     for arch in QWEN3_5_ARCHS:
         MODELS_CONFIG_MAP[arch] = TPUQwen35MoeConfig
-    draft_path_rules.register(mtp_draft_path)

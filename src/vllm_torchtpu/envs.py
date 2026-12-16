@@ -830,8 +830,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_KERNEL_RELOAD_MODULES": lambda: os.getenv("TPU_KERNEL_RELOAD_MODULES", ""),
     # Greedy steps without logprobs or grammar take the vocabulary-parallel
     # argmax (runner/greedy_top_tokens.py) instead of gathering the logits.
-    # Unset (None), a model's draft-path rule decides
-    # (spec_decode/draft_path_rules.py); off without one.
+    # Unset (None), the tpu_draft_path section decides
+    # (spec_decode/draft_path_options.py); off by default.
     "TPU_GREEDY_TOP_TOKENS": env_optional_bool("TPU_GREEDY_TOP_TOKENS"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
@@ -1315,13 +1315,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enables the runner's steady-decode upload fast paths: direct device
     # slicing and cached index uploads in _apply_async_token_substitution,
     # and cached request-distribution uploads in _prepare_inputs.
-    # Unset (None), a model's draft-path rule decides; off without one.
+    # Unset (None), the tpu_draft_path section decides; off by default.
     "VLLM_TPU_FAST_TOKEN_SUBSTITUTION": env_optional_bool(
         "VLLM_TPU_FAST_TOKEN_SUBSTITUTION"
     ),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py) instead of one program per step. Unset
-    # (None), a model's draft-path rule decides; off without one.
+    # (None), the tpu_draft_path section decides; off by default.
     # TODO: support the two cases that still take the per-step loop:
     #   - GLM-5.2 / Gemma-4 MTP: IndexShare's per-chunk top-k restore, and a
     #     KV-sharing draft's fixed positions and seq_lens.

@@ -57,7 +57,6 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
-from vllm_torchtpu.spec_decode import draft_path_rules
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -585,9 +584,8 @@ class Eagle3Proposer:
         logger.info(
             "Greedy draft head on (%s): %s, quant=%s.",
             "TPU_GREEDY_TOP_TOKENS"
-            if envs.TPU_GREEDY_TOP_TOKENS
-            else "draft-path rule "
-            + ", ".join(draft_path_rules.matching(self.vllm_config)),
+            if envs.TPU_GREEDY_TOP_TOKENS is not None
+            else "tpu_draft_path.greedy_top_tokens",
             type(owner).__name__,
             getattr(owner.lm_head, "_quant_desc", "bf16"),
         )
