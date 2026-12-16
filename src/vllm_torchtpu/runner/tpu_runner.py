@@ -1059,6 +1059,8 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_vocab_logits = False
         self._dp_step_num_chunks: int = 0
         self._dp_step_max_reqs: int = 0
+        self._dp_step_max_logits_rows: int = 0
+        self._dp_step_all_top_tokens: bool = False
         self._dp_step_has_encoder_inputs = False
         # The DP-wide maximum of the prompt rows an engine scores this step.
         self._dp_step_prompt_logprob_rows = 0
@@ -4422,21 +4424,30 @@ class TPUModelRunner(GPUModelRunner):
 
     def _count_input_chunks(
         self, scheduler_output: "SchedulerOutput"
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, int]:
         """Match _prepare_inputs chunking without staging any tensors.
 
-        Returns (num_chunks, max_chunk_reqs). The second value is the exact
-        maximum request count of any chunk — a most-model-len chunk holds up
-        to num_reqs_most_model_len requests, which can exceed
-        num_reqs_max_model_len, so no batch-level clamp is a safe substitute.
+        Returns (num_chunks, max_chunk_reqs, max_chunk_logits_rows).
+        The second value is the exact maximum request count of any chunk — a
+        most-model-len chunk holds up to num_reqs_most_model_len requests, which
+        can exceed num_reqs_max_model_len, so no batch-level clamp is a safe
+        substitute. The third value is the DP-wide padded logits row count
+        needed by TPU_DP_VOCAB_PARALLEL when speculative decoding verifies more
+        than one token per request.
         """
         if scheduler_output.total_num_scheduled_tokens == 0:
-            return 0, 0
+            return 0, 0, 0
 
         num_reqs = self.input_batch.num_reqs
         start_index = 0
         num_chunks = 0
         max_chunk_reqs = 0
+        max_chunk_logits_rows = 0
+        spec_tokens = (
+            scheduler_output.scheduled_spec_decode_tokens
+            if self.speculative_config is not None
+            else None
+        )
         while start_index < num_reqs:
             use_max_model_len = self.most_model_len is None
             num_scheduled_tokens = []
@@ -4461,9 +4472,32 @@ class TPUModelRunner(GPUModelRunner):
                 self, start_index, num_reqs, chunk_reqs, num_scheduled_tokens
             )
             max_chunk_reqs = max(max_chunk_reqs, this_chunk_reqs)
+            if spec_tokens:
+                chunk_draft_sum = 0
+                has_spec = False
+                for i in range(start_index, start_index + this_chunk_reqs):
+                    req_id = self.input_batch.req_ids[i]
+                    assert req_id is not None
+                    drafts = spec_tokens.get(req_id)
+                    if drafts:
+                        has_spec = True
+                        chunk_draft_sum += len(drafts)
+                if has_spec:
+                    this_logits_rows = _get_padded_token_len(
+                        self.num_tokens_paddings, this_chunk_reqs + chunk_draft_sum
+                    )
+                else:
+                    this_logits_rows = _get_padded_num_reqs_with_upper_limit(
+                        this_chunk_reqs, self.max_num_reqs
+                    )
+            else:
+                this_logits_rows = _get_padded_num_reqs_with_upper_limit(
+                    this_chunk_reqs, self.max_num_reqs
+                )
+            max_chunk_logits_rows = max(max_chunk_logits_rows, this_logits_rows)
             start_index += this_chunk_reqs
             num_chunks += 1
-        return num_chunks, max_chunk_reqs
+        return num_chunks, max_chunk_reqs, max_chunk_logits_rows
 
     def _pp_forward_rows(self, scheduler_output: "SchedulerOutput") -> list[int]:
         """The padded token count of each forward this step runs, in order,
@@ -4505,10 +4539,14 @@ class TPUModelRunner(GPUModelRunner):
         has_encoder_inputs: bool = False,
         local_any_decode: bool = False,
         local_prompt_logprob_rows: int = 0,
+        local_max_logits_rows: int = 0,
+        local_cannot_use_top_tokens: int = 0,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._dp_step_other_decode = False
         self._dp_step_prompt_logprob_rows = 0
+        self._dp_step_max_logits_rows = 0
+        self._dp_step_all_top_tokens = False
         if not self._dp_lockstep_enabled():
             return None, local_num_chunks
         from vllm.distributed.parallel_state import get_dp_group
@@ -4530,6 +4568,8 @@ class TPUModelRunner(GPUModelRunner):
                 int(local_any_decode) * (dp_rank + 1),
                 int(local_any_decode) * (dp_size - dp_rank),
                 int(local_prompt_logprob_rows),
+                int(local_max_logits_rows),
+                int(local_cannot_use_top_tokens),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4545,6 +4585,10 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_max_reqs = int(t[2].item())
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._dp_step_prompt_logprob_rows = int(t[6].item())
+        self._dp_step_max_logits_rows = int(t[7].item())
+        self._dp_step_all_top_tokens = (self._greedy_head_owner is not None) and (
+            int(t[8].item()) == 0
+        )
         highest, lowest = int(t[4].item()) - 1, dp_size - int(t[5].item())
         self._dp_step_other_decode = highest >= 0 and (
             highest != lowest or highest != dp_rank
@@ -4728,8 +4772,11 @@ class TPUModelRunner(GPUModelRunner):
         num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
             scheduler_output
         )
-        local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
-            scheduler_output
+        local_num_chunks, local_max_chunk_reqs, local_max_logits_rows = (
+            self._count_input_chunks(scheduler_output)
+        )
+        local_cannot_use_top_tokens = (
+            0 if self._local_greedy_top_tokens_eligible() else 1
         )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             scheduler_output.total_num_scheduled_tokens,
@@ -4740,6 +4787,8 @@ class TPUModelRunner(GPUModelRunner):
             local_prompt_logprob_rows=self._dp_local_prompt_logprob_rows(
                 scheduler_output
             ),
+            local_max_logits_rows=local_max_logits_rows,
+            local_cannot_use_top_tokens=local_cannot_use_top_tokens,
         )
         self._dp_step_num_chunks = target_num_chunks
         readmitted = self._readmit_trimmed_drafts(
@@ -5128,7 +5177,7 @@ class TPUModelRunner(GPUModelRunner):
                         hidden_states, layout_plan
                     )
                     if top_tokens:
-                        logits = self.compute_selected_top_tokens(
+                        logits = self._top_tokens_at_dp_vocab_rows(
                             hidden_states, logits_indices
                         )
                     elif chunk_dist_mode is not None:
@@ -7569,7 +7618,10 @@ class TPUModelRunner(GPUModelRunner):
                         out.device
                     )
                     self._idle_logits_indices[logits_num_reqs] = indices
-                _ = self.compute_selected_logits(out, indices)
+                if self._dp_vocab_logits and self._dp_step_all_top_tokens:
+                    _ = self.compute_selected_top_tokens(out, indices)
+                else:
+                    _ = self.compute_selected_logits(out, indices)
             if not dp_lockstep:
                 synchronize_tensors(out)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -7890,21 +7942,42 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
+        spec_logits_sizes: list[int] = []
+        if self._dp_vocab_logits and self.speculative_config is not None:
+            k = self.speculative_config.num_speculative_tokens
+            max_spec_rows = _get_padded_token_len(
+                self.num_tokens_paddings, self.max_num_reqs * (k + 1)
+            )
+            spec_logits_sizes = sorted(
+                t for t in self.num_tokens_paddings if t <= max_spec_rows
+            )
         with self._precompile_timed("compute_selected_logits"):
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
-                for num_reqs in self.num_reqs_paddings:
+                req_sizes = [
+                    r
+                    for r in self.num_reqs_paddings
+                    if r <= min(num_tokens, self.max_num_reqs)
+                ]
+                if not req_sizes or req_sizes[-1] < min(num_tokens, self.max_num_reqs):
+                    for r in self.num_reqs_paddings:
+                        if r >= min(num_tokens, self.max_num_reqs):
+                            if r not in req_sizes:
+                                req_sizes.append(r)
+                            break
+                all_row_sizes = sorted(
+                    set(req_sizes) | {s for s in spec_logits_sizes if s <= num_tokens}
+                )
+                for num_reqs in all_row_sizes:
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(dummy_hidden, indices)
                     synchronize_tensors(out)
                     logger.info(
                         "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
                     )
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
-                        break
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
@@ -7922,18 +7995,39 @@ class TPUModelRunner(GPUModelRunner):
         if self._greedy_head_owner is None:
             return
         hsize = self.model_config.get_hidden_size()
+        spec_logits_sizes: list[int] = []
+        if self._dp_vocab_logits and self.speculative_config is not None:
+            k = self.speculative_config.num_speculative_tokens
+            max_spec_rows = _get_padded_token_len(
+                self.num_tokens_paddings, self.max_num_reqs * (k + 1)
+            )
+            spec_logits_sizes = sorted(
+                t for t in self.num_tokens_paddings if t <= max_spec_rows
+            )
         with self._precompile_timed("compute_selected_top_tokens"):
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
-                for num_reqs in self.num_reqs_paddings:
+                req_sizes = [
+                    r
+                    for r in self.num_reqs_paddings
+                    if r <= min(num_tokens, self.max_num_reqs)
+                ]
+                if not req_sizes or req_sizes[-1] < min(num_tokens, self.max_num_reqs):
+                    for r in self.num_reqs_paddings:
+                        if r >= min(num_tokens, self.max_num_reqs):
+                            if r not in req_sizes:
+                                req_sizes.append(r)
+                            break
+                all_row_sizes = sorted(
+                    set(req_sizes) | {s for s in spec_logits_sizes if s <= num_tokens}
+                )
+                for num_reqs in all_row_sizes:
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_top_tokens(dummy_hidden, indices)
                     synchronize_tensors(out)
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
-                        break
         if not self.get_pcp_planner().uses_selected_logits_hidden_states:
             return
         with self._precompile_timed("compute_top_tokens_from_hidden_states"):
@@ -10573,12 +10667,31 @@ class TPUModelRunner(GPUModelRunner):
 
     def _dp_vocab_logits_rows(self) -> int:
         """The logits batch every DP rank pads to this step under
-        TPU_DP_VOCAB_PARALLEL: the request bucket of the DP-wide largest chunk,
-        which _dp_coordinated_step all-reduces on busy and idle ranks alike.
-        No chunk's padded request count exceeds it."""
-        return _get_padded_num_reqs_with_upper_limit(
-            self._dp_step_max_reqs, self.max_num_reqs
+        TPU_DP_VOCAB_PARALLEL: the DP-wide largest chunk's logits row count
+        (request bucket for non-spec steps, verify logits bucket for spec
+        steps), all-reduced by _dp_coordinated_step on busy and idle ranks
+        alike. No chunk's padded logits row count exceeds it."""
+        rows = max(
+            _get_padded_num_reqs_with_upper_limit(
+                self._dp_step_max_reqs, self.max_num_reqs
+            ),
+            self._dp_step_max_logits_rows,
         )
+        if (
+            self._adaptive_verification is not None
+            and self.speculative_config is not None
+            and self._dp_target_bucket is not None
+            and self._dp_step_max_reqs > 0
+        ):
+            k = self.speculative_config.num_speculative_tokens
+            expanded_bound = min(
+                self._dp_target_bucket,
+                _get_padded_token_len(
+                    self.num_tokens_paddings, self._dp_step_max_reqs * (k + 1)
+                ),
+            )
+            rows = max(rows, expanded_bound)
+        return rows
 
     def _logits_at_dp_vocab_rows(
         self, hidden_states: torch.Tensor, indices: torch.Tensor
@@ -10742,7 +10855,26 @@ class TPUModelRunner(GPUModelRunner):
         )
         return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
 
-    def _greedy_top_tokens_this_step(self) -> bool:
+    def _top_tokens_at_dp_vocab_rows(
+        self, hidden_states: torch.Tensor, indices: torch.Tensor
+    ) -> torch.Tensor:
+        """`compute_selected_top_tokens` padded to the step's DP-wide row count
+        under TPU_DP_VOCAB_PARALLEL, mirroring `_logits_at_dp_vocab_rows`."""
+        if not self._dp_vocab_logits:
+            return self.compute_selected_top_tokens(hidden_states, indices)
+        rows = self._dp_vocab_logits_rows()
+        num_rows = indices.shape[0]
+        if num_rows > rows:
+            raise ValueError(
+                f"top-tokens batch of {num_rows} rows exceeds "
+                f"TPU_DP_VOCAB_PARALLEL's {rows}"
+            )
+        if num_rows == rows:
+            return self.compute_selected_top_tokens(hidden_states, indices)
+        padded = torch.nn.functional.pad(indices, (0, rows - num_rows))
+        return self.compute_selected_top_tokens(hidden_states, padded)[:num_rows]
+
+    def _local_greedy_top_tokens_eligible(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full
         # logits before picking a token.
         return (
@@ -10750,6 +10882,11 @@ class TPUModelRunner(GPUModelRunner):
             and greedy_top_tokens.step_eligible(self.input_batch, self.requests)
             and not _step_has_min_tokens_or_rep_pen(self)
         )
+
+    def _greedy_top_tokens_this_step(self) -> bool:
+        if getattr(self, "_dp_vocab_logits", False) and self._dp_lockstep_enabled():
+            return self._dp_step_all_top_tokens
+        return self._local_greedy_top_tokens_eligible()
 
     @helper_compile("compute_selected_top_tokens")
     def compute_selected_top_tokens(

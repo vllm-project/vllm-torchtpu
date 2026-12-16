@@ -153,9 +153,13 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
             "for this model."
         )
     head = cast("VocabParallelEmbedding", owner.lm_head)
-    if dp_lockstep and head.tp_size > 1:
-        # An idle engine issues the full-logits collective in lockstep with
-        # its busy peers, which would be waiting in the pair exchange.
+    from vllm_torchtpu.layers.adapter import dp_vocab_parallel
+
+    dp_vocab = bool(getattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, False))
+    if dp_lockstep and head.tp_size > 1 and not dp_vocab:
+        # Without TPU_DP_VOCAB_PARALLEL's DP-wide greedy coordination, an idle
+        # engine issues the full-logits collective in lockstep with busy peers
+        # waiting in the pair exchange.
         raise NotImplementedError(
             "TPU_GREEDY_TOP_TOKENS with expert-parallel data parallelism and a "
             "tensor-parallel LM head is not supported; unset "

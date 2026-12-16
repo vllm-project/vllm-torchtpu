@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     TPU_KERNEL_RELOAD_MODULES: str = ""
     TPU_GREEDY_TOP_TOKENS: bool = False
     TPU_DP_VOCAB_PARALLEL: bool = False
+    TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY: bool = False
     DP_SCHED_ENABLED: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
@@ -860,6 +861,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
+    # When TPU_DP_VOCAB_PARALLEL is set, shard only ParallelLMHead over EP
+    # (DP x TP) and keep untied VocabParallelEmbedding (embed_tokens) on TP.
+    # Avoids DP all-gather + reduce-scatter overhead on sparse embedding
+    # lookups (e.g. 6x per decode step under MTP5) when HBM is not tight.
+    "TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY": env_bool(
+        "TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY"
+    ),
     # Enable TpuDpScheduler.
     "DP_SCHED_ENABLED": lambda: bool(int(os.getenv("DP_SCHED_ENABLED") or "0")),
     # Tile size for MLA transpose pipeline.

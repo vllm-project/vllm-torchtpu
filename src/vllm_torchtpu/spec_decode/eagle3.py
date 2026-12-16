@@ -49,6 +49,7 @@ from vllm_torchtpu.spec_decode.utils import (
     disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
     iter_mtp_shared_heads,
+    maybe_shard_mtp_eh_proj,
     maybe_share_embeddings,
     maybe_share_lm_head,
 )
@@ -571,9 +572,13 @@ class Eagle3Proposer:
         host dispatches once per propose for them instead of twice per step.
         Opt-in with `VLLM_TPU_FUSED_DRAFT_LOOP=1`; off, the per-step loop runs.
 
-        Only for the plain case: IndexShare restores top-k rows between steps
-        on the host, a draft->target id map would need its gather in the
-        program, and a cross-model KV-sharing draft (Gemma-4 MTP) keeps
+        Supports IndexShare (bakes `skip_topk=True` on first trace, restoring
+        per-chunk top-k rows once before the chunk's fused loop when multiple
+        chunks exist) and EP-DP lockstep (busy and padding/idle ranks pair on
+        the same fused program at the coordinated loop bucket).
+
+        Refuses a draft->target id map (which would need its gather inside the
+        program) and cross-model KV-sharing drafts (Gemma-4 MTP), which keep
         positions and seq_lens fixed across steps where the program advances
         them.
         """
@@ -582,7 +587,6 @@ class Eagle3Proposer:
             draft_model is None
             or not envs.VLLM_TPU_FUSED_DRAFT_LOOP
             or self.speculative_config.method != "mtp"
-            or self._share_mtp_indices
             or not self.advance_draft_positions
             or getattr(draft_model, "draft_id_to_target_id", None) is not None
         ):
@@ -593,6 +597,11 @@ class Eagle3Proposer:
         K = self.speculative_config.num_speculative_tokens
         if K < 2:
             return
+        prefix = (
+            f"mtp_index_share_fused_loop_k{K}"
+            if self._share_mtp_indices
+            else f"mtp_fused_loop_k{K}"
+        )
         try:
             from vllm_torchtpu.spec_decode.mtp_fused_loop import build_mtp_fused_loop
 
@@ -605,7 +614,7 @@ class Eagle3Proposer:
             ):
                 self._mtp_fused_loop = build_mtp_fused_loop(
                     vllm_config=self.draft_vllm_config,
-                    prefix=f"mtp_fused_loop_k{K}",
+                    prefix=prefix,
                     mtp=draft_model,
                     num_steps=K - 1,
                     dynamic_arg_dims=draft_dims,
@@ -619,7 +628,52 @@ class Eagle3Proposer:
             self._mtp_fused_loop = None
             return
         self._mtp_fused_loop_warm = False
-        logger.info("MTP draft loop steps 1..%d run as one compiled program.", K - 1)
+        logger.info(
+            "MTP draft loop steps 1..%d run as one compiled program%s.",
+            K - 1,
+            " (with IndexShare)" if self._share_mtp_indices else "",
+        )
+
+    def _call_mtp_fused_loop(
+        self,
+        attn_metadata: dict[str, AttentionMetadata],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        seq_lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Execute the compiled fused MTP loop under the draft forward context.
+
+        Shared by busy chunks (`_run_mtp_fused_loop`) and EP-DP padding/idle
+        chunks (`_dp_dummy_fused_loop`) so every rank warms and runs the exact
+        same program in lockstep.
+        """
+        assert self._mtp_fused_loop is not None
+        self._mtp_set_skip_topk(True)
+        num_tokens = input_ids.shape[0]
+        with (
+            set_model_tag("eagle_head"),
+            set_forward_context(
+                attn_metadata,
+                self.draft_vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+            ),
+            self._draft_moe_ctx(),
+        ):
+            if not self._mtp_fused_loop_warm:
+                # The first call traces and compiles; like the loop-step
+                # program's, its outputs can carry symbolic sizes, so run it
+                # again compiled. The repeat rewrites the same KV entries;
+                # seq_lens is put back first because the program advanced it.
+                seq_lens_step1 = seq_lens.clone()
+                self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+                seq_lens.copy_(seq_lens_step1)
+                self._mtp_fused_loop_warm = True
+            return self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
 
     def _run_mtp_fused_loop(
         self,
@@ -653,34 +707,18 @@ class Eagle3Proposer:
         # loop-step metadata cache, which only steps >= 2 read.
         seq_lens_set = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
         if len(seq_lens_set) != 1:
+            if self._dp_lockstep_sharded():
+                raise RuntimeError(
+                    "VLLM_TPU_FUSED_DRAFT_LOOP under EP-DP lockstep requires all "
+                    "draft attention layers to share a single seq_lens tensor, "
+                    f"got {len(seq_lens_set)} distinct tensors."
+                )
             return None
         (seq_lens,) = seq_lens_set.values()
-        assert self._mtp_fused_loop is not None
         self._draft_md_cache.pop(id(chunk), None)
-
-        num_tokens = input_ids.shape[0]
-        with (
-            set_model_tag("eagle_head"),
-            set_forward_context(
-                attn_metadata,
-                self.draft_vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
-            ),
-        ):
-            if not self._mtp_fused_loop_warm:
-                # The first call traces and compiles; like the loop-step
-                # program's, its outputs can carry symbolic sizes, so run it
-                # again compiled. The repeat rewrites the same KV entries;
-                # seq_lens is put back first because the program advanced it.
-                seq_lens_step1 = seq_lens.clone()
-                self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
-                seq_lens.copy_(seq_lens_step1)
-                self._mtp_fused_loop_warm = True
-            return self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+        return self._call_mtp_fused_loop(
+            attn_metadata, input_ids, positions, hidden_states, seq_lens
+        )
 
     def _max_loop_bucket(self) -> int:
         """The largest loop bucket p `_loop_bucket` can return."""
@@ -747,19 +785,22 @@ class Eagle3Proposer:
             assert self.draft_model is not None
             self.draft_model.model.set_skip_topk(skip)
 
-    def _mtp_compact_and_save(self, gather_indices: torch.Tensor) -> list[torch.Tensor]:
+    def _mtp_compact_and_save(
+        self, gather_indices: torch.Tensor, *, save_snapshot: bool = True
+    ) -> list[torch.Tensor]:
         """Compact step 0's per-token top-k rows to one row per request, then
-        snapshot them.
+        optionally snapshot them.
 
         Step 0 writes one buffer row per token of the chunk's forward; the loop
         steps read row i for request i, so the rows have to be gathered to the
-        front first. The snapshot is what makes this correct for more than one
-        chunk: the buffer is a single tensor indexed by
-        position-in-the-current-forward, so the *next* chunk's step-0 indexer
-        write lands on exactly these rows and destroys them.
+        front first. The snapshot is needed only when another step-0 forward
+        (a second chunk or an EP-DP padding chunk) will overwrite the shared
+        buffer before the loop steps read it.
         """
         assert self.draft_model is not None
         self.draft_model.model.compact_topk_indices(gather_indices)
+        if not save_snapshot:
+            return []
         num_rows = gather_indices.shape[0]
         # A buffer of its own: torch_tpu may satisfy a clone of a view by
         # aliasing the table's buffer (fresh_buffer documents this for copy_),
@@ -990,6 +1031,7 @@ class Eagle3Proposer:
                     ),
                 )
             before = _draft_head_modules(model)
+            maybe_shard_mtp_eh_proj(model, draft_replicated=self._draft_replicated)
             maybe_share_embeddings(model, target_model, True)
             maybe_share_lm_head(
                 model,
@@ -1174,6 +1216,11 @@ class Eagle3Proposer:
         assert self.draft_model is not None
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
+            from vllm_torchtpu.layers.adapter import dp_vocab_parallel
+
+            top = dp_vocab_parallel.draft_top_tokens(self.draft_model, hidden)
+            if top is not None:
+                return top
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
@@ -1227,6 +1274,35 @@ class Eagle3Proposer:
         return self.draft_model.combine_hidden_states(
             torch.cat((aux0, aux1, aux2), dim=-1)
         )
+
+    @static_shape_args_owned
+    @tpu_compile
+    def _draft_async_seed_prep(
+        self,
+        nt: torch.Tensor,
+        num_draft_dev: torch.Tensor,
+        qsl_end: torch.Tensor,
+        overrides: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fused async seed-token, seed-position, and rejected-count derivation
+        from the on-device rejection sampler output.
+
+        Folding these 10 elementwise/gather ops into one compiled region keyed
+        on `[width, K+1]` avoids emitting 10 tiny XLA programs + inter-module
+        gaps before draft step 0.
+        """
+        num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
+        last_valid_col = num_valid - 1
+        next_token_ids = (
+            nt.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(torch.int32)
+        )
+        accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
+        num_rejected_out = (num_draft_dev - accepted_drafts).to(torch.int32)
+        last_token_indices = qsl_end - 1 - num_rejected_out.to(torch.int64)
+        next_token_ids = torch.where(
+            overrides != INVALID_TOKEN_ID, overrides, next_token_ids
+        )
+        return next_token_ids, last_token_indices, num_rejected_out
 
     @static_shape_args_owned
     @tpu_compile
@@ -1317,8 +1393,17 @@ class Eagle3Proposer:
         rejected_np_per_chunk: list[np.ndarray | None] = []
         uses_aux_hidden_state = self._draft_uses_aux_hidden_state()
         draft_tokens_per_chunk = []
+        # EP-DP lockstep: know up front whether any padding step-0 chunks will
+        # run after our real chunks so single-chunk IndexShare skips the
+        # redundant snapshot + restore copies of the 8 MiB top-k buffer.
+        num_dp_pad_chunks = 0
+        if self._dp_lockstep_sharded():
+            num_dp_pad_chunks = max(0, runner._dp_step_num_chunks - len(chunks))
+        needs_topk_restore = self._share_mtp_indices and (
+            len(chunks) > 1 or num_dp_pad_chunks > 0
+        )
         # IndexShare: each chunk's step-0 top-k rows, saved right after its
-        # compaction (see _mtp_compact_and_save).
+        # compaction when another step-0 forward will overwrite the buffer.
         saved_topk_per_chunk: list[list[torch.Tensor]] = []
         for ci, chunk in enumerate(chunks):
             if uses_aux_hidden_state:
@@ -1377,7 +1462,9 @@ class Eagle3Proposer:
             owner_mask, safe_gather_indices = _step0_gather_indices(last_token_indices)
             if self._share_mtp_indices:
                 saved_topk_per_chunk.append(
-                    self._mtp_compact_and_save(safe_gather_indices)
+                    self._mtp_compact_and_save(
+                        safe_gather_indices, save_snapshot=needs_topk_restore
+                    )
                 )
             hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
                 hidden, positions, last_hidden, safe_gather_indices
@@ -1398,9 +1485,6 @@ class Eagle3Proposer:
         # bound pads with dummy chunks. Collectives pair across ranks in
         # emission order, so each draft step's padding runs right after this
         # rank's real chunks for that step, never all at the end.
-        num_dp_pad_chunks = 0
-        if self._dp_lockstep_sharded():
-            num_dp_pad_chunks = max(0, runner._dp_step_num_chunks - len(chunks))
         dp_dummy = self._build_dp_dummy_draft() if num_dp_pad_chunks else None
 
         def pad_dp_draft_step(step: int) -> None:
@@ -1464,12 +1548,14 @@ class Eagle3Proposer:
                     )
                 loop_hidden[ci] = hidden
 
-            if self._mtp_fused_loop is not None and not runner._dp_lockstep_enabled():
-                # Fused: each chunk's steps 1..K-1 in one dispatch. Chunk-major
-                # is fine here: the separate path is step-major only for
-                # IndexShare's shared top-k buffer, which the fused program
-                # never runs with.
+            if self._mtp_fused_loop is not None:
+                # Fused: each chunk's steps 1..K-1 in one dispatch (both single-
+                # rank and EP-DP lockstep). Under IndexShare, restore a chunk's
+                # saved top-k rows once before its fused loop when multiple
+                # step-0 chunks shared the buffer.
                 for ci, chunk in enumerate(chunks):
+                    if needs_topk_restore:
+                        self._mtp_restore_topk(saved_topk_per_chunk[ci])
                     fused = self._run_mtp_fused_loop(
                         chunk=chunk,
                         input_ids=draft_tokens_per_chunk[ci][-1],
@@ -1486,18 +1572,14 @@ class Eagle3Proposer:
                     # This chunk's metadata doesn't fit the program.
                     for step in range(1, K):
                         run_draft_step(ci, step)
+                if dp_dummy is not None:
+                    for _ in range(num_dp_pad_chunks):
+                        self._dp_dummy_fused_loop(dp_dummy)
             else:
                 # Separate: one draft forward and one lm-head per step.
                 for step in range(1, K):
                     for ci in range(len(chunks)):
-                        if self._share_mtp_indices:
-                            # The loop is step-major, so chunks interleave and
-                            # each one finds the buffer holding its
-                            # predecessor's rows, or an EP-DP padding chunk's
-                            # first-pass rows. Restore unconditionally: one
-                            # rule, no dependence on the chunk count. With a
-                            # single chunk this is a self-copy of a few
-                            # hundred KiB.
+                        if needs_topk_restore:
                             self._mtp_restore_topk(saved_topk_per_chunk[ci])
                         run_draft_step(ci, step)
                     pad_dp_draft_step(step)
@@ -1638,11 +1720,6 @@ class Eagle3Proposer:
             # on num_reqs; the rows past num_reqs are masked below.
             width = next_tokens_device.shape[0]
             nt = next_tokens_device
-            num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
-            last_valid_col = num_valid - 1
-            next_token_ids = (
-                nt.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(torch.int32)
-            )
             # Anchor the seed position at qsl_end-1 (like the sync path) using
             # the REAL per-request draft count.
             # num_draft is read on-device from the chunk's draft_lengths snapshot
@@ -1656,8 +1733,6 @@ class Eagle3Proposer:
                     for rid in req_ids
                 ]
                 num_draft_dev = torch.from_numpy(num_draft_np).to(runner.device)
-            accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
-            num_rejected_out = (num_draft_dev - accepted_drafts).to(torch.int32)
             # qsl_end already lives on-device in the chunk's attn context (the
             # same tensor _build_draft_attn_metadata reads at step_idx=0); slice
             # it instead of a fresh H2D of query_start_loc_np. The upload is
@@ -1668,7 +1743,6 @@ class Eagle3Proposer:
                 qsl_end = torch.cat(
                     [qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])]
                 )
-            last_token_indices = qsl_end - 1 - num_rejected_out.to(torch.int64)
             overrides = self._seed_overrides(
                 scheduler_output,
                 req_ids,
@@ -1676,8 +1750,8 @@ class Eagle3Proposer:
                 np.minimum(np.arange(width), num_reqs - 1),
                 discard_set,
             )
-            next_token_ids = torch.where(
-                overrides != INVALID_TOKEN_ID, overrides, next_token_ids
+            next_token_ids, last_token_indices, num_rejected_out = (
+                self._draft_async_seed_prep(nt, num_draft_dev, qsl_end, overrides)
             )
             if width > num_reqs:
                 # Padding rows repeat the last real request's seed position and
@@ -2327,9 +2401,10 @@ class Eagle3Proposer:
         # hits.) Filtering by <= max_loop_bucket keeps every intermediate bucket
         # the loop can land on, unlike sampling only at num_reqs_paddings points.
         max_loop_bucket = self._max_loop_bucket()
-        all_sizes = set(runner.num_reqs_paddings) | {
-            t for t in runner.num_tokens_paddings if t <= max_loop_bucket
-        }
+        all_sizes = sorted(
+            set(runner.num_reqs_paddings)
+            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+        )
         with (
             set_model_tag("eagle_head"),
             runner._precompile_timed("drafter compute_logits"),
@@ -2361,11 +2436,19 @@ class Eagle3Proposer:
             return
         self._draft_md_cache.clear()
         dummy = self._build_dp_dummy_draft()
-        toks = [
-            self._dp_dummy_draft_step(dummy, step)
-            for step in range(K)
-            for _ in range(num_chunks)
+        toks: list[torch.Tensor] = [
+            self._dp_dummy_draft_step(dummy, 0) for _ in range(num_chunks)
         ]
+        if K > 1:
+            if self._mtp_fused_loop is not None:
+                for _ in range(num_chunks):
+                    toks.extend(self._dp_dummy_fused_loop(dummy))
+            else:
+                toks.extend(
+                    self._dp_dummy_draft_step(dummy, step)
+                    for step in range(1, K)
+                    for _ in range(num_chunks)
+                )
         # Nothing consumes the drafts; wait so this idle rank's draft
         # collectives have fired before it moves on.
         synchronize_tensors(toks)
@@ -2532,3 +2615,35 @@ class Eagle3Proposer:
         # place in the collective order, without blocking the host.
         synchronize_tensors(tok, wait=False)
         return tok
+
+    def _dp_dummy_fused_loop(self, dummy: _DpDummyDraft) -> tuple[torch.Tensor, ...]:
+        """Run steps 1..K-1 of one EP-DP padding chunk through `_mtp_fused_loop`
+        so padding/idle ranks pair on the identical compiled program and
+        collectives as busy ranks."""
+        attn_metadata = self._build_draft_attn_metadata(
+            chunk=dummy.chunk,
+            step_idx=1,
+            seq_lens_delta=1,
+            num_rejected_np=None,
+            num_rejected_dev=None,
+            loop_query_start_loc=dummy.loop_query_start_loc,
+            loop_request_distribution=dummy.loop_request_distribution,
+        )
+        seq_lens_set = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
+        if len(seq_lens_set) != 1:
+            raise RuntimeError(
+                "VLLM_TPU_FUSED_DRAFT_LOOP under EP-DP lockstep requires all "
+                "draft attention layers to share a single seq_lens tensor, "
+                f"got {len(seq_lens_set)} distinct tensors."
+            )
+        (seq_lens,) = seq_lens_set.values()
+        self._draft_md_cache.pop(id(dummy.chunk), None)
+        toks = self._call_mtp_fused_loop(
+            attn_metadata,
+            dummy.loop_input_ids,
+            dummy.loop_positions,
+            dummy.loop_hidden,
+            seq_lens,
+        )
+        synchronize_tensors(list(toks), wait=False)
+        return toks

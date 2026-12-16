@@ -71,6 +71,13 @@ def decode(
 
     rows, weights, ids = prepare(x, logits, rank, bias)
     gate_s, up_s = jnp.split(s13.astype(jnp.float32)[:, None, None, :], 2, axis=-1)
+    if layout.local_rows == 8:
+        # MTP loop steps (T=16 across TP2 -> 8 distinct rows/EP rank, avg 8
+        # tokens/expert across EP32): btc=bts=32 fits skewed experts in a single
+        # pass while keeping bt=8 and num_bf=2 full cross-expert weight prefetch.
+        block_config = FusedMoEBlockConfig(bt=8, bf=1024, btc=32, bse=512, bts=32)
+    else:
+        block_config = FusedMoEBlockConfig(bt=24, bf=1024, btc=40, bse=512, bts=40)
     out = fused_ep_moe_v2(
         mesh,
         rows,
@@ -87,7 +94,7 @@ def decode(
         enable_act_quant=True,
         direct_scaled_dot=True,
         dp_axis_name=axis,
-        block_config=FusedMoEBlockConfig(bt=24, bf=1024, btc=40, bse=512, bts=40),
+        block_config=block_config,
     )
 
     @jax.shard_map(mesh=mesh, in_specs=shard, out_specs=shard, check_vma=False)

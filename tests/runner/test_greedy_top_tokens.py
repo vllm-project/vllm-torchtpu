@@ -317,6 +317,14 @@ def test_resolve_head_owner_refuses_unsupported_models():
         greedy_top_tokens.resolve_head_owner(
             _Owner(_shards(torch.zeros(8, 2), 2)[0]), dp_lockstep=True
         )
+    # A DP-vocab-sharded lm_head is allowed under dp_lockstep because the runner
+    # coordinates top-tokens vs full-logits across all DP ranks in lockstep.
+    from vllm_torchtpu.layers.adapter import dp_vocab_parallel
+
+    dp_head = _shards(torch.zeros(8, 2), 2)[0]
+    setattr(dp_head, dp_vocab_parallel.DP_VOCAB_ATTR, True)
+    dp_owner = _Owner(dp_head)
+    assert greedy_top_tokens.resolve_head_owner(dp_owner, dp_lockstep=True) is dp_owner
 
     class CustomLogitsModel(_Owner):
         def compute_logits(self, hidden_states):

@@ -607,6 +607,14 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
         _dp_lockstep_enabled=lambda: False,
     )
     proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+    # Bypass @tpu_compile on CPU under _RecordOpShapes (TorchDispatchMode) while
+    # still recording every inner op shape of _draft_async_seed_prep.
+    _raw_async_seed_prep = proposer._draft_async_seed_prep
+    while hasattr(_raw_async_seed_prep, "__wrapped__"):
+        _raw_async_seed_prep = _raw_async_seed_prep.__wrapped__
+    proposer._draft_async_seed_prep = lambda nt, nd, qsl_e, ov: _raw_async_seed_prep(
+        proposer, nt, nd, qsl_e, ov
+    )
 
     def seed_ops(num_reqs, discard):
         # Requests 1.. of the batch, two tokens each: start_index offsets
@@ -2727,6 +2735,81 @@ def test_index_share_turns_off_when_its_loop_step_program_cannot_be_built():
     # With sharing off, the toggle no longer reaches the model.
     proposer._mtp_set_skip_topk(True)
     assert proposer.draft_model.model.skip_topk is None
+
+
+def test_build_mtp_fused_loop_supports_index_share(monkeypatch):
+    """VLLM_TPU_FUSED_DRAFT_LOOP builds for IndexShare MTP drafts with its own
+    compile-cache prefix so steps 1..K-1 compile with skip_topk=True."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    import vllm_torchtpu.spec_decode.mtp_fused_loop as mfl
+    import vllm_torchtpu.spec_decode.mtp_loop_model as mlm
+
+    proposer = _mtp_proposer_with_buffer(torch.zeros(8, 4, dtype=torch.int32))
+    proposer.speculative_config.num_speculative_tokens = 5
+    proposer.draft_model._dynamic_arg_dims = dict(mlm.MTP_DYNAMIC_ARG_DIMS)
+    proposer.draft_vllm_config = object()
+    built = {}
+
+    def null(*_args, **_kwargs):
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(e3.envs, "VLLM_TPU_FUSED_DRAFT_LOOP", True)
+    monkeypatch.setattr(e3, "set_model_tag", null)
+    monkeypatch.setattr(e3, "set_vllm_model_wrapper_context", null)
+    monkeypatch.setattr(e3, "set_current_vllm_config", null)
+    monkeypatch.setattr(
+        mfl,
+        "build_mtp_fused_loop",
+        lambda **kw: built.update(kw) or SimpleNamespace(**kw),
+    )
+
+    proposer._build_mtp_fused_loop()
+
+    assert proposer._mtp_fused_loop is not None
+    assert built["prefix"] == "mtp_index_share_fused_loop_k5"
+    assert built["num_steps"] == 4
+    assert proposer._mtp_fused_loop_warm is False
+
+
+def test_maybe_shard_mtp_eh_proj_replaces_replicated_linear(monkeypatch):
+    """Plain nn.Linear eh_proj is replaced with ColumnParallelLinear across TP
+    while preserving the checkpoint parameter name *.eh_proj.weight."""
+    import vllm.distributed as vdist
+    import vllm.model_executor.layers.linear as vlin
+
+    from vllm_torchtpu.spec_decode.utils import maybe_shard_mtp_eh_proj
+
+    class _FakeColLinear(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.kwargs = kwargs
+            self.weight = torch.nn.Parameter(
+                torch.empty(kwargs["output_size"] // 2, kwargs["input_size"])
+            )
+
+    layer = torch.nn.Module()
+    layer.eh_proj = torch.nn.Linear(16, 8, bias=False, dtype=torch.bfloat16)
+    draft = torch.nn.Module()
+    draft.model = torch.nn.Module()
+    draft.model.layers = torch.nn.ModuleDict({"78": layer})
+
+    monkeypatch.setattr(vdist, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(vdist, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vlin, "ColumnParallelLinear", _FakeColLinear)
+
+    # Replicated draft stays untouched.
+    assert maybe_shard_mtp_eh_proj(draft, draft_replicated=True) == 0
+    assert type(layer.eh_proj) is torch.nn.Linear
+
+    # Sharded draft replaces eh_proj with ColumnParallelLinear(gather_output=True).
+    assert maybe_shard_mtp_eh_proj(draft, draft_replicated=False) == 1
+    assert isinstance(layer.eh_proj, _FakeColLinear)
+    assert layer.eh_proj.kwargs["input_size"] == 16
+    assert layer.eh_proj.kwargs["output_size"] == 8
+    assert layer.eh_proj.kwargs["gather_output"] is True
+    assert layer.eh_proj.kwargs["return_bias"] is False
+    assert layer.eh_proj.kwargs["quant_config"] is None
+    assert "model.layers.78.eh_proj.weight" in dict(draft.named_parameters())
 
 
 def _fake_attn(with_impl: bool = True):

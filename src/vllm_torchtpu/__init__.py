@@ -2082,11 +2082,15 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
     def patched_init(self, *args, **kwargs):
         dp_vocab_group = None
         # Only the stock classes, whose forward and logits path the DP-vocab
-        # module replaces; a subclass may run its own.
-        if envs.TPU_DP_VOCAB_PARALLEL and type(self) in (
-            vpe.VocabParallelEmbedding,
-            vpe.ParallelLMHead,
-        ):
+        # module replaces; a subclass may run its own. Under
+        # TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY, keep untied input embeddings on
+        # the TP group so sparse token lookups pay no DP reduce-scatter.
+        dp_vocab_types = (
+            (vpe.ParallelLMHead,)
+            if envs.TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY
+            else (vpe.VocabParallelEmbedding, vpe.ParallelLMHead)
+        )
+        if envs.TPU_DP_VOCAB_PARALLEL and type(self) in dp_vocab_types:
             call = init_signature.bind(self, *args, **kwargs)
             call.apply_defaults()
             arg = call.arguments
