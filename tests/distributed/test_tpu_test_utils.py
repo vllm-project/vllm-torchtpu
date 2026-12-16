@@ -226,6 +226,25 @@ def test_run_once_ends_a_hung_bring_up_at_the_init_deadline(tmp_path):
     assert returncode is not None and returncode != 0
 
 
+def test_run_once_ends_a_hang_after_bring_up_at_the_launch_timeout(tmp_path):
+    """A group whose ranks brought up their TPU and then hang (e.g. inside
+    `check`) is killed at the launch timeout, not reported as a bring-up
+    failure."""
+    (tmp_path / TPU_READY_MARKER.format(0)).touch()
+    returncode, init_timed_out = tpu_test_utils._run_torchrun_once(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        tmp_path,
+        world_size=1,
+        env={},
+        cwd=tmp_path,
+        timeout=1,
+        init_timeout=0.5,
+        log_path=tmp_path / "attempt.log",
+    )
+    assert not init_timed_out
+    assert returncode is not None and returncode != 0
+
+
 @pytest.mark.parametrize("worker", [True, False])
 def test_torchrun_worker_main_runs_check_only_as_worker(monkeypatch, tmp_path, worker):
     calls = []
