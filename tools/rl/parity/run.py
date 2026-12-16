@@ -69,6 +69,8 @@ def _command(side: str, recipe: dict, python: str) -> list[str]:
             "-m",
             "tools.rl.parity.trainers.torchtitan.score",
         ]
+    if backend == "maxtext":
+        return [python, "-m", "tools.rl.parity.trainers.maxtext.score"]
     raise NotImplementedError(f"{side} backend {backend!r} is not implemented yet.")
 
 
