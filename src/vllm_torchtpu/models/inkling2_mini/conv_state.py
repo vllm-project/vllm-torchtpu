@@ -27,7 +27,8 @@ from vllm_torchtpu.models.inkling2_mini.ops import sconv
 
 
 class ConvStream:
-    """The four short convolutions of a layer, in pool channel order.
+    """The four short convolutions of a layer, in pool channel order (the key
+    and value convs run as one call over both).
 
     Plain ints, not an IntEnum: torch 2.13's Dynamo recurses on
     ``IntEnum.__index__`` when one indexes a tuple in traced code."""

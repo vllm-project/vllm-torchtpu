@@ -143,7 +143,9 @@ def _kernel(
     kernel_size: int,
     num_slots: int,
     has_halo: bool,
+    channel_blocks: int,
     num_heads: int,
+    head_width: int,
     chan_offset: int,
     scale: float,
 ):
@@ -157,16 +159,21 @@ def _kernel(
     block_tokens, block_channels = y_ref.shape
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
-    # Dynamic taps pick a head per tile: unroll the tiles so it is static.
-    # A one-block call (decode) has too few rows per tile to hide a loop.
+    # Dynamic taps: with one channel block the tiles are unrolled and slice
+    # their heads' taps statically; across channel blocks each tile lies in
+    # one head and selects its taps at run time. A one-block call (decode) has
+    # too few rows per tile to hide a loop.
     single_block = not has_halo
-    static_tiles = dyn_ref is not None or single_block
+    static_tiles = single_block or (dyn_ref is not None and channel_blocks == 1)
     ti = pl.program_id(1)
     blk_start = ti * block_tokens
     blk_end = blk_start + block_tokens
-    channel_start = chan_offset + pl.program_id(0) * block_channels
-    if block_channels % _LANES == 0 and chan_offset % _LANES == 0:
-        channel_start = pl.multiple_of(channel_start, _LANES)
+    block_offset = 0
+    if channel_blocks > 1:
+        block_offset = pl.program_id(0) * block_channels
+        if block_channels % _LANES == 0:
+            block_offset = pl.multiple_of(block_offset, _LANES)
+    channel_start = chan_offset + block_offset
     total_tokens = total_ref[0]
     # The requests with a token in this block.
     first, end = first_ref[ti], end_ref[ti]
@@ -267,7 +274,13 @@ def _kernel(
         tap = jnp.broadcast_to(taps_ref[pl.ds(lag, 1), lanes_of(c)], (_ROWS, lane))
         if dyn is None:
             return tap
-        head_width = block_channels // num_heads
+        if channel_blocks > 1:
+            head = (block_offset + c * lane) // head_width
+            col = dyn[:, lag : lag + 1]
+            for h in range(1, num_heads):
+                other = dyn[:, h * kernel_size + lag : h * kernel_size + lag + 1]
+                col = jnp.where(head == h, other, col)
+            return tap + jnp.broadcast_to(col, (_ROWS, lane))
         lo = c * lane
         parts = []
         for h in range(lo // head_width, (lo + lane - 1) // head_width + 1):
@@ -469,17 +482,19 @@ def short_conv(
         pl.BlockSpec((kernel_size, block_channels), lambda c, t, *_: (0, c))
     )
     operands.append(taps.astype(jnp.float32))
-    num_heads = 0
+    num_heads = head_width = 0
     if dyn_taps is not None:
         num_heads = dyn_taps.shape[1]
         if dyn_taps.shape != (num_tokens, num_heads, kernel_size) or (
             channels % num_heads
         ):
             raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
-        if block_channels != channels:
+        head_width = channels // num_heads
+        if head_width % _lane_tile(block_channels) and block_channels != channels:
             raise ValueError(
-                f"Dynamic taps need one channel block; {channels} channels "
-                f"at {num_tokens} tokens take {block_channels}."
+                f"Dynamic taps of {num_heads} heads over {channels} channels need "
+                f"whole heads per 128-lane tile or one channel block; {num_tokens} "
+                f"tokens take {block_channels}-channel blocks."
             )
         dyn = pad_tokens(dyn_taps.astype(jnp.float32).reshape(num_tokens, -1))
         in_specs.append(
@@ -496,7 +511,9 @@ def short_conv(
         kernel_size=kernel_size,
         num_slots=num_slots,
         has_halo=has_halo,
+        channel_blocks=channels // block_channels,
         num_heads=num_heads,
+        head_width=head_width,
         chan_offset=chan_offset,
         scale=math.sqrt(num_tap_sets * kernel_size + 1),
     )

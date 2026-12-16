@@ -428,6 +428,7 @@ _BLOCK_REQS = [Req(9, 1)] * 3 + [Req(0, 300), Req(3, 2), Req(40, 251), Req(1, 1)
         (None, 2304, 768),
         (None, 4608, 768),  # Inkling-2-Small's: three channel blocks
         (None, 200, 48),  # a width that is not a multiple of 128
+        (16, 2048, 768),  # dynamic taps over two channel blocks
     ],
 )
 def test_short_conv_kernel_token_blocks(
@@ -467,6 +468,47 @@ def test_short_conv_kernel_token_blocks(
     # Bit-exact on TPU; the CPU interpreter may contract a multiply-add.
     np.testing.assert_allclose(_f64(y), _f64(want_y), rtol=2**-7, atol=1e-6)
     assert not np.any(_f64(y[qsl[-1] :])), "padded tokens must return zeros"
+
+
+@pytest.mark.parametrize("impl", list(_CONV_IMPLS))
+@pytest.mark.parametrize("heads", [None, 1], ids=["static", "dynamic"])
+def test_short_conv_adjacent_streams_in_one_call(heads: int | None, impl: str) -> None:
+    """Two streams with adjacent channels (the key and value convs) give the
+    same outputs and state in one call over both as in two calls."""
+    rng = np.random.default_rng(3)
+    channels, num_slots, max_num_seqs, num_tokens = 128, 12, 10, 48
+    reqs = _CONV_REQS
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    state_indices = np.zeros(max_num_seqs, np.int32)
+    state_indices[: len(reqs)] = rng.permutation(num_slots)[: len(reqs)]
+    meta = tuple(map(jnp.asarray, (state_indices, qsl, dist, seq_lens)))
+    pool = _bf16(rng, (num_slots, _KERNEL - 1, 2 * channels + 64))
+    xs = [_bf16(rng, (num_tokens, channels)) for _ in range(2)]
+    taps = [
+        jnp.asarray(rng.standard_normal((_KERNEL, channels)), jnp.float32)
+        for _ in range(2)
+    ]
+    dyns = [
+        None if heads is None else _bf16(rng, (num_tokens, heads, _KERNEL))
+        for _ in range(2)
+    ]
+    conv = jax.jit(_CONV_IMPLS[impl], static_argnames="chan_offset")
+    y_k, two = conv(xs[0], pool, taps[0], dyns[0], *meta, chan_offset=0)
+    y_v, two = conv(xs[1], two, taps[1], dyns[1], *meta, chan_offset=channels)
+    y, one = conv(
+        jnp.concatenate(xs, 1),
+        pool,
+        jnp.concatenate(taps, 1),
+        None if heads is None else jnp.concatenate(dyns, 1),
+        *meta,
+        chan_offset=0,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(one).view(np.uint16), np.asarray(two).view(np.uint16)
+    )
+    np.testing.assert_allclose(
+        _f64(y), _f64(jnp.concatenate([y_k, y_v], 1)), rtol=2**-7, atol=1e-6
+    )
 
 
 def test_taps_by_lag() -> None:

@@ -349,11 +349,7 @@ class Inkling2Attention(nn.Module):
                 hidden, num_kv_heads, self.kernel_size, quant_config, f"{prefix}.v_dyn"
             )
 
-    def _dynamic_taps(
-        self, proj: ReplicatedLinear | None, x: torch.Tensor
-    ) -> torch.Tensor | None:
-        if proj is None:
-            return None
+    def _dynamic_taps(self, proj: ReplicatedLinear, x: torch.Tensor) -> torch.Tensor:
         taps, _ = proj(x)
         return taps.float().view(x.shape[0], self.num_kv_heads, self.kernel_size)
 
@@ -379,15 +375,31 @@ class Inkling2Attention(nn.Module):
             rel = (rel.float() * tau[:, None, None]).to(dtype)
 
         k, _ = self.wk_dv(xk)
-        k = conv_state.conv(
-            k, self.k_taps, ConvStream.KEY, self._dynamic_taps(self.k_dyn_proj, xk)
-        )
-        k = l2_clip(k.view(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(dtype)
         v, _ = self.wv_dv(xv)
-        v = conv_state.conv(
-            v, self.v_taps, ConvStream.VALUE, self._dynamic_taps(self.v_dyn_proj, xv)
+        # The key and value streams are adjacent in the conv-state pool and
+        # their convs are per channel: one call convolves both.
+        dyn_taps = None
+        if self.k_dyn_proj is not None and self.v_dyn_proj is not None:
+            dyn_taps = torch.cat(
+                [
+                    self._dynamic_taps(self.k_dyn_proj, xk),
+                    self._dynamic_taps(self.v_dyn_proj, xv),
+                ],
+                dim=1,
+            )
+        kv = conv_state.conv(
+            torch.cat([k, v], dim=1),
+            torch.cat([self.k_taps, self.v_taps], dim=1),
+            ConvStream.KEY,
+            dyn_taps,
         )
-        v = rms_norm(v.view(num_tokens, self.num_kv_heads, -1), None, self.eps, dtype)
+        k, v = kv.split(k.shape[1], dim=1)
+        k = l2_clip(k.reshape(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(
+            dtype
+        )
+        v = rms_norm(
+            v.reshape(num_tokens, self.num_kv_heads, -1), None, self.eps, dtype
+        )
         sink, _ = self.attn_sink_proj(xq)
 
         out = self._attend(q, k, v, rel.float(), sink.float(), caches)
