@@ -32,7 +32,12 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
 from vllm_torchtpu.kernels.megablox import tc_combine
-from vllm_torchtpu.layers.adapter import moe_permute, moe_route_select, moe_routing
+from vllm_torchtpu.layers.adapter import (
+    moe_permute,
+    moe_redundant,
+    moe_route_select,
+    moe_routing,
+)
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     combine_col_blocks,
     tc_combine_min_tokens,
@@ -445,11 +450,18 @@ class MiniMaxM3MoE(nn.Module):
         w_dtype = (
             jnp.float8_e4m3fn if shared_w.dtype == torch.float8_e4m3fn else jnp.bfloat16
         )
+        topk = routed.moe_config.experts_per_token
+        experts = routed.w13_weight.shape[0]
+        native = moe_redundant.native_experts(routed)
+        if native is not None and num_tokens * topk > moe_redundant.MAX_ROUTES:
+            # Such batches route to native slots only, and the combine plans
+            # for those groups (fused_moe_gmm `combine_experts`).
+            experts = native
         if not combine_rs.supported(
             num_tokens,
             hidden,
-            routed.moe_config.experts_per_token,
-            routed.w13_weight.shape[0],
+            topk,
+            experts,
             jnp.bfloat16,
             shared_w.shape[0],
             w_dtype,
