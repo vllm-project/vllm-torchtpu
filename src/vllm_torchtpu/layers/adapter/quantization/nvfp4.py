@@ -584,7 +584,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 )
                 prebuild_fused_moe_shared_kernel(**shared_kw)
                 if envs.TPU_MINIMAX_M3_MOE_RS_PIECES > 1:
-                    # The SP layers' row-piece combine (minimax_m3 model.py).
+                    # The SP layers' row-piece combine: minimax_m3 model.py
+                    # passes (its layer's tp_size, pieces), which must match.
                     tp = get_tensor_model_parallel_world_size()
                     pieces = (tp, envs.TPU_MINIMAX_M3_MOE_RS_PIECES)
                     prebuild_fused_moe_shared_kernel(**shared_kw, row_pieces=pieces)

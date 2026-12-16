@@ -1117,6 +1117,11 @@ def moe_gmm(
                 pieces = _combine_pieces(num_tokens, tc_args)
             else:
                 pieces = row_pieces[1]
+                # Every kernel block must sit inside one block's part.
+                parts = row_pieces[0] * pieces
+                block = tc_combine_mod.TOKEN_BLOCK
+                if num_tokens % parts or num_tokens // parts % block:
+                    raise ValueError(f"{row_pieces} pieces of {num_tokens} tokens")
                 if not tc_combine_mod.supported(num_tokens // pieces, *tc_args):
                     raise ValueError(f"no TensorCore combine of {row_pieces} pieces")
                 # Token-major operands in the pieces' order, so each piece is

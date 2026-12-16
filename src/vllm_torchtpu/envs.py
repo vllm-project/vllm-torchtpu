@@ -1389,6 +1389,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block of its shard) and reduce-scatter each piece on its own, so a
     # piece's reduce-scatter runs while the next piece is combined. Every
     # rank's piece must be whole combine token blocks (256 rows), else 1.
+    # Needs the shared-in-combine TensorCore combine (TPU_MOE_TC_COMBINE,
+    # TPU_MINIMAX_M3_SHARED_IN_COMBINE); the MoE op raises without it.
     # Per-token math unchanged; only the reduce-scatter's row split
     # differs. 1 = off.
     "TPU_MINIMAX_M3_MOE_RS_PIECES": env_nonnegative_int(
