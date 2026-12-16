@@ -13,10 +13,11 @@
 # limitations under the License.
 """DeepSeek-V4.1 (v2 kernels) pool manifest: the byte contract with the kernels.
 
-The Raiden transfer copies the byte prefix of each pool page that the manifest
-declares live. That is only correct when the manifest's row order is the order
-the kernels actually write, which for the v2 kernels differs from the upstream
-view shape in two places:
+The Raiden transfer copies one slab per (cache group, storage) and page: the
+union of the group's per-layer page extents inside a block. Those extents are
+only correct when the per-layer row order is the order the kernels actually
+write, which for the v2 kernels differs from the upstream view shape in two
+places:
 
 * CSA2 SWA pages hold token pairs (`write_swa_word_pool`): tokens 2p and
   2p + 1 of a page share word rows 4p .. 4p + 3, interleaved in the low and
@@ -92,6 +93,17 @@ def _build(csa2=True):
     )
 
 
+def _layer_pools(named, groups, raw, materialized):
+    """The per-(layer, array) pools the slabs are folded from."""
+    pools, _ = rpm._dsv41_layer_pools(
+        named_kv_caches=named,
+        kv_cache_groups=groups,
+        raw_tensors=raw,
+        materialized=materialized,
+    )
+    return types.SimpleNamespace(pools=pools)
+
+
 def _pool(manifest, tag):
     (pool,) = [pool for pool in manifest.pools if pool.tag == tag]
     return pool
@@ -137,28 +149,24 @@ def swa_token_bytes(block, token, page_tokens=32):
     return [((4 * (record // 2) + k) * 512, 512) for k in range(4)]
 
 
-def test_swa_pages_are_one_token_pair_pool_under_csa2():
-    manifest = _build(csa2=True)
-    tags = sorted(pool.tag for pool in manifest.pools)
-    assert "dsv4.swa.g0" not in tags
-    swa = _pool(manifest, "dsv4.swa.pair.g0")
+def test_swa_token_pair_pages_ship_whole_in_their_slab():
+    layer = _pool(_layer_pools(*_materialization(csa2=True)), "dsv4.swa.pair.g0")
+    assert layer.regions[0].unit_bytes == 2048 and layer.regions[0].num_units == 16
+    swa = _pool(_build(csa2=True), "dsv4.slab.s0.g0")
     assert swa.base_offset_bytes == 0 and swa.block_stride_bytes == PAGE_BYTES
-    assert swa.regions[0].unit_bytes == 2048 and swa.regions[0].num_units == 16
-    assert swa.live_bytes_per_block == 32 * 1024
+    assert (swa.regions[0].unit_bytes, swa.regions[0].num_units) == (32 * 1024, 1)
 
-    # Every partial page length: every byte the kernel wrote for a live token
-    # must be inside the transferred ranges, and no byte of a token pair
-    # without a live token may be.
+    # Every partial page length ships the whole page, so every byte the kernel
+    # wrote for any token of the page is inside the transferred range.
     block = 3
     for live in range(1, 33):
         ranges = _live_byte_ranges(swa, block, live, 32)
+        assert ranges == [(block * PAGE_BYTES, block * PAGE_BYTES + 32 * 1024)]
         for token in range(32):
-            covered = [
+            assert all(
                 _covered(ranges, start, size)
                 for start, size in swa_token_bytes(block, token)
-            ]
-            assert all(covered) == (token // 2 < (live + 1) // 2), (live, token)
-            assert any(covered) == all(covered), (live, token)
+            ), (live, token)
 
 
 @pytest.mark.parametrize("live", [1, 2, 31, 63, 64])
@@ -206,16 +214,16 @@ def test_swa_transfer_round_trips_through_the_word_pool_writer(live):
 
 
 def test_swa_without_csa2_keeps_the_view_rows():
-    manifest = _build(csa2=False)
+    manifest = _layer_pools(*_materialization(csa2=False))
     swa = _pool(manifest, "dsv4.swa.g0")
     assert swa.regions[0].unit_bytes == 1024 and swa.regions[0].num_units == 32
 
 
 def test_compressor_ring_pool_is_one_whole_block():
     manifest = _build()
-    ring = _pool(manifest, "dsv4.state.csa.g2")
+    ring = _pool(manifest, "dsv4.slab.s0.g2")
     assert ring.live_bytes_per_block == PAGE_BYTES
-    assert ring.regions[0].unit_bytes == 4096 and ring.regions[0].num_units == 8
+    assert ring.regions[0].unit_bytes == PAGE_BYTES and ring.regions[0].num_units == 1
     # The connector lowers a slot group with num_tokens == page_tokens: the
     # whole block travels regardless of the request length.
     block = 2
@@ -225,40 +233,47 @@ def test_compressor_ring_pool_is_one_whole_block():
 
 def test_csa2_records_and_scales_share_one_block_table():
     manifest = _build()
-    nope = _pool(manifest, "dsv4.csa.nope.r2.g1")
-    scale = _pool(manifest, "dsv4.csa.rope.scale.r2.g1")
+    nope = _pool(manifest, "dsv4.slab.s0.g1")
+    scale = _pool(manifest, "dsv4.slab.s1.g1")
     assert nope.storage_index == 0 and scale.storage_index == 1
-    assert nope.regions[0].unit_bytes == 512 and nope.regions[0].num_units == 64
-    assert scale.regions[0].unit_bytes == 4 and scale.regions[0].num_units == 64
+    assert nope.regions[0].unit_bytes == 64 * 512 and nope.regions[0].num_units == 1
+    assert scale.regions[0].unit_bytes == 64 * 4 and scale.regions[0].num_units == 1
     assert scale.block_stride_bytes == PAGE_BYTES // 128
-    # 13 tokens at ratio 2 are 7 records: rows 0..6 of both pools.
-    assert _live_byte_ranges(nope, 1, 13, 128) == [(PAGE_BYTES, PAGE_BYTES + 7 * 512)]
-    assert _live_byte_ranges(scale, 1, 13, 128) == [(256, 256 + 7 * 4)]
+    # 13 tokens at ratio 2 are 7 records; the tail page ships all 64 rows of
+    # both pools.
+    assert _live_byte_ranges(nope, 1, 13, 128) == [(PAGE_BYTES, 2 * PAGE_BYTES)]
+    assert _live_byte_ranges(scale, 1, 13, 128) == [(256, 512)]
 
 
-def _build_with(materialized_overrides):
+def _layer_pools_with(materialized_overrides):
     named, groups, raw, materialized = _materialization()
     for key, value in materialized_overrides.items():
         setattr(materialized, key, value)
-    return rpm.build_dsv4_pool_manifest(
-        named_kv_caches=named, kv_cache_groups=groups, raw_tensors=raw,
-        dsv41_materialized_kv=materialized)
+    return _layer_pools(named, groups, raw, materialized)
 
 
 def test_layer_without_csa2_keeps_token_rows():
     """A layer whose attention does not run CSA2 (`_csa2=False`, e.g. the two
     compressor-less layers 0..1 of V4.1 Flash with a BF16 KV cache) keeps
     token-major 1024-byte SWA rows even while CSA2 layers write token pairs."""
-    manifest = _build_with({"csa2_layers": frozenset({"model.layers.9.attn"})})
+    manifest = _layer_pools_with(
+        {"csa2_layers": frozenset({"model.layers.9.attn"})}
+    )
     swa = _pool(manifest, "dsv4.swa.g0")
     assert swa.regions[0].unit_bytes == 1024 and swa.regions[0].num_units == 32
 
 
 def test_exact_swa_word_flag_wins_over_owner_heuristic():
-    pairs = _build_with({"csa2_layers": frozenset(), "swa_word_layers": frozenset({SWA})})
+    pairs = _layer_pools_with(
+        {"csa2_layers": frozenset(), "swa_word_layers": frozenset({SWA})}
+    )
     assert "dsv4.swa.pair.g0" in {p.tag for p in pairs.pools}
-    rows = _build_with({"csa2_layers": frozenset({ATTN}),
-                        "swa_word_layers": frozenset({"model.layers.9.attn.swa_cache"})})
+    rows = _layer_pools_with(
+        {
+            "csa2_layers": frozenset({ATTN}),
+            "swa_word_layers": frozenset({"model.layers.9.attn.swa_cache"}),
+        }
+    )
     assert _pool(rows, "dsv4.swa.g0").regions[0].unit_bytes == 1024
 
 
@@ -425,7 +440,7 @@ def test_index_k_pages_travel_as_whole_halfplane_owner_rows():
     """Halfplane Index-K packs records 2r and 2r+1 into the low and high 16
     bits of owner row r, so a partial tail must ship whole owner rows: half
     a row would carry only half the channels of its records."""
-    pool = _pool(_build(), "dsv4.idx.r2.g3")
+    pool = _pool(_layer_pools(*_materialization()), "dsv4.idx.r2.g3")
     (region,) = pool.regions
     assert (region.unit_bytes, region.num_units) == (512, 64)
     assert pool.live_bytes_per_block == PAGE_BYTES
@@ -459,16 +474,16 @@ def _build_private_swa():
 
 def test_private_swa_pool_moves_whole_pages_with_its_own_block_count():
     manifest = _build_private_swa()
-    swa = _pool(manifest, "dsv4.swa.g0")
+    swa = _pool(manifest, "dsv4.slab.s2.g0")
     page = 32 * 512 * 2
     assert swa.num_blocks == PRIVATE_SWA_PAGES
-    assert swa.storage_index != _pool(manifest, "dsv4.csa.nope.r2.g1").storage_index
+    assert swa.storage_index != _pool(manifest, "dsv4.slab.s0.g1").storage_index
     assert (swa.regions[0].unit_bytes, swa.regions[0].num_units) == (page, 1)
     # The XLA tiling interleaves rows inside the page, so even a partial page
     # ships whole.
     assert _live_byte_ranges(swa, 3, 5, 32) == [(3 * page, 4 * page)]
     # The other groups keep the shared pool's block count.
-    assert _pool(manifest, "dsv4.csa.nope.r2.g1").num_blocks == NUM_BLOCKS
+    assert _pool(manifest, "dsv4.slab.s0.g1").num_blocks == NUM_BLOCKS
 
 
 def test_block_counts_must_agree_within_a_group_only():
@@ -501,7 +516,7 @@ def test_packed_fp8_index_pages_move_as_whole_owner_rows():
         raw_tensors=raw,
         dsv41_materialized_kv=materialized,
     )
-    idx = _pool(manifest, "dsv4.idx.r2.g3")
+    idx = _pool(manifest, "dsv4.slab.s0.g3")
     page = -(-records * 132 // 512) * 512
     assert (idx.regions[0].unit_bytes, idx.regions[0].num_units) == (page, 1)
     assert idx.live_bytes_per_block == page
@@ -580,18 +595,26 @@ def test_block_outer_shared_swa_and_uniform_ring_groups():
         ),
     ]
 
+    layers = _layer_pools(named, groups, [shared_raw, scale_raw], materialized)
+    # 1 token-major SWA pool + 2 token-pair SWA pools + 2 ring pools = 5 pools
+    assert len(layers.pools) == 5
+    pair_entries = [p for p in layers.pools if p.tag == "dsv4.swa.pair.g0"]
+    assert [p.base_offset_bytes for p in pair_entries] == [
+        swa_page_bytes,
+        2 * swa_page_bytes,
+    ]
+    # One slab per group: the three SWA pages back to back, and both rings.
     manifest = rpm.build_dsv4_pool_manifest(
         named_kv_caches=named,
         kv_cache_groups=groups,
         raw_tensors=[shared_raw, scale_raw],
         dsv41_materialized_kv=materialized,
     )
-    # 1 token-major SWA pool + 2 token-pair SWA pools + 2 ring pools = 5 pools
-    assert len(manifest.pools) == 5
-    pair_entries = [p for p in manifest.pools if p.tag == "dsv4.swa.pair.g0"]
-    assert [p.base_offset_bytes for p in pair_entries] == [
-        swa_page_bytes,
-        2 * swa_page_bytes,
+    assert [
+        (p.tag, p.base_offset_bytes, p.live_bytes_per_block) for p in manifest.pools
+    ] == [
+        ("dsv4.slab.s0.g0", 0, 3 * swa_page_bytes),
+        ("dsv4.slab.s0.g1", 0, 2 * 32768),
     ]
 
     tgroups = tc._stage3_transfer_groups(groups, multi_group=True)
@@ -600,3 +623,96 @@ def test_block_outer_shared_swa_and_uniform_ring_groups():
     assert tgroups[1].slot is True and tgroups[1].window_tokens is None
     assert tgroups[1].prefix_cacheable is False
 
+
+
+def _main_group():
+    """A 256-token group like DeepSeek-V4.1's main one, in one block stride.
+
+    Two FP8 CSA layers with FP32 scale companions and a halfplane indexer
+    sit back to back in the shared word pool, so the group has 5 per-layer
+    pools on 2 storages.
+    """
+    stride = 4 * PAGE_BYTES
+    main = torch.zeros((NUM_BLOCKS * stride // 512, 128), dtype=torch.int32)
+    scale = torch.zeros((main.shape[0],), dtype=torch.float32)
+    attn = [f"model.layers.{i}.attn" for i in (4, 5)]
+    idx = "model.layers.4.attn.indexer.k_cache"
+    layouts = {
+        attn[0]: ((NUM_BLOCKS, 64, 512), torch.uint8, stride, 0),
+        attn[1]: ((NUM_BLOCKS, 64, 512), torch.uint8, stride, PAGE_BYTES),
+        idx: ((NUM_BLOCKS, 128, 256), torch.uint8, stride, 2 * PAGE_BYTES),
+    }
+    materialized = types.SimpleNamespace(
+        native_cache_layouts=layouts,
+        native_raw_cache=dict.fromkeys(layouts, main),
+        rope_pools={},
+        scale_pools=dict.fromkeys(attn, scale),
+        csa2_layers=frozenset(attn),
+    )
+    group = types.SimpleNamespace(
+        layer_names=[*attn, idx], kv_cache_spec=_spec(256, tokens_per_state=1)
+    )
+    named = {name: torch.empty(0) for name in layouts}
+    return named, [group], [main, scale], materialized
+
+
+def _main_group_manifest():
+    named, groups, raw, materialized = _main_group()
+    return rpm.build_dsv4_pool_manifest(
+        named_kv_caches=named,
+        kv_cache_groups=groups,
+        raw_tensors=raw,
+        dsv41_materialized_kv=materialized,
+    )
+
+
+def test_main_group_ships_one_copy_per_page_per_storage():
+    """Raiden copies once per (page, pool), so a group's copies per page are
+    its pool count: 5 per-layer pools before, one slab per storage now."""
+    assert len(_layer_pools(*_main_group()).pools) == 5
+    manifest = _main_group_manifest()
+    num_pages = 3
+    copies = sum(
+        len(
+            lower_dsv4_row_spans(
+                tag=pool.tag,
+                num_tokens=num_pages * 256 - 100,
+                transfer_rank=0,
+                parallelism=1,
+                page_tokens=256,
+                live_bytes_per_block=pool.live_bytes_per_block,
+                row_bytes=pool.regions[0].unit_bytes,
+                block_ids=[0, 2, 3],
+            ).spans
+        )
+        for pool in manifest.pools
+    )
+    assert copies == num_pages * len(manifest.storages) == 6
+
+
+@pytest.mark.parametrize("block", [0, 3])
+def test_slab_bytes_are_the_union_of_its_layers_pages(block):
+    """A full page's slab ships exactly the bytes the per-layer pools
+    shipped, so the receiver's live rows are bit-identical."""
+    manifest = _main_group_manifest()
+    layers = _layer_pools(*_main_group()).pools
+    for slab in manifest.pools:
+        union = set()
+        for pool in layers:
+            if pool.storage_index == slab.storage_index:
+                for lo, hi in _live_byte_ranges(pool, block, 256, 256):
+                    union.update(range(lo, hi))
+        ((lo, hi),) = _live_byte_ranges(slab, block, 256, 256)
+        assert set(range(lo, hi)) == union
+        assert block * slab.block_stride_bytes <= lo
+        assert hi <= (block + 1) * slab.block_stride_bytes
+
+
+def test_slab_rejects_a_storage_paged_by_two_block_tables():
+    region = rpm._dsv4_row_region(row_bytes=4096, num_rows=1)
+    pools = [
+        rpm.PoolEntry("dsv4.swa.g0", "a", 0, 0, 4096, 7, region, "int32"),
+        rpm.PoolEntry("dsv4.hca.r1.g1", "b", 0, 0, 4096, 4, region, "int32"),
+    ]
+    with pytest.raises(rpm.ManifestError, match="another block-id"):
+        rpm._dsv41_slab_pools(pools)
