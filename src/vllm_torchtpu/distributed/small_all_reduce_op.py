@@ -213,20 +213,26 @@ def all_reduce_or(
     ranks: Sequence[int],
     fallback: Callable[[torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    """Run ``small_all_reduce`` when eligible, otherwise ``fallback(x)``."""
+    """Run ``small_all_reduce`` when eligible, otherwise ``fallback(x)``.
+
+    Leading dimensions fold into rows, so a stacked ``[k, tokens, hidden]``
+    all-reduce counts ``k * tokens`` rows against ``max_rows``.
+    """
     armed = _armed
     if armed is None or tuple(ranks) != armed.ranks:
         return fallback(x)
     if not (
         torch.compiler.is_compiling()
         and shape_variants.aot_cache_tag() is not None
-        and x.dim() == 2
+        and x.dim() >= 2
         and x.dtype == torch.bfloat16
-        and x.shape[0] > 0
-        and x.shape[1] > 0
-        and x.shape[1] % (armed.num_cores * ar.LANES) == 0
+        and x.shape[-1] > 0
+        and x.shape[-1] % (armed.num_cores * ar.LANES) == 0
     ):
         return fallback(x)
-    if x.shape[0] <= armed.max_rows:
-        return armed.op(x, armed.rank)
+    rows = x.numel() // x.shape[-1]
+    if rows <= 0:
+        return fallback(x)
+    if rows <= armed.max_rows:
+        return armed.op(x.flatten(0, -2), armed.rank).view(x.shape)
     return _retain_rank(fallback(x), armed.rank)

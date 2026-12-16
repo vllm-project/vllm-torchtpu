@@ -40,7 +40,7 @@ MAX_ROWS = 128
 
 @pytest.fixture
 def armed(monkeypatch):
-    ar_mock = Mock(name="all_reduce_op")
+    ar_mock = Mock(name="all_reduce_op", side_effect=lambda block, rank: block + 1)
     state = op._Armed(
         op=ar_mock,
         rank=torch.tensor([3], dtype=torch.int32),
@@ -78,10 +78,28 @@ def test_default_off_prebuild_is_noop(monkeypatch):
 @pytest.mark.parametrize("rows", [1, 2, 9, 18, 72, MAX_ROWS])
 def test_small_blocks_take_kernel(armed, rows):
     x = _block(rows)
-    assert op.all_reduce_or(x, RANKS, _fallback) is armed.return_value
+    out = op.all_reduce_or(x, RANKS, _fallback)
+    torch.testing.assert_close(out, x + 1, rtol=0, atol=0)
     (block, rank), _ = armed.call_args
     assert op._armed is not None
     assert block is x and rank is op._armed.rank
+
+
+@pytest.mark.parametrize("tokens", [1, MAX_ROWS // 2])
+def test_stacked_blocks_fold_into_rows(armed, tokens):
+    x = _block(2 * tokens).reshape(2, tokens, HIDDEN)
+    out = op.all_reduce_or(x, RANKS, _fallback)
+    assert out.shape == x.shape
+    torch.testing.assert_close(out, x + 1, rtol=0, atol=0)
+    (block, _), _ = armed.call_args
+    assert block.shape == (2 * tokens, HIDDEN)
+
+
+def test_stacked_rows_count_against_max_rows(armed):
+    x = _block(MAX_ROWS + 2).reshape(2, MAX_ROWS // 2 + 1, HIDDEN)
+    out = op.all_reduce_or(x, RANKS, _fallback)
+    torch.testing.assert_close(out, _fallback(x), rtol=0, atol=0)
+    armed.assert_not_called()
 
 
 def test_large_block_falls_back_and_retains_rank(armed, monkeypatch):
@@ -103,11 +121,12 @@ def test_large_block_falls_back_and_retains_rank(armed, monkeypatch):
     [
         (_block(9, dtype=torch.float32), RANKS),
         (_block(9, hidden=HIDDEN + 128), RANKS),
-        (_block(9).reshape(3, 3, HIDDEN), RANKS),
+        (_block(9)[:, 0], RANKS),
         (_block(0), RANKS),
+        (_block(0).reshape(2, 0, HIDDEN), RANKS),
         (_block(9), (0, 1, 2, 3)),
     ],
-    ids=["fp32", "width", "3d", "empty", "group"],
+    ids=["fp32", "width", "1d", "empty", "empty_3d", "group"],
 )
 def test_ineligible_all_reduce_falls_back(armed, x, ranks):
     fallback = Mock(return_value=object())

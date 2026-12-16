@@ -1379,8 +1379,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
-    # Max rows (compared against the padded compile_sizes bucket) routed to the
-    # 16-core TPU v7x Pallas small all-reduce; 0 disables it.
+    # Max rows (the padded compile_sizes bucket times any stacked leading dims)
+    # routed to the 16-core TPU v7x Pallas small all-reduce; 0 disables it.
     "TPU_SMALL_ALL_REDUCE_MAX_ROWS": env_nonnegative_int(
         "TPU_SMALL_ALL_REDUCE_MAX_ROWS", 0
     ),
