@@ -19,9 +19,10 @@ buildkite/ci_selector/recorders/fnrec/fnrec.py at ec20a876f0b9. Changes:
     vllm-torchtpu sets it to `vllm_torchtpu`.
   * FNREC_TESTS_ROOT: the tests directory, for repos whose tests/ is not an
     importable package (upstream reads it off the `tests` module only).
-  * The fork hook opens the child's file without arming its exit hooks; the
-    child's first write arms them, after multiprocessing has cleared the
-    finalizers it inherited, so a forked multiprocessing child writes `#end`.
+  * A forked multiprocessing child writes `#end`: the fork hook opens its
+    file without arming the exit hooks, a Finalize that multiprocessing
+    cleared is registered again on the next write, and a
+    multiprocessing after-fork hook arms them in a child that never writes.
 Otherwise kept as upstream, so a few comments describe upstream's setup:
 here recording starts on the first FNREC_PACKAGE (vllm_torchtpu) import, and
 no test pins _LIBS to a handwritten list.
@@ -106,6 +107,7 @@ _nonce = os.urandom(4).hex()
 _host = ""
 _tool_id = None
 _hooks_pid = None
+_finalizer = None
 _origin = "import"
 _root_logged = False
 _tests_root = None
@@ -275,20 +277,35 @@ def _arm_exit_hooks(pid):
     Not at startup or in the fork hook: multiprocessing clears the inherited
     finalizer registry in the child after fork hooks run, so anything earlier
     is dropped. Doing it on first write lands after that in every process.
+    A write can still happen inside a fork hook (fnrec installed in
+    site-packages records its own calls as `#pkg`, and so does a later
+    library's fork hook), so a Finalize that was cleared since is registered
+    again, here on the next write and by `_after_mp_fork`.
     """
-    global _hooks_pid
-    if _hooks_pid == pid:
-        return
-    _hooks_pid = pid
-    import atexit
+    global _hooks_pid, _finalizer
+    if _hooks_pid != pid:
+        _hooks_pid = pid
+        import atexit
 
-    atexit.register(_end)
+        atexit.register(_end)
+    elif _finalizer is None or _finalizer.still_active():
+        return
     try:
         # A fork child exits through os._exit() and never runs atexit, but
         # does run multiprocessing's exit function, which Finalize hangs on.
         from multiprocessing.util import Finalize
 
-        Finalize(None, _end, exitpriority=5)
+        _finalizer = Finalize(None, _end, exitpriority=5)
+    except Exception:
+        pass
+
+
+def _after_mp_fork(_obj=None):
+    """Runs in a multiprocessing child after it cleared the finalizers it
+    inherited, so the exit hooks hold even if the child never writes again."""
+    try:
+        if _fd >= 0:
+            _arm_exit_hooks(os.getpid())
     except Exception:
         pass
 
@@ -598,6 +615,12 @@ def _begin():
 
     _out()  # Announce this process even if it goes on to record nothing.
     os.register_at_fork(after_in_child=_after_in_child)
+    try:
+        from multiprocessing import util
+
+        util.register_after_fork(_after_mp_fork, _after_mp_fork)
+    except Exception:
+        pass
 
 
 def _arm_pytest_plugin():

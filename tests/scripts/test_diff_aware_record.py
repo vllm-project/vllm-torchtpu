@@ -96,7 +96,14 @@ class RecordEnvTest(unittest.TestCase):
         self.assertFalse((self.tmp / "diff_aware_recordings").exists())
 
     def test_on_arms_the_recorder_and_leaves_artifacts_dir_alone(self) -> None:
-        self._stub("python3", "echo /fake/vllm_torchtpu")
+        # The stub stands in for install.py, and fails unless record_env.sh
+        # runs it with the package and output directory set.
+        self._stub(
+            "python3",
+            f'[ "$1" = {_RECORDER_DIR.relative_to(_REPO_ROOT)}/install.py ]'
+            ' && [ "$FNREC_PACKAGE" = vllm_torchtpu ] && [ -d "$FNREC_OUT" ]'
+            " || exit 1\necho /fake/vllm_torchtpu",
+        )
         self._stub("buildkite-agent", "exit 0")
         for i, artifacts in enumerate((None, "", "results")):
             with self.subTest(artifacts=artifacts):
@@ -287,6 +294,12 @@ class RecorderTest(unittest.TestCase):
         body = self._record_body()
         self.assertIn(f"{self.pkg / '__init__.py'}\tentered\t1", body)
         self.assertNotIn("never_called", body)
+        # And the lines that ran, against a per-process file index.
+        init = re.escape(str(self.pkg / "__init__.py"))
+        match = re.search(rf"^#lf\t(\d+)\t{init}$", body, re.M)
+        self.assertIsNotNone(match, body)
+        assert match is not None
+        self.assertRegex(body, rf"(?m)^#ln\t{match.group(1)}\t2$")
         self.assertEqual(stdout.strip(), "fnrec_pytest")
 
     def test_records_functions_under_the_tests_root(self) -> None:
@@ -307,25 +320,62 @@ class RecorderTest(unittest.TestCase):
     def test_forked_multiprocessing_child_marks_its_clean_exit(self) -> None:
         # A multiprocessing child exits through os._exit() and clears the
         # finalizers it inherited, so only hooks armed after that write #end;
-        # a record without #end reads as a killed process.
-        self._run(
-            "import multiprocessing, fakepkg\n"
-            "fakepkg.entered()\n"
-            "ctx = multiprocessing.get_context('fork')\n"
-            "child = ctx.Process(target=fakepkg.entered)\n"
-            "child.start()\n"
-            "child.join()\n"
-            "assert child.exitcode == 0, child.exitcode",
-            FNREC_PACKAGE="fakepkg",
-            FNREC_OUT=str(self.out),
-            FNREC_ROOT=str(self.pkg),
+        # a record without #end reads as a killed process. CI installs fnrec
+        # into site-packages, where its own calls inside the fork hook are
+        # recorded as #pkg, and libraries add fork hooks of their own after
+        # fnrec's: both write before multiprocessing clears the finalizers.
+        site = self.root / "venv" / "lib" / "site-packages"
+        site.mkdir(parents=True)
+        (site / "fnrec.py").write_text(
+            (_RECORDER_DIR / "fnrec.py").read_text(encoding="utf-8"), encoding="utf-8"
         )
-        records = sorted(self.out.glob("fn.*.txt"))
-        self.assertEqual(len(records), 2, [p.name for p in records])
-        for record in records:
-            text = record.read_text(encoding="utf-8")
-            self.assertIn("\tentered\t1\n", text, record.name)
-            self.assertIn("\n#end\t", text, record.name)
+        (site / "latehook.py").write_text(
+            textwrap.dedent(
+                """\
+                import os
+
+
+                def _in_child():
+                    return None
+
+
+                os.register_at_fork(after_in_child=_in_child)
+                """
+            ),
+            encoding="utf-8",
+        )
+        layouts = {
+            "checkout": [str(_RECORDER_DIR), str(self.root)],
+            "site-packages": [str(site), str(self.root)],
+        }
+        cases = [
+            (layout, target)
+            for layout in layouts
+            # None: a child that never enters a recorded function.
+            for target in ("fakepkg.entered", "None")
+        ]
+        for i, (layout, target) in enumerate(cases):
+            with self.subTest(layout=layout, target=target):
+                out = self.root / f"out{i}"
+                self._run(
+                    "import multiprocessing, fakepkg\n"
+                    + ("import latehook\n" if layout == "site-packages" else "")
+                    + "fakepkg.entered()\n"
+                    "ctx = multiprocessing.get_context('fork')\n"
+                    f"child = ctx.Process(target={target})\n"
+                    "child.start()\n"
+                    "child.join()\n"
+                    "assert child.exitcode == 0, child.exitcode",
+                    PYTHONPATH=os.pathsep.join(layouts[layout]),
+                    FNREC_PACKAGE="fakepkg",
+                    FNREC_OUT=str(out),
+                    FNREC_ROOT=str(self.pkg),
+                )
+                records = sorted(out.glob("fn.*.txt"))
+                self.assertEqual(len(records), 2, [p.name for p in records])
+                for record in records:
+                    text = record.read_text(encoding="utf-8")
+                    self.assertIn("\n#end\t", text, record.name)
 
     def test_stays_off_unless_out_and_root_are_both_set(self) -> None:
         # Every Python process of a recorded pod loads fnrec; with only one of
