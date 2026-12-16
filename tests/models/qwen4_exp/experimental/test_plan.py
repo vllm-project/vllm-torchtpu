@@ -27,7 +27,11 @@ from vllm_torchtpu.models.qwen4_exp.experimental.profiles import (
     DEFAULT_PROFILE,
     PROFILES,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.variants import DEFAULTS, VARIANTS
+from vllm_torchtpu.models.qwen4_exp.experimental.variants import (
+    DEFAULTS,
+    VARIANTS,
+    Variant,
+)
 
 E = pathlib.Path(plan.__file__).parent
 POINTS = ("c1", "c4", "c8", "c16", "c32", "c48")
@@ -143,6 +147,61 @@ def test_compile_key_tells_profiles_apart(monkeypatch, unbound):
         plan.bind(_config(f"agentx-{point}"))
         keys.append(repr(plan.compile_key_factors()))
     assert len(set(keys)) == len(POINTS)
+
+
+def test_config_overrides_read_only_the_engram_offload():
+    assert plan.config_overrides(_config()) == {"PLE_CPU_OFFLOAD": False}
+    assert plan.config_overrides(NS(additional_config=None)) == {
+        "PLE_CPU_OFFLOAD": False
+    }
+    assert plan.config_overrides(_config(qwen4_exp="x")) == {"PLE_CPU_OFFLOAD": False}
+    on = _config(qwen4_exp={"engram_config": {"cpu_offload": 1}})
+    assert plan.config_overrides(on) == {"PLE_CPU_OFFLOAD": True}
+
+
+def test_profile_name_default_and_errors():
+    assert plan.profile_name(_config()) == DEFAULT_PROFILE
+    assert plan.profile_name(NS(additional_config=None)) == DEFAULT_PROFILE
+    assert plan.profile_name(_config(model_plan={})) == DEFAULT_PROFILE
+    for name in PROFILES:
+        assert plan.profile_name(_config(name)) == name
+    with pytest.raises(ValueError, match="must look like"):
+        plan.profile_name(_config(model_plan="agentx-c32"))
+    with pytest.raises(ValueError, match="Unknown Qwen3.8-Flash profile"):
+        plan.profile_name(_config("agentx-c2"))
+
+
+def test_resolve_plan_raises_without_an_eligible_variant(monkeypatch):
+    never = Variant({}, eligible=lambda cfg: False)
+    monkeypatch.setitem(VARIANTS, "fake_slot", {"never": never})
+    monkeypatch.setitem(
+        PROFILES, "fake", {**PROFILES[DEFAULT_PROFILE], "fake_slot": ("never",)}
+    )
+    with pytest.raises(ValueError, match="no eligible fake_slot variant"):
+        plan.resolve_plan(_config("fake"))
+
+
+def test_shared_features_need_no_bind(unbound):
+    assert set(plan.SHARED_FEATURES.values()) <= set(DEFAULTS)
+    assert not set(plan.SHARED_FEATURES) & set(plan.ALWAYS_SHARED_FEATURES)
+    for name in PROFILES:
+        cfg = _config(name)
+        feats = plan.features(plan.resolve_plan(cfg), cfg)
+        got = plan.shared_features(cfg)
+        assert got == {
+            **{s: feats[f] for s, f in plan.SHARED_FEATURES.items()},
+            **plan.ALWAYS_SHARED_FEATURES,
+        }
+        assert plan.bound_plan() is None
+    with pytest.raises(ValueError):
+        plan.shared_features(_config("nope"))
+
+
+def test_compile_key_factors_unbound(unbound):
+    assert plan.compile_key_factors() == {
+        "model_plan": None,
+        "model_plan_features": {**DEFAULTS, "PLE_CPU_OFFLOAD": False},
+    }
 
 
 def test_configure_kernels_hands_each_module_its_features(monkeypatch, unbound):
