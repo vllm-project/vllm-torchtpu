@@ -20,12 +20,13 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
-from vllm_torchtpu import eplb_policy
+from vllm_torchtpu import envs, eplb_policy
 from vllm_torchtpu import expert_mover as mv
 from vllm_torchtpu import expert_relayout as rl
-from vllm_torchtpu.layers.adapter import expert_load, fused_moe_ep
+from vllm_torchtpu.layers.adapter import expert_load, fused_moe_ep, token_padding
 from vllm_torchtpu.layers.core.pcp_sequence_layout import PcpSequenceLayoutPlanner
 from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -908,19 +909,28 @@ class _QuantMethod:
 
 
 @pytest.mark.parametrize(
-    ("fused", "want"),
+    ("fused", "sp", "want"),
     [
-        pytest.param((True, True), True, id="all-fused"),
-        pytest.param((True, False), False, id="one-not-fused"),
-        pytest.param((), False, id="no-layers"),
+        pytest.param((True, True), (False, False), True, id="all-fused"),
+        pytest.param((True, False), (False, False), False, id="one-not-fused"),
+        pytest.param((True, True), (False, True), False, id="one-sequence-parallel"),
+        pytest.param((), (), False, id="no-layers"),
     ],
 )
 def test_counts_leave_out_masked_rows_only_when_every_layer_is_fused(
-    monkeypatch, fused, want
+    monkeypatch, fused, sp, want
 ):
     layers = [
-        (f"layer{i}", SimpleNamespace(quant_method=_QuantMethod(f)))
-        for i, f in enumerate(fused)
+        (
+            f"layer{i}",
+            SimpleNamespace(
+                quant_method=_QuantMethod(f),
+                moe_config=SimpleNamespace(
+                    moe_parallel_config=SimpleNamespace(is_sequence_parallel=s)
+                ),
+            ),
+        )
+        for i, (f, s) in enumerate(zip(fused, sp))
     ]
     monkeypatch.setattr(expert_load, "_REGISTERED", layers)
     assert expert_load.counts_leave_out_masked_rows() is want
@@ -930,7 +940,6 @@ def _padding_runner(**over):
     """The fields `padded_rows_reach_expert_load` reads, all set so that no
     padded row reaches the counts; `over` replaces some."""
     fields = dict(
-        _token_padding_state=object(),
         sequence_layout_planner=AllSequenceLayoutPlanner.__new__(
             AllSequenceLayoutPlanner
         ),
@@ -950,7 +959,6 @@ def _padding_runner(**over):
         pytest.param(
             dict(drafter=NgramProposer.__new__(NgramProposer)), False, id="ngram"
         ),
-        pytest.param(dict(_token_padding_state=None), True, id="no-padding-mask"),
         pytest.param(
             dict(
                 sequence_layout_planner=PcpSequenceLayoutPlanner.__new__(
@@ -968,6 +976,7 @@ def _padding_runner(**over):
 def test_runner_says_padded_rows_reach_the_counts_unless_all_conditions_hold(
     monkeypatch, over, reach
 ):
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
     monkeypatch.setattr(expert_load, "counts_leave_out_masked_rows", lambda: True)
     runner = _padding_runner(**over)
     assert TPUModelRunner.padded_rows_reach_expert_load(runner) is reach
@@ -976,8 +985,52 @@ def test_runner_says_padded_rows_reach_the_counts_unless_all_conditions_hold(
 def test_runner_says_padded_rows_reach_the_counts_from_a_non_fused_layer(
     monkeypatch,
 ):
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
     monkeypatch.setattr(expert_load, "counts_leave_out_masked_rows", lambda: False)
     assert TPUModelRunner.padded_rows_reach_expert_load(_padding_runner()) is True
+
+
+def test_runner_says_padded_rows_reach_the_counts_when_they_are_not_masked(
+    monkeypatch,
+):
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", False)
+    monkeypatch.setattr(expert_load, "counts_leave_out_masked_rows", lambda: True)
+    assert TPUModelRunner.padded_rows_reach_expert_load(_padding_runner()) is True
+
+
+def _armed_moe_layer():
+    """An MoE layer whose `FusedMoEMethodBase` quant method prebuild armed
+    for the fused EP op."""
+    method_cls = type("_ArmedMethod", (FusedMoEMethodBase,), {})
+    method_cls.__abstractmethods__ = frozenset()
+    method = object.__new__(method_cls)
+    setattr(method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR, object())
+    layer = torch.nn.Module()
+    layer.quant_method = method
+    layer.moe_config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(is_sequence_parallel=False)
+    )
+    return layer
+
+
+def test_all_fused_ep_model_drops_the_fill_rule_without_a_runner_mask(
+    monkeypatch,
+):
+    """On a model whose every MoE layer runs fused EP (DeepSeek-V4.1), the
+    real `_init_token_padding_state` allocates no runner mask, since those
+    layers derive theirs in-graph; the predicate must still answer that
+    padded rows stay out of the counts. The masks themselves are tested in
+    test_token_padding.py and, for draft forwards, test_dflash.py."""
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    layer = _armed_moe_layer()
+    model = torch.nn.Module()
+    model.moe = layer
+    runner = _padding_runner(model=model, max_num_tokens=16, device="cpu")
+    TPUModelRunner._init_token_padding_state(runner)
+    assert runner._token_padding_state is None
+    monkeypatch.setattr(expert_load, "_REGISTERED", [("model.moe", layer)])
+    assert TPUModelRunner.padded_rows_reach_expert_load(runner) is False
 
 
 @pytest.mark.parametrize(
@@ -1051,7 +1104,7 @@ def test_the_step_reports_requests_past_the_decode_and_verify_windows():
     runner = SimpleNamespace(
         input_batch=SimpleNamespace(num_reqs=9),
         _reorder_batch_for_rpa=lambda output: (6, 8),
-        _count_input_chunks=lambda output: (1, 9),
+        _count_input_chunks=lambda output: (1, 5),
         _dp_coordinated_step=coordinated_step,
         _needs_draft_proposals=lambda output: True,
     )
@@ -1060,5 +1113,5 @@ def test_the_step_reports_requests_past_the_decode_and_verify_windows():
     )
     assert TPUModelRunner._coordinate_dp_step(runner, output) == (6, 8, 1)
     assert seen["local_prefill_reqs"] == 1
-    assert (seen["tokens"], seen["chunks"], seen["local_num_reqs"]) == (448, 1, 9)
+    assert (seen["tokens"], seen["chunks"], seen["local_num_reqs"]) == (448, 1, 5)
     assert runner._dp_target_bucket == 512 and runner._dp_step_num_chunks == 1

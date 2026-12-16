@@ -7489,18 +7489,24 @@ class TPUModelRunner(GPUModelRunner):
         stay out only when all of these hold, each fixed for the process and
         so the same on every DP rank:
 
-        - the runner keeps a padding mask (`_token_padding_state`);
+        - padded rows are masked at all (`TPU_MOE_SKIP_PADDED_TOKENS`). A
+          fused EP layer derives the mask in-graph from its stage's
+          `query_start_loc[-1]` (token_padding.local_padding_rows), so the
+          runner's persistent mask is not needed and is not allocated when
+          every MoE layer runs fused EP;
         - every step uses the ALL sequence layout, the only one the mask
           describes (`_token_padding_update` checks the same per plan; the
           ALL planner makes only ALL plans);
         - every counted layer runs the fused EP op, which sends masked rows
-          to no expert (expert_load.counts_leave_out_masked_rows);
+          to no expert, without splitting its rows over a sequence-parallel
+          group (expert_load.counts_leave_out_masked_rows);
         - the drafter, if any, runs no MoE forward of its own (n-gram) or
-          marks its own padded rows before each forward (DFlash, DSpark);
-          another drafter's forwards would read the target's mask.
+          gives each draft forward its own padding mask (DFlash, DSpark:
+          token_padding.mark_stage_padding); another drafter's forwards would
+          read the target's mask.
         """
         return not (
-            self._token_padding_state is not None
+            envs.TPU_MOE_SKIP_PADDED_TOKENS
             and isinstance(self.sequence_layout_planner, AllSequenceLayoutPlanner)
             and expert_load.counts_leave_out_masked_rows()
             and (
