@@ -68,6 +68,9 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.spec_decode.dflash2_architectures import (
+    CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+)
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
@@ -243,15 +246,16 @@ _dynamic_compile_unwrapped = False
 
 # Draft architectures TPUModelRunner does not implement: their feature name and
 # the speculative method under which they are rejected (None: any method).
-# XPress refiners and DFlash candidate heads exist only in vLLM's GPU
-# speculator, so TPU's DFlashProposer would serve them as plain DFlash.
+# XPress refiners exist only in vLLM's GPU speculator; DFlash candidate-head
+# drafts remain rejected until a supported TPU drafter is registered (Ricursive
+# and LiLiCorr stay rejected).
 _UNSUPPORTED_DRAFT_ARCHITECTURES: dict[str, tuple[str, str | None]] = {
     "Qwen3XPressModel": ("xpress speculative decoding", "dflash"),
     "DFlashQwen3XPressModel": ("xpress speculative decoding", "dflash"),
-    "DFlash2DraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "DFlash2BeamDraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "DFlash2RicursiveDraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "LiLiCorrDraftModel": ("DFlash candidate-head drafts", "dflash"),
+    **dict.fromkeys(
+        CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+        ("DFlash candidate-head drafts", "dflash"),
+    ),
     "ParseAuxMTPModel": ("Parse 3.5 MTP", None),
 }
 _UNSUPPORTED_ARCHITECTURES = {
@@ -324,6 +328,9 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
         # V2: https://github.com/vllm-project/vllm-torchtpu/issues/3723
         if model_config.logits_processors:
             unsupported.append("custom logits processors")
+        # TraceReplayTracker forces plain chunks only, not verify chunks.
+        if model_config.enable_trace_replay and spec is not None:
+            unsupported.append("trace replay with speculative decoding")
     if vllm_config.parallel_config.enable_batch_sharded_sampling:
         unsupported.append("batch-sharded sampling")
     if unsupported:
@@ -2173,8 +2180,16 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         )
 
 
+# Text model types of Qwen4Exp, whose layers read `tpu_moe_remote_scatter` and
+# `tpu_attn_batched_rpa`.
+_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+
+
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
-    """Warns when `tpu_moe_remote_scatter` is set without `TPU_USE_ROUTING_MOE`."""
+    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it.
+
+    Routing MoE layers (TPU_USE_ROUTING_MOE) read it for any model.
+    """
     if not additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
     ):
@@ -2182,15 +2197,12 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
     if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
-    logger.warning_once(
-        "tpu_moe_remote_scatter has no effect on model_type=%s "
-        "without TPU_USE_ROUTING_MOE=1.",
-        model_type,
-    )
-
-
-# Text model types whose Qwen4Exp attention layer reads `tpu_attn_batched_rpa`.
-_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+    if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "tpu_moe_remote_scatter has no effect on model_type=%s "
+            "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
+            model_type,
+        )
 
 
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
