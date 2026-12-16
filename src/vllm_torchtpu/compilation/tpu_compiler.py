@@ -413,7 +413,9 @@ def register_compile_cache_key(
     like `_RUNTIME_CACHE_KEY_PATHS`; a path that is not an existing file or
     directory there raises. `env_factors(vllm_config)` derives from the config
     every setting the model's graphs, kernels and ops read that can change a
-    compiled graph; its values must be JSON-serializable.
+    compiled graph; its values must be JSON-serializable. It leaves out the
+    values that only turn on a `model_features.graph_neutral_fields()` field,
+    as `model_features.compile_key_features()` does for the features.
 
     The registry is per process: call this from runner-side code that runs
     in every process that compiles (worker included) before the first
@@ -600,7 +602,8 @@ def compute_tpu_compilation_hash(
     }
     # Shared features a model directory turned on (model_features) can change
     # a graph without changing the config; with none on the key is unchanged.
-    features = model_features.non_default()
+    # Graph-neutral features (model_features.GRAPH_NEUTRAL) stay out of it.
+    features = model_features.compile_key_features()
     if features:
         factors["model_features"] = features
     if include_kv:
