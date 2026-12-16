@@ -195,3 +195,33 @@ class TestCompilePrefixIsolation:
         with set_model_tag("eagle_head"):
             TorchCompileWithNoGuardsWrapper.__init__(_make_model())
         assert prefixes == ["model", "eagle_head.model"]
+
+    def test_skips_unprefixed_and_mismatched_children_before_match(self, prefixes):
+        model = torch.nn.Module()
+        model.embed_tokens = torch.nn.Module()
+        mismatched = torch.nn.Module()
+        mismatched.prefix = "model.layers.92"
+        matched = torch.nn.Module()
+        matched.prefix = "model.layers.3"
+        model.layers = torch.nn.ModuleDict({"0": mismatched, "3": matched})
+
+        TorchCompileWithNoGuardsWrapper.__init__(model)
+        assert prefixes == ["model"]
+
+    def test_non_matching_child_prefix_falls_back_to_counter(self, prefixes):
+        # Child with empty parent prefix ("embed_tokens") cannot match ".embed_tokens".
+        bare = torch.nn.Module()
+        bare_embed = torch.nn.Module()
+        bare_embed.prefix = "embed_tokens"
+        bare.embed_tokens = bare_embed
+
+        # Child prefix does not end with ".<rel_path>" (ModuleList index mismatch).
+        mismatched = torch.nn.Module()
+        layer = torch.nn.Module()
+        layer.prefix = "model.layers.92"
+        mismatched.layers = torch.nn.ModuleList([layer])
+
+        for module in (bare, mismatched):
+            TorchCompileWithNoGuardsWrapper.__init__(module)
+        assert all(p.startswith("_tpu_instance_") for p in prefixes)
+        assert len(set(prefixes)) == 2
