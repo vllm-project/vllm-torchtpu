@@ -8395,6 +8395,14 @@ class TPUModelRunner(GPUModelRunner):
                         device=self.device,
                     )
 
+        # After the drafter has bound (or sliced) the target's LM head: the
+        # target computes with a W8A8 FP8 copy, the draft keeps the BF16 head.
+        if (
+            draft_path_options.get(self.vllm_config).quantize_target_lm_head
+            and self._pp_is_last
+        ):
+            self._quantize_target_lm_head()
+
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.
             self._patch_rope_in_graph(
@@ -8471,6 +8479,35 @@ class TPUModelRunner(GPUModelRunner):
         # precompile case read.
         self._update_num_xla_graphs("load_model")
         model_hooks(self).on_load(self)
+
+    def _quantize_target_lm_head(self) -> None:
+        """Bind a W8A8 FP8 copy of the target's LM head to the target
+        (``tpu_draft_path.quantize_target_lm_head``). Runs after the drafter
+        loads, so a draft that bound the target's BF16 head keeps it; with no
+        draft holding it, the BF16 head is freed."""
+        draft_model = (
+            self._async_drafter.draft_model if self._is_async_drafter else None
+        )
+        bf16_head = getattr(
+            cast(Any, self.model).get_language_model()
+            if hasattr(self.model, "get_language_model")
+            else self.model,
+            "lm_head",
+            None,
+        )
+        quantized = greedy_top_tokens.quantize_target_lm_head(self.model)
+        if quantized is None:
+            return
+        draft_holds_bf16 = draft_model is not None and any(
+            module is bf16_head for module in draft_model.modules()
+        )
+        logger.info(
+            "Target lm_head: %s; the draft %s.",
+            greedy_top_tokens.head_precision(quantized),
+            "keeps the BF16 head it bound"
+            if draft_holds_bf16
+            else "does not hold the BF16 head, which is freed",
+        )
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce

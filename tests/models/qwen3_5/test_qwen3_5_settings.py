@@ -214,13 +214,12 @@ def _engine(num_experts: int, additional) -> SimpleNamespace:
         ("7x", 256, False),
     ],
 )
-def test_quantize_target_lm_head_is_refused_where_nothing_runs_it(
+def test_quantize_target_lm_head_is_refused_where_it_was_not_measured(
     monkeypatch, chip, num_experts, accepted
 ):
-    """The target-head quantization runs with the Qwen3.5 model patch, only for
-    Qwen3.5-397B-A17B's checkpoint shape on TPU7x. Elsewhere (another chip, a
-    chip that cannot be read, another Qwen3.5 checkpoint) the setting would be
-    accepted and change nothing, so the engine refuses to start; the default
+    """The setting was measured only for Qwen3.5-397B-A17B's checkpoint shape
+    on TPU7x. Elsewhere (another chip, a chip that cannot be read, another
+    Qwen3.5 checkpoint) the engine refuses to start with it on; the default
     value is accepted everywhere."""
     from vllm_torchtpu.models.qwen3_5 import hooks
 

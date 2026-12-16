@@ -890,11 +890,8 @@ def quantize_lm_head(
             delattr(head, "weight")
         logger.info_once(
             "Quantized shared ParallelLMHead in-place to W8A8 FP8: "
-            "_w8a8_weight_kn=%s, %s.",
+            "_w8a8_weight_kn=%s, freed BF16 weight.",
             tuple(w_fp8_kn.shape),
-            "BF16 weight kept for the draft's own head"
-            if draft_bf16_head_of(head) is not None
-            else "freed BF16 weight",
         )
     return head
 
@@ -1121,98 +1118,74 @@ def vocab_parallel_draft_owner(owner: torch.nn.Module) -> torch.nn.Module:
     )
 
 
-# The draft's BF16 head, kept on the target head when the target's is
-# quantized in place (see keep_bf16_head_for_draft). Stored outside
-# ``_modules`` so the target never lists it as a submodule.
-_DRAFT_BF16_HEAD_ATTR = "_tpu_draft_bf16_head"
-
-
-def bf16_head_twin(head: torch.nn.Module) -> torch.nn.Module:
-    """A second ``ParallelLMHead`` holding ``head``'s current BF16 weight.
-
-    The twin is a shallow copy with its own parameter, buffer and submodule
-    tables, so freeing ``head``'s weight (``quantize_lm_head(...,
-    in_place=True)``) leaves the twin's weight, quant method and shard
-    layout as loaded. The weight tensor is the same one, not a copy: no
-    extra memory is used until the target's weight is dropped.
-    """
-    twin = copy.copy(head)
-    state = twin.__dict__
+def _module_copy(head: torch.nn.Module) -> torch.nn.Module:
+    """A shallow copy of ``head`` with its own parameter, buffer and submodule
+    tables: changing the copy's tables (``quantize_lm_head(...,
+    in_place=True)`` drops its weight) leaves ``head`` as it is. The tensors
+    are shared, so the copy costs no memory until one of them is replaced."""
+    copied = copy.copy(head)
+    state = copied.__dict__
     for table in ("_parameters", "_buffers", "_modules"):
         if table in state:
             state[table] = type(state[table])(state[table])
     if "_non_persistent_buffers_set" in state:
         state["_non_persistent_buffers_set"] = set(state["_non_persistent_buffers_set"])
-    state.pop(_DRAFT_BF16_HEAD_ATTR, None)
-    for name in ("_w8a8_weight_kn", "_w8a8_scale"):
-        state.get("_buffers", {}).pop(name, None)
-    state["_quant_mode"] = None
-    state["_quant_group_size"] = None
-    state["_quant_desc"] = "bf16"
-    return twin
+    return copied
 
 
-def keep_bf16_head_for_draft(head: torch.nn.Module) -> torch.nn.Module | None:
-    """Keeps a BF16 twin of ``head`` for the draft before ``head`` is
-    quantized in place. Returns the twin, or None when ``head`` has no BF16
-    weight left to keep (already quantized)."""
-    weight: Any = getattr(head, "weight", None)
-    if not isinstance(weight, torch.Tensor) or getattr(head, "_quant_mode", None):
-        return None
-    twin = bf16_head_twin(head)
-    object.__setattr__(head, _DRAFT_BF16_HEAD_ATTR, twin)
-    logger.info(
-        "Kept a BF16 copy of the target lm_head for the draft: weight %s %s.",
-        tuple(weight.shape),
-        str(weight.dtype).replace("torch.", ""),
+def quantize_target_lm_head(target_model: torch.nn.Module) -> torch.nn.Module | None:
+    """Bind a W8A8 FP8 copy of the target's LM head to the target alone.
+
+    A draft that bound the target's head when it loaded (or sliced it) keeps
+    the BF16 module; when nothing else holds it, its weight is freed with it.
+    Returns the new head, or None when the target's head is not a
+    ``ParallelLMHead`` with a BF16 weight of its own (another stage's
+    placeholder, an adapter-wrapped head, a head tied to the embedding or
+    already quantized) or the kernel refuses its shape.
+    """
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    target_lm = (
+        cast(Any, target_model).get_language_model()
+        if hasattr(target_model, "get_language_model")
+        else target_model
     )
-    return twin
+    head = getattr(target_lm, "lm_head", None)
+    weight: Any = getattr(head, "weight", None)
+    embed = getattr(getattr(target_lm, "model", None), "embed_tokens", None)
+    if (
+        not isinstance(head, ParallelLMHead)
+        or not isinstance(weight, torch.Tensor)
+        or getattr(head, "_quant_mode", None) is not None
+        or getattr(embed, "weight", None) is weight
+    ):
+        logger.warning(
+            "quantize_target_lm_head: the target's lm_head (%s) has no BF16 "
+            "weight of its own to quantize; it keeps its precision.",
+            type(head).__name__,
+        )
+        return None
+    quantized = quantize_lm_head(_module_copy(head), mode="fp8", in_place=True)
+    if getattr(quantized, "_quant_mode", None) != "fp8":
+        return None
+    target_lm.lm_head = quantized
+    return quantized
 
 
-def draft_bf16_head_of(target_head: object) -> torch.nn.Module | None:
-    """The BF16 head kept for the draft on ``target_head``, if any."""
-    return getattr(target_head, "__dict__", {}).get(_DRAFT_BF16_HEAD_ATTR)
-
-
-def release_draft_bf16_head(target_head: object, reason: str) -> None:
-    """Drops the BF16 head kept for a draft that no longer reads it; ``reason``
-    says why in the log."""
-    state = getattr(target_head, "__dict__", None)
-    if state is not None and state.pop(_DRAFT_BF16_HEAD_ATTR, None) is not None:
-        logger.info("Released the BF16 copy of the target's lm_head: %s.", reason)
-
-
-def release_twin_behind_vocab_parallel_head(
-    owner: torch.nn.Module | None,
-    draft_model: torch.nn.Module,
-    target_head: object,
-) -> bool:
-    """Drops the BF16 head kept for the draft once only a vocab-parallel draft
-    head reads it, and says whether it did.
-
-    ``_VocabParallelDraftHead`` clones its slice of that head, so with such an
-    ``owner`` the draft's tokens no longer read the BF16 head; it stays alive
-    only through the draft's own reference and the target head's. Both go: the
-    draft's modules that held it hold the vocab-parallel head instead. With any
-    other owner, or none (compute_logits + argmax reads the draft's head), the
-    BF16 head is kept."""
-    if owner is None or not isinstance(owner.lm_head, _VocabParallelDraftHead):
-        return False
-    twin = draft_bf16_head_of(target_head)
-    if twin is None:
-        return False
+def rebind_submodule(
+    root: torch.nn.Module, old: torch.nn.Module, new: torch.nn.Module
+) -> int:
+    """Replace every child reference to ``old`` in ``root``'s module tree with
+    ``new``; returns how many were replaced."""
     holders = [
         (module, name)
-        for module in draft_model.modules()
+        for module in root.modules()
         for name, child in module.named_children()
-        if child is twin
+        if child is old
     ]
     for module, name in holders:
-        setattr(module, name, owner.lm_head)
-    release_draft_bf16_head(
-        target_head, "the vocab-parallel draft head holds its own slice"
-    )
-    return True
+        setattr(module, name, new)
+    return len(holders)
 
 
 def head_precision(head: object) -> str:

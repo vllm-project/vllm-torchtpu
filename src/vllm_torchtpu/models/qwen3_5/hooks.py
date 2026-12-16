@@ -333,12 +333,16 @@ _MTP_DRAFT_PATH_DEFAULTS = {
 
 
 def apply_serving_defaults(vllm_config: VllmConfig) -> None:
-    """Write the Qwen3.5 serving defaults into the keys the user left unset:
-    the draft-path programs (``tpu_draft_path``) where :func:`mtp_draft_path`
-    holds. Runs when the engine's config is built, before it is hashed and
-    sent to the workers, so every process reads the same section."""
+    """Write the Qwen3.5 serving defaults into the keys the user left unset
+    in ``tpu_draft_path``: the draft-path programs where
+    :func:`mtp_draft_path` holds, and the setting
+    ``quantize_target_lm_head`` as the runner's field of that name. Runs when
+    the engine's config is built, before it is hashed and sent to the
+    workers, so every process reads the same section."""
     if mtp_draft_path(vllm_config):
         draft_path_options.fill_unset(vllm_config, _MTP_DRAFT_PATH_DEFAULTS)
+    if settings.get(vllm_config).quantize_target_lm_head:
+        draft_path_options.fill_unset(vllm_config, {"quantize_target_lm_head": True})
 
 
 class TPUQwen35MoeConfig(Qwen3_5ForConditionalGenerationConfig):

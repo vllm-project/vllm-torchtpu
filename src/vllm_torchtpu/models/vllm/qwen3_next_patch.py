@@ -104,7 +104,6 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader import base_loader
 from vllm.model_executor.models import qwen3_next, qwen3_next_mtp
 from vllm.sequence import IntermediateTensors
@@ -989,30 +988,6 @@ def _patched_gemma_rmsnorm_forward_native(
     return x if residual is None else (x, residual)
 
 
-def _draft_borrows_target_head() -> bool:
-    """Whether the engine being loaded runs a draft that borrows the target's
-    LM head: an EAGLE/MTP, DFlash or DSpark draft (the proposers that bind it
-    in maybe_share_lm_head). An n-gram drafter has no head.
-    """
-    from vllm.config import get_current_vllm_config
-
-    spec = get_current_vllm_config().speculative_config
-    return spec is not None and (
-        spec.use_eagle() or spec.method in ("dflash", "dspark")
-    )
-
-
-def _quantize_target_lm_head() -> bool:
-    """The Qwen3.5 `quantize_target_lm_head` setting of the engine being
-    loaded; False for any other model (Qwen3-Next keeps its BF16 head)."""
-    from vllm.config import get_current_vllm_config
-
-    vllm_config = get_current_vllm_config()
-    if not qwen3_5_settings.is_qwen3_5(vllm_config.model_config):
-        return False
-    return qwen3_5_settings.get(vllm_config).quantize_target_lm_head
-
-
 def setup_qwen3_next_v6_after_loading(model: Any) -> None:
     """Post-weight-load setup for fused router/shared-expert FP8 weights, Pallas
     sigmoid-gate o_proj and GDN weight layout."""
@@ -1024,16 +999,6 @@ def setup_qwen3_next_v6_after_loading(model: Any) -> None:
         for module in model.modules()
     ):
         return
-    from vllm.model_executor.models import qwen3_5_mtp
-
-    is_mtp_wrapper = isinstance(
-        model,
-        (
-            qwen3_next_mtp.Qwen3NextMTP,
-            qwen3_5_mtp.Qwen3_5MTP,
-            qwen3_5_mtp.Qwen3_5MoeMTP,
-        ),
-    )
     hoisted_norm_tensors: list[torch.Tensor] = []
     for module in model.modules():
         if isinstance(module, GemmaRMSNorm):
@@ -1079,19 +1044,6 @@ def setup_qwen3_next_v6_after_loading(model: Any) -> None:
             module, "_pcp_streaming_configured"
         ):
             maybe_flip_gdn_in_proj_qkvz_weight(module)
-        elif (
-            type(module) is ParallelLMHead
-            and not is_mtp_wrapper
-            and _quantize_target_lm_head()
-        ):
-            from vllm_torchtpu.runner import greedy_top_tokens
-
-            # A draft that borrows this head (Qwen3.5 MTP has none of its
-            # own) must keep the checkpoint's BF16 head: keep a BF16 twin
-            # before the in-place quantization drops the weight.
-            if _draft_borrows_target_head():
-                greedy_top_tokens.keep_bf16_head_for_draft(module)
-            greedy_top_tokens.quantize_lm_head(module, mode="fp8", in_place=True)
     if hoisted_norm_tensors:
         synchronize_tensors(hoisted_norm_tensors)
     # Reclaim what the weight rewrites above left behind before the KV cache

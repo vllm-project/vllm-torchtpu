@@ -38,7 +38,7 @@ class _Method:
 
 
 class _Shard(torch.nn.Module):
-    """One TP rank's BF16 head shard (the draft's twin)."""
+    """One TP rank's BF16 head shard (the head the draft bound)."""
 
     def __init__(self, weight, start, tp_size, num_pad):
         super().__init__()
@@ -329,9 +329,9 @@ def test_owner_gating(monkeypatch):
 def test_vocab_parallel_head_materializes_its_slice(monkeypatch):
     """The head clones its slice of the TP shard. On TPU that clone stays
     deferred until something reads it, which would keep the whole source head
-    alive past its release (release_twin_behind_vocab_parallel_head), into the
-    KV cache's memory profile, so the head materializes its weight when built,
-    as quantize_lm_head does."""
+    alive into the KV cache's memory profile after the draft lets it go
+    (Eagle3Proposer._init_draft_greedy_head), so the head materializes its
+    weight when built, as quantize_lm_head does."""
     materialized = []
     monkeypatch.setattr(gtt, "_materialize", materialized.append)
     shard = _tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)[0]

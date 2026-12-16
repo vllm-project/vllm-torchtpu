@@ -48,6 +48,12 @@ class DraftPathOptions:
     """The vocabulary-parallel argmax for greedy steps
     (``TPU_GREEDY_TOP_TOKENS``)."""
 
+    quantize_target_lm_head: bool = False
+    """The target computes its logits with a W8A8 FP8 copy of its LM head,
+    made after the draft binds the BF16 head, which the draft keeps
+    (``TPUModelRunner._quantize_target_lm_head``). A quality/speed trade-off;
+    no env key."""
+
 
 def parse(raw: Any) -> DraftPathOptions:
     """The ``tpu_draft_path`` section as options; None gives the defaults.

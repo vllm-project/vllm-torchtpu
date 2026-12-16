@@ -67,7 +67,6 @@ from vllm_torchtpu.spec_decode.utils import (
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
-    target_lm_head_of,
 )
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
@@ -522,7 +521,6 @@ class Eagle3Proposer:
 
         self._validate_mtp_layer_count()
         self._init_draft_greedy_head()
-        self._release_unread_draft_bf16_head(target_model)
         self._init_mtp_index_sharing()
         self._build_draft_loop_programs()
 
@@ -546,11 +544,11 @@ class Eagle3Proposer:
 
         The draft's tokens then come from the vocab-parallel argmax
         (`LogitsProcessor.get_top_tokens`, patched by greedy_top_tokens), as
-        the target's do. The draft's head runs at the checkpoint's BF16
-        precision: the draft gets a BF16 copy when the target's head is
-        quantized in place (greedy_top_tokens.keep_bf16_head_for_draft). A
-        draft with a draft->target id map, or one the argmax cannot serve,
-        keeps compute_logits + argmax.
+        the target's do. The draft's head runs at the precision it holds
+        (the checkpoint's BF16 for a head bound from the target, which the
+        runner quantizes for the target only, after this). A draft with a
+        draft->target id map, or one the argmax cannot serve, keeps
+        compute_logits + argmax.
         """
         self._draft_greedy_head_owner = None
         draft_model = self.draft_model
@@ -578,8 +576,15 @@ class Eagle3Proposer:
         if self._dp_lockstep_sharded() and not self._draft_replicated:
             # EP-DP lockstep, TP-sharded draft: every rank runs every draft
             # pass at the same loop bucket, so the BF16 head is split over the
-            # whole DP x TP group.
+            # whole DP x TP group. The draft then holds the split head in
+            # place of the one it sliced, so that one lives only as long as
+            # the target holds it.
+            base_head = owner.lm_head
             owner = greedy_top_tokens.vocab_parallel_draft_owner(owner)
+            if owner.lm_head is not base_head:
+                greedy_top_tokens.rebind_submodule(
+                    draft_model, base_head, owner.lm_head
+                )
         self._draft_greedy_head_owner = owner
         logger.info(
             "Greedy draft head on (%s): %s, quant=%s.",
@@ -588,21 +593,6 @@ class Eagle3Proposer:
             else "tpu_draft_path.greedy_top_tokens",
             type(owner).__name__,
             getattr(owner.lm_head, "_quant_desc", "bf16"),
-        )
-
-    def _release_unread_draft_bf16_head(self, target_model: torch.nn.Module) -> None:
-        """Under EP-DP lockstep the vocab-parallel draft head clones its slice
-        of the BF16 copy of the target's head, so the copy (the TP shard, about
-        1 GB per device at DP4 x TP2) is released once that head is built; the
-        draft's tokens are unchanged. With any other greedy head, or without
-        one, the draft still reads the copy and it is kept."""
-        from vllm_torchtpu.runner import greedy_top_tokens
-
-        assert self.draft_model is not None
-        greedy_top_tokens.release_twin_behind_vocab_parallel_head(
-            self._draft_greedy_head_owner,
-            self.draft_model,
-            target_lm_head_of(target_model),
         )
 
     def _validate_mtp_layer_count(self) -> None:
