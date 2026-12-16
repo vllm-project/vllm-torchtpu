@@ -21,7 +21,7 @@ elsewhere as the identical plain-torch algorithm in
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.kernels.router_topk import router_topk
+from vllm_torchtpu.kernels.router_topk import router_topk, router_topk_gather
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 
@@ -39,6 +39,18 @@ _op = pallas.jax_op("pallas::moe_router_topk", router_topk)
 _op.register_fake(_fake_router_topk)
 
 
+def _fake_router_topk_gather(choice: torch.Tensor, scores: torch.Tensor, topk: int):
+    rows = choice.shape[0]
+    return (
+        torch.empty((rows, topk), dtype=scores.dtype, device=choice.device),
+        torch.empty((rows, topk), dtype=torch.int32, device=choice.device),
+    )
+
+
+_gather_op = pallas.jax_op("pallas::moe_router_topk_gather", router_topk_gather)
+_gather_op.register_fake(_fake_router_topk_gather)
+
+
 def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Sort-free ``topk`` over the expert axis of ``[rows, experts]`` scores."""
     if scores.device.type != "tpu":
@@ -48,3 +60,19 @@ def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.
             f"router top-k kernel expects [rows, experts], got {scores.shape}"
         )
     return _op(scores.float(), topk)
+
+
+def rowmax_select_gather(
+    choice: torch.Tensor, scores: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``rowmax_select(choice, topk)``'s indices with ``scores`` gathered at
+    them, as ``(weights, indices)``."""
+    if choice.device.type != "tpu":
+        _, ids = rowmax_topk(choice, topk)
+        return scores.gather(-1, ids.long()), ids
+    if choice.dim() != 2 or scores.shape != choice.shape:
+        raise ValueError(
+            f"router top-k kernel expects matching [rows, experts] choice and "
+            f"scores, got {choice.shape} and {scores.shape}"
+        )
+    return _gather_op(choice.float(), scores.float(), topk)

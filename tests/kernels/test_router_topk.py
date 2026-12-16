@@ -24,7 +24,7 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select
+from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select, select_gather
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
@@ -164,3 +164,57 @@ def test_kernel_ties_and_nan_match_the_reference():
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+def _gather_reference(choice_np, scores_np, topk):
+    _, ri = rowmax_topk(torch.from_numpy(choice_np), topk)
+    rw = torch.gather(torch.from_numpy(scores_np), 1, ri.long())
+    return rw.numpy(), ri.numpy()
+
+
+@pytest.mark.parametrize("rows", [1, 16, 17, 32, 512, 1040, 8192])
+@pytest.mark.parametrize("experts,topk", [(128, 8), (EXPERTS, TOPK)])
+def test_select_gather_is_select_then_gather(rows, experts, topk):
+    """Bit-identical to ``select`` on ``choice`` followed by a gather of
+    ``scores``, as the bias-corrected router computed it."""
+    rng = np.random.default_rng(rows + experts)
+    scores = rng.random((rows, experts), dtype=np.float32)
+    bias = (rng.standard_normal(experts) * 0.1).astype(np.float32)
+    choice = scores + bias
+    kw, ki = select_gather(
+        jnp.asarray(choice), jnp.asarray(scores), topk, interpret=True
+    )
+    _, si = select(jnp.asarray(choice), topk, interpret=True)
+    rw, ri = _gather_reference(choice, scores, topk)
+    np.testing.assert_array_equal(np.asarray(ki), np.asarray(si))
+    np.testing.assert_array_equal(np.asarray(ki), ri)
+    np.testing.assert_array_equal(np.asarray(kw).view(np.int32), rw.view(np.int32))
+
+
+def test_select_gather_weights_come_from_scores_not_choice():
+    """A bias that reorders experts selects by ``choice`` and weights by
+    ``scores``: catches returning the selection's maxima."""
+    scores = np.tile(np.linspace(0.9, 0.1, 128, dtype=np.float32), (4, 1))
+    bias = np.zeros(128, np.float32)
+    bias[120:] = 10.0
+    kw, ki = select_gather(
+        jnp.asarray(scores + bias), jnp.asarray(scores), 8, interpret=True
+    )
+    assert (np.asarray(ki) == np.arange(120, 128)).all()
+    np.testing.assert_array_equal(np.asarray(kw), scores[:, 120:128])
+
+
+def test_select_gather_edge_rows_match_the_reference():
+    rng = np.random.default_rng(7)
+    scores = rng.random((6, 128), dtype=np.float32)
+    choice = scores + 0.05
+    choice[0] = 0.5  # all tied
+    choice[1] = np.nan  # fully poisoned
+    choice[2, :5] = np.nan  # partially poisoned
+    choice[3] = -np.inf
+    choice[4, 100:116] = 2.0  # tie across the top-k boundary
+    scores[5] = 0.0
+    kw, ki = select_gather(jnp.asarray(choice), jnp.asarray(scores), 8, interpret=True)
+    rw, ri = _gather_reference(choice, scores, 8)
+    np.testing.assert_array_equal(np.asarray(ki), ri)
+    np.testing.assert_array_equal(np.asarray(kw).view(np.int32), rw.view(np.int32))
