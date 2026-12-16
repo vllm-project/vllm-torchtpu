@@ -273,6 +273,8 @@ _CONV_REQS = [
     Req(0, 9),
     Req(4, 6),
 ]
+# One token each: the step kernel's dense decode path.
+_CONV_DECODE_REQS = [Req(5, 1), Req(2, 1), Req(0, 1), Req(1, 1), Req(9, 1)]
 
 
 def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
@@ -290,10 +292,27 @@ def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
     [32, sconv._STEP_KERNEL_MAX_TOKENS + 32, sconv._STEP_KERNEL_MAX_TOKENS + 33],
     ids=["step_kernel", "pair_merge", "gather_merge"],
 )
-def test_short_conv_mixed_batch(heads: int | None, num_tokens: int) -> None:
+@pytest.mark.parametrize(
+    "reqs", [_CONV_REQS, _CONV_DECODE_REQS], ids=["mixed", "decode"]
+)
+def test_short_conv_mixed_batch(
+    heads: int | None, num_tokens: int, reqs: list[Req]
+) -> None:
+    _check_short_conv(heads, num_tokens, reqs, max_num_seqs=10)
+
+
+@pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
+def test_short_conv_decode_bucket_below_max_num_seqs(heads: int | None) -> None:
+    """A decode bucket with fewer token rows than request rows (16 vs 32 when
+    served): the step kernel's dense path keeps the first T requests."""
+    _check_short_conv(heads, 8, _CONV_DECODE_REQS, max_num_seqs=10)
+
+
+def _check_short_conv(
+    heads: int | None, num_tokens: int, reqs: list[Req], *, max_num_seqs: int
+) -> None:
     rng = np.random.default_rng(0)
     channels, chan_offset, width, num_slots = 16, 8, 40, 12
-    reqs, max_num_seqs = _CONV_REQS, 10
     slots = rng.permutation(num_slots)[: len(reqs)]
     state_indices = np.zeros(max_num_seqs, np.int32)  # padded rows alias slot 0
     state_indices[: len(reqs)] = slots

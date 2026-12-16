@@ -17,7 +17,9 @@ Every row is computed from static shifts of ``x``; the first ``K - 1`` rows of
 each request are then recomputed with its state rows, which are read from the
 pool by DMA, and each kept request's new state rows are written back to the
 pool by DMA (the output aliases the pool), so no XLA gather or pool update is
-left around the step.
+left around the step. A decode step (one token per request, token r of
+request r) skips the row-by-row recompute: it reads each state row of all
+requests at once (strided loads) and computes the step as dense vectors.
 """
 
 from __future__ import annotations
@@ -124,66 +126,110 @@ def _kernel(
 
     ext_ref[:_HALO] = jnp.zeros((_HALO, channels), jnp.float32)
     ext_ref[_HALO:] = x_ref[...].astype(jnp.float32)
-    every = slice(0, num_tokens)
-    acc = ext_ref[_HALO:]
-    for lag in range(kernel_size):
-        acc = acc + weight(lag, every) * ext_ref[_HALO - lag : _HALO - lag + num_tokens]
-    acc_ref[...] = acc
+    token = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, channels), 0)
+
+    def store_y(acc):
+        y_ref[...] = jnp.where(token < total_ref[0], acc / norm, 0.0).astype(
+            y_ref.dtype
+        )
+
+    # A decode step (each request 0 or 1 token, token r of request r) runs
+    # dense; any other step recomputes each request's first rows one by one.
+    def decode_request(r, ok):
+        query_len = query_lens_ref[r]
+        return ok & ((query_len == 0) | ((query_len == 1) & (starts_ref[r] == r)))
+
+    is_decode = jax.lax.fori_loop(0, num_seqs, decode_request, True)
 
     for r in range(num_seqs):
         pl.when(read_slots_ref[r] >= 0)(read(r).wait)
 
-    def old_rows(r):
-        """Request r's carried rows in fp32, zero without state."""
-        old = old_ref[r].astype(jnp.float32)
-        return jnp.where(read_slots_ref[r] >= 0, old, 0.0)
+    @pl.when(is_decode)
+    def _():
+        rows = min(num_tokens, num_seqs)
+        request = jax.lax.broadcasted_iota(jnp.int32, (num_seqs, 1), 0)
+        read_slot = jnp.zeros((num_seqs, 1), jnp.int32)
+        for r in range(num_seqs):
+            read_slot = jnp.where(request == r, read_slots_ref[r], read_slot)
+        stateful = read_slot >= 0
 
-    for r in range(num_seqs):
-        start, query_len = starts_ref[r], query_lens_ref[r]
-        for offset in range(history):
-            t = start + offset
+        def state_row(k):
+            """State row k of the request of each token (zero without state)."""
+            old = jnp.where(stateful, old_ref[:, k, :].astype(jnp.float32), 0.0)
+            old = old[:rows]
+            if rows < num_tokens:
+                pad = jnp.zeros((num_tokens - rows, channels), jnp.float32)
+                old = jnp.concatenate([old, pad])
+            return old
 
-            @pl.when((offset < query_len) & (t < num_tokens))
-            def _(r=r, offset=offset, t=t):
-                old = old_rows(r)
-                row = pl.ds(t, 1)
-                out = ext_ref[pl.ds(_HALO + t, 1)]
-                for lag in range(kernel_size):
-                    if lag <= offset:
-                        src = ext_ref[pl.ds(_HALO + t - lag, 1)]
-                    else:
-                        k = history - lag + offset
-                        src = old[k : k + 1]
-                    out = out + weight(lag, row) * src
-                acc_ref[row] = out
+        xf = ext_ref[_HALO:]
+        acc = xf
+        for lag in range(kernel_size):
+            src = xf if lag == 0 else state_row(history - lag)
+            acc = acc + weight(lag, slice(0, num_tokens)) * src
+        store_y(acc)
+        # The new state of a one-token request: its state rows 1.. and the token.
+        for k in range(history - 1):
+            new_ref[:rows, k, :] = state_row(k + 1)[:rows].astype(new_ref.dtype)
+        new_ref[:rows, history - 1, :] = xf[:rows].astype(new_ref.dtype)
 
-    token = jax.lax.broadcasted_iota(jnp.int32, acc_ref.shape, 0)
-    y_ref[...] = jnp.where(token < total_ref[0], acc_ref[...] / norm, 0.0).astype(
-        y_ref.dtype
-    )
+    @pl.when(jnp.logical_not(is_decode))
+    def _():
+        acc = ext_ref[_HALO:]
+        for lag in range(kernel_size):
+            shifted = ext_ref[_HALO - lag : _HALO - lag + num_tokens]
+            acc = acc + weight(lag, slice(0, num_tokens)) * shifted
+        acc_ref[...] = acc
 
-    for r in range(num_seqs):
+        def old_rows(r):
+            """Request r's carried rows in fp32, zero without state."""
+            old = old_ref[r].astype(jnp.float32)
+            return jnp.where(read_slots_ref[r] >= 0, old, 0.0)
 
-        @pl.when(write_slots_ref[r] >= 0)
-        def _(r=r):
+        for r in range(num_seqs):
             start, query_len = starts_ref[r], query_lens_ref[r]
-            old = old_rows(r)
-            rows = []
-            for k in range(history):
-                local = query_len - history + k
-                last = jnp.clip(start + local, 0, num_tokens - 1)
-                from_x = ext_ref[pl.ds(_HALO + last, 1)]
-                from_old = old[history - 1 :]
-                for kk in range(history - 1):
-                    from_old = jnp.where(
-                        jnp.clip(query_len + k, 0, history - 1) == kk,
-                        old[kk : kk + 1],
-                        from_old,
-                    )
-                rows.append(jnp.where(local >= 0, from_x, from_old))
-            new_ref[r] = jnp.concatenate(rows).astype(new_ref.dtype)
-            write(r).start()
+            for offset in range(history):
+                t = start + offset
 
+                @pl.when((offset < query_len) & (t < num_tokens))
+                def _(r=r, offset=offset, t=t):
+                    old = old_rows(r)
+                    row = pl.ds(t, 1)
+                    out = ext_ref[pl.ds(_HALO + t, 1)]
+                    for lag in range(kernel_size):
+                        if lag <= offset:
+                            src = ext_ref[pl.ds(_HALO + t - lag, 1)]
+                        else:
+                            k = history - lag + offset
+                            src = old[k : k + 1]
+                        out = out + weight(lag, row) * src
+                    acc_ref[row] = out
+
+        store_y(acc_ref[...])
+
+        for r in range(num_seqs):
+
+            @pl.when(write_slots_ref[r] >= 0)
+            def _(r=r):
+                start, query_len = starts_ref[r], query_lens_ref[r]
+                old = old_rows(r)
+                rows = []
+                for k in range(history):
+                    local = query_len - history + k
+                    last = jnp.clip(start + local, 0, num_tokens - 1)
+                    from_x = ext_ref[pl.ds(_HALO + last, 1)]
+                    from_old = old[history - 1 :]
+                    for kk in range(history - 1):
+                        from_old = jnp.where(
+                            jnp.clip(query_len + k, 0, history - 1) == kk,
+                            old[kk : kk + 1],
+                            from_old,
+                        )
+                    rows.append(jnp.where(local >= 0, from_x, from_old))
+                new_ref[r] = jnp.concatenate(rows).astype(new_ref.dtype)
+
+    for r in range(num_seqs):
+        pl.when(write_slots_ref[r] >= 0)(write(r).start)
     for r in range(num_seqs):
         pl.when(write_slots_ref[r] >= 0)(write(r).wait)
 
