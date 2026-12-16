@@ -1,0 +1,510 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""All-reduce of a small bf16 [rows, hidden] block as one Pallas kernel over ICI.
+Its forms and rounding are described in docs/user_guide/parallelism.md; the
+hierarchical forms are fast when mesh indices 2k and 2k + 1 share a chip."""
+
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.experimental.small_collectives.common import (
+    LANES,
+    barrier,
+    call,
+    push,
+    split_rank,
+    sum_slots,
+    wait_bytes_of,
+    xor_tree_sum,
+)
+
+# One-shot up to this many bytes per core, two-shot above: one-shot transfers
+# full buffers in a single round, whereas two-shot halves per-link volume across
+# two rounds (crossing over near ~6 rows of H=4096 bf16 across 8 cores).
+ONE_SHOT_MAX_BYTES = 32 * 1024
+# Row threshold at and above which 8-core all-reduce switches from flat
+# two-shot to 4-step topology-aware intra-chip/inter-chip hierarchical RS+AG.
+HIER_2STAGE_MIN_ROWS = 24
+# Barrier semaphore group. Every kernel compiled with the same id in one
+# program shares one semaphore, and this kernel can sit in one forward with
+# any MoE kernel, so its id is its own. Elsewhere in the package 0 is held by
+# fused MoE v2 (also DeepSeek-V4's fused MoE id), the adaptive fused MoE, the
+# fused MoE decode kernel, the TP decode MoE's all-reduce
+# (moe_tp_decode/all_reduce.py) and all_gather_matmul's default; 3 and 4 by
+# DeepSeek-V4's attention kernels; 5 by fused MoE v2's route plan; and 7 by
+# the small reduce-scatter. test_collective_ids.py collects the ids outside
+# the small collectives and checks that 6 is not one of them and that the
+# two small collectives' ids differ.
+COLLECTIVE_ID = 6
+
+
+def dispatch_form_for(rows, hidden, itemsize, num_cores=8):
+    """The form for a block of rows x hidden elements of itemsize bytes: the
+    topology-aware forms on 8 cores (4 chips x 2 cores, a TPU7x host), one-shot
+    or two-shot on other core counts."""
+    if rows * hidden * itemsize <= ONE_SHOT_MAX_BYTES:
+        return "oneshot_xor" if num_cores == 8 else "oneshot"
+    if num_cores == 8:
+        if rows == 8:
+            return "hier_halves"
+        if rows >= HIER_2STAGE_MIN_ROWS:
+            return "hier_2stage"
+    return "twoshot"
+
+
+def _oneshot(x, n, axis, rank, collective_id):
+    rows, hidden = x.shape
+    dict_ids = rank is not None
+
+    def kernel(*refs):
+        me, (x_ref, o_ref, arrivals, send_sem, recv_sem) = split_rank(
+            refs, dict_ids, axis
+        )
+        barrier(n, axis, dict_ids)
+        for j in range(n):  # my block into slot `me` of every other core
+
+            @pl.when(jnp.int32(j) != me)
+            def _(j=j):
+                push(x_ref, arrivals.at[me], send_sem, recv_sem, j, axis, dict_ids)
+
+        arrivals[pl.ds(me, 1)] = x_ref[...][None]
+        wait_bytes_of(arrivals.at[pl.ds(0, n - 1)], recv_sem)
+        o_ref[...] = sum_slots(arrivals, n).astype(o_ref.dtype)
+        wait_bytes_of(arrivals.at[pl.ds(0, n - 1)], send_sem)
+
+    scratch = [
+        pltpu.VMEM((n, rows, hidden), x.dtype),
+        pltpu.SemaphoreType.DMA,
+        pltpu.SemaphoreType.DMA,
+    ]
+    return call(
+        kernel,
+        x,
+        rows,
+        rank,
+        scratch,
+        collective_id,
+        f"small_all_reduce_oneshot_r{rows}",
+    )
+
+
+def _oneshot_xor(x, n, axis, rank, collective_id):
+    """1-stage flat all-reduce using XOR peer addressing (`me ^ k` for k in 1..n-1).
+    Eliminates all @pl.when branches, dynamic VMEM slot offsets, and self-copies.
+    """
+    rows, hidden = x.shape
+    dict_ids = rank is not None
+
+    def kernel(*refs):
+        me, (x_ref, o_ref, arrivals, send_sem, recv_sem) = split_rank(
+            refs, dict_ids, axis
+        )
+        barrier(n, axis, dict_ids)
+        for k in range(1, n):
+            push(
+                x_ref,
+                arrivals.at[k - 1],
+                send_sem,
+                recv_sem,
+                me ^ jnp.int32(k),
+                axis,
+                dict_ids,
+            )
+        wait_bytes_of(arrivals, recv_sem)
+        o_ref[...] = xor_tree_sum(x_ref[...], arrivals, n).astype(o_ref.dtype)
+        wait_bytes_of(arrivals, send_sem)
+
+    scratch = [
+        pltpu.VMEM((n - 1, rows, hidden), x.dtype),
+        pltpu.SemaphoreType.DMA,
+        pltpu.SemaphoreType.DMA,
+    ]
+    return call(
+        kernel,
+        x,
+        rows,
+        rank,
+        scratch,
+        collective_id,
+        f"small_all_reduce_oneshot_xor_r{rows}",
+    )
+
+
+def _hier_halves(x, n, axis, rank, collective_id):
+    """8 cores: reduce-scatter of column halves with ``me ^ 1``, all-reduce of the
+    halves across ``me ^ {2, 4, 6}``, all-gather back with ``me ^ 1``."""
+    rows, hidden = x.shape
+    half = hidden // 2
+    dict_ids = rank is not None
+
+    def kernel(*refs):
+        (
+            me,
+            (
+                x_ref,
+                o_ref,
+                s1_recv,
+                s2_send,
+                s2_recv,
+                send1,
+                recv1,
+                send2,
+                recv2,
+                send3,
+                recv3,
+            ),
+        ) = split_rank(refs, dict_ids, axis)
+        barrier(n, axis, dict_ids)
+
+        subcore = me & jnp.int32(1)
+        partner = me ^ jnp.int32(1)
+
+        @pl.when(subcore == 0)
+        def _():
+            push(
+                x_ref.at[:, pl.ds(half, half)],
+                s1_recv,
+                send1,
+                recv1,
+                partner,
+                axis,
+                dict_ids,
+            )
+
+        @pl.when(subcore == 1)
+        def _():
+            push(
+                x_ref.at[:, pl.ds(0, half)],
+                s1_recv,
+                send1,
+                recv1,
+                partner,
+                axis,
+                dict_ids,
+            )
+
+        wait_bytes_of(s1_recv, recv1)
+
+        @pl.when(subcore == 0)
+        def _():
+            s2_send[...] = (
+                x_ref[:, pl.ds(0, half)].astype(jnp.float32)
+                + s1_recv[...].astype(jnp.float32)
+            ).astype(x_ref.dtype)
+
+        @pl.when(subcore == 1)
+        def _():
+            s2_send[...] = (
+                x_ref[:, pl.ds(half, half)].astype(jnp.float32)
+                + s1_recv[...].astype(jnp.float32)
+            ).astype(x_ref.dtype)
+
+        for s in (1, 2, 3):
+            push(
+                s2_send,
+                s2_recv.at[s - 1],
+                send2,
+                recv2,
+                me ^ jnp.int32(2 * s),
+                axis,
+                dict_ids,
+            )
+        wait_bytes_of(s2_recv, recv2)
+        # Slot s - 1 holds chip (me >> 1) ^ s's partial: the same tree per chip.
+        final_half = xor_tree_sum(s2_send[...], s2_recv, 4).astype(o_ref.dtype)
+
+        @pl.when(subcore == 0)
+        def _():
+            o_ref[:, pl.ds(0, half)] = final_half
+            push(
+                o_ref.at[:, pl.ds(0, half)],
+                o_ref.at[:, pl.ds(0, half)],
+                send3,
+                recv3,
+                partner,
+                axis,
+                dict_ids,
+            )
+
+        @pl.when(subcore == 1)
+        def _():
+            o_ref[:, pl.ds(half, half)] = final_half
+            push(
+                o_ref.at[:, pl.ds(half, half)],
+                o_ref.at[:, pl.ds(half, half)],
+                send3,
+                recv3,
+                partner,
+                axis,
+                dict_ids,
+            )
+
+        wait_bytes_of(s1_recv, recv3)
+        wait_bytes_of(s1_recv, send1)
+        wait_bytes_of(s2_recv, send2)
+        wait_bytes_of(s1_recv, send3)
+
+    scratch = [
+        pltpu.VMEM((rows, half), x.dtype),
+        pltpu.VMEM((rows, half), x.dtype),
+        pltpu.VMEM((3, rows, half), x.dtype),
+        *[pltpu.SemaphoreType.DMA] * 6,
+    ]
+    return call(
+        kernel,
+        x,
+        rows,
+        rank,
+        scratch,
+        collective_id,
+        f"small_all_reduce_hier_halves_r{rows}",
+    )
+
+
+def _twoshot(x, n, axis, rank, collective_id):
+    rows, hidden = x.shape
+    own = hidden // n
+    dict_ids = rank is not None
+
+    def kernel(*refs):
+        me, refs = split_rank(refs, dict_ids, axis)
+        x_ref, o_ref, mine, slices, gathered, send1, recv1, send2, recv2 = refs
+        barrier(n, axis, dict_ids)
+        for j in range(n):  # slot j: the columns core j owns
+            mine[j] = x_ref[:, pl.ds(j * own, own)]
+        # round 1: owner j's columns into slot `me` of its slices
+        for j in range(n):
+
+            @pl.when(jnp.int32(j) != me)
+            def _(j=j):
+                push(mine.at[j], slices.at[me], send1, recv1, j, axis, dict_ids)
+
+        slices[pl.ds(me, 1)] = mine[pl.ds(me, 1)]
+        wait_bytes_of(slices.at[pl.ds(0, n - 1)], recv1)
+        gathered[pl.ds(me, 1)] = sum_slots(slices, n).astype(gathered.dtype)[None]
+        # round 2: my summed columns into slot `me` of every other core
+        for j in range(n):
+
+            @pl.when(jnp.int32(j) != me)
+            def _(j=j):
+                push(gathered.at[me], gathered.at[me], send2, recv2, j, axis, dict_ids)
+
+        wait_bytes_of(gathered.at[pl.ds(0, n - 1)], recv2)
+        for j in range(n):
+            o_ref[:, pl.ds(j * own, own)] = gathered[j]
+        wait_bytes_of(slices.at[pl.ds(0, n - 1)], send1)
+        wait_bytes_of(gathered.at[pl.ds(0, n - 1)], send2)
+
+    scratch = [
+        pltpu.VMEM((n, rows, own), x.dtype),
+        pltpu.VMEM((n, rows, own), x.dtype),
+        pltpu.VMEM((n, rows, own), x.dtype),
+        *[pltpu.SemaphoreType.DMA] * 4,
+    ]
+    return call(
+        kernel,
+        x,
+        rows,
+        rank,
+        scratch,
+        collective_id,
+        f"small_all_reduce_twoshot_r{rows}",
+    )
+
+
+def _hier_2stage(x, n, axis, rank, collective_id):
+    """8 cores: reduce-scatter of column halves with ``me ^ 1``, then of eighths
+    across ``me ^ {2, 4, 6}``, then the two all-gathers in reverse order."""
+    rows, hidden = x.shape
+    half = hidden // 2
+    own = hidden // n
+    dict_ids = rank is not None
+
+    def kernel(*refs):
+        (
+            me,
+            (
+                x_ref,
+                o_ref,
+                s1_send,
+                s1_recv,
+                s1_sum,
+                s2_mine,
+                s2_slices,
+                s3_gathered,
+                s4_send,
+                s4_recv,
+                send1,
+                recv1,
+                send2,
+                recv2,
+                send3,
+                recv3,
+                send4,
+                recv4,
+            ),
+        ) = split_rank(refs, dict_ids, axis)
+        barrier(n, axis, dict_ids)
+
+        subcore = me & jnp.int32(1)
+        chip = me >> jnp.int32(1)
+        partner = me ^ jnp.int32(1)
+
+        # Step 1: Intra-chip RS of (rows, half)
+        @pl.when(subcore == 0)
+        def _():
+            s1_send[...] = x_ref[:, pl.ds(half, half)]
+
+        @pl.when(subcore == 1)
+        def _():
+            s1_send[...] = x_ref[:, pl.ds(0, half)]
+
+        push(s1_send, s1_recv, send1, recv1, partner, axis, dict_ids)
+        wait_bytes_of(s1_recv, recv1)
+
+        @pl.when(subcore == 0)
+        def _():
+            s1_sum[...] = (
+                x_ref[:, pl.ds(0, half)].astype(jnp.float32)
+                + s1_recv[...].astype(jnp.float32)
+            ).astype(x_ref.dtype)
+
+        @pl.when(subcore == 1)
+        def _():
+            s1_sum[...] = (
+                x_ref[:, pl.ds(half, half)].astype(jnp.float32)
+                + s1_recv[...].astype(jnp.float32)
+            ).astype(x_ref.dtype)
+
+        # Step 2: 4-Chip RS of (rows, own) across the 4 chips
+        for c in range(4):
+            s2_mine[c] = s1_sum[:, pl.ds(c * own, own)]
+        for c in range(4):
+
+            @pl.when(jnp.int32(c) != chip)
+            def _(c=c):
+                push(
+                    s2_mine.at[c],
+                    s2_slices.at[chip],
+                    send2,
+                    recv2,
+                    (jnp.int32(c) << jnp.int32(1)) | subcore,
+                    axis,
+                    dict_ids,
+                )
+
+        s2_slices[pl.ds(chip, 1)] = s2_mine[pl.ds(chip, 1)]
+        wait_bytes_of(s2_slices.at[pl.ds(0, 3)], recv2)
+        s3_gathered[pl.ds(chip, 1)] = sum_slots(s2_slices, 4).astype(x_ref.dtype)[None]
+
+        # Step 3: 4-Chip AG of (rows, own) across the 4 chips
+        for c in range(4):
+
+            @pl.when(jnp.int32(c) != chip)
+            def _(c=c):
+                push(
+                    s3_gathered.at[chip],
+                    s3_gathered.at[chip],
+                    send3,
+                    recv3,
+                    (jnp.int32(c) << jnp.int32(1)) | subcore,
+                    axis,
+                    dict_ids,
+                )
+
+        wait_bytes_of(s3_gathered.at[pl.ds(0, 3)], recv3)
+        for c in range(4):
+            s4_send[:, pl.ds(c * own, own)] = s3_gathered[c]
+
+        # Step 4: Intra-chip AG of (rows, half) with partner
+        push(s4_send, s4_recv, send4, recv4, partner, axis, dict_ids)
+
+        @pl.when(subcore == 0)
+        def _():
+            o_ref[:, pl.ds(0, half)] = s4_send[...]
+
+        @pl.when(subcore == 1)
+        def _():
+            o_ref[:, pl.ds(half, half)] = s4_send[...]
+
+        wait_bytes_of(s4_recv, recv4)
+
+        @pl.when(subcore == 0)
+        def _():
+            o_ref[:, pl.ds(half, half)] = s4_recv[...]
+
+        @pl.when(subcore == 1)
+        def _():
+            o_ref[:, pl.ds(0, half)] = s4_recv[...]
+
+        wait_bytes_of(s1_send, send1)
+        wait_bytes_of(s2_slices.at[pl.ds(0, 3)], send2)
+        wait_bytes_of(s3_gathered.at[pl.ds(0, 3)], send3)
+        wait_bytes_of(s4_send, send4)
+
+    scratch = [
+        pltpu.VMEM((rows, half), x.dtype),
+        pltpu.VMEM((rows, half), x.dtype),
+        pltpu.VMEM((rows, half), x.dtype),
+        pltpu.VMEM((4, rows, own), x.dtype),
+        pltpu.VMEM((4, rows, own), x.dtype),
+        pltpu.VMEM((4, rows, own), x.dtype),
+        pltpu.VMEM((rows, half), x.dtype),
+        pltpu.VMEM((rows, half), x.dtype),
+        *[pltpu.SemaphoreType.DMA] * 8,
+    ]
+    return call(
+        kernel,
+        x,
+        rows,
+        rank,
+        scratch,
+        collective_id,
+        f"small_all_reduce_hier_2stage_r{rows}",
+    )
+
+
+def small_all_reduce(
+    x, *, num_cores, axis, rank=None, form=None, collective_id=COLLECTIVE_ID
+):
+    """The sum of ``x`` (hidden a multiple of num_cores * LANES) over the cores of
+    mesh axis ``axis``, in a shard_map. ``rank``: this core's index as int32 [1]
+    data, or None to read the axis; ``form``: by default ``dispatch_form_for``."""
+    rows, hidden = x.shape
+    if hidden % (num_cores * LANES):
+        raise ValueError(
+            f"hidden {hidden} is not a multiple of {num_cores} cores x {LANES} lanes"
+        )
+    form = form or dispatch_form_for(
+        rows, hidden, jnp.dtype(x.dtype).itemsize, num_cores
+    )
+    builds = {
+        "oneshot": _oneshot,
+        "oneshot_xor": _oneshot_xor,
+        "hier_halves": _hier_halves,
+        "twoshot": _twoshot,
+        "hier_2stage": _hier_2stage,
+    }
+    if form not in builds:
+        raise ValueError(f"unknown all-reduce form {form!r}; use one of {list(builds)}")
+    if form in ("hier_halves", "hier_2stage") and num_cores != 8:
+        raise ValueError(f"the {form!r} all-reduce runs on 8 cores, not {num_cores}")
+    if form == "oneshot_xor" and num_cores & (num_cores - 1):
+        # me ^ k for k in 1..n-1 reaches every other core only for a power of 2.
+        raise ValueError(
+            f"the 'oneshot_xor' all-reduce needs a power-of-two core count, "
+            f"not {num_cores}"
+        )
+    return builds[form](x, num_cores, axis, rank, collective_id)
