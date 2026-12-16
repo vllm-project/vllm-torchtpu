@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Metadata/input shared feature (default off == main): steady_decode_metadata
-(runner/steady_decode_metadata.py)."""
+"""Metadata/input shared features (default off == main): steady_decode_metadata
+(runner/steady_decode_metadata.py) and zero_padded_seq_lens."""
 
 import dataclasses
 import random
@@ -20,6 +20,7 @@ import types
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from model_features_test_utils import turn_on
 from runner_input_test_utils import _make_runner, _scheduler_output
@@ -193,6 +194,33 @@ def test_steady_decode_metadata_async_spec_matches_full_rebuild(monkeypatch):
             runner.input_batch.num_computed_tokens_cpu += 2
     assert hits == [False] + [True] * 4
     assert on._steady_decode_cache.hits == 4
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_zero_padded_seq_lens(monkeypatch, enabled):
+    """The zeroing lands before the seq_lens upload: the device seq_lens the
+    attention metadata gets (uploads copy, as on a device) carry it too."""
+    real_to = torch.Tensor.to
+
+    def copying_to(self, *args, **kwargs):
+        out = real_to(self, *args, **kwargs)
+        return out.clone() if out is self else out
+
+    monkeypatch.setattr(torch.Tensor, "to", copying_to)
+    _features(monkeypatch, zero_padded_seq_lens=enabled)
+    runner = _decode_runner(2, [3, 4])
+    runner.seq_lens_np[:] = 99
+    target = runner.num_reqs_max_model_len
+    assert 2 < target < len(runner.seq_lens_np)
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output([1, 1]), 0, 2)
+    assert runner.seq_lens_np[:2].tolist() == [4, 5]
+    padded = runner.seq_lens_np[2:target].tolist()
+    assert padded == ([0] if enabled else [99]) * (target - 2)
+    uploaded = runner._attn_metadata_builder_ctx.seq_lens
+    assert uploaded[:2].tolist() == [4, 5]
+    assert uploaded[2:target].tolist() == ([0] if enabled else [99]) * (target - 2)
+    # Past the uploaded slots nothing is written.
+    assert (runner.seq_lens_np[target:] == 99).all()
 
 
 def test_key_rejects_non_steady_chunks():
