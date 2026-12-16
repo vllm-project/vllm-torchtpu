@@ -422,6 +422,43 @@ def test_a_decode_leg_step_ships_long_new_prompts_packed(monkeypatch):
     assert type(short_req.prompt_token_ids) is list
 
 
+def test_a_step_that_drains_kv_holding_waiting_is_not_idle(monkeypatch):
+    """A decode-leg step that admits the only waiting request, from
+    ``kv_holding_waiting``, counts as a step with requests waiting, and the
+    telemetry line counts decoding and prefilling requests after the step,
+    as it counts running ones."""
+    from vllm_torchtpu.core import prefix_aware_scheduler
+
+    s, _ = _make_step_scheduler([_running_request("d1", 500, 501)], monkeypatch)
+    s.max_num_active_reqs = 32
+    s.num_waiting_for_streaming_input = 0
+    s.deferred_waiting = set()
+    s.block_size = 640
+    s._last_sched_log_t = float("-inf")
+    loading = _make_request("loading", num_tokens=4000, num_computed_tokens=2048)
+    loading.num_prompt_tokens = 4000
+    s.kv_holding_waiting.add_request(loading)
+    out = SimpleNamespace(
+        scheduled_new_reqs=[], preempted_req_ids=set(), total_num_scheduled_tokens=96
+    )
+
+    def fake_schedule(self, *args, **kwargs):
+        self.kv_holding_waiting.remove(loading)
+        self.running.append(loading)
+        return out
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", fake_schedule, raising=False)
+    lines = []
+    monkeypatch.setattr(
+        prefix_aware_scheduler.logger, "info", lambda msg, *a: lines.append(msg % a)
+    )
+    assert s.schedule() is out
+    (line,) = [x for x in lines if x.startswith("prefix-scheduler telemetry:")]
+    assert "running=2 waiting=0 decoding=1 prefilling=1 " in line
+    assert "stop=drained " in line
+    assert "min_steps=1 min_small_steps_waiting=0 min_stops=drained:1" in line
+
+
 def test_waiting_loop_stop_reason_and_admission_telemetry():
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     s._is_kv_consumer = True

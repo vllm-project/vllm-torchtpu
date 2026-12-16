@@ -296,7 +296,7 @@ class PrefixAwareScheduler(AsyncScheduler):
         if prefilling and decoding:
             self.running[:] = decoding + prefilling
         self._step_wait_event = None
-        waiting_at_start = len(self.waiting)
+        waiting_at_start = len(self.waiting) + len(self.kv_holding_waiting)
         if getattr(self, "_memo_xstep", False):
             self._memo_trim_log()
         try:
@@ -311,13 +311,15 @@ class PrefixAwareScheduler(AsyncScheduler):
             now = time.monotonic()
             if now - getattr(self, "_last_sched_log_t", 0.0) >= 60.0:
                 self._last_sched_log_t = now
+                # Counted after the step, as running and waiting are.
+                num_decoding = sum(1 for r in self.running if _is_decoding(r))
                 logger.info(
                     "prefix-scheduler telemetry: running=%d waiting=%d decoding=%d "
                     "prefilling=%d sched_tokens=%d %s",
                     len(self.running),
                     len(self.waiting),
-                    len(decoding),
-                    len(prefilling),
+                    num_decoding,
+                    len(self.running) - num_decoding,
                     getattr(out, "total_num_scheduled_tokens", 0),
                     self._admission_telemetry(stop),
                 )
