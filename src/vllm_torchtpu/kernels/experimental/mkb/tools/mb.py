@@ -111,7 +111,7 @@ def _prof(chain, args, reps_arr, tag):
         return {"prof_err": "no xplane"}, out
     from xprof import profile_data
     pd = profile_data.ProfileData.from_serialized_xspace(open(files[0], "rb").read())
-    ops, mods, scopes = {}, [], {}
+    ops, mods, scopes, segs, segops, stat_names = {}, [], {}, {}, {}, None
     # MB_PROF_DEVICES="mk_s26_routed,mk_s27_ar2": these scopes per device (TPU:0..n-1), e.g. the EP per-rank spread
     per_dev_keys = [k for k in os.environ.get("MB_PROF_DEVICES", "").split(",") if k]
     per_dev = {}
@@ -155,17 +155,38 @@ def _prof(chain, args, reps_arr, tag):
                 for e in ln.events:
                     k = re.sub(r"[.\d]+$", "", e.name)
                     ops[k] = ops.get(k, 0.0) + e.duration_ns / 1e3
+                    # jax.named_scope("seg_<x>") segments (op_name metadata in the event stats), e.g. post_c16
+                    seg = _seg_of(e)
+                    if stat_names is None:
+                        stat_names = [str(sn) for sn, _ in e.stats][:24]
+                    segs[seg] = segs.get(seg, 0.0) + e.duration_ns / 1e3
+                    sk = f"{seg}|{k}"
+                    segops[sk] = segops.get(sk, 0.0) + e.duration_ns / 1e3
             elif ln.name == "XLA Modules":
                 mods += [e.duration_ns / 1e3 for e in ln.events]
         break
     r = int(np.asarray(reps_arr)[0])
     top = sorted(ops.items(), key=lambda kv: -kv[1])[:int(os.environ.get("MB_PROF_TOP", "14"))]
+    stop = sorted(segops.items(), key=lambda kv: -kv[1])[:int(os.environ.get("MB_PROF_TOP", "14"))]
     return {"prof_device_us": round(max(mods) / r, 1) if mods else None,
             "prof_ops_us": {k: round(v / r, 1) for k, v in top},
             "prof_scopes_us": {k: round(v / r, 2) for k, v in sorted(scopes.items())},
+            "prof_segs_us": {k: round(v / r, 2) for k, v in sorted(segs.items())} if len(segs) > 1 else {},
+            "prof_segops_us": {k: round(v / r, 2) for k, v in stop} if len(segs) > 1 else {},
+            "prof_ops_n": len(ops), "prof_stat_names": stat_names or [],
             **({"prof_timeline": tl} if tl else {}),
             **({"prof_dev_scopes_us": {dv: {k: round(v / r, 2) for k, v in sorted(x.items())}
                                        for dv, x in sorted(per_dev.items())}} if per_dev else {})}, out
+
+
+def _seg_of(e):
+    """The seg_<x> scope of an XLA op event (from any string stat, e.g. the op_name / tf_op), else "other"."""
+    for _, v in e.stats:
+        if isinstance(v, str) and "seg_" in v:
+            m = re.search(r"seg_([a-z0-9]+)", v)
+            if m:
+                return m.group(1)
+    return "other"
 
 
 def run_arm(spec, t, cfg, mesh, pool, a):
