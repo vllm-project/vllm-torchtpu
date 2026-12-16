@@ -688,8 +688,9 @@ def test_build_pooled_op_forwards_beta_scale(monkeypatch, beta_scale, suffix):
         beta_scale=beta_scale,
     )
 
-    assert built["name"].startswith("pallas::kimi_pooled_kda_fused_")
-    assert built["name"].endswith("_conv_float32" + suffix)
+    assert built["name"] == (
+        "pallas::kimi_pooled_kda_fused_model_layers_0_mixer_conv_float32" + suffix
+    )
     built["fn"](*[None] * 13)
     assert built["core_kwargs"]["beta_scale"] == beta_scale
     assert built["core_kwargs"]["pool_block_tokens"] == 544

@@ -113,24 +113,16 @@ def _reset_warning_once():
 
 
 @pytest.fixture(autouse=True)
-def _empty_shared_recurrent_ops():
-    """Isolate shared recurrent ops, including modules first imported by a test."""
-
-    def clear():
-        mamba = sys.modules.get(
-            "vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils"
-        )
-        if mamba is not None:
-            mamba._shared_mamba_ops.clear()
-        kda = sys.modules.get(
-            "vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op"
-        )
-        if kda is not None:
-            kda._shared_kda_ops.clear()
-
-    clear()
+def _empty_shared_mamba_ops():
+    """Isolate the shared recurrent `pallas.jax_op` cache across tests."""
+    mod_name = "vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils"
+    mod = sys.modules.get(mod_name)
+    if mod is not None:
+        mod._shared_mamba_ops.clear()
     yield
-    clear()
+    mod_after = sys.modules.get(mod_name)
+    if mod_after is not None:
+        mod_after._shared_mamba_ops.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -13,7 +13,6 @@
 # limitations under the License.
 """Torch custom-op bridge for Kimi KDA on the fused conv1d + GDN v3 kernel."""
 
-import itertools
 import math
 from collections.abc import Callable, Sequence
 from typing import TypeVar
@@ -46,11 +45,6 @@ logger = init_logger(__name__)
 
 _VerifyWindowResult = TypeVar("_VerifyWindowResult")
 _KdaOp = Callable[..., torch.Tensor]
-
-# KDA infers the fake output shape from the operands. Its wrappers take all
-# layer weights and state as arguments, so matching layers can share them.
-_shared_kda_ops: dict[tuple[object, ...], _KdaOp] = {}
-_shared_kda_op_ids = itertools.count()
 
 
 def build_kda_ops(
@@ -440,16 +434,14 @@ def build_kimi_dispatched_kda_op(
     beta_scale: float = 1.0,
 ):
     """Build fused KDA with separately guarded speculative and prefill segments."""
-    key = ("dense", lower_bound, eps, num_spec_tokens, beta_scale)
-    cached = _shared_kda_ops.get(key)
-    if cached is not None:
-        return cached
-
+    core = _build_fused_core(lower_bound, eps, num_spec_tokens, beta_scale)
     variant = "fused_window" if num_spec_tokens else "fused"
     # The scale is baked into the traced core, and ops dispatch by name.
     if beta_scale != 1.0:
         variant += f"_beta{beta_scale:g}".replace(".", "p")
     logger.info("KDA op %s: using the %s GDN v3 path.", prefix, variant)
+    op_name = f"pallas::kimi_dispatched_kda_{variant}_{prefix.replace('.', '_')}"
+    dispatched_op = pallas.jax_op(op_name, core, donate_argnums=(4, 5))
 
     def _fake_dispatched(
         mixed_qkv,
@@ -469,9 +461,6 @@ def build_kimi_dispatched_kda_op(
         )
         return (output, torch.empty_like(conv_state), torch.empty_like(recurrent_state))
 
-    core = _build_fused_core(lower_bound, eps, num_spec_tokens, beta_scale)
-    op_name = f"pallas::kimi_dispatched_kda_{variant}_{next(_shared_kda_op_ids)}"
-    dispatched_op = pallas.jax_op(op_name, core, donate_argnums=(4, 5))
     dispatched_op.register_fake(_fake_dispatched)
 
     def dispatched_impl(
@@ -514,7 +503,6 @@ def build_kimi_dispatched_kda_op(
         recurrent_state.copy_(new_pool)
         return output
 
-    _shared_kda_ops[key] = dispatched_impl
     return dispatched_impl
 
 
@@ -752,7 +740,26 @@ def build_kimi_pooled_kda_op(
     num_spec_tokens: int = 0,
     beta_scale: float = 1.0,
 ):
-    """Gather conv and recurrent state from one pool and scatter updates back."""
+    """Build the KDA op that reads and writes its state through the pool.
+
+    Same torch-level contract as the dense dispatched op, except the two
+    state caches are replaced by the single attention-shaped pool buffer.
+    The state regions are gathered out of the pool, run through the fused
+    conv1d + GDN v3 kernel (the only kernel the pooled path supports — the
+    unfused core is not available here), and scattered back.
+
+    The manager block size (``cache_config.block_size``) lets the op size
+    the state regions against the manager block and derive the
+    manager->pool-block split for the state-index remap. It is read PER
+    CALL, not at build time: the platform's block-size derivation for the
+    pool runs after model construction (hybrid layers are built before the
+    adjusted value exists), so a value captured at build time is the
+    pre-adjustment one (16) and the op would size its regions against the
+    wrong manager block.
+
+    Like the dispatched op, it supports a value head wider than the key head
+    and a `beta_scale` other than 1.
+    """
     conv_shard_heads = None
     if (
         tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
@@ -765,23 +772,6 @@ def build_kimi_pooled_kda_op(
         if source_tp <= 0 or total_heads % source_tp:
             raise ValueError("KDA conv source TP must divide num_heads")
         conv_shard_heads = total_heads // source_tp
-
-    # CacheConfig is mutable. The closure keeps it alive and reads the final
-    # block size at trace time, after the runner has sized the pool.
-    cache_config = vllm_config.cache_config
-    key = (
-        "pooled",
-        lower_bound,
-        eps,
-        num_spec_tokens,
-        beta_scale,
-        conv_shard_heads,
-        id(cache_config),
-        DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
-    )
-    cached = _shared_kda_ops.get(key)
-    if cached is not None:
-        return cached
 
     def pooled_core(
         mixed_qkv: jax.Array,
@@ -806,7 +796,10 @@ def build_kimi_pooled_kda_op(
         # The op addresses the pool as (blocks, tokens, ...): the HND layout
         # (LBHNC, `VLLM_KV_CACHE_LAYOUT=HND` with the batched RPA backend)
         # puts tokens on the last axis, which the region math would misread.
-        if cache_config.get_resolved_kv_cache_layout() is VllmKVCacheLayout.LBHNC:
+        if (
+            vllm_config.cache_config.get_resolved_kv_cache_layout()
+            is VllmKVCacheLayout.LBHNC
+        ):
             raise NotImplementedError(
                 "Pooled KDA does not support the HND KV cache layout; set "
                 "VLLM_KV_CACHE_LAYOUT=NHD or run without the unified KV pool."
@@ -830,11 +823,27 @@ def build_kimi_pooled_kda_op(
             ckpt_indices,
             lower_bound=lower_bound,
             eps=eps,
-            pool_block_tokens=cache_config.block_size,
+            pool_block_tokens=vllm_config.cache_config.block_size,
             conv_shard_heads=conv_shard_heads,
             num_spec_tokens=num_spec_tokens,
             beta_scale=beta_scale,
         )
+
+    # vLLM's compile cache is keyed on the model config and not on the op
+    # body, so the kernel variant goes in the op name (see
+    # build_kimi_dispatched_kda_op). A pooled program cached from the unfused
+    # era would otherwise be served stale.
+    op_name = f"pallas::kimi_pooled_kda_fused_{prefix.replace('.', '_')}"
+    op_name += f"_conv_{DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix('torch.')}"
+    if num_spec_tokens:
+        op_name += f"_window{num_spec_tokens + 1}"
+    if beta_scale != 1.0:
+        op_name += f"_beta{beta_scale:g}".replace(".", "p")
+    if conv_shard_heads is not None:
+        # Stored state order is part of the compiled program, including for
+        # decode-local requests and prefix-cache seeds, not just PD loads.
+        op_name += f"_conv_rank_blocks_v1_h{conv_shard_heads}"
+    pooled_op = pallas.jax_op(op_name, pooled_core, donate_argnums=(4,))
 
     def _fake_pooled(
         mixed_qkv,
@@ -856,14 +865,6 @@ def build_kimi_pooled_kda_op(
         )
         return output, torch.empty_like(pool)
 
-    op_name = f"pallas::kimi_pooled_kda_fused_{next(_shared_kda_op_ids)}"
-    op_name += f"_window{num_spec_tokens + 1}"
-    op_name += f"_conv_{DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix('torch.')}"
-    if beta_scale != 1.0:
-        op_name += f"_beta{beta_scale:g}".replace(".", "p")
-    if conv_shard_heads is not None:
-        op_name += f"_conv_rank_blocks_v1_h{conv_shard_heads}"
-    pooled_op = pallas.jax_op(op_name, pooled_core, donate_argnums=(4,))
     pooled_op.register_fake(_fake_pooled)
 
     def pooled_impl(
@@ -905,5 +906,4 @@ def build_kimi_pooled_kda_op(
         pool.copy_(new_pool)
         return output
 
-    _shared_kda_ops[key] = pooled_impl
     return pooled_impl
