@@ -96,10 +96,24 @@ def _diff_detail(a, b):
     return out
 
 
-def _prof(chain, args, reps_arr, tag):
+def _hlo_segs(hlo_text):
+    """{instruction name: seg} from compiled HLO text: the seg_<x> named scope in each instruction's op_name."""
+    out = {}
+    for ln in hlo_text.splitlines():
+        m = re.match(r"\s*(?:ROOT\s+)?%?([\w.\-]+) = ", ln)
+        if not m:
+            continue
+        s = re.search(r'op_name="[^"]*?seg_([a-z0-9]+)', ln)
+        if s:
+            out[m.group(1)] = s.group(1)
+    return out
+
+
+def _prof(chain, args, reps_arr, tag, hlo_text=None):
     """Per-call device time and per-op breakdown of chain(reps) from a profiler trace (TPU:0)."""
     import jax
     import numpy as np
+    hsegs = _hlo_segs(hlo_text) if hlo_text else {}
     d = f"/tmp/mkb_prof/{tag}"
     shutil.rmtree(d, ignore_errors=True)
     jax.profiler.start_trace(d)
@@ -126,11 +140,12 @@ def _prof(chain, args, reps_arr, tag):
                     k = re.sub(r"[.\d]+$", "", e.name)
                     ops[k] = ops.get(k, 0.0) + e.duration_ns / 1e3
                     # jax.named_scope("seg_<x>") segments (op_name metadata in the event stats), e.g. post_c16
-                    seg = _seg_of(e)
+                    nm = re.match(r"%?([\w.\-]+)", e.name)
+                    seg = hsegs.get(nm.group(1) if nm else "", None) or _seg_of(e)
                     if stat_names is None:
                         stat_names = [str(sn) for sn, _ in e.stats][:24]
                     segs[seg] = segs.get(seg, 0.0) + e.duration_ns / 1e3
-                    sk = f"{seg}|{k}"
+                    sk = f"{seg}|{_opkey(e.name)}"
                     segops[sk] = segops.get(sk, 0.0) + e.duration_ns / 1e3
             elif ln.name == "XLA Modules":
                 mods += [e.duration_ns / 1e3 for e in ln.events]
@@ -144,6 +159,14 @@ def _prof(chain, args, reps_arr, tag):
             "prof_segs_us": {k: round(v / r, 2) for k, v in sorted(segs.items())} if len(segs) > 1 else {},
             "prof_segops_us": {k: round(v / r, 2) for k, v in stop} if len(segs) > 1 else {},
             "prof_ops_n": len(ops), "prof_stat_names": stat_names or []}, out
+
+
+def _opkey(name):
+    """'%fusion.62 = bf16[8,1280]{1,0:T(8,128)} fusion(...)' -> 'fusion bf16[8,1280]'."""
+    m = re.match(r"%?([^ =]+)\s*=\s*(\(?[a-z0-9]+\[[0-9,]*\])", name)
+    if not m:
+        return name[:60]
+    return re.sub(r"\.\d+$", "", m.group(1)) + " " + m.group(2)
 
 
 def _seg_of(e):
@@ -235,7 +258,11 @@ def run_arm(spec, t, cfg, mesh, pool, a):
         rec["device_us_per_layer"] = round(rec["device_us"] / layers, 2)
     if a.prof:
         try:
-            p, res = _prof(chain, args, jax.device_put(jnp.full((1,), a.reps, jnp.int32)), f"{case.name}_T{t}")
+            ra = jax.device_put(jnp.full((1,), a.reps, jnp.int32))
+            hlo = None
+            if case.family == "post_c16":  # per-op seg_<x> scopes from the chain's compiled HLO
+                hlo = chain.lower(ra, *args).compile().as_text()
+            p, res = _prof(chain, args, ra, f"{case.name}_T{t}", hlo)
             for j, i in enumerate(chained):
                 args[i] = res[j]
             rec.update(p)
