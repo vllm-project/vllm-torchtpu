@@ -43,7 +43,7 @@ def _patch_vllm_compact_mamba_streaming_input() -> None:
         uses_slots = transfer is None or transfer.kv_connector == "DecodeBenchConnector"
         if (
             uses_slots
-            and config.model_config.is_hybrid
+            and (config.model_config.is_hybrid or config.model_config.is_attention_free)
             and not unified_kv_layout_enabled(config)
             and signature.bind(self, *args, **kwargs).arguments.get("resumable", False)
         ):
@@ -755,6 +755,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     from vllm.utils.system_utils import set_env_var
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
+    from vllm_torchtpu.distributed.pp_slices import pipeline_slices
     from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
     from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -769,7 +770,13 @@ def _patch_multiproc_worker_global_rank_env() -> None:
         # thread MultiprocExecutor starts it from. Large pipes let the start
         # return before the child has imported.
         with exclusive_spawn(pc.local_world_size):
-            binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
+            binding = get_tpu_worker_binding(
+                pc,
+                rank,
+                local_rank,
+                env=_os.environ,
+                layout=pipeline_slices(vllm_config),
+            )
             env = binding.as_env()
             # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
             # so consecutive ranks (a two-device pipeline stage) can sit on
@@ -816,8 +823,11 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
-    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu import model_features, patch_registry
 
+    # Before the engine-core patches: some install only for the features the
+    # served model directory turns on (model_features).
+    model_features.configure(kwargs.get("vllm_config"))
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered

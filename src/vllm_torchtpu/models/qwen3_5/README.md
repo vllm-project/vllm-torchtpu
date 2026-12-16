@@ -9,7 +9,8 @@ TPU model directory for the Qwen3.5 and Qwen3.8 mixture-of-experts checkpoints
 
 - **Support tier**: `Experimental`
 - **Owners**: `@mshrihari3`, `@benliangw`, `@caojx-google`,
-  `@kyuyeunk`, `@xuefgu`, `@lxhfirenking`, `@Caslyn`
+  `@kyuyeunk`, `@xuefgu`, `@lxhfirenking`, `@Caslyn`, `@Lumosis`,
+  `@patemotter`, `@hmhsu`
 - **Tracking issues**:
   [#3210](https://github.com/vllm-project/vllm-torchtpu/issues/3210) (Qwen3.5),
   [#4363](https://github.com/vllm-project/vllm-torchtpu/issues/4363) (Qwen3.8-2.4T)

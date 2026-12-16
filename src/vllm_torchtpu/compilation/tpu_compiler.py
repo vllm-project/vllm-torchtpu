@@ -48,7 +48,7 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs, model_features, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import (
     _graph_fingerprint,
@@ -346,17 +346,6 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
 )
 
-# vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
-# workers never compile through TpuCompilerAdaptor (OmniTpuPlatform does not
-# support torch inductor and vLLM-Omni skips torch.compile), and nothing
-# outside these paths imports their kernels, so they cannot change a cached
-# executable; hashing them would only invalidate LLM compile caches.
-_RUNTIME_CACHE_KEY_EXCLUDED_PATHS = (
-    "vllm_torchtpu/kernels/diffusion_attention",
-    "vllm_torchtpu/omni/attention.py",
-    "vllm_torchtpu/omni/rope.py",
-)
-
 # Model directories may hold copy-on-write specializations of the reference
 # kernels (`kernels/`) and the custom-op bridges that call them (`ops/` or
 # `adapter/`), e.g. `models/<model>/kernels/` or `models/<model>/adapter/`.
@@ -491,17 +480,6 @@ def _iter_runtime_cache_key_files(repo_root: Path) -> list[Path]:
             continue
         logger.warning("[TpuCompilerAdaptor] Cache key source path missing: %s", path)
 
-    excluded_files = set(_RUNTIME_CACHE_KEY_EXCLUDED_PATHS)
-    excluded_dirs = tuple(
-        f"{rel_path}/" for rel_path in _RUNTIME_CACHE_KEY_EXCLUDED_PATHS
-    )
-    for relpath in [
-        key
-        for key in files_by_relpath
-        if key in excluded_files or key.startswith(excluded_dirs)
-    ]:
-        del files_by_relpath[relpath]
-
     if envs.TPU_KERNEL_ITER_MODE:
         for relpath in _reloadable_kernel_relpaths(repo_root):
             files_by_relpath.pop(relpath, None)
@@ -618,6 +596,11 @@ def compute_tpu_compilation_hash(
             else None,
         },
     }
+    # Shared features a model directory turned on (model_features) can change
+    # a graph without changing the config; with none on the key is unchanged.
+    features = model_features.non_default()
+    if features:
+        factors["model_features"] = features
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
@@ -649,7 +632,7 @@ def compute_tpu_compilation_hash(
     return hash_obj.hexdigest()[:10]
 
 
-# TODO(geyuhao): Switch this cache-key hashing to upstream vllm.ir.util.hash_source
+# TODO: Switch this cache-key hashing to upstream vllm.ir.util.hash_source
 # once our local vLLM checkout exposes that helper.
 def _ensure_tuple_output(graph: fx.GraphModule) -> tuple[fx.GraphModule, bool]:
     """Wrap a graph module to return a tuple if it returns a single tensor.

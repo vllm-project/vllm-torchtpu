@@ -2787,6 +2787,10 @@ class TestNamespace(unittest.TestCase):
             num_kv_cache_groups=1,
             num_kv_cache_tensors=64,
         )
+        # A caller that omits rope_in_graph must not get the table namespace.
+        with self.assertRaises(TypeError):
+            derive_offload_namespace(cfg(), **kwargs)
+        kwargs["rope_in_graph"] = False
         ns = derive_offload_namespace(cfg(), **kwargs)
         self.assertEqual(len(ns), 16)
         self.assertEqual(ns, derive_offload_namespace(cfg(), **kwargs))
@@ -2807,12 +2811,9 @@ class TestNamespace(unittest.TestCase):
         self.assertNotEqual(
             pcp_ns, derive_offload_namespace(cfg(), **kwargs, cp_geometry=(8, 1, 16))
         )
-        # In-graph RoPE salts the namespace; the table mode keeps its keys.
-        self.assertEqual(
-            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=False)
-        )
+        # In-graph RoPE salts the namespace.
         self.assertNotEqual(
-            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=True)
+            ns, derive_offload_namespace(cfg(), **{**kwargs, "rope_in_graph": True})
         )
 
     def test_namespace_is_salted_only_when_a_group_is_not_offloaded(self):
@@ -2831,6 +2832,7 @@ class TestNamespace(unittest.TestCase):
             world_size=4,
             num_kv_cache_groups=5,
             num_kv_cache_tensors=64,
+            rope_in_graph=False,
         )
         ns = derive_offload_namespace(c, **kwargs)
         # Offloading every group keeps existing namespaces unchanged.
