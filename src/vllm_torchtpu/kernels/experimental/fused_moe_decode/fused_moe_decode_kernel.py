@@ -156,9 +156,10 @@ def _kernel(
     Scalar prefetch (SMEM):
       active_ref [E] int32: 1 where at least one token routes to local expert e.
         With `prologue` (the folded call), None: prologue() returns an
-        object indexed the same way, after it has written coeff_ref and
-        shared_gate_ref, and the live rows: 1 + the last row that is not
-        padding, an int32 scalar, or None when it cannot tell padding apart.
+        object indexed the same way and the live rows: 1 + the last row that
+        is not padding, an int32 scalar, or None when it cannot tell padding
+        apart. coeff_ref and shared_gate_ref are written by the time
+        x_ready() returns.
       rank_ref [1] int32: this rank's mesh index (the folded call: [2], then
         its first expert's global id).
     Inputs in VMEM:
