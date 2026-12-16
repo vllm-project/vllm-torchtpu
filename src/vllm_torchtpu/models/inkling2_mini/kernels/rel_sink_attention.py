@@ -163,8 +163,24 @@ def packed_kv(k: jax.Array, v: jax.Array) -> jax.Array:
 
 
 def _as_kv(ref, kv_dtype):
-    """``ref`` viewed with the element type of the ``kv`` operand."""
+    """``ref`` viewed with the element type of the ``kv`` operand: u32 for the
+    ``packed_kv`` words, else the bf16 ``[T, Hkv, 2, D]`` rows (interpret mode)."""
     return ref.bitcast(jnp.uint32) if kv_dtype == jnp.uint32 else ref
+
+
+class _Copies:
+    """DMAs started and waited together."""
+
+    def __init__(self, copies):
+        self.copies = tuple(copies)
+
+    def start(self):
+        for c in self.copies:
+            c.start()
+
+    def wait(self):
+        for c in self.copies:
+            c.wait()
 
 
 def _kernel(
@@ -174,7 +190,8 @@ def _kernel(
     cu_q_lens_ref,  # [max_num_seqs + 1]
     seq_range_ref,  # [2]: this call's sequences
     # Inputs.
-    qa_hbm_ref,  # [Hkv, 2, G, T, 128] f32: q, then the auxiliary lanes
+    q_hbm_ref,  # [Hkv, G, T, D] f32
+    aux_hbm_ref,  # [Hkv, G, T, 128] f32: the auxiliary lanes
     kv_hbm_ref,  # [T, Hkv, 2, D], or ``packed_kv`` [T, Hkv, 1, D] u32
     kv_cache_hbm_ref,  # [pages, page_size, Hkv, 2, D]
     rel_ref,  # [K, E + 2 pad (+)] f32, ``bias_operands``
@@ -200,7 +217,7 @@ def _kernel(
     bs: BlockSizes,
     interpret: bool,
 ):
-    num_kv_heads, _, group, num_tokens, _ = qa_hbm_ref.shape
+    num_kv_heads, group, num_tokens, _ = q_hbm_ref.shape
     head_dim = o_hbm_ref.shape[-1]
     _, page_size = kv_cache_hbm_ref.shape[:2]
     max_num_seqs = kv_lens_ref.shape[0]
@@ -322,10 +339,13 @@ def _kernel(
         q_start, q_len, _, _ = seq_info(seq)
         first = q_start + bq_idx * bq
         sz = jnp.minimum(bq, q_start + q_len - first)
-        return pltpu.make_async_copy(
-            qa_hbm_ref.at[:, :, :, pl.ds(first, sz)],
-            bq_x2_ref.at[buf, :, :, :, pl.ds(0, sz)],
-            sems.at[1, buf],
+        return _Copies(
+            pltpu.make_async_copy(
+                src.at[:, :, pl.ds(first, sz)],
+                bq_x2_ref.at[buf, :, i, :, pl.ds(0, sz)],
+                sems.at[1, buf],
+            )
+            for i, src in enumerate((q_hbm_ref, aux_hbm_ref))
         )
 
     def o_copy(seq, bq_idx, buf):
@@ -570,7 +590,8 @@ def _decode_kernel(
     cu_q_lens_ref,  # [max_num_seqs + 1]
     seq_range_ref,  # [2]: this call's sequences, all one-token decodes
     # Inputs.
-    qa_hbm_ref,  # [Hkv, 2, G, T, 128] f32: q, then the auxiliary lanes
+    q_hbm_ref,  # [Hkv, G, T, D] f32
+    aux_hbm_ref,  # [Hkv, G, T, 128] f32: the auxiliary lanes
     kv_hbm_ref,  # [T, Hkv, 2, D], or ``packed_kv`` [T, Hkv, 1, D] u32
     kv_cache_hbm_ref,  # [pages, page_size, Hkv, 2, D]
     rel_ref,  # [K, E + 2 pad (+)] f32, ``bias_operands``
@@ -597,7 +618,7 @@ def _decode_kernel(
     max, then probabilities, sum and PV), so the only cross-lane reductions are
     one max and one sum per sequence; the bias of every table distance is formed
     once per sequence and each tile takes its window by a lane rotation."""
-    num_kv_heads, _, group, _, _ = qa_hbm_ref.shape
+    num_kv_heads, group, _, _ = q_hbm_ref.shape
     head_dim = o_hbm_ref.shape[-1]
     page_size = kv_cache_hbm_ref.shape[1]
     max_num_seqs = kv_lens_ref.shape[0]
@@ -632,10 +653,13 @@ def _decode_kernel(
 
     def q_copy(seq, slot, buf):
         _, _, qi, _, _ = info(seq)
-        return pltpu.make_async_copy(
-            qa_hbm_ref.at[:, :, :, qi],
-            q_ref.at[buf, slot, :, :, pl.ds(0, group)],
-            sems.at[1, buf],
+        return _Copies(
+            pltpu.make_async_copy(
+                src.at[:, :, qi],
+                q_ref.at[buf, slot, :, i, pl.ds(0, group)],
+                sems.at[1, buf],
+            )
+            for i, src in enumerate((q_hbm_ref, aux_hbm_ref))
         )
 
     num_page_indices = page_indices_ref.shape[0]
@@ -897,7 +921,8 @@ def _decode_kernel(
 
 
 def _call(
-    qa,
+    q,
+    aux,
     kv,
     kv_cache,
     rel,
@@ -916,15 +941,14 @@ def _call(
 ):
     """One kernel call; ``out`` (the previous call's output, updated in place)
     or a new output."""
-    num_kv_heads, _, group, num_tokens, _ = qa.shape
-    head_dim = kv.shape[-1]
+    num_kv_heads, group, num_tokens, head_dim = q.shape
     scalars = [kv_lens, page_indices, cu_q_lens, seq_range]
     if bs.decode:
         heads = _align(group, 8)
         kernel_fn = _decode_kernel
         scratch = [
             pltpu.VMEM((2, bs.seqs, bs.bkv, *kv_cache.shape[2:]), kv_cache.dtype),
-            pltpu.VMEM((2, bs.seqs, num_kv_heads, 2, heads, 128), qa.dtype),
+            pltpu.VMEM((2, bs.seqs, num_kv_heads, 2, heads, 128), q.dtype),
             pltpu.VMEM((bs.seqs, num_kv_heads, group, head_dim), jnp.float32),
             pltpu.VMEM((bs.seqs, num_kv_heads, heads, bs.bkv), jnp.float32),
             pltpu.SemaphoreType.DMA((4, 2)),
@@ -934,7 +958,7 @@ def _call(
         rows = group * bs.bq
         scratch = [
             pltpu.VMEM((2, bs.bkv, *kv_cache.shape[2:]), kv_cache.dtype),
-            pltpu.VMEM((2, num_kv_heads, 2, group, bs.bq, 128), qa.dtype),
+            pltpu.VMEM((2, num_kv_heads, 2, group, bs.bq, 128), q.dtype),
             pltpu.VMEM((2, num_kv_heads, group, bs.bq, head_dim), jnp.float32),
             pltpu.SemaphoreType.DMA((4, 2)),
             pltpu.VMEM((num_kv_heads, rows, 128), jnp.float32),
@@ -953,15 +977,15 @@ def _call(
         bs=bs,
         interpret=bool(interpret),
     )
-    inputs = [qa, kv, kv_cache, rel]
-    aliases = {len(scalars) + 2: 1}
+    inputs = [q, aux, kv, kv_cache, rel]
+    aliases = {len(scalars) + 3: 1}
     if out is not None:
         # The previous call's output, aliased to this one's; the body never reads it.
         aliases[len(scalars) + len(inputs)] = 0
         inputs.append(out)
         body = functools.partial(_drop_ref, body, len(scalars) + len(inputs) - 1)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    in_specs = [hbm, hbm, hbm, pl.BlockSpec(memory_space=pltpu.VMEM)]
+    in_specs = [hbm, hbm, hbm, hbm, pl.BlockSpec(memory_space=pltpu.VMEM)]
     name = f"inkling2_rel_sink_attn_{'d' if bs.decode else 'm'}_bkv{bs.bkv}"
     if sliding_window is not None:
         name += f"_sw{sliding_window}"
@@ -980,7 +1004,7 @@ def _call(
             vmem_limit_bytes=None if interpret else _vmem_limit(scratch),
         ),
         out_shape=[
-            jax.ShapeDtypeStruct((num_kv_heads, group, num_tokens, head_dim), qa.dtype),
+            jax.ShapeDtypeStruct((num_kv_heads, group, num_tokens, head_dim), q.dtype),
             jax.ShapeDtypeStruct(kv_cache.shape, kv_cache.dtype),
         ],
         input_output_aliases=aliases,
@@ -1085,12 +1109,13 @@ def rel_sink_ragged_paged_attention(
     def heads_major(x):  # [T, Hq, 128] -> [Hkv, G, T, 128]
         return x.reshape(num_tokens, num_kv_heads, group, -1).transpose(1, 2, 0, 3)
 
-    # [Hkv, 2, G, T, 128]: q and the auxiliary lanes, heads major.
-    qa = jnp.stack([heads_major(q.astype(jnp.float32)), heads_major(aux)], axis=1)
+    # Heads major, each written once: a stacked operand cost one more f32 pass.
+    q_hm, aux_hm = heads_major(q.astype(jnp.float32)), heads_major(aux)
     out = None
     for bs, seq_range in calls:
         out, kv_cache = _call(
-            qa,
+            q_hm,
+            aux_hm,
             kv,
             kv_cache,
             table,
