@@ -31,6 +31,7 @@ from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
 from vllm_torchtpu.models.inkling2_mini.kernels import (
     rel_sink_attention,
+    short_conv_rows,
     short_conv_step,
 )
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
@@ -453,6 +454,30 @@ def test_short_conv_mixed_batch(
     _check_short_conv(heads, num_tokens, reqs, max_num_seqs=10, pool_rows=pool_rows)
 
 
+# Requests whose first and last rows straddle the large-step kernel's
+# 256-row tiles.
+_CONV_LARGE_REQS = [
+    Req(0, 254),
+    Req(4, 3),
+    Req(2, 1),
+    Req(0, 2),
+    Req(9, 250),
+    Req(1, 5),
+    Req(6, 1),
+]
+
+
+@pytest.mark.parametrize("pool_rows", [_KERNEL - 1, _KERNEL], ids=["rows3", "rows4"])
+@pytest.mark.parametrize("num_tokens", [160, 1024], ids=["one_tile", "tiles"])
+def test_short_conv_large_step_tiles(num_tokens: int, pool_rows: int) -> None:
+    """Static-tap streams of steps past the step kernel run tiled_short_conv."""
+    reqs = _CONV_REQS if num_tokens == 160 else _CONV_LARGE_REQS
+    assert short_conv_rows.rows_fit(num_tokens, 256, 10, _KERNEL - 1)
+    _check_short_conv(
+        None, num_tokens, reqs, max_num_seqs=10, pool_rows=pool_rows, channels=256
+    )
+
+
 @pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
 def test_short_conv_decode_bucket_below_max_num_seqs(heads: int | None) -> None:
     """A decode bucket with fewer token rows than request rows (16 vs 32 when
@@ -467,9 +492,11 @@ def _check_short_conv(
     *,
     max_num_seqs: int,
     pool_rows: int = _KERNEL - 1,
+    channels: int = 16,
 ) -> None:
     rng = np.random.default_rng(0)
-    channels, chan_offset, width, num_slots = 16, 8, 40, 12
+    chan_offset, num_slots = 8, 12
+    width = channels + 24
     slots = rng.permutation(num_slots)[: len(reqs)]
     state_indices = np.zeros(max_num_seqs, np.int32)  # padded rows alias slot 0
     state_indices[: len(reqs)] = slots

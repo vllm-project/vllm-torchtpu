@@ -44,15 +44,18 @@ from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
 from vllm_torchtpu.models.inkling2_mini.kernels.scatter_row_pairs import (
     scatter_row_pairs,
 )
+from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_rows import (
+    rows_fit,
+    tiled_short_conv,
+)
 from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_step import (
     short_conv_step,
     step_fits,
 )
 
-# Steps of up to this many tokens (the decode buckets) run as one Pallas kernel
-# per stream when it fits VMEM. Its fp32 staging grows with the token count,
-# and on the 8192-token bucket the XLA path below is within 20% of its HBM
-# floor, so the kernel is kept to the small buckets.
+# Steps of up to this many tokens (the decode buckets) run as one Pallas
+# step-kernel call when it fits VMEM. Its fp32 staging grows with the token
+# count, so larger steps take the path that tiles the rows.
 _STEP_KERNEL_MAX_TOKENS = 128
 
 
@@ -165,35 +168,54 @@ def ragged_short_convs(
         if dyn_taps is None
         else (kernel_size, num_tokens, channels)
     )
-    # The streams take the kernel together or not at all.
-    if num_tokens > _STEP_KERNEL_MAX_TOKENS or not step_fits(
-        num_tokens, channels, max_num_seqs, history, pool.dtype, step_weights_shape
-    ):
-        ys = []
-        for i, x in enumerate(xs):
-            y, pool = _xla_short_conv(
-                x,
-                pool,
-                taps[i],
-                None if dyn_taps is None else dyn_taps[i],
-                state_indices,
-                qsl,
-                query_lens,
-                total_tokens,
-                use_state,
-                keep,
-                chan_offset=offsets[i],
-                interpret=interpret,
-            )
-            ys.append(y)
-        return tuple(ys), pool
-
     # Each slot takes the new rows of the first kept request that owns it.
     earlier = seq[None, :] < seq[:, None]
     shadowed = jnp.any(
         earlier & keep[None, :] & (state_indices[None, :] == state_indices[:, None]),
         axis=1,
     )
+    read_slots = jnp.where(use_state, state_indices, -1)
+    write_slots = jnp.where(keep & ~shadowed, state_indices, -1)
+
+    # The streams take the step kernel together or not at all.
+    if num_tokens > _STEP_KERNEL_MAX_TOKENS or not step_fits(
+        num_tokens, channels, max_num_seqs, history, pool.dtype, step_weights_shape
+    ):
+        ys = []
+        for i, x in enumerate(xs):
+            if dyn_taps is None and rows_fit(
+                num_tokens, x.shape[1], max_num_seqs, history
+            ):
+                y, pool = tiled_short_conv(
+                    x,
+                    pool,
+                    taps[i],
+                    qsl[:-1],
+                    query_lens,
+                    read_slots,
+                    write_slots,
+                    total_tokens,
+                    chan_offset=offsets[i],
+                    interpret=interpret,
+                )
+            else:
+                y, pool = _xla_short_conv(
+                    x,
+                    pool,
+                    taps[i],
+                    None if dyn_taps is None else dyn_taps[i],
+                    state_indices,
+                    qsl,
+                    query_lens,
+                    total_tokens,
+                    use_state,
+                    keep,
+                    chan_offset=offsets[i],
+                    interpret=interpret,
+                )
+            ys.append(y)
+        return tuple(ys), pool
+
     weights = list(taps)
     if dyn_taps is not None:
         for i, (x, dyn) in enumerate(zip(xs, dyn_taps)):
@@ -209,8 +231,8 @@ def ragged_short_convs(
         weights,
         qsl[:-1],
         query_lens,
-        jnp.where(use_state, state_indices, -1),
-        jnp.where(keep & ~shadowed, state_indices, -1),
+        read_slots,
+        write_slots,
         total_tokens,
         num_tap_sets=1 if dyn_taps is None else 2,
         chan_offset=chan_offset,
