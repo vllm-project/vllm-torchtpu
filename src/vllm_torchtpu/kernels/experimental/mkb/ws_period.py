@@ -170,7 +170,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 [(tuple(fp0.scratch[i].shape), str(fp0.scratch[i].dtype)) for i in fused_keep]
     fused_pers = [fp0.scratch[i] for i in fused_keep]
     # Stress knobs (testing only, default off):
-    # TPU_MKB_WS_ATT_JITTER="<max_iters>:<seed>": per-rank pseudo-random scalar spin before the gather / all-to-all /
+    # TPU_MKB_WS_ATT_JITTER="<max_ns>:<seed>": per-rank pseudo-random pl.delay before the gather / all-to-all /
     #   fused stages and after Kernel A (rank skew injection; numerics unchanged).
     # TPU_MKB_WS_ATT_NEGCTL=1: a deliberately late reader (negative control): a2a_out is snapshotted after the fused
     #   stage and compared after Kernel A, i.e. after this rank's AR2 contribution (breaks chain A). Any difference
@@ -251,16 +251,14 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             return tot
 
         def jitter(lay, site):
+            # pl.delay(ns): a hardware wait (a scalar spin loop was folded by the compiler: no visible skew in st1)
             if not jit_max:
                 return
             h = (me_s[0] * 1103515245 + lay * 12345 + site * 2654435 + jit_seed) & 0x7FFFFFFF
             h = (h * 1103515245 + 12345) & 0x7FFFFFFF
-            n = jnp.where((h >> 20) & 1 == 1, (h >> 4) % jit_max, 0)
-
-            def spin(i, c):
-                jit_s[0] = jit_s[0] + 1
-                return c
-            lax.fori_loop(0, n, spin, 0)
+            n = jnp.where((h >> 20) & 1 == 1, (h >> 4) % jit_max, 0).astype(I32)
+            pl.delay(n)
+            jit_s[0] = jit_s[0] + n
 
         # ---- once per call: step tables (SMEM), staged operands, AR layout table ----
         cps = [pltpu.make_async_copy(h, v, ssem.at[i]) for i, (h, v) in

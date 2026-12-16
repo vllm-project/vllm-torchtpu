@@ -49,7 +49,7 @@ def main(argv=None):
     p.add_argument("--reps", type=int, default=2500, help="chained calls per run (periods = reps * layers / 4)")
     p.add_argument("--seeds", default="0,1,2", help="operand seeds (randomized ctx / page layouts)")
     p.add_argument("--ctx", default="", help="Cfg ctx override a:b (else the served default)")
-    p.add_argument("--jitter", type=int, default=20000, help="max spin iterations per site")
+    p.add_argument("--jitter", type=int, default=30000, help="max delay per site in ns (pl.delay)")
     p.add_argument("--jseeds", default="1,2", help="jitter seeds for the jitter settings")
     p.add_argument("--settings", default="ref,ref_j,onebar,onebar_j,neg_ref,neg")
     p.add_argument("--neg-tokens", default="32", help="T for the NEGCTL settings (its fingerprint does not fit VMEM at T64)")
