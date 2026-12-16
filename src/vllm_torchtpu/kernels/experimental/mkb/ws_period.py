@@ -151,7 +151,24 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     apart = tar.group_parts(g.n, g.dcp, False, interpret)
     rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary, eps=g.eps,
                              q_head_major=True, rotate_q=False)
+    # TPU_MKB_WS_ATT_ONEBAR=1: no per-layer barrier rounds for gather, all-to-all, fused (the program entry round on the
+    # barrier semaphore is the only one). For layer l > base, a peer's send into this rank's gather / all-to-all /
+    # fused receive buffers happens after the peer finished layer l-1's AR2, which needs this rank's AR contribution of
+    # layer l-1, which follows (program order) this rank's last read of those buffers in layer l-1. The receive buffers
+    # must be call-lifetime: gat_v / a2a_out are persistent already; the fused scratch becomes persistent (bufs).
+    onebar = os.environ.get("TPU_MKB_WS_ATT_ONEBAR", "0") == "1" and not interpret
     fused_bufs = stage.shapes([], [], fp0.scratch) if interpret else []
+    # ONEBAR: only the fused stage's remote-written scratch is call-lifetime (q_all, cand_all, recv_o, recv_lse and the
+    # send / recv DMA semaphores); the rest stays scoped (VMEM: the whole fused scratch persistent overflows T64).
+    fused_keep = []
+    if onebar:
+        six = [i for i, x in enumerate(fp0.scratch) if x.memory_space == pltpu.SEMAPHORE and tuple(x.shape) == (6,)]
+        assert len(six) == 2, six
+        fused_keep = [0, 1, 9, 10] + six
+        for f in fps.values():
+            assert [(tuple(f.scratch[i].shape), str(f.scratch[i].dtype)) for i in fused_keep] == \
+                [(tuple(fp0.scratch[i].shape), str(fp0.scratch[i].dtype)) for i in fused_keep]
+    fused_pers = [fp0.scratch[i] for i in fused_keep]
     v3 = plan.v3_kwargs()
     oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
     oscale = oproj_stage.kernel_scale(oform)
@@ -209,6 +226,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         if ka_pre:
             pre_v = take(len(KA_PRE))
             (pre_sem,) = take(1)
+        fkeep = dict(zip(fused_keep, take(len(fused_pers))))
         ka_p = dict(zip(ka_idx, take(len(ka_idx))))  # after pre_scr (scratch order)
         ka_scr = [stage.Given(ka_p[i]) if i in ka_p else s_ for i, s_ in enumerate(parts.scratch)]
 
@@ -266,8 +284,15 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
             # 2. index q gather
             sc.enter("mk_s02_gather_start")
-            with barrier(tar, bar.at[0]):
-                gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
+            if onebar:
+                tar.BARRIER_SKIP[0] = True
+                try:
+                    gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
+                finally:
+                    tar.BARRIER_SKIP[0] = False
+            else:
+                with barrier(tar, bar.at[0]):
+                    gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
             # 3. fp4 KV / index write (write-through)
             sc.enter("mk_s03_write")
             stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
@@ -300,8 +325,15 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             sc.enter("mk_s09_a2a_start")
             for a in range(lanes):
                 a2a_in[a] = cand_v[pl.ds(a * t, t), :]
-            with barrier(tar, bar.at[1]):
-                asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
+            if onebar:
+                tar.BARRIER_SKIP[0] = True
+                try:
+                    asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
+                finally:
+                    tar.BARRIER_SKIP[0] = False
+            else:
+                with barrier(tar, bar.at[1]):
+                    asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
             # 10. q rotation under the exchange
             sc.enter("mk_s10_qrot")
             for i in range(hl):
@@ -311,9 +343,14 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             apart.finish(me_s, a2a_out, arecv, asends)
             # 12. fused DCP attention
             sc.enter("mk_s12_fused")
-            with barrier(msa_dcp_fused, bar.at[2]):
-                stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
-                          fp.scratch, lead=tuple(fsp), bufs=fbufs)
+            msa_dcp_fused.BARRIER_SKIP[0] = onebar
+            try:
+                with barrier(msa_dcp_fused, bar.at[2]):
+                    fscr = [stage.Given(fkeep[i]) if i in fkeep else s_ for i, s_ in enumerate(fp.scratch)]
+                    stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
+                              fscr, lead=tuple(fsp), bufs=fbufs)
+            finally:
+                msa_dcp_fused.BARRIER_SKIP[0] = False
             sc.enter("mk_s13_oproj")
             # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
             pf[0].wait()
@@ -423,8 +460,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     ka_pers = [parts.scratch[i] for i in ka_idx]
     pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
                + [pltpu.SemaphoreType.DMA((len(KA_PRE),))]) if ka_pre else []
-    scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + ka_pers
-    persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers)
+    scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + fused_pers + ka_pers
+    persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers) + _bytes(fused_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
     if os.environ.get("MKB_WS_VMEM_DEBUG") == "1":
