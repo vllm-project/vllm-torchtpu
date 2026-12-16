@@ -231,6 +231,49 @@ Two tests guard the marker. A test turns the real field on and checks that
 the key (`_iter_runtime_cache_key_files()`: kernels, ops, custom-op
 boundaries) reads a graph-neutral field, since that file builds a program.
 
+### Runner sampling, spec-decode and warm-up features
+
+These `SharedFeatures` fields change host-side steps of `TPUModelRunner` and
+its `InputBatch`. Each is off by default; with a field off the runner takes the
+path it takes without the field.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `sampling_params_memo` | `_padded_sampling_params` hands back the previous step's three device tensors while the requests' host temperature, top_k and top_p bytes repeat; `_sampler_topk_candidates` keeps its last result on the bytes of the requests' top_k. | Keeps up to 17 entries of device tensors; a miss uploads with blocking copies. Not with a grammar mask (top-k memo). |
+| `sampling_copies_whole` | `InputBatch._make_sampling_metadata` refreshes each 1-D device sampling buffer whole, one program per buffer (`runner/sampling_copies.py`), warmed in `capture_model`. | Six more warmed programs. Unused while `skip_device_sampling_metadata` is on. |
+| `skip_device_sampling_metadata` | `InputBatch.refresh_metadata` keeps the previous `sampling_metadata` instead of rebuilding it on every batch change; the logits processors still get the update. | A sampler that reads the device sampling metadata would see stale values. |
+| `spec_tail_compiled` | A one-chunk verified async spec-decode step builds its substitution source and rejected count in one compiled program (`spec_tail` in `runner/spec_step_glue.py`), warmed in `capture_model` for every live request count. | One-chunk steps on TPU without adaptive verification only; one warmed program per live request count on the drafting worker. |
+| `subst_fresh_ids` | Under fast token substitution, a 1:1 steady-decode substitution is one compiled slice of the parked source (`substitute_fresh_ids`) instead of an eager view. | Only with fast token substitution (`VLLM_TPU_FAST_TOKEN_SUBSTITUTION`, on main) and an async drafter; one warmed program per token bucket up to the parked source length `_async_spec_source_rows() * (1 + K)` and source dtype. |
+| `subst_extract_fused` | With `subst_fresh_ids`, the same compiled program also gathers the verified draft tokens. | No effect without `subst_fresh_ids`; one more warmed program per `subst_fresh_ids` program. |
+| `seed_copies_late` | The chunk's mamba seed copies, read-offset resets and input-staging fence are issued right before the forward (`stage_seed_copies_late`). | Hybrid (mamba) models; the forward's inputs are unchanged. |
+| `extract_after_forward` | The verified-draft gather is enqueued after the target forward is launched. | Async spec decode only; only the rejection sampler reads the drafts. |
+| `host_token_lists` | Per-request sampled-token lists are built in plain Python (`valid_token_lists`) instead of four torch CPU ops. | Not timed at large batch sizes. |
+| `pinned_token_copy` | A one-chunk step's sampled tokens are copied into a ring of 8 preallocated pinned host buffers per shape and dtype. | One-chunk steps only; relies on the torch_tpu host allocator for pinned memory. |
+| `warm_spec_logits_lengths` | Spec-decode warm-up also compiles `compute_selected_logits` at every verify logits length (`_verify_logits_paddings()`, token buckets up to `max_num_reqs * (1 + K)`). | More warmed programs (startup time and HBM); with a pinned KV size they load after the KV allocation. Not on a prefill-only MTP worker. |
+
+### Runner input and metadata features
+
+These `SharedFeatures` fields change how `TPUModelRunner` builds a step's
+inputs and attention metadata on the host. Only `zero_padded_seq_lens` changes
+device values, and only in the padded slots of the `seq_lens` upload; every
+other field leaves every device tensor the same as with the field off.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `steady_decode_metadata` | Reuses a steady-decode step's batch-shape host arrays and the `query_start_loc` and rejected-token subtract-index uploads while the step's key repeats (`runner/steady_decode_metadata.py`). | Only single-chunk, prefill-free steps with no request admitted, resumed, preempted or finished. Never with PCP, mrope or LoRA. The first step after any change rebuilds everything. |
+| `zero_padded_seq_lens` | Sets the `seq_lens` of padded request slots to 0 each step, so that a batch-wide maximum does not read an earlier, longer step. | Only the slots the `seq_lens` upload covers (`num_reqs` up to the request cap). |
+| `block_table_upload_reuse` | Reuses a metadata walk's previous packed block-table upload while its bytes, dtype and shape repeat (`_stage_block_tables`, one `_upload_unless_unchanged` slot per walk). | Keeps one device copy of the packed tables per walk. |
+| `stage_timing_needs_sink` | Records stage timings only while a KV connector exists to report them. | Without a KV connector, no stage timings are recorded. |
+| `stage_timing_host_only` | Times stages on the host only, with no `TpuEvent` pair per stage. | The timings do not include device time. |
+
+CPU unit tests run the on and off paths of each field
+(`tests/runner/test_metadata_shared_features.py`), turned on through
+`model_features.configure` by a test directory listed in `MODEL_DIRECTORIES`
+(`tests/model_features_test_utils.py`). No TPU CI job turns a field
+on until a directory in `MODEL_DIRECTORIES` asks for it. The pull request that
+adds that directory's `shared_features` also runs the directory's TPU tests
+with its fields on.
+
 ## Order and overrides
 
 Model directories run after `register_models()`, in `MODEL_DIRECTORIES` order. A
