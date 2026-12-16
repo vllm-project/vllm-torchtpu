@@ -526,7 +526,8 @@ def arm(model: Any) -> None:
         groups = _xla_linear_groups(_decoder_layers(model), xla)
         for g in ("sh_gu", "sh_dn"):
             # Kernel A reads the stacked scales in place: an astype would copy the stack.
-            if g in groups and any(m.weight_scale.dtype != torch.float32 for m in groups[g]):
+            if not ws and g in groups and any(m.weight_scale.dtype != torch.float32 for m in groups[g]):
+                # (MODE=ws copies: the program casts the small scale rows itself)
                 raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: {g} scales are not f32")
         for g, mods in groups.items():
             restack_linears(g, mods, copy=ws)
