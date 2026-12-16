@@ -206,6 +206,16 @@ def test_experts_split_over_rank_pairs_on_whole_lane_tiles():
     mini_quant_mod._check_shard(intermediate // split, mini_quant_mod.MXFP8_BLOCK)
 
 
+def test_half_of_each_expert_group_is_replicated_on_the_next():
+    """At TP16 under EP: 8 groups of 48 experts, each also holding the
+    previous group's last 24."""
+    fraction = model_mod.Inkling2ForConditionalGeneration.moe_replicated_fraction
+    assert fraction == 0.5
+    released = json.loads((Path(__file__).parent / "released_config.json").read_text())
+    per_group = released["text_config"]["n_routed_experts"] // 8
+    assert int(per_group * fraction) == 24
+
+
 def test_fp8_kv_token_takes_the_bytes_of_a_bf16_one_at_tp16():
     """One KV head per rank: K and V are 2 rows, padded to the packing (2 for
     bf16, 4 for e4m3), so an fp8 cache saves no bytes at this layout."""

@@ -519,6 +519,7 @@ def _expert_layer(*, experts, inter, hidden, ep_rank=0, ep_size=1, tp=(0, 1)):
         use_ep=ep_size > 1, tp_rank=tp[0], tp_size=tp[1], ep_rank=ep_rank
     )
     layer.moe_config = SimpleNamespace(
+        num_experts=experts,
         num_local_experts=experts // ep_size,
         intermediate_size_per_partition=inter // tp[1],
         moe_parallel_config=parallel,
@@ -619,6 +620,61 @@ def test_loaders_keep_this_ranks_experts_as_gate_then_up(fmt, ep_rank, ep_size, 
     torch.testing.assert_close(w2, expected_w2, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("ep_rank", [0, 2])
+def test_ring_replicated_loaders_append_the_previous_groups_last_experts(ep_rank):
+    """Under ``ring_replicated_experts(0.5)`` an EP group holds its experts and
+    then the previous group's last half (group 0 wraps to the last group)."""
+    experts, hidden, inter, ep_size = 16, 128, 256, 4
+    config = {
+        **ref.TINY_TEXT_CONFIG,
+        "n_routed_experts": experts,
+        "intermediate_size": inter,
+    }
+    prefix = "model.llm.layers.0.mlp.experts."
+    tensors = {
+        name: t
+        for name, t in ref.make_checkpoint(config, (0,)).items()
+        if name.startswith(prefix)
+    }
+    layer = _expert_layer(
+        experts=experts, inter=inter, hidden=hidden, ep_rank=ep_rank, ep_size=ep_size
+    )
+    with quant_mod.ring_replicated_experts(0.5):
+        method = _create(quant_mod.Inkling2Mxfp8MoEMethod, layer, hidden)
+    assert method.ring_replicas == (ep_size, 2)
+    _load(layer, tensors, prefix)
+
+    per_group = experts // ep_size
+    previous = (ep_rank - 1) % ep_size
+    own = list(range(ep_rank * per_group, (ep_rank + 1) * per_group))
+    replicated = list(range((previous + 1) * per_group - 2, (previous + 1) * per_group))
+    full = ref.dequantized_experts(tensors)
+    gate, up = _gate_up(full[f"{prefix}w13_weight"].double()[own + replicated])
+    w13 = ref.decode_mxfp8(layer.w13_weight, layer.w13_weight_scale)
+    w2 = ref.decode_mxfp8(layer.w2_weight, layer.w2_weight_scale)
+    torch.testing.assert_close(w13, torch.cat([gate, up], 1), rtol=0, atol=0)
+    torch.testing.assert_close(
+        w2, full[f"{prefix}w2_weight"].double()[own + replicated], rtol=0, atol=0
+    )
+
+
+def test_ring_replicas_need_expert_parallelism():
+    layer = _expert_layer(experts=8, inter=256, hidden=128)
+    with quant_mod.ring_replicated_experts(0.5):
+        method = _create(quant_mod.Inkling2Mxfp8MoEMethod, layer, 128)
+    assert method.ring_replicas is None
+    assert layer.w13_weight.shape[0] == 8
+
+
+def test_ring_replicas_refuse_nvfp4_experts():
+    layer = _expert_layer(experts=8, inter=256, hidden=128, ep_rank=1, ep_size=2)
+    with (
+        quant_mod.ring_replicated_experts(0.5),
+        pytest.raises(NotImplementedError, match="NVFP4"),
+    ):
+        quant_mod.Inkling2Nvfp4MoEMethod(layer.moe_config)
+
+
 def _kmajor_dequant(weight_kn: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Kernel layout ``[E, K, N]`` values with ``[E, K/b, 1, N]`` scales ->
     float64 ``[E, N, K]``."""
@@ -680,6 +736,7 @@ def test_mxfp8_experts_reach_the_kernel_exactly():
     ):
         method.process_weights_after_loading(layer)
     assert prebuild.call_args.kwargs["activation"] == "situ:4.0:25.0"
+    assert prebuild.call_args.kwargs["ring_replicas"] is None
     assert layer.w13_weight.dtype == torch.float8_e4m3fn
     assert layer.w13_weight_scale_inv.shape == (4, 128 // 32, 1, 256)
     for name, expected in (("w13", w13), ("w2", w2)):

@@ -90,6 +90,7 @@ from .conv_state import (
 from .hf_config import Inkling2LoopTextConfig
 from .ops import attention, attn_res
 from .ops.lm_head import Inkling2LMHeadMethod, fp32_accumulate_matmul_nt
+from .quant import ring_replicated_experts
 
 WeightLoader = Callable[[torch.Tensor, torch.Tensor], None]
 # The message gates of a core layer, in message order (checkpoint names:
@@ -451,11 +452,17 @@ class Inkling2MoE(nn.Module):
 
     Under expert parallelism each expert's intermediate dimension is split
     over ``expert_tp_size`` ranks, and the experts are placed over the groups
-    of them (``moe_hierarchical.expert_tp_parallel_config``).
+    of them (``moe_hierarchical.expert_tp_parallel_config``). Each group also
+    holds the last ``replicated_fraction`` of the previous group's experts,
+    and every step places the routes over both (``quant.ring_replicated_experts``).
     """
 
     def __init__(
-        self, vllm_config: VllmConfig, prefix: str, expert_tp_size: int = 1
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        expert_tp_size: int = 1,
+        replicated_fraction: float = 0.0,
     ) -> None:
         super().__init__()
         config = _config(vllm_config)
@@ -486,7 +493,7 @@ class Inkling2MoE(nn.Module):
             if expert_tp_size > 1 and vllm_config.parallel_config.enable_expert_parallel
             else contextlib.nullcontext()
         )
-        with split:
+        with split, ring_replicated_experts(replicated_fraction):
             self.experts = FusedMoEFactory(
                 gate=self.gate,
                 num_experts=config.n_routed_experts,
@@ -559,6 +566,7 @@ class Inkling2DecoderLayer(nn.Module):
         layer_id: int,
         prefix: str,
         moe_expert_tp_size: int = 1,
+        moe_replicated_fraction: float = 0.0,
     ) -> None:
         super().__init__()
         config = _config(vllm_config)
@@ -580,7 +588,9 @@ class Inkling2DecoderLayer(nn.Module):
         taps_shape = (config.sconv_kernel_size, hidden)
         self.attn_taps = _parameter(taps_shape, dtype, _load_conv_taps)
         self.mlp_taps = _parameter(taps_shape, dtype, _load_conv_taps)
-        self.mlp = Inkling2MoE(vllm_config, f"{prefix}.mlp", moe_expert_tp_size)
+        self.mlp = Inkling2MoE(
+            vllm_config, f"{prefix}.mlp", moe_expert_tp_size, moe_replicated_fraction
+        )
         # Block attention-residual queries (fp32); layer 0 has no input mix.
         self.attn_query = (
             _parameter((len(input_norms), hidden), torch.float32, _load_query)
@@ -655,7 +665,12 @@ class Inkling2LoopModel(nn.Module):
     """The looped decoder stack; returns the final-normed hidden states."""
 
     def __init__(
-        self, *, vllm_config: VllmConfig, prefix: str = "", moe_expert_tp_size: int = 1
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        moe_expert_tp_size: int = 1,
+        moe_replicated_fraction: float = 0.0,
     ) -> None:
         super().__init__()
         config = _config(vllm_config)
@@ -678,6 +693,7 @@ class Inkling2LoopModel(nn.Module):
                 idx,
                 prefix=f"{prefix}.layers.{idx}",
                 moe_expert_tp_size=moe_expert_tp_size,
+                moe_replicated_fraction=moe_replicated_fraction,
             )
             for idx in range(config.num_hidden_layers)
         )
@@ -757,6 +773,8 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
     variant = "default"
     # Ranks each routed expert is split over under expert parallelism.
     moe_expert_tp_size = 1
+    # Fraction of each EP group's experts the next group also holds.
+    moe_replicated_fraction = 0.0
 
     # Checkpoint name pieces -> parameter name pieces, applied in order.
     _renames = (
@@ -808,6 +826,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
             moe_expert_tp_size=self.moe_expert_tp_size,
+            moe_replicated_fraction=self.moe_replicated_fraction,
         )
         self.lm_head = ParallelLMHead(
             config.padded_vocab_size,

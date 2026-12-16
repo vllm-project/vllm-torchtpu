@@ -36,3 +36,8 @@ class Inkling2ForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     # intermediate (2304 // 2, whole 128-lane tiles): the same per-rank weight
     # bytes as flat EP, with the busiest group's work shared by two ranks.
     moe_expert_tp_size = 2
+    # Each group also holds the last half of the previous group's experts, and
+    # every step moves touched ones there to level the groups' work, so the
+    # MoE all-reduce waits less for the busiest group. Costs half again the
+    # expert weights in HBM (the KV pool shrinks by as much).
+    moe_replicated_fraction = 0.5

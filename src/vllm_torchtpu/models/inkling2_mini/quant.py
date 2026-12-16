@@ -33,8 +33,10 @@ w13 into [gate; up] and hand the tensors to the TPU NVFP4 / FP8 GMM methods.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -44,7 +46,10 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import prebuild_fused_moe_kernel
-from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+    VllmFp8MoEMethodTPU,
+    moe_owns_collectives,
+)
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
@@ -67,6 +72,38 @@ _COMPUTE_DTYPES = ("float32", "bfloat16", "mxfp8", "nvfp4")
 _LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 NVFP4_BLOCK = 16
 MXFP8_BLOCK = 32
+# Fraction of each EP group's experts that the next group also holds.
+_REPLICATED_FRACTION = contextvars.ContextVar("replicated_fraction", default=0.0)
+
+
+@contextlib.contextmanager
+def ring_replicated_experts(fraction: float) -> Iterator[None]:
+    """Make the MXFP8 expert methods built inside this context manager hold,
+    under expert parallelism, a copy of the last ``fraction`` of the previous
+    EP group's experts after their own, and place each step's routes over
+    both (``layers/core/moe_ring_replicas.py``)."""
+    if not 0.0 <= fraction <= 1.0:
+        raise ValueError(f"replicated fraction {fraction} outside [0, 1]")
+    token = _REPLICATED_FRACTION.set(fraction)
+    try:
+        yield
+    finally:
+        _REPLICATED_FRACTION.reset(token)
+
+
+def _ring_replicas(moe_config) -> tuple[int, int] | None:
+    """``(num_groups, replicas)`` for this layer under the current context."""
+    fraction = _REPLICATED_FRACTION.get()
+    groups = moe_config.ep_size
+    if not fraction or not moe_config.moe_parallel_config.use_ep or groups < 2:
+        return None
+    if moe_config.num_experts != groups * moe_config.num_local_experts:
+        raise NotImplementedError(
+            "Ring-replicated experts need the experts to split evenly over the "
+            f"{groups} EP groups, got {moe_config.num_experts}."
+        )
+    replicas = int(moe_config.num_local_experts * fraction)
+    return (groups, replicas) if replicas else None
 
 
 def mxfp8_layer_ids(quant_config: dict[str, Any]) -> frozenset[int]:
@@ -164,7 +201,7 @@ class _StackedExpertLoader:
     dimension of w2 (2 for packed fp4, a block for a scale).
     """
 
-    def __init__(self, layer: RoutedExperts) -> None:
+    def __init__(self, layer: RoutedExperts, replicas: int = 0) -> None:
         moe = layer.moe_config
         parallel = moe.moe_parallel_config
         self.num_experts = moe.num_local_experts
@@ -172,9 +209,16 @@ class _StackedExpertLoader:
         self.intermediate = moe.intermediate_size_per_partition
         self.tp_rank = parallel.tp_rank
         self.tp_size = parallel.tp_size
+        # The previous group's last `replicas` experts (ring order) follow.
+        self.replicas = replicas
+        previous = (self.expert_start - self.num_experts) % layer.global_num_experts
+        self.replica_start = previous + self.num_experts - replicas
 
     def _experts(self, loaded: torch.Tensor) -> torch.Tensor:
-        return loaded.narrow(0, self.expert_start, self.num_experts)
+        own = loaded.narrow(0, self.expert_start, self.num_experts)
+        if not self.replicas:
+            return own
+        return torch.cat([own, loaded.narrow(0, self.replica_start, self.replicas)])
 
     def w13(self, param: torch.nn.Parameter, loaded: torch.Tensor) -> None:
         """Interleaved rows -> this rank's [gate; up] rows."""
@@ -245,6 +289,8 @@ class Inkling2Nvfp4MoEMethod(VllmNvfp4MoEMethod):
     def __init__(self, moe_config) -> None:
         # The parent's __init__ reads the block size off a ModelOpt config.
         FusedMoEMethodBase.__init__(self, moe_config)
+        if _ring_replicas(moe_config) is not None:
+            raise NotImplementedError("Ring-replicated NVFP4 experts")
         self.group_size = NVFP4_BLOCK
         self.use_global_sf = False
 
@@ -328,6 +374,7 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
         # pyrefly: ignore[bad-assignment]
         self.fp8_backend = None
         self._dummy_load = False
+        self.ring_replicas = _ring_replicas(moe_config)
 
     def maybe_roundup_sizes(
         self,
@@ -352,8 +399,9 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
         **extra_weight_attrs,
     ):
         _check_shard(intermediate_size_per_partition, MXFP8_BLOCK)
-        loader = _StackedExpertLoader(layer)
-        e, h, i = num_experts, hidden_size, intermediate_size_per_partition
+        replicas = self.ring_replicas[1] if self.ring_replicas else 0
+        loader = _StackedExpertLoader(layer, replicas)
+        e, h, i = num_experts + replicas, hidden_size, intermediate_size_per_partition
         for name, shape, dtype, load in (
             ("w13_weight", (e, 2 * i, h), torch.float8_e4m3fn, loader.w13),
             ("w13_weight_scale", (e, 2 * i, h // MXFP8_BLOCK), torch.uint8, loader.w13),
@@ -402,12 +450,18 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
         )
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
+        if self.ring_replicas is not None and moe_owns_collectives():
+            raise NotImplementedError(
+                "Ring-replicated experts run on fused_moe_gmm, not on the "
+                "pipelined collective path."
+            )
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         prebuild_fused_moe_kernel(
             topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
+            ring_replicas=self.ring_replicas,
         )
 
 

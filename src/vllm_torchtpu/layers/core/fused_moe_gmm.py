@@ -42,6 +42,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+from vllm_torchtpu.layers.core.moe_ring_replicas import ring_replica_local_ids
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -785,6 +786,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "ring_replicas",
     ),
 )
 def fused_moe_func(
@@ -808,6 +810,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    ring_replicas: tuple[int, int] | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -831,6 +834,12 @@ def fused_moe_func(
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
+
+    ``ring_replicas = (num_groups, replicas)`` (EP only) says the experts sit
+    on ``num_groups`` groups whose local weights end with a copy of the
+    previous group's last ``replicas`` experts; each call then places the
+    routes by ``moe_ring_replicas.ring_replica_local_ids`` instead of the
+    linear ``experts_start`` remap.
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
@@ -867,8 +876,22 @@ def fused_moe_func(
         hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
         topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
 
+    if ring_replicas is not None and not (use_ep and experts_start is not None):
+        raise ValueError("ring_replicas places experts under EP only")
     if use_ep and experts_start is not None:
-        local_ids = topk_ids - experts_start
+        if ring_replicas is None:
+            local_ids = topk_ids - experts_start
+        else:
+            # Every rank must see the same topk_ids (replicated routing), or a
+            # route could run on no rank or on two.
+            num_groups, replicas = ring_replicas
+            local_ids = ring_replica_local_ids(
+                topk_ids,
+                experts_start,
+                num_groups=num_groups,
+                experts_per_group=w1.shape[0] - replicas,
+                replicas=replicas,
+            )
         valid = (local_ids >= 0) & (local_ids < w1.shape[0])
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
         topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
