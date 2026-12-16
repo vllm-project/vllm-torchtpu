@@ -61,6 +61,7 @@ def tp_stage(*, n, t, h, e, is2, f, rank_axis, topk=4, routed_scale=2.0, eps=1e-
                       router_prec, False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
                       jnp.dtype(sw_dtype), bool(interpret), os.environ.get("MKB_KA_PROBE") or None, hier, 1, True, 0,
                       False, None, 1, rank_axis, frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True,
+                      qkvn_late=bool(nq) and os.environ.get("MKB_QKVN_LATE", "") == "1",
                       routed=_routed_placeholder)
     ahead = AHEAD.get(t, 3) if ahead is None else int(ahead)
     cfg = wm.MoeCfg(t=t, topk=topk, e=e, k=h, f=f, ahead=ahead, fuse_act=act)
