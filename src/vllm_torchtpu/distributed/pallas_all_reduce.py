@@ -455,7 +455,9 @@ def _hier_rs_body(axis: str, min_rows: int, chip_perm):
     return body
 
 
-def _pair_rs_body(n: int, min_bytes: int, axis: str, table, wire: str):
+def _pair_rs_body(
+    n: int, min_bytes: int, axis: str, table, wire: str, estimate: bool = False
+):
     """TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: the chip-pairs-first kernel (its
     `wire`) from min_bytes of x where it takes the shape, else psum_scatter."""
 
@@ -468,23 +470,31 @@ def _pair_rs_body(n: int, min_bytes: int, axis: str, table, wire: str):
                 _QRS_TRACED.add(rows)
                 logger.warning("tp_reduce_scatter: pair_reduce_scatter (%s) lowered for"
                                " [%d, %d]", wire, rows, hidden)
-            return pair_reduce_scatter.reduce_scatter(x, rank, table, chunk, wire)
+            return pair_reduce_scatter.reduce_scatter(
+                x, rank, table, chunk, wire, estimate=estimate
+            )
         return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
 
     return body
 
 
 def _make_rs_op(
-    mesh, min_rows: int, hier: bool = False, pair_wire: str | None = None, tag: str = ""
+    mesh,
+    min_rows: int,
+    hier: bool = False,
+    pair_wire: str | None = None,
+    tag: str = "",
+    estimate: bool = False,
 ):
     """The row reduce-scatter op: qar_reduce_scatter, hierrs_tc (`hier`), or
-    with `pair_wire` the chip-pairs-first kernel from `min_rows` bytes. `tag`
-    keeps the op's name apart from another op of the same kernel."""
+    with `pair_wire` the chip-pairs-first kernel from `min_rows` bytes
+    (`estimate`: with its cost estimate). `tag` keeps the op's name apart from
+    another op of the same kernel."""
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     if pair_wire is not None:
         table = pair_reduce_scatter.topology_table(d.id for d in mesh.devices.flat)
-        body = _pair_rs_body(n, min_rows, axis, table, pair_wire)
+        body = _pair_rs_body(n, min_rows, axis, table, pair_wire, estimate)
         name = f"pallas::tp_pair_reduce_scatter_{pair_wire}{tag}"
     elif hier:
         body = _hier_rs_body(axis, min_rows, _chip_perm(_qar_devices(mesh)))
@@ -1085,7 +1095,9 @@ def _arm_moe_pair_rs(
             f" [{test_rows}, {width}] over {n} ranks"
         )
     # Raises on a mesh that is not a tpu7x 2x2x1.
-    op = _make_rs_op(mesh, 1, pair_wire="bf16", tag="_moe")
+    # The cost estimate keeps the earlier blocks' SparseCore reduce-scatters in
+    # flight across the call: without it XLA schedules the call as free.
+    op = _make_rs_op(mesh, 1, pair_wire="bf16", tag="_moe", estimate=True)
     ok = _pair_rs_selftest(op, rank, mesh_index, n, test_rows, width, device, 0.0)
     if not all(_gather(ok)):
         raise RuntimeError(
