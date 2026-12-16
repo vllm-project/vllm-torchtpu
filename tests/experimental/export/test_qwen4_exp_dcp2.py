@@ -142,6 +142,28 @@ def test_default_mk_env_enables_c32_decode_and_dcp_kernel_knobs() -> None:
         assert env[key] == expected, f"{key} mismatch: {env.get(key)!r}"
 
 
+def test_sync_env_to_qwen4_plan_coerces_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_TPU_QSA_DECODE_FAST_FETCH", "1")
+    monkeypatch.setenv("VLLM_TPU_QSA_DECODE_RPA_BKV", "512")
+    monkeypatch.setenv("VLLM_TPU_QSA_PREFILL_VPU", "2")
+    monkeypatch.setenv("VLLM_TPU_QSA_DCP_HEAD_EXCHANGE", "0")
+    fake_plan = types.SimpleNamespace(
+        _features={
+            "VLLM_TPU_QSA_DECODE_FAST_FETCH": False,
+            "VLLM_TPU_QSA_DECODE_RPA_BKV": 256,
+            "VLLM_TPU_QSA_PREFILL_VPU": "1",
+            "VLLM_TPU_QSA_DCP_HEAD_EXCHANGE": True,
+        }
+    )
+    qwen4_exp_adapter._sync_env_to_qwen4_plan(fake_plan)
+    assert fake_plan._features == {
+        "VLLM_TPU_QSA_DECODE_FAST_FETCH": True,
+        "VLLM_TPU_QSA_DECODE_RPA_BKV": 512,
+        "VLLM_TPU_QSA_PREFILL_VPU": "2",
+        "VLLM_TPU_QSA_DCP_HEAD_EXCHANGE": False,
+    }
+
+
 def test_pool_layout_dcp2_preserves_physical_bytes_and_unified_mtp_tables() -> None:
     lay = Qwen4ExpPoolLayout(block_tokens=512, n_qsa=12, n_gdn=36, main_kv_dcp=2)
     assert lay.logical_block_tokens == 1024
