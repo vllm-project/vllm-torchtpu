@@ -1383,6 +1383,8 @@ def vmem_scratch_arrays(
     input_slots=OUT_PARITIES,
     cache_layout_rows=None,
     pad_scale_rows=False,
+    ffn_tiles=1,
+    logical_intermediate_size=None,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1401,8 +1403,13 @@ def vmem_scratch_arrays(
     activation row scale exist at all.
 
     `input_slots` controls raw inputs and their row scales independently of
-    `cache_layout_rows`, which adds a full-tile compute-layout buffer. The
-    row chunk bounds conversion temporaries, not that buffer's height.
+    `cache_layout_rows`, which adds a compute-layout buffer of `ffn_tiles`
+    tiles: the rows one FFN pass contracts. The row chunk bounds conversion
+    temporaries, not that buffer's height.
+
+    `logical_intermediate_size` (four-bit only) sizes the weight slots for
+    the columns and rows the FFN reads: the gate and up halves without their
+    padding columns, and the down slab without its padding rows.
 
     The staging buffers are three-dimensional on purpose. An eight-bit
     array's second-minor dimension tiles to 32 sublanes, so a flat
@@ -1412,12 +1419,24 @@ def vmem_scratch_arrays(
     offset legal. It does that for every element type, which is why a
     sixteen-bit wire takes the same geometry at twice the bytes.
     """
-    if input_slots not in (OUT_PARITIES, 3):
-        raise ValueError("input_slots must be two or three")
+    # Four slots only for a multi-tile pass, whose stream runs four tiles ahead.
+    if input_slots not in (OUT_PARITIES, 3) and not (
+        ffn_tiles > 1 and input_slots == 4
+    ):
+        raise ValueError(
+            "input_slots must be two or three, or four for a multi-tile pass"
+        )
     if cache_layout_rows is not None and (
         cache_layout_rows <= 0 or capacity % cache_layout_rows
     ):
         raise ValueError("cache layout rows must be positive and divide capacity")
+    if ffn_tiles < 1 or (ffn_tiles > 1 and cache_layout_rows is None):
+        raise ValueError(
+            "an FFN pass covers one or more whole tiles, and more than one "
+            "only through the compute-layout buffer"
+        )
+    if logical_intermediate_size is not None and weight_format != WeightFormat.FP4:
+        raise ValueError("only four-bit weight slots trim the intermediate padding")
     form = weight_form(weight_format)
     lane_blocks = row_lane_blocks(hidden)
     # The tile height IS the capacity, and the out pair is in tile units.
@@ -1428,9 +1447,12 @@ def vmem_scratch_arrays(
     if weight_format == WeightFormat.FP4:
         # Four-bit weights stream as PACKED u32 words ([K/8, N]), so the
         # transfer moves half the bytes an eight-bit slab would.
+        read_inter = (
+            inter if logical_intermediate_size is None else logical_intermediate_size
+        )
         weights = [
-            ("w1_vm", (nbuf, hidden // PACK4, 2 * inter), jnp.uint32),
-            ("w2_vm", (nbuf, inter // PACK4, hidden), jnp.uint32),
+            ("w1_vm", (nbuf, hidden // PACK4, 2 * read_inter), jnp.uint32),
+            ("w2_vm", (nbuf, read_inter // PACK4, hidden), jnp.uint32),
             (
                 "w1s_vm",
                 (
@@ -1497,7 +1519,7 @@ def vmem_scratch_arrays(
         ),
         ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
         *(
-            [("lhs_compute_vm", (tile_m, hidden), form.act_dtype)]
+            [("lhs_compute_vm", (ffn_tiles * tile_m, hidden), form.act_dtype)]
             if cache_layout_rows is not None
             else []
         ),
@@ -1505,7 +1527,7 @@ def vmem_scratch_arrays(
 
 
 def vmem_tile_body_arrays(
-    capacity, hidden, inter, *, weight_format=WeightFormat.FP8, rhs_qb=QB4
+    capacity, hidden, inter, *, weight_format=WeightFormat.FP8, rhs_qb=QB4, ffn_tiles=1
 ):
     """What one tile body keeps live, as (name, shape, dtype).
 
@@ -1524,10 +1546,11 @@ def vmem_tile_body_arrays(
     chunk to bf16.
 
     The row staging a tile reads is a view of lhs_vm, not a second array,
-    so it is not counted again here.
+    so it is not counted again here. An FFN pass over `ffn_tiles` tiles keeps
+    each of these that many tiles high.
     """
     form = weight_form(weight_format)
-    tile_m = capacity
+    tile_m = capacity * ffn_tiles
     arrays: list[tuple[str, tuple[int, ...], Any]] = [
         ("acc1", (tile_m, 2 * inter), jnp.float32),
         ("mid_chunks", (tile_m, inter), jnp.bfloat16),
@@ -1584,6 +1607,8 @@ def vmem_estimate_bytes(
     *,
     input_slots=OUT_PARITIES,
     cache_layout_rows=None,
+    ffn_tiles=1,
+    logical_intermediate_size=None,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1611,9 +1636,16 @@ def vmem_estimate_bytes(
         has_w2_bias=has_w2_bias,
         input_slots=input_slots,
         cache_layout_rows=cache_layout_rows,
+        ffn_tiles=ffn_tiles,
+        logical_intermediate_size=logical_intermediate_size,
     )
     arrays += vmem_tile_body_arrays(
-        capacity, hidden, inter, weight_format=weight_format, rhs_qb=rhs_qb
+        capacity,
+        hidden,
+        inter,
+        weight_format=weight_format,
+        rhs_qb=rhs_qb,
+        ffn_tiles=ffn_tiles,
     )
     return sum(array_vmem_bytes(shape, dtype, info) for _, shape, dtype in arrays)
 
@@ -1650,6 +1682,8 @@ def fit_weight_slots(
     has_w2_bias=False,
     input_slots=OUT_PARITIES,
     cache_layout_rows=None,
+    ffn_tiles=1,
+    logical_intermediate_size=None,
     info=None,
     limit=None,
 ):
@@ -1695,6 +1729,8 @@ def fit_weight_slots(
                 has_w2_bias=has_w2_bias,
                 input_slots=input_slots,
                 cache_layout_rows=cache_layout_rows,
+                ffn_tiles=ffn_tiles,
+                logical_intermediate_size=logical_intermediate_size,
                 info=info,
             ),
             limit,
