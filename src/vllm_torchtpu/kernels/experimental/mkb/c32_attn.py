@@ -28,6 +28,7 @@ and traced under MKB_FUSED_OPT (pk instead of ip, no pes: the MKB base's msa_dcp
 
 import contextlib
 import functools
+import dataclasses
 import os
 
 C32_ENV = {
@@ -471,6 +472,63 @@ def mkb_c32_split(t, cfg):
     bitwise pair with it."""
     _, pages = _operands(t, cfg)
     return _case("mkb_c32_split", t, cfg, functools.partial(mkb_attn_split, cfg=cfg), pages)
+
+
+STK_L = int(os.environ.get("MKB_STK_L", "60"))  # KV_STACK mb: stack rows (layers)
+STK_AT = int(os.environ.get("MKB_STK_AT", "30"))  # the layer the stacked arm reads
+
+
+def _stk_operands(t, cfg):
+    """_operands with the layer caches as KV_STACK stacks: kv_stk [L, pages, ...], idx_stk, scale stack [L / 4, ...]."""
+    ops, pages = _operands(t, cfg)
+    sn = C._scale_name(cfg, 0)
+    out = []
+    for o in ops:
+        if o.name in ("kv_00", "idx_00", sn):
+            rows = -(-STK_L // 4) if o.name == sn else STK_L
+            # every row = the per-layer operand (cases.Pool builds stacks from `stack`): row STK_AT is the
+            # per-layer arm's cache, so xa pairs bitwise with mkb_c32_split
+            out.append(dataclasses.replace(o, name=o.name + "_stk", shape=(rows, *o.shape), init=None, stacked=True,
+                                           stack=(o,) * rows))
+        else:
+            out.append(o)
+    return out, pages
+
+
+def mkb_attn_split_stk(ops, cfg):
+    """mkb_attn_split on the KV_STACK stacks (c32_split_layer kv_layer=STK_AT: rows read in place)."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, c32_prologue, layer_adapter as la
+    sn = C._scale_name(cfg, 0)
+    qkv = ops["qkv"]
+    t = qkv.shape[0]
+    kv, idx, sc = ops["kv_00_stk"], ops["idx_00_stk"], ops[sn + "_stk"]
+    sl, bt, cu, dist = ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"]
+    me = lax.axis_index("x").astype(I32).reshape(1)
+    lanes = cfg.n // DCP
+    plan = c32_prologue.c32_prologue(sl, bt, cu, dist, ops["hadamard"], num_tokens=t, dcp_rank=C._dcp_rank(),
+                                     lane=me // DCP, lanes=lanes, kv_cache=kv[0], index_cache=idx[0],
+                                     scale_cache=sc[0], dcp=DCP, topk=TOPK, decode_rows=C.ROWS, q_heads=HQ)
+    s_table = ops["s_table"] if "s_table" in ops else la._s_table(cfg.interpret)
+    geom = c32_layer.C32Geom(t=t, h=cfg.h, nq_heads=HQ, d=D, rotary=ops["cos_sin"].shape[1], nq=qkv.shape[1],
+                             n=cfg.n, dcp=DCP, topk=TOPK, oproj_at=cfg.oproj_at)
+    alias = cfg.interpret
+    xa, kv, idx, sc, *_ = c32_layer.c32_split_layer(
+        plan, (sl, bt, cu), qkv, ops["cos_sin"], ops["qkt_00"], kv, idx, sc, ops["wo_00"],
+        ops["so_00"].reshape(1, -1).astype(jnp.float32), s_table, me, row0=_row0(cfg), geom=geom,
+        interpret=cfg.interpret, alias_caches=alias, kv_layer=jnp.full((1,), STK_AT, I32))
+    if not alias:
+        xa, kv, idx, sc = lax.optimization_barrier((xa, kv, idx, sc))
+    return {"xa": xa, "residual": ops["residual"], "kv_00_stk": kv, "idx_00_stk": idx, sn + "_stk": sc}
+
+
+def mkb_c32_split_stk(t, cfg):
+    """mkb_c32_split reading row STK_AT of KV_STACK stacks: pair with mkb_c32_split on xa (time + bits)."""
+    ops, pages = _stk_operands(t, cfg)
+    sn = C._scale_name(cfg, 0)
+    outs = ("xa", "residual", "kv_00_stk", "idx_00_stk", sn + "_stk")
+    carry = {"xa": "residual", "kv_00_stk": "kv_00_stk", "idx_00_stk": "idx_00_stk", sn + "_stk": sn + "_stk"}
+    return C.Case("mkb_c32_split_stk", t, cfg, ops, functools.partial(mkb_attn_split_stk, cfg=cfg), outs, carry,
+                  compare=("xa",), family="c32attn", meta=dict(pages=pages, layers=1))
 
 
 # ---- MKB non-split: the served non-split composition as one parent call (mkb.c32_ns) ----------------------------
