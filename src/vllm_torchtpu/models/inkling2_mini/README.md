@@ -53,7 +53,8 @@ LoRA, pipeline or context parallelism, prompt embeddings, EPLB.
   softcapped SwiGLU), the per-visit cache owners and the checkpoint loader;
   `conv_state.py`: the conv-state pool of one visit.
 - `ops/`: the attention, short-conv, attention-residual and fp32-logit
-  unembedding ops.
+  unembedding ops; `ops/sconv.py:ragged_short_conv` is the XLA reference of
+  the short conv the TPU entry points run as `kernels/short_conv.py`.
 
 Experimental work lives in `experimental/`, which nothing outside it imports.
 Select an experimental profile at launch, never with a new environment

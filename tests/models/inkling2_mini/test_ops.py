@@ -424,9 +424,10 @@ _BLOCK_REQS = [Req(9, 1)] * 3 + [Req(0, 300), Req(3, 2), Req(40, 251), Req(1, 1)
     [
         (None, 256, 768),
         (1, 128, 768),
-        (None, 2304, 48),  # Inkling-2-Mini's hidden size: one block, 384-lane passes
+        (None, 2304, 48),  # Inkling-2-Mini's hidden size: one block of 18 tiles
         (None, 2304, 768),
         (None, 4608, 768),  # Inkling-2-Small's: three channel blocks
+        (None, 200, 48),  # a width that is not a multiple of 128
     ],
 )
 def test_short_conv_kernel_token_blocks(

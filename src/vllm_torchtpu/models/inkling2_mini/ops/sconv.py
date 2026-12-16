@@ -167,7 +167,8 @@ def inkling2_short_conv(
     seq_lens: torch.Tensor,
     chan_offset: int,
 ) -> torch.Tensor:
-    """Torch entry of ``ragged_short_conv``; updates ``pool`` in place."""
+    """Torch entry of the short conv (``kernels/short_conv.py``, same results
+    as ``ragged_short_conv``); updates ``pool`` in place."""
     metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
     if dyn_taps is None:
         new_pool, y = _static_conv_op(pool, x, taps, *metadata, chan_offset)
