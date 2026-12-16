@@ -482,7 +482,8 @@ def _kernel(
         """The one-hop all-reduce of rows [0, b) only (b static, the live rows
         at most b): row r's column block j of width w = h * b / m travels as
         row j * b + r of an [m, w] slab, and the sum is unfolded the same way.
-        Rows from b on are padding and come out 0. Each output element is the
+        Rows from b on come out 0; padded rows below b keep the shared expert's
+        output, so padded rows' contents depend on b. Each output element is the
         sum of the same n values in the same order as in the full form."""
         w = h * b // m
         for j in range(m // b):
@@ -517,6 +518,9 @@ def _kernel(
     # d keeps columns [d * chunk, (d + 1) * chunk) of every token), then an
     # all-gather of the reduced chunks.
     if one_shot:
+        # Every rank must pick the same bucket, or a peer waits for bytes that
+        # never come: live_rows derives from the router logits, which are
+        # replicated (TP attention) and NaN on the shared padding mask.
         buckets = _live_row_buckets(m, h) if live_rows is not None else ()
         lo = None
         for b in buckets:
@@ -625,14 +629,16 @@ def _folded_kernel(
     # The small inputs are copied in here, all at once, rather than ahead of
     # the body one after another: the routing waits for the rank and routes
     # only, and the hidden states and gate arrive under it.
-    early = [pltpu.make_async_copy(rank_hbm, rank_ref, io_sem.at[0])] + [
-        pltpu.make_async_copy(src, dst, io_sem.at[1 + k])
-        for k, (src, dst) in enumerate(zip(route_hbm, route_vmem))
-    ]
-    late = [pltpu.make_async_copy(x_hbm, x_ref, io_sem.at[3])]
+    pairs = [(rank_hbm, rank_ref), *zip(route_hbm, route_vmem), (x_hbm, x_ref)]
     if gated:
-        late.append(pltpu.make_async_copy(gate_hbm, gate_ref, io_sem.at[4]))
-    for copy in early + late:
+        pairs.append((gate_hbm, gate_ref))
+    assert len(pairs) <= io_sem.shape[0]
+    copies = [
+        pltpu.make_async_copy(src, dst, io_sem.at[k])
+        for k, (src, dst) in enumerate(pairs)
+    ]
+    early, late = copies[: 1 + n_routes], copies[1 + n_routes :]
+    for copy in copies:
         copy.start()
 
     def prologue():
@@ -1307,6 +1313,8 @@ def _fused_moe_decode(
             pltpu.SMEM(rank.shape, jnp.int32),
             pltpu.VMEM(hidden.shape, hidden.dtype),
             *(pltpu.VMEM(op.shape, op.dtype) for op in operands[2 : 2 + len(routes)]),
+            # Allocated (and unused) for an ungated shared expert too, so the
+            # scratch layout _folded_kernel unpacks is the same either way.
             pltpu.VMEM(
                 (1, h) if gate is None else gate.shape,
                 hidden.dtype if gate is None else gate.dtype,
