@@ -15,8 +15,9 @@ All recipes below passed full `4,370`-item quality certification (greedy GSM8K /
 
 ## Operating-Point Quick Picker
 
-| Target Regime | Topology (Physical Chips) | Recipe | Verified AgentX `1M` `3600s` (`p90 X` @ `Y/chip`, `TTFT p90`) |
+| Target Regime | Topology (Physical Chips) | Recipe | Verified Benchmark (`p90 X` @ `Y/chip`, `TTFT p90`) |
 |---|---|---|---|
+| **8K/1K Uncached (`c=80`, `X ≥ 50/u`)** | `8c` (`2x2x2`, `TP=16`) | [8K/1K Uncached (`R=2` Half-Cube `EP=8`)](README_8k1k.md) | `c=80`: `50.85/u` @ `515.20 out/s/ch` (`1.094s`, `0%` cached) · `c=16`: `120.17/u` @ `234.00 out/s/ch` (`0.436s`) |
 | Peak throughput (`c=32..64`) | `8c` (`2x2x2`, `TP=16`) | [1. `8c` `L_R1` `DCP=2` `O1=0`](#1-8c-colocated-peak-throughput-l_r1-dcp2-o10--c32404864) | `c=48`: `31.3/u` @ `24,288/ch` (`2.79s`) · `c=40`: `37.1/u` @ `21,986/ch` (`2.16s`) · `c=32`: `43.3/u` @ `20,485/ch` (`1.94s`) |
 | `X ≈ 50/u` (`c=32`) | `8c` (`2x2x2`, `TP=16`) | [1b. `8c` `L_R1` `SC_AR` `defer=6s`](#1b-8c-l_r1-sc_ar--defer60s--x--50u) | `c=32`: `49.2/u` @ `18,146/ch` (`8.04s`) |
 | Disaggregated `X ≈ 65–80/u` | `16c` (`1P:1D`, `2× 2x2x2`) | [5. Raiden `1P:1D` (`P: O1=0, D: SC_AR`)](#5-16c-disaggregated-raiden-1p1d-p-o10-hold1--d-sc_ar--c324048) | `c=48`: `65.1/u` @ `13,472/ch` (`9.49s`) · `c=32`: `78.6/u` @ `11,800/ch` (`2.81s`) |
