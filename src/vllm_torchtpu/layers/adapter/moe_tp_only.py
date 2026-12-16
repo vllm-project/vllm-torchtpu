@@ -216,8 +216,7 @@ def fused_moe(layer: Any, x: torch.Tensor, topk_weights: torch.Tensor, logical_i
     """Torch side, from nvfp4 apply: decode steps (T <= DECODE_MAX_TOKENS) on the TP stream kernels, prefill steps on
     the installed TP prefill path."""
     if x.shape[0] <= DECODE_MAX_TOKENS:
-        logger.info_once("[moe-tp-only] decode MoE on moe_tp_stream (v3 <= %d routed rows, ahead %d)", V3_MAX_ROWS,
-                         AHEAD)
+        # (no logging here: traced by Dynamo; build() logs the layout)
         w1w, s1w, w2, s2, lyr = operands(layer)
         ids = logical_ids.to(torch.int32)
         if lyr is not None:
