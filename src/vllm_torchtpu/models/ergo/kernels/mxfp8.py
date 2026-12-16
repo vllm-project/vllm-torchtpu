@@ -17,7 +17,9 @@ Computes what `routed_experts.mxfp8_quant_dequant` computes, bit for bit, in
 one read and one write of the rows. Each [rows, 128] chunk is transposed so
 that every 32-value block lies along sublanes: its amax is a sublane
 reduction and the scale is worked out once per block instead of once per
-value.
+value. The transposes move the packed 16-bit rows (half the vregs of FP32)
+and set each chunk's critical path, so the chunk loops are unrolled to
+overlap neighbouring chunks.
 """
 
 import jax
@@ -29,6 +31,8 @@ MXFP8_BLOCK = 32
 _LANES = 128
 BLOCK_ROWS = 1024
 BLOCK_COLS = 1024
+# Chunks per unrolled loop step (4 measured fastest of 1, 2, 4 on tpu7x).
+_UNROLL = 4
 
 
 def _pow2(e: jax.Array) -> jax.Array:
@@ -39,14 +43,14 @@ def _pow2(e: jax.Array) -> jax.Array:
 
 def _chunk(x: jax.Array, out_dtype: jnp.dtype, *, relu2: bool = False) -> jax.Array:
     rows = x.shape[0]
-    v = x.astype(jnp.float32)
+    v = x.T.astype(jnp.float32)
     if relu2:
         # relu(x)**2 of a BF16 x is exact in FP32. XLA keeps it in FP32 into
         # the quantization (`relu2`'s BF16 rounding is dropped as excess
         # precision), and so does this, to match the served program.
         v = jnp.maximum(v, 0.0)
         v = v * v
-    blocks = v.T.reshape(_LANES // MXFP8_BLOCK, MXFP8_BLOCK, rows)
+    blocks = v.reshape(_LANES // MXFP8_BLOCK, MXFP8_BLOCK, rows)
     amax = jnp.max(jnp.abs(blocks), axis=1, keepdims=True)
     amax = jnp.maximum(amax, jnp.finfo(jnp.float32).tiny)
     # ceil(log2(amax / 448)) from amax = m * 2**E and 448 = 1.75 * 2**8; exact
@@ -57,8 +61,8 @@ def _chunk(x: jax.Array, out_dtype: jnp.dtype, *, relu2: bool = False) -> jax.Ar
     exponent += ((bits & 0x7FFFFF) > 0x600000).astype(jnp.int32)
     exponent = jnp.clip(exponent, -127, 127)
     values = (blocks * _pow2(-exponent)).astype(jnp.float8_e4m3fn)
-    out = values.astype(jnp.float32) * _pow2(exponent)
-    return out.reshape(_LANES, rows).T.astype(out_dtype)
+    out = (values.astype(jnp.float32) * _pow2(exponent)).astype(out_dtype)
+    return out.reshape(_LANES, rows).T
 
 
 def _kernel(x_ref, o_ref):
@@ -67,7 +71,7 @@ def _kernel(x_ref, o_ref):
         o_ref[:, cols] = _chunk(x_ref[:, cols], o_ref.dtype)
         return carry
 
-    jax.lax.fori_loop(0, x_ref.shape[1] // _LANES, body, 0)
+    jax.lax.fori_loop(0, x_ref.shape[1] // _LANES, body, 0, unroll=_UNROLL)
 
 
 def fits(x: jax.Array) -> bool:
@@ -109,7 +113,7 @@ def _relu2_kernel(num_rows_ref, x_ref, o_ref):
             o_ref[:, cols] = _chunk(x_ref[:, cols], o_ref.dtype, relu2=True)
             return carry
 
-        jax.lax.fori_loop(0, x_ref.shape[1] // _LANES, body, 0)
+        jax.lax.fori_loop(0, x_ref.shape[1] // _LANES, body, 0, unroll=_UNROLL)
 
 
 def relu2_fits(x: jax.Array) -> bool:
