@@ -37,8 +37,10 @@ class _CostModelConstants:
     # Upper cap on the column chunk size processed per inner pipeline step.
     # While larger chunk sizes help utilize bandwidth better, excessively large
     # chunk sizes cause large pipeline bubbles. We cap it here to balance
-    # efficiency and bubble sizes.
-    MAX_COL_CHUNK_SIZE: int = 1024
+    # efficiency and bubble sizes. 1152 admits a whole 1152-wide column
+    # partition (hidden 2304 over 2 partitions), which otherwise falls to
+    # 384-wide chunks: 258 -> 237 us at 65536 x 2304 bf16 rows on tpu7x.
+    MAX_COL_CHUNK_SIZE: int = 1152
 
 
 @dataclasses.dataclass(frozen=True)

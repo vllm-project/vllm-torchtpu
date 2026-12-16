@@ -336,7 +336,10 @@ class ScatterTest(jtu.JaxTestCase):
             self.assertLessEqual(
                 input_size // (cfg.row_chunk_size * cfg.num_row_partitions), 40
             )
-            self.assertLessEqual(cfg.col_chunk_size, 1024)
+            self.assertLessEqual(cfg.col_chunk_size, 1152)
+
+        # A 1152-wide column partition is one chunk, not three of 384.
+        self.assertEqual(tiling(65536, 2304, 512 * 1024, 16).col_chunk_size, 1152)
 
         # This device makes the rounding observable: rounding the chunk's VMEM
         # bound up instead of down picks 1024, over the budget it enforces.
