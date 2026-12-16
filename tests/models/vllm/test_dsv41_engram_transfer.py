@@ -417,6 +417,8 @@ def staging(transport, monkeypatch):
         _INVALID_SCALE=255,
         get_current_vllm_config_or_none=lambda: None,
         logger=logging.getLogger(__name__),
+        # The CPU rows path (the Pallas unpack serves TPU tensors only).
+        envs=types.SimpleNamespace(TPU_DEEPSEEK_V41_ENGRAM_ROWS_KERNEL=False),
     )
     adapter = ROOT / "src/vllm_torchtpu/layers/adapter/custom_ops/packed_suffix_op.py"
     load_nodes(adapter, {"packed_suffix"}, namespace)
@@ -439,6 +441,7 @@ def staging(transport, monkeypatch):
 
     layer = namespace["Staging"]()
     layer.layer_hash_index = 0
+    layer.uses_hbm_lookup = False
     layer.embed_tokens = types.SimpleNamespace(
         host_offload=True,
         part_n_hash_cols=2,
