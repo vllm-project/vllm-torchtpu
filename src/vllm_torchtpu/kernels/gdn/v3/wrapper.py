@@ -42,12 +42,12 @@ def inner_kernel(
     a_slot_ref: jax.Ref,  # [seq, chunk, 1, num_v_heads]
     conv_state_in_slot_ref: jax.Ref,  # [seq, 1, prev_kernel_size, 1, dim_size]
     recurrent_in_slot_ref: jax.Ref,  # [seq, 1, num_v_heads, kq_head, v_head]
-    # (compact on a wide pool state: [..., kq_head, v_head // lanes, 1, lanes])
+    # (unified pool, compact: [..., kq_head, v_head // lanes, 1, lanes])
     # Outputs.
     out_slot_ref: jax.Ref,  # [seq, chunk, num_v_heads, v_head]
     conv_state_out_slot_ref: jax.Ref,  # [seq, window, prev_kernel_size, 1, dim]
     recurrent_out_slot_ref: jax.Ref,  # [seq, window, num_v_heads, kq, v]
-    # (compact on a wide pool state: [..., kq, v // lanes, 1, lanes])
+    # (unified pool, compact: [..., kq, v // lanes, 1, lanes])
     # Scratches.
     metadata_ref: memory_ref.MetadataRef,
     weights_ref: memory_ref.WeightRefs,
@@ -206,7 +206,8 @@ def inner_kernel(
         new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
     )
     if cfg.compact_recurrent_state:
-        # One row per (seq, window, head, k); free since d_k % num_sublanes == 0.
+        # One row per (seq, window, head, packed k row); free since
+        # (d_k // packing) % num_sublanes == 0.
         vmem_ldst.store_compact_rows(
             recurrent_out_slot_ref,
             new_recurrent_words.reshape(-1, cfg.v_head_dim),
@@ -571,19 +572,21 @@ def fused_conv1d_gdn(
     num_lanes = tpu_info.num_lanes
     num_sublanes = tpu_info.num_sublanes
     mxu_column_size = int(tpu_info.mxu_column_size)
-    # The unified pool addresses its state regions in lane-row granules. Wider
-    # fp32 value heads (multiples of `num_lanes`) stay row-major in the pool and
-    # use a compact VMEM window (`GDNConfig.compact_recurrent_state`), whose
-    # rows are only reshaped for free when d_k is a sublane multiple.
+    # The unified pool addresses its state regions in lane-row granules and
+    # always uses a compact recurrent VMEM window
+    # (`GDNConfig.compact_recurrent_state`) of uint32 words, whose rows are
+    # only reshaped for free when d_k // packing is a sublane multiple.
     if is_shared and (d_v < num_lanes or d_v % num_lanes != 0):
         raise NotImplementedError(
             "The unified KV pool requires d_v to be a positive multiple of "
             f"{num_lanes}; got d_v={d_v}."
         )
-    if is_shared and d_v > num_lanes and d_k % num_sublanes != 0:
+    recurrent_packing = 4 // jnp.dtype(recurrent_dtype).itemsize
+    if is_shared and (d_k // recurrent_packing) % num_sublanes != 0:
         raise NotImplementedError(
-            "Wide unified-pool recurrent states require d_k divisible by "
-            f"{num_sublanes}; got d_k={d_k}."
+            "Unified-pool recurrent states require d_k divisible by "
+            f"{recurrent_packing * num_sublanes} for a {jnp.dtype(recurrent_dtype)} "
+            f"state; got d_k={d_k}."
         )
     if is_shared and d_v > num_lanes and num_spec_tokens > 0:
         raise NotImplementedError(
@@ -592,11 +595,11 @@ def fused_conv1d_gdn(
             f"d_v={d_v}, num_spec_tokens={num_spec_tokens}."
         )
     # A bf16 recurrent state is packed (d_k // 2, 2, d_v) before the uint32
-    # bitcast; wide value heads (d_v > num_lanes) are only supported for fp32
-    # states.
-    if jnp.dtype(recurrent_dtype) == jnp.bfloat16 and d_v > num_lanes:
+    # bitcast. The pool's compact window is dtype-agnostic, but the dense
+    # full-row granule for d_v > num_lanes is only supported for fp32 states.
+    if not is_shared and jnp.dtype(recurrent_dtype) == jnp.bfloat16 and d_v > num_lanes:
         raise NotImplementedError(
-            f"A bf16 recurrent state requires d_v <= {num_lanes}; got d_v={d_v}."
+            f"A dense bf16 recurrent state requires d_v <= {num_lanes}; got d_v={d_v}."
         )
     packing = 4 // act_in_dtype.itemsize
     padded_batch_size = pl.cdiv(batch_size, packing) * packing

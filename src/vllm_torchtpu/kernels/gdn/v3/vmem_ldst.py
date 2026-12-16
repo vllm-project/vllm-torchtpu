@@ -105,6 +105,9 @@ def load_compact_rows(vmem_ref: Any) -> jax.Array:  # a (Transformed)Ref
     num_chunks, packing, num_lanes = vmem_ref.shape[-3:]
     assert vmem_ref.dtype == jnp.uint32 and packing == 1
     words = vmem_ref.reshape(-1, num_lanes)
+    if num_chunks == 1:
+        # One lane row per state row (d_v == num_lanes): a plain load.
+        return words[...]
     chunks = [words[c::num_chunks] for c in range(num_chunks)]
     return jnp.concat(chunks, axis=-1)
 
@@ -118,6 +121,10 @@ def store_compact_rows(vmem_ref: Any, rows: jax.Array) -> None:
     assert vmem_ref.dtype == jnp.uint32 and rows.dtype == jnp.uint32
     assert packing == 1 and rows.shape[-1] == num_chunks * num_lanes
     words = vmem_ref.reshape(-1, num_lanes)
+    if num_chunks == 1:
+        # One lane row per state row (d_v == num_lanes): a plain store.
+        words[...] = rows
+        return
     for c in range(num_chunks):
         words[c::num_chunks] = rows[:, c * num_lanes : (c + 1) * num_lanes]
 
@@ -145,8 +152,9 @@ def load_and_select_states(
             [seq_tile_size, 1, prev_kernel_size, 1, dim_size].
         recurrent_in_slot_ref: Recurrent state read from HBM as uint32 words,
             of shape [seq_tile_size, 1, num_v_heads, kq_head_dim // packing,
-            v_head_dim], or [..., kq_head_dim, v_head_dim // num_lanes, 1,
-            num_lanes] when `cfg.compact_recurrent_state`.
+            v_head_dim] (dense), or [..., kq_head_dim // packing,
+            v_head_dim // num_lanes, 1, num_lanes] on the unified pool
+            (`cfg.compact_recurrent_state`).
         carry_conv_scratch_ref: Optional inter-tile convolution carry of shape
             [seq_tile_size, prev_kernel_size, 1, dim_size].
         carry_recurrent_scratch_ref: Optional inter-tile recurrent state carry of
@@ -183,9 +191,10 @@ def load_and_select_states(
         # compute runs in fp32.
         if cfg.compact_recurrent_state:
             hbm_recurrent_words = load_compact_rows(recurrent_in_slot_ref.at[idx, 0])
-            # Free reshape: the wrapper requires d_k % num_sublanes == 0.
+            # Free reshape: the wrapper requires (d_k // packing) % num_sublanes
+            # == 0. The bitcast below then unpacks bf16 rows as in the dense path.
             hbm_recurrent_words = hbm_recurrent_words.reshape(
-                cfg.num_v_heads, cfg.kq_head_dim, cfg.v_head_dim
+                cfg.num_v_heads, -1, cfg.v_head_dim
             )
         else:
             hbm_recurrent_words = recurrent_in_slot_ref[idx, 0]

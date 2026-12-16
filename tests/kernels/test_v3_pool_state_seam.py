@@ -1326,3 +1326,72 @@ def test_wide_value_head_prefill_checkpoint_matches_two_call_split():
                 _mgr_bytes(pool_plain, mgr, _WIDE_SPLIT),
                 f"block {mgr}",
             )
+
+
+@pytest.mark.tpu_test
+def test_wide_value_head_bf16_state_matches_fp32_on_bf16_values():
+    """A wide bf16 pool state goes through the compact window like fp32.
+
+    Both runs resume from the same bf16-representable states, so the bf16 run
+    stores the fp32 run's state rounded to bf16 (within 1 ULP, since the two
+    dtypes may pick different tiles) and conv state and output agree.
+    """
+    idx = jnp.asarray([1, 2, 3], dtype=jnp.int32)
+    qsl, seq_lens, distribution = [0, 1, 2, 66], [7, 9, 96], [2, 3, 3]
+    rng = np.random.default_rng(80)
+    garbage = jnp.asarray(
+        rng.standard_normal((_WIDE_NUM_MGR * _WIDE_SPLIT, _WIDE_KBS, 1, 2, 128)),
+        dtype=jnp.bfloat16,
+    )
+    keys = iter(jax.random.split(jax.random.key(81), 2))
+    recurrent_shape = _WIDE_STATE_SHAPES["recurrent_shape"]
+    ssm = 0.1 * jax.random.normal(next(keys), (idx.shape[0], *recurrent_shape))
+    ssm = ssm.astype(jnp.bfloat16)
+    conv = jax.random.normal(
+        next(keys), (idx.shape[0], *_WIDE_STATE_SHAPES["conv_shape"])
+    )
+    inputs = _wide_inputs(82, qsl[-1])
+
+    def run(ssm_dtype):
+        pool = write_states(
+            garbage,
+            ssm.astype(ssm_dtype),
+            conv,
+            idx,
+            split=_WIDE_SPLIT,
+            recurrent_dtype=ssm_dtype,
+        )
+        out_pool, out = TestPooledPrefillCheckpoint._run(
+            pool,
+            inputs,
+            qsl=qsl,
+            seq_lens=seq_lens,
+            state_indices=idx,
+            distribution=distribution,
+            ssm_dtype=ssm_dtype,
+            split=_WIDE_SPLIT,
+        )
+        new_ssm, new_conv = read_states(
+            out_pool,
+            idx,
+            split=_WIDE_SPLIT,
+            recurrent_dtype=ssm_dtype,
+            **_WIDE_STATE_SHAPES,
+        )
+        return new_ssm, new_conv, out
+
+    ssm16, conv16, out16 = run(jnp.bfloat16)
+    ssm32, conv32, out32 = run(jnp.float32)
+
+    ulps = np.abs(
+        _bits(ssm16).astype(np.int32)
+        - _bits(ssm32.astype(jnp.bfloat16)).astype(np.int32)
+    )
+    assert int(ulps.max()) <= 1, int(ulps.max())
+    for got, want in ((conv16, conv32), (out16, out32)):
+        np.testing.assert_allclose(
+            np.asarray(got, np.float32),
+            np.asarray(want, np.float32),
+            rtol=2e-2,
+            atol=2e-2,
+        )

@@ -1755,7 +1755,7 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
     def test_rejects_wide_value_heads_with_unaligned_key_heads_on_the_unified_pool(
         self,
     ):
-        """Wide compact states are reshaped by rows, so d_k is a sublane multiple."""
+        """Compact pool states are reshaped by rows, so d_k is a sublane multiple."""
         mesh = AbstractMesh(
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
@@ -1778,19 +1778,28 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
         ):
             wrapper.fused_conv1d_gdn(**kwargs)
 
-    def test_rejects_wide_value_heads_with_bf16_state_on_the_unified_pool(self):
-        """Wide unified-pool recurrent states are restricted to fp32."""
+    def test_rejects_bf16_state_with_unaligned_packed_key_heads_on_the_unified_pool(
+        self,
+    ):
+        """A bf16 pool state packs d_k in pairs, so d_k // 2 is a sublane multiple."""
         mesh = AbstractMesh(
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
+        d_k, d_v = 8, 512
+        dim = 2 * d_k + d_v
         kwargs = self._wide_value_head_kwargs(
             jnp.zeros((9, 64, 1, 128)),
+            d_k=d_k,
+            qkv=jnp.zeros((8, dim), dtype=jnp.bfloat16),
+            a=jnp.zeros((8, d_k)),
+            dt_bias=jnp.zeros((1, d_k)),
+            conv_weight=jnp.zeros((dim, 1, 4), dtype=jnp.bfloat16),
             conv_dtype=jnp.float32,
             recurrent_dtype=jnp.bfloat16,
         )
         with (
             use_abstract_mesh(mesh),
-            self.assertRaisesRegex(NotImplementedError, "bf16 recurrent"),
+            self.assertRaisesRegex(NotImplementedError, "d_k divisible by 16"),
         ):
             wrapper.fused_conv1d_gdn(**kwargs)
 
