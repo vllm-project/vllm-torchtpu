@@ -53,6 +53,7 @@ def main(argv=None):
     p.add_argument("--jseeds", default="1,2", help="jitter seeds for the jitter settings")
     p.add_argument("--settings", default="ref,ref_j,onebar,onebar_j,neg_ref,neg")
     p.add_argument("--neg-tokens", default="32", help="T for the NEGCTL settings (its fingerprint does not fit VMEM at T64)")
+    p.add_argument("--fresh", type=int, default=1, help="1: a new operand Pool per run")
     a = p.parse_args(argv)
 
     import jax
@@ -83,7 +84,10 @@ def main(argv=None):
                             os.environ[k] = v
                     os.environ["TPU_MKB_WS_ATT_JITTER"] = f"{a.jitter}:{js}" if st["jit"] else ""
                     case = cases.resolve(a.arm)(t, cfg)
+                    if a.fresh:  # regenerate every operand (the pool's arrays must not carry a previous run's state)
+                        pool = harness.Pool(mesh, cfg.seed)
                     args = pool.args(case)
+                    op_dig = [_digest([np.asarray(x)]) for x in args]
                     in_dig = _digest([np.asarray(x) for x in args])  # the chain must start from the same operands
                     _, chain, outs, _ = harness.programs(case, mesh)
                     out_pos = {k: i for i, k in enumerate(outs)}
@@ -92,6 +96,13 @@ def main(argv=None):
                     jax.block_until_ready(res)
                     secs = time.perf_counter() - t0
                     dig = _digest([np.asarray(res[out_pos[k]]) for k in case.compare])
+                    keep = [pool.get(case, o) for o in case.operands]
+                    moved = [o.name for o, x, d0 in zip(case.operands, keep, op_dig) if _digest([np.asarray(x)]) != d0]
+                    stats = []
+                    for k in case.compare:
+                        x = np.asarray(res[out_pos[k]]).astype(np.float32)
+                        stats.append(f"{k}:nonfinite={int((~np.isfinite(x)).sum())},absmax={float(np.nanmax(np.abs(x))):.3g}")
+                    print(f"STATS setting={name} jseed={js} pool_operands_changed={moved} {' '.join(stats)}", flush=True)
                     if name == "ref":
                         ref = dig
                     match = dig == ref
