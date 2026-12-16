@@ -108,6 +108,15 @@ class Period:
         return self.nl * self.n
 
 
+def _onebar_on(spec, t):
+    spec = spec.strip()
+    if spec in ("", "0"):
+        return False
+    if spec == "1":
+        return True
+    return int(t) in {int(x) for x in spec.split("+") if x}
+
+
 def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ep_ops, nxt_ops,
                    *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, ka_barrier_skip=None,
                    ka_pre=None, aux_rows=()):
@@ -164,7 +173,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # fused receive buffers happens after the peer finished layer l-1's AR2, which needs this rank's AR contribution of
     # layer l-1, which follows (program order) this rank's last read of those buffers in layer l-1. The receive buffers
     # must be call-lifetime: gat_v / a2a_out are persistent already; the fused scratch becomes persistent (bufs).
-    onebar = os.environ.get("TPU_MKB_WS_ATT_ONEBAR", "0") == "1" and not interpret
+    # The env value is "1" (all T) or a "+" list of T ("32+48+64": T96 EP slots 3 + the persistent fused scratch exceed
+    # VMEM by 1.7 MiB, and slots 3 is worth more there).
+    onebar = _onebar_on(os.environ.get("TPU_MKB_WS_ATT_ONEBAR", "0"), t) and not interpret
     fused_bufs = stage.shapes([], [], fp0.scratch) if interpret else []
     # ONEBAR: only the fused stage's remote-written scratch is call-lifetime (q_all, cand_all, recv_o, recv_lse and the
     # send / recv DMA semaphores); the rest stays scoped (VMEM: the whole fused scratch persistent overflows T64).
