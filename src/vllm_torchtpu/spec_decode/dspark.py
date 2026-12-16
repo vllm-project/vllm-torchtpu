@@ -96,6 +96,7 @@ class DSparkProposer(DFlashProposer):
         # Whether the vocab-parallel Markov chain runs as one fused kernel
         # (TPU_DSPARK_MARKOV_KERNEL); set by load_model, traced like the above.
         self._fused_markov = False
+        self._draft_stage = None  # TPU_DSPARK_DRAFT_STAGE (draft_stage_op.arm, set by the runner)
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -272,6 +273,58 @@ class DSparkProposer(DFlashProposer):
         token, never the token it drafts.
         """
         assert self.draft_model is not None
+        stage = getattr(self, "_draft_stage", None)
+        if (
+            stage is not None
+            and stage.serves(input_ids.shape[0])
+            and stage.block == block_size
+            and self.sample_from_anchor
+            and self._vocab_parallel_markov
+            and self._fused_markov
+            and input_ids.shape[0] // block_size
+            <= self.draft_model.fused_markov_max_rows
+            and not self.use_confidence_head
+        ):
+            # TPU_DSPARK_DRAFT_STAGE: the layers + lm_head as one kernel
+            # (spec_decode/draft_stage_op.py); same Markov kernel after it.
+            padded_num_reqs = input_ids.shape[0] // block_size
+            logits = stage.logits(
+                self._block_input_embeds(input_ids, block_size), positions
+            )
+            req_logits = logits[: padded_num_reqs * block_size].view(
+                padded_num_reqs, block_size, -1
+            )
+            prev = input_ids[: padded_num_reqs * block_size].view(
+                padded_num_reqs, block_size
+            )[:, 0]
+            check = envs.TPU_DSPARK_DRAFT_STAGE_CHECK
+            if check == "neg":
+                # Negative control of the check: a deliberately wrong stage
+                # (every logit column shifted by one) must show up as
+                # differing drafts.
+                req_logits = torch.roll(req_logits, 1, dims=-1)
+            drafts = self.draft_model.markov_draft_fused(req_logits, prev)
+            if not check:
+                return drafts, logits
+            # TPU_DSPARK_DRAFT_STAGE_CHECK: the per-op draft on the same
+            # inputs; the aux output carries (differing drafts, drafts).
+            hidden = self.draft_model.model(
+                input_ids=input_ids,
+                positions=positions,
+                input_embeds=self._block_input_embeds(input_ids, block_size),
+            )
+            ref_logits = self.draft_model.compute_draft_logits_shard(
+                hidden[: padded_num_reqs * block_size]
+            ).view(padded_num_reqs, block_size, -1)
+            ref = self.draft_model.markov_draft_fused(ref_logits, prev)
+            counts = torch.stack(
+                [
+                    (drafts != ref).sum().to(torch.int64),
+                    torch.tensor(drafts.numel(), dtype=torch.int64, device=drafts.device),
+                    (drafts[:, 0] != ref[:, 0]).sum().to(torch.int64),
+                ]
+            )
+            return drafts, counts
         hidden = self.draft_model.model(
             input_ids=input_ids,
             positions=positions,

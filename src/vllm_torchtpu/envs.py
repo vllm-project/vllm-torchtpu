@@ -290,6 +290,12 @@ if TYPE_CHECKING:
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
+    # The DSpark draft layer stack + draft lm_head as one Pallas kernel per rank at these draft buckets (rows, comma
+    # list, e.g. "8,16,24,32"); "" off (spec_decode/draft_stage_op.py).
+    TPU_DSPARK_DRAFT_STAGE: str = ""
+    # "1": also run the per-op draft each stage step and log differing drafts; "neg": the same with a deliberately
+    # wrong stage (negative control of the check).
+    TPU_DSPARK_DRAFT_STAGE_CHECK: str = ""
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -2447,6 +2453,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # contract them one block at a time, so XLA can prefetch each block into
     # VMEM under the draft's all-reduces and attention. Every output column
     # sums the same products in the same order: same drafts. 0/1 = off.
+    "TPU_DSPARK_DRAFT_STAGE": env_str("TPU_DSPARK_DRAFT_STAGE", ""),
+    "TPU_DSPARK_DRAFT_STAGE_CHECK": env_str("TPU_DSPARK_DRAFT_STAGE_CHECK", ""),
     "TPU_DSPARK_DRAFT_MLP_COL_CHUNKS": env_nonnegative_int(
         "TPU_DSPARK_DRAFT_MLP_COL_CHUNKS", 0
     ),
