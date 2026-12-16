@@ -31,7 +31,9 @@ warmest request of both waiting queues (``kv_holding_waiting`` and
 ``waiting``), memoises ``find_longest_cache_hit`` across steps, ships long
 prompts to the workers as packed int32 and logs per-minute admission
 telemetry. Every other engine (no KV transfer, a KV
-producer, or ``kv_both``) keeps the warmest-first admission alone. With the
+producer, or ``kv_both``) keeps the warmest-first admission alone.
+``tpu_scheduler.promote_warmest: false`` turns the promotion off on every
+engine, for admission in FCFS order. With the
 ``tpu_scheduler`` options (core/scheduler_options.py) a KV consumer also
 prefetches remote KV for waiting requests past a full running set
 (``kv_prefetch``, which lifts ``max_num_active_reqs`` for vLLM's waiting loop

@@ -41,6 +41,7 @@ from vllm_torchtpu import (
     rope_in_graph_flag,
 )
 from vllm_torchtpu.compilation import compile_options
+from vllm_torchtpu.core import scheduler_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -1204,6 +1205,9 @@ class TpuPlatform(Platform):
         # A malformed tpu_compile section fails here, where the config is first
         # known, not in each worker that arms the options.
         compile_options.get(vllm_config)
+        # So does a malformed tpu_scheduler section, whichever scheduler the
+        # engine runs; otherwise only the scheduler that reads it parses it.
+        scheduler_options.get(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
