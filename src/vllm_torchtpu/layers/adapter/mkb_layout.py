@@ -151,6 +151,7 @@ def restack(
     put: Put | None = None,
     dtype: torch.dtype | None = None,
     copy: bool = False,
+    cast: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Re-stacks ``getattr(module, attr)`` of every holder, in order, into one
     ``[len(holders), ...]`` tensor and frees the originals.
@@ -171,6 +172,7 @@ def restack(
     shape, dt, dev = tuple(first.shape), first.dtype, first.device
     if dtype is not None and dtype != dt:
         raise ValueError(f"mkb_layout: {group} originals are {dt}, stack wants {dtype}")
+    assert cast is None or copy, "mkb_layout: cast only for MKB-only copies (the originals stay)"
     for m, a in holders:
         t = getattr(m, a)
         if tuple(t.shape) != shape or t.dtype != dt or t.device != dev:
@@ -186,10 +188,11 @@ def restack(
     t0 = time.monotonic()
     # The stack is allocated in the originals' own dtype (float4_e2m1fn_x2 / fp8 included): never an integer
     # buffer retyped later (see _tpu_put).
-    out = torch.empty((len(holders),) + shape, dtype=dt, device=dev)
+    out = torch.empty((len(holders),) + shape, dtype=cast or dt, device=dev)
     del first
     for r, (m, a) in enumerate(holders):
-        out = put(out, getattr(m, a), r)
+        piece = getattr(m, a)
+        out = put(out, piece if cast is None else piece.to(cast), r)
         if copy:
             continue
         # Drop the module's reference: Parameter, buffer or plain attribute.
@@ -306,6 +309,13 @@ def restack_tp(routed_layers: Sequence[Any], check_ep: bool = True) -> None:
 EP_COPY_GROUPS = ("ep_gate", "ep_bias", "ep_rx_moves")
 
 
+def _ws_ep() -> bool:
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_tp_only
+
+    return envs.TPU_MINIMAX_M3_MK_BACKBONE_MODE == "ws" and not moe_tp_only.DUAL
+
+
 def copy_ep(ep_decoder_layers: Sequence[Any], moe_offset: int) -> None:
     holders = {
         "ep_gate": [(ly.block_sparse_moe.gate, "weight") for ly in ep_decoder_layers],
@@ -317,7 +327,8 @@ def copy_ep(ep_decoder_layers: Sequence[Any], moe_offset: int) -> None:
         if not all(isinstance(getattr(m, a, None), torch.Tensor) for m, a in hs):
             logger.info("[mkb-layout] no %s copy: not every EP layer has it", g)
             continue
-        restack(g, hs, copy=True)
+        # MODE=ws EP tail: the router gate copy in bf16 (Kernel A's router reads bf16(gate): same bits, half the VMEM)
+        restack(g, hs, copy=True, cast=torch.bfloat16 if g == "ep_gate" and _ws_ep() else None)
     _STATS["ep_moe_offset"] = int(moe_offset)
     _STATS["ep_layers"] = len(ep_decoder_layers)
 
