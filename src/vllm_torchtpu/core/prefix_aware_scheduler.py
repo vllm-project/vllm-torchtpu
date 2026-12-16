@@ -52,7 +52,7 @@ from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.packed_ids import pack_new_request_prompt_ids
@@ -88,13 +88,12 @@ def _hit_signature(result) -> tuple:
     return (result[1], result[2] if len(result) > 2 else None, ids)
 
 
-_WAITING_STATUS_NAMES = frozenset(("WAITING", "PREEMPTED"))
+_WAITING_STATUSES = (RequestStatus.WAITING, RequestStatus.PREEMPTED)
 
 
 def is_waiting_status(request: Request) -> bool:
     """Returns whether ``request`` sits in the waiting queue (WAITING or PREEMPTED)."""
-    status = getattr(request, "status", None)
-    return getattr(status, "name", None) in _WAITING_STATUS_NAMES
+    return request.status in _WAITING_STATUSES
 
 
 def format_counts(counts: dict[str, int]) -> str:

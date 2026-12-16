@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import enum
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -24,7 +25,10 @@ from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.packed_ids import PackedPromptIds
-from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    PrefixAwareScheduler,
+    is_waiting_status,
+)
 
 
 def _make_request(
@@ -320,6 +324,17 @@ def test_epoch_cache_reuses_longest_cache_hit_and_invalidates_on_epoch_change(
     pool._tpu_prefix_cache_epoch += 1
     s._select_waiting_queue_for_scheduling()
     assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 4
+
+
+def test_waiting_statuses_are_vllms_waiting_and_preempted():
+    assert is_waiting_status(SimpleNamespace(status=RequestStatus.WAITING))
+    assert is_waiting_status(SimpleNamespace(status=RequestStatus.PREEMPTED))
+    assert not is_waiting_status(SimpleNamespace(status=RequestStatus.RUNNING))
+    # A member of another enum is not one of vLLM's, whatever its name.
+    other = enum.Enum("Other", ["WAITING", "PREEMPTED"])
+    assert not is_waiting_status(SimpleNamespace(status=other.WAITING))
+    with pytest.raises(AttributeError):
+        is_waiting_status(SimpleNamespace())
 
 
 def _running_request(request_id: str, prompt: int, computed: int) -> SimpleNamespace:
