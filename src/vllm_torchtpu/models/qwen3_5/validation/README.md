@@ -3,10 +3,9 @@
 The production list of serving configurations that Qwen3.5 changes are
 validated against, for Qwen3.5-397B-A17B-FP8 served prefill/decode
 disaggregated. The tests in `tests/models/qwen3_5` check every entry against
-this tree (its `envs.py`, settings, `additional_config` readers, Raiden pool
-manifest and config hook); nothing in the tree renders an entry into
-commands, so a run is launched by hand or by a deployment
-([Launching an entry](#launching-an-entry)):
+this tree (its `envs.py`, settings, Raiden pool manifest and config hook);
+nothing in the tree renders an entry into commands, so a run is launched by
+hand or by a deployment ([Launching an entry](#launching-an-entry)):
 
 - `gate-*.yaml`: the 1P1D accuracy gates, one per decode layout. Each runs
   its `arms` back to back and reports the `suite`.
@@ -131,6 +130,24 @@ from the record jobs:
   640 there and ran 2304 with its bf16 conv state. The TP8 decode legs keep
   the record's 640, their state's size (512 + 128).
 
+The prefill legs' `compile_sizes` (in `--compilation-config`) are kept as
+the record runs used them, and they were chosen for the record's 2176-token
+block: p08's are the multiples of 2176 below the 8192-token step and the
+step itself, `[2176, 4352, 6528, 8192]`, and p01's list has the same four
+among finer sizes. On this tree the pipeline chunk scheduler that runs the
+PP8 prefill legs cuts prefill chunks at multiples of the leg's block, and
+at startup the runner adds a compile size at each multiple below the step.
+With the 2304-token block it adds 2304, 4608 and 6912, so p08's prefill
+leg compiles seven sizes on each pipeline stage, where the record compiled
+four, and p01's compiles twenty, where the record compiled seventeen. With
+the float32 SSM state of the gates' `tradeoffs_off` arm the block is 4352
+tokens, already one of the sizes, and nothing is added. Multiples of 2304
+in place of the record's sizes would compile fewer programs, but they
+would also change which step sizes each stage times at startup to fit the
+scheduler's step cost model, and how far a step is padded, so they would
+run these legs differently from the record runs. The entries keep the
+record's sizes until that change is measured.
+
 ## Launching an entry
 
 A point entry is one P/D deployment, launched as in
@@ -183,9 +200,11 @@ prefill (`kv_producer`) or decode (`kv_consumer`) engine of this checkpoint
 with a seq-along-lane KV cache layout, which HND is, and no prefill context
 parallelism, unless its `additional_config` already has a `tpu_kv_transfer`
 section. Every entry's legs qualify and every block they run is a multiple
-of 128 tokens, so both legs of each point, and of both gates in both arms,
-run 128-token pages. A leg given its own `tpu_kv_transfer` section keeps
-it, and then both legs must give the same page.
+of 128 tokens (p01's and `gate-dp4tp2-1p1d`'s decode leg runs 2560 tokens,
+or 4608 with the float32 SSM state of the gate's `tradeoffs_off` arm), so
+both legs of each point, and of both gates in both arms, run 128-token
+pages. A leg given its own `tpu_kv_transfer` section keeps it, and then both
+legs must give the same page.
 
 ## Reading a gate entry
 

@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen3.5-397B pool manifests for the seq-on-lane Raiden tests
-(test_seq_on_lane.py and test_raiden_pd_kernel_page.py)."""
+"""Qwen3.5-397B pool manifests for the kernel-page Raiden tests
+(test_raiden_pd_kernel_page.py), with the block size and the GDN state dtypes
+as parameters. test_seq_on_lane.py builds its manifests with
+raiden_test_utils.seq_on_lane_manifest."""
 
 import types
 

@@ -181,10 +181,10 @@ def test_get_validates_the_section_for_qwen3_5():
         settings.get(_vllm_config(QWEN35, {"qwen3_5": {"typo": 1}}))
 
 
+@pytest.mark.parametrize("arch", [QWEN35, "LlamaForCausalLM", None])
 @pytest.mark.parametrize("additional", [None, {}, {"other": 1}])
-def test_get_defaults_without_a_section(additional):
-    for arch in (QWEN35, "LlamaForCausalLM", None):
-        assert settings.get(_vllm_config(arch, additional)) == settings.Qwen35Settings()
+def test_get_defaults_without_a_section(additional, arch):
+    assert settings.get(_vllm_config(arch, additional)) == settings.Qwen35Settings()
 
 
 @pytest.mark.parametrize("arch", ["LlamaForCausalLM", "Qwen3_5ForCausalLM", None])

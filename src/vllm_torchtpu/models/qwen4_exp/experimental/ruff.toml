@@ -16,3 +16,11 @@ extend = "../../../../../pyproject.toml"
 
 [lint.isort]
 known-first-party = ["vllm_torchtpu"]
+
+# The kernel and megakernel copies keep their source branch's long comments,
+# strings and table rows (`ruff format` cannot wrap them), and their Pallas
+# closures run inside the iteration that builds them (B023, as for
+# src/vllm_torchtpu/kernels/** in pyproject.toml).
+[lint.extend-per-file-ignores]
+"kernels/**" = ["E501", "B023"]
+"megakernel/**" = ["E501", "B023"]

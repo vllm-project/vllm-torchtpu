@@ -143,6 +143,7 @@ def _leg_fingerprint(*, block, kernel_page, num_kv_heads, gdn):
     assert sol.sol_fa_page_tokens(manifest) == block
     return sol.measured_sol_layout_fingerprint(
         manifest,
+        rope_in_graph=False,
         layout_getter=lambda tensor: SOL_LAYOUT,
         package_version=lambda name: f"{name}-test",
     )
