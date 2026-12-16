@@ -748,7 +748,7 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
     monkeypatch.setattr(par.hier_ar, "all_reduce",
                         lambda x, r, t, d=0, m="ag": calls.append("hier") or x)
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        lambda x, r, t, m="f32", p=1, e=False, g=None, xc=False:
                         calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
@@ -788,7 +788,7 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     calls = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        lambda x, r, t, m="f32", p=1, e=False, g=None, xc=False:
                         calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
@@ -798,6 +798,13 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
                      rh_max_rows=rh_max)
     body(np.zeros((rows, H), np.float32), None)
     assert calls == [want]
+
+
+def test_rh_xchg_min_rows():
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    assert not par.rh_xchg(64, 128) and not par.rh_xchg(96, 128)
+    assert par.rh_xchg(128, 128) and par.rh_xchg(512, 128)
+    assert not par.rh_xchg(512, 0)
 
 
 def test_rh_extended_vmem_fallback():

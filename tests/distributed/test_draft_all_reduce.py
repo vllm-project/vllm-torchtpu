@@ -37,7 +37,7 @@ def _route(monkeypatch, body, rows):
     monkeypatch.setattr(par.qar, "all_reduce_v2",
                         lambda x, r, t: calls.append(("qar",)) or x)
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, mode, parts, e=False, g=None:
+                        lambda x, r, t, mode, parts, e=False, g=None, xc=False:
                         calls.append(("rh", mode)) or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum",)) or x)
     monkeypatch.setattr(par, "_qdq", lambda x: calls.append(("qdq",)) or x)
