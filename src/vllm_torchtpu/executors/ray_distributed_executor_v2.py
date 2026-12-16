@@ -25,6 +25,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip, get_open_port
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.executor.multiproc_executor import FutureWrapper
 from vllm.v1.executor.ray_env_utils import get_driver_env_vars
 from vllm.v1.executor.ray_executor_v2 import RayExecutorV2, RayWorkerHandle
@@ -39,6 +40,10 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.utils import set_node_kv_ip_port
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
+from vllm_torchtpu.executors.prompt_packing import (
+    enable_prompt_packing,
+    pack_new_request_prompts,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
 from vllm_torchtpu.utils import get_dp_size
@@ -605,6 +610,15 @@ class RayDistributedExecutorV2(RayExecutorV2):
             ip_port = self.collective_rpc("get_node_kv_ip_port")
             for item in ip_port:
                 set_node_kv_ip_port(item)
+
+        # As TpuMultiprocExecutor: the scheduler output reaches workers through
+        # the same MessageQueue broadcast, so a prompt list costs the same here.
+        self._pack_prompts = enable_prompt_packing(self.vllm_config)
+
+    def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
+        if self._pack_prompts:
+            pack_new_request_prompts(scheduler_output)
+        return super().execute_model(scheduler_output, non_block)
 
     def _initialize_ray_cluster(self) -> None:
         """Initialize Ray and select this engine's placement group."""
