@@ -1311,9 +1311,9 @@ def test_wide_value_head_prefill_checkpoint_matches_two_call_split():
         pool_split, idx, split=_WIDE_SPLIT, **_WIDE_STATE_SHAPES
     )
     np.testing.assert_array_equal(np.asarray(conv_ckpt), np.asarray(conv_split))
-    # A wrong compact <-> row-major conversion scrambles whole 128-lane
-    # chunks, far outside this tolerance; the tolerance only allows for the
-    # prefix-only call compiling a different tile.
+    # Both states go through store_compact_rows, so this checks the checkpoint
+    # offset and block, not the conversion itself; the tolerance only allows
+    # for the prefix-only call compiling a different tile.
     np.testing.assert_allclose(
         np.asarray(ssm_ckpt), np.asarray(ssm_split), rtol=1e-4, atol=1e-5
     )

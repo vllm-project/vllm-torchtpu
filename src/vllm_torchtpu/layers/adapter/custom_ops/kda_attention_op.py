@@ -786,8 +786,8 @@ def build_kimi_pooled_kda_op(
     supports (the unfused core is not available here). With value heads up
     to 128 wide, the state regions are gathered out of the pool, run through
     the kernel and scattered back. Wider value heads run in place on the pool
-    (`_run_in_place_pooled_kda`); the pool stores their recurrent state
-    row-major either way.
+    (`_run_in_place_pooled_kda`). The pool stores the recurrent state
+    row-major.
 
     The manager block size (``cache_config.block_size``) lets the op size
     the state regions against the manager block and derive the

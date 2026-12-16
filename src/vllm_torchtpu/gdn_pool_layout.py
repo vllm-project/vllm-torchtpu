@@ -84,7 +84,7 @@ GRANULE_FP32_WORDS = GRANULE_BYTES // 4
 def pooled_gdn_ssm_is_wide(head_v_dim: int) -> bool:
     """Whether a value head is wider than one granule of fp32 words.
 
-    The pool still stores such a state row-major, `(heads, d_k, d_v)`; GDN v3
+    The pool stores such a state row-major, `(heads, d_k, d_v)`; GDN v3
     holds it in a compact VMEM layout (`GDNConfig.compact_recurrent_state`).
     """
     return head_v_dim > GRANULE_FP32_WORDS

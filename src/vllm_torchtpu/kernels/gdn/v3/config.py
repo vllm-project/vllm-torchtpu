@@ -121,6 +121,7 @@ class GDNConfig:
         `(..., d_k, d_v // num_lanes, 1, num_lanes)`, whose bytes are row-major
         `(..., d_k, d_v)` like the pool's, so one DMA moves the whole state.
         """
+        # Same rule as gdn_pool_layout.pooled_gdn_ssm_is_wide: num_lanes is 128.
         return self.is_shared and self.v_head_dim > self.num_lanes
 
     @property

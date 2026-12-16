@@ -42,10 +42,12 @@ def inner_kernel(
     a_slot_ref: jax.Ref,  # [seq, chunk, 1, num_v_heads]
     conv_state_in_slot_ref: jax.Ref,  # [seq, 1, prev_kernel_size, 1, dim_size]
     recurrent_in_slot_ref: jax.Ref,  # [seq, 1, num_v_heads, kq_head, v_head]
+    # (compact on a wide pool state: [..., kq_head, v_head // lanes, 1, lanes])
     # Outputs.
     out_slot_ref: jax.Ref,  # [seq, chunk, num_v_heads, v_head]
     conv_state_out_slot_ref: jax.Ref,  # [seq, window, prev_kernel_size, 1, dim]
     recurrent_out_slot_ref: jax.Ref,  # [seq, window, num_v_heads, kq, v]
+    # (compact on a wide pool state: [..., kq, v // lanes, 1, lanes])
     # Scratches.
     metadata_ref: memory_ref.MetadataRef,
     weights_ref: memory_ref.WeightRefs,
