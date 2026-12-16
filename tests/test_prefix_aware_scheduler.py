@@ -28,10 +28,8 @@ from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.packed_ids import PackedPromptIds
-from vllm_torchtpu.core.prefix_aware_scheduler import (
-    PrefixAwareScheduler,
-    is_waiting_status,
-)
+from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.core.scheduler_utils import is_waiting_status
 
 
 def _make_request(

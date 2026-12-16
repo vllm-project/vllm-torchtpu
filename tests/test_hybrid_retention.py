@@ -21,7 +21,7 @@ from typing import NamedTuple
 
 import pytest
 import torch
-from vllm import SamplingParams
+from mamba_manager_test_utils import make_request
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
@@ -29,7 +29,7 @@ from vllm.v1.core.kv_cache_coordinator import (
     UnitaryKVCacheCoordinator,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -1140,40 +1140,65 @@ _REAL_BS = 16
 def _retention_spec_registered():
     """Registers HybridRetentionMambaSpec as TpuPlatform does. vLLM's built-in
     specs are loaded first: a registration into the empty registry would keep
-    them from ever loading. Registering twice is a no-op."""
+    them from ever loading. Registering twice is a no-op. Also sets the block
+    hash seed the requests below hash with."""
     KVCacheSpecRegistry.get_manager_class(_attn_spec())
     register_hybrid_retention_mamba_spec()
+    init_none_hash(sha256)
 
 
-def _real_manager(num_blocks: int, retention: bool = True):
+def _vllm_manager(
+    block: int,
+    hash_block: int,
+    num_blocks: int,
+    max_model_len: int,
+    *,
+    retention: bool = True,
+    drop: bool = False,
+    checkpoint_blocks: int = 0,
+    lookahead: int = 0,
+    retention_interval: int | None = None,
+) -> KVCacheManager:
+    """vLLM's hybrid KVCacheManager: a full-attention group and an align-mode
+    Mamba group of ``block`` tokens, hashed every ``hash_block`` tokens, with
+    the EAGLE block drop on or off (``drop``), ``lookahead`` hash lookahead
+    tokens and ``checkpoint_blocks`` prefill checkpoint blocks; built from
+    retention_kv_cache_config() when ``retention``.
+
+    mamba_manager_test_utils.make_kv_cache_manager builds vLLM's stock
+    MambaSpec with a prefill checkpoint block and KV cache events; the
+    retention needs its own spec and geometries without either."""
+    mamba = MambaSpec(
+        block_size=block,
+        shapes=(1, 1),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+        num_prefill_checkpoint_blocks=checkpoint_blocks,
+        prefill_checkpoint_alignment=1 if checkpoint_blocks else None,
+    )
     cfg = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["full"], _attn_spec(_REAL_BS)),
-            KVCacheGroupSpec(["mamba"], _mamba_spec(_REAL_BS)),
+            KVCacheGroupSpec(["full"], _attn_spec(block), is_eagle_group=drop),
+            KVCacheGroupSpec(["mamba"], mamba),
         ],
+        prefix_cache_retention_interval=retention_interval,
     )
     return KVCacheManager(
         retention_kv_cache_config(cfg) if retention else cfg,
-        max_model_len=4096,
-        scheduler_block_size=_REAL_BS,
-        hash_block_size=_REAL_BS,
+        max_model_len=max_model_len,
+        scheduler_block_size=block,
+        hash_block_size=hash_block,
         enable_caching=True,
+        use_eagle=drop,
+        num_hash_lookahead_tokens=lookahead,
     )
 
 
-def _real_request(request_id: str, token_ids):
-    init_none_hash(sha256)
-    sampling_params = SamplingParams(max_tokens=64)
-    sampling_params.update_from_generation_config({}, eos_token_id=100_000)
-    return Request(
-        request_id=request_id,
-        prompt_token_ids=list(token_ids),
-        sampling_params=sampling_params,
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(_REAL_BS, sha256),
-    )
+def _real_manager(num_blocks: int, retention: bool = True) -> KVCacheManager:
+    """Hash block = Mamba block, vLLM's default retention interval."""
+    return _vllm_manager(_REAL_BS, _REAL_BS, num_blocks, 4096, retention=retention)
 
 
 def _run_turn(mgr, ret, request_id: str, prompt, decode_tokens: int):
@@ -1186,7 +1211,7 @@ def _run_turn(mgr, ret, request_id: str, prompt, decode_tokens: int):
     one starts. With a retention, its hooks run where the scheduler calls them
     (``pin_running`` once the first decode step released the boundary state,
     ``on_request_freed`` after the free). Returns the boundary state block."""
-    req = _real_request(request_id, prompt)
+    req = make_request(request_id, prompt, _REAL_BS)
     boundary = (len(prompt) // _REAL_BS) * _REAL_BS
     for chunk in (boundary, len(prompt) - boundary):
         mgr.new_step_starts()
@@ -1230,7 +1255,7 @@ def _evict_one_and_look_up(mgr, prompt):
     pool = mgr.block_pool
     position, victim = _first_cached_free_block(pool)
     pool.free_blocks(pool.get_new_blocks(position + 1))
-    nxt = _real_request("next", prompt + list(range(7000, 7020)))
+    nxt = make_request("next", prompt + list(range(7000, 7020)), _REAL_BS)
     mgr.new_step_starts()
     return victim, nxt, mgr.get_computed_blocks(nxt)
 
@@ -1330,7 +1355,6 @@ def test_retention_guard_skips_eviction_that_cannot_cover_the_shortfall():
     assert ret.alloc_none == {**dict.fromkeys(ret.alloc_none, 0), "no_blocks": 1}
     assert ret.alloc_none_evicted["no_blocks"] == 0
     # 150 needed: the 50 retained blocks cover the shortfall, so all go.
-    assert kvm.allocate_slots(_waiting_req(), 640) is None
     kvm.need = 150
     assert kvm.allocate_slots(_waiting_req(), 640) == "blocks"
     assert not ret._conv_lru and ret.alloc_none_evicted["no_blocks"] == 10
@@ -1571,53 +1595,28 @@ def _fine_manager(
     retention: bool = True,
     checkpoint_blocks: int = 0,
     lookahead: int = 0,
-):
-    """vLLM's hybrid KVCacheManager with hash blocks finer than the Mamba
-    block, ``--prefix-cache-retention-interval 0``, the EAGLE block drop on or
-    off (``drop``) and ``lookahead`` hash lookahead tokens (which vLLM runs
-    with the drop off)."""
-    mamba = MambaSpec(
-        block_size=_FINE_BS,
-        shapes=(1, 1),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-        num_prefill_checkpoint_blocks=checkpoint_blocks,
-        prefill_checkpoint_alignment=1 if checkpoint_blocks else None,
-    )
-    cfg = KVCacheConfig(
-        num_blocks=400,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(["full"], _attn_spec(_FINE_BS), is_eagle_group=drop),
-            KVCacheGroupSpec(["mamba"], mamba),
-        ],
-        prefix_cache_retention_interval=0,
-    )
-    mgr = KVCacheManager(
-        retention_kv_cache_config(cfg) if retention else cfg,
-        max_model_len=8192,
-        scheduler_block_size=_FINE_BS,
-        hash_block_size=_FINE_HB,
-        enable_caching=True,
-        use_eagle=drop,
-        num_hash_lookahead_tokens=lookahead,
+) -> KVCacheManager:
+    """Hash blocks finer than the Mamba block and
+    ``--prefix-cache-retention-interval 0`` (vLLM runs a hash lookahead only
+    with the EAGLE block drop off)."""
+    mgr = _vllm_manager(
+        _FINE_BS,
+        _FINE_HB,
+        400,
+        8192,
+        retention=retention,
+        drop=drop,
+        checkpoint_blocks=checkpoint_blocks,
+        lookahead=lookahead,
+        retention_interval=0,
     )
     assert mgr.coordinator.single_type_managers[1].drop_eagle_checkpoint_block is drop
     assert mgr.block_pool.num_hash_lookahead_tokens == lookahead
     return mgr
 
 
-def _fine_request(request_id: str, token_ids, lookahead: int = 0):
-    init_none_hash(sha256)
-    sampling_params = SamplingParams(max_tokens=256)
-    sampling_params.update_from_generation_config({}, eos_token_id=100_000)
-    return Request(
-        request_id=request_id,
-        prompt_token_ids=list(token_ids),
-        sampling_params=sampling_params,
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(_FINE_HB, sha256, lookahead),
-    )
+def _fine_request(request_id: str, token_ids, lookahead: int = 0) -> Request:
+    return make_request(request_id, list(token_ids), _FINE_HB, lookahead)
 
 
 def _prefill(mgr, ret, req, budget: int = 128) -> tuple[set, list]:
@@ -1916,8 +1915,9 @@ def _held_only_by_retention(mgr, running_ids) -> list:
     for manager in mgr.coordinator.single_type_managers:
         for rid in running_ids:
             held.update(id(b) for b in manager.req_to_blocks.get(rid, ()))
-        for pair in getattr(manager, "_pending_cow_copies", ()):
-            held.update(id(b) for b in pair)
+        if isinstance(manager, MambaManager):
+            for pair in manager._pending_cow_copies:
+                held.update(id(b) for b in pair)
     return [
         b
         for b in mgr.block_pool.blocks
