@@ -60,6 +60,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.custom_ops.fp32_matmul_op import (
     fp32_matmul,
@@ -393,6 +394,11 @@ class ErgoExperts(nn.Module):
         )
 
 
+# Tokens from which the MoE layer all-reduces the shared expert's output and the
+# routed output separately instead of stacking them (the stack is a full copy).
+_SPLIT_ALL_REDUCE_MIN_TOKENS = 1024
+
+
 class ErgoMoE(nn.Module):
     """Sigmoid-routed ReLU² experts plus a tensor-parallel shared expert."""
 
@@ -426,12 +432,23 @@ class ErgoMoE(nn.Module):
             scoring_fn="sigmoid",
             layer=self.gate,
         )
-        routed = self.experts(x, topk_weights, topk_ids)
+        # Each rank holds its experts' BF16 sum (upstream's per-rank rounding
+        # under EP) and a TP shard of the shared expert. Both branches read
+        # the shared expert's weights first: the traces on either side of the
+        # token threshold must lift parameters in one order.
         shared = self.shared_expert(x)
+        if (
+            self.tp_size > 1
+            and shape_variants.can_branch_on_token_count()
+            and x.shape[0] >= _SPLIT_ALL_REDUCE_MIN_TOKENS
+        ):
+            # Large (prefill) steps: two all-reduces without the stack copy.
+            shared = tensor_model_parallel_all_reduce(shared)
+            routed = self.experts(x, topk_weights, topk_ids)
+            return tensor_model_parallel_all_reduce(routed), shared
+        routed = self.experts(x, topk_weights, topk_ids)
         if self.tp_size > 1:
-            # Each rank holds its experts' BF16 sum (upstream's per-rank
-            # rounding under EP) and a TP shard of the shared expert; one
-            # all-reduce adds both.
+            # Small steps: one latency-bound all-reduce adds both.
             routed, shared = tensor_model_parallel_all_reduce(
                 torch.stack([routed, shared])
             ).unbind(0)
