@@ -82,6 +82,7 @@ class _Geometry:
     kv_slots: int
     decode_group: int
     decode_width_step: int
+    dma_pages: int
     sm_scale: float
     compute_dtype: jnp.dtype
     bias_dtype: jnp.dtype
@@ -338,20 +339,30 @@ def _kernel(
         ).wait()
 
     def kv_pages(k0, key_end, block_kv):
-        return jnp.minimum(block_kv // ps, _cdiv(key_end - k0, ps))
+        """Pages a block copies: its keys' pages rounded up to whole runs of
+        ``dma_pages`` (the pages past the keys are masked)."""
+        block_pages = block_kv // ps
+        run = min(g.dma_pages, block_pages)
+        runs = _cdiv(_cdiv(key_end - k0, ps), run)
+        return jnp.minimum(block_pages, runs * run)
 
     def start_kv(seq, k0, key_end, slot, block_kv):
+        """Copies the block's pages, a run of ``dma_pages`` per branch: the
+        copies of a run issue with no branch between them."""
+        block_pages = block_kv // ps
+        run = min(g.dma_pages, block_pages)
         num = kv_pages(k0, key_end, block_kv)
 
-        def copy_page(i):
-            pltpu.make_async_copy(
-                cache_hbm.at[phys_page(seq, _div(k0, ps) + i)],
-                kv_buf.at[slot, pl.ds(i * ps, ps)],
-                kv_sems.at[slot],
-            ).start()
+        def copy_run(first):
+            for i in range(first, min(first + run, block_pages)):
+                pltpu.make_async_copy(
+                    cache_hbm.at[phys_page(seq, _div(k0, ps) + i)],
+                    kv_buf.at[slot, pl.ds(i * ps, ps)],
+                    kv_sems.at[slot],
+                ).start()
 
-        for i in range(block_kv // ps):
-            pl.when(i < num)(functools.partial(copy_page, i))
+        for first in range(0, block_pages, run):
+            pl.when(first < num)(functools.partial(copy_run, first))
 
     def wait_kv(slot):
         rows = kv_buf.at[slot, pl.ds(0, counters_ref[_KV_ROWS + slot])]
@@ -771,6 +782,7 @@ def rel_sink_paged_attention(
     kv_slots: int | None = None,
     decode_group: int | None = None,
     decode_width_step: int | None = None,
+    dma_pages: int = 8,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Returns ``(out [T, Hq, D] in q.dtype, updated kv_cache)``; arguments as
@@ -845,6 +857,7 @@ def rel_sink_paged_attention(
         kv_slots=kv_slots,
         decode_group=decode_group,
         decode_width_step=decode_width_step,
+        dma_pages=dma_pages,
         sm_scale=sm_scale,
         compute_dtype=k.dtype,
         bias_dtype=jnp.bfloat16 if rel_states.dtype == jnp.bfloat16 else jnp.float32,
