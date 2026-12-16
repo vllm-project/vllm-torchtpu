@@ -178,11 +178,15 @@ def _add_norm(res_ref, y_ref, w_ref, r_out, n_out, *, m: int, rb: int, eps: floa
 
 def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
                s3_src, s3_keep, s3_in, red, sems, *, w: int, parts: int, acc_t,
-               after_sends=None):
+               after_sends=None, xchg=None):
     """Stages 1-6 of the all-reduce of x_ref into y_ref (both [m, 8 w]), inside a
     kernel; returns the started sends, which the kernel waits on before it ends.
     ``after_sends(i)``, when given, runs after the sends of each of its
-    RH_SEND_POINTS send points (i = 0, 1, ...), before the waits that follow."""
+    RH_SEND_POINTS send points (i = 0, 1, ...), before the waits that follow.
+    ``xchg`` = (s3_in2 [m, w], send sems, recv sems): the third level exchanges
+    both kept partials with p3, so each core sums both chunks (the same f32 adds,
+    commuted) and the all-gather to p3 goes; same bytes per link, one dependent
+    hop fewer."""
     hooked = []
 
     def sent(i):
@@ -259,7 +263,33 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
                                     s3_recv.at[p], p3))
             else:
                 part(s3_keep, p)[...] = v
+                if xchg is not None:
+                    s3_in2, x_send, x_recv = xchg
+                    sends.append(remote(part(s3_keep, p), part(s3_in2, p), x_send.at[p],
+                                        x_recv.at[p], p3))
     sent(2)
+    if xchg is not None:
+        # 3. Both chunks' totals; the all-gather goes to p2 and the sibling.
+        for p in range(parts):
+            wait(part(s3_in, p), s3_recv.at[p])
+            v = (s3_keep[:, pl.ds(p * wp, wp)].astype(F32)
+                 + s3_in[:, pl.ds(p * wp, wp)].astype(F32)).astype(BF16)
+            part(red, p)[...] = v
+            col(y_ref, own, p)[...] = v
+            for a, dev in ((1, p2), (2, sib)):
+                sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
+                                    ag_recv.at[own, p], dev))
+        sent(3)
+        for p in range(parts):
+            wait(part(s3_in2, p), x_recv.at[p])
+            got = col(y_ref, p3own, p)
+            got[...] = (s3_src[:, pl.ds(p * wp, wp)].astype(F32)
+                        + s3_in2[:, pl.ds(p * wp, wp)].astype(F32)).astype(BF16)
+            sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
+            sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
+        sent(4)
+        return _rh_tail(sends, sent, hooked, tab_ref, me, y_ref, ag_send, ag_recv, sib,
+                        col, wait, remote, parts)
     # 3. Third level: the owned chunk's total, rounded once; the
     # all-gather starts per part.
     for p in range(parts):
@@ -280,6 +310,14 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
         sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
         sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
     sent(4)
+    return _rh_tail(sends, sent, hooked, tab_ref, me, y_ref, ag_send, ag_recv, sib, col,
+                    wait, remote, parts)
+
+
+def _rh_tail(sends, sent, hooked, tab_ref, me, y_ref, ag_send, ag_recv, sib, col, wait,
+             remote, parts):
+    """`_rh_stages`' last all-gather steps: p2's two chunks on to the sibling,
+    then the sibling's half."""
     for i in range(2):  # p2's half-mates: its owned chunk and its p3's
         k = tab_ref[ORDER + i, me]
         for p in range(parts):
@@ -298,7 +336,8 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
 
 @functools.cache
 def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
-          estimate: bool = False):
+          estimate: bool = False, xchg: bool = False):
+    """``xchg``: the third level exchanges both partials (`_rh_stages`)."""
     w = h // _N
     parts = parts_for(w, parts)
     acc_t = F32 if mode == "f32" else BF16
@@ -311,9 +350,13 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         else:
             (y_ref, s1_in, s2_src, s2_keep, s2_in, s3_src, s3_keep, s3_in, red,
              *sems) = refs
+        x3 = None
+        if xchg:
+            *sems, s3_in2, x_send, x_recv = sems
+            x3 = (s3_in2, x_send, x_recv)
         sends = _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep,
                            s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
-                           acc_t=acc_t)
+                           acc_t=acc_t, xchg=x3)
         if fused:
             _add_norm(res_ref, y_ref, w_ref, r_out, n_out, m=m, rb=rb, eps=eps)
         for c in sends:
@@ -339,6 +382,12 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         pltpu.SemaphoreType.DMA((7, parts)),
         pltpu.SemaphoreType.DMA((_N, parts)),
     ]
+    if xchg:
+        scratch += [
+            pltpu.VMEM((m, w), acc_t),  # s3_in2
+            pltpu.SemaphoreType.DMA((parts,)),
+            pltpu.SemaphoreType.DMA((parts,)),
+        ]
     if fused:
         in_specs = [vmem, vmem, vmem]
         out_specs = (vmem, vmem)
@@ -359,12 +408,15 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=vmem_bytes(m, h, mode, fused) + (4 << 20),
+            vmem_limit_bytes=(vmem_bytes(m, h, mode, fused)
+                              + (m * w * jnp.dtype(acc_t).itemsize if xchg else 0)
+                              + (4 << 20)),
         ),
         cost_estimate=(
             flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
         ),
-        name=f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}-m_{m}-h_{h}-p_{parts}",
+        name=(f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}{'_x' if xchg else ''}"
+              f"-m_{m}-h_{h}-p_{parts}"),
     )
 
 
@@ -1213,7 +1265,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
                parts: int = 1, estimate: bool = False,
-               q_group_min_rows: int | None = None) -> jax.Array:
+               q_group_min_rows: int | None = None, xchg: bool = False) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
@@ -1229,7 +1281,7 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
         if q_supported(rows, q_group_min_rows):
             return _call_q(rows, hidden, parts, mode == "i8")(*args)
         mode = "bf16"
-    return _call(rows, hidden, mode, parts, False, 0.0, estimate)(*args)
+    return _call(rows, hidden, mode, parts, False, 0.0, estimate, xchg)(*args)
 
 
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,
