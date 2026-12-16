@@ -26,6 +26,7 @@ peer (pairs disjoint). `exchange_xla` is the same merge on a collective-permute
 for shapes the kernel does not take.
 """
 
+import dataclasses
 import functools
 from typing import Any
 
@@ -212,8 +213,32 @@ def _rows_to_column(row, rows: int):
     )
 
 
+# A parent kernel (the draft stage) traces `block_parts`' body as one of several stages with remote copies: it sets
+# BARRIER_OVERRIDE[0] to a REGULAR semaphore of its scratch (same address on every rank) owned by the pair-merge
+# rounds alone (mkb/layer.py `barrier`). None (served): the call's barrier semaphore.
+BARRIER_OVERRIDE = [None]
+
+
+def _block_barrier():
+    return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
+
+
+@dataclasses.dataclass(frozen=True)
+class BlockParts:
+    """`exchange_block`'s body for a parent kernel: kern(meta_ref, out_ref, lse_ref, q_ref, k_ref, v_ref, o_ref,
+    *scratch). meta SMEM int32 [2] = (peer, block); out VMEM [T, 2H, D], lse VMEM f32 [R, 1, Q * 2H], q VMEM
+    [T, H, D], k / v VMEM [T, D], o VMEM [T, H, D] (out's dtype). scratch = (lse_me VMEM f32 [T, 2H, 1], r_out VMEM
+    [T, 2H, D], r_lse VMEM f32 [T, 2H, 1], send DMA (2,), recv DMA (2,)); r_out / r_lse are remote-copy targets,
+    so they must sit at the same address on both ranks. The barrier is the call's (collective_id) unless the
+    parent sets BARRIER_OVERRIDE."""
+    kern: object
+    scratch: tuple
+    collective_id: int
+    vmem_bytes: int
+
+
 @functools.cache
-def _call_block(
+def block_parts(
     shape: tuple[int, int, int],
     dtype,
     num_reqs: int,
@@ -223,9 +248,9 @@ def _call_block(
     k_scale: float | None,
     v_scale: float | None,
     cache_dtype,
-    interpret: Any = False,
     collective: int = COLLECTIVE_ID,
-):
+) -> BlockParts:
+    """`_call_block`'s body and scratch (same kernel, same bits)."""
     t, two_h, d = shape
     heads = two_h // 2
     rows = q_block * two_h
@@ -254,7 +279,7 @@ def _call_block(
             lse_me[pl.ds(valid_rows, t - valid_rows)] = jnp.full(
                 (t - valid_rows, two_h, 1), -jnp.inf, F32
             )
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = _block_barrier()
         pl.semaphore_signal(barrier, inc=1, device_id=(peer,), device_id_type=_MESH)
         pl.semaphore_wait(barrier, 1)
         copies = [
@@ -300,24 +325,50 @@ def _call_block(
         for copy in copies:
             copy.wait_send()
 
+    scratch = (
+        pltpu.VMEM((t, two_h, 1), F32),
+        pltpu.VMEM(shape, dtype),
+        pltpu.VMEM((t, two_h, 1), F32),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+    item = jnp.dtype(dtype).itemsize
+    # lse_me / r_lse lane-pad to 128 f32; out + r_out; q + o; k / v.
+    vmem_bytes = 2 * t * two_h * 128 * 4 + 2 * t * two_h * d * item + 2 * t * heads * d * item + 2 * t * d * item
+    return BlockParts(kernel, scratch, collective, vmem_bytes)
+
+
+@functools.cache
+def _call_block(
+    shape: tuple[int, int, int],
+    dtype,
+    num_reqs: int,
+    q_block: int,
+    sm_scale: float,
+    causal: bool,
+    k_scale: float | None,
+    v_scale: float | None,
+    cache_dtype,
+    interpret: Any = False,
+    collective: int = COLLECTIVE_ID,
+):
+    t, two_h, d = shape
+    heads = two_h // 2
+    parts = block_parts(
+        shape, dtype, num_reqs, q_block, sm_scale, causal, k_scale, v_scale, cache_dtype, collective
+    )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
-        kernel,
+        parts.kern,
         out_shape=jax.ShapeDtypeStruct((t, heads, d), dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[vmem] * 5,
             out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((t, two_h, 1), F32),
-                pltpu.VMEM(shape, dtype),
-                pltpu.VMEM((t, two_h, 1), F32),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((2,)),
-            ],
+            scratch_shapes=list(parts.scratch),
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=collective,
+            collective_id=parts.collective_id,
             vmem_limit_bytes=48 * MAX_BYTES + (4 << 20),
         ),
         interpret=interpret,
