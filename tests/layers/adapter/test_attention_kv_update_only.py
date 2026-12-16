@@ -20,6 +20,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.experimental.batched_rpa import (
+    configs as batched_rpa_configs,
+)
 from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa_v3
 from vllm_torchtpu.layers.adapter import attention
 from vllm_torchtpu.layers.core import attention_interface
@@ -92,6 +95,78 @@ def test_forward_rejects_kv_update_only_without_the_kernel():
     impl.has_kv_update_only_kernel = False
     with pytest.raises(NotImplementedError, match="has_kv_update_only_kernel"):
         impl.forward(None, None, None, None, None, None, kv_update_only=True)
+
+
+@pytest.mark.parametrize("kv_update_only", [True, False])
+@pytest.mark.parametrize(
+    "entry",
+    [attention._pallas_rpa_kernel_default, attention._pallas_rpa_kernel_local],
+    ids=["sharded", "local"],
+)
+def test_rpa_v3_entry_forwards_kv_update_only(monkeypatch, entry, kv_update_only):
+    seen = []
+
+    def spy(kv_cache, query, *args, **kwargs):
+        seen.append((kwargs["rpa_func"], kwargs["kv_update_only"]))
+        return kv_cache, query
+
+    # `_pallas_rpa_kernel_impl` reads `attention` from the adapter module, and
+    # test_attention_interface checks that `attention` hands the flag to RPA v3.
+    monkeypatch.setattr(attention, "attention", spy)
+    x = jnp.zeros((1, 1, 128), jnp.bfloat16)  # 3-D cache: no repacking
+    ints = jnp.zeros((2,), jnp.int32)
+    entry(
+        x,
+        x,
+        x,
+        x,
+        ints[:1],
+        ints,
+        ints,
+        ints,
+        None,
+        None,
+        None,
+        None,
+        mesh=None,
+        sliding_window=None,
+        skip_kv_update=False,
+        kv_update_only=kv_update_only,
+    )
+    assert seen == [(attention.ragged_paged_attention, kv_update_only)]
+
+
+def test_build_rpa_kernel_registers_a_separate_kv_update_only_op(monkeypatch):
+    """The real build keys and registers a kv_update_only op of its own."""
+    impl = _impl()
+    impl.sliding_window = impl.logits_soft_cap = None
+    impl.scale, impl.use_causal_mask = 1.0, True
+    impl.kv_layout = batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
+    impl._pool_is_seq_along_lane, impl._subpage_split = False, 1
+    impl._kernel_config_cache = {}
+    monkeypatch.setattr(attention.PallasAttentionBackendImpl, "_kernel_registry", {})
+    monkeypatch.setattr(
+        attention.PallasAttentionBackendImpl, "_kernel_instance_counter", 0
+    )
+    monkeypatch.setattr(
+        attention,
+        "get_vllm_model_wrapper_context",
+        lambda: SimpleNamespace(vllm_config=None, mesh=None),
+    )
+    entry_kwargs = []
+
+    def fake_jax_op(name, fn, **kwargs):
+        entry_kwargs.append(fn.keywords)
+        return SimpleNamespace(register_fake=lambda fake: None)
+
+    monkeypatch.setattr(attention.pallas, "jax_op", fake_jax_op)
+    # False first, so a key missing the flag returns the full-attention op.
+    full = impl._build_rpa_kernel(None, None, None)
+    update_only = impl._build_rpa_kernel(None, None, None, kv_update_only=True)
+
+    assert update_only is not full
+    assert len(attention.PallasAttentionBackendImpl._kernel_registry) == 2
+    assert [kwargs.get("kv_update_only") for kwargs in entry_kwargs] == [None, True]
 
 
 @pytest.mark.parametrize("head_dim, batched", [(64, False), (128, True)])
