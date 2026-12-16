@@ -402,7 +402,7 @@ class Inkling2Attention(nn.Module):
         )
         sink, _ = self.attn_sink_proj(xq)
 
-        out = self._attend(q, k, v, rel.float(), sink.float(), caches)
+        out = self._attend(q, k, v, rel, sink.float(), caches)
         gate, _ = self.gate_attn(xq)
         out = (out.reshape(num_tokens, -1).float() * torch.sigmoid(gate.float())).to(
             dtype

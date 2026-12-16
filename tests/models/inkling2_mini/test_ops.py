@@ -24,11 +24,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
-from vllm_torchtpu.models.inkling2_mini.kernels import short_conv
+from vllm_torchtpu.models.inkling2_mini.kernels import rel_sink_attention, short_conv
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 
 _HEAD_DIM = 128
@@ -83,7 +84,12 @@ class _AttentionCase:
     kv_dtype: jnp.dtype = jnp.bfloat16
 
 
-def _run_attention(case: _AttentionCase, seed: int = 0) -> None:
+def _run_attention(
+    case: _AttentionCase,
+    seed: int = 0,
+    attend=attention.rel_sink_paged_attention,
+    **attend_kwargs,
+) -> None:
     rng = np.random.default_rng(seed)
     bs, kv_heads, heads = case.page_size, case.num_kv_heads, case.num_q_heads
     pages_needed = [math.ceil(r.seq_len / bs) for r in case.reqs]
@@ -117,9 +123,7 @@ def _run_attention(case: _AttentionCase, seed: int = 0) -> None:
 
     fn = jax.jit(
         functools.partial(
-            attention.rel_sink_paged_attention,
-            sm_scale=scale,
-            sliding_window=case.window,
+            attend, sm_scale=scale, sliding_window=case.window, **attend_kwargs
         )
     )
     out, new_cache = fn(
@@ -265,6 +269,53 @@ def test_attention_matches_segment_loop(window: int | None) -> None:
         np.asarray(cache).view(np.uint16), np.asarray(ref_cache).view(np.uint16)
     )
     np.testing.assert_allclose(_f64(out), _f64(ref_out), atol=8e-3, rtol=8e-3)
+
+
+# --- Pallas kernel (CPU interpreter) -------------------------------------------
+
+_PALLAS = functools.partial(
+    rel_sink_attention.rel_sink_paged_attention, interpret=pltpu.InterpretParams()
+)
+# Small blocks reach far-key blocks, several q blocks per request and KV blocks
+# crossing requests at these lengths.
+_SMALL_BLOCKS = dict(block_q=16, block_kv_prefill=128, block_kv_decode=256)
+
+
+@pytest.mark.parametrize("window", [64, None], ids=["sliding", "global"])
+@pytest.mark.parametrize(
+    "kv_heads,heads,kv_dtype",
+    [(1, 3, jnp.float8_e4m3fn), (2, 6, jnp.float8_e4m3fn), (2, 6, jnp.bfloat16)],
+)
+@pytest.mark.parametrize("blocks", [{}, _SMALL_BLOCKS], ids=["default", "small"])
+def test_pallas_attention(
+    window: int | None, kv_heads: int, heads: int, kv_dtype: jnp.dtype, blocks: dict
+) -> None:
+    """Decodes at and around page and window edges, a continuation and a new
+    prefill; padded tokens return zeros and the cache matches byte for byte."""
+    reqs = [Req(0, 1), Req(127, 1), Req(128, 1), Req(700, 1), Req(300, 37)]
+    reqs += [Req(0, 45), Req(130, 3)]
+    _run_attention(
+        _AttentionCase(
+            reqs, heads, kv_heads, page_size=128, window=window, rel_extent=96,
+            num_tokens=96, kv_dtype=kv_dtype,
+        ),
+        attend=_PALLAS,
+        **blocks,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
+def test_pallas_attention_model_geometry(window: int | None) -> None:
+    """TP16 shard of the real model with an fp8 cache: 1024-token window and
+    rel extent, ~5k-token decodes beside a chunked prefill."""
+    reqs = [Req(1023, 1), Req(1024, 1), Req(5073, 1), Req(1100, 130), Req(0, 60)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
+            num_tokens=200, kv_dtype=jnp.float8_e4m3fn,
+        ),
+        attend=_PALLAS,
+    )  # fmt: skip
 
 
 def test_segment_table() -> None:

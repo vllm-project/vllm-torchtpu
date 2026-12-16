@@ -32,9 +32,10 @@ The loop: layers 6-17 run three passes with shared weights, so a token visits
 and a conv-state slot. A `text_config` without `loop_config` is served as a
 plain stack (each layer once), for test models cut from the checkpoint.
 
-Attention runs an XLA reference (`ops/attention.py`) over the paged KV cache
-of a stock `Attention` layer: correct, not yet fast (a Pallas kernel with the
-relative bias and sink is the next step).
+Attention runs a Pallas kernel (`kernels/rel_sink_attention.py`: K/V page
+writes, the relative bias and the sink in one call per layer) over the paged
+KV cache of a stock `Attention` layer; `ops/attention.py` keeps the XLA
+reference it is tested against.
 
 Not supported: images (the vision tower is not loaded), MTP / speculative
 decoding, prefix caching (the conv states live in per-request runner slots),
@@ -55,6 +56,7 @@ LoRA, pipeline or context parallelism, prompt embeddings, EPLB.
 - `ops/`: the attention, short-conv, attention-residual and fp32-logit
   unembedding ops; `ops/sconv.py:ragged_short_conv` is the XLA reference of
   the short conv the TPU entry points run as `kernels/short_conv.py`.
+- `kernels/`: the Pallas short conv and the Pallas rel-bias + sink paged attention.
 
 Experimental work lives in `experimental/`, which nothing outside it imports.
 Select an experimental profile at launch, never with a new environment
@@ -63,7 +65,7 @@ variable:
     vllm serve thinkingmachines/Inkling-2-Mini --additional-config '{"model_plan": {"profile": "<name>"}}'
 
 `experimental/variants.py` lists the variants of each slot (`attention`:
-`xla_reference`, the `ops/attention.py` path) and `experimental/profiles.py`
+`pallas`, the `kernels/rel_sink_attention.py` kernel) and `experimental/profiles.py`
 the profiles, each picking one variant per slot (`baseline`, the default).
 Promote a profile by moving its variants into `variants.py`, adding its plan
 to `plans.py` and committing the plan's snapshot; `onboard check-model` must
