@@ -95,6 +95,7 @@ cache manager built from :func:`retention_kv_cache_config`.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import time
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -145,6 +146,9 @@ _MAX_FORK_DECISIONS = 8192
 #   unknown: none of the above could be established.
 # "required" is the coordinator's block count plus the waiting-request watermark.
 ALLOC_NONE_REASONS = ("inflight_reserve", "no_blocks", "same_step", "unknown")
+# The guard reads an allocate_slots call's arguments by vLLM's parameter
+# names, whether the caller passed them by position or by keyword.
+_ALLOCATE_SLOTS_SIGNATURE = inspect.signature(KVCacheManager.allocate_slots)
 # Retention bounds and policy: the values the Qwen3.5 prefill legs were
 # measured with (none of them set another value). The constructor arguments
 # override them. The safe-tail offset belongs to a model's chat template, so
@@ -363,6 +367,16 @@ def retention_wanted(vllm_config: VllmConfig) -> bool:
     if kv_transfer_config is None:
         return False
     return kv_transfer_config.kv_role == "kv_producer"
+
+
+def _allocate_slots_arguments(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """An allocate_slots call's arguments (``self`` excluded) by vLLM's
+    parameter names, with vLLM's defaults for those not passed."""
+    bound = _ALLOCATE_SLOTS_SIGNATURE.bind(None, *args, **kwargs)
+    bound.apply_defaults()
+    return dict(bound.arguments)
 
 
 class HybridStateRetention:
@@ -639,12 +653,13 @@ class HybridStateRetention:
         """Calls allocate_slots; on a real block shortage that the retained
         blocks can cover, releases the shortfall (retained entries first, then
         running requests' pins) and retries."""
-        request = args[0] if args else kwargs["request"]
         self._last_need = None
         res = orig(*args, **kwargs)
+        call = _allocate_slots_arguments(args, kwargs)
+        request = call["request"]
         reason = None
         while res is None:
-            reason, required, free = self._classify_allocate_none(request, kwargs)
+            reason, required, free = self._classify_allocate_none(request, call)
             if reason != "no_blocks":
                 break
             if free + self._num_releasable_blocks() < required:
@@ -669,29 +684,30 @@ class HybridStateRetention:
                 self.step_waiting_none.append(reason)
         elif waiting:
             self.step_admits += 1
-            if kwargs.get("delay_cache_blocks", False):
+            if call["delay_cache_blocks"]:
                 self.step_async_admits += 1
         return res
 
     def _classify_allocate_none(
-        self, request: Request, kwargs: dict[str, Any]
+        self, request: Request, call: dict[str, Any]
     ) -> tuple[str, int, int]:
         """Returns (reason, required blocks, free blocks) for a None from
-        allocate_slots; mirrors the two refusal checks in vLLM's
-        KVCacheManager.allocate_slots."""
+        allocate_slots, given the call's arguments by name
+        (``_allocate_slots_arguments``); mirrors the two refusal checks in
+        vLLM's KVCacheManager.allocate_slots."""
         free = self._get_num_free_blocks()
-        if self._same_step_hit(kwargs.get("new_computed_blocks")):
+        if self._same_step_hit(call["new_computed_blocks"]):
             return "same_step", 0, free
         need = self._last_need
         if not isinstance(need, int):
             return "unknown", 0, free
         watermark = 0
-        if kwargs.get("has_scheduled_reqs", True) and is_waiting_status(request):
+        if call["has_scheduled_reqs"] and is_waiting_status(request):
             watermark = self.kvm.watermark_blocks
         required = need + watermark
         if required > free:
             return "no_blocks", required, free
-        reserved = int(kwargs.get("reserved_blocks", 0) or 0)
+        reserved = call["reserved_blocks"]
         if reserved > 0 and required > free - reserved:
             return "inflight_reserve", required, free
         return "unknown", required, free

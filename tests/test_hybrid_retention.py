@@ -15,6 +15,7 @@
 cross-turn Mamba boundary + partial-tail LRU retention."""
 
 import functools
+import inspect
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -769,12 +770,18 @@ class _GuardKVM:
         self,
         request,
         num_new_tokens,
+        num_new_computed_tokens=0,
         new_computed_blocks=None,
+        num_lookahead_tokens=0,
+        num_external_computed_tokens=0,
         delay_cache_blocks=False,
+        num_encoder_tokens=0,
+        full_sequence_must_fit=False,
         reserved_blocks=0,
         has_scheduled_reqs=True,
-        **kwargs,
+        skip_zeroing_group_ids=(),
     ):
+        """vLLM's signature, so a call can pass any argument by position."""
         self.calls += 1
         need = self.coordinator.get_num_blocks_to_allocate(
             new_computed_blocks=getattr(new_computed_blocks, "blocks", None)
@@ -857,6 +864,60 @@ def test_retention_guard_ignores_same_step_mamba_refusal():
     assert len(ret._conv_lru) == 10
     assert ret.alloc_none["same_step"] == 1
     assert ret.step_waiting_none == ["same_step"]
+
+
+def test_guard_stand_in_takes_vllms_allocate_slots_arguments():
+    vllm_params = inspect.signature(KVCacheManager.allocate_slots).parameters
+    stand_in = inspect.signature(_GuardKVM.allocate_slots).parameters
+    assert [(p.name, p.default) for p in stand_in.values()] == [
+        (p.name, p.default) for p in vllm_params.values()
+    ]
+
+
+def _positional(request, num_new_tokens, **named) -> list:
+    """allocate_slots arguments in vLLM's order, up to the last one named,
+    with vLLM's defaults in between."""
+    params = list(inspect.signature(KVCacheManager.allocate_slots).parameters.values())
+    values = {"request": request, "num_new_tokens": num_new_tokens, **named}
+    params = params[1:]  # self
+    last = max(i for i, p in enumerate(params) if p.name in values)
+    return [values.get(p.name, p.default) for p in params[: last + 1]]
+
+
+@pytest.mark.parametrize("passed", ["by_keyword", "by_position"])
+def test_retention_guard_reads_positional_arguments(passed):
+    """The refusal reasons and the async admission come from the call's
+    arguments however they are passed: new_computed_blocks (a same-step
+    hit), delay_cache_blocks and reserved_blocks (the in-flight
+    reservation)."""
+
+    def call(kvm, request, num_new_tokens, **named):
+        if passed == "by_keyword":
+            return kvm.allocate_slots(request, num_new_tokens, **named)
+        return kvm.allocate_slots(*_positional(request, num_new_tokens, **named))
+
+    kvm, ret = _guarded(free=7000, need=10)
+    kvm.mamba_mgr.cached_blocks_this_step.add("h-mamba")
+    hit = SimpleNamespace(
+        blocks=(
+            (SimpleNamespace(block_hash="h-attn"),),
+            (SimpleNamespace(block_hash="h-mamba"),),
+        )
+    )
+    ret.begin_step()
+    assert call(kvm, _waiting_req(), 640, new_computed_blocks=hit) is None
+    assert ret.alloc_none["same_step"] == 1 and ret.alloc_none["no_blocks"] == 0
+
+    kvm, ret = _guarded(free=7000, need=350)
+    ret.begin_step()
+    res = call(kvm, _waiting_req(), 0, delay_cache_blocks=True, reserved_blocks=6900)
+    assert res is None
+    assert ret.alloc_none["inflight_reserve"] == 1 and len(ret._conv_lru) == 10
+
+    kvm, ret = _guarded(free=5, need=3, n_convs=0)
+    ret.begin_step()
+    assert call(kvm, _waiting_req(), 0, delay_cache_blocks=True) == "blocks"
+    assert ret.step_admits == 1 and ret.step_async_admits == 1
 
 
 def test_retention_guard_counts_async_admission_and_running_refusals():
