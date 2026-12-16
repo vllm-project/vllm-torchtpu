@@ -124,17 +124,26 @@ def test_force_trace_rows_forces_a_masked_trace_token():
 
 
 @pytest.mark.parametrize("top_tokens", [False, True])
-def test_precompile_warms_every_padded_batch_size(top_tokens: bool):
+def test_precompile_warms_every_padded_batch_size(monkeypatch, top_tokens: bool):
     tracker = trace_replay.TraceReplayTracker(
         max_num_reqs=8, device=torch.device("cpu"), upload=lambda _key, host: host
     )
-    rows = []
+    logits_rows: list[int] = []
+    token_rows: list[int] = []
+    override = trace_replay.override_top_tokens
+
+    def record_override(token_ids, forced_ids):
+        token_rows.append(token_ids.shape[0])
+        return override(token_ids, forced_ids)
+
+    monkeypatch.setattr(trace_replay, "override_top_tokens", record_override)
     tracker.precompile(
         num_reqs_paddings=[1, 4, 8],
-        dummy_logits_fn=lambda n: rows.append(n) or torch.zeros(n, 16),
+        dummy_logits_fn=lambda n: logits_rows.append(n) or torch.zeros(n, 16),
         precompile_top_tokens=top_tokens,
     )
-    assert rows == [1, 4, 8]
+    assert logits_rows == [1, 4, 8]
+    assert token_rows == ([1, 4, 8] if top_tokens else [])
 
 
 class _MaskToken:
