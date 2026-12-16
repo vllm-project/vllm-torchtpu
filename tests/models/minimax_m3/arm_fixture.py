@@ -3,7 +3,7 @@
 0 of the served TP8 / DCP2 / EP8 topology under a served env, runs the server's load-time post-processing and arms
 the MKB, so a load-time refusal or attribute error shows up on CPU instead of after a TPU GSM job's weight load.
 
-    python tests/models/minimax_m3/arm_fixture.py <env-file> [--layers N] [--trace] [KEY=VALUE ...]
+    python tests/models/minimax_m3/arm_fixture.py <env-file> [--layers N] [--trace] [--aot] [KEY=VALUE ...]
 
 <env-file>: any text holding the server env as KEY=VALUE items, e.g. the `sub_v2.py <sha> sc ws3b gsm --dry` print
 (a `cdk job create ...` line); parsed with mkb/tools/env_gate.parse_env. Extra KEY=VALUE items override it. The vLLM
@@ -55,6 +55,18 @@ request, pure decode, num_reqs as num_reqs_max_model_len); the KV caches are bou
 stacks of --blocks pages. The backend runs AOTAutograd over the graph (fake tensors: the jax_op fakes run) and
 never executes it. A bucket passes when its graph and guards are built; a pinned token dim raises
 ConstraintViolationError ("Constraints violated"). Every bucket is reported; exit 1 if any fails.
+
+  7. --aot only: jax.shard_map / pallas.jax_op are wrapped to RECORD what arm builds (behavior unchanged);
+     pltpu.get_tpu_info returns the tpu7x chip info when no TPU runtime answers.
+
+--aot: the --trace graphs at every decode bucket <= 128 plus every WS bucket give each pallas MKB / Kernel A call's
+per-rank operands; each op's recorded shard_map body is rebuilt over tpu7x:2x2x1 topology devices
+(jax.experimental.topologies, ALLOW_MULTIPLE_LIBTPU_LOAD) with its own partition specs and compiled under the
+served LIBTPU_INIT_ARGS (recipe default + the dry file's LIBTPU_EXTRA_ARGS, set before libtpu loads) and the served
+env. Geometry: block table width = the cache spec's max_num_blocks_per_req (DCP sharded), num_reqs as the runner,
+KV stacks of --blocks pages (default 512, meta tensors) and the fixture's 12 layers (program l8: stack rows / period
+count do not move VMEM; the ws3b T96 OOM reproduces byte-exact). Prints COMPILE_OK (temp bytes) or FAIL (first
+VMEM / error line) per (op, T); exit 1 on any FAIL.
 
 Not run: profile_run / KV cache allocation (arm runs before them; the KV caches are the empty placeholders, as at
 the real arm), the DSpark draft model (only its config: decode rows, aux layers), torch.compile, TPU compiles.
@@ -1097,18 +1109,28 @@ def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
             continue
         body, cpu_mesh, in_specs, out_specs, _ = rec
         try:
-            if any(k != "T" for k, *_ in args):
-                raise NotImplementedError(f"non-tensor / list operands {[k for k, *_ in args]}")
+            if any(k not in ("T", "L") for k, *_ in args):
+                raise NotImplementedError(f"non-tensor operands {[k for k, *_ in args]}")
             mesh = Mesh(devices.reshape(cpu_mesh.devices.shape), cpu_mesh.axis_names)
-            sds = []
-            for (_, shape, dt), sp in zip(args, in_specs):
-                shape, jdt = _jax_dtype_shape(shape, dt)
+
+            def leaf(spec_, sp):
+                shape, jdt = _jax_dtype_shape(spec_[1], spec_[2])
                 g = list(shape)
                 for i, ax in enumerate(tuple(sp)):
                     for name_ in (ax if isinstance(ax, tuple) else (ax,)):
                         if name_ is not None:
                             g[i] *= mesh.shape[name_]
-                sds.append(jax.ShapeDtypeStruct(tuple(g), jdt, sharding=NamedSharding(mesh, sp)))
+                return jax.ShapeDtypeStruct(tuple(g), jdt, sharding=NamedSharding(mesh, sp))
+
+            sds = []
+            for arg, sp in zip(args, in_specs):
+                if arg[0] == "T":
+                    sds.append(leaf(arg, sp))
+                else:  # list operand (mkb group ops' pers / stks): the spec is a pytree prefix (one P) or per item
+                    if any(x[0] != "T" for x in arg[1]):
+                        raise NotImplementedError("nested non-tensor list operand")
+                    sps = [sp] * len(arg[1]) if isinstance(sp, jax.sharding.PartitionSpec) else list(sp)
+                    sds.append([leaf(x, q) for x, q in zip(arg[1], sps)])
             f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=tuple(in_specs), out_specs=out_specs,
                                       check_vma=False))
             comp = f.lower(*sds).compile()
