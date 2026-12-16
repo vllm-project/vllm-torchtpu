@@ -1568,6 +1568,11 @@ class TPUModelRunner(GPUModelRunner):
         self._fast_token_substitution: bool = fast_token_substitution_enabled(
             vllm_config
         )
+        # tpu_draft_path.greedy_top_tokens, read once; the packed-candidate
+        # gate takes it where TPU_GREEDY_TOP_TOKENS is unset.
+        self._draft_path_greedy_top_tokens: bool = draft_path_options.get(
+            vllm_config
+        ).greedy_top_tokens
         if vllm_config.speculative_config is not None:
             logger.info(
                 "Draft-path options for this engine: %s (a set env key overrides "
@@ -9493,7 +9498,10 @@ class TPUModelRunner(GPUModelRunner):
         main's distributed sampling samples the steps
         (`_topk_candidates_this_step`)."""
         if (
-            _packed_candidates_owner(self._greedy_head_owner) is None
+            _packed_candidates_owner(
+                self._greedy_head_owner, self._draft_path_greedy_top_tokens
+            )
+            is None
             or self._distributed_sampling_owner is not None
         ):
             return
@@ -9739,7 +9747,9 @@ class TPUModelRunner(GPUModelRunner):
                 # The packed sampler, where steps can sample from packed
                 # candidates (`_topk_candidates_this_step`): not where main's
                 # distributed sampling samples them.
-                packed_owner = _packed_candidates_owner(self._greedy_head_owner)
+                packed_owner = _packed_candidates_owner(
+                    self._greedy_head_owner, self._draft_path_greedy_top_tokens
+                )
                 if (
                     packed_owner is not None
                     and self._distributed_sampling_owner is None
@@ -10355,7 +10365,9 @@ class TPUModelRunner(GPUModelRunner):
                         self.rejection_sampler.synthetic_mode,
                     )
                     synchronize_tensors(out)
-                packed_owner = _packed_candidates_owner(self._greedy_head_owner)
+                packed_owner = _packed_candidates_owner(
+                    self._greedy_head_owner, self._draft_path_greedy_top_tokens
+                )
                 if warm_fused and packed_owner is not None:
                     num_packed_cand = greedy_top_tokens.num_packed_candidates(
                         packed_owner
@@ -12994,7 +13006,10 @@ class TPUModelRunner(GPUModelRunner):
         # Main's distributed sampling, when the engine runs it, samples the
         # step instead.
         return (
-            _packed_candidates_owner(self._greedy_head_owner) is not None
+            _packed_candidates_owner(
+                self._greedy_head_owner, self._draft_path_greedy_top_tokens
+            )
+            is not None
             and self._distributed_sampling_owner is None
             and greedy_top_tokens.topk_candidates_step_eligible(
                 self.input_batch, self.requests
@@ -13269,17 +13284,24 @@ def _get_padded_num_reqs_with_upper_limit(x: int, upper_limit: int) -> int:
     return min(res, upper_limit)
 
 
-def _packed_candidates_owner(owner: torch.nn.Module | None) -> torch.nn.Module | None:
+def _packed_candidates_owner(
+    owner: torch.nn.Module | None, draft_path_greedy_top_tokens: bool
+) -> torch.nn.Module | None:
     """`owner` when the engine's steps can sample from packed top-k candidates
-    (TPU_GREEDY_TOP_TOKENS and the candidate option are on and the head gives
-    them, so not under an lm_head LoRA), else None. The serving gate and the
-    warmups of the candidate programs share it. Main's
-    tpu_vocab_parallel_sampling also sets the greedy head owner, and samples
-    from the full logits there, so without TPU_GREEDY_TOP_TOKENS no step takes
-    the candidates."""
+    (greedy top tokens and the candidate option are on and the head gives
+    them, so not under an lm_head LoRA), else None. Greedy top tokens is
+    TPU_GREEDY_TOP_TOKENS when it is set, else `draft_path_greedy_top_tokens`
+    (the engine's tpu_draft_path.greedy_top_tokens), as for the head owner
+    (greedy_top_tokens_enabled). The serving gate and the warmups of the
+    candidate programs share it. Main's tpu_vocab_parallel_sampling also sets
+    the greedy head owner, and samples from the full logits there, so without
+    greedy top tokens no step takes the candidates."""
+    greedy_top_tokens_on = envs.TPU_GREEDY_TOP_TOKENS
+    if greedy_top_tokens_on is None:
+        greedy_top_tokens_on = draft_path_greedy_top_tokens
     if (
         owner is None
-        or not envs.TPU_GREEDY_TOP_TOKENS
+        or not greedy_top_tokens_on
         or envs.TPU_SAMPLER_TOPK_CANDIDATES <= 0
         or not greedy_top_tokens.topk_candidates_supported(owner)
     ):

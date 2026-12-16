@@ -5491,6 +5491,7 @@ def _precompile_runner(
         ),
         # The packed top-k candidate warmup is off.
         _greedy_head_owner=None,
+        _draft_path_greedy_top_tokens=False,
         _precompile_timed=lambda _name: contextlib.nullcontext(),
         sample_from_logits_func=_recording_sampler(record),
         speculative_config=speculative_config,
