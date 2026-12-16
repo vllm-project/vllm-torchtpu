@@ -228,7 +228,7 @@ def routed_experts(
     h = gmm(
         x, w13, rhs_scale=w13_scale, tile_info=_gmm_tiles(x.shape[0], *w13.shape[1:])
     )
-    if (use_ep or decode) and mxfp8.relu2_fits(h):
+    if use_ep and mxfp8.relu2_fits(h):
         a = mxfp8.relu2_quant_dequant_rows(h, num_computed)
     else:
         a = _map_computed_rows(

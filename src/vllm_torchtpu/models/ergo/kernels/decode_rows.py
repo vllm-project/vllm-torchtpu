@@ -15,8 +15,10 @@
 sorted rows.
 
 For a decode batch the routed rows sit in a [tokens * topk, hidden] buffer of
-which one EP rank computes a few dozen. `dispatch` writes only the row blocks
-that hold computed rows (MXFP8-rounded token rows), and `expert_norm_combine`
+which one EP rank computes a few dozen. `route_dispatch` sorts this rank's
+routes by expert (the counting sort of `prepare_routed_gmm_inputs`) and
+writes only the row blocks that hold computed rows (MXFP8-rounded token
+rows), and `expert_norm_combine`
 reads only those blocks and accumulates every token's weighted routes in
 VMEM, instead of normalizing, gathering and reducing the whole buffer.
 
@@ -47,7 +49,7 @@ _MAX_NORM_SCALE_BYTES = 2 * 1024 * 1024
 
 
 def fits(num_tokens: int, num_rows: int, hidden: int, num_experts: int) -> bool:
-    """Whether `dispatch` and `expert_norm_combine` take these shapes."""
+    """Whether `route_dispatch` and `expert_norm_combine` take these shapes."""
     return (
         0 < num_tokens <= MAX_TOKENS
         and num_tokens % 16 == 0  # whole BF16 tiles
@@ -200,6 +202,7 @@ def route_dispatch(
     hidden = x.shape[1]
     num_sorted = num_tokens * topk
     assert x.dtype == jnp.bfloat16 and x.shape[0] == num_tokens, (x.shape, x.dtype)
+    assert fits(num_tokens, num_sorted, hidden, num_experts), (x.shape, topk)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     topk_ids = topk_ids.astype(jnp.int32)
