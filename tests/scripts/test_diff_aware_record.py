@@ -20,6 +20,8 @@ when CI_DIFF_AWARE_RECORD=1.
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import multiprocessing
 import os
 import pathlib
@@ -380,6 +382,90 @@ class RecorderTest(unittest.TestCase):
                         # restart_events lets the child record what the
                         # parent already entered.
                         self.assertIn("\tentered\t1\n", text, record.name)
+
+    def test_install_and_pytest_plugin_end_to_end(self) -> None:
+        """install.py into a real venv, then a real pytest run in it: the
+        plugin every recorded pytest loads must import and record.
+
+        The venv has no system site-packages on purpose: install.py picks
+        vllm's site directory when vllm is installed, which in the CI image
+        would be the real one. pytest comes in through PYTHONPATH instead,
+        which is not a site directory.
+        """
+        spec = importlib.util.find_spec("pytest")
+        if spec is None or not spec.origin:
+            self.skipTest("needs pytest")
+        pytest_site = pathlib.Path(spec.origin).parent.parent
+        # Real paths throughout: `python -m` puts the real cwd on sys.path,
+        # and on macOS the temp directory sits behind a /var symlink.
+        root = self.root.resolve()
+        pkg, tests_dir = root / "fakepkg", root / "mytests"
+        venv = root / "e2e_venv"
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True
+        )
+        venv_python = venv / "bin" / "python"
+        self.out.mkdir()
+        env = {
+            # The outer run's PYTEST_ADDOPTS and the like stay out too.
+            **{k: v for k, v in self.env.items() if not k.startswith("PYTEST_")},
+            "PYTHONPATH": os.pathsep.join([str(root), str(pytest_site)]),
+            "FNREC_PACKAGE": "fakepkg",
+            "FNREC_OUT": str(self.out),
+            # Entry-point plugins of the outer environment stay out.
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        }
+        installed = subprocess.run(
+            [str(venv_python), str(_RECORDER_DIR / "install.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(pathlib.Path(installed.stdout.strip()), pkg)
+        (tests_dir / "test_fake.py").write_text(
+            "import fakepkg\n\n\ndef test_entered():\n"
+            "    assert fakepkg.entered() == 1\n",
+            encoding="utf-8",
+        )
+        ran = subprocess.run(
+            [
+                str(venv_python),
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                str(tests_dir / "test_fake.py"),
+            ],
+            cwd=root,
+            env={
+                **env,
+                "FNREC_ROOT": installed.stdout.strip(),
+                "FNREC_TESTS_ROOT": str(tests_dir),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        texts = {
+            p.name: p.read_text(encoding="utf-8") for p in self.out.glob("fn.*.txt")
+        }
+        records = [text for text in texts.values() if "\tentered\t1\n" in text]
+        self.assertEqual(len(records), 1, texts)
+        self.assertIn("\ttest_entered\t", records[0])
+        self.assertIn("\n#end\t", records[0])
+        sessions = list(self.out.glob("pytest.*.jsonl"))
+        self.assertEqual(len(sessions), 1, sorted(p.name for p in self.out.iterdir()))
+        rows = [
+            json.loads(line)
+            for line in sessions[0].read_text(encoding="utf-8").splitlines()
+        ]
+        events = {row["event"]: row for row in rows}
+        self.assertEqual(events["collected"]["selected"], 1, rows)
+        self.assertEqual(events["session"]["passed"], 1, rows)
+        self.assertEqual(events["session"]["exitstatus"], 0, rows)
 
     def test_stays_off_unless_out_and_root_are_both_set(self) -> None:
         # Every Python process of a recorded pod loads fnrec; with only one of

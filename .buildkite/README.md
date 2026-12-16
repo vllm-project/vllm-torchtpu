@@ -357,3 +357,13 @@ is left alone. A pod without `buildkite-agent` (the prod image), or one where
 the recorder cannot be installed, runs the step unrecorded. Steps that span
 several pods (`kubernetes/run_multihost.sh`) do not go through `run.sh` and
 are not recorded yet. Nothing sets the variable yet.
+
+The recorder only sees code Python actually runs. Code inside a
+`torch.compile` region is traced by Dynamo, not run, so it leaves no record:
+the model forward runs under `torch.compile(backend="tpu", fullgraph=True)`
+(`compilation/decorators.py`), and the layer code an integration step runs
+compiled is missing from its recording, even when a unit test that runs the
+same code eagerly records it. The step → function map built from these
+recordings must therefore treat code that can run inside a compiled region
+as unseen, so a change to it never allows a skip, unless a later change also
+records what Dynamo traces.

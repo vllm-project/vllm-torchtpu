@@ -39,10 +39,21 @@ file. Everything else is recorded by top-level package only, one `#pkg` line
 each. Entering a package says little: vLLM imports most of them at startup.
 
 Lines too, in vllm and tests only: each line that ran, once per process, one
-`#ln` line each against a per-process file index (`#lf`). A function whose
-changed lines a job never ran is one the job cannot break. Line events are
-switched on per code object when it first starts, so nothing outside the
-two roots pays for them, and each line DISABLEs after its first event.
+`#ln` line each against a per-process file index (`#lf`). Outside compiled
+code (below), a function whose changed lines a job never ran is one the job
+cannot break. Line events are switched on per code object when it first
+starts, so nothing outside the two roots pays for them, and each line
+DISABLEs after its first event.
+
+Code that runs inside torch.compile is not seen. Dynamo reads the bytecode of
+the functions it traces into a graph and never runs it, so they send no
+PY_START or LINE events: a compiled region's record shows its entry point and
+nothing it inlined. vllm_torchtpu runs the model forward under
+torch.compile(fullgraph=True), so layer code an integration step runs
+compiled is missing from that step's record, while a unit test that runs the
+same code eagerly records it. A reader must not take a function's absence
+from a record as proof the step does not use it when the function can run
+inside a compiled region.
 
 A short list of libraries is recorded by call as well: the functions in them
 that code outside the library called at runtime, one `#lib` line each. That
