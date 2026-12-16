@@ -356,6 +356,43 @@ def fp8_rhs_feed_dtype(
     return None
 
 
+def _weight_layer_kernel(kernel, num_prefetch: int, stacked: tuple):
+    """stacked.layer_kernel for WeightsRef operands whose weight is an [L, ...] stack but whose scale is already the
+    layer's own (unpack_layer of a bf16-pair stack): only `weight` (and a stacked bias) is read at row `layer`."""
+    import dataclasses as _dc  # noqa: PLC0415
+
+    def wrapped(*refs, **kw):
+        pre = refs[:num_prefetch]
+        layer = refs[num_prefetch][0]
+        rest = list(refs[num_prefetch + 1:])
+        for i in stacked:
+            w = rest[i]
+            rest[i] = _dc.replace(w, weight=w.weight.at[layer],
+                                  bias=None if w.bias is None else w.bias.at[layer])
+        return kernel(*pre, *rest, **kw)
+
+    if hasattr(kernel, "keywords"):
+        wrapped.keywords = kernel.keywords
+    return wrapped
+
+
+def _f32_scale_layer(rhs_scale, rhs, layer):
+    """_f32_scale under stacks: a bf16-pair [L, ...] scale stack unpacked at row `layer` only (scale_pairs.unpack_layer,
+    the layer's own f32 [G, B, 1, N]; the weight stays stacked); f32 stacks / per-layer scales as _f32_scale."""
+    if rhs_scale is None:
+        return None
+    if layer is not None and scale_pairs.is_packed(rhs_scale) and rhs_scale.ndim == rhs.ndim + 1:
+        assert rhs.dtype == jnp.float4_e2m1fn, (rhs.dtype, rhs_scale.dtype)
+        return scale_pairs.unpack_layer(rhs_scale, layer)
+    return _f32_scale(rhs_scale, rhs)
+
+
+def _scale_stacked(rhs_scale, rhs) -> bool:
+    """Whether a stacked call's scale is still an [L, ...] stack (rhs [L, G, K, N], scale [L, G, B, 1, N]) or
+    already the layer's own (unpack_layer)."""
+    return rhs_scale is not None and rhs_scale.ndim == rhs.ndim + 1
+
+
 def _f32_scale(rhs_scale: jax.Array, rhs: jax.Array) -> jax.Array:
     """Scales stored as bf16 pairs (scale_pairs) unpacked to gmm_v2's f32 layout:
     one pass over the scales per call, which the decode stream kernel avoids."""
@@ -2510,13 +2547,14 @@ def gmm_v2(
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
     stacked = layer is not None
     if stacked:
-        _check_f32_scales(rhs_scale, rhs_bias)
-    if rhs_scale is not None:
-        rhs_scale = _f32_scale(rhs_scale, rhs)
+        stacked_ops.check_scale_dtype(rhs_scale)
+        _check_f32_scales(rhs_bias)
+    rhs_scale = _f32_scale_layer(rhs_scale, rhs, layer)
+    scale_stk = stacked and _scale_stacked(rhs_scale, rhs)
     cfgs = make_gmm_configs(
         lhs,
         layer_view(rhs) if stacked else rhs,
-        layer_view(rhs_scale) if stacked else rhs_scale,
+        layer_view(rhs_scale) if scale_stk else rhs_scale,
         layer_view(rhs_bias) if stacked else rhs_bias,
         group_sizes,
         group_offset,
@@ -2542,7 +2580,7 @@ def gmm_v2(
         cfgs = make_gmm_configs(
             lhs,
             layer_view(rhs) if stacked else rhs,
-            layer_view(rhs_scale) if stacked else rhs_scale,
+            layer_view(rhs_scale) if scale_stk else rhs_scale,
             layer_view(rhs_bias) if stacked else rhs_bias,
             group_sizes,
             group_offset,
@@ -2607,7 +2645,7 @@ def gmm_v2(
         extra_in = (lhs_row_scale,)
         extra_specs = [pl.BlockSpec(memory_space=pltpu.HBM)]
     if stacked:
-        kernel = layer_kernel(kernel, 2, (1,))
+        kernel = (layer_kernel if scale_stk or rhs_scale is None else _weight_layer_kernel)(kernel, 2, (1,))
         prefetch += (_layer_index(layer),)
 
     return tight_vmem.pallas_call(
@@ -2846,7 +2884,7 @@ def gmm_v2_mlp(
     """
     stacked = layer is not None
     if stacked:
-        _check_f32_scales(rhs1_scale, rhs2_scale)
+        stacked_ops.check_scale_dtype(rhs1_scale, rhs2_scale)
     view = layer_view if stacked else (lambda x: x)
 
     def two_calls():
@@ -2928,8 +2966,10 @@ def gmm_v2_mlp(
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
     # Past the streamed kernel, the scales are read as f32.
-    rhs1_scale = None if rhs1_scale is None else _f32_scale(rhs1_scale, rhs1)
-    rhs2_scale = None if rhs2_scale is None else _f32_scale(rhs2_scale, rhs2)
+    rhs1_scale = _f32_scale_layer(rhs1_scale, rhs1, layer)
+    rhs2_scale = _f32_scale_layer(rhs2_scale, rhs2, layer)
+    scale_stk = stacked and (_scale_stacked(rhs1_scale, rhs1) or rhs1_scale is None)
+    sview = view if scale_stk else (lambda x: x)
     common = dict(
         tile_info=calculate_tiling,
         vmem_limit_bytes=vmem_limit_bytes,
@@ -2940,7 +2980,7 @@ def gmm_v2_mlp(
     cfgs1 = make_gmm_configs(
         lhs,
         view(rhs1),
-        view(rhs1_scale),
+        sview(rhs1_scale),
         None,
         group_sizes,
         group_offset,
@@ -2954,7 +2994,7 @@ def gmm_v2_mlp(
     cfgs2 = make_gmm_configs(
         h_shape,
         view(rhs2),
-        view(rhs2_scale),
+        sview(rhs2_scale),
         None,
         group_sizes,
         group_offset,
@@ -2982,7 +3022,7 @@ def gmm_v2_mlp(
     kernel = functools.partial(kernel_mlp, cfgs1=cfgs1, cfgs2=cfgs2)
     prefetch = (group_sizes, group_offset)
     if stacked:
-        kernel = layer_kernel(kernel, 2, (1, 2))
+        kernel = (layer_kernel if scale_stk else _weight_layer_kernel)(kernel, 2, (1, 2))
         prefetch += (_layer_index(layer),)
     out, _ = tight_vmem.pallas_call(
         kernel,

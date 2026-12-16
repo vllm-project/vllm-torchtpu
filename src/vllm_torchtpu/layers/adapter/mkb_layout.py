@@ -245,7 +245,7 @@ def ep_operands(routed: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, 
 
 def restack_ep(routed_layers: Sequence[Any]) -> None:
     """Restacks the routed experts of ``routed_layers`` (layer order), one
-    tensor at a time. Scales must already be f32 (no cast of a stack)."""
+    tensor at a time. Scales keep their dtype (f32, or int32 bf16 pairs; no cast of a stack)."""
     for g, a in zip(EP_GROUPS, EP_ATTRS):
         restack(g, [(m, a) for m in routed_layers])
 
@@ -443,9 +443,13 @@ def _ep_refusal(routed: Any) -> str | None:
     for a in EP_ATTRS:
         if not isinstance(getattr(routed, a, None), torch.Tensor):
             return f"no {a}"
-    for a in EP_ATTRS[2:]:
-        if getattr(routed, a).dtype != torch.float32:
-            return f"{a} is not f32"
+    dts = {getattr(routed, a).dtype for a in EP_ATTRS[2:]}
+    # f32, or bf16 pairs (int32 words of fp4 experts, MOE_REQUANTIZE_SCALE_DTYPE=bfloat16): the stacked kernels
+    # unpack pairs in-kernel (decode stream / fold) or per row (scale_pairs.unpack_layer, prefill); both scales alike.
+    if dts not in ({torch.float32}, {torch.int32}):
+        return f"expert scales {sorted(map(str, dts))} are not all f32 or all bf16 pairs (int32)"
+    if dts == {torch.int32} and routed.w13_weight.dtype not in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None)):
+        return f"bf16-pair scales with {routed.w13_weight.dtype} experts (fp4 only)"
     return None
 
 

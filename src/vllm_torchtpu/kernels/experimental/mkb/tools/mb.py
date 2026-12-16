@@ -129,7 +129,7 @@ def _prof(chain, args, reps_arr, tag):
                 mods += [e.duration_ns / 1e3 for e in ln.events]
         break
     r = int(np.asarray(reps_arr)[0])
-    top = sorted(ops.items(), key=lambda kv: -kv[1])[:14]
+    top = sorted(ops.items(), key=lambda kv: -kv[1])[:int(os.environ.get("MB_PROF_TOP", "14"))]
     return {"prof_device_us": round(max(mods) / r, 1) if mods else None,
             "prof_ops_us": {k: round(v / r, 1) for k, v in top},
             "prof_scopes_us": {k: round(v / r, 2) for k, v in sorted(scopes.items())}}, out

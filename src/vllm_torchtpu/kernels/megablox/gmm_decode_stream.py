@@ -790,7 +790,7 @@ def gmm_decode_stream_mlp(
     in place of an XLA iota < sum(group_sizes); TPU_MOE_DECODE_STREAM_ROW_MASK)."""
     stacked = layer is not None
     if stacked:
-        _gmm._check_f32_scales(rhs1_scale, rhs2_scale)
+        _gmm.stacked_ops.check_scale_dtype(rhs1_scale, rhs2_scale)  # f32 or bf16 pairs (unpacked in-kernel)
     size_m, k1 = lhs.shape
     g, _, n = rhs1.shape[-3:]
     f = rhs2.shape[-2]
@@ -1001,6 +1001,7 @@ def gmm_decode_stream_fold(
     w_load: str = "tile",
     overlap: str = "",
     combine_cols: int = 0,
+    layer: jax.Array | int | None = None,
 ) -> jax.Array:
     """bounded_onehot_combine(gmm_decode_stream_mlp(bounded_onehot_permute(
     hidden)), weights) as one kernel, for valid_count <= rcap.
@@ -1014,12 +1015,16 @@ def gmm_decode_stream_fold(
     permute and the stream rows are the same, and the combine is the same
     matrix product over the same slot cap (only signed zeros of the gathered
     rows may differ).
+
+    `layer` (kernels/stacked.py): rhs1 / rhs1_scale / rhs2 / rhs2_scale are
+    [L, ...] layer stacks read at row `layer` in place (the layer is the 4th
+    scalar-prefetch operand); same body, same values as the layer's own arrays.
     """
     num_tokens, k1 = hidden.shape
     topk = weights.shape[1]
     size_m = num_tokens * topk
-    g, _, n = rhs1.shape
-    f = rhs2.shape[1]
+    g, _, n = rhs1.shape[-3:]
+    f = rhs2.shape[-2]
     buckets, bf16_from = plan(size_m, num_tokens)
     mcap = buckets[-1]
     assert (
@@ -1031,7 +1036,7 @@ def gmm_decode_stream_fold(
     dtype = hidden.dtype
     cols = fold_combine_cols(chunk_rows, combine_cols)
     rhs1_scale, rhs2_scale = _stream_scale(rhs1_scale), _stream_scale(rhs2_scale)
-    qb = k1 // rhs1_scale.shape[1]
+    qb = k1 // rhs1_scale.shape[-3]
     s_cols = rhs1_scale.shape[-1]
     need = fold_vmem_bytes(
         num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb, s_cols, cols
@@ -1053,6 +1058,11 @@ def gmm_decode_stream_fold(
         fuse_act=fuse_act,
         w_load=w_load,
     )
+    prefetch = (group_sizes, group_offset, valid_count.astype(jnp.int32))
+    if layer is not None:
+        # inputs after the prefetch: hidden, revert_t, weights_t, w1, s1, w2, s2
+        kernel = _gmm.layer_kernel(kernel, 3, (3, 4, 5, 6))
+        prefetch += (_gmm._layer_index(layer),)
     w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * s_cols * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
@@ -1077,7 +1087,7 @@ def gmm_decode_stream_fold(
         **extra,
         out_shape=jax.ShapeDtypeStruct((num_tokens, n), dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=len(prefetch),
             in_specs=[hbm, vmem, vmem, hbm, hbm, hbm, hbm],
             out_specs=hbm,
             scratch_shapes=[
@@ -1102,16 +1112,15 @@ def gmm_decode_stream_fold(
         name=f"gmm_decode_stream_fold-g_{g}-t_{num_tokens}-k_{k1}-f_{f}"
         f"-c_{chunk_rows}x{slots}-r_{rcap}-b_{'_'.join(map(str, buckets))}"
         f"{'-o_' + overlap.replace('+', '_') if overlap else ''}"
-        f"{'-cc_' + str(cols) if cols != math.gcd(chunk_rows, _ACT_COLS) else ''}",
+        f"{'-cc_' + str(cols) if cols != math.gcd(chunk_rows, _ACT_COLS) else ''}"
+        f"{'-stk' if layer is not None else ''}",
         cost_estimate=pl.CostEstimate(
             flops=2 * size_m * (k1 * n + f * n),
             bytes_accessed=w_bytes + num_tokens * (k1 + n) * 2,
             transcendentals=0,
         ),
     )(
-        group_sizes,
-        group_offset,
-        valid_count.astype(jnp.int32),
+        *prefetch,
         hidden,
         revert_t,
         weights_t,

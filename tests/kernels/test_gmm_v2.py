@@ -462,3 +462,26 @@ def test_gmm_v2_int4_packed_matches_reference():
 
     assert actual.shape == (batch_size, out_size)
     _assert_allclose(actual, expected, atol=3e-1, rtol=3e-1)
+
+
+@pytest.mark.parametrize("fallback_m", [2304])
+def test_gmm_v2_mlp_stacked_pairs_fallback_matches_per_layer(fallback_m):
+    """Past the decode stream (prefill rows), bf16-pair scale stacks are unpacked at row `layer` only
+    (scale_pairs.unpack_layer) and the weight stack read in place: == the per-layer call, bitwise."""
+    _require_tpu()
+    from vllm_torchtpu.kernels.megablox import gmm_v2 as G2
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+    k, f, g, L = 1024, 512, 4, 3
+    keys = jax.random.split(jax.random.key(3), 5)
+    w1 = (jax.random.normal(keys[0], (L, g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (L, g, f, k)) * 2).astype(jnp.float4_e2m1fn)
+    s1f = jax.random.uniform(keys[2], (L, g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2f = jax.random.uniform(keys[3], (L, g, f // 128, 1, k), jnp.float32, 0.01, 0.03)
+    s1 = jnp.stack([scale_pairs.pack(s1f[l].astype(jnp.bfloat16)) for l in range(L)])
+    s2 = jnp.stack([scale_pairs.pack(s2f[l].astype(jnp.bfloat16)) for l in range(L)])
+    lhs = jax.random.uniform(keys[4], (fallback_m, k), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    gs = jnp.asarray([fallback_m // 4] * 4, jnp.int32)
+    for l in range(L):
+        ref = G2.gmm_v2_mlp(lhs, w1[l], w2[l], gs, rhs1_scale=s1[l], rhs2_scale=s2[l], fuse_act="swigluoai")
+        got = G2.gmm_v2_mlp(lhs, w1, w2, gs, rhs1_scale=s1, rhs2_scale=s2, fuse_act="swigluoai", layer=l)
+        assert np.array_equal(np.asarray(got).view(np.uint8), np.asarray(ref).view(np.uint8))
