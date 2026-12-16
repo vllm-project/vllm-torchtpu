@@ -405,6 +405,8 @@ _CONV_REQS = [
     Req(0, 9),
     Req(4, 6),
 ]
+# One token per request: the kernel's slot-order decode path.
+_DECODE_REQS = [Req(5, 1), Req(2, 1), Req(0, 1), Req(1, 1), Req(9, 1), Req(0, 1)]
 
 
 # The XLA reference and the Pallas kernel the TPU entry points run (interpreted).
@@ -425,10 +427,11 @@ def _state_of(history: np.ndarray, channels: int) -> np.ndarray:
 
 @pytest.mark.parametrize("impl", list(_CONV_IMPLS))
 @pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
-def test_short_conv_mixed_batch(heads: int | None, impl: str) -> None:
+@pytest.mark.parametrize("reqs", [_CONV_REQS, _DECODE_REQS], ids=["mixed", "decode"])
+def test_short_conv_mixed_batch(reqs: list[Req], heads: int | None, impl: str) -> None:
     rng = np.random.default_rng(0)
     channels, chan_offset, width, num_slots = 16, 8, 40, 12
-    reqs, max_num_seqs, num_tokens = _CONV_REQS, 10, 32
+    max_num_seqs, num_tokens = 10, 32
     slots = rng.permutation(num_slots)[: len(reqs)]
     state_indices = np.zeros(max_num_seqs, np.int32)  # padded rows alias slot 0
     state_indices[: len(reqs)] = slots
@@ -582,6 +585,49 @@ def test_short_conv_kernel_token_blocks(
     # Bit-exact on TPU; the CPU interpreter may contract a multiply-add.
     np.testing.assert_allclose(_f64(y), _f64(want_y), rtol=2**-7, atol=1e-6)
     assert not np.any(_f64(y[qsl[-1] :])), "padded tokens must return zeros"
+
+
+@pytest.mark.parametrize("odd_slot", ["out_of_range", "negative", "shared"])
+@pytest.mark.parametrize(
+    "heads,channels", [(None, 4608), (2, 256), (None, 200)], ids=str
+)
+def test_short_conv_kernel_decode_step(
+    odd_slot: str, heads: int | None, channels: int
+) -> None:
+    """A decode step at the served widths, against the reference, with and
+    without one request whose slot the decode path cannot take (it is out of
+    range, negative, or another request's)."""
+    rng = np.random.default_rng(4)
+    chan_offset, num_slots, max_num_seqs, num_tokens = 128, 12, 10, 16
+    reqs = [Req(9, 1)] * 6 + [Req(0, 1), Req(2, 1)]
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    state_indices = np.zeros(max_num_seqs, np.int32)
+    state_indices[: len(reqs)] = rng.permutation(num_slots)[: len(reqs)]
+    conv = jax.jit(_CONV_IMPLS["kernel"], static_argnames="chan_offset")
+    ref = jax.jit(sconv.ragged_short_conv, static_argnames="chan_offset")
+    odd = {"out_of_range": num_slots, "negative": -1, "shared": state_indices[1]}
+    for slot in (None, odd[odd_slot]):
+        indices = state_indices.copy()
+        if slot is not None:
+            indices[5] = slot
+        args = (
+            _bf16(rng, (num_tokens, channels)),
+            _bf16(rng, (num_slots, _KERNEL - 1, chan_offset + channels)),
+            jnp.asarray(rng.standard_normal((_KERNEL, channels)), jnp.float32),
+            None if heads is None else _bf16(rng, (num_tokens, heads, _KERNEL)),
+            jnp.asarray(indices),
+            jnp.asarray(qsl),
+            jnp.asarray(dist),
+            jnp.asarray(seq_lens),
+        )
+        want_y, want_pool = ref(*args, chan_offset=chan_offset)
+        y, pool = conv(*args, chan_offset=chan_offset)
+        if slot is None or odd_slot != "shared":  # the reference keeps the first
+            np.testing.assert_array_equal(
+                np.asarray(pool).view(np.uint16), np.asarray(want_pool).view(np.uint16)
+            )
+        np.testing.assert_allclose(_f64(y), _f64(want_y), rtol=2**-7, atol=1e-6)
+        assert not np.any(_f64(y[len(reqs) :])), "padded tokens must return zeros"
 
 
 @pytest.mark.parametrize("impl", list(_CONV_IMPLS))

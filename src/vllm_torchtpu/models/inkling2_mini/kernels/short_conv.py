@@ -24,6 +24,10 @@ of its request, a lag that reaches before the request start reads the
 request's carried state row instead: those rows are copied into per-lag
 override planes, selected per row, so every row keeps the reference's order
 of operations.
+
+A decode step (one token per request, each in its own slot) skips that
+per-request work: it convolves in slot order, where a slot's carried rows are
+its own, and moves the tokens' rows to their slots and back by DMA.
 """
 
 from __future__ import annotations
@@ -76,12 +80,29 @@ def _dma_chunks(block_channels: int, history: int) -> list[tuple[int, int, int]]
     ]
 
 
+def _takes_decode_path(block_tokens: int, num_token_blocks: int) -> bool:
+    """Whether a call can run ``decode``: a one-block step of a decode bucket."""
+    return num_token_blocks == 1 and block_tokens <= _SINGLE_BLOCK_TOKENS
+
+
+def _decode_lanes(block_channels: int, dynamic: bool) -> tuple[int, int]:
+    """``(first lane of the dynamic taps, lanes)`` of the f32 input rows
+    ``decode`` moves: the inputs, then the taps from a 128-lane boundary."""
+    dyn_lane = pl.cdiv(block_channels, _LANES) * _LANES
+    return dyn_lane, dyn_lane + _LANES if dynamic else block_channels
+
+
 def _vmem_bytes(
-    block_tokens: int, block_channels: int, num_slots: int, kernel_size: int
+    block_tokens: int,
+    block_channels: int,
+    num_slots: int,
+    kernel_size: int,
+    dynamic: bool,
 ) -> int:
     """VMEM of one call per the scratch in ``short_conv``: double-buffered x,
     halo and y blocks (bf16), the f32 rows and override planes, the slot rows
-    (bf16 staging and f32) and the per-row and per-slot int32 tables."""
+    (bf16 staging and f32), the per-row and per-slot int32 tables and, for a
+    decode bucket, ``decode``'s f32 input and output rows by token and slot."""
     history = kernel_size - 1
     rows = 2 * (2 * block_tokens + _ROWS) * 2 + (_ROWS + block_tokens) * 4
     overrides = history * block_tokens * 4
@@ -91,11 +112,16 @@ def _vmem_bytes(
     tables = (
         (block_tokens + pl.cdiv(num_slots, 8) * 8) * _table_lanes(block_channels) * 4
     )
-    return block_channels * (rows + overrides + slot_rows) + tables
+    decode_rows = 0
+    if block_tokens <= _SINGLE_BLOCK_TOKENS:
+        _, lanes = _decode_lanes(block_channels, dynamic)
+        rows8 = block_tokens + pl.cdiv(num_slots, 8) * 8
+        decode_rows = rows8 * (lanes + block_channels) * 4
+    return block_channels * (rows + overrides + slot_rows) + tables + decode_rows
 
 
 def _channel_block(
-    block_tokens: int, channels: int, num_slots: int, kernel_size: int
+    block_tokens: int, channels: int, num_slots: int, kernel_size: int, dynamic: bool
 ) -> int:
     limit = channels if block_tokens <= _SINGLE_BLOCK_TOKENS else _MAX_CHANNEL_BLOCK
     if channels % _LANES:
@@ -105,7 +131,7 @@ def _channel_block(
             b for b in range(min(limit, channels), 0, -_LANES) if channels % b == 0
         ]
     for block in blocks:
-        if _vmem_bytes(block_tokens, block, num_slots, kernel_size) <= (
+        if _vmem_bytes(block_tokens, block, num_slots, kernel_size, dynamic) <= (
             _VMEM_BUDGET_BYTES
         ):
             return block
@@ -148,6 +174,8 @@ def _kernel(
     head_width: int,
     chan_offset: int,
     scale: float,
+    decode_path: bool,
+    dyn_lane: int,
 ):
     history = kernel_size - 1
     refs = list(refs)
@@ -155,7 +183,9 @@ def _kernel(
     halo_ref = refs.pop(0) if has_halo else None
     taps_ref = refs.pop(0)
     dyn_ref = refs.pop(0) if num_heads else None
-    _, y_ref, pool_ref, x_ext, override, offsets, shift, staged, slots, sems = refs
+    _, y_ref, pool_ref, x_ext, override, offsets, shift, staged, slots, sems = refs[:10]
+    if decode_path:
+        xf, xs, ys, yt, taken, row_sems = refs[10:]
     block_tokens, block_channels = y_ref.shape
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -197,81 +227,9 @@ def _kernel(
         for copy in slot_copies(to_pool=False):
             copy.start()
 
-    # x_ext[c, _ROWS + q] = row q of the block on lane tile c, in f32.
-    def load_rows(c):
-        cols = lanes_of(c)
-        if halo_ref is None:
-            x_ext[c, pl.ds(0, _ROWS), :] = jnp.zeros((_ROWS, lane), jnp.float32)
-        else:
-            halo = halo_ref[:, cols].astype(jnp.float32)
-            x_ext[c, pl.ds(0, _ROWS), :] = jnp.where(ti > 0, halo, 0.0)
-
-        @pl.loop(0, block_tokens // _ROWS, unroll=True)
-        def _(i):
-            q = pl.multiple_of(i * _ROWS, _ROWS)
-            rows = x_ref[pl.ds(q, _ROWS), cols].astype(jnp.float32)
-            x_ext[c, pl.ds(q + _ROWS, _ROWS), :] = rows
-
-    _lane_tiles(num_tiles, static_tiles, load_rows)
-
-    # slots[k * num_tiles + c, s] = row k of slot s on lane tile c, in f32.
-    @pl.when(ti == 0)
-    def _():
-        for copy in slot_copies(to_pool=False):
-            copy.wait()
-
-        def unpack(c):
-            for k in range(history):
-                rows = staged[k, :, lanes_of(c)].astype(jnp.float32)
-                slots[k * num_tiles + c] = rows
-
-        _lane_tiles(num_tiles, True, unpack)
-
-    def bounds(r):
-        start = qsl_ref[r]
-        return start, qsl_ref[r + 1] - start
-
-    def in_block(p):
-        return (p >= blk_start) & (p < blk_end)
-
-    def state_row(r, k: int, c):
-        """Carried input k of request r on lane tile c, ``[1, lane]``; zero
-        when the request carries none."""
-        slot = read_slot_ref[r]
-        row = slots[k * num_tiles + c, pl.ds(jnp.maximum(slot, 0), 1), :]
-        return jnp.where(slot >= 0, row, 0.0)
-
-    # offsets[q] = the request offset of block row q when it is below
-    # `history`; override[lag - 1, c, q] = what lag `lag` reads instead of row
-    # q - lag when offsets[q] < lag.
-    offsets[...] = jnp.full(offsets.shape, history, jnp.int32)
-
-    def start_rows(r, j: int):
-        start, _ = bounds(r)
-        q = start + j - blk_start
-        offsets[pl.ds(q, 1), :] = jnp.full((1, offsets.shape[1]), j, jnp.int32)
-
-        def copy(c):
-            for lag in range(j + 1, kernel_size):
-                override[lag - 1, c, pl.ds(q, 1), :] = state_row(
-                    r, history - lag + j, c
-                )
-
-        _lane_tiles(num_tiles, True, copy)
-
-    def find_starts(r, count):
-        start, length = bounds(r)
-        for j in range(history):
-            head = (j < length) & in_block(start + j)
-            _branch(head, functools.partial(start_rows, r, j))
-            count += head.astype(jnp.int32)
-        return count
-
-    num_starts = jax.lax.fori_loop(first, end, find_starts, jnp.int32(0))
-
-    def tap_rows(lag: int, c, dyn: jax.Array | None) -> jax.Array:
-        """f32 weights of lag ``lag`` on lane tile c for ``_ROWS`` rows."""
-        tap = jnp.broadcast_to(taps_ref[pl.ds(lag, 1), lanes_of(c)], (_ROWS, lane))
+    def tap_rows(lag: int, c, dyn: jax.Array | None, rows: int = _ROWS) -> jax.Array:
+        """f32 weights of lag ``lag`` on lane tile c for ``rows`` rows."""
+        tap = jnp.broadcast_to(taps_ref[pl.ds(lag, 1), lanes_of(c)], (rows, lane))
         if dyn is None:
             return tap
         if channel_blocks > 1:
@@ -280,128 +238,304 @@ def _kernel(
             for h in range(1, num_heads):
                 other = dyn[:, h * kernel_size + lag : h * kernel_size + lag + 1]
                 col = jnp.where(head == h, other, col)
-            return tap + jnp.broadcast_to(col, (_ROWS, lane))
+            return tap + jnp.broadcast_to(col, (rows, lane))
         lo = c * lane
         parts = []
         for h in range(lo // head_width, (lo + lane - 1) // head_width + 1):
             width = min(lo + lane, (h + 1) * head_width) - max(lo, h * head_width)
             col = h * kernel_size + lag
-            parts.append(jnp.broadcast_to(dyn[:, col : col + 1], (_ROWS, width)))
+            parts.append(jnp.broadcast_to(dyn[:, col : col + 1], (rows, width)))
         return tap + (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
 
-    def convolve(with_starts: bool, c):
-        cols = lanes_of(c)
+    def one_token_per_slot() -> jax.Array:
+        """Whether every request has one token and a slot no other request
+        writes: the case ``decode`` takes."""
+        for s in range(num_slots):
+            taken[s] = 0
 
-        @pl.loop(0, block_tokens // _ROWS, unroll=True)
-        def _(i):
-            q = pl.multiple_of(i * _ROWS, _ROWS)
-            x = x_ext[c, pl.ds(q + _ROWS, _ROWS), :]
-            dyn = None if dyn_ref is None else dyn_ref[pl.ds(q, _ROWS), :]
-            offset = offsets[pl.ds(q, _ROWS), :] if with_starts else None
+        def check(r, ok):
+            slot = write_slot_ref[r]
+            ok &= (slot >= 0) & (qsl_ref[r + 1] - qsl_ref[r] == 1)
+            ok &= taken[jnp.maximum(slot, 0)] == 0
+            taken[jnp.maximum(slot, 0)] = 1
+            return ok
+
+        return jax.lax.fori_loop(0, end, check, total_tokens == end)
+
+    def row_copy(src, src_row, dst, dst_row, sem):
+        return pltpu.make_async_copy(
+            src.at[pl.ds(src_row, 1)], dst.at[pl.ds(dst_row, 1)], sem
+        )
+
+    def decode() -> None:
+        """One token per request: convolve in slot order, where each slot's
+        carried rows are its own. The tokens' inputs (with their dynamic
+        taps) move to their slots' rows and the outputs back, as f32 row
+        DMAs, in place of per-request vector work."""
+        xf[:, pl.ds(0, block_channels)] = x_ref[...].astype(jnp.float32)
+        if dyn_ref is not None:
+            xf[:, pl.ds(dyn_lane, dyn_ref.shape[1])] = dyn_ref[...]
+        # shift[s] = 1 for a slot written with its carried state, 2 for one
+        # written without (its inputs before this token are zero), else 0.
+        shift[...] = jnp.zeros(shift.shape, jnp.int32)
+
+        @pl.loop(0, end)
+        def _(r):
+            slot = write_slot_ref[r]
+            kind = jnp.where(read_slot_ref[r] >= 0, 1, 2)
+            shift[pl.ds(slot, 1), :] = jnp.full((1, shift.shape[1]), kind, jnp.int32)
+            row_copy(xf, r, xs, slot, row_sems.at[0]).start()
+
+        for copy in slot_copies(to_pool=False):
+            copy.wait()
+
+        @pl.loop(0, end)
+        def _(r):
+            row_copy(xf, 0, xs, 0, row_sems.at[0]).wait()
+
+        kind = shift[:, :lane]
+        carried, fresh = kind == 1, kind == 2
+        dyn = None
+        if dyn_ref is not None:
+            dyn = xs[:, pl.ds(dyn_lane, dyn_ref.shape[1])]
+
+        def convolve(c):
+            cols = lanes_of(c)
+            x = xs[:, cols]
+            rows = [staged[k, :, cols].astype(jnp.float32) for k in range(history)]
             acc = x
             for lag in range(kernel_size):
-                src = x if lag == 0 else x_ext[c, pl.ds(q + _ROWS - lag, _ROWS), :]
-                if with_starts and lag:
-                    over = override[lag - 1, c, pl.ds(q, _ROWS), :]
-                    src = jnp.where(offset[:, :lane] < lag, over, src)
-                acc = acc + tap_rows(lag, c, dyn) * src
-            y = acc / scale
-            if with_starts:
-                row = jax.lax.broadcasted_iota(jnp.int32, acc.shape, 0)
-                y = jnp.where(blk_start + q + row < total_tokens, y, 0.0)
-            y_ref[pl.ds(q, _ROWS), cols] = y.astype(y_ref.dtype)
-
-    if single_block:
-        _lane_tiles(num_tiles, static_tiles, functools.partial(convolve, True))
-    else:
-        # Blocks with neither a request start nor padding take the short path.
-        plain = (num_starts == 0) & (blk_end <= total_tokens)
-
-        @pl.when(jnp.logical_not(plain))
-        def _():
-            _lane_tiles(num_tiles, static_tiles, functools.partial(convolve, True))
-
-        @pl.when(plain)
-        def _():
-            _lane_tiles(num_tiles, static_tiles, functools.partial(convolve, False))
-
-    # A request whose state rows shift by m < history (its carried rows m..
-    # become rows ..history - m) shifts with every other such slot, as whole
-    # planes; the rows of this step's inputs are then written per request.
-    shift[...] = jnp.zeros(shift.shape, jnp.int32)
-
-    def writes_state(r):
-        start, length = bounds(r)
-        writes = (write_slot_ref[r] >= 0) & (length > 0)
-        return writes & in_block(start + length - 1)
-
-    def shift_of(r):
-        _, length = bounds(r)
-        return jnp.where(read_slot_ref[r] >= 0, jnp.minimum(length, history), history)
-
-    def mark_shift(r, count):
-        writes = writes_state(r)
-
-        @pl.when(writes)
-        def _():
-            m = shift_of(r)
-            shift[pl.ds(write_slot_ref[r], 1), :] = jnp.full(
-                (1, shift.shape[1]), m, jnp.int32
-            )
-
-        return count + writes.astype(jnp.int32)
-
-    num_writes = jax.lax.fori_loop(first, end, mark_shift, jnp.int32(0))
-
-    @pl.when(num_writes > 0)
-    def _():
-        def shift_planes(c):
-            m = shift[:, :lane]
-            planes = [slots[k * num_tiles + c] for k in range(history)]
+                src = x if lag == 0 else jnp.where(carried, rows[history - lag], 0.0)
+                acc = acc + tap_rows(lag, c, dyn, num_slots) * src
+            ys[:, cols] = acc / scale
             for k in range(history - 1):
-                row = planes[k]
-                for n in range(history - 1 - k, 0, -1):
-                    row = jnp.where(m == n, planes[k + n], row)
-                slots[k * num_tiles + c] = row
+                row = jnp.where(fresh, 0.0, rows[k])
+                staged[k, :, cols] = jnp.where(carried, rows[k + 1], row).astype(
+                    staged.dtype
+                )
+            staged[history - 1, :, cols] = jnp.where(
+                kind > 0, x, rows[history - 1]
+            ).astype(staged.dtype)
 
-        _lane_tiles(num_tiles, True, shift_planes)
-
-    def write_inputs(r, m: int):
-        """Rows ``history - m..`` of the request's slot from this step's
-        inputs; with no carried state, the rows before them are zero."""
-        start, length = bounds(r)
-        last = start + length - 1 - blk_start
-        slot = write_slot_ref[r]
-
-        def write(c):
-            for k in range(history - m, history):
-                row = x_ext[c, pl.ds(last + _ROWS - history + 1 + k, 1), :]
-                if m == history:
-                    row = jnp.where(k >= history - length, row, 0.0)
-                slots[k * num_tiles + c, pl.ds(slot, 1), :] = row
-
-        _lane_tiles(num_tiles, True, write)
-
-    @pl.loop(first, end)
-    def _(r):
-        m = shift_of(r)
-        writes = writes_state(r)
-        for n in range(1, history + 1):
-            _branch(writes & (m == n), functools.partial(write_inputs, r, n))
-
-    @pl.when(ti == pl.num_programs(1) - 1)
-    def _():
-        def pack(c):
-            for k in range(history):
-                rows = slots[k * num_tiles + c].astype(staged.dtype)
-                staged[k, :, lanes_of(c)] = rows
-
-        _lane_tiles(num_tiles, True, pack)
+        _lane_tiles(num_tiles, True, convolve)
         copies = slot_copies(to_pool=True)
         for copy in copies:
             copy.start()
+
+        @pl.loop(0, end)
+        def _(r):
+            row_copy(ys, write_slot_ref[r], yt, r, row_sems.at[1]).start()
+
+        @pl.loop(0, end)
+        def _(r):
+            row_copy(ys, 0, yt, 0, row_sems.at[1]).wait()
+
+        token = jax.lax.broadcasted_iota(jnp.int32, (block_tokens, lane), 0)
+
+        def store(c):
+            cols = lanes_of(c)
+            y = jnp.where(token < total_tokens, yt[:, cols], 0.0)
+            y_ref[:, cols] = y.astype(y_ref.dtype)
+
+        _lane_tiles(num_tiles, True, store)
         for copy in copies:
             copy.wait()
+
+    def general() -> None:
+        # x_ext[c, _ROWS + q] = row q of the block on lane tile c, in f32.
+        def load_rows(c):
+            cols = lanes_of(c)
+            if halo_ref is None:
+                x_ext[c, pl.ds(0, _ROWS), :] = jnp.zeros((_ROWS, lane), jnp.float32)
+            else:
+                halo = halo_ref[:, cols].astype(jnp.float32)
+                x_ext[c, pl.ds(0, _ROWS), :] = jnp.where(ti > 0, halo, 0.0)
+
+            @pl.loop(0, block_tokens // _ROWS, unroll=True)
+            def _(i):
+                q = pl.multiple_of(i * _ROWS, _ROWS)
+                rows = x_ref[pl.ds(q, _ROWS), cols].astype(jnp.float32)
+                x_ext[c, pl.ds(q + _ROWS, _ROWS), :] = rows
+
+        _lane_tiles(num_tiles, static_tiles, load_rows)
+
+        # slots[k * num_tiles + c, s] = row k of slot s on lane tile c, in f32.
+        @pl.when(ti == 0)
+        def _():
+            for copy in slot_copies(to_pool=False):
+                copy.wait()
+
+            def unpack(c):
+                for k in range(history):
+                    rows = staged[k, :, lanes_of(c)].astype(jnp.float32)
+                    slots[k * num_tiles + c] = rows
+
+            _lane_tiles(num_tiles, True, unpack)
+
+        def bounds(r):
+            start = qsl_ref[r]
+            return start, qsl_ref[r + 1] - start
+
+        def in_block(p):
+            return (p >= blk_start) & (p < blk_end)
+
+        def state_row(r, k: int, c):
+            """Carried input k of request r on lane tile c, ``[1, lane]``; zero
+            when the request carries none."""
+            slot = read_slot_ref[r]
+            row = slots[k * num_tiles + c, pl.ds(jnp.maximum(slot, 0), 1), :]
+            return jnp.where(slot >= 0, row, 0.0)
+
+        # offsets[q] = the request offset of block row q when it is below
+        # `history`; override[lag - 1, c, q] = what lag `lag` reads instead of row
+        # q - lag when offsets[q] < lag.
+        offsets[...] = jnp.full(offsets.shape, history, jnp.int32)
+
+        def start_rows(r, j: int):
+            start, _ = bounds(r)
+            q = start + j - blk_start
+            offsets[pl.ds(q, 1), :] = jnp.full((1, offsets.shape[1]), j, jnp.int32)
+
+            def copy(c):
+                for lag in range(j + 1, kernel_size):
+                    override[lag - 1, c, pl.ds(q, 1), :] = state_row(
+                        r, history - lag + j, c
+                    )
+
+            _lane_tiles(num_tiles, True, copy)
+
+        def find_starts(r, count):
+            start, length = bounds(r)
+            for j in range(history):
+                head = (j < length) & in_block(start + j)
+                _branch(head, functools.partial(start_rows, r, j))
+                count += head.astype(jnp.int32)
+            return count
+
+        num_starts = jax.lax.fori_loop(first, end, find_starts, jnp.int32(0))
+
+        def convolve(with_starts: bool, c):
+            cols = lanes_of(c)
+
+            @pl.loop(0, block_tokens // _ROWS, unroll=True)
+            def _(i):
+                q = pl.multiple_of(i * _ROWS, _ROWS)
+                x = x_ext[c, pl.ds(q + _ROWS, _ROWS), :]
+                dyn = None if dyn_ref is None else dyn_ref[pl.ds(q, _ROWS), :]
+                offset = offsets[pl.ds(q, _ROWS), :] if with_starts else None
+                acc = x
+                for lag in range(kernel_size):
+                    src = x if lag == 0 else x_ext[c, pl.ds(q + _ROWS - lag, _ROWS), :]
+                    if with_starts and lag:
+                        over = override[lag - 1, c, pl.ds(q, _ROWS), :]
+                        src = jnp.where(offset[:, :lane] < lag, over, src)
+                    acc = acc + tap_rows(lag, c, dyn) * src
+                y = acc / scale
+                if with_starts:
+                    row = jax.lax.broadcasted_iota(jnp.int32, acc.shape, 0)
+                    y = jnp.where(blk_start + q + row < total_tokens, y, 0.0)
+                y_ref[pl.ds(q, _ROWS), cols] = y.astype(y_ref.dtype)
+
+        if single_block:
+            _lane_tiles(num_tiles, static_tiles, functools.partial(convolve, True))
+        else:
+            # Blocks with neither a request start nor padding take the short path.
+            plain = (num_starts == 0) & (blk_end <= total_tokens)
+
+            @pl.when(jnp.logical_not(plain))
+            def _():
+                _lane_tiles(num_tiles, static_tiles, functools.partial(convolve, True))
+
+            @pl.when(plain)
+            def _():
+                _lane_tiles(num_tiles, static_tiles, functools.partial(convolve, False))
+
+        # A request whose state rows shift by m < history (its carried rows m..
+        # become rows ..history - m) shifts with every other such slot, as whole
+        # planes; the rows of this step's inputs are then written per request.
+        shift[...] = jnp.zeros(shift.shape, jnp.int32)
+
+        def writes_state(r):
+            start, length = bounds(r)
+            writes = (write_slot_ref[r] >= 0) & (length > 0)
+            return writes & in_block(start + length - 1)
+
+        def shift_of(r):
+            _, length = bounds(r)
+            return jnp.where(
+                read_slot_ref[r] >= 0, jnp.minimum(length, history), history
+            )
+
+        def mark_shift(r, count):
+            writes = writes_state(r)
+
+            @pl.when(writes)
+            def _():
+                m = shift_of(r)
+                shift[pl.ds(write_slot_ref[r], 1), :] = jnp.full(
+                    (1, shift.shape[1]), m, jnp.int32
+                )
+
+            return count + writes.astype(jnp.int32)
+
+        num_writes = jax.lax.fori_loop(first, end, mark_shift, jnp.int32(0))
+
+        @pl.when(num_writes > 0)
+        def _():
+            def shift_planes(c):
+                m = shift[:, :lane]
+                planes = [slots[k * num_tiles + c] for k in range(history)]
+                for k in range(history - 1):
+                    row = planes[k]
+                    for n in range(history - 1 - k, 0, -1):
+                        row = jnp.where(m == n, planes[k + n], row)
+                    slots[k * num_tiles + c] = row
+
+            _lane_tiles(num_tiles, True, shift_planes)
+
+        def write_inputs(r, m: int):
+            """Rows ``history - m..`` of the request's slot from this step's
+            inputs; with no carried state, the rows before them are zero."""
+            start, length = bounds(r)
+            last = start + length - 1 - blk_start
+            slot = write_slot_ref[r]
+
+            def write(c):
+                for k in range(history - m, history):
+                    row = x_ext[c, pl.ds(last + _ROWS - history + 1 + k, 1), :]
+                    if m == history:
+                        row = jnp.where(k >= history - length, row, 0.0)
+                    slots[k * num_tiles + c, pl.ds(slot, 1), :] = row
+
+            _lane_tiles(num_tiles, True, write)
+
+        @pl.loop(first, end)
+        def _(r):
+            m = shift_of(r)
+            writes = writes_state(r)
+            for n in range(1, history + 1):
+                _branch(writes & (m == n), functools.partial(write_inputs, r, n))
+
+        @pl.when(ti == pl.num_programs(1) - 1)
+        def _():
+            def pack(c):
+                for k in range(history):
+                    rows = slots[k * num_tiles + c].astype(staged.dtype)
+                    staged[k, :, lanes_of(c)] = rows
+
+            _lane_tiles(num_tiles, True, pack)
+            copies = slot_copies(to_pool=True)
+            for copy in copies:
+                copy.start()
+            for copy in copies:
+                copy.wait()
+
+    if decode_path:
+        fast = one_token_per_slot()
+        _branch(fast, decode)
+        _branch(jnp.logical_not(fast), general)
+    else:
+        general()
 
 
 def short_conv(
@@ -460,9 +594,13 @@ def short_conv(
     first = jnp.sum(qsl[None, 1:] <= block_start, axis=1, dtype=jnp.int32)
     end = jnp.sum(qsl[None, :-1] < block_start + block_tokens, axis=1, dtype=jnp.int32)
     scalars += (first, jnp.minimum(end, num_valid).astype(jnp.int32))
-    block_channels = _channel_block(block_tokens, channels, num_slots, kernel_size)
+    block_channels = _channel_block(
+        block_tokens, channels, num_slots, kernel_size, dyn_taps is not None
+    )
     num_token_blocks = padded // block_tokens
     has_halo = num_token_blocks > 1
+    decode_path = _takes_decode_path(block_tokens, num_token_blocks)
+    dyn_lane, decode_lanes = _decode_lanes(block_channels, dyn_taps is not None)
 
     def pad_tokens(a: jax.Array) -> jax.Array:
         return jnp.pad(a, ((0, padded - num_tokens), (0, 0)))
@@ -516,9 +654,21 @@ def short_conv(
         head_width=head_width,
         chan_offset=chan_offset,
         scale=math.sqrt(num_tap_sets * kernel_size + 1),
+        decode_path=decode_path,
+        dyn_lane=dyn_lane,
     )
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
+    decode_scratch = []
+    if decode_path:
+        decode_scratch = [
+            pltpu.VMEM((block_tokens, decode_lanes), jnp.float32),
+            pltpu.VMEM((num_slots, decode_lanes), jnp.float32),
+            pltpu.VMEM((num_slots, block_channels), jnp.float32),
+            pltpu.VMEM((block_tokens, block_channels), jnp.float32),
+            pltpu.SMEM((num_slots,), jnp.int32),
+            pltpu.SemaphoreType.DMA((2,)),
+        ]
     y, pool_t = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -534,6 +684,7 @@ def short_conv(
                 pltpu.VMEM((history, num_slots, block_channels), pool.dtype),
                 pltpu.VMEM((history * num_tiles, num_slots, lane), jnp.float32),
                 pltpu.SemaphoreType.DMA((len(_dma_chunks(block_channels, history)),)),
+                *decode_scratch,
             ],
         ),
         out_shape=[
