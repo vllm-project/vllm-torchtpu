@@ -34,7 +34,13 @@ inside a compiled region), ``sm_scale`` is folded into ``q`` so one static op
 serves every layer, and ``segment_ids`` are built with tensor ops only --
 ``seg[t] = #{cu_seqlens[i] <= t}`` via a broadcast compare, so each image (and
 the flash padding) gets a distinct, equality-masked segment.
+
+Encoders that do not use ``MMEncoderAttention`` (for example a Hugging Face
+vision tower patched from a model directory) share the same op through
+``get_vision_flash_op`` and ``flash_attention_with_padding_mask``.
 """
+
+from collections.abc import Callable
 
 import jax
 import torch
@@ -75,14 +81,11 @@ class TpuMMEncoderAttention(MMEncoderAttention):
 
     # One shared jax op (sm_scale folded into q -> scale-agnostic), built once,
     # eagerly -- never inside a compiled region.
-    _vision_op = None
+    _vision_op: Callable[..., torch.Tensor] | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if TpuMMEncoderAttention._vision_op is None:
-            op = pallas.jax_op("pallas::vision_flash_attention", _vision_flash_core)
-            op.register_fake(lambda q, k, v, q_seg, kv_seg: torch.empty_like(q))
-            TpuMMEncoderAttention._vision_op = op
+        get_vision_flash_op()
 
     def forward_oot(
         self,
@@ -155,3 +158,53 @@ class TpuMMEncoderAttention(MMEncoderAttention):
     # CustomOp.dispatch_forward routes to forward_oot. Alias forward_tpu to the
     # same impl so an in-tree TPU platform would also pick it up.
     forward_tpu = forward_oot
+
+
+def get_vision_flash_op() -> Callable[..., torch.Tensor]:
+    """The shared vision flash attention op, built on the first call.
+
+    Call it eagerly (for example from a module's ``__init__``), never inside a
+    compiled region. ``sm_scale`` is folded into ``q`` by the callers, so one
+    op serves every layer of every encoder.
+    """
+    op = TpuMMEncoderAttention._vision_op
+    if op is None:
+        built = pallas.jax_op("pallas::vision_flash_attention", _vision_flash_core)
+        built.register_fake(lambda q, k, v, q_seg, kv_seg: torch.empty_like(q))
+        TpuMMEncoderAttention._vision_op = op = built
+    return op
+
+
+def flash_attention_with_padding_mask(
+    op: Callable[..., torch.Tensor],
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    valid: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Non-causal self-attention for rows padded to a common length.
+
+    ``query``, ``key`` and ``value`` are ``[batch, num_heads, seq, head_dim]``;
+    ``valid`` is ``[batch, seq]`` and marks each row's real tokens, which
+    attend only to each other and never to the row's padding. ``op`` is
+    ``get_vision_flash_op()``. The sequence is padded to a multiple of 128 for
+    the kernel and sliced back. Outputs at padding positions attend only to
+    other padding and are not meaningful.
+    """
+    seq_len = query.shape[2]
+    pad = (-seq_len) % _BLOCK_SIZE  # flash kernel needs seq % 128 == 0
+    segment_ids = valid.to(torch.int32)
+    if pad:
+        query, key, value = (F.pad(x, (0, 0, 0, pad)) for x in (query, key, value))
+        segment_ids = F.pad(segment_ids, (0, pad))
+    if scale != 1.0:
+        query = query * scale
+    out = op(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        segment_ids,
+        segment_ids,
+    )
+    return out[:, :, :seq_len]
