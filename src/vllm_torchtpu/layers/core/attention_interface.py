@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import functools
+import inspect
 import math
 from collections.abc import Callable
 from typing import Any, cast
@@ -439,12 +440,17 @@ def sharded_ragged_paged_attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    mm_prefix_ranges: jax.Array | None = None,
 ):
     """Shards along KV heads.
 
     `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
     requests in [distribution[0], distribution[1]); each must hold exactly that
     many query tokens. RPA v3 skips those requests when it is None.
+
+    `mm_prefix_ranges` lets the tokens of each image/video span attend to each
+    other in both directions (see `AttentionMetadata.mm_prefix_ranges`). Only
+    the batched RPA kernel takes it.
     """
 
     qkv_spec = P(None, "model", None)
@@ -499,6 +505,14 @@ def sharded_ragged_paged_attention(
     if attention_sink is not None:
         in_specs += (P("model"),)
         args += (attention_sink,)
+    if mm_prefix_ranges is not None:
+        if "mm_prefix_ranges" not in inspect.signature(func).parameters:
+            raise NotImplementedError(
+                "mm_prefix_ranges needs the batched RPA kernel, which has no "
+                "head_dim==64 variant."
+            )
+        in_specs += (P(None, None, None),)
+        args += (mm_prefix_ranges,)
 
     # Speculative decoding draft-only VMEM relief: cap the KV-fetch block on the
     # local path.
@@ -535,6 +549,10 @@ def sharded_ragged_paged_attention(
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
 
     def _ragged_paged_attention(*args):
+        mm_kwargs: dict[str, Any] = {}
+        if mm_prefix_ranges is not None:
+            mm_kwargs["mm_prefix_ranges"] = args[-1]
+            args = args[:-1]
         return func(
             *args,
             sm_scale=sm_scale,
@@ -547,6 +565,7 @@ def sharded_ragged_paged_attention(
             use_causal_mask=use_causal_mask,
             **layout_kwargs,
             **block_kwargs,
+            **mm_kwargs,
         )
 
     if not shard:
@@ -761,6 +780,7 @@ def attention(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        mm_prefix_ranges=cast("jax.Array | None", md.mm_prefix_ranges),
     )
 
     return kv_cache, output

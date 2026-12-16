@@ -96,6 +96,7 @@ def ref_ragged_paged_attention(
     q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
+    mm_prefix_ranges: jax.Array | None = None,
 ):
     if out_dtype is None:
         out_dtype = jnp.float32 if queries.dtype == jnp.float32 else jnp.bfloat16
@@ -178,6 +179,14 @@ def ref_ragged_paged_attention(
         # Non-causal attention sees the whole sequence; a sliding window is
         # symmetric (|q - k| < sliding_window).
         mask = q_span >= kv_span if use_causal_mask else jnp.ones_like(attn, bool)
+        if mm_prefix_ranges is not None:
+            # The tokens of a range attend to each other in both directions.
+            for first, last in np.asarray(mm_prefix_ranges[i]).tolist():
+                in_range = jnp.logical_and(
+                    jnp.logical_and(first <= q_span, q_span <= last),
+                    jnp.logical_and(first <= kv_span, kv_span <= last),
+                )
+                mask = jnp.logical_or(mask, in_range)
         if sliding_window is not None:
             mask = jnp.logical_and(mask, q_span < kv_span + sliding_window)
             if not use_causal_mask:
@@ -225,6 +234,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         nan_new_seq_idx: int | None = None,
         mask_invalid_v: bool | None = None,
         use_causal_mask: bool = True,
+        mm_prefix_ranges: list[list[tuple[int, int]]] | None = None,
     ):
         if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -352,6 +362,12 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             "v_scale": v_scale,
             "use_causal_mask": use_causal_mask,
         }
+        if mm_prefix_ranges is not None:
+            max_ranges = max(len(ranges) for ranges in mm_prefix_ranges)
+            padded = np.full((max_num_seq, max_ranges, 2), -1, dtype=np.int32)
+            for seq_idx, ranges in enumerate(mm_prefix_ranges):
+                padded[seq_idx, : len(ranges)] = np.array(ranges).reshape(-1, 2)
+            kwargs["mm_prefix_ranges"] = jnp.array(padded)
 
         expected, expected_kv_cache = ref_ragged_paged_attention(
             *jax.tree.map(lambda x: x.copy(), args),
@@ -767,6 +783,53 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
             use_causal_mask=False,
             sliding_window=sliding_window,
+        )
+
+    @parameterized.product(
+        dtype=[jnp.float32, jnp.bfloat16],
+        block_sizes=[
+            # (bq_sz, bkv_sz, bq_csz)
+            (64, 256, 32),
+            (60, 48, 30),
+        ],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+        sliding_window=[None, 5, 128],
+    )
+    def test_ragged_paged_attention_mm_prefix(
+        self, dtype, block_sizes, kv_layout, sliding_window
+    ):
+        # The tokens of each range attend to each other in both directions, so
+        # a Q tile inside a range visits KV tiles past its diagonal, up to the
+        # range's last token. Ranges cross Q block and KV tile boundaries, sit
+        # back to back, and end at the sequence's last token; a sliding window
+        # still bounds how far back a token sees.
+        seq_lens = [(192, 328), (1, 129), (64, 64), (7, 300), (130, 515), (1, 18)]
+        mm_prefix_ranges = [
+            [(140, 200), (210, 327)],
+            [],
+            [(3, 40), (41, 60)],
+            [(294, 298)],
+            [(385, 400), (401, 470), (500, 514)],
+            [],
+        ]
+        bq_sz, bkv_sz, bq_csz = block_sizes
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            dtype,
+            dtype,
+            1000,
+            bq_sz=bq_sz,
+            bkv_sz=bkv_sz,
+            bq_csz=bq_csz,
+            kv_layout=kv_layout,
+            sliding_window=sliding_window,
+            mm_prefix_ranges=mm_prefix_ranges,
         )
 
     @parameterized.product(

@@ -71,6 +71,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.attention.backend import AttentionLayer
+from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -1027,6 +1028,11 @@ class TPUModelRunner(GPUModelRunner):
         self._prefill_ckpt_units: PrefillCheckpointUnits | None = None
         self._prefill_ckpt_offsets_cpu: torch.Tensor | None = None
         self._prefill_ckpt_zero_offsets: dict[int, torch.Tensor] = {}
+        # (max_num_reqs, max_ranges, 2) host staging of
+        # AttentionMetadata.mm_prefix_ranges. Set by
+        # _initialize_attention_kernels when a layer's kernel reads them.
+        self._mm_prefix_ranges_cpu: torch.Tensor | None = None
+        self._mm_prefix_empty_ranges: dict[int, torch.Tensor] = {}
         # True once the slot pool is initialized (hybrid model with mamba
         # layers); gates per-step mamba_state_indices construction.
         self._has_mamba_state: bool = False
@@ -2268,6 +2274,78 @@ class TPUModelRunner(GPUModelRunner):
             offsets = torch.zeros((num_reqs,), dtype=torch.int32).to(self.device)
             self._prefill_ckpt_zero_offsets[num_reqs] = offsets
         return offsets
+
+    def _mm_prefix_clamps_sliding_window(self) -> bool:
+        """Whether the model bounds bidirectional image/video attention by the
+        sliding window (Gemma 4) rather than dropping spans longer than it."""
+        return bool(
+            getattr(self.model, "mm_prefix_clamp_sliding_window", False)
+            or getattr(
+                self.model_config.hf_text_config,
+                "mm_prefix_clamp_sliding_window",
+                False,
+            )
+        )
+
+    def _fill_mm_prefix_ranges(
+        self, start_index: int, num_scheduled_tokens_per_req: np.ndarray
+    ) -> None:
+        """Stages the image/video spans this chunk's prefills attend within; see
+        AttentionMetadata.mm_prefix_ranges."""
+        assert self._mm_prefix_ranges_cpu is not None
+        ranges = self._mm_prefix_ranges_cpu.numpy()
+        ranges.fill(-1)
+        # A lone query token has no later key in the cache to attend to.
+        rows = np.flatnonzero(num_scheduled_tokens_per_req > 1)
+        if rows.size == 0:
+            return
+        spans_per_row = compute_mm_prefix_ranges(
+            [
+                self.requests[
+                    cast(str, self.input_batch.req_ids[start_index + row])
+                ].mm_features
+                for row in rows
+            ],
+            sliding_window=self.model_config.get_sliding_window(),
+            clamp_sliding_window=self._mm_prefix_clamps_sliding_window(),
+            span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
+        )
+        max_ranges = ranges.shape[1]
+        for i, row in enumerate(rows):
+            first = int(self.input_batch.num_computed_tokens_cpu[start_index + row])
+            end = int(self.seq_lens_np[row])
+            # Spans wholly before or after this step's tokens change nothing.
+            spans = sorted(s for s in spans_per_row[i] if s[1] >= first and s[0] < end)
+            if any(s[0] < first or s[1] >= end for s in spans):
+                logger.warning_once(
+                    "An image or video span is split across prefill steps, so "
+                    "its earlier tokens cannot attend to its later ones. Pass "
+                    "--disable-chunked-mm-input."
+                )
+            if len(spans) > max_ranges:
+                logger.warning_once(
+                    "A request prefills more than %d image/video spans in one "
+                    "step; the rest attend causally. Raise "
+                    "VLLM_TPU_MM_PREFIX_MAX_RANGES.",
+                    max_ranges,
+                )
+                spans = spans[:max_ranges]
+            for slot, (span_start, span_end) in enumerate(spans):
+                ranges[row, slot] = (span_start, min(span_end, end - 1))
+
+    def _empty_mm_prefix_ranges(self, num_reqs: int) -> torch.Tensor | None:
+        """Returns cached span-free mm_prefix ranges for a dummy batch bucket of
+        size num_reqs, or None when no layer reads them."""
+        if self._mm_prefix_ranges_cpu is None:
+            return None
+        ranges = self._mm_prefix_empty_ranges.get(num_reqs)
+        if ranges is None:
+            max_ranges = self._mm_prefix_ranges_cpu.shape[1]
+            ranges = torch.full((num_reqs, max_ranges, 2), -1, dtype=torch.int32).to(
+                self.device
+            )
+            self._mm_prefix_empty_ranges[num_reqs] = ranges
+        return ranges
 
     def get_kv_prewarm_shapes(self) -> list[int]:
         return self.kv_cache_manager.get_kv_prewarm_shapes()
@@ -3881,6 +3959,8 @@ class TPUModelRunner(GPUModelRunner):
                 self.seq_lens_np[:num_reqs],
                 num_scheduled_tokens_per_req,
             )
+        if self._mm_prefix_ranges_cpu is not None:
+            self._fill_mm_prefix_ranges(start_index, num_scheduled_tokens_per_req)
         self._check_attention_schedule(
             num_reqs,
             num_scheduled_tokens_per_req,
@@ -4244,6 +4324,13 @@ class TPUModelRunner(GPUModelRunner):
                 "prefill_ckpt_offsets",
                 self._prefill_ckpt_offsets_cpu[:target_num_reqs],
             )
+        mm_prefix_ranges = None
+        if self._mm_prefix_ranges_cpu is not None:
+            # Always pass a ranges tensor (span-free during decode) to keep the
+            # attention op signature static across steps.
+            mm_prefix_ranges = self._upload_unless_unchanged(
+                "mm_prefix_ranges", self._mm_prefix_ranges_cpu[:target_num_reqs]
+            )
 
         is_all_layout = (
             self.pcp_manager is None
@@ -4276,6 +4363,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_ckpt_window=self._mamba_ckpt_window,
             mamba_request_distribution=mamba_request_distribution,
             mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
+            mm_prefix_ranges=mm_prefix_ranges,
             # Unified pool + spec decode: the mamba group builders append
             # their per-request state block ids here for the post-sampling
             # read-offset scatter.
@@ -7181,6 +7269,17 @@ class TPUModelRunner(GPUModelRunner):
         initialized_count = 0
         decode_query_sizes = []
         layer_widths = []
+        mm_prefix_max_ranges = (
+            envs.VLLM_TPU_MM_PREFIX_MAX_RANGES
+            if self.supports_mm_inputs and self.model_config.is_mm_prefix_lm
+            else 0
+        )
+        # A model that clamps (Gemma 4) is bidirectional only in the layers
+        # that clamp, its sliding-window layers.
+        mm_prefix_clamp_only = (
+            mm_prefix_max_ranges > 0 and self._mm_prefix_clamps_sliding_window()
+        )
+        num_mm_prefix_layers = 0
         with set_vllm_model_wrapper_context(
             mesh=self.mesh, vllm_config=self.vllm_config
         ):
@@ -7243,6 +7342,27 @@ class TPUModelRunner(GPUModelRunner):
                             name,
                             _DRAFT_KV_BLOCK_CAP,
                         )
+                    if (
+                        mm_prefix_max_ranges
+                        and not is_draft
+                        and getattr(attn_layer, "use_mm_prefix", False)
+                        and (
+                            not mm_prefix_clamp_only
+                            or getattr(
+                                attn_layer, "mm_prefix_clamp_sliding_window", False
+                            )
+                        )
+                    ):
+                        reason = impl.mm_prefix_unsupported_reason()
+                        if reason is None:
+                            impl.mm_prefix_max_ranges = mm_prefix_max_ranges
+                            num_mm_prefix_layers += 1
+                        else:
+                            logger.warning_once(
+                                "Image and video tokens attend causally instead "
+                                "of in both directions (mm_prefix): %s.",
+                                reason,
+                            )
                     impl.initialize_kernel(cast(AttentionLayer, attn_layer))
                     layer_widths.append(
                         (
@@ -7291,6 +7411,21 @@ class TPUModelRunner(GPUModelRunner):
                         if hasattr(type(module), op_name):
                             _ = getattr(module, op_name)
                             initialized_count += 1
+
+            if num_mm_prefix_layers and self._mm_prefix_ranges_cpu is None:
+                self._mm_prefix_ranges_cpu = torch.full(
+                    (self.max_num_reqs, mm_prefix_max_ranges, 2),
+                    -1,
+                    dtype=torch.int32,
+                    device="cpu",
+                    pin_memory=PIN_MEMORY,
+                )
+                logger.info(
+                    "mm_prefix attention: %d layers attend in both directions "
+                    "within up to %d image/video spans per request.",
+                    num_mm_prefix_layers,
+                    mm_prefix_max_ranges,
+                )
 
             if hasattr(self, "model") and self.model is not None:
                 _prebuild_module_ops(self.model)
@@ -7505,6 +7640,7 @@ class TPUModelRunner(GPUModelRunner):
                 mamba_ckpt_window=self._mamba_ckpt_window,
                 mamba_request_distribution=dummy_mamba_request_distribution,
                 mamba_prefill_ckpt_offsets=dummy_prefill_ckpt_offsets,
+                mm_prefix_ranges=self._empty_mm_prefix_ranges(num_reqs),
                 sequence_layout_descriptor=dummy_layout_descriptor,
             )
             slot_mappings = self.empty_slot_mappings

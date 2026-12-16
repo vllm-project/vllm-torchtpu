@@ -571,6 +571,7 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    mm_prefix_ranges: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -641,6 +642,12 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        mm_prefix_ranges: [max_num_seqs, max_ranges, 2] int32. Per sequence, the
+            (first, last) positions of each span of image or video soft tokens,
+            sorted and disjoint; (-1, -1) in unused slots. A query inside a
+            span also attends to the span's later keys, as upstream vLLM's
+            mm_prefix attention does; a sliding window still bounds how far
+            back it sees. A span has to lie within one call's new tokens.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -699,7 +706,16 @@ def ragged_paged_attention(
         soft_cap=soft_cap,
         mask_value=mask_value,
         causal=use_causal_mask,
+        max_mm_ranges=0 if mm_prefix_ranges is None else mm_prefix_ranges.shape[1],
     )
+    if mm_prefix_ranges is not None and (
+        mm_prefix_ranges.shape != (max_num_seqs, mm_prefix_ranges.shape[1], 2)
+        or mm_prefix_ranges.dtype != jnp.int32
+    ):
+        raise ValueError(
+            f"Expected int32 [{max_num_seqs}, max_ranges, 2] mm_prefix_ranges, got"
+            f" {mm_prefix_ranges.dtype} {mm_prefix_ranges.shape}."
+        )
 
     if k_scale is not None and dynamic_k_scale is not None:
         raise ValueError(
@@ -873,6 +889,11 @@ def ragged_paged_attention(
         else:
             computer_cls = schedule.BaseMetadataComputer
             extra_scalars = ()
+        mm_ranges = None
+        if cfgs.mm_ranges:
+            assert mm_prefix_ranges is not None
+            mm_ranges = mm_prefix_ranges.reshape(-1)
+            extra_scalars = (mm_ranges,)
 
         schedule_hbm = schedule.generate_rpa_metadata(
             cu_q_lens,
@@ -897,6 +918,7 @@ def ragged_paged_attention(
             lse_hbm_in,
             cfgs=cfgs,
             computer_cls=computer_cls,
+            mm_ranges=mm_ranges,
         )
         if return_lse:
             o_out, kv_out, lse_out = result

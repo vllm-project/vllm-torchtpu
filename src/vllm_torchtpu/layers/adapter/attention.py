@@ -308,6 +308,7 @@ def _pallas_rpa_kernel_impl(
     block_major: bool = False,
     subpage_split: int = 1,
     chunk_prefill_size: int | None = None,
+    mm_prefix_ranges: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     pool_shape = kv_cache.shape
     # Fold the block-major pool's `(num_blocks, rows_per_block, *page)` layout so
@@ -361,6 +362,7 @@ def _pallas_rpa_kernel_impl(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
         request_distribution=request_distribution,
+        mm_prefix_ranges=mm_prefix_ranges,
     )
     new_kv_cache, outputs = attention(
         kv_cache,
@@ -593,6 +595,7 @@ def _pallas_rpa_kernel_batched(
     decode_query_size: int = 1,
     block_major: bool = False,
     subpage_split: int = 1,
+    mm_prefix_ranges: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`."""
@@ -625,7 +628,42 @@ def _pallas_rpa_kernel_batched(
         kv_layout=kv_layout,
         block_major=block_major,
         subpage_split=subpage_split,
+        mm_prefix_ranges=mm_prefix_ranges,
     )
+
+
+def _with_mm_prefix_ranges(
+    kernel_fn: Callable[..., tuple[jax.Array, jax.Array]],
+) -> Callable[..., tuple[jax.Array, jax.Array]]:
+    """Makes `mm_prefix_ranges` the last tensor operand of an RPA kernel entry."""
+
+    # `pallas.jax_op` reads the operand types from these annotations.
+    def kernel_with_mm_prefix_ranges(
+        kv_cache: jax.Array,
+        query: jax.Array,
+        key: jax.Array,
+        value: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        sinks: jax.Array | None,
+        mm_prefix_ranges: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return kernel_fn(
+            kv_cache,
+            query,
+            key,
+            value,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            sinks,
+            mm_prefix_ranges=mm_prefix_ranges,
+        )
+
+    return kernel_with_mm_prefix_ranges
 
 
 # ======================================================================================
@@ -848,6 +886,10 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         return PallasBatchedRPAAttentionBackendImpl
 
     @classmethod
+    def supports_mm_prefix(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_subpage_packing(cls) -> bool:
         # Sub-page packing has only been benchmarked on TPU_7X.
         return get_chip_version() == pltpu.ChipVersion.TPU_7X
@@ -961,6 +1003,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
     # request (DFlash: one draft block). None leaves the stage out of the
     # kernel, and RPA v3 then skips requests routed to it.
     chunk_prefill_size: int | None = None
+    # Image/video spans per request that this layer's kernel reads from
+    # `AttentionMetadata.mm_prefix_ranges`; 0 keeps the layer causal. The runner
+    # sets it before initialize_kernel(), for layers that pass
+    # `mm_prefix_unsupported_reason()`.
+    mm_prefix_max_ranges: int = 0
 
     # Bundled (block-major) RPA kernel entry: accepts the full KV cache bundle
     # and a dynamic scalar layer_idx. Registered under a dedicated prefix to avoid
@@ -1155,6 +1202,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             # entry, PCP streaming (both in this key) and per-layer constants.
             self._kernel_entry,
             self.chunk_prefill_size,
+            self.mm_prefix_max_ranges,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1203,6 +1251,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             block_major,
             self._subpage_split,
             chunk_prefill_size,
+            self.mm_prefix_max_ranges,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1260,6 +1309,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
                         "does not support sub-page packing"
                     )
                 entry_kwargs["subpage_split"] = self._subpage_split
+            if "mm_prefix_ranges" in entry_params and not self.mm_prefix_max_ranges:
+                # Bound, or the custom op would take it as a keyword-only tensor.
+                entry_kwargs["mm_prefix_ranges"] = None
             wrapped_fn = functools.partial(
                 self._kernel_entry,
                 mesh=mesh,
@@ -1273,6 +1325,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 use_causal_mask=self.use_causal_mask,
                 **entry_kwargs,
             )
+            if self.mm_prefix_max_ranges:
+                wrapped_fn = _with_mm_prefix_ranges(wrapped_fn)
 
         # Register as a custom op to mark it as an op boundary in Dynamo.
         # This prevents torch.compile from tracing into the Pallas kernel internals.
@@ -1415,6 +1469,26 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 f"{', '.join(unsupported_features)}."
             )
 
+    def mm_prefix_unsupported_reason(self) -> str | None:
+        """Why this layer cannot attend bidirectionally within image/video
+        spans (`mm_prefix_max_ranges`), or None if it can."""
+        if self._kernel_entry is not _pallas_rpa_kernel_batched:
+            return "only the batched RPA kernel (--attention-backend CUSTOM) does"
+        if self.head_size == 64:
+            return "head_size == 64 uses the RPA v3 kernel"
+        if not self.use_causal_mask:
+            return "the layer is non-causal"
+        vllm_config = cast(
+            "VllmConfig | None", get_vllm_model_wrapper_context().vllm_config
+        )
+        if vllm_config is not None:
+            parallel_config = vllm_config.parallel_config
+            if parallel_config.prefill_context_parallel_size > 1:
+                return "prefill context parallel does not"
+            if getattr(parallel_config, "decode_context_parallel_size", 1) > 1:
+                return "decode context parallel does not"
+        return None
+
     @staticmethod
     def _select_kernel_mesh(default_mesh, use_pcp_streaming: bool):
         if not use_pcp_streaming:
@@ -1548,6 +1622,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
         and after the mesh is available via the model wrapper context, but
         before forward().
         """
+        if self.mm_prefix_max_ranges:
+            reason = self.mm_prefix_unsupported_reason()
+            if reason is not None:
+                raise NotImplementedError(
+                    f"mm_prefix attention is not supported here: {reason}."
+                )
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
@@ -1835,10 +1915,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # updates to the full bundle. During profile_run, `ctx.kv_cache_bundle` is None;
         # Dynamo guards on this check trigger retracing once the bundle is initialized.
         if ctx.kv_cache_bundle is not None:
-            if use_pcp_streaming or skip_kv_update:
+            if use_pcp_streaming or skip_kv_update or self.mm_prefix_max_ranges:
                 raise NotImplementedError(
                     "VLLM_TPU_BLOCK_MAJOR_KV=1: the bundled RPA path does "
-                    "not support PCP streaming or KV sharing"
+                    "not support PCP streaming, KV sharing or mm_prefix attention"
                 )
             assert self.rpa_kernel_bundled is not None
             outputs = self.rpa_kernel_bundled(
@@ -1861,6 +1941,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 block_tables = flat_kernel_ids(
                     block_tables, pool_index, layout.num_pools, layout.split
                 )
+            mm_prefix_args: tuple[torch.Tensor, ...] = ()
+            if self.mm_prefix_max_ranges:
+                assert attn_metadata.mm_prefix_ranges is not None
+                mm_prefix_args = (cast(torch.Tensor, attn_metadata.mm_prefix_ranges),)
             # Call the operator
             outputs = rpa_kernel(
                 kv_cache,
@@ -1872,6 +1956,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 attn_metadata.query_start_loc,
                 attn_metadata.request_distribution,
                 sink,
+                *mm_prefix_args,
             )
 
         # Drop the padding added above so callers see the layer's own width.
