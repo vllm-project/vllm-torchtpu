@@ -809,6 +809,24 @@ def test_dspark_loader_name_rules(
 
 
 @pytest.mark.parametrize(
+    "ckpt_name",
+    [
+        "mtp.0.ffn.experts.4.w1.weight",  # stub config: 4 dspark experts
+        "mtp.0.ffn.experts.0.w4.weight",  # unknown shard name
+    ],
+)
+def test_dspark_rejects_unmapped_routed_expert(
+    monkeypatch: pytest.MonkeyPatch, ckpt_name: str
+) -> None:
+    """A routed-expert tensor that matches no mapping must not be dropped."""
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    with pytest.raises(ValueError, match="matches no expert parameter mapping"):
+        dspark.load_weights([(ckpt_name, torch.zeros(64, 16))])
+
+
+@pytest.mark.parametrize(
     ("enable_confidence", "ckpt_name", "expected"),
     [
         (True, "mtp.0.attn.wq_a.weight", "model.layers.0.attn.wq_a.weight"),

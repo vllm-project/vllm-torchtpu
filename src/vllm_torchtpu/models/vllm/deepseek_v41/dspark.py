@@ -641,11 +641,13 @@ class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExpert
         if "weight_scale" in name and loaded_weight.dtype == torch.float8_e8m0fnu:
             loaded_weight = loaded_weight.view(torch.uint8)
         loaded: set[str] = set()
+        matched = False
         # A checkpoint expert can map to several local physical replicas, so
         # load every match; experts owned by other EP ranks return False.
         for param_name, weight_name, expert_id, shard_id in expert_mapping:
             if weight_name not in name:
                 continue
+            matched = True
             mapped = name.replace(weight_name, param_name)
             param = params_dict[mapped]
             if param.weight_loader(
@@ -657,6 +659,16 @@ class DSparkDeepseekV41ForCausalLM(nn.Module, upstream.DeepseekV4MixtureOfExpert
                 return_success=True,
             ):
                 loaded.add(mapped)
+        if not matched:
+            # E.g. an expert id beyond dspark_n_routed_experts, or a shard name
+            # the mapping does not know: skipping it would leave that expert
+            # uninitialized with no error (FP8 loads skip vLLM's own check).
+            # Experts owned by another EP rank do match and just load nothing.
+            raise ValueError(
+                f"DSpark routed-expert weight {name!r} matches no expert "
+                "parameter mapping; check dspark_n_routed_experts and the "
+                "checkpoint's expert names."
+            )
         return loaded
 
     def process_weights_after_loading(self) -> None:
