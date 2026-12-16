@@ -386,6 +386,7 @@ def staging(transport, monkeypatch):
     methods = {
         "_init_staging",
         "_reserve_upload",
+        "reserve_prepared_upload",
         "start_prepared_embeddings",
         "activate_prepared_embeddings",
         "_staged_views",
@@ -509,6 +510,27 @@ def test_bucket_switch_and_prefetch_miss_do_not_reuse_pending_host_data(staging)
     replacement.record_consumers([layer._ready_rows(3)])
     layer.start_prepared_embeddings(torch.ones((4, 2), dtype=torch.int32))
     assert not old.consumers and not replacement.consumers
+
+
+def test_reserved_slot_is_freed_before_its_rows_are_staged(staging):
+    layer, events, weight, scales, dequant = staging
+    for step in range(4):
+        ids = torch.full((3, 2), step + 1)
+        layer.reserve_prepared_upload(3)
+        # The slot's previous consumers are waited for before any row is
+        # gathered, and staging fills that same slot.
+        reserved, synced = layer._reserved_upload, len(events)
+        assert not reserved.consumers
+        upload = layer.start_prepared_embeddings(ids)
+        assert upload is reserved and layer._reserved_upload is None
+        assert not any(isinstance(e, tuple) and e[0] == "sync" for e in events[synced:])
+        layer.activate_prepared_embeddings(3, upload)
+        result = layer._ready_rows(3)
+        assert torch.equal(result, dequant(weight[ids], scales[ids], 32))
+        upload.record_consumers([result])
+    layer.reserve_prepared_upload(3)
+    with pytest.raises(ValueError, match="another token count"):
+        layer.start_prepared_embeddings(torch.ones((4, 2), dtype=torch.int32))
 
 
 @pytest.fixture

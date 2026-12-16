@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Coverage tests for Deepseek V4.1 v2 model SP and mHC pre-sums."""
 
+import contextlib
 import unittest.mock
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -1165,6 +1166,7 @@ def test_split_encoder_stages_tail_engram_after_head_dispatch(monkeypatch):
         _engram_prepared_outside_stage=True,
         _gathered_engram_hashes=hashes,
         _stage_engram_layers=stage_engram,
+        engram_dp_shared_memory=False,
     )
     out = v2_model.DeepseekV41Model._forward_split_encoder(
         model, torch.arange(4), torch.arange(4), None, None, None
@@ -1225,6 +1227,9 @@ def test_split_encoder_downloads_deferred_hashes_after_head_dispatch(monkeypatch
         _pending_engram_hashes=pending,
         _gathered_engram_hashes=None,
         _gather_engram_hashes=download,
+        _reserve_engram_uploads=lambda start, end: order.append(
+            ("reserve", start, end, model._pending_engram_hashes is pending)
+        ),
         _stage_engram_layers=stage_engram,
     )
     out = v2_model.DeepseekV41Model._forward_split_encoder(
@@ -1237,11 +1242,13 @@ def test_split_encoder_downloads_deferred_hashes_after_head_dispatch(monkeypatch
         after_head=lambda: order.append("after_head"),
     )
     assert out == "encoded"
-    # The decoder is planned inside the download's wait for the device.
+    # The decoder is planned, and the upload slots are picked from the pending
+    # hashes' token count, inside the download's wait for the device.
     assert order == [
         "head",
         "dispatch",
         "after_head",
+        ("reserve", 1, 20, True),
         "download",
         (1, 14),
         "middle",
@@ -1555,6 +1562,7 @@ def test_early_split_enqueues_before_host_lookup(monkeypatch):
         encoder_tail_stage=stage("tail"),
         _gathered_engram_hashes=hashes,
         _stage_engram_layers=stage_engram,
+        engram_dp_shared_memory=False,
     )
     v2_model.DeepseekV41Model._forward_split_encoder(
         model, torch.arange(2), torch.arange(2), None, None, None
@@ -1639,6 +1647,7 @@ def test_tail_only_split_stages_tail_engram_after_head_dispatch(monkeypatch):
         _pending_engram_hashes=None,
         _gathered_engram_hashes=hashes,
         _stage_engram_layers=stage_engram,
+        engram_dp_shared_memory=False,
         _record_engram_consumers=lambda *args: None,
     )
     out = v2_model.DeepseekV41Model._forward_split_encoder(
@@ -1646,3 +1655,111 @@ def test_tail_only_split_stages_tail_engram_after_head_dispatch(monkeypatch):
     )
     assert out == "encoded"
     assert order == ["head", "dispatch", (14, 20), "tail"]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_reserve_engram_uploads_only_where_staging_will_take_them(shared):
+    reserved = []
+
+    class _Recording(v2_model.Engram):
+        def reserve_prepared_upload(self, num_tokens):
+            reserved.append((self.layer_hash_index, num_tokens))
+            self._reserved_upload = "slot"
+
+    def engram(index, *, hbm=False, dp_size=1):
+        e = _Recording.__new__(_Recording)
+        torch.nn.Module.__init__(e)
+        e.layer_hash_index = index
+        e.embed_tokens = SimpleNamespace(host_offload=True, dp_size=dp_size)
+        e._uses_hbm = hbm
+        e._reserved_upload = None
+        return e
+
+    model = _model_stub(
+        engram_dp_shared_memory=shared,
+        _prefetched_uploads={3: object()},
+        _gathered_engram_hashes=v2_model._StepHashes(
+            torch.zeros(16, 4), None, eager=False
+        ),
+        layers=[
+            SimpleNamespace(engram=engram(0, hbm=True)),
+            SimpleNamespace(engram=None),
+            SimpleNamespace(engram=engram(1)),
+            SimpleNamespace(engram=engram(2, dp_size=2)),
+            SimpleNamespace(engram=engram(3)),
+        ],
+    )
+    model._reserve_engram_uploads(0, 5)
+    # HBM lookups, DP-split tables and prefetched slots never take a reserved
+    # slot; without a DP-shared table the gather may change the token count.
+    assert reserved == ([(1, 16)] if shared else [])
+    # A forward that fails before staging leaves no reservation behind.
+    model._drop_engram_reservations()
+    assert model.layers[2].engram._reserved_upload is None
+    assert model._reserved_engrams == []
+
+
+def test_split_encoder_prepares_hash_free_work_before_tail_staging(monkeypatch):
+    # The fusion choice and the upload slots need no hashes: both are ready
+    # once the head is enqueued, so the hash download is followed directly by
+    # the Engram row staging and the tail+decoder call.
+    order = []
+    carry = tuple(torch.ones(4, 16).as_subclass(_TpuTensor) for _ in range(5))
+    hashes = object()
+
+    def stage(name):
+        def call(*args, **kwargs):
+            order.append(name)
+            return name if name.startswith("tail") else carry
+
+        return call
+
+    def fuse_decoder():
+        order.append("fusion")
+        return SimpleNamespace(serves=True, context="fused context")
+
+    monkeypatch.setattr(
+        v2_model, "synchronize_tensors", lambda tensors, wait: order.append("dispatch")
+    )
+    monkeypatch.setattr(
+        v2_model, "override_forward_context", lambda context: contextlib.nullcontext()
+    )
+    model = _model_stub(
+        start_layer=0,
+        end_layer=40,
+        _engram_first_split_layer=None,
+        _engram_split_layer=14,
+        _ced_boundary=20,
+        _engram_prepared_outside_stage=True,
+        encoder_head_stage=stage("head"),
+        encoder_tail_stage=stage("tail"),
+        encoder_tail_decoder_stage=stage("tail+decoder"),
+        _fused_decode_compile_sizes=contextlib.nullcontext,
+        _pending_engram_hashes=None,
+        _gathered_engram_hashes=hashes,
+        _reserve_engram_uploads=lambda start, end: order.append(
+            ("reserve", start, end)
+        ),
+        _stage_engram_layers=lambda start, end, gathered: order.append((start, end)),
+        _record_engram_consumers=lambda *args: None,
+    )
+    out = v2_model.DeepseekV41Model._forward_split_encoder(
+        model,
+        torch.arange(4),
+        torch.arange(4),
+        None,
+        None,
+        None,
+        after_head=lambda: order.append("plan"),
+        fuse_decoder=fuse_decoder,
+    )
+    assert out == "tail+decoder"
+    assert order == [
+        "head",
+        "dispatch",
+        "plan",
+        "fusion",
+        ("reserve", 14, 20),
+        (14, 20),
+        "tail+decoder",
+    ]
