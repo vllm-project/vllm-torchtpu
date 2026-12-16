@@ -102,5 +102,84 @@ def main():
     print("OPCHECK_DONE", flush=True)
 
 
+def dot_kc(x, w, *, tn, kc, trans=False):
+    """N tiles of tn, K in chunks of kc accumulated in f32 in order (XLA's K-window iteration)."""
+    t, k = x.shape
+    n = w.shape[0] if trans else w.shape[1]
+    def body(x_ref, w_ref, o_ref):
+        acc = None
+        for c in range(k // kc):
+            xs = x_ref[:, c * kc:(c + 1) * kc]
+            if trans:
+                y = lax.dot_general(xs, w_ref[:, c * kc:(c + 1) * kc], (((1,), (1,)), ((), ())), preferred_element_type=F32)
+            else:
+                y = jnp.dot(xs, w_ref[c * kc:(c + 1) * kc, :], preferred_element_type=F32)
+            acc = y if acc is None else acc + y
+        o_ref[...] = acc.astype(o_ref.dtype)
+    wspec = pl.BlockSpec((tn, k), lambda j: (j, 0)) if trans else pl.BlockSpec((k, tn), lambda j: (0, j))
+    return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct((t, n), x.dtype), grid=(pl.cdiv(n, tn),),
+                          in_specs=[pl.BlockSpec((t, k), lambda j: (0, 0)), wspec],
+                          out_specs=pl.BlockSpec((t, tn), lambda j: (0, j)),
+                          compiler_params=pltpu.CompilerParams(vmem_limit_bytes=100 << 20), name=f"ds_dot_kc{kc}")(x, w)
+
+
+def add_norm_xp(xa, res, w):
+    """residual rounded to bf16 for the output, the norm on the unrounded f32 sum (XLA convert-pair elision)."""
+    def body(a_ref, r_ref, w_ref, o_ref):
+        rf = a_ref[...].astype(F32) + r_ref[...].astype(F32)
+        o_ref[...] = (rf * lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + P.EPS) * w_ref[...]).astype(o_ref.dtype)
+    vm = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct(xa.shape, xa.dtype), in_specs=[vm] * 3, out_specs=vm,
+                          name="ds_add_norm_xp")(xa, res, w.reshape(1, -1).astype(F32))
+
+
+def act_var(y, mode):
+    lim, al, be = P.SWIGLU
+    def body(y_ref, o_ref):
+        v = y_ref[...].astype(F32)
+        d = v.shape[-1] // 2
+        g = jnp.minimum(v[:, :d], lim)
+        u = jnp.clip(v[:, d:], -lim, lim)
+        z = al * g
+        if mode == "f32":
+            sg = jax.nn.sigmoid(z)
+        elif mode == "f32_recip":
+            sg = 1.0 / (1.0 + jnp.exp(-z))
+        elif mode == "f32_tanh":
+            sg = 0.5 * jnp.tanh(0.5 * z) + 0.5
+        else:  # f32_lax
+            sg = lax.logistic(z)
+        o_ref[...] = (g * sg * (u + be)).astype(o_ref.dtype)
+    vm = pl.BlockSpec(memory_space=pltpu.VMEM)
+    t, n2 = y.shape
+    return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct((t, n2 // 2), y.dtype), in_specs=[vm], out_specs=vm,
+                          name=f"ds_act_{mode}")(y)
+
+
+def main2():
+    for t in [int(v) for v in os.environ.get("TS", "8,16,24,32").split(",")]:
+        rows = t // 8 * 7
+        for nm, (k, n) in dict(qkv=(6144, 1280), gu=(6144, 3072)).items():
+            x, w = rnd((t, k), 1), rnd((k, n), 2, k ** -0.5)
+            ref = jax.jit(P.mm)(x, w)
+            for tn in (256, 512):
+                for kc in (3072, 2048, 1536, 1024, 512):
+                    if n % tn == 0:
+                        rep("dot_" + nm, t, f"tn{tn}_kc{kc}", dot_kc(x, w, tn=tn, kc=kc), ref)
+        x, w = rnd((rows, 6144), 3), rnd((25008, 6144), 4, 6144 ** -0.5)
+        ref = jax.jit(lambda a, b: jnp.dot(a, b.T, preferred_element_type=F32).astype(BF16))(x, w)
+        for kc in (3072, 2048, 1536, 1024, 512):
+            rep("lmh", t, f"tn1024_kc{kc}", dot_kc(x, w, tn=1024, kc=kc, trans=True), ref)
+        x, res = rnd((t, 6144), 5), rnd((t, 6144), 6)
+        w = 1.0 + rnd((6144,), 7, 0.05, F32)
+        ra, _ = jax.jit(P.add_norm)(x, res, w)
+        rep("add_norm", t, "xp", add_norm_xp(x, res, w), ra)
+        y = rnd((t, 3072), 10, 3.0)
+        ref = jax.jit(P.act)(y)
+        for m in ("f32", "f32_recip", "f32_tanh", "f32_lax"):
+            rep("act", t, m, act_var(y, m), ref)
+    print("OPCHECK_DONE", flush=True)
+
+
 if __name__ == "__main__":
-    main()
+    main2() if os.environ.get("OPCHECK", "1") == "2" else main()
