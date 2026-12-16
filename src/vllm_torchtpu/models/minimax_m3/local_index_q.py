@@ -44,15 +44,47 @@ EXT = "iq_ext"
 TILE = 256
 
 
+# Kernel A's row cap (mega_moe.MAX_TOKENS = min(TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS, kernel.MAX_ROWS)).
+MEGA_MOE_ROW_CAP = 48
+
+
+def split_rows(num_tokens) -> bool:
+    """Whether a step of `num_tokens` rows is in the index-split rows
+    (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN..MAX_TOKENS), the only steps whose
+    attention reads the companion's lanes (ops/msa.py's split branch)."""
+    hi = envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS
+    return bool(hi) and max(1, envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS) <= num_tokens <= hi
+
+
+def qkvn_overlap(mega_max: int, opts, split_min: int, split_max: int) -> tuple | None:
+    """The step sizes (lo, hi) where Kernel A's qkvn (T <= mega_max, capped at
+    MEGA_MOE_ROW_CAP, with "qkvn" in `opts`) hands the next layer's attention a
+    computed qkv AND the step is in the index-split rows
+    (max(1, split_min)..split_max; split_max 0: unbounded): the companion
+    would have no input rows. None: no such step."""
+    m_hi = min(int(mega_max or 0), MEGA_MOE_ROW_CAP)
+    if m_hi <= 0 or "qkvn" not in set(opts):
+        return None
+    # split_max 0 (the split off: LOCAL_Q never marks a layer then): no upper bound, the old any-T refusal
+    lo, hi = max(1, int(split_min or 0)), min(int(split_max), m_hi) if split_max else m_hi
+    return (lo, hi) if lo <= hi else None
+
+
 def refusals() -> list[str]:
     """Env combinations that hand the attention a computed qkv without the
-    input rows the companion linear contracts."""
+    input rows the companion linear contracts, on a step that takes the
+    split branch. Kernel A's qkvn only on steps of T <= MEGA_MOE_MAX_TOKENS:
+    refused only when such a T is also in the index-split rows (e.g. c16
+    INDEX_SPLIT_MIN_TOKENS=16 with MEGA_MOE_MAX_TOKENS=8 is accepted; the
+    attention then touches the companion on the qkvn steps, `touch`)."""
     out = []
     if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR:
         out.append("TPU_MINIMAX_M3_FUSED_RESIDUAL_AR passes qkv without its rows")
-    opts = envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.split("+")
-    if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS and "qkvn" in opts:
-        out.append("TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn passes qkv without its rows")
+    both = qkvn_overlap(envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS, envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.split("+"),
+                        envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS, envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS)
+    if both is not None:
+        out.append(f"TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn passes qkv without its rows (T {both[0]}..{both[1]} take both "
+                   "Kernel A qkvn and the index split)")
     return out
 
 

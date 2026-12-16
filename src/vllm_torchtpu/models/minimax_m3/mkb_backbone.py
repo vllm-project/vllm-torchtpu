@@ -125,6 +125,145 @@ def _windows(sizes, pads) -> tuple:
         out.append((lo, hi))
     return tuple(out)
 
+
+# ------------------------------------------------------------------------------------------------ the plan table
+# TPU_MINIMAX_M3_MK_BACKBONE_PLANS: extra plans next to the main one (MODE / MIN..MAX_TOKENS / SKIP_TOKENS), each
+# serving its own decode T window, e.g. c16 "full@8-8": the MODE=full plan (Kernel A + EP layers) at T8 next to a
+# MODE=ws main plan (whose c32split prologue cannot serve T < 16). A step runs at most one plan (select): the main
+# plan when its window takes T (as before), else the first extra plan whose window takes T. The extra plans are
+# armed after the main one, each under plan_scope (its MODE / ATTN_KIND / MIN / MAX / SKIP as the env and module
+# globals while its ops are built and traced).
+PLANS_ATTR = "_mkb_plans"
+EXTRA_MODES = ("full",)  # the modes an extra plan may take (MODE=full: no step prologue shared with the main plan)
+
+
+@dataclasses.dataclass(frozen=True)
+class PlanSpec:
+    """One extra plan: its mode and the decode T range [lo, hi] it serves."""
+
+    mode: str
+    lo: int
+    hi: int
+
+    @property
+    def tag(self) -> str:
+        """Op-name prefix of the plan's jax_ops (the main plan's names stay unprefixed)."""
+        return f"{self.mode}{self.lo}_{self.hi}_"
+
+
+def plan_specs(spec: str | None = None) -> tuple:
+    """TPU_MINIMAX_M3_MK_BACKBONE_PLANS ("full@8-8", "full@8", "full@1-8,full@24-24") -> PlanSpecs sorted by lo.
+    Raises ValueError on a malformed item, an unknown mode or an empty range (overlaps: plan_spec_refusals)."""
+    spec = envs.TPU_MINIMAX_M3_MK_BACKBONE_PLANS if spec is None else spec
+    out = []
+    for item in str(spec or "").replace("+", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        m = re.fullmatch(r"([a-z0-9]+)@(\d+)(?:-(\d+))?", item)
+        if m is None:
+            raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS: bad item {item!r} (<mode>@<lo>-<hi> or <mode>@<T>)")
+        mode_, lo = m.group(1), int(m.group(2))
+        hi = int(m.group(3)) if m.group(3) is not None else lo
+        if mode_ not in EXTRA_MODES:
+            raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS: {item!r}: mode {mode_!r}, one of {EXTRA_MODES}")
+        if not 1 <= lo <= hi:
+            raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS: {item!r}: need 1 <= lo <= hi")
+        out.append(PlanSpec(mode_, lo, hi))
+    return tuple(sorted(out, key=lambda p: (p.lo, p.hi)))
+
+
+def plan_spec_refusals(specs, *, main_mode: str, min_tokens: int, max_tokens: int, skip) -> list[str]:
+    """The extra plans' T ranges against each other and the main plan's MKB set (MIN..MAX_TOKENS minus SKIP_TOKENS,
+    none under MODE=layout), on the integers (the compile buckets are not known here: conservative). One line per
+    problem; empty = OK."""
+    out = []
+    specs = sorted(specs, key=lambda p: (p.lo, p.hi))
+    for a, b in zip(specs, specs[1:]):
+        if b.lo <= a.hi:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS: {a.mode}@{a.lo}-{a.hi} and {b.mode}@{b.lo}-{b.hi} overlap")
+    if main_mode != "layout":
+        for p in specs:
+            both = [t for t in range(max(p.lo, min_tokens, 1), min(p.hi, max_tokens) + 1) if t not in skip]
+            if both:
+                out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS: {p.mode}@{p.lo}-{p.hi} overlaps the main plan's window "
+                           f"(MIN..MAX_TOKENS {min_tokens}..{max_tokens}, SKIP_TOKENS {sorted(skip) or '-'}) at T "
+                           f"{both[0]}..{both[-1]}")
+    return out
+
+
+def plan_window(lo_tokens: int, hi_tokens: int, paddings=None) -> tuple:
+    """An extra plan's T range [lo_tokens, hi_tokens] as an open interval (lo, hi) whose bounds sit halfway between
+    the range's outer compile buckets and their neighbours (none known: -/+ 8), as ws_windows' do: the bounds are not
+    buckets, so neither this test nor its negation can meet a bucket-valued bound of the main plan's tests (its
+    MIN..MAX / SKIP windows) at the trace's hint and pin the dynamic token dim. Plain loops (runs inside the trace)."""
+    pads = PADDINGS["p"] if paddings is None else paddings
+    a, b = lo_tokens, hi_tokens
+    found_a = found_b = False
+    for p in pads:
+        if p >= lo_tokens and (not found_a or p < a):
+            a, found_a = p, True
+        if p <= hi_tokens and (not found_b or p > b):
+            b, found_b = p, True
+    prev, nxt = a - 8, b + 8
+    found_p = found_n = False
+    for p in pads:
+        if p < a and (not found_p or p > prev):
+            prev, found_p = p, True
+        if p > b and (not found_n or p < nxt):
+            nxt, found_n = p, True
+    if not found_p and prev < 0:
+        prev = 0
+    return (prev + a) // 2, -(-(b + nxt) // 2)
+
+
+def plan_buckets(lo_tokens: int, hi_tokens: int, paddings) -> tuple:
+    """The compile buckets an extra plan's window takes (host side)."""
+    lo, hi = plan_window(lo_tokens, hi_tokens, paddings)
+    return tuple(sorted(int(p) for p in paddings if lo < int(p) < hi))
+
+
+_SCOPE: dict = {"spec": None}  # plan_scope: the extra plan being armed (its ops are wrapped in its token globals)
+
+
+@contextlib.contextmanager
+def _token_globals(min_tokens: int, max_tokens: int, skip: frozenset):
+    """MIN_TOKENS / MAX_TOKENS / SKIP_TOKENS swapped for an extra plan (arm, its ops' trace: pad_tokens())."""
+    global MIN_TOKENS, MAX_TOKENS, SKIP_TOKENS
+    saved = MIN_TOKENS, MAX_TOKENS, SKIP_TOKENS
+    MIN_TOKENS, MAX_TOKENS, SKIP_TOKENS = min_tokens, max_tokens, skip
+    try:
+        yield
+    finally:
+        MIN_TOKENS, MAX_TOKENS, SKIP_TOKENS = saved
+
+
+@contextlib.contextmanager
+def plan_scope(spec: PlanSpec):
+    """While an extra plan is armed: its mode / ATTN_KIND (c16) / MIN / MAX / SKIP as the env (mode(), attn_kind(),
+    envs.*) and the module globals (MIN_TOKENS, MAX_TOKENS, SKIP_TOKENS, pad_tokens()); every jax_op built inside
+    is renamed with spec.tag and traced (body and fake) under the same token globals (_jax_op)."""
+    over = {"TPU_MINIMAX_M3_MK_BACKBONE_MODE": spec.mode, "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND": "c16",
+            "TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS": str(spec.lo),
+            "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": str(spec.hi), "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS": None}
+    saved = _SCOPE["spec"]
+    _SCOPE["spec"] = spec
+    try:
+        with env_scope(over), _token_globals(spec.lo, spec.hi, frozenset()):
+            yield
+    finally:
+        _SCOPE["spec"] = saved
+
+
+def _token_scoped(fn, spec: PlanSpec):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _token_globals(spec.lo, spec.hi, frozenset()):
+            return fn(*args, **kwargs)
+
+    return wrapped
+
+
 MODES = ("full", "attn", "layout", "ws")  # ws: c32 whole-step program (mkb/ws_period), layers WS_FIRST..59 in one call
 ATTN_KINDS = ("c16", "c32split", "c32ns")
 C32_KINDS = ("c32split", "c32ns")
@@ -224,8 +363,8 @@ def ws_step(plan: Any, num_tokens: int) -> bool:
 
 def ws_applies(model: Any, num_tokens: int) -> bool:
     """applies() and ws_step(): the step runs the whole-step program (host side: tally, warmup check)."""
-    plan = plan_of(model)
-    return plan is not None and ws_step(plan, num_tokens) and applies(model, num_tokens)
+    plan = select(model, num_tokens)
+    return plan is not None and ws_step(plan, num_tokens)
 
 
 def ws_refusals(buckets, paddings, *, min_tokens: int, max_tokens: int, skip, ops=None,
@@ -273,21 +412,50 @@ def arm_ws(model: Any, paddings, route_bound: int | None) -> tuple:
 
 
 _WS_WARM: set = set()  # MODE=ws: the WS buckets a warmup forward ran as whole-step steps
+_PLAN_WARM: set = set()  # TPU_MINIMAX_M3_MK_BACKBONE_PLANS: (extra plan tag, T) a warmup forward ran on that plan
 
 
 def note_warmup(model: Any, num_tokens: int) -> None:
-    """Runner, inside a warmup forward's context: record a WS bucket the step runs as a whole-step step. applies()
-    reads shapes only, so the host answer here is the trace's branch."""
+    """Runner, inside a warmup forward's context: record a WS bucket the step runs as a whole-step step, and the
+    extra plan (if any) a step runs on. select() reads shapes only, so the host answer here is the trace's branch."""
     holder = plan_holder(model)
-    if holder is not None and ws_applies(holder, num_tokens):
+    if holder is None:
+        return
+    plan = select(holder, num_tokens)
+    if plan is None:
+        return
+    if ws_step(plan, num_tokens):
         _WS_WARM.add(int(num_tokens))
+    if plan.spec is not None:
+        _PLAN_WARM.add((plan.spec.tag, int(num_tokens)))
+
+
+def check_plans_warmed(model: Any) -> list:
+    """The extra plans' compile buckets (plan_buckets over the runner's buckets) no warmup forward ran on their plan,
+    as "tag:T" (logged: such a bucket compiles at its first serving step, or the warmup ran it as a prefill-shaped
+    step; a warning, not a boot failure)."""
+    holder = plan_holder(model)
+    missing = []
+    for p in (plans_of(holder) if holder is not None else ())[1:]:
+        for b in plan_buckets(p.spec.lo, p.spec.hi, PADDINGS["p"]):
+            if (p.spec.tag, b) not in _PLAN_WARM:
+                missing.append(f"{p.spec.tag}{b}")
+    if missing:
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_PLANS: warmup never ran %s on the extra plan (warmed %s)",
+                       missing, sorted(_PLAN_WARM))
+    elif holder is not None and len(plans_of(holder)) > 1:
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_PLANS: warmup compiled the extra plans at %s",
+                       sorted(_PLAN_WARM))
+    return missing
 
 
 def check_ws_warmed(model: Any) -> None:
     """Runner, after the warmup ladder: every WS bucket was traced and compiled on the whole-step branch (else its
-    first serving step would compile). Raises naming the missing buckets."""
+    first serving step would compile). Raises naming the missing buckets. Also logs the extra plans' unwarmed
+    buckets (check_plans_warmed)."""
     holder = plan_holder(model)
     plan = None if holder is None else plan_of(holder)
+    check_plans_warmed(model)
     if getattr(plan, "mode", None) != "ws":
         return
     if missing := sorted(set(ws_buckets()) - _WS_WARM):
@@ -389,6 +557,10 @@ def _jax_op(name: str, mesh, body, names, in_specs, out_specs, fake, list_names:
 
     over = trace_env() if over is None else over
     body, fake = _scoped(body, over), _scoped(fake, over)
+    spec = _SCOPE["spec"]
+    if spec is not None:  # an extra plan's op (plan_scope): its own name, traced under its token globals
+        name = name.replace("pallas::minimax_m3_mkb_", "pallas::minimax_m3_mkb_" + spec.tag, 1)
+        body, fake = _token_scoped(body, spec), _token_scoped(fake, spec)
     sharded = jax.shard_map(body, mesh=mesh, in_specs=tuple(in_specs), out_specs=out_specs, check_vma=False)
     nout = len(out_specs) if isinstance(out_specs, tuple) else 1
     fn = _annotated(tuple(names), sharded, nout, tuple(list_names))
@@ -451,6 +623,11 @@ class Plan:
     ws_ops: dict = dataclasses.field(default_factory=dict)  # MODE=ws: decode T -> the whole-step program jax_op
     ws_cfg: dict = dataclasses.field(default_factory=dict)  # MODE=ws: first / layers / aux rows (mkb_ws.arm_ws)
     last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
+    # TPU_MINIMAX_M3_MK_BACKBONE_PLANS: an extra plan's spec (its mode and T range; None: the main plan, whose range is
+    # the module globals MIN_TOKENS / MAX_TOKENS / SKIP_TOKENS, read at call time) and its EP moe offset (None: read
+    # mkb_layout.stats() at call time, the main plan's form)
+    spec: Any = None
+    moe_offset: int | None = None
 
 
 def pad_tokens() -> int:
@@ -461,35 +638,73 @@ def pad_tokens() -> int:
 
 
 def plan_of(model: Any) -> Plan | None:
+    """The main plan (the one arm() builds from MODE / MIN..MAX_TOKENS / SKIP_TOKENS)."""
     return model.__dict__.get(PLAN_ATTR)
 
 
+def plans_of(model: Any) -> tuple:
+    """Every plan on `model`: the main plan first, then the extra plans (TPU_MINIMAX_M3_MK_BACKBONE_PLANS) in spec
+    order. () when not armed."""
+    plans = model.__dict__.get(PLANS_ATTR)
+    if plans is not None:
+        return plans
+    plan = plan_of(model)
+    return () if plan is None else (plan,)
+
+
+def plan_range(plan: Any) -> tuple:
+    """(min_tokens, max_tokens, skip) of a plan: an extra plan's spec, the module globals for the main plan."""
+    spec = getattr(plan, "spec", None)
+    if spec is None:
+        return MIN_TOKENS, MAX_TOKENS, SKIP_TOKENS
+    return spec.lo, spec.hi, frozenset()
+
+
 def applies(model: Any, num_tokens: int) -> bool:
-    """Whether this step runs the MKB backbone (a shape guard in the trace): a decode step of whole 8-row tiles
-    of MIN_TOKENS..MAX_TOKENS rows, not in SKIP_TOKENS, with the caches bound."""
+    """Whether this step runs an MKB plan (a shape guard in the trace): select() found one."""
+    return select(model, num_tokens) is not None
+
+
+def select(model: Any, num_tokens: int) -> Plan | None:
+    """The plan this step runs (a shape guard in the trace), or None (served): a decode step with the caches bound
+    whose T is in the main plan's window (MIN_TOKENS..MAX_TOKENS rows, not in SKIP_TOKENS) or else in an extra
+    plan's (plan_window): pick(), then the cache / decode-step checks."""
     from vllm.forward_context import get_forward_context
 
     from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
 
-    plan = plan_of(model)
-    # no T % 8 test: a divisibility guard on the symbolic T would specialize the compile range's trace
-    if plan is None or plan.mode == "layout":
-        return False
-    # the MIN..MAX test as an open interval between the neighbour buckets too: with SKIP_TOKENS next to MIN (c16:
-    # MIN 16, skip 24) the trace at T = 16 would get T >= 16 from MIN and T <= 16 from the skip window (pinned)
-    lo, hi = mkb_range_window()
-    if not lo < num_tokens < hi:
-        return False
-    # bound comparisons only, as the window's (the same static shape guard; no data-dependent test); open
-    # intervals between the neighbour buckets: an equality would specialize the dynamic token dim (skip_windows)
-    if any(lo < num_tokens < hi for lo, hi in skip_windows()):
-        return False
+    plan = pick(model, num_tokens)
+    if plan is None:
+        return None
     attn = plan.sites[0].layer.self_attn
     md = get_forward_context().attn_metadata
     if not isinstance(md, dict) or attn.kv_cache.kv_cache.numel() == 0:
-        return False
+        return None
     num_seqs = md[attn.kv_cache.prefix].seq_lens.shape[0]
-    return not msa_indexer.is_prefill_step(num_tokens, num_seqs, attn.decode_rows)
+    return None if msa_indexer.is_prefill_step(num_tokens, num_seqs, attn.decode_rows) else plan
+
+
+def pick(model: Any, num_tokens: int) -> Plan | None:
+    """select()'s shape part: the plan whose T window takes num_tokens (main plan first, then the extra plans in spec
+    order), or None. Only open-interval bound comparisons on T: never dict[T] or lo <= T <= hi (vLLM traces with the
+    token dim dynamic; a guard pair meeting at the trace's hint pins it, tests/.../test_mkb_dynamic_guards.py)."""
+    plan = plan_of(model)
+    # no T % 8 test: a divisibility guard on the symbolic T would specialize the compile range's trace
+    if plan is None or plan.mode == "layout":
+        return None
+    # the MIN..MAX test as an open interval between the neighbour buckets too: with SKIP_TOKENS next to MIN (c16:
+    # MIN 16, skip 24) the trace at T = 16 would get T >= 16 from MIN and T <= 16 from the skip window (pinned)
+    lo, hi = mkb_range_window()
+    # bound comparisons only, as the window's (the same static shape guard; no data-dependent test); open
+    # intervals between the neighbour buckets: an equality would specialize the dynamic token dim (skip_windows)
+    if not lo < num_tokens < hi or any(lo < num_tokens < hi for lo, hi in skip_windows()):
+        plan = None
+        for p in model.__dict__.get(PLANS_ATTR, ())[1:]:
+            a, b = plan_window(p.spec.lo, p.spec.hi)
+            if a < num_tokens < b:
+                plan = p
+                break
+    return plan
 
 
 _TALLY: dict = {"mkb": {}, "served": {}, "large": {}, "bumped": {}, "ws": {}, "n": 0}
@@ -550,14 +765,56 @@ def route_large_bucket(natural: int, max_q_len: int, paddings, *, bound: int | N
     return route_target(paddings, hi)
 
 
+def main_buckets(paddings) -> tuple:
+    """The compile buckets the main plan's window takes (MIN..MAX_TOKENS window minus the SKIP windows; host side)."""
+    lo, hi = mkb_range_window(paddings=paddings)
+    sk = skip_windows(paddings=paddings)
+    return tuple(int(p) for p in sorted(paddings) if lo < p < hi and not any(a < p < b for a, b in sk))
+
+
+def plan_bucket_refusals(plans, paddings) -> list[str]:
+    """The plan table on the runner's buckets: every extra plan's window takes at least one compile bucket, none of
+    the main plan's, none of another extra plan's. One line per problem; empty = OK."""
+    out, taken = [], {}
+    main = plans[0] if plans else None
+    if main is not None and main.mode != "layout":
+        taken = {b: "the main plan" for b in main_buckets(paddings)}
+    for p in plans[1:]:
+        name = f"{p.spec.mode}@{p.spec.lo}-{p.spec.hi}"
+        bs = plan_buckets(p.spec.lo, p.spec.hi, paddings)
+        if not bs or not any(p.spec.lo <= b <= p.spec.hi for b in bs):
+            out.append(f"{name}: no compile bucket in [{p.spec.lo}, {p.spec.hi}] (buckets {list(paddings)})")
+        for b in bs:
+            if b in taken:
+                out.append(f"{name}: bucket {b} is also {taken[b]}'s")
+            taken.setdefault(b, name)
+    return out
+
+
+def plan_table(model: Any) -> str:
+    """One line naming each plan and the buckets it takes (PADDINGS)."""
+    plans = plans_of(model)
+    if not plans:
+        return "-"
+    pads = PADDINGS["p"]
+    rows = [f"main {plans[0].mode}/{plans[0].attn_kind} T {list(main_buckets(pads))}"]
+    rows += [f"{p.spec.mode}@{p.spec.lo}-{p.spec.hi} T {list(plan_buckets(p.spec.lo, p.spec.hi, pads))}"
+             for p in plans[1:]]
+    return "; ".join(rows)
+
+
 def arm_route_large(model: Any, paddings) -> int | None:
     """Runner, after arm(): whether ROUTE_LARGE routes this model's large-class steps. Returns the large-class
     q_len bound (the runner then routes) or None, logging why not; sets route_large() for the layer traces."""
     _ROUTE["on"] = False
     PADDINGS["p"] = tuple(sorted({int(p) for p in (paddings or ())}))
+    holder = plan_holder(model)
+    if holder is not None and len(plans_of(holder)) > 1:
+        if bad := plan_bucket_refusals(plans_of(holder), PADDINGS["p"]):
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_PLANS: " + "; ".join(bad))
+        logger.warning("[mkb] plan table over buckets %s: %s", list(PADDINGS["p"]), plan_table(holder))
     if not getattr(envs, "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE", False):
         return None
-    holder = plan_holder(model)
     bound = large_q_bound(None if holder is None else plan_of(holder))
     target = route_target(paddings)
     if bound is None or target is None:
@@ -566,6 +823,11 @@ def arm_route_large(model: Any, paddings) -> int | None:
                        "no c32 MKB attention plan (mode attn, kind c32split / c32ns)" if bound is None else
                        f"no compile bucket above MAX_TOKENS={MAX_TOKENS} (paddings {sorted(paddings)})")
         return None
+    for p in plans_of(holder)[1:]:
+        if target in plan_buckets(p.spec.lo, p.spec.hi, paddings):
+            # a routed step holds a large-class request: it must run served at the target, not on another plan
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE: the route target bucket {target} is in the "
+                               f"extra plan {p.spec.mode}@{p.spec.lo}-{p.spec.hi}'s window")
     _ROUTE["on"] = True
     logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE=1: decode steps of T %d..%d (skip %s) with a "
                    "request of more than %d scheduled tokens run at the served bucket %d; the c32 layer ops drop "
@@ -594,18 +856,23 @@ def tally(model: Any, num_tokens: int, max_q_len: int | None = None) -> None:
     plan = None if holder is None else plan_of(holder)
     if plan is None:
         return
-    mk = applies(holder, num_tokens)
+    chosen = select(holder, num_tokens)
+    mk = chosen is not None
     side = _TALLY["mkb" if mk else "served"]
     side[num_tokens] = side.get(num_tokens, 0) + 1
-    if mk and ws_step(plan, num_tokens):
+    if mk and ws_step(chosen, num_tokens):
         _TALLY["ws"][num_tokens] = _TALLY["ws"].get(num_tokens, 0) + 1
+    if mk and chosen.spec is not None:  # an extra plan (TPU_MINIMAX_M3_MK_BACKBONE_PLANS)
+        ex = _TALLY.setdefault("plans", {})
+        ex[num_tokens] = ex.get(num_tokens, 0) + 1
     if mk and max_q_len is not None:
-        bound = large_q_bound(plan)
+        bound = large_q_bound(chosen)
         if bound is not None and max_q_len > bound:
             _TALLY["large"][num_tokens] = _TALLY["large"].get(num_tokens, 0) + 1
     _TALLY["n"] += 1
     if _TALLY["n"] % TALLY_EVERY == 0:
-        extra = "".join(f" {k} {dict(sorted(_TALLY[k].items()))}" for k in ("ws", "large", "bumped") if _TALLY.get(k))
+        extra = "".join(f" {k} {dict(sorted(_TALLY[k].items()))}" for k in ("ws", "plans", "large", "bumped")
+                        if _TALLY.get(k))
         logger.warning("[mkb] step tally after %d steps: mkb %s served %s%s", _TALLY["n"],
                        dict(sorted(_TALLY["mkb"].items())), dict(sorted(_TALLY["served"].items())), extra)
 
@@ -635,12 +902,26 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
             env.get("TPU_MINIMAX_M3_SP_A2A_OPROJ", "") == "replicate":
         out.append("ATTN_KIND c32split / c32ns need the 2-D o_proj weight: TPU_MINIMAX_M3_SP_A2A_OPROJ=replicate stores it "
                    "[n, hl, H] (use gather)")
-    # local_index_q.refusals on the env (raised at model load otherwise)
+    # local_index_q.refusals on the env (raised at model load otherwise): Kernel A qkvn (T <= MEGA_MOE_MAX_TOKENS)
+    # only conflicts on the steps that also take the index split (INDEX_SPLIT_MIN..MAX_TOKENS)
     if (env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q", "") or "0") not in ("0", "false", "") and \
             (env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "") or "0") != "0":
-        if (env.get("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", "") or "0") != "0" and \
-                "qkvn" in env.get("TPU_MINIMAX_M3_MEGA_MOE_OPTS", "").split("+"):
-            out.append("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn passes qkv without its rows")
+        from vllm_torchtpu.models.minimax_m3 import local_index_q
+
+        def _int(name):
+            try:
+                return int(env.get(name, "") or 0)
+            except ValueError:
+                return 0
+
+        both = local_index_q.qkvn_overlap(_int("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS"),
+                                          env.get("TPU_MINIMAX_M3_MEGA_MOE_OPTS", "").split("+"),
+                                          _int("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS"),
+                                          _int("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS"))
+        if both is not None:
+            out.append("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn passes qkv without its rows "
+                       f"(T {both[0]}..{both[1]} take both Kernel A qkvn and the index split: raise "
+                       "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS above TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS)")
         if (env.get("TPU_MINIMAX_M3_FUSED_RESIDUAL_AR", "") or "0") not in ("0", "false"):
             out.append("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: TPU_MINIMAX_M3_FUSED_RESIDUAL_AR passes qkv without its rows")
 
@@ -718,15 +999,78 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
                 out.append(f"ATTN_KIND=c32ns needs the served fused DCP call at every T <= MAX_TOKENS={hi} "
                            f"(TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS={fmax} >= MAX_TOKENS <= 256, no "
                            "TPU_MINIMAX_M3_MSA_DECODE_OPT above 128 rows)")
-        if env.get("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV", ""):
+        if env.get("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV", "") and not _extra_full(env):
+            # (with a MODE=full extra plan, TRACE_ENV is that plan's: the c32 ops always trace the process env)
             out.append(f"ATTN_KIND={kind} runs the served kernels: unset TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV")
         try:
             skip_tokens(env.get("TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""))
         except ValueError as e:
             out.append(str(e))
+    out += plans_env_refusals(env)
     from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
 
     out += mkb_c32_ep.env_refusals(env)
+    return out
+
+
+def _extra_full(env: Mapping[str, str]) -> bool:
+    """TPU_MINIMAX_M3_MK_BACKBONE_PLANS has a MODE=full plan (False when it does not parse)."""
+    try:
+        return any(p.mode == "full" for p in plan_specs(env.get("TPU_MINIMAX_M3_MK_BACKBONE_PLANS", "") or ""))
+    except ValueError:
+        return False
+
+
+def plans_env_refusals(env: Mapping[str, str]) -> list[str]:
+    """The TPU_MINIMAX_M3_MK_BACKBONE_PLANS items of env_refusals: the spec parses; the windows overlap neither each
+    other nor the main plan's (plan_spec_refusals); a MODE=full plan's T are Kernel A steps (MEGA_MOE_MAX_TOKENS
+    covers them, qkvn, the TP-dense copy); its EP layers need the replica moves table when the EP experts stay per
+    layer (MODE=ws + dual layout: the full plan reads RESTACK=0 style); no C32_EP (main plan attn only)."""
+    raw = env.get("TPU_MINIMAX_M3_MK_BACKBONE_PLANS", "") or ""
+    if not raw.strip():
+        return []
+    try:
+        specs = plan_specs(raw)
+        skip = skip_tokens(env.get("TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", "") or "")
+        lo = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS", "0") or 0)
+        hi = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32") or 32)
+    except ValueError as e:
+        return [str(e)]
+    if not specs:
+        return []
+    out = []
+    main_mode = (env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") or "full").strip()
+    if main_mode == "layout":
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_PLANS needs a main plan (MODE=layout has none)")
+    out += plan_spec_refusals(specs, main_mode=main_mode, min_tokens=lo, max_tokens=hi, skip=skip)
+
+    def num(name):
+        try:
+            return int(env.get(name, "") or 0)
+        except ValueError:
+            return 0
+
+    full = [p for p in specs if p.mode == "full"]
+    if full:
+        names = ", ".join(f"full@{p.lo}-{p.hi}" for p in full)
+        top = max(p.hi for p in full)
+        mega = num("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS")
+        if mega <= 0:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS {names} needs TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0 (the Kernel A "
+                       "layers)")
+        elif top > min(mega, 48):
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS {names}: TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS={mega} does not cover "
+                       f"T {top} (a MODE=full plan's T must be Kernel A steps, at most 48 rows)")
+        opts = {o.strip() for o in re.split(r"[,+]", env.get("TPU_MINIMAX_M3_MEGA_MOE_OPTS", "")) if o.strip()}
+        if "qkvn" not in opts:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS {names} needs qkvn in TPU_MINIMAX_M3_MEGA_MOE_OPTS")
+        if num("TPU_MOE_TP_DENSE_FP4_MAX_TOKENS") <= 0:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS {names} needs TPU_MOE_TP_DENSE_FP4_MAX_TOKENS > 0 (Kernel A's "
+                       "TP-dense copy)")
+        if main_mode == "ws" and (env.get("TPU_MOE_EXPERT_LAYOUT", "") or "ep").strip().lower() == "dual" and \
+                num("VLLM_TPU_MOE_REDUNDANT_EXPERTS") <= 0:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS {names} under MODE=ws + dual: the full plan's EP layers read "
+                       "each layer's replica moves table (VLLM_TPU_MOE_REDUNDANT_EXPERTS > 0)")
     return out
 
 
@@ -780,8 +1124,6 @@ def arm(model: Any, vllm_config: Any = None) -> int:
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
-    from vllm_torchtpu.layers.adapter import mkb_layout, moe_redundant, moe_tp_dense
-    from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
     from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3Model
 
     if mode() == "layout":
@@ -806,18 +1148,62 @@ def arm(model: Any, vllm_config: Any = None) -> int:
     if armed is None or not armed.rank_ordered:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs the Pallas TP all-reduce armed on a rank-ordered mesh")
     layers = list(inner.layers)
+    inner.__dict__.pop(PLANS_ATTR, None)
+    n = _arm_main(inner, layers, armed, tp.world_size, t0)
+    specs = plan_specs()
+    if specs:
+        _arm_extra(inner, layers, armed, tp.world_size, specs)
+    return n
+
+
+def _arm_main(inner: Any, layers: list, armed: Any, world: int, t0: float) -> int:
+    """The main plan (MODE, MIN..MAX_TOKENS, SKIP_TOKENS) on inner.__dict__[PLAN_ATTR]. Returns its layer count."""
     if mode() == "attn":
-        return _arm_attn(inner, layers, armed, tp.world_size, t0)
+        return _arm_attn(inner, layers, armed, world, t0)
     if mode() == "ws":  # the c32split attn plan (layers < WS_FIRST, other T) + the whole-step program per WS bucket
         from vllm_torchtpu.models.minimax_m3 import mkb_ws
 
         if attn_kind() != "c32split":
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws: needs ATTN_KIND=c32split")
-        _arm_attn(inner, layers, armed, tp.world_size, t0)
+        _arm_attn(inner, layers, armed, world, t0)
         plan = plan_of(inner)
-        nl = mkb_ws.arm_ws(plan, layers, armed, tp.world_size)
+        nl = mkb_ws.arm_ws(plan, layers, armed, world)
         plan.mode, plan.first = "ws", WS_FIRST
         return nl
+    plan = _arm_full(inner, layers, armed, world, t0)
+    inner.__dict__[PLAN_ATTR] = plan
+    return len(plan.sites)
+
+
+def _arm_extra(inner: Any, layers: list, armed: Any, world: int, specs: tuple) -> None:
+    """TPU_MINIMAX_M3_MK_BACKBONE_PLANS: build each extra plan after the main one, under plan_scope (its MODE /
+    ATTN_KIND / token range as env and module globals; its ops renamed with its tag and traced under its globals),
+    then inner.__dict__[PLANS_ATTR] = (main, extras...)."""
+    main = plan_of(inner)
+    if main is None:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_PLANS: no main plan")
+    lo, hi, skip = plan_range(main)
+    if bad := plan_spec_refusals(specs, main_mode=main.mode, min_tokens=lo, max_tokens=hi, skip=skip):
+        raise RuntimeError("; ".join(bad))
+    plans = [main]
+    for spec in specs:
+        t0 = time.perf_counter()
+        with plan_scope(spec):
+            if spec.mode != "full":
+                raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_PLANS: mode {spec.mode!r} not armable as an extra plan")
+            plan = _arm_full(inner, layers, armed, world, t0)
+        plans.append(plan)
+    inner.__dict__[PLANS_ATTR] = tuple(plans)
+    logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_PLANS=%s: main %s (T %d..%d skip %s) + %s",
+                   envs.TPU_MINIMAX_M3_MK_BACKBONE_PLANS, main.mode, lo, hi, sorted(skip) or "-",
+                   [f"{p.spec.mode}@{p.spec.lo}-{p.spec.hi}: layers {p.first}.., {len(p.ops)} ops" for p in plans[1:]])
+
+
+def _arm_full(inner: Any, layers: list, armed: Any, world: int, t0: float) -> Plan:
+    """MODE=full: the plan of the Kernel A + EP layers from the first Kernel A layer (not stored)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout, moe_redundant, moe_tp_dense
+    from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
+
     ka = [i for i, ly in enumerate(layers) if mega_moe.OP_ATTR in ly.__dict__]
     if not ka:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no Kernel A layer (TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS)")
@@ -827,7 +1213,9 @@ def arm(model: Any, vllm_config: Any = None) -> int:
     stats = mkb_layout.stats()
     restacked = _restacked()
     moe_offset = int(stats.get("ep_moe_offset") or 0) if restacked else 0
-    stack = tuple(n for n, g in _XLA_STACK.items() if mkb_layout.has(g))
+    # an extra plan (plan_scope) reads each layer's own o_proj / shared weights: the XLA stacks a MODE=ws main plan
+    # builds are MKB-only copies laid out for its program (scales not f32); a single-plan MODE=full keeps them empty
+    stack = () if _SCOPE["spec"] is not None else tuple(n for n, g in _XLA_STACK.items() if mkb_layout.has(g))
     for n in stack:
         if n in ("o_s", "s1", "s2") and mkb_layout.stack(_XLA_STACK[n]).dtype != torch.float32:
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: stack {_XLA_STACK[n]} is not f32")
@@ -872,11 +1260,13 @@ def arm(model: Any, vllm_config: Any = None) -> int:
         sites = [s for s in sites if s.idx <= last]
         logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=%s: MKB layers %d..%d, the rest served",
                        envs.TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS, sites[0].idx, sites[-1].idx)
-    plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
+    plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=world,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
                 norm_keys=norm_keys, last=last,
                 ar_tab=_ar_tab(armed) if any(not mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else (),
                 rh_tab=_ar_tab(armed, 6) if any(mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else ())
+    if _SCOPE["spec"] is not None:
+        plan.spec, plan.moe_offset = _SCOPE["spec"], moe_offset
     if envs.TPU_MINIMAX_M3_MK_PRECAST_SMALL:
         npc = persist_small_f32(list({id(m): m for s in sites for m in (s.layer, s.nxt)}.values()))
         logger.warning("[mkb] TPU_MINIMAX_M3_MK_PRECAST_SMALL: %d small operands precast to f32 at arm", npc)
@@ -887,13 +1277,12 @@ def arm(model: Any, vllm_config: Any = None) -> int:
         key = _group_key(plan, g, moe_offset)
         if key not in plan.ops:
             plan.ops[key] = _build_group_op(plan, g, moe_offset)
-    inner.__dict__[PLAN_ATTR] = plan
     logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode %s: layers %d..%d (%d Kernel A, %d EP) in %d calls %s, "
                    "%d compiled variants, stacks %s, decode T <= %d (T %% 8 == 0); armed in %.1f s", plan.mode, first,
                    len(layers) - 1, sum(s.kind == "ka" for s in sites), sum(s.kind == "ep" for s in sites),
                    len(plan.groups), [f"{g[0][0].idx}-{g[0][-1].idx}{'' if g[1] else '*'}" for g in plan.groups],
                    len(plan.ops), list(stack) or "-", MAX_TOKENS, time.perf_counter() - t0)
-    return len(sites)
+    return plan
 
 
 def mega_moe_kernel_rh(mode: str) -> bool:
@@ -1115,16 +1504,21 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
     # (the step metadata) in the MKB trace but before them in the served trace (layer 0's input norm), so the
     # subgraph input lists differ and shape_variants refuses the bucket hand-over (NORM_STACK + c32split:
     # "inputs differ at input 1562 of 1567: int32 (32,) vs float32 (121, 6144)").
-    stacked, stack_keys = set(), set(plan.norm_keys.values())
+    # TPU_MINIMAX_M3_MK_BACKBONE_PLANS: every plan's layers, main plan first then the extra plans in spec order (the
+    # same list in every trace, whichever plan the step runs); `seen` keeps each tensor at its first place
+    plans = plans_of(inner)
+    plans = plans if plans and plans[0] is plan else (plan,)
+    sites = [s for p in plans for s in p.sites]
+    stacked, stack_keys = set(), {k for p in plans for k in p.norm_keys.values()}
     norm = getattr(inner, "norm", None)
-    mods = [m for s in plan.sites for m in s.layer.modules()]
+    mods = [m for s in sites for m in s.layer.modules()]
     mods += list(norm.modules()) if isinstance(norm, torch.nn.Module) else []
     for m in mods:
         for n, (key, _) in m.__dict__.get(norm_hoist._ROW, {}).items():
             stack_keys.add(key)
             if m._buffers.get(n) is not None:
                 stacked.add(id(m._buffers[n]))
-    for s in plan.sites:
+    for s in sites:
         ly, attn = s.layer, s.layer.self_attn
         for _, t in ly.named_parameters():
             add(t)
@@ -1701,17 +2095,17 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
 
 
 def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, residual: torch.Tensor | None,
-            aux_hidden_states: list, step: dict | None = None) -> torch.Tensor:
+            aux_hidden_states: list, step: dict | None = None, plan: Plan | None = None) -> torch.Tensor:
     """Layers plan.first.. of a decode step. `hidden_states` / `residual`: the served stream entering layer
     plan.first (its input norm not yet applied). Returns the model's final normed hidden states. `step`: MODE=ws,
     the step's begin_step dict (prologue tables C32_PLAN_OUT + meta) the layers < first already used; None in the
-    other modes."""
+    other modes. `plan`: the step's plan (select); None = the main plan."""
     from vllm.forward_context import get_forward_context
 
     from vllm_torchtpu.layers.adapter import mkb_layout
     from vllm_torchtpu.models.minimax_m3 import mega_moe
 
-    plan = plan_of(inner)
+    plan = plan_of(inner) if plan is None else plan
     if plan.mode == "ws":
         from vllm_torchtpu.models.minimax_m3 import mkb_ws
 
@@ -1725,7 +2119,7 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
                           attn0.dcp_rank, attn0.rotary_emb._match_cos_sin_cache_dtype(qkv), pad,
                           attn0.kv_cache.kv_cache, attn0.index_cache.kv_cache)
     p = dict(zip(PLAN_OUT, po))
-    moe_offset = int(mkb_layout.stats().get("ep_moe_offset") or 0)
+    moe_offset = int(mkb_layout.stats().get("ep_moe_offset") or 0) if plan.moe_offset is None else plan.moe_offset
     res, hidden, front = residual, None, False
     for sites, qkvn in plan.groups:
         s0 = sites[0]
@@ -1777,14 +2171,15 @@ def _front(layer: Any, hidden_states: torch.Tensor, residual: torch.Tensor | Non
     return attn._qkv(hidden_states), residual
 
 
-def begin_step(inner: Any, positions: torch.Tensor, like: torch.Tensor) -> dict:
+def begin_step(inner: Any, positions: torch.Tensor, like: torch.Tensor, plan: Plan | None = None) -> dict:
     """Tier A (mode attn): the step's prologue, once, for every layer's attention call. `like`: a tensor in the
-    activation dtype (the rotary cache is read in it, as the served norm_rope_heads does)."""
+    activation dtype (the rotary cache is read in it, as the served norm_rope_heads does). `plan`: the step's plan
+    (select); None = the main plan."""
     from vllm.forward_context import get_forward_context
 
     from vllm_torchtpu.models.minimax_m3 import mega_moe
 
-    plan = plan_of(inner)
+    plan = plan_of(inner) if plan is None else plan
     if plan.attn_kind == "c32ns":
         return _ns_begin_step(plan, positions, like)
     if plan.attn_kind == "c32split":
@@ -2083,7 +2478,8 @@ def _c32_step_refusals(n: int, kind: str = "c32split") -> list[str]:
         if no_fused:
             out.append(f"the served non-split attention is not the fused DCP call (attend_and_merge) at T {no_fused} "
                        "(TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS)")
-    if envs.TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV.strip():
+    if envs.TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV.strip() and not any(p.mode == "full" for p in plan_specs()):
+        # a MODE=full extra plan (TPU_MINIMAX_M3_MK_BACKBONE_PLANS) owns TRACE_ENV; the c32 ops trace with over={}
         out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV is set (c16 kind only; {kind} traces the served env)")
     # MODE=ws keeps every layer's own o_proj weight (its XLA stacks are MKB-only copies, mkb_layout ws_mode)
     if (mkb_layout.has("oproj_w") or mkb_layout.has("oproj_s")) and mode() != "ws":

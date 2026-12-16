@@ -695,14 +695,18 @@ class MiniMaxM3Model(nn.Module):
             # next layer's input norm + qkv projection returns (next qkv,
             # residual stream); the stream is then the aux hidden state.
             qkv_in = False
-            mkb_on = mkb is not None and not sp_step and mkb_backbone.applies(
-                self, inputs_embeds.shape[0]
-            )
+            # The step's MKB plan (TPU_MINIMAX_M3_MK_BACKBONE_PLANS: the main plan or an
+            # extra one by T window; a static shape guard), or None (served).
+            if mkb is not None and not sp_step:
+                mkb = mkb_backbone.select(self, inputs_embeds.shape[0])
+            else:
+                mkb = None
+            mkb_on = mkb is not None
             if mkb_on and mkb.mode in ("attn", "ws"):
                 # Tier A: the layers stay served; their attention reads the step's MKB plan.
                 # MODE=ws: a step of a WS bucket serves layers < mkb.first this way, then the
                 # whole-step program runs the rest; other T stay Tier A throughout.
-                kwargs["mkb_step"] = mkb_backbone.begin_step(self, positions, inputs_embeds)
+                kwargs["mkb_step"] = mkb_backbone.begin_step(self, positions, inputs_embeds, mkb)
                 mkb_on = mkb.mode == "ws" and mkb_backbone.ws_step(mkb, inputs_embeds.shape[0])
             skip_to = -1
             for idx, layer in enumerate(self.layers):
@@ -714,7 +718,7 @@ class MiniMaxM3Model(nn.Module):
                     assert not (qkv_in and mkb.mode == "ws"), "MODE=ws first layer reached with a folded qkv"
                     out = mkb_backbone.forward(
                         self, positions, hidden_states, residual, aux_hidden_states,
-                        step=kwargs.get("mkb_step"),
+                        step=kwargs.get("mkb_step"), plan=mkb,
                     )
                     if not isinstance(out, tuple):
                         hidden_states = out

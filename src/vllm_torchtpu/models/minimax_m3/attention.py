@@ -711,10 +711,15 @@ class MiniMaxM3SparseAttention(nn.Module):
         xq_in = lane_touch = None
         if ext is not None:
             if hidden_states is None:
-                raise RuntimeError(
-                    "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q needs the qkv input rows"
-                )
-            if local_index_q.applies(hidden_states):
+                # A folded qkv (Kernel A qkvn, T <= MEGA_MOE_MAX_TOKENS): only
+                # steps in the index-split rows read the lanes (refusals()
+                # keeps qkvn out of them); the others touch the companion.
+                if local_index_q.split_rows(qkv.shape[0]):
+                    raise RuntimeError(
+                        "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q needs the qkv input rows"
+                    )
+                lane_touch = local_index_q.touch(ext)
+            elif local_index_q.applies(hidden_states):
                 xq_in = self._iq_ext(ext, hidden_states)[:, : ext.heads * self.head_dim]
                 norm_rope_op, rot_op = xq_ops
             else:

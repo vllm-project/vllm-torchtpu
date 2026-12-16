@@ -468,6 +468,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER: bool = False
     TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS: str = ""
+    TPU_MINIMAX_M3_MK_BACKBONE_PLANS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL: str = ""
@@ -3428,6 +3429,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shape guard, e.g. "48" where the MKB loses).
     "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: extra MKB plans armed next to the main
+    # one (MODE / MIN..MAX_TOKENS / SKIP_TOKENS), each serving its own decode
+    # T window: "full@8-8" (or "full@8") = a MODE=full plan (Kernel A + EP
+    # layers, ATTN_KIND c16, TRACE_ENV options) for T in [8, 8]; comma (or
+    # "+") list. Per step one plan at most (mkb_backbone.select: the main plan
+    # first, then these in order; open-interval bound comparisons only).
+    "TPU_MINIMAX_M3_MK_BACKBONE_PLANS": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_PLANS", ""
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn + ATTN_KIND=c32split: comma (or
     # "+") list of decode buckets (e.g. "48,64,96") on which every EP layer's
