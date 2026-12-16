@@ -586,12 +586,16 @@ def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
     [32, sconv._STEP_KERNEL_MAX_TOKENS + 32],
     ids=["step_kernel", "xla"],
 )
-def test_short_convs_match_one_stream_each(heads: int | None, num_tokens: int) -> None:
+@pytest.mark.parametrize(
+    "reqs", [_CONV_REQS, _CONV_DECODE_REQS], ids=["mixed", "decode"]
+)
+def test_short_convs_match_one_stream_each(
+    heads: int | None, num_tokens: int, reqs: list[Req]
+) -> None:
     """Two streams at adjacent channels in one call (the key and value convs)
     give bitwise what one call per stream gives."""
     rng = np.random.default_rng(2)
     channels, width, num_slots, max_num_seqs = 16, 40, 12, 10
-    reqs = _CONV_REQS
     state_indices = np.zeros(max_num_seqs, np.int32)
     state_indices[: len(reqs)] = rng.permutation(num_slots)[: len(reqs)]
     qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)

@@ -165,6 +165,7 @@ def ragged_short_convs(
         if dyn_taps is None
         else (kernel_size, num_tokens, channels)
     )
+    # The streams take the kernel together or not at all.
     if num_tokens > _STEP_KERNEL_MAX_TOKENS or not step_fits(
         num_tokens, channels, max_num_seqs, history, pool.dtype, step_weights_shape
     ):
