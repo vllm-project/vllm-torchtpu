@@ -519,7 +519,7 @@ class PrefixAwareScheduler(AsyncScheduler):
     ) -> tuple["KVCacheBlocks", int, int, bool]:
         """Serves the admission lookup from a still-exact memo.
 
-        Without divergent hybrid hits, vLLM 0.33's
+        Without divergent hybrid hits, vLLM 0.34's
         ``Scheduler._get_local_prefix_cache_hit`` returns
         ``KVCacheManager.get_computed_blocks`` and ``False``. For a memoised
         ``find_longest_cache_hit`` result the memo branch returns what that

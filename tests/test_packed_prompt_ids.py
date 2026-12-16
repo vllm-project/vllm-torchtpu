@@ -42,7 +42,7 @@ from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
 
 
 def _mq_roundtrip(obj):
-    """Pickle like vLLM 0.33's MessageQueue.enqueue and dequeue.
+    """Pickle like vLLM 0.34's MessageQueue.enqueue and dequeue.
 
     Without a tensor arena, which diverts only torch tensors: buffers under
     1 MiB inline, larger ones out of band, and torch tensors reduced to

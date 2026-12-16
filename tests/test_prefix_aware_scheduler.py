@@ -384,15 +384,19 @@ def test_decoders_first_moves_decoders_ahead_of_partial_prefills(monkeypatch):
     assert seen["args"] == ((True,), {})
 
 
-def test_decoders_first_is_noop_without_a_mix(monkeypatch):
-    for running in (
+@pytest.mark.parametrize(
+    "running",
+    [
         [_running_request("d1", 10, 10), _running_request("d2", 10, 12)],
         [_running_request("p1", 10, 5), _running_request("p2", 10, 0)],
         [],
-    ):
-        s, seen = _make_step_scheduler(running, monkeypatch)
-        s.schedule()
-        assert seen["order"] == [r.request_id for r in running]
+    ],
+    ids=["all-decoding", "all-prefilling", "empty"],
+)
+def test_decoders_first_is_noop_without_a_mix(monkeypatch, running):
+    s, seen = _make_step_scheduler(running, monkeypatch)
+    s.schedule()
+    assert seen["order"] == [r.request_id for r in running]
 
 
 def test_no_step_token_cap_with_many_decoders(monkeypatch):
@@ -577,7 +581,7 @@ def test_a_zero_lookahead_chunk_is_the_waiting_stop(monkeypatch, chunk):
 
 
 def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
-    """vLLM 0.33 passes ``max_cache_hit_length`` (an aux-output connector's
+    """vLLM 0.34 passes ``max_cache_hit_length`` (an aux-output connector's
     bound); the override must take it, pass it on, and never reuse a memo
     computed for a different bound."""
     from vllm.v1.core.sched.scheduler import Scheduler
