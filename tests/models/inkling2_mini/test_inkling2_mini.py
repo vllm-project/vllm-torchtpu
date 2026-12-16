@@ -760,7 +760,7 @@ def _host_attention(*args, sm_scale, sliding_window, **meta):
 
 
 def _host_short_conv(x, pool, taps, *, dyn_taps=None, chan_offset, **meta):
-    fn = _jitted(sconv.ragged_short_conv, chan_offset=chan_offset)
+    fn = _jitted(sconv.ragged_short_conv, chan_offset=chan_offset, interpret=True)
     dyn = None if dyn_taps is None else _to_jax(dyn_taps)
     y, new_pool = fn(
         _to_jax(x), _to_jax(pool), _to_jax(taps), dyn,
