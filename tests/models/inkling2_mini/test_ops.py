@@ -254,7 +254,16 @@ def test_attention_matches_segment_loop(window: int | None) -> None:
 
 
 def _kernel_case(
-    reqs, *, heads, kv_heads, page_size, rel_extent, num_tokens, seed, split=True
+    reqs,
+    *,
+    heads,
+    kv_heads,
+    page_size,
+    rel_extent,
+    num_tokens,
+    seed,
+    split=True,
+    rel_dtype=jnp.float32,
 ):
     """Inputs with the one-token decodes first, as the runner orders them;
     ``split=False`` leaves them in the mixed range (the mixed kernel runs them,
@@ -273,7 +282,7 @@ def _kernel_case(
         _bf16(rng, (num_tokens, heads, _HEAD_DIM), 1.5),
         _bf16(rng, (num_tokens, kv_heads, _HEAD_DIM)),
         _bf16(rng, (num_tokens, kv_heads, _HEAD_DIM)),
-        jnp.asarray(rng.standard_normal((num_tokens, heads, _D_REL)) * 2, jnp.float32),
+        jnp.asarray(rng.standard_normal((num_tokens, heads, _D_REL)) * 2, rel_dtype),
         jnp.asarray(rng.standard_normal((_D_REL, rel_extent)), jnp.bfloat16),
         jnp.asarray(rng.standard_normal((num_tokens, heads)) * 2, jnp.float32),
         _bf16(rng, (num_pages, page_size, kv_heads, 2, _HEAD_DIM)),
@@ -285,7 +294,11 @@ def _kernel_case(
     return reqs, args
 
 
-@pytest.mark.parametrize("split", [True, False], ids=["decode-kernel", "mixed-only"])
+@pytest.mark.parametrize(
+    "split, rel_dtype",
+    [(True, jnp.float32), (False, jnp.float32), (True, jnp.bfloat16)],
+    ids=["decode-kernel", "mixed-only", "bf16-rel-states"],
+)
 @pytest.mark.parametrize(
     "heads, kv_heads, page_size, window, rel_extent, num_tokens",
     [
@@ -297,7 +310,7 @@ def _kernel_case(
     ids=["model-sliding", "model-global", "small-sliding", "small-global"],
 )
 def test_kernel_matches_reference(
-    heads, kv_heads, page_size, window, rel_extent, num_tokens, split
+    heads, kv_heads, page_size, window, rel_extent, num_tokens, split, rel_dtype
 ) -> None:
     """The Pallas kernel (interpreted) against the XLA reference: outputs, and
     the cache at every position a later step can read (with a window, the
@@ -313,6 +326,7 @@ def test_kernel_matches_reference(
     reqs, args = _kernel_case(
         reqs, heads=heads, kv_heads=kv_heads, page_size=page_size,
         rel_extent=rel_extent, num_tokens=num_tokens, seed=5, split=split,
+        rel_dtype=rel_dtype,
     )  # fmt: skip
     kwargs = dict(sm_scale=_HEAD_DIM**-0.5, sliding_window=window)
     ref_out, ref_cache = attention.rel_sink_paged_attention(*args, **kwargs)
@@ -364,7 +378,8 @@ def test_decode_block_sizes(page_size, pages_per_seq, window, kv_heads, fits) ->
     assert bs.bkv >= span and bs.bkv % page_size == 0
     assert bs.bkv_c % 128 == 0 and bs.bkv % bs.bkv_c == 0
     block_bytes = 2 * bs.bkv * kv_heads * 2 * _HEAD_DIM * 2
-    assert bs.seqs >= 1 and bs.seqs * block_bytes <= 32 << 20
+    budget = rel_sink_attention._DECODE_KV_BUDGET_BYTES
+    assert bs.seqs >= 1 and bs.seqs * block_bytes <= budget
 
 
 def test_segment_table() -> None:

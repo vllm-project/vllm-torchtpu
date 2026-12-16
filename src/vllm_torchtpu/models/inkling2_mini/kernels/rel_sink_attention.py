@@ -47,7 +47,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _NEG = float(jnp.finfo(jnp.float32).min)
-# Lanes of the per-token auxiliary rows: rel_states, then the sink.
+# Lanes of the per-token auxiliary rows (rel_states_split, then the sink), which
+# travel beside the query rows: the head dim.
 _AUX_LANES = 128
 
 
@@ -117,15 +118,33 @@ def _bias_width(bs: BlockSizes) -> int:
     return _align(bs.bkv_c + bs.bq - 1, 128)
 
 
-def rel_table(rel_proj: jax.Array, bs: BlockSizes) -> jax.Array:
-    """``table[:, y] = rel_proj[:, E - 1 + w - y]``, zero outside ``[0, E)``,
-    ``w`` the bias window width, with at least ``w`` zero columns on either
-    side."""
-    width = _bias_width(bs)
+def _hi_lo(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """bf16 ``(hi, lo)`` with ``hi + lo`` = ``x`` to about 2^-17 relative."""
+    hi = x.astype(jnp.bfloat16)
+    return hi, (x - hi.astype(jnp.float32)).astype(jnp.bfloat16)
+
+
+def bias_operands(
+    rel_states: jax.Array, rel_proj: jax.Array, pad: int
+) -> tuple[jax.Array, jax.Array]:
+    """``(lanes [T, Hq, K], table [K, E + 2 pad (+)])``, fp32 holding bf16
+    values: one bf16 matmul of a token's lanes against a window of the table is
+    its bias, with
+    ``table[:, y]`` holding distance ``E - 1 + pad - y`` (zero outside
+    ``[0, E)``, at least ``pad`` zero columns on either side). bf16 inputs make
+    it exact (fp32 products and sums); others are split ``[hi, lo, hi]`` x
+    ``[hi; hi; lo]``, exact to about 2^-16 relative."""
     rel_extent = rel_proj.shape[1]
-    right = _align(rel_extent + 2 * width, 128) - rel_extent - width
-    proj = rel_proj.astype(jnp.float32)[:, ::-1]
-    return jnp.pad(proj, ((0, 0), (width, right)))
+    right = _align(rel_extent + 2 * pad, 128) - rel_extent - pad
+    table = jnp.pad(rel_proj.astype(jnp.float32)[:, ::-1], ((0, 0), (pad, right)))
+    if rel_states.dtype == rel_proj.dtype == jnp.bfloat16:
+        return rel_states.astype(jnp.float32), table
+    rs_hi, rs_lo = _hi_lo(rel_states.astype(jnp.float32))
+    t_hi, t_lo = _hi_lo(table)
+    lanes = jnp.concatenate([rs_hi, rs_lo, rs_hi], -1)
+    return lanes.astype(jnp.float32), jnp.concatenate([t_hi, t_hi, t_lo], 0).astype(
+        jnp.float32
+    )
 
 
 def _kernel(
@@ -134,35 +153,35 @@ def _kernel(
     page_indices_ref,  # [max_num_seqs * pages_per_seq]
     cu_q_lens_ref,  # [max_num_seqs + 1]
     seq_range_ref,  # [2]: this call's sequences
-    sem_ids_ref,  # [3]: (bq, bkv, bo) buffer in use
-    bo_ids_ref,  # [4]: (seq, block) of each bo buffer in flight
-    upd_ids_ref,  # [8]: (seq, offset, size, buffer row) of each KV write
     # Inputs.
-    q_hbm_ref,  # [Hkv, G, T, D] f32
-    aux_hbm_ref,  # [Hkv, G, T, A] f32
+    qa_hbm_ref,  # [Hkv, 2, G, T, 128] f32: q, then the auxiliary lanes
     kv_hbm_ref,  # [T, Hkv, 2, D]
     kv_cache_hbm_ref,  # [pages, page_size, Hkv, 2, D]
-    rel_ref,  # [R, >= E + 2 w] f32, ``rel_table``
+    rel_ref,  # [K, E + 2 pad (+)] f32, ``bias_operands``
     # Outputs.
     o_hbm_ref,  # [Hkv, G, T, D] f32
     out_cache_hbm_ref,  # aliases kv_cache_hbm_ref
     # Scratch.
     bkv_x2_ref,  # [2, bkv, Hkv, 2, D]
-    bq_x2_ref,  # [2, Hkv, G, bq, D] f32
-    baux_x2_ref,  # [2, Hkv, G, bq, A] f32
+    bq_x2_ref,  # [2, Hkv, 2, G, bq, 128] f32
     bo_x2_ref,  # [2, Hkv, G, bq, D] f32
-    sems,  # DMA [5, 2]: kv, q, o, kv write, aux
+    sems,  # DMA [4, 2]: kv, q, o, kv write
     l_ref,  # [Hkv, G * bq, 128] f32
     m_ref,  # [Hkv, G * bq, 128] f32
     acc_ref,  # [Hkv, G * bq, D] f32
+    sem_ids_ref,  # SMEM [3]: (bq, bkv, bo) buffer in use
+    bo_ids_ref,  # SMEM [4]: (seq, block) of each bo buffer in flight
+    upd_ids_ref,  # SMEM [8]: (seq, offset, size, buffer row) of each KV write
     *,
     sm_scale: float,
     sliding_window: int | None,
     rel_extent: int,
+    table_pad: int,
     bs: BlockSizes,
     interpret: bool,
 ):
-    num_kv_heads, group, _, head_dim = q_hbm_ref.shape
+    num_kv_heads, _, group, num_tokens, _ = qa_hbm_ref.shape
+    head_dim = o_hbm_ref.shape[-1]
     _, page_size = kv_cache_hbm_ref.shape[:2]
     max_num_seqs = kv_lens_ref.shape[0]
     num_page_indices = page_indices_ref.shape[0]
@@ -279,24 +298,15 @@ def _kernel(
                 wait=True,
             )
 
-    def q_copies(seq, bq_idx, buf):
+    def q_copy(seq, bq_idx, buf):
         q_start, q_len, _, _ = seq_info(seq)
         first = q_start + bq_idx * bq
         sz = jnp.minimum(bq, q_start + q_len - first)
-        pairs = (
-            (
-                q_hbm_ref.at[:, :, pl.ds(first, sz)],
-                bq_x2_ref.at[buf, :, :, pl.ds(0, sz)],
-            ),
-            (
-                aux_hbm_ref.at[:, :, pl.ds(first, sz)],
-                baux_x2_ref.at[buf, :, :, pl.ds(0, sz)],
-            ),
+        return pltpu.make_async_copy(
+            qa_hbm_ref.at[:, :, :, pl.ds(first, sz)],
+            bq_x2_ref.at[buf, :, :, :, pl.ds(0, sz)],
+            sems.at[1, buf],
         )
-        return [
-            pltpu.make_async_copy(src, dst, sems.at[s, buf])
-            for (src, dst), s in zip(pairs, (1, 4))
-        ]
 
     def o_copy(seq, bq_idx, buf):
         q_start, q_len, _, _ = seq_info(seq)
@@ -337,22 +347,24 @@ def _kernel(
         v = pltpu.bitcast((kv >> 16).astype(jnp.uint16), kv_dtype)
         return k, v
 
-    def load_rows(ref, kv_head):
-        x = ref[kv_head]
-        return x.reshape(rows, x.shape[-1])
+    def load_rows(buf, kv_head):
+        """Query ``[G * bq, D]`` (bf16) and auxiliary ``[G * bq, A]`` rows."""
+        q, aux = (bq_x2_ref[buf, kv_head, i].reshape(rows, 128) for i in range(2))
+        return q.astype(kv_dtype), aux
 
     def bias_tile(rel_states, q0, k0):
         """``rel_states[r] @ rel_proj[:, q0 + t(r) - k0 - j]`` as ``[rows,
         bkv_c]``, zero for distances outside ``[0, E)``."""
-        top = rel_extent - 1 + width  # distance at table lane 0
+        top = rel_extent - 1 + table_pad  # distance at table lane 0
         # Window lane u holds distance q0 - k0 + bq - 1 - u; windows that
         # would leave the table lie in its zero padding, so clamp.
         y0 = jnp.clip(top - (q0 - k0 + bq - 1), 0, table_lanes - width)
+        # Rotated in fp32: rotating the bf16 table gave wrong windows on
+        # tpu7x (an fp32 rotation and a bf16 cast of the window do not).
         window = pltpu.roll(rel_ref[...], (table_lanes - y0) % table_lanes, 1)
         g = jnp.dot(
-            rel_states,
-            window[:, :width],
-            precision=lax.Precision.HIGHEST,
+            rel_states.astype(jnp.bfloat16),
+            window[:, :width].astype(jnp.bfloat16),
             preferred_element_type=jnp.float32,
         )
         if bq > 1:
@@ -422,18 +434,16 @@ def _kernel(
             @pl.when(nxt_seq < end_seq)
             def _():
                 sem_ids_ref[0] = 1 - q_buf
-                for c in q_copies(nxt_seq, nxt_bq, 1 - q_buf):
-                    c.start()
+                q_copy(nxt_seq, nxt_bq, 1 - q_buf).start()
 
-            for c in q_copies(seq, bq_idx, q_buf):
-                c.wait()
+            q_copy(seq, bq_idx, q_buf).wait()
 
             q0 = ctx + bq_idx * bq
             kv_end = jnp.minimum(kv_len, q0 + bq)
             start0 = kv_start(seq, bq_idx)
             n_bkv = _cdiv(kv_end - start0, bkv)
             for h in range(num_kv_heads):
-                aux = load_rows(baux_x2_ref.at[q_buf], h)
+                _, aux = load_rows(q_buf, h)
                 sink = jnp.sum(
                     jnp.where(
                         lax.broadcasted_iota(jnp.int32, aux.shape, 1) == num_rel,
@@ -475,8 +485,7 @@ def _kernel(
                         for h in range(num_kv_heads):
                             k, v = load_kv(kv_buf, h, tile * bkv_c)
                             attend_tile(
-                                load_rows(bq_x2_ref.at[q_buf], h).astype(kv_dtype),
-                                load_rows(baux_x2_ref.at[q_buf], h),
+                                *load_rows(q_buf, h),
                                 k,
                                 v,
                                 h,
@@ -497,10 +506,15 @@ def _kernel(
                 bo_x2_ref[o_buf, h] = out.reshape(group, bq, head_dim)
             start_send_o(seq, bq_idx, o_buf)
 
+    sem_ids_ref[0] = sem_ids_ref[1] = sem_ids_ref[2] = 0
+    for i in range(4):
+        bo_ids_ref[i] = -1
+    for i in range(8):
+        upd_ids_ref[i] = 0
+
     @pl.when(start_seq < end_seq)
     def _():
-        for c in q_copies(start_seq, 0, 0):
-            c.start()
+        q_copy(start_seq, 0, 0).start()
         fetch_kv(start_seq, 0, 0, 0, wait=False)
 
         @pl.loop(start_seq, end_seq)
@@ -511,6 +525,23 @@ def _kernel(
             wait_send_o(buf, end_seq - 1)
             wait_kv_write(buf)
 
+    # Rows past the last request are padding: zeros, as the XLA reference.
+    total = cu_q_lens_ref[end_seq]
+    zeros = bo_x2_ref.at[0]
+    zeros[...] = jnp.zeros(zeros.shape, zeros.dtype)
+
+    def pad_copy(i):
+        sz = jnp.minimum(bq, num_tokens - total - i * bq)
+        return pltpu.make_async_copy(
+            zeros.at[:, :, pl.ds(0, sz)],
+            o_hbm_ref.at[:, :, pl.ds(total + i * bq, sz)],
+            sems.at[2, 0],
+        )
+
+    num_pad = _cdiv(num_tokens - total, bq)
+    pl.loop(0, num_pad)(lambda i: pad_copy(i).start())
+    pl.loop(0, num_pad)(lambda i: pad_copy(i).wait())
+
 
 def _decode_kernel(
     # Scalar prefetch.
@@ -519,25 +550,24 @@ def _decode_kernel(
     cu_q_lens_ref,  # [max_num_seqs + 1]
     seq_range_ref,  # [2]: this call's sequences, all one-token decodes
     # Inputs.
-    q_hbm_ref,  # [Hkv, G, T, D] f32
-    aux_hbm_ref,  # [Hkv, G, T, A] f32
+    qa_hbm_ref,  # [Hkv, 2, G, T, 128] f32: q, then the auxiliary lanes
     kv_hbm_ref,  # [T, Hkv, 2, D]
     kv_cache_hbm_ref,  # [pages, page_size, Hkv, 2, D]
-    rel_ref,  # [R, >= E + 2 w] f32, ``rel_table``
+    rel_ref,  # [K, E + 2 pad (+)] f32, ``bias_operands``
     # Outputs.
     o_hbm_ref,  # [Hkv, G, T, D] f32
     out_cache_hbm_ref,  # aliases kv_cache_hbm_ref
     # Scratch.
     kv_ref,  # [2, n, bkv, Hkv, 2, D]
-    q_ref,  # [2, n, Hkv, 8, D] f32: rows are heads, padded to a sublane tile
-    aux_ref,  # [2, n, Hkv, 8, A] f32
+    q_ref,  # [2, n, Hkv, 2, 8, 128] f32: rows are heads, padded to a sublane tile
     o_ref,  # [n, Hkv, G, D] f32
     s_ref,  # [n, Hkv, 8, bkv] f32 scores
-    sems,  # DMA [5, 2]: kv, q, aux, o, kv write
+    sems,  # DMA [5, 2]: kv, q, -, o, kv write
     *,
     sm_scale: float,
     sliding_window: int | None,
     rel_extent: int,
+    table_pad: int,
     bs: BlockSizes,
     interpret: bool,
 ):
@@ -547,7 +577,8 @@ def _decode_kernel(
     max, then probabilities, sum and PV), so the only cross-lane reductions are
     one max and one sum per sequence; the bias of every table distance is formed
     once per sequence and each tile takes its window by a lane rotation."""
-    num_kv_heads, group, _, head_dim = q_hbm_ref.shape
+    num_kv_heads, _, group, _, _ = qa_hbm_ref.shape
+    head_dim = o_hbm_ref.shape[-1]
     page_size = kv_cache_hbm_ref.shape[1]
     max_num_seqs = kv_lens_ref.shape[0]
     pages_per_seq = page_indices_ref.shape[0] // max_num_seqs
@@ -555,11 +586,11 @@ def _decode_kernel(
     width = _bias_width(bs)
     bkv, bkv_c, n = bs.bkv, bs.bkv_c, bs.seqs
     assert bkv_c % 128 == 0, bkv_c
-    heads = q_ref.shape[3]
+    heads = q_ref.shape[4]
     kv_dtype = kv_cache_hbm_ref.dtype
     start_seq, end_seq = seq_range_ref[0], seq_range_ref[1]
     num_steps = _cdiv(end_seq - start_seq, n)
-    top = rel_extent - 1 + width  # distance at table lane 0
+    top = rel_extent - 1 + table_pad  # distance at table lane 0
 
     def info(seq):
         """(live, q index, position, first key read) of sequence ``seq``."""
@@ -571,22 +602,20 @@ def _decode_kernel(
             first = first // page_size * page_size
         return seq < end_seq, s, cu_q_lens_ref[s], pos, first
 
-    def q_copies(seq, slot, buf):
+    def q_copy(seq, slot, buf):
         _, _, qi, _, _ = info(seq)
-        return [
-            pltpu.make_async_copy(
-                src.at[:, :, qi], dst.at[buf, slot, :, pl.ds(0, group)], sems.at[i, buf]
-            )
-            for i, src, dst in ((1, q_hbm_ref, q_ref), (2, aux_hbm_ref, aux_ref))
-        ]
+        return pltpu.make_async_copy(
+            qa_hbm_ref.at[:, :, :, qi],
+            q_ref.at[buf, slot, :, :, pl.ds(0, group)],
+            sems.at[1, buf],
+        )
 
     def fetch(seq, slot, buf):
         live, s, qi, pos, first = info(seq)
 
         @pl.when(live)
         def _():
-            for c in q_copies(seq, slot, buf):
-                c.start()
+            q_copy(seq, slot, buf).start()
             n_cache = pos - first
             page0 = s * pages_per_seq + first // page_size
 
@@ -611,8 +640,7 @@ def _decode_kernel(
 
         @pl.when(live)
         def _():
-            for c in q_copies(seq, slot, buf):
-                c.wait()
+            q_copy(seq, slot, buf).wait()
             rows = kv_ref.at[buf, slot, pl.ds(0, pos - first + 1)]
             pltpu.make_async_copy(rows, rows, sems.at[0, buf]).wait()
             # This step's K/V straight to the cache: nothing here reads it there.
@@ -671,14 +699,14 @@ def _decode_kernel(
             pos.append(p)
             first.append(f)
             n_tiles = jnp.maximum(n_tiles, jnp.where(live, _cdiv(p + 1 - f, bkv_c), 0))
-        q = {u: q_ref[buf, u[0], u[1]].astype(kv_dtype) for u in units}
-        aux = {u: aux_ref[buf, u[0], u[1]] for u in units}
+        q = {u: q_ref[buf, u[0], u[1], 0].astype(kv_dtype) for u in units}
+        aux = {u: q_ref[buf, u[0], u[1], 1] for u in units}
         sink = {u: aux[u][:, num_rel : num_rel + 1] for u in units}
+        table = rel_ref[...].astype(jnp.bfloat16)
         bias = {
             u: jnp.dot(
-                aux[u][:, :num_rel],
-                rel_ref[...],
-                precision=lax.Precision.HIGHEST,
+                aux[u][:, :num_rel].astype(jnp.bfloat16),
+                table,
                 preferred_element_type=jnp.float32,
             )
             for u in units
@@ -778,8 +806,7 @@ def _decode_kernel(
 
 
 def _call(
-    q,
-    aux,
+    qa,
     kv,
     kv_cache,
     rel,
@@ -787,24 +814,27 @@ def _call(
     page_indices,
     cu_q_lens,
     seq_range,
+    out=None,
     *,
     sm_scale,
     sliding_window,
     rel_extent,
+    table_pad,
     bs: BlockSizes,
     interpret=False,
 ):
-    num_kv_heads, group, _, head_dim = q.shape
-    lanes = aux.shape[-1]
+    """One kernel call; ``out`` (the previous call's output, updated in place)
+    or a new output."""
+    num_kv_heads, _, group, num_tokens, _ = qa.shape
+    head_dim = kv.shape[-1]
     scalars = [kv_lens, page_indices, cu_q_lens, seq_range]
     if bs.decode:
         heads = _align(group, 8)
         kernel_fn = _decode_kernel
         scratch = [
             pltpu.VMEM((2, bs.seqs, bs.bkv, *kv_cache.shape[2:]), kv_cache.dtype),
-            pltpu.VMEM((2, bs.seqs, num_kv_heads, heads, head_dim), q.dtype),
-            pltpu.VMEM((2, bs.seqs, num_kv_heads, heads, lanes), aux.dtype),
-            pltpu.VMEM((bs.seqs, num_kv_heads, group, head_dim), q.dtype),
+            pltpu.VMEM((2, bs.seqs, num_kv_heads, 2, heads, 128), qa.dtype),
+            pltpu.VMEM((bs.seqs, num_kv_heads, group, head_dim), jnp.float32),
             pltpu.VMEM((bs.seqs, num_kv_heads, heads, bs.bkv), jnp.float32),
             pltpu.SemaphoreType.DMA((5, 2)),
         ]
@@ -813,35 +843,42 @@ def _call(
         rows = group * bs.bq
         scratch = [
             pltpu.VMEM((2, bs.bkv, *kv_cache.shape[2:]), kv_cache.dtype),
-            pltpu.VMEM((2, num_kv_heads, group, bs.bq, head_dim), q.dtype),
-            pltpu.VMEM((2, num_kv_heads, group, bs.bq, lanes), aux.dtype),
-            pltpu.VMEM((2, num_kv_heads, group, bs.bq, head_dim), q.dtype),
-            pltpu.SemaphoreType.DMA((5, 2)),
+            pltpu.VMEM((2, num_kv_heads, 2, group, bs.bq, 128), qa.dtype),
+            pltpu.VMEM((2, num_kv_heads, group, bs.bq, head_dim), jnp.float32),
+            pltpu.SemaphoreType.DMA((4, 2)),
             pltpu.VMEM((num_kv_heads, rows, 128), jnp.float32),
             pltpu.VMEM((num_kv_heads, rows, 128), jnp.float32),
             pltpu.VMEM((num_kv_heads, rows, head_dim), jnp.float32),
+            pltpu.SMEM((3,), jnp.int32),
+            pltpu.SMEM((4,), jnp.int32),
+            pltpu.SMEM((8,), jnp.int32),
         ]
-        scalars += [
-            jnp.zeros((3,), jnp.int32),
-            jnp.full((4,), -1, jnp.int32),
-            jnp.zeros((8,), jnp.int32),
-        ]
+    body = functools.partial(
+        kernel_fn,
+        sm_scale=sm_scale,
+        sliding_window=sliding_window,
+        rel_extent=rel_extent,
+        table_pad=table_pad,
+        bs=bs,
+        interpret=bool(interpret),
+    )
+    inputs = [qa, kv, kv_cache, rel]
+    aliases = {len(scalars) + 2: 1}
+    if out is not None:
+        # The previous call's output, aliased to this one's; the body never reads it.
+        aliases[len(scalars) + len(inputs)] = 0
+        inputs.append(out)
+        body = functools.partial(_drop_ref, body, len(scalars) + len(inputs) - 1)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    in_specs = [hbm, hbm, hbm, pl.BlockSpec(memory_space=pltpu.VMEM)]
     name = f"inkling2_rel_sink_attn_{'d' if bs.decode else 'm'}_bkv{bs.bkv}"
     if sliding_window is not None:
         name += f"_sw{sliding_window}"
     kernel = pl.pallas_call(
-        functools.partial(
-            kernel_fn,
-            sm_scale=sm_scale,
-            sliding_window=sliding_window,
-            rel_extent=rel_extent,
-            bs=bs,
-            interpret=bool(interpret),
-        ),
+        body,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalars),
-            in_specs=[hbm, hbm, hbm, hbm, pl.BlockSpec(memory_space=pltpu.VMEM)],
+            in_specs=in_specs + [hbm] * (len(inputs) - len(in_specs)),
             out_specs=[hbm, hbm],
             grid=(1,),
             scratch_shapes=scratch,
@@ -855,14 +892,18 @@ def _call(
             else pltpu.get_tpu_info().vmem_capacity_bytes,
         ),
         out_shape=[
-            jax.ShapeDtypeStruct(q.shape, q.dtype),
+            jax.ShapeDtypeStruct((num_kv_heads, group, num_tokens, head_dim), qa.dtype),
             jax.ShapeDtypeStruct(kv_cache.shape, kv_cache.dtype),
         ],
-        input_output_aliases={len(scalars): 0, len(scalars) + 3: 1},
+        input_output_aliases=aliases,
         name=name,
         interpret=interpret,
     )
-    return kernel(*scalars, q, aux, kv, kv_cache, rel)
+    return kernel(*scalars, *inputs)
+
+
+def _drop_ref(body, index, *refs):
+    body(*refs[:index], *refs[index + 1 :])
 
 
 def rel_sink_ragged_paged_attention(
@@ -900,18 +941,9 @@ def rel_sink_ragged_paged_attention(
             f"Needs a bf16 cache [pages, page, {num_kv_heads}, 2, {head_dim}], "
             f"got {kv_cache.dtype}{list(kv_cache.shape)}."
         )
-    if num_rel >= _AUX_LANES or head_dim % 128:
+    if 3 * num_rel >= _AUX_LANES or head_dim != _AUX_LANES:
         raise NotImplementedError(f"d_rel={num_rel}, head_dim={head_dim}")
 
-    def heads_major(x):  # [T, Hq, X] -> [Hkv, G, T, X]
-        return x.reshape(num_tokens, num_kv_heads, group, -1).transpose(1, 2, 0, 3)
-
-    aux = jnp.concatenate(
-        [rel_states.astype(jnp.float32), sink.astype(jnp.float32)[..., None]], -1
-    )
-    aux = jnp.pad(aux, ((0, 0), (0, 0), (0, _AUX_LANES - num_rel - 1)))
-    aux = heads_major(aux)
-    out = heads_major(q.astype(jnp.float32))
     kv = jnp.concatenate([k, v], axis=-1).reshape(num_tokens, num_kv_heads, 2, head_dim)
     seq_lens = seq_lens.astype(jnp.int32)
     page_indices = block_tables.astype(jnp.int32)
@@ -937,25 +969,34 @@ def rel_sink_ragged_paged_attention(
             (decode_bs, jnp.stack([jnp.int32(0), num_decode])),
             (mixed_bs, jnp.stack([num_decode, num_seqs])),
         )
+    table_pad = max(_bias_width(bs) for bs, _ in calls)
+    lanes, table = bias_operands(rel_states, rel_proj, table_pad)
+    aux = jnp.concatenate([lanes, sink.astype(jnp.float32)[..., None]], -1)
+    aux = jnp.pad(aux, ((0, 0), (0, 0), (0, _AUX_LANES - aux.shape[-1])))
+
+    def heads_major(x):  # [T, Hq, 128] -> [Hkv, G, T, 128]
+        return x.reshape(num_tokens, num_kv_heads, group, -1).transpose(1, 2, 0, 3)
+
+    # [Hkv, 2, G, T, 128]: q and the auxiliary lanes, heads major.
+    qa = jnp.stack([heads_major(q.astype(jnp.float32)), heads_major(aux)], axis=1)
+    out = None
     for bs, seq_range in calls:
         out, kv_cache = _call(
-            out,
-            aux,
+            qa,
             kv,
             kv_cache,
-            rel_table(rel_proj, bs),
+            table,
             seq_lens,
             page_indices,
             cu_q_lens,
             seq_range,
+            out,
             sm_scale=sm_scale,
             sliding_window=sliding_window,
             rel_extent=rel_proj.shape[1],
+            table_pad=table_pad,
             bs=bs,
             interpret=interpret,
         )
     out = out.transpose(2, 0, 1, 3).reshape(num_tokens, num_q_heads, head_dim)
-    out = out.astype(q.dtype)
-    total = cu_q_lens[num_seqs]
-    live = jnp.arange(num_tokens, dtype=jnp.int32) < total
-    return jnp.where(live[:, None, None], out, 0), kv_cache
+    return out.astype(q.dtype), kv_cache
