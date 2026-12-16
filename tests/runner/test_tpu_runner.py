@@ -84,11 +84,6 @@ from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.model_adapters import ModelHooks
-from vllm_torchtpu.runner.pcp import PcpManager
-from vllm_torchtpu.runner.pcp.head_tail_sharding_plan import (
-    HeadTailPcpShardingPlan,
-    PcpBatchPlan,
-)
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
@@ -1413,20 +1408,16 @@ def test_spec_warmup_first_pass_stays_within_the_token_budget(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("pcp_manager", "interleave", "top"),
+    ("interleave", "top"),
     [
         # The sequence layout planner deals a 512-token step to 2 ranks:
         # 256 each in chunks of 1, rank 0's 192 + 128 in chunks of 192.
-        (None, 1, 256),
-        (None, 192, 512),
-        # The PCP manager's cap on any rank's tokens.
-        (SimpleNamespace(max_local_num_tokens=300), 1, 512),
+        (1, 256),
+        (192, 512),
     ],
-    ids=["planner", "planner_interleave_192", "pcp_manager"],
+    ids=["planner", "planner_interleave_192"],
 )
-def test_draft_bucket_check_reports_per_rank_buckets_no_step_reaches(
-    pcp_manager, interleave, top
-):
+def test_draft_bucket_check_reports_per_rank_buckets_no_step_reaches(interleave, top):
     """On a context-parallel producer the draft runs at a step's per-rank
     token bucket. A refused bucket above the bucket of the most tokens a
     max_num_batched_tokens step puts on one rank is only reported; that
@@ -1439,7 +1430,7 @@ def test_draft_bucket_check_reports_per_rank_buckets_no_step_reaches(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2, cp_kv_cache_interleave_size=interleave
         ),
-        pcp_manager=pcp_manager,
+        pcp_manager=None,
     )
     _bind_spec_warmup_helpers(runner)
     above = {b for b in paddings if b > top}
@@ -1575,30 +1566,6 @@ def test_rank_step_tokens_counts_the_fullest_rank_as_the_planner_does(pcp, inter
     _bind_spec_warmup_helpers(runner)
     for prompt_len in (1, 7, 128, 300, 511, 512, 513, 1000, 1024, 1536, 2049, 4096):
         expected = _planner_rank_tokens(pcp, interleave, prompt_len, paddings)[0]
-        assert runner._rank_step_tokens(prompt_len) == expected, prompt_len
-
-
-def test_rank_step_tokens_counts_the_fullest_rank_as_the_pcp_manager_does():
-    plan = HeadTailPcpShardingPlan(
-        pcp_size=4,
-        pcp_rank=0,
-        dcp_size=8,
-        page_size=16,
-        workspace_tokens=262144,
-        max_num_batched_tokens=4096,
-        max_num_seqs=8,
-    )
-    runner = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=4, cp_kv_cache_interleave_size=1
-        ),
-        pcp_manager=PcpManager(plan),
-    )
-    _bind_spec_warmup_helpers(runner)
-    for prompt_len in (1, 2, 7, 8, 9, 100, 1001, 4095, 4096):
-        # A request scheduling more than one token is split over the ranks.
-        batch = PcpBatchPlan.from_schedule([prompt_len], [prompt_len > 1], 4)
-        expected = max(batch.per_rank_num_tokens)
         assert runner._rank_step_tokens(prompt_len) == expected, prompt_len
 
 
@@ -6992,3 +6959,17 @@ def test_the_earlier_stack_signature_calls_the_tuple_program(monkeypatch):
     assert calls[0][0] is g0 and calls[0][1] is g1
     assert torch.equal(out, tr_mod._stack_mamba_groups_impl((g0, g1)))
     assert torch.equal(out, torch.stack([g0, g1], dim=0))
+
+
+def test_the_spec_warmup_bucket_helpers_never_meet_a_pcp_manager():
+    """The PCP manager refuses speculative decoding, so a drafter's warm-up
+    never runs with one; the helpers assert it rather than count its split."""
+    runner = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=4, cp_kv_cache_interleave_size=1
+        ),
+        pcp_manager=object(),
+    )
+    _bind_spec_warmup_helpers(runner)
+    with pytest.raises(AssertionError):
+        runner._rank_step_tokens(128)

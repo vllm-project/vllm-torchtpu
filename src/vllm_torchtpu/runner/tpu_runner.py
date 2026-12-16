@@ -236,7 +236,6 @@ from vllm_torchtpu.runner.model_adapters import (
     select_model_adapter,
 )
 from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
-from vllm_torchtpu.runner.pcp.head_tail_sharding_plan import pcp_rank_token_counts
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -11512,13 +11511,11 @@ class TPUModelRunner(GPUModelRunner):
         serving splits them: the sequence layout planner deals a step's tokens
         as one stream in cp_kv_cache_interleave_size chunks from rank 0
         (pcp_local_token_counts), so rank 0 holds the most whatever the
-        prompts; the PCP manager cuts each prompt into a head and a tail chunk
-        per rank (pcp_rank_token_counts), counted here for one prompt. Without
-        context parallelism the rank holds them all."""
+        prompts. Without context parallelism the rank holds them all. The PCP
+        manager refuses speculative decoding (validate_pcp_manager_config), so
+        no drafter's warm-up meets it."""
+        assert self.pcp_manager is None
         pcp = int(self.parallel_config.prefill_context_parallel_size)
-        if self.pcp_manager is not None:
-            split = self.pcp_manager.sharding_plan.split_mask([num_tokens])
-            return max(pcp_rank_token_counts([num_tokens], split.tolist(), pcp))
         return int(
             pcp_local_token_counts(
                 [num_tokens], pcp, int(self.parallel_config.cp_kv_cache_interleave_size)
@@ -11546,12 +11543,8 @@ class TPUModelRunner(GPUModelRunner):
 
     def _max_rank_step_tokens(self) -> int:
         """The most tokens one step puts on this rank: a step of
-        max_num_batched_tokens tokens as the PCP manager (its
-        max_local_num_tokens cap, which also covers several prompts) or the
-        sequence layout planner (_rank_step_tokens) splits it; all of it
-        without context parallelism."""
-        if self.pcp_manager is not None:
-            return int(self.pcp_manager.max_local_num_tokens)
+        max_num_batched_tokens tokens as the sequence layout planner splits it
+        (_rank_step_tokens); all of it without context parallelism."""
         return self._rank_step_tokens(int(self.scheduler_config.max_num_batched_tokens))
 
     def _draft_bucket_reachable(self, bucket: int, max_rank_tokens: int) -> bool:
