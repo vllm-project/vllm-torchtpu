@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm_torchtpu.models.vllm.deepseek_v41.common.host_gather import (
+    PairedRowGather,
     gather_weight_scale,
 )
 
@@ -59,3 +60,26 @@ def test_gather_weight_scale_rejects_invalid_row(
             torch.empty((1, 32), dtype=torch.uint8),
             torch.empty((1, 1), dtype=torch.uint8),
         )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("tokens", [16, 160])
+def test_paired_row_gather_refills_its_outputs(tokens: int) -> None:
+    # One gather per staging buffer serves every later step's indices; 160
+    # tokens x 8 heads takes the two-thread split.
+    generator = torch.Generator().manual_seed(7)
+    weight = torch.randint(256, (97, 256), dtype=torch.uint8, generator=generator)
+    scales = torch.randint(256, (97, 8), dtype=torch.uint8, generator=generator)
+    raw_out = torch.empty((tokens * 8, 256), dtype=torch.uint8)
+    scale_out = torch.empty((tokens * 8, 8), dtype=torch.uint8)
+    gather = PairedRowGather(weight, scales, raw_out, scale_out)
+    for _ in range(3):
+        hashes = torch.randint(
+            97, (tokens, 3, 8), dtype=torch.int32, generator=generator
+        )
+        indices = hashes[:, 1]
+        gather(indices)
+        assert torch.equal(raw_out, weight[indices.flatten().long()])
+        assert torch.equal(scale_out, scales[indices.flatten().long()])
+    with pytest.raises(ValueError, match="shapes do not match"):
+        gather(hashes[:1, 1])
