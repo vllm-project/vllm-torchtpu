@@ -155,6 +155,26 @@ def ragged_short_conv(
     return y, pool
 
 
+def _pick_rows(index: jax.Array, rows: jax.Array) -> jax.Array:
+    """``rows[index]`` for ``index`` ``[N]`` and ``rows`` ``[M, D]``, zero
+    where ``index`` is out of range: a one-hot matmul, exact for float
+    ``rows`` (one nonzero product per output), and far cheaper on TPU than
+    XLA's row gather."""
+    one_hot = index[:, None] == jnp.arange(rows.shape[0], dtype=index.dtype)
+    picked = jnp.dot(
+        one_hot.astype(rows.dtype), rows, preferred_element_type=jnp.float32
+    )
+    return picked.astype(rows.dtype)
+
+
+def _select(index: jax.Array, options: list[jax.Array]) -> jax.Array:
+    """``options[index]`` per leading row, ``index`` in ``[0, len(options))``."""
+    out = options[-1]
+    for i in range(len(options) - 2, -1, -1):
+        out = jnp.where((index == i)[:, None], options[i], out)
+    return out
+
+
 def exchange_rows(
     x_shard: jax.Array,
     query_start_loc: jax.Array,
@@ -184,10 +204,7 @@ def exchange_rows(
             (qsl[1:, None] + lag_rows).reshape(-1),
         ]
     )
-    local = rows - rank[0] * shard_rows
-    mine = (local >= 0) & (local < shard_rows)
-    picked = x_shard[jnp.clip(local, 0, shard_rows - 1)]
-    return jnp.where(mine[:, None], picked, 0).astype(x_shard.dtype)
+    return _pick_rows(rows - rank[0] * shard_rows, x_shard)
 
 
 def sharded_short_conv(
@@ -205,11 +222,12 @@ def sharded_short_conv(
     chan_offset: int,
 ) -> tuple[jax.Array, jax.Array]:
     """``ragged_short_conv`` (static taps) of this rank's token shard
-    ``[S, C]`` of a ``tp_size * S``-token step.
+    ``[S, C]`` of a ``tp_size * S``-token step, same results.
 
     ``exchanged`` is the sum over the ranks of ``exchange_rows``: the rows the
     shard's first lags read from the previous rank, and each request's last
-    inputs, which every rank writes to the (replicated) pool.
+    inputs, which every rank writes to the (replicated) pool. Slots and
+    state rows are picked by one-hot matmuls rather than gathers.
     """
     shard_rows, channels = x_shard.shape
     kernel_size = taps.shape[0]
@@ -235,18 +253,23 @@ def sharded_short_conv(
     first = rank[0] * shard_rows
     token = first + jnp.arange(shard_rows, dtype=jnp.int32)
     sequence_ids = token_sequence_ids(qsl, shard_rows, first)
-    offset = token - qsl[sequence_ids]
+    starts = jnp.arange(max_num_seqs, dtype=jnp.int32) == sequence_ids[:, None]
+    offset = token - jnp.sum(jnp.where(starts, qsl[:-1], 0), axis=1)
 
     seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
     valid_slot = (state_indices >= 0) & (state_indices < num_slots)
     active = valid_slot & (seq < num_valid_seqs)
     use_state = active & (seq_lens > query_lens)
     channel_slice = slice(chan_offset, chan_offset + channels)
-    window = jnp.where(
-        use_state[:, None, None],
-        pool[jnp.where(use_state, state_indices, 0), :, channel_slice],
-        0,
-    )
+    # Rows of `history` carried inputs are kept flat, [rows, history * C].
+    stream = pool[:, :, channel_slice].reshape(num_slots, history * channels)
+    # Zero for a request without carried state.
+    window = _pick_rows(jnp.where(use_state, state_indices, -1), stream)
+
+    def carried(flat: jax.Array) -> list[jax.Array]:
+        return [flat[:, k * channels : (k + 1) * channels] for k in range(history)]
+
+    token_window = carried(_pick_rows(sequence_ids, window))
 
     halos, tails = jnp.split(exchanged, [(tp_size - 1) * history])
     # Rank 0 reads no previous rows: a lag before row 0 precedes every request.
@@ -260,31 +283,42 @@ def sharded_short_conv(
         from_x = rows[history - lag : history - lag + shard_rows]
         state_row = jnp.clip(history - lag + offset, 0, history - 1)
         shifted = jnp.where(
-            (offset >= lag)[:, None], from_x, window[sequence_ids, state_row]
+            (offset >= lag)[:, None], from_x, _select(state_row, token_window)
         ).astype(jnp.float32)
         acc = acc + weights[lag] * shifted
     y = acc / math.sqrt(kernel_size + 1)
     y = jnp.where((token < total_tokens)[:, None], y, 0).astype(x_shard.dtype)
 
     # As ragged_short_conv, with each request's last inputs from `tails`.
-    row = jnp.arange(history, dtype=jnp.int32)
-    local = query_lens[:, None] - history + row
-    from_window = jnp.take_along_axis(
-        window, jnp.clip(query_lens[:, None] + row, 0, history - 1)[..., None], 1
-    )
-    new_window = jnp.where(
-        (local >= 0)[..., None], tails.reshape(max_num_seqs, history, -1), from_window
+    tails = carried(tails.reshape(max_num_seqs, history * channels))
+    new_window = jnp.concatenate(
+        [
+            jnp.where(
+                (query_lens - history + j >= 0)[:, None],
+                tails[j],
+                _select(jnp.clip(query_lens + j, 0, history - 1), carried(window)),
+            )
+            for j in range(history)
+        ],
+        axis=1,
     )
     keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
+    # Each slot takes the window of the first kept request that owns it.
     owner = keep[None, :] & (
         state_indices[None, :] == jnp.arange(num_slots, dtype=jnp.int32)[:, None]
     )
+    owned = owner.any(axis=1)
     updated = jnp.where(
-        owner.any(axis=1)[:, None, None],
-        new_window[jnp.argmax(owner, axis=1)].astype(pool.dtype),
-        pool[:, :, channel_slice],
+        owned[:, None],
+        _pick_rows(jnp.where(owned, jnp.argmax(owner, axis=1), -1), new_window),
+        stream,
     )
-    pool = pool.at[:, :, channel_slice].set(updated)
+    pool = jax.lax.dynamic_update_slice_in_dim(
+        pool,
+        updated.reshape(num_slots, history, channels).astype(pool.dtype),
+        chan_offset,
+        axis=2,
+    )
     return y, pool
 
 

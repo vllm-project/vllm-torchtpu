@@ -554,7 +554,7 @@ class Inkling2MoE(nn.Module):
         if not self.experts.moe_config.skip_final_all_reduce:
             raise NotImplementedError(
                 "Inkling2 sums the MoE output in the decoder layer, but this "
-                "parallel config (all2all kernels) has vLLM reduce it too."
+                "parallel config has vLLM reduce the MoE output itself."
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
