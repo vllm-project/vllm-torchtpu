@@ -631,7 +631,8 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     if num("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES") <= 0:
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0 (the Pallas TP "
                    "all-reduce armed on a rank-ordered mesh)")
-    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", ""):
+    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", "") and mode_ != "ws":
+        # MODE=ws stacks them as MKB-only copies (mkb_layout.restack_linears(copy=True)): no property views
         out.append("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS must be empty (o_proj / shared property views pending)")
     if _on(env, "TPU_HOST_PARAMS_AS_GRAPH_ATTRS"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_HOST_PARAMS_AS_GRAPH_ATTRS off (vLLM piecewise get_attr)")

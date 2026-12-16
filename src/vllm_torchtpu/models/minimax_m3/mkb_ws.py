@@ -118,19 +118,25 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     offs.append(_fit_rows("nw", [r for _, r in post], first))
     own_last = _norm_row(prog[-1].input_layernorm, norm_hoist._WEIGHT)[1]
     offs.append(_fit_rows("nw2", [r for _, r in pre_next], first, hi=own_last))  # layer l + 1's input norm
-    g = mkb_layout.row
-    offs.append(_fit_rows("o_w", [g(ly.self_attn.o_proj, "oproj_w") for ly in prog], first))
-    offs.append(_fit_rows("o_s", [g(ly.self_attn.o_proj, "oproj_s") for ly in prog], first))
-    qkv_rows = [g(ly.self_attn.qkv_proj, "qkv_w") for ly in prog]
-    offs.append(_fit_rows("wq", qkv_rows[1:], first, hi=qkv_rows[-1]))
-    offs.append(_fit_rows("sq", [g(ly.self_attn.qkv_proj, "qkv_s") for ly in prog][1:], first, hi=qkv_rows[-1]))
-    sh = [ly.block_sparse_moe.shared_experts for ly in prog]
-    offs.append(_fit_rows("w1s", [g(s.gate_up_proj, "sh_gu_w") for s in sh], first))
-    offs.append(_fit_rows("s1", [g(s.gate_up_proj, "sh_gu_s") for s in sh], first))
-    offs.append(_fit_rows("w2s", [g(s.down_proj, "sh_dn_w") for s in sh], first))
-    offs.append(_fit_rows("s2", [g(s.down_proj, "sh_dn_s") for s in sh], first))
-    offs.append(_fit_rows("gate", [g(ly.block_sparse_moe.gate, "ep_gate") for ly in prog], first))
-    offs.append(_fit_rows("bias", [g(ly.block_sparse_moe, "ep_bias") for ly in prog], first))
+    # MKB-only copies (XLA stacks under ws, copy_ep): rows follow the holders' order (decoder layers / MoE layers)
+    from vllm_torchtpu import envs
+    xla = {x.strip() for x in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.split(",") if x.strip()}
+    if not {"oproj", "shared", "qkv"} <= xla:
+        raise RuntimeError("MODE=ws: needs TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=oproj,shared,qkv (MKB-only copies)")
+    for grp in ("oproj_w", "oproj_s", "qkv_w", "qkv_s", "sh_gu_w", "sh_gu_s", "sh_dn_w", "sh_dn_s", "ep_gate",
+                "ep_bias"):
+        if not mkb_layout.has(grp):
+            raise RuntimeError(f"MODE=ws: mkb_layout stack {grp} missing")
+    all_row = {id(ly): i for i, ly in enumerate(layers)}
+    moe_row = {id(ly): i for i, ly in enumerate(ly_ for ly_ in layers if getattr(ly_, "is_moe_layer", False))}
+    dec = [all_row[id(ly)] for ly in prog]
+    moe = [moe_row[id(ly)] for ly in prog]
+    offs.append(_fit_rows("o_w", dec, first))
+    offs.append(_fit_rows("o_s", dec, first))
+    offs.append(_fit_rows("wq", dec[1:], first, hi=dec[-1]))
+    offs.append(_fit_rows("sq", dec[1:], first, hi=dec[-1]))
+    for nm in ("w1s", "s1", "w2s", "s2", "gate", "bias"):
+        offs.append(_fit_rows(nm, moe, first))
     routed = [ly.block_sparse_moe.experts.routed_experts for ly in prog]
     offs.append(_fit_rows("tw1", [mkb_layout.tp_row(r) for r in routed], first))
     # ---- per-bucket ops

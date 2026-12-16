@@ -345,11 +345,15 @@ def _view_class(cls: type, group: str) -> type:
     return sub
 
 
-def restack_linears(group: str, linears: Sequence[Any]) -> None:
+def restack_linears(group: str, linears: Sequence[Any], copy: bool = False) -> None:
     """Restacks weight / weight_scale of ``linears`` (layer order) into ``<group>_w`` / ``<group>_s`` and gives each
-    module static-slice properties in their place."""
-    restack(group + "_w", [(m, "weight") for m in linears])
-    restack(group + "_s", [(m, "weight_scale") for m in linears])
+    module static-slice properties in their place. copy (MODE=ws): MKB-only copies, the modules keep their tensors
+    (the served XLA readers unchanged: WS8 found stack slices lose XLA's S(1) weight prefetch and qkv's form B
+    bits); rows = ``linears`` order."""
+    restack(group + "_w", [(m, "weight") for m in linears], copy=copy)
+    restack(group + "_s", [(m, "weight_scale") for m in linears], copy=copy)
+    if copy:
+        return
     for m in linears:
         m.__class__ = _view_class(type(m), group)
 
@@ -525,8 +529,8 @@ def arm(model: Any) -> None:
             if g in groups and any(m.weight_scale.dtype != torch.float32 for m in groups[g]):
                 raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: {g} scales are not f32")
         for g, mods in groups.items():
-            restack_linears(g, mods)
-        if "sh_gu" in groups:
+            restack_linears(g, mods, copy=ws)
+        if "sh_gu" in groups and not ws:
             for ly, routed in zip(moe_layers, routed_layers):
                 sh = ly.block_sparse_moe.shared_experts
                 rows = {row(sh.gate_up_proj, "sh_gu_w"), row(sh.down_proj, "sh_dn_w")}
