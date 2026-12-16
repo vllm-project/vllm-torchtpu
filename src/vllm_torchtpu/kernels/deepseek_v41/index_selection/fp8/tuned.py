@@ -39,6 +39,14 @@ PACKED_FP8_PREPARED_PAIRS = 2
 # A 4K step bounds inactive computation while retaining a long scheduling window.
 PACKED_FP8_PREPARED_PREFIX_TOKENS = 4096
 
+# Dense scorer: a key tile scores up to its longest row in this many equal
+# steps (or its half), for streamed and resident (reuse_keys) K tiles. Each
+# step count is its own unrolled body, and a larger kernel costs more at its
+# first call after other kernels ran (v7x, first call of each layer): 4
+# streamed steps took a decode call from 16.7 to 41.8 us; 8 resident steps
+# cost +39 us on two-tile prefill rows, against +4 us at 4 resident steps.
+PACKED_FP8_DENSE_SCORE_STEPS = {False: 2, True: 4}
+
 # Bound short-output padding to one tile; 4K is the smallest measured choice.
 PACKED_FP8_DENSE_MIN_KEY_TILE = 4096
 
