@@ -1121,6 +1121,26 @@ def test_handover_reorders_a_permuted_input_list():
     assert received == [("hidden", "gate", "meta")]  # the executable's order
 
 
+def test_handover_reorders_a_three_cycle_of_inputs():
+    # A swap is its own inverse, so it cannot tell the permutation from its
+    # inverse; a 3-cycle can. Applied the wrong way round, the executable
+    # would receive ("gate", "meta", "hidden").
+    current = ["dp_metadata", "hidden_states", "gate_weight"]
+    # Where each stored input sits in this trace's call.
+    perm = shape_variants._input_permutation(
+        shape_variants._inputs(_stub_graph(STORED_ORDER)),
+        shape_variants._inputs(_stub_graph(current)),
+    )
+    assert perm == [1, 2, 0]
+
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: received.append(a))
+    runnable = session.get("dir", "key", _stub_graph(current))
+    runnable("meta", "hidden", "gate")  # this trace's order
+    assert received == [("hidden", "gate", "meta")]  # the executable's order
+
+
 def test_handover_of_an_identical_input_list_returns_the_runnable():
     session = shape_variants.BucketExecutables()
     compiled = lambda *args: args  # noqa: E731
