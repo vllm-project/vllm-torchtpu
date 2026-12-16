@@ -51,6 +51,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import moe_replica_assign as _assign
 from vllm_torchtpu.kernels.collectives import tp_all_reduce
 from vllm_torchtpu.kernels.router_topk import NEG
 
@@ -144,7 +145,7 @@ def _row_counts(onehot: jax.Array, tp: int) -> jax.Array:
     )
 
 
-def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
+def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups, cost=False):
     it = iter(refs)
     a_ref = next(it)  # router: bf16 rows [T, H]; else f32 router logits [T, E]
     g_ref = next(it) if router else None
@@ -205,42 +206,64 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
         w8 = jnp.where(row8 == j, wq, w8)
         ids8 = jnp.where(row8 == j, jnp.where(live, idxs[j], -1), ids8)
         touched = touched | (picks[j] & live)
-    # Experts hit (lane e), as an exact small integer matmul. The move walk
-    # on the scalar core takes each rank's load (hit experts) and each move's
-    # hit flag, packed into a few lane sums: loads in `bits`-bit fields, the
-    # flags as bits, each sum an integer below 2**24 (exact in f32).
-    hit01 = (_row_counts(touched, tp)[:1] > 0).astype(f32)  # [1, E]
+    # Routed rows per expert (lane e), as an exact small integer matmul. The
+    # move walk on the scalar core takes each rank's load and each move's
+    # expert weight (1 per hit expert, or with ``cost`` `move_costs` of its
+    # rows: TPU_MOE_REPLICA_ASSIGN_COST), packed into a few lane sums: loads
+    # in `bits`-bit fields, weights in `wbits`-bit fields, each sum an integer
+    # below 2**24 (exact in f32).
+    counts = _row_counts(touched, tp)[:1]  # [1, E]
+    weight = _assign.move_costs(counts, t) if cost else (counts > 0).astype(f32)
+    wmax = _assign.max_move_cost(t) if cost else 1
     lane = lax.broadcasted_iota(jnp.int32, (1, _LANES), 1)
-    bits = local.bit_length()  # a load is at most `local`
+    bits = (local * wmax).bit_length()  # a load is at most `local * wmax`
     per = 24 // bits
     fields = []
     for r0 in range(0, ep, per):
         place = jnp.zeros((1, _LANES), f32)
         for r in range(r0, min(ep, r0 + per)):
             place = jnp.where(lane // local == r, float(1 << bits * (r - r0)), place)
-        fields.append(jnp.sum(hit01 * place).astype(jnp.int32))
+        fields.append(jnp.sum(weight * place).astype(jnp.int32))
     mv_copy.wait()
+    # Each move's expert weight, `wbits` bits per move.
+    wbits = wmax.bit_length()
+    wper = 24 // wbits
     flags = []
-    for i0 in range(0, k, 24):
+    for i0 in range(0, k, wper):
         place = jnp.zeros((1, _LANES), f32)
-        for i in range(i0, min(k, i0 + 24)):
-            place = place + jnp.where(lane == mv_ref[2 * i], float(1 << i - i0), 0.0)
-        flags.append(jnp.sum(hit01 * place).astype(jnp.int32))
+        for i in range(i0, min(k, i0 + wper)):
+            place = place + jnp.where(
+                lane == mv_ref[2 * i], float(1 << wbits * (i - i0)), 0.0
+            )
+        flags.append(jnp.sum(weight * place).astype(jnp.int32))
     for r in range(ep):
         ld_ref[r] = fields[r // per] >> bits * (r % per) & (1 << bits) - 1
-    hits = [(flags[i // 24] >> i % 24 & 1) > 0 for i in range(k)]
+    ws = [flags[i // wper] >> wbits * (i % wper) & (1 << wbits) - 1 for i in range(k)]
     phys = jnp.where(ids8 >= 0, ids8 // local * slots + ids8 % local, -1)
-    for i in range(k):
-        e = mv_ref[2 * i]
-        p = mv_ref[2 * i + 1]
-        h = e // local
-        r = p // slots
-        mv = jnp.logical_and(hits[i], ld_ref[h] > ld_ref[r] + 1)
-        d = jnp.where(mv, 1, 0)
-        ld_ref[h] = ld_ref[h] - d
-        ld_ref[r] = ld_ref[r] + d
-        moved = jnp.where(mv, e, -1)
-        phys = jnp.where(jnp.logical_and(ids8 == moved, ids8 >= 0), p, phys)
+    if cost:
+
+        def ehp(i):
+            e = mv_ref[2 * i]
+            return e, e // local, mv_ref[2 * i + 1] // slots
+
+        state = _assign.cost_walk(ld_ref, lambda i: ws[i], ehp, k)
+        for i in range(k):
+            moved = jnp.where(state[i], mv_ref[2 * i], -1)
+            phys = jnp.where(
+                jnp.logical_and(ids8 == moved, ids8 >= 0), mv_ref[2 * i + 1], phys
+            )
+    else:
+        for i in range(k):
+            e = mv_ref[2 * i]
+            p = mv_ref[2 * i + 1]
+            h = e // local
+            r = p // slots
+            mv = jnp.logical_and(ws[i] > 0, ld_ref[h] > ld_ref[r] + 1)
+            d = jnp.where(mv, 1, 0)
+            ld_ref[h] = ld_ref[h] - d
+            ld_ref[r] = ld_ref[r] + d
+            moved = jnp.where(mv, e, -1)
+            phys = jnp.where(jnp.logical_and(ids8 == moved, ids8 >= 0), p, phys)
     if st_ref is not None:
         _fold_plan(
             phys, w8, st_ref[0], *plan_refs, t=t, tp=tp, topk=topk, groups=groups
@@ -321,6 +344,7 @@ def _fold_plan(
         "slots",
         "weights_dtype",
         "groups",
+        "cost",
         "interpret",
     ),
 )
@@ -339,6 +363,7 @@ def route_select(
     gate: jax.Array | None = None,
     experts_start: jax.Array | None = None,
     groups: int = 0,
+    cost: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     """``(weights [T, K], physical slots [T, K])`` of a step's sigmoid router,
@@ -355,7 +380,7 @@ def route_select(
     ``weights_dtype``, zero on padded tokens. A route with a zero weight maps
     to slot -1; the others to their expert's native slot (rank ``e //
     local``, ``slots`` per rank) unless `replica_moves`' walk moves the
-    expert to its copy.
+    expert to its copy (``cost``: its row-weighted walk).
 
     With ``groups`` and ``experts_start`` (this rank's slots are
     ``experts_start + [0, groups)``), ``moe_route_plan.fold_plan``'s
@@ -422,6 +447,7 @@ def route_select(
             k=moves.shape[0] // 2,
             router=router,
             groups=groups if fold else 0,
+            cost=cost,
         ),
         out_shape=tuple(out_shape),
         in_specs=in_specs,

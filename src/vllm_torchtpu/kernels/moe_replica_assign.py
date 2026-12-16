@@ -584,6 +584,70 @@ def replica_assign(
 # ---------------------------------------------------------------------------
 
 
+# TPU_MOE_REPLICA_ASSIGN_COST: a hit expert weighs on its rank's load by the
+# folded decode MoE kernel's time for it (gmm_decode_stream_fold), which grows
+# with the expert's routed rows once its row tile stops hiding under the weight
+# read. In eighths of one expert's weight read (8.35 us on tpu7x), from that
+# kernel at MiniMax-M3.1's EP8 shapes (6144 hidden, 3072 expert width, tpu7x;
+# 8 experts of R rows each, per expert; other models and chips: re-measure):
+#   steps of more than 128 tokens (fp8 tiles of 16/32/48 rows, then 128 bf16):
+#     R <= 16: 8.35 us, <= 32: 9.8, <= 48: 12.7, else 17.2 per 128-row tile;
+#   up to 128 tokens (fp8 tiles of 16/32/64/128 rows):
+#     R <= 16: 8.35 us, <= 32: 9.8, <= 64: 17.4, else 30 per 128-row tile.
+_COST_SMALL_MAX_TOKENS = 128
+_COST_SMALL = ((16, 8), (32, 9), (64, 17)), 29
+_COST_LARGE = ((16, 8), (32, 9), (48, 12)), 16
+# Walks over the move table; a later walk may move an expert back.
+COST_PASSES = 2
+
+
+def _cost_table(num_tokens: int):
+    return _COST_SMALL if num_tokens <= _COST_SMALL_MAX_TOKENS else _COST_LARGE
+
+
+def max_move_cost(num_tokens: int) -> int:
+    """The largest `move_costs` weight in a step of num_tokens (an expert has
+    at most num_tokens rows)."""
+    _, per_tile = _cost_table(num_tokens)
+    return per_tile * -(-num_tokens // 128)
+
+
+def move_costs(counts: jax.Array, num_tokens: int) -> jax.Array:
+    """Each expert's load weight (eighths of a weight read) from its routed
+    rows ``counts`` (any shape, int or exact-integer float); 0 for none."""
+    classes, per_tile = _cost_table(num_tokens)
+    tiles = jnp.maximum(1, (counts + 127) // 128)
+    out = tiles * per_tile
+    for bound, weight in reversed(classes):
+        out = jnp.where(counts <= bound, jnp.asarray(weight, counts.dtype), out)
+    return jnp.where(counts > 0, out, jnp.zeros_like(out)).astype(counts.dtype)
+
+
+def cost_walk(load, weight, moves_ehp, num_moves):
+    """The row-weighted walk (scalar code, shared by the kernels): COST_PASSES
+    passes over the move table; a touched expert crosses to its other copy
+    when the gap between the two ranks' loads is at least its weight (the
+    pair's larger load does not grow; a tie move gives later moves room).
+
+    ``load``: a mutable per-rank load (an SMEM ref); ``weight(i)``, the i-th
+    move's expert weight; ``moves_ehp(i)``: its (expert, home rank, copy
+    rank). Returns each move's final side (True: on the copy)."""
+    state = [False] * num_moves
+    for _ in range(COST_PASSES):
+        for i in range(num_moves):
+            _, h, r = moves_ehp(i)
+            w = weight(i)
+            at = state[i]
+            src = jnp.where(at, r, h)
+            dst = jnp.where(at, h, r)
+            mv = jnp.logical_and(w > 0, load[src] - load[dst] >= w)
+            d = jnp.where(mv, w, 0)
+            load[src] = load[src] - d
+            load[dst] = load[dst] + d
+            state[i] = jnp.logical_xor(at, mv)
+    return state
+
+
 def _native(ids: jax.Array, *, local: int, slots: int) -> jax.Array:
     """Native physical slots of logical ids (rank ``id // local``, ``slots``
     physical slots per rank); negative ids stay ``-1``."""
@@ -617,24 +681,36 @@ def _moves_kernel(
     local,
     slots,
     k,
+    cost,
 ):
     # The move chain on the scalar core; the route map on vectors, in the
     # routed ids' own [T, K] layout (no [T * K, 1] relayout, no lane reduce).
-    # Unrolled: k = ep * slots copies is a few dozen at most.
+    # Unrolled: k = ep * slots copies is a few dozen at most. With ``cost``,
+    # hit_ref holds each expert's load weight (`move_costs`), else 0/1.
     for r in range(ep):
         ld_ref[r] = load_ref[r]
     moves = []
-    for i in range(k):
-        e = mv_ref[2 * i]
-        p = mv_ref[2 * i + 1]
-        h = e // local
-        r = p // slots
-        mv = jnp.logical_and(hit_ref[e] > 0, ld_ref[h] > ld_ref[r] + 1)
-        d = jnp.where(mv, 1, 0)
-        ld_ref[h] = ld_ref[h] - d
-        ld_ref[r] = ld_ref[r] + d
-        # A copy that does not move matches no route (-1 ids keep -1 below).
-        moves.append((jnp.where(mv, e, -1), p))
+    if cost:
+
+        def ehp(i):
+            e = mv_ref[2 * i]
+            return e, e // local, mv_ref[2 * i + 1] // slots
+
+        state = cost_walk(ld_ref, lambda i: hit_ref[mv_ref[2 * i]], ehp, k)
+        for i in range(k):
+            moves.append((jnp.where(state[i], mv_ref[2 * i], -1), mv_ref[2 * i + 1]))
+    else:
+        for i in range(k):
+            e = mv_ref[2 * i]
+            p = mv_ref[2 * i + 1]
+            h = e // local
+            r = p // slots
+            mv = jnp.logical_and(hit_ref[e] > 0, ld_ref[h] > ld_ref[r] + 1)
+            d = jnp.where(mv, 1, 0)
+            ld_ref[h] = ld_ref[h] - d
+            ld_ref[r] = ld_ref[r] + d
+            # A copy that does not move matches no route (-1 ids keep -1 below).
+            moves.append((jnp.where(mv, e, -1), p))
     ids = ids_ref[...]
     phys = jnp.where(ids >= 0, ids // local * slots + ids % local, -1)
     for e, p in moves:
@@ -642,9 +718,36 @@ def _moves_kernel(
     out_ref[...] = phys
 
 
-def _moves_reference(hit, moves, *, num_experts, ep, local, slots):
+def _moves_reference(hit, moves, *, num_experts, ep, local, slots, cost=False):
+    """``hit``: 0/1 per expert, or with ``cost`` each expert's load weight."""
     e = jnp.arange(num_experts, dtype=jnp.int32)
     choice = (e // local) * slots + e % local
+    if cost:
+        w = hit.astype(jnp.int32)
+        load = w.reshape(ep, local).sum(1)
+
+        class _Load:  # cost_walk's indexable load, functional underneath
+            def __init__(self, v):
+                self.v = v
+
+            def __getitem__(self, i):
+                return self.v[i]
+
+            def __setitem__(self, i, x):
+                self.v = self.v.at[i].set(x)
+
+        ld = _Load(load)
+        k = moves.shape[0] // 2
+        state = cost_walk(
+            ld,
+            lambda i: w[moves[2 * i]],
+            lambda i: (moves[2 * i], moves[2 * i] // local, moves[2 * i + 1] // slots),
+            k,
+        )
+        for i in range(k):
+            moved = choice.at[moves[2 * i]].set(moves[2 * i + 1])
+            choice = jnp.where(state[i], moved, choice)
+        return choice
     load = jnp.zeros((ep,), jnp.int32).at[e // local].add((hit > 0).astype(jnp.int32))
     for i in range(moves.shape[0] // 2):
         x, p = moves[2 * i], moves[2 * i + 1]
@@ -656,7 +759,8 @@ def _moves_reference(hit, moves, *, num_experts, ep, local, slots):
 
 
 @functools.partial(
-    jax.jit, static_argnames=("num_experts", "ep", "local", "slots", "interpret")
+    jax.jit,
+    static_argnames=("num_experts", "ep", "local", "slots", "cost", "interpret"),
 )
 def replica_moves(
     ids: jax.Array,
@@ -666,6 +770,7 @@ def replica_moves(
     ep: int,
     local: int,
     slots: int,
+    cost: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
     """Physical slot ids ``[T, K]`` for logical routed ids ``[T, K]``.
@@ -684,26 +789,37 @@ def replica_moves(
     above ``MAX_ROUTES`` routes every id maps to its native copy. A move
     always debits the expert's home rank, so every expert may have at
     most one copy (as ``moe_redundant`` placements guarantee).
+
+    With ``cost`` (TPU_MOE_REPLICA_ASSIGN_COST) a touched expert weighs
+    `move_costs` of its routed rows instead of one, and the copies are walked
+    by `cost_walk` instead.
     """
     num_tokens, topk = ids.shape
     ids = ids.astype(jnp.int32)
     if num_tokens * topk > MAX_ROUTES:
         return _native(ids, local=local, slots=slots)
     experts = jnp.arange(num_experts, dtype=jnp.int32)
-    hit = jnp.any(ids[:, :, None] == experts[None, None, :], axis=(0, 1))
-    load = hit.reshape(ep, local).sum(1, dtype=jnp.int32)
-    hit = hit.astype(jnp.int32)
+    if cost:
+        rows = (ids[:, :, None] == experts[None, None, :]).sum((0, 1), dtype=jnp.int32)
+        hit = move_costs(rows, num_tokens)
+        load = hit.reshape(ep, local).sum(1, dtype=jnp.int32)
+    else:
+        hit = jnp.any(ids[:, :, None] == experts[None, None, :], axis=(0, 1))
+        load = hit.reshape(ep, local).sum(1, dtype=jnp.int32)
+        hit = hit.astype(jnp.int32)
     moves = moves.astype(jnp.int32)
     if jax.default_backend() != "tpu" and not interpret:
         table = _moves_reference(
-            hit, moves, num_experts=num_experts, ep=ep, local=local, slots=slots
+            hit, moves, num_experts=num_experts, ep=ep, local=local, slots=slots,
+            cost=cost,
         )
         return jnp.where(ids >= 0, table[jnp.maximum(ids, 0)], -1)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         functools.partial(
-            _moves_kernel, ep=ep, local=local, slots=slots, k=moves.shape[0] // 2
+            _moves_kernel, ep=ep, local=local, slots=slots, k=moves.shape[0] // 2,
+            cost=cost,
         ),
         out_shape=jax.ShapeDtypeStruct(ids.shape, jnp.int32),
         in_specs=[smem, smem, smem, vmem],
