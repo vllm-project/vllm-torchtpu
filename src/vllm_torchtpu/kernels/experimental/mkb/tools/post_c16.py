@@ -502,7 +502,7 @@ def operands(t, cfg, g: Geom):
         O("bonus_idx", (rb,), I32, False, (np.arange(rb) * 8 + 7).clip(0, t - 1).astype(np.int32)),
         O("target_idx", (t,), I32, False, np.arange(t, dtype=np.int32)),
         # sampler
-        O("counter", (1,), I32, False, np.array([12345], np.int32)),
+        O("counter", (1,), I32, True, np.array([12345], np.int32)),  # carried: per-rank (same value)
         O("temps", (rb,), F32, False, np.array([1.0, 0.7, 1.0, 1.3, 1.0, 0.8, 1.0, 1.2], np.float32)),
         O("top_p", (rb,), F32, False, np.array([0.95, 0.8, 0.9, 0.9, 0.95, 0.7, 0.95, 0.99], np.float32)),
         O("draft_ids", (t,), I32, False, rng.integers(0, g.vocab, t).astype(np.int32)),
