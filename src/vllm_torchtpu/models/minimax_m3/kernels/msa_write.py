@@ -227,36 +227,22 @@ def _kernel(
                     buf[f, pl.ds(page_size, window)] = new_rows[
                         :, f * _LANES : (f + 1) * _LANES
                     ]
-            words = in_buf.bitcast(jnp.uint32)[slot, :, 0, :]
-            rows, width = words.shape
-            packing = 32 // spec.bits
-            row = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 0)
-            for j in range(packing):
-                slot_j = row * packing + j  # past the data rows: >= S, never taken
-                take = (slot_j >= lo) & (slot_j < hi)
-                keep = jnp.uint32(
-                    ~(((1 << spec.bits) - 1) << (spec.bits * j)) & 0xFFFFFFFF
+            whole = functools.partial(
+                _merge_page, spec, buf, in_buf, out_buf, slot, lo, hi, row0, by_slot
+            )
+            if _windowed(spec):
+                packing = 32 // spec.bits
+                first = lo // packing
+                narrow = (hi - 1) // packing - first <= 1
+                first = jnp.minimum(first, spec.data_rows - 2)
+                run = (lo, hi, row0, first, by_slot)
+                rows = functools.partial(
+                    _merge_word_rows, spec, buf, in_buf, out_buf, slot, *run
                 )
-                # Slots j, p + j, ...: rows at stride p.
-                new = jnp.concatenate(
-                    [
-                        buf.at[f][pl.ds(row0 + j, spec.data_rows, stride=packing)]
-                        for f in range(spec.folds)
-                    ],
-                    axis=1,
-                )
-                if spec.data_rows < rows:
-                    new = jnp.pad(new, ((0, rows - spec.data_rows), (0, 0)))
-                merged = (words & keep) | (new << jnp.uint32(spec.bits * j))
-                words = jnp.where(take, merged, words)
-            if spec.scale_lane is not None:  # last word row: one scale per slot (lane)
-                bits = by_slot[spec.scale_lane : spec.scale_lane + 1]
-                if width > _LANES:
-                    bits = jnp.pad(bits, ((0, 0), (0, width - _LANES)))
-                lane = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
-                take = (row == rows - 1) & (lane >= lo) & (lane < hi)
-                words = jnp.where(take, bits[:, :width], words)
-            out_buf.bitcast(jnp.uint32)[slot, :, 0, :] = words
+                pl.when(narrow)(rows)
+                pl.when(jnp.logical_not(narrow))(whole)
+            else:
+                whole()
 
     num_runs = num_runs_ref[0]
 
@@ -300,6 +286,93 @@ def _kernel(
         return carry
 
     jax.lax.fori_loop(jnp.maximum(num_runs - _DEPTH, 0), num_runs, drain, 0)
+
+
+def _windowed(spec) -> bool:
+    """Whether a run of at most two word rows of `spec`'s page merges only
+    those rows (and its folded scale row; `_merge_word_rows`): 4-bit rows."""
+    return isinstance(spec, _RowsSpec) and spec.bits == 4 and spec.data_rows >= 2
+
+
+def _merge_page(spec, buf, in_buf, out_buf, slot, lo, hi, row0, by_slot):
+    """`_kernel`'s merge of slots ``[lo, hi)`` of a `_RowsSpec` target from
+    its staging `buf` (slot ``s`` at row ``row0 + s``) into the whole page."""
+    words = in_buf.bitcast(jnp.uint32)[slot, :, 0, :]
+    rows, width = words.shape
+    packing = 32 // spec.bits
+    row = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 0)
+    for j in range(packing):
+        slot_j = row * packing + j  # past the data rows: >= S, never taken
+        take = (slot_j >= lo) & (slot_j < hi)
+        keep = jnp.uint32(~(((1 << spec.bits) - 1) << (spec.bits * j)) & 0xFFFFFFFF)
+        # Slots j, p + j, ...: rows at stride p.
+        new = jnp.concatenate(
+            [
+                buf.at[f][pl.ds(row0 + j, spec.data_rows, stride=packing)]
+                for f in range(spec.folds)
+            ],
+            axis=1,
+        )
+        if spec.data_rows < rows:
+            new = jnp.pad(new, ((0, rows - spec.data_rows), (0, 0)))
+        merged = (words & keep) | (new << jnp.uint32(spec.bits * j))
+        words = jnp.where(take, merged, words)
+    if spec.scale_lane is not None:  # last word row: one scale per slot (lane)
+        bits = by_slot[spec.scale_lane : spec.scale_lane + 1]
+        if width > _LANES:
+            bits = jnp.pad(bits, ((0, 0), (0, width - _LANES)))
+        lane = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
+        take = (row == rows - 1) & (lane >= lo) & (lane < hi)
+        words = jnp.where(take, bits[:, :width], words)
+    out_buf.bitcast(jnp.uint32)[slot, :, 0, :] = words
+
+
+def _merge_word_rows(spec, buf, in_buf, out_buf, slot, lo, hi, row0, first, by_slot):
+    """`_merge_page` of a run inside word rows ``first, first + 1``: the page
+    copied as is, then only those rows merged (`_windowed`). Each row's ``p``
+    slots are ``p`` consecutive staging rows, shifted into their bits and
+    OR-ed over the sublanes, instead of ``p`` strided passes over the whole
+    page (a decode run's 8 tokens: 2 of a 16-row page's rows). The OR needs
+    the staging to hold slot values of `spec.bits` bits, as every fill
+    writes them."""
+    packing = 32 // spec.bits
+    sub = jax.lax.broadcasted_iota(jnp.int32, (packing, _LANES), 0)
+    shift = (sub * spec.bits).astype(jnp.uint32)
+    out_buf[slot] = in_buf[slot]
+    words_in = in_buf.bitcast(jnp.uint32)
+    words_out = out_buf.bitcast(jnp.uint32)
+    for i in range(2):
+        row = first + i
+        slots = row * packing + sub
+        take = (slots >= lo) & (slots < hi)
+
+        def packed(x, take=take):  # [p, 128] -> [1, 128]: row j at bits of slot j
+            x = jnp.where(take, x, jnp.uint32(0)) << shift
+            k = packing // 2
+            while k:
+                x = x | pltpu.roll(x, k, 0)
+                k //= 2
+            return x[:1]
+
+        mask = packed(jnp.full((packing, _LANES), (1 << spec.bits) - 1, jnp.uint32))
+        new = jnp.concatenate(
+            [
+                packed(buf.at[f][pl.ds(row0 + row * packing, packing), :])
+                for f in range(spec.folds)
+            ],
+            axis=1,
+        )
+        keep = ~jnp.concatenate([mask] * spec.folds, axis=1)
+        words_out[slot, row] = (words_in[slot, row] & keep) | new
+    if spec.scale_lane is not None:  # the folded scale row, as `_merge_page`
+        last = in_buf.shape[1] - 1
+        bits = by_slot[spec.scale_lane : spec.scale_lane + 1]
+        width = words_in.shape[-1]
+        if width > _LANES:
+            bits = jnp.pad(bits, ((0, 0), (0, width - _LANES)))
+        lane = jax.lax.broadcasted_iota(jnp.int32, (1, width), 1)
+        take = (lane >= lo) & (lane < hi)
+        words_out[slot, last] = jnp.where(take, bits[:, :width], words_in[slot, last])
 
 
 def _runs_kernel(pages_ref, slots_ref, *refs, num_pages: int, max_runs: int, **kw):

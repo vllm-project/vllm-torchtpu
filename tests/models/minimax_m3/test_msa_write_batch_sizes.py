@@ -172,3 +172,46 @@ def test_write_fp4_runs_without_runs():
         np.testing.assert_array_equal(
             np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
         )
+
+
+@pytest.mark.parametrize("in_kernel", [False, True])
+@pytest.mark.parametrize("first_start", range(0, PAGE, 16))
+def test_decode_runs_at_every_slot(in_kernel, first_start):
+    """Decode requests (1 to 8 rows, 4 KV heads) starting at every slot of a
+    page between them, page crossings included: the two-word-row merge of
+    short runs (`msa_write._merge_word_rows`) against the XLA reference."""
+    heads, num_tokens = 4, 128
+    rng = np.random.default_rng(first_start)
+    free = list(rng.permutation(np.arange(1, PAGES)))
+    pages = np.full(num_tokens, -1, np.int32)
+    pos = np.zeros(num_tokens, np.int32)
+    for i, start in enumerate(range(first_start, first_start + 16)):
+        first, second = free.pop(), free.pop()
+        for j in range(int(rng.integers(1, 9))):
+            pos[8 * i + j] = start + j
+            pages[8 * i + j] = first if start + j < PAGE else second
+    pages, pos = jnp.asarray(pages), jnp.asarray(pos)
+    kv = jnp.asarray(
+        rng.integers(0, 256, (PAGES, PAGE // 8, 4, 2 * heads * D)), jnp.uint8
+    )
+    idx = jnp.asarray(rng.integers(0, 256, (PAGES, PAGE // 8 + 1, 4, D)), jnp.uint8)
+    sc = jnp.asarray(
+        rng.uniform(0.0, 1.0, (PAGES, msa_fp4.SCALE_ROWS, PAGE)), jnp.float32
+    )
+    k, v = (
+        jnp.asarray(rng.standard_normal((num_tokens, heads, D)), jnp.bfloat16)
+        for _ in "kv"
+    )
+    ik = jnp.asarray(rng.standard_normal((num_tokens, D)), jnp.bfloat16)
+    if in_kernel:
+        got = msa_write.write_fp4_runs(
+            kv, idx, sc, 0, k, v, ik, pages, pos % PAGE, max_runs=64, interpret=True
+        )
+    else:
+        got = msa.write_fp4_xla(kv, idx, sc, k, v, ik, pages, pos, interpret=True)
+    want = _reference(kv, idx, sc, k, v, ik, pages, pos)
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(
+            np.asarray(msa_fp4.pages_of(a)).view(np.uint8),
+            np.asarray(b).view(np.uint8),
+        )
