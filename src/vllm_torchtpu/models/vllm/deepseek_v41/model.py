@@ -128,7 +128,7 @@ class _DummyMoE(nn.Module):
     """Placeholder DeepSeek-V4.1 MoE block until full ``moe.py`` lands.
 
     Keeps the routing metadata ``populate_moe_parameters`` reads
-    (``n_routed_experts``, ``experts.top_k``, ``use_native_mega_moe``) while
+    (``n_routed_experts``, ``experts.top_k``) while
     ``forward`` is a single dense ``[T, D] -> [T, D]`` projection with no
     routing, so DSpark can run end to end on CPU and TPU. ``dummy_proj`` is
     random-init (no checkpoint key loads it), so outputs are placeholders, not
@@ -139,7 +139,6 @@ class _DummyMoE(nn.Module):
         super().__init__()
         hf_config = vllm_config.model_config.hf_config
         self.prefix = prefix
-        self.use_native_mega_moe: bool = False
         n_routed_experts = int(hf_config.n_routed_experts)
         n_activated_experts = int(hf_config.num_experts_per_tok)
         if extract_layer_index(prefix) >= int(hf_config.num_hidden_layers):

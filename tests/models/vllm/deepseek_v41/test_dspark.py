@@ -224,7 +224,6 @@ class _StubDsparkMoE(nn.Module):
         super().__init__()
         hf_cfg = vllm_config.model_config.hf_config
         self.prefix = prefix
-        self.use_native_mega_moe = False
         n_routed = int(hf_cfg.n_routed_experts)
         top_k = int(hf_cfg.num_experts_per_tok)
         if extract_layer_index(prefix) >= int(hf_cfg.num_hidden_layers):
@@ -806,6 +805,71 @@ def test_dspark_loader_name_rules(
         assert w2_scale_param[1].item() == 0.5
     # Expert 0 was not in the checkpoint batch and stays untouched.
     assert w13_scale[0].abs().sum().item() == 0
+
+
+def test_dspark_load_weights_stages_writes_and_flushes_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loaders must write host stand-ins, never the module's own params.
+
+    Slice copy_() into device params leaks HBM on TPU, so load_weights stages
+    every write through _HostStagedParams and flushes each param once at the
+    end. On CPU, ``.to("cpu")`` aliases the real storage, so stage with a clone
+    here to make the stand-in distinct and observe when the flush lands.
+    """
+    _patch_stub_dspark_submodules(monkeypatch)
+    flushes: list[list[str]] = []
+
+    class _CloningStaged(dspark_mod._HostStagedParams):
+        def stage(self, name: str, param: nn.Parameter) -> nn.Parameter:
+            if name not in self._staged:
+                host = cast(
+                    nn.Parameter,
+                    torch.Tensor._make_subclass(type(param), param.data.clone(), False),
+                )
+                host.__dict__.update(param.__dict__)
+                self._staged[name] = (param, host)
+            return self._staged[name][1]
+
+        def flush_all(self) -> None:
+            flushes.append(sorted(self._staged))
+            super().flush_all()
+
+    monkeypatch.setattr(dspark_mod, "_HostStagedParams", _CloningStaged)
+    cfg = _make_stub_dspark_vllm_config()
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    routed = cast(
+        _StubDsparkMoE, cast(DeepseekV41DecoderLayer, dspark.model.layers[0]).ffn
+    ).experts.routed_experts
+    real = routed.w13_weight
+    with torch.no_grad():
+        real.zero_()
+    original_loader = real.weight_loader  # type: ignore[attr-defined]
+    seen: list[bool] = []
+
+    def _spy_loader(param: nn.Parameter, *args: Any, **kwargs: Any) -> Any:
+        out = original_loader(param, *args, **kwargs)
+        seen.append(param is real)
+        # The write went to the stand-in; the real param is untouched until
+        # the single flush after the loop.
+        assert int(torch.count_nonzero(real)) == 0
+        return out
+
+    real.weight_loader = _spy_loader  # type: ignore[attr-defined]
+    w1 = torch.full((32, 16), 3.0)
+    w3 = torch.full((32, 16), 4.0)
+    loaded = dspark.load_weights(
+        [
+            ("mtp.0.ffn.experts.1.w1.weight", w1),
+            ("mtp.0.ffn.experts.1.w3.weight", w3),
+        ]
+    )
+
+    assert loaded == {"model.layers.0.ffn.experts.routed_experts.w13_weight"}
+    assert seen == [False, False]
+    assert flushes == [["model.layers.0.ffn.experts.routed_experts.w13_weight"]]
+    assert torch.equal(real[1, :32], w1) and torch.equal(real[1, 32:], w3)
+    assert int(torch.count_nonzero(real[0])) == 0
 
 
 @pytest.mark.parametrize(
