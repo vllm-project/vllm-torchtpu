@@ -84,6 +84,44 @@ def test_zero_routing_weights_for_padding_dp_gather_rank_order(monkeypatch):
         token_padding.set_padding_state(None)
 
 
+@pytest.mark.parametrize("is_local_tensor", [False, True])
+def test_zero_routing_weights_for_padding_gathers_a_drafter_mask_over_dp(
+    monkeypatch, is_local_tensor
+):
+    """A draft forward's own mask covers this rank's rows. On the non-fused
+    path the routing rows of a non-local tensor span every DP rank, so the
+    mask is gathered in rank order, as the runner's mask is."""
+    token_padding.set_padding_state(None)
+    context = SimpleNamespace(additional_kwargs={})
+
+    class _FakeGroup:
+        world_size = 2
+
+        @staticmethod
+        def all_gather(t, dim=0):
+            other = torch.tensor([1, 0], dtype=t.dtype)
+            return torch.cat([t, other], dim=dim)
+
+    monkeypatch.setattr(token_padding.envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(token_padding, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeGroup()
+    )
+    # This rank's draft rows: [real, padding].
+    token_padding.mark_stage_padding(torch.tensor([0, 1, 1], dtype=torch.int32), 2)
+
+    rows = 2 if is_local_tensor else 4
+    ids = torch.zeros((rows, 2), dtype=torch.int32)
+    _, weights = token_padding.zero_routing_weights_for_padding(
+        ids, torch.full((rows, 2), 0.5), is_local_tensor=is_local_tensor
+    )
+
+    # Gathered: rank0 = [real, padding], rank1 = [padding, real].
+    want = [0.5, 0.0] if is_local_tensor else [0.5, 0.0, 0.0, 0.5]
+    assert weights[:, 0].tolist() == want
+
+
 def test_zero_routing_weights_for_padding_is_local_tensor(monkeypatch):
     provider = TokenPaddingState(local_padding_mask=torch.tensor([False, True]))
     token_padding.set_padding_state(provider)
@@ -211,6 +249,27 @@ def test_local_padding_rows_derives_the_mask_from_attention_metadata(
     rows = token_padding.local_padding_rows(4)
     assert rows.tolist() == expected
     assert rows.dtype == torch.bool
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_mark_stage_padding_gives_a_drafter_its_own_rows(monkeypatch, enabled):
+    """A draft forward's metadata carries the target step's 32 positions, so
+    no mask is derived from it; its own mask marks the rows past its 8 real
+    ones."""
+    token_padding.set_padding_state(None)
+    qsl = [0, 4, 8, 8]
+    context = _attn_context(_stage_metadata(qsl, torch.zeros(32, dtype=torch.int32)))
+    monkeypatch.setattr(token_padding.envs, "TPU_MOE_SKIP_PADDED_TOKENS", enabled)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(token_padding, "get_forward_context", lambda: context)
+    assert token_padding.local_padding_rows(16) is None
+
+    token_padding.mark_stage_padding(torch.tensor(qsl, dtype=torch.int32), 16)
+
+    rows = token_padding.local_padding_rows(16)
+    assert (rows if rows is None else rows.tolist()) == (
+        [False] * 8 + [True] * 8 if enabled else None
+    )
 
 
 def test_local_padding_rows_refuses_a_sharded_stage(monkeypatch):

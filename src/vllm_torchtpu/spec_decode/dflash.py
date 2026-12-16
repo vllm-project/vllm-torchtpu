@@ -587,10 +587,6 @@ class DFlashProposer:
             draft_attn_metadata = self._build_draft_attn_metadata(
                 chunk, padded_len, seq_lens, qsl, rd
             )
-            # The padding mask still describes the target's last chunk; a
-            # MoE draft layer would skip real draft rows past its valid count.
-            token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
-
             with (
                 # Precomputed so set_forward_context does not run its
                 # own cross-DP CPU all_reduce per draft forward; must
@@ -605,6 +601,9 @@ class DFlashProposer:
                     mesh=self.runner.mesh, vllm_config=self.vllm_config
                 ),
             ):
+                # The draft's own rows: its metadata carries the target step's
+                # positions, and any runner mask describes the target's rows.
+                token_padding.mark_stage_padding(qsl, padded_len)
                 draft_tokens_chunk, _ = self._dflash_forward_and_sample(
                     input_ids, positions, block_size
                 )
@@ -786,10 +785,6 @@ class DFlashProposer:
             position_ids_override=positions,
             padded_num_reqs=padded_num_reqs,
         )
-        # Every row of a dummy draft forward is padding, as in the runner's
-        # warmup steps.
-        token_padding.mark_padding(0, num_tokens)
-
         with (
             # Same contract as propose(): precomputed DP metadata, no
             # hidden per-forward cross-DP all_reduce.
@@ -803,6 +798,9 @@ class DFlashProposer:
                 mesh=self.runner.mesh, vllm_config=self.vllm_config
             ),
         ):
+            # A zero query_start_loc: every row is padding, as in the runner's
+            # warmup steps.
+            token_padding.mark_stage_padding(query_start_loc, num_tokens)
             draft_tokens_chunk, _ = self._dflash_forward_and_sample(
                 input_ids, positions, block_size
             )
