@@ -272,6 +272,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             def idx_region(out_v, *scr):
                 if idx_early:  # WS_IDX_EARLY: steps 4 / 5 inside the indexer's scope, its table runs under them
                     idx_bufs[:] = [out_v, *scr]
+                    sc.enter("mk_s03b_idx_runs")
                     indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
                     gather_qrows()
                     sc.enter("mk_s06_indexer")
@@ -285,6 +286,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 if idx_early:  # the scopes opened in this region close in it
                     sc.close()
             idx_bufs = []
+            if idx_early:  # scopes opened outside close outside (the region opens its own)
+                sc.close()
             if not idx_early:
                 gather_qrows()
                 sc.enter("mk_s06_indexer")
