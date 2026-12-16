@@ -812,10 +812,11 @@ def test_dspark_load_weights_stages_writes_and_flushes_once(
 ) -> None:
     """Loaders must write host stand-ins, never the module's own params.
 
-    Slice copy_() into device params leaks HBM on TPU, so load_weights stages
-    every write through _HostStagedParams and flushes each param once at the
-    end. On CPU, ``.to("cpu")`` aliases the real storage, so stage with a clone
-    here to make the stand-in distinct and observe when the flush lands.
+    Slice copy_() into device params doubles peak HBM on TPU while loading,
+    so load_weights stages every write through _HostStagedParams and flushes
+    each param once at the end. On CPU, ``.to("cpu")`` aliases the real
+    storage, so stage with a clone here to make the stand-in distinct and
+    observe when the flush lands.
     """
     _patch_stub_dspark_submodules(monkeypatch)
     flushes: list[list[str]] = []
