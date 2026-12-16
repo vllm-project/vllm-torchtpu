@@ -11,6 +11,8 @@ import numpy as np
 import torch
 from numba import njit
 
+from vllm_torchtpu.tracing.annotation import TraceAnnotation
+
 # Up to this many rows one thread copies them. A DeepSeek-V4.1 decode step
 # gathers a few hundred (token bucket x hash columns); handing half of those
 # to the pool's worker cost more busy-rank time than copying them (served
@@ -108,7 +110,7 @@ class PairedRowGather:
         )
         if indices.ndim == 1:
             index_array = index_array[:, None]
-        with torch.profiler.record_function("engram::gather_weight_scale"):
+        with TraceAnnotation("engram::gather_weight_scale"):
             tokens, heads = index_array.shape
             if tokens < 2 or tokens * heads <= _SERIAL_ROWS:
                 _gather_weight_scale(

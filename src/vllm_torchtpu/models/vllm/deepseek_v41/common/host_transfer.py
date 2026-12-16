@@ -16,6 +16,8 @@ from torch_tpu._internal import sync
 from torch_tpu._internal.compile import tpu_torch_compile
 from tpu_sync.api.torch import raw_transfer
 
+from vllm_torchtpu.tracing.annotation import TraceAnnotation
+
 
 def _host_words(buffer: Any, num_words: int) -> torch.Tensor:
     owner = (ctypes.c_uint8 * buffer.size_bytes).from_address(buffer.data_ptr)
@@ -107,7 +109,7 @@ class PreparedEngramUpload:
 
     def release_consumers(self) -> None:
         if self.consumers:
-            with torch.profiler.record_function("engram::slot_consumer_wait"):
+            with TraceAnnotation("engram::slot_consumer_wait"):
                 sync.synchronize(tensors=self.consumers, wait=True)
             self.consumers = []
 
@@ -116,12 +118,12 @@ class PreparedEngramUpload:
             raise RuntimeError("Record the Engram consumer before overwriting its slot")
         self.release_consumers()
         self._place_host_words()
-        with torch.profiler.record_function("engram::h2d_submit"):
+        with TraceAnnotation("engram::h2d_submit"):
             self.pending = self.transfer.h2d_async()
 
     def wait(self) -> None:
         if self.pending is not None:
-            with torch.profiler.record_function("engram::h2d_wait"):
+            with TraceAnnotation("engram::h2d_wait"):
                 self.pending.wait()
             self.pending = None
 
@@ -208,7 +210,7 @@ class EngramHashDownload:
         )
         if storage.result is None:
             storage.bind_views()
-        with torch.profiler.record_function("engram::hash_d2h"):
+        with TraceAnnotation("engram::hash_d2h"):
             transfer.d2h()
         if storage.tiles is not None:
             np.copyto(storage.logical, storage.tiles)

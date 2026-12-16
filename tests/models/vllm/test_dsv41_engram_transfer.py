@@ -20,6 +20,8 @@ import pytest
 import torch
 from torch.utils._pytree import tree_leaves
 
+from vllm_torchtpu.tracing.annotation import TraceAnnotation
+
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "src/vllm_torchtpu/models/vllm/deepseek_v41"
 pytestmark = pytest.mark.cpu_test
@@ -129,6 +131,7 @@ def transport():
             Any=Any,
             np=np,
             sync=sync,
+            TraceAnnotation=TraceAnnotation,
             tpu_torch_compile=layout,
             raw_transfer=types.SimpleNamespace(
                 RawHostBuffer=HostBuffer, PreparedTorchRawTransfer=Transfer
