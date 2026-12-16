@@ -26,6 +26,7 @@ and the threshold are bit-identical to the served search.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import jax
@@ -336,12 +337,17 @@ def _mass_kernel(t_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, native,
     o_ref[...] = _masses(x_ref, [t_ref[...]], native=native, **kw)[0]
 
 
-def _call(kernel, vec, probs, block_rows, interpret, f32=False, skip=False, chunk=8,
-          native=False, **kw):
-    rows, vocab = probs.shape
+def _scratch(block_rows, vocab, f32, skip, chunk):
     scratch = [pltpu.VMEM((block_rows, vocab), jnp.float32)] if f32 else []
     if skip:
         scratch.append(pltpu.SMEM((vocab // VOCAB_TILE // chunk + 1,), jnp.float32))
+    return scratch
+
+
+def _call(kernel, vec, probs, block_rows, interpret, f32=False, skip=False, chunk=8,
+          native=False, **kw):
+    rows, vocab = probs.shape
+    scratch = _scratch(block_rows, vocab, f32, skip, chunk)
     v2 = jnp.broadcast_to(vec.astype(jnp.float32)[:, None], (rows, VOCAB_TILE))
     return pl.pallas_call(
         functools.partial(kernel, f32=f32, skip=skip, chunk=chunk, native=native, **kw),
@@ -387,22 +393,114 @@ def vmem_mass(probs, thr, *, block_rows=8, unroll=8, win=None, native=False, int
                  native=native, **kw)
 
 
+@dataclasses.dataclass(frozen=True)
+class ThresholdConfig:
+    """`vmem_threshold`'s static configuration for ``rows`` x ``vocab`` bf16
+    probabilities (`threshold_config`); hashable."""
+    rows: int
+    vocab: int
+    block_rows: int
+    depth: int
+    unroll: int
+    f32: bool
+    skip: bool
+    chunk: int
+    native: bool
+    ntiles: int
+    win: int
+
+    def body_kw(self) -> dict:
+        return dict(depth=self.depth, f32=self.f32, skip=self.skip, chunk=self.chunk,
+                    native=self.native, unroll=self.unroll, ntiles=self.ntiles, win=self.win)
+
+
+def threshold_config(
+    rows: int, vocab: int = 200064, *, block_rows: int | None = None,
+    unroll: int | None = None, depth: int | None = None, f32: bool | None = None,
+    skip: bool | None = None, chunk: int | None = None, native: bool | None = None,
+    win: int | None = None,
+) -> ThresholdConfig:
+    """The served per-row-count defaults (`_DEFAULTS`) with any override, and
+    XLA's window for ``rows`` (the whole call's row count, not the block's).
+    Raises ValueError where no XLA order is known."""
+    d = dict(_DEFAULTS.get(rows, _DEFAULTS[8]))
+    for k, v in dict(block_rows=block_rows, unroll=unroll, depth=depth, f32=f32,
+                     skip=skip, chunk=chunk, native=native).items():
+        if v is not None:
+            d[k] = v
+    win = win or window_tiles(rows, vocab)
+    if win is None or rows % d["block_rows"]:
+        raise ValueError(f"no XLA order for bf16 {(rows, vocab)}")
+    return ThresholdConfig(rows=rows, vocab=vocab, ntiles=vocab // VOCAB_TILE, win=win, **d)
+
+
+def threshold_scratch(cfg: ThresholdConfig) -> list:
+    """`threshold_body`'s scratch, in order: with ``f32`` a VMEM f32
+    [block_rows, vocab] copy of the block; with ``skip`` an SMEM f32
+    [vocab / 128 / chunk + 1] chunk-max table. Empty at the served defaults."""
+    return _scratch(cfg.block_rows, cfg.vocab, cfg.f32, cfg.skip, cfg.chunk)
+
+
+def threshold_body(cfg: ThresholdConfig, p_ref, x_ref, o_ref, *scratch):
+    """`vmem_threshold`'s kernel on one block of ``cfg.block_rows`` rows inside
+    a parent kernel (same ops, same bits): p_ref f32 [block_rows, 128] (each
+    row's top_p broadcast over the lanes), x_ref bf16 [block_rows, vocab]
+    probabilities, o_ref f32 [block_rows, 128] (the row's threshold in every
+    lane), all VMEM; ``scratch`` the refs of `threshold_scratch(cfg)` (fully
+    rewritten before use, so shareable across blocks and calls)."""
+    _kernel(p_ref, x_ref, o_ref, *scratch, **cfg.body_kw())
+
+
+def threshold_in_parent(cfg: ThresholdConfig, p_ref, x_ref, o_ref, scratch=None):
+    """`vmem_threshold` over all ``cfg.rows`` rows (the served grid's blocks
+    in order): p_ref / o_ref f32 [rows, 128], x_ref bf16 [rows, vocab].
+    ``scratch``: the refs of `threshold_scratch(cfg)`, or None to allocate
+    them with pl.run_scoped (nothing to allocate at the served defaults)."""
+    b = cfg.block_rows
+
+    def run(*scr):
+        for i in range(cfg.rows // b):
+            rs = pl.ds(i * b, b)
+            threshold_body(cfg, p_ref.at[rs], x_ref.at[rs], o_ref.at[rs], *scr)
+
+    shapes = threshold_scratch(cfg)
+    if scratch is None and shapes:
+        pl.run_scoped(run, *shapes)
+    else:
+        run(*(scratch or ()))
+
+
 def vmem_threshold(
     probs: jax.Array, p: jax.Array, *, block_rows: int | None = None,
     unroll: int | None = None, depth: int | None = None, f32: bool | None = None,
     skip: bool | None = None, chunk: int | None = None, native: bool | None = None,
     win: int | None = None, interpret: bool = False,
 ) -> jax.Array:
-    """`served_threshold` in one Pallas call: f32 ``[rows]``."""
-    d = dict(_DEFAULTS.get(probs.shape[0], _DEFAULTS[8]))
-    for k, v in dict(block_rows=block_rows, unroll=unroll, depth=depth, f32=f32,
-                     skip=skip, chunk=chunk, native=native).items():
-        if v is not None:
-            d[k] = v
-    kw = _params(probs, d["block_rows"], win)
-    return _call(_kernel, p, probs, d["block_rows"], interpret, f32=d["f32"],
-                 skip=d["skip"], chunk=d["chunk"], native=d["native"], unroll=d["unroll"],
-                 depth=d["depth"], **kw)
+    """`served_threshold` in one Pallas call: f32 ``[rows]``. The kernel is
+    `threshold_body` per block of the grid."""
+    rows, vocab = probs.shape
+    if probs.dtype != jnp.bfloat16:
+        raise ValueError(f"no XLA order for bf16 {probs.shape}")
+    cfg = threshold_config(rows, vocab, block_rows=block_rows, unroll=unroll, depth=depth,
+                           f32=f32, skip=skip, chunk=chunk, native=native, win=win)
+    v2 = jnp.broadcast_to(p.astype(jnp.float32)[:, None], (rows, VOCAB_TILE))
+    b = cfg.block_rows
+    return pl.pallas_call(
+        # `threshold_body`'s `_kernel` itself (served Mosaic module name kept).
+        functools.partial(_kernel, **cfg.body_kw()),
+        grid=(rows // b,),
+        in_specs=[
+            pl.BlockSpec((b, VOCAB_TILE), lambda i: (i, 0)),
+            pl.BlockSpec((b, vocab), lambda i: (i, 0)),
+        ],
+        out_specs=pl.BlockSpec((b, VOCAB_TILE), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows, VOCAB_TILE), jnp.float32),
+        scratch_shapes=threshold_scratch(cfg),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",), vmem_limit_bytes=56 << 20
+        ),
+        interpret=interpret,
+    )(v2, probs)[:, 0]
 
 
 def _rb_np(x):

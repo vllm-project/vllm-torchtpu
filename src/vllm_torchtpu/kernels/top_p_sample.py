@@ -152,9 +152,12 @@ def _kernel(
     keyed,
     skip_pad=False,
     full=False,
+    row0=0,
 ):
     """``u_ref``: the uniforms ``[rows, G, W]`` in VMEM, or with ``keyed``
     each row's stream key in SMEM (`uniform_from_key` of the vocab ids).
+    ``row0`` (static): the first input row read (params / draft / logits /
+    u row ``row0 + r`` goes to out sublane ``r``); 0 in the served call.
 
     With ``skip_pad`` (TPU_SAMPLER_TOP_P_SKIP_PAD) a row whose top_p is
     `PAD_TOP_P` runs nothing and keeps token 0; the other rows run the very
@@ -181,14 +184,14 @@ def _kernel(
     )
 
     def lanes(r):
-        result = token(r)
+        result = token(row0 + r)
         return _full_lanes(result) if full else jnp.broadcast_to(result, (1, 128))
 
     if skip_pad:
         out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
         for r in range(rows):
 
-            @pl.when(params_ref[1, r] < _PAD_TEST)
+            @pl.when(params_ref[1, row0 + r] < _PAD_TEST)
             def _(r=r):
                 out_ref[pl.ds(r, 1), :] = lanes(r)
 
@@ -202,6 +205,108 @@ def _kernel(
 
 def supports(rows: int, vocab: int) -> bool:
     return 0 < rows <= ROWS and vocab % 128 == 0
+
+
+# ---------------------------------------------------------------------------
+# In-parent parts: `top_p_rows`' body for a parent Pallas kernel.
+# ---------------------------------------------------------------------------
+
+
+def rows_scratch() -> list:
+    """`rows_body`'s scratch: none (every value lives in vregs / the operands)."""
+    return []
+
+
+def rows_operand_spaces(keyed: bool) -> tuple:
+    """Memory spaces of `rows_body`'s operands (params, draft, logits, u, out):
+    params f32 [2, >= row0 + rows] SMEM, draft int32 [>= row0 + rows] SMEM,
+    logits [>= row0 + rows, G, W] VMEM, u int32 keys SMEM (``keyed``) or f32
+    uniforms [>= row0 + rows, G, W] VMEM, out int32 [8, 128] VMEM."""
+    return (pltpu.SMEM, pltpu.SMEM, pltpu.VMEM, pltpu.SMEM if keyed else pltpu.VMEM, pltpu.VMEM)
+
+
+def rows_body(
+    params_ref,
+    draft_ref,
+    logits_ref,
+    u_ref,
+    out_ref,
+    *scratch,
+    rows: int,
+    groups: int,
+    lanes: int,
+    keyed: bool,
+    row_width: int | None = None,
+    vocab: int | None = None,
+    skip_pad: bool = False,
+    full: bool = False,
+    row0: int = 0,
+):
+    """`top_p_rows`' kernel inside a parent kernel (same ops, same bits):
+    rows ``row0 .. row0 + rows - 1`` (rows <= 8, all static) of the operands
+    (`rows_operand_spaces`) into ``out_ref`` [8, 128] int32 (row r's word in
+    sublane r: the token, or with ``full`` token / argmax / p(draft) bits in
+    lanes 0 / 1 / 2; sublanes past ``rows`` 0). ``groups`` x ``lanes`` = G x W,
+    each logits row's slab; ``row_width`` / ``vocab`` / ``skip_pad`` / ``full``
+    as `top_p_rows`. ``scratch``: `rows_scratch()` (empty). A parent with T > 8
+    rows calls it per 8 rows, out_ref.at[pl.ds(lo, 8)] and row0=lo (or uses
+    `rows_in_parent`)."""
+    assert not scratch, "top_p_rows takes no scratch"
+    if lanes % 128 or not supports(rows, groups * lanes):
+        raise ValueError(f"top_p_rows does not take logits {(rows, groups, lanes)}")
+    width = lanes if row_width is None else row_width
+    _kernel(
+        params_ref,
+        draft_ref,
+        logits_ref,
+        u_ref,
+        out_ref,
+        rows=rows,
+        shape=(groups, lanes),
+        width=width,
+        vocab=groups * width if vocab is None else vocab,
+        keyed=keyed,
+        skip_pad=skip_pad,
+        full=full,
+        row0=row0,
+    )
+
+
+def rows_in_parent(
+    params_ref,
+    draft_ref,
+    logits_ref,
+    u_ref,
+    out_ref,
+    *,
+    rows: int,
+    groups: int,
+    lanes: int,
+    keyed: bool,
+    row_width: int | None = None,
+    vocab: int | None = None,
+    skip_pad: bool = False,
+    full: bool = False,
+):
+    """`rows_body` over any row count, 8 rows per call (the served
+    ``verify_rows`` split): out_ref int32 [round_up(rows, 8), 128]."""
+    for lo in range(0, rows, ROWS):
+        rows_body(
+            params_ref,
+            draft_ref,
+            logits_ref,
+            u_ref,
+            out_ref.at[pl.ds(lo, ROWS)],
+            rows=min(ROWS, rows - lo),
+            groups=groups,
+            lanes=lanes,
+            keyed=keyed,
+            row_width=row_width,
+            vocab=vocab,
+            skip_pad=skip_pad,
+            full=full,
+            row0=lo,
+        )
 
 
 def top_p_rows(
@@ -236,6 +341,8 @@ def top_p_rows(
     keyed = recover_u.ndim == 1
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    # The kernel is `rows_body`'s `_kernel` itself (rows_body only validates
+    # and forwards), so the served Mosaic module keeps its name.
     return pl.pallas_call(
         functools.partial(
             _kernel,
@@ -250,6 +357,7 @@ def top_p_rows(
         in_specs=[smem, smem, vmem, smem if keyed else vmem],
         out_specs=vmem,
         out_shape=jax.ShapeDtypeStruct((ROWS, 128), jnp.int32),
+        scratch_shapes=rows_scratch(),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
         interpret=interpret,
     )(params, draft, logits, recover_u)
