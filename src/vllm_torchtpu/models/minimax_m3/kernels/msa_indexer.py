@@ -1007,10 +1007,10 @@ def _kernel_v3(
 
     `tail_loop` (with `dyn_slot`): one straight-line body, for full
     groups; a group past its request's last full group, and every
-    `lead_only` group, scores its live chunks in a loop of one-chunk
-    bodies. Each count's body cost the kernel's code more than its time:
-    past the instruction memory, a call re-fetches its code (a 32K-bundle
-    kernel ran 6.2 us slower after other programs' code).
+    `lead_only` group, scores its live pages in a loop of half-chunk
+    dots (`tail_body`). Each count's body cost the kernel's code more than
+    its time: past the instruction memory, a call re-fetches its code (a
+    32K-bundle kernel ran 6.2 us slower after other programs' code).
 
     `initial_pages` (SMEM ``[(R - 1) * pages_per_step]``): the page ids of the
     first ``R - 1`` work items, which step 0 copies from it instead of from
@@ -1139,16 +1139,17 @@ def _kernel_v3(
         k_base, k_live = group(jnp.minimum(k, num_steps - 1))
         return k_base, jnp.where(k < num_steps, k_live, 0)
 
-    def chunk_scale_cols(slot, first, live, keep=True):
-        """Pages ``[first, first + chunk)``'s slot scales ``[S, chunk]`` f32;
-        stale VMEM past the request's end and unwritten slots get scale 0."""
+    def chunk_scale_cols(slot, first, live, keep=True, size=None):
+        """Pages ``[first, first + size)``'s (default a chunk) slot scales
+        ``[S, size]`` f32; stale VMEM past the request's end and unwritten
+        slots get scale 0."""
         scale_rows = jnp.concatenate(
             [
                 pltpu.bitcast(buf[slot, first + j, rows - 1 :], jnp.float32)
-                for j in range(chunk)
+                for j in range(chunk if size is None else size)
             ],
             axis=0,
-        )  # [chunk, S]
+        )  # [size, S]
         page = first + jax.lax.broadcasted_iota(jnp.int32, scale_rows.shape, 0)
         keep = jnp.isfinite(scale_rows) & (page < live) & keep
         return jnp.where(keep, scale_rows, 0.0).T
@@ -1304,12 +1305,14 @@ def _kernel_v3(
             else:
                 o_ref[pl.ds(first, size), :] = m.T
             return
-        assert size == chunk, "split chunks need transposed scores"
+        assert size == chunk or row_scale_ref is not None, (
+            "split chunks need transposed scores or split query rows"
+        )
 
         if folded and bcast is None:
             # Each page's slot scales as a column of one transpose for the
             # chunk.
-            scale_cols = chunk_scale_cols(slot, first, live)  # [S, chunk]
+            scale_cols = chunk_scale_cols(slot, first, live, size=size)  # [S, size]
             if not fp8_q and not token_scores:
                 scale_cols = scale_cols.astype(jnp.bfloat16)
 
@@ -1335,10 +1338,10 @@ def _kernel_v3(
             maxima = _chunk_maxima_unpaired if unpaired else _chunk_maxima
         cols = pl.ds(0, lead_rows or block_q)
         if bcast is not None:
-            m = maxima(q_ref[:, cols], page_keys, chunk, scale_bcast=bcast, q_t=True)
+            m = maxima(q_ref[:, cols], page_keys, size, scale_bcast=bcast, q_t=True)
         elif row_scale_ref is not None:
             m = maxima(
-                q_ref[:, cols], page_keys, chunk, scale_cols if folded else None, q_t=True
+                q_ref[:, cols], page_keys, size, scale_cols if folded else None, q_t=True
             )
         else:
             m = maxima(
@@ -1352,9 +1355,9 @@ def _kernel_v3(
         elif row_scale is not None:
             m = m * row_scale.T
         if transposed:
-            o_ref[:, pl.ds(first, chunk)] = m.T
+            o_ref[:, pl.ds(first, size)] = m.T
         else:
-            o_ref[pl.ds(first, chunk), cols] = m
+            o_ref[pl.ds(first, size), cols] = m
             return m
 
     def flush_pending():
@@ -1474,11 +1477,14 @@ def _kernel_v3(
     def tail_body(slot, scored, lead_rows=0):
         """`body` for a group of `scored` (traced) live chunks, below
         `num_chunks` unless `lead_rows` (the first query rows only, as
-        `score_chunk`'s): chunk 0 as `body` scores it, issuing its share of
-        the ahead group's descriptors, then the other shares (the copies'
-        traced page indices in a loop cost 0.4 us per group), then the other
-        chunks one per loop step. The next step's scale broadcasts follow
-        the loop (no `after=` ordering needed)."""
+        `score_chunk`'s): its first `dot` pages as `body` scores chunk 0,
+        issuing that chunk's share of the ahead group's descriptors, then the
+        other shares (the copies' traced page indices in a loop cost 0.4 us
+        per group), then the other live pages `dot` per loop step. `dot` is
+        half a chunk (whole 8-page blocks of maxima, `_SUBLANES`): a group's
+        last pages score at most that many dead pages, where a group of 1-8
+        live pages scored 16. The next step's scale broadcasts follow the
+        loop (no `after=` ordering needed)."""
         if scale_bcast_ref is None:
             wait_pages(live, slot)
         else:
@@ -1486,9 +1492,11 @@ def _kernel_v3(
             next1_live = ahead_group(step + 1)[1]
             wait_pages(next1_live, next1_slot)
 
+        dot = chunk // 2 if chunk % (2 * _SUBLANES) == 0 else chunk
+
         def score(c, carry):
             score_chunk(
-                slot, pl.multiple_of(c * chunk, chunk), None, lead_rows=lead_rows
+                slot, pl.multiple_of(c * dot, dot), None, size=dot, lead_rows=lead_rows
             )
             return carry
 
@@ -1496,13 +1504,15 @@ def _kernel_v3(
             slot,
             0,
             range(share),
+            size=dot,
             lead_rows=lead_rows,
             bcast=None if scale_bcast_ref is None else scale_bcast_ref.at[step % 2],
         )
         start(
             next_base, next_live, range(share, pages_per_step), (slot + ahead) % slots
         )
-        jax.lax.fori_loop(1, scored, score, 0)
+        live_pages = jnp.minimum(live, scored * chunk)
+        jax.lax.fori_loop(1, -(-live_pages // dot), score, 0)
         if scale_bcast_ref is not None:
             prep_scales(next1_slot, next1_live, (step + 1) % 2)
 
