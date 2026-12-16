@@ -112,6 +112,19 @@ def _prof(chain, args, reps_arr, tag):
     from xprof import profile_data
     pd = profile_data.ProfileData.from_serialized_xspace(open(files[0], "rb").read())
     ops, mods, scopes = {}, [], {}
+    # MB_PROF_DEVICES="mk_s26_routed,mk_s27_ar2": these scopes per device (TPU:0..n-1), e.g. the EP per-rank spread
+    per_dev_keys = [k for k in os.environ.get("MB_PROF_DEVICES", "").split(",") if k]
+    per_dev = {}
+    if per_dev_keys:
+        for plane in pd.planes:
+            m = re.match(r"/device:TPU:(\d+)$", plane.name)
+            if not m:
+                continue
+            dv = per_dev.setdefault(int(m.group(1)), {})
+            for ln in plane.lines:
+                for e in ln.events:
+                    if e.name in per_dev_keys:
+                        dv[e.name] = dv.get(e.name, 0.0) + e.duration_ns / 1e3
     for plane in pd.planes:
         if not plane.name.startswith("/device:TPU:0") or "SparseCore" in plane.name:
             continue
@@ -132,7 +145,9 @@ def _prof(chain, args, reps_arr, tag):
     top = sorted(ops.items(), key=lambda kv: -kv[1])[:int(os.environ.get("MB_PROF_TOP", "14"))]
     return {"prof_device_us": round(max(mods) / r, 1) if mods else None,
             "prof_ops_us": {k: round(v / r, 1) for k, v in top},
-            "prof_scopes_us": {k: round(v / r, 2) for k, v in sorted(scopes.items())}}, out
+            "prof_scopes_us": {k: round(v / r, 2) for k, v in sorted(scopes.items())},
+            **({"prof_dev_scopes_us": {dv: {k: round(v / r, 2) for k, v in sorted(x.items())}
+                                       for dv, x in sorted(per_dev.items())}} if per_dev else {})}, out
 
 
 def run_arm(spec, t, cfg, mesh, pool, a):
