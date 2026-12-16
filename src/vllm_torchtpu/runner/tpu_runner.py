@@ -7747,6 +7747,14 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             arm_pair_merge(self._async_drafter.draft_model)
+        if envs.TPU_DSPARK_DRAFT_STAGE and self._is_async_drafter:
+            # After the pair merge: the stage runs its body over the same pair.
+            from vllm_torchtpu.spec_decode import draft_stage_op
+
+            drafter = self._async_drafter
+            drafter._draft_stage = draft_stage_op.arm(
+                drafter.draft_model, drafter.block_size
+            )
 
     def load_lora_model(
         self,

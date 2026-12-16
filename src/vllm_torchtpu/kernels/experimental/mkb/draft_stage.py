@@ -474,7 +474,7 @@ def _rope_vals(x, c, s, rd):
 
 
 def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts, *refs, layers, t, hq, d, rd, eps,
-               swiglu, arp, hier, ag, mparts, plan, total, nreq):
+               swiglu, arp, hier, ag, mparts, plan, total, nreq, emb_reduced):
     from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
     from vllm_torchtpu.kernels.experimental.mkb import dense_stage, layer as mkl, stage
     from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
@@ -499,7 +499,10 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
         return _norm_rows(x, w, eps).astype(BF16)
 
     a_v[...] = jnp.zeros(a_v.shape, a_v.dtype)
-    ar(emb, res_v)
+    if emb_reduced:     # the served embedding (already all-reduced over its distinct rows)
+        res_v[...] = emb[...]
+    else:
+        ar(emb, res_v)
     j = st.dot(0, tl["qkv0"], nrm(res_v[...], nw_in[0:1, :]), qkv_v)
     c, s = cos2[...], sin2[...]
     for i in range(layers):
@@ -529,7 +532,9 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
 
 
 def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd, emb, cos2, sin2, nw_in, nw_post,
-              qn, kn, wt, caches, meta, scalars, num_cols, window, sm_scale, rank, tab, depth=6):
+              qn, kn, wt, caches, meta, scalars, num_cols, window, sm_scale, rank, tab, depth=6, block=7,
+              emb_reduced=False, attend_opt=frozenset({"pagemask", "pf3"}), dcp=2, head_ranks=2, k_scale=None,
+              v_scale=None):
     """v2 per rank: the draft layers + lm_head in one call. emb [rows, h] (pre-AR), cos2 / sin2 [t, d] f32,
     nw_in [layers + 1, h] f32 (last = final norm), nw_post [layers, h], qn / kn [layers, d], wt [tiles, SLOT_K,
     SLOT_N], caches: layers paged e4m3 caches, meta i32 [2] (peer, dcp rank), scalars: window_scalars' 5 arrays.
@@ -542,17 +547,19 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
     plan = full_plan(layers=layers, h=h, q=q, ff=ff, qkv=qkv, vs=vs)
     total = sum(len(x) for _, x in plan)
     assert wt.shape == (total, SLOT_K, SLOT_N), (wt.shape, total)
-    nreq = t // 8
+    nreq = scalars[2].shape[0]          # cache_lens [R]: the padded request count of the bucket
     arp = dense_stage.ar_parts(rows, h, n, ar_mode)
-    ag = cda.attend_geom((t, 2 * hq, d), BF16, caches[0].shape, caches[0].dtype, num_cols, max_query_len=7, dcp=2,
-                         head_ranks=2, sliding_window=window, sm_scale=sm_scale, opt=frozenset({"pagemask", "pf3"}))
-    mparts = plm.block_parts((t, 2 * hq, d), BF16, nreq, 7, sm_scale, False, None, None, jnp.float8_e4m3fn)
+    ag = cda.attend_geom((t, 2 * hq, d), BF16, caches[0].shape, caches[0].dtype, num_cols, max_query_len=block,
+                         dcp=dcp, head_ranks=head_ranks, sliding_window=window, sm_scale=sm_scale, k_scale=k_scale,
+                         v_scale=v_scale, opt=attend_opt)
+    mparts = plm.block_parts((t, 2 * hq, d), BF16, nreq, block, sm_scale, False, k_scale, v_scale,
+                             caches[0].dtype)
     scratch = [pltpu.VMEM((depth, SLOT_K, SLOT_N), wt.dtype), pltpu.SemaphoreType.DMA((depth,)),
                pltpu.VMEM((rows, h), BF16), pltpu.VMEM((rows, h), BF16), pltpu.VMEM((rows, h), BF16),
                pltpu.VMEM((rows, 2 * ff), BF16), pltpu.VMEM((rows, ff), BF16), pltpu.VMEM((rows, qkv), BF16),
                pltpu.VMEM((rows, q), BF16), pltpu.VMEM((t, hq, d), BF16), pltpu.VMEM((t, d), BF16),
                pltpu.VMEM((t, d), BF16), pltpu.VMEM((t, 2 * hq, d), BF16), pltpu.VMEM((t, 2 * hq, d), BF16),
-               pltpu.VMEM((nreq, 1, 7 * 2 * hq), F32), pltpu.VMEM((t, hq, d), BF16),
+               pltpu.VMEM((nreq, 1, block * 2 * hq), F32), pltpu.VMEM((t, hq, d), BF16),
                pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(()), pltpu.SemaphoreType.DMA(()),
                pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(())] + list(cda.attend_scratch(ag)) + list(mparts.scratch)
     vm, anyspec = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
@@ -563,7 +570,8 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
     return pl.pallas_call(
         functools.partial(_full_body, layers=layers, t=t, hq=hq, d=d, rd=rd, eps=float(eps), swiglu=tuple(swiglu),
                           arp=arp, hier=ar_mode != "flat", ag=ag, mparts=mparts,
-                          plan=tuple((nm, tuple(tuple(c) for c in x)) for nm, x in plan), total=total, nreq=nreq),
+                          plan=tuple((nm, tuple(tuple(c) for c in x)) for nm, x in plan), total=total, nreq=nreq,
+                          emb_reduced=bool(emb_reduced)),
         out_shape=jax.ShapeDtypeStruct((rows, vs), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=len(sc), grid=(1,), in_specs=specs,
                                                out_specs=vm, scratch_shapes=scratch),

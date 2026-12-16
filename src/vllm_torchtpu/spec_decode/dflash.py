@@ -858,6 +858,7 @@ class DFlashProposer:
                 )
                 draft_logits_per_chunk.append(draft_tokens_chunk)
                 self._observe_draft_aux(draft_aux, i, chunk)
+                self._observe_stage_check(draft_aux)
                 continue
             input_ids, positions, seq_lens = self._prepare_dflash_inputs(
                 chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
@@ -891,6 +892,7 @@ class DFlashProposer:
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
             self._observe_draft_aux(draft_aux, i, chunk)
+            self._observe_stage_check(draft_aux)
         for _ in range(extra_chunks):
             self._dp_dummy_forward()
 
@@ -1690,6 +1692,27 @@ class DFlashProposer:
         )
         seq_lens_buffer.copy_(seq_lens)
         return self._fold_step_body(self, input_ids, positions, block_size)
+
+    def _observe_stage_check(self, aux) -> None:
+        """TPU_DSPARK_DRAFT_STAGE_CHECK: accumulate the stage step's (differing drafts, drafts, differing first
+        drafts) and log them (host sync per step: a check run, not a perf run)."""
+        if not envs.TPU_DSPARK_DRAFT_STAGE_CHECK or getattr(self, "_draft_stage", None) is None:
+            return
+        if aux is None or aux.dim() != 1 or aux.numel() != 3:
+            return  # not a stage bucket
+        acc = getattr(self, "_stage_check_acc", None)
+        if acc is None:
+            acc = self._stage_check_acc = [0, 0, 0, 0]
+        d, n, f = (int(x) for x in aux.tolist())
+        acc[0] += 1
+        acc[1] += d
+        acc[2] += n
+        acc[3] += f
+        if acc[0] <= 3 or acc[0] % 200 == 0:
+            logger.info(
+                "TPU_DSPARK_DRAFT_STAGE_CHECK=%s: steps=%d drafts=%d differing=%d (%.4f%%) first-slot differing=%d",
+                envs.TPU_DSPARK_DRAFT_STAGE_CHECK, acc[0], acc[2], acc[1], 100.0 * acc[1] / max(acc[2], 1), acc[3],
+            )
 
     def _folded_draft_step(
         self,
