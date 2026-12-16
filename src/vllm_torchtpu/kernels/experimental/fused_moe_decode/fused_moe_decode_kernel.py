@@ -401,15 +401,7 @@ def _kernel(
         for copy in transfers(jnp.int32(0)):
             copy.wait()
 
-        def expert_body(step, acc1):
-            nxt = step + 1
-
-            @pl.when(nxt < units)
-            def wait_next():
-                for copy in transfers(nxt):
-                    copy.wait()
-
-            acc1_next = first_matmul(w1_ring.at[nxt % nb])
+        def finish(step, acc1):
             slot = step % nb
             e = ids_ref[step] if ib is None else ids_ref[step // nblk]
             coeff = jnp.sum(
@@ -419,6 +411,15 @@ def _kernel(
                 acc1, coeff, w1_scale_ring[slot], w2_ring.at[slot], w2_scale_ring[slot]
             )
 
+        def expert_body(step, acc1):
+            # Unit step + 1 exists: the last unit is finished after the loop,
+            # so no iteration issues a first matmul on a slot nothing fills.
+            nxt = step + 1
+            for copy in transfers(nxt):
+                copy.wait()
+            acc1_next = first_matmul(w1_ring.at[nxt % nb])
+            finish(step, acc1)
+
             @pl.when(step + nb < units)
             def refill():
                 for copy in transfers(step + nb):
@@ -426,12 +427,8 @@ def _kernel(
 
             return acc1_next
 
-        lax.fori_loop(
-            0,
-            units,
-            expert_body,
-            first_matmul(w1_ring.at[0]),
-        )
+        last = lax.fori_loop(0, units - 1, expert_body, first_matmul(w1_ring.at[0]))
+        finish(units - 1, last)
 
     if n_ranks <= 1:
         if rows is not None:
