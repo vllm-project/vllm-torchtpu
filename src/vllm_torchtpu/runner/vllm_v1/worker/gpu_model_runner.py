@@ -15,7 +15,8 @@
 # Trimmed copy of vllm/v1/worker/gpu_model_runner.py from vLLM v0.33.0. It keeps
 # only the GPUModelRunner methods TPUModelRunner (or vLLM's WorkerBase, by name)
 # reaches. __init__, _update_states and get_model drop the GPU-only drafter,
-# sampler, CUDA graph and n-gram GPU code; other bodies are unchanged. See
+# sampler, CUDA graph and n-gram GPU code, and _cache_encoder_output drops the
+# EC connector save; other bodies are unchanged. See
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 
@@ -115,9 +116,6 @@ from vllm_torchtpu.runner.vllm_v1.utils import (
     reorder_batch_to_split_decodes_and_prefills,
 )
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import SlotMappingMode
-from vllm_torchtpu.runner.vllm_v1.worker.ec_connector_model_runner_mixin import (
-    ECConnectorModelRunnerMixin,
-)
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
     CachedRequestState,
     InputBatch,
@@ -131,7 +129,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
+class GPUModelRunner(LoRAModelRunnerMixin):
     @JitWarmupRegistry.capture
     def __init__(
         self,
@@ -1068,7 +1066,6 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         """Store an encoder output for later multimodal embedding gather."""
         del free_encoder_mm_hashes
         self.encoder_cache[mm_hash] = output
-        self.maybe_save_ec_to_connector(self.encoder_cache, mm_hash)
 
     def _execute_mm_encoder(
         self, scheduler_output: "SchedulerOutput"
