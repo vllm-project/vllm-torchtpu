@@ -51,7 +51,7 @@ KA_BARRIER_SKIP = os.environ.get("MKB_WS_KA_BARRIER_SKIP", "0") == "1"
 # MKB_WS_BORROW_OW_MIN_T (TP MoE): from this T the v5 stream's x_all lives in the o_w buffer (bf16 view), dead from the
 # o_proj until the next layer's o_w lands; the o_w(l+1) prefetch then starts after Kernel A(l) instead of after o_proj(l)
 # (still hidden: waited at o_proj(l+1), after the whole attention). T96: the scoped region is ~6 MiB over without it.
-BORROW_OW_MIN_T = int(os.environ.get("MKB_WS_BORROW_OW_MIN_T", "96"))
+BORROW_OW_MIN_T = int(os.environ.get("MKB_WS_BORROW_OW_MIN_T", "128"))  # T96 fits with qkvn_late (62, 12-16)
 VMEM_CAP = int(float(os.environ.get("MKB_WS_VMEM_CAP_MIB", "63.9")) * (1 << 20))
 
 

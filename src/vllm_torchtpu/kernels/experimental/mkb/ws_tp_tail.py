@@ -29,7 +29,7 @@ from vllm_torchtpu.kernels.experimental.mkb.ep_layer import _routed_placeholder
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
 # v5 weight-ring depth per T (a DMA pipeline depth: same bits). T96: the stream is compute-bound there (da) and one ring
 # slot (3.75 MiB) is what the program's scoped region lacks; MKB_WS_V5_AHEAD="96:2,128:2" overrides.
-AHEAD = {96: 2, 128: 2}
+AHEAD = {128: 2}  # T96 back to 3 with qkvn_late (wq out of the Kernel A scope)
 AHEAD.update({int(a): int(b) for a, b in (kv.split(":") for kv in os.environ.get("MKB_WS_V5_AHEAD", "").split(",") if kv)})
 
 
@@ -61,7 +61,7 @@ def tp_stage(*, n, t, h, e, is2, f, rank_axis, topk=4, routed_scale=2.0, eps=1e-
                       router_prec, False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
                       jnp.dtype(sw_dtype), bool(interpret), os.environ.get("MKB_KA_PROBE") or None, hier, 1, True, 0,
                       False, None, 1, rank_axis, frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True,
-                      qkvn_late=bool(nq) and os.environ.get("MKB_QKVN_LATE", "") == "1",
+                      qkvn_late=bool(nq) and os.environ.get("MKB_QKVN_LATE", "1") == "1",
                       routed=_routed_placeholder)
     ahead = AHEAD.get(t, 3) if ahead is None else int(ahead)
     cfg = wm.MoeCfg(t=t, topk=topk, e=e, k=h, f=f, ahead=ahead, fuse_act=act)
