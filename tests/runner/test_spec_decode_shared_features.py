@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Async spec-decode shared features (default off == main): spec_tail_compiled,
-subst_fresh_ids, subst_extract_fused and seed_copies_late."""
+subst_fresh_ids, subst_extract_fused, seed_copies_late and
+extract_after_forward."""
 
 import contextlib
 from contextlib import nullcontext
@@ -498,26 +499,44 @@ class _StopAfterForward(Exception):
     pass
 
 
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("extract_after", [False, True])
 @pytest.mark.parametrize("seed_late", [False, True])
-def test_execute_model_seed_copies_late(monkeypatch, seed_late):
+def test_execute_model_seed_copies_late_and_extract_after_forward(
+    monkeypatch, seed_late, extract_after, multimodal
+):
     """The real `execute_model` up to the forward of an async spec-decode
     chunk: each seed-copy step and the fence run once, before the forward;
-    with seed_copies_late after `_get_model_inputs`."""
-    _features(monkeypatch, seed_copies_late=seed_late)
+    with seed_copies_late after `_get_model_inputs`, and with
+    extract_after_forward the verified drafts are gathered only after the
+    forward is launched, from the substituted ids (also when a multimodal
+    `_get_model_inputs` returns no ids)."""
+    _features(
+        monkeypatch, seed_copies_late=seed_late, extract_after_forward=extract_after
+    )
     calls = []
+    # Two requests, one draft each: logits rows [target, draft] per request.
     md = SimpleNamespace(
-        final_logits_indices=torch.tensor([1, 3]),
+        final_logits_indices=torch.tensor([0, 1, 2, 3]),
         target_logits_indices=torch.tensor([0, 2]),
         draft_token_ids=None,
     )
-    drafts = torch.tensor([11, 12])
     bucket = 4
+    substituted = torch.tensor([10, 11, 12, 13], dtype=torch.int32)
+    real_extract = async_output.extract_draft_token_ids
+    extracted = []
 
     def fake_extract(input_ids, final_idx, target_idx):
         calls.append("extract")
-        return drafts
+        extracted.append(real_extract(input_ids, final_idx, target_idx))
+        return extracted[-1]
 
     monkeypatch.setattr(async_output, "extract_draft_token_ids", fake_extract)
+
+    def model_inputs(ids, _mm):
+        calls.append("inputs")
+        # A multimodal model forwards embeddings and no ids.
+        return (None, torch.zeros(bucket, 8)) if multimodal else (ids, None)
 
     def prepare_inputs(_so, start_index, _num_decode, _num_windowed):
         indices = torch.tensor([0, 1], dtype=torch.int32)
@@ -544,8 +563,10 @@ def test_execute_model_seed_copies_late(monkeypatch, seed_late):
         _flush_mamba_state_seed_copies=record("flush"),
         _reset_read_offsets_for_new_requests=record("reset"),
         _record_input_staging_fence=record("fence"),
-        _get_model_inputs=lambda ids, _mm: (calls.append("inputs"), (ids, None))[1],
-        # Stops the step right after the forward.
+        _get_model_inputs=model_inputs,
+        # The substituted ids are a new tensor, not `runner.input_ids`.
+        _apply_async_token_substitution=lambda ids, *_args: substituted,
+        # Stops the step right after the forward and its deferred gather.
         _routed_experts=SimpleNamespace(begin_step=lambda _md: None, take_forward=stop),
         _unmap_disjoint_async_results=lambda: None,
     )
@@ -565,18 +586,24 @@ def test_execute_model_seed_copies_late(monkeypatch, seed_late):
             )
         )
 
-    forward = ("forward", False)
+    forward = ("forward", extract_after)
     expected = {
-        # seed_copies_late: the step's calls in order.
-        False: ["flush", "reset", "extract", "fence", "inputs", forward],
+        # (seed_copies_late, extract_after_forward): the step's calls in order.
+        (False, False): ["flush", "reset", "extract", "fence", "inputs", forward],
+        (False, True): ["flush", "reset", "fence", "inputs", forward, "extract"],
         # `_prepare_inputs` (stand-in) skips the collect; the late stage
         # issues collect, flush, reset and fence after the inputs.
-        True: [
+        (True, False): [
             "extract", "inputs", "collect", "flush", "reset", "fence", forward
         ],
-    }[seed_late]  # fmt: skip
+        (True, True): [
+            "inputs", "collect", "flush", "reset", "fence", forward, "extract"
+        ],
+    }[(seed_late, extract_after)]  # fmt: skip
     assert calls == expected
-    assert md.draft_token_ids is drafts
+    # The draft rows (target rows + 1) of the substituted ids.
+    assert md.draft_token_ids is extracted[0]
+    assert md.draft_token_ids.tolist() == [11, 13]
 
 
 def _dynamo_graphs() -> int:
