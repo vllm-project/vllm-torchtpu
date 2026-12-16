@@ -488,7 +488,10 @@ def arm(model: Any) -> None:
     if not routed_layers:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMax-M3 MoE layers found")
     # MODE=ws: the program reads the TP stacks; the EP experts stay per layer (prefill, served decode buckets)
-    ws = envs.TPU_MINIMAX_M3_MK_BACKBONE_MODE == "ws"
+    # ws + dual: the program reads the TP stacks, EP stays per layer; ws without dual (EP tail): EP restacked as usual
+    from vllm_torchtpu.layers.adapter import moe_tp_only as _mto
+    ws_mode = envs.TPU_MINIMAX_M3_MK_BACKBONE_MODE == "ws"
+    ws = ws_mode and bool(_mto.DUAL)
     reasons = {}
     for routed in routed_layers if not ws else ():
         why = _ep_refusal(routed)
@@ -526,12 +529,12 @@ def arm(model: Any) -> None:
         groups = _xla_linear_groups(_decoder_layers(model), xla)
         for g in ("sh_gu", "sh_dn"):
             # Kernel A reads the stacked scales in place: an astype would copy the stack.
-            if not ws and g in groups and any(m.weight_scale.dtype != torch.float32 for m in groups[g]):
+            if not ws_mode and g in groups and any(m.weight_scale.dtype != torch.float32 for m in groups[g]):
                 # (MODE=ws copies: the program casts the small scale rows itself)
                 raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: {g} scales are not f32")
         for g, mods in groups.items():
-            restack_linears(g, mods, copy=ws)
-        if "sh_gu" in groups and not ws:
+            restack_linears(g, mods, copy=ws_mode)
+        if "sh_gu" in groups and not ws_mode:
             for ly, routed in zip(moe_layers, routed_layers):
                 sh = ly.block_sparse_moe.shared_experts
                 rows = {row(sh.gate_up_proj, "sh_gu_w"), row(sh.down_proj, "sh_dn_w")}

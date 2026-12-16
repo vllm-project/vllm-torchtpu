@@ -33,6 +33,12 @@ F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
 # the op's operands after C32_PLAN_OUT (all P(axis)); the stacks are whole tensors, read at rows in the program
 WS_ARGS = ("qkv0", "res0", "sl", "bt", "cu", "kv", "idx", "sc", "qkt", "o_w", "o_s", "norms", "bias", "s1", "s2",
            "gate", "w1s", "w2s", "tw1", "ts1", "tw2", "ts2", "wq", "sq")
+# EP tail (no dual): the routed experts are the restacked EP stacks + the replica-moves copy
+WS_ARGS_EP = WS_ARGS[:WS_ARGS.index("tw1")] + ("w13", "s13", "w2", "s2e", "moves") + WS_ARGS[WS_ARGS.index("wq"):]
+
+
+def ws_args(moe: str) -> tuple:
+    return WS_ARGS_EP if moe == "ep" else WS_ARGS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -54,6 +60,8 @@ class WsCfg:
     aux_rows: tuple           # decoder ids after which the residual stream is an aux hidden state
     ar: str | None            # Kernel A AR form (None / "flat" | "hier_*" | "rh_*")
     interpret: bool = False
+    moe: str = "tp"           # "tp" (dual: v5 over the TP stacks) | "ep" (EP routed over the EP stacks)
+    ep: tuple = ()            # moe ep: (num_experts, local, groups, refine, skip_padded, chunk, slots)
 
 
 def _fit_rows(name: str, rows: list, first: int, hi=None) -> tuple:
@@ -138,19 +146,42 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     for nm in ("w1s", "s1", "w2s", "s2", "gate", "bias"):
         offs.append(_fit_rows(nm, moe, first))
     routed = [ly.block_sparse_moe.experts.routed_experts for ly in prog]
-    offs.append(_fit_rows("tw1", [mkb_layout.tp_row(r) for r in routed], first))
+    from vllm_torchtpu.layers.adapter import moe_tp_only
+    moe_kind = "tp" if moe_tp_only.DUAL else "ep"
+    ep_geo = ()
+    if moe_kind == "tp":
+        offs.append(_fit_rows("tw1", [mkb_layout.tp_row(r) for r in routed], first))
+    else:
+        from vllm_torchtpu.kernels.megablox import gmm_decode_stream as gds
+        from vllm_torchtpu.layers.adapter import moe_redundant
+        from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
+        if not mkb_layout.has("ep_rx_moves"):
+            raise RuntimeError("MODE=ws EP tail: no ep_rx_moves copy (replica moves table)")
+        offs.append(_fit_rows("w13", [mkb_layout.ep_row(r) for r in routed], first))
+        if [mkb_layout.ep_row(r) for r in routed] != moe:
+            raise RuntimeError("MODE=ws EP tail: EP stack rows != MoE order (the moves copy's rows)")
+        e_, local, groups = mkb_c32_ep.layer_geom(prog[0], n)
+        spec = gds.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
+        ep_geo = (e_, local, groups, int(moe_redundant.MOVES_REFINE),
+                  bool(envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS),
+                  int(spec[0]) if spec else 1536)
     # ---- per-bucket ops
     aux = tuple(a - 1 for a in plan.aux if first <= a - 1 < first + nl)
     ar_map = _ar_forms()
     for t in mb.ws_buckets():
         c = WsCfg(t=t, axis=plan.axis, n=n, dcp=st["dcp"], hq=st["q_heads"], d=int(a0.head_dim), topk=st["topk"],
                   decode_rows=st["decode_rows"], eps=float(a0.q_norm.variance_epsilon), first=first, layers=nl,
-                  rows0=rows0, sc_share=share, offs=tuple(offs), aux_rows=aux, ar=ar_map.get(t))
+                  rows0=rows0, sc_share=share, offs=tuple(offs), aux_rows=aux, ar=ar_map.get(t), moe=moe_kind,
+                  ep=ep_geo + ((EP_SLOTS.get(t, 3),) if ep_geo else ()))
         plan.ws_ops[t] = build_ws_op(plan.mesh, c, f"pallas::minimax_m3_mkb_ws_t{t}")
-    plan.ws_cfg = {"first": first, "layers": nl, "aux": aux}
+    plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind}
     logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s)", first,
                    first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs)
     return nl
+
+
+# EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits): T96 needs 2 next to the program (AOT 12-16)
+EP_SLOTS = {96: 2}
 
 
 def envs_kv_stack() -> bool:
@@ -177,7 +208,7 @@ def ws_body(c: WsCfg):
     def body(*args):
         it = iter(args)
         p = {nm: next(it) for nm in mb.C32_PLAN_OUT}
-        o = {nm: next(it) for nm in WS_ARGS}
+        o = {nm: next(it) for nm in ws_args(c.moe)}
         qkv0, res0 = o["qkv0"], o["res0"]
         t, h = res0.shape
         kv, idx, sc = o["kv"], o["idx"], o["sc"]
@@ -201,12 +232,24 @@ def ws_body(c: WsCfg):
         tab = _ar_tab(c.ar)
         gate = o["gate"]
         w1s = o["w1s"]
-        tm = ws_tp_tail.tp_stage(n=c.n, t=t, h=h, e=int(gate.shape[1]), is2=int(w1s.shape[-1]),
-                                 f=int(o["tw2"].shape[2]), rank_axis=c.axis, nq=int(qkv0.shape[1]),
-                                 gate_dtype=gate.dtype, sw_dtype=w1s.dtype, hier=form, interpret=c.interpret)
         r3 = lambda x: x.reshape(x.shape[0], 1, -1).astype(F32)  # noqa: E731  [R, N] -> [R, 1, N] f32
-        ep_ops = dict(nw=r3(o["norms"]), bias=r3(o["bias"]), s1=r3(o["s1"]), s2=r3(o["s2"]), gate=gate, w1s=w1s,
-                      w2s=o["w2s"], tw1=o["tw1"], ts1=o["ts1"], tw2=o["tw2"], ts2=o["ts2"])
+        small = dict(nw=r3(o["norms"]), bias=r3(o["bias"]), s1=r3(o["s1"]), s2=r3(o["s2"]), gate=gate, w1s=w1s,
+                     w2s=o["w2s"])
+        if c.moe == "ep":
+            from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+            e_, local, groups, refine, skip_padded, chunk, slots = c.ep
+            tm = ep_layer.ep_stage(n=c.n, t=t, h=h, f=int(o["w2"].shape[2]), e=int(gate.shape[1]),
+                                   is2=int(w1s.shape[-1]), num_experts=e_, local=local, groups=groups,
+                                   num_moves=int(o["moves"].shape[1]) // 2, rank_axis=c.axis, gate_dtype=gate.dtype,
+                                   sw_dtype=w1s.dtype, nq=int(qkv0.shape[1]), scale_pairs=o["s13"].dtype == I32,
+                                   refine=refine, skip_padded=skip_padded, slots=slots, chunk=chunk, hier=form,
+                                   interpret=c.interpret, qkvn_late=True)
+            ep_ops = dict(small, w13=o["w13"], s13=o["s13"], w2=o["w2"], s2e=o["s2e"], moves=o["moves"])
+        else:
+            tm = ws_tp_tail.tp_stage(n=c.n, t=t, h=h, e=int(gate.shape[1]), is2=int(w1s.shape[-1]),
+                                     f=int(o["tw2"].shape[2]), rank_axis=c.axis, nq=int(qkv0.shape[1]),
+                                     gate_dtype=gate.dtype, sw_dtype=w1s.dtype, hier=form, interpret=c.interpret)
+            ep_ops = dict(small, tw1=o["tw1"], ts1=o["ts1"], tw2=o["tw2"], ts2=o["ts2"])
         nxt_ops = dict(nw2=r3(o["norms"]), wq=o["wq"], sq=r3(o["sq"]))
         period = ws_period.Period(nl=4, n=c.layers // 4, rows0=c.rows0, base=c.first, sc_share=c.sc_share,
                                   offs=c.offs)
@@ -233,7 +276,7 @@ def _ar_tab(ar: str | None):
 def build_ws_op(mesh, c: WsCfg, name: str):
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
-    args = mb.C32_PLAN_OUT + WS_ARGS
+    args = mb.C32_PLAN_OUT + ws_args(c.moe)
     iq, ir = args.index("qkv0"), args.index("res0")
     na = max(1, len(c.aux_rows))
 
@@ -262,12 +305,17 @@ def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.
     S = mkb_layout._STACKS
     qk_key = _norm_row(attn, norm_hoist.QK_TABLE)[0]
     n_key = _norm_row(ly0.post_attention_layernorm, norm_hoist._WEIGHT)[0]
-    w1w, s1w, w2, s2 = mkb_layout.tp_operands(ly0.block_sparse_moe.experts.routed_experts)
+    routed0 = ly0.block_sparse_moe.experts.routed_experts
+    if plan.ws_cfg.get("moe") == "ep":
+        w13, w2e, s13, s2e = mkb_layout.ep_operands(routed0)
+        experts = [w13, s13, w2e, s2e, S["ep_rx_moves"]]
+    else:
+        experts = list(mkb_layout.tp_operands(routed0))
     p = step["p"]
     return [*[p[nm] for nm in mb.C32_PLAN_OUT], qkv0, res0, md.seq_lens, md.block_tables, md.query_start_loc,
             attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache, norm_hoist._STACKS[qk_key],
             S["oproj_w"], S["oproj_s"], norm_hoist._STACKS[n_key], S["ep_bias"], S["sh_gu_s"], S["sh_dn_s"],
-            S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], w1w, s1w, w2, s2, S["qkv_w"], S["qkv_s"]]
+            S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"], S["qkv_s"]]
 
 
 def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, residual: torch.Tensor,
