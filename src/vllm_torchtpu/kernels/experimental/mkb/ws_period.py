@@ -166,7 +166,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     ka_pre = os.environ.get("WS_KA_PRE", "0") == "1" if ka_pre is None else bool(ka_pre)
     # WS_IDX_EARLY=1: the indexer prologue split around steps 4 / 5 (its table-run copies under the q gather finish,
     # its first page groups under the q rows), steps 4-7 in one scope (the indexer's: same peak). Same bits.
-    idx_early = os.environ.get("WS_IDX_EARLY", "0") == "1"
+    idx_early = os.environ.get("WS_IDX_EARLY", "1") == "1"  # default on (62 A/B: -0.6..-1.0 us/layer, bitwise)
     stk_of = {**ep_ops, **nxt_ops}
     assert not ka_pre or not any(hbm_kind[i] for i, _ in KA_PRE), "WS_KA_PRE: an operand Kernel A takes from HBM"
 
