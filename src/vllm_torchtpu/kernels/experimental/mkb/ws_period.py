@@ -153,6 +153,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     ovl = epr.overlap_knobs(ovl, t)
     has_tab = ep.hier is not None
     ka_pre = os.environ.get("WS_KA_PRE", "0") == "1" if ka_pre is None else bool(ka_pre)
+    # WS_IDX_EARLY=1: the indexer prologue split around steps 4 / 5 (its table-run copies under the q gather finish,
+    # its first page groups under the q rows), steps 4-7 in one scope (the indexer's: same peak). Same bits.
+    idx_early = os.environ.get("WS_IDX_EARLY", "0") == "1"
     stk_of = {**ep_ops, **nxt_ops}
     assert not ka_pre or not any(hbm_kind[i] for i, _ in KA_PRE), "WS_KA_PRE: an operand Kernel A takes from HBM"
 
@@ -250,26 +253,41 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             sc.enter("mk_s03_write")
             stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
                       lead=tuple(runs_s))
-            # 4.
-            sc.enter("mk_s04_gather_finish")
-            gpart.finish(me_s, gat_v, grecv, gsends)
-            # 5. indexer q rows
-            sc.enter("mk_s05_qrows")
-            rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
-            onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
-            qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
-            qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+            idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
+
+            def gather_qrows():
+                # 4.
+                sc.enter("mk_s04_gather_finish")
+                gpart.finish(me_s, gat_v, grecv, gsends)
+                if idx_early:  # the indexer prologue's page groups (after the index write), under the q rows
+                    indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
+                # 5. indexer q rows
+                sc.enter("mk_s05_qrows")
+                rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
+                onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
+                qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
+                qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
 
             # 6. + 7. indexer and the folded rows' score-row gather
             def idx_region(out_v, *scr):
-                indexer_loop.block_scores_loop_body(work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab, out_v,
-                                                    *scr, block_q=plan.block_q, **v3)
+                if idx_early:  # WS_IDX_EARLY: steps 4 / 5 inside the indexer's scope, its table runs under them
+                    idx_bufs[:] = [out_v, *scr]
+                    indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
+                    gather_qrows()
+                    sc.enter("mk_s06_indexer")
+                indexer_loop.block_scores_loop_body(*idx_ops, out_v, *scr, block_q=plan.block_q,
+                                                    prologue=not idx_early, **v3)
 
                 def row(i, carry):
                     scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                     return carry
                 lax.fori_loop(0, nrows, row, 0)
-            sc.enter("mk_s06_indexer")
+                if idx_early:  # the scopes opened in this region close in it
+                    sc.close()
+            idx_bufs = []
+            if not idx_early:
+                gather_qrows()
+                sc.enter("mk_s06_indexer")
             pl.run_scoped(idx_region, idx_out, *idx_scratch)
             # 8. candidates
             sc.enter("mk_s08_candidates")

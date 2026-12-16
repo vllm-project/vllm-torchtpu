@@ -75,8 +75,21 @@ def out_shape(max_tiles, pages_per_seq, *, block_q=BLOCK_Q, pages_per_step=PAGES
     return jax.ShapeDtypeStruct((max_tiles * block_q, padded), jnp.float32)
 
 
+def block_scores_prologue(part, work_s, tile_info_s, seq_pages_s, nwork_s, q_v, index_cache_hbm, table_hbm, out_ref,
+                          *scratch, block_q=BLOCK_Q, **v3_options):
+    """The loop's grid-step-0 blocks split in two, for a parent that issues them early (block_scores_loop_body with
+    prologue=False after both): part "a" starts every work item's table-run copy (no dependence on q or on the
+    index pages); part "b" waits the first runs and starts the first `slots - 1` page groups' copies (reads the
+    index cache: after this step's index write). q_v is not read by either."""
+    v3_options = {**SERVED_V3_OPTIONS, **v3_options}
+    nwork = nwork_s[0]
+    q0 = q_v.at[pl.ds(0, block_q)]
+    mi._kernel_v3_table_runs(work_s, tile_info_s, seq_pages_s, q0, index_cache_hbm, table_hbm, out_ref, *scratch,
+                             step=0, num_steps=nwork, mode="prologue_" + part, **v3_options)
+
+
 def block_scores_loop_body(work_s, tile_info_s, seq_pages_s, nwork_s, q_v, index_cache_hbm, table_hbm, out_ref,
-                           *scratch, block_q=BLOCK_Q, **v3_options):
+                           *scratch, block_q=BLOCK_Q, prologue=True, **v3_options):
     """The served decode indexer over all work items, gridless. `scratch` as `scratch_shapes`; `v3_options`
     default to SERVED_V3_OPTIONS (token-major with defer: the output ref is the whole resident block).
     nwork_s[0] must be >= 1 (the served grid is max(group_ends[-1], 1))."""
@@ -94,9 +107,10 @@ def block_scores_loop_body(work_s, tile_info_s, seq_pages_s, nwork_s, q_v, index
                                  *scratch, step=w, num_steps=nwork, mode=mode, **v3_options)
 
     sc = mi._IdxScopes()
-    sc.enter("mk_s06x_prologue")
-    run(0, "prologue")  # grid step 0's blocks
-    sc.close()
+    if prologue:  # else the parent ran block_scores_prologue("a") and ("b") before
+        sc.enter("mk_s06x_prologue")
+        run(0, "prologue")  # grid step 0's blocks
+        sc.close()
 
     def step(w, carry):
         run(w, "step")
