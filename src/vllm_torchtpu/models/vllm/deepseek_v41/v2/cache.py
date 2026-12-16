@@ -47,7 +47,12 @@ def uses_csa2_scale_companion(vllm_config) -> bool:
 
 def reserve_scale_companion(vllm_config, available: int, *, auto: bool = False) -> int:
     """Leave room for the CSA2 FP32 scale companion (one scale per 512-byte
-    pool row) and cap at SparseCore's 2-bank pool limit."""
+    pool row) and cap at SparseCore's 2-bank pool limit.
+
+    Under the Raiden KV manager the two banks split each block by page offset
+    (`_raiden_layer_banks`), so they are equal and any pool past one bank
+    splits, but only for an explicit `--kv-cache-memory-bytes`.
+    """
     if not uses_csa2_scale_companion(vllm_config):
         return available
     if auto and available > 0:
@@ -58,8 +63,13 @@ def reserve_scale_companion(vllm_config, available: int, *, auto: bool = False) 
         available = available // quantum * quantum
     main_budget = available * (ROW_BYTES // 4) // (ROW_BYTES // 4 + 1)
     if envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
-        return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
-    if main_budget < SPARSECORE_MAX_POOL_BYTES + SPARSECORE_MIN_SECOND_BANK_BYTES:
+        # The profile run's free HBM does not cover the warm-up peak once
+        # the pool grows past one bank (on the DSv4.1 P/D prefill at
+        # utilization 0.85, ~0.6 GiB would be left), so only an explicit
+        # budget takes the second bank.
+        if auto:
+            return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
+    elif main_budget < SPARSECORE_MAX_POOL_BYTES + SPARSECORE_MIN_SECOND_BANK_BYTES:
         return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
     return min(
         main_budget,
@@ -99,6 +109,58 @@ def native_cache_view(raw, shape, dtype, block_stride_bytes, offset_bytes):
     return pages[:, page_offset : page_offset + page_bytes].view(dtype).reshape(shape)
 
 
+def _raiden_layer_banks(
+    kv_cache_config, views, block_stride_bytes: int
+) -> dict[str, tuple[int, int]]:
+    """(bank, page 0 offset in the bank) of every layer of a two-bank pool.
+
+    Bank b holds bytes [b * half, (b + 1) * half) of every block, half being
+    half the block stride, so each layer's pages sit in one bank tensor at
+    stride half. Raiden needs this: it describes each layer as one pool
+    inside one storage, and a split by block id would give a layer two.
+    Cache groups draw disjoint block ids, so overlaid groups split
+    independently of one another; within a group no page may cross half.
+    """
+    specs = {}
+    for group in kv_cache_config.kv_cache_groups:
+        per_layer = getattr(group.kv_cache_spec, "kv_cache_specs", None)
+        for name in group.layer_names:
+            specs[name] = per_layer[name] if per_layer else group.kv_cache_spec
+    half, odd = divmod(block_stride_bytes, 2)
+    # Shifting a page down by `half` keeps it on a multiple of its own size,
+    # which CSA2's whole-page addressing needs (`block_stride_alignment`).
+    alignment = math.lcm(
+        *(getattr(specs[name], "block_stride_alignment", None) or 1 for name in views)
+    )
+    hint = "; pass a --kv-cache-memory-bytes of at most one SparseCore bank"
+    if odd or half % alignment:
+        raise ValueError(
+            f"Block stride {block_stride_bytes} does not split into two banks "
+            f"aligned to {alignment} bytes{hint}"
+        )
+    banks = {}
+    for name, view in views.items():
+        itemsize = view.element_size()
+        if view.stride(0) * itemsize != block_stride_bytes:
+            raise ValueError(
+                f"KV cache layer {name} pages at stride "
+                f"{view.stride(0) * itemsize}, not the block stride "
+                f"{block_stride_bytes}: two banks need a block-outer layout{hint}"
+            )
+        start = view.storage_offset() * itemsize
+        page_bytes = max(
+            specs[name].page_size_bytes, math.prod(view.shape[1:]) * itemsize
+        )
+        bank = start // half
+        if bank >= SPARSECORE_MAX_POOL_BANKS or start + page_bytes > (bank + 1) * half:
+            raise ValueError(
+                f"KV cache layer {name} page [{start}, {start + page_bytes}) "
+                f"crosses the bank boundary at {half} bytes{hint}"
+            )
+        banks[name] = (bank, start - bank * half)
+    return banks
+
+
 def materialize_upstream_kv_cache(
     kv_cache_config,
     device,
@@ -136,7 +198,44 @@ def materialize_upstream_kv_cache(
         assert pool_bytes % ROW_BYTES == 0, pool_bytes
     num_pools = backing_bytes // pool_bytes
     split_banks = word_rows and pool_bytes > SPARSECORE_MAX_POOL_BYTES
-    if split_banks:
+    offset_banks = split_banks and envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+    if offset_banks:
+        # Banks split by page offset: every layer stays in one tensor.
+        if num_pools != 1:
+            raise ValueError(
+                "Raiden two-bank KV pools need one block-outer pool; "
+                f"got {num_pools} pools under layout {layout.name}"
+            )
+        block_stride_bytes = pool_bytes // kv_cache_config.num_blocks
+        bank_stride = block_stride_bytes // 2
+        assert bank_stride % ROW_BYTES == 0, bank_stride
+        placements = {
+            name: (bank, bank_stride, offset)
+            for name, (bank, offset) in _raiden_layer_banks(
+                kv_cache_config, views, block_stride_bytes
+            ).items()
+        }
+        pool_indices = {name: bank for name, (bank, _, _) in placements.items()}
+        pool_bytes = bank_stride * kv_cache_config.num_blocks
+        num_pools = SPARSECORE_MAX_POOL_BANKS
+        if pool_bytes > SPARSECORE_MAX_POOL_BYTES:
+            raise ValueError(
+                f"KV pool bank of {pool_bytes} bytes exceeds one SparseCore bank; "
+                "pass a --kv-cache-memory-bytes of at most two banks"
+            )
+    else:
+        # Per layer: (pool index, page stride, page 0 offset in that pool).
+        placements = {
+            name: (
+                pool_indices[name],
+                view.stride(0) * view.element_size(),
+                view.storage_offset() * view.element_size()
+                - pool_indices[name] * pool_bytes,
+            )
+            for name, view in views.items()
+        }
+    if split_banks and not offset_banks:
+        # Banks split by block id: a layer's pages span both tensors.
         num_blocks = kv_cache_config.num_blocks
         block_stride_bytes = pool_bytes // num_blocks
         block_rows = block_stride_bytes // ROW_BYTES
@@ -180,10 +279,7 @@ def materialize_upstream_kv_cache(
     for name, view in views.items():
         assert view.ndim == 4 and view.shape[1] == 1
         assert view.stride(-1) == 1 and view.stride(-2) == view.shape[-1]
-        itemsize = view.element_size()
-        pool_index = pool_indices[name]
-        stride_bytes = view.stride(0) * itemsize
-        offset_bytes = view.storage_offset() * itemsize - pool_index * pool_bytes
+        pool_index, stride_bytes, offset_bytes = placements[name]
         owner = pool_owners[pool_index]
         native_raw_cache[name] = owner
         native_cache_layouts[name] = (
