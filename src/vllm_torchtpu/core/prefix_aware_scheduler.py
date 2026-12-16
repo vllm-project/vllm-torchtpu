@@ -541,11 +541,9 @@ class PrefixAwareScheduler(AsyncScheduler):
                 )
                 and kvm.prefix_cache_lookup_enabled(request)
             ):
-                max_len = (
-                    request.num_tokens - 1
-                    if max_cache_hit_length is None
-                    else max_cache_hit_length
-                )
+                # The bound KVCacheManager.get_computed_blocks applies, and the
+                # key _prefix_warmth memoises under.
+                max_len = request.get_max_cache_hit_length(max_cache_hit_length)
                 cached = self._memo_get(request, epoch, max_len)
                 if cached is not None:
                     computed_blocks, num_new_computed_tokens, num_uncached = cached[2]

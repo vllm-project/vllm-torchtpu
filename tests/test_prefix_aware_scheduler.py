@@ -515,11 +515,17 @@ def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch
     """vLLM 0.34 bounds a request's prefix cache hit by its
     ``prefix_cache_hit_limit`` (a prompt-scoring request reads only up to its
     first scored row). The memoised warmth lookup takes that bound, and the
-    admission lookup never returns a longer hit from the memo."""
+    admission lookup never returns a longer hit from the memo. The admission
+    lookup bounds the hit as ``get_computed_blocks`` does, so every bound at
+    or above the limit reuses the warmth memo, and a tighter bound goes to
+    vLLM's lookup."""
     from vllm.v1.core.sched.scheduler import Scheduler
+
+    seen = []
 
     def base_hit(self, request, max_cache_hit_length=None):
         # vLLM's own lookup applies the request's limit.
+        seen.append(max_cache_hit_length)
         hit = request.get_max_cache_hit_length(max_cache_hit_length)
         return "blocks", hit, 0, False
 
@@ -538,8 +544,13 @@ def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch
     s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once_with(
         r.block_hashes, 100
     )
-    assert s._get_local_prefix_cache_hit(r)[1] <= 100
-    assert s._get_local_prefix_cache_hit(r, 500)[1] <= 100
+    for bound in (None, 100, 500, 5000):
+        assert s._get_local_prefix_cache_hit(r, bound)[1] == 100
+    # Every one of them came from the memo.
+    assert seen == []
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once()
+    assert s._get_local_prefix_cache_hit(r, 50)[1] == 50
+    assert seen == [50]
 
 
 def _init_with(monkeypatch, kv_transfer_config, calls=None):
