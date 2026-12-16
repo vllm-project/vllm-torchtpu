@@ -99,9 +99,14 @@ def in_layer_range(layer: Any) -> bool:
 
 
 def prepare(layer: Any, hidden_size: int, intermediate_size: int) -> None:
-    """From create_weights: decide whether this layer gets a TP copy."""
-    if not ENABLED:
+    """From create_weights: decide whether this layer gets a TP copy (or, TPU_MOE_EXPERT_LAYOUT=tp, its only
+    expert weights)."""
+    from vllm_torchtpu.layers.adapter import moe_tp_only
+
+    tp_only = moe_tp_only.ENABLED
+    if not ENABLED and not tp_only:
         return
+    moe_tp_only.check_config()
     from vllm_torchtpu.layers.adapter import moe_redundant
 
     use_ep, ep, rank = moe_redundant._layer_ep(layer)
@@ -117,7 +122,7 @@ def prepare(layer: Any, hidden_size: int, intermediate_size: int) -> None:
     if reason is not None:
         logger.warning_once("[moe-tp-dense] TPU_MOE_TP_DENSE_FP4_MAX_TOKENS ignored: %s.", reason)
         return
-    if not in_layer_range(layer):
+    if not tp_only and not in_layer_range(layer):
         logger.info_once("[moe-tp-dense] TPU_MOE_TP_DENSE_FP4_LAYERS=%d:%d: layers outside the range keep "
                          "the EP path (first: %s)", LAYERS[0], LAYERS[1], getattr(layer, "layer_name", "?"))
         return
@@ -280,6 +285,12 @@ def finalize(layer: Any, ep_w13_scale: torch.Tensor, activation: str) -> None:
     del s13
     w2, s2k = requant_load_kmajor_fp4(raw.pop("w2_weight"), s2, QB)
     del s2
+    from vllm_torchtpu.layers.adapter import moe_tp_only
+
+    if moe_tp_only.ENABLED:  # TP-only layout: wide w13 + w2 buffers, the EP weights freed
+        moe_tp_only.build(layer, w13, s13k, w2, s2k, int(i_s), activation)
+        layer._tpd = None
+        return
     w, s = _pack_op()(w13, s13k, w2, s2k)
     shapes = [list(w13.shape), list(s13k.shape), list(w2.shape), list(s2k.shape)]
     del w13, s13k, w2, s2k

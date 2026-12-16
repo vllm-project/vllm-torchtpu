@@ -608,6 +608,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         assert activation_str is not None, (
             "[moe] process_weights_after_loading did not run for this layer"
         )
+        from vllm_torchtpu.layers.adapter import moe_tp_only
+
+        if moe_tp_only.handles(layer, x.shape[0], layer.moe_config.experts_per_token):
+            # TPU_MOE_EXPERT_LAYOUT=tp (no EP weights) / dual decode steps: the TP copy
+            topk_weights, _, logical_ids = self._gmm_route_ids(layer, x, router_logits)
+            return moe_tp_only.fused_moe(layer, x, topk_weights, logical_ids, activation_str)
         if self._use_adaptive_fused_moe:
             return adaptive_moe.run_adaptive_fused_moe(
                 self,

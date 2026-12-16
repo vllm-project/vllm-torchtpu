@@ -1460,7 +1460,7 @@ def _v5_combine(P, out):
     out[...] = jnp.dot(comb, y_all[0:rp, :], preferred_element_type=f32).astype(out.dtype)
 
 
-def _stream_v5(x_hbm, idc_hbm, idr_hbm, wr_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_hbm,
+def _stream_v5(lyr, x_hbm, idc_hbm, idr_hbm, wr_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_hbm,
                xin, idc, idr, wr, x_all, y_all, h_ref, a1_ref, sz_v, w1_ref, s1_ref, w2_ref, s2_ref,
                sz_s, ent_sc, num_sc, w1sem, w2sem, isem, *, max_ent, ahead, buckets, topk, fuse_act, pair=False):
     cps = [pltpu.make_async_copy(src, dst, isem.at[i]) for i, (src, dst) in
@@ -1469,7 +1469,7 @@ def _stream_v5(x_hbm, idc_hbm, idr_hbm, wr_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, 
         c.start()
     for c in cps:
         c.wait()
-    P = V5Parts(0, w1_hbm, s1_hbm, w2_hbm, s2_hbm, xin, idc, idr, wr, x_all, y_all, h_ref, a1_ref, sz_v,
+    P = V5Parts(lyr[0], w1_hbm, s1_hbm, w2_hbm, s2_hbm, xin, idc, idr, wr, x_all, y_all, h_ref, a1_ref, sz_v,
                 w1_ref, s1_ref, w2_ref, s2_ref, sz_s, ent_sc, num_sc, w1sem, w2sem, isem, max_ent=max_ent, ahead=ahead,
                 buckets=buckets, topk=topk, fuse_act=fuse_act, pair=pair)
     num = P.route()
@@ -1531,16 +1531,21 @@ def v5_scratch(t, topk, g, k1, n1, f, n2, qb, *, x_dtype=jnp.bfloat16, w_dtype=j
 
 
 def tp_stream_v5(x, topk_ids, topk_weights, rhs1w, rhs1w_scale, rhs2, rhs2_scale, *, fuse_act, ahead=3,
-                 interpret=False, pair=False):
+                 interpret=False, pair=False, layer=None):
     """Fused decode MoE over the TP-only layout: x [T, K] bf16 token rows, topk_ids int32 [T, k] (logical expert
-    ids), topk_weights [T, k]; wide w13 / w2 as tp_stream_v2. Returns this rank's combined partial [T, N]."""
+    ids), topk_weights [T, k]; wide w13 / w2 as tp_stream_v2. Returns this rank's combined partial [T, N].
+    layer: int32[1] -> the weights are [L, E, ...] stacks (mkb_layout tp_* groups) read in place at .at[layer, e]
+    (scalar prefetch, the same indexing as ws_moe_tp); None: one layer's [E, ...] weights."""
     t, k1 = x.shape
     topk = topk_ids.shape[1]
-    g, n1, _ = rhs1w.shape
-    f, n2 = rhs2.shape[1], rhs2.shape[2]
+    if layer is None:  # one layer's [E, ...] weights -> L=1 stacks
+        rhs1w, rhs1w_scale, rhs2, rhs2_scale = rhs1w[None], rhs1w_scale[None], rhs2[None], rhs2_scale[None]
+        layer = jnp.zeros((1,), jnp.int32)
+    _, g, n1, _ = rhs1w.shape
+    f, n2 = rhs2.shape[2], rhs2.shape[3]
     r = t * topk
-    assert rhs1w.shape[2] == k1
-    qb = n1 // rhs1w_scale.shape[1]
+    assert rhs1w.shape[3] == k1
+    qb = n1 // rhs1w_scale.shape[2]
     buckets, max_ent, ring, rp = v5_geometry(t, topk, g, k1, n1, f, n2, qb, ahead=ahead, pair=pair)
     scratch, need = v5_scratch(t, topk, g, k1, n1, f, n2, qb, x_dtype=x.dtype, w_dtype=rhs1w.dtype, ahead=ahead,
                                pair=pair)
@@ -1556,10 +1561,12 @@ def tp_stream_v5(x, topk_ids, topk_weights, rhs1w, rhs1w_scale, rhs2, rhs2_scale
     return call(
         kernel, **extra,
         out_shape=jax.ShapeDtypeStruct((t, n2), x.dtype),
-        in_specs=[hbm] * 8, out_specs=hbm, scratch_shapes=scratch,
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1, in_specs=[hbm] * 8, out_specs=hbm,
+                                               scratch_shapes=scratch),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit, disable_bounds_checks=True),
         name=f"moe_tp_stream_v5-g_{g}-t_{t}-k_{k1}-f_{f}-a{ahead}{'-pair' if pair else ''}-b_{'_'.join(map(str, buckets))}",
         cost_estimate=pl.CostEstimate(flops=2 * r * (k1 * n1 + f * n2), bytes_accessed=w_bytes + t * (k1 + n2) * 2,
                                       transcendentals=0),
-    )(x, ids.reshape(r, 1), ids.reshape(1, r), topk_weights.astype(jnp.float32).reshape(1, r), rhs1w[None],
-      rhs1w_scale.astype(jnp.float32)[None], rhs2[None], rhs2_scale.astype(jnp.float32)[None])  # L=1 stacks
+    )(layer.astype(jnp.int32).reshape(1), x, ids.reshape(r, 1), ids.reshape(1, r),
+      topk_weights.astype(jnp.float32).reshape(1, r), rhs1w, rhs1w_scale.astype(jnp.float32), rhs2,
+      rhs2_scale.astype(jnp.float32))

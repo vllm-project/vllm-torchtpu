@@ -272,6 +272,34 @@ def restack_ka(ka_layers: Sequence[Any]) -> None:
                                f"{ep_row(m)} (TP-dense layers must be the first MoE layers)")
 
 
+# ------------------------------------------------------ TP copy (TPU_MOE_EXPERT_LAYOUT=dual)
+# The TP slices of every expert (moe_tp_only: wide w13 [E, 2Fs, H] fp4 + [E, 2Fs/128, 1, H] f32, w2 [E, Fs, H] fp4 +
+# [E, Fs/128, 1, H] f32), read only by moe_tp_stream v5 (served decode op with the layer operand, the whole-step
+# program's ws_moe_tp) at .at[layer, e]. Every MoE layer has one; rows equal the EP rows.
+TP_GROUPS = ("tp_w1", "tp_s1", "tp_w2", "tp_s2")
+TP_ATTRS = ("_tpo_w1", "_tpo_s1", "_tpo_w2", "_tpo_s2")
+
+
+def tp_row(routed: Any) -> int | None:
+    return row(routed, TP_GROUPS[0])
+
+
+def tp_operands(routed: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(w1w, s1w, w2, s2) [L, ...] stacks of a restacked TP copy (read at ``layer_operand(routed)``)."""
+    assert tp_row(routed) is not None
+    return tuple(_STACKS[g] for g in TP_GROUPS)  # type: ignore[return-value]
+
+
+def restack_tp(routed_layers: Sequence[Any]) -> None:
+    """Restacks the TP copies of ``routed_layers`` (every MoE layer, layer order), one group at a time (peak = the
+    other copies + one group's stack), after restack_ep: rows must equal the EP rows."""
+    for g, a in zip(TP_GROUPS, TP_ATTRS):
+        restack(g, [(m, a) for m in routed_layers])
+    for m in routed_layers:
+        if tp_row(m) != ep_row(m):
+            raise RuntimeError(f"mkb_layout: {getattr(m, 'layer_name', m)} TP row {tp_row(m)} != EP row {ep_row(m)}")
+
+
 # ------------------------------------------------------ MKB-only EP copies
 # Lead-approved small copies (DESIGN.md "Allowed MKB-only copies"): per EP layer (MoE layers without the TP-dense
 # copy, layer order, row 0 = first EP layer), originals kept for the XLA router / routing.
@@ -470,6 +498,15 @@ def arm(model: Any) -> None:
     restack_ep(routed_layers)
     if ka_layers:
         restack_ka(ka_layers)
+    tp_layers = [m for m in routed_layers if hasattr(m, TP_ATTRS[0])]
+    if tp_layers:
+        from vllm_torchtpu.layers.adapter import moe_tp_only
+
+        if not moe_tp_only.DUAL or len(tp_layers) != len(routed_layers):
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: TP copies on {len(tp_layers)} of {len(routed_layers)} "
+                               f"MoE layers under TPU_MOE_EXPERT_LAYOUT={moe_tp_only.LAYOUT} (stacks need dual, "
+                               "every layer)")
+        restack_tp(routed_layers)
     ep_layers = [ly for ly, m in zip(moe_layers, routed_layers) if not moe_tp_dense.active(m)]
     if ep_layers:
         copy_ep(ep_layers, moe_offset=len(routed_layers) - len(ep_layers))

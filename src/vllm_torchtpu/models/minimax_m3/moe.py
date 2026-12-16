@@ -270,6 +270,11 @@ class MiniMaxM3MoE(nn.Module):
         runner = self.experts
         if not runner.moe_config.skip_final_all_reduce:
             return False
+        from vllm_torchtpu.layers.adapter import moe_tp_only
+
+        if moe_tp_only.ENABLED and moe_tp_only.handles(runner.routed_experts, num_tokens,
+                                                       runner.moe_config.experts_per_token):
+            return False  # TPU_MOE_EXPERT_LAYOUT tp / dual decode: the TP copy (no TensorCore combine)
         down = self.shared_experts.down_proj
         qm = runner.routed_experts.quant_method
         return (
