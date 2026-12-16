@@ -159,24 +159,26 @@ def align_to(x, a):
 def _get_lhs_sublane_size(dtype: jnp.dtype, size_m: int) -> int:
     """Sublane block size the kernel processes lhs rows in."""
     size_lhs_sublane = pltpu.get_tpu_info().get_sublane_tiling(dtype)
-    size_lhs_sublane = min(size_lhs_sublane, size_m)
-    return size_lhs_sublane
+    # 1-byte dtypes (FP8/int8) require full 32-row HBM tiling on TPU7x
+    # (T(32, 128)(4, 1)); never clamp below the hardware sublane tiling.
+    if jax.dtypes.itemsize_bits(dtype) <= 8:
+        return size_lhs_sublane
+    return min(size_lhs_sublane, size_m)
 
 
-# Opt-in lossless-HBM dynamic block-wise E4M3 W4A8 path for block-32 MXFP4/MXFP8
-# on compute-bound tiles (bucket_m >= MIN_M). Keeps exact block-32 weights in HBM
-# and dynamically scales each [DYN_K, 128] tile into E4M3 for 2x FP8 MXU FLOPs.
-_ERGO_GMM_FP4_DYN_FP8 = os.environ.get(
-    "ERGO_GMM_FP4_DYN_FP8", "0"
-).strip().lower() not in ("0", "false", "no", "off")
-_ERGO_GMM_FP4_DYN_FP8_MIN_M = int(os.environ.get("ERGO_GMM_FP4_DYN_FP8_MIN_M", "64"))
-_ERGO_GMM_FP4_DYN_FP8_BLOCK = int(os.environ.get("ERGO_GMM_FP4_DYN_FP8_BLOCK", "128"))
 # Streamed sub-tile UE8M0 weight dequant inside the (N, K) loop eliminates the
 # full [tile_k, tile_n] VMEM dequant buffer (16-32 MB -> 0.5-2 MB), unlocking
 # larger tile_n (2048/4096) and overlapping VPU dequant with MXU matmul + DMA.
 _ERGO_GMM_STREAM_DEQUANT = os.environ.get(
     "ERGO_GMM_STREAM_DEQUANT", "1"
 ).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _gmm_v2_bucket_base_128_min_avg() -> int:
+    """Opt-in avg tokens/group threshold for promoting bucket_base 64 -> 128."""
+    raw = os.environ.get("ERGO_GMM_V2_BUCKET_BASE_128_MIN_AVG", "512").strip()
+    val = int(raw) if raw else 512
+    return max(1, val)
 
 
 def _stream_dequant_config(
@@ -196,7 +198,6 @@ def _stream_dequant_config(
     """Return ``(deq_k, deq_n, max_tile_n)`` for streamed UE8M0 sub-tile dequant, or None."""
     if (
         not _ERGO_GMM_STREAM_DEQUANT
-        or _ERGO_GMM_FP4_DYN_FP8
         or lhs_should_quantize
         or not rhs_dequant_before_matmul
         or not has_compact_scale
@@ -215,7 +216,7 @@ def _stream_dequant_config(
         # buckets (avoiding hot-expert weight reloads under skewed MoE routing).
         pref_k, pref_n, max_tn = 2048, 512, (2048 if tile_k >= 8192 else 4096)
     elif avg_g >= 128:
-        pref_k, pref_n, max_tn = 1024, 256, 2048
+        pref_k, pref_n, max_tn = 1024, 256, (2048 if tile_k >= 8192 else 4096)
     else:
         # Mid-regime (avg_g ~ 64): single full-K matmul avoids extra fp32 acc adds.
         return None
@@ -281,6 +282,9 @@ class RhsRef(ABC):
     @abstractmethod
     def get_global_scale(self) -> jax.Array: ...
 
+    @abstractmethod
+    def get_norm_scale(self) -> jax.Array: ...
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -291,6 +295,7 @@ class WeightsRef(RhsRef):
     scale: Any | None
     bias: Any | None
     global_scale: Any | None = None
+    norm_scale: Any | None = None
 
     def get_weight(self) -> jax.Array:
         return self.weight[...]
@@ -351,6 +356,10 @@ class WeightsRef(RhsRef):
         assert self.global_scale is not None
         return self.global_scale[...]
 
+    def get_norm_scale(self) -> jax.Array:
+        assert self.norm_scale is not None
+        return self.norm_scale[...]
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
@@ -386,6 +395,11 @@ class FusedWeightsRef(RhsRef):
         g_gate = self.gate.get_global_scale()
         g_up = self.up.get_global_scale()
         return interleave_lane(g_gate, g_up)
+
+    def get_norm_scale(self) -> jax.Array:
+        n_gate = self.gate.get_norm_scale()
+        n_up = self.up.get_norm_scale()
+        return interleave_lane(n_gate, n_up)
 
 
 @jax.tree_util.register_dataclass
@@ -428,6 +442,7 @@ class InputConfigs:
     has_bias: bool = False
     has_scale: bool = False
     has_global_scale: bool = False
+    has_norm_scale: bool = False
     has_compact_scale: bool = False
     compact_scale_is_e8m0: bool = False
     has_3d_fp32_scale: bool = False
@@ -468,6 +483,8 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    has_lhs_scale: bool = False
+    return_row_sum_sq: bool = False
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -555,6 +572,7 @@ def generate_block_specs(
         pipeline_mode=pl.Buffered(buffer_count=3),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = rhs_global_scale_spec = None
+    rhs_norm_scale_spec = None
     if cfgs.rhs_cfgs.has_bias:
         rhs_bias_block_spec = pl.BlockSpec(
             (None, 1, cfgs.tiles.tile_n),
@@ -576,12 +594,17 @@ def generate_block_specs(
         rhs_global_scale_spec = pl.BlockSpec(
             (None, 1, cfgs.tiles.tile_n), index_map.rhs_bias_index_map
         )
+    if cfgs.rhs_cfgs.has_norm_scale:
+        rhs_norm_scale_spec = pl.BlockSpec(
+            (None, 1, cfgs.tiles.tile_n), index_map.rhs_bias_index_map
+        )
 
     rhs_block_spec = WeightsRef(
         weight=rhs_weight_spec,
         scale=rhs_scale_block_spec,
         bias=rhs_bias_block_spec,
         global_scale=rhs_global_scale_spec,
+        norm_scale=rhs_norm_scale_spec,
     )
 
     out_block_spec = pl.BlockSpec(
@@ -593,6 +616,69 @@ def generate_block_specs(
 
 
 # Define kernels.
+
+
+def _load_lhs_scale_vmem(
+    lhs_scale_ref: jax.Array,  # [n_blocks_1024, 8, 128] f32 in VMEM
+    m_offset: jax.Array,
+    bucket_m: int,
+) -> jax.Array:  # [bucket_m, 1] f32
+    """Extract per-row FP32 LHS scales for ``[m_offset : m_offset + bucket_m]``.
+
+    Reads two 1024-element ``(8, 128)`` VREG blocks (statically aligned on the
+    sublane/lane axes), aligns the starting row and lane via ``pltpu.roll``,
+    and returns ``[bucket_m, 1]`` FP32 for broadcasting across output columns.
+    """
+    lanes = 128
+    b0 = m_offset // 1024
+    r_rem = (m_offset // lanes) % 8
+    resid = lax.rem(m_offset, jnp.int32(lanes))
+    v16 = jnp.concatenate([lhs_scale_ref[b0], lhs_scale_ref[b0 + 1]], axis=0)
+    for s in (4, 2, 1):
+        v16 = jnp.where((r_rem & s) != 0, pltpu.roll(v16, 16 - s, 0), v16)
+    window = v16[:8, :]
+    roll_shift = jnp.bitwise_and(lanes - resid, jnp.int32(lanes - 1))
+    rot = pltpu.roll(window, roll_shift, 1)
+    rot_next = pltpu.roll(rot, 7, 0)
+    lane = lax.broadcasted_iota(jnp.int32, window.shape, 1)
+    rows = jnp.where(lane < lanes - resid, rot, rot_next)
+    return rows.reshape(-1)[:bucket_m][:, None]
+
+
+def _add_row_sum_sq_vmem(
+    row_sum_sq_ref: jax.Array,  # [n_blocks_1024, 8, 128] f32 in VMEM
+    m_offset: jax.Array,
+    sq_col: jax.Array,  # [bucket_m, 1] f32
+    bucket_m: int,
+) -> None:
+    """Accumulate per-row squared sums ``sq_col`` into VMEM ``[m_offset : m_offset + bucket_m]``.
+
+    Inverse of ``_load_lhs_scale_vmem``: packs ``sq_col`` into an aligned
+    ``(8, 128)`` VREG, shifts right by ``m_offset % 128`` (propagating lane
+    carries to row + 1) and down by ``(m_offset // 128) % 8`` inside a
+    ``(16, 128)`` double-block window, and adds directly into ``b0`` and
+    ``b0 + 1``. Guaranteed wrap-free for all ``bucket_m <= 896`` and strictly
+    in-bounds when ``row_sum_sq_ref`` has ``cdiv(size_m, 1024) + 1`` blocks.
+    """
+    s_1024 = jnp.pad(sq_col.T, ((0, 0), (0, 1024 - bucket_m)))
+    v_add = s_1024.reshape(8, 128)
+    b0 = m_offset >> 10
+    off = m_offset & 1023
+    r_off = off >> 7
+    c_off = off & 127
+    z8 = jnp.zeros((8, 128), dtype=jnp.float32)
+    v16 = jnp.concatenate([v_add, z8], axis=0)
+    rot_c = pltpu.roll(v16, c_off, axis=1)
+    lane_iota = lax.broadcasted_iota(jnp.int32, (16, 128), 1)
+    stay = jnp.where(lane_iota >= c_off, rot_c, 0.0)
+    carry = jnp.where(lane_iota < c_off, rot_c, 0.0)
+    shifted = stay + pltpu.roll(carry, 1, axis=0)
+    for s in (4, 2, 1):
+        shifted = jnp.where(
+            (r_off & s) != 0, pltpu.roll(shifted, s, axis=0), shifted
+        )
+    row_sum_sq_ref[b0] = row_sum_sq_ref[b0] + shifted[:8, :]
+    row_sum_sq_ref[b0 + 1] = row_sum_sq_ref[b0 + 1] + shifted[8:, :]
 
 
 def inner_kernel(
@@ -609,6 +695,8 @@ def inner_kernel(
     metadata_ref: MetadataRef,
     *,
     cfgs: GmmConfigs,
+    lhs_scale_ref: jax.Array | None = None,
+    row_sum_sq_ref: jax.Array | None = None,
 ):
     """Inner kernel invoked by emit_pipeline to perform matmul.
 
@@ -643,7 +731,7 @@ def inner_kernel(
         mxu_size = tpu_info.mxu_column_size
 
         # Step 1: Input pre-processing.
-        tiled_lhs = tiled_lhs_ref.reshape(-1, cfgs.tiles.tile_k)[:bucket_m]
+        sl_cnt = bucket_m // cfgs.dims.size_lhs_sublane
         valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
         rhs_qbs = cfgs.rhs_cfgs.quant_block_size
         stream_cfg = (
@@ -667,6 +755,25 @@ def inner_kernel(
             if not (is_last_k_step and valid_k != 0)
             else None
         )
+        is_sub16_lhs = jax.dtypes.itemsize_bits(cfgs.lhs_cfgs.dtype) < 16
+        upcast_sub16_lhs = (
+            is_sub16_lhs and cfgs.rhs_cfgs.should_dequantize_before_matmul
+        )
+        compute_dt = jnp.bfloat16.dtype if upcast_sub16_lhs else cfgs.lhs_cfgs.dtype
+        # When streaming sub-tile dequant, slice tiled_lhs_ref per deq_k chunk
+        # instead of materializing a full [bucket_m, tile_k] VMEM copy (saves
+        # ~7 MiB VMEM at tm=512, K=8192 so mbt=17408 stays spill-free < 57.6 MiB).
+        stream_lhs = (
+            stream_cfg is not None
+            and bucket_m % cfgs.dims.size_lhs_sublane == 0
+        )
+        tiled_lhs = (
+            None
+            if stream_lhs
+            else tiled_lhs_ref[:sl_cnt, :, :].reshape(bucket_m, cfgs.tiles.tile_k)
+        )
+        if tiled_lhs is not None and tiled_lhs.dtype != compute_dt:
+            tiled_lhs = tiled_lhs.astype(compute_dt)
         if stream_cfg is None:
             tiled_rhs = tiled_rhs_ref.get_weight()
             rhs_tile_n = tiled_rhs.shape[1]
@@ -679,10 +786,10 @@ def inner_kernel(
         # contracting dimmensions
         if cfgs.rhs_cfgs.should_dequantize_before_matmul and stream_cfg is None:
             tiled_rhs_scale = tiled_rhs_ref.get_scale(replicate_size=rhs_qbs).astype(
-                cfgs.lhs_cfgs.dtype
+                compute_dt
             )
             num_blocks = cfgs.num_quant_blocks_per_tile_k
-            tiled_rhs_dequant = tiled_rhs.astype(cfgs.lhs_cfgs.dtype).reshape(
+            tiled_rhs_dequant = tiled_rhs.astype(compute_dt).reshape(
                 num_blocks, rhs_qbs, rhs_tile_n
             )
             tiled_rhs_dequant = tiled_rhs_dequant * tiled_rhs_scale
@@ -694,90 +801,112 @@ def inner_kernel(
             tiled_rhs = jnp.where(mask_rhs, tiled_rhs, 0)
 
         # Step 2: Matmul.
-        acc_list = []
-        use_dyn_fp8 = (
-            _ERGO_GMM_FP4_DYN_FP8
-            and not cfgs.lhs_cfgs.should_quantize
-            and cfgs.rhs_cfgs.should_dequantize_before_matmul
-            and bucket_m >= _ERGO_GMM_FP4_DYN_FP8_MIN_M
-            and tpu_info.fp8_ops_per_second > 0
-            and cfgs.tiles.tile_k % _ERGO_GMM_FP4_DYN_FP8_BLOCK == 0
+        lhs_s_vec = (
+            _load_lhs_scale_vmem(cast(jax.Array, lhs_scale_ref), m_offset, bucket_m)
+            if (cfgs.has_lhs_scale and is_last_k_step)
+            else None
         )
-        if use_dyn_fp8:
-            # Lossless-HBM block-32 -> dynamic block-K E4M3 x E4M3 (2x FP8 MXU).
-            fp8_dt = jnp.float8_e4m3fn
-            fp8_max = float(jnp.finfo(fp8_dt).max)
-            inv_fp8_max = 1.0 / fp8_max
-            dyn_k = _ERGO_GMM_FP4_DYN_FP8_BLOCK
-            lhs_q_list = []
-            lhs_s_list = []
-            for start_k in range(0, cfgs.tiles.tile_k, dyn_k):
-                blk_l = tiled_lhs[:, start_k : start_k + dyn_k]
-                l_amax = jnp.max(jnp.abs(blk_l), axis=1, keepdims=True)
-                l_s = (l_amax * inv_fp8_max).astype(jnp.float32)
-                l_inv = jnp.where(l_amax == 0, 0.0, fp8_max / l_amax.astype(jnp.float32))
-                lhs_q_list.append((blk_l.astype(jnp.float32) * l_inv).astype(fp8_dt))
-                lhs_s_list.append(l_s)
-            for start_n in range(0, rhs_tile_n, mxu_size):
-                end_n = min(rhs_tile_n, start_n + mxu_size)
-                col_size = end_n - start_n
-                acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
-                for ki, start_k in enumerate(range(0, cfgs.tiles.tile_k, dyn_k)):
-                    blk_r = tiled_rhs[start_k : start_k + dyn_k, start_n:end_n]
-                    r_amax = jnp.max(jnp.abs(blk_r), axis=0, keepdims=True)
-                    r_s = (r_amax * inv_fp8_max).astype(jnp.float32)
-                    r_inv = jnp.where(
-                        r_amax == 0, 0.0, fp8_max / r_amax.astype(jnp.float32)
-                    )
-                    blk_r_q = (blk_r.astype(jnp.float32) * r_inv).astype(fp8_dt)
-                    blk_acc = jnp.matmul(
-                        lhs_q_list[ki], blk_r_q, preferred_element_type=jnp.float32
-                    )
-                    blk_acc = blk_acc * (lhs_s_list[ki] * r_s)
-                    acc_n += blk_acc.astype(acc_ref.dtype)
-                acc_list.append(acc_n)
-        elif stream_cfg is not None:
+        acc_list = []
+
+        if stream_cfg is not None:
             deq_k, deq_n, _ = stream_cfg
             k_blks = deq_k // cast(int, rhs_qbs)
             w_ref = cast(WeightsRef, tiled_rhs_ref).weight
             s_ref = cast(WeightsRef, tiled_rhs_ref).scale
-            lhs_dt = cfgs.lhs_cfgs.dtype
-            for start_n in range(0, rhs_tile_n, deq_n):
-                end_n = min(rhs_tile_n, start_n + deq_n)
-                col_size = end_n - start_n
-                acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
+            lhs_sl_cnt = bucket_m // cfgs.dims.size_lhs_sublane
+            if is_sub16_lhs and stream_lhs:
+                # Invert (K outer, N inner) so each [bucket_m, deq_k] FP8->BF16
+                # VPU cast executes 1x per K chunk instead of (tile_n / deq_n)x
+                # while keeping live BF16 LHS <= 1 MiB and exact K-order FP32 acc.
+                n_ranges = [
+                    (start_n, min(rhs_tile_n, start_n + deq_n))
+                    for start_n in range(0, rhs_tile_n, deq_n)
+                ]
+                acc_chunks = [
+                    jnp.zeros((bucket_m, end_n - start_n), dtype=cfgs.acc_dtype)
+                    for start_n, end_n in n_ranges
+                ]
                 for start_k in range(0, cfgs.tiles.tile_k, deq_k):
                     end_k = start_k + deq_k
                     kb0 = start_k // cast(int, rhs_qbs)
                     kb1 = end_k // cast(int, rhs_qbs)
-                    u16 = s_ref[kb0:kb1, start_n:end_n].astype(jnp.uint16)
-                    bits = jnp.where(
-                        u16 == 0,
-                        jnp.uint16(1 << 6),
-                        lax.shift_left(u16, jnp.uint16(7)),
+                    lhs_blk = (
+                        tiled_lhs_ref[:lhs_sl_cnt, :, start_k:end_k]
+                        .reshape(bucket_m, deq_k)
+                        .astype(compute_dt)
                     )
-                    s_blk = lax.bitcast_convert_type(bits, jnp.bfloat16).astype(lhs_dt)[
-                        :, None, :
-                    ]
-                    w_blk = (
-                        w_ref[start_k:end_k, start_n:end_n]
-                        .astype(lhs_dt)
-                        .reshape(k_blks, cast(int, rhs_qbs), col_size)
-                        * s_blk
-                    ).reshape(deq_k, col_size)
-                    acc_n += jnp.matmul(
-                        tiled_lhs[:, start_k:end_k],
-                        w_blk,
-                        preferred_element_type=jnp.float32,
-                    ).astype(acc_ref.dtype)
-                acc_list.append(acc_n)
+                    for n_idx, (start_n, end_n) in enumerate(n_ranges):
+                        col_size = end_n - start_n
+                        u16 = s_ref[kb0:kb1, start_n:end_n].astype(jnp.uint16)
+                        bits = jnp.where(
+                            u16 == 0,
+                            jnp.uint16(1 << 6),
+                            lax.shift_left(u16, jnp.uint16(7)),
+                        )
+                        s_blk = lax.bitcast_convert_type(bits, jnp.bfloat16).astype(
+                            compute_dt
+                        )[:, None, :]
+                        w_blk = (
+                            w_ref[start_k:end_k, start_n:end_n]
+                            .astype(compute_dt)
+                            .reshape(k_blks, cast(int, rhs_qbs), col_size)
+                            * s_blk
+                        ).reshape(deq_k, col_size)
+                        acc_chunks[n_idx] += jnp.matmul(
+                            lhs_blk,
+                            w_blk,
+                            preferred_element_type=jnp.float32,
+                        ).astype(cfgs.acc_dtype)
+                acc_list.extend(acc_chunks)
+            else:
+                qbs_i = cast(int, rhs_qbs)
+                for start_n in range(0, rhs_tile_n, deq_n):
+                    end_n = min(rhs_tile_n, start_n + deq_n)
+                    col_size = end_n - start_n
+                    acc_n = jnp.zeros((bucket_m, col_size), dtype=cfgs.acc_dtype)
+                    for start_k in range(0, cfgs.tiles.tile_k, deq_k):
+                        end_k = start_k + deq_k
+                        kb0 = start_k // qbs_i
+                        kb1 = end_k // qbs_i
+                        u16 = s_ref[kb0:kb1, start_n:end_n].astype(jnp.uint16)
+                        bits = jnp.where(
+                            u16 == 0,
+                            jnp.uint16(1 << 6),
+                            lax.shift_left(u16, jnp.uint16(7)),
+                        )
+                        s_blk_2d = lax.bitcast_convert_type(bits, jnp.bfloat16).astype(
+                            compute_dt
+                        )
+                        s_blk = s_blk_2d[:, None, :]
+                        w_blk = (
+                            w_ref[start_k:end_k, start_n:end_n]
+                            .astype(compute_dt)
+                            .reshape(k_blks, qbs_i, col_size)
+                            * s_blk
+                        ).reshape(deq_k, col_size)
+                        lhs_blk = (
+                            tiled_lhs_ref[:lhs_sl_cnt, :, start_k:end_k].reshape(
+                                bucket_m, deq_k
+                            )
+                            if stream_lhs
+                            else tiled_lhs[:, start_k:end_k]
+                        )
+                        if lhs_blk.dtype != compute_dt:
+                            lhs_blk = lhs_blk.astype(compute_dt)
+                        prod = jnp.matmul(
+                            lhs_blk,
+                            w_blk,
+                            preferred_element_type=jnp.float32,
+                        ).astype(cfgs.acc_dtype)
+                        acc_n = acc_n + prod
+                    acc_list.append(acc_n)
         elif not cfgs.lhs_cfgs.should_quantize:
             # Unquantized matmul path.
             for start_n in range(0, rhs_tile_n, mxu_size):
                 end_n = min(rhs_tile_n, start_n + mxu_size)
                 col_size = end_n - start_n
 
-                acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
+                acc_n = jnp.zeros((bucket_m, col_size), dtype=cfgs.acc_dtype)
                 for start_k in range(0, cfgs.tiles.tile_k, rhs_qbs):
                     end_k = min(cfgs.tiles.tile_k, start_k + rhs_qbs)
 
@@ -785,14 +914,14 @@ def inner_kernel(
                         tiled_lhs[:, start_k:end_k],
                         tiled_rhs[start_k:end_k, start_n:end_n],
                         preferred_element_type=jnp.float32,
-                    ).astype(acc_ref.dtype)
+                    ).astype(cfgs.acc_dtype)
 
                     if cfgs.rhs_cfgs.should_dequantize_after_matmul:
                         b_id = start_k // rhs_qbs
                         rhs_scale_replicated = tiled_rhs_ref.get_scale_block(
                             b_id, start_n, col_size, bucket_m
                         )
-                        block_acc *= rhs_scale_replicated.astype(acc_ref.dtype)
+                        block_acc *= rhs_scale_replicated.astype(cfgs.acc_dtype)
 
                     acc_n += block_acc
                 acc_list.append(acc_n)
@@ -818,7 +947,7 @@ def inner_kernel(
                 end_n = min(rhs_tile_n, start_n + mxu_size)
                 col_size = end_n - start_n
 
-                acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
+                acc_n = jnp.zeros((bucket_m, col_size), dtype=cfgs.acc_dtype)
                 for start_k in range(0, cfgs.tiles.tile_k, q_block_size):
                     end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)
 
@@ -848,9 +977,9 @@ def inner_kernel(
                         block_lhs_q,
                         block_rhs,
                         preferred_element_type=preferred_element_type,
-                    ).astype(acc_ref.dtype)
+                    ).astype(cfgs.acc_dtype)
 
-                    block_acc *= block_scale.astype(acc_ref.dtype)
+                    block_acc *= block_scale.astype(cfgs.acc_dtype)
 
                     # Apply rhs subchannel scale per quant block.
                     if cfgs.rhs_cfgs.should_dequantize_after_matmul:
@@ -858,18 +987,22 @@ def inner_kernel(
                         rhs_scale_replicated = tiled_rhs_ref.get_scale_block(
                             b_id, start_n, col_size, bucket_m
                         )
-                        block_acc *= rhs_scale_replicated.astype(acc_ref.dtype)
+                        block_acc *= rhs_scale_replicated.astype(cfgs.acc_dtype)
 
                     acc_n += block_acc
                 acc_list.append(acc_n)
-        acc = jnp.concatenate(acc_list, axis=1)
 
         # Step 3: Output post-processing.
+        acc = jnp.concatenate(acc_list, axis=1)
+
         if not is_first_k_step:
-            acc += acc_ref[...]
+            acc += acc_ref[: acc.shape[0]]
         acc_m = acc.shape[0]
 
         if is_last_k_step:
+            if lhs_s_vec is not None:
+                # Per-row LHS activation scale commutes with the K reduction.
+                acc = acc.astype(jnp.float32) * lhs_s_vec
             if cfgs.rhs_cfgs.has_global_scale:
                 # A per-output-channel scale commutes with the K reduction.
                 acc = acc.astype(jnp.float32) * tiled_rhs_ref.get_global_scale()
@@ -884,16 +1017,25 @@ def inner_kernel(
             mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
             acc_masked = jnp.where(mask, acc, 0)
 
+            if cfgs.return_row_sum_sq:
+                assert row_sum_sq_ref is not None
+                acc_f32 = acc_masked.astype(jnp.float32)
+                sq_col = jnp.sum(acc_f32 * acc_f32, axis=1, keepdims=True)
+                _add_row_sum_sq_vmem(row_sum_sq_ref, m_offset, sq_col, bucket_m)
+                if cfgs.rhs_cfgs.has_norm_scale:
+                    acc_masked = acc_f32 * tiled_rhs_ref.get_norm_scale()
+
             # Write the final output to the output ref.
-            tiled_out_2d_ref = tiled_out_ref.reshape(-1, cfgs.tiles.tile_n)
-            tiled_out_2d_ref[:acc_m] = acc_masked.astype(tiled_out_ref.dtype)
+            tiled_out_ref[:sl_cnt, :, :] = acc_masked.astype(
+                tiled_out_ref.dtype
+            ).reshape(sl_cnt, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_n)
 
             # If this is the first tile for grid[n_id, :, :], we initialize the
             # partial out to zeros. Otherwise, partial out from last tile of
             # grid[n_id-1, :, :] can be used and cause numeric issues.
             partial_out_zeros = jnp.zeros_like(partial_out_ref)
 
-            # Accumulate the partial output from the previous step.
+            # Accumulate partial output.
             tiled_out_ref[0] += jnp.where(
                 gm_id == 0, partial_out_zeros, partial_out_ref[...]
             )
@@ -909,10 +1051,11 @@ def inner_kernel(
             # since it completely fills the size_lhs_sublane rows, we need to zero out
             # partial_out_ref to avoid numeric error for group 3.
             last_row = m_end_local // cfgs.dims.size_lhs_sublane
+            safe_last_row = jnp.minimum(last_row, tiled_out_ref.shape[0] - 1)
             partial_out_ref[...] = jnp.where(
                 m_end_local % cfgs.dims.size_lhs_sublane == 0,
                 partial_out_zeros,
-                tiled_out_ref[last_row],
+                tiled_out_ref[safe_last_row],
             )
         else:
             acc_ref[:acc_m] = acc
@@ -941,15 +1084,16 @@ def inner_kernel(
         is_first_k_step = k_id == 0
         is_last_k_step = k_id == (num_k - 1)
 
-        if bucket_m == cfgs.tiles.tile_m:
+        num_k_static = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
+        if bucket_m == cfgs.tiles.tile_m or num_k_static > 1:
             lax.cond(
                 is_first_k_step,
                 lambda: lax.cond(is_last_k_step, matmul_first_last, matmul_first),
                 lambda: lax.cond(is_last_k_step, matmul_last, matmul_mid),
             )
         else:
-            # Partial buckets always have a single K step: calculate_tiling keeps
-            # one bucket when K is split, and gmm_v2 rejects such explicit tiles.
+            # Single-K buckets take the direct first+last path, avoiding dead
+            # acc_ref branches and 3x redundant MLIR codegen.
             matmul_first_last()
 
     branches = []
@@ -1062,7 +1206,35 @@ def zero_out_start(
 
     num_lanes = pltpu.get_tpu_info().num_lanes
     assert num_lanes == zero_ref.shape[-1]
-    zero_ref[...] = jnp.zeros_like(zero_ref)
+    # Roll zero-initialization in 32-row chunks (2.0V vs 1,024V when
+    # tile_zero_m=8192) while staying safe for tiny unit-test shapes.
+    zero_rows = zero_ref.shape[0]
+    if zero_rows >= 32 and zero_rows % 32 == 0:
+        z_tile = jnp.zeros((32, num_lanes), dtype=zero_ref.dtype)
+
+        @pl.loop(0, zero_rows, step=32)
+        def _zero_init_tile(r):
+            zero_ref[pl.ds(r, 32), :] = z_tile
+    elif zero_rows >= 16 and zero_rows % 16 == 0:
+        z_tile = jnp.zeros((16, num_lanes), dtype=zero_ref.dtype)
+
+        @pl.loop(0, zero_rows, step=16)
+        def _zero_init_tile_16(r):
+            zero_ref[pl.ds(r, 16), :] = z_tile
+    elif zero_rows > 32:
+        full_rows = (zero_rows // 32) * 32
+        z_tile = jnp.zeros((32, num_lanes), dtype=zero_ref.dtype)
+
+        @pl.loop(0, full_rows, step=32)
+        def _zero_init_tile_full(r):
+            zero_ref[pl.ds(r, 32), :] = z_tile
+
+        rem = zero_rows - full_rows
+        zero_ref[pl.ds(full_rows, rem), :] = jnp.zeros(
+            (rem, num_lanes), dtype=zero_ref.dtype
+        )
+    else:
+        zero_ref[...] = jnp.zeros_like(zero_ref)
 
     zero_dma = zero_ref.reshape(-1, dims.size_lhs_sublane, num_lanes)
     out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
@@ -1132,6 +1304,7 @@ def kernel_main(
     # In
     lhs_ref: jax.Array,  # [size_m, size_k]
     rhs_ref: WeightsRef,  # [size_group, size_k, size_n]
+    lhs_scale_ref: jax.Array | None,  # [n_blocks_1024, 8, 128] f32 in VMEM
     # Out
     out_ref: jax.Array,  # [size_m, size_n]
     # Scratch memory
@@ -1142,6 +1315,7 @@ def kernel_main(
     semaphore_ref: jax.Array | None,  # [1]
     *,
     cfgs: GmmConfigs,
+    row_sum_sq_ref: jax.Array | None = None,
 ):
     """Entry point for GMM kernel.
 
@@ -1169,6 +1343,16 @@ def kernel_main(
         semaphore_ref: Semaphore for zero initialization DMAs.
         cfgs: GmmConfigs.
     """
+
+    if cfgs.return_row_sum_sq:
+        assert row_sum_sq_ref is not None
+        z8 = jnp.zeros((8, 128), dtype=jnp.float32)
+        lax.fori_loop(
+            0,
+            row_sum_sq_ref.shape[0],
+            lambda b, _: row_sum_sq_ref.__setitem__(b, z8),
+            None,
+        )
 
     num_k = pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k)
     num_n = pl.cdiv(cfgs.out_size_n, cfgs.tiles.tile_n)
@@ -1211,20 +1395,30 @@ def kernel_main(
             up=rhs_spec,
         )
 
+    # Bounded slice requires second last dim to be aligned to the sublane size.
+    # rhs_ref uses static tiling thus reshape is not needed.
+    lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
+    out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, out_ref.shape[-1])
+
     # Execute the inner kernel.
     pipeline_fn = pltpu.emit_pipeline(
-        functools.partial(inner_kernel, cfgs=cfgs),
+        functools.partial(
+            inner_kernel,
+            cfgs=cfgs,
+            lhs_scale_ref=lhs_scale_ref,
+            row_sum_sq_ref=row_sum_sq_ref,
+        ),
         grid=(num_n, num_gm, num_k),
         in_specs=(lhs_spec, rhs_spec),
         out_specs=out_spec,
     )
 
-    # Bounded slice requires second last dim to be aligned to the sublane size.
-    # rhs_ref uses static tiling thus reshape is not needed.
-    lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
-    out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, out_ref.shape[-1])
-    scratches = [partial_out_ref, acc_ref, metadata_ref]
-    pipeline_fn(lhs_in, rhs_ref, out_in, scratches=scratches)
+    pipeline_fn(
+        lhs_in,
+        rhs_ref,
+        out_in,
+        scratches=(partial_out_ref, acc_ref, metadata_ref),
+    )
 
     if cfgs.zero_init:
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
@@ -1236,6 +1430,10 @@ def calculate_tiling(
     rhs_cfgs: InputConfigs,
     vmem_limit_bytes: int,
     fuse_act: str | None = None,
+    *,
+    out_dtype: jnp.dtype | None = None,
+    lhs_scale_vmem_bytes: int = 0,
+    return_row_sum_sq: bool = False,
 ) -> TileSizes:
     """Calculate optimal tile sizes for GMM kernel."""
 
@@ -1325,15 +1523,21 @@ def calculate_tiling(
             # Compact E4M3 block scales stay one byte in VMEM.
             scale_bytes = 1 if rhs_cfgs.has_compact_scale else 4
             rhs_scale_vmem = num_quant_blocks_per_tile_k * tn * scale_bytes
-        # FP32 per-channel inputs of shape [1, tn]: the bias and the global scale.
-        num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
+        # FP32 per-channel inputs of shape [1, tn]: bias, global_scale, norm_scale.
+        num_per_channel = (
+            int(rhs_cfgs.has_bias)
+            + int(rhs_cfgs.has_global_scale)
+            + int(rhs_cfgs.has_norm_scale)
+        )
         rhs_per_channel_vmem = num_per_channel * tn * 4
         # Sub-MXU block quantization (e.g. MXFP4/MXFP8 block-32) materializes an
-        # unpacked [tk, tn] tile in lhs dtype inside _matmul before the N loop.
-        # Counting it avoids full-matrix [K, N] tiles that spill VMEM and trap
-        # tile_m at 64.
+        # unpacked [tk, tn] tile in compute dtype (bf16 for sub-16-bit lhs)
+        # inside _matmul before the N loop.
+        compute_tile_bytes = max(2, lhs_tile_bytes)
         rhs_dequant_vmem = 0
         if rhs_cfgs.should_dequantize_before_matmul:
+            tpu_info_est = pltpu.get_tpu_info()
+            mxu_est = tpu_info_est.mxu_column_size
             scfg = _stream_dequant_config(
                 dims.eff_m,
                 dims.size_group,
@@ -1341,7 +1545,7 @@ def calculate_tiling(
                 tk,
                 tn,
                 rhs_cfgs.quant_block_size,
-                pltpu.get_tpu_info().mxu_column_size,
+                mxu_est,
                 lhs_should_quantize=lhs_cfgs.should_quantize,
                 rhs_dequant_before_matmul=rhs_cfgs.should_dequantize_before_matmul,
                 has_compact_scale=(
@@ -1351,12 +1555,12 @@ def calculate_tiling(
             )
             if scfg is not None:
                 dk_est, dn_est, _ = scfg
-                rhs_dequant_vmem = 2 * dk_est * dn_est * lhs_tile_bytes
+                rhs_dequant_vmem = 2 * dk_est * dn_est * compute_tile_bytes
             else:
-                rhs_dequant_vmem = tk * tn * lhs_tile_bytes
-                if _ERGO_GMM_FP4_DYN_FP8 and not lhs_cfgs.should_quantize:
-                    lhs_vmem += tm * tk
-                    rhs_dequant_vmem += tk * tn
+                rhs_dequant_vmem = tk * tn * compute_tile_bytes
+                # Non-streaming sub-16-bit LHS upcasts tiled_lhs to BF16 in VMEM.
+                if lhs_bits < 16 and not lhs_cfgs.should_quantize:
+                    lhs_vmem += tm * tk * 2
         rhs_vmem = fuse_act_factor * (
             3 * rhs_weight_vmem
             + 3 * rhs_scale_vmem
@@ -1369,15 +1573,32 @@ def calculate_tiling(
         acc_dtype_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
         acc_vmem = tm * acc_cols * acc_dtype_bytes
 
-        # 4. Output tile (double-buffered)
-        out_dtype_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
-        out_vmem = 2 * tm * tn * out_dtype_bytes
+        # 4. Output tile (double-buffered) + partial_out_ref scratch tile
+        eff_out_dtype = out_dtype if out_dtype is not None else lhs_cfgs.dtype
+        out_dtype_bytes = jax.dtypes.itemsize_bits(eff_out_dtype) // 8
+        out_vmem = (2 * tm + dims.size_lhs_sublane) * tn * out_dtype_bytes
 
-        return lhs_vmem + rhs_vmem + acc_vmem + out_vmem
+        # 5. Optional row_sum_sq VMEM output + Mosaic scratch
+        row_sum_sq_out_vmem = (
+            (pl.cdiv(dims.size_m, 1024) + 1) * 8 * 128 * 4
+            if return_row_sum_sq
+            else 0
+        )
+        # Mosaic reserves ~512 KiB of scoped VMEM for DMA descriptors & compiler temps.
+        mosaic_scratch_vmem = 512 * 1024
+
+        return (
+            lhs_vmem
+            + lhs_scale_vmem_bytes
+            + rhs_vmem
+            + acc_vmem
+            + out_vmem
+            + row_sum_sq_out_vmem
+            + mosaic_scratch_vmem
+        )
 
     # Multiple k tiles will introduce accumulation overhead. Thus, we first try
     # to fit the tensors into vmem by only adjusting tile_n.
-
     # Decrease tile_n until total memory fits in vmem limit.
     while (
         _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes
@@ -1468,14 +1689,13 @@ def calculate_tiling(
 
     # TODO(alynie, kyuyeunk): max number of bucket was choosen empiirically.
     # Revisit the value to be based on number of instruction memory size.
-    # Partial-M buckets are only correct with a single K step (see
-    # run_matmul_step), so a split K keeps one bucket.
     max_num_buckets = 4 if pl.cdiv(dims.size_k, tile_k) == 1 else 1
+    eff_base128_min_avg = _gmm_v2_bucket_base_128_min_avg()
     if (
         rhs_cfgs.should_dequantize_before_matmul
         and max_num_buckets > 1
         and tile_m == 64
-        and dims.eff_m >= max(512, dims.size_group * 512)
+        and dims.eff_m >= max(512, dims.size_group * eff_base128_min_avg)
         and _gmm_vmem_estimate(128, tile_n, tile_k) <= vmem_limit_bytes
     ):
         tile_m = 128
@@ -1493,10 +1713,11 @@ def calculate_tiling(
         and _gmm_vmem_estimate(512, tile_n // 2, tile_k) <= vmem_limit_bytes
     ):
         tile_n //= 2
+    max_tile_m = 896 if (lhs_scale_vmem_bytes > 0 or return_row_sum_sq) else dims.size_m
     bucket_base = tile_m
     for _ in range(1, max_num_buckets):
         new_tile_m = tile_m + bucket_base
-        if new_tile_m > dims.size_m:
+        if new_tile_m > dims.size_m or new_tile_m > max_tile_m:
             break
         if _gmm_vmem_estimate(new_tile_m, tile_n, tile_k) > vmem_limit_bytes:
             break
@@ -1517,6 +1738,7 @@ def validate_inputs(
     fuse_act: str | None = None,
     packing_factor: int = 1,
     expected_m: int | None = None,
+    out_dtype: jnp.dtype | None = None,
 ) -> Dimensions:
     """Validates the inputs for the GMM kernel."""
 
@@ -1541,6 +1763,10 @@ def validate_inputs(
     assert group_offset.shape == (1,)
 
     size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
+    if out_dtype is not None:
+        size_lhs_sublane = max(
+            size_lhs_sublane, _get_lhs_sublane_size(jnp.dtype(out_dtype), size_m)
+        )
     if _is_gated_act(fuse_act):
         num_lanes = pltpu.get_tpu_info().num_lanes
         if size_n % (2 * num_lanes) != 0:
@@ -1575,6 +1801,8 @@ def get_cost_estimate(cfgs: GmmConfigs):
     flops = 2 * dims.size_m * dims.size_k * dims.size_n
 
     lhs_bytes = dims.size_m * dims.size_k * lhs_dtype.itemsize
+    if cfgs.has_lhs_scale:
+        lhs_bytes += dims.size_m * fp32_bytes
 
     rhs_size = dims.size_group * dims.size_k * dims.size_n
     rhs_bytes = rhs_size * rhs_bits // 8
@@ -1588,6 +1816,8 @@ def get_cost_estimate(cfgs: GmmConfigs):
         rhs_bytes += dims.size_group * dims.size_n * fp32_bytes
 
     out_bytes = dims.size_m * cfgs.out_size_n * cfgs.out_dtype.itemsize
+    if cfgs.return_row_sum_sq:
+        out_bytes += dims.size_m * fp32_bytes
 
     total_bytes = lhs_bytes + rhs_bytes + out_bytes
 
@@ -1601,9 +1831,12 @@ def get_cost_estimate(cfgs: GmmConfigs):
 def get_scope_name(cfgs: GmmConfigs) -> str:
     dims = cfgs.dims
     tiles = cfgs.tiles
+    sumsq_tag = "-sumsq" if cfgs.return_row_sum_sq else ""
+    fp8_tag = "-fp8lhs" if cfgs.has_lhs_scale else ""
     return (
         f"gmm_v2-g_{dims.size_group}-m_{dims.size_m}-k_{dims.size_k}-act_{cfgs.fuse_act}"
         f"-n_{dims.size_n}-tm_{tiles.tile_m}-tk_{tiles.tile_k}-tn_{tiles.tile_n}"
+        f"{sumsq_tag}{fp8_tag}"
     )
 
 
@@ -1624,11 +1857,15 @@ def make_gmm_configs(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    out_rms_norm_scale: jax.Array | None = None,
     expected_m: int | None = None,
+    has_lhs_scale: bool = False,
+    return_row_sum_sq: bool = False,
 ):
     """Fills the GMM config for the GMM kernel."""
 
     packing_factor = get_packing_factor(rhs.dtype, rhs_quant_dtype)
+    eff_out_dtype = jnp.dtype(out_dtype) if out_dtype is not None else None
 
     dims = validate_inputs(
         lhs,
@@ -1640,6 +1877,7 @@ def make_gmm_configs(
         fuse_act,
         packing_factor,
         expected_m=expected_m,
+        out_dtype=eff_out_dtype,
     )
 
     if rhs_scale is not None:
@@ -1668,6 +1906,7 @@ def make_gmm_configs(
         has_bias=rhs_bias is not None,
         has_scale=has_scale,
         has_global_scale=rhs_global_scale is not None,
+        has_norm_scale=out_rms_norm_scale is not None,
         has_compact_scale=has_compact_scale,
         compact_scale_is_e8m0=(
             has_compact_scale
@@ -1679,7 +1918,11 @@ def make_gmm_configs(
     )
 
     lhs_q_dtype = None
-    if maybe_quantize_lhs and rhs_cfgs.should_dequantize_after_matmul:
+    if (
+        maybe_quantize_lhs
+        and rhs_cfgs.should_dequantize_after_matmul
+        and jax.dtypes.itemsize_bits(lhs.dtype) >= 16
+    ):
         # Choose lhs quantization dtype based on TPU hardware support.
         is_rhs_float = jnp.issubdtype(cast(jnp.dtype, rhs_quant_dtype), jnp.floating)
         tpu_info = pltpu.get_tpu_info()
@@ -1707,7 +1950,11 @@ def make_gmm_configs(
     )
 
     if out_dtype is None:
-        out_dtype = lhs.dtype
+        out_dtype = (
+            jnp.bfloat16.dtype
+            if jax.dtypes.itemsize_bits(lhs.dtype) < 16
+            else lhs.dtype
+        )
 
     if acc_dtype is None:
         if lhs_cfgs.quant_dtype is None:
@@ -1718,8 +1965,22 @@ def make_gmm_configs(
             # pressure.
             acc_dtype = jnp.bfloat16.dtype
 
+    lhs_scale_vmem_bytes = (
+        (pl.cdiv(dims.size_m, 1024) + 1) * 1024 * 4 * int(has_lhs_scale)
+    )
     if isinstance(tile_info, TileSizes):
         tiles = tile_info
+    elif tile_info is calculate_tiling:
+        tiles = calculate_tiling(
+            dims,
+            lhs_cfgs,
+            rhs_cfgs,
+            vmem_limit_bytes,
+            fuse_act,
+            out_dtype=jnp.dtype(out_dtype),
+            lhs_scale_vmem_bytes=lhs_scale_vmem_bytes,
+            return_row_sum_sq=return_row_sum_sq,
+        )
     else:
         tiles = tile_info(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
 
@@ -1732,6 +1993,8 @@ def make_gmm_configs(
         acc_dtype=jnp.dtype(acc_dtype),
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        has_lhs_scale=has_lhs_scale,
+        return_row_sum_sq=return_row_sum_sq,
     )
 
 
@@ -1746,21 +2009,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     return ret
 
 
-@jax.jit(
-    static_argnames=[
-        "tile_info",
-        "vmem_limit_bytes",
-        "precision",
-        "preferred_element_type",
-        "acc_dtype",
-        "maybe_quantize_lhs",
-        "zero_initialize",
-        "fuse_act",
-        "rhs_quant_dtype",
-        "expected_m",
-    ]
-)
-def gmm_v2(
+def _gmm_v2_impl(
     lhs: jax.Array,  # [size_m, size_k]
     rhs: jax.Array,  # [size_group, size_k, size_n]
     group_sizes: jax.Array,  # int32[size_lhs_group]
@@ -1778,8 +2027,11 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    out_rms_norm_scale: jax.Array | None = None,
     expected_m: int | None = None,
-) -> jax.Array:
+    lhs_scale: jax.Array | None = None,
+    return_row_sum_sq: bool = False,
+):
     """GMM kernel implemented with emit_pipeline.
 
     Dynamically calculate offset lhs/out tiles to reduce redundant computations.
@@ -1817,11 +2069,16 @@ def gmm_v2(
 
     del precision
 
-    # The kernel reshapes lhs by its sublane block, so pad the rows up to it.
+    # The kernel reshapes lhs/out by its sublane block, so pad rows up to it.
     # The extra rows sit past every group, so they add no work, and they are
     # sliced back off the output below.
     size_m = lhs.shape[0]
     size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
+    if preferred_element_type is not None:
+        size_lhs_sublane = max(
+            size_lhs_sublane,
+            _get_lhs_sublane_size(jnp.dtype(preferred_element_type), size_m),
+        )
     padded_size_m = align_to(size_m, size_lhs_sublane)
     if padded_size_m != size_m:
         lhs = jnp.pad(lhs, ((0, padded_size_m - size_m), (0, 0)))
@@ -1851,13 +2108,42 @@ def gmm_v2(
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
+        out_rms_norm_scale=out_rms_norm_scale,
         expected_m=expected_m,
+        has_lhs_scale=lhs_scale is not None,
+        return_row_sum_sq=return_row_sum_sq,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
 
+    lhs_scale_3d: jax.Array | None = None
+    lhs_scale_spec = None
+    if lhs_scale is not None:
+        if _is_gated_act(fuse_act):
+            raise NotImplementedError(
+                f"lhs_scale is not supported with gated fuse_act={fuse_act!r}"
+            )
+        if tiles.tile_m > 896:
+            raise ValueError(
+                f"lhs_scale requires tile_m <= 896 for single-VREG 8x128 scale "
+                f"window; got tile_m={tiles.tile_m}"
+            )
+        ls_flat = lhs_scale.reshape(-1).astype(jnp.float32)
+        if ls_flat.shape[0] != size_m:
+            raise ValueError(
+                f"lhs_scale must have {size_m} elements matching lhs.shape[0]; "
+                f"got shape {lhs_scale.shape}"
+            )
+        n_scale_blocks = pl.cdiv(dims.size_m, 1024) + 1
+        pad_len = n_scale_blocks * 1024 - size_m
+        if pad_len > 0:
+            ls_flat = jnp.pad(ls_flat, (0, pad_len))
+        lhs_scale_3d = ls_flat.reshape(n_scale_blocks, 8, 128)
+        lhs_scale_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = rhs_global_scale_spec = None
+    rhs_norm_scale_spec = None
     if tiles.tile_m != tiles.bucket_base and pl.cdiv(dims.size_k, tiles.tile_k) > 1:
         raise NotImplementedError(
             f"Partial-M buckets (tile_m={tiles.tile_m}, bucket_base="
@@ -1893,6 +2179,34 @@ def gmm_v2(
                 f"{rhs_global_scale.dtype}, shape {rhs_global_scale.shape}"
             )
         rhs_global_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    if return_row_sum_sq:
+        if _is_gated_act(fuse_act):
+            raise NotImplementedError(
+                f"return_row_sum_sq is not supported with gated fuse_act={fuse_act!r}"
+            )
+        if tiles.tile_m > 896:
+            raise ValueError(
+                f"return_row_sum_sq requires tile_m <= 896 for single-VREG 8x128 "
+                f"window; got tile_m={tiles.tile_m}"
+            )
+        if dims.size_n % tiles.tile_n != 0:
+            raise ValueError(
+                f"return_row_sum_sq requires size_n ({dims.size_n}) divisible by "
+                f"tile_n ({tiles.tile_n})"
+            )
+    if out_rms_norm_scale is not None:
+        if not return_row_sum_sq:
+            raise ValueError("out_rms_norm_scale requires return_row_sum_sq")
+        norm_shape = (dims.size_group, 1, dims.size_n)
+        if out_rms_norm_scale.ndim == 2:
+            out_rms_norm_scale = out_rms_norm_scale[:, None, :]
+        out_rms_norm_scale = out_rms_norm_scale.astype(jnp.float32)
+        if out_rms_norm_scale.shape != norm_shape:
+            raise ValueError(
+                f"out_rms_norm_scale must have shape {list(norm_shape)}; got "
+                f"{out_rms_norm_scale.shape}"
+            )
+        rhs_norm_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_scale is not None:
         if not cfgs.rhs_cfgs.has_compact_scale:
             rhs_scale = rhs_scale.astype(jnp.float32)
@@ -1904,7 +2218,7 @@ def gmm_v2(
     # Initialize scratch shapes.
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
     acc_cols = 2 * tiles.tile_n if _is_gated_act(cfgs.fuse_act) else tiles.tile_n
-    scratch_shapes = [
+    scratch_shapes: list[Any] = [
         # partial_out_ref
         pltpu.VMEM((dims.size_lhs_sublane, tiles.tile_n), cfgs.out_dtype),
         # acc_ref
@@ -1945,12 +2259,42 @@ def gmm_v2(
     aligned_n = align_to(cfgs.out_size_n, num_lanes)
     out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
     rhs_weights = WeightsRef(
-        weight=rhs, scale=rhs_scale, bias=rhs_bias, global_scale=rhs_global_scale
+        weight=rhs,
+        scale=rhs_scale,
+        bias=rhs_bias,
+        global_scale=rhs_global_scale,
+        norm_scale=out_rms_norm_scale,
     )
 
-    return pl.pallas_call(
-        functools.partial(kernel_main, cfgs=cfgs),
-        out_shape=out_init,
+    if return_row_sum_sq:
+        n_sq_blocks = pl.cdiv(dims.size_m, 1024) + 1
+        out_shape_spec: Any = (
+            out_init,
+            jax.ShapeDtypeStruct((n_sq_blocks, 8, 128), jnp.float32),
+        )
+        out_specs_arg: Any = (
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        )
+
+        def _kernel_entry(
+            gs_r, go_r, lhs_r, rhs_r, ls_r, out_r, sq_r,
+            p_r, acc_r, meta_r, z_r, sem_r,
+        ):
+            kernel_main(
+                gs_r, go_r, lhs_r, rhs_r, ls_r, out_r,
+                p_r, acc_r, meta_r, z_r, sem_r,
+                cfgs=cfgs,
+                row_sum_sq_ref=sq_r,
+            )
+    else:
+        out_shape_spec = out_init
+        out_specs_arg = pl.BlockSpec(memory_space=pltpu.HBM)
+        _kernel_entry = functools.partial(kernel_main, cfgs=cfgs)
+
+    res = pl.pallas_call(
+        _kernel_entry,
+        out_shape=out_shape_spec,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[
@@ -1960,9 +2304,11 @@ def gmm_v2(
                     scale=rhs_scale_spec,
                     bias=rhs_bias_spec,
                     global_scale=rhs_global_scale_spec,
+                    norm_scale=rhs_norm_scale_spec,
                 ),
+                lhs_scale_spec,
             ],
-            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            out_specs=out_specs_arg,
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -1972,4 +2318,127 @@ def gmm_v2(
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
-    )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
+    )(group_sizes, group_offset, lhs, rhs_weights, lhs_scale_3d)
+    if return_row_sum_sq:
+        mat_out, row_sum_sq_3d = res
+        return (
+            mat_out[:size_m, : cfgs.out_size_n],
+            row_sum_sq_3d.reshape(-1)[:size_m],
+        )
+    return res[:size_m, : cfgs.out_size_n]
+
+
+_GMM_V2_STATIC_ARGNAMES = [
+    "tile_info",
+    "vmem_limit_bytes",
+    "precision",
+    "preferred_element_type",
+    "acc_dtype",
+    "maybe_quantize_lhs",
+    "zero_initialize",
+    "fuse_act",
+    "rhs_quant_dtype",
+    "expected_m",
+]
+
+
+@jax.jit(static_argnames=_GMM_V2_STATIC_ARGNAMES)
+def gmm_v2(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    rhs_scale: jax.Array | None = None,
+    rhs_bias: jax.Array | None = None,
+    group_offset: jax.Array | None = None,
+    *,
+    tile_info: TileSizes | TileFn = calculate_tiling,
+    vmem_limit_bytes: int | None = None,
+    precision: jax.lax.Precision = jax.lax.Precision.DEFAULT,
+    preferred_element_type: jnp.dtype | None = None,
+    acc_dtype: jnp.dtype | None = None,
+    maybe_quantize_lhs: bool = True,
+    zero_initialize: bool = True,
+    fuse_act: str | None = None,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    rhs_global_scale: jax.Array | None = None,
+    out_rms_norm_scale: jax.Array | None = None,
+    expected_m: int | None = None,
+    lhs_scale: jax.Array | None = None,
+) -> jax.Array:
+    return _gmm_v2_impl(
+        lhs=lhs,
+        rhs=rhs,
+        group_sizes=group_sizes,
+        rhs_scale=rhs_scale,
+        rhs_bias=rhs_bias,
+        group_offset=group_offset,
+        tile_info=tile_info,
+        vmem_limit_bytes=vmem_limit_bytes,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+        acc_dtype=acc_dtype,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        zero_initialize=zero_initialize,
+        fuse_act=fuse_act,
+        rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=rhs_global_scale,
+        out_rms_norm_scale=out_rms_norm_scale,
+        expected_m=expected_m,
+        lhs_scale=lhs_scale,
+        return_row_sum_sq=False,
+    )
+
+
+@jax.jit(static_argnames=_GMM_V2_STATIC_ARGNAMES)
+def gmm_v2_with_row_sum_sq(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    rhs_scale: jax.Array | None = None,
+    rhs_bias: jax.Array | None = None,
+    group_offset: jax.Array | None = None,
+    *,
+    tile_info: TileSizes | TileFn = calculate_tiling,
+    vmem_limit_bytes: int | None = None,
+    precision: jax.lax.Precision = jax.lax.Precision.DEFAULT,
+    preferred_element_type: jnp.dtype | None = None,
+    acc_dtype: jnp.dtype | None = None,
+    maybe_quantize_lhs: bool = True,
+    zero_initialize: bool = True,
+    fuse_act: str | None = None,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    rhs_global_scale: jax.Array | None = None,
+    out_rms_norm_scale: jax.Array | None = None,
+    expected_m: int | None = None,
+    lhs_scale: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Run stock-tiled ``gmm_v2`` (e.g. ``tn=2048, tk=4096``) returning ``(out_scaled, row_sum_sq)``.
+
+    When ``out_rms_norm_scale`` is supplied, computes pre-scale squared row sums
+    into a tiny VMEM buffer and applies ``out_rms_norm_scale`` in FP32 before
+    storing ``out_scaled``, allowing callers to fold ``rsqrt(sum_sq/H + eps)``
+    into downstream MoE combine weights and eliminate ``expert_major_rms_norm``
+    and its extra ``[M, H]`` HBM tensor without forcing ``tile_n == size_n``.
+    """
+    return _gmm_v2_impl(
+        lhs=lhs,
+        rhs=rhs,
+        group_sizes=group_sizes,
+        rhs_scale=rhs_scale,
+        rhs_bias=rhs_bias,
+        group_offset=group_offset,
+        tile_info=tile_info,
+        vmem_limit_bytes=vmem_limit_bytes,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+        acc_dtype=acc_dtype,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        zero_initialize=zero_initialize,
+        fuse_act=fuse_act,
+        rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=rhs_global_scale,
+        out_rms_norm_scale=out_rms_norm_scale,
+        expected_m=expected_m,
+        lhs_scale=lhs_scale,
+        return_row_sum_sq=True,
+    )

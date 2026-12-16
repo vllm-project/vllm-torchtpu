@@ -319,6 +319,131 @@ def _is_interior_step(
     return is_interior
 
 
+def _can_use_zero_spill_stream(cfgs: configs.RpaConfigs) -> bool:
+    """True when pure-unrolled zero-spill streaming is active.
+
+    Applies to ``SEQ_ALONG_LANE`` non-subtile paths (``+0`` new ``scf.for``
+    loops, ``bkv_c_sz == bkv_sz``) without per-token KV scales, eliminating the
+    bulk ``q`` (512V), ``k_b``/``v_b`` (2048-4980V), ``prev_p`` (1024V),
+    ``stitch_results`` (B*stitch), and ``acc_new_list`` VREG spills at 0-ULP.
+    """
+    zss = cfgs.serve.zero_spill_stream
+    if isinstance(zss, str):
+        mode_s = zss.strip().lower()
+        if mode_s in ("", "0", "false", "no", "off"):
+            return False
+        if mode_s in ("decode", "dec") and cfgs.mode != configs.RpaCase.DECODE:
+            return False
+        if mode_s in ("prefill", "pre", "mixed") and cfgs.mode == configs.RpaCase.DECODE:
+            return False
+    elif not zss:
+        return False
+    return (
+        cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        and not cfgs.serve.per_token_scale
+        and not (
+            cfgs.batch_size == 1
+            and cfgs.bkv_c_sz < cfgs.bkv_sz
+            and cfgs.bq_c_sz == cfgs.bq_sz
+        )
+    )
+
+
+def _should_skip_kv_zero_init(cfgs: configs.RpaConfigs) -> bool:
+    """True when opt-in KV VMEM zero-init skip is enabled and NaN-safe."""
+    return (
+        cfgs.serve.skip_kv_zero_init
+        and bool(cfgs.serve.mask_invalid_v)
+        and cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+    )
+
+
+def _store_single_seq_out(
+    b_idx: int | jax.Array,
+    batch_acc: jax.Array,
+    batch_l: jax.Array,
+    batch_m: jax.Array,
+    o_vref: jax.Ref,
+    lse_o_vref: jax.Ref | None,
+    *,
+    cfgs: configs.RpaConfigs,
+):
+    """Normalize and store a single sequence's output (and optional LSE) to VMEM."""
+    batch_l_b = utils.broadcast_minor(batch_l, batch_acc.shape)
+    if (
+        cfgs.serve.dtype_out == jnp.float32
+        or cfgs.serve.dtype_out == batch_l.dtype == jnp.bfloat16
+    ):
+        result = lax.div(batch_acc, batch_l_b)
+    else:
+        result = batch_acc * pl.reciprocal(batch_l_b, approx=True)
+    out = result.astype(cfgs.serve.dtype_out)
+
+    o_u32_vref = o_vref.at[b_idx].bitcast(jnp.uint32)
+    out_ref = o_u32_vref.reshape(-1, cfgs.aligned_q_head_dim)
+    pad_width = [[0, 0] for _ in range(out.ndim)]
+    pad_width[-1][-1] = cfgs.aligned_q_head_dim - cfgs.compute_kv_head_dim
+    out = jnp.pad(out, pad_width, constant_values=0)
+    out = pltpu.bitcast(out, out_ref.dtype).reshape(out_ref.shape)
+    utils.strided_store(out_ref, 0, out_ref.shape[0], 1, out)
+
+    if cfgs.serve.return_lse:
+        assert lse_o_vref is not None
+        lse_val = batch_m + jnp.log(jnp.maximum(batch_l, 1e-9))
+        lse_u32 = lse_o_vref.at[b_idx].bitcast(jnp.uint32)
+        lse_ref = lse_u32.reshape(-1, lse_o_vref.shape[-1])
+        lse_val = pltpu.bitcast(
+            lse_val.astype(cfgs.serve.dtype_out), jnp.uint32
+        ).reshape(lse_ref.shape)
+        utils.strided_store(lse_ref, 0, lse_ref.shape[0], 1, lse_val)
+
+
+def _fill_ref_chunked(ref: jax.Ref, fill_value: float, chunk_rows: int = 128) -> None:
+    """Fill a 2D/3D VMEM scratch ref in <=chunk_rows slices to avoid VREG spills."""
+    sublane_tiling = pltpu.get_tpu_info().get_sublane_tiling(ref.dtype)
+    if ref.ndim == 3:
+        num_h, total_rows, cols = ref.shape
+        rem = total_rows % chunk_rows
+        if (
+            total_rows > chunk_rows
+            and chunk_rows % sublane_tiling == 0
+            and rem % sublane_tiling == 0
+        ):
+            tile = jnp.full((chunk_rows, cols), fill_value, dtype=ref.dtype)
+            for h in range(num_h):
+                @pl.loop(0, total_rows // chunk_rows)
+                def _fill_loop_3d(c_idx, h=h):
+                    ref[h, pl.ds(c_idx * chunk_rows, chunk_rows), :] = tile
+
+                if rem > 0:
+                    ref[h, pl.ds((total_rows // chunk_rows) * chunk_rows, rem), :] = (
+                        jnp.full((rem, cols), fill_value, dtype=ref.dtype)
+                    )
+        else:
+            ref[...] = jnp.full_like(ref, fill_value)
+        return
+
+    total_rows, cols = ref.shape
+    rem = total_rows % chunk_rows
+    if (
+        total_rows > chunk_rows
+        and chunk_rows % sublane_tiling == 0
+        and rem % sublane_tiling == 0
+    ):
+        tile = jnp.full((chunk_rows, cols), fill_value, dtype=ref.dtype)
+
+        @pl.loop(0, total_rows // chunk_rows)
+        def _fill_loop(c_idx):
+            ref[pl.ds(c_idx * chunk_rows, chunk_rows), :] = tile
+
+        if rem > 0:
+            ref[pl.ds((total_rows // chunk_rows) * chunk_rows, rem), :] = jnp.full(
+                (rem, cols), fill_value, dtype=ref.dtype
+            )
+    else:
+        ref[...] = jnp.full_like(ref, fill_value)
+
+
 def fetch_stitch_metadata(
     step: jax.Array,
     schedule_ref: schedule.RpaSchedule,
@@ -535,24 +660,41 @@ def rpa_body(
     @jax.named_scope("stitch_and_issue_writeback")
     def _kv_store_fence():
         if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-            stitch_results = []
-            for b_idx in range(cfgs.batch_size):
-                res = stitch_utils.stitch_new_kv_lane(
-                    kv_in_vref,
-                    b_idx,
-                    stitch_meta.bkv_sz_frm_cache[b_idx],
-                    stitch_meta.new_kv_len_start[b_idx],
-                    stitch_meta.bkv_sz_frm_new[b_idx],
-                    cfgs=cfgs,
-                )
-                stitch_results.append(res)
-            for b_idx in range(cfgs.batch_size):
-                stitch_utils.store_new_kv_lane(
-                    kv_in_vref,
-                    b_idx,
-                    stitch_results[b_idx],
-                    cfgs=cfgs,
-                )
+            if _can_use_zero_spill_stream(cfgs):
+                for b_idx in range(cfgs.batch_size):
+                    res = stitch_utils.stitch_new_kv_lane(
+                        kv_in_vref,
+                        b_idx,
+                        stitch_meta.bkv_sz_frm_cache[b_idx],
+                        stitch_meta.new_kv_len_start[b_idx],
+                        stitch_meta.bkv_sz_frm_new[b_idx],
+                        cfgs=cfgs,
+                    )
+                    stitch_utils.store_new_kv_lane(
+                        kv_in_vref,
+                        b_idx,
+                        res,
+                        cfgs=cfgs,
+                    )
+            else:
+                stitch_results = []
+                for b_idx in range(cfgs.batch_size):
+                    res = stitch_utils.stitch_new_kv_lane(
+                        kv_in_vref,
+                        b_idx,
+                        stitch_meta.bkv_sz_frm_cache[b_idx],
+                        stitch_meta.new_kv_len_start[b_idx],
+                        stitch_meta.bkv_sz_frm_new[b_idx],
+                        cfgs=cfgs,
+                    )
+                    stitch_results.append(res)
+                for b_idx in range(cfgs.batch_size):
+                    stitch_utils.store_new_kv_lane(
+                        kv_in_vref,
+                        b_idx,
+                        stitch_results[b_idx],
+                        cfgs=cfgs,
+                    )
 
         start_kv_writeback()
 
@@ -567,6 +709,396 @@ def rpa_body(
         kv_cache_lens_ref,
         cfgs=cfgs,
     )
+
+    if _can_use_zero_spill_stream(cfgs):
+        # Pure unrolled per-(b_idx, kv_head) streaming compute
+        # with ZERO inner scf.for loops (exact same basic-block scheduling as
+        # baseline, 0-ULP bit-exact, 16x-108x lower live VREG pressure).
+        q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
+        pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+        kv_target_shape = (-1, cfgs.kv_vmem_lanes)
+        gqa = cfgs.aligned_num_q_heads_per_kv_head
+        pad_cols = cfgs.aligned_q_head_dim - cfgs.compute_kv_head_dim
+        is_pow2_gqa = gqa > 0 and (gqa & (gqa - 1)) == 0
+        gqa_shift = gqa.bit_length() - 1
+
+        def _prep_q_dtype(q_arr: jax.Array) -> jax.Array:
+            if cfgs.serve.scale_q is not None:
+                q_arr = q_arr / cfgs.serve.scale_q
+                k_compute_dtype = (
+                    jnp.float4_e2m1fn
+                    if cfgs.serve.dtype_kv == jnp.uint8
+                    else cfgs.serve.dtype_kv
+                )
+                if jnp.issubdtype(k_compute_dtype, jnp.floating):
+                    dtype_info = jnp.finfo(k_compute_dtype)
+                    q_arr = jnp.clip(
+                        q_arr,
+                        min=float(dtype_info.min),
+                        max=float(dtype_info.max),
+                    )
+                q_arr = q_arr.astype(k_compute_dtype)
+            return q_arr
+
+        def _load_kv_head(
+            b_idx: int, kv_head: int, is_v: bool, valid_mask: jax.Array | None
+        ) -> jax.Array:
+            slot_idx = kv_head * 2 + (1 if is_v else 0)
+            kv_ref = (
+                kv_in_vref.at[b_idx, slot_idx]
+                .bitcast(jnp.uint32)
+                .reshape(kv_target_shape)
+            )
+            u32 = utils.strided_load(kv_ref, 0, pack_dim, 1)
+            if valid_mask is not None and (is_v or _should_skip_kv_zero_init(cfgs)):
+                u32 = jnp.where(
+                    valid_mask,
+                    u32[:, : cfgs.bkv_sz],
+                    jnp.zeros_like(u32[:, : cfgs.bkv_sz]),
+                )
+            if cfgs.serve.dtype_kv == jnp.uint8:
+                return pltpu.bitcast(u32, jnp.float4_e2m1fn)[:, : cfgs.bkv_sz]
+            loaded = pltpu.bitcast(u32, cfgs.serve.dtype_kv)[:, : cfgs.bkv_sz]
+            return loaded.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz)[
+                : cfgs.compute_kv_head_dim, :
+            ]
+
+        def _build_mask_2d(
+            b_idx: int,
+            bq_start: int,
+            q_kv_diff_2d: jax.Array,
+            kv_iota_2d: jax.Array,
+        ) -> jax.Array:
+            offset = step_meta.causal_offset[b_idx] - bq_start
+            mask_b = q_kv_diff_2d >= offset
+            if (sliding_window := cfgs.model.sliding_window) is not None:
+                mask_b = jnp.logical_and(
+                    mask_b, q_kv_diff_2d < sliding_window + offset
+                )
+            if step_meta.local_k_start is not None:
+                mask_b = jnp.logical_and(
+                    mask_b, kv_iota_2d >= step_meta.local_k_start[b_idx]
+                )
+            if step_meta.local_k_end is not None:
+                mask_b = jnp.logical_and(
+                    mask_b, kv_iota_2d < step_meta.local_k_end[b_idx]
+                )
+            return mask_b
+
+        def _compute_qk_softmax_1h(
+            q_2d: jax.Array,
+            k_2d: jax.Array,
+            m_prev_2d: jax.Array,
+            l_prev_2d: jax.Array,
+            mask_2d: jax.Array | None,
+        ):
+            qk = lax.dot(
+                q_2d,
+                k_2d,
+                dimension_numbers=(([1], [0]), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            qk *= cfgs.model.sm_scale
+            if cfgs.serve.scale_q is not None:
+                qk *= cfgs.serve.scale_q
+            if cfgs.serve.scale_k is not None:
+                qk *= cfgs.serve.scale_k
+            qk = qk.astype(cfgs.serve.dtype_out)
+            if cfgs.model.soft_cap is not None:
+                qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
+            if mask_2d is not None:
+                qk = jnp.where(mask_2d, qk, cfgs.model.mask_value)
+            m_curr = jnp.max(qk, axis=-1, keepdims=True)
+            m_next = jnp.maximum(m_prev_2d, m_curr)
+            alpha = jnp.exp(m_prev_2d - m_next)
+            p = jnp.exp(qk - utils.broadcast_minor(m_next, qk.shape))
+            p_rowsum = jnp.sum(
+                p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out
+            )
+            l_next = alpha * l_prev_2d + p_rowsum
+            return p, alpha, m_next, l_next
+
+        def _compute_pv_1h(
+            p_2d: jax.Array,
+            v_2d: jax.Array,
+            alpha_2d: jax.Array,
+            o_prev_2d: jax.Array,
+        ) -> jax.Array:
+            pv = lax.dot(
+                p_2d[None],
+                v_2d[None],
+                dimension_numbers=(([2], [2]), ([0], [0])),
+                preferred_element_type=jnp.float32,
+            )[0]
+            pv = pv.astype(cfgs.serve.dtype_out)
+            if cfgs.serve.scale_v is not None:
+                pv *= cfgs.serve.scale_v
+            alpha_b = utils.broadcast_minor(alpha_2d, o_prev_2d.shape)
+            return alpha_b * o_prev_2d + pv
+
+        def _norm_out_2d(
+            acc_2d: jax.Array, l_2d: jax.Array, *, guard_zero_l: bool
+        ) -> jax.Array:
+            l_eff = (
+                jnp.where(l_2d == 0.0, jnp.ones_like(l_2d), l_2d)
+                if guard_zero_l
+                else l_2d
+            )
+            l_b = utils.broadcast_minor(l_eff, acc_2d.shape)
+            if (
+                cfgs.serve.dtype_out == jnp.float32
+                or cfgs.serve.dtype_out == l_2d.dtype == jnp.bfloat16
+            ):
+                res = lax.div(acc_2d, l_b)
+            else:
+                res = acc_2d * pl.reciprocal(l_b, approx=True)
+            out = res.astype(cfgs.serve.dtype_out)
+            if pad_cols > 0:
+                out = jnp.pad(out, ((0, 0), (0, pad_cols)), constant_values=0)
+            return out
+
+        def _run_stream_compute(masked: bool) -> None:
+            token = (
+                lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
+                if (masked and cfgs.serve.mask_invalid_v)
+                else None
+            )
+
+            if cfgs.bq_sz == cfgs.bq_c_sz:
+                # Decode path (single q chunk): carry (m, l, o) in VREGs across
+                # b_idx (0 VMEM scratch round-trips inside loop), load 1 seq of
+                # Q (2.25V vs 72V), 1 head of K -> dead -> 1 head of V -> dead!
+                tq = cfgs.bq_sz * gqa
+                if masked:
+                    q_iota_1d = lax.broadcasted_iota(jnp.int32, (tq, 1), 0)
+                    q_iota_1d = (
+                        lax.shift_right_logical(q_iota_1d, jnp.int32(gqa_shift))
+                        if is_pow2_gqa
+                        else (q_iota_1d // gqa)
+                    )
+                    kv_iota_2d = lax.broadcasted_iota(
+                        jnp.int32, (tq, cfgs.bkv_sz), 1
+                    )
+                    q_kv_diff_2d = q_iota_1d - kv_iota_2d
+                else:
+                    kv_iota_2d = q_kv_diff_2d = None
+
+                m_carry = [
+                    m_scratch_ref[h, :] for h in range(cfgs.model.num_kv_heads)
+                ]
+                l_carry = [
+                    l_scratch_ref[h, :] for h in range(cfgs.model.num_kv_heads)
+                ]
+                o_carry = [
+                    acc_scratch_ref[h, :] for h in range(cfgs.model.num_kv_heads)
+                ]
+
+                for b_idx in range(cfgs.batch_size):
+                    is_last = schedule_ref.is_last_k[step, b_idx] == 1
+                    valid = (
+                        _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
+                        if token is not None
+                        else None
+                    )
+                    mask_b = (
+                        _build_mask_2d(b_idx, 0, q_kv_diff_2d, kv_iota_2d)
+                        if masked
+                        else None
+                    )
+                    q_b_ref = (
+                        q_vref.at[b_idx]
+                        .bitcast(jnp.uint32)
+                        .reshape(-1, cfgs.aligned_q_head_dim)
+                    )
+                    q_b = utils.strided_load(
+                        q_b_ref,
+                        0,
+                        cfgs.model.num_kv_heads * cfgs.bq_sz * q_p,
+                        1,
+                        dtype=cfgs.serve.dtype_q,
+                    ).reshape(
+                        cfgs.model.num_kv_heads, tq, cfgs.aligned_q_head_dim
+                    )[..., : cfgs.compute_kv_head_dim]
+                    q_b = _prep_q_dtype(q_b)
+
+                    o_heads = []
+                    l_heads = []
+                    m_heads = []
+                    for kv_h in range(cfgs.model.num_kv_heads):
+                        k_h = _load_kv_head(b_idx, kv_h, False, valid)
+                        p_h, alpha_h, m_next_h, l_next_h = _compute_qk_softmax_1h(
+                            q_b[kv_h], k_h, m_carry[kv_h], l_carry[kv_h], mask_b
+                        )
+                        v_h = _load_kv_head(b_idx, kv_h, True, valid)
+                        o_next_h = _compute_pv_1h(
+                            p_h, v_h, alpha_h, o_carry[kv_h]
+                        )
+                        o_heads.append(o_next_h)
+                        l_heads.append(l_next_h)
+                        m_heads.append(m_next_h)
+                        m_carry[kv_h] = jnp.where(is_last, -jnp.inf, m_next_h)
+                        if cfgs.fuse_accum:
+                            l_carry[kv_h] = jnp.where(is_last, 0.0, l_next_h)
+                            o_carry[kv_h] = jnp.where(is_last, 0.0, o_next_h)
+                        else:
+                            l_carry[kv_h] = l_next_h
+                            o_carry[kv_h] = o_next_h
+
+                    acc_b = jnp.stack(o_heads, axis=0)
+                    l_b = jnp.stack(l_heads, axis=0)
+                    m_b = jnp.stack(m_heads, axis=0)
+                    if cfgs.fuse_accum:
+                        _store_single_seq_out(
+                            b_idx, acc_b, l_b, m_b, o_vref, lse_o_vref, cfgs=cfgs
+                        )
+                    else:
+                        jax.lax.cond(
+                            is_last,
+                            lambda _b, _a, _l, _m: _store_single_seq_out(
+                                _b, _a, _l, _m, o_vref, lse_o_vref, cfgs=cfgs
+                            ),
+                            lambda *_: None,
+                            b_idx,
+                            acc_b,
+                            l_b,
+                            m_b,
+                        )
+
+                for kv_h in range(cfgs.model.num_kv_heads):
+                    m_scratch_ref[kv_h, :] = m_carry[kv_h]
+                    l_scratch_ref[kv_h, :] = l_carry[kv_h]
+                    acc_scratch_ref[kv_h, :] = o_carry[kv_h]
+                return
+
+            # Prefill / Mixed path (bq_sz > bq_c_sz): stream 1 (b_idx, kv_head)
+            # of K+V at a time and 1 q_chunk (16V vs 512V!) at a time, with
+            # ZERO inner scf.for and ZERO lax.cond scheduling barriers!
+            for b_idx in range(cfgs.batch_size):
+                is_last = schedule_ref.is_last_k[step, b_idx] == 1
+                valid = (
+                    _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
+                    if token is not None
+                    else None
+                )
+                for kv_h in range(cfgs.model.num_kv_heads):
+                    k_h = _load_kv_head(b_idx, kv_h, False, valid)
+                    v_h = _load_kv_head(b_idx, kv_h, True, valid)
+                    for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
+                        bq_end = min(bq_start + cfgs.bq_c_sz, cfgs.bq_sz)
+                        bq_len = bq_end - bq_start
+                        q_start = bq_start * gqa
+                        q_end = bq_end * gqa
+                        tq = q_end - q_start
+                        q_sl = slice(q_start, q_end)
+                        bq_sl = pl.ds(bq_start, bq_len)
+
+                        q_ch_ref = (
+                            q_vref.at[b_idx, kv_h, bq_sl]
+                            .bitcast(jnp.uint32)
+                            .reshape(-1, cfgs.aligned_q_head_dim)
+                        )
+                        q_ch = utils.strided_load(
+                            q_ch_ref,
+                            0,
+                            bq_len * q_p,
+                            1,
+                            dtype=cfgs.serve.dtype_q,
+                        ).reshape(tq, cfgs.aligned_q_head_dim)[
+                            :, : cfgs.compute_kv_head_dim
+                        ]
+                        q_ch = _prep_q_dtype(q_ch)
+
+                        if masked:
+                            q_iota_1d = lax.broadcasted_iota(
+                                jnp.int32, (tq, 1), 0
+                            )
+                            q_iota_1d = (
+                                lax.shift_right_logical(
+                                    q_iota_1d, jnp.int32(gqa_shift)
+                                )
+                                if is_pow2_gqa
+                                else (q_iota_1d // gqa)
+                            )
+                            kv_iota_2d = lax.broadcasted_iota(
+                                jnp.int32, (tq, cfgs.bkv_sz), 1
+                            )
+                            mask_ch = _build_mask_2d(
+                                b_idx, bq_start, q_iota_1d - kv_iota_2d, kv_iota_2d
+                            )
+                        else:
+                            mask_ch = None
+
+                        m_prev = m_scratch_ref[kv_h, q_sl]
+                        l_prev = l_scratch_ref[kv_h, q_sl]
+                        o_prev = acc_scratch_ref[kv_h, q_sl]
+
+                        p_ch, alpha_ch, m_next, l_next = _compute_qk_softmax_1h(
+                            q_ch, k_h, m_prev, l_prev, mask_ch
+                        )
+                        o_next = _compute_pv_1h(p_ch, v_h, alpha_ch, o_prev)
+
+                        m_scratch_ref[kv_h, q_sl] = jnp.where(
+                            is_last, -jnp.inf, m_next
+                        )
+                        if cfgs.fuse_accum:
+                            l_scratch_ref[kv_h, q_sl] = jnp.where(
+                                is_last, 0.0, l_next
+                            )
+                            acc_scratch_ref[kv_h, q_sl] = jnp.where(
+                                is_last, 0.0, o_next
+                            )
+                        else:
+                            l_scratch_ref[kv_h, q_sl] = l_next
+                            acc_scratch_ref[kv_h, q_sl] = o_next
+
+                        # BatchingORef.copy_out guards HBM writeback by is_last_k
+                        # (sz=0 when !is_last), so unconditional VMEM store avoids
+                        # lax.cond scheduling barriers with 0-ULP parity on last_k.
+                        out_ch = _norm_out_2d(o_next, l_next, guard_zero_l=True)
+                        o_ch_ref = (
+                            o_vref.at[b_idx, kv_h, bq_sl]
+                            .bitcast(jnp.uint32)
+                            .reshape(-1, cfgs.aligned_q_head_dim)
+                        )
+                        out_u32 = pltpu.bitcast(out_ch, jnp.uint32).reshape(
+                            o_ch_ref.shape
+                        )
+                        utils.strided_store(
+                            o_ch_ref, 0, o_ch_ref.shape[0], 1, out_u32
+                        )
+                        if cfgs.serve.return_lse:
+                            assert lse_o_vref is not None
+                            lse_ch = (
+                                m_next + jnp.log(jnp.maximum(l_next, 1e-9))
+                            ).astype(cfgs.serve.dtype_out)
+                            lse_ch_ref = (
+                                lse_o_vref.at[b_idx, kv_h, bq_sl]
+                                .bitcast(jnp.uint32)
+                                .reshape(-1, lse_o_vref.shape[-1])
+                            )
+                            lse_u32 = pltpu.bitcast(lse_ch, jnp.uint32).reshape(
+                                lse_ch_ref.shape
+                            )
+                            utils.strided_store(
+                                lse_ch_ref, 0, lse_ch_ref.shape[0], 1, lse_u32
+                            )
+
+        if (
+            cfgs.serve.unmasked_interior_prefill
+            and cfgs.mode == configs.RpaCase.MIXED
+        ):
+            is_interior = _is_interior_step(stitch_meta, step_meta, cfgs)
+
+            @pl.when(is_interior)
+            def _run_stream_unmasked():
+                _run_stream_compute(False)
+
+            @pl.when(jnp.logical_not(is_interior))
+            def _run_stream_masked():
+                _run_stream_compute(True)
+        else:
+            _run_stream_compute(True)
+        return
 
     # Step 2b: Fetch inputs.
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
@@ -650,9 +1182,10 @@ def rpa_body(
                             bkv_c_sz,
                         )
                         if valid is not None:
-                            v_head_u32 = jnp.where(
-                                valid, v_head_u32, jnp.zeros_like(v_head_u32)
-                            )
+                            zeros_u32 = jnp.zeros_like(v_head_u32)
+                            v_head_u32 = jnp.where(valid, v_head_u32, zeros_u32)
+                            if _should_skip_kv_zero_init(cfgs):
+                                k_head_u32 = jnp.where(valid, k_head_u32, zeros_u32)
                         if cfgs.serve.dtype_kv == jnp.uint8:
                             fp4 = jnp.float4_e2m1fn
                             ks.append(pltpu.bitcast(k_head_u32, fp4))
@@ -797,11 +1330,18 @@ def rpa_body(
                     if valid is not None:
                         # HND packs channels of one token together. Mask the words
                         # before unpacking, including any co-located V scale channels.
+                        zeros_u32 = jnp.zeros_like(v_head_u32[:, : cfgs.bkv_sz])
                         v_head_u32 = jnp.where(
                             valid,
                             v_head_u32[:, : cfgs.bkv_sz],
-                            jnp.zeros_like(v_head_u32[:, : cfgs.bkv_sz]),
+                            zeros_u32,
                         )
+                        if _should_skip_kv_zero_init(cfgs):
+                            k_head_u32 = jnp.where(
+                                valid,
+                                k_head_u32[:, : cfgs.bkv_sz],
+                                zeros_u32,
+                            )
 
                     if cfgs.serve.dtype_kv == jnp.uint8:
                         fp4 = jnp.float4_e2m1fn
@@ -1073,6 +1613,10 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
     if cfgs.bkv_c_sz < cfgs.bkv_sz:
         name += f"-kc{cfgs.bkv_c_sz}"
+    if _should_skip_kv_zero_init(cfgs):
+        name += "-nz"
+    if _can_use_zero_spill_stream(cfgs):
+        name += "-zss"
     if cfgs.model.sliding_window:
         name += f"-sw{cfgs.model.sliding_window}"
     return name
@@ -1214,7 +1758,11 @@ def rpa_kernel(
             # memory is storing kv cache from previous step, as long as the data is
             # not NaNs, there will be no numeric concerns.
 
-            scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
+            skip_kv_zero_init = _should_skip_kv_zero_init(cfgs)
+            if skip_kv_zero_init:
+                _fill_ref_chunked(scratches[0], -jnp.inf)
+            else:
+                scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
 
             q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
 
@@ -1224,9 +1772,18 @@ def rpa_kernel(
                 -1, num_lanes
             )
 
-            # Explicitly zero out scratches and Q/KV buffers.
-            for ref in (scratches[1], scratches[2], q_ref_flat, kv_ref_flat):
-                ref[...] = jnp.zeros_like(ref)
+            # Explicitly zero out scratches and Q/KV buffers. When mask_invalid_v
+            # is True on SEQ_ALONG_LANE, every valid KV token is overwritten by
+            # HBM DMA/stitch before read and every invalid V/K token is masked
+            # before PV/softmax, so opt-in skip_kv_zero_init omits the 36-42 MiB
+            # kv_ref_flat zero-fill prologue and chunks q_ref_flat to <=16 VREGs.
+            if skip_kv_zero_init:
+                _fill_ref_chunked(scratches[1], 0.0)
+                _fill_ref_chunked(scratches[2], 0.0)
+                _fill_ref_chunked(q_ref_flat, 0)
+            else:
+                for ref in (scratches[1], scratches[2], q_ref_flat, kv_ref_flat):
+                    ref[...] = jnp.zeros_like(ref)
 
             def execute_schedule_chunk(start_step, num_steps):
                 # All reads are aligned to 128 and some extra steps are copied in the

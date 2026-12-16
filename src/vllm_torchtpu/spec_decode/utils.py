@@ -293,6 +293,37 @@ class _BF16AllReduceVocabParallelEmbedding(torch.nn.Module):
             return getattr(self._embed, name)
 
 
+class _BF16HiddenShardedEmbedding(torch.nn.Module):
+    """0-ULP bit-exact BF16-AG wrapper around an FP32 ``ErgoHiddenShardedEmbedding``
+    for draft models (opt-in ``TPU_DSPARK_BF16_EMBED_AR=1``).
+
+    Because ``ErgoHiddenShardedEmbedding`` shards ``[V, H]`` along the hidden
+    dimension (disjoint columns per TP rank, zero arithmetic in ``all_gather``),
+    casting ``local_emb`` ``f32 -> bf16`` BEFORE ``tensor_model_parallel_all_gather``
+    is strictly 0-ULP bit-exact while halving wire bytes (2x smaller ICI AG)
+    and avoiding the full-width FP32 HBM round-trip.
+    """
+
+    def __init__(self, embed: torch.nn.Module) -> None:
+        super().__init__()
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        self._embed = embed
+        self._all_gather = tensor_model_parallel_all_gather
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        local = self._embed.forward_local(input_).to(torch.bfloat16)
+        if getattr(self._embed, "tp_size", 1) <= 1:
+            return local
+        return self._all_gather(local.contiguous(), dim=-1)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self._embed, name)
+
+
 def _dspark_bf16_embed_ar_enabled() -> bool:
     return os.environ.get("TPU_DSPARK_BF16_EMBED_AR", "0").strip().lower() in (
         "1",
@@ -368,6 +399,21 @@ def maybe_share_embeddings(
                 )
                 draft_model.model.embed_tokens = (
                     _BF16AllReduceVocabParallelEmbedding(target_embed)
+                )
+            elif (
+                _dspark_bf16_embed_ar_enabled()
+                and type(target_embed).__name__ == "ErgoHiddenShardedEmbedding"
+                and hasattr(target_embed, "forward_local")
+                and getattr(target_embed, "tp_size", 1) > 1
+                and isinstance(getattr(target_embed, "weight", None), torch.Tensor)
+                and target_embed.weight.dtype == torch.float32
+            ):
+                logger.info(
+                    "Sharing target's FP32 ErgoHiddenShardedEmbedding with draft "
+                    "via 0-ULP BF16-all-gather wrapper (TPU_DSPARK_BF16_EMBED_AR=1)."
+                )
+                draft_model.model.embed_tokens = _BF16HiddenShardedEmbedding(
+                    target_embed
                 )
             else:
                 logger.info(

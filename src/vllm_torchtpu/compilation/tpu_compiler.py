@@ -193,6 +193,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     "LWS_LEADER_ADDRESS",
     "VLLM_USE_RAY_COMPILED_DAG_CHANNEL_TYPE",
     "VLLM_XLA_CHECK_RECOMPILATION",
+    # Runtime-only diagnostic/logging knobs under hashed prefixes.
+    "ERGO_LOG_EXPERT_HIST_DIR",
+    "ERGO_LOG_EXPERT_HIST_MIN_PAIRS",
+    "ERGO_AUX_CAPTURE",
+    "TPU_DFLASH_DEBUG",
+    "TPU_DFLASH_DEBUG_SAVE",
     "TPU_PARALLEL_PRECOMPILE",
     "TPU_PRECOMPILE_BIGGEST_FIRST",
     "TPU_PRECOMPILE_PEER_REPLAY",
@@ -312,6 +318,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
+    # Builds the small_all_reduce Pallas collective ops (oneshot, hier_3stage, cube3d).
+    "vllm_torchtpu/distributed/small_all_reduce_op.py",
+    "vllm_torchtpu/distributed/small_collectives",
+    "vllm_torchtpu/distributed/sharded_jax_op.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
@@ -330,12 +340,22 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
     # Builds the chip-pair wo_a o-fetch Pallas op.
     "vllm_torchtpu/models/vllm/deepseek_v4/attn_intra_chip.py",
+    # Builds the Ergo fused QK-RMSNorm + l^1 RoPE + batched_rpa Pallas op.
+    "vllm_torchtpu/models/ergo/fused_qkv_postproc.py",
+    # Builds the Ergo fused 16-core hier_3stage_zc AR + Residual/RMSNorm V2 op.
+    "vllm_torchtpu/models/ergo/fused_ar_residual_norm.py",
+    # Builds the DFlash/DSpark pure LBHNC SEQ_ALONG_LANE FP8 KV-write Pallas op.
+    "vllm_torchtpu/spec_decode/dflash_direct_kv_write.py",
+    "vllm_torchtpu/spec_decode/dspark_fused_markov.py",
     # `get_pallas_op_mesh` decides whether the DSv4 Pallas ops are built with
     # the wrapper mesh or with none, like `build_ep_mesh` above.
     "vllm_torchtpu/models/vllm/vllm_model_wrapper_context.py",
     # K3 custom-op registration, sharding, and Attention Residual bridges.
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
+    # Ergo custom-op Pallas wrappers living outside models/*/kernels|ops|adapter.
+    "vllm_torchtpu/models/ergo/fused_residual_norm.py",
+    "vllm_torchtpu/models/ergo/layers.py",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
 )
@@ -446,6 +466,19 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     return relpaths
 
 
+_DYNAMIC_TPU_COMPILE_ENV_PREFIXES = (
+    "ERGO_",
+    "TPU_BATCHED_RPA_",
+    "TPU_RPA_",
+    "TPU_SMALL_ALL_REDUCE",
+    "TPU_SMALL_COLLECTIVES_",
+    "TPU_MOE_ROUTER_",
+    "TPU_DSPARK_",
+    "TPU_DFLASH_",
+    "TPU_SHARDED_TOPP_",
+)
+
+
 def _tpu_compile_env_factors() -> dict[str, Any]:
     """Return TorchTPU plugin env values that can affect compilation."""
     factors = {}
@@ -458,6 +491,18 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    # Also hash opt-in kernel/collective env flags read directly via os.environ
+    # behind fixed custom-op names (e.g. pallas::fused_moe_ep,
+    # pallas::rpa_kernel_batched, pallas::small_all_reduce*) so toggling any
+    # flag on the same commit against a shared Tier-2/Tier-3 cache never
+    # silently replays a stale executable.
+    for name, value in sorted(os.environ.items()):
+        if (
+            name not in factors
+            and name not in _TPU_COMPILE_ENV_IGNORED
+            and name.startswith(_DYNAMIC_TPU_COMPILE_ENV_PREFIXES)
+        ):
+            factors[name] = value
     return factors
 
 
@@ -571,6 +616,53 @@ def _ensure_tuple_output(graph: fx.GraphModule) -> tuple[fx.GraphModule, bool]:
     graph.graph.lint()
     graph.recompile()
     return graph, True
+
+
+def _specialize_concrete_int_placeholders(
+    graph: fx.GraphModule, example_inputs: list[Any]
+) -> fx.GraphModule:
+    """Fold concrete integer placeholder uses for static-bucket compilations.
+
+    When compiling a single fixed bucket via ``create_concrete_args``, every
+    input tensor has static concrete dims and every former ``SymInt``
+    placeholder receives a concrete Python ``int`` while ``fake_mode`` carries
+    an empty ``ShapeEnv`` (required for ``AOTAutogradCache``). PyTorch's
+    ``aot_autograd`` (``frontend_utils.py``) wraps plain ``int`` args back into
+    fresh symbolic ``SymInt`` nodes whenever ``shape_env is not None``, which
+    can leak symbolic sizes (e.g. ``16 * (s // 16)`` inside ``torch.empty``)
+    into TorchTPU's ``StaticCompiler`` -> ``EagerLikeFxInterpreter``.
+
+    Replacing uses of those integer placeholders with their concrete ``int``
+    values (while keeping the placeholder nodes intact so
+    ``shape_variants.graph_signature``, fingerprints, and runtime calling
+    conventions remain unchanged) guarantees every static-bucket op sees
+    concrete integer sizes.
+    """
+    if not isinstance(graph, fx.GraphModule):
+        return graph
+    symbolic = (torch.SymInt, torch.SymFloat, torch.SymBool)
+    for val in example_inputs:
+        if isinstance(val, symbolic):
+            return graph
+        if isinstance(val, torch.Tensor) and any(
+            isinstance(d, symbolic)
+            for d in (*val.shape, *val.stride(), val.storage_offset())
+        ):
+            return graph
+
+    placeholders = [n for n in graph.graph.nodes if n.op == "placeholder"]
+    if len(placeholders) != len(example_inputs):
+        return graph
+
+    changed = False
+    for node, arg in zip(placeholders, example_inputs):
+        if type(arg) is int and node.users:
+            node.replace_all_uses_with(arg)
+            changed = True
+    if changed:
+        graph.graph.lint()
+        graph.recompile()
+    return graph
 
 
 def _single_size(compile_range: Range) -> int | None:
@@ -805,8 +897,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
+        backend_graph = _specialize_concrete_int_placeholders(graph, example_inputs)
         with torch._guards.tracing(tracing_ctx):
-            compiled_fn = _tpu_backend(graph, example_inputs)
+            compiled_fn = _tpu_backend(backend_graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
         # wrapping: the unwrap below replaces it with a plain closure that does
@@ -1477,15 +1570,25 @@ class TpuCompilerAdaptor(CompilerInterface):
             # When the Tier-3 C++ persistent cache is active torch_tpu also keeps
             # the PJRT binary itself (torch_tpu_tier3/*.bin); that covers the
             # recompile path in `load`, not this one.
-            compiled_fn, saved = self._compile_and_persist(
-                key=key,
-                save_path=save_path,
-                graph=graph,
-                orig_graph=orig_graph,
-                example_inputs=example_inputs,
-                was_wrapped=was_wrapped,
-                fingerprint=fingerprint,
-            )
+            try:
+                compiled_fn, saved = self._compile_and_persist(
+                    key=key,
+                    save_path=save_path,
+                    graph=graph,
+                    orig_graph=orig_graph,
+                    example_inputs=example_inputs,
+                    was_wrapped=was_wrapped,
+                    fingerprint=fingerprint,
+                )
+            except BaseException:
+                if (
+                    save_path is not None
+                    and key is not None
+                    and fingerprint is not None
+                    and envs.TPU_PRECOMPILE_PEER_REPLAY
+                ):
+                    self._mark_failed(key, fingerprint)
+                raise
             handle = (
                 (key, save_path, was_wrapped)
                 if saved and key is not None and save_path is not None

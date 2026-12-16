@@ -25,13 +25,25 @@ from vllm.config import get_current_vllm_config_or_none
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
+    fused_moe_func_dual_overlap,
+    fused_moe_func_dual_overlap_fp8_lhs,
+    fused_moe_func_dual_overlap_fp8_lhs_split,
+    fused_moe_func_dual_overlap_rgr_state,
+    fused_moe_func_dual_overlap_split,
+    fused_moe_func_fp8_lhs,
+    fused_moe_func_fp8_lhs_split,
     fused_moe_func_overlap,
+    fused_moe_func_overlap_fp8_lhs,
+    fused_moe_func_overlap_split,
+    fused_moe_func_prequant_x,
     fused_moe_func_sorted,
+    fused_moe_func_split,
     promote_mxfp4_to_kmajor_fp8,
     quantize_to_native_fp4_kmajor,
     requant_mxfp4_unpack_kmajor,
     requant_unpack_kmajor,
     resolve_onehot_permute_threshold,
+    sp_optimization_barrier_pair_jax,
     unpack_fp4_to_e2m1,
 )
 from vllm_torchtpu.logger import init_logger
@@ -44,10 +56,31 @@ logger = init_logger(__name__)
 
 
 _kernel_instance_counter = 0
-_fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, float, int, int, bool, bool],
-    Callable,
-] = {}
+_sp_opt_barrier_pair_op: Callable | None = None
+
+
+def prebuild_sp_opt_barrier_pair() -> Callable:
+    """Prebuild and cache the 2-tensor ``lax.optimization_barrier`` custom op."""
+    global _sp_opt_barrier_pair_op
+    if _sp_opt_barrier_pair_op is None:
+        op = pallas.jax_op(
+            "pallas::ergo_sp_opt_barrier_pair", sp_optimization_barrier_pair_jax
+        )
+        op.register_fake(
+            lambda a, b: (torch.empty_like(a), torch.empty_like(b))
+        )
+        _sp_opt_barrier_pair_op = op
+    return _sp_opt_barrier_pair_op
+
+
+def sp_optimization_barrier_pair(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Enforce zero-copy XLA scheduling dependency across two SP TPU tensors."""
+    if a.device.type == "tpu":
+        return prebuild_sp_opt_barrier_pair()(a, b)
+    return a, b
+_fused_moe_kernel_cache: dict[tuple[Any, ...], Callable] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
 _requant_mxfp4_kmajor_fp4_ops: dict[tuple[int, bool], Callable] = {}
@@ -272,6 +305,12 @@ def _build_fused_moe_custom_op(
     ep_size: int = 1,
     has_overlap_tensor: bool = False,
     return_sorted: bool = False,
+    has_hidden_scale: bool = False,
+    split_output_halves: bool = False,
+    return_early_gate: bool = False,
+    has_prequant_x: bool = False,
+    halfcube_ep8: bool = False,
+    return_rgr_state: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -288,9 +327,67 @@ def _build_fused_moe_custom_op(
     # rank compiles an identical program.
     # See fa8faaf5 for background on rank-uniform sharding in compiled Pallas graphs.
     if return_sorted:
-        if has_overlap_tensor:
-            raise ValueError("return_sorted=True cannot be combined with overlap_tensor")
+        if (
+            has_overlap_tensor
+            or has_hidden_scale
+            or split_output_halves
+            or return_early_gate
+        ):
+            raise ValueError(
+                "return_sorted=True cannot be combined with overlap_tensor, hidden_scale, split_output_halves, or return_early_gate"
+            )
         target_fn: Callable = fused_moe_func_sorted
+    elif return_rgr_state:
+        if return_rows or not has_overlap_tensor or has_hidden_scale:
+            raise ValueError(
+                "return_rgr_state=True requires has_overlap_tensor=True, "
+                "return_rows=False, and has_hidden_scale=False"
+            )
+        target_fn = fused_moe_func_dual_overlap_rgr_state
+    elif return_early_gate:
+        if return_rows or not has_overlap_tensor:
+            raise ValueError(
+                "return_early_gate=True requires has_overlap_tensor=True and return_rows=False"
+            )
+        if split_output_halves:
+            target_fn = (
+                fused_moe_func_dual_overlap_fp8_lhs_split
+                if has_hidden_scale
+                else fused_moe_func_dual_overlap_split
+            )
+        else:
+            target_fn = (
+                fused_moe_func_dual_overlap_fp8_lhs
+                if has_hidden_scale
+                else fused_moe_func_dual_overlap
+            )
+    elif split_output_halves:
+        if return_rows or (has_hidden_scale and has_overlap_tensor):
+            raise ValueError(
+                "split_output_halves=True cannot be combined with return_rows or both hidden_scale and overlap_tensor"
+            )
+        if has_hidden_scale:
+            target_fn = fused_moe_func_fp8_lhs_split
+        elif has_overlap_tensor:
+            target_fn = fused_moe_func_overlap_split
+        else:
+            target_fn = fused_moe_func_split
+    elif has_hidden_scale and has_overlap_tensor:
+        target_fn = fused_moe_func_overlap_fp8_lhs
+    elif has_hidden_scale:
+        target_fn = fused_moe_func_fp8_lhs
+    elif has_prequant_x:
+        if (
+            has_overlap_tensor
+            or has_hidden_scale
+            or split_output_halves
+            or return_early_gate
+            or return_rows
+        ):
+            raise ValueError(
+                "has_prequant_x=True cannot be combined with overlap_tensor, hidden_scale, split_output_halves, return_early_gate, or return_rows"
+            )
+        target_fn = fused_moe_func_prequant_x
     elif has_overlap_tensor:
         target_fn = fused_moe_func_overlap
     else:
@@ -309,6 +406,7 @@ def _build_fused_moe_custom_op(
         expert_output_norm_eps=expert_output_norm_eps,
         ep_num_replicas=ep_num_replicas,
         ep_size=ep_size,
+        halfcube_ep8=halfcube_ep8,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -316,19 +414,78 @@ def _build_fused_moe_custom_op(
     # We must overwrite the default fake implementation as vLLM uses dynamic
     # dimensions for the hidden_states.
     def _fake_fused_moe(hidden_states, *args, **kwargs):
-        if return_sorted:
-            num_tokens, hidden_size = hidden_states.shape
+        out_dtype = torch.bfloat16 if has_hidden_scale else hidden_states.dtype
+        num_tokens, raw_h = hidden_states.shape
+        hidden_size = (
+            raw_h * 4
+            if (has_hidden_scale and hidden_states.dtype == torch.int32)
+            else raw_h
+        )
+        if return_rgr_state:
+            padded_num_tokens = num_tokens
+            try:
+                from jax.experimental.pallas import tpu as pltpu
+                from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
+                    partition_counts as rgr3_partition_counts,
+                )
+
+                _, nrp = rgr3_partition_counts(
+                    hidden_size // 2, pltpu.get_tpu_info()
+                )
+                tok_align = nrp * 64
+                if isinstance(num_tokens, int) and tok_align > 0:
+                    padded_num_tokens = (
+                        (num_tokens + tok_align - 1) // tok_align
+                    ) * tok_align
+            except Exception:
+                padded_num_tokens = num_tokens
             m_pad = num_tokens * topk
-            sorted_rows = hidden_states.new_empty((m_pad, hidden_size))
+            route_m_pad = padded_num_tokens * topk
+            gmm2_res = hidden_states.new_empty((m_pad, hidden_size), dtype=out_dtype)
+            rstd_sorted = hidden_states.new_empty((m_pad,), dtype=torch.float32)
+            route_meta = hidden_states.new_empty((route_m_pad,), dtype=torch.int32)
+            route_weights = hidden_states.new_empty(
+                (route_m_pad,), dtype=torch.float32
+            )
+            route_counts = hidden_states.new_empty(
+                (padded_num_tokens // 4,), dtype=torch.int32
+            )
+            early_gate = hidden_states.new_empty((1,), dtype=torch.int32)
+            return (
+                gmm2_res,
+                rstd_sorted,
+                route_meta,
+                route_weights,
+                route_counts,
+                early_gate,
+                torch.empty_like(args[-1]),
+            )
+        if return_sorted:
+            m_pad = num_tokens * topk
+            sorted_rows = hidden_states.new_empty((m_pad, hidden_size), dtype=out_dtype)
             route_ids = hidden_states.new_empty((m_pad,), dtype=torch.int32)
             local_count = hidden_states.new_empty((1,), dtype=torch.int32)
             return sorted_rows, route_ids, local_count
+        if split_output_halves:
+            half = hidden_size // 2
+            out0 = hidden_states.new_empty((num_tokens, half), dtype=out_dtype)
+            out1 = hidden_states.new_empty((num_tokens, half), dtype=out_dtype)
+            if has_overlap_tensor:
+                if return_early_gate:
+                    early_gate = hidden_states.new_empty((1,), dtype=torch.int32)
+                    return out0, out1, early_gate, torch.empty_like(args[-1])
+                return out0, out1, torch.empty_like(args[-1])
+            return out0, out1
         if return_rows:
-            num_tokens, hidden_size = hidden_states.shape
-            out = hidden_states.new_empty((num_tokens, topk, hidden_size))
+            out = hidden_states.new_empty(
+                (num_tokens, topk, hidden_size), dtype=out_dtype
+            )
         else:
-            out = torch.empty_like(hidden_states)
+            out = hidden_states.new_empty((num_tokens, hidden_size), dtype=out_dtype)
         if has_overlap_tensor:
+            if return_early_gate:
+                early_gate = hidden_states.new_empty((1,), dtype=torch.int32)
+                return out, early_gate, torch.empty_like(args[-1])
             return out, torch.empty_like(args[-1])
         return out
 
@@ -352,10 +509,16 @@ def _get_fused_moe_custom_op(
     ep_size: int = 1,
     has_overlap_tensor: bool = False,
     return_sorted: bool = False,
+    has_hidden_scale: bool = False,
+    split_output_halves: bool = False,
+    return_early_gate: bool = False,
+    has_prequant_x: bool = False,
+    halfcube_ep8: bool = False,
+    return_rgr_state: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so variants that
-    # take ``row_info``, ``expert_output_norm_scale``, or ``overlap_tensor``
-    # are separate ops.
+    # take ``row_info``, ``expert_output_norm_scale``, ``overlap_tensor``,
+    # ``hidden_scale``, or ``prequant_x`` are separate ops.
     cache_key = (
         topk,
         activation,
@@ -368,9 +531,15 @@ def _get_fused_moe_custom_op(
         has_expert_output_norm,
         float(expert_output_norm_eps) if has_expert_output_norm else 0.0,
         int(ep_num_replicas),
-        int(ep_size) if ep_num_replicas > 1 else 1,
+        int(ep_size) if use_ep else 1,
         has_overlap_tensor,
         return_sorted,
+        has_hidden_scale,
+        split_output_halves,
+        return_early_gate,
+        has_prequant_x,
+        halfcube_ep8,
+        return_rgr_state,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -384,9 +553,15 @@ def _get_fused_moe_custom_op(
             return_rows=return_rows,
             expert_output_norm_eps=expert_output_norm_eps,
             ep_num_replicas=int(ep_num_replicas),
-            ep_size=int(ep_size) if ep_num_replicas > 1 else 1,
+            ep_size=int(ep_size) if use_ep else 1,
             has_overlap_tensor=has_overlap_tensor,
             return_sorted=return_sorted,
+            has_hidden_scale=has_hidden_scale,
+            split_output_halves=split_output_halves,
+            return_early_gate=return_early_gate,
+            has_prequant_x=has_prequant_x,
+            halfcube_ep8=halfcube_ep8,
+            return_rgr_state=return_rgr_state,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -408,6 +583,12 @@ def prebuild_fused_moe_kernel(
     ep_size: int = 1,
     has_overlap_tensor: bool = False,
     return_sorted: bool = False,
+    has_hidden_scale: bool = False,
+    split_output_halves: bool = False,
+    return_early_gate: bool = False,
+    has_prequant_x: bool = False,
+    halfcube_ep8: bool = False,
+    return_rgr_state: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -431,6 +612,12 @@ def prebuild_fused_moe_kernel(
         ep_size=ep_size,
         has_overlap_tensor=has_overlap_tensor,
         return_sorted=return_sorted,
+        has_hidden_scale=has_hidden_scale,
+        split_output_halves=split_output_halves,
+        return_early_gate=return_early_gate,
+        has_prequant_x=has_prequant_x,
+        halfcube_ep8=halfcube_ep8,
+        return_rgr_state=return_rgr_state,
     )
 
 
@@ -458,10 +645,26 @@ def fused_moe_gmm(
     ep_size: int = 1,
     overlap_tensor: torch.Tensor | None = None,
     return_sorted: bool = False,
+    hidden_scale: torch.Tensor | None = None,
+    split_output_halves: bool = False,
+    return_early_gate: bool = False,
+    prequant_x: tuple[torch.Tensor, torch.Tensor] | None = None,
+    halfcube_ep8: bool = False,
+    return_rgr_state: bool = False,
 ) -> (
     torch.Tensor
     | tuple[torch.Tensor, torch.Tensor]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]
 ):
     """Fused MoE forward pass with precomputed routing.
 
@@ -504,6 +707,12 @@ def fused_moe_gmm(
         ep_size=ep_size,
         has_overlap_tensor=overlap_tensor is not None,
         return_sorted=return_sorted,
+        has_hidden_scale=hidden_scale is not None,
+        split_output_halves=split_output_halves,
+        return_early_gate=return_early_gate,
+        has_prequant_x=prequant_x is not None,
+        halfcube_ep8=halfcube_ep8,
+        return_rgr_state=return_rgr_state,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
@@ -511,8 +720,14 @@ def fused_moe_gmm(
         # still needs a concrete tensor to call with a fixed arity.
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
     extra_args: tuple[torch.Tensor | None, ...]
-    if overlap_tensor is not None:
+    if hidden_scale is not None and overlap_tensor is not None:
+        extra_args = (row_info, expert_output_norm_scale, hidden_scale, overlap_tensor)
+    elif hidden_scale is not None:
+        extra_args = (row_info, expert_output_norm_scale, hidden_scale)
+    elif overlap_tensor is not None:
         extra_args = (row_info, expert_output_norm_scale, overlap_tensor)
+    elif prequant_x is not None:
+        extra_args = (row_info, expert_output_norm_scale, prequant_x[0], prequant_x[1])
     elif expert_output_norm_scale is not None:
         extra_args = (row_info, expert_output_norm_scale)
     elif row_info is not None:
@@ -532,3 +747,63 @@ def fused_moe_gmm(
         experts_start,
         *extra_args,
     )
+
+
+_sc_rgr_half_ops: dict[tuple[int, int], Callable] = {}
+
+
+def _get_sc_rgr_half_op(topk: int, half_idx: int) -> Callable:
+    key = (int(topk), int(half_idx))
+    op = _sc_rgr_half_ops.get(key)
+    if op is None:
+        from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
+            ergo_sc_col_split_h0,
+            ragged_gather_reduce_single_half,
+        )
+
+        op_name = f"pallas::ergo_sc_rgr_v3_half_{key[1]}_k{key[0]}"
+        wrapped = functools.partial(
+            ragged_gather_reduce_single_half,
+            half_idx=key[1],
+            reduce_group_size=key[0],
+        )
+        op = pallas.jax_op(op_name, wrapped)
+
+        def _fake_sc_rgr_half(
+            gmm2_res,
+            rstd_sorted,
+            route_meta,
+            route_weights,
+            route_counts,
+            gate,
+        ):
+            num_tokens = gmm2_res.shape[0] // key[0]
+            full_hidden = int(gmm2_res.shape[1])
+            h0 = ergo_sc_col_split_h0(full_hidden)
+            out_hidden = h0 if key[1] == 0 else (full_hidden - h0)
+            return gmm2_res.new_empty((num_tokens, out_hidden), dtype=gmm2_res.dtype)
+
+        op.register_fake(_fake_sc_rgr_half)
+        _sc_rgr_half_ops[key] = op
+    return op
+
+
+def prebuild_sc_rgr_half_op(*, topk: int, half_idx: int) -> None:
+    """Eagerly register ``pallas::ergo_sc_rgr_v3_half_*`` outside ``torch.compile``."""
+    _get_sc_rgr_half_op(topk, half_idx)
+
+
+def sc_ragged_gather_reduce_half(
+    gmm2_res: torch.Tensor,
+    rstd_sorted: torch.Tensor,
+    route_meta: torch.Tensor,
+    route_weights: torch.Tensor,
+    route_counts: torch.Tensor,
+    gate: torch.Tensor,
+    *,
+    topk: int,
+    half_idx: int,
+) -> torch.Tensor:
+    """Run decoupled single-half SparseCore RGR V3 gated by ``gate``."""
+    op = _get_sc_rgr_half_op(topk, half_idx)
+    return op(gmm2_res, rstd_sorted, route_meta, route_weights, route_counts, gate)

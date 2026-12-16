@@ -80,6 +80,51 @@ def test_fused_residual_norm_flag_default_off(monkeypatch):
     assert frn.fused_residual_norm_enabled() is False
 
 
+def test_fused_residual_norm_v2_flag_default_off(monkeypatch):
+    monkeypatch.delenv("ERGO_FUSED_RESIDUAL_RMSNORM_V2", raising=False)
+    assert frn.fused_residual_norm_v2_enabled() is False
+    monkeypatch.setenv("ERGO_FUSED_RESIDUAL_RMSNORM_V2", "1")
+    assert frn.fused_residual_norm_v2_enabled() is True
+    monkeypatch.setenv("ERGO_FUSED_RESIDUAL_RMSNORM_V2", "0")
+    assert frn.fused_residual_norm_v2_enabled() is False
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["attn", "ffn_shared"])
+@pytest.mark.parametrize("rows", [1, 8, 9, 16, 32, 108, 144, 256])
+def test_fused_residual_norm_v2_interpret_matches_reference(rows, shared):
+    if jax.default_backend() == "tpu":
+        pytest.skip("interpret-mode check runs on CPU")
+    b, r, ws, s, ss = _inputs(np.random.default_rng(rows + 100), rows, 1024, shared)
+    got = frn.fused_residual_norm_jax(
+        b, r, *ws, shared=s, shared_scale=ss, eps=_EPS, interpret=True, v2=True
+    )
+    _assert_close(got, _reference(b, r, *ws, _EPS, s, ss))
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["attn", "ffn_shared"])
+@pytest.mark.parametrize("rows", [1, 9, 108, 144, 256, 320, 576, 648, 1600])
+def test_fused_residual_norm_v2_lowers_for_tpu7x(monkeypatch, rows, shared):
+    if jax.default_backend() != "tpu":
+        tpu_info = pytest.importorskip("jax._src.tpu_info")
+        monkeypatch.setattr(tpu_info, "get_device_kind", lambda: "TPU7x")
+        monkeypatch.setattr(tpu_info, "get_num_device_cores", lambda: 1)
+        tpu_info.get_tpu_info.cache_clear()
+    b, r, ws, s, ss = _inputs(np.random.default_rng(rows), rows, 8192, shared)
+
+    def f(*a):
+        if shared:
+            b_, r_, s_, ss_, *w = a
+            return frn.fused_residual_norm_jax(
+                b_, r_, *w, shared=s_, shared_scale=ss_, eps=_EPS, v2=True
+            )
+        b_, r_, *w = a
+        return frn.fused_residual_norm_jax(b_, r_, *w, eps=_EPS, v2=True)
+
+    args = (b, r, s, ss, *ws) if shared else (b, r, *ws)
+    text = jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+    assert "ergo_fused_residual_norm_v2" in text
+
+
 @pytest.mark.parametrize("shared", [False, True], ids=["attn", "ffn_shared"])
 @pytest.mark.parametrize("rows", [9, 32, 108, 256])
 def test_fused_residual_norm_interpret_matches_reference(rows, shared):

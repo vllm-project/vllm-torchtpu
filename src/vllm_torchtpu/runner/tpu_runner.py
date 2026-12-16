@@ -733,6 +733,44 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 #      gather_logprobs) so _dummy_run and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
+def _spec_warmup_sampling_params(greedy: bool):
+    """Build ``SamplingParams`` for ``SPEC_WARMUP=1`` synthetic warmup steps.
+
+    Defaults to ``top_p=1.0`` (upstream behavior). Set ``TPU_SPEC_WARMUP_TOP_P``
+    (e.g. ``0.99``) to warm the exact ``apply_topp=True`` ``DEFER_AND_FUSE``
+    graphs used by top-p serving workloads.
+    """
+    from vllm.sampling_params import SamplingParams
+
+    if greedy:
+        return SamplingParams(temperature=0.0)
+    raw = os.environ.get("TPU_SPEC_WARMUP_TOP_P", "").strip()
+    top_p = float(raw) if raw else 1.0
+    return SamplingParams(temperature=1.0, top_p=top_p)
+
+
+def _profile_decode_request_distribution(
+    profile_query_lens: Sequence[int],
+    actual_num_reqs: int,
+    *,
+    reorder_batch_threshold: int | None,
+    static_verify_q_len: int,
+) -> list[int]:
+    """Compute RPA ``request_distribution`` for a decode-shaped profile step.
+
+    Matches ``_prepare_inputs``: when ``reorder_batch_threshold > 1`` (e.g.
+    Ergo ``batched_rpa`` with ``decode_query_size=9``), every request with
+    ``q <= reorder_batch_threshold`` executes in the fast ``RPAd`` decode
+    segment instead of falling through to ``RPAm``.
+    """
+    if reorder_batch_threshold is not None and reorder_batch_threshold > 1:
+        num_dec = sum(q <= reorder_batch_threshold for q in profile_query_lens)
+        return [num_dec, num_dec, actual_num_reqs]
+    num_single = sum(q == 1 for q in profile_query_lens)
+    num_static = sum(q == static_verify_q_len for q in profile_query_lens)
+    return [num_single, num_single + num_static, actual_num_reqs]
+
+
 class TPUModelRunner(GPUModelRunner):
     drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None
     rejection_sampler: RejectionSampler | None
@@ -6097,6 +6135,7 @@ class TPUModelRunner(GPUModelRunner):
              scheduler_output.scheduled_spec_decode_tokens.items()},
         )
 
+    @torch.no_grad()
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
@@ -6968,6 +7007,9 @@ class TPUModelRunner(GPUModelRunner):
             draft = self._async_drafter.draft_model if self._is_async_drafter else None
             arm(self.model, draft)
         self._install_model_all_reduce()
+        from vllm_torchtpu.models.ergo import fused_ar_residual_norm
+
+        fused_ar_residual_norm.prebuild(self.model)
         self._arm_hier_reduce_scatter()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
@@ -7245,6 +7287,13 @@ class TPUModelRunner(GPUModelRunner):
             ].to(self.device)
             if profile_decode_query_lens is not None:
                 profile_query_lens = list(profile_decode_query_lens)
+                if (
+                    self.reorder_batch_threshold is not None
+                    and self.reorder_batch_threshold > 1
+                ):
+                    profile_query_lens.sort(
+                        key=lambda q: q > self.reorder_batch_threshold
+                    )
                 assert sum(profile_query_lens) <= num_tokens, (
                     profile_query_lens,
                     num_tokens,
@@ -7293,9 +7342,12 @@ class TPUModelRunner(GPUModelRunner):
         # run holds mixed requests, as a real prefill chunk does, and a
         # decode-shaped profile run the segments a verify step has.
         if profile_decode_query_lens is not None:
-            num_single = sum(q == 1 for q in profile_query_lens)
-            num_static = sum(q == self._static_verify_q_len for q in profile_query_lens)
-            distribution = [num_single, num_single + num_static, actual_num_reqs]
+            distribution = _profile_decode_request_distribution(
+                profile_query_lens,
+                actual_num_reqs,
+                reorder_batch_threshold=self.reorder_batch_threshold,
+                static_verify_q_len=self._static_verify_q_len,
+            )
         elif profiling:
             distribution = [0, 0, actual_num_reqs]
         else:
@@ -7562,6 +7614,8 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 kv_layout=layout,
             )
+            if not hasattr(rpa_batched, "schedule_capacity"):
+                return None
             capacity = {
                 "decode": rpa_batched.schedule_capacity(
                     mode=rpa_configs.RpaCase.DECODE, **shared
@@ -9810,7 +9864,7 @@ class TPUModelRunner(GPUModelRunner):
         rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
         mix_rid = f"__spec_warmup_b{R}_mix"
         mix_ids: list[str] = []
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        sp = _spec_warmup_sampling_params(greedy)
         logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
         try:
             # Match the low-block working set that vLLM's LIFO reuse of freed
@@ -9999,7 +10053,7 @@ class TPUModelRunner(GPUModelRunner):
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
         block_ids = tuple(block_ids_per_group)
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        sp = _spec_warmup_sampling_params(greedy)
         try:
             # ---- prefill ----
             new_req = NewRequestData(

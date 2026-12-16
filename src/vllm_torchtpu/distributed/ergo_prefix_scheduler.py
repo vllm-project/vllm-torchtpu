@@ -169,7 +169,23 @@ class ErgoPrefixScheduler(AsyncScheduler):
         self._prefill_defer_min_tokens = max(
             1, _env_int("TPU_SCHED_PREFILL_DEFER_MIN_TOKENS", 256)
         )
+        # Opt-in piggyback prefill coalescing (default 0 = off): when >= 2 and
+        # PREFILL_DEFER_MAX_S > 0, defers solo large prefills until either
+        # COALESCE_MIN_REQS eligible prefills are queued or the oldest hits
+        # PREFILL_DEFER_MAX_S, then flushes them together into one 2x8K/3x8K step.
+        self._prefill_coalesce_min_reqs = max(
+            0, _env_int("TPU_SCHED_PREFILL_COALESCE_MIN_REQS", 0)
+        )
+        # Opt-in guard (default off): when a step already scheduled >=1 prefill
+        # and the remaining step token budget cannot fit the next prefill whole
+        # (even though it fits whole in a fresh step), defer it instead of
+        # chopping a tiny partial chunk that forces an extra full weight stream.
+        self._prefill_no_partial_after_prior = _env_bool(
+            "TPU_SCHED_PREFILL_NO_PARTIAL_AFTER_PRIOR", False
+        )
         self._prefill_defer_count: int = 0
+        self._prefill_coalesce_flushes: int = 0
+        self._step_coalesce_ready: bool = False
         # Opt-in step-based Prefill-Decode Interval (W16-C1, default OFF):
         # mirrors SGLang --prefill-decode-interval + --prefill-decode-interval-min-bs.
         # While >= pdi_min_bs decoders are active, emit `pdi_steps` consecutive
@@ -239,7 +255,7 @@ class ErgoPrefixScheduler(AsyncScheduler):
             "ErgoPrefixScheduler ACTIVE (window=%d, sort_waiting=%s, "
             "srpf_running=%s, cold_chunk_cap=%d, cold_threshold=%d, "
             "cold_min_decoders=%d, step_total_cap=%d, finish_steps=%d@%d, "
-            "aging=%g tok/s, max_wait=%gs, prefill_defer=%gs(min_dec=%d,min_tok=%d), "
+            "aging=%g tok/s, max_wait=%gs, prefill_defer=%gs(min_dec=%d,min_tok=%d,coalesce=%d,no_partial=%s), "
             "pdi=%d(min_bs=%d,max_wait=%gs), "
             "hold_long_prefill=%s(max_consec=%d,min_rem=%d,tgt_max=%d,min_free=%d), "
             "kv_prefetch=%d@reserve=%d)",
@@ -257,6 +273,8 @@ class ErgoPrefixScheduler(AsyncScheduler):
             self._prefill_defer_max_s,
             self._prefill_defer_min_decoders,
             self._prefill_defer_min_tokens,
+            self._prefill_coalesce_min_reqs,
+            self._prefill_no_partial_after_prior,
             self._pdi_steps,
             self._pdi_min_bs,
             self._pdi_max_wait_s,
@@ -675,6 +693,57 @@ class ErgoPrefixScheduler(AsyncScheduler):
             return [], []
         return held, short_to_promote
 
+    def _count_coalesce_prefill_cands(self, now: float) -> tuple[int, bool]:
+        """Count unblocked large prefill candidates eligible to coalesce.
+
+        Returns ``(num_cands, any_urgent)`` where ``any_urgent`` is True if any
+        candidate was preempted or has waited at least ``_prefill_defer_max_s``.
+        """
+        min_tok = max(1, int(getattr(self, "_prefill_defer_min_tokens", 256)))
+        defer_max_s = float(getattr(self, "_prefill_defer_max_s", 0.0) or 0.0)
+        window = max(2, int(getattr(self, "_paw_window", 128)))
+        seen: set[int] = set()
+        n_cands = 0
+        any_urgent = False
+
+        for r in self.running:
+            if _is_decoding(r):
+                continue
+            rid = id(r)
+            if rid in seen:
+                continue
+            seen.add(rid)
+            rem = _remaining_prefill_tokens(r)
+            if rem < min_tok:
+                continue
+            n_cands += 1
+            if getattr(r, "num_preemptions", 0) > 0 or (
+                defer_max_s > 0.0 and self._wait_seconds(r, now) >= defer_max_s
+            ):
+                any_urgent = True
+
+        for q in (
+            getattr(self, "kv_holding_waiting", None),
+            getattr(self, "waiting", None),
+        ):
+            if not q:
+                continue
+            for r in islice(q, window):
+                rid = id(r)
+                if rid in seen or self._is_waiting_blocked(r):
+                    continue
+                seen.add(rid)
+                rem = self._waiting_uncached_tokens(r)
+                if rem < min_tok:
+                    continue
+                n_cands += 1
+                if getattr(r, "num_preemptions", 0) > 0 or (
+                    defer_max_s > 0.0 and self._wait_seconds(r, now) >= defer_max_s
+                ):
+                    any_urgent = True
+
+        return n_cands, any_urgent
+
     def schedule(self, throttle_prefills: bool = False):
         now = time.time()
         self._step_wall_time = now
@@ -741,6 +810,24 @@ class ErgoPrefixScheduler(AsyncScheduler):
             waiting = getattr(self, "waiting", None)
             if waiting and waiting is not kv_holding:
                 self._sort_or_promote_waiting(waiting, now)
+
+        # 3a. Opt-in piggyback prefill coalescing trigger.
+        coalesce_min = int(getattr(self, "_prefill_coalesce_min_reqs", 0) or 0)
+        if (
+            not throttle_prefills
+            and coalesce_min >= 2
+            and float(getattr(self, "_prefill_defer_max_s", 0.0) or 0.0) > 0.0
+            and self._step_num_decoding
+            >= int(getattr(self, "_prefill_defer_min_decoders", 1))
+        ):
+            n_cands, any_urgent = self._count_coalesce_prefill_cands(now)
+            self._step_coalesce_ready = (n_cands >= coalesce_min) or any_urgent
+            if n_cands >= coalesce_min:
+                self._prefill_coalesce_flushes = (
+                    getattr(self, "_prefill_coalesce_flushes", 0) + 1
+                )
+        else:
+            self._step_coalesce_ready = False
 
         # 3b. Opt-in hold-back of long running prefill chunks behind PAW-sorted
         # short/warm waiting turns (zero KV loss; anti-starvation tracked below).
@@ -889,11 +976,14 @@ class ErgoPrefixScheduler(AsyncScheduler):
             self._pdi_defer_count = getattr(self, "_pdi_defer_count", 0) + 1
             return 0
 
-        # SLA-budgeted decode-first gate (#601/#602): emit pure-decode steps
-        # while active decoders exist and this prefill is still well inside
-        # its TTFT SLA budget (wait_s < PREFILL_DEFER_MAX_S).
+        # SLA-budgeted decode-first + piggyback-coalescing gate (#601/#602):
+        # emit pure-decode steps while active decoders exist and this prefill
+        # is still inside its TTFT budget, UNLESS another prefill already opened
+        # a prefill step (piggyback) or >= COALESCE_MIN_REQS prefills are ready.
         if (
             getattr(self, "_prefill_defer_max_s", 0.0) > 0.0
+            and not has_prior_prefill
+            and not getattr(self, "_step_coalesce_ready", False)
             and self._step_num_decoding >= getattr(self, "_prefill_defer_min_decoders", 1)
             and getattr(request, "num_preemptions", 0) == 0
             and wait_s < self._prefill_defer_max_s
@@ -913,6 +1003,29 @@ class ErgoPrefixScheduler(AsyncScheduler):
         ):
             self._step_finish_decode_deferred = True
             return 0
+
+        # Opt-in anti-fragmentation guard: after >= 1 prefill is scheduled on
+        # this step, do not slice a subsequent whole-fittable prompt into a
+        # leftover partial chunk that forces an extra full weight-streaming step.
+        if getattr(self, "_prefill_no_partial_after_prior", False) and has_prior_prefill:
+            budget = int(getattr(self, "max_num_scheduled_tokens", 0) or 0)
+            active_step_cap = (
+                self._step_total_cap
+                if (
+                    self._step_total_cap > 0
+                    and self._step_num_decoding >= self._cold_min_decoders
+                )
+                else 0
+            )
+            if active_step_cap > 0 and budget > 0:
+                eff_cap = min(active_step_cap, budget)
+            else:
+                eff_cap = active_step_cap or budget
+            if eff_cap > 0:
+                rem_step = eff_cap - already_scheduled
+                fresh_step_avail = eff_cap - self._step_decode_tokens
+                if min(rem_step, num_new_tokens) < rem and rem <= fresh_step_avail:
+                    return 0
 
         # Multi-prefill step total cap at high decoder concurrency.
         if (

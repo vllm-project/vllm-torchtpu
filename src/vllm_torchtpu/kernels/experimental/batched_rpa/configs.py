@@ -181,6 +181,8 @@ class ServingConfigs:
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
     unmasked_interior_prefill: bool = False
+    skip_kv_zero_init: bool = False
+    zero_spill_stream: bool | str = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:

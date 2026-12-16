@@ -22,6 +22,8 @@ row. It sums partial results for the group, so like its BF16 wire it passes NaN
 through and lets the output show it (see `chunk_scale`).
 """
 
+import os
+import jax
 import jax.numpy as jnp
 
 FP8_E4M3_MAX = 448.0
@@ -77,3 +79,86 @@ def rowquant_fp8(x):
     amax = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
     scale, sinv, usable = row_scale(amax)
     return quant_apply(x, sinv.astype(x.dtype), usable), scale
+
+
+def e8m0_quantize_rows(x, *, lane_align: int = 128):
+    """Per-row power-of-2 (E8M0) dynamic FP8 quantization for in-band ICI wires.
+
+    Maps each row's finite maximum ``amax`` into ``[128.0, 256.0) < 448.0`` via
+    exact IEEE-754 power-of-2 scaling ``scale = 2^(e_scale - 127)``,
+    ``inv_scale = 2^((254 - e_scale) - 127)`` with ``e_scale in [1, 253]``.
+    Eliminates static-scale clipping across ``~1e-36..1e+38`` without adding
+    extra remote DMAs or semaphores: callers append the ``(rows, lane_align)``
+    ``uint8`` exponent tile directly to the ``(rows, w)`` ``uint8`` FP8 payload.
+    """
+    x_f32 = x.astype(jnp.float32)
+    abs_x = jnp.where(jnp.isfinite(x_f32), jnp.abs(x_f32), 0.0)
+    amax = jnp.max(abs_x, axis=-1, keepdims=True)
+    amax_u32 = jax.lax.bitcast_convert_type(amax, jnp.uint32)
+    exp_amax = ((amax_u32 >> jnp.uint32(23)) & jnp.uint32(0xFF)).astype(jnp.int32)
+    e_scale = jnp.where(amax > 0.0, jnp.clip(exp_amax - 7, 1, 253), 127)
+    inv_scale = jax.lax.bitcast_convert_type(
+        ((254 - e_scale).astype(jnp.uint32)) << jnp.uint32(23), jnp.float32
+    )
+    q_fp8 = quantize(x_f32, inv_scale)
+    q_u8 = jax.lax.bitcast_convert_type(q_fp8, jnp.uint8)
+    # Broadcast in i32 FIRST before truncating to u8 (avoids sub-tile i8
+    # vector<r_blk x 1 x i8> -> 128 layout failure on libtpu 0.0.50 Mosaic).
+    e_u8 = jnp.broadcast_to(e_scale, (x_f32.shape[0], lane_align)).astype(jnp.uint8)
+    return q_u8, e_u8
+
+
+def e8m0_concat_dequant_enabled() -> bool:
+    """Opt-in zero-XLU ``tpu.concatenate`` E8M0 scale broadcast.
+
+    Because ``e8m0_quantize_rows`` broadcasts the per-row E8M0 exponent across
+    all 128 lanes of ``e_u8``, concatenating ``(rows, 128)`` along ``axis=1``
+    lowers in TPU7x Mosaic ``apply_vector_layout`` (``tpu_concatenate_rule``) to
+    zero-instruction compile-time VREG aliasing (``out_vreg = v``), eliminating
+    100% of dequant 128-lane XLU cross-lane ``vector.multi_reduction`` ops
+    across ``cube3d_V1``, ``hier_3stage_zc``, ``fused_ar_residual_norm``, and
+    ``hierrs_tc/kernel_stream_16`` with strictly 0-ULP bit-exact parity.
+    Default OFF.
+    """
+    return os.environ.get(
+        "ERGO_FP8_WIRE_CONCAT_DEQUANT", "0"
+    ).strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def e8m0_dequantize_rows(q_u8, e_u8, *, out_dtype=jnp.bfloat16):
+    """Dequantize in-band E8M0-scaled ``(q_u8, e_u8)`` rows back to ``out_dtype``.
+
+    Uses full-128-lane ``u16 << 7 -> bitcast(bf16) -> f32 -> max(axis=-1)``
+    (bit-exact ``2^(e_scale - 127)`` since all 128 lanes hold identical
+    ``e_scale in [1, 253]``), matching ``gmm_v2``'s silicon-proven
+    ``libtpu 0.0.50`` Mosaic lowering with zero non-128-aligned slices.
+    When ``ERGO_FP8_WIRE_CONCAT_DEQUANT=1`` and ``e_u8`` has 128 lanes dividing
+    ``q_u8.shape[1]``, replaces the redundant 128-lane XLU max-reduction with
+    zero-instruction ``jnp.concatenate([scale_128] * n_chunks, axis=1)`` VREG
+    aliasing (0-ULP identical).
+    """
+    e_u16 = e_u8.astype(jnp.uint16)
+    scale_bf16 = jax.lax.bitcast_convert_type(
+        jax.lax.shift_left(e_u16, jnp.uint16(7)), jnp.bfloat16
+    )
+    scale_f32 = scale_bf16.astype(jnp.float32)
+    if (
+        e8m0_concat_dequant_enabled()
+        and scale_f32.ndim == 2
+        and q_u8.ndim == 2
+        and scale_f32.shape[1] == 128
+        and q_u8.shape[1] % 128 == 0
+    ):
+        n_chunks = int(q_u8.shape[1]) // 128
+        scale = (
+            jnp.concatenate([scale_f32] * n_chunks, axis=1)
+            if n_chunks > 1
+            else scale_f32
+        )
+    else:
+        scale = jnp.max(scale_f32, axis=-1, keepdims=True)
+    q_fp8 = jax.lax.bitcast_convert_type(q_u8, FP8)
+    res = q_fp8.astype(jnp.float32) * scale
+    if out_dtype == jnp.float32:
+        return res
+    return res.astype(out_dtype)

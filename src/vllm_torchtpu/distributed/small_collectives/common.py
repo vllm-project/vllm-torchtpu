@@ -106,13 +106,33 @@ def sum_slots(slots, n):
     return acc
 
 
-def call(kernel, x, out_rows, rank, scratch, collective_id, name):
+def call(
+    kernel,
+    x,
+    out_rows,
+    rank,
+    scratch,
+    collective_id,
+    name,
+    *,
+    grid=(),
+    block_rows=None,
+):
     rank_specs = [pl.BlockSpec(memory_space=pltpu.SMEM)] if rank is not None else []
     args = (() if rank is None else (rank.astype(jnp.int32),)) + (x,)
+    if grid and block_rows is not None:
+        io_spec = pl.BlockSpec((block_rows, x.shape[1]), lambda c: (c, 0))
+        in_specs = [*rank_specs, io_spec]
+        out_specs = io_spec
+    else:
+        in_specs = [*rank_specs, pl.BlockSpec()]
+        out_specs = pl.BlockSpec()
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((out_rows, x.shape[1]), x.dtype),
-        in_specs=[*rank_specs, pl.BlockSpec()],
+        grid=grid,
+        in_specs=in_specs,
+        out_specs=out_specs,
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,

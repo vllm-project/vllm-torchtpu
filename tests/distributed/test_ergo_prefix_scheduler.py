@@ -524,3 +524,105 @@ def test_pdi_steps_cadence_and_sla_backstop():
     # Disabled (pdi_steps=0): always admits.
     sched._pdi_steps = 0
     assert sched._cap_prefill_tokens(prefill_req, 0, 2048) == 2048
+
+
+def test_prefill_coalesce_defers_solo_and_flushes_pair(monkeypatch):
+    """Opt-in TPU_SCHED_PREFILL_COALESCE_MIN_REQS=2 defers a solo large prefill
+    below defer_max_s while decoders are active, then immediately flushes BOTH
+    requests together as soon as a 2nd large prefill arrives (or oldest ages out)."""
+    sched = _make_sched(cold_chunk_cap=0, step_total_cap=17408, finish_steps=0)
+    sched.max_num_scheduled_tokens = 17408
+    sched._prefill_defer_max_s = 1.2
+    sched._prefill_defer_min_decoders = 1
+    sched._prefill_defer_min_tokens = 2048
+    sched._prefill_coalesce_min_reqs = 2
+    sched._prefill_no_partial_after_prior = False
+    sched._prefill_defer_count = 0
+    sched._prefill_coalesce_flushes = 0
+    sched._step_coalesce_ready = False
+
+    dec = _FakeReq("dec0", 8192, num_computed=8192, arrival_time=900.0)
+    p1 = _FakeReq("p1", 8192, num_computed=0, arrival_time=1000.8)
+    p2 = _FakeReq("p2", 8192, num_computed=0, arrival_time=1000.95)
+    short_q = _FakeReq("short", 256, num_computed=0, arrival_time=1000.99)
+
+    monkeypatch.setattr(eps.time, "time", lambda: 1001.0)
+    monkeypatch.setattr(
+        eps.AsyncScheduler,
+        "schedule",
+        lambda self_arg, throttle_prefills=False: types.SimpleNamespace(
+            num_scheduled_tokens={}
+        ),
+    )
+
+    # 1. Solo 8K prefill (wait=0.2s < 1.2s) with active decoder -> deferred!
+    sched.running = [dec]
+    sched.waiting = _FakeQueue([p1])
+    sched.schedule()
+    assert sched._step_coalesce_ready is False
+    assert sched._cap_prefill_tokens(p1, 0, 8192) == 0
+    # Short prompts (< min_tokens=2048) are never deferred.
+    assert sched._cap_prefill_tokens(short_q, 0, 256) == 256
+
+    # 2. 2nd 8K prefill arrives (wait_1=0.2s, wait_2=0.05s) -> pair flushes immediately!
+    sched.waiting = _FakeQueue([p1, p2])
+    sched.schedule()
+    assert sched._step_coalesce_ready is True
+    assert sched._prefill_coalesce_flushes == 1
+    assert sched._cap_prefill_tokens(p1, 0, 8192) == 8192
+    sched._step_prefill_tokens_by_req[id(p1)] = 8192
+    assert sched._cap_prefill_tokens(p2, 0, 8192) == 8192
+
+    # 3. Solo 8K prefill hits defer_max_s (wait=1.3s >= 1.2s) -> fires & allows piggyback!
+    p1_aged = _FakeReq("p1_aged", 8192, num_computed=0, arrival_time=999.7)
+    sched.waiting = _FakeQueue([p1_aged])
+    sched.schedule()
+    assert sched._step_coalesce_ready is True
+    assert sched._cap_prefill_tokens(p1_aged, 0, 8192) == 8192
+    # Even with coalesce_min_reqs=0, has_prior_prefill allows a younger request to piggyback.
+    sched._prefill_coalesce_min_reqs = 0
+    sched._step_coalesce_ready = False
+    sched._step_prefill_tokens_by_req = {id(p1_aged): 8192}
+    assert sched._cap_prefill_tokens(p2, 0, 8192) == 8192
+
+    # 4. Zero active decoders -> never deferred.
+    sched._prefill_coalesce_min_reqs = 2
+    sched.running = []
+    sched.waiting = _FakeQueue([p1])
+    sched.schedule()
+    assert sched._cap_prefill_tokens(p1, 0, 8192) == 8192
+
+
+def test_prefill_no_partial_after_prior_avoids_fragmenting_3rd_prompt():
+    """TPU_SCHED_PREFILL_NO_PARTIAL_AFTER_PRIOR=1 stops slicing a whole-fittable
+    3rd 8K prompt into a leftover partial chunk after 2x8K already filled mbt=17408,
+    while still chunking oversized prompts (> fresh step capacity)."""
+    sched = _make_sched(cold_chunk_cap=0, step_total_cap=17408, finish_steps=0)
+    sched.max_num_scheduled_tokens = 17408
+    sched.cache_config = types.SimpleNamespace(block_size=512)
+    sched._prefill_defer_max_s = 0.0
+    sched._prefill_no_partial_after_prior = True
+    sched._step_num_decoding = 32
+    sched._step_decode_tokens = 288
+
+    p1 = _FakeReq("p1", 8192, num_computed=0)
+    p2 = _FakeReq("p2", 8192, num_computed=0)
+    p3 = _FakeReq("p3", 8192, num_computed=0)
+    huge = _FakeReq("huge", 32768, num_computed=0)
+
+    # First two 8K prompts fit cleanly (288 + 16384 = 16672 <= 17408).
+    assert sched._cap_prefill_tokens(p1, 0, 8192) == 8192
+    sched._step_prefill_tokens_by_req[id(p1)] = 8192
+    assert sched._cap_prefill_tokens(p2, 0, 8192) == 8192
+    sched._step_prefill_tokens_by_req[id(p2)] = 8192
+
+    # Only 736 tokens left: p3 (8192 <= 17120 fresh avail) is deferred cleanly (returns 0)
+    # instead of being chopped into 512 + 7680.
+    assert sched._cap_prefill_tokens(p3, 0, 736) == 0
+
+    # Oversized prompt (32768 > 17120 fresh avail) cannot fit whole anyway -> still chunks!
+    assert sched._cap_prefill_tokens(huge, 0, 736) == 736
+
+    # Default off -> preserves existing behavior.
+    sched._prefill_no_partial_after_prior = False
+    assert sched._cap_prefill_tokens(p3, 0, 736) == 736

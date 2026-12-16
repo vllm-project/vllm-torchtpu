@@ -39,7 +39,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-# Exact subset of gs://sagarchapara-ergo-usw8/Amazon-FMR/Ergo-dspark/config.json.
+# Exact subset of Ergo-dspark config.json.
 ERGO_DSPARK_HF_DICT = {
     "architectures": ["DSparkDraftModel"],
     "model_type": "qwen3",
@@ -682,66 +682,6 @@ def test_ergo_dspark_checkpoint_tensor_inventory():
     assert expected["confidence_head.proj.weight"] == (1, 8448)
     assert expected["markov_head.markov_w1.weight"] == (262144, 256)
     assert expected["markov_head.markov_w2.weight"] == (262144, 256)
-
-
-@pytest.mark.parametrize("tp_size", [2, 4, 8])
-@pytest.mark.parametrize("flipped", [False, True])
-def test_sharded_fc_row_parallel_parity(monkeypatch, tp_size: int, flipped: bool):
-    """Row-parallel sharded fc projection matches replicated fc across TP ranks
-    for both stock [out, in] and VllmUnquantizedLinearMethod flipped [in, out]."""
-    pytest.importorskip("vllm")
-    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
-    from vllm_torchtpu.spec_decode import dflash as dflash_module
-
-    g = torch.Generator().manual_seed(77 + tp_size)
-    num_ctx, H, n_aux = 5, 32, 5
-    in_dim = H * n_aux
-    fc_weight = torch.randn(H, in_dim, dtype=torch.bfloat16, generator=g)
-    aux_list = [
-        torch.randn(num_ctx, H, dtype=torch.bfloat16, generator=g)
-        for _ in range(n_aux)
-    ]
-    target_concat = torch.cat(aux_list, dim=-1)
-    ref_out = F.linear(target_concat, fc_weight)
-
-    monkeypatch.setenv("TPU_DFLASH_SHARDED_FC", "1")
-    monkeypatch.setattr(
-        dflash_module, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
-
-    class VllmUnquantizedLinearMethod:
-        pass
-
-    partials = []
-    for r in range(tp_size):
-        monkeypatch.setattr(
-            dflash_module, "get_tensor_model_parallel_rank", lambda _r=r: _r
-        )
-        p = _make_ergo_dspark_proposer(draft_tp=tp_size, target_tp=tp_size)
-        fc_obj = SimpleNamespace(
-            weight=fc_weight.transpose(0, 1).contiguous() if flipped else fc_weight,
-            bias=None,
-            quant_method=VllmUnquantizedLinearMethod() if flipped else None,
-        )
-        if flipped:
-            setattr(fc_obj, WEIGHT_FLIPPED_ATTR, True)
-        p.draft_model = SimpleNamespace(
-            model=SimpleNamespace(
-                use_aux_hidden_state=True,
-                fc=fc_obj,
-            )
-        )
-        p._init_sharded_fc()
-        assert p._use_sharded_fc is True
-        assert p._local_fc_weight is not None
-        assert p._local_fc_weight.shape == (in_dim // tp_size, H)
-        local_in = target_concat[:, p._fc_col_start : p._fc_col_end]
-        partials.append(torch.matmul(local_in, p._local_fc_weight))
-
-    summed = torch.stack(partials, dim=0).sum(dim=0)
-    torch.testing.assert_close(summed, ref_out, atol=2e-1, rtol=2e-2)
-    cos = F.cosine_similarity(summed.float().flatten(), ref_out.float().flatten(), dim=0)
-    assert float(cos) > 0.9999
 
 
 @pytest.mark.parametrize("with_bias", [False, True])
@@ -4298,50 +4238,6 @@ def test_sharded_spec_verify_monte_carlo_chi_square():
         assert tv < 0.015, f"{name}: TV={tv:.5f}"
 
 
-def test_sharded_fc_rank_invariant_index_select_parity(monkeypatch):
-    """Wave-5 #1228: TPU_DFLASH_SHARDED_FC=1 uses device tensor `_fc_rank_t` +
-    `index_select` (zero rank-specialized Python int slice) and matches full fc."""
-    from vllm_torchtpu.spec_decode import dflash as dflash_mod
-    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
-
-    tp_size = 8
-    in_dim = 64
-    out_dim = 16
-    num_tokens = 12
-    g = torch.Generator().manual_seed(1228)
-    x = torch.randn((num_tokens, in_dim), dtype=torch.float32, generator=g)
-    w_full = torch.randn((out_dim, in_dim), dtype=torch.float32, generator=g)
-    ref_out = F.linear(x, w_full)
-
-    partials = []
-    for rank in range(tp_size):
-        p = object.__new__(DFlashProposer)
-        p._draft_replicated = False
-        fc_mod = SimpleNamespace(weight=w_full, bias=None, quant_method=None)
-        p.draft_model = SimpleNamespace(
-            model=SimpleNamespace(use_aux_hidden_state=True, fc=fc_mod)
-        )
-        monkeypatch.setenv("TPU_DFLASH_SHARDED_FC", "1")
-        monkeypatch.setattr(dflash_mod, "get_tensor_model_parallel_world_size", lambda: tp_size)
-        monkeypatch.setattr(dflash_mod, "get_tensor_model_parallel_rank", lambda r=rank: r)
-        p._init_sharded_fc()
-        assert p._use_sharded_fc is True
-        assert p._fc_tp_size == tp_size
-        assert p._fc_col_chunk == in_dim // tp_size
-        assert isinstance(p._fc_rank_t, torch.Tensor) and p._fc_rank_t.tolist() == [rank]
-        local_in = (
-            x.view(num_tokens, p._fc_tp_size, p._fc_col_chunk)
-            .index_select(1, p._fc_rank_t)
-            .squeeze(1)
-        )
-        # Bit-exact match to legacy slice.
-        assert torch.equal(local_in, x[:, p._fc_col_start : p._fc_col_end])
-        partials.append(torch.matmul(local_in, p._local_fc_weight))
-
-    sharded_sum = sum(partials)
-    torch.testing.assert_close(sharded_sum, ref_out, atol=1e-5, rtol=1e-5)
-
-
 def test_p3_chunked_ctx_kv_metadata_and_cache_bit_exact(monkeypatch):
     """Wave-5 P3 (#1201/#1202): splitting ctx-KV update into <= S-token
     sub-chunks writes the EXACT same physical KV cache slots bit-for-bit across
@@ -4824,47 +4720,6 @@ def test_ds1_sharded_fused_verify_and_bonus_bit_exact_parity(
     )
     # Fused cuts collective count roughly in half (e.g. 22 -> 12 at radix=5, fast_coll=True).
     assert fused_colls < ref_colls - 8, f"Expected >=9 fewer colls, got {fused_colls} vs {ref_colls}"
-
-
-def test_ds3_sharded_fc_runtime_rank_arg_dispatch(monkeypatch) -> None:
-    """DS-3 (TPU_DFLASH_SHARDED_FC_ARG=1): passes fc_rank_t as an explicit
-    positional compiled-graph argument rather than a lifted get_attr buffer.
-    """
-    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
-
-    p = object.__new__(DFlashProposer)
-    p._use_sharded_fc = True
-    p._use_sharded_fc_arg = True
-    p._fc_rank_t = torch.tensor([3], dtype=torch.int64)
-    seen: dict[str, object] = {}
-
-    def fake_with_rank(h, pos, md, rank_t):
-        seen["with_rank"] = True
-        seen["rank_t"] = rank_t
-        return h
-
-    def fake_legacy(h, pos, md):
-        seen["legacy"] = True
-        return h
-
-    p._tpu_precompute_and_update_kv_cache_with_rank = fake_with_rank
-    p._tpu_precompute_and_update_kv_cache = fake_legacy
-
-    h_in = torch.zeros((8, 16))
-    pos_in = torch.zeros((8,), dtype=torch.int32)
-    monkeypatch.setenv("TPU_DSPARK_SMALL_ALL_REDUCE", "0")
-    out = p._call_precompute_and_update_kv_cache(h_in, pos_in, ())
-    assert out is h_in
-    assert seen.get("with_rank") is True
-    assert "legacy" not in seen
-    assert seen["rank_t"] is p._fc_rank_t
-
-    # With flag off, legacy path is preserved unchanged.
-    seen.clear()
-    p._use_sharded_fc_arg = False
-    p._call_precompute_and_update_kv_cache(h_in, pos_in, ())
-    assert seen.get("legacy") is True
-    assert "with_rank" not in seen
 
 
 def test_ds5_small_all_reduce_allow_ctx_and_bf16_embed_ar_bit_exact() -> None:

@@ -168,6 +168,18 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         global _model_all_reduce
         _model_all_reduce = None
         small_all_reduce_op.reset()
+        try:
+            from vllm_torchtpu.models.ergo import fused_ar_residual_norm
+
+            fused_ar_residual_norm.reset()
+        except Exception:
+            pass
+        try:
+            from vllm_torchtpu.spec_decode import dspark_fused_markov
+
+            dspark_fused_markov.reset()
+        except Exception:
+            pass
         super().destroy()
 
     def dispatch_router_logits(

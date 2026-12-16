@@ -56,6 +56,38 @@ def _unmasked_interior_prefill_enabled() -> bool:
     )
 
 
+def _skip_kv_zero_init_enabled() -> bool:
+    """``TPU_BATCHED_RPA_SKIP_KV_ZERO_INIT`` (default off): skip KV VMEM zero-fill when mask_invalid_v=True."""
+    return os.environ.get(
+        "TPU_BATCHED_RPA_SKIP_KV_ZERO_INIT", "0"
+    ).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _zero_spill_stream_mode() -> str:
+    """``TPU_BATCHED_RPA_ZERO_SPILL_STREAM`` (default off).
+
+    Accepted values: ``0``/``off``/``false`` (default), ``1``/``true``/``yes``/
+    ``on``/``both`` (decode + prefill), ``decode`` (decode only), or
+    ``prefill`` (prefill/mixed only).
+
+    Pure unrolled per-(b_idx, kv_head) streaming compute & in-place per-batch
+    stitch with ZERO inner ``bkv_c_sz`` ``scf.for`` loops (eliminates bulk
+    ``q``/``k_b``/``v_b``/``prev_p``/``acc_new_list`` VREG spills at 0-ULP).
+    """
+    val = os.environ.get("TPU_BATCHED_RPA_ZERO_SPILL_STREAM", "0").strip().lower()
+    if val in ("1", "true", "yes", "on", "both"):
+        return "both"
+    if val in ("decode", "dec"):
+        return "decode"
+    if val in ("prefill", "pre", "mixed"):
+        return "prefill"
+    return ""
+
+
 def prepare_inputs(
     q: jax.Array,
     k: jax.Array,
@@ -600,6 +632,38 @@ def calculate_block_sizes(
                 decode_bkv_c_sz = opt_bkv_c
             elif decode_query_size > 1:
                 decode_fixed_bq_c_sz = True
+    elif (
+        model_cfgs.sliding_window is not None
+        and model_cfgs.sliding_window > 4096
+        and serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        and serve_cfgs.attention_scope != configs.AttentionScope.NEW_TOKENS_ONLY
+    ):
+        # Opt-in long-SWA decode tuning (e.g. DSpark SWA-32768 layers, which
+        # otherwise fall between sliding_window <= 4096 and sliding_window is
+        # None and stay at b8_k4096 -> 3 KV iterations at 8K ctx instead of 1).
+        long_swa_bkv = _env_int("TPU_BATCHED_RPA_LONG_SWA_DECODE_BKV_SZ", 0)
+        if long_swa_bkv > 0:
+            decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+            eff_bkv = min(
+                utils.align_to(long_swa_bkv, decode_bkv_stride),
+                utils.align_to(model_cfgs.sliding_window, decode_bkv_stride),
+            )
+            decode_bkv_cap_override = eff_bkv
+            decode_max_bkv_sz = eff_bkv
+            long_swa_bs = _env_int("TPU_BATCHED_RPA_LONG_SWA_DECODE_BATCH_SIZE", 0)
+            if long_swa_bs > 0:
+                decode_batch_size = long_swa_bs
+            elif eff_bkv >= 32768:
+                decode_batch_size = 1
+            elif eff_bkv >= 16384:
+                decode_batch_size = 2
+            elif eff_bkv >= 8192:
+                decode_batch_size = 4
+            long_swa_bkv_c = _env_int("TPU_BATCHED_RPA_LONG_SWA_DECODE_BKV_C_SZ", 0)
+            if long_swa_bkv_c > 0:
+                decode_bkv_c_sz = long_swa_bkv_c
+            if decode_query_size > 1:
+                decode_fixed_bq_c_sz = True
 
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size,
@@ -609,7 +673,72 @@ def calculate_block_sizes(
         bkv_c_sz=decode_bkv_c_sz,
         fixed_bq_c_sz=decode_fixed_bq_c_sz,
     )
-    prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    prefill_max_bkv_sz: int | None = None
+    prefill_fixed_bq_c_sz = False
+    if (
+        tpu_info.generation == 7
+        and model_cfgs.sliding_window is not None
+        and model_cfgs.sliding_window <= 4096
+        and os.environ.get("TPU_BATCHED_RPA_SWA_PREFILL_BKV_CAP", "0").strip().lower()
+        in ("1", "true", "yes")
+    ):
+        # Short sliding-window prefill (e.g. W=512, page_size=512) wastes 75% of
+        # MXU/softmax compute and 2x KV DMA when bq=bkv=1024. Capping bq=bkv to
+        # align_to(W, bkv_stride) halves both compute and KV DMA (near-0-ULP,
+        # ~7.3e-4 max_abs on TPU7x silicon from online-softmax tile order).
+        prefill_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+        prefill_max_bkv_sz = utils.align_to(
+            max(prefill_bkv_stride, model_cfgs.sliding_window),
+            prefill_bkv_stride,
+        )
+        swa_prefill_bs = _env_int("TPU_BATCHED_RPA_SWA_PREFILL_BATCH_SIZE", 0)
+        if swa_prefill_bs > 0:
+            prefill_batch_size = swa_prefill_bs
+    elif tpu_info.generation == 7 and model_cfgs.sliding_window is None:
+        global_prefill_bs = _env_int("TPU_BATCHED_RPA_GLOBAL_PREFILL_BATCH_SIZE", 0)
+        if global_prefill_bs > 0:
+            prefill_batch_size = global_prefill_bs
+    prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size,
+        max_bkv_sz=prefill_max_bkv_sz,
+        fixed_bq_c_sz=prefill_fixed_bq_c_sz,
+    )
+    if prefill_max_bkv_sz is not None:
+        swa_prefill_bqc = _env_int("TPU_BATCHED_RPA_SWA_PREFILL_BQ_C_SZ", 0)
+        if (
+            swa_prefill_bqc == 0
+            and prefill_block_sizes.bq_sz == 512
+            and prefill_block_sizes.bq_c_sz < 128
+        ):
+            # TPU7x silicon microbench: bq_c_sz=128 is fastest at T=8192
+            # (18.96 vs 20.23 ms/48L for c=64) and ties c=64 at T=4096.
+            swa_prefill_bqc = 128
+        if (
+            swa_prefill_bqc > 0
+            and swa_prefill_bqc <= prefill_block_sizes.bq_sz
+            and prefill_block_sizes.bq_sz % swa_prefill_bqc == 0
+        ):
+            prefill_block_sizes = configs.BlockSizes(
+                bq_sz=prefill_block_sizes.bq_sz,
+                bq_c_sz=swa_prefill_bqc,
+                bkv_sz=prefill_block_sizes.bkv_sz,
+                batch_size=prefill_block_sizes.batch_size,
+                bkv_c_sz=prefill_block_sizes.bkv_c_sz,
+            )
+    elif tpu_info.generation == 7 and model_cfgs.sliding_window is None:
+        global_prefill_bqc = _env_int("TPU_BATCHED_RPA_GLOBAL_PREFILL_BQ_C_SZ", 0)
+        if (
+            global_prefill_bqc > 0
+            and global_prefill_bqc <= prefill_block_sizes.bq_sz
+            and prefill_block_sizes.bq_sz % global_prefill_bqc == 0
+        ):
+            prefill_block_sizes = configs.BlockSizes(
+                bq_sz=prefill_block_sizes.bq_sz,
+                bq_c_sz=global_prefill_bqc,
+                bkv_sz=prefill_block_sizes.bkv_sz,
+                batch_size=prefill_block_sizes.batch_size,
+                bkv_c_sz=prefill_block_sizes.bkv_c_sz,
+            )
 
     return decode_block_sizes, prefill_block_sizes
 
@@ -643,6 +772,9 @@ def calculate_block_sizes(
         "return_raw_output",
         "skip_empty_pass",
         "unmasked_interior_prefill",
+        "skip_kv_zero_init",
+        "zero_spill_stream",
+        "decode_only",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -692,6 +824,9 @@ def _ragged_paged_attention_jit(
     precomputed_mixed_schedule: schedule.RpaSchedule | None = None,
     skip_empty_pass: bool = False,
     unmasked_interior_prefill: bool = False,
+    skip_kv_zero_init: bool = False,
+    zero_spill_stream: bool | str = False,
+    decode_only: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -857,6 +992,8 @@ def _ragged_paged_attention_jit(
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
         unmasked_interior_prefill=unmasked_interior_prefill,
+        skip_kv_zero_init=skip_kv_zero_init,
+        zero_spill_stream=zero_spill_stream,
     )
 
     if prepared_inputs is None:
@@ -1074,12 +1211,28 @@ def _ragged_paged_attention_jit(
             lse_out = None
         return o_out, kv_out, lse_out
 
-    if skip_empty_pass or precomputed_decode_schedule is not None or precomputed_mixed_schedule is not None:
-        dec_pred = distribution[0] > 0
-        mix_pred = distribution[2] > distribution[0]
+    if decode_only:
+        # Statically decode-only path (e.g. DSpark/DFlash draft forward where
+        # distribution == [N, N, N]): skip MIXED schedule generation, dead RPAm
+        # compilation, and both lax.cond wrappers (which add ~123 us/step across
+        # 5 draft layers in live XProf).
         dec_cfgs, dec_cls, dec_es = _prepare_mode_cfg(configs.RpaCase.DECODE)
         dec_sched = _compute_schedule(
-            configs.RpaCase.DECODE, dec_cfgs, dec_cls, dec_es, run_pred=dec_pred
+            configs.RpaCase.DECODE, dec_cfgs, dec_cls, dec_es, run_pred=None
+        )
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init, dec_sched
+        )
+    elif skip_empty_pass or precomputed_decode_schedule is not None or precomputed_mixed_schedule is not None:
+        dec_pred = distribution[0] > 0
+        mix_pred = distribution[2] > distribution[0]
+        # Keep _compute_schedule top-level (run_pred=None) so XLA preserves
+        # cross-layer schedule CSE across hybrid KV-cache groups (16x total
+        # instead of 64x/128x inside stablehlo.case), and gate ONLY the RPA
+        # kernel call with lax.cond to skip empty RPAm (decode) / RPAd (prefill).
+        dec_cfgs, dec_cls, dec_es = _prepare_mode_cfg(configs.RpaCase.DECODE)
+        dec_sched = _compute_schedule(
+            configs.RpaCase.DECODE, dec_cfgs, dec_cls, dec_es, run_pred=None
         )
         o_hbm_alias_q_hbm, kv_cache, lse_hbm = lax.cond(
             dec_pred,
@@ -1089,7 +1242,7 @@ def _ragged_paged_attention_jit(
         )
         mix_cfgs, mix_cls, mix_es = _prepare_mode_cfg(configs.RpaCase.MIXED)
         mix_sched = _compute_schedule(
-            configs.RpaCase.MIXED, mix_cfgs, mix_cls, mix_es, run_pred=mix_pred
+            configs.RpaCase.MIXED, mix_cfgs, mix_cls, mix_es, run_pred=None
         )
         o_hbm_alias_q_hbm, kv_cache, lse_hbm = lax.cond(
             mix_pred,
@@ -1175,12 +1328,19 @@ def ragged_paged_attention(
     precomputed_mixed_schedule: schedule.RpaSchedule | None = None,
     skip_empty_pass: bool | None = None,
     unmasked_interior_prefill: bool | None = None,
+    skip_kv_zero_init: bool | None = None,
+    zero_spill_stream: bool | str | None = None,
+    decode_only: bool = False,
 ):
     """Experimental batched RPA wrapper resolving env block/skip configs outside jax.jit."""
     if skip_empty_pass is None:
         skip_empty_pass = _skip_empty_pass_enabled()
     if unmasked_interior_prefill is None:
         unmasked_interior_prefill = _unmasked_interior_prefill_enabled()
+    if zero_spill_stream is None:
+        zero_spill_stream = _zero_spill_stream_mode()
+    if skip_kv_zero_init is None:
+        skip_kv_zero_init = _skip_kv_zero_init_enabled()
     # Resolve decode_block_sizes outside jax.jit so env overrides (e.g.
     # TPU_BATCHED_RPA_DECODE_BKV_SZ) cannot collide across JIT cache entries
     # when K2b knobs change between calls.
@@ -1233,6 +1393,8 @@ def ragged_paged_attention(
                 else skip_kv_update
             ),
             mask_invalid_v=mask_invalid_v,
+            skip_kv_zero_init=skip_kv_zero_init,
+            zero_spill_stream=zero_spill_stream,
         )
         def_dec, def_pre = calculate_block_sizes(
             resolved_mcfg,
@@ -1286,4 +1448,7 @@ def ragged_paged_attention(
         precomputed_mixed_schedule=precomputed_mixed_schedule,
         skip_empty_pass=skip_empty_pass,
         unmasked_interior_prefill=unmasked_interior_prefill,
+        skip_kv_zero_init=skip_kv_zero_init,
+        zero_spill_stream=zero_spill_stream,
+        decode_only=decode_only,
     )

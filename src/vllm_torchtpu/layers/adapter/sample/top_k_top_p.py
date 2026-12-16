@@ -557,6 +557,7 @@ def _sharded_fast_coll() -> bool:
         "1",
         "true",
         "yes",
+        "on",
     )
 
 
@@ -668,13 +669,14 @@ def sharded_prob_radix_bsearch(
 
     Packs all ``(2^w - 1)`` candidate probability masses into a single
     ``f32[B, max_m]`` ``all_reduce_sum`` per radix pass (8 tiny collectives at
-    ``radix=4``, 6 at ``radix=5``) so the full ``[B, V]`` distribution is never
-    gathered across TP ranks.
+    ``radix=4``, 6 at ``radix=5``, 10 at ``radix=3``) so the full ``[B, V]``
+    distribution is never gathered across TP ranks.
     """
     ar = _default_tp_all_reduce_sum if all_reduce_sum is None else all_reduce_sum
     batch_shape = local_probs.shape[:-1]
     device = local_probs.device
     current_bits = torch.zeros(batch_shape, dtype=torch.int32, device=device)
+
     for shift, width in _radix_schedule(30, radix):
         max_m = min((1 << width) - 1, _ONE_F32_BITS >> shift)
         if max_m <= 0:
