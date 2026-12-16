@@ -19,11 +19,13 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from runner_output_test_utils import _pre_copy_state
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import SUBST_INDEX_CACHE_SIZE, TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncPreResults
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 
@@ -50,6 +52,7 @@ def test_async_results_do_not_overwrite_recomputed_request(transition, num_draft
     )
     runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
+    runner._async_subst_prep_cache = BoundedCache(SUBST_INDEX_CACHE_SIZE)
     runner.speculative_config = (
         SimpleNamespace(num_speculative_tokens=num_drafts) if num_drafts else None
     )
@@ -65,6 +68,7 @@ def test_async_results_do_not_overwrite_recomputed_request(transition, num_draft
         spec_decode_num_rejected_tokens=rejected if num_drafts else None,
         num_draft_per_req={0: num_drafts, 1: num_drafts},
         wait_for_copy=lambda: copied,
+        copy_state=_pre_copy_state(copied),
     )
     runner._pre_async_results = previous
     runner._install_spec_token_room_guard = lambda: None
@@ -190,6 +194,7 @@ def test_request_skipped_by_zero_token_step_rejoins_with_settled_drafts():
     class FakeCopyState:
         # Draft 71 accepted, then bonus 72; draft 9 rejected.
         sampled_token_ids_cpu = torch.tensor([[71, 72, -1]], dtype=torch.int32)
+        sampled_token_ids_list = [[71, 72, -1]]
 
         def wait(self):
             pass

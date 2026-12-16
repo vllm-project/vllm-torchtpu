@@ -60,6 +60,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
             mamba_boundary_plans=None,
             pooler_output_list=[],
             top_tokens=False,
+            topk_candidates_packed=False,
             distributed_sampling_modes=[],
             kv_save_nan_check=None,
             prompt_logprobs_chunks=[],
@@ -85,6 +86,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
             for r in req_ids
         },
         num_prompt_logprobs={},
+        _ZERO_PLACEHOLDERS=TPUModelRunner._ZERO_PLACEHOLDERS,
         device=torch.device("cpu"),
         model_config=SimpleNamespace(max_logprobs=5),
         _unfenced_h2d_sources=[],
@@ -145,6 +147,12 @@ def _host_copy_state(chunks, lengths, **kwargs):
         copy_ready_event=MagicMock(),
         **kwargs,
     )
+
+
+def _pre_copy_state(tokens):
+    """The copy state of a previous step whose sampled tokens reached the
+    host as `tokens`, as `AsyncPreResults.copy_state` holds it."""
+    return _host_copy_state([tokens], [tokens.shape[0]])
 
 
 def plain_step_runner(logits: torch.Tensor) -> SimpleNamespace:
@@ -283,6 +291,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         phase_based_profiler=None,
         _is_async_drafter=False,
         _greedy_top_tokens_this_step=lambda: False,
+        _topk_candidates_this_step=lambda: False,
         _distributed_sampling_step_eligible=lambda: False,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
@@ -320,7 +329,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _flush_mamba_state_seed_copies=lambda: None,
         _reset_read_offsets_for_new_requests=lambda *_args: None,
         input_ids=torch.zeros(bucket, dtype=torch.int32),
-        _apply_async_token_substitution=lambda ids, *_args: ids,
+        _apply_async_token_substitution=lambda ids, *_args, **_kwargs: ids,
         _record_input_staging_fence=lambda: None,
         _get_model_inputs=lambda ids, _mm: (ids, None),
         _token_padding_update=lambda _n: None,

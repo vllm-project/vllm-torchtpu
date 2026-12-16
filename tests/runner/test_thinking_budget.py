@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 import torch
 from runner_input_test_utils import _make_sample_runner
+from runner_output_test_utils import _pre_copy_state
 from upstream_thinking_budget_state import ThinkingBudgetStateHolder
 from vllm import SamplingParams
 from vllm.config.reasoning import ReasoningConfig
@@ -203,6 +204,7 @@ def _set_exec_state(
         mamba_boundary_plans=None,
         pooler_output_list=[],
         top_tokens=top_tokens,
+        topk_candidates_packed=False,
         distributed_sampling_modes=[],
         kv_save_nan_check=None,
         prompt_logprobs_chunks=[],
@@ -1106,6 +1108,7 @@ class TestLifecyclePreemptionAndChunkedPrefill:
             wait_for_copy=lambda: (
                 events0.append("copy") or torch.tensor([[42]], dtype=torch.int64)
             ),
+            copy_state=_pre_copy_state(torch.tensor([[42]], dtype=torch.int64)),
         )
         logits0 = torch.zeros((4, 128))
         logits0[0, 55] = 8.0
@@ -1140,6 +1143,7 @@ class TestLifecyclePreemptionAndChunkedPrefill:
             wait_for_copy=lambda: (
                 events1.append("copy") or torch.tensor([[11]], dtype=torch.int64)
             ),
+            copy_state=_pre_copy_state(torch.tensor([[11]], dtype=torch.int64)),
         )
         logits1 = torch.zeros((4, 128))
         logits1[:, 55] = 8.0
