@@ -135,7 +135,7 @@ def ws_seq_fn(o, cfg, nl, moe="ep"):
     return out
 
 
-def ws_period_fn(o, cfg, nl, moe="ep"):
+def ws_period_fn(o, cfg, nl, moe="ep", bskip=None):
     from vllm_torchtpu.kernels.experimental.mkb import ep_layer, ws_period, ws_tp_tail
     sn = C._scale_name(cfg, 0)
     kv, idx, sc = o["kv_stk"], o["idx_stk"], o[f"{sn}_stk"]
@@ -157,7 +157,7 @@ def ws_period_fn(o, cfg, nl, moe="ep"):
         ep = _ep_stage(o, cfg, t, h, nq, gate, form)
         ep_ops = dict(small, w13=o["ep_w13_stk"], s13=o["ep_s13_stk"], w2=o["ep_w2_stk"], s2e=o["ep_s2_stk"],
                       moves=o["ep_rx_moves_stk"])
-    return _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq)
+    return _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq, bskip)
 
 
 def _ep_stage(o, cfg, t, h, nq, gate, form):
@@ -170,14 +170,14 @@ def _ep_stage(o, cfg, t, h, nq, gate, form):
                            interpret=cfg.interpret)
 
 
-def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq):
+def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq, bskip=None):
     from vllm_torchtpu.kernels.experimental.mkb import ws_period
     nxt_ops = dict(nw2=r("nxt_nw2", h), wq=o["nxt_wq_stk"], sq=r("nxt_sq", nq))
     period = ws_period.Period(nl=4, n=nl // 4, rows0=tuple(M._row0(cfg, j) for j in range(4)))
     qkv, res, kv, idx, sc = ws_period.ws_period_call(
         plan, meta, o["qkv"], o["residual"], o["cos_sin"], o["qkt_stk"], kv, idx, sc, o["wo_stk"],
         r("so", h), s_table, me, ep_ops, nxt_ops, period=period, geom=geom, ep=ep, ar_tab=tab,
-        interpret=cfg.interpret, alias_caches=cfg.interpret)
+        interpret=cfg.interpret, alias_caches=cfg.interpret, ka_barrier_skip=bskip)
     out = {"qkv": qkv, "residual": res, "kv_stk": kv, "idx_stk": idx, f"{sn}_stk": sc}
     if not cfg.interpret:
         out = dict(zip(out, lax.optimization_barrier(tuple(out.values()))))
@@ -200,14 +200,14 @@ def ws_seq(t, cfg, nl=None, moe="ep"):
                   compare=("qkv", "residual"), family="ws", meta=dict(pages=pages, layers=nl))
 
 
-def ws_period(t, cfg, nl=None, moe="ep"):
+def ws_period(t, cfg, nl=None, moe="ep", bskip=None, name=None):
     cfg, nl = _cfg(cfg), nl or NL
     ops, pages = _operands(t, cfg, nl, stacked=True, moe=moe)
     sn = C._scale_name(cfg, 0)
     outs = ("qkv", "residual", "kv_stk", "idx_stk", f"{sn}_stk")
     carry = {k: k for k in outs}
-    return C.Case("ws_period" + ("_tp" if moe == "tp" else ""), t, cfg, ops,
-                  functools.partial(ws_period_fn, cfg=cfg, nl=nl, moe=moe), outs, carry,
+    return C.Case(name or ("ws_period" + ("_tp" if moe == "tp" else "")), t, cfg, ops,
+                  functools.partial(ws_period_fn, cfg=cfg, nl=nl, moe=moe, bskip=bskip), outs, carry,
                   compare=("qkv", "residual"), family="ws", meta=dict(pages=pages, layers=nl))
 
 
@@ -217,3 +217,8 @@ def ws_seq_tp(t, cfg, nl=None):
 
 def ws_period_tp(t, cfg, nl=None):
     return ws_period(t, cfg, nl, moe="tp")
+
+
+def ws_period_tp_bs(t, cfg, nl=None):
+    """ws_period_tp with Kernel A's entry barrier only in the first layer (persistent AR scratch)."""
+    return ws_period(t, cfg, nl, moe="tp", bskip=True, name="ws_period_tp_bs")

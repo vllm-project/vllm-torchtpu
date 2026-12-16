@@ -21,6 +21,13 @@ class ToVmem:
     ref: object
 
 
+@dataclasses.dataclass(frozen=True)
+class Given:
+    """A scratch entry the parent already holds (e.g. persistent across a loop): run() passes the ref as is instead
+    of allocating it in its scoped region."""
+    ref: object
+
+
 def _vmem_like(ref):
     return pltpu.VMEM(tuple(ref.shape), ref.dtype)
 
@@ -30,7 +37,7 @@ def shapes(operands, outputs, scratch):
     ins = [o for o in operands if isinstance(o, ToVmem)]
     outs = [o for o in outputs if isinstance(o, ToVmem)]
     return ([_vmem_like(o.ref) for o in ins] + [_vmem_like(o.ref) for o in outs]
-            + [pltpu.SemaphoreType.DMA((max(len(ins) + len(outs), 1),))] + list(scratch))
+            + [pltpu.SemaphoreType.DMA((max(len(ins) + len(outs), 1),))] + [x for x in scratch if not isinstance(x, Given)])
 
 
 def run(kern, operands, outputs, scratch, *, lead=(), bufs=None):
@@ -42,7 +49,10 @@ def run(kern, operands, outputs, scratch, *, lead=(), bufs=None):
 
     def body(*bufs):
         in_v, out_v = bufs[:len(ins)], bufs[len(ins):len(ins) + len(outs)]
-        sem, scr = bufs[len(ins) + len(outs)], bufs[len(ins) + len(outs) + 1:]
+        sem, scr = bufs[len(ins) + len(outs)], list(bufs[len(ins) + len(outs) + 1:])
+        if any(isinstance(x, Given) for x in scratch):  # re-interleave the parent's refs in scratch order
+            it = iter(scr)
+            scr = [x.ref if isinstance(x, Given) else next(it) for x in scratch]
         cps = [pltpu.make_async_copy(operands[i].ref, v, sem.at[j]) for j, (i, v) in enumerate(zip(ins, in_v))]
         for c in cps:
             c.start()

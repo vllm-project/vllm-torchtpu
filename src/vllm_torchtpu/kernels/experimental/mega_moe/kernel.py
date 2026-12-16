@@ -61,6 +61,11 @@ from jax.experimental.pallas import tpu as pltpu
 # stage: barrier counts are fungible, so stages sharing the call's one barrier semaphore could consume each other's
 # signals. None = the call's barrier semaphore (the standalone served call).
 BARRIER_OVERRIDE = [None]
+# BARRIER_SKIP[0] (set by a parent kernel while it traces this body): False = the entry barrier round as always; True =
+# no round; a traced bool = skip it when true (pl.when). The parent must prove every peer has left its previous use of
+# this body's remote-written scratch (mkb.ws_period: persistent AR landing buffers / sems, the attention rounds of the
+# same layer cover all ranks).
+BARRIER_SKIP = [False]
 # PRESTAGE[0] (opt-in, set by a parent kernel while it traces this body; wdma only): the router / shared-expert weights
 # (and, with qkvn, the next layer's qkv weight) are already in flight into the PARENT's VMEM, started earlier than
 # this body's entry (MKB: at layer entry, under the attention stages). {"w": ((gate_v, w1s_v, w2s_v), copies),
@@ -590,11 +595,17 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     cw = h // n
     f2 = 2 * fs
 
-    if barrier and "nobarrier" not in probe:
+    if barrier and "nobarrier" not in probe and BARRIER_SKIP[0] is not True:
         bsem = _barrier_semaphore()
-        for d in range(n):
-            pl.semaphore_signal(bsem, inc=1, device_id=(d,), device_id_type=_MESH)
-        pl.semaphore_wait(bsem, n)
+
+        def _round():
+            for d in range(n):
+                pl.semaphore_signal(bsem, inc=1, device_id=(d,), device_id_type=_MESH)
+            pl.semaphore_wait(bsem, n)
+        if BARRIER_SKIP[0] is False:
+            _round()
+        else:
+            pl.when(jnp.logical_not(BARRIER_SKIP[0]))(_round)
     if wdma and wdma_at == "bar":
         for c in wcp:
             c.start()

@@ -19,6 +19,7 @@ with qkv_next (Kernel A's forms): the reference is the chain of those per-layer 
 
 import dataclasses
 import functools
+import os
 from math import prod
 
 import jax
@@ -39,6 +40,25 @@ from vllm_torchtpu.models.minimax_m3.kernels.msa_write import _hadamard
 
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
 _bytes = c32_layer._bytes
+# MKB_WS_KA_BARRIER_SKIP=1: Kernel A's entry barrier round only in the program's first layer. Its remote-written scratch
+# (AR landing buffers, RH / hier blocks, AR DMA sems) is persistent, so the only hazard is a peer still in its previous
+# use (AR2 of layer l-1), and layer l's attention rounds cover every rank first: the gather round the 4-rank lane group,
+# the fused round the DCP partner (who passed its own group's gather round). The first layer keeps the round (a peer may
+# still be in the previous call).
+KA_BARRIER_SKIP = os.environ.get("MKB_WS_KA_BARRIER_SKIP", "0") == "1"
+# vmem limit cap: physical 63.94 MiB (one program: no XLA prefetch needs room next to it)
+VMEM_CAP = int(float(os.environ.get("MKB_WS_VMEM_CAP_MIB", "63.9")) * (1 << 20))
+
+
+def ka_remote_scratch(parts):
+    """Indices of Kernel A's scratch written by peers (or signalled by them), wdma + qkvn layout (mega_moe._build):
+    0 AR2 AG landing (qkvn out), 3 recv1, 5 y1 (AR1 AG landing), 6 recv2, 11..len-9 the hier / RH blocks, len-5 / len-4
+    the AR1 / AR2 DMA sems."""
+    n = len(parts.scratch)
+    idx = [0, 3, 5, 6] + list(range(11, n - 8)) + [n - 5, n - 4]
+    sems = [parts.scratch[i] for i in (n - 5, n - 4)]
+    assert all(not hasattr(s, "dtype") or "sem" in str(getattr(s, "dtype", "")) for s in sems), sems
+    return idx
 
 # EP operand names, in WsMoe stack order
 EP_NAMES = ("nw", "bias", "s1", "s2", "gate", "w1s", "w2s", "w13", "s13", "w2", "s2e", "moves")
@@ -61,7 +81,7 @@ class Period:
 
 
 def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ep_ops, nxt_ops,
-                   *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None):
+                   *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, ka_barrier_skip=None):
     """period.layers c32 decode layers per rank in one call. plan / meta / cos_sin / s_table / me as
     c32_split_layer; qkv0 [T, Nq] bf16 the first layer's qkv, res0 [T, H] bf16 its residual; qk_tab [L, 11, D] f32,
     kv / idx [L, ...], sc [L / sc_share, ...] the layer-major caches; o_w [L, Hl D, H] e4m3, o_s [L, 1, H] f32;
@@ -157,6 +177,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         (q_v, k_v, v_v, iq_v, ik_v, gat_v, qrows_v, scores_v, cand_v, a2a_in, a2a_out, qrot_v, attn_v, xa_v,
          ow_v, os_v, stab_v, psem, gsend, grecv, asend, arecv, bar) = take(23)
         fbufs = take(len(fused_bufs)) if interpret else None
+        ka_p = dict(zip(ka_idx, take(len(ka_idx))))
+        ka_scr = [stage.Given(ka_p[i]) if i in ka_p else s_ for i, s_ in enumerate(parts.scratch)]
 
         # ---- once per call: step tables (SMEM), staged operands, AR layout table ----
         cps = [pltpu.make_async_copy(h, v, ssem.at[i]) for i, (h, v) in
@@ -277,8 +299,13 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     ops.append(h if hbm_kind[i] else stage.ToVmem(h))
                 else:
                     ops.append(None)
-            with barrier(mk, bar.at[3]):
-                stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], parts.scratch, lead=(None, tab_s))
+            if skip:
+                mk.BARRIER_SKIP[0] = lay != P.base
+            try:
+                with barrier(mk, bar.at[3]):
+                    stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], ka_scr, lead=(None, tab_s))
+            finally:
+                mk.BARRIER_SKIP[0] = False
             sc.close()
 
         def period_body(p, carry):
@@ -318,8 +345,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         *gpart.scratch, *apart.scratch,
         pltpu.SemaphoreType.REGULAR((4,)),                 # barrier rounds: gather, all-to-all, fused, Kernel A
     ]
-    scratch = staged_scratch + persist + list(fused_bufs)
-    persist_bytes = _bytes(staged) + _bytes(persist)
+    skip = KA_BARRIER_SKIP if ka_barrier_skip is None else bool(ka_barrier_skip)
+    ka_idx = ka_remote_scratch(parts) if skip else []
+    ka_pers = [parts.scratch[i] for i in ka_idx]
+    scratch = staged_scratch + persist + list(fused_bufs) + ka_pers
+    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(ka_pers)
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
     ka_bytes = ep.vmem_scoped if tp else parts.vmem_used + ep.sparts["vmem_bytes"]
     vmem = persist_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"], ka_bytes) + (8 << 20)
@@ -335,7 +365,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             out_specs=[anyspec] * len(t_out), scratch_shapes=scratch),
         out_shape=t_out,
         input_output_aliases={cache_at + i: 2 + i for i in range(3)} if alias else {},
-        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 63 << 20),
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, VMEM_CAP),
                                              disable_bounds_checks=True),
         # Kernel A's barrier rounds signal remote devices: the TPU-semantic interpreter (the discharge one has no
         # remote signal)
