@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -1344,6 +1345,12 @@ class Eagle3Proposer:
                 "in eagle3, or no hidden_states were captured). "
                 "Ensure target verify step correctly recorded state."
             )
+        if len(chunks) > 1:
+            # The token counts hold the target's last chunk, and an earlier
+            # chunk may hold more valid rows in the same bucket: drafts must
+            # not drop rows in the low-latency TP all-reduce. One chunk keeps
+            # them: its draft rows are at most its valid tokens, first.
+            token_padding.clear_token_counts()
         # First pass, per chunk — mirrors the target's chunked verify forward.
         # _prepare_draft_inputs returns last_token_indices padded to the chunk's
         # loop bucket p, so the per-request gathers/carries below are
