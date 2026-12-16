@@ -521,7 +521,7 @@ def arm(model: Any) -> None:
     ep_layers = [ly for ly, m in zip(moe_layers, routed_layers) if not moe_tp_dense.active(m)]
     if ep_layers:
         copy_ep(ep_layers, moe_offset=len(routed_layers) - len(ep_layers))
-    xla = [n.strip() for n in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.split(",") if n.strip()]
+    xla = [n.strip() for n in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.replace("+", ",").split(",") if n.strip()]  # "+" too (comma-separated recipe env lists)
     if xla:
         groups = _xla_linear_groups(_decoder_layers(model), xla)
         for g in ("sh_gu", "sh_dn"):

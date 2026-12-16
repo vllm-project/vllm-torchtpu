@@ -120,7 +120,7 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     offs.append(_fit_rows("nw2", [r for _, r in pre_next], first, hi=own_last))  # layer l + 1's input norm
     # MKB-only copies (XLA stacks under ws, copy_ep): rows follow the holders' order (decoder layers / MoE layers)
     from vllm_torchtpu import envs
-    xla = {x.strip() for x in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.split(",") if x.strip()}
+    xla = {x.strip() for x in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.replace("+", ",").split(",") if x.strip()}
     if not {"oproj", "shared", "qkv"} <= xla:
         raise RuntimeError("MODE=ws: needs TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=oproj,shared,qkv (MKB-only copies)")
     for grp in ("oproj_w", "oproj_s", "qkv_w", "qkv_s", "sh_gu_w", "sh_gu_s", "sh_dn_w", "sh_dn_s", "ep_gate",

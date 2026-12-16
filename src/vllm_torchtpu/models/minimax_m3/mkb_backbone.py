@@ -177,7 +177,7 @@ WS_FIRST = 4  # MODE=ws: the program's first layer (aligned to the 4-layer scale
 
 def ws_buckets() -> tuple:
     """MODE=ws: the decode T the whole-step program serves (TPU_MINIMAX_M3_MK_WS_BUCKETS)."""
-    return tuple(sorted(int(x) for x in str(envs.TPU_MINIMAX_M3_MK_WS_BUCKETS).split(",") if x.strip()))
+    return tuple(sorted(int(x) for x in str(envs.TPU_MINIMAX_M3_MK_WS_BUCKETS).replace("+", ",").split(",") if x.strip()))  # "+" or ","
 
 
 def ws_windows(buckets=None, paddings=None) -> tuple:
@@ -716,7 +716,7 @@ def ws_env_refusals(env: Mapping[str, str]) -> list[str]:
                    "Kernel A segments)")
     raw = env.get("TPU_MINIMAX_M3_MK_WS_BUCKETS", "32,64,96")
     try:
-        buckets = sorted(int(x) for x in str(raw).split(",") if x.strip())
+        buckets = sorted(int(x) for x in str(raw).replace("+", ",").split(",") if x.strip())
         skip = skip_tokens(env.get("TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""))
         lo = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS", "0") or 0)
         hi = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32") or 32)
