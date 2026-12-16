@@ -31,6 +31,7 @@ from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    PAW_CONNECTOR_WARMTH_KEY,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
@@ -92,6 +93,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         TPU_ARTIFACT_STORE_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        PAW_CONNECTOR_WARMTH_KEY,
         cpu_pinning.KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,

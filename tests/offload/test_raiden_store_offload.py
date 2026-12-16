@@ -5592,6 +5592,22 @@ class TestExternalPrefixProbe(unittest.TestCase):
         )
         self.assertTrue(all(not c.args[2] for c in lookups))  # pin_found=False
 
+    def test_storage_and_peer_keys_end_the_count_on_a_global_manager(self):
+        # Key 0 on host, key 1 only in the storage tier, key 2 only on a peer.
+        # The store answers storage hits past the first host miss, so only a
+        # host-or-HBM status may count; the registry is never asked, since
+        # `schedule()` must not wait on it.
+        manager = make_global_manager(self.store)
+        seed_host_entries(self.store, _key(0))
+        seed_storage_entries(self.store, _key(1))
+        seed_global_entries(self.store, _key(2))
+        keys = [_key(n) for n in range(4)]
+        self.assertEqual(manager.count_resident_prefix(keys), 1)
+        lookups = self.store.calls_named("lookup")
+        self.assertTrue(lookups)
+        self.assertTrue(all(not c.args[1] for c in lookups))  # enable_global=False
+        self.assertTrue(all(not c.args[2] for c in lookups))  # pin_found=False
+
     def test_cold_prompt_costs_one_small_probe(self):
         keys = [_key(n) for n in range(64)]
         self.assertEqual(self.manager.count_resident_prefix(keys), 0)
