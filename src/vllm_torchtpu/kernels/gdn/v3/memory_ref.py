@@ -302,7 +302,7 @@ class _GranuleStateRef(BaseBufferedRef):
 
           * Unified pool: 128 words (one lane row). Region offsets are in lane
             rows, and `ref` is the KV pool, not the state. Recurrent states
-            always use a compact VMEM window (`compact_recurrent_state`),
+            always use a compact VMEM window (see `create_allocs`),
             whose last axis is already 128 words.
           * Dense, last axis of exactly 128 words: one row per granule.
           * Dense, last axis > 128 words: the whole row, since one row already
@@ -579,7 +579,7 @@ def create_allocs(
         cfg.kq_head_dim // packing,
         cfg.v_head_dim,
     )
-    if cfg.compact_recurrent_state:
+    if cfg.is_shared:
         # Split each row into 128-lane chunks (one for d_v == 128) so the
         # window's bytes are row-major and match the pool (see
         # `vmem_ldst.load_compact_rows`).

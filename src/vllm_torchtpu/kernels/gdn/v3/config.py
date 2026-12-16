@@ -114,15 +114,6 @@ class GDNConfig:
         return 0
 
     @property
-    def compact_recurrent_state(self) -> bool:
-        """Whether the recurrent state VMEM windows use compact layout.
-
-        The unified pool always holds the state as `(..., d_k // packing,
-        d_v // num_lanes, 1, num_lanes)` uint32 words, row-major like the pool.
-        """
-        return self.is_shared
-
-    @property
     def chunk_size(self) -> int:
         if self.mode == GDNMode.PER_SEQ:
             return self.tile_size

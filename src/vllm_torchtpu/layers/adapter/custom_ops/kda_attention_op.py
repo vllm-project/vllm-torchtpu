@@ -454,7 +454,7 @@ def _run_in_place_pooled_kda(
 
     The kernel addresses manager blocks (`is_shared=True`) through a free
     reshape of the pool; the recurrent state stays row-major in the pool and
-    compact in VMEM (see `GDNConfig.compact_recurrent_state`).
+    compact in VMEM (see `memory_ref.create_allocs`).
     """
     expected_packing = 4 // jnp.dtype(pool.dtype).itemsize
     if pool.shape[-2] != expected_packing:

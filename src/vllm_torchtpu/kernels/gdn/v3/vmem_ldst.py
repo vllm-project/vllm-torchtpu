@@ -154,7 +154,7 @@ def load_and_select_states(
             of shape [seq_tile_size, 1, num_v_heads, kq_head_dim // packing,
             v_head_dim] (dense), or [..., kq_head_dim // packing,
             v_head_dim // num_lanes, 1, num_lanes] on the unified pool
-            (`cfg.compact_recurrent_state`).
+            (`cfg.is_shared`).
         carry_conv_scratch_ref: Optional inter-tile convolution carry of shape
             [seq_tile_size, prev_kernel_size, 1, dim_size].
         carry_recurrent_scratch_ref: Optional inter-tile recurrent state carry of
@@ -189,7 +189,7 @@ def load_and_select_states(
 
         # Unpack the uint32 words to the state dtype, then upcast because
         # compute runs in fp32.
-        if cfg.compact_recurrent_state:
+        if cfg.is_shared:
             hbm_recurrent_words = load_compact_rows(recurrent_in_slot_ref.at[idx, 0])
             # Free reshape: the wrapper requires (d_k // packing) % num_sublanes
             # == 0. The bitcast below then unpacks bf16 rows as in the dense path.

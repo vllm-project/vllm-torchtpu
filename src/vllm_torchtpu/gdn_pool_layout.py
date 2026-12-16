@@ -86,7 +86,7 @@ def pooled_gdn_ssm_is_wide(head_v_dim: int) -> bool:
 
     The pool stores such a state row-major, `(heads, d_k, d_v)`, like any
     other; GDN v3 always holds pool states in a compact VMEM layout
-    (`GDNConfig.compact_recurrent_state`).
+    (`memory_ref.create_allocs`).
     """
     return head_v_dim > GRANULE_FP32_WORDS
 

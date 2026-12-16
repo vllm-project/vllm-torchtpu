@@ -205,7 +205,7 @@ def inner_kernel(
     new_recurrent_words = pltpu.bitcast(
         new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
     )
-    if cfg.compact_recurrent_state:
+    if cfg.is_shared:
         # One row per (seq, window, head, packed k row); free since
         # (d_k // packing) % num_sublanes == 0.
         vmem_ldst.store_compact_rows(
@@ -574,7 +574,7 @@ def fused_conv1d_gdn(
     mxu_column_size = int(tpu_info.mxu_column_size)
     # The unified pool addresses its state regions in lane-row granules and
     # always uses a compact recurrent VMEM window
-    # (`GDNConfig.compact_recurrent_state`) of uint32 words, whose rows are
+    # (see `memory_ref.create_allocs`) of uint32 words, whose rows are
     # only reshaped for free when d_k // packing is a sublane multiple.
     if is_shared and (d_v < num_lanes or d_v % num_lanes != 0):
         raise NotImplementedError(
