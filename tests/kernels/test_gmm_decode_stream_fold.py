@@ -515,3 +515,37 @@ def test_fused_moe_func_fold_ragged_bitwise_c32(monkeypatch):
         got = run("1")
         assert calls, num_tokens
         np.testing.assert_array_equal(got, want)
+
+
+def _pairs(s):
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+    return scale_pairs.pack(s.astype(jnp.bfloat16))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("num_tokens,share,rcap", [(128, 0.3, 512), (192, 0.2, 256)])
+def test_fold_stacked_matches_layer(num_tokens, share, rcap, packed):
+    """layer=: [L, ...] stacks read at row `layer` in place == the layer's own arrays (bitwise), f32 scales and
+    bf16-pair scales (int32 words)."""
+    layers, at = 3, 1
+    per = []
+    for l in range(layers):
+        keys = jax.random.split(jax.random.key(10 + l), 4)
+        w1 = (jax.random.normal(keys[0], (G, K, 2 * F)) * 2).astype(jnp.float4_e2m1fn)
+        w2 = (jax.random.normal(keys[1], (G, F, K)) * 2).astype(jnp.float4_e2m1fn)
+        s1 = jax.random.uniform(keys[2], (G, K // 128, 1, 2 * F), jnp.float32, 0.01, 0.03)
+        s2 = jax.random.uniform(keys[3], (G, F // 128, 1, K), jnp.float32, 0.01, 0.03)
+        if packed:
+            s1, s2 = _pairs(s1), _pairs(s2)
+        per.append((w1, w2, s1, s2))
+    stk = [jnp.stack([p[i] for p in per]) for i in range(4)]
+    revert, gs, valid, w, _ = _routing(num_tokens, 4, 5, share)
+    assert valid <= rcap
+    hidden = jax.random.uniform(jax.random.key(4), (num_tokens, K), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    common = (hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32))
+    kw = dict(fuse_act="swigluoai", chunk_rows=CHUNK, slots=3, rcap=rcap, interpret=True)
+    w1, w2, s1, s2 = per[at]
+    ref = S.gmm_decode_stream_fold(*common, w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32), **kw)
+    out = S.gmm_decode_stream_fold(*common, stk[0], stk[1], jnp.asarray(gs), stk[2], stk[3],
+                                   jnp.zeros((1,), jnp.int32), layer=jnp.int32(at), **kw)
+    np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32)), np.asarray(ref.astype(jnp.float32)))

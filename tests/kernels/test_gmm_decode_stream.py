@@ -330,3 +330,37 @@ def test_stream_bf16_scale_pairs_match_f32(group_sizes, chunk, m, max_group):
 
     valid = sum(group_sizes)
     np.testing.assert_array_equal(run(p1, p2)[:valid], run(s1, s2)[:valid])
+
+
+def test_stream_stacked_pairs_match_per_layer():
+    """bf16-pair (int32) scale stacks: layer=l == the per-layer call on stack[l], bitwise (unpacked in-kernel)."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+    k, f, g, L, m = 512, 512, 6, 3, 64
+    keys = jax.random.split(jax.random.key(9), 5)
+    w1 = (jax.random.normal(keys[0], (L, g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (L, g, f, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    s1f = jax.random.uniform(keys[2], (L, g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2f = jax.random.uniform(keys[3], (L, g, f // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s1 = jnp.stack([scale_pairs.pack(s1f[l].astype(jnp.bfloat16)) for l in range(L)])
+    s2 = jnp.stack([scale_pairs.pack(s2f[l].astype(jnp.bfloat16)) for l in range(L)])
+    lhs = jax.random.uniform(keys[4], (m, k), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    gs = jnp.asarray([3, 0, 5, 9, 0, 1], jnp.int32)
+    go = jnp.zeros((1,), jnp.int32)
+    kw = dict(fuse_act="swigluoai", out_dtype=jnp.bfloat16, chunk_rows=256, slots=3, max_group_size=32,
+              interpret=True)
+    for l in range(L):
+        ref = S.gmm_decode_stream_mlp(lhs, w1[l], w2[l], gs, s1[l], s2[l], go, **kw)
+        got = S.gmm_decode_stream_mlp(lhs, w1, w2, gs, s1, s2, go, layer=l, **kw)
+        assert np.array_equal(np.asarray(got).view(np.uint8), np.asarray(ref).view(np.uint8))
+
+
+def test_stream_stacked_rejects_mixed_scale_formats():
+    k, f, g, L = 512, 512, 6, 2
+    w = jnp.zeros((L, g, k, 2 * f), jnp.float4_e2m1fn)
+    s32 = jnp.ones((L, g, k // 128, 1, 2 * f), jnp.float32)
+    si = jnp.ones((L, g, k // 128, 1, f), jnp.int32)
+    with pytest.raises(ValueError, match="float32"):
+        S.gmm_decode_stream_mlp(
+            jnp.zeros((32, k), jnp.bfloat16), w, w, jnp.zeros((g,), jnp.int32), s32, si,
+            jnp.zeros((1,), jnp.int32), fuse_act="swigluoai", out_dtype=jnp.bfloat16,
+            chunk_rows=256, slots=3, interpret=True, layer=0)

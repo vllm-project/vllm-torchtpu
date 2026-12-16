@@ -92,6 +92,20 @@ def layer_index(layer) -> jax.Array:
     return jnp.asarray(layer, jnp.int32).reshape((1,))
 
 
+def check_scale_dtype(*scales) -> None:
+    """Stacked expert scales: float32, or bf16 pairs (int32 words, kernels/megablox/scale_pairs) unpacked by the
+    kernels; all non-None scales in the same format. Raises on any other dtype (an astype would copy the stack)."""
+    present = [s for s in scales if s is not None]
+    if not present:
+        return
+    if all(s.dtype == jnp.float32 for s in present) or all(s.dtype == jnp.int32 for s in present):
+        return
+    raise ValueError(
+        "stacked scales must all be float32 or all bf16 pairs (int32): "
+        f"got {[str(s.dtype) for s in present]}"
+    )
+
+
 def check_dtype(dtype, *arrays) -> None:
     """In stacked mode an astype would copy the whole stack, so the stack must
     already have the kernel's dtype (cast once at load)."""

@@ -124,3 +124,31 @@ def unpack_experts(packed: jax.Array, interpret: bool = False) -> jax.Array:
         name=f"unpack_bf16_scale_pairs-g_{g}-b_{b}-n_{2 * h}",
         **extra,
     )(packed)
+
+
+def unpack_layer(stack: jax.Array, layer, interpret: bool = False) -> jax.Array:
+    """unpack_experts(stack[layer]) of an [L, G, B, 1, N / 2] layer stack (kernels/stacked.py) without slicing it:
+    the same kernel reads row `layer` in place (the layer a scalar-prefetch operand) and writes that layer's
+    [G, B, 1, N] f32 scale only, never a stack copy. Same bits as unpack_experts on the layer's own array."""
+    from vllm_torchtpu.kernels import stacked as stacked_ops  # noqa: PLC0415
+
+    _, g, b, one, h = stack.shape
+    assert one == 1, stack.shape
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+    return pl.pallas_call(
+        stacked_ops.layer_kernel(_unpack_kernel, 0, (0,)),  # no own prefetch: the layer is the only one
+        out_shape=jax.ShapeDtypeStruct((g, b, 1, 2 * h), jnp.float32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm],
+            out_specs=hbm,
+            scratch_shapes=[
+                pltpu.VMEM((2, b, h), PACKED_DTYPE),
+                pltpu.VMEM((2, 2, b, h), jnp.float32),
+                pltpu.SemaphoreType.DMA((3, 2)),
+            ],
+        ),
+        name=f"unpack_bf16_scale_pairs_stk-g_{g}-b_{b}-n_{2 * h}",
+        **extra,
+    )(stacked_ops.layer_index(layer), stack)

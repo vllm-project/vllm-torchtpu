@@ -1535,7 +1535,8 @@ def fused_moe_func(
 
     fold = (
         _stream_fold_plan(
-            hidden_states, w1, w2, w1_scale, w2_scale, topk_weights,
+            # stacked: the per-layer views (shape / dtype reads only; the fold kernel reads row `layer` in place)
+            hidden_states, w1v, w2v, w1sv, w2sv, topk_weights,
             topk=topk, activation=activation, rhs_quant_dtype=rhs_quant_dtype,
             padded_hidden_size=padded_hidden_size,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
@@ -1546,7 +1547,7 @@ def fused_moe_func(
                 onehot_moe_permute_threshold=onehot_moe_permute_threshold,
             ),
         )
-        if onehot_permute and w1_bias is None and w2_bias is None and not stacked
+        if onehot_permute and w1_bias is None and w2_bias is None
         else None
     )
     if fold is None and _route_prep_applies(
@@ -1616,7 +1617,7 @@ def fused_moe_func(
             activation=activation, num_tokens=num_tokens, topk=topk,
             use_ep=use_ep, use_sparse_core=use_sparse_core,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
-            rhs_quant_dtype=rhs_quant_dtype,
+            rhs_quant_dtype=rhs_quant_dtype, layer=layer,
         )
         return _with_shared(out, shared)
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
@@ -1886,10 +1887,12 @@ def _stream_fold_moe(
     argsort_revert_indices, topk_weights_flat, valid_mask_flat,
     token_indices_sorted, valid_count, *, activation, num_tokens, topk,
     use_ep, use_sparse_core, onehot_moe_permute_threshold, rhs_quant_dtype,
+    layer=None,
 ) -> jax.Array:
     """The bounded permute, the streamed expert MLP and the bounded combine as
     one kernel (gmm_decode_stream_fold) when the valid routed rows fit its
-    VMEM cap; above it (a 2-branch cond) the three run apart as before."""
+    VMEM cap; above it (a 2-branch cond) the three run apart as before.
+    `layer`: stacked experts ([L, ...]) read at row `layer` by both branches."""
     from vllm_torchtpu.kernels.megablox import gmm_decode_stream
 
     chunk, slots, rcap = fold
@@ -1907,6 +1910,7 @@ def _stream_fold_moe(
             fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
             overlap=_fold_overlap(num_tokens),
             combine_cols=envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS,
+            layer=layer,
         )
 
     def unfolded():
@@ -1917,7 +1921,7 @@ def _stream_fold_moe(
             token_indices_sorted, activation=activation, num_tokens=num_tokens,
             topk=topk, use_ep=use_ep, use_sparse_core=use_sparse_core,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
-            rhs_quant_dtype=rhs_quant_dtype, valid_count=valid_count,
+            rhs_quant_dtype=rhs_quant_dtype, valid_count=valid_count, layer=layer,
         )[:num_tokens]
 
     if rcap >= num_tokens * topk:
