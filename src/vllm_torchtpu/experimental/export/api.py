@@ -108,6 +108,12 @@ class TextOnlyLLMExportConfig(ModelExportConfig):
         additional_config: Optional JSON-serializable backend/runtime configuration
             copied from `vllm_config.additional_config` and recorded as
             `serving_config.additional_config` when non-empty; None for none.
+        recurrent_pages_per_slot: Physical pages per recurrent state slot in
+            unified hybrid page pool mode (`>= 1`); None for legacy separate
+            recurrent pools (`num_state_slots`).
+        hbm_reserve_bytes_per_device: Per-device HBM bytes reserved for runtime
+            helper executables and temporary buffers during HBM auto-sizing;
+            None when not applied.
     """
 
     vocab_size: int = 151936
@@ -130,6 +136,8 @@ class TextOnlyLLMExportConfig(ModelExportConfig):
     speculative_config: dict[str, Any] | None = None
     max_verify_tokens: int = 0
     additional_config: dict[str, Any] | None = None
+    recurrent_pages_per_slot: int | None = None
+    hbm_reserve_bytes_per_device: int | None = None
 
     def __post_init__(self) -> None:
         if self.additional_config is not None:
@@ -151,6 +159,22 @@ class TextOnlyLLMExportConfig(ModelExportConfig):
         if self.emit_byte_tokenizer and self.vocab_size > 256:
             raise ValueError(
                 f"emit_byte_tokenizer requires vocab_size <= 256, got {self.vocab_size}"
+            )
+        if (
+            self.recurrent_pages_per_slot is not None
+            and self.recurrent_pages_per_slot <= 0
+        ):
+            raise ValueError(
+                "recurrent_pages_per_slot must be > 0, got "
+                f"{self.recurrent_pages_per_slot}"
+            )
+        if (
+            self.hbm_reserve_bytes_per_device is not None
+            and self.hbm_reserve_bytes_per_device < 0
+        ):
+            raise ValueError(
+                "hbm_reserve_bytes_per_device must be >= 0, got "
+                f"{self.hbm_reserve_bytes_per_device}"
             )
 
     @property
@@ -286,3 +310,31 @@ class ExportableTextOnlyLLM(ExportableModel, Protocol):
         dynamic per-row stochastic or penalized sampling.
         """
         ...
+
+    def compile_env(self) -> Mapping[str, str]:
+        """Optional XLA env option overrides merged into metadata compile_options."""
+        return {}
+
+    def libtpu_init_args(self) -> Sequence[str]:
+        """Optional libtpu/XLA flag tokens merged into metadata env_option_overrides."""
+        return ()
+
+    def device_assignment(self) -> Sequence[int] | None:
+        """Optional logical-to-physical device assignment for compile_options."""
+        return None
+
+    def forward_case_variants(
+        self, bucket_size: int
+    ) -> tuple[Any, Sequence[Any]] | None:
+        """Optional `(selector_fn, branch_models)` for per-step forward dispatch."""
+        del bucket_size
+        return None
+
+    def draft_case_variants(self, bucket_size: int) -> tuple[Any, Sequence[Any]] | None:
+        """Optional `(selector_fn, branch_models)` for per-step draft dispatch."""
+        del bucket_size
+        return None
+
+    def drafter_intermediates(self) -> Sequence[str] | None:
+        """Optional override for draft intermediate tensor names."""
+        return None
