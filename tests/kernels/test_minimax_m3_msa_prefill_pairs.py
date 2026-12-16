@@ -314,7 +314,7 @@ def test_pairs_identity_table(prefill_config, pool):
     """With an identity page table the kernel reads keys as pages and copies
     runs of consecutive pages at once: the same outputs, bit for bit, as
     through the table, on runs that are whole, broken by unselected pages
-    (``pool``) and cut by the local pages' start."""
+    (``pool``) and past the last segment."""
     x = _inputs(1, 384, seed=11, pool=pool)
     x["table"] = np.arange(PAGES, dtype=np.int32)
     pos = x["pos"]

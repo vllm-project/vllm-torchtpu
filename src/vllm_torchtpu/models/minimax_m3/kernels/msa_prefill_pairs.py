@@ -1264,6 +1264,8 @@ def _kernel(
 
         jax.lax.fori_loop(*runs(lo, hi), run, 0)
 
+    if identity_table:  # the first turns' pages copy under the queries'
+        start_pages(-1, last_page(_AHEAD - 1))
     for copy in q_copies:
         copy.wait()
 
@@ -1407,7 +1409,8 @@ def _kernel(
         return carry
 
     def by_pages():
-        start_pages(-1, last_page(_AHEAD - 1))
+        if not identity_table:  # else started before the queries' wait
+            start_pages(-1, last_page(_AHEAD - 1))
         jax.lax.fori_loop(0, full_turns, functools.partial(turn, masked=False), 0)
         jax.lax.fori_loop(full_turns, turns, functools.partial(turn, masked=True), 0)
 
@@ -1657,8 +1660,7 @@ def msa_sparse_attention_lse_pairs(
     here). ``identity_table``: the caller guarantees that ``page_table`` maps
     every key to itself; the kernel then reads keys as pages and never
     reads the table (another table gives wrong pages). Needs the max-free
-    softmax
-    (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
+    softmax (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "
