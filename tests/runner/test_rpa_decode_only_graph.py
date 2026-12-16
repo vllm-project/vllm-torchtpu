@@ -918,23 +918,81 @@ def test_run_dp_dummy_chunk_propagates_rpa_decode_only(
         "hybrid",
         "dp_step_mixed",
         "adaptive_verif",
+        "reorder_batch_threshold",
+        "spec_decode_tokens",
         "expect_local_mixed",
         "expect_chunk_decode_only",
         "expect_ctx_decode_only",
     ),
     [
         # Pure decode, non-mamba -> decode-only graph active.
-        ([1, 1], [8, 8], [8, 8], False, False, False, False, True, True),
+        ([1, 1], [8, 8], [8, 8], False, False, False, 1, {}, False, True, True),
         # Pure decode, mamba combined-distribution path -> decode-only graph active.
-        ([1, 1], [8, 8], [8, 8], True, False, False, False, True, True),
+        ([1, 1], [8, 8], [8, 8], True, False, False, 1, {}, False, True, True),
         # Mixed chunk (1 decode + 1 prefill), non-mamba -> mixed graph.
-        ([1, 4], [8, 0], [8, 4], False, False, False, True, False, False),
+        ([1, 4], [8, 0], [8, 4], False, False, False, 1, {}, True, False, False),
         # Mixed chunk, mamba combined-distribution path -> mixed graph.
-        ([1, 4], [8, 0], [8, 4], True, False, False, True, False, False),
+        ([1, 4], [8, 0], [8, 4], True, False, False, 1, {}, True, False, False),
         # Pure decode locally, but a DP peer has mixed work -> mixed graph.
-        ([1, 1], [8, 8], [8, 8], False, True, False, False, True, False),
+        ([1, 1], [8, 8], [8, 8], False, True, False, 1, {}, False, True, False),
         # Adaptive verification with threshold=1 forces local_has_rpa_mixed=True.
-        ([1, 1], [8, 8], [8, 8], False, True, True, True, True, False),
+        ([1, 1], [8, 8], [8, 8], False, True, True, 1, {}, True, True, False),
+        # Pure spec-verify with threshold>1 -> decode-only graph active.
+        (
+            [3, 3],
+            [8, 8],
+            [8, 8],
+            False,
+            False,
+            False,
+            4,
+            {"req0": [1, 2], "req1": [1, 2]},
+            False,
+            True,
+            True,
+        ),
+        # Adaptive verification with threshold>1 keeps local_has_rpa_mixed=False.
+        (
+            [3, 3],
+            [8, 8],
+            [8, 8],
+            False,
+            False,
+            True,
+            4,
+            {"req0": [1, 2], "req1": [1, 2]},
+            False,
+            True,
+            True,
+        ),
+        # Spec-verify + prefill with threshold>1 -> mixed graph.
+        (
+            [3, 4],
+            [8, 0],
+            [8, 4],
+            False,
+            False,
+            False,
+            4,
+            {"req0": [1, 2]},
+            True,
+            False,
+            False,
+        ),
+        # Pure spec-verify with threshold=1 -> mixed graph (threshold=1 needs q_len=1).
+        (
+            [3, 3],
+            [8, 8],
+            [8, 8],
+            False,
+            False,
+            False,
+            1,
+            {"req0": [1, 2], "req1": [1, 2]},
+            True,
+            False,
+            False,
+        ),
     ],
 )
 def test_execute_model_rpa_decode_only_gate(
@@ -945,6 +1003,8 @@ def test_execute_model_rpa_decode_only_gate(
     hybrid: bool,
     dp_step_mixed: bool,
     adaptive_verif: bool,
+    reorder_batch_threshold: int,
+    spec_decode_tokens: dict[str, list[int]],
     expect_local_mixed: bool,
     expect_chunk_decode_only: bool,
     expect_ctx_decode_only: bool,
@@ -962,6 +1022,7 @@ def test_execute_model_rpa_decode_only_gate(
         max_num_reqs=4,
         pcp_size=1,
     )
+    runner.reorder_batch_threshold = reorder_batch_threshold
     runner._has_rpa_decode_only_graph = True
     runner._adaptive_verification = (
         SimpleNamespace(trim=lambda so: so) if adaptive_verif else None
@@ -1020,6 +1081,7 @@ def test_execute_model_rpa_decode_only_gate(
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *_a, **_kw: None)
 
     sched = _scheduler_output(scheduled)
+    sched.scheduled_spec_decode_tokens = dict(spec_decode_tokens)
     sched.scheduled_encoder_inputs = {}
     with pytest.raises(_StopAfterForward):
         TPUModelRunner.execute_model(runner, sched)
