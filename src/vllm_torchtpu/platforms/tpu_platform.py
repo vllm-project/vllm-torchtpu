@@ -341,6 +341,7 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
         )
 
 
+_tpu_kv_connectors_registered = False
 _tpu_weight_transfer_engines_registered = False
 
 
@@ -726,6 +727,37 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
 
 def _register_tpu_weight_transfer_engines() -> None:
     """Register TPU weight transfer engines in vLLM's factory registry.
+
+    Invoked from ``check_and_update_config()`` in processes that build a
+    ``VllmConfig`` and from ``TPUWorker.load_model()`` in spawned worker
+    processes. Defers imports lazily until a configured backend is created.
+    """
+    global _tpu_weight_transfer_engines_registered
+    if _tpu_weight_transfer_engines_registered:
+        return
+    _tpu_weight_transfer_engines_registered = True
+
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    if "raiden" not in WeightTransferEngineFactory._registry:
+        WeightTransferEngineFactory.register_engine(
+            "raiden",
+            "vllm_torchtpu.weight_sync.raiden_worker_sync",
+            "RaidenWeightTransferEngine",
+        )
+
+
+def _register_tpu_kv_connectors() -> None:
+    """Register TPU-specific KV connectors in vLLM's factory name registry.
+
+    Ensures connectors loaded dynamically via module paths (e.g., TPURaidenConnector,
+    TPUMultiConnector, TPURaidenOffloadingConnector) are discoverable by name.
+
+    Required for the API server metrics pipeline: TPUMultiConnector aggregates child
+    connector statistics by looking up classes via get_connector_class_by_name().
+    Without registry registration, the first metrics collection triggers an unhandled
+    exception in the AsyncLLM output handler, causing HTTP 500 errors on
+    subsequent requests.
 
     Applied at platform, engine-core and worker startup, including spawned
     workers that receive an existing VllmConfig. Connector imports remain lazy.
