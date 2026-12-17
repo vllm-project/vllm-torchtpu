@@ -68,12 +68,26 @@ def test_pairs_match_replicated(rows, staged):
         return csa2_adapter._project_out(x, wa, sa, wb, sb.reshape(-1))
 
     want = run(replicated, x, *weights)
-    # Each core's staged head: the first wo_a group of its half.
-    heads = jnp.concatenate(
-        [wa[:, slice(*output_projection.pair_head_columns(half))] for _, half in ids]
-    )
+
+    # Each core's staged head: the first wo_a groups of its half.
+    def pair_heads(halves):
+        return jnp.concatenate(
+            [wa[:, slice(*output_projection.pair_head_columns(h))] for h in halves]
+        )
+
+    heads = pair_heads(ids[:, 1])
     if staged:
         got = run(csa2_adapter._project_out_pairs, x, *weights, jnp.asarray(ids), heads)
+        # The head is read: the mate's columns in its place show.
+        wrong = run(
+            csa2_adapter._project_out_pairs,
+            x,
+            *weights,
+            jnp.asarray(ids),
+            pair_heads(1 - ids[:, 1]),
+        )
+        if rows <= output_projection.PAIR_MAX_ROWS:  # the paired kernel ran
+            assert np.any(np.asarray(wrong) != np.asarray(want))
     else:
 
         def streamed(x, wa, sa, wb, sb, ids):
