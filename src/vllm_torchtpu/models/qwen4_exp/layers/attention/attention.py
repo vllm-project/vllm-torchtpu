@@ -156,6 +156,7 @@ class Qwen4ExpAttention(nn.Module):
                 head_dim=self.head_dim,
                 scaling=self.scaling,
                 qkv_layout=self.plan.qkv_layout,
+                main_attn_layer_name=self.attn.layer_name,
                 quant_config=quant_config,
                 prefix=prefix,
             )

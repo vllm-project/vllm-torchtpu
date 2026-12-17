@@ -2959,6 +2959,10 @@ class TPUModelRunner(GPUModelRunner):
             self, torch.tensor([dst for _, dst in pairs], dtype=torch.int32)
         )
         self._copy_mamba_state_blocks(self.kv_cache_raw_tensors, src_t, dst_t)
+        if (side_caches := qsa_side_caches(self)) is not None:
+            # QSA index pages are 1:1 with the pool's kernel-granular rows, so
+            # the compressed keys of a copied block follow it.
+            copy_pool_blocks(side_caches.index_pools, src_t, dst_t)
 
     def _dense_kv_copy_supported(self) -> bool:
         """Whether CoW copies run on the per-layer KV cache tensors.
@@ -3346,6 +3350,12 @@ class TPUModelRunner(GPUModelRunner):
         use_dense_copy = bool(
             copies and not use_page_local_copy and self._dense_kv_copy_supported()
         )
+        if copies and not use_page_local_copy and qsa_side_caches(self) is not None:
+            raise NotImplementedError(
+                "KV block copies (partial prefix-cache hits) with sparse QSA need "
+                "the unified KV block pool: only its copy path also copies the "
+                "QSA index pool pages of a block."
+            )
         # The base implementation uses an advanced-index assignment which
         # TorchTPU functionalizes into a full raw-storage result. Hide only
         # the copy field from it; state updates stay intact. For DeepSeek-V4.1,
@@ -9715,6 +9725,12 @@ class TPUModelRunner(GPUModelRunner):
                 tuple(id(r) for r in self.kv_cache_raw_tensors),
                 self.kv_cache_raw_tensors,
             )
+            if (side_caches := qsa_side_caches(self)) is not None:
+                # A KV block copy also copies the QSA index pool pages.
+                raw_sets.setdefault(
+                    tuple(id(p) for p in side_caches.index_pools),
+                    side_caches.index_pools,
+                )
         with self._precompile_timed("mamba state seed copies"):
             limit = self._mamba_seed_copy_bucket_limit()
             n = 8

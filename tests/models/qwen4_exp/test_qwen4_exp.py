@@ -194,6 +194,8 @@ def _vllm_config_for_checks(
     use_sequence_parallel_moe: bool = False,
     prefill_context_parallel_size: int = 1,
     decode_context_parallel_size: int = 1,
+    kv_connector: str | None = None,
+    kv_offloading_size: float | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(
@@ -207,7 +209,12 @@ def _vllm_config_for_checks(
             max_model_len=max_model_len,
             is_hybrid=True,
         ),
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype="auto", kv_offloading_size=kv_offloading_size
+        ),
+        kv_transfer_config=(
+            None if kv_connector is None else SimpleNamespace(kv_connector=kv_connector)
+        ),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
             ubatch_size=1,
@@ -643,6 +650,77 @@ def test_config_reports_the_method_before_the_block_major_pool(
         speculative_config=speculative_config,
     )
     with pytest.raises(NotImplementedError, match="method='mtp'"):
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+# Past the indexer budget QSA is sparse and keeps an index pool next to the
+# KV block pool; up to the budget it is dense and has none.
+_DENSE_LEN = _QSA["indexer_budget"]
+_SPARSE_LEN = 2 * _QSA["indexer_budget"]
+
+
+@pytest.mark.parametrize(
+    ("layer_types", "max_model_len", "rejected"),
+    [
+        (LAYER_TYPES, _SPARSE_LEN, True),
+        (LAYER_TYPES, _DENSE_LEN, False),
+        (["full_attention", "full_attention"], _SPARSE_LEN, False),
+    ],
+    ids=["sparse_hybrid", "dense_hybrid", "sparse_attention_only"],
+)
+def test_config_rejects_sparse_qsa_with_gdn_layers_without_the_unified_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    layer_types: list[str],
+    max_model_len: int,
+    rejected: bool,
+) -> None:
+    """Only the unified pool budgets the index pool of a hybrid model."""
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
+    )
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_QSA, layer_types=layer_types), max_model_len=max_model_len
+    )
+    if not rejected:
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+        return
+    with pytest.raises(NotImplementedError, match="needs the unified KV pool"):
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("config_overrides", "max_model_len", "rejected"),
+    [
+        ({"kv_connector": "TPUConnector"}, _SPARSE_LEN, True),
+        ({"kv_connector": "TPURaidenOffloadingConnector"}, _SPARSE_LEN, True),
+        ({"kv_offloading_size": 1.0}, _SPARSE_LEN, True),
+        # DecodeBench serves synthetic KV, so its outputs are not meaningful.
+        ({"kv_connector": "DecodeBenchConnector"}, _SPARSE_LEN, False),
+        ({"kv_connector": "TPUConnector"}, _DENSE_LEN, False),
+        ({"kv_offloading_size": 1.0}, _DENSE_LEN, False),
+    ],
+    ids=[
+        "sparse_transfer",
+        "sparse_offload",
+        "sparse_offloading_size",
+        "sparse_decode_bench",
+        "dense_transfer",
+        "dense_offloading_size",
+    ],
+)
+def test_config_rejects_kv_connectors_with_sparse_qsa(
+    config_overrides: dict[str, object],
+    max_model_len: int,
+    rejected: bool,
+) -> None:
+    """A connector moves KV blocks but would leave their index keys behind."""
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_QSA), max_model_len=max_model_len, **config_overrides
+    )
+    if not rejected:
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+        return
+    with pytest.raises(NotImplementedError, match="KV transfer and offload"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
 
 

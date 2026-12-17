@@ -1353,6 +1353,32 @@ def test_compact_mamba_kv_cache_is_sized_from_kv_cache_memory_bytes(monkeypatch)
     sizing.assert_called_once_with(3 * utils.GBYTES)
 
 
+@pytest.mark.parametrize("path", ["kv_cache_memory_bytes", "profiled", "pinned"])
+def test_determine_available_memory_reserves_the_qsa_side_caches_once(
+    monkeypatch, path
+):
+    """Each way of setting the KV budget takes the QSA side caches out of it
+    once, and sizes the KV pool from what is left."""
+    measured, side_cache_bytes = 2 * utils.GBYTES, utils.GBYTES // 4
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=measured, peer=0
+    )
+    budget = measured
+    if path == "kv_cache_memory_bytes":
+        budget = worker.cache_config.kv_cache_memory_bytes = 3 * utils.GBYTES
+    if path == "pinned":
+        worker.cache_config.num_gpu_blocks_override = 49965
+    reserve = MagicMock(side_effect=lambda _runner, avail: avail - side_cache_bytes)
+    monkeypatch.setattr(tpu_worker, "reserve_qsa_side_cache_hbm", reserve)
+
+    assert worker.determine_available_memory() == budget - side_cache_bytes
+
+    reserve.assert_called_once_with(worker.model_runner, budget)
+    sizing = worker.model_runner.kv_cache_manager.size_compact_mamba_kv_cache
+    sizing.assert_called_once_with(budget - side_cache_bytes)
+    assert worker.model_runner.profile_run.called is (path == "profiled")
+
+
 def _world(monkeypatch, world_size, peer_pinned=1):
     """Initialized model parallelism with a world group of `world_size` ranks
     whose MIN reduce returns at most `peer_pinned`. Returns the groups reduced."""

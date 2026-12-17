@@ -62,6 +62,7 @@ from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.kv_cache_qsa import reserve_qsa_side_cache_hbm
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.tpu_info import pci_ordered_device
@@ -776,6 +777,9 @@ class TPUWorker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
+            kv_cache_memory_bytes = reserve_qsa_side_cache_hbm(
+                self.model_runner, kv_cache_memory_bytes
+            )
             self.model_runner.kv_cache_manager.size_compact_mamba_kv_cache(
                 kv_cache_memory_bytes
             )
@@ -911,6 +915,9 @@ class TPUWorker(WorkerBase):
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
+
+        # Sparse QSA keeps its index keys next to the KV pool, in this budget.
+        available = reserve_qsa_side_cache_hbm(self.model_runner, available)
 
         # From the post-profile budget, so the pool leaves room for activations.
         self.model_runner.kv_cache_manager.size_compact_mamba_kv_cache(available)
