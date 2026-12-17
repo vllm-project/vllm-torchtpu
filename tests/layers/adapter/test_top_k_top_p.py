@@ -79,3 +79,13 @@ def test_apply_top_k_top_p_per_request():
     result = sampling.apply_top_k_top_p(logits, top_k, top_p)
     torch.testing.assert_close(result, expected)
     torch.testing.assert_close(logits, original)
+
+
+def test_apply_top_k_top_p_none_matches_neutral_filters():
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn((4, 1000), generator=generator) * 5
+    neutral = sampling.apply_top_k_top_p(
+        logits, torch.zeros((4, 1), dtype=torch.int32), torch.ones((4, 1))
+    )
+    assert torch.equal(sampling.apply_top_k_top_p(logits, None, None), neutral)
+    assert torch.equal(neutral, logits)

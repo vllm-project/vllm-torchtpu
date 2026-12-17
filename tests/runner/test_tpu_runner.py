@@ -3118,6 +3118,33 @@ def test_gather_logprobs_preserves_normalization_precision(dtype, max_logprobs):
     torch.testing.assert_close(logits, original_logits, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "top_k, top_p, filtered",
+    [(128, 1.0, False), (5, 1.0, True), (128, 0.9, True)],
+)
+def test_build_padded_sampling_params_drops_unused_filters(top_k, top_p, filtered):
+    """Without a top-k or top-p request the filters go to the sampler as None
+    (vLLM's InputBatch stores a disabled top-k as the vocab size)."""
+    runner = SimpleNamespace(
+        vocab_size=128,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor([1.0, 0.5]),
+            top_k_cpu_tensor=torch.tensor([128, top_k], dtype=torch.int32),
+            top_p_cpu_tensor=torch.tensor([1.0, top_p]),
+        ),
+    )
+    logits = torch.zeros((8, 128), dtype=torch.bfloat16)
+
+    temps, k, p = TPUModelRunner._build_padded_sampling_params(runner, 0, 2, logits)
+
+    assert temps.shape == (8, 1)
+    if not filtered:
+        assert k is None and p is None
+        return
+    assert k.view(-1).tolist() == [0, top_k % 128] + [0] * 6
+    assert torch.equal(p.view(-1), torch.tensor([1.0, top_p] + [1.0] * 6))
+
+
 def test_sample_from_logits_float32_noise_preserves_gumbel_tail():
     """Uniform noise `u` in float32 preserves the upper Gumbel tail above the
     bfloat16 ceiling (-log(-log(1 - 2^-7)) ~= 4.85) when logits are bfloat16."""
@@ -3185,7 +3212,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         sample_from_logits_func=fake_sample_from_logits,
     )
     TPUModelRunner._precompile_sample_from_logits(precompile_runner)
-    assert seen_u_dtypes == [torch.float32, torch.float32]
+    assert seen_u_dtypes == [torch.float32] * 3
     seen_u_dtypes.clear()
 
     # 2. _sample_spec_verify_chunk (bonus_u and recover_u)

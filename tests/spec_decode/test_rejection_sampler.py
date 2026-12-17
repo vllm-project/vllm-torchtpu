@@ -454,6 +454,45 @@ def test_apply_top_k_top_p_neutral_is_noop(device):
     assert torch.equal(out, logits)
 
 
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_rejection_sampler_random_none_filters_match_neutral(device, synthetic):
+    """None top_k/top_p (no request filters) samples the same tokens as the
+    neutral filter values they stand for."""
+    sampler = RejectionSampler()
+    if synthetic:
+        sampler = _synthetic_sampler([0.5, 0.3], device)
+    generator = torch.Generator().manual_seed(0)
+    num_tokens, vocab_size = 4, 64
+    target_logits = (torch.randn((num_tokens, vocab_size), generator=generator) * 3).to(
+        device
+    )
+    draft_token_ids = torch.randint(
+        0, vocab_size, (num_tokens,), generator=generator, dtype=torch.int32
+    ).to(device)
+    kwargs = dict(
+        draft_token_ids=draft_token_ids,
+        num_draft_tokens=torch.tensor([2, 2], dtype=torch.int32, device=device),
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([7, 9], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0, 1, 1], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0, 1, 0, 1], dtype=torch.int64, device=device),
+        max_draft_tokens=2,
+        temperatures=torch.full((num_tokens, 1), 0.7, device=device),
+        accept_u=torch.rand((num_tokens,), generator=generator).to(device),
+        recover_u=torch.rand((num_tokens, vocab_size), generator=generator).to(device),
+        do_sampling=True,
+    )
+
+    neutral = sampler(
+        **kwargs,
+        top_k=torch.zeros((num_tokens, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((num_tokens, 1), dtype=torch.float32, device=device),
+    )
+    skipped = sampler(**kwargs, top_k=None, top_p=None)
+
+    assert torch.equal(skipped, neutral)
+
+
 def test_rejection_sampler_random_all_accepted_uses_bonus(device):
     sampler = RejectionSampler()
     draft_token_ids = torch.tensor([1, 2], dtype=torch.int32, device=device)
