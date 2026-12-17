@@ -685,6 +685,8 @@ def _sv_runner(hooks=None, *, no_top_k=True):
     runner.sample_from_logits_func = runner.sample_from_logits
     runner._sampler_topk_candidates = lambda *_args: 0
     runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
     runner._hidden_states_dtype = torch.bfloat16
     # Greedy drafting: the verify takes no q (draft_probs).
     runner.drafter = None

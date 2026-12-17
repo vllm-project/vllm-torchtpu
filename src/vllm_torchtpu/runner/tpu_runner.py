@@ -458,7 +458,7 @@ def _substitute_placeholder_token(
 ):
     """Substitute placeholder tokens from TPU for async scheduler.
 
-    Padding scheme (set up by `_apply_async_token_substitution`):
+    Padding scheme (set up by `_pad_and_stage_substitution_indices`):
       - `token_in_tpu_cur_input_indices`: real-slot indices followed by all
         other indices in ascending order; the tail entries re-target slots
         that should keep their current values.
@@ -499,6 +499,43 @@ def _substitute_placeholder_token(
     update_values = torch.where(mask, new_token_values, original_values)
     input_ids.scatter_(0, token_in_tpu_cur_input_indices, update_values)
     return input_ids
+
+
+def _pad_and_stage_substitution_indices(
+    runner: "TPUModelRunner",
+    num_tokens: int,
+    token_in_tpu_cur_input_indices: np.ndarray,
+    token_in_tpu_pre_next_tokens_indices: np.ndarray,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad the two index arrays to `num_tokens` with the padding scheme of
+    `_substitute_placeholder_token` and upload them through `stage_h2d_upload`.
+
+    Both padded arrays are host tensors built for this call; staging keeps
+    them alive until the runner's next `_wait_input_staging_fence()`.
+    """
+    idx_pad_len = num_tokens - len(token_in_tpu_cur_input_indices)
+    _missing_mask = np.ones(num_tokens, dtype=bool)
+    _missing_mask[token_in_tpu_cur_input_indices] = False
+    missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
+    padded_token_in_tpu_cur_input_indices = np.concatenate(
+        (token_in_tpu_cur_input_indices, missing_values)
+    )
+
+    padded_token_in_tpu_pre_next_tokens_indices = np.pad(
+        token_in_tpu_pre_next_tokens_indices,
+        (0, idx_pad_len),
+        mode="constant",
+        constant_values=-1,
+    )
+
+    return (
+        stage_h2d_upload(
+            runner, torch.from_numpy(padded_token_in_tpu_cur_input_indices)
+        ),
+        stage_h2d_upload(
+            runner, torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices)
+        ),
+    )
 
 
 logger = init_logger(__name__)
@@ -3049,52 +3086,26 @@ class TPUModelRunner(GPUModelRunner):
                 cur_input_indices = self._cached_cur_input_indices
                 pre_next_tokens_indices = self._cached_pre_next_tokens_indices
             else:
-                idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-                _missing_mask = np.ones(len(input_ids), dtype=bool)
-                _missing_mask[token_in_tpu_cur_input_indices] = False
-                missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-                padded_token_in_tpu_cur_input_indices = np.concatenate(
-                    (token_in_tpu_cur_input_indices, missing_values)
+                cur_input_indices, pre_next_tokens_indices = (
+                    _pad_and_stage_substitution_indices(
+                        self,
+                        len(input_ids),
+                        token_in_tpu_cur_input_indices,
+                        token_in_tpu_pre_next_tokens_indices,
+                    )
                 )
-
-                padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                    token_in_tpu_pre_next_tokens_indices,
-                    (0, idx_pad_len),
-                    mode="constant",
-                    constant_values=-1,
-                )
-
-                cur_input_indices = torch.from_numpy(
-                    padded_token_in_tpu_cur_input_indices
-                ).to(self.device, non_blocking=True)
-                pre_next_tokens_indices = torch.from_numpy(
-                    padded_token_in_tpu_pre_next_tokens_indices
-                ).to(self.device, non_blocking=True)
                 self._cached_subst_key = subst_key
                 self._cached_cur_input_indices = cur_input_indices
                 self._cached_pre_next_tokens_indices = pre_next_tokens_indices
         else:
-            idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-            _missing_mask = np.ones(len(input_ids), dtype=bool)
-            _missing_mask[token_in_tpu_cur_input_indices] = False
-            missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-            padded_token_in_tpu_cur_input_indices = np.concatenate(
-                (token_in_tpu_cur_input_indices, missing_values)
+            cur_input_indices, pre_next_tokens_indices = (
+                _pad_and_stage_substitution_indices(
+                    self,
+                    len(input_ids),
+                    token_in_tpu_cur_input_indices,
+                    token_in_tpu_pre_next_tokens_indices,
+                )
             )
-
-            padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                token_in_tpu_pre_next_tokens_indices,
-                (0, idx_pad_len),
-                mode="constant",
-                constant_values=-1,
-            )
-
-            cur_input_indices = torch.from_numpy(
-                padded_token_in_tpu_cur_input_indices
-            ).to(self.device, non_blocking=True)
-            pre_next_tokens_indices = torch.from_numpy(
-                padded_token_in_tpu_pre_next_tokens_indices
-            ).to(self.device, non_blocking=True)
 
         return _substitute_placeholder_token(
             input_ids,
@@ -3991,8 +4002,10 @@ class TPUModelRunner(GPUModelRunner):
             request_major_input_ids_cpu_padded.narrow(0, 0, global_num_tokens).copy_(
                 request_major_input_ids_cpu
             )
-            request_major_input_ids = request_major_input_ids_cpu_padded.to(
-                self.device, non_blocking=True
+            # A host tensor built for this step: staging keeps it alive until
+            # the next `_wait_input_staging_fence()`.
+            request_major_input_ids = stage_h2d_upload(
+                self, request_major_input_ids_cpu_padded
             )
         if zero_pad_tail:
             # Zero out to avoid spurious values from prev iteration.
@@ -4193,9 +4206,11 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 # Indices at which we sample (positions of last token in the
                 # sequence). Padded to avoid recompiling when `num_reqs` varies.
-                logits_indices = (
-                    self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
-                ).to(self.device, non_blocking=True)
+                # The subtraction makes a temporary host tensor; staging keeps
+                # it alive until the next `_wait_input_staging_fence()`.
+                logits_indices = stage_h2d_upload(
+                    self, self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
+                )
 
             if self.mamba_slot_read_offsets is None:
                 request_distribution = self._request_distribution_cpu.to(
@@ -4997,7 +5012,7 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 # Nothing substituted this chunk, so the host drafts are real.
                 spec_decode_metadata.draft_token_ids = (
-                    spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
+                    spec_decode_metadata.upload_deferred_draft_token_ids(self)
                 )
             draft_input_ids_src = input_ids
 
@@ -10721,10 +10736,13 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
+        # Host tensors built for this call. Sampling runs after the step's
+        # input-staging fence is recorded, so staging keeps them alive until
+        # the next recorded fence has been waited on.
         return (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            stage_h2d_upload(self, temps_cpu.unsqueeze(1)),
+            stage_h2d_upload(self, top_k_cpu.unsqueeze(1)),
+            stage_h2d_upload(self, top_p_cpu.unsqueeze(1)),
         )
 
     def _topk_candidate_blocks(self) -> int:
