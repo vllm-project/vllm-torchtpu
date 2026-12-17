@@ -111,6 +111,76 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_same_step_prefix_hit_patch`"
     },
     {
+      "path": "src/vllm_torchtpu/compilation/shape_variants.py",
+      "name": "not-iterable",
+      "concise_description": "Type `None` is not iterable"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/pp_chunk_scheduler.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Self@TpuPipelineChunkScheduler` is not assignable to parameter `self` with type `PrefixAwareScheduler` in function `vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler._prefix_warmth`"
+    },
+    {
+      "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `tpu` in module `torch`"
+    },
+    {
       "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector.py",
       "name": "unbound-name",
       "concise_description": "`payload` may be uninitialized"
@@ -124,6 +194,11 @@
       "path": "src/vllm_torchtpu/distributed/pcp_rank_order.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `tpu` in module `torch`"
+    },
+    {
+      "path": "src/vllm_torchtpu/env_override.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `_torchtpu_fori_patch_applied` in module `jax._src.pallas.mosaic.lowering`"
     },
     {
       "path": "src/vllm_torchtpu/executors/ray_distributed_executor_v2.py",
@@ -931,6 +1006,21 @@
       "concise_description": "No attribute `tpu` in module `torch`"
     },
     {
+      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `GPULoadStoreSpec` has no attribute `keys`"
+    },
+    {
+      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `GPULoadStoreSpec` has no attribute `pinned`"
+    },
+    {
+      "path": "src/vllm_torchtpu/offload/raiden_store.py",
+      "name": "unexpected-keyword",
+      "concise_description": "Unexpected keyword argument `stored_keys` in function `FinishedJob.__init__`"
+    },
+    {
       "path": "src/vllm_torchtpu/offload/raiden_store.py",
       "name": "missing-attribute",
       "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
@@ -994,6 +1084,11 @@
       "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `tpu` in module `torch`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `Tensor | list[Tensor] | list[list[int]]` is not assignable to declared return type `DraftAsmResult | Tensor | list[Tensor] | None`"
     },
     {
       "path": "src/vllm_torchtpu/runner/tpu_pooling.py",
@@ -1093,6 +1188,26 @@
     {
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
       "name": "bad-argument-type",
+      "concise_description": "Argument `list[Tensor | VfyChunk | Any]` is not assignable to parameter `logits_list` with type `list[Tensor]` in function `ExecuteModelState.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `DraftAsmResult | list[Tensor] | tuple[()]` is not assignable to parameter `iterable` with type `Iterable[@_]` in function `list.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `DraftAsmResult | Tensor | list[Tensor] | None` is not assignable to parameter `drafts` with type `Tensor | list[Tensor] | None` in function `TPUModelRunner._sync_replicated_drafts_across_tp`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
+      "name": "unexpected-keyword",
+      "concise_description": "Unexpected keyword argument `track_valid_tokens` in function `vllm_torchtpu.layers.adapter.token_padding.TokenPaddingState.create`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
+      "name": "bad-argument-type",
       "concise_description": "Argument `tuple[type[AttentionLayerBase], type[MambaBase]]` is not assignable to parameter `layer_type` with type `type[@_]` in function `vllm.config.vllm.get_layers_from_vllm_config`"
     },
     {
@@ -1137,13 +1252,8 @@
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "unexpected-keyword",
-      "concise_description": "Unexpected keyword argument `vllm_config`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "unexpected-keyword",
-      "concise_description": "Unexpected keyword argument `model_config`"
+      "name": "bad-argument-type",
+      "concise_description": "Argument `bool` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
@@ -1154,6 +1264,21 @@
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "unexpected-keyword",
       "concise_description": "Unexpected keyword argument `model_config`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "unexpected-keyword",
+      "concise_description": "Unexpected keyword argument `vllm_config`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "unexpected-keyword",
+      "concise_description": "Unexpected keyword argument `model_config`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of type `TokenPaddingState | _RowSubsetPadding` has no attribute `write_lean`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
@@ -1164,6 +1289,11 @@
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "unbound-name",
       "concise_description": "`last_token_indices` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `Tensor | None` is not assignable to declared return type `Tensor`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/utils.py",
@@ -1239,6 +1369,11 @@
       "path": "src/vllm_torchtpu/tpu_info.py",
       "name": "bad-return",
       "concise_description": "Returned type `None` is not assignable to declared return type `str`"
+    },
+    {
+      "path": "src/vllm_torchtpu/worker/tpu_worker.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.runner.compile_watch`"
     }
   ]
 }
