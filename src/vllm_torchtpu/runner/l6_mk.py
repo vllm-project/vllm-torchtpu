@@ -94,9 +94,9 @@ Engagement: ``mkctx.whole`` / ``mkthin.thin`` / ``mkthin.stock`` /
 from __future__ import annotations
 
 import operator
-import os
 from typing import Any
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.logger import init_logger
 
@@ -105,9 +105,11 @@ logger = init_logger(__name__)
 MKCTX = "mkctx"
 MKTHIN = "mkthin"
 
-_CHECK_ENVS = {
-    MKCTX: "VLLM_TPU_L6_MK_CTX_CHECK",
-    MKTHIN: "VLLM_TPU_L6_MK_THIN_TT_CHECK",
+# Each lever's CHECK interval (VLLM_TPU_L6_MK_CTX_CHECK,
+# VLLM_TPU_L6_MK_THIN_TT_CHECK): non-negative ints from envs.py, 0 when unset.
+_CHECK_VALUES = {
+    MKCTX: lambda: envs.VLLM_TPU_L6_MK_CTX_CHECK,
+    MKTHIN: lambda: envs.VLLM_TPU_L6_MK_THIN_TT_CHECK,
 }
 # Resolved on first use (tests reset them).
 _CHECK: dict[str, int | None] = {MKCTX: None, MKTHIN: None}
@@ -117,10 +119,7 @@ _TURN: dict[str, int] = {MKCTX: 0, MKTHIN: 0}
 def _check_every(lever: str) -> int:
     v = _CHECK[lever]
     if v is None:
-        raw = os.environ.get(_CHECK_ENVS[lever], "").strip()
-        v = int(raw) if raw else 0
-        if v < 0:
-            raise ValueError(f"{_CHECK_ENVS[lever]} must be >= 0, got {v}")
+        v = _CHECK_VALUES[lever]()
         _CHECK[lever] = v
     return v
 
@@ -595,7 +594,7 @@ def install_mkthin() -> bool:
         cls.__module__,
         cls.__name__,
         _l6_ab.LEVERS[MKTHIN],
-        os.environ.get(_l6_ab.LEVERS[MKTHIN], ""),
+        envs.VLLM_TPU_L6_MK_THIN_TT,
         _check_every(MKTHIN),
     )
     return True
