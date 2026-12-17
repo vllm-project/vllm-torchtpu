@@ -57,6 +57,9 @@ _LANES = 128
 # VMEM a global layer's two-slot KV ring may take: a context that does not fit
 # runs as several blocks.
 _GLOBAL_RING_BYTES = 16 << 20
+# VMEM the window decodes' page buffers (decode_sets groups) may take.
+_DECODE_BUFFER_BYTES = 16 << 20
+_DECODE_SETS = 3
 # Counter slots in SMEM: work-list lengths, the input / KV-consumed / output
 # slots in use, rows pending per output slot, the KV prefetch cursor (item,
 # block, slot) and the rows in flight per KV slot.
@@ -130,8 +133,7 @@ class _Geometry:
     def decode_groups(self) -> bool:
         """Whether decodes run ``decode_group`` at a time (``run_decode_groups``):
         local layers whose decode block holds the window. A global decode's
-        larger block computes faster alone, its V rows zeroed once instead of
-        masked per request."""
+        larger block computes faster alone, over only its ``decode_widths``."""
         return self.window is not None and self.single_block(1, self.block_kv_decode)
 
     @property
@@ -195,7 +197,8 @@ def _kernel(
     out_hbm,  # [T, 1, Hq * D] f32
     cache_hbm,  # [pages, page_size, kv_rows, packing, D]
     # Scratch.
-    kv_buf,  # [kv_buffers, block_kv_max, kv_rows, packing, D]
+    kv_buf,  # [kv_slots, block_kv_ring, kv_rows, packing, D]
+    dec_buf,  # [decode_sets * decode_group, block_kv_decode, kv_rows, packing, D]
     q_buf,  # [max(2, decode_sets), max(block_q, decode_group), 1, Hq * D] f32
     aux_buf,  # [max(2, decode_sets), max(block_q, decode_group), 1, Hq * R + Hq] f32
     out_buf,  # [2, max(block_q, decode_group), 1, Hq * D] f32
@@ -204,8 +207,9 @@ def _kernel(
     l_ref,  # [Hkv, rows_max, 128] f32
     acc_ref,  # [Hkv, rows_max, D] f32
     lists_ref,  # SMEM [3, n]: decode requests; prefill (request, q block)
-    counters_ref,  # SMEM [_KV_ROWS + kv_buffers]
-    kv_sems,  # DMA [kv_buffers]
+    counters_ref,  # SMEM [_KV_ROWS + kv_slots]
+    kv_sems,  # DMA [kv_slots]
+    dec_sems,  # DMA [decode_sets * decode_group]
     in_sems,  # DMA [max(2, decode_sets), 3]
     out_sems,  # DMA [2]
     write_sem,  # DMA
@@ -218,23 +222,24 @@ def _kernel(
     ps, pps, group = g.page_size, g.pages_per_seq, g.group
     bits = 32 // g.kv_packing
     word_ty = jnp.dtype(f"uint{bits}")
-    block_kv_max = kv_buf.shape[1]
-    if interpret:
-        # The interpreter has no ref bitcast: view the packed words by value.
-        def kv_words_of(slot):
-            raw = jnp.moveaxis(kv_buf[slot], -2, -1)
+
+    def packed_words(buf):
+        """``[slots, rows * kv_rows, D]`` u32 view: a token's row of packed
+        K/V is one sublane there, but a whole tile in the cache dtype's view.
+        None in the interpreter, which has no ref bitcast (``words_of``)."""
+        if interpret:
+            return None
+        return buf.bitcast(jnp.uint32).reshape(
+            buf.shape[0], buf.shape[1] * g.kv_rows, D
+        )
+
+    kv_words, dec_words, kv_row_words = map(packed_words, (kv_buf, dec_buf, kv_row_buf))
+
+    def words_of(buf, words, slot):
+        if interpret:
+            raw = jnp.moveaxis(buf[slot], -2, -1)
             return lax.bitcast_convert_type(raw, jnp.uint32).reshape(-1, D)
-    else:
-        kv_words = kv_buf.bitcast(jnp.uint32).reshape(
-            kv_buf.shape[0], block_kv_max * g.kv_rows, D
-        )
-
-        def kv_words_of(slot):
-            return kv_words.at[slot]
-
-        kv_row_words = kv_row_buf.bitcast(jnp.uint32).reshape(
-            kv_row_buf.shape[0], kv_row_buf.shape[1] * g.kv_rows, D
-        )
+        return words.at[slot]
 
     heads = [range(kh * group, (kh + 1) * group) for kh in range(g.num_kv_heads)]
 
@@ -249,8 +254,6 @@ def _kernel(
                 (g.kv_slots, ring_rows, *kv_buf.shape[2:]), kv_buf.dtype
             )
         else:
-            # Through the packed-word view: a token's row of packed K/V is one
-            # sublane there, but a whole tile in the cache dtype's view.
             rows = ring_rows * g.kv_rows
             kv_words[: g.kv_slots, :rows] = jnp.zeros((g.kv_slots, rows, D), jnp.uint32)
 
@@ -400,13 +403,17 @@ def _kernel(
         pltpu.make_async_copy(rows, rows, kv_sems.at[slot]).wait()
 
     def load_kv(slot, kv_head, block_kv, last_key=None):
-        """K, V ``[block_kv, D]`` of one KV head (``merge_kv`` packing). With
-        ``last_key``, keys past it in the block's last two pages read as
-        zeros: V meets their zero weights, and such rows hold whatever the
-        page or the slot held before (``zero_keys_before_tail`` clears the
-        earlier pages)."""
+        """K, V ``[block_kv, D]`` of one KV head (``merge_kv`` packing) from
+        ring slot ``slot``. With ``last_key``, from decode slot ``slot``
+        instead, keys past it in the block's last two pages reading as zeros:
+        V meets their zero weights, and such rows hold whatever the page or
+        the slot held before (``zero_keys_before_tail`` clears the earlier
+        pages)."""
         row = 2 * kv_head
-        words = kv_words_of(slot)
+        if last_key is None:
+            words = words_of(kv_buf, kv_words, slot)
+        else:
+            words = words_of(dec_buf, dec_words, slot)
         if g.kv_rows == 1:
             words = words[pl.ds(0, block_kv)]
         elif interpret:
@@ -416,9 +423,8 @@ def _kernel(
         if last_key is not None:
             tail = decode_tail(block_kv)
             key = tail + lax.broadcasted_iota(jnp.int32, (block_kv - tail, D), 0)
-            words = jnp.concatenate(
-                [words[:tail], jnp.where(key <= last_key, words[tail:], 0)], axis=0
-            )
+            masked = jnp.where(key <= last_key, words[tail:], 0)
+            words = jnp.concatenate([words[:tail], masked], axis=0) if tail else masked
         k = words >> ((row % g.kv_packing) * bits)
         v = k >> bits
         k = pltpu.bitcast(k.astype(word_ty), cache_hbm.dtype)
@@ -435,14 +441,14 @@ def _kernel(
         pages a short context does not fill."""
         tail = decode_tail(block_kv)
         if interpret:
-            token = lax.broadcasted_iota(jnp.int32, (tail, *kv_buf.shape[2:]), 0)
-            kv_buf[slot, :tail] = jnp.where(
+            token = lax.broadcasted_iota(jnp.int32, (tail, *dec_buf.shape[2:]), 0)
+            dec_buf[slot, :tail] = jnp.where(
                 token <= last_key,
-                kv_buf[slot, :tail],
-                jnp.zeros_like(token, kv_buf.dtype),
+                dec_buf[slot, :tail],
+                jnp.zeros_like(token, dec_buf.dtype),
             )
             return
-        words = kv_words.at[slot]
+        words = dec_words.at[slot]
         n = tail * g.kv_rows
         token_row = lax.broadcasted_iota(jnp.int32, (n, D), 0)
         words[pl.ds(0, n)] = jnp.where(
@@ -701,18 +707,18 @@ def _kernel(
                 for page in range(block_kv // ps):
                     pltpu.make_async_copy(
                         cache_hbm.at[phys_page(seq, first_page + page)],
-                        kv_buf.at[gslot * size + p, pl.ds(page * ps, ps)],
-                        kv_sems.at[gslot * size + p],
+                        dec_buf.at[gslot * size + p, pl.ds(page * ps, ps)],
+                        dec_sems.at[gslot * size + p],
                     ).start()
 
         def put_new_row(gslot, p, slot, last_key):
             """This step's K/V row into its slot row: the page copy may have
             read the page before the row's write landed."""
             if interpret:
-                kv_buf[slot, pl.ds(last_key, 1)] = kv_row_buf[gslot, pl.ds(p, 1)]
+                dec_buf[slot, pl.ds(last_key, 1)] = kv_row_buf[gslot, pl.ds(p, 1)]
                 return
             n = g.kv_rows
-            kv_words[slot, pl.ds(last_key * n, n)] = kv_row_words[
+            dec_words[slot, pl.ds(last_key * n, n)] = kv_row_words[
                 gslot, pl.ds(p * n, n)
             ]
 
@@ -720,8 +726,8 @@ def _kernel(
             for c in row_copies(j, gslot):
                 c.wait()
             for p in range(size):
-                rows = kv_buf.at[gslot * size + p, pl.ds(0, block_kv)]
-                pltpu.make_async_copy(rows, rows, kv_sems.at[gslot * size + p]).wait()
+                rows = dec_buf.at[gslot * size + p, pl.ds(0, block_kv)]
+                pltpu.make_async_copy(rows, rows, dec_sems.at[gslot * size + p]).wait()
 
         def attend_group(items, gslot):
             """Output rows ``[rows, D]`` per item and KV head. Stage-major
@@ -798,11 +804,12 @@ def _kernel(
             for p, i in enumerate(items):
                 pos0 = decode_item(i)[3]
                 last_key = pos0 - first_key(pos0)
-                pl.when(last_key + 1 < decode_tail(block_kv))(
-                    functools.partial(
-                        zero_keys_before_tail, gslot * size + p, last_key, block_kv
+                if decode_tail(block_kv):
+                    pl.when(last_key + 1 < decode_tail(block_kv))(
+                        functools.partial(
+                            zero_keys_before_tail, gslot * size + p, last_key, block_kv
+                        )
                     )
-                )
             for p, i in enumerate(items):
                 pos0 = decode_item(i)[3]
                 put_new_row(gslot, p, gslot * size + p, pos0 - first_key(pos0))
@@ -892,9 +899,11 @@ def default_block_sizes(
         )
         decode_width_step = align_to(1024, page_size)
     else:
-        block_q, kv_slots, decode_group = 384, 3, 4
+        block_q, kv_slots = 384, 3
         block_kv_prefill = align_to(sliding_window + block_q - 2, page_size) + page_size
         block_kv_decode = align_to(sliding_window - 1, page_size) + page_size
+        group_bytes = _DECODE_SETS * block_kv_decode * kv_token_bytes
+        decode_group = max(1, min(4, _DECODE_BUFFER_BYTES // group_bytes))
         decode_width_step = block_kv_decode  # unused: local decodes run in groups
     block_q = min(block_q, align_to(num_tokens, 8))
     return (
@@ -927,7 +936,7 @@ def rel_sink_paged_attention(
     block_kv_decode: int | None = None,
     kv_slots: int | None = None,
     decode_group: int | None = None,
-    decode_sets: int = 3,
+    decode_sets: int = _DECODE_SETS,
     decode_width_step: int | None = None,
     dma_pages: int = 8,
     rel_proj_reversed: bool = False,
@@ -984,8 +993,8 @@ def rel_sink_paged_attention(
             raise ValueError(f"KV block {size} is not a whole number of pages.")
     if kv_slots < 2 or decode_group < 1 or decode_sets < 2 or dma_pages < 1:
         raise ValueError(
-            f"Bad kv_slots {kv_slots}, decode_group {decode_group} or dma_pages "
-            f"{dma_pages}."
+            f"Bad kv_slots {kv_slots}, decode_group {decode_group}, decode_sets "
+            f"{decode_sets} or dma_pages {dma_pages}."
         )
     if decode_width_step % page_size or block_kv_decode % decode_width_step:
         raise ValueError(
@@ -1021,10 +1030,12 @@ def rel_sink_paged_attention(
     )
     rows_max = align_to(geo.group * block_q, 8)
     rows_buf = max(block_q, decode_group)
-    kv_buffers, in_slots = kv_slots, 2
+    ring_rows, dec_slots, dec_rows, in_slots = block_kv_prefill, 1, page_size, 2
     if geo.decode_groups:
-        kv_buffers = max(kv_slots, decode_sets * decode_group)
+        dec_slots, dec_rows = decode_sets * decode_group, block_kv_decode
         in_slots = max(in_slots, decode_sets)
+    else:
+        ring_rows = max(ring_rows, block_kv_decode)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     f32 = jnp.float32
     grid_spec = pltpu.PrefetchScalarGridSpec(
@@ -1033,14 +1044,8 @@ def rel_sink_paged_attention(
         in_specs=[hbm, hbm, hbm, pl.BlockSpec(memory_space=pltpu.VMEM), hbm],
         out_specs=[hbm, hbm],
         scratch_shapes=[
-            pltpu.VMEM(
-                (
-                    kv_buffers,
-                    max(block_kv_prefill, block_kv_decode),
-                    *kv_cache.shape[2:],
-                ),
-                kv_cache.dtype,
-            ),
+            pltpu.VMEM((kv_slots, ring_rows, *kv_cache.shape[2:]), kv_cache.dtype),
+            pltpu.VMEM((dec_slots, dec_rows, *kv_cache.shape[2:]), kv_cache.dtype),
             pltpu.VMEM((in_slots, rows_buf, 1, num_q_heads * head_dim), f32),
             pltpu.VMEM((in_slots, rows_buf, 1, num_q_heads * (rank + 1)), f32),
             pltpu.VMEM((2, rows_buf, 1, num_q_heads * head_dim), f32),
@@ -1049,8 +1054,9 @@ def rel_sink_paged_attention(
             pltpu.VMEM((num_kv_heads, rows_max, _LANES), f32),
             pltpu.VMEM((num_kv_heads, rows_max, head_dim), f32),
             pltpu.SMEM((3, cdiv(num_tokens, block_q) + max_num_seqs), jnp.int32),
-            pltpu.SMEM((_KV_ROWS + kv_buffers,), jnp.int32),
-            pltpu.SemaphoreType.DMA((kv_buffers,)),
+            pltpu.SMEM((_KV_ROWS + kv_slots,), jnp.int32),
+            pltpu.SemaphoreType.DMA((kv_slots,)),
+            pltpu.SemaphoreType.DMA((dec_slots,)),
             pltpu.SemaphoreType.DMA((in_slots, 3)),
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA,
