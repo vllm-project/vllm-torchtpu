@@ -119,6 +119,16 @@ PATHS: tuple[Path, ...] = (
             "DP x TP on v7x and v6e shows no step slower with the path on"
         ),
     ),
+    Path(
+        "gdn_window_tile",
+        FAST_PATHS,
+        "GDN verify windows run one position and one value head at a time",
+        owner="yinlin09",
+        default_when=(
+            "a same-rig decode A/B of Qwen3.5 with MTP on v7x and v6e shows no "
+            "step slower with the path on"
+        ),
+    ),
 )
 
 

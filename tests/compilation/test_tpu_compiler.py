@@ -504,6 +504,7 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/runner/verify_prefill_stage.py",
             "vllm_torchtpu/kernels/quantized_matmul/blockwise_kernel.py",
             "vllm_torchtpu/kernels/pool_adapters.py",
+            "vllm_torchtpu/layers/adapter/decode_switches.py",
             "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
             "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
             "vllm_torchtpu/models/vllm/kimi_k3/layers.py",

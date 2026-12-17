@@ -45,7 +45,7 @@ def cpu_vllm_config_context():
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
     with set_current_vllm_config(config):
-        yield
+        yield config
 
 
 def _mesh():
@@ -102,6 +102,18 @@ def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
         mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="float32"
     )
     return attn
+
+
+# Decode path name -> kernel keyword of the pooled GDN op.
+_POOLED_GDN_PATHS = {"gdn_window_tile": "window_tile"}
+
+
+def _decode_fast_paths(enabled=None, off=""):
+    """additional_config with the tpu_decode_fast_paths section, ``off`` (a
+    path name) in its off list; None leaves the section out."""
+    if enabled is None:
+        return {}
+    return {"tpu_decode_fast_paths": {"enabled": enabled, "off": [off] if off else []}}
 
 
 def _qwen38_gdn_attn(prefix: str, *, tp_size: int = 1):
@@ -611,6 +623,80 @@ class TestVllmGatedDeltaNetAttention:
             "pallas::gdn_attention_language_model_model_layers_30_linear_attn"
         )
         assert fake_jax_op.register_fake.call_count == 2
+
+    @pytest.mark.parametrize(
+        ("fast", "off"),
+        [(None, ""), (False, ""), (True, ""), *((True, p) for p in _POOLED_GDN_PATHS)],
+    )
+    def test_pooled_op_bakes_in_the_decode_paths(
+        self, fast, off, cpu_vllm_config_context
+    ):
+        """The decode paths are resolved once, from the config the op is built
+        under, and reach the pooled kernel call as its keywords."""
+        config = cpu_vllm_config_context
+        config.additional_config = _decode_fast_paths(fast, off)
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        captured = {}
+
+        def fake_jax_op(_name, wrapped_fn, **_kwargs):
+            captured["wrapped_fn"] = wrapped_fn
+            return MagicMock()
+
+        with (
+            set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "pallas.jax_op",
+                side_effect=fake_jax_op,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "gdn_attention_pooled_core_tpu",
+            ) as mock_core,
+        ):
+            attn._build_pooled_gdn_op()
+            # The op is built: the switches no longer matter.
+            config.additional_config = _decode_fast_paths(fast is not True)
+            captured["wrapped_fn"](*([MagicMock()] * 12))
+
+        for path, keyword in _POOLED_GDN_PATHS.items():
+            assert mock_core.call_args.kwargs[keyword] is (fast is True and path != off)
+
+    def test_pooled_op_keys_on_the_decode_paths(self, cpu_vllm_config_context):
+        """Layers built under other decode paths get another op: each bakes in
+        its own kernel variant."""
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        with (
+            set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "pallas.jax_op",
+                side_effect=lambda *args, **kwargs: MagicMock(),
+            ) as mock_jax_op,
+        ):
+            for fast in (False, True, True):
+                cpu_vllm_config_context.additional_config = _decode_fast_paths(fast)
+                attn._build_pooled_gdn_op()
+
+        assert mock_jax_op.call_count == 2
+
+    @pytest.mark.parametrize("fast", [False, True])
+    def test_dense_op_bakes_in_the_window_tile_path(
+        self, fast, cpu_vllm_config_context
+    ):
+        cpu_vllm_config_context.additional_config = _decode_fast_paths(fast)
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        with (
+            set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "pallas.jax_op",
+            ) as mock_jax_op,
+        ):
+            attn._build_gdn_op()
+
+        wrapped_fn = mock_jax_op.call_args.args[1]
+        assert wrapped_fn.keywords["window_tile"] is fast
 
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_pcp_world_size",

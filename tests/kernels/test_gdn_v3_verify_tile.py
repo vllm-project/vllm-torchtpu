@@ -1,0 +1,465 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""GDN v3 verify-window tiles at a served unified-pool geometry.
+
+One TP4 core of Qwen3.8 (4 kq / 32 v heads, head dim 128) on an fp8 pool
+of 512-byte token rows with a bf16 recurrent state: one checkpoint is 2048
+token rows (1 MiB) followed by the fp32 conv state, in blocks of 2304 rows
+(the conv region holds the conv state widened by three drafts), so several
+sequences fit in one verify tile. window_tile must reproduce
+wrapper.inner_kernel bit for bit, outputs and every pool byte, including
+partial windows, padded and fresh slots, prefill chunks after the windowed
+segment, and rollback across steps; and so at the other head geometries,
+state dtypes and window sizes it admits.
+"""
+
+import dataclasses
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.gdn.v3 import config, wrapper
+
+pytestmark = pytest.mark.tpu_test
+
+N_KQ, N_V, D, KERNEL_SIZE = 4, 32, 128, 4
+DIM = N_KQ * D * 2 + N_V * D
+ROW = (4, 128)  # one 512-byte fp8 token row
+BLOCK_ROWS = 2304
+SEQS = 12
+
+
+class Geometry(NamedTuple):
+    """The GDN heads of one core."""
+
+    n_kq: int
+    n_v: int
+
+    @property
+    def dim(self) -> int:
+        return (2 * self.n_kq + self.n_v) * D
+
+
+SERVED = Geometry(N_KQ, N_V)
+
+
+def _pool(seed: int, num_blocks: int, block_rows: int = BLOCK_ROWS) -> jax.Array:
+    """fp8 pool whose bytes read back as small finite bf16 and fp32
+    values."""
+    rng = np.random.default_rng(seed)
+    shape = (num_blocks, block_rows, *ROW)
+    raw = rng.integers(0, 0x3B, size=shape, dtype=np.uint8)
+    raw |= (rng.integers(0, 2, size=raw.shape, dtype=np.uint8) << 7).astype(np.uint8)
+    return jax.lax.bitcast_convert_type(jnp.asarray(raw), jnp.float8_e4m3fn)
+
+
+def _weights(seed: int, geo: Geometry = SERVED, conv_bias: bool = False) -> dict:
+    keys = iter(jax.random.split(jax.random.key(seed), 3))
+    bias = None
+    if conv_bias:
+        bias = 0.5 * jax.random.normal(jax.random.key(seed + 1), (geo.dim,))
+        bias = bias.astype(jnp.bfloat16)
+    return dict(
+        conv_weight=(
+            0.5 * jax.random.normal(next(keys), (geo.dim, 1, KERNEL_SIZE))
+        ).astype(jnp.bfloat16),
+        conv_bias=bias,
+        a_log=jax.random.normal(next(keys), (geo.n_v,)),
+        dt_bias=jax.random.normal(next(keys), (geo.n_v,)),
+    )
+
+
+def _step(
+    seed: int,
+    num_spec: int,
+    lens,
+    dist,
+    fresh=(),
+    offsets=None,
+    num_tokens=None,
+    geo: Geometry = SERVED,
+) -> dict:
+    """One call's activations and metadata; `lens` are tokens per sequence."""
+    window = num_spec + 1
+    seqs = len(lens)
+    lens = np.asarray(lens)
+    live = np.arange(seqs) < dist[-1]
+    qsl = np.zeros(seqs + 1, np.int32)
+    qsl[1:] = np.cumsum(np.where(live, lens, 0))
+    num_tokens = int(qsl[-1]) if num_tokens is None else num_tokens
+    history = np.where(np.isin(np.arange(seqs), fresh), 0, 1000)
+    keys = iter(jax.random.split(jax.random.key(seed), 3))
+    step = dict(
+        qkv=jax.random.normal(next(keys), (num_tokens, geo.dim)).astype(jnp.bfloat16),
+        b=jax.random.normal(next(keys), (num_tokens, geo.n_v)).astype(jnp.bfloat16),
+        a=jax.random.normal(next(keys), (num_tokens, geo.n_v)).astype(jnp.bfloat16),
+        query_start_loc=jnp.asarray(qsl),
+        distribution=jnp.asarray(dist, jnp.int32),
+        seq_lens=jnp.asarray(np.where(live, history + lens, 0), jnp.int32),
+        state_indices=jnp.asarray(1 + np.arange(seqs) * window, jnp.int32),
+        num_spec_tokens=num_spec,
+    )
+    if num_spec:
+        # Checkpoint blocks of a sequence deliberately not in window order.
+        ckpts = 1 + np.arange(seqs)[:, None] * window + np.arange(window)[::-1]
+        step["ckpt_indices"] = jnp.asarray(ckpts, jnp.int32)
+        step["read_offsets"] = jnp.asarray(
+            np.zeros(seqs) if offsets is None else offsets, jnp.int32
+        )
+    return step
+
+
+def _call(marks: dict[str, bool] | None, **args):
+    """Runs fused_conv1d_gdn. Each of `marks`, a kernel-name part such as
+    "wt" (window_tile computes the verify windows), must first appear in the
+    name of a kernel in the call's trace if True, and in none if False."""
+    if marks is not None:
+        eqns = wrapper.fused_conv1d_gdn.trace(**args).jaxpr.eqns
+        names = [eqn.params["name"] for eqn in eqns if "pallas" in eqn.primitive.name]
+        for mark, present in marks.items():
+            assert any(f"_{mark}" in name for name in names) is present, (mark, names)
+    return wrapper.fused_conv1d_gdn(**args)
+
+
+def _pooled_call(
+    pool,
+    step,
+    weights,
+    geo: Geometry = SERVED,
+    recurrent_dtype=jnp.bfloat16,
+    marks: dict[str, bool] | None = None,
+):
+    return _call(
+        marks,
+        states=pool,
+        n_kq=geo.n_kq,
+        n_v=geo.n_v,
+        d_k=D,
+        d_v=D,
+        kernel_size=KERNEL_SIZE,
+        recurrent_dtype=jnp.dtype(recurrent_dtype),
+        conv_dtype=jnp.dtype(jnp.float32),
+        **step,
+        **weights,
+    )
+
+
+def _dense_call(
+    states, step, weights, geo: Geometry = SERVED, marks: dict[str, bool] | None = None
+):
+    step = dict(step)
+    # Dense spec decoding addresses checkpoints as base slot + position.
+    step.pop("ckpt_indices", None)
+    return _call(
+        marks,
+        states=states,
+        n_kq=geo.n_kq,
+        n_v=geo.n_v,
+        d_k=D,
+        d_v=D,
+        kernel_size=KERNEL_SIZE,
+        **step,
+        **weights,
+    )
+
+
+def _dense_states(seed: int, slots: int, geo: Geometry, state_dtype) -> tuple:
+    keys = iter(jax.random.split(jax.random.key(seed), 2))
+    return (
+        0.5 * jax.random.normal(next(keys), (slots, KERNEL_SIZE - 1, geo.dim)),
+        (0.1 * jax.random.normal(next(keys), (slots, geo.n_v, D, D))).astype(
+            state_dtype
+        ),
+    )
+
+
+def _assert_same(got, want, what):
+    for g, w in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        g, w = np.asarray(g), np.asarray(w)
+        np.testing.assert_array_equal(g.view(np.uint8), w.view(np.uint8), err_msg=what)
+
+
+W = 4  # 3-token drafts
+SCHEDULES = {
+    # Full windows, then mixed acceptance rolls each sequence back to a
+    # different checkpoint, then full windows again.
+    "verify_full": (
+        3,
+        [
+            dict(lens=[W] * SEQS, dist=(SEQS,) * 3),
+            dict(lens=[W] * SEQS, dist=(SEQS,) * 3, offsets=np.arange(SEQS) % W),
+            dict(lens=[W] * SEQS, dist=(SEQS,) * 3, offsets=np.arange(SEQS) * 3 % W),
+        ],
+    ),
+    # 1-4 token windows, a fresh slot, and padded slots past the live ones.
+    "verify_partial": (
+        3,
+        [
+            dict(
+                lens=[4, 1, 3, 2, 4, 4, 1, 2, 3, 4, 4, 4],
+                dist=(9, 9, 9),
+                fresh=(4,),
+                num_tokens=48,
+            ),
+            dict(
+                lens=[2, 4, 1, 4, 3, 1, 4, 2, 4, 4, 4, 4],
+                dist=(10, 10, 10),
+                offsets=[3, 0, 2, 1, 2, 0, 0, 1, 3, 0, 0, 0],
+                num_tokens=48,
+            ),
+        ],
+    ),
+    # Verify windows followed by prefill chunks in the PER_SEQ segment.
+    "verify_prefill": (
+        3,
+        [
+            dict(
+                lens=[4, 2, 4, 1, 3, 4, 37, 70],
+                dist=(6, 8, 8),
+                fresh=(7,),
+                num_tokens=128,
+            ),
+            dict(
+                lens=[4, 4, 1, 4, 2, 4, 4, 12],
+                dist=(7, 8, 8),
+                offsets=[1, 3, 0, 0, 2, 0, 0, 0],
+                num_tokens=128,
+            ),
+        ],
+    ),
+    # One-token decode: full batch, then padded slots and a fresh one.
+    "decode": (
+        0,
+        [
+            dict(lens=[1] * SEQS, dist=(SEQS,) * 3),
+            dict(lens=[1] * SEQS, dist=(10, 10, 10), fresh=(3,), num_tokens=SEQS),
+            dict(lens=[1] * 6 + [9, 33], dist=(6, 8, 8), num_tokens=48),
+        ],
+    ),
+    # The 4-host operating point: 24 sequences per engine, full windows,
+    # then every rollback offset.
+    "verify_served": (
+        3,
+        [
+            dict(lens=[W] * 24, dist=(24,) * 3),
+            dict(lens=[W] * 24, dist=(24,) * 3, offsets=np.arange(24) % W),
+        ],
+    ),
+    # An odd live count leaves a padded slot in the last tile; a lone live
+    # sequence pads the only tile. Like the served request arrays, the
+    # per-sequence arrays cover whole tiles.
+    "verify_odd": (
+        3,
+        [dict(lens=[W] * 24, dist=(23,) * 3, offsets=np.arange(24) % W, num_tokens=96)],
+    ),
+    "verify_one": (
+        3,
+        [dict(lens=[3, 1, 1, 1], dist=(1, 1, 1), offsets=[2, 0, 0, 0], num_tokens=4)],
+    ),
+}
+
+
+def test_window_tile_runs_the_served_verify_tiles():
+    f32, bf16 = jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)
+    cfg = config.GDNConfig(
+        mode=config.GDNMode.BATCHED,
+        dtypes=config.Dtypes(
+            act_in=f32, act_out=bf16, compute=f32, recurrent_state=bf16, conv_state=f32
+        ),
+        batch_size=96,
+        dim_size=DIM,
+        kernel_size=KERNEL_SIZE,
+        tile_size=2,
+        num_kq_heads=N_KQ,
+        num_v_heads=N_V,
+        kq_head_dim=D,
+        v_head_dim=D,
+        window_size=W,
+        is_shared=True,
+        window_tile=True,
+    )
+    assert cfg.per_head_windows
+    assert cfg.get_scratch_shape_dict()["window_scratch_refs"] is not None
+    # Without the switch, for one-token decodes and prefill chunks, KDA and
+    # head dims other than 128, the tiles keep inner_kernel.
+    for other in (
+        dict(window_tile=False),
+        dict(window_size=1),
+        dict(mode=config.GDNMode.PER_SEQ, window_size=1),
+        dict(attention_mode=config.AttentionMode.KDA),
+        dict(kq_head_dim=256, dim_size=2 * N_KQ * 256 + N_V * D),
+        dict(v_head_dim=256, dim_size=2 * N_KQ * D + N_V * 256),
+    ):
+        other_cfg = dataclasses.replace(cfg, **other)
+        assert not other_cfg.per_head_windows
+        assert other_cfg.get_scratch_shape_dict()["window_scratch_refs"] is None
+    for geometry, geo in GEOMETRIES.items():
+        geo_cfg = dataclasses.replace(
+            cfg, num_kq_heads=geo.n_kq, num_v_heads=geo.n_v, dim_size=geo.dim
+        )
+        assert geo_cfg.per_head_windows is (geometry in WINDOW_GEOMETRIES)
+
+
+@pytest.mark.parametrize("schedule", sorted(SCHEDULES))
+def test_window_tile_matches_inner_kernel(schedule):
+    num_spec, steps = SCHEDULES[schedule]
+    seqs = len(steps[0]["lens"])
+    weights = _weights(5)
+    pool = _pool(6, 1 + seqs * (num_spec + 1) + 1)
+    ref_pool = jnp.array(pool, copy=True)
+    for i, spec in enumerate(steps):
+        step = _step(30 + i, num_spec, **spec)
+        # One-token decodes have no verify windows.
+        on = dict(step, window_tile=True)
+        pool, out = _pooled_call(pool, on, weights, marks={"wt": num_spec > 0})
+        ref_pool, ref_out = _pooled_call(ref_pool, step, weights, marks={"wt": False})
+        _assert_same((out, pool), (ref_out, ref_pool), f"{schedule} step {i}")
+
+
+@pytest.mark.parametrize("state_dtype", [jnp.bfloat16, jnp.float32])
+@pytest.mark.parametrize("schedule", ["verify_partial", "verify_prefill"])
+def test_dense_window_tile_matches_inner_kernel(schedule, state_dtype):
+    num_spec, steps = SCHEDULES[schedule]
+    seqs = len(steps[0]["lens"])
+    states = _dense_states(3, 1 + seqs * (num_spec + 1), SERVED, state_dtype)
+    ref_states = jax.tree.map(lambda x: jnp.array(x, copy=True), states)
+    weights = _weights(4)
+    for i, spec in enumerate(steps):
+        step = _step(20 + i, num_spec, **spec)
+        on = dict(step, window_tile=True)
+        states, out = _dense_call(states, on, weights, marks={"wt": True})
+        ref_states, ref_out = _dense_call(
+            ref_states, step, weights, marks={"wt": False}
+        )
+        _assert_same((out, states), (ref_out, ref_states), f"{schedule} step {i}")
+
+
+# Heads of one core by value heads per key head: 8 (the served geometry), 2
+# (16 kq / 32 v heads, and 4 / 8), 4 (4 / 16) and 3 (8 / 24) run
+# window_tile; 2 kq / 8 v heads (12 qkv rows, not whole vector registers)
+# stays on inner_kernel.
+GEOMETRIES = {
+    "kq4_v32": Geometry(4, 32),
+    "kq16_v32": Geometry(16, 32),
+    "kq4_v8": Geometry(4, 8),
+    "kq4_v16": Geometry(4, 16),
+    "kq8_v24": Geometry(8, 24),
+    "kq2_v8": Geometry(2, 8),
+}
+WINDOW_GEOMETRIES = sorted(set(GEOMETRIES) - {"kq2_v8"})
+
+
+def _block_rows(geo: Geometry, recurrent_dtype, num_spec: int) -> int:
+    """Pool rows of one state block as the unified pool lays them out: the
+    recurrent state, then the conv state widened by the drafts, in a
+    power-of-two region."""
+    recurrent = geo.n_v * D * D * jnp.dtype(recurrent_dtype).itemsize // 512
+    conv = (KERNEL_SIZE - 1 + num_spec) * geo.dim // 128
+    return recurrent + (1 << (conv - 1).bit_length())
+
+
+def _geometry_steps(num_spec: int) -> list[dict]:
+    """Eight sequences: windows of 1 to `num_spec + 1` tokens with a fresh
+    slot, a prefill chunk after them and a padded slot; then full windows
+    resuming from every checkpoint."""
+    w = num_spec + 1
+    lens = [1 + s % w for s in range(6)]
+    return [
+        dict(
+            lens=[*lens, 21, w],
+            dist=(6, 7, 7),
+            fresh=(2,),
+            num_tokens=sum(lens) + 24,
+        ),
+        dict(
+            lens=[w] * 6 + [5, w],
+            dist=(6, 7, 7),
+            offsets=[s % w for s in range(6)] + [0, 0],
+            num_tokens=6 * w + 8,
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "geometry,recurrent_dtype,num_spec",
+    [
+        *(
+            (geometry, dtype, num_spec)
+            for geometry in WINDOW_GEOMETRIES
+            for dtype, num_spec in (
+                (jnp.float32, 1),
+                (jnp.float32, 7),
+                (jnp.bfloat16, 3),
+            )
+        ),
+        ("kq2_v8", jnp.float32, 3),
+    ],
+)
+def test_window_tile_geometries_match_inner_kernel(geometry, recurrent_dtype, num_spec):
+    """Pooled windows with a conv bias, at every admitted head ratio and
+    window size 2, 4 and 8, on fp32 (the pool's default) and bf16 recurrent
+    states."""
+    geo = GEOMETRIES[geometry]
+    steps = _geometry_steps(num_spec)
+    seqs = len(steps[0]["lens"])
+    block_rows = _block_rows(geo, recurrent_dtype, num_spec)
+    weights = _weights(21, geo, conv_bias=True)
+    pool = _pool(22, 1 + seqs * (num_spec + 1) + 1, block_rows)
+    ref_pool = jnp.array(pool, copy=True)
+    for i, spec in enumerate(steps):
+        step = _step(23 + i, num_spec, geo=geo, **spec)
+        on = dict(step, window_tile=True)
+        runs = {"wt": geometry in WINDOW_GEOMETRIES}
+        pool, out = _pooled_call(pool, on, weights, geo, recurrent_dtype, runs)
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, geo, recurrent_dtype, {"wt": False}
+        )
+        _assert_same((out, pool), (ref_out, ref_pool), f"{geometry} step {i}")
+
+
+@pytest.mark.parametrize("num_spec", [1, 7])
+@pytest.mark.parametrize("geometry", WINDOW_GEOMETRIES)
+def test_dense_window_tile_geometries_match_inner_kernel(geometry, num_spec):
+    geo = GEOMETRIES[geometry]
+    steps = _geometry_steps(num_spec)
+    seqs = len(steps[0]["lens"])
+    states = _dense_states(24, 1 + seqs * (num_spec + 1), geo, jnp.float32)
+    ref_states = jax.tree.map(lambda x: jnp.array(x, copy=True), states)
+    weights = _weights(25, geo, conv_bias=True)
+    for i, spec in enumerate(steps):
+        step = _step(26 + i, num_spec, geo=geo, **spec)
+        on = dict(step, window_tile=True)
+        states, out = _dense_call(states, on, weights, geo, {"wt": True})
+        ref_states, ref_out = _dense_call(ref_states, step, weights, geo, {"wt": False})
+        _assert_same((out, states), (ref_out, ref_states), f"{geometry} step {i}")
+
+
+def test_dense_multi_tile_windows_with_conv_bias_match_inner_kernel():
+    """4-token windows of 12 sequences in three tiles of 4, with a conv bias
+    and fp32 dense states at 4 kq / 8 v heads: the multi-tile spec-window
+    shapes of test_gdn_attention_v3.py."""
+    geo = GEOMETRIES["kq4_v8"]
+    num_spec, steps = SCHEDULES["verify_full"]
+    states = _dense_states(34, 1 + SEQS * (num_spec + 1), geo, jnp.float32)
+    ref_states = jax.tree.map(lambda x: jnp.array(x, copy=True), states)
+    weights = _weights(35, geo, conv_bias=True)
+    for i, spec in enumerate(steps):
+        step = dict(_step(36 + i, num_spec, geo=geo, **spec), decode_tile_size=4)
+        on = dict(step, window_tile=True)
+        states, out = _dense_call(states, on, weights, geo, {"wt": True})
+        ref_states, ref_out = _dense_call(ref_states, step, weights, geo, {"wt": False})
+        _assert_same((out, states), (ref_out, ref_states), f"step {i}")
