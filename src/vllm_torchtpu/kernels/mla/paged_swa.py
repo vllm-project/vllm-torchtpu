@@ -54,7 +54,9 @@ def write_swa_word_pool(
     ``contiguous`` declares records in token order of whole requests
     (`csa2.cache.prepare_swa_metadata`): distinct, with each record's pair
     partner, when present, in the adjacent token. They then pair without a
-    sort (`_pack_contiguous`).
+    sort (`_pack_contiguous`). Only rows of the null block (block 0, which
+    holds no KV) may repeat: the sorting pack writes one of them, this one
+    several.
     """
     swa_word_pages(raw, page_size)
     return _publish_swa_sc(raw, records, values, page_size, contiguous=contiguous)
@@ -92,9 +94,12 @@ def _publish_swa_sc(raw, records, values, page_size, planned=None, contiguous=Fa
         )
     elif planned is not None:
         ids, words, masks = _pack_planned(values, *planned, page_size, capacity)
+    elif contiguous:
+        ids, words, masks = _pack_contiguous(
+            records, values, capacity, page_size, lanes * cores
+        )
     else:
-        pack = _pack_contiguous if contiguous else _pack_native
-        ids, words, masks = pack(records, values, capacity, page_size)
+        ids, words, masks = _pack_native(records, values, capacity, page_size)
         padding = -ids.size % (lanes * cores)
         ids = jnp.pad(ids, (0, padding), constant_values=-1)
         words = jnp.pad(words, ((0, padding), (0, 0)))
@@ -107,22 +112,47 @@ def _pack_native(records, values, capacity, page_size):
     valid = (records >= page_size) & (records < capacity)
     local = jnp.where(valid, records, capacity)
     order = jnp.argsort(local, stable=True)
-    return _pair_rows(local[order], values[order], capacity)
+    ids = local[order]
+    pairs, boundary, even, has_odd, words = _pair_rows(ids, values[order], capacity)
+    words = words.reshape(-1, 128)
+    masks = _pair_masks(even, has_odd)
+    masks = jnp.broadcast_to(masks[:, None, None], (ids.size, 4, 128)).reshape(-1, 128)
+    physical = pairs[:, None] * 4 + jnp.arange(4, dtype=jnp.int32)[None, :]
+    physical = jnp.where(boundary[:, None], physical, -1).reshape(-1)
+    return physical, words, masks
 
 
-def _pack_contiguous(records, values, capacity, page_size):
+def _pack_contiguous(records, values, capacity, page_size, block):
     """`_pack_native` for records whose pair partners are adjacent tokens.
 
-    Rows come out in token order instead of record order. Each physical pair
-    is still written by exactly one row with the same word and mask, so the
-    published pool is identical.
+    Each physical pair is still written by exactly one row with the same word
+    and mask, so the published pool is identical. Rows come out in token order
+    instead of record order, padded to whole ``block``s of tokens and
+    segment-major (row s * padded + t is segment s of token t), so each pair
+    keeps one mask row (``masks[r % padded]``, see `_publish_packed`).
     """
+    padded = -(-records.size // block) * block
     valid = (records >= page_size) & (records < capacity)
-    return _pair_rows(jnp.where(valid, records, capacity), values, capacity)
+    ids = jnp.pad(
+        jnp.where(valid, records, capacity),
+        (0, padded - records.size),
+        constant_values=capacity,
+    )
+    values = jnp.pad(values, ((0, padded - records.size), (0, 0)))
+    pairs, boundary, even, has_odd, words = _pair_rows(ids, values, capacity)
+    words = words.reshape(padded, 4, 128).transpose(1, 0, 2).reshape(-1, 128)
+    masks = jnp.broadcast_to(_pair_masks(even, has_odd)[:, None], (padded, 128))
+    physical = jnp.arange(4, dtype=jnp.int32)[:, None] + pairs[None, :] * 4
+    physical = jnp.where(boundary[None, :], physical, -1).reshape(-1)
+    return physical, words, masks
 
 
 def _pair_rows(ids, values, capacity):
-    """Pair each record with the next row's when that row holds its partner."""
+    """Pair each record with the next row's when that row holds its partner.
+
+    Returns per row its pair, whether it writes the pair, whether it is the
+    even half, whether the odd half is written, and the [N, 512] pair words.
+    """
     next_ids = jnp.concatenate((ids[1:], jnp.array([capacity], jnp.int32)))
     pairs = ids // 2
     boundary = (ids < capacity) & jnp.concatenate(
@@ -135,14 +165,14 @@ def _pair_rows(ids, values, capacity):
     low = jnp.where(even[:, None], bits, jnp.uint32(0))
     high = jnp.where(even[:, None], next_bits, bits)
     high = jnp.where(has_odd[:, None], high, jnp.uint32(0))
-    words = jax.lax.bitcast_convert_type(low | (high << 16), jnp.int32).reshape(-1, 128)
-    masks = jnp.where(even, jnp.int32(65535), jnp.int32(0)) | jnp.where(
+    words = jax.lax.bitcast_convert_type(low | (high << 16), jnp.int32)
+    return pairs, boundary, even, has_odd, words
+
+
+def _pair_masks(even, has_odd):
+    return jnp.where(even, jnp.int32(65535), jnp.int32(0)) | jnp.where(
         has_odd, jnp.int32(-65536), jnp.int32(0)
     )
-    masks = jnp.broadcast_to(masks[:, None, None], (ids.size, 4, 128)).reshape(-1, 128)
-    physical = pairs[:, None] * 4 + jnp.arange(4, dtype=jnp.int32)[None, :]
-    physical = jnp.where(boundary[:, None], physical, -1).reshape(-1)
-    return physical, words, masks
 
 
 # A plan's pack keeps the layer's values, their F32 and 32-bit copies, its
