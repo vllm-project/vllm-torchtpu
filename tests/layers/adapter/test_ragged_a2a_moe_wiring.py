@@ -1,0 +1,331 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Op wiring of the ragged all-to-all EP exchange."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from jax.experimental.pallas import tpu as pltpu
+from vllm.distributed import parallel_state
+
+import vllm_torchtpu.envs as envs
+from vllm_torchtpu.distributed import ep_mesh
+from vllm_torchtpu.layers.adapter import ragged_a2a_moe as ragged_a2a
+from vllm_torchtpu.layers.core import fused_moe_gmm
+from vllm_torchtpu.layers.core.ragged_a2a_moe import CAPACITY_ROW_TILE
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+
+def _fake_vllm_config(max_num_seqs, compile_sizes, dp, draft_tokens=0):
+    spec = None
+    if draft_tokens:
+        spec = SimpleNamespace(num_speculative_tokens=draft_tokens)
+    return SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        speculative_config=spec,
+        compilation_config=SimpleNamespace(compile_sizes=compile_sizes),
+        parallel_config=SimpleNamespace(data_parallel_size=dp),
+    )
+
+
+def _capture_op_keywords(monkeypatch, mesh_shape):
+    """Build one op with the exchange stubbed out; returns the keywords the
+    op hands ``ragged_a2a_moe``."""
+    monkeypatch.setattr(
+        ragged_a2a, "get_dp_tp_mesh", lambda: SimpleNamespace(shape=mesh_shape)
+    )
+    monkeypatch.setattr(ragged_a2a, "_OPS", {})
+    seen = {}
+
+    def _ragged_a2a_moe(*args, **kwargs):
+        seen.update(kwargs)
+
+    monkeypatch.setattr(ragged_a2a, "ragged_a2a_moe", _ragged_a2a_moe)
+
+    class _Op:
+        def register_fake(self, fn):
+            pass
+
+    def _jax_op(name, fn, **kwargs):
+        fn(*([None] * 8))
+        return _Op()
+
+    monkeypatch.setattr(ragged_a2a.pallas, "jax_op", _jax_op)
+    ragged_a2a._get_op(topk=10, activation="silu", rhs_quant_dtype=None)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "max_num_seqs,compile_sizes,dp,draft_tokens,expected",
+    [
+        # 48 requests per engine, 2 engines: 96 gathered tokens x top-10.
+        (48, [48, 1024], 2, 0, 960),
+        (12, [12, 1024], 8, 0, 960),
+        # The step pads to its token bucket.
+        (48, [16, 32, 64, 1024], 2, 0, 1280),
+        # Verify steps carry the draft tokens.
+        (48, [48, 192, 1024], 2, 3, 3840),
+        # A step larger than every bucket runs in the largest one.
+        (4096, [48, 1024], 1, 0, 10240),
+        (48, None, 2, 0, 960),
+    ],
+)
+def test_routed_rows_per_decode_step_follow_the_decode_bucket(
+    monkeypatch, max_num_seqs, compile_sizes, dp, draft_tokens, expected
+):
+    cfg = _fake_vllm_config(max_num_seqs, compile_sizes, dp, draft_tokens)
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: cfg)
+    assert ragged_a2a._routed_rows_per_decode_step(10) == expected
+
+
+def test_routed_rows_per_decode_step_zero_without_config(monkeypatch):
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: None)
+    assert ragged_a2a._routed_rows_per_decode_step(10) == 0
+
+
+@pytest.mark.parametrize(
+    "max_num_seqs,compile_sizes,draft_tokens,expected",
+    [
+        # 48 requests per engine, 2 engines: two 48-token regions x top-10.
+        (48, [48, 1024], 0, 960),
+        # 12 requests x (1 + 3 draft tokens) per engine.
+        (12, [48, 1024], 3, 960),
+        # Below the SparseCore block the auto threshold stands.
+        (12, [12, 1024], 0, 511),
+    ],
+)
+def test_ragged_a2a_op_threshold_covers_the_ep_decode_step(
+    monkeypatch, max_num_seqs, compile_sizes, draft_tokens, expected
+):
+    monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", None, raising=False)
+    monkeypatch.setattr(envs, "TPU_MOE_A2A_CAPACITY", 2.0, raising=False)
+    monkeypatch.setattr(envs, "TPU_MOE_A2A_ROUTE_CAPACITY", 3.0, raising=False)
+    sc_info = SimpleNamespace(num_lanes=16, num_cores=2, num_subcores=16)
+    monkeypatch.setattr(
+        fused_moe_gmm.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(
+            chip_version=pltpu.ChipVersion.TPU_7X, sparse_core=sc_info
+        ),
+    )
+    cfg = _fake_vllm_config(max_num_seqs, compile_sizes, 2, draft_tokens)
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: cfg)
+    seen = _capture_op_keywords(monkeypatch, {"dp": 2, "tp": 4})
+    assert seen["onehot_moe_permute_threshold"] == expected
+    assert seen["capacity_factor"] == 2.0
+    assert seen["route_factor"] == 3.0
+    assert seen["capacity_row_tile"] == CAPACITY_ROW_TILE
+
+
+@pytest.mark.parametrize("skip", ["0", "1"])
+def test_op_never_skips_routes_by_weight(monkeypatch, skip):
+    """Padded tokens reach the op unrouted (TPU_MOE_SKIP_PADDED_TOKENS drops
+    them at top-k), so the op never skips routes by weight, with or without
+    the switch."""
+    monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", skip)
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(ragged_a2a, "_routed_rows_per_decode_step", lambda topk: 0)
+    seen = _capture_op_keywords(monkeypatch, {"dp": 2, "tp": 4})
+    assert seen["skip_padded_tokens"] is False
+
+
+# EP rank 3 of the 8 ranks the admission tests run on.
+WORLD, RANK = 8, 3
+
+
+def _layer(**overrides):
+    par = dict(use_ep=True, tp_size=1, ep_size=WORLD, ep_rank=RANK)
+    cfg = dict(
+        is_sequence_parallel=False, pcp_size=1, experts_per_token=2, num_experts=64
+    )
+    for key, value in overrides.items():
+        (par if key in par else cfg)[key] = value
+    return SimpleNamespace(
+        moe_config=SimpleNamespace(moe_parallel_config=SimpleNamespace(**par), **cfg)
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides,float32_weights,chunk_size,stages,refusal",
+    [
+        ({}, False, 0, 1, None),
+        ({"use_ep": False}, False, 0, 1, "expert parallelism"),
+        # Under PP the EP group spans one stage: named as PP, not as EP.
+        ({"ep_size": 4}, False, 0, 2, "pipeline parallelism"),
+        # A draft replicated below the target's TP: EP over the DP group.
+        ({"ep_size": 2, "ep_rank": 1}, False, 0, 1, "replicated below"),
+        ({"ep_rank": 5}, False, 0, 1, "EP over every rank in rank order"),
+        ({}, False, 64, 1, "TPU_MOE_COLLECTION_CHUNK_SIZE"),
+        ({"tp_size": 2}, False, 0, 1, "TPU_MOE_HIERARCHICAL_EP"),
+        ({"is_sequence_parallel": True}, False, 0, 1, "sequence-parallel"),
+        ({"pcp_size": 2}, False, 0, 1, "prefill context parallelism"),
+        ({"num_experts": 1 << 15}, False, 0, 1, None),
+        ({"num_experts": (1 << 15) + 1}, False, 0, 1, "at most 32768 experts"),
+        ({}, True, 0, 1, "tpu_moe_topk_weights_float32"),
+    ],
+)
+def test_admission_names_what_the_exchange_cannot_serve(
+    monkeypatch, overrides, float32_weights, chunk_size, stages, refusal
+):
+    monkeypatch.setattr(
+        envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", chunk_size, raising=False
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: WORLD)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: RANK)
+    monkeypatch.setattr(ragged_a2a, "get_pipeline_stage", lambda: (0, stages))
+    method = SimpleNamespace(_tpu_topk_weights_float32=float32_weights)
+    layer = _layer(**overrides)
+    reason = ragged_a2a.ragged_a2a_unsupported_reason(layer, method)
+    if refusal is None:
+        assert reason is None
+        ragged_a2a.admit_ragged_a2a(layer, method)
+        return
+    assert refusal in reason
+    with pytest.raises(NotImplementedError, match="TPU_MOE_RAGGED_A2A"):
+        ragged_a2a.admit_ragged_a2a(layer, method)
+
+
+def test_prebuild_arms_the_method_and_builds_its_ops(monkeypatch):
+    built = []
+    monkeypatch.setattr(ragged_a2a, "_get_op", lambda **kw: built.append(kw))
+    method = SimpleNamespace()
+    layer = _layer()
+    assert not ragged_a2a.ragged_a2a_supported(method)
+    ragged_a2a.prebuild_ragged_a2a_moe(layer, method, activation="silu")
+    assert ragged_a2a.ragged_a2a_supported(method)
+    assert [kw["topk"] for kw in built] == [2]
+
+
+def _dp2_tp4_layout(monkeypatch, **changes):
+    """vLLM's groups as rank 5 of DP 2 x TP 4 sees them (DP rank 1, TP rank
+    1), with ``changes`` replacing entries; the mesh holds devices 0..7."""
+    layout = dict(
+        world=8,
+        rank=5,
+        stages=1,
+        dp=SimpleNamespace(world_size=2, rank_in_group=1, ranks=[1, 5]),
+        tp=SimpleNamespace(world_size=4, rank_in_group=1, ranks=[4, 5, 6, 7]),
+        ep=SimpleNamespace(world_size=8, rank_in_group=5, ranks=list(range(8))),
+        ep_devices=tuple(range(8)),
+    )
+    layout.update(changes)
+    monkeypatch.setattr(ragged_a2a, "_MESH", None)
+    monkeypatch.setattr(parallel_state, "get_dp_group", lambda: layout["dp"])
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: layout["tp"])
+    monkeypatch.setattr(parallel_state, "get_ep_group", lambda: layout["ep"])
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: layout["rank"])
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: layout["world"])
+    monkeypatch.setattr(ragged_a2a, "get_pipeline_stage", lambda: (0, layout["stages"]))
+    monkeypatch.setattr(ep_mesh, "ep_device_ids", lambda: layout["ep_devices"])
+    devices = np.array([SimpleNamespace(id=i) for i in range(8)]).reshape(2, 4)
+    mesh = SimpleNamespace(devices=devices, shape={"dp": 2, "tp": 4})
+    monkeypatch.setattr(ragged_a2a.pallas, "get_pallas_mesh", lambda **kw: mesh)
+    return mesh
+
+
+def test_mesh_takes_the_rank_aligned_layout(monkeypatch):
+    mesh = _dp2_tp4_layout(monkeypatch)
+    assert ragged_a2a.get_dp_tp_mesh() is mesh
+    assert ragged_a2a.get_dp_tp_mesh() is mesh
+
+
+@pytest.mark.parametrize(
+    "changes,bad",
+    [
+        # DP groups that are not strided by TP.
+        (
+            {"dp": SimpleNamespace(world_size=2, rank_in_group=1, ranks=[4, 5])},
+            "dp group",
+        ),
+        (
+            {"tp": SimpleNamespace(world_size=4, rank_in_group=1, ranks=[1, 3, 5, 7])},
+            "tp group",
+        ),
+        ({"rank": 6}, "'rank'"),
+        ({"world": 16}, "world"),
+        ({"stages": 2}, "pipeline stages"),
+        (
+            {"ep": SimpleNamespace(world_size=4, rank_in_group=1, ranks=[4, 5, 6, 7])},
+            "ep group",
+        ),
+    ],
+)
+def test_mesh_refuses_a_misaligned_layout(monkeypatch, changes, bad):
+    _dp2_tp4_layout(monkeypatch, **changes)
+    with pytest.raises(NotImplementedError, match=bad):
+        ragged_a2a.get_dp_tp_mesh()
+
+
+def test_mesh_refuses_devices_out_of_ep_rank_order(monkeypatch):
+    _dp2_tp4_layout(monkeypatch, ep_devices=(1, 0, 2, 3, 4, 5, 6, 7))
+    with pytest.raises(RuntimeError, match="rank order"):
+        ragged_a2a.get_dp_tp_mesh()
+
+
+def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(monkeypatch):
+    """The torch bridge: every operand gains the two unit mesh axes, the ids
+    go in as int32 and the first expert as a 1-element vector, and the op's
+    [1, 1, S, H] result comes back as the tokens' [S, H]."""
+    seen = {}
+
+    def _op(*args):
+        seen["args"] = args
+        return args[0] + 1
+
+    def _get_op(**kw):
+        seen["kw"] = kw
+        return _op
+
+    monkeypatch.setattr(ragged_a2a, "_get_op", _get_op)
+    tokens, hidden, topk = 6, 32, 2
+    x = torch.randn(tokens, hidden).to(torch.bfloat16)
+    w1 = torch.randn(4, hidden, 16)
+    w2 = torch.randn(4, 8, hidden)
+    s1, s2 = torch.randn(4, 1, 16), torch.randn(4, 1, hidden)
+    weights = torch.rand(tokens, topk).to(torch.bfloat16)
+    ids = torch.randint(0, 8, (tokens, topk), dtype=torch.int64)
+    experts_start = torch.tensor(4, dtype=torch.int32)
+    out = ragged_a2a.ragged_a2a_fused_moe_gmm(
+        hidden_states=x,
+        w1=w1,
+        w2=w2,
+        w1_scale=s1,
+        w2_scale=s2,
+        topk_weights=weights,
+        topk_ids=ids,
+        experts_start=experts_start,
+        topk=topk,
+        activation="silu",
+    )
+    assert seen["kw"] == dict(topk=topk, activation="silu", rhs_quant_dtype=None)
+    args = seen["args"]
+    want = (x, w1, w2, s1, s2, weights, ids, experts_start.reshape(1))
+    assert [tuple(a.shape) for a in args] == [(1, 1, *t.shape) for t in want]
+    for got, t in zip(args, want, strict=True):
+        assert torch.equal(got.reshape(t.shape).to(t.dtype), t)
+    assert args[6].dtype == torch.int32
+    assert out.shape == x.shape and torch.equal(out, x + 1)
+
+
+def test_ray_workers_get_the_exchange_settings():
+    """RayDistributedExecutorV2 forwards only these names (and VLLM_*) to its
+    workers; ranks that disagree run mismatched collectives."""
+    for name in (
+        "TPU_MOE_RAGGED_A2A",
+        "TPU_MOE_A2A_CAPACITY",
+        "TPU_MOE_A2A_ROUTE_CAPACITY",
+    ):
+        assert name in TpuPlatform.additional_env_vars

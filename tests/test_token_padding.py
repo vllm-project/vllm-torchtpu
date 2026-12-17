@@ -569,3 +569,34 @@ def test_padding_of_rows_under_torch_compile_fullgraph():
     finally:
         torch._dynamo.reset()
         token_padding.set_padding_state(None)
+
+
+def test_drop_padded_routes_sends_padded_rows_nowhere(monkeypatch):
+    provider = TokenPaddingState(local_padding_mask=torch.zeros(6, dtype=torch.bool))
+    token_padding.set_padding_state(provider)
+
+    class _FakeGroup:
+        world_size = 2
+
+        @staticmethod
+        def all_gather(t, dim=0):
+            raise AssertionError("local rows need no all_gather")
+
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeGroup()
+    )
+    ids = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+    weights = torch.tensor([[0.25, 0.75]] * 6, dtype=torch.bfloat16)
+    try:
+        provider.update(3, 6)
+        ids2, w2 = token_padding.drop_padded_routes(ids, weights)
+        assert ids2.dtype == ids.dtype and w2.dtype == weights.dtype
+        assert ids2[:3].tolist() == ids[:3].tolist()
+        assert w2[:3].tolist() == weights[:3].tolist()
+        # Padded rows: unrouted, no weight.
+        assert ids2[3:].tolist() == [[-1, -1]] * 3
+        assert float(w2[3:].abs().sum()) == 0.0
+    finally:
+        token_padding.set_padding_state(None)
+    ids3, w3 = token_padding.drop_padded_routes(ids, weights)
+    assert ids3 is ids and w3 is weights
