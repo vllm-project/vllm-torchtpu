@@ -19,7 +19,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 
-def local_barrier(left_neighbor, right_neighbor, double_barrier=True):
+def _mesh_device_id(neighbor, axis):
+    return (neighbor,) if axis is None else {axis: neighbor}
+
+
+def local_barrier(left_neighbor, right_neighbor, double_barrier=True, axis=None):
     """Performs a barrier with neighbors on the global barrier semaphore.
 
     Optionally performs a second barrier, which prevents a potential race
@@ -29,13 +33,15 @@ def local_barrier(left_neighbor, right_neighbor, double_barrier=True):
       left_neighbor: Left neighbor device id.
       right_neighbor: Right neighbor device id.
       double_barrier: Whether to perform a second barrier.
+      axis: On a mesh of several axes, the axis the neighbor ids index (the
+        other coordinates are this device's); None on a 1-D mesh.
     """
     barrier_sem = pltpu.get_barrier_semaphore()
     for neighbor in [left_neighbor, right_neighbor]:
         pl.semaphore_signal(
             barrier_sem,
             inc=1,
-            device_id=(neighbor,),
+            device_id=_mesh_device_id(neighbor, axis),
             device_id_type=pl.DeviceIdType.MESH,
         )
     pl.semaphore_wait(barrier_sem, 2)
@@ -52,7 +58,7 @@ def local_barrier(left_neighbor, right_neighbor, double_barrier=True):
                 pl.semaphore_signal(
                     second_barrier,
                     inc=1,
-                    device_id=(neighbor,),
+                    device_id=_mesh_device_id(neighbor, axis),
                     device_id_type=pl.DeviceIdType.MESH,
                 )
             pl.semaphore_wait(second_barrier, 2)
