@@ -256,6 +256,11 @@ def _is_fp4_weight(rhs: jax.Array) -> bool:
     )
 
 
+# Fixed at import, like the other MoE algorithm selectors: the expert GMMs keep
+# two weight buffers with lookahead instead of three (gmm_v2 weight_lookahead).
+_GMM_WEIGHT_LOOKAHEAD = envs.TPU_MOE_GMM_WEIGHT_LOOKAHEAD
+
+
 def gmm_wrapper(
     lhs,
     rhs,
@@ -284,6 +289,7 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        weight_lookahead=_GMM_WEIGHT_LOOKAHEAD,
     )
 
 

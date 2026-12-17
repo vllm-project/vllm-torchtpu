@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental import pallas as pl
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SwigluStepAndMul
 
@@ -35,9 +36,11 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     TileSizes,
     apply_act_fn,
     calculate_tiling,
+    generate_block_specs,
     gmm_v2,
     gmm_v2_mlp,
     interleave_lane,
+    make_gmm_configs,
     mlp_unsupported_reason,
     silu_and_mul_bf16,
     situ_and_mul,
@@ -347,6 +350,145 @@ def test_gmm_weight_quantized_matches_reference(weight_dtype, block_size):
     ).astype(lhs.dtype)
 
     _assert_allclose(actual, expected, atol=3e-1, rtol=3e-1)
+
+
+def _traced_weight_lookahead(*args, **kwargs):
+    """The weight_lookahead that gmm_v2's traced kernel records in its metadata."""
+    (eqn,) = [
+        eqn
+        for eqn in gmm_v2.trace(*args, **kwargs).jaxpr.eqns
+        if "pallas" in eqn.primitive.name
+    ]
+    return eqn.params["metadata"]["weight_lookahead"]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "tile_info, fuse_act",
+    [
+        pytest.param(None, None, id="calculated"),
+        # Groups span several row tiles with K in one tile: the lookahead
+        # skips the steps that keep their group's weights.
+        pytest.param(
+            TileSizes(tile_m=64, bucket_base=64, tile_k=1024, tile_n=512),
+            None,
+            id="row_tiles",
+        ),
+        # K split into four tiles: the weight block changes every step.
+        pytest.param(
+            TileSizes(tile_m=128, bucket_base=128, tile_k=256, tile_n=512),
+            None,
+            id="split_k",
+        ),
+        # Two column tiles: after the last group of the first column tile, the
+        # lookahead loads the first group's weights for the second.
+        pytest.param(
+            TileSizes(tile_m=64, bucket_base=64, tile_k=1024, tile_n=256),
+            None,
+            id="split_n",
+        ),
+        # Gate and up weights, as the MoE gate/up projection runs: two weight
+        # specs with lookahead.
+        pytest.param(
+            TileSizes(tile_m=64, bucket_base=64, tile_k=1024, tile_n=256),
+            "silu",
+            id="silu_split_n",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "sizes, group_offset",
+    [
+        ([300, 0, 17, 129, 31, 35], 0),
+        ([4, 6, 90, 3, 0, 140, 1, 268], 2),
+        # No rows in any local group: the grid has no group steps.
+        ([512, 0, 0, 0], 1),
+    ],
+)
+def test_gmm_v2_weight_lookahead_matches_reference(
+    tile_info, fuse_act, sizes, group_offset
+):
+    """Two weight buffers with lookahead only change when the weights are
+    copied: the same bits as three buffers, and the reference's values."""
+    _require_tpu()
+
+    batch_size, in_size = 512, 1024
+    # Gate and up weights side by side, so every case has 512 output columns.
+    out_size = 1024 if fuse_act else 512
+    num_local_groups = len(sizes) - group_offset
+    key_lhs, key_rhs = jax.random.split(jax.random.key(7))
+    lhs = jax.random.uniform(key_lhs, (batch_size, in_size), jnp.bfloat16, -1, 1)
+    rhs = jax.random.uniform(
+        key_rhs, (num_local_groups, in_size, out_size), jnp.bfloat16, -1, 1
+    )
+    rhs_q, rhs_scale = quantize_tensor(rhs, jnp.float8_e4m3fn, axis=1)
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    group_sizes = jnp.asarray(sizes, jnp.int32)
+    offset = jnp.array(group_offset, dtype=jnp.int32)
+    kwargs = dict(
+        rhs_scale=rhs_scale,
+        group_offset=offset,
+        maybe_quantize_lhs=False,
+        fuse_act=fuse_act,
+    )
+    if tile_info is not None:
+        kwargs["tile_info"] = tile_info
+
+    expected = reference_gmm(
+        lhs, rhs_q, group_sizes, rhs_scale=rhs_scale, group_offset=offset
+    )
+    if fuse_act is not None:
+        gate, up = jnp.split(expected, 2, axis=-1)
+        expected = apply_act_fn(
+            interleave_lane(gate, up).astype(jnp.float32), fuse_act
+        ).astype(lhs.dtype)
+    assert _traced_weight_lookahead(lhs, rhs_q, group_sizes, **kwargs) is False
+    buffered = gmm_v2(lhs, rhs_q, group_sizes, **kwargs)
+    kwargs["weight_lookahead"] = True
+    assert _traced_weight_lookahead(lhs, rhs_q, group_sizes, **kwargs) is True
+    actual = gmm_v2(lhs, rhs_q, group_sizes, **kwargs)
+
+    if sum(sizes[group_offset:]):
+        assert np.abs(np.asarray(expected, np.float32)).max() > 0
+    _assert_allclose(
+        actual.astype(jnp.float32), expected.astype(jnp.float32), atol=3e-1, rtol=3e-1
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(actual, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(buffered, jnp.uint16)),
+    )
+
+
+@pytest.mark.parametrize(
+    "weight_lookahead, pipeline_mode",
+    [
+        (False, pl.Buffered(buffer_count=3)),
+        (True, pl.Buffered(buffer_count=2, use_lookahead=True)),
+    ],
+)
+def test_gmm_v2_weight_lookahead_selects_the_weight_buffering(
+    monkeypatch, weight_lookahead, pipeline_mode
+):
+    _validation_tpu_info(monkeypatch)
+    cfgs = make_gmm_configs(
+        jnp.zeros((64, 512), jnp.bfloat16),
+        jnp.zeros((2, 512, 256), jnp.bfloat16),
+        None,
+        None,
+        jnp.zeros((2,), jnp.int32),
+        jnp.zeros((1,), jnp.int32),
+        tile_info=TileSizes(tile_m=64, tile_k=512, tile_n=256, bucket_base=64),
+        vmem_limit_bytes=64 * 1024 * 1024,
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=False,
+        zero_initialize=True,
+        weight_lookahead=weight_lookahead,
+    )
+    # Building the specs does not call their index maps, which read the
+    # metadata.
+    (_, rhs_spec), _ = generate_block_specs(None, cfgs)
+    assert rhs_spec.weight.pipeline_mode == pipeline_mode
 
 
 @pytest.mark.tpu_test
