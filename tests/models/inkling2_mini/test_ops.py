@@ -409,8 +409,10 @@ def test_decode_block_sizes(page_size, pages_per_seq, window, kv_heads, fits) ->
 @pytest.mark.parametrize(
     "page_size, pages_per_seq, window, num_tokens, expected",
     [
-        (128, 64, 1024, 32, (128, 1280, 256)),  # the served TP8 shard
-        (128, 64, None, 32, (128, 4096, 1024)),
+        (128, 64, 1024, 128, (128, 1280, 256)),  # the served TP8 shard
+        (128, 64, None, 128, (128, 4096, 1024)),
+        (128, 64, 1024, 32, (32, 1280, 256)),  # a decode bucket
+        (128, 64, None, 16, (16, 4096, 1024)),
         (128, 64, 1024, 8192, (256, 1408, 1408)),  # wide: one tile per block
         (128, 64, None, 8192, (256, 4096, 1024)),
         (256, 64, None, 128, (128, 4096, 1024)),
@@ -420,7 +422,8 @@ def test_decode_block_sizes(page_size, pages_per_seq, window, kv_heads, fits) ->
 )
 def test_mixed_block_sizes(page_size, pages_per_seq, window, num_tokens, expected):
     """The mixed kernel's blocks: whole pages, whole tiles, capped in tokens;
-    wide blocks from ``WIDE_MIXED_MIN_TOKENS`` padded tokens."""
+    wide blocks from ``WIDE_MIXED_MIN_TOKENS`` padded tokens, query blocks no
+    longer than a smaller bucket."""
     bs = rel_sink_attention.default_block_sizes(
         page_size, pages_per_seq, window, decode=False, num_tokens=num_tokens
     )

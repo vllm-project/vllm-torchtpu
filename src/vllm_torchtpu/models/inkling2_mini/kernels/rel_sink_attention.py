@@ -109,6 +109,10 @@ def default_block_sizes(
         return BlockSizes(1, bkv, bkv_c, decode=True, seqs=seqs) if seqs else None
     wide = num_tokens >= WIDE_MIXED_MIN_TOKENS
     bq = 256 if wide else 128
+    if 0 < num_tokens < bq:
+        # Decode buckets: query blocks no longer than the bucket, so the
+        # (mostly empty) mixed call's code is small.
+        bq = _align(num_tokens, 16)
     if sliding_window is not None:
         # Pages spanned by the keys of one query block.
         pages = _cdiv(sliding_window + bq - 1 + page_size - 1, page_size)
