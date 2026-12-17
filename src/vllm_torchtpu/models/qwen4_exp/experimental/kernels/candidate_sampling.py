@@ -143,17 +143,20 @@ def softmax(x: jax.Array) -> jax.Array:
 def topp_mask(logits: jax.Array, p: jax.Array) -> jax.Array:
     """``top_k_top_p.topp_mask``."""
     p = p[..., 0]
-    probs = softmax(logits)
+    logits_f32 = logits.astype(jnp.float32)
+    max_logit = jnp.max(logits_f32, axis=-1, keepdims=True)
+    probs = softmax(logits_f32)
     zero = jnp.zeros_like(probs)
 
     def predicate(threshold):
-        threshold = threshold[..., None]
-        mass = _sum(jnp.where(probs >= threshold, probs, zero))
-        return _rounded(mass, probs.dtype) < p
+        neg_threshold = (-threshold)[..., None]
+        mass = _sum(jnp.where(logits_f32 > neg_threshold, probs, zero))
+        return mass >= p
 
-    threshold = _float32_bsearch(logits.shape[:-1], predicate)[..., None]
+    cutoff = -_float32_bsearch(logits.shape[:-1], predicate)[..., None]
+    cutoff = jnp.minimum(cutoff, max_logit)
     replace = jnp.full_like(logits, MASKED_LOGIT_VALUE)
-    return jnp.where(probs >= threshold, logits, replace)
+    return jnp.where(logits_f32 >= cutoff, logits, replace)
 
 
 def topk_cutoff_pairwise(logits: jax.Array, k: jax.Array) -> jax.Array:
@@ -165,23 +168,25 @@ def topk_cutoff_pairwise(logits: jax.Array, k: jax.Array) -> jax.Array:
 
 
 def topp_mask_pairwise(logits: jax.Array, p: jax.Array):
-    """``topp_mask`` of a short row in one pass, and whether some threshold
-    keeps mass p (else the bisection's threshold is not a value of the row).
+    """``topp_mask`` of a short row in one pass, and whether some cutoff
+    keeps mass p (else the bisection's cutoff is not a value of the row).
 
-    The bisection's predicate at any threshold equals its predicate at the
-    smallest value of the row at or above it (same masked row, same sum), so
-    its threshold is the largest value of the row whose mass at or above it
-    is not below p; every value's mass is one masked sum here.
+    The bisection's predicate at any cutoff equals its predicate at the
+    smallest logit of the row at or above it (same masked row, same sum), so
+    its cutoff is the largest logit of the row whose mass at or above it
+    is at least p; every value's mass is one masked sum here.
     """
-    probs = softmax(logits)
+    x = logits.astype(jnp.float32)
+    max_logit = jnp.max(x, axis=-1, keepdims=True)
+    probs = softmax(x)
     zero = jnp.zeros_like(probs)
-    kept = probs[..., None, :] >= probs[..., :, None]
+    kept = x[..., None, :] >= x[..., :, None]
     mass = _sum(jnp.where(kept, probs[..., None, :], zero[..., None, :]))
-    mass = _rounded(mass, probs.dtype)
-    ok = ~(mass < p)
-    threshold = jnp.max(jnp.where(ok, probs, -jnp.inf), axis=-1, keepdims=True)
+    ok = mass >= p
+    cutoff = jnp.max(jnp.where(ok, x, -jnp.inf), axis=-1, keepdims=True)
+    cutoff = jnp.minimum(cutoff, max_logit)
     replace = jnp.full_like(logits, MASKED_LOGIT_VALUE)
-    return jnp.where(probs >= threshold, logits, replace), jnp.any(ok, axis=-1)
+    return jnp.where(x >= cutoff, logits, replace), jnp.any(ok, axis=-1)
 
 
 def apply_top_k_top_p(logits, top_k, top_p, pairwise=False):

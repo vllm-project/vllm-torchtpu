@@ -210,7 +210,7 @@ def topp_mask(
     probability mass is >= p. Values in this set are left as they are. All other
     values are set with `replace_val`.
 
-    Sharding considerations: this function does 33 reductions over the
+    Sharding considerations: this function does 34 reductions over the
     vocab_size axis of the input array. To avoid excessive latency from these
     reductions, you should ensure that the vocab_size axis is unsharded on input
     to this function. Prefer to shard the batch axes instead.

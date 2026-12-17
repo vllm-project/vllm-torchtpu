@@ -184,6 +184,11 @@ def test_rejection_sampler_topk_candidates_cpu_parity():
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_topp_singleton_nucleus_and_padded_vocab(dtype):
+    """CPU semantics guard for singleton-nucleus rows with -inf vocab padding.
+
+    Note: XLA softmax rematerialization only occurs under compiled TPU
+    execution (covered by `test_topp_singleton_nucleus_compiled_tpu` below).
+    """
     gen = torch.Generator().manual_seed(7)
     logits = (torch.randn(8, 155136, generator=gen) * 0.5).to(dtype)
     logits[:, 42] = 25.0
@@ -192,6 +197,37 @@ def test_topp_singleton_nucleus_and_padded_vocab(dtype):
     top_p = torch.full((8, 1), 0.70, dtype=torch.float32)
 
     result = sampling.apply_top_k_top_p(logits, top_k, top_p)
+    kept = result > sampling.MASKED_LOGIT_VALUE
+    assert kept[:, 42].all()
+    assert (kept.sum(dim=-1) == 1).all()
+    assert not kept[:, 153600:].any()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_topp_max_logit_clamp_keeps_argmax_at_zero_p(dtype):
+    """When p == 0.0, bisection returns +FLT_MAX; clamping to max_logit keeps argmax."""
+    logits = torch.tensor([[-2.0, 5.0, 1.0, float("-inf")]], dtype=dtype)
+    result = sampling.topp_mask(logits, torch.tensor([[0.0]], dtype=torch.float32))
+    kept = result > sampling.MASKED_LOGIT_VALUE
+    assert kept[0, 1].item()
+    assert kept.sum().item() == 1
+
+
+@pytest.mark.tpu_test
+def test_topp_singleton_nucleus_compiled_tpu():
+    """Compiled TPU regression guard for XLA softmax rematerialization."""
+    import torch_tpu  # noqa: F401
+
+    dev = torch.device("tpu")
+    gen = torch.Generator().manual_seed(7)
+    logits = (torch.randn(8, 155136, generator=gen) * 0.5).to(torch.bfloat16)
+    logits[:, 42] = 25.0
+    logits[:, 153600:] = float("-inf")
+    top_k = torch.zeros((8, 1), dtype=torch.int32)
+    top_p = torch.full((8, 1), 0.70, dtype=torch.float32)
+
+    compiled_fn = torch.compile(sampling.apply_top_k_top_p)
+    result = compiled_fn(logits.to(dev), top_k.to(dev), top_p.to(dev)).cpu()
     kept = result > sampling.MASKED_LOGIT_VALUE
     assert kept[:, 42].all()
     assert (kept.sum(dim=-1) == 1).all()
