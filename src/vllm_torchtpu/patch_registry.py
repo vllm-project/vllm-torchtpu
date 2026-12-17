@@ -209,18 +209,13 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
-    # vLLM config validation, before any VllmConfig is built (the API server
-    # validates the parallel config before platform activation).
-    # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
-    # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
-    Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
-    # Register Mamba3Config with transformers AutoConfig and
-    # `--config-format mamba3` before any ModelConfig is parsed; kept out of
-    # models/mamba.register() so that hook stays framework-free.
+    # EngineCore / API-server CPU affinity (inert unless VLLM_TPU_CPU_PIN_ENGINE
+    # is set, which requires VLLM_TPU_CPU_PIN=slice).
     Patch(
-        "vllm_torchtpu.models.mamba.config:register_mamba3_config",
-        ("plugin_load",),
+        "vllm_torchtpu.worker.cpu_pinning:patch_engine_core_cpu_pin",
+        ("engine_core",),
     ),
+    Patch("vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
