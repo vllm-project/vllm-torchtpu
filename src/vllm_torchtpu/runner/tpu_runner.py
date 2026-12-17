@@ -198,6 +198,7 @@ from vllm_torchtpu.runner import (
     trace_replay,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
+from vllm_torchtpu.runner import mm_prefix as mm_prefix_runner
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
@@ -1030,6 +1031,8 @@ class TPUModelRunner(GPUModelRunner):
         self._prefill_ckpt_units: PrefillCheckpointUnits | None = None
         self._prefill_ckpt_offsets_cpu: torch.Tensor | None = None
         self._prefill_ckpt_zero_offsets: dict[int, torch.Tensor] = {}
+        # Set by _initialize_attention_kernels when any layer opts into mm_prefix.
+        self._mm_prefix: mm_prefix_runner.MmPrefixRangeStager | None = None
         # True once the slot pool is initialized (hybrid model with mamba
         # layers); gates per-step mamba_state_indices construction.
         self._has_mamba_state: bool = False
@@ -4260,6 +4263,21 @@ class TPUModelRunner(GPUModelRunner):
                 "prefill_ckpt_offsets",
                 self._prefill_ckpt_offsets_cpu[:target_num_reqs],
             )
+        mm_prefix_ranges = (
+            self._mm_prefix.stage(
+                start_index=start_index,
+                num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+                target_num_reqs=target_num_reqs,
+                req_ids=self.input_batch.req_ids,
+                requests=self.requests,
+                num_computed_tokens_cpu=self.input_batch.num_computed_tokens_cpu,
+                num_prompt_tokens=self.input_batch.num_prompt_tokens,
+                seq_lens_np=self.seq_lens_np,
+                upload=self._upload_unless_unchanged,
+            )
+            if self._mm_prefix is not None
+            else None
+        )
 
         is_all_layout = (
             self.pcp_manager is None
@@ -4292,6 +4310,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_ckpt_window=self._mamba_ckpt_window,
             mamba_request_distribution=mamba_request_distribution,
             mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
+            mm_prefix_ranges=mm_prefix_ranges,
             # Unified pool + spec decode: the mamba group builders append
             # their per-request state block ids here for the post-sampling
             # read-offset scatter.
@@ -7239,6 +7258,12 @@ class TPUModelRunner(GPUModelRunner):
         initialized_count = 0
         decode_query_sizes = []
         layer_widths = []
+        mm_prefix_cfg = (
+            mm_prefix_runner.resolve_config(self.model, self.model_config)
+            if self.supports_mm_inputs
+            else None
+        )
+        num_mm_prefix_layers = 0
         with set_vllm_model_wrapper_context(
             mesh=self.mesh, vllm_config=self.vllm_config
         ):
@@ -7301,6 +7326,10 @@ class TPUModelRunner(GPUModelRunner):
                             name,
                             _DRAFT_KV_BLOCK_CAP,
                         )
+                    if mm_prefix_runner.opt_in_layer(
+                        impl, attn_layer, is_draft=is_draft, config=mm_prefix_cfg
+                    ):
+                        num_mm_prefix_layers += 1
                     impl.initialize_kernel(cast(AttentionLayer, attn_layer))
                     layer_widths.append(
                         (
@@ -7349,6 +7378,18 @@ class TPUModelRunner(GPUModelRunner):
                         if hasattr(type(module), op_name):
                             _ = getattr(module, op_name)
                             initialized_count += 1
+
+            if num_mm_prefix_layers and self._mm_prefix is None:
+                assert mm_prefix_cfg is not None
+                self._mm_prefix = mm_prefix_runner.MmPrefixRangeStager(
+                    self.max_num_reqs, mm_prefix_cfg, self.device
+                )
+                logger.info(
+                    "mm_prefix attention: %d layers attend in both directions "
+                    "within up to %d image/video spans per request.",
+                    num_mm_prefix_layers,
+                    mm_prefix_cfg.max_ranges,
+                )
 
             if hasattr(self, "model") and self.model is not None:
                 _prebuild_module_ops(self.model)
@@ -7563,6 +7604,11 @@ class TPUModelRunner(GPUModelRunner):
                 mamba_ckpt_window=self._mamba_ckpt_window,
                 mamba_request_distribution=dummy_mamba_request_distribution,
                 mamba_prefill_ckpt_offsets=dummy_prefill_ckpt_offsets,
+                mm_prefix_ranges=(
+                    self._mm_prefix.empty_ranges(num_reqs)
+                    if self._mm_prefix is not None
+                    else None
+                ),
                 sequence_layout_descriptor=dummy_layout_descriptor,
             )
             slot_mappings = self.empty_slot_mappings

@@ -57,6 +57,9 @@ class ModelConfigs:
             positions, including later ones in the same step (e.g. DFlash
             draft blocks). With a sliding window, a query at position q sees
             keys with |q - k| < sliding_window within [0, kv_len).
+        max_mm_ranges: Ranges each sequence's row of `mm_prefix_ranges` holds, 0
+            for none. A query inside a range (the soft tokens of one image or
+            video frame) also attends to the later keys of that range.
     """
 
     num_q_heads: int
@@ -67,6 +70,7 @@ class ModelConfigs:
     soft_cap: float | None = None
     sliding_window: int | None = None
     causal: bool = True
+    max_mm_ranges: int = 0
 
     @property
     def num_q_heads_per_kv_head(self) -> int:
@@ -265,6 +269,14 @@ class RpaConfigs:
     # Define derived values.
 
     @property
+    def mm_ranges(self) -> int:
+        """mm ranges per sequence that this kernel call reads.
+
+        DECODE reads none: a query there has no later key to attend to.
+        """
+        return self.model.max_mm_ranges if self.mode == RpaCase.MIXED else 0
+
+    @property
     def max_steps_ub(self) -> int:
         """Get maximum upper bound of kernel steps based on SMEM limit."""
 
@@ -272,6 +284,7 @@ class RpaConfigs:
         fixed_bytes += self.serve.num_seqs  # kv_lens
         fixed_bytes += self.serve.num_seqs + 1  # cu_q_lens
         fixed_bytes += 2 * self.page_window_slot_len  # page_indices windows
+        fixed_bytes += 2 * self.mm_ranges * self.serve.num_seqs  # mm ranges
         fixed_bytes += 3  # distribution
         fixed_bytes += self.block.batch_size  # lane_lengths
         fixed_bytes += 1  # actual_steps
@@ -549,7 +562,8 @@ class RpaConfigs:
         # Without the causal triangle, a prefill visits every KV tile for every
         # Q tile: about twice the steps. DECODE queries end the sequence, so the
         # causal bound already covers every KV tile and needs no extra room.
-        if not self.model.causal and self.mode == RpaCase.MIXED:
+        # mm ranges add a subset of those steps to a causal prefill.
+        if (not self.model.causal or self.mm_ranges) and self.mode == RpaCase.MIXED:
             multiplier *= 2
         return multiplier
 
@@ -687,6 +701,25 @@ class RpaConfigs:
             if self.serve.attention_scope != AttentionScope.FULL:
                 raise NotImplementedError(
                     "Non-causal attention only supports AttentionScope.FULL."
+                )
+
+        if self.model.max_mm_ranges < 0:
+            raise ValueError(
+                f"Expected max_mm_ranges >= 0, got {self.model.max_mm_ranges}."
+            )
+        # mm ranges extend the causal mask of a sequence held whole.
+        if self.model.max_mm_ranges:
+            if not self.model.causal:
+                raise NotImplementedError(
+                    "mm ranges are not supported with non-causal attention."
+                )
+            if (
+                self.serve.cp_group_size is not None
+                or self.serve.attention_scope != AttentionScope.FULL
+            ):
+                raise NotImplementedError(
+                    "mm ranges support neither Context Parallel nor a partial"
+                    " attention scope."
                 )
 
         # The schedule maps KV block k_idx to tokens starting at k_idx * bkv_sz
