@@ -1060,9 +1060,19 @@ class _ContextDecodeRouter:
     prefill hop until its decode stream ends. A request that no rank can take
     waits here; sent to P, its finished KV would stay pinned in P's HBM until
     D pulled it (up to TPU_P2P_WAIT_PULL_TIMEOUT).
+
+    PROXY_P_RANK_WINDOW=N (default 0 = off) makes this the one admission gate
+    for both hops: the request's P rank is chosen first, and it is admitted
+    only when that P rank has fewer than N requests between admission and P's
+    answer and a D rank fits; among waiters, the one whose P rank has the
+    fewest in flight goes first. Otherwise requests queued on P hold D slots
+    for their whole P queue time (AgentX c800 bc-p26a: 227 of 312), the gate
+    saturates with the backlog of the busiest P ranks, and a P rank that
+    drains waits for its next request behind theirs (P idle 7.0% of
+    rank-steps, 44% of it with that request waiting here).
     """
 
-    def __init__(self, dp: int, slots: int, rank_tokens: int):
+    def __init__(self, dp: int, slots: int, rank_tokens: int, p_ranks: int = 0, p_window: int = 0):
         if dp < 1 or slots < 1:
             raise ValueError("context routing needs PROXY_DECODE_DP and PROXY_DECODE_SLOTS >= 1")
         self.dp = dp
@@ -1072,6 +1082,11 @@ class _ContextDecodeRouter:
         self.context = [0] * dp
         self.waiting = 0
         self._cond = asyncio.Condition()
+        self.p_window = p_window
+        self.p_inflight = [0] * p_ranks
+        # Window mode waiters: [arrival seq, tokens, D ranks, P rank or None, future].
+        self._waiters: list[list] = []
+        self._seq = 0
 
     def _fits(self, rank: int, tokens: int) -> bool:
         # An empty rank takes any request, so one over the token cap still runs.
@@ -1094,11 +1109,61 @@ class _ContextDecodeRouter:
             self.context[best] += tokens
             return best
 
+    def _admit(self) -> None:
+        """Window mode: admits waiters, fewest-in-flight P rank first, while
+        their P rank has room and a D rank fits."""
+        while True:
+            best = None
+            for w in self._waiters:
+                seq, tokens, ranks, p_rank, fut = w
+                if fut.done() or (p_rank is not None and self.p_inflight[p_rank] >= self.p_window):
+                    continue
+                key = (self.p_inflight[p_rank] if p_rank is not None else 0, seq)
+                if (best is None or key < best[0]) and any(self._fits(r, tokens) for r in ranks):
+                    best = (key, w)
+            if best is None:
+                break
+            seq, tokens, ranks, p_rank, fut = w = best[1]
+            self._waiters.remove(w)
+            d = min((r for r in ranks if self._fits(r, tokens)), key=lambda r: (self.context[r], self.active[r], r))
+            self.active[d] += 1
+            self.context[d] += tokens
+            if p_rank is not None:
+                self.p_inflight[p_rank] += 1
+            fut.set_result(d)
+        self._waiters = [w for w in self._waiters if not w[4].done()]
+        self.waiting = len(self._waiters)
+
+    async def admit(self, tokens: int, p_rank: int | None, rank: int | None = None) -> int:
+        """Window mode reserve: waits for a D rank (`rank` pins one) and a slot
+        of P rank `p_rank`; release both with release() and release_p()."""
+        fut = asyncio.get_running_loop().create_future()
+        self._seq += 1
+        self._waiters.append([self._seq, tokens, range(self.dp) if rank is None else [rank], p_rank, fut])
+        self._admit()
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled():  # admitted, then cancelled
+                await self.release(fut.result(), tokens)
+                if p_rank is not None:
+                    self.release_p(p_rank)
+            self._waiters = [w for w in self._waiters if w[4] is not fut]
+            self.waiting = len(self._waiters)
+            raise
+
+    def release_p(self, p_rank: int) -> None:
+        """P answered (or the request failed before it): frees its P-rank slot."""
+        self.p_inflight[p_rank] -= 1
+        self._admit()
+
     async def release(self, rank: int, tokens: int) -> None:
         async with self._cond:
             self.active[rank] -= 1
             self.context[rank] -= tokens
             self._cond.notify_all()
+        if self.p_window > 0:
+            self._admit()
 
 
 def _context_tokens(req_data: dict) -> int:
@@ -1115,6 +1180,8 @@ _CONTEXT_ROUTER = (
         _DECODE_DP * _DECODE_INSTANCES,
         _env_int("PROXY_DECODE_SLOTS", 47),
         _env_int("PROXY_DECODE_RANK_TOKENS", 8874043),
+        p_ranks=max(_SESSION_AFFINITY_DP, 1) * _PREFILL_INSTANCES,
+        p_window=_env_int("PROXY_P_RANK_WINDOW", 0),
     )
     if os.environ.get("PROXY_DECODE_ROUTING") == "context"
     else None
@@ -1152,6 +1219,10 @@ async def _handle_completions(api: str, request: Request):
     align = _align_join() if _ALIGN_S > 0 else None
     # (rank, tokens) reserved on D; the decode stream releases it once it owns it.
     d_reserved: tuple[int, int] | None = None
+    # PROXY_P_RANK_WINDOW: the P rank whose slot this request holds until P answers.
+    p_slot: int | None = None
+    # A P-router charge not yet released (released when P answers).
+    unreleased_route: tuple[int, int] | None = None
     try:
         t_request_recv_perf = time.perf_counter()
         req_data = await request.json()
@@ -1171,12 +1242,18 @@ async def _handle_completions(api: str, request: Request):
                     stream_from_decode(get_next_client(request.app, "decode"), api, req_data, request_id, _fw),
                     media_type="text/event-stream" if req_data.get("stream") else "application/json",
                 )
-        if _CONTEXT_ROUTER is not None:
+        async def reserve_decode(p_rank: int | None) -> None:
+            nonlocal d_reserved, p_slot
             # X-decode-rank pins the D rank (checks that must reach given ranks).
             pin = request.headers.get("X-decode-rank")
+            pin = None if pin is None else int(pin)
             tokens = _context_tokens(req_data)
             t_reserve = time.perf_counter()
-            rank = await _CONTEXT_ROUTER.reserve(tokens, None if pin is None else int(pin))
+            if window:
+                rank = await _CONTEXT_ROUTER.admit(tokens, p_rank, pin)
+                p_slot = p_rank
+            else:
+                rank = await _CONTEXT_ROUTER.reserve(tokens, pin)
             d_reserved = (rank, tokens)
             print(
                 f"PERF PROXY decode_reserve req_id={request_id} rank={rank} "
@@ -1184,6 +1261,10 @@ async def _handle_completions(api: str, request: Request):
                 f"active={_CONTEXT_ROUTER.active[rank]} context={_CONTEXT_ROUTER.context[rank]}",
                 flush=True,
             )
+
+        window = _CONTEXT_ROUTER is not None and _CONTEXT_ROUTER.p_window > 0
+        if _CONTEXT_ROUTER is not None and not window:
+            await reserve_decode(None)
         # vLLM sends a request carrying X-data-parallel-rank to that DP rank of
         # the engine. Passed to both hops, so that a client can hold a request
         # to one prefill replica and one decode replica.
@@ -1209,6 +1290,15 @@ async def _handle_completions(api: str, request: Request):
                 prompt_tokens = len(await request.body()) // 4
                 routed = _SESSION_ROUTER.assign(session_key, prompt_tokens)
                 forwarded["X-data-parallel-rank"] = str(routed[0])
+        unreleased_route = routed
+        if window:
+            if routed is not None:
+                p_rank = routed[0]
+            elif client_rank and int(forwarded["X-data-parallel-rank"]) < len(_CONTEXT_ROUTER.p_inflight) and _PREFILL_INSTANCES == 1:
+                p_rank = int(forwarded["X-data-parallel-rank"])
+            else:
+                p_rank = None
+            await reserve_decode(p_rank)
         route_log = (
             f" rank={routed[0]} work={routed[1]} migrations={router.migrations}"
             if routed is not None
@@ -1287,6 +1377,10 @@ async def _handle_completions(api: str, request: Request):
         finally:
             if routed is not None:
                 router.release(*routed)
+                unreleased_route = None
+            if p_slot is not None:
+                _CONTEXT_ROUTER.release_p(p_slot)
+                p_slot = None
         t_prefill_recv = time.time()
         t_prefill_recv_perf = time.perf_counter()
         prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
@@ -1411,6 +1505,12 @@ async def _handle_completions(api: str, request: Request):
         print(e)
         print("".join(traceback.format_exception(*exc_info)))
         raise
+    finally:
+        # Failed or cancelled before P answered: free what the P hop held.
+        if unreleased_route is not None:
+            (_PREFIX_ROUTER or _SESSION_ROUTER).release(*unreleased_route)
+        if p_slot is not None:
+            _CONTEXT_ROUTER.release_p(p_slot)
 
 
 @app.post("/v1/completions")
