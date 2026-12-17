@@ -313,7 +313,7 @@ class PhaseBasedProfiler:
                 path = os.path.join(self.profile_dir_with_phase_suffix, filename)
                 with open(path, "w") as f:
                     f.write(json.dumps(stats) + "\n")
-            except Exception as e:
+            except (OSError, TypeError, ValueError) as e:
                 logger.warning("Failed to write batch composition stats: %s", e)
         self._pending_stats.clear()
 
