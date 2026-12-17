@@ -27,6 +27,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.stream_interval import apply_stream_interval
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -691,6 +692,7 @@ class TpuPlatform(Platform):
                 "Pathways is not supported by vllm-torchtpu. "
                 "Unset VLLM_TPU_USING_PATHWAYS."
             )
+        apply_stream_interval(vllm_config)
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         # TPU's page geometry and block-size selection depend on layout while

@@ -148,6 +148,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN",
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE",
     "VLLM_TPU_DETOK_PRIME_SUFFIX",
+    "VLLM_TPU_STREAM_INTERVAL",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, offload retry and drain limits, a weight-load sync cadence, a
     # debug log switch, and the local-rank offsets, which move a worker to a
