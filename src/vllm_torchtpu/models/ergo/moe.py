@@ -96,6 +96,7 @@ from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 from .config import ErgoConfig
 from .layers import ErgoExpertOutputNorm, ErgoSharedExpertNorm, _rms_normalize, relu2
 from .ops.ep_all_to_all import build_slot_map_buffer, prebuild_ergo_ep_all_to_all
+from .ops.sp_fp8_ag import all_gather_tokens_fp8_wire
 from .placement import load_ergo_ep_placement
 
 _ACTIVATION = "relu2_no_mul"
@@ -782,19 +783,33 @@ class ErgoMoE(nn.Module):
         hidden = relu2(self.shared_up_proj(x)[0])
         return self.shared_down_proj(hidden)[0]
 
-    def shared_expert(self, x: torch.Tensor) -> torch.Tensor:
+    def shared_expert(
+        self, x: torch.Tensor, *, apply_norm: bool = True
+    ) -> torch.Tensor:
         shared_sum = self._shared_expert_partial(x)
         if self.tp_size > 1:
             shared_sum = tensor_model_parallel_all_reduce(shared_sum.contiguous())
+        if not apply_norm:
+            return shared_sum.to(x.dtype)
         return self.shared_expert_output_norm(shared_sum)
 
     def _shared_expert_sp(
-        self, x_shard: torch.Tensor, num_tokens: int | torch.SymInt
+        self,
+        x_shard: torch.Tensor,
+        num_tokens: int | torch.SymInt,
+        *,
+        apply_norm: bool = True,
     ) -> torch.Tensor:
-        x_full = dense_sequence_parallel.all_gather_tokens(x_shard, num_tokens)
+        x_full = (
+            all_gather_tokens_fp8_wire(x_shard, num_tokens)
+            if envs.VLLM_TPU_ERGO_SP_FP8_AG
+            else dense_sequence_parallel.all_gather_tokens(x_shard, num_tokens)
+        )
         shared_sum = tensor_model_parallel_reduce_scatter(
             self._shared_expert_partial(x_full).contiguous(), 0
         )
+        if not apply_norm:
+            return shared_sum.to(x_shard.dtype)
         return self.shared_expert_output_norm(shared_sum)
 
     def _dp_all_gather(self, x: torch.Tensor) -> torch.Tensor:
@@ -981,7 +996,8 @@ class ErgoMoE(nn.Module):
         *,
         sequence_parallel: bool = False,
         num_tokens: int | torch.SymInt | None = None,
-    ) -> torch.Tensor:
+        return_shared_pair: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         tokens: int | torch.SymInt = (
             num_tokens if sequence_parallel and num_tokens is not None else x.shape[0]
         )
@@ -1058,7 +1074,11 @@ class ErgoMoE(nn.Module):
 
         if envs.VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT and self.tp_size > 1:
             if sequence_parallel:
-                x_full = dense_sequence_parallel.all_gather_tokens(x_shard, tokens)
+                x_full = (
+                    all_gather_tokens_fp8_wire(x_shard, tokens)
+                    if envs.VLLM_TPU_ERGO_SP_FP8_AG
+                    else dense_sequence_parallel.all_gather_tokens(x_shard, tokens)
+                )
                 if x_shard.device.type == "tpu":
                     routed_shard, shared_partial = self._call_ep_a2a_op(
                         x_shard,
@@ -1082,6 +1102,8 @@ class ErgoMoE(nn.Module):
                     shared_sum = tensor_model_parallel_reduce_scatter(
                         shared_partial.contiguous(), 0
                     )
+                if return_shared_pair:
+                    return routed_shard.to(x_shard.dtype), shared_sum.to(x_shard.dtype)
                 shared_out = self.shared_expert_output_norm(shared_sum)
                 return routed_shard.to(x_shard.dtype) + shared_out
 
@@ -1095,15 +1117,18 @@ class ErgoMoE(nn.Module):
             routed = get_tp_group().all_gather(routed_shard.contiguous(), dim=0)[
                 :tokens
             ]
+            if return_shared_pair:
+                shared_sum = self.shared_expert(x, apply_norm=False)
+                return routed.to(x.dtype), shared_sum
             shared_out = self.shared_expert(x)
             return routed.to(x.dtype) + shared_out
 
         # Run the independent local/TP shared expert before entering the EP
         # all-to-all barrier so XLA LHS can overlap MXU/TP work with EP comms.
         shared_out = (
-            self._shared_expert_sp(x_shard, tokens)
+            self._shared_expert_sp(x_shard, tokens, apply_norm=not return_shared_pair)
             if sequence_parallel
-            else self.shared_expert(x)
+            else self.shared_expert(x, apply_norm=not return_shared_pair)
         )
 
         if x_shard.device.type == "tpu":
@@ -1112,8 +1137,12 @@ class ErgoMoE(nn.Module):
             routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
 
         if sequence_parallel or self.tp_size <= 1:
+            if return_shared_pair:
+                return routed_shard.to(x_shard.dtype), shared_out
             return routed_shard.to(x_shard.dtype) + shared_out
         routed = get_tp_group().all_gather(routed_shard.contiguous(), dim=0)[:tokens]
+        if return_shared_pair:
+            return routed.to(x.dtype), shared_out
         return routed.to(x.dtype) + shared_out
 
     def forward(
@@ -1122,10 +1151,14 @@ class ErgoMoE(nn.Module):
         *,
         sequence_parallel: bool = False,
         num_tokens: int | torch.SymInt | None = None,
-    ) -> torch.Tensor:
+        return_shared_pair: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.use_ep_all_to_all:
             return self._ep_all_to_all_forward(
-                x, sequence_parallel=sequence_parallel, num_tokens=num_tokens
+                x,
+                sequence_parallel=sequence_parallel,
+                num_tokens=num_tokens,
+                return_shared_pair=return_shared_pair,
             )
         full_x = (
             dense_sequence_parallel.all_gather_tokens(x, num_tokens)
@@ -1167,6 +1200,8 @@ class ErgoMoE(nn.Module):
             shared_sum = tensor_model_parallel_reduce_scatter(
                 shared_partial.contiguous(), 0
             )
+            if return_shared_pair:
+                return routed.to(x.dtype), shared_sum.to(x.dtype)
             return routed.to(x.dtype) + self.shared_expert_output_norm(
                 shared_sum.to(x.dtype)
             )
@@ -1193,6 +1228,8 @@ class ErgoMoE(nn.Module):
                 )
         else:
             shared_sum = shared_partial
+        if return_shared_pair:
+            return routed.to(full_x.dtype), shared_sum.to(full_x.dtype)
         return routed.to(full_x.dtype) + self.shared_expert_output_norm(
             shared_sum.to(full_x.dtype)
         )

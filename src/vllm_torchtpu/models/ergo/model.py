@@ -70,6 +70,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 from .config import ErgoConfig
 from .layers import ErgoResidualGate, ErgoRMSNorm
 from .moe import ErgoMLP, ErgoMoE
+from .ops.sp_fp8_ag import all_gather_tokens_fp8_wire, prebuild_sp_fp8_ag_ops
 from .placement import load_ergo_ep_placement
 
 _STACKED_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
@@ -245,8 +246,13 @@ class ErgoDecoderLayer(nn.Module):
                     ffn_in, sequence_parallel=True, num_tokens=num_tokens
                 )
             else:
+                mlp_in = (
+                    all_gather_tokens_fp8_wire(ffn_in, num_tokens)
+                    if envs.VLLM_TPU_ERGO_SP_FP8_AG
+                    else dense_sequence_parallel.all_gather_tokens(ffn_in, num_tokens)
+                )
                 mlp_partial = self.feed_forward(
-                    dense_sequence_parallel.all_gather_tokens(ffn_in, num_tokens),
+                    mlp_in,
                     reduce_results=False,
                 )
                 branch = tensor_model_parallel_reduce_scatter(
@@ -312,6 +318,8 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        if envs.VLLM_TPU_ERGO_SP_FP8_AG:
+            prebuild_sp_fp8_ag_ops()
 
     @property
     def aux_hidden_state_dtype(self) -> torch.dtype:

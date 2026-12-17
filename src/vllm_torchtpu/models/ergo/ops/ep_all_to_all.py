@@ -33,6 +33,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_mesh_index,
     ep_rank_order,
 )
+from vllm_torchtpu.kernels import fp8_wire
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     Dimensions,
     InputConfigs,
@@ -98,6 +99,12 @@ _DISPATCH_GATHER_MAX_T_SHARD = 256
 _DISPATCH_GATHER_VMEM_FRACTION = 0.8
 _RETILE_LARGE_TILE_M = 256
 _RETILE_VMEM_FRACTION = 0.8
+_FP8_WIRE_LANE_ALIGN = 128
+# Minimum row tile for the int32 FP8 wire kernels (retile+dequant, fused output
+# norm, combine-reduce) and the row padding of the combine buffer when it fits
+# one tile. A tiling choice (a multiple of the 8-row int32 sublane tile), not a
+# uint8 DMA requirement: the wire is int32 end to end.
+_FP8_WIRE_MIN_ROW_TILE = 32
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -194,6 +201,11 @@ def _dp_all_to_all(
     )
 
 
+def _is_fp8_halves_wire(x: jax.Array) -> bool:
+    """Whether ``x`` is the int32 FP8 halves wire ``(M, 2, cols // 8 + 128)``."""
+    return x.dtype == jnp.int32 and x.ndim == 3 and x.shape[1] == 2
+
+
 def _dp_interleave_inputs(
     x_shard: jax.Array,
     topk_weights: jax.Array,
@@ -203,19 +215,50 @@ def _dp_interleave_inputs(
     dp_groups: tuple[tuple[int, ...], ...],
     num_experts: int,
     topk_weights_float32: bool,
+    fp8_dp: bool = False,
+    keep_packed_halves: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Interleave ``(x_shard, topk_weights, topk_ids)`` across DP peers.
+
+    With ``fp8_dp`` and ``keep_packed_halves`` the returned ``x_shard`` stays in
+    the int32 FP8 halves wire ``(M, 2, cols // 8 + 128)`` when the dtype and width
+    allow it, and is BF16 otherwise; use ``_is_fp8_halves_wire`` on the result
+    rather than assuming from the flags.
 
     When ``num_experts <= 256``, every valid id in ``[0, num_experts)`` and the
     normalized sentinel ``-1`` are exact and finite in ``bfloat16``, avoiding
     XLA's slow ``s32`` collective path and packing ``(topk_weights, topk_ids)``
     into one ``bf16`` collective whenever ``topk_weights`` uses activation dtype.
     """
-    x_shard = _dp_all_to_all(x_shard, axis_name=axis_name, dp_groups=dp_groups)
+    orig_dtype = x_shard.dtype
+    dp_col_align = (8 if keep_packed_halves else 4) * _FP8_WIRE_LANE_ALIGN
+    if (
+        fp8_dp
+        and orig_dtype == jnp.bfloat16
+        and x_shard.ndim == 2
+        and x_shard.shape[-1] % dp_col_align == 0
+    ):
+        if keep_packed_halves:
+            x_packed = fp8_wire.b32_pack_s32_halves(
+                x_shard, lane_align=_FP8_WIRE_LANE_ALIGN
+            )
+            x_shard = _dp_all_to_all(x_packed, axis_name=axis_name, dp_groups=dp_groups)
+        else:
+            x_packed = fp8_wire.b32_pack_s32_2d(
+                x_shard, lane_align=_FP8_WIRE_LANE_ALIGN
+            )
+            x_packed = _dp_all_to_all(
+                x_packed, axis_name=axis_name, dp_groups=dp_groups
+            )
+            x_shard = fp8_wire.b32_unpack_s32_2d(
+                x_packed, lane_align=_FP8_WIRE_LANE_ALIGN, out_dtype=orig_dtype
+            )
+    else:
+        x_shard = _dp_all_to_all(x_shard, axis_name=axis_name, dp_groups=dp_groups)
     if num_experts <= _BF16_EXACT_MAX_EXPERTS:
         valid_ids = (topk_ids >= 0) & (topk_ids < num_experts)
         safe_ids = jnp.where(valid_ids, topk_ids, -1)
-        if not topk_weights_float32 and x_shard.dtype == jnp.bfloat16:
+        if not topk_weights_float32 and orig_dtype == jnp.bfloat16:
             packed_meta = jnp.concatenate(
                 [topk_weights.astype(jnp.bfloat16), safe_ids.astype(jnp.bfloat16)],
                 axis=-1,
@@ -656,8 +699,107 @@ def _run_pallas_retile_dispatch(
     )(recv_buf)
 
 
+def _can_use_pallas_retile_dequant_dispatch_s32(
+    recv_buf: jax.Array, *, tile_m: int
+) -> bool:
+    """Return whether FP8/s32 3D->2D dispatch retile+dequant fits Pallas."""
+    if recv_buf.ndim != 3 or recv_buf.shape[1] != 2:
+        return False
+    m, _, packed_plus_scale = recv_buf.shape
+    packed_cols = packed_plus_scale - _FP8_WIRE_LANE_ALIGN
+    return (
+        recv_buf.dtype == jnp.int32
+        and tile_m >= _FP8_WIRE_MIN_ROW_TILE
+        and m >= tile_m
+        and m % tile_m == 0
+        and packed_cols >= 128
+        and packed_cols % 128 == 0
+    )
+
+
+def _retile_dequant_dispatch_s32_kernel(
+    in_ref: Any,
+    out_ref: Any,
+    *,
+    tile_m: int,
+    packed_cols: int,
+    out_dtype: jnp.dtype,
+) -> None:
+    """Fused VMEM FP8 unpack + 3D->2D retile of the int32 block-32 wire.
+
+    ``(tile_m, 2, q + 128) int32 -> (tile_m, 8 * q) out_dtype``; each half carries
+    128 per-lane f32 scales in its trailing 128 lanes.
+    """
+    half_cols = packed_cols * 4
+    chunk = 256 if packed_cols % 256 == 0 else 128
+    n_sc = chunk // _FP8_WIRE_LANE_ALIGN
+    for h in range(2):
+        s_s32 = in_ref[:, h, pl.ds(packed_cols, _FP8_WIRE_LANE_ALIGN)]
+        s_f32 = lax.bitcast_convert_type(s_s32, jnp.float32)
+        scale = jnp.concatenate([s_f32] * n_sc, axis=1) if n_sc > 1 else s_f32
+        h_base = h * half_cols
+        for c in range(0, packed_cols, chunk):
+            q0, q1, q2, q3 = fp8_wire.unpack_fp8_quad_s32(in_ref[:, h, pl.ds(c, chunk)])
+            out_ref[:, pl.ds(h_base + 0 * packed_cols + c, chunk)] = (
+                q0.astype(jnp.float32) * scale
+            ).astype(out_dtype)
+            out_ref[:, pl.ds(h_base + 1 * packed_cols + c, chunk)] = (
+                q1.astype(jnp.float32) * scale
+            ).astype(out_dtype)
+            out_ref[:, pl.ds(h_base + 2 * packed_cols + c, chunk)] = (
+                q2.astype(jnp.float32) * scale
+            ).astype(out_dtype)
+            out_ref[:, pl.ds(h_base + 3 * packed_cols + c, chunk)] = (
+                q3.astype(jnp.float32) * scale
+            ).astype(out_dtype)
+
+
+def _run_pallas_retile_dequant_dispatch_s32(
+    recv_buf: jax.Array,
+    valid_count: jax.Array,
+    *,
+    tile_m: int,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """Run the pipelined int32 retile+dequant over active ``[0:valid_count)`` tiles."""
+    m, _, packed_plus_scale = recv_buf.shape
+    packed_cols = packed_plus_scale - _FP8_WIRE_LANE_ALIGN
+    cols = packed_cols * 8
+    num_tiles = pl.cdiv(valid_count, tile_m)
+    tpu_info = _try_get_tpu_info()
+    interpret = tpu_info is None
+    compiler_params = (
+        None
+        if interpret
+        else pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=int(tpu_info.vmem_capacity_bytes * _RETILE_VMEM_FRACTION),
+        )
+    )
+    return pl.pallas_call(
+        functools.partial(
+            _retile_dequant_dispatch_s32_kernel,
+            tile_m=tile_m,
+            packed_cols=packed_cols,
+            out_dtype=out_dtype,
+        ),
+        out_shape=jax.ShapeDtypeStruct((m, cols), out_dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(num_tiles,),
+            in_specs=[
+                pl.BlockSpec((tile_m, 2, packed_plus_scale), lambda i: (i, 0, 0))
+            ],
+            out_specs=pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
+        ),
+        compiler_params=compiler_params,
+        interpret=interpret,
+    )(recv_buf)
+
+
 @functools.partial(
-    jax.jit, static_argnames=("use_large_prefix_tile", "fuse_retile_prefix")
+    jax.jit,
+    static_argnames=("use_large_prefix_tile", "fuse_retile_prefix", "out_dtype"),
 )
 def _retile_dispatch_prefix(
     recv_buf: jax.Array,
@@ -665,8 +807,27 @@ def _retile_dispatch_prefix(
     *,
     use_large_prefix_tile: bool = True,
     fuse_retile_prefix: bool = False,
+    out_dtype: jnp.dtype = jnp.bfloat16,
 ) -> jax.Array:
-    """Convert 3D dispatch ``(m, 2, cols // 2)`` -> ``(m, cols)`` on active tiles."""
+    """Convert 3D dispatch ``(m, 2, cols // 2)`` or int32 FP8 wire to ``(m, cols)``."""
+    if recv_buf.dtype == jnp.int32:
+        m = recv_buf.shape[0]
+        pallas_tile_m = (
+            _PREFIX_FAST_TILE_M
+            if m <= _PREFIX_MIN_ROWS
+            else (
+                _RETILE_LARGE_TILE_M
+                if use_large_prefix_tile and m >= _PREFIX_LARGE_MIN_ROWS
+                else _PREFIX_TILE_M
+            )
+        )
+        if _can_use_pallas_retile_dequant_dispatch_s32(recv_buf, tile_m=pallas_tile_m):
+            return _run_pallas_retile_dequant_dispatch_s32(
+                recv_buf, valid_count, tile_m=pallas_tile_m, out_dtype=out_dtype
+            )
+        return fp8_wire.b32_unpack_s32_halves(
+            recv_buf, lane_align=_FP8_WIRE_LANE_ALIGN, out_dtype=out_dtype
+        )
     if recv_buf.ndim == 2:
         return recv_buf
     m = recv_buf.shape[0]
@@ -1112,6 +1273,204 @@ def _run_pallas_output_norm(
     )(ends, gmm2_res, scale_f32)
 
 
+def _output_norm_fp8_s32_b32_kernel(
+    ends_smem: Any,
+    gmm2_ref: Any,
+    scale_ref: Any,
+    out_ref: Any,
+    y_buf: Any,
+    *,
+    tile_m: int,
+    e_local: int,
+    scale_hidden: int,
+    eps: float,
+) -> None:
+    """Single-pass FP32 RMSNorm + expert scale + int32 block-32 FP8 wire pack."""
+    ti = pl.program_id(0)
+    start = ti * tile_m
+    valid_count = ends_smem[e_local - 1]
+    half_cols = scale_hidden // 2
+    eighth = half_cols // 4
+    pass1_chunk = _select_norm_col_chunk(scale_hidden)
+    col_chunk = _FP8_WIRE_LANE_ALIGN
+    inv_hidden = jnp.float32(1.0 / scale_hidden)
+
+    def _load_valid_f32(
+        r_off: jax.Array, col_off: int, width: int, is_valid_row: jax.Array
+    ) -> jax.Array:
+        raw = gmm2_ref[pl.ds(r_off, 8), pl.ds(col_off, width)].astype(jnp.float32)
+        return jnp.where(jnp.broadcast_to(is_valid_row, (8, width)), raw, 0.0)
+
+    def _write_block_fp8_s32(
+        r_off: jax.Array,
+        scale_fn: Callable[[int], jax.Array],
+        is_valid_row: jax.Array,
+        inv_rms_b: jax.Array,
+    ) -> None:
+        for h in range(2):
+            h_base = h * half_cols
+            amax_128 = jnp.zeros((8, col_chunk), dtype=jnp.float32)
+            # Single pass over gmm2_ref & scale_ref: normalize once into y_buf.
+            for c in range(0, half_cols, col_chunk):
+                y_c = (
+                    _load_valid_f32(r_off, h_base + c, col_chunk, is_valid_row)
+                    * inv_rms_b
+                    * scale_fn(h_base + c)
+                )
+                y_buf[:, pl.ds(c, col_chunk)] = y_c
+                abs_y = jnp.where(jnp.isfinite(y_c), jnp.abs(y_c), 0.0)
+                amax_128 = jnp.maximum(amax_128, abs_y)
+            scale_128, inv_s_128 = fp8_wire.b32_lane_scales(amax_128)
+            out_ref[pl.ds(r_off, 8), h : h + 1, pl.ds(eighth, col_chunk)] = (
+                lax.bitcast_convert_type(scale_128, jnp.int32)[:, None, :]
+            )
+            for c in range(0, eighth, col_chunk):
+                y0 = y_buf[:, pl.ds(0 * eighth + c, col_chunk)]
+                y1 = y_buf[:, pl.ds(1 * eighth + c, col_chunk)]
+                y2 = y_buf[:, pl.ds(2 * eighth + c, col_chunk)]
+                y3 = y_buf[:, pl.ds(3 * eighth + c, col_chunk)]
+                q0 = lax.bitcast_convert_type(
+                    fp8_wire.quantize(y0, inv_s_128), jnp.uint8
+                )
+                q1 = lax.bitcast_convert_type(
+                    fp8_wire.quantize(y1, inv_s_128), jnp.uint8
+                )
+                q2 = lax.bitcast_convert_type(
+                    fp8_wire.quantize(y2, inv_s_128), jnp.uint8
+                )
+                q3 = lax.bitcast_convert_type(
+                    fp8_wire.quantize(y3, inv_s_128), jnp.uint8
+                )
+                out_ref[pl.ds(r_off, 8), h : h + 1, pl.ds(c, col_chunk)] = (
+                    fp8_wire.pack_fp8_quad_s32(q0, q1, q2, q3)[:, None, :]
+                )
+
+    def _process_sublane_block(blk_idx: jax.Array, _: None) -> None:
+        r_off = blk_idx * 8
+        row_start = start + r_off
+        row_idx = row_start + lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+        is_valid_row = row_idx < valid_count
+        sum_sq = jnp.zeros((8, 1), dtype=jnp.float32)
+        for c in range(0, scale_hidden, pass1_chunk):
+            x_c = _load_valid_f32(r_off, c, pass1_chunk, is_valid_row)
+            sum_sq = sum_sq + jnp.sum(jnp.square(x_c), axis=-1, keepdims=True)
+        inv_rms_b = jnp.broadcast_to(
+            lax.rsqrt(sum_sq * inv_hidden + eps), (8, col_chunk)
+        )
+
+        has_valid = row_start < valid_count
+        last_row = jnp.where(
+            has_valid, jnp.minimum(row_start + 7, valid_count - 1), row_start
+        )
+        e_start = _find_expert_idx(ends_smem, row_start, e_local)
+        e_end = _find_expert_idx(ends_smem, last_row, e_local)
+
+        def _single_expert_pass2(_: None) -> None:
+            def _scale_single(col_off: int) -> jax.Array:
+                return jnp.broadcast_to(
+                    scale_ref[e_start, 0:1, pl.ds(col_off, col_chunk)],
+                    (8, col_chunk),
+                )
+
+            _write_block_fp8_s32(r_off, _scale_single, is_valid_row, inv_rms_b)
+
+        def _boundary_pass2(_: None) -> None:
+            def _scale_boundary(col_off: int) -> jax.Array:
+                def _accum(e: jax.Array, acc: jax.Array) -> jax.Array:
+                    prev_end = jnp.where(
+                        e == 0, jnp.int32(0), ends_smem[jnp.maximum(e - 1, 0)]
+                    )
+                    curr_end = ends_smem[e]
+                    mask = jnp.broadcast_to(
+                        (row_idx >= prev_end) & (row_idx < curr_end),
+                        (8, col_chunk),
+                    )
+                    s_e = jnp.broadcast_to(
+                        scale_ref[e, 0:1, pl.ds(col_off, col_chunk)],
+                        (8, col_chunk),
+                    )
+                    return jnp.where(mask, s_e, acc)
+
+                return lax.fori_loop(
+                    e_start,
+                    e_end + 1,
+                    _accum,
+                    jnp.zeros((8, col_chunk), dtype=jnp.float32),
+                )
+
+            _write_block_fp8_s32(r_off, _scale_boundary, is_valid_row, inv_rms_b)
+
+        if e_local == 1:
+            _single_expert_pass2(None)
+        else:
+            lax.cond(e_start == e_end, _single_expert_pass2, _boundary_pass2, None)
+
+    lax.fori_loop(0, tile_m // 8, _process_sublane_block, None)
+
+
+def _run_pallas_output_norm_fp8_s32_b32(
+    gmm2_res: jax.Array,
+    group_sizes: jax.Array,
+    expert_output_scale: jax.Array,
+    *,
+    eps: float,
+) -> jax.Array:
+    """Execute fused output norm + block-32 exact-f32 FP8 s32 pack over active tiles."""
+    m, scale_hidden = gmm2_res.shape
+    e_local = expert_output_scale.shape[0]
+    tile_m = _OUTPUT_NORM_TILE_M
+    assert tile_m >= _FP8_WIRE_MIN_ROW_TILE
+    ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+    valid_count = ends[e_local - 1]
+    num_tiles = pl.cdiv(valid_count, tile_m)
+    scale_f32 = expert_output_scale[:, None, :].astype(jnp.float32)
+    packed_cols = scale_hidden // 8 + _FP8_WIRE_LANE_ALIGN
+    out_shape = jax.ShapeDtypeStruct((m, 2, packed_cols), jnp.int32)
+    tpu_info = _try_get_tpu_info()
+    interpret = tpu_info is None
+    compiler_params = (
+        None
+        if interpret
+        else pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=int(
+                tpu_info.vmem_capacity_bytes * _OUTPUT_NORM_VMEM_FRACTION
+            ),
+        )
+    )
+    pipeline_mode = pl.Buffered(buffer_count=2)
+    return pl.pallas_call(
+        functools.partial(
+            _output_norm_fp8_s32_b32_kernel,
+            tile_m=tile_m,
+            e_local=e_local,
+            scale_hidden=scale_hidden,
+            eps=eps,
+        ),
+        out_shape=out_shape,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(num_tiles,),
+            in_specs=[
+                pl.BlockSpec(
+                    (tile_m, scale_hidden),
+                    lambda i, _e: (i, 0),
+                    pipeline_mode=pipeline_mode,
+                ),
+                pl.BlockSpec((e_local, 1, scale_hidden), lambda i, _e: (0, 0, 0)),
+            ],
+            out_specs=pl.BlockSpec(
+                (tile_m, 2, packed_cols),
+                lambda _i, _e: (_i, 0, 0),
+                pipeline_mode=pipeline_mode,
+            ),
+            scratch_shapes=[pltpu.VMEM((8, scale_hidden // 2), jnp.float32)],
+        ),
+        compiler_params=compiler_params,
+        interpret=interpret,
+    )(ends, gmm2_res, scale_f32)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -1120,6 +1479,7 @@ def _run_pallas_output_norm(
         "combine_chunk_cols",
         "use_large_prefix_tile",
         "fuse_output_norm",
+        "fp8_combine",
     ),
 )
 def _apply_expert_output_norm(
@@ -1132,6 +1492,7 @@ def _apply_expert_output_norm(
     combine_chunk_cols: int | None = None,
     use_large_prefix_tile: bool = True,
     fuse_output_norm: bool = False,
+    fp8_combine: bool = False,
 ) -> jax.Array:
     """Compact FP32 RMSNorm + per-expert scale over ``[0:valid_count)``."""
     e_local, scale_hidden = expert_output_scale.shape
@@ -1140,6 +1501,43 @@ def _apply_expert_output_norm(
         _RAGGED_A2A_CHUNK_COLS if combine_chunk_cols is None else combine_chunk_cols
     )
     split_combine = scale_hidden == cols and cols > chunk_cols and cols % 2 == 0
+    want_fp8_combine = (
+        fp8_combine
+        and split_combine
+        and out_dtype == jnp.bfloat16
+        and scale_hidden % (8 * _FP8_WIRE_LANE_ALIGN) == 0
+    )
+    if (
+        want_fp8_combine
+        and fuse_output_norm
+        and _can_use_pallas_output_norm(
+            gmm2_res,
+            e_local,
+            scale_hidden,
+            out_dtype,
+            split_combine=split_combine,
+        )
+    ):
+        return _run_pallas_output_norm_fp8_s32_b32(
+            gmm2_res,
+            group_sizes,
+            expert_output_scale,
+            eps=eps,
+        )
+    if want_fp8_combine:
+        bf16_normed = _apply_expert_output_norm(
+            gmm2_res,
+            group_sizes,
+            expert_output_scale,
+            eps=eps,
+            out_dtype=out_dtype,
+            combine_chunk_cols=combine_chunk_cols,
+            use_large_prefix_tile=use_large_prefix_tile,
+            fuse_output_norm=fuse_output_norm,
+            fp8_combine=False,
+        )
+        bf16_2d = bf16_normed.reshape((m, scale_hidden))
+        return fp8_wire.b32_pack_s32_halves(bf16_2d, lane_align=_FP8_WIRE_LANE_ALIGN)
     if fuse_output_norm and _can_use_pallas_output_norm(
         gmm2_res,
         e_local,
@@ -1475,15 +1873,33 @@ def _run_pallas_dispatch_gather(
     )(x_pad, tok_2d)
 
 
-@functools.partial(jax.jit, static_argnames=("split_dispatch", "fuse_dispatch_gather"))
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "split_dispatch",
+        "fuse_dispatch_gather",
+        "fp8_dispatch",
+        "already_packed",
+    ),
+)
 def _prepare_dispatch_buffer(
     x_shard: jax.Array,
     tok_idx: jax.Array,
     *,
     split_dispatch: bool,
     fuse_dispatch_gather: bool = False,
+    fp8_dispatch: bool = False,
+    already_packed: bool = False,
 ) -> jax.Array:
     """Gather ``x_shard[tok_idx]`` into 3D/2D ``ragged_all_to_all`` send buffer."""
+    if fp8_dispatch:
+        if already_packed:
+            dispatch_src = x_shard
+        else:
+            dispatch_src = fp8_wire.b32_pack_s32_halves(
+                x_shard, lane_align=_FP8_WIRE_LANE_ALIGN
+            )
+        return _gather_rows_chunked(dispatch_src, tok_idx)
     if fuse_dispatch_gather and _can_use_pallas_dispatch_gather(
         x_shard, tok_idx.shape[0], split_dispatch=split_dispatch
     ):
@@ -1989,6 +2405,247 @@ def _reduce_combine_mxu_fallback(
     return acc.astype(out_dtype).reshape((t_shard, hidden_size))
 
 
+def _dma_store_combine_eighths(
+    out_hbm_ref: Any,
+    out_refs: tuple[Any, ...],
+    sem: Any,
+    *,
+    ci: Any,
+    c_tile: int,
+    eighth: int,
+) -> None:
+    """Async-DMA 8 VMEM eighth-tiles into HBM."""
+    dmas = [
+        pltpu.make_async_copy(
+            out_ref,
+            out_hbm_ref.at[:, pl.ds(q * eighth + ci * c_tile, c_tile)],
+            sem.at[q],
+        )
+        for q, out_ref in enumerate(out_refs)
+    ]
+    for dma in dmas:
+        dma.start()
+    for dma in dmas:
+        dma.wait()
+
+
+def _combine_reduce_fast_fp8_s32_kernel(
+    *refs: Any,
+    t_pad: int,
+    r_tile: int,
+    c_tile: int,
+    n_r: int,
+    n_sel: int,
+    eighth: int,
+    out_dtype: jnp.dtype,
+) -> None:
+    """Fused lane-strided block-32 FP8 s32 dequant + MXU weighted combine reduction."""
+    eff_c = c_tile * 2
+    s_refs = refs[:n_sel]
+    rv_ref, c_ref, sc_ref = refs[n_sel], refs[n_sel + 1], refs[n_sel + 2]
+    # Reshape (r_tile, 2, c_tile) -> (r_tile, eff_c) BEFORE VALU unpack so all
+    # bitshifts/casts/multiplies run on full 2D (8x128) vector tiles instead of
+    # 3D dim=2 padded sublanes (avoids Mosaic 4x 3D-slice VALU explosion).
+    p32 = lax.bitcast_convert_type(c_ref[...].reshape((r_tile, eff_c)), jnp.uint32)
+    s_2d = lax.bitcast_convert_type(
+        sc_ref[...].reshape((r_tile, 2 * _FP8_WIRE_LANE_ALIGN)), jnp.float32
+    )
+    n_sc = c_tile // _FP8_WIRE_LANE_ALIGN
+    if n_sc > 1:
+        s0 = s_2d[:, :_FP8_WIRE_LANE_ALIGN]
+        s1 = s_2d[:, _FP8_WIRE_LANE_ALIGN:]
+        scale = jnp.concatenate([*([s0] * n_sc), *([s1] * n_sc)], axis=1)
+    else:
+        scale = s_2d
+    rv_mask = jnp.broadcast_to(rv_ref[:, 0:1], (r_tile, eff_c))
+    # Clear unused/invalid rows once before the 4-byte loop (0x00 FP8 * 0.0 = 0.0,
+    # immune to NaN in uninitialized combine_out payload or scale slots).
+    p32 = jnp.where(rv_mask, p32, jnp.uint32(0))
+    scale = jnp.where(rv_mask, scale, jnp.float32(0.0))
+    s_mat = (
+        s_refs[0][...]
+        if n_sel == 1
+        else jnp.concatenate([s_ref[...] for s_ref in s_refs], axis=0)
+    )
+
+    def _compute_acc(byte_idx: int) -> jax.Array:
+        if byte_idx == 0:
+            q_u8 = (p32 & jnp.uint32(0xFF)).astype(jnp.uint8)
+        elif byte_idx == 3:
+            q_u8 = (p32 >> jnp.uint32(24)).astype(jnp.uint8)
+        else:
+            q_u8 = ((p32 >> jnp.uint32(byte_idx * 8)) & jnp.uint32(0xFF)).astype(
+                jnp.uint8
+            )
+        q_fp8 = lax.bitcast_convert_type(q_u8, fp8_wire.FP8)
+        d = (q_fp8.astype(jnp.float32) * scale).astype(jnp.bfloat16)
+        prod = jnp.matmul(s_mat, d, preferred_element_type=jnp.float32)
+        if n_sel == 1:
+            return prod
+        acc = prod[0:t_pad]
+        for s_idx in range(1, n_sel):
+            acc = acc + prod[s_idx * t_pad : (s_idx + 1) * t_pad]
+        return acc
+
+    ci = pl.program_id(0)
+    if n_r == 1:
+        out_hbm_ref = refs[n_sel + 3]
+        out_refs = refs[n_sel + 4 : n_sel + 12]
+        sem = refs[n_sel + 12]
+        for k in range(4):
+            acc = _compute_acc(k)
+            out_refs[k][...] = acc[:, :c_tile].astype(out_dtype)
+            out_refs[4 + k][...] = acc[:, c_tile:].astype(out_dtype)
+        _dma_store_combine_eighths(
+            out_hbm_ref, out_refs, sem, ci=ci, c_tile=c_tile, eighth=eighth
+        )
+        return
+
+    out_hbm_ref = refs[n_sel + 3]
+    acc_refs = refs[n_sel + 4 : n_sel + 12]
+    same_dtype = out_dtype == jnp.float32
+    if same_dtype:
+        out_refs = acc_refs
+        sem = refs[n_sel + 12]
+    else:
+        out_refs = refs[n_sel + 12 : n_sel + 20]
+        sem = refs[n_sel + 20]
+    ri = pl.program_id(1)
+
+    @pl.when(ri == 0)
+    def _zero() -> None:
+        for acc_ref in acc_refs:
+            acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    for k in range(4):
+        acc = _compute_acc(k)
+        acc_refs[k][...] = acc_refs[k][...] + acc[:, :c_tile]
+        acc_refs[4 + k][...] = acc_refs[4 + k][...] + acc[:, c_tile:]
+
+    @pl.when(ri == n_r - 1)
+    def _store() -> None:
+        if not same_dtype:
+            for q in range(8):
+                out_refs[q][...] = acc_refs[q][...].astype(out_dtype)
+        _dma_store_combine_eighths(
+            out_hbm_ref, out_refs, sem, ci=ci, c_tile=c_tile, eighth=eighth
+        )
+
+
+def _run_pallas_combine_fp8_s32_chunk(
+    combine_padded: jax.Array,
+    selectors: tuple[jax.Array, ...],
+    rv_2d: jax.Array,
+    *,
+    t_pad: int,
+    r_pad: int,
+    hidden_size: int,
+    out_dtype: jnp.dtype,
+    tpu_info: Any | None,
+) -> jax.Array:
+    """Run one fused FP8/s32 block-32 dequant + combine-reduction Pallas chunk."""
+    eighth = hidden_size // 8
+    scale_block_idx = eighth // _FP8_WIRE_LANE_ALIGN
+    n_sel = len(selectors)
+    interpret = tpu_info is None
+    vmem_budget = (
+        int(tpu_info.vmem_capacity_bytes * _COMBINE_VMEM_FRACTION)
+        if tpu_info is not None
+        else (1 << 30)
+    )
+    out_bytes = 2 if out_dtype == jnp.bfloat16 else 4
+    same_dtype = out_dtype == jnp.float32
+    r_tile = min(512, _COMBINE_R_TILE, r_pad)
+    assert r_tile >= _FP8_WIRE_MIN_ROW_TILE
+    assert r_pad % r_tile == 0
+    n_r = r_pad // r_tile
+    c_tile = 128
+    for c_cand in (256, 128):
+        if eighth % c_cand != 0:
+            continue
+        eff_c = 2 * c_cand
+        in_bytes = 2 * (
+            n_sel * t_pad * r_tile * 2
+            + r_tile * 128 * 4
+            + r_tile * eff_c * 4
+            + r_tile * 2 * 128 * 4
+        )
+        per_tile_bytes = out_bytes if (n_r == 1 or same_dtype) else (4 + out_bytes)
+        work_bytes = 8 * t_pad * c_cand * per_tile_bytes
+        # Sequential per-quarter compute keeps only one (d, prod) live at a time.
+        temp_bytes = (
+            n_sel * t_pad * r_tile * 2 + n_sel * t_pad * eff_c * 4 + r_tile * eff_c * 2
+        )
+        if in_bytes + work_bytes + temp_bytes <= vmem_budget:
+            c_tile = c_cand
+            break
+
+    if n_r == 1:
+        sel_spec = pl.BlockSpec((t_pad, r_tile), lambda ci: (0, 0))
+        rv_spec = pl.BlockSpec((r_tile, 128), lambda ci: (0, 0))
+        c_spec = pl.BlockSpec((r_tile, 2, c_tile), lambda ci: (0, 0, ci))
+        sc_spec = pl.BlockSpec(
+            (r_tile, 2, _FP8_WIRE_LANE_ALIGN), lambda ci: (0, 0, scale_block_idx)
+        )
+        grid: tuple[int, ...] = (eighth // c_tile,)
+        dim_sem: tuple[Literal["parallel", "arbitrary"], ...] = ("parallel",)
+        scratch_shapes: list[Any] = [
+            *(pltpu.VMEM((t_pad, c_tile), out_dtype),) * 8,
+            pltpu.SemaphoreType.DMA((8,)),
+        ]
+    else:
+        sel_spec = pl.BlockSpec((t_pad, r_tile), lambda ci, ri: (0, ri))
+        rv_spec = pl.BlockSpec((r_tile, 128), lambda ci, ri: (ri, 0))
+        c_spec = pl.BlockSpec((r_tile, 2, c_tile), lambda ci, ri: (ri, 0, ci))
+        sc_spec = pl.BlockSpec(
+            (r_tile, 2, _FP8_WIRE_LANE_ALIGN), lambda ci, ri: (ri, 0, scale_block_idx)
+        )
+        grid = (eighth // c_tile, n_r)
+        dim_sem = ("parallel", "arbitrary")
+        if same_dtype:
+            scratch_shapes = [
+                *(pltpu.VMEM((t_pad, c_tile), jnp.float32),) * 8,
+                pltpu.SemaphoreType.DMA((8,)),
+            ]
+        else:
+            scratch_shapes = [
+                *(pltpu.VMEM((t_pad, c_tile), jnp.float32),) * 8,
+                *(pltpu.VMEM((t_pad, c_tile), out_dtype),) * 8,
+                pltpu.SemaphoreType.DMA((8,)),
+            ]
+
+    compiler_params = (
+        None
+        if interpret
+        else pltpu.CompilerParams(
+            dimension_semantics=dim_sem,
+            vmem_limit_bytes=vmem_budget,
+        )
+    )
+    return pl.pallas_call(
+        functools.partial(
+            _combine_reduce_fast_fp8_s32_kernel,
+            t_pad=t_pad,
+            r_tile=r_tile,
+            c_tile=c_tile,
+            n_r=n_r,
+            n_sel=n_sel,
+            eighth=eighth,
+            out_dtype=out_dtype,
+        ),
+        out_shape=jax.ShapeDtypeStruct((t_pad, hidden_size), out_dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=grid,
+            in_specs=[*(sel_spec,) * n_sel, rv_spec, c_spec, sc_spec],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=scratch_shapes,
+        ),
+        compiler_params=compiler_params,
+        interpret=interpret,
+    )(*selectors, rv_2d, combine_padded, combine_padded)
+
+
 def _reduce_combine_outputs_fused(
     combine_out: jax.Array,
     inv_perm: jax.Array,
@@ -2004,6 +2661,74 @@ def _reduce_combine_outputs_fused(
     combine_fast: bool = False,
 ) -> jax.Array:
     """Fused column-tiled unpermute + weighted reduction directly off combine_out."""
+    if combine_out.dtype == jnp.int32:
+        eighth = hidden_size // 8
+        if (
+            combine_out.ndim != 3
+            or combine_out.shape[1] != 2
+            or combine_out.shape[2] != eighth + _FP8_WIRE_LANE_ALIGN
+            or eighth % _FP8_WIRE_LANE_ALIGN != 0
+            or out_dtype not in (jnp.bfloat16, jnp.float32)
+        ):
+            unpacked = fp8_wire.b32_unpack_s32_halves(
+                combine_out, lane_align=_FP8_WIRE_LANE_ALIGN, out_dtype=jnp.bfloat16
+            )
+            return _reduce_combine_mxu_fallback(
+                unpacked,
+                inv_perm,
+                valid_2d,
+                topk_weights,
+                t_shard=t_shard,
+                topk=topk,
+                hidden_size=hidden_size,
+                topk_weights_float32=topk_weights_float32,
+                out_dtype=out_dtype,
+            )
+        n_routes = t_shard * topk
+        r_tile_cap = min(512, _COMBINE_R_TILE)
+        r_align = r_tile_cap if n_routes > r_tile_cap else _FP8_WIRE_MIN_ROW_TILE
+        r_pad = ((n_routes + r_align - 1) // r_align) * r_align
+        combine_padded = (
+            jnp.pad(combine_out, ((0, r_pad - n_routes), (0, 0), (0, 0)))
+            if r_pad > n_routes
+            else combine_out
+        )
+        inv_2d = inv_perm.reshape((t_shard, topk))
+        tpu_info = _try_get_tpu_info()
+        t_chunk = (
+            _COMBINE_T_CHUNK_LARGE
+            if combine_t_chunk_256 and _COMBINE_T_CHUNK == 128
+            else _COMBINE_T_CHUNK
+        )
+        chunks: list[jax.Array] = []
+        for t_start in range(0, t_shard, t_chunk):
+            t_end = min(t_start + t_chunk, t_shard)
+            rows = t_end - t_start
+            t_pad = ((rows + 7) // 8) * 8
+            selectors, row_valid = _build_combine_selector_chunk(
+                inv_2d[t_start:t_end],
+                valid_2d[t_start:t_end],
+                topk_weights[t_start:t_end],
+                r_pad=r_pad,
+                t_pad=t_pad,
+                topk_weights_float32=topk_weights_float32,
+                in_dtype=jnp.bfloat16,
+                out_dtype=out_dtype,
+            )
+            rv_2d = jnp.broadcast_to(row_valid[:, None], (r_pad, 128))
+            out_chunk = _run_pallas_combine_fp8_s32_chunk(
+                combine_padded,
+                selectors,
+                rv_2d,
+                t_pad=t_pad,
+                r_pad=r_pad,
+                hidden_size=hidden_size,
+                out_dtype=out_dtype,
+                tpu_info=tpu_info,
+            )
+            chunks.append(out_chunk[:rows])
+        return chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=0)
+
     is_split_3d = combine_out.ndim == 3
     minor_cols = hidden_size // 2 if is_split_3d else hidden_size
     if (
@@ -2104,6 +2829,10 @@ def _reduce_combine_outputs(
             combine_t_chunk_256=combine_t_chunk_256,
             combine_fast=combine_fast,
         )
+    if combine_out.dtype == jnp.int32:
+        combine_out = fp8_wire.b32_unpack_s32_halves(
+            combine_out, lane_align=_FP8_WIRE_LANE_ALIGN, out_dtype=jnp.bfloat16
+        )
     out_tail = combine_out.shape[1:]
     bcast_tail = (1,) * len(out_tail)
     weight_dtype = jnp.float32 if topk_weights_float32 else combine_out.dtype
@@ -2180,6 +2909,9 @@ class _SharedA2AKw(TypedDict):
     dyn_replica: bool | None
     dyn_replica_min_t_shard: NotRequired[int | None]
     recv_tier_2048: bool | None
+    fp8_dispatch: NotRequired[bool | None]
+    fp8_combine: NotRequired[bool | None]
+    fp8_dp: NotRequired[bool | None]
 
 
 class _LocalA2AKw(_SharedA2AKw):
@@ -2237,6 +2969,8 @@ def _prepare_es2_routing(
     dyn_replica: bool = False,
     dyn_replica_min_t_shard: int | None = None,
     global_ec: jax.Array | None = None,
+    fp8_dispatch: bool = False,
+    already_packed: bool = False,
 ) -> _Es2Prep:
     """Partition local slots 50/50 via Gray-code parity and build 2-phase tables."""
     t_shard = x_shard.shape[0]
@@ -2380,6 +3114,8 @@ def _prepare_es2_routing(
         perm // topk,
         split_dispatch=split_dispatch,
         fuse_dispatch_gather=fuse_dispatch_gather,
+        fp8_dispatch=fp8_dispatch,
+        already_packed=already_packed,
     )
     inv_perm_1 = jnp.where(in_e1, inv_perm - n_e0, 0)
     return _Es2Prep(
@@ -2434,6 +3170,7 @@ def _run_local_moe_compute(
     scale_buf_count: int,
     use_fuse_gmm_relu2: bool,
     use_fused_norm: bool,
+    fp8_combine: bool = False,
 ) -> jax.Array:
     """Execute retile -> GMM1 -> ReLU2 -> GMM2 -> output norm on ``recv_buf``."""
     gmm1_in = _retile_dispatch_prefix(
@@ -2441,6 +3178,7 @@ def _run_local_moe_compute(
         valid_count,
         use_large_prefix_tile=use_large_prefix_tile,
         fuse_retile_prefix=use_fused_retile,
+        out_dtype=out_dtype,
     )
     if padded_hidden_size > hidden_size:
         gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
@@ -2472,6 +3210,7 @@ def _run_local_moe_compute(
         combine_chunk_cols=_RAGGED_A2A_CHUNK_COLS,
         use_large_prefix_tile=use_large_prefix_tile,
         fuse_output_norm=use_fused_norm,
+        fp8_combine=fp8_combine,
     )
 
 
@@ -2516,6 +3255,9 @@ def ergo_ep_all_to_all_local(
     dyn_replica: bool | None = None,
     dyn_replica_min_t_shard: int | None = None,
     recv_tier_2048: bool | None = None,
+    fp8_dispatch: bool | None = None,
+    fp8_combine: bool | None = None,
+    fp8_dp: bool | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
     shared_down_w: jax.Array | None = None,
@@ -2617,6 +3359,40 @@ def ergo_ep_all_to_all_local(
         if recv_tier_2048 is None
         else bool(recv_tier_2048)
     )
+    act_dtype = x_shard.dtype
+    # Dispatch and combine ship rows as int32 halves, (M, 2, hidden // 8 + 128),
+    # so each half must split into four 128-lane column groups. The DP-only
+    # exchange ships whole rows, (M, hidden // 4 + 128), and needs half that.
+    fp8_halves_ok = (
+        act_dtype == jnp.bfloat16 and hidden_size % (8 * _FP8_WIRE_LANE_ALIGN) == 0
+    )
+    fp8_rows_ok = (
+        act_dtype == jnp.bfloat16 and hidden_size % (4 * _FP8_WIRE_LANE_ALIGN) == 0
+    )
+    use_fp8_dispatch = (
+        bool(envs.VLLM_TPU_ERGO_EP_A2A_FP8_DISPATCH)
+        if fp8_dispatch is None
+        else bool(fp8_dispatch)
+    ) and fp8_halves_ok
+    use_fp8_combine = (
+        bool(envs.VLLM_TPU_ERGO_EP_A2A_FP8_COMBINE)
+        if fp8_combine is None
+        else bool(fp8_combine)
+    ) and fp8_halves_ok
+    use_fp8_dp = (
+        bool(envs.VLLM_TPU_ERGO_EP_A2A_FP8_DP) if fp8_dp is None else bool(fp8_dp)
+    ) and fp8_rows_ok
+    # The combine output norm only emits the FP8 wire when it splits rows into
+    # halves, i.e. hidden > _RAGGED_A2A_CHUNK_COLS (see _apply_expert_output_norm);
+    # below that the combine all-to-all silently stays BF16. Log what is in effect.
+    logger.info_once(
+        "Ergo EP all-to-all FP8 wire in effect | hidden=%d | dispatch=%s"
+        " | combine=%s | dp=%s",
+        hidden_size,
+        use_fp8_dispatch,
+        use_fp8_combine and hidden_size > _RAGGED_A2A_CHUNK_COLS,
+        use_fp8_dp,
+    )
     me = rank[0, 0]
     has_replicas = slot_map.ndim == 2 and slot_map.shape[0] > 1
     # Launch global_ec via async SC ragged_all_to_all before DP interleave so XLA LHS
@@ -2633,6 +3409,7 @@ def ergo_ep_all_to_all_local(
         if use_dyn_replica and has_replicas and t_shard >= dr_min_t
         else None
     )
+    dp_kept_packed = False
     if use_dp_interleave:
         assert dp_groups is not None
         x_shard, topk_weights, topk_ids = _dp_interleave_inputs(
@@ -2643,7 +3420,12 @@ def ergo_ep_all_to_all_local(
             dp_groups=dp_groups,
             num_experts=num_experts,
             topk_weights_float32=topk_weights_float32,
+            fp8_dp=use_fp8_dp,
+            keep_packed_halves=use_fp8_dp and use_fp8_dispatch,
         )
+        # Derive from what was actually returned: the helper falls back to the
+        # BF16 exchange when the dtype or width does not fit the FP8 wire.
+        dp_kept_packed = _is_fp8_halves_wire(x_shard)
     effective_slots = num_experts if num_slots is None else num_slots
     e_local = effective_slots // ep_size
     n_routes = t_shard * topk
@@ -2714,7 +3496,7 @@ def ergo_ep_all_to_all_local(
             group_offset=group_offset,
             hidden_size=hidden_size,
             padded_hidden_size=padded_hidden_size,
-            out_dtype=x_shard.dtype,
+            out_dtype=act_dtype,
             rhs_quant_dtype=rhs_quant_dtype,
             expert_output_norm_eps=expert_output_norm_eps,
             use_large_prefix_tile=use_large_prefix_tile,
@@ -2723,6 +3505,7 @@ def ergo_ep_all_to_all_local(
             scale_buf_count=scale_buf_count,
             use_fuse_gmm_relu2=use_fuse_gmm_relu2,
             use_fused_norm=use_fused_norm,
+            fp8_combine=use_fp8_combine,
         )
 
     if use_es2:
@@ -2752,6 +3535,8 @@ def ergo_ep_all_to_all_local(
             dyn_replica=use_dyn_replica,
             dyn_replica_min_t_shard=dr_min_t,
             global_ec=global_ec,
+            fp8_dispatch=use_fp8_dispatch,
+            already_packed=dp_kept_packed,
         )
 
         def run_es2_tier(
@@ -2761,7 +3546,9 @@ def ergo_ep_all_to_all_local(
             cap1 = min(tier_cap, e1_full_cap)
             recv_0 = lax.ragged_all_to_all(
                 es2.dispatch_buf,
-                jnp.empty((cap0, *es2.dispatch_buf.shape[1:]), dtype=x_shard.dtype),
+                jnp.empty(
+                    (cap0, *es2.dispatch_buf.shape[1:]), dtype=es2.dispatch_buf.dtype
+                ),
                 es2.input_offsets_0,
                 es2.send_sizes_0,
                 es2.output_offsets_0,
@@ -2770,7 +3557,9 @@ def ergo_ep_all_to_all_local(
             )
             recv_1 = lax.ragged_all_to_all(
                 es2.dispatch_buf,
-                jnp.empty((cap1, *es2.dispatch_buf.shape[1:]), dtype=x_shard.dtype),
+                jnp.empty(
+                    (cap1, *es2.dispatch_buf.shape[1:]), dtype=es2.dispatch_buf.dtype
+                ),
                 es2.input_offsets_1,
                 es2.send_sizes_1,
                 es2.output_offsets_1,
@@ -2782,7 +3571,7 @@ def ergo_ep_all_to_all_local(
             )
             comb_0 = lax.ragged_all_to_all(
                 normed_0,
-                jnp.empty((n_routes, *normed_0.shape[1:]), dtype=x_shard.dtype),
+                jnp.empty((n_routes, *normed_0.shape[1:]), dtype=normed_0.dtype),
                 es2.input_offsets_2_0,
                 es2.recv_sizes_0,
                 es2.output_offsets_2_0,
@@ -2794,7 +3583,7 @@ def ergo_ep_all_to_all_local(
             )
             comb_1 = lax.ragged_all_to_all(
                 normed_1,
-                jnp.empty((n_routes, *normed_1.shape[1:]), dtype=x_shard.dtype),
+                jnp.empty((n_routes, *normed_1.shape[1:]), dtype=normed_1.dtype),
                 es2.input_offsets_2_1,
                 es2.recv_sizes_1,
                 es2.output_offsets_2_1,
@@ -2830,7 +3619,7 @@ def ergo_ep_all_to_all_local(
                 combine_t_chunk_256=use_combine_t_chunk_256,
                 combine_fast=use_combine_fast,
             )
-            out_joined = (out_0 + out_1).astype(x_shard.dtype)
+            out_joined = (out_0 + out_1).astype(act_dtype)
             if shared_res is not None:
                 return out_joined, shared_res
             return out_joined
@@ -2908,6 +3697,8 @@ def ergo_ep_all_to_all_local(
             tok_idx,
             split_dispatch=split_dispatch,
             fuse_dispatch_gather=use_fused_dispatch,
+            fp8_dispatch=use_fp8_dispatch,
+            already_packed=dp_kept_packed,
         )
 
         group_sizes = lax.dynamic_slice(
@@ -2931,7 +3722,9 @@ def ergo_ep_all_to_all_local(
         ) -> jax.Array | tuple[jax.Array, jax.Array]:
             recv_buf = lax.ragged_all_to_all(
                 dispatch_buf,
-                jnp.empty((tier_cap, *dispatch_buf.shape[1:]), dtype=x_shard.dtype),
+                jnp.empty(
+                    (tier_cap, *dispatch_buf.shape[1:]), dtype=dispatch_buf.dtype
+                ),
                 input_offsets_1,
                 send_sizes_1,
                 output_offsets_1,
@@ -2941,7 +3734,7 @@ def ergo_ep_all_to_all_local(
             normed = _run_local_compute(recv_buf, group_sizes, valid_count, tier_cap)
             combine_res = lax.ragged_all_to_all(
                 normed,
-                jnp.empty((n_routes, *normed.shape[1:]), dtype=x_shard.dtype),
+                jnp.empty((n_routes, *normed.shape[1:]), dtype=normed.dtype),
                 input_offsets_2,
                 recv_sizes_1,
                 output_offsets_2,
@@ -2987,14 +3780,27 @@ def ergo_ep_all_to_all_local(
             topk=topk,
             hidden_size=hidden_size,
             topk_weights_float32=topk_weights_float32,
-            out_dtype=x_shard.dtype,
+            out_dtype=act_dtype,
             fuse_combine_reduce=use_fused_combine,
             combine_t_chunk_256=use_combine_t_chunk_256,
             combine_fast=use_combine_fast,
         )
     if use_dp_interleave:
         assert dp_groups is not None
-        out_shard = _dp_all_to_all(out_shard, axis_name=axis_name, dp_groups=dp_groups)
+        if use_fp8_dp and use_fp8_combine:
+            out_packed = fp8_wire.b32_pack_s32_2d(
+                out_shard, lane_align=_FP8_WIRE_LANE_ALIGN
+            )
+            out_packed = _dp_all_to_all(
+                out_packed, axis_name=axis_name, dp_groups=dp_groups
+            )
+            out_shard = fp8_wire.b32_unpack_s32_2d(
+                out_packed, lane_align=_FP8_WIRE_LANE_ALIGN, out_dtype=act_dtype
+            )
+        else:
+            out_shard = _dp_all_to_all(
+                out_shard, axis_name=axis_name, dp_groups=dp_groups
+            )
     if shared_partial is not None:
         return out_shard, shared_partial
     return out_shard
@@ -3042,6 +3848,9 @@ def ergo_ep_all_to_all(
     dyn_replica: bool | None = None,
     dyn_replica_min_t_shard: int | None = None,
     recv_tier_2048: bool | None = None,
+    fp8_dispatch: bool | None = None,
+    fp8_combine: bool | None = None,
+    fp8_dp: bool | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
     shared_down_w: jax.Array | None = None,
@@ -3086,6 +3895,9 @@ def ergo_ep_all_to_all(
         "dyn_replica": dyn_replica,
         "dyn_replica_min_t_shard": dyn_replica_min_t_shard,
         "recv_tier_2048": recv_tier_2048,
+        "fp8_dispatch": fp8_dispatch,
+        "fp8_combine": fp8_combine,
+        "fp8_dp": fp8_dp,
     }
 
     base_args: tuple[jax.Array, ...] = (
@@ -3210,6 +4022,9 @@ def _build_ergo_ep_a2a_op(
     dyn_replica: bool = False,
     dyn_replica_min_t_shard: int = _DYN_REPLICA_MIN_T_SHARD,
     recv_tier_2048: bool = False,
+    fp8_dispatch: bool = False,
+    fp8_combine: bool = False,
+    fp8_dp: bool = False,
     include_shared_expert: bool = False,
 ) -> Callable[..., Any]:
     effective_slots = num_experts if num_slots is None else num_slots
@@ -3259,6 +4074,9 @@ def _build_ergo_ep_a2a_op(
         dyn_replica_key,
         dr_min_key,
         recv_tier_2048,
+        fp8_dispatch,
+        fp8_combine,
+        fp8_dp,
         include_shared_expert,
         incond_rs_key,
         resolved_tp_groups,
@@ -3297,6 +4115,9 @@ def _build_ergo_ep_a2a_op(
         "dyn_replica": dyn_replica,
         "dyn_replica_min_t_shard": dyn_replica_min_t_shard,
         "recv_tier_2048": recv_tier_2048,
+        "fp8_dispatch": fp8_dispatch,
+        "fp8_combine": fp8_combine,
+        "fp8_dp": fp8_dp,
     }
 
     def run_bf16(
@@ -3636,6 +4457,9 @@ def prebuild_ergo_ep_all_to_all(
     dyn_replica: bool | None = None,
     dyn_replica_min_t_shard: int | None = None,
     recv_tier_2048: bool | None = None,
+    fp8_dispatch: bool | None = None,
+    fp8_combine: bool | None = None,
+    fp8_dp: bool | None = None,
     include_shared_expert: bool = False,
     incond_shared_rs: bool | None = None,
 ) -> tuple[Callable[..., Any], torch.Tensor] | None:
@@ -3739,6 +4563,19 @@ def prebuild_ergo_ep_all_to_all(
         if recv_tier_2048 is None
         else bool(recv_tier_2048)
     )
+    use_fp8_dispatch = (
+        bool(envs.VLLM_TPU_ERGO_EP_A2A_FP8_DISPATCH)
+        if fp8_dispatch is None
+        else bool(fp8_dispatch)
+    )
+    use_fp8_combine = (
+        bool(envs.VLLM_TPU_ERGO_EP_A2A_FP8_COMBINE)
+        if fp8_combine is None
+        else bool(fp8_combine)
+    )
+    use_fp8_dp = (
+        bool(envs.VLLM_TPU_ERGO_EP_A2A_FP8_DP) if fp8_dp is None else bool(fp8_dp)
+    )
     use_incond_shared_rs = (
         bool(envs.VLLM_TPU_ERGO_EP_INCOND_SHARED_RS)
         if incond_shared_rs is None
@@ -3782,6 +4619,9 @@ def prebuild_ergo_ep_all_to_all(
         dyn_replica=use_dyn_replica,
         dyn_replica_min_t_shard=dr_min_t,
         recv_tier_2048=use_recv_tier_2048,
+        fp8_dispatch=use_fp8_dispatch,
+        fp8_combine=use_fp8_combine,
+        fp8_dp=use_fp8_dp,
         include_shared_expert=include_shared_expert,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
@@ -3791,6 +4631,7 @@ def prebuild_ergo_ep_all_to_all(
         " | fuse_combine=%s (t256=%s, fast=%s) | gmm_mid=%s | scale_buf3=%s"
         " | fuse_relu2=%s | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s"
         " | es2=%s (min_t=%d) | dyn_replica=%s (min_t=%d) | recv_tier_2048=%s"
+        " | fp8_wire_requested=(disp=%s, comb=%s, dp=%s)"
         " | overlap_shared=%s (incond_rs=%s)",
         ep_size,
         num_experts,
@@ -3815,6 +4656,9 @@ def prebuild_ergo_ep_all_to_all(
         use_dyn_replica,
         dr_min_t,
         use_recv_tier_2048,
+        use_fp8_dispatch,
+        use_fp8_combine,
+        use_fp8_dp,
         include_shared_expert,
         tp_groups is not None,
     )

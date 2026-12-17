@@ -251,6 +251,11 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_DYN_REPLICA: bool = False
     VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64: bool = False
     VLLM_TPU_ERGO_EP_RECV_TIER_2048: bool = False
+    VLLM_TPU_ERGO_EP_A2A_FP8_DISPATCH: bool = False
+    VLLM_TPU_ERGO_EP_A2A_FP8_COMBINE: bool = False
+    VLLM_TPU_ERGO_EP_A2A_FP8_DP: bool = False
+    VLLM_TPU_ERGO_SP_FP8_AG: bool = False
+    VLLM_TPU_ERGO_FP8_WIRE_PALLAS: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
     VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE: bool = False
@@ -1638,6 +1643,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-rank max_recv falls in (1024, 2048].
     "VLLM_TPU_ERGO_EP_RECV_TIER_2048": env_bool(
         "VLLM_TPU_ERGO_EP_RECV_TIER_2048", default=False
+    ),
+    # Send the Ergo EP dispatch ragged_all_to_all as int32 block-32 FP8:
+    # (M, 2, hidden // 8 + 128) int32 with 128 per-lane float32 scales in the
+    # trailing columns (1.78x fewer ICI bytes than bf16). Needs hidden % 1024 == 0.
+    "VLLM_TPU_ERGO_EP_A2A_FP8_DISPATCH": env_bool(
+        "VLLM_TPU_ERGO_EP_A2A_FP8_DISPATCH", default=False
+    ),
+    # Send the Ergo EP combine ragged_all_to_all in the same int32 block-32 FP8
+    # format, quantized in the fused output-norm kernel and dequantized in the
+    # fused combine-reduce kernel. Needs hidden > 4096 and hidden % 1024 == 0.
+    "VLLM_TPU_ERGO_EP_A2A_FP8_COMBINE": env_bool(
+        "VLLM_TPU_ERGO_EP_A2A_FP8_COMBINE", default=False
+    ),
+    # Send the Ergo EP DP-interleave all_to_all as int32 block-32 FP8.
+    # Needs hidden % 512 == 0.
+    "VLLM_TPU_ERGO_EP_A2A_FP8_DP": env_bool(
+        "VLLM_TPU_ERGO_EP_A2A_FP8_DP", default=False
+    ),
+    # Send the Ergo TP sequence-parallel all-gather as int32 block-32 FP8.
+    "VLLM_TPU_ERGO_SP_FP8_AG": env_bool("VLLM_TPU_ERGO_SP_FP8_AG", default=False),
+    # Pack and unpack the int32 block-32 FP8 wire with Pallas kernels instead of
+    # XLA ops (bit-identical output, avoids unfused HBM copies).
+    "VLLM_TPU_ERGO_FP8_WIRE_PALLAS": env_bool(
+        "VLLM_TPU_ERGO_FP8_WIRE_PALLAS", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).
