@@ -195,7 +195,8 @@ def _ar_forms() -> dict:
     """Kernel A AR form per WS bucket: MKB_WS_AR="32:hier_full,64:rh_i8q1@2,96:rh_bf16@2" (default: the c32 served
     forms, c32b_mb.ka_form's table)."""
     spec = os.environ.get("MKB_WS_AR", "32:hier_full,48:hier_full,64:rh_i8q1@2,96:rh_bf16@2")
-    return {int(a): b for a, b in (kv.split(":", 1) for kv in spec.split(",") if kv)}
+    # ";" separates too: EXTRA_SERVER_ENV is comma-joined, so a served arm writes "32:hier_full;96:hier_full"
+    return {int(a): b for a, b in (kv.split(":", 1) for kv in spec.replace(";", ",").split(",") if kv)}
 
 
 def ws_body(c: WsCfg):
