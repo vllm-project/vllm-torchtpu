@@ -2621,7 +2621,10 @@ class TestTPURaidenConnectorWorker:
         assert len(facade.complete_request_blocks_calls) == 1
 
     @pytest.mark.parametrize("architecture", [None, "KimiK3ForConditionalGeneration"])
-    def test_tp_follower_waits_for_leader_at_step_boundary(self, architecture):
+    @pytest.mark.parametrize("outcome", ["accepted", "uncertain"])
+    def test_tp_follower_waits_for_leader_at_step_boundary(
+        self, monkeypatch, architecture, outcome
+    ):
         worker = _make_raiden_worker(
             tp_rank=1,
             tp_size=2,
@@ -2632,8 +2635,10 @@ class TestTPURaidenConnectorWorker:
         engine.poll_results = []
         pending = SimpleNamespace(destination_req_id="dst", task=object())
         group = MagicMock()
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 125.0)
         with (
             patch(f"{_MOD}.get_tp_group", return_value=group),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10.0),
         ):
             worker._dispatch_stage3_load_submit(pending)
             assert worker._stage3_submit_queue.empty()
@@ -2645,11 +2650,16 @@ class TestTPURaidenConnectorWorker:
             group.broadcast_object.return_value = {}
             worker._drain_stage3_submit_outcomes()
             assert worker._stage3_tp_submits == {"dst"}
-            group.broadcast_object.return_value = {"dst": "accepted"}
+            group.broadcast_object.return_value = {"dst": outcome}
             worker._drain_stage3_submit_outcomes()
             assert worker._stage3_tp_submits == set()
             assert worker._stage3_inflight_submits == set()
             assert worker._stage3_controller_accepted == {"dst"}
+            if outcome == "accepted":
+                assert worker._stage3_load_deadlines == {"dst": 135.0}
+            else:
+                assert "dst" not in worker._stage3_load_deadlines
+                assert "dst" in worker._stage3_pending_controller_failures
 
     @pytest.mark.parametrize(
         "pcp,dcp,block_size,max_model_len,expected",
@@ -5263,6 +5273,57 @@ class TestTPURaidenConnectorWorker:
             assert "stalled-load" not in worker._stage3_load_deadlines
             assert "inflight-req" in worker._stage3_load_deadlines
             assert "unaccepted-req" in worker._stage3_load_deadlines
+
+    def test_v4_stage3_sync_sharded_leader_sets_pull_deadline(self, monkeypatch):
+        scheduler = _make_raiden_scheduler(
+            is_producer=False, block_size=1024, tp_size=2
+        )
+        req = MagicMock()
+        req.request_id = "sync-leader-load"
+        req.num_prompt_tokens = 1537
+        req.kv_transfer_params = {
+            "req_id": "sync-leader-load",
+            "uuid": 778,
+            "num_tokens": 1536,
+            "src_controller_address": "source-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "source-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 8,
+            "dst_tp_size": 2,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([71, 73],)
+        scheduler.update_state_after_alloc(req, blocks, 1536)
+        meta = scheduler.build_connector_meta()
+
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=2, is_producer=False, dp_size=4, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_transfer_engine = engine
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "dest-controller.test:28000"
+        worker._new_raiden_controller_facade = MagicMock(return_value=facade)
+        worker._raiden_work_unit = SimpleNamespace(job_name="decode")
+        worker._raiden_destination_work_units = MagicMock(return_value=[])
+        worker._submit_stage3_load_as_leader = MagicMock(
+            return_value=("accepted", 1.5, "", 0, 0)
+        )
+        group = MagicMock()
+        group.broadcast_object.side_effect = lambda obj, src=0: obj
+
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 125.0)
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10.0),
+            patch.object(worker, "_stage3_tp_group", return_value=group),
+        ):
+            worker._submit_stage3_loads(meta, engine, synchronous=True)
+            assert "sync-leader-load" in worker._stage3_controller_accepted
+            assert worker._stage3_load_deadlines == {"sync-leader-load": 135.0}
 
     @pytest.mark.parametrize(
         ("terminal_poll", "expected_errors"),
