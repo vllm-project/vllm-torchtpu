@@ -328,6 +328,40 @@ def _configure_attn_dcp(attn: Any, dcp: int) -> None:
             attn.dcp_rank = rank_buf
 
 
+def _wholestep_qsa_budget_and_max_groups(
+    cfg: Any,
+    *,
+    max_model_len: int,
+    qsa_attn: Any = None,
+) -> tuple[int, int]:
+    """Computes whole-step QSA ``(budget, max_groups)`` in compressed groups.
+
+    Matches ``qwen38_driver.py``: ``budget`` is ``token_topk // compress_ratio``
+    (e.g. 2048 // 4 = 512 groups, not raw tokens) and ``max_groups`` rounds up
+    to 1024-group blocks.
+    """
+    raw_topk = getattr(qsa_attn, "token_topk", None)
+    if raw_topk is None:
+        raw_topk = getattr(cfg, "indexer_budget", getattr(cfg, "index_topk", 2048))
+    raw_ratio = getattr(qsa_attn, "compress_ratio", None)
+    if raw_ratio is None:
+        raw_ratio = getattr(
+            cfg, "indexer_compress_ratio", qwen4_exp_pool.COMPRESS_RATIO
+        )
+    token_topk = int(raw_topk)
+    compress_ratio = int(raw_ratio)
+    if compress_ratio <= 0:
+        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
+    budget = token_topk // compress_ratio
+    if budget <= 0:
+        raise ValueError(
+            f"QSA group budget must be positive: token_topk={token_topk}, "
+            f"compress_ratio={compress_ratio}"
+        )
+    max_groups = -(-int(max_model_len) // compress_ratio // 1024) * 1024
+    return budget, max_groups
+
+
 def _valid_tokens(
     query_start_loc: torch.Tensor, req_dist: torch.Tensor, bucket_size: int
 ) -> torch.Tensor:
@@ -723,8 +757,18 @@ class Qwen4ExpExportableLLM:
         if not mk_buckets:
             return
 
-        max_groups = self._export_config.max_model_len // qwen4_exp_pool.COMPRESS_RATIO
-        budget = int(getattr(cfg, "index_topk", 2048))
+        backbone = getattr(self._model, "model", self._model)
+        layers = getattr(backbone, "layers", ())
+        first_qsa_attn = (
+            getattr(layers[self._qsa_layer_ids[0]], "self_attn", None)
+            if self._qsa_layer_ids and self._qsa_layer_ids[0] < len(layers)
+            else None
+        )
+        budget, max_groups = _wholestep_qsa_budget_and_max_groups(
+            cfg,
+            max_model_len=self._export_config.max_model_len,
+            qsa_attn=first_qsa_attn,
+        )
 
         from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen4_plan
         from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import (
