@@ -52,6 +52,19 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 
+def _census(graph: Any, example_inputs: Any, tag: str) -> None:
+    """TPU_HOST_LOG_GRAPH_INPUTS: log the graph's input census (log only)."""
+    n = int(envs.TPU_HOST_LOG_GRAPH_INPUTS)
+    if n <= 0:
+        return
+    try:
+        from vllm_torchtpu.compilation.graph_inputs_census import log_census
+
+        log_census(graph, example_inputs, n, tag)
+    except Exception as e:  # never let a log break a compile
+        logger.warning("TPU_HOST_LOG_GRAPH_INPUTS failed: %s", e)
+
+
 @dataclasses.dataclass
 class TpuCompilationHandle:
     """Metadata handle saved to vLLM's compilation cache directory.
@@ -221,6 +234,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_HOST_SPLIT_DIRECT_CALL",
     "TPU_HOST_FWD_DIRECT",
     "TPU_HOST_FWD_DIRECT_RECHECK",
+    "TPU_HOST_DYNAMO_DIRECT",
+    "TPU_HOST_DFLASH_DEFER_KV_WRITEBACK",
+    "TPU_HOST_LOG_GRAPH_INPUTS",
     "TPU_HOST_PREP_REUSE_VERSION",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
@@ -927,6 +943,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         Returning `(fn, None)` means "usable now, but nothing was persisted" --
         vLLM will call `compile` again next run.
         """
+        _census(graph, example_inputs, "compile")
         # A bucket this graph cannot serve, or one an earlier trace of the same
         # model already built, is not compiled here (see shape_variants).
         size = _single_size(compile_range)
@@ -1078,6 +1095,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         and with the Tier-3 C++ cache active it is not even much slower, since
         torch_tpu serves the PJRT binary natively.
         """
+        _census(graph, example_inputs, "load")
         assert isinstance(handle, tuple) and len(handle) == 3
         key, path, _saved_was_wrapped = handle
         size = _single_size(compile_range)

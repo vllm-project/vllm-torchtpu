@@ -282,6 +282,7 @@ if TYPE_CHECKING:
     TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
     TPU_HOST_FWD_DIRECT: int = 0
     TPU_HOST_FWD_DIRECT_RECHECK: int = 32
+    TPU_HOST_LOG_GRAPH_INPUTS: int = 0
     TPU_HOST_PREP_REUSE_VERSION: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
@@ -2441,6 +2442,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_FWD_DIRECT_RECHECK": env_nonnegative_int(
         "TPU_HOST_FWD_DIRECT_RECHECK", 32
     ),
+    # Log the input census (count per source kind and per layer-agnostic name
+    # group) of every compiled graph with at least this many inputs, at
+    # compile and at cache load (compilation/graph_inputs_census.py). 0: off.
+    "TPU_HOST_LOG_GRAPH_INPUTS": env_nonnegative_int("TPU_HOST_LOG_GRAPH_INPUTS", 0),
     # Pin each worker's host threads near its chip after warmup: "numa" (the
     # CPUs of the chip's NUMA node) or "core" (the step thread alone on one
     # physical core of that node). See worker/cpu_pinning.py.
