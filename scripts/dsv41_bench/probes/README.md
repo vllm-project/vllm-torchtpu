@@ -28,11 +28,14 @@ rate, host memory) to `$OUT/verdict`.
 | bc-p16 | host-tier store window 4x (`VLLM_TPU_HOST_KV_WINDOW_SCALE=4`) | 196.0 ms | 6.04 | 1.32 |
 | bc-p17b | + one D2H copy per KV page per storage (Raiden slab pools) | 142.8 ms | 10.01 | 0.80 |
 | bc-p18b | + async scheduling on P (`ASYNC_SCHED=1`) | 14 ms per finished request, down from 22 | 9.86 (profiling window) | 0.81 |
+| bc-p19m | + move waiting sessions only to idle P ranks (`PROXY_PREFIX_MIGRATE_FACTOR=1`) | | 12.43 (minutes 28-33) | 0.64 |
+| bc-p21b | + a finishing rank settles its results after the next launch | 20.0 ms per finished request, down from 24.5 | | |
+| bc-p22a | + v2 MoE on P (`MOE_FUSED_EP_KERNEL_IMPL=v2`) | 42.3 us per token, 43.2 before (within noise; kernel 158 us per layer faster) | | |
 
 Prefix hit reaches 94.6% (minutes 30-40) with the 4x window. Tying InferenceX's B300
-disaggregated curve takes p near 0.45; the plan is 0.25. The next loss is balance: while P has a
-backlog only about 6 of its 8 engines have work, because the proxy keeps each session on one rank
-(`PROXY_PREFIX_MIGRATE_FACTOR` moves it).
+disaggregated curve takes p near 0.45; the plan is 0.25. The largest loss left is lockstep: each
+step, seven ranks wait 22-26 ms for the rank whose request is past 262K tokens, whose indexer pays
+about 4 ms per layer for a nearly empty last key tile.
 
 ## Decode on a v7x-16, measured (12-16, 147K context)
 
