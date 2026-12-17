@@ -636,6 +636,48 @@ class TestTpuPlatform:
         else:
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @pytest.mark.parametrize(
+        "custom,layout,refused",
+        [
+            (True, "HND", set()),
+            (True, "NHD", {"HND KV cache pages"}),
+            (False, "NHD", {"the batched RPA attention backend", "HND KV cache pages"}),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_kv_page_runs_check_the_resolved_backend_and_layout(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        custom,
+        layout,
+        refused,
+    ):
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        monkeypatch.setenv("TPU_BATCHED_RPA_KV_PAGE_RUNS", "1")
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", layout)
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        if custom:
+            vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+        vllm_config.model_config.get_head_size = lambda: 128
+        vllm_config.model_config.architecture = "LlamaForCausalLM"
+
+        with pytest.raises(NotImplementedError, match="KV_PAGE_RUNS=1 needs") as err:
+            TpuPlatform.check_and_update_config(vllm_config)
+        # An attention-only model keeps per-layer KV caches, so the unified
+        # layout is always among the refusals; the others follow the resolved
+        # backend and layout.
+        message = str(err.value)
+        assert "the unified KV layout" in message
+        for need in ("the batched RPA attention backend", "HND KV cache pages"):
+            assert (need in message) is (need in refused)
+
     @pytest.mark.parametrize("batched_rpa", [True, False])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
