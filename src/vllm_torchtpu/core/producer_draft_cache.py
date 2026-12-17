@@ -372,8 +372,26 @@ def _first_allocation(
     return new_computed_blocks
 
 
+def _decode_fast_path_leg() -> bool:
+    """Return True when VLLM_TPU_KV_DECODE_FAST_PATH is enabled on a decode leg."""
+    from vllm_torchtpu import envs as tpu_envs
+
+    return bool(tpu_envs.VLLM_TPU_KV_DECODE_FAST_PATH)
+
+
 def patch_producer_draft_cache() -> None:
     if not _enabled():
+        return
+    if _decode_fast_path_leg():
+        # The KV decode fast path installs only over an unwrapped
+        # KVCacheManager (kv_decode_fast_path.patch_kv_decode_fast_path, applied
+        # after this patch), so wrapping it here would turn the decode fast path
+        # off; the decode leg needs none of these hooks (_install_state installs
+        # nothing there).
+        logger.info(
+            "Producer draft cache: VLLM_TPU_KV_DECODE_FAST_PATH=1 (a decode leg): "
+            "producer draft-KV caching patch not installed"
+        )
         return
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
@@ -634,7 +652,9 @@ def update_state_after_alloc_e(
 
     num_locally_computed_tokens = req_status.num_locally_computed_tokens
     num_cached_tokens = num_locally_computed_tokens + num_external_tokens
-    assert req_status.partial_tail_boundary is None
+    partial_tail_boundary = req_status.partial_tail_boundary
+    tail = sched.__dict__.get("_tail")
+    assert partial_tail_boundary is None or tail is not None
     draft = set(draft_tier_config_indices(sched))
     d_start, d_end = getattr(request, TIER_ATTR, None) or (
         num_cached_tokens,
@@ -680,8 +700,23 @@ def update_state_after_alloc_e(
         if num_pending_gpu_blocks:
             start_chunk_idx = load_start_gpu_block_idx // sched.config.blocks_per_chunk
             end_chunk_idx = num_chunks
+            tail_key = None
+            if partial_tail_boundary is not None and hi % tokens_per_chunk:
+                tail_key = tail.boundary_key(
+                    request.request_id, group_config.group_idx, partial_tail_boundary
+                )
+                assert tail_key is not None and hi <= partial_tail_boundary, (
+                    hi,
+                    partial_tail_boundary,
+                )
+                end_chunk_idx -= 1
             assert len(offload_keys) >= end_chunk_idx
-            group_keys_to_load = offload_keys[start_chunk_idx:end_chunk_idx]
+            group_keys_to_load = list(offload_keys[start_chunk_idx:end_chunk_idx])
+            if tail_key is not None:
+                req_status.req_context.set_offload_key_position(
+                    tail_key, partial_tail_boundary
+                )
+                group_keys_to_load.append(tail_key)
             keys_to_load.extend(group_keys_to_load)
             if isinstance(group_config.kv_cache_spec, osched.MambaSpec):
                 req_status.load_key_ranges.extend(
@@ -832,36 +867,6 @@ def divert_draft_load_failure(sched, finished_job) -> bool:
     return True
 
 
-def _merge_host_block_ids(
-    num_keys: int,
-    in_draft: set[int],
-    num_target_keys: int,
-    target_ids: list[int] | None,
-    num_draft_keys: int,
-    draft_ids: list[int] | None,
-) -> list[int] | None:
-    """Reassemble per-sub-hash ``host_block_ids`` in original ``keys`` order."""
-    if num_target_keys == 0:
-        return draft_ids
-    if num_draft_keys == 0:
-        return target_ids
-    if target_ids is None or draft_ids is None:
-        return None
-    t_stride = len(target_ids) // num_target_keys
-    d_stride = len(draft_ids) // num_draft_keys
-    out: list[int] = []
-    t_off = 0
-    d_off = 0
-    for i in range(num_keys):
-        if i in in_draft:
-            out.extend(draft_ids[d_off : d_off + d_stride])
-            d_off += d_stride
-        else:
-            out.extend(target_ids[t_off : t_off + t_stride])
-            t_off += t_stride
-    return out
-
-
 def _prepare_load_e(
     sched,
     request,
@@ -897,18 +902,8 @@ def _prepare_load_e(
     draft_spec = sched.manager.prepare_load(draft_keys, ctx)
     if draft_spec.pinned:
         key_sources = {**target_spec.key_sources, **draft_spec.key_sources}
-        host_block_ids = _merge_host_block_ids(
-            len(keys),
-            in_draft,
-            len(target_keys),
-            target_spec.host_block_ids,
-            len(draft_keys),
-            draft_spec.host_block_ids,
-        )
         return (
-            RaidenLoadStoreSpec(
-                keys, key_sources=key_sources, host_block_ids=host_block_ids
-            ),
+            RaidenLoadStoreSpec(keys, key_sources=key_sources),
             keys,
             dst,
         )
