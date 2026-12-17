@@ -29,6 +29,9 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
+from tests.cpu_memory import (
+    _reclaim_cpu_jax_memory,
+)
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import (
@@ -95,6 +98,10 @@ def _run(
                     w.dtype
                 )
     ref, kv_ref = wi.wholestep_reference(G, ex, d, L)
+    ref_np = np.asarray(ref, np.float32)
+    kv_ref_np = np.asarray(kv_ref, np.float32)
+    del ref, kv_ref
+    _reclaim_cpu_jax_memory()
     spec = wholestep_spec(G, R, L=L, qsa=dict(budget=BUDGET), hc_fp8=hc_fp8)
     w_mk, states = wi.pack_wholestep(spec, G, ex, d, L, hc_fp8=hc_fp8)
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
@@ -110,7 +117,10 @@ def _run(
         :, :, :B
     ]
     x = np.asarray(d["inp"].x[:B], np.float32)
-    return res, np.asarray(ref, np.float32), x, kv, np.asarray(kv_ref, np.float32)
+    # Free the single-use compiled step executable before the next `_run` builds one.
+    del step, outs, pos_mk, hid_mk, w_mk, st_mk, states
+    _reclaim_cpu_jax_memory()
+    return res, ref_np, x, kv, kv_ref_np
 
 
 def _assert_within_budget(res: np.ndarray, ref: np.ndarray, layers: int = L) -> None:
@@ -224,6 +234,9 @@ def _run_b(key: int = 13, T: int = 4, identical_experts: bool = True):
     )
     d = wi.add_indexer_inputs(key, G, ex, d, L, max_groups=MAX_GROUPS, ctx=CTX)
     ref, _ = wi.wholestep_reference(G, ex, d, L)
+    ref_np = np.asarray(ref, np.float32)
+    del ref
+    _reclaim_cpu_jax_memory()
     pps = d["mtab"].shape[1]
     spec = wholestep_spec(
         G,
@@ -244,15 +257,10 @@ def _run_b(key: int = 13, T: int = 4, identical_experts: bool = True):
     res = np.asarray(outs[RESIDUAL_OUT].reshape(R, ex.M, -1)[:, :B], np.float32)
     iq = np.asarray(outs[DBG_IQ], np.float32).reshape(R, n_att, ex.M, -1)[0, :, :B]
     ids = np.asarray(outs[DBG_IDS]).reshape(R, n_att, ex.M, -1)[0, :, :B]
-    return (
-        res,
-        np.asarray(ref, np.float32),
-        np.asarray(d["inp"].x[:B], np.float32),
-        iq,
-        ids,
-        d,
-        ex,
-    )
+    x_np = np.asarray(d["inp"].x[:B], np.float32)
+    del step, outs, pos_mk, hid_mk, w_mk, st_mk, states
+    _reclaim_cpu_jax_memory()
+    return res, ref_np, x_np, iq, ids, d, ex
 
 
 def test_in_kernel_selection_exact_on_its_own_queries():
@@ -394,6 +402,9 @@ def _run_c(
         )
         d["pool"] = jnp.broadcast_to(d["pool"][:1], d["pool"].shape)
     ref, _ = wi.wholestep_reference(g_, ex, d, L)
+    ref_np = np.asarray(ref, np.float32)
+    del ref
+    _reclaim_cpu_jax_memory()
     steps = d.pop("_step_out")
     pps = d["mtab"].shape[1]
     if dcp > 1 and dcp_pool:
@@ -470,7 +481,10 @@ def _run_c(
         d["_stats"] = np.asarray(outs[UNION_STATS]).reshape(
             R, n_att, UNION_STATS_REQS, -1
         )[:, :, :nreq]
-    return res, np.asarray(ref, np.float32), x0, ck, ring, steps, iq, ids, d
+    # Free the single-use compiled step executable before the next step compiles.
+    del step, outs, pos_mk, hid_mk, w_mk, st_mk, states
+    _reclaim_cpu_jax_memory()
+    return res, ref_np, x0, ck, ring, steps, iq, ids, d
 
 
 def _dcp_split(d: dict) -> None:
@@ -1085,6 +1099,8 @@ def test_step_with_served_key_layout_matches_contiguous():
         outs.append(
             (np.asarray(o[RESIDUAL_OUT], np.float32), np.asarray(o[CK_NEW], np.float32))
         )
+        del step, o, pos_mk, hid_mk, w_mk, st_mk, states
+        _reclaim_cpu_jax_memory()
     for o in outs[1:]:
         np.testing.assert_array_equal(outs[0][0], o[0])
         np.testing.assert_array_equal(outs[0][1], o[1])
@@ -1360,6 +1376,7 @@ def test_draft_step_skip_idle_requests_bit_identical(T):
     d["hbm_tables"] = True
     wi.wholestep_reference(G, ex, d, Lt)
     d.pop("_step_out")
+    _reclaim_cpu_jax_memory()
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     got = []
     for skip in (False, True):
@@ -1396,6 +1413,8 @@ def test_draft_step_skip_idle_requests_bit_identical(T):
         res = np.asarray(outs[RESIDUAL_OUT].reshape(R, ex.M, -1)[:, : ex.B], np.float32)
         tok = np.asarray(greedy_tokens(outs[TOP], R, ex.M))[: ex.B]
         got.append((res, tok))
+        del step, outs, pos_mk, hid_mk, w_mk, st_mk, states
+        _reclaim_cpu_jax_memory()
     np.testing.assert_array_equal(got[0][0], got[1][0])
     np.testing.assert_array_equal(got[0][1], got[1][1])
 
@@ -1561,6 +1580,9 @@ def _partial_last_cycle_run(tiles):
     d = wi.add_per_layer(29, G, ex, d, Lt)
     d = wi.add_carrier(29, d)
     ref, _ = wi.wholestep_reference(G, ex, d, Lt)
+    refn = np.asarray(ref, np.float32)
+    del ref
+    _reclaim_cpu_jax_memory()
     d.pop("_step_out")
     idx = dict(
         max_groups=MAX_GROUPS,
@@ -1580,8 +1602,9 @@ def _partial_last_cycle_run(tiles):
     step, _ = kernel.make_step(mesh, spec, ex)
     _, outs = step(pos_mk, hid_mk, w_mk, st_mk, *wi.extras_c(d, mesh, R))
     res = np.asarray(outs[RESIDUAL_OUT].reshape(R, ex.M, -1)[:, : ex.B], np.float32)
-    refn = np.asarray(ref, np.float32)
     assert float(np.std(refn - np.asarray(d["inp"].x[: ex.B], np.float32))) > 0.01
+    del step, outs, pos_mk, hid_mk, w_mk, st_mk, states
+    _reclaim_cpu_jax_memory()
     return res, refn
 
 

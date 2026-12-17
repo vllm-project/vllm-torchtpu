@@ -16,6 +16,14 @@ config hook or runner under test binds a profile process-wide."""
 
 import pytest
 
+from tests.models.qwen4_exp.experimental.megakernel.cpu_malloc import (
+    _tune_cpu_malloc,
+)
+
+
+def pytest_configure() -> None:
+    _tune_cpu_malloc()
+
 
 @pytest.fixture(autouse=True)
 def _unbound_model_plan():
