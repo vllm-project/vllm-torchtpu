@@ -5188,34 +5188,69 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
     assert source is seen["mask"]
 
 
-def test_submit_deferred_kv_loads_calls_connector_hook_and_ordering(monkeypatch):
-    """`_submit_deferred_kv_loads` invokes `submit_deferred_loads` when the
-    active KV connector provides it, stays a no-op otherwise, and runs before
-    `_modify_prev_results` / `get_finished_kv_transfers` in `sample_tokens`."""
-    runner = object.__new__(TPUModelRunner)
-    calls: list[str] = []
-
-    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: False)
-    runner._submit_deferred_kv_loads()
-    assert calls == []
-
-    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: SimpleNamespace())
-    runner._submit_deferred_kv_loads()
-    assert calls == []
-
-    connector = SimpleNamespace(submit_deferred_loads=lambda: calls.append("submitted"))
-    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: connector)
-    runner._submit_deferred_kv_loads()
-    assert calls == ["submitted"]
-
-    sample_src = inspect.getsource(TPUModelRunner.sample_tokens)
-    submit = sample_src.index("self._submit_deferred_kv_loads()")
-    wait = sample_src.index("self._modify_prev_results()", submit)
-    poll = sample_src.index("self._build_kv_connector_output(scheduler_output)", submit)
-    assert submit < wait < poll
-
-    finished_src = inspect.getsource(TPUModelRunner.get_finished_kv_transfers)
-    assert finished_src.index("self._submit_deferred_kv_loads()") < finished_src.index(
-        "kv_connector.clear_connector_metadata()"
+def test_mtp_prefill_warmup_block_ids_uses_per_group_spec_units():
+    """Each KV-cache group sizes its synthetic warmup block list using its own
+    `max_num_blocks_per_req` (e.g. CircularBufferSpec=1, DCP-sharded share),
+    falling back to `cdiv(max_pos, block_size)` when no vllm_config is given."""
+    ring_spec = SimpleNamespace(
+        block_size=16, max_num_blocks_per_req=lambda _cfg, _n: 1
     )
+    sharded_spec = SimpleNamespace(
+        block_size=16, max_num_blocks_per_req=lambda _cfg, n: max(1, (n + 63) // 64)
+    )
+    groups = [
+        SimpleNamespace(kv_cache_spec=ring_spec),
+        SimpleNamespace(kv_cache_spec=sharded_spec),
+    ]
+    ids, most = tpu_runner.mtp_prefill_warmup_block_ids(
+        groups, vllm_config=object(), max_pos=129, max_model_len=512, top=100
+    )
+    assert ids == [[99], [97, 98, 99]]
+    assert most == 3
+
+    fallback_ids, fallback_most = tpu_runner.mtp_prefill_warmup_block_ids(
+        groups, vllm_config=None, max_pos=33, max_model_len=64, top=50
+    )
+    assert fallback_ids == [[47, 48, 49], [47, 48, 49]]
+    assert fallback_most == 3
+
+
+def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():
+    import dataclasses
+
+    @dataclasses.dataclass
+    class _FakeSchedulerOutput:
+        scheduled_new_reqs: list
+        scheduled_cached_reqs: object
+        num_scheduled_tokens: dict[str, int]
+        total_num_scheduled_tokens: int
+        scheduled_spec_decode_tokens: dict[str, list[int]]
+
+    runner = object.__new__(TPUModelRunner)
+    runner.input_batch = SimpleNamespace(
+        req_id_to_index={"r_trim": 0, "r_skip": 1},
+        num_prompt_tokens=[10, 10],
+    )
+    cached = SimpleNamespace(req_ids=["r_trim", "r_skip"], num_computed_tokens=[9, 10])
+    orig_num = {"r_trim": 4, "r_skip": 3}
+    orig_spec = {"r_trim": [-1, -1, -1], "r_skip": [-1, -1, -1]}
+    sched = _FakeSchedulerOutput(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=cached,
+        num_scheduled_tokens=orig_num,
+        total_num_scheduled_tokens=7,
+        scheduled_spec_decode_tokens=orig_spec,
+    )
+
+    out = runner._strip_prefill_only_padding(sched)
+    assert out is not sched
+    # Original SchedulerOutput is untouched.
+    assert sched.num_scheduled_tokens == {"r_trim": 4, "r_skip": 3}
+    assert sched.total_num_scheduled_tokens == 7
+    assert "r_trim" in sched.scheduled_spec_decode_tokens
+    # r_trim (9 + 4 > 10, 9 + 4 - 3 <= 10, n > 3) was trimmed;
+    # r_skip (n == len(drafts)) was kept.
+    assert out.num_scheduled_tokens == {"r_trim": 1, "r_skip": 3}
+    assert out.total_num_scheduled_tokens == 4
+    assert "r_trim" not in out.scheduled_spec_decode_tokens
+    assert out.scheduled_spec_decode_tokens["r_skip"] == [-1, -1, -1]
