@@ -66,17 +66,11 @@ _TIER_TEL = "_q38_draft_tier_tel"
 
 
 def _enabled() -> bool:
-    import os
+    from vllm_torchtpu import envs
 
-    value = os.environ.get("QWEN4_EXP_PD_DRAFT_CACHE", "").strip()
-    if value in ("", "0"):
+    if not envs.QWEN4_EXP_PD_DRAFT_CACHE:
         return False
-    if value != "1":
-        raise ValueError(
-            f"QWEN4_EXP_PD_DRAFT_CACHE must be unset, 0 or 1, got {value!r}"
-        )
-    kv = os.environ.get("QWEN4_EXP_PD_DRAFT_KV", "").strip().lower()
-    if kv not in ("1", "true", "yes", "on"):
+    if not envs.QWEN4_EXP_PD_DRAFT_KV:
         raise ValueError(
             "QWEN4_EXP_PD_DRAFT_CACHE=1 caches the producer's draft KV and requires "
             "QWEN4_EXP_PD_DRAFT_KV=1 on this engine"

@@ -222,6 +222,8 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_ATTN_WORK_CAP: int = 0
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
     VLLM_TPU_MEGAKERNEL: str = ""
+    QWEN4_EXP_PD_DRAFT_CACHE: bool = False
+    QWEN4_EXP_PD_DRAFT_KV: bool = False
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
 
@@ -1464,6 +1466,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable and configure the fused Pallas megakernel ("1"/"true" for defaults,
     # "ep"/"tp" for mode, or "mode=tp,buckets=8:16:32,verify_buckets=4:8:16,ab=1").
     "VLLM_TPU_MEGAKERNEL": env_str("VLLM_TPU_MEGAKERNEL", ""),
+    # P/D producer: make the producer's draft KV prefix-cacheable
+    # (core/producer_draft_cache.py). Unset, "" or "0": off; "1": on; any other
+    # value raises. Requires QWEN4_EXP_PD_DRAFT_KV on the same engine.
+    # Host-only.
+    "QWEN4_EXP_PD_DRAFT_CACHE": lambda: _pd_draft_cache(),
+    # P/D producer: the engine sends its draft KV with the target KV. Checked
+    # only with QWEN4_EXP_PD_DRAFT_CACHE=1, which requires it. Host-only.
+    "QWEN4_EXP_PD_DRAFT_KV": env_bool("QWEN4_EXP_PD_DRAFT_KV"),
     # Opt in to serving models with the native Rust runtime (rvllm) behind `vllm serve`.
     # Encompasses both HTTP frontend and engine backend.
     # Experimental, off by default until rvllm reaches feature parity.
@@ -1511,6 +1521,19 @@ def enable_envs_cache() -> None:
 
 def __dir__() -> list[str]:
     return list(environment_variables.keys())
+
+
+def _pd_draft_cache() -> bool:
+    """``QWEN4_EXP_PD_DRAFT_CACHE``: unset, "" or "0" is off, "1" is on (the
+    value is stripped); anything else raises."""
+    value = (os.getenv("QWEN4_EXP_PD_DRAFT_CACHE") or "").strip()
+    if value in ("", "0"):
+        return False
+    if value != "1":
+        raise ValueError(
+            f"QWEN4_EXP_PD_DRAFT_CACHE must be unset, 0 or 1, got {value!r}"
+        )
+    return True
 
 
 def use_raiden_glm_admission() -> bool:
