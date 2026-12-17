@@ -801,7 +801,29 @@ def _decode_kernel(
             if dma_group == bkv_p:
                 pages(0, 0)
             else:
-                lax.fori_loop(0, _nn_cdiv(n_cache, dma_group * page_size), pages, 0)
+                # Whole pages need no per-page size: groups of them, then the
+                # last few one by one, then the partial page.
+                def page(i, size=page_size):
+                    pltpu.make_async_copy(
+                        kv_cache_hbm_ref.at[
+                            page_indices_ref[page0 + i], pl.ds(0, size)
+                        ],
+                        kv_ref.at[buf, slot, pl.ds(i * page_size, size)],
+                        sems.at[0, buf],
+                    ).start()
+
+                def group(g, carry):
+                    for j in range(dma_group):
+                        page(g * dma_group + j)
+                    return carry
+
+                n_full = _nn_div(n_cache, page_size)
+                n_groups = _nn_div(n_full, dma_group)
+                lax.fori_loop(0, n_groups, group, 0)
+                lax.fori_loop(
+                    n_groups * dma_group, n_full, lambda i, c: (page(i), c)[1], 0
+                )
+                page(n_full, n_cache - n_full * page_size)
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(qi, 1)],
                 _as_kv(kv_ref, kv_hbm_ref.dtype).at[buf, slot, pl.ds(n_cache, 1)],
