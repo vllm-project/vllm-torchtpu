@@ -1061,6 +1061,26 @@
       "concise_description": "Cannot set item in `dict[str, Tensor]`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_pending_repacks`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_staging`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_pending_repacks`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/l4_samp2.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `tpu` in module `torch`"
@@ -1069,6 +1089,11 @@
       "path": "src/vllm_torchtpu/runner/l4_vpshost.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `tpu` in module `torch`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "not-iterable",
+      "concise_description": "Type `None` is not iterable"
     },
     {
       "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
@@ -1749,6 +1774,16 @@
       "path": "src/vllm_torchtpu/runner/mm_video_chunking.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `(**mm_kwargs: Any) -> MultiModalEmbeddings` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/seedfix.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `device`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/seedfix.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Unknown, int]` is not assignable to parameter `object` with type `tuple[Unknown, None]` in function `list.append`"
     },
     {
       "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",

@@ -381,6 +381,46 @@
       "concise_description": "No attribute `_postfwd_subst_fused` in module `vllm_torchtpu.runner.tpu_runner`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_pending_repacks`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_staging`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_pending_repacks`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `cls_call`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "not-iterable",
+      "concise_description": "Type `None` is not iterable"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of type `tuple[Unknown, ...] | Unknown | None` has no attribute `args`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of type `tuple[Unknown, ...] | Unknown | None` has no attribute `op`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `_Plan` has no attribute `n`"
@@ -1049,6 +1089,11 @@
       "path": "src/vllm_torchtpu/runner/l6_steady.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `_RoCache` has no attribute `fast_seq`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/seedfix.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Unknown, int]` is not assignable to parameter `object` with type `tuple[Unknown, None]` in function `list.append`"
     },
     {
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
