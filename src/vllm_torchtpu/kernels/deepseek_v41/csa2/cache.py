@@ -632,6 +632,236 @@ def prepare_swa_metadata(
     return metadata, jnp.stack((left, right), axis=1), records.astype(jnp.int32)
 
 
+SWA_TABLE_LANES = 128
+# Block-table entries each request's DMA brings in: two lane-aligned rows of
+# 128, so the first SWA page and the C - 1 after it fit wherever it starts.
+_SWA_WINDOW = 2 * SWA_TABLE_LANES
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("page_size", "page_stride", "non_causal", "onehot_requests"),
+)
+def prepare_swa_metadata_tables(
+    tables: tuple[jax.Array, ...],
+    starts: jax.Array,
+    positions: jax.Array,
+    minimum: jax.Array,
+    *,
+    page_size: int,
+    page_stride: int,
+    non_causal: bool = False,
+    onehot_requests: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``prepare_swa_metadata`` at row offset 0 for G [R, W] block tables, flat
+    or not: [G, R, 2 + C] metadata, the shared [R, 2] bounds and [G, T]
+    records.
+
+    The tables stay separate inputs: stacking them would copy every table.
+    """
+    from vllm_torchtpu.kernels.experimental import decode_preparation as prep
+
+    requests, tokens = minimum.shape[0], positions.shape[0]
+    width = tables[0].size // requests
+    if (
+        minimum.ndim != 1
+        or starts.shape != (requests + 1,)
+        or any(table.size != requests * width for table in tables)
+        or not width
+        or not tokens
+        or page_size not in (8, 16, 32, 64)
+        and (page_size < 128 or page_size % 128)
+        or page_stride % page_size
+    ):
+        raise ValueError("CSA2 requires nonempty, whole-page aligned SWA metadata")
+    columns = (tokens + 128 + page_size - 1) // page_size + 1
+    if prep.admit(
+        "swa_metadata",
+        prep.first_problem(
+            (requests <= SWA_TABLE_LANES, f"{requests} requests"),
+            (2 + columns <= SWA_TABLE_LANES, f"{columns} page columns"),
+            (
+                width % SWA_TABLE_LANES == 0 and width >= _SWA_WINDOW,
+                f"block table width {width}",
+            ),
+            (page_size & (page_size - 1) == 0, f"page size {page_size}"),
+        ),
+        tokens=tokens,
+        buckets=prep.SWA_METADATA_TOKENS,
+    ):
+        return _swa_metadata_tables(
+            tuple(table.reshape(-1) for table in tables),
+            starts,
+            positions,
+            minimum,
+            page_size=page_size,
+            page_stride=page_stride,
+            non_causal=non_causal,
+        )
+    results = [
+        prepare_swa_metadata(
+            table.reshape(requests, width),
+            starts,
+            positions,
+            minimum,
+            page_size=page_size,
+            page_stride=page_stride,
+            row_offset=0,
+            non_causal=non_causal,
+            onehot_requests=onehot_requests,
+        )
+        for table in tables
+    ]
+    metadata = jnp.stack([result[0] for result in results])
+    records = jnp.stack([result[2] for result in results])
+    return metadata, results[0][1], records
+
+
+def _swa_metadata_tables(
+    tables, starts, positions, minimum, *, page_size, page_stride, non_causal
+):
+    """One TensorCore call for ``prepare_swa_metadata_tables``.
+
+    Each real request's block-table window is DMAed from every table; padded
+    requests move nothing. Requests sit on sublanes, so each request's window
+    and metadata row share a vector row. Records read the window too, which
+    relies on csa2's contract that a request's positions are contiguous.
+    """
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.experimental.decode_preparation import take_along
+
+    groups, tokens, requests = len(tables), positions.shape[0], minimum.shape[0]
+    width = tables[0].shape[0] // requests
+    columns = (tokens + 128 + page_size - 1) // page_size + 1
+    back = 128 if non_causal else 127
+    shift = page_size.bit_length() - 1
+    lanes = SWA_TABLE_LANES
+    padded = -(-tokens // lanes) * lanes
+
+    def window_start(page):
+        return jnp.minimum(page & -lanes, width - _SWA_WINDOW)
+
+    def kernel(starts_s, positions_s, starts_v, positions_v, minimum_v, *refs):
+        table_refs = refs[:groups]
+        meta_ref, bounds_ref, records_ref, windows, sem = refs[groups:]
+
+        def each_real_request(fn):
+            def body(r, carry):
+                begin = starts_s[r]
+                first = positions_s[jnp.minimum(begin, tokens - 1)]
+                offset = r * width + window_start(jnp.maximum(first - back, 0) >> shift)
+
+                def copies(_, c):
+                    for g in range(groups):
+                        fn(
+                            pltpu.make_async_copy(
+                                table_refs[g].at[
+                                    pl.ds(pl.multiple_of(offset, lanes), _SWA_WINDOW)
+                                ],
+                                windows.at[g, r, 0],
+                                sem,
+                            )
+                        )
+                    return c
+
+                # A 0/1-trip loop branches; pl.when would predicate the DMAs.
+                real = (starts_s[r + 1] > begin).astype(jnp.int32)
+                return jax.lax.fori_loop(0, real, copies, carry)
+
+            jax.lax.fori_loop(0, requests, body, 0)
+
+        each_real_request(lambda copy: copy.start())
+        each_real_request(lambda copy: copy.wait())
+
+        # Per-request scalars as [R, 1] columns: one transpose of their rows.
+        row = ((0, 0), (0, lanes - requests))
+        stacked = jnp.concatenate(
+            [
+                jnp.pad(starts_v[:, :requests], row),
+                jnp.pad(starts_v[:, 1:], row),
+                jnp.pad(minimum_v[...], row),
+                jnp.zeros((5, lanes), jnp.int32),
+            ]
+        ).T[:requests]
+        lo, hi, visible_minimum = stacked[:, 0:1], stacked[:, 1:2], stacked[:, 2:3]
+        pos = jnp.pad(positions_v[...], ((0, 0), (0, padded - tokens)))
+        token = jax.lax.broadcasted_iota(jnp.int32, (requests, padded), 1)
+        first = jnp.sum(
+            jnp.where(token == jnp.minimum(lo, tokens - 1), pos, 0),
+            axis=1,
+            keepdims=True,
+        )
+        real = hi > lo
+        left = jnp.where(real, jnp.maximum(first - back, 0), 0)
+        right = jnp.where(real, first + hi - lo, 0)
+        first_page = left >> shift
+        start = window_start(first_page)
+
+        def pick(window, index):
+            low = take_along(window[:, :lanes], index & (lanes - 1), 1)
+            high = take_along(window[:, lanes:], index & (lanes - 1), 1)
+            return jnp.where(index < lanes, low, high)
+
+        column = jax.lax.broadcasted_iota(jnp.int32, (requests, lanes), 1)
+        logical = first_page + column
+        visible = real & (logical < width) & (logical * page_size < right)
+        page_index = jnp.minimum(logical, width - 1) - start
+        bounds_ref[...] = jnp.where(column == 0, left, right)[:, :2]
+        for g in range(groups):
+            window = windows[g, :, 0, :]
+            pages = jnp.where(
+                visible, pick(window, page_index) * (page_stride // page_size), 0
+            )
+            metadata = jnp.where(
+                column == 0,
+                first_page * page_size,
+                jnp.where(column == 1, visible_minimum, pltpu.roll(pages, 2, 1)),
+            )
+            meta_ref[g] = metadata[:, : 2 + columns]
+            for chunk in range(0, padded, lanes):
+                chunk_pos = pos[:, chunk : chunk + lanes]
+                chunk_token = token[:, chunk : chunk + lanes]
+                owner = (chunk_token >= lo) & (chunk_token < hi)
+                current = pick(
+                    window, jnp.minimum(chunk_pos >> shift, width - 1) - start
+                )
+                block = jnp.sum(jnp.where(owner, current, 0), axis=0, keepdims=True)
+                records = block * page_stride + (chunk_pos & (page_size - 1))
+                records = jnp.where(chunk_token[:1] < starts_s[requests], records, -1)
+                size = min(lanes, tokens - chunk)
+                records_ref[pl.ds(g, 1), pl.ds(chunk, size)] = records[:, :size]
+
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        kernel,
+        in_specs=[smem, smem, vmem, vmem, vmem] + [hbm] * groups,
+        out_specs=(vmem, vmem, vmem),
+        out_shape=(
+            jax.ShapeDtypeStruct((groups, requests, 2 + columns), jnp.int32),
+            jax.ShapeDtypeStruct((requests, 2), jnp.int32),
+            jax.ShapeDtypeStruct((groups, tokens), jnp.int32),
+        ),
+        # [G, R, 1, window]: each request's window owns a tile, so the DMA's
+        # request index is on a major dim.
+        scratch_shapes=[
+            pltpu.VMEM((groups, requests, 1, _SWA_WINDOW), jnp.int32),
+            pltpu.SemaphoreType.DMA,
+        ],
+        name="csa2_swa_metadata_tables",
+    )(
+        starts,
+        positions,
+        starts.reshape(1, -1),
+        positions.reshape(1, -1),
+        minimum.reshape(1, -1),
+        *(pltpu.with_memory_space_constraint(t, pltpu.HBM) for t in tables),
+    )
+
+
 @functools.partial(jax.jit, static_argnames=("page_size", "onehot_requests"))
 def prepare_main_records(
     selected: jax.Array,

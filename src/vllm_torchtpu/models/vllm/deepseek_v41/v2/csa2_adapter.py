@@ -16,6 +16,7 @@ from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
     prepare_main_records,
     prepare_swa_metadata,
+    prepare_swa_metadata_tables,
     publish_csa2_kv,
 )
 from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import csa2
@@ -442,26 +443,23 @@ def _metadata_tables(
     page_stride: int,
     non_causal: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``_metadata`` for G [R,W] block tables at row offset 0, in one program.
-
-    The tables stay separate inputs: stacking them would copy every full
-    table each stage. Only the page lookups depend on the table; XLA shares
-    the request, window and bound computation across the G calls.
-    """
-    results = [
-        _metadata(
-            table, starts, positions, minimum, page_size, page_stride, 0, non_causal
-        )
-        for table in tables
-    ]
-    metadata = jnp.stack([result[0] for result in results])
-    records = jnp.stack([result[2] for result in results])
-    return metadata, results[0][1], records
+    """``_metadata`` for G [R, W] block tables, flat or not, at row offset 0,
+    in one program."""
+    return prepare_swa_metadata_tables(
+        tables,
+        starts,
+        positions,
+        minimum,
+        page_size=page_size,
+        page_stride=page_stride,
+        non_causal=non_causal,
+        onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
+    )
 
 
 def _fake_metadata_tables(tables, starts, positions, minimum, page_size, *_):
     columns = (positions.shape[0] + 128 + page_size - 1) // page_size + 1
-    requests = tables[0].shape[0]
+    requests = minimum.shape[0]
     return (
         tables[0].new_empty((len(tables), requests, 2 + columns)),
         tables[0].new_empty((requests, 2)),
@@ -962,9 +960,10 @@ def prepare_swa_tables(
     non_causal: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``prepare_swa`` for G [R,W] tables at row offset 0: [G,...] metadata
-    and records, with the table-independent bounds shared."""
+    and records, with the table-independent bounds shared. The tables go in
+    flat, as the runner holds them."""
     return _ops["metadata_tables"](
-        tuple(table.int() for table in tables),
+        tuple(table.reshape(-1).int() for table in tables),
         starts.int(),
         positions.int(),
         minimum.int(),
