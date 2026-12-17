@@ -349,13 +349,50 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(on.skipped, shadow.would_skip)
         self.assertEqual(self._select(files, "off").skipped, ())
 
-        self.assertEqual(sp.parse_mode(None), "shadow")
-        self.assertEqual(sp.parse_mode(""), "shadow")
+        self.assertEqual(sp.parse_mode(None), "split")
+        self.assertEqual(sp.parse_mode(""), "split")
         self.assertEqual(sp.parse_mode(" On "), "on")
         self.assertEqual(sp.parse_mode("off"), "off")
+        self.assertEqual(sp.parse_mode("shadow"), "shadow")
+        self.assertEqual(sp.parse_mode(" Split "), "split")
         # A value that is not a mode, such as a mistyped kill switch, is off.
         for raw in ("phase1", "false", "of"):
             self.assertEqual(sp.parse_mode(raw), "off", raw)
+
+        # The 50/50 split: even PR numbers skip, odd ones (and builds with no
+        # PR number) only record.
+        for pr, half in (
+            ("42", "on"),
+            ("43", "shadow"),
+            (" 100 ", "on"),
+            (None, "shadow"),
+            ("", "shadow"),
+            ("false", "shadow"),
+            ("\u00b2", "shadow"),  # superscript 2: isdigit() but not int()
+        ):
+            self.assertEqual(sp.split_half(pr), half, pr)
+        # select() takes a resolved mode; split must go through split_half.
+        with self.assertRaises(ValueError):
+            self._select(files, "split")
+        self.assertFalse(on.split)
+        self.assertFalse(on.record()["split"])
+        split_on = sp.select(
+            files, self.config, mode="on", repo_root=self.repo.root, split=True
+        )
+        self.assertTrue(split_on.record()["split"])
+        self.assertEqual(split_on.skipped, on.skipped)
+        self.assertIn("50/50 split, on half", split_on.summary())
+        split_shadow = sp.select(
+            files, self.config, mode="shadow", repo_root=self.repo.root, split=True
+        )
+        self.assertEqual(split_shadow.skipped, ())
+        self.assertIn("50/50 split, shadow half", split_shadow.summary())
+        split_full = sp.select(
+            ["src/x.py"], self.config, mode="on", repo_root=self.repo.root, split=True
+        )
+        self.assertIn(
+            "(50/50 split, on half): every PR TPU step runs", split_full.summary()
+        )
 
     def test_record_summary_and_reasons(self) -> None:
         self.assertLessEqual(len(sp.SKIP_REASON), 70)
@@ -551,6 +588,22 @@ class SelectPrTestsTest(unittest.TestCase):
             if (_REPO_ROOT / ".git").exists():
                 self.assertTrue((_REPO_ROOT / entry).exists(), entry)
             self.assertNotIn(entry, lane_text, entry)
+
+    def test_pr_and_perf_steps_do_not_set_diff_aware_record(self) -> None:
+        """ci_paths.yaml marks diff_aware/ cpu-only, and perf stays unrecorded."""
+        var = "CI_DIFF_AWARE_RECORD"
+        for lane in ("build", "cpu", "tests", "integration", "verify", "perf"):
+            doc = yaml.safe_load(
+                (_REPO_ROOT / f".buildkite/pipeline_{lane}.yml").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertNotIn(var, doc.get("env") or {}, lane)
+            for step in _pipeline_steps(lane):
+                if lane == "perf" or _runs_on_prs(step):
+                    key = step.get("key") or step.get("label")
+                    self.assertNotIn(var, step.get("env") or {}, (lane, key))
+                    self.assertNotIn(var, _commands(step), (lane, key))
 
     def test_unit_test_rule_matches_the_pipeline(self) -> None:
         steps = {

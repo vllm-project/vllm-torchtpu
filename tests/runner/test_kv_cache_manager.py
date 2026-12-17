@@ -74,6 +74,7 @@ from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
     check_kv_caches_cover_block_ids,
+    copy_kv_blocks,
     sparse_mla_page_size_bytes,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -246,6 +247,7 @@ def test_get_kv_cache_spec_sparse_mla(monkeypatch, layout):
     runner.shared_kv_cache_layers = {}
     runner.runner_only_attn_layers = set()
     runner.speculative_config = None
+    runner.drafter = None
     runner.pcp_manager = None
     runner.kv_cache_manager = KVCacheManager(runner)
     runner.get_kv_cache_spec = TPUModelRunner.get_kv_cache_spec.__get__(runner)
@@ -329,6 +331,7 @@ def _build_mock_cpu_runner(
     runner.runner_only_attn_layers = set()
     runner.enforce_eager = False
     runner.speculative_config = None
+    runner.drafter = None
     runner.pcp_manager = None
     runner.lora_slot_write_hbm_bytes.return_value = 0
     runner.pp_handoff_hbm_reserve_bytes.return_value = 0
@@ -3897,8 +3900,11 @@ def test_owned_only_groups_get_their_native_regions_padded(
     }
 
 
-def _draft_dcp_impl() -> PallasAttentionBackendImpl:
-    """A drafter layer's impl under DCP 2: KV whole on every rank."""
+def _draft_dcp_impl(
+    *, sharded: bool, kv_head_replicas: int = 1
+) -> PallasAttentionBackendImpl:
+    """A drafter layer's impl under DCP 2: KV whole on every rank, or sharded
+    over the DCP group through the drafter hook (`enable_sharded_draft_dcp`)."""
     impl = PallasAttentionBackendImpl(
         num_heads=4,
         head_size=128,
@@ -3910,16 +3916,26 @@ def _draft_dcp_impl() -> PallasAttentionBackendImpl:
         kv_cache_quantized_dtype=None,
     )
     impl.kv_replicated_over_dcp = True
+    if sharded:
+        layer = torch.nn.Module()
+        layer.register_buffer("_k_scale", torch.ones(()))
+        impl.enable_sharded_draft_dcp(
+            layer,
+            impl=MagicMock(),
+            dcp=2,
+            dcp_rank=1,
+            kv_head_replicas=kv_head_replicas,
+        )
     return impl
 
 
-def _draft_dcp_runner():
+def _draft_dcp_runner(*, sharded: bool = False, kv_head_replicas: int = 1):
     """CPU runner under DCP 2 with one drafter attention layer `draft.0`."""
     runner = _build_mock_cpu_runner(block_size=16)
     runner.vllm_config.parallel_config.decode_context_parallel_size = 2
     runner.scheduler_config.disable_hybrid_kv_cache_manager = True
     with set_current_vllm_config(runner.vllm_config):
-        impl = _draft_dcp_impl()
+        impl = _draft_dcp_impl(sharded=sharded, kv_head_replicas=kv_head_replicas)
     layer = _attention_layer_mock(num_kv_heads=1, head_size=128)
     layer.impl = impl
     layers = {"draft.0": layer}
@@ -3927,17 +3943,33 @@ def _draft_dcp_runner():
     return runner, layers
 
 
-def test_get_kv_cache_spec_and_allocation_draft_kv_under_dcp():
-    # Whole on every rank: the spec keeps block_size 16 (so it groups with the
-    # DCP-sharded target) and budgets a 16 * 2-token page.
-    kv_heads, page_tokens = 1, 32
+@pytest.mark.parametrize(
+    ("sharded", "kv_head_replicas", "kv_heads", "page_tokens", "page_bytes"),
+    [
+        # Whole on every rank: the spec keeps block_size 16 (so it groups
+        # with the DCP-sharded target) and budgets a 16 * 2-token page.
+        (False, 1, 1, 32, 16384),
+        # Sharded over DCP 2 (one KV head per rank, kv_head_replicas=1):
+        # 16-token pages whose rows hold both ranks' KV heads.
+        (True, 1, 2, 16, 16384),
+        # kv_head_replicas=4: both DCP ranks hold the same KV head, so the
+        # row clamps to max(1, 2 // 4) = 1 KV head and the page is half the
+        # whole page.
+        (True, 4, 1, 16, 8192),
+    ],
+)
+def test_get_kv_cache_spec_and_allocation_draft_kv_under_dcp(
+    sharded, kv_head_replicas, kv_heads, page_tokens, page_bytes
+):
     from vllm.v1.core.kv_cache_planning import (
         get_kv_cache_config_from_groups,
         get_kv_cache_groups,
     )
 
-    runner, layers = _draft_dcp_runner()
-    page_bytes = PallasAttentionBackend.get_kv_cache_page_size_bytes(
+    runner, layers = _draft_dcp_runner(
+        sharded=sharded, kv_head_replicas=kv_head_replicas
+    )
+    assert page_bytes == PallasAttentionBackend.get_kv_cache_page_size_bytes(
         page_tokens, kv_heads, 128, torch.bfloat16
     )
     with patch(
@@ -3982,16 +4014,106 @@ def test_get_kv_cache_spec_and_allocation_draft_kv_under_dcp():
     assert cache.nbytes == num_blocks * page_bytes
 
 
+@pytest.mark.parametrize("kv_head_replicas", [1, 4])
+@pytest.mark.parametrize("sliding_window", [None, 128])
+def test_sharded_draft_dcp_spec_normalized_like_the_exact_spec(
+    kv_head_replicas, sliding_window
+):
+    """The normalized spec of a DCP-sharded drafter layer, as served (MiniMax
+    M3 DSpark under DCP 2: sliding-window draft layers next to the target's
+    model-owned MLA-spec caches, hybrid manager off), against the exact spec
+    built before normalization ran on it: same page bytes, same vLLM grouping
+    and allocation, same fields the Raiden offload connector reads. The only
+    difference is the packed geometry `customize_spec` publishes for every
+    normalized Pallas layer (`num_head_slots=1`, `state_content_bytes`)."""
+    from vllm.v1.core.kv_cache_planning import (
+        get_kv_cache_config_from_groups,
+        get_kv_cache_groups,
+    )
+
+    runner, layers = _draft_dcp_runner(sharded=True, kv_head_replicas=kv_head_replicas)
+    draft = layers["draft.0"]
+    draft.sliding_window = sliding_window
+    draft.is_draft_layer = True
+    with patch(
+        "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+        return_value=layers,
+    ):
+        new = runner.get_kv_cache_spec()["draft.0"]
+
+    kv_heads = draft.impl.sharded_draft_dcp_kv_heads
+    page_bytes = PallasAttentionBackend.get_kv_cache_page_size_bytes(
+        16, kv_heads, 128, torch.bfloat16
+    )
+    exact = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=kv_heads,
+        head_size=128,
+        dtype=runner.kv_cache_dtype,
+        page_size_padded=page_bytes,
+        sliding_window=sliding_window,
+        is_draft=True,
+    )
+    assert type(new) is FullAttentionSpec
+    assert (
+        dataclasses.replace(new, num_head_slots=None, state_content_bytes=None) == exact
+    )
+    assert (new.num_head_slots, new.state_content_bytes) == (1, page_bytes // 16)
+    assert new.page_size_bytes == new.real_page_size_bytes == exact.page_size_bytes
+
+    # The fields the Raiden offload connector reads (its geometry key, its
+    # draft-KV filter and the page bytes).
+    def offload_fields(spec):
+        return (
+            spec.block_size,
+            spec.num_kv_heads,
+            spec.head_size,
+            spec.dtype,
+            spec.page_size_bytes,
+            spec.is_draft,
+            spec.sliding_window,
+        )
+
+    assert offload_fields(new) == offload_fields(exact)
+
+    # vLLM grouping and allocation: the target's model-owned 4-bit MSA caches
+    # and their f32 scale pages (MLA specs, as `MiniMaxM3Cache` publishes
+    # them) next to two draft layers with the spec under test.
+    target = {
+        "target.0.kv": MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.uint8
+        ),
+        "target.0.scale": MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.float32
+        ),
+    }
+    budget = 4 * (page_bytes * 2 + sum(s.page_size_bytes for s in target.values()))
+
+    def plan(draft_spec):
+        specs = {**target, "draft.0": draft_spec, "draft.1": draft_spec}
+        groups = get_kv_cache_groups(runner.vllm_config, specs)
+        config = get_kv_cache_config_from_groups(runner.vllm_config, groups, budget)
+        return (
+            [(sorted(g.layer_names), type(g.kv_cache_spec).__name__) for g in groups],
+            config.num_blocks,
+            [dataclasses.asdict(t) for t in config.kv_cache_tensors],
+        )
+
+    assert plan(new) == plan(exact)
+
+
 @pytest.mark.parametrize(
-    ("cause", "match"),
+    ("sharded", "cause", "match"),
     [
-        ("hma", "needs --disable-hybrid-kv-cache-manager"),
-        ("unified", "no unified KV layout"),
-        ("hybrid_uniform_page", "keeps its KV whole under DCP"),
+        (False, "hma", "needs --disable-hybrid-kv-cache-manager"),
+        (True, "hma", "needs --disable-hybrid-kv-cache-manager"),
+        (False, "unified", "no unified KV layout"),
+        (True, "unified", "no unified KV layout"),
+        (False, "hybrid_uniform_page", "keeps its KV whole under DCP"),
     ],
 )
-def test_get_kv_cache_spec_rejects_draft_kv_under_dcp_layouts(cause, match):
-    runner, layers = _draft_dcp_runner()
+def test_get_kv_cache_spec_rejects_draft_kv_under_dcp_layouts(sharded, cause, match):
+    runner, layers = _draft_dcp_runner(sharded=sharded)
     if cause == "hma":
         runner.scheduler_config.disable_hybrid_kv_cache_manager = False
     elif cause == "unified":
@@ -4103,3 +4225,121 @@ def test_draft_kv_under_dcp_shares_the_target_group_with_its_own_page():
             )
         ), name
         assert caches[name].nbytes == num_blocks * page, name
+
+
+@pytest.mark.parametrize("unified", [False, True], ids=["per-layer", "unified"])
+def test_initialize_kv_cache_defers_connector_registration(unified):
+    """Both per-layer and unified initialize_kv_cache paths stash pending
+    caches when a KV connector is active, deferring registration until
+    register_kv_connector_caches() runs inside set_current_vllm_config."""
+    num_blocks = 4
+    block_size = 16
+    per_layer_shape = (block_size, 4, 1, 128)
+    per_layer_bytes = 16384
+    layer_names = ["attn.0", "attn.1"]
+    attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+        page_size_padded=per_layer_bytes,
+    )
+    kv_cache_groups = [
+        KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=attn_spec)
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=per_layer_bytes * num_blocks,
+                layers=[layer_name],
+                layer_stride=per_layer_bytes,
+                block_stride=per_layer_bytes,
+            )
+            for layer_name in layer_names
+        ],
+        kv_cache_groups=kv_cache_groups,
+    )
+
+    runner = _build_mock_cpu_runner(block_size=block_size)
+    runner._unified_kv_layout = unified
+    runner._resolve_tpu_group_backend.return_value = PallasAttentionBackend
+    runner.vllm_config.compilation_config.static_forward_context = {}
+    runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        block_table=[
+            SimpleNamespace(
+                max_num_blocks_per_req=num_blocks,
+                get_cpu_tensor=lambda: runner.block_table_cpu,
+            )
+        ]
+    )
+    runner.register_kv_connector_caches = (
+        TPUModelRunner.register_kv_connector_caches.__get__(runner)
+    )
+
+    calls: list[tuple[str, object, object]] = []
+
+    class FakeConnector:
+        def register_kv_caches(self, caches):
+            calls.append(
+                ("register_kv_caches", caches, get_current_vllm_config_or_none())
+            )
+
+        def set_host_xfer_buffer_ops(self, op):
+            calls.append(
+                ("set_host_xfer_buffer_ops", op, get_current_vllm_config_or_none())
+            )
+
+        def register_runner(self, reg_runner):
+            calls.append(
+                ("register_runner", reg_runner, get_current_vllm_config_or_none())
+            )
+
+    connector = FakeConnector()
+    with (
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+        ),
+        patch.object(
+            PallasAttentionBackend,
+            "get_kv_cache_shape",
+            return_value=(num_blocks,) + per_layer_shape,
+        ),
+        patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_transfer_group",
+            return_value=connector,
+        ),
+    ):
+        runner.initialize_kv_cache(kv_cache_config)
+        bound_kv_caches = mock_bind.call_args.args[0]
+        assert calls == []
+        assert runner.kv_cache_manager._pending_kv_caches is bound_kv_caches
+        assert runner.kv_cache_manager.has_pending_kv_connector_caches is True
+        assert TPUModelRunner.has_pending_kv_connector_caches.fget(runner) is True
+
+        runner.register_kv_connector_caches()
+        assert runner.kv_cache_manager._pending_kv_caches is None
+        assert runner.kv_cache_manager.has_pending_kv_connector_caches is False
+        assert TPUModelRunner.has_pending_kv_connector_caches.fget(runner) is False
+        # Subsequent calls are no-ops once pending caches have been consumed.
+        runner.register_kv_connector_caches()
+
+    assert [name for name, _, _ in calls] == [
+        "register_kv_caches",
+        "set_host_xfer_buffer_ops",
+        "register_runner",
+    ]
+    assert calls[0][1] is bound_kv_caches
+    assert calls[1][1] is copy_kv_blocks
+    assert calls[2][1] is runner
+    assert all(cfg is runner.vllm_config for _, _, cfg in calls)
+    runner._update_num_xla_graphs.assert_called_once_with(
+        "register_kv_connector_caches"
+    )

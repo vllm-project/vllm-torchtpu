@@ -80,13 +80,15 @@ from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _dflash_proposer_cls
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncPreResults,
     AsyncTPUModelRunnerOutput,
 )
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
@@ -1018,6 +1020,113 @@ def test_only_the_last_pipeline_stage_hosts_a_drafter():
     TPUModelRunner._init_speculative_decoding(middle)
     assert middle.drafter is None and middle.rejection_sampler is None
     assert middle._static_verify_q_len is None
+
+
+@pytest.mark.parametrize(
+    "archs, expected_cls",
+    [
+        (["DFlash2DraftModel"], DFlash2Proposer),
+        (["DFlash2BeamDraftModel"], DFlash2Proposer),
+        (["DFlash2DraftModel", "DFlash2BeamDraftModel"], DFlash2Proposer),
+        (["DFlashQwen3ForCausalLM"], DFlashProposer),
+        ([], DFlashProposer),
+        (None, DFlashProposer),
+    ],
+)
+def test_dflash_proposer_cls_dispatches_by_architecture(archs, expected_cls):
+    assert _dflash_proposer_cls(archs) is expected_cls
+
+
+@pytest.mark.parametrize(
+    "archs",
+    [
+        ["DFlash2RicursiveDraftModel"],
+        ["LiLiCorrDraftModel"],
+        ["DFlash2DraftModel", "LiLiCorrDraftModel"],
+        ["DFlash2BeamDraftModel", "DFlashQwen3ForCausalLM"],
+    ],
+)
+def test_dflash_proposer_cls_rejects_unsupported_and_mixed_dflash2(archs):
+    with pytest.raises(NotImplementedError, match="DFlash2"):
+        _dflash_proposer_cls(archs)
+
+
+def test_init_speculative_decoding_dispatches_dflash_and_dspark(monkeypatch):
+    monkeypatch.setattr(tpu_runner, "RejectionSampler", MagicMock())
+    dflash_cls = MagicMock()
+    dflash2_cls = MagicMock()
+    dspark_cls = MagicMock()
+    monkeypatch.setattr(tpu_runner, "DFlashProposer", dflash_cls)
+    monkeypatch.setattr(tpu_runner, "DFlash2Proposer", dflash2_cls)
+    monkeypatch.setattr(tpu_runner, "DSparkProposer", dspark_cls)
+
+    def _run(method, draft_cfg):
+        spec = SimpleNamespace(
+            method=method,
+            draft_model_config=draft_cfg,
+            num_speculative_tokens=4,
+            enable_adaptive_verification=False,
+        )
+        runner = SimpleNamespace(
+            speculative_config=spec,
+            vllm_config=SimpleNamespace(speculative_config=spec, model_config=None),
+            _pp_is_last=True,
+            device="cpu",
+        )
+        TPUModelRunner._init_speculative_decoding(runner)
+        return runner.drafter
+
+    assert (
+        _run("dflash", SimpleNamespace(architectures=["DFlash2DraftModel"]))
+        is dflash2_cls.return_value
+    )
+    assert (
+        _run("dflash", SimpleNamespace(architectures=["DFlashQwen3ForCausalLM"]))
+        is dflash_cls.return_value
+    )
+    assert _run("dflash", None) is dflash_cls.return_value
+    assert (
+        _run("dspark", SimpleNamespace(architectures=["DFlashQwen3ForCausalLM"]))
+        is dspark_cls.return_value
+    )
+    with pytest.raises(NotImplementedError, match="DFlash2"):
+        _run("dflash", SimpleNamespace(architectures=["LiLiCorrDraftModel"]))
+
+
+def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        tpu_runner.utils, "estimate_kv_connector_hbm_reserve", lambda _cfg: 0
+    )
+    monkeypatch.setattr(
+        tpu_runner.routed_experts, "hbm_reserve_bytes", lambda *_, **__: 0
+    )
+
+    def _reserves(drafter):
+        runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(),
+            num_tokens_paddings=[8],
+            max_num_reqs=4,
+            num_reqs_max_model_len=1,
+            lora_slot_write_hbm_bytes=lambda: 0,
+            pp_handoff_hbm_reserve_bytes=lambda: 0,
+            megakernel_hbm_reserve_bytes=lambda: 0,
+            drafter=drafter,
+        )
+        return TPUModelRunner.post_profile_hbm_reserves(runner)
+
+    assert _reserves(None).draft_step == 0
+    mock_drafter = MagicMock()
+    mock_drafter.draft_step_hbm_bytes.return_value = 999
+    assert _reserves(mock_drafter).draft_step == 0
+
+    dflash1 = object.__new__(DFlashProposer)
+    assert _reserves(dflash1).draft_step == 0
+
+    dflash2 = object.__new__(DFlash2Proposer)
+    dflash2.draft_step_hbm_bytes = lambda: 12345
+    assert _reserves(dflash2).draft_step == 12345
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():
@@ -2877,6 +2986,7 @@ class TestUnifiedReadOffsetMigration:
             "_pad_dev_to_bucket",
             "_expand_pool_split",
             "_spec_seed_sources",
+            "_spec_seed_copies",
             "_mamba_column_stride",
         ):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -4083,6 +4193,9 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
         lambda: TPUModelRunner._unmap_disjoint_async_results(runner)
     )
     runner._modify_prev_results = lambda: TPUModelRunner._modify_prev_results(runner)
+    runner._settle_prev_async_results = (
+        TPUModelRunner._settle_prev_async_results.__get__(runner)
+    )
 
     with patch.object(
         tpu_runner, "has_kv_transfer_group", return_value=has_kv_transfer
@@ -4817,6 +4930,8 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
         device=torch.device("cpu"),
         _fast_token_substitution=False,
         _update_num_xla_graphs=lambda _name: None,
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
     runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
 
@@ -5304,18 +5419,17 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
     extract glue a shape the precompile warmed. The real spec-decode warmup
     pairs large token buckets with one request only (a serving run compiled
     tt_jit_sub / tt_jit_index mid-serving)."""
+    from runner_input_test_utils import _fresh_metadata_manager
+
     runner = _glue_runner()
     K = runner.speculative_config.num_speculative_tokens
     pads = runner.num_tokens_paddings
     warmed_subtract, warmed_extract = _record_glue(monkeypatch)
     TPUModelRunner._precompile_async_spec_glue(runner)
 
-    manager_runner = MagicMock()
-    manager_runner.device = torch.device("cpu")
-    manager_runner.arange_np = np.arange(pads[-1] + 1, dtype=np.int32)
-    manager_runner.num_tokens_paddings = pads
-    manager_runner.input_ids_cpu = torch.zeros(pads[-1], dtype=torch.int32)
-    manager = SpeculativeDecodingManager(manager_runner)
+    manager = _fresh_metadata_manager(
+        torch.device("cpu"), torch.zeros(pads[-1], dtype=torch.int32), pads
+    )
 
     rows = runner._async_spec_source_rows()
     chunk_reqs = runner.num_reqs_max_model_len

@@ -172,11 +172,12 @@ def dcp_replicated_page_tokens(
 def _reject_dcp_draft_layout(
     layer_name: str, *, hma_enabled: bool, has_mamba: bool, unified_kv_layout: bool
 ) -> None:
-    """A drafter layer kept whole on every rank under DCP gets an exact spec
-    in the target's single KV cache group and its own page size. The hybrid
-    KV cache manager (several groups), Mamba layers and the unified KV layout
-    (which allocates ``block_size``-token pages for every layer) do not keep
-    that layout: reject them at startup."""
+    """A drafter layer under DCP (kept whole on every rank, or DCP-sharded
+    through `enable_sharded_draft_dcp`) gets an exact spec in the target's
+    single KV cache group and its own page size. The hybrid KV cache manager
+    (several groups), Mamba layers and the unified KV layout (which allocates
+    ``block_size``-token pages for every layer) do not keep that layout:
+    reject them at startup."""
     if hma_enabled or has_mamba or unified_kv_layout:
         raise NotImplementedError(
             f"Draft layer {layer_name} under decode context parallelism needs "
@@ -369,6 +370,9 @@ class KVCacheManager:
         self.ds_v4 = DsV4KVCacheAllocator(runner)
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
+        # Saved during initialize_kv_cache so TPUWorker can register KV caches
+        # with the active connector after compilation and heap release.
+        self._pending_kv_caches: dict[str, LayerKVCache] | None = None
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
@@ -554,6 +558,31 @@ class KVCacheManager:
                         attn_module.head_size,
                         self.runner.kv_cache_dtype,
                     )
+                    impl = attn_module.impl
+                    if (
+                        isinstance(impl, PallasAttentionBackendImpl)
+                        and impl.sharded_draft_dcp is not None
+                    ):
+                        _reject_dcp_draft_layout(
+                            layer_name,
+                            hma_enabled=hma_enabled,
+                            has_mamba=has_mamba,
+                            unified_kv_layout=self.runner._unified_kv_layout,
+                        )
+                        # A drafter's KV sharded over DCP like the target's
+                        # (`enable_sharded_draft_dcp`): block_size-token pages
+                        # holding every KV head of the DCP group, sized by
+                        # `normalize_kv_cache_specs_for_tpu` like any other
+                        # layer. Full attention, as vLLM's sliding-window
+                        # manager rejects DCP (the window is applied on read).
+                        kv_cache_spec[layer_name] = FullAttentionSpec(
+                            block_size=block_size,
+                            num_kv_heads=impl.sharded_draft_dcp_kv_heads,
+                            head_size=attn_module.head_size,
+                            dtype=self.runner.kv_cache_dtype,
+                            sliding_window=attn_module.sliding_window,
+                        )
+                        continue
                     page_tokens = dcp_replicated_page_tokens(
                         attn_module, block_size, self.runner.vllm_config
                     )
@@ -1839,7 +1868,7 @@ class KVCacheManager:
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
 
-        self._register_kv_connector(kv_caches)
+        self._stash_pending_kv_caches(cast("dict[str, LayerKVCache]", kv_caches))
 
         # For hybrid models with spec decoding on the unified pool, keep a
         # per-block device buffer of mamba read offsets (num_accepted - 1
@@ -1951,18 +1980,28 @@ class KVCacheManager:
                 f"model adapter initialize_kv_cache did not set runner.{missing}"
             )
 
-    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache] | None) -> None:
-        """Register the live caches with the KV connector, if there is one.
-
-        TPUConnector reads runner.kv_caches lazily and doesn't need
-        set_host_xfer_buffer_ops; only connectors that expose it get it.
-        """
+    def _stash_pending_kv_caches(
+        self, kv_caches: dict[str, LayerKVCache] | None
+    ) -> None:
+        """Stash live caches so TPUWorker can register them after warmup."""
         if not has_kv_transfer_group():
+            self._pending_kv_caches = None
             return
         if kv_caches is None:
             raise NotImplementedError(
                 "The model cache must expose its live named buffers for KV transfer"
             )
+        self._pending_kv_caches = kv_caches
+
+    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache]) -> bool:
+        """Register the live caches with the KV connector, if there is one.
+
+        TPUConnector reads runner.kv_caches lazily and doesn't need
+        set_host_xfer_buffer_ops; only connectors that expose it get it.
+        Returns True if connector registration ran, False otherwise.
+        """
+        if not has_kv_transfer_group():
+            return False
         kv_connector = get_kv_transfer_group()
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
@@ -1973,6 +2012,7 @@ class KVCacheManager:
             kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
         if hasattr(kv_connector, "register_runner"):
             kv_connector.register_runner(self.runner)
+        return True
 
     def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
         """Dummy slot mapping, not used anywhere in the TPU code flow. But
@@ -1995,7 +2035,7 @@ class KVCacheManager:
             self._set_empty_slot_mappings(kv_cache_config)
             caches = self.model_adapter.initialize_kv_cache(kv_cache_config)
             self._check_adapter_runner_state()
-            self._register_kv_connector(caches)
+            self._stash_pending_kv_caches(caches)
             if not self.runner.enforce_eager:
                 self.runner._precompile_substitute_placeholder_token()
             return
@@ -2577,7 +2617,7 @@ class KVCacheManager:
 
         # TPURaidenOffloadingConnector deduplicates strided views by underlying
         # storage, registering only the single canonical bundle.
-        self._register_kv_connector(cast("dict[str, LayerKVCache]", kv_caches))
+        self._stash_pending_kv_caches(cast("dict[str, LayerKVCache]", kv_caches))
 
         # Initialize the compact-mamba slot allocator now that the true mamba
         # block count is known. When compact sizing was skipped, mamba shares
@@ -2624,3 +2664,19 @@ class KVCacheManager:
 
         if not self.runner.enforce_eager:
             self.runner._precompile_substitute_placeholder_token()
+
+    @property
+    def has_pending_kv_connector_caches(self) -> bool:
+        """Whether KV caches are stashed awaiting connector registration."""
+        return self._pending_kv_caches is not None
+
+    def register_kv_connector_caches(self) -> bool:
+        """Register pending KV caches with the active KV transfer connector.
+
+        Returns True if connector registration ran, False otherwise.
+        """
+        kv_caches = self._pending_kv_caches
+        self._pending_kv_caches = None
+        if kv_caches is None:
+            return False
+        return self._register_kv_connector(kv_caches)
