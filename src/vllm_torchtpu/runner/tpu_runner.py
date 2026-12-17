@@ -2477,6 +2477,14 @@ class TPUModelRunner(GPUModelRunner):
             else None
         )
         sampled_cpu: torch.Tensor | None = None
+        # `req_id_to_index_copy` stores padded positions for bucketed drafters,
+        # whereas `num_draft_per_req` and the trimmed `sampled_cpu` rows are
+        # indexed by the unpadded `request_seq_lens` row index.
+        previous_rows = (
+            {rid: idx for idx, _, _, rid in previous.request_seq_lens}
+            if previous is not None and previous.num_draft_per_req
+            else None
+        )
         for i in range(num_reqs):
             row = start_index + i
             req_id = req_ids[row]
@@ -2484,8 +2492,9 @@ class TPUModelRunner(GPUModelRunner):
             computed = int(num_computed[row])
             scheduled = scheduler_output.num_scheduled_tokens[req_id]
             end_position = computed + scheduled - 1
-            if previous is not None and previous.num_draft_per_req:
-                previous_row = previous.req_id_to_index_copy.get(req_id)
+            if previous_rows is not None:
+                assert previous is not None and previous.num_draft_per_req is not None
+                previous_row = previous_rows.get(req_id)
                 drafts = (
                     previous.num_draft_per_req.get(previous_row, 0)
                     if previous_row is not None
