@@ -116,6 +116,9 @@ def test_hbm_presence_reads_the_block_pool_per_group():
     )  # state group: then drop all but block 1
     for b in (state[0], state[2]):
         pool._maybe_evict_cached_block(b)
+    # read as a later step does: main's same-step prefix-hit patch (when installed)
+    # misses blocks hashed in the current step
+    pool.__dict__.pop("_tpu_unwritten_block_ids", None)
     attn, ckpt = lookup_log.hbm_presence(pool, req.block_hashes, [0, 1], [2], cap=3)
     assert attn == [True, True, True] and ckpt == [False, True, False]
 
