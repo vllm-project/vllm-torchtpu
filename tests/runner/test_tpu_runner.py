@@ -647,6 +647,7 @@ def test_mtp_prefill_warmup_on_a_pipeline_runs_once_on_every_stage(succeeds):
     # so a stage never retries on its own.
     attempts = MagicMock(return_value=succeeds)
     runner = SimpleNamespace(
+        _pp_wave=None,
         enforce_eager=False,
         speculative_config=object(),
         parallel_config=SimpleNamespace(
@@ -683,6 +684,7 @@ def test_mtp_prefill_warmup_fills_every_bucket():
     # rank. Prompts above one scheduler step collapse onto its size.
     attempts = MagicMock(return_value=True)
     runner = SimpleNamespace(
+        _pp_wave=None,
         enforce_eager=False,
         speculative_config=object(),
         parallel_config=SimpleNamespace(
@@ -1013,6 +1015,7 @@ def test_only_the_last_pipeline_stage_hosts_a_drafter():
     vllm_config = SimpleNamespace(speculative_config=spec, model_config=None)
     last = SimpleNamespace(speculative_config=spec, _pp_is_last=True)
     middle = SimpleNamespace(
+        _init_vps_state=lambda: None,
         speculative_config=spec, _pp_is_last=False, vllm_config=vllm_config
     )
     assert TPUModelRunner._is_async_drafter.fget(last) is True
@@ -1069,6 +1072,7 @@ def test_init_speculative_decoding_dispatches_dflash_and_dspark(monkeypatch):
             enable_adaptive_verification=False,
         )
         runner = SimpleNamespace(
+            _init_vps_state=lambda: None,
             speculative_config=spec,
             vllm_config=SimpleNamespace(speculative_config=spec, model_config=None),
             _pp_is_last=True,
@@ -5299,6 +5303,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
 
     monkeypatch.setattr(tpu_runner.envs, "SPEC_WARMUP", True)
     runner = SimpleNamespace(
+        _shard_head_owner=None,
         enforce_eager=False,
         _is_async_drafter=True,
         input_batch=SimpleNamespace(num_reqs=0),
