@@ -426,7 +426,9 @@ and `kubernetes/multihost_entry.sh`: each pod writes under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role
 name, else its short hostname, or `host-<index>` on a Ray slice) so peers do
 not collide on artifact paths, and traps `SIGTERM` so peer pods torn down once
-the head succeeds still stop cleanly and upload their recordings. The other
+the head succeeds still upload their recordings. The recorder writes each
+record as it happens, so a torn-down pod's recording keeps everything it ran;
+only its `#end` line, which marks a clean exit, is missing. The other
 multi-pod manifests (`--backend mp` / `mp_multihost_entry.sh`, `k3_1p1d.sh`,
 `disagg_engine.sh`) do not record.
 Nothing sets the variable yet.

@@ -54,22 +54,3 @@ diff_aware_upload_recordings() {
       || echo "WARNING: could not upload the diff-aware recordings" >&2
   fi
 }
-
-# Wait for a background child with a bounded grace period (default 10s, leaving
-# room inside Kubernetes's 30s terminationGracePeriodSeconds to upload).
-_diff_aware_wait_child() {
-  local child="$1"
-  local wait_s="${DIFF_AWARE_TERM_WAIT:-10}"
-  (
-    sleep "$wait_s"
-    kill -KILL "$child" 2>/dev/null || true
-  ) >/dev/null 2>&1 &
-  local wd=$!
-  wait "$child" 2>/dev/null || true
-  kill "$wd" 2>/dev/null || true
-}
-
-_diff_aware_stop_child() {
-  kill -TERM "$1" 2>/dev/null || true
-  _diff_aware_wait_child "$1"
-}

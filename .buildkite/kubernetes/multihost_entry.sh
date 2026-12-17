@@ -115,12 +115,7 @@ run_worker() {
   echo "worker ${INDEX} joined ${HEAD_HOST}; waiting for the head to finish"
   wait_for_head_to_go "$HEAD_HOST" "$RAY_PORT"
   echo "worker ${INDEX}: head is gone; exiting"
-  if [ -n "$diff_aware_upload" ]; then
-    ray stop >/dev/null 2>&1 &
-    _diff_aware_wait_child "$!"
-  else
-    ray stop --force >/dev/null 2>&1 || true
-  fi
+  ray stop --force >/dev/null 2>&1 || true
 }
 
 run_head() {
@@ -149,31 +144,21 @@ run_head() {
   ray status || true
 
   echo "--- Running on the head: $*"
-  if [ -n "$diff_aware_upload" ]; then
-    # run_head runs in a background subshell when recording, so exec lets
-    # SIGTERM from _da_on_term reach the driver directly instead of stopping
-    # only the subshell wrapper.
-    exec "$@"
-  fi
   "$@"
   local rc=$?
 
   return "$rc"
 }
 
+# While recording, the work runs in the background so a SIGTERM (JobSet tearing
+# the workers down once index 0 succeeds) runs this trap at once. The recorder
+# writes each record as it happens, so the trap only uploads, and Kubernetes
+# then kills the rest of the pod. The trap is cleared as soon as the work ends,
+# so a SIGTERM during publish_results is ignored as it is when not recording.
 if [ -n "$diff_aware_upload" ]; then
-  _da_child=""
   # shellcheck disable=SC2317  # invoked via the TERM trap
   _da_on_term() {
     trap - TERM
-    if [ -n "$_da_child" ]; then
-      _diff_aware_stop_child "$_da_child"
-    fi
-    if command -v ray >/dev/null 2>&1; then
-      # Stop Ray workers on this host so they flush #end before upload.
-      ray stop >/dev/null 2>&1 &
-      _diff_aware_wait_child "$!"
-    fi
     diff_aware_upload_recordings
     exit 143
   }
@@ -183,14 +168,9 @@ fi
 if [ "$INDEX" = "0" ]; then
   if [ -n "$diff_aware_upload" ]; then
     run_head "$@" &
-    _da_child=$!
     rc=0
-    wait "$_da_child" || rc=$?
-    _da_child=""
-    if command -v ray >/dev/null 2>&1; then
-      ray stop >/dev/null 2>&1 &
-      _diff_aware_wait_child "$!"
-    fi
+    wait "$!" || rc=$?
+    trap - TERM
   else
     run_head "$@"
     rc=$?
@@ -203,17 +183,15 @@ if [ "$INDEX" = "0" ]; then
 else
   if [ -n "$diff_aware_upload" ]; then
     run_worker &
-    _da_child=$!
     rc=0
-    wait "$_da_child" || rc=$?
-    _da_child=""
+    wait "$!" || rc=$?
+    trap - TERM
   else
     run_worker
     rc=$?
   fi
 fi
 if [ -n "$diff_aware_upload" ]; then
-  trap - TERM
   diff_aware_upload_recordings
 fi
 exit "$rc"
