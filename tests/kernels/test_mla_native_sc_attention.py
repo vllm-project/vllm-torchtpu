@@ -1013,7 +1013,10 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
     def test_fused_window_prep_rejects_one_token(self):
         """A 1-token bucket raises a ValueError before Mosaic lowers the
         kernel, which fails for 1 token."""
-        with self.assertRaisesRegex(ValueError, "serves 2 to 32 tokens, got 1"):
+        with self.assertRaisesRegex(
+            ValueError,
+            f"serves 2 to {sparse_mla.FUSED_PREP_MAX_TOKENS} tokens, got 1",
+        ):
             sparse_mla.prepare_capped_window_fused(
                 jnp.zeros((1, 2048), jnp.int32),
                 jnp.zeros((256,), jnp.int32),

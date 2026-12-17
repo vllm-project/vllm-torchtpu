@@ -764,14 +764,24 @@ def _call_dcp_capped_gate(tokens: int, topk_width: int):
 @pytest.mark.parametrize(
     "mask_env, fused_env", [(False, False), (True, False), (True, True)]
 )
-@pytest.mark.parametrize("cap", [0, 128])
-@pytest.mark.parametrize("tokens", [4, 32, 40])
+# The top-k width is 256. A cap of 0 (unset) or 256 (not below the width)
+# leaves the uncapped path; only 128 takes the capped path.
+@pytest.mark.parametrize("cap", [0, 128, 256])
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        4,
+        sparse_mla_kernel.FUSED_PREP_MAX_TOKENS,
+        sparse_mla_kernel.FUSED_PREP_MAX_TOKENS + 8,
+    ],
+)
 def test_dcp_mask_in_kernel_gate(
     mask_env: bool, fused_env: bool, cap: int, tokens: int
 ):
     """`sparse_mla_attention_dcp` turns on the in-kernel empty-row mask only on
-    the capped path (`TPU_DCP_MLA_TOPK_CAP` below the top-k width) for
-    buckets of at most 32 tokens, and the fused prep only together with it.
+    the capped path (`TPU_DCP_MLA_TOPK_CAP` set and below the top-k width) for
+    buckets of at most `FUSED_PREP_MAX_TOKENS` tokens, and the fused prep only
+    together with it.
 
     With the mask, an empty row reaches the kernel as all -1. Without it, the
     row gets the dummy key 0 and the wrapper sets its lse to -inf.
@@ -787,8 +797,11 @@ def test_dcp_mask_in_kernel_gate(
     ):
         recorded, out, lse = _call_dcp_capped_gate(tokens, topk_width=256)
 
-    expect_mask = mask_env and cap > 0 and tokens <= 32
-    assert recorded["topk_cap"] == (cap or None)
+    capped = 0 < cap < 256
+    expect_mask = (
+        mask_env and capped and tokens <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
+    )
+    assert recorded["topk_cap"] == (cap if capped else None)
     assert recorded["lse_mask_empty"] == expect_mask
     assert recorded["fused_window_prep"] == (expect_mask and fused_env)
     first = np.asarray(out[:, 0, 0], np.float32).reshape(2, tokens)

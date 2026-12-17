@@ -517,7 +517,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # On the same capped path, decode buckets of 2 to
     # sparse_mla_kernel.FUSED_PREP_MAX_TOKENS (32) tokens: build the
     # capped window indices and the SparseCore gather's live bound in one
-    # Pallas call. Same gathered rows. A 1-token bucket keeps the unfused prep.
+    # Pallas call. Same gathered rows. The gather then runs as emit_pipeline
+    # instead of the DMA ring, which main otherwise uses at the 32-token bucket.
+    # Needs TPU_DCP_MLA_TOPK_CAP to be a multiple of 128. A 1-token bucket
+    # keeps the unfused prep.
     "TPU_DCP_MLA_FUSED_PREP": env_bool("TPU_DCP_MLA_FUSED_PREP", default=False),
     # QK pair-blocked GDN conv layout for Raiden transfers.  Not supported
     # with the unified GDN state pool: its kernel reads segment-major
