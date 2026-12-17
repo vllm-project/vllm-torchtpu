@@ -24,12 +24,16 @@ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.mla import paged_swa
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op import (
+    ffn_entry_ranges,
+)
 from vllm_torchtpu.layers.adapter.linear_common import (
     WEIGHT_FLIPPED_ATTR,
 )
 from vllm_torchtpu.layers.core import table_lookup
 from vllm_torchtpu.utils import synchronize_tensors
 
+from ..common.mhc import DeferredOutputProjection
 from . import csa2_adapter, indexer_fp8, preprocess_ops
 from .attention_kernels import (
     gathered_kv_cache_scope,
@@ -748,6 +752,17 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         self._prepare_and_attn_fn(*args)
         o = o_padded[:, : self.n_local_heads, :]
+        ranges = ffn_entry_ranges(num_tokens) if self._csa2 and self._fused_wo_b else 1
+        if ranges > 1:
+            # The layer's FFN mHC projects o range by range (common/mhc.py).
+            return DeferredOutputProjection(
+                o,
+                self.wo_a.weight,
+                self.wo_a.weight_scale,
+                self.wo_b.weight,
+                self.wo_b.weight_scale,
+                ranges,
+            )
         return self._o_proj(o, positions)
 
     def _run_parallel_input_projections(self, hidden_states):

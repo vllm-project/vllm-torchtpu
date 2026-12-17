@@ -4,7 +4,7 @@ Shared by the v1 and v2 DeepSeek V4.1 implementations.
 """
 
 import functools
-from typing import cast
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +13,7 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.kernels.mhc.torch import mhc_post_torch, mhc_pre_delayed_torch
 
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op import (
+    get_ffn_entry_op,
     get_shifted_post_pre_rms_op,
 )
 from vllm_torchtpu.layers.adapter.normalization import rms_norm
@@ -920,3 +921,93 @@ def shifted_post_pre(
         ),
         aux,
     )
+
+
+class DeferredOutputProjection(NamedTuple):
+    """An attention output [T, heads, head_dim] whose wo_b(wo_a(.)) projection
+    the next shifted mHC runs, range by range (see ``shifted_post_pre_ranges``)."""
+
+    output: torch.Tensor
+    wa: torch.Tensor
+    sa: torch.Tensor
+    wb: torch.Tensor
+    sb: torch.Tensor
+    ranges: int
+
+
+def shifted_post_pre_ranges(
+    x,
+    residual,
+    post_layer_mix,
+    comb_res_mix,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix=None,
+    norm_weight=None,
+    norm_eps=1e-6,
+    capture_aux=False,
+    *,
+    stream=None,
+    reduce_results=False,
+):
+    """``shifted_post_pre`` with fused RMS; an x the attention left unprojected
+    (DeferredOutputProjection) is projected and mixed range by range in one op,
+    so each range's FFN input is ready before the next range is projected."""
+    if not isinstance(x, DeferredOutputProjection):
+        return shifted_post_pre(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix=pre_mix,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            capture_aux=capture_aux,
+            stream=stream,
+            reduce_results=reduce_results,
+            fuse_rms=True,
+        )
+    if stream is not None or reduce_results or norm_weight is None or pre_mix is None:
+        raise ValueError("ranged FFN entry needs TP1, the FFN norm and a pre-mix")
+    flat_new, post_mix, comb_mix, value, next_pre = get_ffn_entry_op()(
+        x.output,
+        x.wa,
+        x.sa,
+        x.wb,
+        x.sb,
+        residual.flatten(1),
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        pre_mix,
+        norm_weight,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_eps,
+        x.ranges,
+    )
+    residual = flat_new.view_as(residual)
+    if capture_aux:
+        aux = _residual_mean(residual)
+    else:
+        aux = value.new_empty(0, value.shape[-1])
+    return residual, post_mix, comb_mix, value, next_pre, aux

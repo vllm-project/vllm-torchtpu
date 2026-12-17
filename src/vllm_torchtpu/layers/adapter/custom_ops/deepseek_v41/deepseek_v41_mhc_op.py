@@ -12,6 +12,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v41.mhc import shifted_post_pre_rms
 
 _post_pre_rms_op = None
+_ffn_entry_op = None
 
 
 def _post_pre_rms_jax(
@@ -211,3 +212,123 @@ def initialize_shifted_mhc() -> None:
 def get_shifted_post_pre_rms_op() -> Any:
     assert _post_pre_rms_op is not None
     return _post_pre_rms_op
+
+
+def _ffn_entry_jax(
+    o: jax.Array,
+    wa: jax.Array,
+    sa: jax.Array,
+    wb: jax.Array,
+    sb: jax.Array,
+    flat: jax.Array,
+    post: jax.Array,
+    comb: jax.Array,
+    weight: jax.Array,
+    scale: jax.Array,
+    base: jax.Array,
+    pre: jax.Array,
+    norm_weight: jax.Array,
+    rms_eps: float,
+    pre_eps: float,
+    sinkhorn_eps: float,
+    post_multiplier: float,
+    repeats: int,
+    norm_eps: float,
+    ranges: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """wo_b(wo_a(o)) then the FFN's shifted mHC with fused RMS, `ranges`
+    consecutive row ranges at a time.
+
+    Each range's output projection and mHC are their own calls, so the
+    range's FFN input exists, and its expert dispatch can start, before the
+    next range is projected. The residual of every range is written in place
+    into one buffer; the per-row results are the whole batch's, bit for bit.
+    """
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection
+
+    tokens = pre.shape[0]
+    rows = tokens // ranges
+    residual = None
+    outs = []
+    for r in range(ranges):
+        start = r * rows
+        x = output_projection.fused_output_projection(
+            o, wa, sa.reshape(-1), wb, sb, row_start=start, rows=rows
+        )
+        residual, *rest = shifted_post_pre_rms.shifted_post_pre_rms(
+            x,
+            flat,
+            post[start : start + rows],
+            comb[start : start + rows],
+            weight,
+            scale,
+            base,
+            pre[start : start + rows],
+            rms_eps=rms_eps,
+            hc_pre_eps=pre_eps,
+            hc_sinkhorn_eps=sinkhorn_eps,
+            hc_post_mult_value=post_multiplier,
+            sinkhorn_repeat=repeats,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            row_start=start,
+            residual_out=residual,
+            **_gate_layout(),
+        )
+        outs.append(rest)
+    post_mix, comb_mix, value, next_pre = (
+        jnp.concatenate(parts) for parts in zip(*outs, strict=True)
+    )
+    return residual, post_mix, comb_mix, value, next_pre
+
+
+def ffn_entry_ranges(tokens: int) -> int:
+    """Row ranges the FFN is entered in at this many tokens (1 = whole):
+    the fused EP v2 dispatch chunks, whose all-gathers the ranges feed one
+    by one, where every range is a token count the fused output projection
+    takes."""
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import prefill_dispatch_chunks
+
+    ranges = prefill_dispatch_chunks(tokens)
+    if ranges > 1 and tokens // ranges < output_projection.TWO_TILE_MIN:
+        return 1
+    return ranges
+
+
+def initialize_ffn_entry() -> None:
+    global _ffn_entry_op
+    if _ffn_entry_op is not None:
+        return
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        get_pallas_op_mesh,
+    )
+
+    _ffn_entry_op = pallas.jax_op(
+        "pallas::deepseek_v41_v2_ffn_entry_ranges",
+        _ffn_entry_jax,
+        mesh=get_pallas_op_mesh(),
+        input_partition_specs=cast(
+            tuple[tuple[str, ...], ...], (P(),) * 13 + (None,) * 7
+        ),
+    )
+
+    def fake(o, wa, sa, wb, sb, flat, post, comb, weight, scale, base, pre, *args):
+        tokens, mult = pre.shape
+        return (
+            torch.empty_like(flat),
+            scale.new_empty((tokens, mult, 1)),
+            scale.new_empty((tokens, mult, mult)),
+            flat.new_empty((tokens, flat.shape[1] // mult)),
+            scale.new_empty((tokens, mult)),
+        )
+
+    _ffn_entry_op.register_fake(fake)
+
+
+def get_ffn_entry_op() -> Any:
+    assert _ffn_entry_op is not None
+    return _ffn_entry_op

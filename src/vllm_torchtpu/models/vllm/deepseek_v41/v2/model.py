@@ -3,7 +3,7 @@
 """Upstream V4.1 model assembly with TPU device operations."""
 
 from dataclasses import dataclass, replace
-from functools import cached_property, partial
+from functools import cached_property
 from itertools import islice
 from typing import TYPE_CHECKING, cast
 
@@ -23,6 +23,7 @@ from vllm_torchtpu.kernels.logits_head import (
     is_supported_shape as is_supported_logits_head_shape,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op import (
+    initialize_ffn_entry,
     initialize_shifted_mhc,
 )
 from vllm_torchtpu.layers.adapter.fused_moe_ep import mark_split_exchange_moe
@@ -38,7 +39,7 @@ from ..common.mhc import (
     pack_mix_weights,
     post,
     pre,
-    shifted_post_pre,
+    shifted_post_pre_ranges,
 )
 from ..config import (
     DeepseekV41Config,
@@ -305,7 +306,7 @@ class DeepseekV41DecoderLayer(upstream.DeepseekV4DecoderLayer):
         upstream.DeepseekV4DecoderLayer.forward,
         mhc_pre_delayed_tilelang=pre,
         mhc_post_tilelang=post,
-        mhc_shifted_post_pre=partial(shifted_post_pre, fuse_rms=True),
+        mhc_shifted_post_pre=shifted_post_pre_ranges,
         sp_all_gather=lambda x: x,
     )
 
@@ -1582,6 +1583,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         initialize_cache_ops()
         initialize_delayed_mhc()
         initialize_shifted_mhc()
+        initialize_ffn_entry()
         initialize_mhc_post()
         initialize_flat_collapse()
         initialize_engram_gate()
