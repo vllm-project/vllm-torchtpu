@@ -2232,11 +2232,24 @@ class TPUModelRunner(GPUModelRunner):
         effective_num_reqs_padded = (
             num_reqs_padded if num_reqs_padded is not None else num_reqs
         )
-        if self.model_adapter is not None:
-            owned = self.model_adapter.build_attention_metadata(
+        steady = getattr(ctx, "steady_seq_lens_hi", None) is not None
+        attempt = None
+        if steady:
+            # q38 L6-STEADY: the last full walk's tables, mamba products and
+            # metadata, when nothing they depend on changed (runner/l6_steady.py).
+            attempt = _l6_steady.am_try(self, ctx, effective_num_reqs_padded)
+            if attempt is not None and attempt[0] == "fast":
+                return attempt[1], None
+        model_adapter = getattr(self, "model_adapter", None)
+        if model_adapter is not None:
+            owned = model_adapter.build_attention_metadata(
                 ctx, effective_num_reqs_padded
             )
             if owned is not None:
+                if steady:
+                    _l6_steady.am_record(
+                        self, ctx, effective_num_reqs_padded, owned, attempt
+                    )
                 return owned, None
 
         if ctx.staged_block_tables is None:
@@ -4978,24 +4991,17 @@ class TPUModelRunner(GPUModelRunner):
                 self._prefill_ckpt_offsets_cpu[:target_num_reqs],
             )
 
-        is_all_layout = (
-            self.pcp_manager is None
-            and layout_descriptor.kind is SequenceLayoutKind.ALL
-        )
-        host_schedule = (
-            bounded_replay.build_host_schedule_snapshot(
-                query_start_loc_np=self.query_start_loc_np,
-                seq_lens_np=self.seq_lens_np,
-                num_prompt_tokens=self.input_batch.num_prompt_tokens,
-                req_ids=self.input_batch.req_ids,
-                start_index=start_index,
-                num_reqs=num_reqs,
-                target_num_reqs=target_num_reqs,
-                replay_tracker=self._bounded_replay,
+        steady_hi, steady_k = None, 0
+        if (
+            _l6_ab.ACTIVE
+            and start_index == 0
+            and num_reqs == self.input_batch.num_reqs
+            and _l6_steady.on(self)
+        ):
+            # q38 L6-STEADY: a single-chunk step may reuse the last full walk.
+            steady_hi, steady_k = _l6_steady.seq_lens_bound(
+                self, start_index, num_reqs, num_scheduled_tokens_per_req
             )
-            if self._needs_host_schedule and is_all_layout
-            else None
-        )
         self._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
             num_reqs=meta_num_reqs,
             start_index=start_index,
@@ -5535,22 +5541,20 @@ class TPUModelRunner(GPUModelRunner):
                         f"num_prompt_tokens={num_prompt}. "
                         "Set SamplingParams(max_tokens=1) at the service entry."
                     )
-        num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
-            scheduler_output
-        )
-        local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
-            scheduler_output
-        )
-        dp_local_num_tokens = scheduler_output.total_num_scheduled_tokens
-        if self.pcp_manager is not None and self._dp_lockstep_enabled():
-            # Clear the prior step's DP bucket before sizing this step's
-            # rank-local token count against the narrowed PCP compile buckets.
-            self._dp_target_bucket = None
-            dp_local_num_tokens = (
-                self.pcp_manager.step_global_padded_num_tokens(
-                    runner=self, scheduler_output=scheduler_output
-                )
-                // self.pcp_manager.sharding_plan.pcp_size
+        if _l6_ab.ACTIVE and _l6_steady.on(self):
+            # q38 L6-STEADY: the last full step's results on an unchanged batch.
+            (
+                num_decode_reqs,
+                num_windowed_reqs,
+                local_num_chunks,
+                local_max_chunk_reqs,
+            ) = _l6_steady.reorder_and_count(self, scheduler_output)
+        else:
+            num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
+                scheduler_output
+            )
+            local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
+                scheduler_output
             )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             dp_local_num_tokens,
