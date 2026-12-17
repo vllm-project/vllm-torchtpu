@@ -29,6 +29,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
+from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import merge_kv
 from vllm_torchtpu.models.inkling2_mini.kernels import rel_sink_attention, short_conv
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 
@@ -406,6 +407,23 @@ def test_pallas_attention_global_decodes_skip_unwritten_rows(
         decode_width_step=decode_width_step,
         dma_pages=dma_pages,
     )  # fmt: skip
+
+
+@pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
+@pytest.mark.parametrize("kv_heads", [1, 2, 3])
+def test_packed_kv_matches_merge_kv(kv_dtype, kv_heads: int) -> None:
+    """The kernel's K/V operand (``packed_kv``, which interpret mode does not
+    run) holds the bytes of ``merge_kv``'s cache rows, NaN/inf/-0 included."""
+    rng = np.random.default_rng(0)
+    k, v = (
+        jnp.asarray(rng.standard_normal((37, kv_heads, 128)) * 3, jnp.bfloat16)
+        for _ in range(2)
+    )
+    k = k.at[0, 0, 0].set(jnp.nan).at[1, 0, 1].set(-0.0).at[2, 0, 2].set(jnp.inf)
+    merged = merge_kv(k.astype(kv_dtype), v.astype(kv_dtype))
+    words = jax.lax.bitcast_convert_type(jnp.moveaxis(merged, -2, -1), jnp.uint32)
+    packed = rel_sink_attention.packed_kv(k, v, kv_dtype)
+    np.testing.assert_array_equal(np.asarray(packed), np.asarray(words)[:, :, None])
 
 
 @pytest.mark.parametrize("dma_pages", [1, 3, 8])

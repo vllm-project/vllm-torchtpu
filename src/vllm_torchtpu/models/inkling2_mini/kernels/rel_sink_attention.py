@@ -186,6 +186,26 @@ def _cdiv(x: jax.Array, d: int) -> jax.Array:
     return _div(x + d - 1, d)
 
 
+def packed_kv(k: jax.Array, v: jax.Array, kv_dtype: jnp.dtype) -> jax.Array:
+    """``[T, kv_rows, 1, D]`` u32: this step's K/V as the words of their cache
+    rows (``merge_kv`` packing: head h's K and V in sub-elements 2h and 2h + 1,
+    zeros after). One elementwise fusion builds it, where ``merge_kv`` costs
+    XLA relayout copies of k and v into the packed tiles."""
+    num_tokens, num_kv_heads, head_dim = k.shape
+    bits = 8 * jnp.dtype(kv_dtype).itemsize
+    packing = 32 // bits
+    uint = jnp.dtype(f"uint{bits}")
+    rows = [jnp.zeros((num_tokens, head_dim), jnp.uint32)] * cdiv(
+        2 * num_kv_heads, packing
+    )
+    for h in range(num_kv_heads):
+        for j, x in ((2 * h, k), (2 * h + 1, v)):
+            word = lax.bitcast_convert_type(x[:, h].astype(kv_dtype), uint)
+            row, slot = divmod(j, packing)
+            rows[row] = rows[row] | word.astype(jnp.uint32) << (bits * slot)
+    return jnp.stack(rows, axis=1)[:, :, None, :]
+
+
 def _padded_reversed_proj(reversed_proj: jax.Array, geo: _Geometry) -> jax.Array:
     """``[R, W]``: column ``y`` is ``rel_proj[:, anchor - y]``, 0 outside;
     ``reversed_proj`` is ``rel_proj[:, ::-1]``."""
@@ -202,7 +222,7 @@ def _kernel(
     distribution_ref,  # [3]
     # Inputs.
     q_hbm,  # [T, 1, Hq * D] f32
-    kv_new_hbm,  # [T, kv_rows, packing, D] cache dtype
+    kv_new_hbm,  # packed_kv [T, kv_rows, 1, D] u32 (interpret: merge_kv)
     aux_hbm,  # [T, 1, Hq * R + Hq] f32: rel_states, then sinks
     proj_ref,  # [R, padded_proj_width] VMEM
     _cache_in,  # aliased with cache_hbm
@@ -247,6 +267,11 @@ def _kernel(
         )
 
     kv_words, dec_words, kv_row_words = map(packed_words, (kv_buf, dec_buf, kv_row_buf))
+
+    def as_new(ref):
+        """``ref`` (the cache, or a buffer in its layout) viewed with the
+        element type of kv_new_hbm, so this step's rows copy straight in."""
+        return ref if interpret else ref.bitcast(jnp.uint32)
 
     def words_of(buf, words, slot):
         if interpret:
@@ -294,7 +319,7 @@ def _kernel(
             size = jnp.minimum(context + q_len, (lp + 1) * ps) - start
             pltpu.make_async_copy(
                 kv_new_hbm.at[pl.ds(q_start + start - context, size)],
-                cache_hbm.at[phys_page(r, lp), pl.ds(start - lp * ps, size)],
+                as_new(cache_hbm).at[phys_page(r, lp), pl.ds(start - lp * ps, size)],
                 write_sem,
             ).start()
             return carry
@@ -369,7 +394,7 @@ def _kernel(
         """q and aux rows; with ``new_row``, the token's K/V row too."""
         srcs = [(q_hbm, q_buf), (aux_hbm, aux_buf)]
         if new_row:
-            srcs.append((kv_new_hbm, kv_row_buf))
+            srcs.append((kv_new_hbm, as_new(kv_row_buf)))
         return [
             pltpu.make_async_copy(
                 src.at[pl.ds(token, n)], dst.at[slot, pl.ds(0, n)], in_sems.at[slot, j]
@@ -761,7 +786,11 @@ def _kernel(
             copies = []
             for p, i in enumerate(group_items(j)):
                 token = decode_item(i)[1]
-                rows = ((q_hbm, q_buf), (aux_hbm, aux_buf), (kv_new_hbm, kv_row_buf))
+                rows = (
+                    (q_hbm, q_buf),
+                    (aux_hbm, aux_buf),
+                    (kv_new_hbm, as_new(kv_row_buf)),
+                )
                 for c, (src, dst) in enumerate(rows):
                     copies.append(
                         pltpu.make_async_copy(
@@ -1176,7 +1205,10 @@ def rel_sink_paged_attention(
         block_tables.astype(jnp.int32),
         request_distribution.astype(jnp.int32),
         q.reshape(num_tokens, 1, -1).astype(f32),
-        merge_kv(k.astype(kv_cache.dtype), v.astype(kv_cache.dtype)),
+        # The interpreter has no ref bitcast; same bytes.
+        merge_kv(k.astype(kv_cache.dtype), v.astype(kv_cache.dtype))
+        if interpret
+        else packed_kv(k, v, kv_cache.dtype),
         jnp.concatenate(
             [rel_states.reshape(num_tokens, -1).astype(f32), sink.astype(f32)], axis=1
         )[:, None],
