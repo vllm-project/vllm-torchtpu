@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -141,6 +142,7 @@ def test_default_mk_env_enables_c32_decode_and_dcp_kernel_knobs() -> None:
         ("VLLM_TPU_QSA_DCP_FINE_PREFIX", "1"),
         ("VLLM_TPU_MAMBA_TAIL_FOLD_DCP", "1"),
         ("VLLM_TPU_GDN_V3_SINGLE_LAUNCH", "1"),
+        ("VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR", "1"),
         ("VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", "128"),
         ("VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD", "1"),
     ):
@@ -815,3 +817,192 @@ def test_attach_megakernel_passes_group_budget_and_aligned_max_groups(
     # max_groups rounds up to 1024-group blocks matching qwen38_driver:
     # -(-10000 // 4 // 1024) * 1024 == 3072.
     assert captured_whole["max_groups"] == 3072
+
+
+def test_forward_layers_routes_to_model_sp_and_model_rp_with_spmd_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_forward_layers routes eligible buckets to model_sp / model_rp and uses
+    the per-rank _export_sp_tp_rank buffer for sp.chunk_rows (no rank-0 bake)."""
+    from vllm_torchtpu.compilation import bucket_filter
+    from vllm_torchtpu.models.qwen4_exp.experimental import sequence_parallel as sp
+
+    model = _FakeQwen4ExpModel(tp_rank=5)
+    model.model_sp = torch.nn.Module()
+    model.model_rp = torch.nn.Module()
+
+    # Route: 16 -> model_sp, 8 -> model_rp, 4 -> model.
+    def _route(n: int) -> torch.nn.Module:
+        if n == 16:
+            return model.model_sp
+        if n == 8:
+            return model.model_rp
+        return model.model
+
+    for mod in (model.model, model.model_sp, model.model_rp):
+        object.__setattr__(mod, bucket_filter._ROUTE_ATTR, _route)
+
+    recorded: list[tuple[int, bool, bool, torch.Tensor | None]] = []
+
+    def _fake_forward_impl(
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        *,
+        sequence_parallel: bool,
+        replicated_token_shard: bool = False,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        chunked = None
+        if sequence_parallel:
+            # Verify sp.chunk_rows slices by the bound per-rank buffer, NOT
+            # vllm's rank-0-baked sequence_parallel_chunk custom op.
+            x = torch.arange(input_ids.shape[0], dtype=torch.float32).unsqueeze(-1)
+            chunked = sp.chunk_rows(x)
+        recorded.append(
+            (
+                int(input_ids.shape[0]),
+                bool(sequence_parallel),
+                bool(replicated_token_shard),
+                chunked,
+            )
+        )
+        return torch.zeros((input_ids.shape[0], 8), dtype=torch.bfloat16)
+
+    def _fake_plain_forward(
+        input_ids: torch.Tensor, positions: torch.Tensor, **kwargs: object
+    ) -> torch.Tensor:
+        recorded.append((int(input_ids.shape[0]), False, False, None))
+        return torch.zeros((input_ids.shape[0], 8), dtype=torch.bfloat16)
+
+    model.model._forward_impl = _fake_forward_impl  # type: ignore[attr-defined]
+    model.model.forward = _fake_plain_forward  # type: ignore[method-assign]
+
+    cfg = _make_cfg(num_partitions=8, block_size=512)
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model,
+        cfg,
+        SimpleNamespace(),
+        enable_megakernel=False,
+        unified_hybrid_pool=True,
+    )
+    monkeypatch.setattr(adapter, "_bind_pools_for_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        adapter,
+        "_build_attn_metadata",
+        lambda **kw: {},
+    )
+    monkeypatch.setattr(
+        "vllm.forward_context.set_forward_context",
+        lambda *a, **kw: contextlib.nullcontext(),
+    )
+
+    # Confirm _export_sp_tp_rank is registered and sharded across TP axis.
+    params = adapter.abstract_params()
+    assert qwen4_exp_adapter._EXPORT_SP_TP_RANK_BUFFER in params
+    assert params[qwen4_exp_adapter._EXPORT_SP_TP_RANK_BUFFER].shape == (1,)
+    assert params[qwen4_exp_adapter._EXPORT_SP_TP_RANK_BUFFER].sharding == ["model"]
+
+    qsa_pool = torch.zeros(adapter._layout.qsa_shape(cfg.num_blocks), dtype=torch.uint8)
+    ngram_pool = torch.zeros(
+        adapter._layout.ngram_shape(cfg.num_blocks), dtype=torch.int32
+    )
+    bt = torch.zeros((cfg.max_num_seqs, 4), dtype=torch.int32)
+    m_sb = torch.zeros(
+        (cfg.max_num_seqs, adapter._layout.pages_per_slot), dtype=torch.int32
+    )
+    m_ck = torch.zeros(
+        (cfg.max_num_seqs, cfg.recurrent_window, adapter._layout.pages_per_slot),
+        dtype=torch.int32,
+    )
+    m_ro = torch.zeros((cfg.num_blocks,), dtype=torch.int32)
+    kv_lens = torch.tensor([4, 0, 0, 0], dtype=torch.int32)
+    qsl = torch.tensor([0, 4, 4, 4, 4], dtype=torch.int32)
+    rd = torch.tensor([0, 0, 1], dtype=torch.int32)
+
+    # Bind rank=5 explicitly as the traced weight input for _export_sp_tp_rank.
+    weights = {
+        qwen4_exp_adapter._EXPORT_SP_TP_RANK_BUFFER: torch.tensor(
+            [5], dtype=torch.int32
+        )
+    }
+    for bucket in (4, 8, 16):
+        adapter._forward_layers(
+            weights,
+            [qsa_pool, ngram_pool],
+            input_ids=torch.zeros((bucket,), dtype=torch.int32),
+            positions=torch.zeros((bucket,), dtype=torch.int32),
+            kv_lens=kv_lens,
+            block_tables=bt,
+            query_start_loc=qsl,
+            req_dist=rd,
+            mamba_state_blocks=m_sb,
+            mamba_ckpt_blocks=m_ck,
+            mamba_slot_read_offsets=m_ro,
+        )
+
+    assert [(b, sp_on, rp_on) for b, sp_on, rp_on, _ in recorded] == [
+        (4, False, False),
+        (8, False, True),
+        (16, True, False),
+    ]
+    # Bucket 16 at TP=8, rank=5 must select rows [10, 11] (not rank 0's [0, 1]).
+    chunked = recorded[2][3]
+    assert chunked is not None
+    assert torch.equal(chunked, torch.tensor([[10.0], [11.0]]))
+
+
+def test_init_finalizes_ple_without_megakernel() -> None:
+    """Export finalizes unfinalized PLE storage during __init__ even when
+    megakernel attachment is skipped (no buckets <= 64)."""
+    model = _FakeQwen4ExpModel(tp_rank=3)
+    ple = model.model.layers[1].ple
+    finalized_calls: list[str] = []
+
+    class _FakePleStorage:
+        def __init__(self) -> None:
+            self._finalized = False
+            self._owned_ranges: list[tuple[int, int]] = []
+            self.shard_indices = SimpleNamespace(num_org_elements=16)
+
+        def finalize_weights(self) -> None:
+            finalized_calls.append("finalized")
+            self._finalized = True
+
+    ple._finalized = False
+    ple.storage = _FakePleStorage()
+
+    qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model,
+        _make_cfg(num_partitions=8, block_size=512),
+        SimpleNamespace(),
+        enable_megakernel=False,
+        unified_hybrid_pool=True,
+    )
+
+    assert finalized_calls == ["finalized"]
+    assert ple._finalized is True
+
+
+def test_quantize_tensor_avoids_eager_torch_tensor_scalar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """quantize_tensor must use traced torch.full (not eager torch.tensor) for its
+    fp32 reciprocal scalar so torch_tpu AOT tracing does not capture a device buffer."""
+    from vllm_torchtpu.layers.core.quantization import quantize_tensor
+
+    orig_tensor = torch.tensor
+
+    def _forbid_device_scalar(*args: object, **kwargs: object) -> torch.Tensor:
+        if "device" in kwargs and kwargs.get("dtype") == torch.float32:
+            raise AssertionError(
+                "eager torch.tensor(..., dtype=float32, device=...) forbidden"
+            )
+        return orig_tensor(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(torch, "tensor", _forbid_device_scalar)
+    x = torch.randn((4, 16), dtype=torch.bfloat16)
+    q, scale = quantize_tensor(x, torch.float8_e4m3fn, axis=-1)
+    assert q.dtype == torch.float8_e4m3fn
+    assert scale.dtype == torch.float32
+    assert torch.isfinite(scale).all()
