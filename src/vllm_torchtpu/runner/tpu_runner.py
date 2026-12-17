@@ -252,9 +252,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
-    compiled_extract_draft_token_ids,
-    compiled_subtract_num_rejected_tokens,
-    compiled_subtract_rejected_packed,
+    subtract_num_rejected_tokens,
+    subtract_substitute_extract,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
@@ -4640,32 +4639,33 @@ class TPUModelRunner(GPUModelRunner):
                     seq_idx_np[i] = pos
                     pos_idx_np[acc : acc + n_sched] = pos
                 acc += n_sched
-            subtract_idx = (
-                self._upload_unless_unchanged(
-                    "rejected_seq_idx", torch.from_numpy(seq_idx_np)
-                ),
-                self._upload_unless_unchanged(
-                    "rejected_pos_idx", torch.from_numpy(pos_idx_np)
-                ),
-            )
-            num_rejected = self._pre_async_results.spec_decode_num_rejected_tokens
-            assert num_rejected is not None
-            if packed_rejected:
-                seq_lens, self.position_ids = compiled_subtract_rejected_packed(
-                    self._stage_seq_lens_positions(
-                        self.seq_lens_cpu[:target_num_reqs],
-                        self.positions_cpu[local_token_slice],
+            if envs.VLLM_TPU_POSTFWD_FUSED and self.position_ids.ndim == 1:
+                postfwd_pending: (
+                    tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+                ) = (
+                    self._pre_async_results.spec_decode_num_rejected_tokens,
+                    self._upload_unless_unchanged(
+                        "rejected_seq_idx", torch.from_numpy(seq_idx_np)
                     ),
-                    target_num_reqs,
-                    num_rejected,
-                    *subtract_idx,
+                    self._upload_unless_unchanged(
+                        "rejected_pos_idx", torch.from_numpy(pos_idx_np)
+                    ),
                 )
             else:
-                assert seq_lens is not None
-                seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
-                    seq_lens, self.position_ids, num_rejected, *subtract_idx
+                postfwd_pending = None
+                seq_lens, self.position_ids = subtract_num_rejected_tokens(
+                    seq_lens,
+                    self.position_ids,
+                    self._pre_async_results.spec_decode_num_rejected_tokens,
+                    self._upload_unless_unchanged(
+                        "rejected_seq_idx", torch.from_numpy(seq_idx_np)
+                    ),
+                    self._upload_unless_unchanged(
+                        "rejected_pos_idx", torch.from_numpy(pos_idx_np)
+                    ),
                 )
-        assert seq_lens is not None
+        else:
+            postfwd_pending = None
 
         # For decode-only case, cache constant device tensors to skip H2D.
         # query_start_loc, logits_indices, and request_distribution don't
