@@ -169,7 +169,9 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
     )
 
 
-def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
+def _moe_fn(
+    mesh, spec, remote_scatter: bool, mesh_expert_order: tuple[int, ...] | None
+):
     """The JAX function _build_op exports, on global operands laid out by
     spec's partition specs."""
     ep = mesh.shape[EP_AXIS_NAME]
@@ -189,6 +191,13 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
         if mesh_expert_order is not None:
             relabel = _relabel_table(mesh_expert_order, w1.shape[0] // ep)
             topk_ids = jnp.asarray(relabel, jnp.int32)[topk_ids]
+        # Shapes are static here, so each compiled token bucket gets its plan.
+        moe_plan = _moe_plan(
+            remote_scatter,
+            num_tokens=x.shape[0],
+            topk=topk_ids.shape[1],
+            num_experts=w1.shape[0],
+        )
         return tk_modular.routing_moe(
             x,
             topk_weights,
@@ -212,19 +221,42 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
     return moe
 
 
-def _moe_plan(remote_scatter: bool):
-    """The kernel's plan: remote scatter and the routing_gmm VMEM budget when
-    asked for, None to leave every choice to tokamax."""
-    fraction = envs.RMOE_GMM_VMEM_USAGE_FRACTION
-    gmm_plan = (
-        None
-        if fraction is None
-        else tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=fraction)
+def _gmm_plan(
+    num_tokens: int, topk: int, num_experts: int
+) -> tk_gmm_plan.RoutingGmmPlan:
+    """routing_gmm's row tiling for one call.
+
+    routing_gmm computes each expert's rows in buckets of `bucket_base` rows up
+    to `tile_m` and streams the expert's weights once per tile. tokamax's
+    planner keeps tile_m at or above the intermediate width / 16 with a single
+    bucket, so with wide experts every expert computes 128 rows however few it
+    holds, and with FP8 weights that compute outlasts the expert's weight DMA.
+    Two buckets sized to the rows an expert expects keep the DMA the bound:
+    32/64-row buckets when experts expect under 16 rows (decode: one 32-row
+    bucket covers the Poisson tail of a few rows), 64/128 up to 64 rows (a
+    2048-token chunk with top-10 of 512 experts expects 40), so an expert of up to
+    128 rows still streams its weights once. Above that tokamax's own
+    multi-bucket tiling applies. Measured on 2048-wide FP8 experts on tpu7x.
+    """
+    rows_per_expert = num_tokens * topk / num_experts
+    fields = {}
+    if rows_per_expert < 64:
+        bucket = 32 if rows_per_expert < 16 else 64
+        # Whole pairs of 8-row sublanes, and at least 32 rows: below that
+        # tokamax switches the down projection's input to bf16.
+        tile_m = min(2 * bucket, max(32, -(-num_tokens // 16) * 16))
+        fields = dict(tile_m=tile_m, bucket_base=min(bucket, tile_m))
+    return tk_gmm_plan.RoutingGmmPlan(
+        vmem_usage_fraction=envs.RMOE_GMM_VMEM_USAGE_FRACTION, **fields
     )
-    if not remote_scatter and gmm_plan is None:
-        return None
+
+
+def _moe_plan(remote_scatter: bool, *, num_tokens: int, topk: int, num_experts: int):
+    """The kernel's plan: remote scatter when asked for, and routing_gmm's
+    row tiling (`_gmm_plan`)."""
     return tk_plan.RoutingMoEPlan(
-        remote_scatter=True if remote_scatter else None, gmm_plan=gmm_plan
+        remote_scatter=True if remote_scatter else None,
+        gmm_plan=_gmm_plan(num_tokens, topk, num_experts),
     )
 
 
@@ -236,7 +268,6 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
 ):
-    moe_plan = _moe_plan(remote_scatter)
     spec = _moe_spec(mesh, activation, use_sp)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
@@ -245,7 +276,7 @@ def _build_op(
     tokens = "sp" if use_sp else "replicated"
     op = pallas.jax_op(
         f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}",
-        _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
+        _moe_fn(mesh, spec, remote_scatter, mesh_expert_order),
         mesh=mesh,
         input_partition_specs=(
             spec.act_pspec,  # x

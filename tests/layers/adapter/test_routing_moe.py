@@ -27,7 +27,6 @@ import numpy as np
 import pytest
 import torch
 from jax.sharding import Mesh, NamedSharding
-from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import routing_moe as bridge
@@ -315,6 +314,40 @@ def test_identity_ep_order_needs_no_relabelling():
     assert seen[0][2] is None
 
 
+def _plan(num_tokens):
+    return bridge._gmm_plan(num_tokens, topk=10, num_experts=512)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "want_tile_m", "want_bucket"),
+    [
+        (64, 64, 32),
+        (128, 64, 32),
+        (2048, 128, 64),
+        # At least 32 rows, in whole sublane pairs.
+        (16, 32, 32),
+        (4, 32, 32),
+        (40, 48, 32),
+        # 160 rows per expert: tokamax's own multi-bucket tiling.
+        (8192, None, None),
+    ],
+)
+def test_gmm_plan_sizes_row_buckets_to_the_rows_per_expert(
+    num_tokens, want_tile_m, want_bucket
+):
+    """Top-10 of 512 experts: decode buckets (a few rows per expert) get
+    32/64-row buckets, a 2048-token chunk (40 rows per expert) 64/128."""
+    plan = _plan(num_tokens)
+    assert (plan.tile_m, plan.bucket_base) == (want_tile_m, want_bucket)
+
+
+def test_gmm_plan_carries_the_vmem_fraction():
+    with patch.object(envs, "RMOE_GMM_VMEM_USAGE_FRACTION", 0.8):
+        assert _plan(64).vmem_usage_fraction == 0.8
+    with patch.object(envs, "RMOE_GMM_VMEM_USAGE_FRACTION", None):
+        assert _plan(64).vmem_usage_fraction is None
+
+
 def test_relabel_table():
     """Mesh index m holds EP rank order[m]'s experts, and the kernel reads
     expert e as mesh index e // local_experts."""
@@ -395,13 +428,12 @@ def test_op_body_matches_a_reference(
     # Mesh index m holds the experts of EP rank order[m].
     held = np.concatenate([np.arange(r * local, (r + 1) * local) for r in order])
     mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
-    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=remote_scatter)
     spec = bridge._moe_spec(mesh, "silu", use_sp)
 
     def put(a, spec):
         return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
 
-    moe = bridge._moe_fn(mesh, spec, moe_plan, None if order == (0, 1) else order)
+    moe = bridge._moe_fn(mesh, spec, remote_scatter, None if order == (0, 1) else order)
     out = jax.jit(moe)(
         put(x, spec.act_pspec),
         put(weights, spec.act_pspec),
