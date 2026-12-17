@@ -700,11 +700,16 @@ def _warmup_worker(
     return SimpleNamespace(
         model_runner=runner,
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(
+            additional_config={} if additional_config is None else additional_config
+        ),
         # CPU pinning is off (the default), so no pinning runs.
-        vllm_config=SimpleNamespace(additional_config={}),
-        parallel_config=SimpleNamespace(numa_bind=False),
-        rank=0,
-        local_rank=0,
+        **{
+            "parallel_config": SimpleNamespace(numa_bind=False),
+            "rank": 0,
+            "local_rank": 0,
+            **worker_attrs,
+        },
     )
 
 
@@ -1346,15 +1351,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
 
 def test_warmup_freezes_heap_and_reports_compilation_time():
     capture_model = MagicMock()
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=capture_model),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        # CPU pinning is off (the default).
-        vllm_config=SimpleNamespace(additional_config={}),
-        parallel_config=SimpleNamespace(numa_bind=False),
-        rank=0,
-        local_rank=0,
-    )
+    worker = _warmup_worker(capture_model=capture_model)
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs") as drop,
