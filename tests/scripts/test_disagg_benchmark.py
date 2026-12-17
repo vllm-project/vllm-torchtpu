@@ -29,6 +29,7 @@ or a stub that records its arguments.
 
 import json
 import pathlib
+import re
 import shutil
 import socket
 import stat
@@ -197,6 +198,7 @@ class Router(http.server.BaseHTTPRequestHandler):
         pass
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 32
 port = int(sys.argv[sys.argv.index("--port") + 1])
 server = Server(("127.0.0.1", port), Router)
 threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -215,6 +217,8 @@ _RECORD = """\
 import json, os, pathlib, sys
 with (pathlib.Path(os.environ["STUB_LOG_DIR"]) / "{name}.jsonl").open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
+with (pathlib.Path(os.environ["STUB_LOG_DIR"]) / "events.log").open("a") as f:
+    f.write("{name}\\n")
 """
 # Writes a cell whose requests all completed.
 _WRITE_RESULT = """\
@@ -246,7 +250,10 @@ metrics = {
 """
 # Stands in for run_eval_flow.sh: records its arguments and exits {rc}.
 _FLOW = (
-    '#!/bin/sh\nprintf "%s\\n" "$@" > "$STUB_LOG_DIR/run_eval_flow.args"\nexit {rc}\n'
+    "#!/bin/sh\n"
+    'echo "run_eval_flow" >> "$STUB_LOG_DIR/events.log"\n'
+    'printf "%s\\n" "$@" > "$STUB_LOG_DIR/run_eval_flow.args"\n'
+    "exit {rc}\n"
 )
 
 
@@ -423,8 +430,10 @@ def test_a_router_that_exits_at_startup_fails_the_run_before_any_cell(
     proc, _ = _run_pod(tmp_path, make_gateway().port, _ROUTER_DIES)
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "ERROR: vllm-router (pid " in proc.stdout
-    assert "exited before answering /health." in proc.stdout
+    assert re.search(
+        r"ERROR: vllm-router \(pid [1-9][0-9]*\) exited before answering /health\.",
+        proc.stdout,
+    ), proc.stdout
     assert (tmp_path / "vllm-router.args").exists()
     assert _calls(tmp_path, "vllm") == []
 
@@ -437,7 +446,10 @@ def test_a_router_that_exits_mid_sweep_stops_it_at_the_next_cell(
     )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "exited; nothing can reach the engines." in proc.stdout
+    assert re.search(
+        r"ERROR: the proxy \(pid [1-9][0-9]*\) exited; nothing can reach the engines\.",
+        proc.stdout,
+    ), proc.stdout
     assert len(_calls(tmp_path, "vllm")) == 1
 
 
@@ -478,6 +490,9 @@ def test_the_accuracy_suites_run_after_the_cells_and_decide_the_exit_code(
 
     assert proc.returncode == flow_rc, proc.stdout + proc.stderr
     assert len(_calls(tmp_path, "parse_gke")) == len(_CELLS)
+    events = (tmp_path / "events.log").read_text().splitlines()
+    last_parse = max(i for i, e in enumerate(events) if e == "parse_gke")
+    assert events.index("run_eval_flow") > last_parse, events
     assert (tmp_path / "run_eval_flow.args").read_text().splitlines() == [
         "--config",
         "qwen3.5-397b-fp8-1p1d",
@@ -567,7 +582,7 @@ def test_the_1p1d_config_matches_the_engines_it_evaluates(tmp_path):
     bin_dir = tmp_path / "bin"
     _write_exe(bin_dir / "vllm", '#!/bin/sh\nprintf "%s\\n" "$@"\n')
 
-    def flags(role: str) -> dict[str, str]:
+    def argv(role: str) -> list[str]:
         proc = subprocess.run(
             [_BASH, str(_SCRIPT.parent / "disagg_engine.sh"), role],
             env={"PATH": f"{bin_dir}:/usr/bin:/bin", "POD_IP": "127.0.0.1"},
@@ -576,11 +591,19 @@ def test_the_1p1d_config_matches_the_engines_it_evaluates(tmp_path):
             check=True,
             timeout=10,
         )
+        return proc.stdout.splitlines()
+
+    def flags(role: str) -> dict[str, str]:
         return dict(
             line.split("=", 1)
-            for line in proc.stdout.splitlines()
+            for line in argv(role)
             if line.startswith("--") and "=" in line
         )
+
+    def flag_value(role: str, flag: str) -> str:
+        args = argv(role)
+        idx = args.index(flag)
+        return args[idx + 1]
 
     config = subprocess.run(
         [_BASH, "-c", f'source "{_CONFIG}" && echo "$MAX_MODEL_LEN $MAX_NUM_SEQS"'],
@@ -592,3 +615,8 @@ def test_the_1p1d_config_matches_the_engines_it_evaluates(tmp_path):
 
     assert config[0] == flags("prefill")["--max-model-len"]
     assert config == [flags("decode")[f] for f in ("--max-model-len", "--max-num-seqs")]
+    for role in ("prefill", "decode"):
+        assert (
+            flag_value(role, "--default-chat-template-kwargs")
+            == '{"enable_thinking":false}'
+        )
