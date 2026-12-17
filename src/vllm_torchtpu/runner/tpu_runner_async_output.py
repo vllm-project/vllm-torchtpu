@@ -367,96 +367,39 @@ def extract_draft_token_ids(
     return input_ids[logits_indices[target_logits_indices + 1]]
 
 
-# The async-spec glue around the verify forward, compiled on TPU so each is one
-# program keyed on its input shapes alone (as eager ops, torch-tpu fuses them
-# with whatever the step dispatches around them). Both read the step's token
-# axis, so the runner's `_precompile_async_spec_glue` warms every token bucket
-# against every request-side shape they can see: the real spec-decode warmup
-# pairs large token buckets with only one request count, and a mid-serving
-# compile allocates HBM scratch. Other devices run the eager functions.
-_subtract_num_rejected_tokens_tpu = tpu_compile(subtract_num_rejected_tokens)
-_extract_draft_token_ids_tpu = tpu_compile(extract_draft_token_ids)
-
-
-def compiled_subtract_num_rejected_tokens(
+def subtract_substitute_extract(
     seq_lens: torch.Tensor,
     positions: torch.Tensor,
     num_rejected: torch.Tensor,
     seq_lens_subtract_indices: torch.Tensor,
     positions_subtract_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`subtract_num_rejected_tokens`, as one compiled program on TPU."""
-    fn = (
-        _subtract_num_rejected_tokens_tpu
-        if positions.device.type == "tpu"
-        else subtract_num_rejected_tokens
-    )
-    return fn(
+    input_ids: torch.Tensor,
+    cur_input_indices: torch.Tensor,
+    pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run subtract_num_rejected_tokens, async token substitution, and
+    extract_draft_token_ids as one compiled program.
+    """
+    seq_lens, positions = subtract_num_rejected_tokens(
         seq_lens,
         positions,
         num_rejected,
         seq_lens_subtract_indices,
         positions_subtract_indices,
     )
-
-
-def _subtract_rejected_packed(
-    seq_lens_positions: torch.Tensor,
-    num_seq: int,
-    num_rejected: torch.Tensor,
-    seq_lens_subtract_indices: torch.Tensor,
-    positions_subtract_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`subtract_num_rejected_tokens` on seq_lens and (1-D) positions
-    uploaded as one tensor, ``[seq_lens (num_seq), positions]``."""
-    return subtract_num_rejected_tokens(
-        seq_lens_positions[:num_seq],
-        seq_lens_positions[num_seq:],
-        num_rejected,
-        seq_lens_subtract_indices,
-        positions_subtract_indices,
+    mask = pre_next_tokens_indices > -1
+    safe_idx = torch.clamp_min(pre_next_tokens_indices, 0)
+    new_token_values = next_tokens.reshape(-1)[safe_idx].to(input_ids.dtype)
+    original_values = input_ids[cur_input_indices]
+    update_values = torch.where(mask, new_token_values, original_values)
+    input_ids = input_ids.scatter(0, cur_input_indices, update_values)
+    draft_token_ids = extract_draft_token_ids(
+        input_ids, logits_indices, target_logits_indices
     )
-
-
-_subtract_rejected_packed_tpu = tpu_compile(_subtract_rejected_packed)
-
-
-def compiled_subtract_rejected_packed(
-    seq_lens_positions: torch.Tensor,
-    num_seq: int,
-    num_rejected: torch.Tensor,
-    seq_lens_subtract_indices: torch.Tensor,
-    positions_subtract_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`compiled_subtract_num_rejected_tokens` for 1-D positions packed
-    behind seq_lens (one host-to-device transfer instead of two); same
-    values, as one compiled program on TPU."""
-    fn = (
-        _subtract_rejected_packed_tpu
-        if seq_lens_positions.device.type == "tpu"
-        else _subtract_rejected_packed
-    )
-    return fn(
-        seq_lens_positions,
-        num_seq,
-        num_rejected,
-        seq_lens_subtract_indices,
-        positions_subtract_indices,
-    )
-
-
-def compiled_extract_draft_token_ids(
-    input_ids: torch.Tensor,
-    logits_indices: torch.Tensor,
-    target_logits_indices: torch.Tensor,
-) -> torch.Tensor:
-    """`extract_draft_token_ids`, as one compiled program on TPU."""
-    fn = (
-        _extract_draft_token_ids_tpu
-        if input_ids.device.type == "tpu"
-        else extract_draft_token_ids
-    )
-    return fn(input_ids, logits_indices, target_logits_indices)
+    return seq_lens, positions, input_ids, draft_token_ids
 
 
 def compute_num_rejected(
