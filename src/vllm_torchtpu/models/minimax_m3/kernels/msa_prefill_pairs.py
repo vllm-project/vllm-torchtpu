@@ -23,7 +23,7 @@ exponentiated and multiplied by the page's values, and its ``p @ v`` and
 ``p`` (the softmax sum's per-slot parts, summed over slots once at the end)
 are added into per-token accumulators. Blocks run in turns of straight-line
 steps, so one block's matmuls overlap another's vector work, with their pages
-copied two turns ahead. The plan decodes each pair into its token's row and
+copied a turn ahead. The plan decodes each pair into its token's row and
 lays the words out block-major (a block's rows past its pairs name a dummy
 token), so the kernel loads one word per row and stores every row unmasked;
 it sorts the local pairs (a token's own page, seen in part) after all others:
@@ -79,8 +79,10 @@ _PAGE_COPY_MIN_BLOCKS = 2
 # serializes them).
 # A turn fills and drains its MXU pipeline once: at 16 query heads, 24 blocks
 # a turn ran 5-8% under 12 and 32 another 3% under 24; with the leaner
-# per-row work below, 48 ran 0.3-2.6% under 32 (64: no better than 48).
-_TURN = 48
+# per-row work below, 48 ran 0.3-2.6% under 32; with the page copies in runs,
+# 96 (one turn ahead) ran 3% under 48 (128: no better than 96). The local
+# blocks run in half turns (`_kernel.local_half`).
+_TURN = 96
 # Page segments copied together (copied by page): segments [g, g + _RUN) of
 # a run start g (a multiple of _RUN) go to ring slots [g, g + _RUN) % _RING in
 # one copy when their pages are consecutive in the cache (the head-parallel
@@ -88,9 +90,10 @@ _TURN = 48
 # a segment of a long chunk), else page by page; one wait takes them all.
 # Runs of 16 ran 0-2% faster than runs of 8 (32: no better than 16).
 _RUN = 16
-# Turns ahead that a block's page copy starts: one turn left the copies'
-# latency exposed (two turns ahead: -12% a call; three: no better).
-_AHEAD = 2
+# Turns ahead that a block's page copy starts: at 48 blocks a turn, one turn
+# left the copies' latency exposed (two turns ahead: -12% a call; three: no
+# better); at 96, two turns ahead ran 1.5% over one.
+_AHEAD = 1
 # Page slots. Copied by page, segment g of a chunk goes to slot g % _RING, once
 # for all its blocks (a turn's pages, and the _AHEAD turns' in flight, are at
 # most one per block, and a run's at most _RUN - 1 more); copied by block,
@@ -109,7 +112,7 @@ _HEAD_ALIGN = 8
 _ROW_SHIFT = _HEAD_ALIGN.bit_length() - 1
 _NONE = jnp.iinfo(jnp.int32).max
 _LOG2_E = math.log2(math.e)
-_VMEM_LIMIT_BYTES = 48 * 1024 * 1024
+_VMEM_LIMIT_BYTES = 52 * 1024 * 1024
 
 
 def threshold() -> float:
@@ -1408,11 +1411,32 @@ def _kernel(
             add(out_ref, values(raw, tokens, slot, masked), tokens)
         return carry
 
+    half_turn = _TURN // 2
+
+    def local_half(h, carry):
+        # The local blocks pad to half a turn: half turn h is half h % 2 of
+        # turn h // 2, whose first half waits and starts the turn's copies
+        # and token words (a whole masked turn ran 2% slower).
+        k, second = h // 2, h % 2
+
+        @pl.when(second == 0)
+        def _():
+            next_window(k)
+            wait_pages(last_page(k - 1), last_page(k))
+            start_pages(last_page(k + _AHEAD - 1), last_page(k + _AHEAD))
+
+        window = k % windows * _TURN_WORDS + second * (half_turn * PAIR_BLOCK)
+        for r in range(half_turn):
+            raw, tokens, slot = scores(h * half_turn + r, r, window)
+            add(out_ref, values(raw, tokens, slot, True), tokens)
+        return carry
+
     def by_pages():
         if not identity_table:  # else started before the queries' wait
             start_pages(-1, last_page(_AHEAD - 1))
         jax.lax.fori_loop(0, full_turns, functools.partial(turn, masked=False), 0)
-        jax.lax.fori_loop(full_turns, turns, functools.partial(turn, masked=True), 0)
+        halves = (meta_ref[_META * chunk_id + 4] + half_turn - 1) // half_turn
+        jax.lax.fori_loop(2 * full_turns, halves, local_half, 0)
 
     def by_blocks():
         for j in range(_AHEAD * _TURN):
