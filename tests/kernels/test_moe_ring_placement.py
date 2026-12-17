@@ -62,6 +62,22 @@ def _routes(tokens, rng, probs=None):
     )
 
 
+def _level_flow(load, movable, level_bits=7):
+    """The flow of the lowest feasible level: mean + k / 2**level_bits of the
+    way to the busiest load, or the busiest load itself (no flow)."""
+    groups, mean, busiest = len(load), load.sum() // len(load), load.max()
+    for k in range(2**level_bits):
+        last = k == 2**level_bits - 1
+        level = busiest if last else mean + (((busiest - mean) * k) >> level_bits)
+        flow = np.zeros(groups, np.int64)
+        for step in range(2 * groups):
+            g = step % groups
+            flow[g] = max(0, load[g] + flow[g - 1] - level)
+        if last or (flow <= movable).all():
+            return flow
+    raise AssertionError("unreachable")
+
+
 def _reference(ids, start, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS):
     """The placement in int64 NumPy, step by step as the module docstring says."""
     ids = np.asarray(ids, np.int64)
@@ -70,9 +86,8 @@ def _reference(ids, start, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS
     work = counts + np.where(counts > 0, ROWS_PER_EXPERT_LOAD, 0)
     work = work.reshape(groups, per_group)
     load = work.sum(axis=1) * groups
-    excess = np.cumsum(load - load.sum() // groups)
-    flow = excess - excess.min()
     movable = work[:, first:]
+    flow = _level_flow(load, movable.sum(axis=1) * groups)
     passed = np.cumsum(movable, axis=1) - movable
     moves = ((2 * passed + movable) * groups <= 2 * flow[:, None]).sum(axis=1)
     home, offset = ids // per_group, ids % per_group
@@ -165,20 +180,19 @@ def test_refuses_no_replicas():
         _place(np.zeros((1, TOPK), np.int32), replicas=0)
 
 
-def test_a_clipped_flow_is_not_recomputed():
-    """Group 0's work is on its own experts (nothing to hand on); group 1's on
-    its replicated ones. Group 1 still hands group 2 the flow computed as if
-    group 0 had handed it its excess, so it keeps less than the mean."""
+def test_an_immovable_busiest_group_moves_nothing():
+    """Group 0's work is on its own experts (nothing to hand on); group 1's,
+    as large, on its replicated ones. Group 0 sets the busiest load whatever
+    moves, so the lowest feasible level is that load and every route stays
+    home (the previous running-excess flow moved group 1's experts anyway)."""
     first = PER_GROUP - REPLICAS
     own = np.arange(8 * TOPK).reshape(8, TOPK) % first
     replicated = PER_GROUP + first + np.arange(8 * TOPK).reshape(8, TOPK) % REPLICAS
     ids = np.concatenate([own, replicated])
     local = _place(ids)
-    owner = np.argmax(local >= 0, axis=0)
-    assert (owner[:8] == 0).all()
-    np.testing.assert_array_equal(local[2], _reference(ids, 2 * PER_GROUP))
-    group1_experts = len(np.unique(ids[owner == 1]))
-    assert group1_experts < len(np.unique(ids)) / GROUPS
+    for g in range(GROUPS):
+        np.testing.assert_array_equal(local[g], _reference(ids, g * PER_GROUP))
+    np.testing.assert_array_equal(np.argmax(local >= 0, axis=0), ids // PER_GROUP)
 
 
 def test_refuses_more_tokens_than_vmem_holds():

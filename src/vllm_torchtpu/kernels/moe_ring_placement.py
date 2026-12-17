@@ -21,9 +21,8 @@ weights are ``[its own experts; the previous group's replicated experts]``.
 On every call, each rank computes the same placement from the global top-k
 ids, so every route is computed exactly once: the groups' routed work is
 levelled by moving touched replicated experts to their second group, along
-the ring flow that brings every group to the mean, taking each group's
-replicated experts in id order (as far as its own replicated work allows;
-the flow is not recomputed after that clip). A rank then keeps the routes of
+the smallest ring flow that brings the busiest group lowest, taking each
+group's replicated experts in id order. A rank then keeps the routes of
 the experts placed on its group, as local ids into its weights (-1 for the
 others). The expert computation is unchanged; only which group runs an
 expert moves, per step, with the routing of that step.
@@ -49,6 +48,10 @@ from jax.experimental.pallas import tpu as pltpu
 ROWS_PER_EXPERT_LOAD = 256
 # Routes counted per pass: a [rows, experts] int32 accumulator stays small.
 _CHUNK_ROWS = 256
+# Levels tried for the busiest group, one per lane: mean + k/128 of the way to
+# the busiest load, the last lane the busiest load itself.
+_LEVEL_BITS = 7
+_LEVELS = 1 << _LEVEL_BITS
 # The ids and the local ids sit whole in VMEM, each int32 [tokens, topk] row
 # padded to a 128-lane tile (512 bytes): 8 MiB in all at this many tokens.
 MAX_TOKENS = 8192
@@ -109,17 +112,31 @@ def _kernel(
     group_movable = [
         jnp.sum(jnp.where(lane_group == g, movable, 0)) for g in range(groups)
     ]
-    # Scaled by `groups` so the mean is integral. flow[g], the work group g
-    # hands to g + 1, levels the ring when load_g - flow_g + flow_{g-1} is the
-    # mean for every g: the running excess over the mean, shifted so the
-    # smallest flow is zero.
-    total = functools.reduce(jnp.add, load)
-    excess, running = [], jnp.int32(0)
-    for g in range(groups):
-        running = running + load[g] * groups - total
-        excess.append(running)
-    lowest = functools.reduce(jnp.minimum, excess)
-    flow = _select(lane_group, [e - lowest for e in excess])
+    # Scaled by `groups` so the mean is integral. For a level T, group g hands
+    # g + 1 what it holds above T, received work included:
+    # flow_g = max(0, load_g + flow_{g-1} - T), around the ring twice so a
+    # wrap-around settles. T is feasible when no group must hand on more than
+    # its own replicated work (received experts do not move again). The
+    # levels, from the mean to the busiest load, sit on lanes; the lowest
+    # feasible one sets the flows (the busiest load always is: no flow).
+    mean = functools.reduce(jnp.add, load)
+    load = [x * groups for x in load]
+    busiest = functools.reduce(jnp.maximum, load)
+    level_lane = lax.broadcasted_iota(jnp.int32, (1, _LEVELS), 1)
+    step_up = lax.shift_right_logical((busiest - mean) * level_lane, _LEVEL_BITS)
+    levels = jnp.where(level_lane == _LEVELS - 1, busiest, mean + step_up)
+    flows = [jnp.zeros_like(levels)] * groups
+    for step in range(2 * groups):
+        g = step % groups
+        flows[g] = jnp.maximum(0, load[g] + flows[g - 1] - levels)
+    feasible = functools.reduce(
+        jnp.logical_and, [f <= m * groups for f, m in zip(flows, group_movable)]
+    )
+    lowest = jnp.min(jnp.where(feasible, level_lane, _LEVELS - 1))
+    flow = _select(
+        lane_group,
+        [jnp.sum(jnp.where(level_lane == lowest, f, 0)) for f in flows],
+    )
     # Running sum of the movable work over lanes, less the groups before.
     running_movable = movable
     shift = 1
