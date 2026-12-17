@@ -229,21 +229,29 @@ def topp_mask(
       masked version of logits. [batch..., vocab_size]
     """
     p = p.squeeze(-1)
-    probs = torch.softmax(logits, dim=-1)
+    logits_f32 = logits.to(torch.float32)
+    max_logit = logits_f32.amax(dim=-1, keepdim=True)
+    probs = torch.softmax(logits_f32, dim=-1)
     zero_val = torch.zeros_like(probs)
     replace_tensor = torch.full_like(logits, replace_val)
 
     def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        threshold = threshold.unsqueeze(-1)
+        # Search negated logits (matching `topk_mask`) so both the search
+        # predicate and final mask compare the materialized `logits_f32`
+        # buffer directly rather than rematerializing `softmax(logits)` across
+        # separate XLA loop/epilogue fusions (where a 1-ULP rounding difference
+        # on a singleton nucleus `p(top1) >= p` would otherwise mask out every
+        # token and collapse downstream `softmax(masked_logits)` to uniform).
+        neg_threshold = (-threshold).unsqueeze(-1)
         probability_mass = torch.sum(
-            torch.where(probs >= threshold, probs, zero_val),
+            torch.where(logits_f32 > neg_threshold, probs, zero_val),
             dim=-1,
         )
-        return probability_mass < p
+        return probability_mass >= p
 
-    threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
-    threshold = threshold.unsqueeze(-1)
-    return torch.where(probs >= threshold, logits, replace_tensor)
+    cutoff = -_float32_bsearch(logits.shape[:-1], predicate, logits.device)
+    cutoff = torch.minimum(cutoff.unsqueeze(-1), max_logit)
+    return torch.where(logits_f32 >= cutoff, logits, replace_tensor)
 
 
 def apply_top_k_top_p(

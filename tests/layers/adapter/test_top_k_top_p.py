@@ -182,6 +182,22 @@ def test_rejection_sampler_topk_candidates_cpu_parity():
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_topp_singleton_nucleus_and_padded_vocab(dtype):
+    gen = torch.Generator().manual_seed(7)
+    logits = (torch.randn(8, 155136, generator=gen) * 0.5).to(dtype)
+    logits[:, 42] = 25.0
+    logits[:, 153600:] = float("-inf")
+    top_k = torch.zeros((8, 1), dtype=torch.int32)
+    top_p = torch.full((8, 1), 0.70, dtype=torch.float32)
+
+    result = sampling.apply_top_k_top_p(logits, top_k, top_p)
+    kept = result > sampling.MASKED_LOGIT_VALUE
+    assert kept[:, 42].all()
+    assert (kept.sum(dim=-1) == 1).all()
+    assert not kept[:, 153600:].any()
+
+
 def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
     u = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
     g = sampling.gumbel_noise_from_uniform(u)
