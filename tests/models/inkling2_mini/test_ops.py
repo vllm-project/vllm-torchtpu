@@ -441,7 +441,7 @@ def test_mixed_block_sizes(page_size, pages_per_seq, window, num_tokens, expecte
 @pytest.mark.parametrize(
     "num_tokens, window, bkv_c, expected",
     [
-        (8192, 1024, 1408, True),  # the served wide sliding blocks
+        (8192, 1024, 1280, True),  # the served wide sliding blocks
         (8192, None, 1024, True),
         (512, 1024, 256, False),  # not a wide bucket
         (8192, 2048, 1408, False),  # the window ends past the bias extent

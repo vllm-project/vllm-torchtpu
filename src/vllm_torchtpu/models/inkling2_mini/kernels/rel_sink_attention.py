@@ -29,7 +29,7 @@ What differs:
 * scores, the running max and sum and the accumulator are fp32, the
   probabilities bf16 for the PV matmul;
 * sliding-window KV blocks start at the page holding the window's first key
-  (decode blocks: at that key);
+  (decode blocks and the mixed blocks of wide buckets: at that key);
 * decode sequences (one token) run in their own kernel, ``_decode_kernel``;
 * queries and outputs move as fp32: a bf16 HBM array cannot be sliced at an
   odd token on its tiled token dimension.
@@ -207,6 +207,12 @@ def bias_operands(
     return lanes, table
 
 
+def exact_window_start(num_tokens: int, sliding_window: int | None) -> bool:
+    """Whether the mixed kernel's window blocks start at their first key
+    (wide buckets) rather than at its page (``_kernel``)."""
+    return sliding_window is not None and num_tokens >= WIDE_MIXED_MIN_TOKENS
+
+
 def masks_in_table(
     bs: BlockSizes,
     num_tokens: int,
@@ -326,7 +332,7 @@ def _kernel(
 
     # Wide buckets read a query block's keys from its first window key; others
     # from that key's page, so their (mostly empty) calls keep a small body.
-    exact_start = sliding_window is not None and num_tokens >= WIDE_MIXED_MIN_TOKENS
+    exact_start = exact_window_start(num_tokens, sliding_window)
     # Pages a block's keys can span, from its first key.
     block_pages = _cdiv(bkv + page_size - 1, page_size)
 
@@ -445,7 +451,7 @@ def _kernel(
                 wait=True,
             )
 
-    def gap_copy(seq):
+    def gap_copy(seq, *, wait):
         """This step's K/V between the page of the last query block's first
         key and that key, straight to the cache. The block does not hold
         them, and a later call that reads from that page (``kv_start`` of a
@@ -453,15 +459,19 @@ def _kernel(
         q_start, q_len, _, ctx = seq_info(seq)
         start = kv_start(seq, num_q_blocks(q_len) - 1)
         g0 = jnp.maximum(ctx, start - _nn_rem(start, page_size))
-        n = jnp.maximum(start - g0, 0)
-        page = page_indices_ref[seq * pages_per_seq + _nn_div(g0, page_size)]
-        return pltpu.make_async_copy(
-            kv_hbm_ref.at[pl.ds(q_start + g0 - ctx, n)],
-            _as_kv(out_cache_hbm_ref, kv_hbm_ref.dtype).at[
-                page, pl.ds(_nn_rem(g0, page_size), n)
-            ],
-            sems.at[4, 0],
-        )
+        n = start - g0
+
+        @pl.when(n > 0)
+        def _():
+            page = page_indices_ref[seq * pages_per_seq + _nn_div(g0, page_size)]
+            copy = pltpu.make_async_copy(
+                kv_hbm_ref.at[pl.ds(q_start + g0 - ctx, n)],
+                _as_kv(out_cache_hbm_ref, kv_hbm_ref.dtype).at[
+                    page, pl.ds(_nn_rem(g0, page_size), n)
+                ],
+                sems.at[4, 0],
+            )
+            copy.wait() if wait else copy.start()
 
     def q_copy(seq, bq_idx, buf):
         q_start, q_len, _, _ = seq_info(seq)
@@ -625,7 +635,7 @@ def _kernel(
 
                 @pl.when(bq_idx == n_bq - 1)
                 def _():
-                    gap_copy(seq).start()
+                    gap_copy(seq, wait=False)
 
             q0 = ctx + bq_idx * bq
             kv_end = jnp.minimum(kv_len, q0 + bq)
@@ -705,7 +715,7 @@ def _kernel(
 
                 @pl.when(bq_idx == n_bq - 1)
                 def _():
-                    gap_copy(seq).wait()
+                    gap_copy(seq, wait=True)
 
     sem_ids_ref[0] = sem_ids_ref[1] = sem_ids_ref[2] = 0
     for i in range(4):
@@ -1205,7 +1215,7 @@ def _call(
         ]
     else:
         kernel_fn = _kernel
-        exact_start = sliding_window is not None and num_tokens >= WIDE_MIXED_MIN_TOKENS
+        exact_start = exact_window_start(num_tokens, sliding_window)
         rows = group * bs.bq
         scratch = [
             pltpu.VMEM((2, bs.bkv, *kv_cache.shape[2:]), kv_cache.dtype),
