@@ -1781,12 +1781,13 @@ def _route_matrix(
 
 
 def _route_buckets(size_m: int, sublane: int) -> list[int]:
-    """Row counts the routed dispatch and combine compile for: sublane times
-    powers of two, then all size_m rows."""
-    buckets = [sublane]
-    while buckets[-1] * 2 < size_m:
-        buckets.append(buckets[-1] * 2)
-    return [b for b in buckets if b < size_m] + [size_m]
+    """Row counts the routed dispatch and combine compile for: four sublanes,
+    then all size_m rows. Tuned on Inkling2-Mini decode (EP8, 32 tokens, bf16:
+    64 rows hold the local routes of most steps); a bucket per power of two
+    measured slower in the served program (more kernel code) than the rows
+    it saves."""
+    small = min(4 * sublane, size_m)
+    return [small] + ([size_m] if small < size_m else [])
 
 
 def kernel_mlp(

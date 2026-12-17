@@ -876,7 +876,7 @@ def _stable_group_rows(local_ids: np.ndarray, num_groups: int) -> np.ndarray:
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("num_tokens", [5, 16, 32])
-@pytest.mark.parametrize("routing", ["uniform", "one_group", "none_local"])
+@pytest.mark.parametrize("routing", ["uniform", "one_group", "none_local", "all_local"])
 @pytest.mark.parametrize("weight_dtype", [jnp.float4_e2m1fn, jnp.float8_e4m3fn])
 def test_gmm_v2_mlp_routed_matches_onehot_dispatch_and_combine(
     num_tokens, routing, weight_dtype
@@ -894,6 +894,10 @@ def test_gmm_v2_mlp_routed_matches_onehot_dispatch_and_combine(
     if routing == "uniform":
         ids = np.stack(
             [rng.choice(num_experts, topk, replace=False) for _ in range(num_tokens)]
+        )
+    elif routing == "all_local":  # more rows than the small row bucket
+        ids = np.stack(
+            [rng.choice(num_groups, topk, replace=False) for _ in range(num_tokens)]
         )
     elif routing == "one_group":
         ids = np.stack(
