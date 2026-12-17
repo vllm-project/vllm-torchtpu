@@ -3578,11 +3578,6 @@ class TPUModelRunner(GPUModelRunner):
                     spec_rows.append([src, int(new_owner), 1, dst, *row_ckpts])
             if not pairs:
                 continue
-            if fused_seed:
-                spec_dsts.extend(d for _, d in pairs)
-                key = tuple(id(raw) for raw in raws)
-                per_raw_spec.setdefault(key, (raws, []))[1].extend(spec_rows)
-                continue
             if spec_seed:
                 key = tuple(id(raw) for raw in raws)
                 per_raw_spec.setdefault(key, (raws, []))[1].extend(spec_rows)
