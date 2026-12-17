@@ -72,6 +72,13 @@ PATCHES = (
         "vllm_torchtpu.distributed.pallas_shapes:install_pallas_shape_conversion",
         _ACTIVE,
     ),
+    # TODO: Remove once JAX includes `needs_layout_passes` in
+    # `jax._src.pallas.mosaic.lowering.PallasLoweringCacheKey`.
+    Patch(
+        "vllm_torchtpu.kernels.sparse_core.core_map_helper:"
+        "patch_jax_pallas_lowering_cache_key",
+        _ACTIVE,
+    ),
     Patch("vllm_torchtpu.env_override:_patch_jax_pallas_fori_lowering", _ACTIVE),
     Patch("vllm_torchtpu.layers.adapter.custom_ops:_register_custom_ops", _ACTIVE),
     # Compilation and cache keys.
@@ -97,6 +104,13 @@ PATCHES = (
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
     # Per-window AOT guard-check toggle (VLLM_TPU_L6_AOT_SKIP, off by default).
     Patch("vllm_torchtpu:_patch_vllm_l6_aotskip", _ACTIVE),
+    # Split graphs and their pieces skip nn.Module.__call__ when no hook could
+    # run (VLLM_TPU_SPLIT_DIRECT_CALL, off by default).
+    Patch(
+        "vllm_torchtpu.compilation.split_direct_call:patch_split_direct_call",
+        _ACTIVE,
+    ),
+    Patch("vllm_torchtpu:_patch_vllm_bucket_filter", _ACTIVE),
     Patch("vllm_torchtpu.runner.l6_mk:install_worker_patches", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
@@ -114,6 +128,9 @@ PATCHES = (
         "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_fast",
         _ACTIVE,
     ),
+    # API server: segment-cached prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE,
+    # off by default); before the renderer is built.
+    Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
@@ -166,6 +183,10 @@ PATCHES = (
     Patch(
         "vllm_torchtpu.core.prefix_cache_policy:patch_demote_stale_checkpoints",
         _ENGINE,
+    ),
+    Patch(
+        "vllm_torchtpu.core.prompt_token_array:patch_prompt_token_array",
+        ("engine_core",),
     ),
     Patch(
         "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
@@ -276,6 +297,9 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
+    # Hybrid coordinator speedups (inert unless their flags are set); after
+    # the Mamba manager patches, whose methods they call.
+    Patch("vllm_torchtpu.core.kv_coord_replay:patch_kv_coord", _ENGINE),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.

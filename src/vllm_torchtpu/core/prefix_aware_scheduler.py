@@ -49,8 +49,16 @@ _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
 
 
+def _paw_skip_full() -> bool:
+    from vllm_torchtpu import envs
+
+    return envs.VLLM_TPU_PAW_SKIP_FULL
+
+
 class PrefixAwareScheduler(AsyncScheduler):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
+
+    _paw_skip_full = False
 
     #: Lookahead window of ready requests to evaluate for cached prefix length.
     WINDOW = 64
@@ -61,6 +69,7 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
+        self._paw_skip_full = _paw_skip_full()
 
         logger.info("PrefixAwareScheduler ACTIVE (window=%d)", self.WINDOW)
 
@@ -112,9 +121,27 @@ class PrefixAwareScheduler(AsyncScheduler):
             self._promote_warmest(queue)
         return super().schedule(throttle_prefills)
 
+    def _no_seat_free(self) -> bool:
+        """True when this schedule() cannot admit a waiting request: every
+        seat is taken at entry, and seats only free up in update_from_output
+        (a preemption inside schedule() blocks admissions for the step)."""
+        limit = getattr(self, "max_num_active_reqs", None)
+        if limit is None:
+            return False
+        running = len(self.running) + getattr(
+            self, "num_waiting_for_streaming_input", 0
+        )
+        return running >= limit
+
     def _promote_warmest(self, queue: RequestQueue) -> None:
         """Promote the request with the fewest uncached tokens within WINDOW."""
         if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
+            return
+        if self._paw_skip_full and len(queue) <= self.WINDOW and self._no_seat_free():
+            # Nothing is admitted this step, and with the whole queue inside
+            # the window the next promotion picks the same argmin regardless
+            # of the order left behind (keys include arrival_time, no ties):
+            # skip the per-request prefix-cache lookups.
             return
 
         window = list(islice(queue, self.WINDOW))

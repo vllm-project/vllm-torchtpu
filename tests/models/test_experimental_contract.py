@@ -263,7 +263,7 @@ def _boundary_error(
 # the submitted image (declared). Follow-up: move them behind a model-owned hook.
 SHARED_EXPERIMENTAL_IMPORTS = frozenset(
     {
-        "compilation/tpu_compiler.py:908",
+        "compilation/tpu_compiler.py:919",
         "runner/adapt_carry.py:81",
         "runner/adapt_carry.py:87",
         "runner/adapt_carry.py:93",
