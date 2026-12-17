@@ -182,14 +182,15 @@ def pcp_topology_order(
 
     Patches ``init_model_parallel_group`` for the duration rather than
     permanently, so nothing is left installed for later callers to trip over.
-    Only the axes present in ``group_ranks_by_name`` are replaced -- today
-    ``pcp`` and ``tp``. Every other group, including ``dp``, ``pp`` and
-    ``ep``, goes through the original function untouched; at the supported
-    scope those are singletons or the whole world, so they cannot conflict
-    with this layout.
+    Only the axes present in ``group_ranks_by_name`` are replaced -- for
+    example ``pcp`` and ``tp`` for PCP mesh ordering, or ``tp``, ``dcp``,
+    ``ep``, and ``eplb`` for multi-host physical-device DCP ordering. Every
+    other group goes through the original function untouched; at the
+    supported scope those are singletons or the whole world, so they cannot
+    conflict with this layout.
 
-    ``group_ranks_by_name`` is ``None`` only when topology aware mesh does
-    not apply to this configuration. The patch is still installed in that
+    ``group_ranks_by_name`` is ``None`` when neither PCP nor DCP topology
+    ordering applies to this configuration. The patch is still installed in that
     case, because it also records what vLLM builds on its own: without it a
     baseline run logs no groups at all and there is nothing to diff a
     topology run against.

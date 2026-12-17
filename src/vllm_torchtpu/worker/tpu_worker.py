@@ -57,6 +57,11 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import additional_config_flags, envs, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
+from vllm_torchtpu.distributed.dcp_rank_order import (
+    register_dcp_compile_cache_key,
+    resolve_worker_dcp_topology_order,
+    verify_dcp_topology_order,
+)
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
@@ -634,10 +639,15 @@ class TPUWorker(WorkerBase):
         # devices in ascending PCI order, and consecutive ranks land on
         # ICI-adjacent chips.
         def init_model_parallel(stages: int) -> None:
+            dcp_orders = resolve_worker_dcp_topology_order(
+                self.vllm_config,
+                local_world_size=tpu_device_local_world,
+                dp_size=self._dp_size,
+            )
             with (
                 set_current_vllm_config(self.vllm_config),
                 pcp_topology_order(
-                    None,
+                    dcp_orders,
                     preserve_dcp_order=(
                         pcp_size > 1
                         and self.parallel_config.decode_context_parallel_size > 1
@@ -650,6 +660,9 @@ class TPUWorker(WorkerBase):
                     prefill_context_model_parallel_size=pcp_size,
                     decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
                 )
+            if dcp_orders is not None:
+                verify_dcp_topology_order(dcp_orders)
+                register_dcp_compile_cache_key()
 
         if layout is None:
             with set_current_vllm_config(self.vllm_config):
