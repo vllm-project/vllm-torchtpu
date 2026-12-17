@@ -205,6 +205,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
+    VLLM_TPU_MM_PREFIX_MAX_RANGES: int = 16
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
@@ -1333,6 +1334,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-chunk outputs. 0 disables (encode the whole video in one batch).
     "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE": env_nonnegative_int(
         "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE", 0
+    ),
+    # mm_prefix models (Gemma 3 / Gemma 4 with images) on the CUSTOM attention
+    # backend: image/video spans per request, per prefill step, whose tokens
+    # attend to each other in both directions. Spans past this count attend
+    # causally. 0 makes every span causal.
+    "VLLM_TPU_MM_PREFIX_MAX_RANGES": env_nonnegative_int(
+        "VLLM_TPU_MM_PREFIX_MAX_RANGES", 16
     ),
     # Pooling models: run LAST/CLS/MEAN embed pooling through the AOT-compiled
     # static pooler over the (token, request) bucket grid. 0 falls back to the

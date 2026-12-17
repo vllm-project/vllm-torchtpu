@@ -112,6 +112,7 @@ class HostScheduleSnapshot:
         "mamba_prefill_ckpt_offsets",
         "mamba_prefill_ckpt_indices",
         "pcp_metadata",
+        "mm_prefix_ranges",
     ],
     meta_fields=[
         "sequence_layout_kind",
@@ -173,6 +174,11 @@ class AttentionMetadata:
     mamba_prefill_ckpt_indices: jax.Array | torch.Tensor | None = None
     # PCP manager only (see `runner/pcp/manager.py`); None elsewhere.
     pcp_metadata: PcpMetadata | None = None
+    # (max_num_seqs, max_ranges, 2) int32: per request, the inclusive (first,
+    # last) positions of its image/video embedding spans, sorted, with (-1, -1)
+    # in unused slots. None unless at least one layer's kernel reads mm_prefix
+    # ranges.
+    mm_prefix_ranges: jax.Array | torch.Tensor | None = None
     sequence_layout_kind: str = SequenceLayoutKind.ALL.value
     sequence_layout_protocol: str = DEFAULT_SEQUENCE_LAYOUT_PROTOCOL
     sequence_layout_version: int = 1
@@ -231,6 +237,10 @@ class AttentionMetadataBuilderContext:
     # Device int32 (target_num_reqs,); populated on main-model steps and dummy
     # runs when GDN layers declare prefill checkpoint blocks.
     mamba_prefill_ckpt_offsets: torch.Tensor | None = None
+    # Device int32 (target_num_reqs, max_ranges, 2); see
+    # AttentionMetadata.mm_prefix_ranges. Populated on main-model steps and
+    # dummy runs when at least one layer reads mm_prefix ranges.
+    mm_prefix_ranges: torch.Tensor | None = None
     # Unified pool + spec decode only: the runner seeds this with an empty
     # list and each mamba group's builder appends the per-request state
     # block ids it derived from its block table, so the post-sampling
@@ -750,6 +760,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             pcp_metadata=pcp_metadata,
             mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
             mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
+            mm_prefix_ranges=None if self.is_mamba_group else ctx.mm_prefix_ranges,
             sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
             sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
             sequence_layout_version=ctx.sequence_layout_descriptor.version,

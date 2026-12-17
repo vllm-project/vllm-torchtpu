@@ -786,6 +786,7 @@ def attention(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        mm_prefix_ranges=cast("jax.Array | None", md.mm_prefix_ranges),
     )
 
     return kv_cache, output
