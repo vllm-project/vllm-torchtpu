@@ -174,6 +174,20 @@ def test_undeclared_feature_is_a_named_decline(
     assert _check(runner, features={cap}) is None
 
 
+def test_routing_counts_decline_at_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """TPU_MOE_ROUTING_COUNTS_DIR counts the routes in the stock MoE layers,
+    which a megakernel step skips, so the megakernel declines whatever the
+    spec declares."""
+    runner = testing.fake_runner()
+    assert _check(runner, features=_QWEN_CAPS) is None
+    monkeypatch.setenv("TPU_MOE_ROUTING_COUNTS_DIR", str(tmp_path))
+    res = _check(runner, features=_QWEN_CAPS)
+    assert res is not None and res.code == "routing_counts_unsupported"
+    assert "TPU_MOE_ROUTING_COUNTS_DIR" in res.message
+
+
 def test_a_runner_that_never_calls_try_forward_declines_at_startup() -> None:
     """A runner whose `forward_model` doesn't hand steps to the megakernel
     (`megakernel_forward=False`, e.g. a subclass overriding it) declines whatever
