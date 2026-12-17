@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """CPU unit tests for Draft ASM (draft_asm, draft_one, draft_cap)."""
 
 from types import SimpleNamespace
@@ -41,12 +53,11 @@ def test_draft_asm_init_and_static(monkeypatch):
     monkeypatch.setenv("VLLM_TPU_DRAFT_ASM_FOLD", "1")
     monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_FUSED", "0")
     monkeypatch.setenv("VLLM_TPU_SPEC_TAIL_REJ_PAD", "0")
-    proposer = _make_stub_proposer(draft_rows=True)
-    ctl = draft_asm.DraftAsm(proposer)
+    ctl = draft_asm.DraftAsm(_make_stub_proposer(draft_rows=True))
     assert ctl._static() == "seed_flags"
 
     monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_FUSED", "1")
-    ctl = draft_asm.DraftAsm(proposer)
+    ctl = draft_asm.DraftAsm(_make_stub_proposer(draft_rows=True))
     assert ctl._static() == "tail_flags"
 
     monkeypatch.setenv("VLLM_TPU_SPEC_TAIL_REJ_PAD", "1")
