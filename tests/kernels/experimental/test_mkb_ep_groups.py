@@ -29,3 +29,13 @@ def test_cfg_defaults_keep_aligned_groups():
 
     c = cases.Cfg()
     assert c.ep_nl == 0 and c.ep_aux == ""
+
+
+def test_mkb_c16_ka_segment_alone_builds():
+    """ep_layers=0 (the KA segment alone, mb1 attribution arm): no EP stacks, the case still builds."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+
+    cfg = cases.served(layers=3, ep_layers=0, nl=4, front="xla")
+    case = ep_chain.mkb_c16(8, cfg)
+    names = {o.name for o in case.operands}
+    assert not names & set(ep_chain.EP_STK) and {"tw", "ts"} <= names

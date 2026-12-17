@@ -249,7 +249,7 @@ def mkb_c16_fn(ops, cfg):
                  idx_pps=jnp.zeros((plan.pages_per_step,), I32))
     allstk = {n: ops["all_norms" if n in ("norm_w", "nw2") else f"all_{n}"] for n in stack}
     ka_stk = dict(tw=ops["tw"], ts=ops["ts"], **allstk)
-    ep_stk = {n: ops[n] for n in EP_STK}
+    ep_stk = {n: ops[n] for n in EP_STK if n in ops}
     ep_stk.update(allstk)
     front = getattr(cfg, "front", "") == "xla"
     nl = max(1, int(getattr(cfg, "nl", 1)))
@@ -308,7 +308,7 @@ def mkb_c16(t, cfg):
                              stacked=True, stack=tuple(p))
     for nm in ("tw", "ts"):
         ops.append(stack_of(nm, nm, range(nka)))
-    for nm in EP_STK:
+    for nm in EP_STK if nep else ():  # ep_layers=0: the KA segment alone (no EP stacks)
         ops.append(stack_of(nm, _SRC[nm], range(nka, nka + nep)))
     names = [x for x in cfg.stack.split("+") if x]
     for nm in names:
@@ -330,7 +330,8 @@ def _mkb_c16_cast(ops, cfg):
     """The stacks' dtypes / row shapes as the MKB call takes them (casts of the stacks are XLA ops ahead of the
     layer calls: fine for the bench; the WS6 layout stores them so)."""
     ops = dict(ops)
-    ops["ep_bias"] = ops["ep_bias"].astype(F32)[:, None, :]
+    if "ep_bias" in ops:  # absent with ep_layers=0
+        ops["ep_bias"] = ops["ep_bias"].astype(F32)[:, None, :]
     for nm in ("all_s1", "all_s2", "all_o_s", "all_qk_tab", "all_norms"):
         if nm in ops:
             ops[nm] = ops[nm].astype(F32)
