@@ -63,7 +63,7 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
 )
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import additional_config_flags, envs, utils
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
     BlockMajorPoolLayout,
@@ -1842,7 +1842,7 @@ class KVCacheManager:
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
 
-        self._register_kv_connector(kv_caches)
+        self._stash_pending_kv_caches(cast("dict[str, LayerKVCache]", kv_caches))
 
         # For hybrid models with spec decoding on the unified pool, keep a
         # per-block device buffer of mamba read offsets (num_accepted - 1
@@ -1933,13 +1933,17 @@ class KVCacheManager:
                     "the block-major unified pool"
                 )
 
-    def _check_adapter_runner_state(self, kv_cache_config: KVCacheConfig) -> None:
-        """Fail at init if a model adapter skipped runner state the step reads."""
+    def _check_adapter_runner_state(self) -> None:
+        """Fail at init if a model adapter skipped runner state the step reads.
+
+        The adapter may store its own (e.g. deep-copied) config, so this only
+        checks that one is set, not that it is the scheduler's object.
+        """
         runner = self.runner
         missing = [
             name
             for name, ok in (
-                ("kv_cache_config", runner.kv_cache_config is kv_cache_config),
+                ("kv_cache_config", runner.kv_cache_config is not None),
                 ("attn_groups", bool(runner.attn_groups)),
                 ("kv_caches", bool(runner.kv_caches)),
             )
@@ -1950,18 +1954,36 @@ class KVCacheManager:
                 f"model adapter initialize_kv_cache did not set runner.{missing}"
             )
 
-    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache] | None) -> None:
-        """Register the live caches with the KV connector, if there is one.
-
-        TPUConnector reads runner.kv_caches lazily and doesn't need
-        set_host_xfer_buffer_ops; only connectors that expose it get it.
-        """
+    def _stash_pending_kv_caches(
+        self, kv_caches: dict[str, LayerKVCache] | None
+    ) -> None:
+        """Stash live caches so TPUWorker can register them after warmup."""
         if not has_kv_transfer_group():
+            self._pending_kv_caches = None
             return
         if kv_caches is None:
             raise NotImplementedError(
                 "The model cache must expose its live named buffers for KV transfer"
             )
+        if not additional_config_flags.defer_kv_connector_init_enabled(
+            getattr(self.runner, "vllm_config", None)
+        ):
+            # Deferred init off: register here, at the eager registration
+            # point that predates deferral (TPUWorker then finds none pending).
+            self._pending_kv_caches = None
+            self._register_kv_connector(kv_caches)
+            return
+        self._pending_kv_caches = kv_caches
+
+    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache]) -> bool:
+        """Register the live caches with the KV connector, if there is one.
+
+        TPUConnector reads runner.kv_caches lazily and doesn't need
+        set_host_xfer_buffer_ops; only connectors that expose it get it.
+        Returns True if connector registration ran, False otherwise.
+        """
+        if not has_kv_transfer_group():
+            return False
         kv_connector = get_kv_transfer_group()
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
@@ -1972,6 +1994,7 @@ class KVCacheManager:
             kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
         if hasattr(kv_connector, "register_runner"):
             kv_connector.register_runner(self.runner)
+        return True
 
     def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
         """Dummy slot mapping, not used anywhere in the TPU code flow. But
@@ -1989,9 +2012,14 @@ class KVCacheManager:
             cache size of each layer
         """
         if self.model_adapter is not None:
+            # The manager keeps the bookkeeping that needs only the config and
+            # the runner paddings; the adapter owns the cache itself.
+            self._set_empty_slot_mappings(kv_cache_config)
             caches = self.model_adapter.initialize_kv_cache(kv_cache_config)
-            self._check_adapter_runner_state(kv_cache_config)
-            self._register_kv_connector(caches)
+            self._check_adapter_runner_state()
+            self._stash_pending_kv_caches(caches)
+            if not self.runner.enforce_eager:
+                self.runner._precompile_substitute_placeholder_token()
             return
         assert kv_cache_config.num_blocks is not None, (
             "KVCacheConfig.num_blocks must be resolved by the scheduler"
@@ -2571,7 +2599,7 @@ class KVCacheManager:
 
         # TPURaidenOffloadingConnector deduplicates strided views by underlying
         # storage, registering only the single canonical bundle.
-        self._register_kv_connector(cast("dict[str, LayerKVCache]", kv_caches))
+        self._stash_pending_kv_caches(cast("dict[str, LayerKVCache]", kv_caches))
 
         # Initialize the compact-mamba slot allocator now that the true mamba
         # block count is known. When compact sizing was skipped, mamba shares
