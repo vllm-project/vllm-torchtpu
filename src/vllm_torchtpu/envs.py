@@ -1542,6 +1542,43 @@ def enable_envs_cache() -> None:
         __getattr__(key)
 
 
+_freeze_hooks: list[Callable[[], None]] = []
+
+
+def register_freeze_hook(hook: Callable[[], None]) -> None:
+    """Run `hook` from freeze_reads (e.g. a model directory's own env module)."""
+    if hook not in _freeze_hooks:
+        _freeze_hooks.append(hook)
+
+
+def freeze_reads() -> None:
+    """VLLM_TPU_ENVS_FREEZE: from now on, the first read of a variable stores
+    its value as a module attribute, so later reads never reach __getattr__.
+
+    Values are computed lazily, on the same read that computed them before:
+    a variable that is never read is never parsed, and a malformed value
+    raises where it raised before. Call it once the process has finished
+    setting its environment (a worker after warmup). Registered freeze hooks
+    run too.
+    """
+    global __getattr__
+    for hook in _freeze_hooks:
+        hook()
+    if getattr(__getattr__, "_tpu_frozen", False):
+        return
+    module = sys.modules[__name__]
+
+    def _getattr_and_keep(name: str) -> Any:
+        if name in environment_variables:
+            value = environment_variables[name]()
+            setattr(module, name, value)
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    _getattr_and_keep._tpu_frozen = True  # type: ignore[attr-defined]
+    __getattr__ = _getattr_and_keep
+
+
 def __dir__() -> list[str]:
     return list(environment_variables.keys())
 

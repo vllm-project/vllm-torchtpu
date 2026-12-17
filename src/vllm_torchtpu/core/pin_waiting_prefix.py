@@ -29,6 +29,7 @@ step later. Engine-core only; inert unless the flag is set.
 from __future__ import annotations
 
 import time
+from typing import Any
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -84,9 +85,7 @@ def _waiting(status) -> bool:
 def release_done(pins: _Pins, requests: dict, block_pool) -> None:
     """Give back the pins of requests no longer waiting."""
     done = [
-        r
-        for r in pins.by_req
-        if not (r in requests and _waiting(requests[r].status))
+        r for r in pins.by_req if not (r in requests and _waiting(requests[r].status))
     ]
     for req_id in done:
         blocks = pins.by_req.pop(req_id)
@@ -180,6 +179,29 @@ def pin_new(pins: _Pins, waiting, manager, reserve_frac: float = 0.0) -> None:
         pins.counts["pinned_blocks"] += len(blocks)
 
 
+def _run_pin_step(scheduler: Any, max_frac: float, reserve_frac: float) -> None:
+    pins = scheduler.__dict__.get("_tpu_pin_waiting")
+    if pins is None:
+        pins = scheduler.__dict__["_tpu_pin_waiting"] = _Pins(max_frac)
+    manager = scheduler.kv_cache_manager
+    release_done(pins, scheduler.requests, manager.block_pool)
+    keep_reserve(pins, scheduler.waiting, manager.block_pool, reserve_frac)
+    pin_new(pins, scheduler.waiting, manager, reserve_frac)
+    pins.maybe_log()
+
+
+def maybe_run_before_schedule(scheduler: Any) -> None:
+    """Run the pin step early (e.g. before SRPT hold selection) when patched."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    params = Scheduler.__dict__.get("_tpu_pin_waiting_params")
+    if params is None:
+        return
+    max_frac, reserve_frac = params
+    _run_pin_step(scheduler, max_frac, reserve_frac)
+    scheduler.__dict__["_tpu_pin_waiting_ran"] = True
+
+
 def patch_pin_waiting_prefix() -> None:
     """Install the hook. Idempotent; a no-op unless VLLM_TPU_PIN_WAITING_PREFIX
     is set."""
@@ -195,19 +217,14 @@ def patch_pin_waiting_prefix() -> None:
     orig_schedule = Scheduler.schedule
 
     def schedule(self, *args, **kwargs):
-        pins = self.__dict__.get("_tpu_pin_waiting")
-        if pins is None:
-            pins = self.__dict__["_tpu_pin_waiting"] = _Pins(max_frac)
-        manager = self.kv_cache_manager
-        release_done(pins, self.requests, manager.block_pool)
-        keep_reserve(pins, self.waiting, manager.block_pool, reserve_frac)
-        pin_new(pins, self.waiting, manager, reserve_frac)
-        pins.maybe_log()
+        if not self.__dict__.pop("_tpu_pin_waiting_ran", False):
+            _run_pin_step(self, max_frac, reserve_frac)
         return orig_schedule(self, *args, **kwargs)
 
     schedule.__wrapped__ = orig_schedule
     Scheduler.schedule = schedule
     Scheduler._tpu_pin_waiting_patch = True
+    Scheduler._tpu_pin_waiting_params = (max_frac, reserve_frac)
     logger.info(
         "pin-waiting: on (max %.0f%% of the pool, keep %.0f%% free)",
         100 * max_frac,
