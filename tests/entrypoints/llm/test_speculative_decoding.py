@@ -202,8 +202,8 @@ DFLASH_DP_TP_SIZE = 4
 # parallelism pairs every engine's draft forward.
 DSPARK_DP_SIZE = 8
 DSPARK_DP_TP_SIZE = 1
-# The sampled rows' acceptance measured 98.2% (1684 of 1715 draft tokens) on
-# v7x. The floor is 0.9 x that, as the single-engine test's.
+# The sampled rows' acceptance measured 97.91% to 98.82% over four runs on
+# v7x. The floor is 0.9 x the lowest, as the single-engine test's.
 DSPARK_DP_MIN_ACCEPTANCE_RATE = 0.88
 
 

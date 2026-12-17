@@ -791,19 +791,25 @@ def test_verify_inputs_reproduce_the_stock_non_greedy_verify(seed, no_top_k):
     assert _SV_STOP not in want[0, :2].tolist()
 
 
-@pytest.mark.parametrize("seed", range(6))
-def test_verify_inputs_carry_q_from_a_sampling_drafter(seed):
+def test_verify_inputs_carry_q_from_a_sampling_drafter():
     """Under a drafter that samples its drafts, the stock verify takes q;
     `verify_inputs` carries the same q, so a hook that passes it to the
     rejection sampler returns the stock verify's tokens. Verifying the
-    drafts as one-hot instead accepts them at p(x), not p(x)/q(x)."""
-    logits, q = _sv_logits(seed), _sv_q(100 + seed)
-    want = _sv_verify(_sv_sampling_drafter(_sv_runner(), q), logits, seed=seed)
-    hooks = _ReferenceVerify()
-    got = _sv_verify(_sv_sampling_drafter(_sv_runner(hooks), q), logits, seed=seed)
-    assert len(hooks.inputs) == 1
-    assert hooks.inputs[0].draft_probs is q
-    assert torch.equal(got, want)
+    drafts as one-hot instead accepts them at p(x), not p(x)/q(x), which
+    changes some of these seeds' tokens."""
+    changed = 0
+    for seed in range(6):
+        logits, q = _sv_logits(seed), _sv_q(100 + seed)
+        want = _sv_verify(_sv_sampling_drafter(_sv_runner(), q), logits, seed=seed)
+        hooks = _ReferenceVerify()
+        runner = _sv_sampling_drafter(_sv_runner(hooks), q)
+        got = _sv_verify(runner, logits, seed=seed)
+        assert len(hooks.inputs) == 1 and hooks.inputs[0].draft_probs is q
+        assert torch.equal(got, want), seed
+        one_hot = _sv_verify(_sv_runner(), logits, seed=seed)
+        changed += not torch.equal(want, one_hot)
+    # Else a verify that dropped q on both sides would pass the loop.
+    assert changed
 
 
 def test_verify_inputs_hold_the_runner_draws_and_params():
@@ -927,11 +933,12 @@ def test_verify_inputs_leave_other_chunks_to_the_runner(case):
         assert torch.equal(got, _sv_verify(control, _sv_logits(), **kwargs))
 
 
-@pytest.mark.parametrize("sampling_drafter", [False, True])
-def test_warm_verify_inputs_match_the_live_inputs(sampling_drafter):
+@pytest.mark.parametrize("live_q", [False, True])
+def test_warm_verify_inputs_match_the_live_inputs(live_q):
     """The warm-up inputs have the live inputs' shapes and dtypes at the same
     bucket, so a program the model warms with them is the one serving runs.
-    A drafter that samples its drafts adds q to both."""
+    A live chunk drafted by a sampling drafter takes q, which
+    `with_draft_probs` warms."""
     import dataclasses
 
     from vllm_torchtpu.runner.spec_verify_inputs import (
@@ -940,7 +947,7 @@ def test_warm_verify_inputs_match_the_live_inputs(sampling_drafter):
     )
 
     runner = _sv_runner()
-    if sampling_drafter:
+    if live_q:
         _sv_sampling_drafter(runner, _sv_q())
     md = _sv_md(padded_num_reqs=2)
     # A verify bucket (padded logits length 4, padded request count 2):
@@ -960,13 +967,12 @@ def test_warm_verify_inputs_match_the_live_inputs(sampling_drafter):
             sampling_generator=torch.Generator().manual_seed(0),
         ),
     )
-    warm = warm_verify_inputs(runner, 4, 2)
+    warm = warm_verify_inputs(runner, 4, 2, with_draft_probs=live_q)
     for field in dataclasses.fields(live):
         a, b = getattr(live, field.name), getattr(warm, field.name)
         if isinstance(a, torch.Tensor):
             assert (b.shape, b.dtype) == (a.shape, a.dtype), field.name
-    assert (live.draft_probs is None) == (warm.draft_probs is None)
-    assert (warm.draft_probs is not None) == sampling_drafter
+    assert (live.draft_probs is not None) == (warm.draft_probs is not None) == live_q
     assert warm.temperatures.view(-1).tolist() == [1.0] * 2
     assert warm.top_p.view(-1).tolist() == [1.0] * 2
     assert (warm.topk_candidates, warm.apply_topk_topp, warm.any_top_k) == (

@@ -158,6 +158,20 @@ def test_greedy_drafting_is_the_default():
     assert p.probabilistic is False
 
 
+def test_sampling_drafter_is_a_dspark_drafter_that_samples():
+    """Only a DSpark drafter with probabilistic drafting on makes the verify
+    take q; a greedy one, another drafter or none does not."""
+    sampling = object.__new__(DSparkProposer)
+    sampling.probabilistic = True
+    greedy = object.__new__(DSparkProposer)
+    greedy.probabilistic = False
+    assert dspark_module.sampling_drafter(sampling) is sampling
+    assert dspark_module.sampling_drafter(greedy) is None
+    assert dspark_module.sampling_drafter(object.__new__(DFlashProposer)) is None
+    assert dspark_module.sampling_drafter(mock.MagicMock(probabilistic=True)) is None
+    assert dspark_module.sampling_drafter(None) is None
+
+
 @pytest.fixture(autouse=True)
 def _host_draft_probs_write(monkeypatch):
     # The q buffer write is a donating TPU op; on the host, copy the rows.

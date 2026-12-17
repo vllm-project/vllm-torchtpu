@@ -35,7 +35,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
-from vllm_torchtpu.spec_decode.dspark import sampling_drafter
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.model_adapters import VerifyChunk
@@ -52,10 +51,12 @@ class SpecVerifyInputs:
     `accept_u` (shaped like `draft_token_ids`) and `recover_u`
     [num_tokens, vocab] are the runner's draws, in its order.
     `draft_probs` [num_tokens, vocab] float32 is q, the distribution each
-    draft token was sampled from, when the drafter samples its drafts
-    (probabilistic DSpark); the runner's branch passes it to the rejection
-    sampler as `draft_probs`. None for greedy drafting, which the sampler
-    verifies as one-hot.
+    draft token was sampled from, when the drafter sampled the chunk's
+    drafts (probabilistic DSpark); the runner's branch passes it to the
+    rejection sampler as `draft_probs`. None otherwise, which the sampler
+    verifies as one-hot: under greedy drafting, and for a sampling
+    drafter's chunk with a request that has no q row
+    (`DSparkProposer.gather_draft_probs`).
     `topk_candidates` and `apply_topk_topp` are the runner's per-step sampler
     choices; `any_top_k` is False when no running request sets top-k.
 
@@ -160,14 +161,20 @@ def verify_inputs(
 
 
 def warm_verify_inputs(
-    runner: TPUModelRunner, num_tokens: int, num_reqs: int
+    runner: TPUModelRunner,
+    num_tokens: int,
+    num_reqs: int,
+    *,
+    with_draft_probs: bool = False,
 ) -> SpecVerifyInputs:
     """Zero `SpecVerifyInputs` at one (padded_logits_length, padded_num_reqs)
     pair of the runner's verify sweep (`_spec_verify_warm_pairs`), with the
     dtypes of `get_spec_decode_metadata` and `verify_inputs`, at
     ``topk_candidates=0``, ``apply_topk_topp=True`` and ``any_top_k=True``.
-    `draft_probs` is a zero q when the drafter samples its drafts, else None,
-    as in `verify_inputs`.
+    `with_draft_probs` gives a zero q, else `draft_probs` is None. A drafter
+    that samples its drafts (`dspark.sampling_drafter`) verifies a chunk with
+    or without q (see `SpecVerifyInputs`), so a model warms both for one, as
+    the runner's own verify warmup does.
     """
     assert runner.rejection_sampler is not None
     assert runner.speculative_config is not None
@@ -193,9 +200,7 @@ def warm_verify_inputs(
         accept_u=zeros((num_tokens,), torch.float32),
         recover_u=zeros((num_tokens, vocab), torch.float32),
         draft_probs=(
-            zeros((num_tokens, vocab), torch.float32)
-            if sampling_drafter(runner.drafter) is not None
-            else None
+            zeros((num_tokens, vocab), torch.float32) if with_draft_probs else None
         ),
         synthetic_conditional_rates=runner.rejection_sampler.synthetic_conditional_rates,
         synthetic_mode=runner.rejection_sampler.synthetic_mode,
