@@ -266,8 +266,8 @@ SHARED_EXPERIMENTAL_IMPORTS = frozenset(
         "runner/adapt_carry.py:81",
         "runner/adapt_carry.py:87",
         "runner/adapt_carry.py:93",
-        "runner/l6_mk.py:156",
-        "runner/l6_mk.py:195",
+        "runner/l6_mk.py:155",
+        "runner/l6_mk.py:194",
     }
 )
 
