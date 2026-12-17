@@ -311,12 +311,14 @@ def _kernel_case(
         (3, 1, 128, None, 1024, 512),
         (3, 1, 128, 1024, 1024, 1024),  # wide mixed blocks
         (3, 1, 128, None, 1024, 1024),
+        (3, 1, 128, 1024, 1024, 32),  # a decode bucket: 32-token query blocks
+        (3, 1, 128, None, 1024, 32),
         (4, 2, 16, 40, 48, 256),
         (4, 2, 16, None, 24, 256),
     ],
     ids=[
         "model-sliding", "model-global", "model-sliding-wide", "model-global-wide",
-        "small-sliding", "small-global",
+        "model-sliding-bucket", "model-global-bucket", "small-sliding", "small-global",
     ],
 )  # fmt: skip
 def test_kernel_matches_reference(
@@ -333,6 +335,8 @@ def test_kernel_matches_reference(
         else [Req(70, 1), Req(5, 1), Req(0, 1), Req(130, 1), Req(0, 150),
               Req(40, 37), Req(63, 2)]
     )  # fmt: skip
+    if num_tokens < 128:
+        reqs = [Req(5190, 1), Req(900, 1), Req(1023, 1), Req(1500, 9), Req(0, 7)]
     reqs, args = _kernel_case(
         reqs, heads=heads, kv_heads=kv_heads, page_size=page_size,
         rel_extent=rel_extent, num_tokens=num_tokens, seed=5, split=split,

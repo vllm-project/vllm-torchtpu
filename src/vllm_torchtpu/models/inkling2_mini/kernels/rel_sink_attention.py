@@ -42,11 +42,15 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _NEG = float(jnp.finfo(jnp.float32).min)
+# The bias-table entry of a masked distance: exact in bf16, far below any
+# score, and finite, so a masked score is never NaN.
+_MASKED = -(2.0**100)
 # Lanes of the per-token auxiliary rows (bias lanes, then the sink). They travel
 # beside the query rows, so the kernels need head_dim == _AUX_LANES.
 _AUX_LANES = 128
@@ -141,7 +145,12 @@ def _hi_lo(x: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 def bias_operands(
-    rel_states: jax.Array, rel_proj: jax.Array, pad: int
+    rel_states: jax.Array,
+    rel_proj: jax.Array,
+    pad: int,
+    *,
+    mask_row: bool = False,
+    sliding_window: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """``(lanes [T, Hq, K], table [K, E + 2 pad (+)])``, fp32 holding bf16
     values: one bf16 matmul of a token's lanes against a window of the table is
@@ -149,17 +158,42 @@ def bias_operands(
     ``table[:, y]`` holding distance ``E - 1 + pad - y`` (zero outside
     ``[0, E)``, at least ``pad`` zero columns on either side). bf16 inputs make
     it exact (fp32 products and sums); others are split ``[hi, lo, hi]`` x
-    ``[hi; hi; lo]``, exact to about 2^-16 relative."""
+    ``[hi; hi; lo]``, exact to about 2^-16 relative. ``mask_row`` appends
+    the mixed kernel's mask row (``masks_in_table``)."""
     rel_extent = rel_proj.shape[1]
     right = _align(rel_extent + 2 * pad, 128) - rel_extent - pad
     table = jnp.pad(rel_proj.astype(jnp.float32)[:, ::-1], ((0, 0), (pad, right)))
     if rel_states.dtype == rel_proj.dtype == jnp.bfloat16:
-        return rel_states.astype(jnp.float32), table
-    rs_hi, rs_lo = _hi_lo(rel_states.astype(jnp.float32))
-    t_hi, t_lo = _hi_lo(table)
-    lanes = jnp.concatenate([rs_hi, rs_lo, rs_hi], -1)
-    return lanes.astype(jnp.float32), jnp.concatenate([t_hi, t_hi, t_lo], 0).astype(
-        jnp.float32
+        lanes = rel_states.astype(jnp.float32)
+    else:
+        rs_hi, rs_lo = _hi_lo(rel_states.astype(jnp.float32))
+        t_hi, t_lo = _hi_lo(table)
+        lanes = jnp.concatenate([rs_hi, rs_lo, rs_hi], -1).astype(jnp.float32)
+        table = jnp.concatenate([t_hi, t_hi, t_lo], 0).astype(jnp.float32)
+    if mask_row:
+        # A last row of _MASKED at the distances a query may not attend to
+        # (the future and, with a window, past its end), zero elsewhere: the
+        # mixed kernel multiplies it by a lane of ones.
+        dist = rel_extent - 1 + pad - np.arange(table.shape[1])
+        masked = dist < 0
+        if sliding_window is not None:
+            masked |= dist >= sliding_window
+        mask_row = np.where(masked, _MASKED, 0.0).astype(np.float32)[None]
+        table = jnp.concatenate([table, jnp.asarray(mask_row)], 0)
+    return lanes, table
+
+
+def masks_in_table(
+    num_tokens: int, rel_extent: int, sliding_window: int | None
+) -> bool:
+    """Whether the mixed kernel masks through the bias table's mask row: when
+    every distance its near tiles hold lies in the table (the window ends
+    inside the bias extent), on the buckets that run wide blocks. Decode
+    buckets keep the explicit mask: their mixed call is nearly always empty,
+    and the extra row only changed their programs (the decode step's other
+    ops moved by +0.2 ms in the A/B)."""
+    return num_tokens >= WIDE_MIXED_MIN_TOKENS and (
+        sliding_window is None or sliding_window <= rel_extent
     )
 
 
@@ -226,6 +260,7 @@ def _kernel(
     sliding_window: int | None,
     rel_extent: int,
     table_pad: int,
+    table_masks: bool,
     bs: BlockSizes,
     interpret: bool,
 ):
@@ -236,6 +271,8 @@ def _kernel(
     num_page_indices = page_indices_ref.shape[0]
     pages_per_seq = num_page_indices // max_num_seqs
     num_rel, table_lanes = rel_ref.shape
+    if table_masks:
+        num_rel -= 1  # the mask row
     width = _bias_width(bs)
     bq, bkv, bkv_c = bs.bq, bs.bkv, bs.bkv_c
     bkv_p = bkv // page_size
@@ -382,11 +419,15 @@ def _kernel(
 
     # ---- Compute ----
 
-    def load_kv(buf, kv_head, start):
-        """K, V ``[bkv_c, D]`` of buffer rows ``[start, start + bkv_c)``."""
+    def load_kv(buf, kv_head, start, valid=None):
+        """K, V ``[bkv_c, D]`` of buffer rows ``[start, start + bkv_c)``, the
+        rows from ``valid`` on zeroed: stale VMEM, which may hold NaN."""
         if interpret:
             # The interpreter has no ref bitcast; same values.
             kv = bkv_x2_ref[buf, pl.ds(start, bkv_c), kv_head]
+            if valid is not None:
+                rows = lax.broadcasted_iota(jnp.int32, kv.shape, 0)
+                kv = jnp.where(rows < valid, kv, jnp.zeros_like(kv))
             return kv[:, 0], kv[:, 1]
         packed = (
             bkv_x2_ref.bitcast(jnp.uint32).at[buf].reshape(bkv * num_kv_heads, head_dim)
@@ -395,6 +436,9 @@ def _kernel(
             kv = packed[pl.ds(start, bkv_c)]
         else:
             kv = packed[pl.ds(start * num_kv_heads + kv_head, bkv_c, num_kv_heads)]
+        if valid is not None:
+            rows = lax.broadcasted_iota(jnp.int32, kv.shape, 0)
+            kv = jnp.where(rows < valid, kv, jnp.zeros_like(kv))
         k = pltpu.bitcast(kv.astype(jnp.uint16), kv_dtype)
         v = pltpu.bitcast((kv >> 16).astype(jnp.uint16), kv_dtype)
         return k, v
@@ -442,22 +486,31 @@ def _kernel(
             q, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
         s = s * sm_scale
-        if near:
-            s = s + bias_tile(aux[:, :num_rel], q0, k0)
-        q_pos = q0 + lax.broadcasted_iota(jnp.int32, s.shape, 0) % bq
-        k_pos = k0 + lax.broadcasted_iota(jnp.int32, s.shape, 1)
-        mask = (k_pos <= q_pos) & (k_pos < kv_end)
-        if sliding_window is not None:
-            mask &= k_pos > q_pos - sliding_window
-        s = jnp.where(mask, s, _NEG)
+        if table_masks:
+            # Far tiles hold no masked key; near ones mask through the bias:
+            # the sink's lane, replaced by ones, meets the table's mask row.
+            if near:
+                lanes = lax.broadcasted_iota(jnp.int32, aux.shape, 1)
+                ones = jnp.where(lanes == num_rel, 1.0, aux)
+                s = s + bias_tile(ones[:, : num_rel + 1], q0, k0)
+        else:
+            if near:
+                s = s + bias_tile(aux[:, :num_rel], q0, k0)
+            q_pos = q0 + lax.broadcasted_iota(jnp.int32, s.shape, 0) % bq
+            k_pos = k0 + lax.broadcasted_iota(jnp.int32, s.shape, 1)
+            mask = (k_pos <= q_pos) & (k_pos < kv_end)
+            if sliding_window is not None:
+                mask &= k_pos > q_pos - sliding_window
+            s = jnp.where(mask, s, _NEG)
         m_prev = m_ref[kv_head]
         m_curr = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
         p = jnp.exp(s - m_curr[:, :1])
         alpha = jnp.exp(m_prev - m_curr)
         m_ref[kv_head] = m_curr
         l_ref[kv_head] = alpha * l_ref[kv_head] + jnp.sum(p, axis=1, keepdims=True)
-        v_pos = k0 + lax.broadcasted_iota(jnp.int32, v.shape, 0)
-        v = jnp.where(v_pos < kv_end, v, jnp.zeros_like(v))
+        if not table_masks:
+            v_pos = k0 + lax.broadcasted_iota(jnp.int32, v.shape, 0)
+            v = jnp.where(v_pos < kv_end, v, jnp.zeros_like(v))
         pv = jnp.dot(p.astype(v.dtype), v, preferred_element_type=jnp.float32)
         acc_ref[kv_head] = alpha[:, :1] * acc_ref[kv_head] + pv
 
@@ -535,7 +588,14 @@ def _kernel(
                     @pl.loop(lo, hi)
                     def _(tile):
                         for h in range(num_kv_heads):
-                            k, v = load_kv(kv_buf, h, tile * bkv_c)
+                            # Far tiles end before kv_end.
+                            valid = kv_end - start - tile * bkv_c
+                            k, v = load_kv(
+                                kv_buf,
+                                h,
+                                tile * bkv_c,
+                                valid if near and table_masks else None,
+                            )
                             attend_tile(
                                 *load_rows(q_buf, h),
                                 k,
@@ -621,6 +681,7 @@ def _decode_kernel(
     sliding_window: int | None,
     rel_extent: int,
     table_pad: int,
+    table_masks: bool,
     bs: BlockSizes,
     interpret: bool,
 ):
@@ -636,6 +697,8 @@ def _decode_kernel(
     max_num_seqs = kv_lens_ref.shape[0]
     pages_per_seq = page_indices_ref.shape[0] // max_num_seqs
     num_rel, table_lanes = rel_ref.shape
+    if table_masks:
+        num_rel -= 1  # the mixed kernel's mask row; this kernel masks itself
     width = _bias_width(bs)
     bkv, bkv_c, n = bs.bkv, bs.bkv_c, bs.seqs
     assert bkv_c % 128 == 0, bkv_c
@@ -816,7 +879,9 @@ def _decode_kernel(
         q = {u: q_ref[buf, u[0], u[1], 0].astype(kv_dtype) for u in units}
         aux = {u: q_ref[buf, u[0], u[1], 1] for u in units}
         sink = {u: aux[u][:, num_rel : num_rel + 1] for u in units}
-        table = rel_ref[...].astype(jnp.bfloat16)
+        table = (rel_ref[:num_rel] if table_masks else rel_ref[...]).astype(
+            jnp.bfloat16
+        )
         # One matmul for every unit's bias: the table is pushed to the MXU once.
         all_bias = jnp.dot(
             jnp.concatenate([aux[u][:, :num_rel] for u in units], 0).astype(
@@ -969,6 +1034,7 @@ def _call(
     sliding_window,
     rel_extent,
     table_pad,
+    table_masks,
     bs: BlockSizes,
     interpret=False,
 ):
@@ -1007,6 +1073,7 @@ def _call(
         sliding_window=sliding_window,
         rel_extent=rel_extent,
         table_pad=table_pad,
+        table_masks=table_masks,
         bs=bs,
         interpret=bool(interpret),
     )
@@ -1034,7 +1101,7 @@ def _call(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
-            vmem_limit_bytes=None if interpret else _vmem_limit(scratch, bs),
+            vmem_limit_bytes=None if interpret else _vmem_limit(scratch, bs, group),
         ),
         out_shape=[
             jax.ShapeDtypeStruct((num_kv_heads, group, num_tokens, head_dim), q.dtype),
@@ -1051,7 +1118,7 @@ def _call(
 _VMEM_TEMP_BYTES = 8 << 20
 
 
-def _vmem_limit(scratch, bs: BlockSizes) -> int:
+def _vmem_limit(scratch, bs: BlockSizes, group: int) -> int:
     """The scoped VMEM a call reserves: its scratch plus temporaries. Not the
     whole VMEM: that would also evict what XLA keeps resident across the call
     (the short-conv states, which then ran from HBM ~45% slower per access)."""
@@ -1062,10 +1129,9 @@ def _vmem_limit(scratch, bs: BlockSizes) -> int:
     )
     temps = _VMEM_TEMP_BYTES
     if not bs.decode:
-        # A few fp32 tiles of query rows x bias width (scores, bias, weights);
-        # 3 heads (the TP8 shard) at the wide blocks need ~14 MiB.
-        heads = scratch[1].shape[3]
-        temps = max(temps, 3 * heads * bs.bq * _bias_width(bs) * 4)
+        # A few fp32 tiles of query rows x bias width (scores, bias, weights):
+        # ~14 MiB at the wide blocks of the TP8 shard (3 query heads).
+        temps = max(temps, 3 * group * bs.bq * _bias_width(bs) * 4)
     limit = _align(used + temps, 1 << 20)
     return min(limit, pltpu.get_tpu_info().vmem_capacity_bytes)
 
@@ -1141,7 +1207,10 @@ def rel_sink_ragged_paged_attention(
             (mixed_bs, jnp.stack([num_decode, num_seqs])),
         )
     table_pad = max(_bias_width(bs) for bs, _ in calls)
-    lanes, table = bias_operands(rel_states, rel_proj, table_pad)
+    masks = masks_in_table(num_tokens, rel_proj.shape[1], sliding_window)
+    lanes, table = bias_operands(
+        rel_states, rel_proj, table_pad, mask_row=masks, sliding_window=sliding_window
+    )
     aux = jnp.concatenate([lanes, sink.astype(jnp.float32)[..., None]], -1)
     aux = jnp.pad(aux, ((0, 0), (0, 0), (0, _AUX_LANES - aux.shape[-1])))
 
@@ -1167,6 +1236,7 @@ def rel_sink_ragged_paged_attention(
             sliding_window=sliding_window,
             rel_extent=rel_proj.shape[1],
             table_pad=table_pad,
+            table_masks=masks,
             bs=bs,
             interpret=interpret,
         )
