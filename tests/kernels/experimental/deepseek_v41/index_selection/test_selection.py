@@ -84,6 +84,7 @@ def test_select_topk_tiles(monkeypatch, case):
         lengths,
         pages,
         *,
+        query_start_loc,
         query_start,
         query_count,
         max_model_len,
@@ -93,8 +94,14 @@ def test_select_topk_tiles(monkeypatch, case):
             starts.append(int(query_start))
         rows = jax.lax.dynamic_slice_in_dim(q[:, 0, 0], query_start, query_count)
         lens = jax.lax.dynamic_slice_in_dim(lengths, query_start, query_count)
+        owner = (
+            jnp.searchsorted(
+                query_start_loc, query_start + jnp.arange(query_count), side="right"
+            )
+            - 1
+        )
         return jnp.stack(
-            [rows, lens, jnp.full_like(rows, max_model_len)], axis=1
+            [rows, lens, jnp.full_like(rows, max_model_len), pages[owner, 0]], axis=1
         ).astype(jnp.int32)
 
     def pick(scores, lengths, *, skip_short_rows, **kwargs):
@@ -108,12 +115,9 @@ def test_select_topk_tiles(monkeypatch, case):
         return scores, None
 
     tokens = 7 if case == "padded" else 12 if case == "decode" else 24
-    offsets = jnp.array([0, 6, 12] if case == "decode" else [0, tokens], jnp.int32)
-    requests = (
-        (jnp.arange(tokens) >= 6).astype(jnp.int32)
-        if case == "decode"
-        else jnp.zeros(tokens, jnp.int32)
-    )
+    split = 3 if case == "padded" else tokens // 2
+    offsets = jnp.array([0, split, tokens], jnp.int32)
+    requests = (jnp.arange(tokens) >= split).astype(jnp.int32)
     lengths = np.arange(tokens, dtype=np.int32) + 1
     if case == "wide":
         lengths[-1] = 200
@@ -125,29 +129,34 @@ def test_select_topk_tiles(monkeypatch, case):
     got = selection.select_topk_indices(
         jnp.broadcast_to(rows[:, None, None], (tokens, 32, 128)),
         (),
-        jnp.zeros((offsets.size - 1, 2), jnp.int32),
+        jnp.array([[2, 0], [3, 1]], jnp.int32),
         jnp.ones((tokens, 32)),
         jnp.asarray(lengths),
         requests,
         jnp.array([lengths.max()]),
         offsets,
-        PackedFP8Layout(2),
-        3,
+        PackedFP8Layout(4),
+        4,
         case != "padded",
         256,
         from_scores=serial,
         narrow_prefill=case in ("narrow", "wide", "short"),
     )
     if case == "short":
-        np.testing.assert_array_equal(got, np.tile([0, 1, -1], (tokens, 1)))
+        np.testing.assert_array_equal(got, np.tile([0, 1, -1, -1], (tokens, 1)))
         return
     if case == "decode":
         assert starts == [6, 0]
     if case == "padded":
         lengths[-1] = 0
     else:
-        lengths[lengths <= 3] = 0
+        lengths[lengths <= 4] = 0
     expected = np.column_stack(
-        (np.arange(tokens), lengths, np.full(tokens, 128 if case == "narrow" else 256))
+        (
+            np.arange(tokens),
+            lengths,
+            np.full(tokens, 128 if case == "narrow" else 256),
+            np.where(np.arange(tokens) < split, 2, 3),
+        )
     )
     np.testing.assert_array_equal(got, expected)
