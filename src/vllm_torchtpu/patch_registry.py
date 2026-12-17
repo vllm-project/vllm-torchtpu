@@ -119,12 +119,6 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
-    # TODO(DRZDONG): Remove this patch once vllm-project/vllm#71729 lands a
-    # BlockPool allocation-order hook (which free blocks get_new_blocks hands
-    # out); the Raiden offload scheduler then passes
-    # contiguous_alloc.oldest_runs through it. Changes only the pools the
-    # scheduler binds with contiguous_alloc.install (off by default).
-    Patch("vllm_torchtpu.offload.contiguous_alloc:patch_block_pool", _ENGINE),
     Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.

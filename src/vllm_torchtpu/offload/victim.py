@@ -44,12 +44,25 @@ Mechanism (engine-core process only; the scheduler and the block pool live there
   in flight), stores them, and drains the store synchronously before the step's
   metadata ships, i.e. before the new owner's forward pass can write the block
   (``select_victims``).
+* ``VLLM_TPU_OFFLOAD_YOUNG_GUARD`` picks what ``min_age`` counts. ``passes``
+  (default): connector passes built since the free, ``pipeline_parallel_size + 2``
+  of them. ``written``: passes whose model output the engine has taken
+  (``Scheduler.update_from_output``, ``patch_scheduler_outputs``); a block is old
+  once the pass it was freed in (or the next one, for a free between passes) is
+  among them. The last pipeline stage replies with a pass's tokens only after the
+  copy gate (``AsyncTPUCopyState.copy_ready_event``, re-armed behind the drafter),
+  the gate a register-ahead Stage-3 consumer's pull waits on; the gate's event
+  covers every write the stage dispatched before it, and each earlier stage hands
+  a pass on only after its own fence (``pp_ring.end_forward``). So the output of
+  pass N follows every stage's writes of passes up to N, at any number of passes
+  in flight and whether or not a pass carries tokens. A young block is skipped,
+  never waited on.
 """
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
-from collections.abc import Iterable
+from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -82,6 +95,26 @@ class VictimTap:
     step: int = 0
     freed_at: dict[int, int] = field(default_factory=dict)
     pending: list[Victim] = field(default_factory=list)
+    # Written guard only: passes whose model output the engine has taken (every
+    # pass below ``done``), and the passes built and not yet taken, oldest first,
+    # as (scheduler output, pass).
+    done: int = 0
+    outstanding: deque = field(default_factory=deque)
+
+    def tag(self, scheduler_output) -> None:
+        """Records ``scheduler_output`` as the scheduler output of pass ``step``."""
+        self.outstanding.append((scheduler_output, self.step))
+
+    def on_output(self, scheduler_output) -> None:
+        """Marks the pass of ``scheduler_output`` and every earlier one done: the
+        engine took its model output. An output this tap did not tag changes
+        nothing."""
+        for i, (tagged, n) in enumerate(self.outstanding):
+            if tagged is scheduler_output:
+                for _ in range(i + 1):
+                    self.outstanding.popleft()
+                self.done = max(self.done, n + 1)
+                return
 
     def on_freed(self, block_ids) -> None:
         for block_id in block_ids:
@@ -194,17 +227,48 @@ def _patch_free_queue_stamps() -> None:
     FreeKVCacheBlockQueue._tpu_victim_stamp = True
 
 
-def select_victims(
-    victims: list[Victim], step: int, min_age: int, offload_groups: set[int]
-) -> tuple[list[tuple[Any, int]], Counter]:
-    """(offload key, device block id) for each victim worth storing, and counts of the
-    rest.
+def patch_scheduler_outputs() -> None:
+    """Tells the active tap each time the engine takes a pass's model output
+    (written guard). The engine calls ``Scheduler.update_from_output`` once per
+    scheduled pass, in pass order, with the pass's own scheduler output, after
+    every worker's reply for it. Idempotent; inert unless a tap is active."""
+    from vllm.v1.core.sched.scheduler import Scheduler
 
-    Kept: a primary hash in an offloaded KV cache group, freed at least ``min_age``
-    steps before ``step``. A
-    block with no free stamp is treated as young (its free path bypassed the hook; never
-    store blind). Extra
-    hashes of a multi-hash block are counted, not stored (one source block per key).
+    if Scheduler.__dict__.get("_tpu_victim_output_patch", False):
+        return
+    orig = Scheduler.update_from_output
+
+    def update_from_output(self, scheduler_output, *args, **kwargs):
+        if _TAP is not None:
+            _TAP.on_output(scheduler_output)
+        return orig(self, scheduler_output, *args, **kwargs)
+
+    Scheduler.update_from_output = update_from_output
+    Scheduler._tpu_victim_output_patch = True
+
+
+def select_victims(
+    victims: list[Victim],
+    step: int,
+    min_age: int,
+    offload_groups: set[int],
+    skip: Callable[[Any], bool] | None = None,
+) -> tuple[list[tuple[Any, int]], Counter]:
+    """Return ``(offload key, device block id)`` victims to store and skip counts.
+
+    Args:
+        victims: Evicted blocks captured since the previous connector pass.
+        step: Reference pass count the free stamp ages against.
+        min_age: Minimum age (in passes) required before storing a victim.
+        offload_groups: KV cache group IDs managed by the offload connector.
+        skip: Optional predicate on each victim's primary ``BlockHashWithGroupId``
+            (``VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED``) that drops superseded
+            checkpoints before the young-block guard and increments
+            ``victim_superseded``.
+
+    Returns:
+        A pair ``(keep, counts)`` of deduplicated ``(offload_key, block_id)``
+        entries to admit and cumulative telemetry counters.
     """
     from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
     from vllm.v1.kv_offload.base import make_offload_key
@@ -219,6 +283,9 @@ def select_victims(
         if group not in offload_groups:
             counts["victim_not_offloaded"] += 1
             continue
+        if skip is not None and skip(v.block_hash):
+            counts["victim_superseded"] += 1
+            continue
         if v.freed_step is None:
             counts["victim_unstamped"] += 1
             continue
@@ -232,137 +299,3 @@ def select_victims(
         seen.add(key)
         keep.append((key, v.block_id))
     return keep, counts
-
-
-def _trim_ordered(mapping: OrderedDict, limit: int) -> None:
-    while len(mapping) > limit:
-        mapping.popitem(last=False)
-
-
-class SupersededCheckpointTracker:
-    """Tracks single-line turn-``t`` recurrent-state checkpoints superseded by turn
-    ``t+1``.
-
-    When a request resumes from checkpoint boundary ``resumed_tokens`` and
-    completes prefill with a strictly deeper prompt checkpoint boundary
-    ``new_tokens > resumed_tokens``, the previous turn's state-group checkpoint
-    keys are no longer needed for that linear continuation. In victim mode,
-    skipping those keys when HBM evicts them keeps host DRAM checkpoint capacity
-    free for active leaves without dropping any shared branch checkpoints:
-
-    * Only state-group checkpoints (caller passes ``MambaSpec`` keys) are tracked;
-      attention KV blocks are never skipped.
-    * Any checkpoint resumed by ``>= 2`` distinct request IDs (a branch/fork
-      junction) is promoted to ``_shared`` and removed from ``_superseded``, so
-      it is **never** skipped.
-    * Aborted/incomplete requests (``completed_prompt=False``) or turns ending
-      within the same checkpoint block (``new_boundary_tokens <= resumed_tokens``)
-      do **not** supersede their resumed checkpoint.
-    * All internal structures are strictly bounded to ``max_entries`` for O(1)
-      memory over long serving runs.
-    """
-
-    def __init__(self, max_entries: int = 65_536) -> None:
-        if max_entries < 1:
-            raise ValueError(f"max_entries must be >= 1, got {max_entries}")
-        self.max_entries = int(max_entries)
-        # req_id -> (resumed_tokens, tuple of state OffloadKeys at that boundary)
-        self._pending: OrderedDict[str, tuple[int, tuple[Any, ...]]] = OrderedDict()
-        # key -> set-size approximation (1 until a 2nd distinct req marks it shared)
-        self._first_owner: OrderedDict[Any, str] = OrderedDict()
-        # Shared branch/fork junction checkpoints (never superseded).
-        self._shared: OrderedDict[Any, None] = OrderedDict()
-        # Keys ready to skip when HBM evicts them as victims.
-        self._superseded: OrderedDict[Any, None] = OrderedDict()
-        self.marked = 0
-        self.skipped = 0
-        self.shared_protected = 0
-
-    def record_resume(
-        self,
-        req_id: str,
-        resumed_tokens: int,
-        state_keys: Iterable[Any],
-    ) -> None:
-        """Record the checkpoint keys that ``req_id`` resumed from on first lookup."""
-        keys = tuple(dict.fromkeys(state_keys))
-        prev = self._pending.get(req_id)
-        if prev is not None:
-            if prev[0] == resumed_tokens and prev[1] == keys:
-                return
-            # Divergent-hit fallback can re-lookup the same request at a smaller
-            # convergent boundary: undo tentative sole-owner entries for keys the
-            # request no longer resumes from.
-            for old_k in prev[1]:
-                if old_k not in keys and self._first_owner.get(old_k) == req_id:
-                    self._first_owner.pop(old_k, None)
-            del self._pending[req_id]
-        if resumed_tokens <= 0 or not keys:
-            return
-        for k in keys:
-            if k in self._shared:
-                self._shared.move_to_end(k)
-                continue
-            owner = self._first_owner.get(k)
-            if owner is None:
-                self._first_owner[k] = req_id
-                _trim_ordered(self._first_owner, self.max_entries)
-            elif owner != req_id:
-                # Distinct second request resumed from this checkpoint: fork junction!
-                self._first_owner.pop(k, None)
-                self._shared[k] = None
-                _trim_ordered(self._shared, self.max_entries)
-                if k in self._superseded:
-                    del self._superseded[k]
-                    self.shared_protected += 1
-        self._pending[req_id] = (resumed_tokens, keys)
-        _trim_ordered(self._pending, self.max_entries)
-
-    def on_request_finished(
-        self,
-        req_id: str,
-        new_boundary_tokens: int,
-        *,
-        completed_prompt: bool,
-    ) -> list[Any]:
-        """Mark single-owner resumed checkpoint keys superseded if ``req_id`` completed
-        prefill past its resumed checkpoint boundary. Returns newly superseded keys."""
-        entry = self._pending.pop(req_id, None)
-        if entry is None:
-            return []
-        resumed_tokens, keys = entry
-        if not completed_prompt or new_boundary_tokens <= resumed_tokens:
-            return []
-        newly: list[Any] = []
-        for k in keys:
-            if k in self._shared:
-                continue
-            if k not in self._superseded:
-                self._superseded[k] = None
-                self.marked += 1
-                newly.append(k)
-            else:
-                self._superseded.move_to_end(k)
-        _trim_ordered(self._superseded, self.max_entries)
-        return newly
-
-    def is_superseded(self, key: Any) -> bool:
-        return key in self._superseded
-
-    def filter_victims(
-        self, keep: list[tuple[Any, int]]
-    ) -> tuple[list[tuple[Any, int]], int]:
-        """Drop superseded checkpoint victims before host-tier admission."""
-        if not self._superseded or not keep:
-            return keep, 0
-        out: list[tuple[Any, int]] = []
-        skipped = 0
-        for key, block_id in keep:
-            if key in self._superseded:
-                del self._superseded[key]
-                self._first_owner.pop(key, None)
-                skipped += 1
-            else:
-                out.append((key, block_id))
-        self.skipped += skipped
-        return out, skipped

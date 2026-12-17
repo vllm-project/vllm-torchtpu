@@ -84,8 +84,8 @@ import os
 import socket
 import threading
 import time
-from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections import Counter, OrderedDict, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -175,6 +175,19 @@ def _store_server_ip(store_server_ip: str) -> str:
 
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
+
+# VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED, per class store: keys demoted (and
+# their sub-hashes), store inserts that checked for room, demoted keys evicted
+# to make room, queue entries no longer held, and demoted keys an evict kept
+# (pinned) and requeued.
+DEMOTE_COUNTERS = (
+    "demote_keys",
+    "demoted_sub_hashes",
+    "room_calls",
+    "evicted",
+    "stale",
+    "requeued",
+)
 
 
 def _get_ephemeral_port_range(
@@ -428,6 +441,9 @@ class FinishedJob:
     success: bool
     req_id: str | None = None
     failed_device_block_ids: list[int] = field(default_factory=list)
+    # Stores only: the keys this job saved to the host (keys that were
+    # already resident are pinned in place, not saved).
+    stored_keys: list[OffloadKey] = field(default_factory=list)
 
 
 @dataclass
@@ -475,21 +491,18 @@ class RaidenOffloadingManager(OffloadingManager):
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
         dp_rank: int = 0,
-        # `HostStoreTuning.host_order_dma`: report host blocks from
-        # `prepare_load`, load in host-block and store in device-block order.
-        host_order_dma: bool = False,
-        # `HostStoreTuning.lru_refresh` >= 1 (see `touch`).
-        lru_refresh_on_store: bool = False,
-        # Most local load sub-blocks in flight at once (0: no bound); see
-        # `_launch_queued_loads`.
-        max_inflight_load_sub_blocks: int = 0,
-        # Most local load copies (runs of host- and HBM-consecutive
-        # sub-blocks) in flight at once, with the sub-block bound on (0: no
-        # bound); see `_launch_queued_loads`.
-        max_inflight_load_runs: int = 0,
-        # Most save sub-blocks in flight at once (0: no bound); see
-        # `_launch_queued_stores`.
-        max_inflight_store_sub_blocks: int = 0,
+        # Device rows per scheduler block in the registered views: block b's
+        # data is device row b * device_row_stride. 1 for whole-page rows; a
+        # host-tier class that registers finer rows (the compressed keys'
+        # leading bytes) sets the rows a page holds.
+        device_row_stride: int = 1,
+        # Rows before block 0 in the registered views: block b is device row
+        # b * device_row_stride + device_row_offset (a merged compressed-key
+        # mirror class: the key region after the carrier's scheduler pages).
+        device_row_offset: int = 0,
+        # Keep the store time of every key the store holds (host-tier class
+        # telemetry: occupancy, stores, evictions, the oldest entry).
+        track_held: bool = False,
         # Optional scan-resistant eviction policy layered over stock KVCacheStore
         # LRU ("" / "lru": off; "slru" / "slru_all": two-segment SLRU via
         # offload/slru.py).
@@ -647,29 +660,31 @@ class RaidenOffloadingManager(OffloadingManager):
         self._hash_to_admission: dict[bytes, Admission] = {}
         self._finished: list[FinishedJob] = []
 
-        # Load pacing: launched-but-unresolved local load sub-hashes, and the
-        # local loads still waiting for room.
-        self._max_inflight_loads = max_inflight_load_sub_blocks
-        self._inflight_loads: set[bytes] = set()
-        self._queued_loads: deque[_QueuedLoad] = deque()
-        # Copies in flight (the in-flight sub-hashes that start one), bounded
-        # by `_max_inflight_load_runs` (0: no bound). A copy holds the core's
-        # in-order queue whatever its size, so once host and HBM blocks
-        # scatter, the same bytes cost many more copies and the byte bound
-        # alone lets the step wait grow. A copy counts as landed with its
-        # first sub-hash: Raiden resolves a copy's sub-blocks together.
-        self._max_inflight_load_runs = max_inflight_load_runs
-        self._inflight_run_starts: set[bytes] = set()
-        self._load_stats = _LoadStats()
+        # Held keys by the wall-clock time a store first landed them,
+        # oldest first; updated by successful stores and by the eviction
+        # callback, both under _eviction_lock. None when not tracked.
+        self._held: dict[OffloadKey, float] | None = {} if track_held else None
+        self._held_stored = 0
+        self._held_evicted = 0
 
-        # Store pacing: a store job runs as pieces, each its own admission
-        # (insert + save) under a negative piece id, launched while fewer than
-        # `_max_inflight_stores` sub-blocks are saving.
-        self._max_inflight_stores = max_inflight_store_sub_blocks
-        self._store_jobs: dict[int, _PacedStore] = {}
-        self._piece_parent: dict[int, int] = {}
-        self._piece_sub_blocks: dict[int, int] = {}
-        self._next_piece_id = -1
+        # Exclusive restore (VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE; off unless
+        # set_exclusive_restore): the local sub-hashes of a landed load are
+        # evicted from the host pool, deferred to the parent job's verdict
+        # under tier classes. Sub-hashes being evicted right now are tracked so
+        # the eviction callback counts them as discards rather than LRU
+        # evictions.
+        self._excl = False
+        self._excl_defer = False
+        self._excl_deferred: dict[int, list[bytes]] = {}
+        self._excl_evicting: frozenset[bytes] = frozenset()
+        self._excl_counts = dict.fromkeys(("calls", "asked", "evicted", "abandoned"), 0)
+        self._held_discarded = 0
+
+        # Superseded-state demotion (VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED;
+        # off unless set_demote): keys queued for eviction ahead of every live
+        # entry, oldest first.
+        self._demoted: OrderedDict[OffloadKey, None] | None = None
+        self._demote_counts = dict.fromkeys(DEMOTE_COUNTERS, 0)
 
         # Scan-resistant SLRU controller (default OFF: None). All reads/writes
         # run under self._eviction_lock; NEVER hold the lock across calls into
@@ -903,62 +918,37 @@ class RaidenOffloadingManager(OffloadingManager):
             resident += 1
         return resident // self._device_block_size_factor
 
-    def touch(
-        self,
-        keys: Sequence[OffloadKey],
-        req_context: ReqContext | None = None,
-    ) -> int:
-        """Move the host-resident leading run of `keys` to the LRU's MRU end.
-
-        A lookup pins what it finds and releasing drops the entry back at the
-        Most Recently Used position, so probe-then-release is the touch: it
-        refreshes LRU order and leaves the entry evictable again, holding
-        nothing. One pinned lookup over the chain's sub-hashes (it stops at
-        the first one that is not resident, which is also where a prefix
-        lookup would stop), then one release in reverse, so the chain head is
-        released last and is the last of the chain to be evicted: without it
-        the head, stored first and then served from HBM where the host is
-        never asked, ages out first and strands the rest of the chain behind
-        a miss. Entries a store or load holds keep their pins (the lookup's
-        pin is handed straight back).
-
-        Only host-pool entries were pinned. A SHARED_STORAGE (or REMOTE)
-        entry holds no pin, and it must not be released: the storage tier
-        answers for the hashes past the first host-pool miss without the host
-        pool having been asked about them, so the pool may still hold the
-        same hash, pinned by an in-flight job, and a release would drop that
-        job's pin. Returns the entries refreshed.
-        """
-        if not keys:
-            return 0
-        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
-        held: list[bytes] = []
-        stop = False
-        for sub_hash, block in self._store.lookup(self._expand_keys(list(keys))):
-            # The lookup pinned every local hit; give back the ones past the
-            # host run (an in-flight save's HBM entry) right away, unrefreshed.
-            if stop or block.status not in host:
-                stop = True
-                if block.status not in (
-                    self._block_status.REMOTE,
-                    self._block_status.SHARED_STORAGE,
-                ):
-                    self._store.release([sub_hash])
-                continue
-            held.append(sub_hash)
-        if held:
-            self._store.release(held[::-1])
-            slru = self.__dict__.get("_slru")
-            if slru is not None:
-                n_keys = len(held) // self._device_block_size_factor
-                with self._eviction_lock:
-                    if req_context is not None:
-                        for key in keys[:n_keys]:
-                            slru.record_hit(key)
-                    else:
-                        for key in reversed(keys[:n_keys]):
-                            slru.record_lru_refresh(key)
-        return len(held)
+    def touch(self, keys, req_context: ReqContext) -> None:
+        # A lookup pins what it finds and releasing drops the entry back at
+        # the Most Recently Used position, so probe-then-release is the touch:
+        # it refreshes LRU order and leaves the entry evictable again, holding
+        # nothing. A partially resident chain needs no special case — only the
+        # entries that were actually found move, and prepare_store re-offers
+        # the key on its next appearance.
+        #
+        # Only host-pool entries were pinned. A SHARED_STORAGE entry holds no
+        # pin, and it must not be released: the storage tier answers for the
+        # hashes past the first host-pool miss without the host pool having
+        # been asked about them, so the pool may still hold the same hash,
+        # pinned by an in-flight job, and a release would drop that job's pin.
+        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        slru = self.__dict__.get("_slru")
+        touched_keys: list[OffloadKey] = []
+        for key in keys:
+            sub_hashes = self._sub_hashes(key)
+            held = [
+                sub_hash
+                for sub_hash, block in self._store.lookup(sub_hashes)
+                if block.status not in skip
+            ]
+            if held:
+                self._store.release(held)
+                if slru is not None and len(held) == len(sub_hashes):
+                    touched_keys.append(key)
+        if slru is not None and touched_keys:
+            with self._eviction_lock:
+                for key in touched_keys:
+                    slru.record_hit(key)
 
     def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
         keys = list(keys)
@@ -1104,6 +1094,14 @@ class RaidenOffloadingManager(OffloadingManager):
                         if all(h in local_set for h in self._sub_hashes(key)):
                             slru.record_lru_refresh(key)
 
+    def held_stats(self) -> tuple[int, int, int, float | None]:
+        """Keys held, keys stored and evicted since startup, and the store time
+        (``time.time()``) of the oldest held key. Needs ``track_held``."""
+        assert self._held is not None
+        with self._eviction_lock:
+            oldest = next(iter(self._held.values()), None)
+            return len(self._held), self._held_stored, self._held_evicted, oldest
+
     def slru_stats(self):
         """Point-in-time ``SlruStats``, or ``None`` when SLRU is disabled."""
         slru = self.__dict__.get("_slru")
@@ -1189,9 +1187,6 @@ class RaidenOffloadingManager(OffloadingManager):
         # or whose recall found no host room. The save puts it back in host
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
-        only = self._store_keys_by_req.get(req_context.req_id)
-        if only is not None:
-            keys = [key for key in keys if key in only]
         if self.__dict__.get("_victim_mode", False):
             # VLLM_TPU_OFFLOAD_TIER_POLICY=victim: nothing is stored on compute.
             # The caller's bookkeeping advances as for an all-resident batch;
@@ -1200,15 +1195,7 @@ class RaidenOffloadingManager(OffloadingManager):
             return PrepareStoreOutput(
                 keys_to_store=[], store_spec=RaidenLoadStoreSpec([]), evicted_keys=[]
             )
-        resident_keys: list[OffloadKey] = []
-        keys_to_store = self._keys_needing_store(
-            keys,
-            record_resident=resident_keys if self._lru_refresh_on_store else None,
-        )
-        if self._lru_refresh_on_store and resident_keys:
-            # The store skips these, and nothing else refreshes them while HBM
-            # serves the chain; this flush is the last look before HBM evicts it.
-            self.touch(resident_keys)
+        keys_to_store = self._keys_needing_store(keys)
         if len(keys_to_store) > self._capacity_keys:
             return None
         # Atomic admission happens at job-submit time via insert; in-flight
@@ -1225,9 +1212,162 @@ class RaidenOffloadingManager(OffloadingManager):
         """Victim policy: prepare_store stores nothing; see prepare_victim_store."""
         self.__dict__["_victim_mode"] = bool(on)
 
-    def _keys_needing_store(
-        self, keys, *, record_resident: list[OffloadKey] | None = None
-    ) -> list[OffloadKey]:
+    # -- exclusive restore (VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE) ---------------
+
+    def set_exclusive_restore(self, on: bool, defer: bool = False) -> None:
+        """Evict a landed load's local host entries (``defer``: on the parent
+        job's verdict via ``excl_resolve``). Refuses a store without ``evict``."""
+        if on and not hasattr(self._store, "evict"):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE "
+                "needs a Raiden build whose KVCacheStore has evict(); this one "
+                "does not"
+            )
+        self._excl = bool(on)
+        self._excl_defer = bool(on and defer)
+
+    def excl_resolve(self, job_id: int, success: bool) -> None:
+        """The parent load of a deferred child ended: evict on success; on
+        failure keep the host entries (the scheduler recomputes the job)."""
+        local = self._excl_deferred.pop(job_id, None)
+        if local is None:
+            return
+        if success:
+            self._excl_evict(local)
+        else:
+            self._excl_counts["abandoned"] += len(local)
+
+    def _excl_evict(self, sub_hashes: list[bytes]) -> None:
+        if not sub_hashes:
+            return
+        # Not under _eviction_lock: the store fires the eviction callback,
+        # which takes it, before evict returns.
+        self._excl_evicting = frozenset(sub_hashes)
+        try:
+            evicted = int(self._store.evict(list(sub_hashes)))
+        finally:
+            self._excl_evicting = frozenset()
+        counts = self._excl_counts
+        counts["calls"] += 1
+        counts["asked"] += len(sub_hashes)
+        counts["evicted"] += evicted
+
+    def excl_stats(self) -> dict[str, int]:
+        """Exclusive-restore counters, plus held keys discarded."""
+        return dict(self._excl_counts, discarded=self._held_discarded)
+
+    # -- superseded-state demotion (VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED) --
+
+    def set_demote(self, on: bool) -> None:
+        """Keys queued by ``demote`` keep answering lookups; before a store's
+        insert this class evicts them, oldest first, until the store fits, so
+        no live entry leaves while a demoted one is held. The queue lives here
+        over ``KVCacheStore.evict``. Refuses a store without evict and an
+        untracked store (the room estimate reads the held keys)."""
+        if not on:
+            return
+        if not hasattr(self._store, "evict"):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: "
+                "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED needs a Raiden build "
+                "whose KVCacheStore has evict(); this one does not"
+            )
+        if self._held is None:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: "
+                "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED needs a store that "
+                "tracks its held keys (VLLM_TPU_OFFLOAD_TIER_CLASSES=1)"
+            )
+        self._demoted = OrderedDict()
+
+    def holds(self, key: OffloadKey) -> bool:
+        """Whether this store holds the key (its held keys; a probe when
+        untracked)."""
+        if self._held is not None:
+            with self._eviction_lock:
+                return key in self._held
+        sub_hashes = self._sub_hashes(key)
+        matches = self._probe(sub_hashes)
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        return len(matches) == len(sub_hashes) and all(
+            block.status in host for _, block in matches
+        )
+
+    def demote(self, keys: Sequence[OffloadKey]) -> int:
+        """Queues the held keys (not already queued, not in flight) for
+        eviction ahead of every live entry. Returns how many were queued."""
+        queue = self._demoted
+        if queue is None:
+            return 0
+        added = 0
+        for key in keys:
+            if key in queue or key in self._inflight_store_keys or not self.holds(key):
+                continue
+            queue[key] = None
+            added += 1
+        while len(queue) > self._capacity_keys:
+            queue.popitem(last=False)
+        counts = self._demote_counts
+        counts["demote_keys"] += added
+        counts["demoted_sub_hashes"] += added * self._device_block_size_factor
+        return added
+
+    def _demote_before_insert(self, keys: list[OffloadKey]) -> int:
+        """Before a store of ``keys``: they leave the queue (stored afresh),
+        and the oldest demoted keys are evicted until the estimated free host
+        blocks fit them. Returns the keys evicted."""
+        queue = self._demoted
+        assert queue is not None
+        for key in keys:
+            queue.pop(key, None)
+        if not queue:
+            return 0
+        held = self._held
+        assert held is not None
+        factor = self._device_block_size_factor
+        with self._eviction_lock:
+            num_held = len(held)
+            partial = sum(
+                factor - len(lost) for lost in self._evicted_sub_hashes.values()
+            )
+        others = len(self._inflight_store_keys - set(keys))
+        free = self._capacity_keys * factor - (num_held + others) * factor - partial
+        deficit = -(-(len(keys) * factor - free) // factor)
+        counts = self._demote_counts
+        counts["room_calls"] += 1
+        evicted = 0
+        while deficit > 0 and queue:
+            batch = []
+            while queue and len(batch) < deficit:
+                key, _ = queue.popitem(last=False)
+                if self.holds(key):
+                    batch.append(key)
+                else:
+                    counts["stale"] += 1
+            if not batch:
+                break
+            # Not under _eviction_lock: the store fires the eviction callback,
+            # which takes it, before evict returns.
+            self._store.evict(self._expand_keys(batch))
+            gone = [key for key in batch if not self.holds(key)]
+            kept = [key for key in batch if key not in gone]
+            # A pinned key (a load in flight) stays demoted.
+            for key in kept:
+                queue[key] = None
+            counts["requeued"] += len(kept)
+            evicted += len(gone)
+            deficit -= len(gone)
+            if not gone:
+                break
+        counts["evicted"] += evicted
+        return evicted
+
+    def demote_stats(self) -> dict[str, int]:
+        if self._demoted is None:
+            return {}
+        return dict(self._demote_counts, queued=len(self._demoted))
+
+    def _keys_needing_store(self, keys) -> list[OffloadKey]:
         """Keys not in flight and not wholly resident (host or a peer).
 
         Probes with ``pin_found=False`` so plain LRU order is left untouched;
@@ -1255,22 +1395,18 @@ class RaidenOffloadingManager(OffloadingManager):
             if len(matches) == len(sub_hashes) and all(
                 block.status in resident_statuses for _, block in matches
             ):
-                is_local = all(block.status in host_statuses for _, block in matches)
-                if is_local and record_resident is not None:
-                    record_resident.append(key)
-                if is_local and slru is not None:
-                    if record_resident is not None:
-                        rehit_keys.append(key)
-                    else:
-                        held = [
-                            h
-                            for h, blk in self._store.lookup(sub_hashes)
-                            if blk.status not in skip_release
-                        ]
-                        if held:
-                            self._store.release(held)
-                            if len(held) == len(sub_hashes):
-                                rehit_keys.append(key)
+                if slru is not None and all(
+                    block.status in host_statuses for _, block in matches
+                ):
+                    held = [
+                        h
+                        for h, blk in self._store.lookup(sub_hashes)
+                        if blk.status not in skip_release
+                    ]
+                    if held:
+                        self._store.release(held)
+                        if len(held) == len(sub_hashes):
+                            rehit_keys.append(key)
                 continue
             keys_to_store.append(key)
         if slru is not None and rehit_keys:
@@ -1313,9 +1449,6 @@ class RaidenOffloadingManager(OffloadingManager):
                 if parsed is None:
                     continue
                 key, sub_idx = parsed
-                slru = self.__dict__.get("_slru")
-                if slru is not None:
-                    slru.on_evict(key)
                 sub_indices = self._evicted_sub_hashes.setdefault(key, set())
                 if not sub_indices:
                     # Report eviction on the first sub-block loss: the logical
@@ -1377,111 +1510,6 @@ class RaidenOffloadingManager(OffloadingManager):
     # -- job submission bridge (called by the connector scheduler) --------
 
     def submit_store_job(
-        self,
-        job_id: int,
-        keys: list[OffloadKey],
-        device_block_ids: list[int],
-        *,
-        paced: bool = True,
-    ) -> None:
-        """Admit and launch a store job, as pieces when saves are paced.
-
-        `paced=False` launches it whole: a store that must finish before this
-        step's forward (write-back late store, drained by this step's flush)
-        cannot leave pieces queued, since the flush cancels queued pieces."""
-        if (
-            not paced
-            or self.__dict__.get("_victim_mode", False)
-            or self._max_inflight_stores <= 0
-            or not keys
-        ):
-            self._submit_store_batch(job_id, keys, device_block_ids)
-            return
-        keys_per_piece = max(
-            self._max_inflight_stores // self._device_block_size_factor, 1
-        )
-        # Device-block order, so each piece keeps runs of consecutive blocks.
-        device_block_ids, keys = map(
-            list, zip(*sorted(zip(device_block_ids, keys), key=lambda p: p[0]))
-        )
-        self._store_jobs[job_id] = _PacedStore(
-            deque(
-                (keys[i : i + keys_per_piece], device_block_ids[i : i + keys_per_piece])
-                for i in range(0, len(keys), keys_per_piece)
-            )
-        )
-        self._launch_queued_stores()
-
-    def _launch_queued_stores(self) -> None:
-        """Launch store pieces while fewer than `_max_inflight_stores`
-        sub-blocks are saving.
-
-        A save reads the KV pool from HBM while the next forward writes it, and
-        the forward waits for every read already issued, so one large save
-        stalls every running request for its whole duration. Each piece is
-        its own insert + save, so the store's host-capacity check covers
-        exactly what the piece saves.
-        """
-        self._fold_store_pieces()
-        for job_id, job in list(self._store_jobs.items()):
-            while job.queued:
-                if sum(self._piece_sub_blocks.values()) >= self._max_inflight_stores:
-                    return
-                keys, device_block_ids = job.queued.popleft()
-                piece_id = self._next_piece_id
-                self._next_piece_id -= 1
-                self._piece_parent[piece_id] = job_id
-                self._piece_sub_blocks[piece_id] = (
-                    len(keys) * self._device_block_size_factor
-                )
-                job.live.add(piece_id)
-                self._submit_store_batch(piece_id, keys, device_block_ids)
-                # A piece can finish inside the submit (insert rejected,
-                # nothing new to save): give its room back at once.
-                self._fold_store_pieces()
-
-    def _fold_store_pieces(self) -> None:
-        """Replace finished pieces by their job's finish, once its last piece
-        is done."""
-        kept: list[FinishedJob] = []
-        for finished in self._finished:
-            job_id = self._piece_parent.pop(finished.job_id, None)
-            if job_id is None:
-                kept.append(finished)
-                continue
-            self._piece_sub_blocks.pop(finished.job_id, None)
-            job = self._store_jobs[job_id]
-            job.live.discard(finished.job_id)
-            job.failed |= not finished.success
-            if not job.live and not job.queued:
-                del self._store_jobs[job_id]
-                kept.append(
-                    FinishedJob(
-                        job_id=job_id, op=AdmissionOp.STORE, success=not job.failed
-                    )
-                )
-        self._finished = kept
-
-    def _cancel_queued_store_pieces(self, job_ids: set[int]) -> set[int]:
-        """Drop the unlaunched pieces of `job_ids` (their source blocks are
-        about to be reused); return the ids of their launched pieces."""
-        pieces: set[int] = set()
-        for job_id in job_ids & self._store_jobs.keys():
-            job = self._store_jobs[job_id]
-            if job.queued:
-                job.failed = True
-                for keys, _ in job.queued:
-                    self._inflight_store_keys.difference_update(keys)
-                job.queued.clear()
-            if not job.live:
-                del self._store_jobs[job_id]
-                self._finished.append(
-                    FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=False)
-                )
-            pieces |= job.live
-        return pieces
-
-    def _submit_store_batch(
         self, job_id: int, keys: list[OffloadKey], device_block_ids: list[int]
     ) -> None:
         """Admit and launch a store job after all worker ranks acknowledge
@@ -1769,13 +1797,30 @@ class RaidenOffloadingManager(OffloadingManager):
         if admission.op == AdmissionOp.STORE:
             self._inflight_store_keys.difference_update(admission.keys)
             slru = self.__dict__.get("_slru")
-            if success and slru is not None:
+            if success and (self._held is not None or slru is not None):
+                now = time.time()
                 with self._eviction_lock:
                     for key in admission.keys:
-                        slru.record_insert(key)
+                        if self._held is not None and key not in self._held:
+                            self._held[key] = now
+                            self._held_stored += 1
+                        if slru is not None:
+                            slru.record_insert(key)
+            saved = set(admission.saved_sub_hashes)
             self._finished.append(
                 FinishedJob(
-                    job_id=admission.job_id, op=AdmissionOp.STORE, success=success
+                    job_id=admission.job_id,
+                    op=AdmissionOp.STORE,
+                    success=success,
+                    stored_keys=(
+                        [
+                            key
+                            for key in admission.keys
+                            if all(h in saved for h in self._sub_hashes(key))
+                        ]
+                        if success
+                        else []
+                    ),
                 )
             )
         else:
@@ -1795,6 +1840,18 @@ class RaidenOffloadingManager(OffloadingManager):
                     with self._eviction_lock:
                         for key in local_keys:
                             slru.record_hit(key)
+            if success and self.__dict__.get("_excl", False):
+                # The bytes are in HBM now: the host copy only duplicates them.
+                # Peer and storage reads left no local entry to evict.
+                local = [
+                    h
+                    for h in admission.sub_hashes
+                    if h not in admission.remote_sub_hashes
+                ]
+                if self._excl_defer:
+                    self._excl_deferred[admission.job_id] = local
+                else:
+                    self._excl_evict(local)
             self._finished.append(
                 FinishedJob(
                     job_id=admission.job_id,
@@ -3479,15 +3536,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 key_namespace=self.key_namespace,
                 secondary_backend_configs=secondary_backend_configs,
                 dp_rank=self.dp_rank,
-                host_order_dma=self.host_store.host_order_dma,
-                lru_refresh_on_store=self.host_store.lru_refresh >= 1,
-                max_inflight_load_sub_blocks=self._sub_blocks(
-                    self.host_store.max_inflight_load_mib
-                ),
-                max_inflight_store_sub_blocks=self._sub_blocks(
-                    self.host_store.max_inflight_store_mib
-                ),
-                max_inflight_load_runs=self.host_store.max_inflight_load_runs,
                 slru_probation_frac=slru_frac,
             )
         return self._manager

@@ -192,6 +192,10 @@ if TYPE_CHECKING:
     EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK: bool = False
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
+    VLLM_TPU_OFFLOAD_TELEMETRY_S: float = 60.0
+    VLLM_TPU_OFFLOAD_TIER_CLASSES: bool = False
+    VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO: float = 4.7
+    VLLM_TPU_OFFLOAD_TIER_KEY_ROWS: bool = False
     VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
     VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
     VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
@@ -1275,6 +1279,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # How many times an offload save whose transfer failed is retried.
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES": env_int("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
+    # Offload connector: period in seconds for cumulative host-tier telemetry
+    # logs (<= 0 disables). Host-only.
+    "VLLM_TPU_OFFLOAD_TELEMETRY_S": env_float("VLLM_TPU_OFFLOAD_TELEMETRY_S", 60.0),
+    # Host tier in size classes: one Raiden store for each set of pool regions
+    # a group of offloaded caches uses, so an entry moves only the rows its
+    # group occupies (offload/tier_classes.py). Local host DRAM tier only.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CLASSES": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_CLASSES", default=False
+    ),
+    # Token-blocks held per checkpoint when the tier classes split the byte
+    # budget: attention classes hold this many entries per state-class entry.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO": env_float(
+        "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO", 4.7
+    ),
+    # With the tier classes: the compressed-key class keeps only the keys'
+    # leading bytes of each page, registering each region as a view of
+    # finer rows. Needs a Raiden build that accepts that view. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS", default=False
+    ),
     # Host-tier eviction policy layered over Raiden's stock KVCacheStore LRU
     # (offload/slru.py). Empty or "lru" (default): untouched C++ LRU. "slru":
     # scan-resistant Segmented LRU on attention (token-block) classes / flat
@@ -1294,13 +1320,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC": env_float(
         "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC", 0.25
     ),
-    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: skip saving superseded turn-t
-    # Mamba/GDN/PLE checkpoints to the host tier when a single-line request
-    # resumed from checkpoint t and completed a strictly deeper prompt
-    # checkpoint t+1. Shared fork/branch checkpoints (resumed by >= 2 distinct
-    # requests) are kept. When SLRU is also active on state classes (slru_all),
-    # superseded checkpoints are demoted from protected to probation.
-    # 100% lossless; default off. Host-only.
+    # With VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 and
+    # VLLM_TPU_OFFLOAD_TIER_POLICY=victim: a state checkpoint a request resumed
+    # from and passed with a newer checkpoint of its own is skipped by the
+    # victim host tier when HBM evicts it (marked at request free in
+    # core/mamba_checkpoint_retention.py; peeked in async victim top-up and
+    # consumed in offload/victim.py select_victims as victim_superseded). A
+    # checkpoint published by a request strictly below its own newest (a
+    # shared-prefix junction) is never marked, and a resumed checkpoint not
+    # passed by a newer one is unmarked. Default off. Host-only.
     "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", default=False
     ),
