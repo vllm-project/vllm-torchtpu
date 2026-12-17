@@ -14,6 +14,7 @@
 """CSA2 gather-overlap pipeline, KV cache publication, and SWA word-pool tests."""
 
 import re
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -96,11 +97,69 @@ def test_gather_chunk_size_for_compiled_query_buckets():
         assert csa2_gather_chunk_size(tokens) == 128
 
 
+@pytest.mark.parametrize("onehot", [False, True])
+@pytest.mark.parametrize("non_causal", [False, True])
+def test_swa_metadata_strided_pages_and_empty_request(onehot, non_causal):
+    # First request straddles pages 4/5. At position 159, one extra
+    # noncausal history token brings page 0 back into the window.
+    metadata, bounds, records = prepare_swa_metadata(
+        jnp.arange(1, 19, dtype=jnp.int32).reshape(3, 6),
+        jnp.array([0, 3, 3, 5], jnp.int32),
+        jnp.array([159, 160, 161, 0, 1, 0, 0], jnp.int32),
+        jnp.array([72, 0, 0], jnp.int32),
+        page_size=32,
+        page_stride=64,
+        row_offset=32,
+        non_causal=non_causal,
+        onehot_requests=onehot,
+    )
+    first = [0, 72, 3, 5, 7, 9, 11, 13] if non_causal else [32, 72, 5, 7, 9, 11, 13, 0]
+    np.testing.assert_array_equal(metadata, [first, [0] * 8, [0, 0, 27, 0, 0, 0, 0, 0]])
+    np.testing.assert_array_equal(
+        bounds, [[31 if non_causal else 32, 162], [0, 0], [0, 2]]
+    )
+    np.testing.assert_array_equal(records, [383, 416, 417, 864, 865, -1, -1])
+
+
+@pytest.mark.parametrize("onehot", [False, True])
 @pytest.mark.parametrize("width", [64, 512])
-def test_prepare_main_records_native_matches_numpy_reference(width):
+def test_prepare_main_records_native_matches_numpy_reference(width, onehot):
+    _check_main_records(width, onehot, np.array([0, 0, 5, 11, 12], np.int32), 15)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("fused", [False, True])
+def test_prepare_main_records_tpu(sparsecore_device, fused, monkeypatch):
+    if problem := prep.tpu_version_problem():
+        pytest.skip(problem)
+    from vllm_torchtpu.kernels.deepseek_v4.core_attention import sparse_mla
+
+    monkeypatch.setattr(
+        prep, "_mode", prep.FusionMode.REQUIRE if fused else prep.FusionMode.OFF
+    )
+    starts = np.arange(17, dtype=np.int32) * 6
+    starts[-1] -= 3
+    # Force a fresh trace so the policy is read even if this shape was cached.
+    prepare_main_records.clear_cache()
+    try:
+        with (
+            patch.object(
+                prep, "main_records_call", wraps=prep.main_records_call
+            ) as matrix,
+            patch.object(
+                sparse_mla, "gather_page_ids", wraps=sparse_mla.gather_page_ids
+            ) as gather,
+        ):
+            _check_main_records(512, True, starts, 96)
+            assert matrix.called == fused
+            assert gather.called != fused
+    finally:
+        prepare_main_records.clear_cache()
+
+
+def _check_main_records(width, onehot, starts, tokens):
     rng = np.random.default_rng(19)
-    tokens, requests, page_size, cols = 15, 4, 128, 16
-    starts = np.array([0, 0, 5, 11, 12], np.int32)  # empty req + 3 trailing pad rows
+    requests, page_size, cols = len(starts) - 1, 128, 128
     physical_pages = rng.integers(1, 200, (requests, cols), dtype=np.int32)
     selected = np.full((tokens, width), -1, dtype=np.int32)
     for t in range(tokens):
@@ -114,6 +173,7 @@ def test_prepare_main_records_native_matches_numpy_reference(width):
         jnp.asarray(physical_pages),
         jnp.asarray(starts),
         page_size=page_size,
+        onehot_requests=onehot,
     )
     expected_records = np.full((tokens, 512), -1, dtype=np.int32)
     expected_counts = np.zeros(tokens, dtype=np.int32)
@@ -422,7 +482,7 @@ def test_chunked_attention_preserves_requests_and_reusable_kv(
         )
 
     output, gathered_words, gathered_scales = pipeline(chunk_size)
-    for chunk in (chunk_size, tokens):
+    for chunk in (48, chunk_size, tokens):
         reference = pipeline(chunk)
         for variant, default in zip(pipeline(chunk, deep_gather=True), reference):
             np.testing.assert_array_equal(variant, default)

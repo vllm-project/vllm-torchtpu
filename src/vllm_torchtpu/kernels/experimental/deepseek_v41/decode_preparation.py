@@ -232,6 +232,7 @@ def _half_vmem() -> pltpu.CompilerParams:
 
 
 def pack_matrix(records, values, *, base, capacity, padded):
+    """Pack SWA updates for 64-record pages, reserving page zero as null."""
     n = values.shape[0]
     local = jnp.where(
         (max(base, 64) <= records.T) & (base + capacity > records.T),
