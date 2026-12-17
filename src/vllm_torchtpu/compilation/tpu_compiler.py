@@ -283,6 +283,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # load (layers/adapter/expert_placement.py); every program is the unplaced
     # model's, so a placed server reuses its compile cache.
     "TPU_EXPERT_PLACEMENT",
+    # Where routing counts are written; whether they are counted is hashed in
+    # compute_tpu_compilation_hash.
+    "TPU_MOE_ROUTING_COUNTS_DIR",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
     "VLLM_TPU_STATIC_POOLER",
@@ -621,6 +624,10 @@ def compute_tpu_compilation_hash(
     features = model_features.compile_key_features()
     if features:
         factors["model_features"] = features
+    # Counting routes adds buffers and ops to the forward; the directory does
+    # not. Without counting the key is unchanged.
+    if envs.TPU_MOE_ROUTING_COUNTS_DIR:
+        factors["moe_routing_counts"] = True
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.

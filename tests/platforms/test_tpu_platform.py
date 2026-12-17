@@ -57,6 +57,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
     _validate_peer_replay_config,
     _validate_phased_profiling_config,
     _validate_routed_experts_config,
+    _validate_routing_counts_config,
     get_tpu_multihost_topology,
 )
 
@@ -486,6 +487,26 @@ class TestTpuPlatform:
     ):
         vllm_config.speculative_config = MagicMock(rejection_sample_method=method)
         with pytest.raises(NotImplementedError, match="rejection_sample_method"):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_checks_routing_counts(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        """Startup runs the TPU_MOE_ROUTING_COUNTS_DIR check on the config."""
+
+        class _Checked(Exception):
+            pass
+
+        def check(config):
+            assert config is vllm_config
+            raise _Checked
+
+        monkeypatch.setattr(tpu_platform, "_validate_routing_counts_config", check)
+        with pytest.raises(_Checked):
             TpuPlatform.check_and_update_config(vllm_config)
 
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -1905,6 +1926,82 @@ class TestRoutedExpertsConfigValidation:
         monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v2")
 
         _validate_routed_experts_config(self._config())
+
+
+class TestRoutingCountsConfigValidation:
+    """Startup rejects each setting under which routing counts would not see
+    exactly each engine's tokens, and names it in the error."""
+
+    # Each rejected setting's name in the error.
+    SETTINGS = (
+        "PCP",
+        "MoE sequence parallelism",
+        "TPU_K3_SP_PREFILL",
+        "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
+        "Qwen4Exp",
+    )
+
+    @staticmethod
+    def _config(
+        *,
+        data_parallel_size=1,
+        pcp_size=1,
+        use_sequence_parallel_moe=False,
+        model_type="qwen3_5_moe_text",
+    ):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_size=data_parallel_size,
+                prefill_context_parallel_size=pcp_size,
+                use_sequence_parallel_moe=use_sequence_parallel_moe,
+            ),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type)
+            ),
+        )
+
+    @pytest.fixture(autouse=True)
+    def _counting(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TPU_MOE_ROUTING_COUNTS_DIR", str(tmp_path))
+
+    def test_data_parallel_passes(self):
+        """Each DP engine counts its own block of the gathered rows."""
+        _validate_routing_counts_config(self._config(data_parallel_size=8))
+
+    def test_without_counting_nothing_is_checked(self, monkeypatch):
+        monkeypatch.delenv("TPU_MOE_ROUTING_COUNTS_DIR")
+
+        _validate_routing_counts_config(self._config(pcp_size=2))
+
+    @pytest.mark.parametrize(
+        "kwargs,env,setting",
+        [
+            ({"pcp_size": 2}, {}, "PCP"),
+            (
+                {"use_sequence_parallel_moe": True},
+                {},
+                "MoE sequence parallelism",
+            ),
+            ({}, {"TPU_K3_SP_PREFILL": "1"}, "TPU_K3_SP_PREFILL"),
+            (
+                {},
+                {"MOE_FUSED_EP_KERNEL_IMPL": "adaptive"},
+                "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
+            ),
+            # Its MoE block picks the experts without `route()`.
+            ({"model_type": "qwen4_exp_text"}, {}, "Qwen4Exp"),
+            ({"model_type": "qwen4_moe_text"}, {}, "Qwen4Exp"),
+        ],
+    )
+    def test_unsupported_setting_is_named(self, monkeypatch, kwargs, env, setting):
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        with pytest.raises(NotImplementedError, match=setting) as error:
+            _validate_routing_counts_config(self._config(**kwargs))
+        # The settings that are off are not named.
+        named = [s for s in self.SETTINGS if s != setting and s in str(error.value)]
+        assert not named
 
 
 def test_config_hook_registers_tpu_kv_connectors_by_name():

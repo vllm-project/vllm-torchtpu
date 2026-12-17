@@ -19,10 +19,10 @@ rank holding the busiest experts sets the pace of every MoE layer. This tool
 moves experts between ranks so that each rank's routes come close to the
 mean.
 
-Its input is routing counts files ``DIR/routing-counts-*.npz``, for example
-one per DP engine and pipeline stage, each with ``counts`` [layers, experts]
-(routes to each checkpoint expert) and ``layers`` [layers] (each row's table
-layer index).
+Its input is the files ``TPU_MOE_ROUTING_COUNTS_DIR=DIR`` makes each DP engine
+and pipeline stage write (``layers/adapter/moe_routing_counts.py``):
+``DIR/routing-counts-*.npz`` with ``counts`` [layers, experts] (routes to each
+checkpoint expert) and ``layers`` [layers] (each row's table layer index).
 Use one DIR per model version and per serving role (prefill, decode): each
 role routes its own traffic and may serve its own EP size. The tool sums the
 files by layer and balances each layer for the EP size that will serve the
@@ -42,14 +42,20 @@ import os
 
 import numpy as np
 
-# Routing counts files: <DIR>/routing-counts-*.npz.
+# Routing counts files: <TPU_MOE_ROUTING_COUNTS_DIR>/routing-counts-*.npz.
 COUNTS_PREFIX = "routing-counts-"
 
 
+def save_counts(file, layers: np.ndarray, counts: np.ndarray) -> None:
+    """Write a routing counts file: each row's table layer index ``layers``
+    [layers] and its routes to each checkpoint expert ``counts`` [layers,
+    experts], nothing else."""
+    np.savez(file, counts=counts, layers=layers)
+
+
 def load_counts_file(file) -> tuple[np.ndarray, np.ndarray]:
-    """A routing counts file's ``layers`` [layers] (each row's table layer
-    index) and ``counts`` [layers, experts] (its routes to each checkpoint
-    expert)."""
+    """A routing counts file's ``layers`` [layers] and ``counts`` [layers,
+    experts] (see `save_counts`)."""
     with np.load(file) as data:
         return data["layers"], data["counts"]
 
@@ -110,7 +116,7 @@ def main(argv=None) -> None:
     parser.add_argument(
         "counts",
         nargs="+",
-        help="directories of routing-counts-*.npz files, or routing counts files",
+        help="TPU_MOE_ROUTING_COUNTS_DIR directories or routing counts files",
     )
     parser.add_argument("out", help="placement table to write (.json)")
     parser.add_argument("--ep-size", type=int, required=True)
