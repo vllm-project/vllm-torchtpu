@@ -39,7 +39,12 @@ import bq_utils
 
 
 def parse_and_upload(
-    file_path, record_id, dry_run=False, prefill_chips=None, decode_chips=None
+    file_path,
+    record_id,
+    dry_run=False,
+    prefill_chips=None,
+    decode_chips=None,
+    proxy_kind=None,
 ) -> bool:
     chips = bench_metrics.physical_chips(
         prefill_chips=prefill_chips, decode_chips=decode_chips
@@ -119,6 +124,9 @@ def parse_and_upload(
                 config_dict["prefill_chips"] = prefill_chips
                 config_dict["decode_chips"] = decode_chips
 
+            if proxy_kind:
+                config_dict["proxy_kind"] = proxy_kind
+
             metrics = [("vllm_bench", bq_utils.extract_bench_metrics(data))]
             derived = bench_metrics.bench_derived_metrics(
                 data, prefill_chips=prefill_chips, decode_chips=decode_chips
@@ -163,6 +171,11 @@ def main(argv=None) -> int:
         "--decode-chips", type=_chip_count, help="Chips serving the decode pool"
     )
     parser.add_argument(
+        "--proxy-kind",
+        choices=("router", "toy"),
+        help="Disaggregated proxy fronting the prefill/decode pair",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="Print the SQL without executing it"
     )
     args = parser.parse_args(argv)
@@ -177,6 +190,7 @@ def main(argv=None) -> int:
         dry_run=args.dry_run,
         prefill_chips=args.prefill_chips,
         decode_chips=args.decode_chips,
+        proxy_kind=args.proxy_kind,
     )
     return 0 if ok else 1
 

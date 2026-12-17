@@ -292,9 +292,10 @@ RUN apt-get update && \
 ENV CXX=g++
 ENV CC=gcc
 
-# The P/D router the disaggregated benchmark clients start when the serve
-# config asks for it (AGENTX_PROXY=router). A client-side tool, so ci and
-# dev only; prod serves and does not route.
+# The P/D router the disaggregated benchmark clients start: always for the
+# Qwen3.5 1P1D pair (disagg_benchmark.sh), and for Kimi-K3 when the serve
+# config sets AGENTX_PROXY=router. A client-side tool, so ci and dev only;
+# prod serves and does not route.
 COPY --from=router-build /usr/local/bin/vllm-router /usr/local/bin/vllm-router
 
 # Start from an empty PYTHONPATH; the dev and prod stages set their own.

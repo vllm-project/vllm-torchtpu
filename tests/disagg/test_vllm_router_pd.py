@@ -14,7 +14,8 @@
 
 """vllm-router's prefill/decode mode speaks the toy proxy's two-hop protocol.
 
-The image ships vllm-router (docker/Dockerfile, stage `router-build`) and
+The image ships vllm-router (docker/Dockerfile, stage `router-build`).
+disagg_benchmark.sh starts it in front of the Qwen3.5 1P1D pair, and
 k3_agentx_client_pod.sh starts it in place of examples/disagg/toy_proxy_server.py
 when a config sets AGENTX_PROXY=router. The engines see the same two hops
 either way: the prefill request with max_tokens=1 and no streaming, then the

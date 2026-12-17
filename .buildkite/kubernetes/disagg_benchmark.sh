@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The client of the 1P1D disaggregated benchmark: brings up the proxy in front
-# of the two engines, sweeps concurrency and publishes each cell.
+# The client of the 1P1D disaggregated benchmark: brings up vllm-router in
+# front of the two engines, sweeps concurrency and publishes each cell.
 #
 # Run as the `benchmark` role of manifests/workloads/qwen3.5-397b-1p1d.yaml,
 # which passes WORKLOAD_NAME. The engines are reached by JobSet's per-pod DNS,
@@ -80,7 +80,7 @@ fi
 # command that writes the rows.
 build_parser_cmd() {
   parser_cmd=(python3 "$repo_dir/.buildkite/scripts/parse_gke_results.py"
-    "$1" "$2" "${chip_args[@]}")
+    "$1" "$2" "${chip_args[@]}" --proxy-kind=router)
 }
 if [ "$check_args" -eq 1 ]; then
   build_parser_cmd RESULT_FILE RECORD_ID
@@ -101,9 +101,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/disagg_proxy_lib.sh"
 prefill_host=${prefill_host:-${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}}
 decode_host=${decode_host:-${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}}
 
-echo "Starting proxy server..."
-start_disagg_proxy "$repo_dir" "$prefill_host" "$decode_host" "$engine_port" "$proxy_port"
-
 echo "Waiting for prefill ($prefill_host) and decode ($decode_host) servers..."
 # Bounded wait: a server whose engine dies during startup
 # can leave its API process (and /health) hanging forever.
@@ -112,7 +109,6 @@ echo "Waiting for prefill ($prefill_host) and decode ($decode_host) servers..."
 # seconds this count assumes.
 health_tries=0
 until curl -fsS -m 10 "http://$prefill_host:$engine_port/health" && curl -fsS -m 10 "http://$decode_host:$engine_port/health"; do
-  require_proxy
   health_tries=$((health_tries+1))
   if [ "$health_tries" -gt 1080 ]; then
     echo "ERROR: servers not healthy after 3h; failing the benchmark."
@@ -123,6 +119,9 @@ until curl -fsS -m 10 "http://$prefill_host:$engine_port/health" && curl -fsS -m
 done
 
 echo "Both prefill and decode servers are HEALTHY!"
+
+echo "Starting vllm-router on port $proxy_port..."
+start_disagg_proxy "$prefill_host" "$decode_host" "$engine_port" "$proxy_port"
 
 mkdir -p "$bench_results_dir"
 model="Qwen/Qwen3.5-397B-A17B-FP8"
@@ -173,6 +172,7 @@ publish_result() {
 run_cell() {
   local filename=$1 concurrency=$2 input_len=$3 output_len=$4 num_prompts=$5 pmetrics=$6
   local path="$bench_results_dir/$filename"
+  require_proxy
   echo "Starting benchmark cell: $filename (c=$concurrency, i=$input_len, o=$output_len, n=$num_prompts)"
   vllm bench serve \
     --backend=openai \
