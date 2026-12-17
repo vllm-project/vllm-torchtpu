@@ -22,8 +22,9 @@ publish_result runs, so the chip flags asserted here are the ones each
 published row gets.
 
 The end-to-end runs point the script at a stub engine (make_gateway), and put
-stubs of vllm-router, vllm, parse_gke_results.py and buildkite-agent in its way
-that record how they were called.
+stubs of vllm-router, vllm, lm_eval, parse_gke_results.py and buildkite-agent
+in its way that record how they were called. run_eval_flow.sh is the real one
+or a stub that records its arguments.
 """
 
 import json
@@ -44,6 +45,8 @@ _SCRIPT = (
     / "disagg_benchmark.sh"
 )
 _MANIFEST = _SCRIPT.parent / "manifests" / "workloads" / "qwen3.5-397b-1p1d.yaml"
+_REPO = _SCRIPT.parents[2]
+_CONFIG = _REPO / "scripts/vllm/benchmarking/configs/qwen3.5-397b-fp8-1p1d.sh"
 _BASH = shutil.which("bash")
 
 
@@ -164,23 +167,40 @@ _CELLS = [
     ],
 ]
 
-# Records its arguments and pid, answers /health on --port, and stays up until
-# the script that started it exits.
+# Records its arguments and pid, forwards every request on --port to the decode
+# engine, and stays up until the script that started it exits.
 _ROUTER_UP = """\
-import http.server, os, pathlib, sys, threading, time
+import http.server, os, pathlib, sys, threading, time, urllib.request
 log = pathlib.Path(os.environ["STUB_LOG_DIR"])
 (log / "vllm-router.args").write_text("\\n".join(sys.argv[1:]) + "\\n")
 (log / "vllm-router.pid").write_text(str(os.getpid()))
 with (log / "events.log").open("a") as f:
     f.write("vllm-router\\n")
-class Health(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200 if self.path == "/health" else 404)
+upstream = sys.argv[sys.argv.index("--decode") + 1]
+class Router(http.server.BaseHTTPRequestHandler):
+    def _forward(self, data=None):
+        req = urllib.request.Request(
+            upstream + self.path, data=data, method=self.command,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as r:
+            status, body = r.status, r.read()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        self._forward()
+    def do_POST(self):
+        self._forward(self.rfile.read(int(self.headers["Content-Length"])))
     def log_message(self, *args):
         pass
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
 port = int(sys.argv[sys.argv.index("--port") + 1])
-server = http.server.HTTPServer(("127.0.0.1", port), Health)
+server = Server(("127.0.0.1", port), Router)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 parent = os.getppid()
 while os.getppid() == parent:
@@ -197,6 +217,8 @@ _RECORD = """\
 import json, os, pathlib, sys
 with (pathlib.Path(os.environ["STUB_LOG_DIR"]) / "{name}.jsonl").open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
+with (pathlib.Path(os.environ["STUB_LOG_DIR"]) / "events.log").open("a") as f:
+    f.write("{name}\\n")
 """
 # Writes a cell whose requests all completed.
 _WRITE_RESULT = """\
@@ -210,6 +232,29 @@ pid_file = pathlib.Path(os.environ["STUB_LOG_DIR"]) / "vllm-router.pid"
 os.kill(int(pid_file.read_text()), signal.SIGKILL)
 pid_file.unlink()
 """
+# Records where it ran, for the relative upload of $ARTIFACTS_DIR.
+_RECORD_CWD = """\
+with (pathlib.Path(os.environ["STUB_LOG_DIR"]) / "buildkite.cwd").open("a") as f:
+    f.write(os.getcwd() + "\\n")
+"""
+# Writes a passing mmlu_pro result where run_eval_flow.sh asks for it.
+_LM_EVAL = """\
+import json, pathlib, sys
+task = sys.argv[sys.argv.index("--tasks") + 1]
+out = pathlib.Path(sys.argv[sys.argv.index("--output_path") + 1])
+metrics = {
+    "exact_match,custom-extract": 0.84,
+    "exact_match_stderr,custom-extract": 0.01,
+}
+(out / f"results_{task}.json").write_text(json.dumps({"results": {task: metrics}}))
+"""
+# Stands in for run_eval_flow.sh: records its arguments and exits {rc}.
+_FLOW = (
+    "#!/bin/sh\n"
+    'echo "run_eval_flow" >> "$STUB_LOG_DIR/events.log"\n'
+    'printf "%s\\n" "$@" > "$STUB_LOG_DIR/run_eval_flow.args"\n'
+    "exit {rc}\n"
+)
 
 
 def _free_port() -> int:
@@ -236,21 +281,40 @@ def _run_pod(
     engine_port: int,
     router: str,
     vllm: str = _WRITE_RESULT,
+    flow_rc: int | None = 0,
+    artifacts_dir: str = "artifacts",
     *,
     fail_first_health: bool = False,
 ) -> tuple[subprocess.CompletedProcess, int]:
-    """Runs the script as the manifest's pod does, with its paths, hosts and
-    ports pointed at the stubs. Returns the run and the proxy port."""
+    """Runs the script as the manifest's pod does, from tmp_path/pod, with its
+    paths, hosts and ports pointed at the stubs. flow_rc=None runs the real
+    run_eval_flow.sh; an int runs a stub that exits with it. Returns the run
+    and the proxy port."""
     repo = tmp_path / "repo"
     _write_exe(
         repo / ".buildkite" / "scripts" / "parse_gke_results.py",
         _RECORD.format(name="parse_gke"),
     )
+    if flow_rc is None:
+        (repo / "scripts").symlink_to(_REPO / "scripts")
+    else:
+        _write_exe(
+            repo / "scripts" / "vllm" / "benchmarking" / "run_eval_flow.sh",
+            _FLOW.format(rc=flow_rc),
+        )
+    # run_benchmarks.sh, which run_eval_flow.sh calls, wants vllm importable.
+    fake_vllm = tmp_path / "site" / "vllm"
+    fake_vllm.mkdir(parents=True)
+    (fake_vllm / "__init__.py").write_text("")
     bin_dir = tmp_path / "bin"
     python = "#!/usr/bin/env python3\n"
     _write_exe(bin_dir / "vllm-router", python + router)
     _write_exe(bin_dir / "vllm", python + _RECORD.format(name="vllm") + vllm)
-    _write_exe(bin_dir / "buildkite-agent", python + _RECORD.format(name="buildkite"))
+    _write_exe(bin_dir / "lm_eval", python + _LM_EVAL)
+    _write_exe(
+        bin_dir / "buildkite-agent",
+        python + _RECORD.format(name="buildkite") + _RECORD_CWD,
+    )
     for noop in ("pip", "sleep"):
         _write_exe(bin_dir / noop, "#!/bin/sh\n")
     # Real curl, with each call logged in order with the router's start.
@@ -268,6 +332,8 @@ def _run_pod(
     curl_body += 'exec /usr/bin/curl "$@"\n'
     _write_exe(bin_dir / "curl", curl_body)
     proxy_port = _free_port()
+    pod_dir = tmp_path / "pod"
+    pod_dir.mkdir()
     proc = subprocess.run(
         [
             _BASH,
@@ -285,7 +351,11 @@ def _run_pod(
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "STUB_LOG_DIR": str(tmp_path),
             "BQ_UPLOAD": "1",
+            "PYTHONPATH": str(tmp_path / "site"),
+            "ARTIFACTS_DIR": artifacts_dir,
+            "LM_EVAL_REQUEST_CACHE_ROOT": str(tmp_path / "lm_eval_cache"),
         },
+        cwd=pod_dir,
         capture_output=True,
         text=True,
         timeout=60,
@@ -360,7 +430,8 @@ def test_every_cell_runs_through_vllm_router_and_is_published(tmp_path, make_gat
             "--proxy-kind=router",
         ]
     assert [argv[-1] for argv in _calls(tmp_path, "buildkite")] == [
-        f"{label}.json" for label, *_ in _CELLS
+        *(f"{label}.json" for label, *_ in _CELLS),
+        "artifacts/**/*",
     ]
 
 
@@ -418,3 +489,103 @@ def test_a_router_that_never_answers_health_times_out(tmp_path):
         f"ERROR: vllm-router did not answer /health on port {proxy_port} within 1s."
         in proc.stdout
     )
+
+
+@pytest.mark.parametrize("flow_rc", [0, 7])
+def test_the_accuracy_suites_run_after_the_cells_and_decide_the_exit_code(
+    tmp_path, make_gateway, flow_rc
+):
+    proc, proxy_port = _run_pod(
+        tmp_path, make_gateway().port, _ROUTER_UP, flow_rc=flow_rc
+    )
+
+    assert proc.returncode == flow_rc, proc.stdout + proc.stderr
+    assert len(_calls(tmp_path, "parse_gke")) == len(_CELLS)
+    events = (tmp_path / "events.log").read_text().splitlines()
+    last_parse = max(i for i, e in enumerate(events) if e == "parse_gke")
+    assert events.index("run_eval_flow") > last_parse, events
+    assert (tmp_path / "run_eval_flow.args").read_text().splitlines() == [
+        "--config",
+        "qwen3.5-397b-fp8-1p1d",
+        "--baseline-config",
+        "qwen3.5-397b-fp8-tp1-dp8-ep",
+        "--base-url",
+        f"http://127.0.0.1:{proxy_port}",
+        "--skip-db-upload",
+    ]
+    assert _calls(tmp_path, "buildkite")[-1] == ["artifact", "upload", "artifacts/**/*"]
+    assert (tmp_path / "buildkite.cwd").read_text().splitlines()[-1] == str(
+        tmp_path / "pod"
+    )
+
+
+def test_the_accuracy_suites_pass_through_the_router(tmp_path, make_gateway):
+    engine = make_gateway(model_ids=["Qwen/Qwen3.5-397B-A17B-FP8"])
+    proc, _ = _run_pod(
+        tmp_path,
+        engine.port,
+        _ROUTER_UP,
+        flow_rc=None,
+        artifacts_dir="perf_eval_results",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # ARTIFACTS_DIR is relative, as the pipeline sets it, and lands under the
+    # directory the pod started in although run_eval_flow.sh runs from the repo.
+    results = tmp_path / "pod" / "perf_eval_results" / "qwen3.5-397b-fp8-1p1d"
+    assert (results / "eval_check_mmlu_pro.md").exists()
+    assert (results / "eval_check_json_schema.md").exists()
+    assert not (results / "results_gsm8k.json").exists()
+    schema = json.loads((results / "results_json_schema.json").read_text())
+    assert schema["meta"]["total_trials"] == 24
+    # json_schema's requests reached the engine through the router.
+    assert ("POST", "/v1/chat/completions") in engine.requests
+    assert _calls(tmp_path, "buildkite")[-1] == [
+        "artifact",
+        "upload",
+        "perf_eval_results/**/*",
+    ]
+
+
+def test_the_1p1d_config_matches_the_engines_it_evaluates(tmp_path):
+    bin_dir = tmp_path / "bin"
+    _write_exe(bin_dir / "vllm", '#!/bin/sh\nprintf "%s\\n" "$@"\n')
+
+    def argv(role: str) -> list[str]:
+        proc = subprocess.run(
+            [_BASH, str(_SCRIPT.parent / "disagg_engine.sh"), role],
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "POD_IP": "127.0.0.1"},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        return proc.stdout.splitlines()
+
+    def flags(role: str) -> dict[str, str]:
+        return dict(
+            line.split("=", 1)
+            for line in argv(role)
+            if line.startswith("--") and "=" in line
+        )
+
+    def flag_value(role: str, flag: str) -> str:
+        args = argv(role)
+        idx = args.index(flag)
+        return args[idx + 1]
+
+    config = subprocess.run(
+        [_BASH, "-c", f'source "{_CONFIG}" && echo "$MAX_MODEL_LEN $MAX_NUM_SEQS"'],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    ).stdout.split()
+
+    assert config[0] == flags("prefill")["--max-model-len"]
+    assert config == [flags("decode")[f] for f in ("--max-model-len", "--max-num-seqs")]
+    for role in ("prefill", "decode"):
+        assert (
+            flag_value(role, "--default-chat-template-kwargs")
+            == '{"enable_thinking":false}'
+        )
