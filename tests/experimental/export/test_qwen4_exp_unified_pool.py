@@ -30,7 +30,6 @@ from vllm_torchtpu.experimental.export import (
 )
 from vllm_torchtpu.experimental.export.qwen4_exp_pool import (
     KB,
-    MANAGER_BLOCKS,
     ROW_SHAPE,
     Qwen4ExpPoolLayout,
     read_ngram_context_unified,
@@ -292,8 +291,9 @@ def test_fit_num_blocks_subtracts_runtime_reserve_and_records_config() -> None:
         enable_megakernel=False,
         unified_hybrid_pool=True,
     )
-    # Per block: unified_pool (32*128*1024 B) + ngram (8 B) + mtp_pool (12*128*1024 B).
-    per_block = (32 + 12) * KB * 1024 + 8
+    # Per block: unified_pool (32*128*1024 B) + ngram (8 B) +
+    # main-KV-only mtp_pool (4*128*1024 B).
+    per_block = (32 + 4) * KB * 1024 + 8
     custom_reserve = 2 * 1024**3
     fitted_q = qwen_adapter.fit_num_blocks_to_hbm(
         0.9,

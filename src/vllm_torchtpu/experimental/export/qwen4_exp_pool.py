@@ -60,6 +60,7 @@ class Qwen4ExpPoolLayout:
     main_kv_dcp: int = 1
     compressed_dcp: bool = False
     mtp_kv_dcp: bool = False
+    mtp_main_kv_only: bool = False
 
     def __post_init__(self) -> None:
         if self.block_tokens % KB != 0:
@@ -85,7 +86,9 @@ class Qwen4ExpPoolLayout:
 
     @property
     def mtp_mb_per_page(self) -> int:
-        """Manager blocks per logical page in ``mtp_pool`` (main + comp + ring)."""
+        """Manager blocks per logical page in ``mtp_pool``."""
+        if self.mtp_main_kv_only:
+            return self.mtp_main_subpages
         return self.mtp_main_subpages + self.comp_subpages + 1
 
     @property
@@ -294,6 +297,10 @@ class Qwen4ExpPoolLayout:
         bt = block_tables.to(torch.int32)
         p_cols = bt.shape[1]
         c = torch.arange(p_cols * self.nb, dtype=torch.int32, device=bt.device)
+        if self.mtp_main_kv_only:
+            main = bt[:, c // self.nb] * self.nb + (c % self.nb)
+            ring = torch.zeros((bt.shape[0], 1), dtype=torch.int32, device=bt.device)
+            return ring, main, main
         kpb = self.nb * 3
         base = bt[:, c // self.nb] * kpb + (c % self.nb)
         main = base
@@ -330,6 +337,9 @@ class Qwen4ExpPoolLayout:
                 self.mtp_main_subpages, dtype=torch.int32, device=bt.device
             )
             main = ((bt * stride).unsqueeze(-1) + main_offs).reshape(bt.shape[0], -1)
+        if self.mtp_main_kv_only:
+            ring = torch.zeros((bt.shape[0], 1), dtype=torch.int32, device=bt.device)
+            return ring, main, main
         comp_base = bt * stride + self.mtp_main_subpages
         if self.comp_subpages == 1:
             comp = comp_base

@@ -126,7 +126,7 @@ def test_default_mk_env_enables_dcp2_and_xreq_prefetch() -> None:
     assert env["VLLM_TPU_QSA_MTP_KV_DCP"] == "0"
     assert env["VLLM_TPU_MK_QSA_XREQ_PREFETCH"] == "2"
     assert "wholekeyslots=auto" in env["VLLM_TPU_MEGAKERNEL"].split(",")
-    assert "mkdraft=1" in env["VLLM_TPU_MEGAKERNEL"].split(",")
+    assert "mkdraft=1" not in env["VLLM_TPU_MEGAKERNEL"].split(",")
     assert "VLLM_TPU_QSA_PREFILL_VPU" not in env
 
 
@@ -212,7 +212,8 @@ def test_adapter_dcp2_defaults_to_c32_unsplit_compressed_and_mtp(
     states = adapter.abstract_states()
     assert len(states) == 2
     assert states[0].shape == (128, 40, KB, *ROW_SHAPE)
-    assert adapter.mtp_abstract_states()[0].shape == (128, 20, KB, *ROW_SHAPE)
+    # Default c32 mode uses shared selection + main-KV-only MTP (2 MB/page = 8 KB/page).
+    assert adapter.mtp_abstract_states()[0].shape == (128, 8, KB, *ROW_SHAPE)
 
     # Plan features match agentx-c32: main KV DCP-2 only, compressed & MTP unsplit.
     assert qwen4_plan._features["VLLM_TPU_QSA_MAIN_KV_DCP"] == 2
@@ -416,6 +417,9 @@ def test_fit_num_blocks_same_physical_hbm_gives_2x_tokens_under_dcp2(
     reserve = 2 * 1024**3
     budget_bytes = reserve + 25 * per_block
 
+    # Compare full-MTP layouts (mkdraft=1 keeps compressed K + ring in mtp_pool
+    # for both DCP-1 and compact DCP-2).
+    monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", "mkdraft=1")
     monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "0")
     a_dcp1 = qwen4_exp_adapter.Qwen4ExpExportableLLM(
         _FakeQwen4ExpModel(),

@@ -78,6 +78,12 @@ UNION_STATS = (
 # ShapeSpecializationError 's72 <= 4' at bucket 32).
 UNION_STATS_REQS = 16
 IR_NEW = "qsa_ir_new"
+# Last QSA layer's per-request union and recent-tile g_a selection flags,
+# emitted once (`per_layer=False`) when `emit_last_selection=True` so MTP
+# draft steps can attend the target's exact layer-47 selection.
+LAST_QU_ID = "qsa_last_qu_id"
+LAST_QU_CD = "qsa_last_qu_cd"
+LAST_SGA = "qsa_last_sga"
 # `xreq_prefetch`: SMEM banks of staged union ids (this request, the next, the one after).
 XREQ_BANKS = 3
 FP8_MAX = 448.0
@@ -129,9 +135,19 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
     each, and the even core selects. Both are scheduling only.
     """
 
-    def __init__(self, *, early_loads: bool = False, pair_score: bool = False, **kw: Any):
+    def __init__(
+        self,
+        *,
+        early_loads: bool = False,
+        pair_score: bool = False,
+        emit_last_selection: bool = False,
+        **kw: Any,
+    ):
         super().__init__(**kw)
         self.early_loads, self.pair_score = bool(early_loads), bool(pair_score)
+        self.emit_last_selection = bool(emit_last_selection)
+        if self.emit_last_selection and not self.union_attn:
+            raise ValueError("emit_last_selection requires union_attn=True")
 
     @_scoped("qsa_score")
     def _score_request(self, ctx: Any, *a: Any, **k: Any) -> Any:
@@ -142,6 +158,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
     def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
         nreq = ex.M // ex.T
+        D = max(self.dcp, 1)
+        KU = self._union_width(ex)
         return (
             super().outputs(g, ex)
             + [
@@ -155,6 +173,19 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 if self.union_stats
                 else []
             )
+            + (
+                [
+                    StateDecl(
+                        LAST_QU_ID, (nreq, 1, D * KU), I32, "w", per_layer=False
+                    ),
+                    StateDecl(
+                        LAST_QU_CD, (nreq, 1, D * KU), I32, "w", per_layer=False
+                    ),
+                    StateDecl(LAST_SGA, (1, 128), I32, "w", per_layer=False),
+                ]
+                if self.emit_last_selection
+                else []
+            )
         )
 
     def host_update_states(self, g, ex, pos, states, raw_outputs):  # noqa: ANN001
@@ -162,6 +193,10 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         out.update({k: raw_outputs[k] for k in (CK_NEW, RING_NEW, KR_NEW, IR_NEW)})
         if self.union_stats:
             out[UNION_STATS] = raw_outputs[UNION_STATS]
+        if self.emit_last_selection:
+            out[LAST_QU_ID] = raw_outputs[LAST_QU_ID]
+            out[LAST_QU_CD] = raw_outputs[LAST_QU_CD]
+            out[LAST_SGA] = raw_outputs[LAST_SGA]
         return out
 
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
@@ -1273,6 +1308,25 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             select_rows(0, MB, 0)
         for c in outs:
             c.wait()
+        if self.emit_last_selection:
+            assert MB <= 128, MB
+            last_ord = max(self.n_layers - 1, 0)
+
+            @pl.when(o == last_ord)
+            def _emit_last_selection() -> None:
+                lane128 = jax.lax.broadcasted_iota(I32, (1, 128), 1)
+                sga_row = jnp.zeros((1, 128), I32)
+                for r in range(MB):
+                    sga_row = jnp.where(lane128 == r, scr["qc_sga"][r], sga_row)
+                scr["qu_st"][...] = sga_row
+                for src, dst in (
+                    (scr["qu_id"], ctx.O[LAST_QU_ID].at[pl.ds(0, nreq)]),
+                    (scr["qu_cd"], ctx.O[LAST_QU_CD].at[pl.ds(0, nreq)]),
+                    (scr["qu_st"], ctx.O[LAST_SGA]),
+                ):
+                    cp = pltpu.make_async_copy(src, dst, scr["qu_sem"].at[2])
+                    cp.start()
+                    cp.wait()
         if (
             self.debug
         ):  # the kernel's queries and pool-path ids; g_a's flag in id slot K-1
