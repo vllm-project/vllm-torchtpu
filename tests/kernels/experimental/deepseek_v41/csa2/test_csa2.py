@@ -461,7 +461,7 @@ def _warmup_inputs(tokens, requests):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("tokens,requests", [(128, 1), (288, 8)])
+@pytest.mark.parametrize("tokens,requests", [(128, 1), (288, 1), (288, 8)])
 def test_warmup_with_mostly_padding_matches_reference(tokens, requests):
     if jax.default_backend() != "tpu":
         pytest.skip("Async MXU operations require TPU")
