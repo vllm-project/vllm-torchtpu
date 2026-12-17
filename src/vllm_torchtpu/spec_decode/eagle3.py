@@ -39,9 +39,6 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -1914,12 +1911,9 @@ class Eagle3Proposer:
                         hidden, positions, last_hidden, last_token_indices
                     )
                 )
-            if (
-                getattr(chunk.sequence_layout_plan, "descriptor", None)
-                != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-            ):
+            if chunk.pcp_draft_layout is not None:
                 last_hidden_carry = (
-                    chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
+                    chunk.pcp_draft_layout.aggregate_request_aligned_tensor(
                         last_hidden_carry, last_token_indices.ge(0)
                     )
                 )
@@ -2374,13 +2368,14 @@ class Eagle3Proposer:
                     draft_input_ids, gather_indices, num_rejected_out = (
                         _async_seed_inputs_compiled(nt, *seed_args)
                     )
-                draft_input_ids, gather_indices = (
-                    chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                        draft_input_ids,
-                        gather_indices,
-                        num_valid_gathers=num_reqs,
+                if chunk.pcp_draft_layout is not None:
+                    draft_input_ids, gather_indices = (
+                        chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                            draft_input_ids,
+                            gather_indices,
+                            num_valid_gathers=num_reqs,
+                        )
                     )
-                )
                 return (
                     draft_input_ids,
                     chunk.position_ids,

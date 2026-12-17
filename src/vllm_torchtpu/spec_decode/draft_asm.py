@@ -119,9 +119,6 @@ from vllm.forward_context import set_forward_context
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -539,7 +536,7 @@ class DraftAsm:
         chunk = chunks[0]
         if chunk.draft_lengths is None:
             return "no_spec_metadata"
-        if chunk.sequence_layout_plan.descriptor != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR:
+        if chunk.pcp_draft_layout is not None:
             return "layout"
         if (
             chunk.attn_ctx.position_ids_override is not None
@@ -818,11 +815,12 @@ class DraftAsm:
         # eagle3's fused-seed block from here, on the folded seed's base outputs.
         draft_input_ids, gather_indices, num_rejected_out = out[:3]
         p._seed_extras[id(chunk)] = (out[3], out[4])
-        draft_input_ids, gather_indices = (
-            chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                draft_input_ids, gather_indices, num_valid_gathers=num_reqs
+        if chunk.pcp_draft_layout is not None:
+            draft_input_ids, gather_indices = (
+                chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                    draft_input_ids, gather_indices, num_valid_gathers=num_reqs
+                )
             )
-        )
         return draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out
 
     # -------------------------------------------------------- VFY-ONE value 2 hooks
@@ -846,7 +844,7 @@ class DraftAsm:
 
         if self._static() or chunk.draft_lengths is None:
             return None
-        if chunk.sequence_layout_plan.descriptor != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR:
+        if chunk.pcp_draft_layout is not None:
             return None
         args, base = self._vfy_seed_args(
             chunk.draft_lengths,
