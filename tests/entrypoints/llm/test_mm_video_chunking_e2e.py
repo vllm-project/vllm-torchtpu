@@ -806,6 +806,7 @@ def test_video_baseline_is_deterministic(
     label = f"Unchunked rerun (cudagraph_mm_encoder={cudagraph_mm_encoder})"
     rerun = suite.rerun.unwrap(label)
     if cudagraph_mm_encoder:
+        _assert_describes_video(rerun.text, label)
         _assert_matches_reference(reference_result, rerun, label)
     else:
         assert (
