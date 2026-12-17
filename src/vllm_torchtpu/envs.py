@@ -158,6 +158,7 @@ if TYPE_CHECKING:
     TPU_KV_FP4_FAKE_QUANT: str = ""
     TPU_KV_FP4_SCALES: str = ""
     TPU_KV_FP4_CALIBRATE: str = ""
+    TPU_KV_FP4_SINK_TOKENS: int = 0
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
@@ -1136,11 +1137,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fake (quantize-dequantize) per-tensor FP4 KV cache for accuracy studies:
     # "per_tensor" or "hadamard" (Hadamard-rotated). K/V are rounded to e2m1
     # with one scale per layer before the attention kernel; the cache keeps its
-    # dtype. See `vllm_torchtpu.layers.core.kv_fp4_fake_quant`.
+    # dtype. "hadamard_token" (reference) uses per-token-head amax scales
+    # instead. See `vllm_torchtpu.layers.core.kv_fp4_fake_quant`.
     "TPU_KV_FP4_FAKE_QUANT": env_with_choices(
         "TPU_KV_FP4_FAKE_QUANT",
         "",
-        ["", "0", "off", "none", "per_tensor", "hadamard"],
+        ["", "0", "off", "none", "per_tensor", "hadamard", "hadamard_token"],
         case_sensitive=False,
     ),
     # Merged calibration JSON (per-layer K/V amax, or k_scale / v_scale from
@@ -1153,6 +1155,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Hadamard-rotated) on device; KvFp4CalibrationWorkerExtension dumps them
     # to <prefix>.<pid>.json per process.
     "TPU_KV_FP4_CALIBRATE": env_str("TPU_KV_FP4_CALIBRATE", ""),
+    # TPU_KV_FP4_FAKE_QUANT: keep the K/V of positions < N (attention sinks)
+    # unquantized.
+    "TPU_KV_FP4_SINK_TOKENS": env_int("TPU_KV_FP4_SINK_TOKENS", 0),
     # With DefaultModelLoader (dense and MoE models), evict the host page cache
     # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner
     # has loaded every model (target and draft). The ranks of this engine's

@@ -333,3 +333,30 @@ def test_merge_clip_sigmas_scales_are_loaded(tmp_path, monkeypatch):
     assert fq.layer_fp4_scales(fq.MODE_HADAMARD, layer) == pytest.approx(
         (4 / 6 * 2.0, 4 / 6 * 1.0)
     )
+
+
+def test_hadamard_token_mode_uses_per_token_scales():
+    gen = torch.Generator().manual_seed(2)
+    k = torch.randn(64, 2, 32, generator=gen) * torch.logspace(-2, 1, 64)[:, None, None]
+    v = torch.randn(64, 2, 32, generator=gen)
+    qk, qv = fq.fake_quantize_kv(fq.MODE_HADAMARD_TOKEN, k, v, 0.0, 0.0)
+    # Per-token scales: the relative error is the same for tiny and large tokens.
+    rel = ((qk - k).pow(2).sum((1, 2)) / k.pow(2).sum((1, 2))).sqrt()
+    assert rel.max() < 0.25
+    assert rel[:8].mean().item() == pytest.approx(rel[-8:].mean().item(), rel=0.6)
+    assert qv.shape == v.shape and qk.dtype == k.dtype
+
+
+def test_sink_tokens_are_kept_exact(monkeypatch):
+    gen = torch.Generator().manual_seed(3)
+    k = torch.randn(6, 2, 16, generator=gen)
+    v = torch.randn(6, 2, 16, generator=gen)
+    positions = torch.tensor([0, 1, 2, 0, 1, 7, 0, 0])  # two requests + padding
+    state = fq.KvFp4State(fq.MODE_HADAMARD, 0.3, 0.3, sink_tokens=1)
+    qk, qv = fq.apply(state, k, v, positions)
+    sink = positions[:6] == 0
+    assert torch.equal(qk[sink], k[sink]) and torch.equal(qv[sink], v[sink])
+    assert not torch.equal(qk[~sink], k[~sink])
+    # Without positions (or with sink_tokens=0) everything is quantized.
+    qk0, _ = fq.apply(fq.KvFp4State(fq.MODE_HADAMARD, 0.3, 0.3), k, v, positions)
+    assert not torch.equal(qk0[sink], k[sink])

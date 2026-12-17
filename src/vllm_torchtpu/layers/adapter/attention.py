@@ -1746,7 +1746,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
         if kv_fp4_mode is not None and self.kv_sharing_target_layer_name is None:
             if self._kv_fp4_state is None:  # initialize_kernel() not run
                 self._kv_fp4_state = kv_fp4_fake_quant.prepare(kv_fp4_mode, layer)
-            key, value = kv_fp4_fake_quant.apply(self._kv_fp4_state, key, value)
+            key, value = kv_fp4_fake_quant.apply(
+                self._kv_fp4_state,
+                key,
+                value,
+                getattr(attn_metadata, "input_positions", None),
+            )
 
         # A layer whose head_size is narrower than the page it writes into —
         # a DFlash draft layer sharing the target's unified pool, whose page

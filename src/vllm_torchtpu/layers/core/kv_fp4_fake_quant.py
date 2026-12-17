@@ -73,8 +73,11 @@ FP8_E4M3_MAX = 448.0
 
 MODE_PER_TENSOR = "per_tensor"
 MODE_HADAMARD = "hadamard"
+# Reference only: per-token-head amax scales after the rotation (what a
+# per-token FP4 cache does), to separate scale granularity from FP4 itself.
+MODE_HADAMARD_TOKEN = "hadamard_token"
 MODE_CALIBRATE = "calibrate"
-FAKE_QUANT_MODES = (MODE_PER_TENSOR, MODE_HADAMARD)
+FAKE_QUANT_MODES = (MODE_PER_TENSOR, MODE_HADAMARD, MODE_HADAMARD_TOKEN)
 
 # Calibration statistics per layer, in this order. The amax entries merge by
 # max, the rest by sum. The rotation preserves each vector's norm, so the
@@ -108,7 +111,9 @@ def resolve_mode() -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def fake_quantize_fp4_e2m1(x: torch.Tensor, scale: float) -> torch.Tensor:
+def fake_quantize_fp4_e2m1(
+    x: torch.Tensor, scale: float | torch.Tensor
+) -> torch.Tensor:
     """``scale * e2m1(x / scale)``: round to the nearest FP4 e2m1 value.
 
     e2m1 magnitudes are 0, 0.5, 1, 1.5 (step 0.5), 2, 3 (step 1) and 4, 6
@@ -172,7 +177,35 @@ def fake_quantize_kv(
             fake_quantize_fp4_e2m1(hadamard_rotate(value, h), v_scale), h
         )
         return k.to(key.dtype), v.to(value.dtype)
+    if mode == MODE_HADAMARD_TOKEN:
+        h = _hadamard_torch(key.shape[-1], key)
+
+        def per_token(x: torch.Tensor) -> torch.Tensor:
+            r = hadamard_rotate(x, h)
+            s = r.abs().amax(-1, keepdim=True).clamp_min(1e-30) / FP4_E2M1_MAX
+            return hadamard_rotate(fake_quantize_fp4_e2m1(r, s), h).to(x.dtype)
+
+        return per_token(key), per_token(value)
     raise ValueError(f"unknown FP4 fake-quant mode {mode!r}")
+
+
+def keep_sink_tokens(
+    quantized: torch.Tensor,
+    original: torch.Tensor,
+    positions: torch.Tensor | None,
+    num_sink_tokens: int,
+) -> torch.Tensor:
+    """Restores the tokens at positions < ``num_sink_tokens`` (attention sinks).
+
+    Without QK-norm the sink token's K/V can sit far below the layer's typical
+    magnitude, so a per-tensor scale rounds it to the bottom FP4 steps while
+    every query attends to it. A real cache would keep each sequence's first
+    slot in bf16 (or give it its own scale); here it simply skips quantization.
+    """
+    if num_sink_tokens <= 0 or positions is None:
+        return quantized
+    keep = (positions[: quantized.shape[0]] < num_sink_tokens).view(-1, 1, 1)
+    return torch.where(keep, original, quantized)
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +613,7 @@ class KvFp4State:
     k_scale: float = 0.0
     v_scale: float = 0.0
     calib_stats: torch.Tensor | None = None
+    sink_tokens: int = 0
 
 
 def prepare(mode: str, layer: Any) -> KvFp4State:
@@ -592,20 +626,34 @@ def prepare(mode: str, layer: Any) -> KvFp4State:
     if mode == MODE_CALIBRATE:
         layer_name = getattr(layer, "layer_name", None) or f"layer@{id(layer):x}"
         return KvFp4State(mode, calib_stats=_calibration_buffer(layer_name, layer))
+    sink = envs.TPU_KV_FP4_SINK_TOKENS
+    if mode == MODE_HADAMARD_TOKEN:  # per-token scales: no per-tensor scale needed
+        return KvFp4State(mode, sink_tokens=sink)
     k_scale, v_scale = layer_fp4_scales(mode, layer)
-    return KvFp4State(mode, k_scale, v_scale)
+    return KvFp4State(mode, k_scale, v_scale, sink_tokens=sink)
 
 
 def apply(
-    state: KvFp4State, key: torch.Tensor, value: torch.Tensor
+    state: KvFp4State,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Calibrates or fake-quantizes ``[T, num_kv_heads, head_dim]`` K and V."""
+    """Calibrates or fake-quantizes ``[T, num_kv_heads, head_dim]`` K and V.
+
+    ``positions`` (per-token sequence positions) is only needed for
+    ``TPU_KV_FP4_SINK_TOKENS``.
+    """
     if state.mode == MODE_CALIBRATE:
         stats = state.calib_stats
         assert stats is not None
         stats.copy_(merge_calibration_stats(stats, kv_calibration_stats(key, value)))
         return key, value
-    return fake_quantize_kv(state.mode, key, value, state.k_scale, state.v_scale)
+    k, v = fake_quantize_kv(state.mode, key, value, state.k_scale, state.v_scale)
+    if state.sink_tokens > 0:
+        k = keep_sink_tokens(k, key, positions, state.sink_tokens)
+        v = keep_sink_tokens(v, value, positions, state.sink_tokens)
+    return k, v
 
 
 # ---------------------------------------------------------------------------
