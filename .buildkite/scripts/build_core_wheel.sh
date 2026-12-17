@@ -45,7 +45,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PYTHON="${PYTHON:-python3}"
 WHEEL_UTILS="${SCRIPT_DIR}/wheel_utils.py"
-# Provides release_version, check_not_published and die.
+# Provides release_version, release_revision, check_not_published and die.
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/../release/lib.sh"
 
@@ -64,6 +64,12 @@ command -v buildkite-agent >/dev/null 2>&1 \
 echo "--- :label: Resolving version"
 VERSION="$(release_version)"
 echo "Version: ${VERSION}"
+
+# Build only from the commit preflight.sh gated on CI: this step checks out on
+# its own agent, which may hold a later commit. With nothing stored (the wheel
+# lane, a standalone run) this is the checkout's own commit.
+REVISION="$(release_revision "${REPO_ROOT}")"
+echo "Commit: ${REVISION}"
 
 # Stop before building if this version is already on PyPI (versions can't be
 # reused). PUBLISH_PYPI comes from the step's env in .buildkite/release/pipeline.yml.

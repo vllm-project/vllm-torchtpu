@@ -28,6 +28,11 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/lib.sh"
 
 VERSION="$(release_version)"
+# Build only from the commit preflight.sh gated on CI: the wheel takes the vLLM
+# pin in this checkout's pyproject.toml. With nothing stored (the wheel lane, a
+# standalone run) this is the checkout's own commit.
+REVISION="$(release_revision "${REPO_ROOT}")"
+echo "Commit: ${REVISION}"
 # The artifact paths below are relative to the repository root, where
 # build_vllm_torchtpu.sh writes dist/.
 cd "${REPO_ROOT}"
