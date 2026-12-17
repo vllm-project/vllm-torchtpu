@@ -28,6 +28,7 @@ from .common import (
 from .tuned import (
     PACKED_FP8_DENSE_SCORE_STEPS,
     PACKED_FP8_MQA_CONFIG,
+    PACKED_FP8_MXU_HEAD_SUM_EVERY,
     paged_mqa_key_tile,
     paged_mqa_query_tile,
 )
@@ -97,6 +98,7 @@ class _DenseKernel:
         self.begin = query_start[()]
         self.end = self.begin + self.out.shape[0]
         self.q_tile, self.key_tile = config.query_tile, config.key_tile
+        self.mxu_every = PACKED_FP8_MXU_HEAD_SUM_EVERY.get(self.q_tile, 4)
         self.page_count = self.table.shape[-1]
         self.tile_pages = self.key_tile // layout.page_size
         self.tiles = self.out.shape[1] // self.key_tile
@@ -404,7 +406,9 @@ class _QueryBlock:
                 # Keyed to the tuned depth, so another issue depth keeps each
                 # fragment's head-sum arithmetic.
                 tuned = fragment + PACKED_FP8_MQA_CONFIG.issue_depth
-                mxu = _reduce_on_mxu(fragment, tuned, reduced, every=4, drain=4)
+                mxu = _reduce_on_mxu(
+                    fragment, tuned, reduced, every=k.mxu_every, drain=4
+                )
                 products = pending.pop(fragment)
                 values = _reduce_heads(
                     products, *self.reduction, sublanes=k.sublanes, use_mxu=mxu
