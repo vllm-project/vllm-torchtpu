@@ -71,6 +71,11 @@ PATHS: tuple[Path, ...] = (
         "batched RPA skips the schedule and kernel of a decode or mixed pass "
         "without sequences",
     ),
+    Path(
+        "xla_schedule",
+        FAST_PATHS,
+        "batched RPA builds its decode schedules with array ops",
+    ),
 )
 
 

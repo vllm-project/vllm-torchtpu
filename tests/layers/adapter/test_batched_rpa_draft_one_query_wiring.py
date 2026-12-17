@@ -219,6 +219,7 @@ _OPTION_ENV = (
                 "unmasked_interior_blocks",
                 "static_full_block_copies",
                 "skip_empty_modes",
+                "xla_decode_schedule",
             ),
         ),
         (
@@ -226,7 +227,7 @@ _OPTION_ENV = (
                 "TPU_DECODE_FAST_PATHS": "1",
                 "TPU_DECODE_FAST_PATHS_OFF": "interior_blocks,skip_empty_modes",
             },
-            ("static_full_block_copies",),
+            ("static_full_block_copies", "xla_decode_schedule"),
         ),
     ],
 )

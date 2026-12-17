@@ -456,6 +456,22 @@ class RpaConfigs:
         )
 
     @property
+    def lse_bytes_per_token(self) -> int:
+        """Bytes of one token's LSE output: a 128-lane row per query head."""
+        return (
+            self.model.num_kv_heads
+            * self.aligned_num_q_heads_per_kv_head
+            * 128
+            * jnp.dtype(self.serve.dtype_out).itemsize
+        )
+
+    @property
+    def dma_wait_chunk_bytes(self) -> int:
+        """Bytes per unit of the schedule's DMA wait counts: one row of
+        num_lanes u32 words."""
+        return pltpu.get_tpu_info().num_lanes * 4
+
+    @property
     def q_vmem_shape(self):
         q_per_kv_packing = self.aligned_num_q_heads_per_kv_head // self.serve.packing_q
         return (

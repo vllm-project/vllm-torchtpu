@@ -89,7 +89,12 @@ def test_get_reads_the_switches_through_envs(monkeypatch, parent, paths):
     assert ds.get().paths == paths
 
 
-_BATCHED_RPA_FAST_PATHS = {"interior_blocks", "full_block_copies", "skip_empty_modes"}
+_BATCHED_RPA_FAST_PATHS = {
+    "interior_blocks",
+    "full_block_copies",
+    "skip_empty_modes",
+    "xla_schedule",
+}
 
 
 @pytest.mark.parametrize(
@@ -104,6 +109,19 @@ _BATCHED_RPA_FAST_PATHS = {"interior_blocks", "full_block_copies", "skip_empty_m
                 "TPU_DECODE_FAST_PATHS_OFF": "interior_blocks",
             },
             _BATCHED_RPA_FAST_PATHS - {"interior_blocks"},
+        ),
+        ({"TPU_DECODE_FAST_PATHS": "0"}, set()),
+        (
+            {"TPU_BATCHED_RPA_VERIFY_BLOCK": "window", "TPU_DECODE_FAST_PATHS": "1"},
+            {"draft_one_query"} | _BATCHED_RPA_FAST_PATHS,
+        ),
+        (
+            {
+                "TPU_BATCHED_RPA_VERIFY_BLOCK": "window",
+                "TPU_DECODE_FAST_PATHS": "1",
+                "TPU_DECODE_FAST_PATHS_OFF": " xla_schedule ,",
+            },
+            {"draft_one_query"} | _BATCHED_RPA_FAST_PATHS - {"xla_schedule"},
         ),
     ],
 )

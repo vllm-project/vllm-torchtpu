@@ -25,8 +25,12 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     kernel,
     schedule,
     schedule_cp,
+    schedule_xla,
     utils,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def prepare_inputs(
@@ -530,6 +534,7 @@ def calculate_block_sizes(
         "unmasked_interior_blocks",
         "static_full_block_copies",
         "skip_empty_modes",
+        "xla_decode_schedule",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -579,6 +584,7 @@ def ragged_paged_attention(
     unmasked_interior_blocks: bool = False,
     static_full_block_copies: bool = False,
     skip_empty_modes: bool = False,
+    xla_decode_schedule: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -668,6 +674,9 @@ def ragged_paged_attention(
         skip_empty_modes: Run each mode's (decode / mixed) schedule and kernel
             behind a cond that skips both when the mode has no sequences.
             Defaults to False.
+        xla_decode_schedule: Build the decode-mode schedule with array ops
+            (`schedule_xla`) instead of the scalar schedule kernel, where it
+            reproduces the kernel's entries. Defaults to False.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -922,18 +931,40 @@ def ragged_paged_attention(
             computer_cls = schedule.BaseMetadataComputer
             extra_scalars = ()
 
-        def run(o_hbm_alias_q_hbm, kv_cache, lse_hbm_in):
-            schedule_hbm = schedule.generate_rpa_metadata(
-                cu_q_lens,
-                q_offsets,
-                kv_cache_lens,
-                kv_new_lens,
-                distribution,
-                page_indices,
-                cfgs=cfgs,
-                computer_cls=computer_cls,
-                extra_scalars=extra_scalars,
+        xla_unsupported = None
+        if xla_decode_schedule:
+            xla_unsupported = schedule_xla.unsupported(
+                cfgs, computer_cls, extra_scalars
             )
+            if xla_unsupported is not None and mode == configs.RpaCase.DECODE:
+                logger.warning_once(
+                    "Batched RPA decode schedule built by the schedule kernel: %s",
+                    xla_unsupported,
+                )
+
+        def run(o_hbm_alias_q_hbm, kv_cache, lse_hbm_in):
+            if xla_decode_schedule and xla_unsupported is None:
+                schedule_hbm = schedule_xla.generate_rpa_metadata(
+                    cu_q_lens,
+                    q_offsets,
+                    kv_cache_lens,
+                    kv_new_lens,
+                    distribution,
+                    page_indices,
+                    cfgs,
+                )
+            else:
+                schedule_hbm = schedule.generate_rpa_metadata(
+                    cu_q_lens,
+                    q_offsets,
+                    kv_cache_lens,
+                    kv_new_lens,
+                    distribution,
+                    page_indices,
+                    cfgs=cfgs,
+                    computer_cls=computer_cls,
+                    extra_scalars=extra_scalars,
+                )
             result = kernel.rpa_kernel(
                 cu_q_lens,
                 q_offsets,

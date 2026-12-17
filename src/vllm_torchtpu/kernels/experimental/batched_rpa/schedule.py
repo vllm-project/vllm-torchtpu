@@ -411,8 +411,7 @@ def _compute_waits(
 
     # Reshape buffers to (-1, 128) in u32 to perform contiguous 512-byte lane
     # waits (1 row of 128 u32 words = 512 bytes).
-    num_lanes = pltpu.get_tpu_info().num_lanes
-    dma_chunk_size = num_lanes * 4
+    dma_chunk_size = cfgs.dma_wait_chunk_bytes
 
     @jax.named_scope("compute_waits")
     def body(step, _):
@@ -461,14 +460,8 @@ def _compute_waits(
         ) // dma_chunk_size
 
         # LSE OUT
-        lse_bytes_per_token = (
-            cfgs.model.num_kv_heads
-            * cfgs.aligned_num_q_heads_per_kv_head
-            * 128
-            * jnp.dtype(cfgs.serve.dtype_out).itemsize
-        )
         schedule.total_wait_lse_out[step] = (
-            o_out_tokens * lse_bytes_per_token
+            o_out_tokens * cfgs.lse_bytes_per_token
         ) // dma_chunk_size
 
     jax.lax.fori_loop(start_step, end_step, body, None)
