@@ -83,8 +83,8 @@ class GatherRoute(NamedTuple):
     before the routing bias as the gathered-rows path reads them; or, with
     TPU_MINIMAX_M3_SP_LOCAL_SHARED, ``residual``: this rank's residual rows
     with the shared expert's output for them already added, which replace
-    the caller's (the views are then None and the MoE runs the routed
-    experts alone)."""
+    the caller's (``shared_gate_up`` is then None and the MoE runs the
+    routed experts alone)."""
 
     weights: torch.Tensor
     ids: torch.Tensor
@@ -421,18 +421,22 @@ class MiniMaxM3MoE(nn.Module):
             # (the next layer's residual add), XLA schedules it after the
             # last combine block, exposed at the layer's end.
             residual, weights = self._shared_fence(residual, weights)
-            return GatherRoute(weights, ids, None, None, residual)
+            return GatherRoute(weights, ids, None, self._shared_down(), residual)
         gate_up = self.shared_experts.e4m3_gate_up()
         if gate_up is None:
             return None
+        shared_down = self._shared_down()
+        weights, ids = moe_routing.route(routed, x, router_logits)
+        return GatherRoute(weights, ids, gate_up, shared_down)
+
+    def _shared_down(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Views of this rank's e4m3 shared down_proj block and its scale."""
         down = self.shared_experts.down_proj
         down_w = sp_o_proj.local_weight(down)
-        shared_down = (
+        return (
             down_w.view(down_w.shape),
             down.weight_scale.view(down.weight_scale.shape),
         )
-        weights, ids = moe_routing.route(routed, x, router_logits)
-        return GatherRoute(weights, ids, gate_up, shared_down)
 
     def gathers_words(self, num_tokens: int) -> bool:
         """Whether an SP step of ``num_tokens`` that `route_before_gather`
@@ -574,8 +578,27 @@ class MiniMaxM3MoE(nn.Module):
         if route is not None and route.residual is not None:
             # TPU_MINIMAX_M3_SP_LOCAL_SHARED: the routed experts alone.
             q8, row_scale = rows
-            return routed.quant_method.apply_monolithic_rows(
-                routed, q8, row_scale, picks=(route.weights, route.ids)
+            if reduce_scatter is None:
+                return routed.quant_method.apply_monolithic_rows(
+                    routed, q8, row_scale, picks=(route.weights, route.ids)
+                )
+            # The fused combine reduce-scatter adds a shared product in its
+            # output pass: give it a zero activation (same routed roundings;
+            # the product is not what bounds that kernel).
+            shared_w, shared_scale = route.shared_down
+            act = row_scale.new_zeros(
+                (row_scale.shape[0], shared_w.shape[0]), dtype=torch.bfloat16
+            )
+            return routed.quant_method.apply_monolithic_shared(
+                routed,
+                q8,
+                None,
+                act,
+                shared_w,
+                shared_scale,
+                picks=(route.weights, route.ids),
+                reduce_scatter=reduce_scatter,
+                x_scale=row_scale,
             )
         if route is not None:
             if rows[0].dtype == torch.int32:

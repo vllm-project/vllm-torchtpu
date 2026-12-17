@@ -517,12 +517,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
             envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
         )
         if isinstance(gathered, _RoutedRows):
-            if gathered.route.residual is not None:
-                # TPU_MINIMAX_M3_SP_LOCAL_SHARED: the shared expert's output is
-                # in ``shard`` already; the update is the routed experts'.
-                out = ffn(gathered.rows, route=gathered.route)
-                blocks = ffn.output_col_blocks(*out.shape)
-                return shard, _reduce_scatter_col_blocks(out, blocks)
+            # With TPU_MINIMAX_M3_SP_LOCAL_SHARED the shared expert's output is
+            # in ``shard`` already and the update is the routed experts'.
             armed = ffn.combine_rs_armed(
                 gathered.rows, gathered.route, get_tp_group().ranks
             )
