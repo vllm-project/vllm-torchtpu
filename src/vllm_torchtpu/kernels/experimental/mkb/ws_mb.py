@@ -29,6 +29,9 @@ from vllm_torchtpu.kernels.experimental.mkb.tools import cases as C
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
 NL = int(os.environ.get("WS_NL", "4"))
 SPLIT = int(os.environ.get("WS_SPLIT", "1"))
+# WS_ALIAS=1: the period programs alias kv / idx / sc in -> out on TPU too (default: unaliased, HBM-constrained
+# read-only operands written through in-kernel). A/B for a carried-cache copy in the chain when SPLIT > 1.
+ALIAS = os.environ.get("WS_ALIAS", "0") == "1"
 HOOK = None  # D2-MK: callable(k, o) -> ws_period.WsHook | None (set by the bench driver)
 FIRST = int(os.environ.get("WS_FIRST", "4"))
 AR = os.environ.get("WS_AR", "form")
@@ -197,7 +200,7 @@ def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep,
         got = ws_period.ws_period_call(
             plan, meta, qkv, res, o["cos_sin"], o["qkt_stk"], kv, idx, sc, o["wo_stk"],
             r("so", h), s_table, me, ep_ops, nxt_ops, period=period, geom=geom, ep=ep, ar_tab=tab,
-            interpret=cfg.interpret, alias_caches=cfg.interpret, ka_barrier_skip=bskip, ka_pre=pre,
+            interpret=cfg.interpret, alias_caches=cfg.interpret or ALIAS, ka_barrier_skip=bskip, ka_pre=pre,
             hook=HOOK(k, o) if HOOK is not None else None)
         qkv, res, kv, idx, sc = got[:5]
         extra.update({f"hook{k}_{i}": x for i, x in enumerate(got[5:])})
