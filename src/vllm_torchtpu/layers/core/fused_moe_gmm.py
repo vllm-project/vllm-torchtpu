@@ -607,7 +607,7 @@ def moe_gmm(
         and make_mlp_configs(x, w1, w2, group_sizes, w1_scale, w2_scale, **mlp_kwargs)
         is not None
     ):
-        # Decode-sized groups: both projections of an expert in one grid step.
+        # Decode-sized groups: both projections of an expert in one kernel.
         logger.info_once("MoE expert GMMs run fused (gmm_v2_mlp) for small groups")
         gmm2_res = gmm_v2_mlp(x, w1, w2, group_sizes, w1_scale, w2_scale, **mlp_kwargs)
     else:
