@@ -34,7 +34,7 @@ DIM = N_KQ * D * 2 + N_V * D
 BLOCK_ROWS = 256
 
 # The kernel keywords of the pooled GDN op's decode paths.
-POOLED_KEYWORDS = ("window_tile",)
+POOLED_KEYWORDS = ("window_tile", "packed_tokens", "single_launch")
 
 
 @pytest.fixture
@@ -113,19 +113,23 @@ def _verify_jaxpr(
     n_v: int = N_V,
     recurrent_dtype=jnp.bfloat16,
     dense: bool = False,
+    tokens: int = 16,
+    batched_only: bool = True,
     **keywords,
 ) -> str:
-    """The jaxpr of a verify call (one core, 4 sequences of 4-token windows,
-    batched segment only) on the unified pool, or on dense states. Traced
+    """The jaxpr of a verify call (one core, 4 sequences of 4-token windows
+    in a program of `tokens` token rows, batched segment only unless
+    `batched_only` is False) on the unified pool, or on dense states. Traced
     only, from the unjitted wrapper so that every call runs it: an abstract
     chip stands in for a device."""
     dim = (2 * n_kq + n_v) * D
-    seqs, tokens = 4, 16
+    seqs = 4
     sds = jax.ShapeDtypeStruct
     bf16, i32 = jnp.bfloat16, jnp.int32
-    # Pool blocks of 2304 rows hold a bf16 recurrent state and the conv
-    # region; an fp32 state takes twice as many rows.
+    # Pool blocks of 2304 rows hold a bf16 recurrent state of 32 value heads
+    # and the conv region; an fp32 state or more heads take more rows.
     block_rows = 2304 * jnp.dtype(recurrent_dtype).itemsize // 2
+    block_rows *= max(1, n_v // N_V)
     states = sds((1 + seqs * 4, block_rows, 4, 128), jnp.float8_e4m3fn)
     ckpts = dict(ckpt_indices=sds((seqs, 4), i32))
     if dense:
@@ -162,7 +166,7 @@ def _verify_jaxpr(
             recurrent_dtype=jnp.dtype(recurrent_dtype),
             conv_dtype=jnp.dtype(jnp.float32),
             num_spec_tokens=3,
-            batched_only=True,
+            batched_only=batched_only,
             **keywords,
             **args,
         )
@@ -215,6 +219,35 @@ def test_window_tile_names_its_verify_kernel(monkeypatch, n_kq, n_v, fits):
     (on,) = _kernel_names(_verify_jaxpr(n_kq, n_v, window_tile=True))
     assert on == (off + "_wt" if fits else off)
     assert logger.info_once.called is not fits
+
+
+@pytest.mark.parametrize(
+    ("n_v", "packed"),
+    [(32, True), (256, False)],  # b and a of 256 heads take two lane rows each
+)
+def test_packed_tokens_name_their_verify_kernel(n_v, packed):
+    """packed_tokens=True packs the window_tile kernel's activations, "_packed",
+    where b and a fit one lane row each, and otherwise keeps per-token tiles."""
+    jaxpr = _verify_jaxpr(n_v=n_v, window_tile=True, packed_tokens=True)
+    (name,) = _kernel_names(jaxpr)
+    assert name.endswith("_w4_wt" + ("_packed" if packed else ""))
+
+
+@pytest.mark.parametrize("tokens", [256, 257])
+def test_single_launch_runs_both_segments_up_to_256_rows(tokens):
+    """single_launch=True runs both segments in one "_and_per_seq" kernel in
+    programs of up to 256 token rows, and above that the two kernels of
+    single_launch=False."""
+    two = _kernel_names(_verify_jaxpr(tokens=tokens, batched_only=False))
+    assert len(two) == 2
+    names = _kernel_names(
+        _verify_jaxpr(tokens=tokens, batched_only=False, single_launch=True)
+    )
+    if tokens <= 256:
+        (batched,) = (name for name in two if name.endswith("_w4"))
+        assert names == {batched + "_and_per_seq"}
+    else:
+        assert names == two
 
 
 # (layout, kernel name suffix, keywords) of each verify-window kernel on each

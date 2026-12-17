@@ -507,8 +507,8 @@ def create_allocs(
     cfg: config.GDNConfig,
 ) -> tuple[
     InBufferedRef,
-    InBufferedRef,
-    InBufferedRef,
+    InBufferedRef | None,
+    InBufferedRef | None,
     StateInBufferedRef,
     StateInBufferedRef,
     OutBufferedRef,
@@ -519,11 +519,20 @@ def create_allocs(
 
     Returns `(qkv, b, a, conv_in, recurrent_in, out, conv_out, recurrent_out)`.
     Each state has separate input and output windows (one initial state per
-    sequence in, one checkpoint per window position out).
+    sequence in, one checkpoint per window position out). With
+    `cfg.packed_tokens` the qkv tile holds each token's packed rows and b and
+    a get no allocation.
     """
     del conv_state_ref, recurrent_state_ref
 
     qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
+    if cfg.packed_tokens:
+        qkv_shape = (
+            cfg.seq_tile_size,
+            cfg.chunk_size,
+            cfg.dim_size // cfg.num_lanes + 2,
+            cfg.num_lanes,
+        )
     b_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
     # Same shape as b under GDN; under KDA the gate is per-channel, so it is
     # d_k times wider (see GDNConfig.gate_dim).
@@ -556,8 +565,10 @@ def create_allocs(
         metadata_ref=metadata_ref,
     )
     qkv_alloc = in_buffered_partial(spec=qkv_spec, dtype_or_type=qkv_ref)
-    b_alloc = in_buffered_partial(spec=b_spec, dtype_or_type=b_ref)
-    a_alloc = in_buffered_partial(spec=a_spec, dtype_or_type=a_ref)
+    b_alloc = a_alloc = None
+    if not cfg.packed_tokens:
+        b_alloc = in_buffered_partial(spec=b_spec, dtype_or_type=b_ref)
+        a_alloc = in_buffered_partial(spec=a_spec, dtype_or_type=a_ref)
 
     out_alloc = OutBufferedRef.output(
         spec=block_spec_partial(block_shape=out_shape),
