@@ -850,12 +850,11 @@ def default_block_sizes(
     Each KV block has a fixed cost, so blocks are large: a local layer's block
     covers its whole window (a decode row's keys; a 384-query block's), a
     global decode reads its context in one block and computes the smallest
-    multiple of ``decode_width_step`` keys that holds it. Local layers
-    prefetch two prefill blocks ahead and run decodes four at a time; global ones
-    lose more to zeroing a third slot or masking V per request than they
-    hide."""
+    multiple of ``decode_width_step`` keys that holds it. Both prefetch two
+    KV blocks ahead; local layers run decodes four at a time, global ones one
+    at a time (a larger block computes faster alone)."""
     if sliding_window is None:
-        block_q, block_kv_prefill, kv_slots = 512, align_to(1024, page_size), 2
+        block_q, block_kv_prefill, kv_slots = 512, align_to(1024, page_size), 3
         decode_group = 1  # unused: global decodes run one at a time
         ring_keys = _GLOBAL_RING_BYTES // (kv_slots * kv_token_bytes)
         block_kv_decode = min(
