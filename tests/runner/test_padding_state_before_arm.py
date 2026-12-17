@@ -25,6 +25,7 @@ import torch
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.runner import tpu_runner as runner_module
+from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 ENV = "VLLM_TPU_PADDING_STATE_BEFORE_ARM"
@@ -52,6 +53,7 @@ def _runner():
     runner.max_num_reqs = 8
     runner.device = "cpu"
     runner.drafter = None
+    runner.lora_config = None
     runner.vllm_config = NS(
         parallel_config=NS(use_sequence_parallel_moe=False), quant_config=None
     )
@@ -89,7 +91,11 @@ def test_bind_model_sees_the_state_only_with_the_knob(monkeypatch, before):
         seen.append(token_padding._padding_state)
         raise _Bound
 
-    adapter = NS(bind_model=bind_model)
+    no_op = {
+        name: lambda self, *a, **k: None for name in ModelAdapter.__abstractmethods__
+    }
+    adapter = type("_BindOnlyAdapter", (ModelAdapter,), no_op)()
+    adapter.bind_model = bind_model
     runner.kv_cache_manager = NS()
     runner.device_config = NS(device=None)
     runner.is_pooling_model = True
