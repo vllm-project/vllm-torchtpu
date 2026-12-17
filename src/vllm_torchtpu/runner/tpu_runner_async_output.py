@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -24,7 +24,12 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu.spec_decode.utils import _static_shape_args
+from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.spec_decode.utils import fit_rows
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
 
 INVALID_TOKEN_ID = -1
 
@@ -49,7 +54,9 @@ class LogprobsChunk:
 
 
 def logprobs_lists(
-    chunks: list[LogprobsChunk], gen_lens: list[int] | None
+    chunks: list[LogprobsChunk],
+    gen_lens: list[int] | None,
+    max_num_cols: int | None = None,
 ) -> LogprobsLists:
     """Keep each request's generated rows, in request order.
 
@@ -58,7 +65,9 @@ def logprobs_lists(
     sampler does. `gen_lens=None` means each request generated one token:
     request `i` keeps row `row_starts[i]`, so a chunk without drafts keeps
     the first `n` of its bucketed rows (`n` = its number of requests), in
-    chunk order, and `cu_num_generated_tokens` stays None.
+    chunk order, and `cu_num_generated_tokens` stays None. When `max_num_cols`
+    is set, slice each host row to `[:max_num_cols]` so padded `logprob_token_ids`
+    columns are dropped before vLLM's output processor decodes them.
     """
     parts = []
     offset = 0
@@ -73,10 +82,15 @@ def logprobs_lists(
             ]
             rows = np.concatenate(take) if take else np.zeros(0, dtype=np.int64)
         index = torch.as_tensor(rows, dtype=torch.int64)
+        token_ids = chunk.tensors.logprob_token_ids[index]
+        lps = chunk.tensors.logprobs[index]
+        if max_num_cols is not None:
+            token_ids = token_ids[:, :max_num_cols]
+            lps = lps[:, :max_num_cols]
         parts.append(
             LogprobsTensors(
-                logprob_token_ids=chunk.tensors.logprob_token_ids[index],
-                logprobs=chunk.tensors.logprobs[index],
+                logprob_token_ids=token_ids,
+                logprobs=lps,
                 selected_token_ranks=chunk.tensors.selected_token_ranks[index],
             )
         )
@@ -109,6 +123,10 @@ class AsyncTPUCopyState:
     # tokens and cut to each request's rows in `get_output` (the accepted
     # rows in a spec-decode step).
     logprobs: list[LogprobsChunk] | None = None
+    # Optional host-side column cap (`1 + max(max_requested_ids, max_topk_cols)`)
+    # for padded `logprob_token_ids` steps; captured at sample time before async
+    # batch mutation.
+    logprobs_max_cols: int | None = None
     # Device sources of `logprobs`, kept alive until the copy lands.
     _logprobs_tpu: list[LogprobsTensors] | None = None
 
@@ -118,6 +136,7 @@ class AsyncTPUCopyState:
         chunks_tpu: list[torch.Tensor],
         chunk_real_lens: list[int],
         logprobs: list[LogprobsChunk] | None = None,
+        logprobs_max_cols: int | None = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
         chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
@@ -141,6 +160,7 @@ class AsyncTPUCopyState:
             copy_ready_event=copy_ready_event,
             chunks_tpu=chunks_tpu,
             logprobs=logprobs or None,
+            logprobs_max_cols=logprobs_max_cols if logprobs else None,
             _logprobs_tpu=logprobs_tpu,
         )
 
@@ -224,12 +244,22 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         model_runner_output: ModelRunnerOutput,
         copy_state: AsyncTPUCopyState | None,
         discard_sampled_tokens_req_indices: list[int],
+        routed_experts: "PendingRoutedExperts | None" = None,
     ):
         self._model_runner_output: ModelRunnerOutput = model_runner_output
         self.copy_state = copy_state
         self.discard_sampled_tokens_req_indices = discard_sampled_tokens_req_indices
+        self.routed_experts = routed_experts
 
     def get_output(self) -> ModelRunnerOutput:
+        output = self._get_sampled_output()
+        if self.routed_experts is not None:
+            output.aux_output_connector_output = self.routed_experts.process_output(
+                output.sampled_token_ids
+            )
+        return output
+
+    def _get_sampled_output(self) -> ModelRunnerOutput:
         if self.copy_state is None:
             self._model_runner_output.sampled_token_ids = []
             return self._model_runner_output
@@ -259,7 +289,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
                 else [len(row) for row in valid_sampled_token_ids]
             )
             self._model_runner_output.logprobs = logprobs_lists(
-                self.copy_state.logprobs, gen_lens
+                self.copy_state.logprobs,
+                gen_lens,
+                max_num_cols=self.copy_state.logprobs_max_cols,
             )
         for i in self.discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
@@ -357,6 +389,113 @@ def extract_draft_token_ids(
     return input_ids[logits_indices[target_logits_indices + 1]]
 
 
+# The async-spec glue around the verify forward, compiled on TPU so each is one
+# program keyed on its input shapes alone (as eager ops, torch-tpu fuses them
+# with whatever the step dispatches around them). Both read the step's token
+# axis, so the runner's `_precompile_async_spec_glue` warms every token bucket
+# against every request-side shape they can see: the real spec-decode warmup
+# pairs large token buckets with only one request count, and a mid-serving
+# compile allocates HBM scratch. Other devices run the eager functions.
+_subtract_num_rejected_tokens_tpu = tpu_compile(subtract_num_rejected_tokens)
+_extract_draft_token_ids_tpu = tpu_compile(extract_draft_token_ids)
+
+
+def compiled_subtract_num_rejected_tokens(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`subtract_num_rejected_tokens`, as one compiled program on TPU."""
+    fn = (
+        _subtract_num_rejected_tokens_tpu
+        if positions.device.type == "tpu"
+        else subtract_num_rejected_tokens
+    )
+    return fn(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
+def _subtract_rejected_packed(
+    seq_lens_positions: torch.Tensor,
+    num_seq: int,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`subtract_num_rejected_tokens` on seq_lens and (1-D) positions
+    uploaded as one tensor, ``[seq_lens (num_seq), positions]``."""
+    return subtract_num_rejected_tokens(
+        seq_lens_positions[:num_seq],
+        seq_lens_positions[num_seq:],
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
+_subtract_rejected_packed_tpu = tpu_compile(_subtract_rejected_packed)
+
+
+def compiled_subtract_rejected_packed(
+    seq_lens_positions: torch.Tensor,
+    num_seq: int,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`compiled_subtract_num_rejected_tokens` for 1-D positions packed
+    behind seq_lens (one host-to-device transfer instead of two); same
+    values, as one compiled program on TPU."""
+    fn = (
+        _subtract_rejected_packed_tpu
+        if seq_lens_positions.device.type == "tpu"
+        else _subtract_rejected_packed
+    )
+    return fn(
+        seq_lens_positions,
+        num_seq,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
+def compiled_extract_draft_token_ids(
+    input_ids: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> torch.Tensor:
+    """`extract_draft_token_ids`, as one compiled program on TPU."""
+    fn = (
+        _extract_draft_token_ids_tpu
+        if input_ids.device.type == "tpu"
+        else extract_draft_token_ids
+    )
+    return fn(input_ids, logits_indices, target_logits_indices)
+
+
+# Earlier names of the two helpers above, for later PRs of this stack: #3481
+# imports and calls both, and #3115's tests look up the first one by name.
+# TODO: remove these once #3115 and #3481 use the names above.
+_compiled_subtract_num_rejected_tokens = compiled_subtract_num_rejected_tokens
+_compiled_extract_draft_token_ids = compiled_extract_draft_token_ids
+
+
+# The decode carry's program (runner/decode_carry.py). It runs only on the
+# carried steps of an engine whose `tpu_draft_path.decode_carry` holds; every
+# other step, and every other engine, takes the unfused subtraction above and
+# execute_model's substitution. Its body is #3481's original fused
+# subtract-and-substitute program, whose seq_lens and positions are separate
+# tensors, so M-RoPE's [3, N] positions take it too:
+# `subtract_num_rejected_tokens` subtracts each request's count from all three
+# rows.
 def subtract_and_substitute_placeholder_token(
     seq_lens: torch.Tensor,
     positions: torch.Tensor,
@@ -379,7 +518,7 @@ def subtract_and_substitute_placeholder_token(
     token_in_tpu_pre_next_tokens_indices = substitution_indices[1]
     mask = token_in_tpu_pre_next_tokens_indices > -1
     safe_idx = torch.clamp_min(token_in_tpu_pre_next_tokens_indices, 0)
-    new_token_values = next_tokens_tpu[safe_idx].to(input_ids.dtype)
+    new_token_values = next_tokens_tpu.reshape(-1)[safe_idx].to(input_ids.dtype)
     original_values = input_ids[token_in_tpu_cur_input_indices]
     update_values = torch.where(mask, new_token_values, original_values)
     input_ids = input_ids.scatter(0, token_in_tpu_cur_input_indices, update_values)
@@ -467,6 +606,24 @@ def carry_subtract_and_substitute_draft_token_ids(
     )
 
 
+_carry_subtract_and_substitute_draft_token_ids_tpu = static_shape_args_owned(
+    tpu_compile(carry_subtract_and_substitute_draft_token_ids)
+)
+
+
+def compiled_carry_subtract_and_substitute_draft_token_ids(
+    *args: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`carry_subtract_and_substitute_draft_token_ids`, as one compiled program
+    on TPU (the carried positions are the second argument)."""
+    fn = (
+        _carry_subtract_and_substitute_draft_token_ids_tpu
+        if args[1].device.type == "tpu"
+        else carry_subtract_and_substitute_draft_token_ids
+    )
+    return fn(*args)
+
+
 def compute_num_rejected(
     next_tokens: torch.Tensor, num_draft: torch.Tensor
 ) -> torch.Tensor:
@@ -482,36 +639,8 @@ def compute_num_rejected(
     return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
 
 
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _compiled_subtract_num_rejected_tokens(
-    seq_lens: torch.Tensor,
-    positions: torch.Tensor,
-    num_rejected: torch.Tensor,
-    seq_lens_subtract_indices: torch.Tensor,
-    positions_subtract_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return subtract_num_rejected_tokens(
-        seq_lens,
-        positions,
-        num_rejected,
-        seq_lens_subtract_indices,
-        positions_subtract_indices,
-    )
-
-
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _compiled_extract_draft_token_ids(
-    input_ids: torch.Tensor,
-    logits_indices: torch.Tensor,
-    target_logits_indices: torch.Tensor,
-) -> torch.Tensor:
-    return extract_draft_token_ids(input_ids, logits_indices, target_logits_indices)
-
-
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@static_shape_args_owned
+@tpu_compile
 def _compiled_pad_non_spec_next_tokens(
     selected: torch.Tensor,
     k: int,
@@ -520,194 +649,87 @@ def _compiled_pad_non_spec_next_tokens(
     return torch.nn.functional.pad(col0, (0, k), value=INVALID_TOKEN_ID)
 
 
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _compiled_subtract_and_substitute_placeholder_token(
-    seq_lens: torch.Tensor,
-    positions: torch.Tensor,
-    num_rejected: torch.Tensor,
-    seq_lens_subtract_indices: torch.Tensor,
-    positions_subtract_indices: torch.Tensor,
-    input_ids: torch.Tensor,
-    substitution_indices: torch.Tensor,
-    next_tokens_tpu: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return subtract_and_substitute_placeholder_token(
-        seq_lens,
-        positions,
-        num_rejected,
-        seq_lens_subtract_indices,
-        positions_subtract_indices,
-        input_ids,
-        substitution_indices,
-        next_tokens_tpu,
-    )
+def _pad_to(t: torch.Tensor, length: int) -> torch.Tensor:
+    """`t` zero-padded along dim 0 to `length` (never cut)."""
+    if t.shape[0] < length:
+        return torch.nn.functional.pad(t, (0, length - t.shape[0]))
+    return t
 
 
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _compiled_carry_subtract_and_substitute_draft_token_ids(
-    seq_lens_prev: torch.Tensor,
-    positions_prev: torch.Tensor,
-    step_delta: int,
-    num_rejected: torch.Tensor,
-    seq_lens_subtract_indices: torch.Tensor,
-    positions_subtract_indices: torch.Tensor,
-    input_ids_prev: torch.Tensor,
-    substitution_indices: torch.Tensor,
-    next_tokens_tpu: torch.Tensor,
-    logits_indices: torch.Tensor,
-    target_logits_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return carry_subtract_and_substitute_draft_token_ids(
-        seq_lens_prev,
-        positions_prev,
-        step_delta,
-        num_rejected,
-        seq_lens_subtract_indices,
-        positions_subtract_indices,
-        input_ids_prev,
-        substitution_indices,
-        next_tokens_tpu,
-        logits_indices,
-        target_logits_indices,
-    )
-
-
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _compiled_subtract_and_substitute_draft_token_ids(
-    seq_lens: torch.Tensor,
-    positions: torch.Tensor,
-    num_rejected: torch.Tensor,
-    seq_lens_subtract_indices: torch.Tensor,
-    positions_subtract_indices: torch.Tensor,
-    input_ids: torch.Tensor,
-    substitution_indices: torch.Tensor,
-    next_tokens_tpu: torch.Tensor,
-    logits_indices: torch.Tensor,
-    target_logits_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return subtract_and_substitute_draft_token_ids(
-        seq_lens,
-        positions,
-        num_rejected,
-        seq_lens_subtract_indices,
-        positions_subtract_indices,
-        input_ids,
-        substitution_indices,
-        next_tokens_tpu,
-        logits_indices,
-        target_logits_indices,
-    )
-
-
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _compiled_assemble_spec_and_rejected(
+def assemble_spec_source_and_rejected(
     next_tokens: torch.Tensor,
     drafts: torch.Tensor,
     draft_lengths: torch.Tensor,
-    bound: int,
-    max_num_reqs: int,
+    rows: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused bucketed on-device substitution source assembly + num_rejected.
+    """One chunk's async-spec source and rejected counts, parked as
+    `TPUModelRunner._park_async_spec_source` parks them.
 
-    Operates on bucketed ``next_tokens`` ``[B, K+1]``, ``drafts`` ``[D, K]``
-    (padded or cut to ``B`` rows), and ``draft_lengths`` ``[B]`` (padded tail
-    rows are 0),
-    returning ``(src_padded [bound], num_rejected_padded [max_num_reqs])`` in a
-    single compiled graph.
+    `next_tokens` ``[B, K+1]`` holds the chunk's bucketed rows and
+    `draft_lengths` their scheduled draft counts (cut or padded to ``B``);
+    `drafts` ``[D, K]`` is the drafter's padded block, cut or padded to ``B``
+    rows. Returns the ``[bonus, draft_1..K]`` source padded to
+    ``rows * (1+K)`` and the counts padded to ``rows``, the values
+    `assemble_spec_next_tokens` and `compute_num_rejected` give for the
+    chunk's rows.
     """
-    B = next_tokens.shape[0]
-    drafts_b = (
-        torch.nn.functional.pad(drafts, (0, 0, 0, B - drafts.shape[0]))
-        if drafts.shape[0] < B
-        else drafts[:B]
-    )
-    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1)
-    last_valid_col = num_valid.clamp(min=1) - 1
-    bonus = next_tokens.gather(1, last_valid_col.unsqueeze(1))
-    src = torch.cat([bonus.to(drafts_b.dtype), drafts_b], dim=1).reshape(-1)
-    if src.shape[0] < bound:
-        src = torch.nn.functional.pad(src, (0, bound - src.shape[0]))
-    num_rejected = (draft_lengths - num_valid + 1).clamp(min=0).to(torch.int32)
-    if max_num_reqs > B:
-        num_rejected = torch.nn.functional.pad(num_rejected, (0, max_num_reqs - B))
-    return src, num_rejected
+    b, k = next_tokens.shape[0], drafts.shape[1]
+    src = assemble_spec_next_tokens(next_tokens, fit_rows(drafts, b))
+    num_rejected = compute_num_rejected(next_tokens, fit_rows(draft_lengths, b))
+    return _pad_to(src, rows * (1 + k)), _pad_to(num_rejected, rows)
 
 
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _compiled_assemble_two_chunks_spec_and_rejected(
+def assemble_two_chunks_spec_source_and_rejected(
     nt0: torch.Tensor,
     drafts0: torch.Tensor,
     dl0: torch.Tensor,
     nt1: torch.Tensor,
     drafts1: torch.Tensor,
     dl1: torch.Tensor,
-    bound: int,
-    max_num_reqs: int,
+    rows: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused 2-chunk bucketed substitution source assembly + num_rejected.
-
-    Packs chunk 0 at request indices ``[0 .. B0 - 1]`` and chunk 1 at bucketed
-    offset ``[B0 .. B0 + B1 - 1]`` so neither chunk slices by unbucketed
-    ``num_reqs``. Requires ``B0 + B1 <= max_num_reqs``.
-    """
-    B0 = nt0.shape[0]
-    d0 = (
-        torch.nn.functional.pad(drafts0, (0, 0, 0, B0 - drafts0.shape[0]))
-        if drafts0.shape[0] < B0
-        else drafts0[:B0]
+    """`assemble_spec_source_and_rejected` for a two-chunk step: chunk 0 at
+    request rows ``[0, B0)`` and chunk 1 at ``[B0, B0 + B1)``, so neither chunk
+    is cut to its real request count. Requires ``B0 + B1 <= rows``."""
+    k = drafts0.shape[1]
+    src = torch.cat(
+        [
+            assemble_spec_next_tokens(nt0, fit_rows(drafts0, nt0.shape[0])),
+            assemble_spec_next_tokens(nt1, fit_rows(drafts1, nt1.shape[0])),
+        ]
     )
-    nv0 = (nt0 != INVALID_TOKEN_ID).sum(dim=1)
-    lvc0 = nv0.clamp(min=1) - 1
-    bonus0 = nt0.gather(1, lvc0.unsqueeze(1))
-    src0 = torch.cat([bonus0.to(d0.dtype), d0], dim=1).reshape(-1)
-    rej0 = (dl0 - nv0 + 1).clamp(min=0).to(torch.int32)
-
-    B1 = nt1.shape[0]
-    d1 = (
-        torch.nn.functional.pad(drafts1, (0, 0, 0, B1 - drafts1.shape[0]))
-        if drafts1.shape[0] < B1
-        else drafts1[:B1]
+    num_rejected = torch.cat(
+        [
+            compute_num_rejected(nt0, fit_rows(dl0, nt0.shape[0])),
+            compute_num_rejected(nt1, fit_rows(dl1, nt1.shape[0])),
+        ]
     )
-    nv1 = (nt1 != INVALID_TOKEN_ID).sum(dim=1)
-    lvc1 = nv1.clamp(min=1) - 1
-    bonus1 = nt1.gather(1, lvc1.unsqueeze(1))
-    src1 = torch.cat([bonus1.to(d1.dtype), d1], dim=1).reshape(-1)
-    rej1 = (dl1 - nv1 + 1).clamp(min=0).to(torch.int32)
-
-    src = torch.cat([src0, src1], dim=0)
-    if src.shape[0] < bound:
-        src = torch.nn.functional.pad(src, (0, bound - src.shape[0]))
-    rej = torch.cat([rej0, rej1], dim=0)
-    if rej.shape[0] < max_num_reqs:
-        rej = torch.nn.functional.pad(rej, (0, max_num_reqs - rej.shape[0]))
-    return src, rej
+    return _pad_to(src, rows * (1 + k)), _pad_to(num_rejected, rows)
 
 
-@_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _compiled_assemble_prefill_bootstrap(
-    selected_tokens: torch.Tensor,
-    padded_drafts: torch.Tensor,
-    bound: int,
+def assemble_prefill_bootstrap_source(
+    selected_tokens: torch.Tensor, drafts: torch.Tensor, rows: int
 ) -> torch.Tensor:
-    """Bucketed on-device substitution source assembly for async prefill bootstrap.
+    """The prefill bootstrap's source: each row's sampled token
+    (`selected_tokens` ``[B, 1]``) and the drafter's padded drafts (cut or
+    padded to ``B`` rows), packed ``[token, draft_1..K]`` and padded to
+    ``rows * (1+K)``."""
+    b, k = selected_tokens.shape[0], drafts.shape[1]
+    drafts_b = fit_rows(drafts, b)
+    src = torch.cat([selected_tokens.reshape(b, 1).to(drafts_b.dtype), drafts_b], 1)
+    return _pad_to(src.reshape(-1), rows * (1 + k))
 
-    Packs ``selected_tokens`` ``[B, 1]`` and ``padded_drafts`` ``[D, K]`` (padded
-    or cut to ``B`` rows) into ``src_padded [bound]`` in a single compiled graph.
-    """
-    B = selected_tokens.shape[0]
-    drafts_b = (
-        torch.nn.functional.pad(padded_drafts, (0, 0, 0, B - padded_drafts.shape[0]))
-        if padded_drafts.shape[0] < B
-        else padded_drafts[:B]
-    )
-    bonus = selected_tokens.reshape(B, 1).to(drafts_b.dtype)
-    src = torch.cat([bonus, drafts_b], dim=1).reshape(-1)
-    if src.shape[0] < bound:
-        src = torch.nn.functional.pad(src, (0, bound - src.shape[0]))
-    return src
+
+# One compiled program each, so the async-spec assembly of a bucketed drafter's
+# step is one launch at its bucketed shapes, whatever the real request count.
+# The runner's `_precompile_async_spec_assembly` warms every shape serving
+# reaches.
+_compiled_assemble_spec_and_rejected = static_shape_args_owned(
+    tpu_compile(assemble_spec_source_and_rejected)
+)
+_compiled_assemble_two_chunks_spec_and_rejected = static_shape_args_owned(
+    tpu_compile(assemble_two_chunks_spec_source_and_rejected)
+)
+_compiled_assemble_prefill_bootstrap = static_shape_args_owned(
+    tpu_compile(assemble_prefill_bootstrap_source)
+)

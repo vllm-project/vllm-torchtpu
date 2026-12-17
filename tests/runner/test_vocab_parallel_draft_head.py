@@ -38,7 +38,7 @@ class _Method:
 
 
 class _Shard(torch.nn.Module):
-    """One TP rank's BF16 head shard (the draft's twin)."""
+    """One TP rank's BF16 head shard (the head the draft bound)."""
 
     def __init__(self, weight, start, tp_size, num_pad):
         super().__init__()
@@ -213,20 +213,25 @@ def test_matches_full_logits_argmax_and_pair_path(monkeypatch, dp, tp, rows, voc
 
 def test_ties_resolve_to_the_lowest_token_id_across_slices(monkeypatch):
     # dp 4, tp 2, 64 tokens -> 8 slices of 8. Slice k (vocab order) lives on
-    # tp = k // 4, dp = k % 4, so EP order (dp-major) differs from vocab order.
+    # tp = k // 4, dp = k % 4, so on EP rank 2 (k % 4) + k // 4: EP order
+    # (dp-major) is slices 0, 4, 1, 5, 2, 6, 3, 7, not vocab order.
     dp, tp = 4, 2
-    weight = torch.zeros(64, 4, dtype=torch.bfloat16)
+    weight = torch.zeros(64, 5, dtype=torch.bfloat16)
     weight[[9, 41], 0] = 2.0  # slice 1 (ep rank 2) vs slice 5 (ep rank 3)
     weight[[50, 17], 1] = 2.0  # slice 6 vs slice 2: lowest is 17
     weight[[33, 34], 2] = 2.0  # inside slice 4
+    # Slice 1 (ep rank 2) vs slice 4 (ep rank 1): the lower slice sits at the
+    # higher EP rank, so taking the first maximum in EP order would give 33.
+    weight[[33, 9], 4] = 2.0
+    eye = torch.eye(5, dtype=torch.bfloat16)
     hiddens = [
-        torch.eye(4, dtype=torch.bfloat16)[[0, 1]],
-        torch.eye(4, dtype=torch.bfloat16)[[2, 3]],  # row 3: every logit 0
-        torch.eye(4, dtype=torch.bfloat16)[[1, 0]],
-        torch.eye(4, dtype=torch.bfloat16)[[3, 2]],
+        eye[[0, 1, 4]],
+        eye[[2, 3, 4]],  # row 3: every logit 0
+        eye[[1, 0, 4]],
+        eye[[3, 2, 4]],
     ]
     tokens, _ = _run_vp(monkeypatch, weight, hiddens, dp, tp)
-    expect = {0: [9, 17], 1: [33, 0], 2: [17, 9], 3: [0, 33]}
+    expect = {0: [9, 17, 9], 1: [33, 0, 9], 2: [17, 9, 9], 3: [0, 33, 9]}
     for (d, _t), got in tokens.items():
         assert got.tolist() == expect[d]
         assert torch.equal(got, _full_argmax(weight, hiddens[d]))
@@ -323,15 +328,57 @@ def test_owner_gating(monkeypatch):
 
     vp = gtt.vocab_parallel_draft_owner(owner)
     assert isinstance(vp.lm_head, gtt._VocabParallelDraftHead)
-    assert vp.logits_processor is owner.logits_processor
+    assert vp.logits_processor.processor is owner.logits_processor
+
+
+def test_a_biased_draft_head_keeps_the_per_tp_group_head(monkeypatch):
+    """The vocabulary slices carry the head's weight only, so a draft head
+    with a bias keeps the per-TP-group head, which applies it, on every rank
+    of a layout that would otherwise take the slices."""
+    shards = _tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)
+    biased = _Owner(shards[0])
+    biased.lm_head.bias = torch.zeros(shards[0].weight.shape[0])
+    warnings = []
+    monkeypatch.setattr(gtt.logger, "warning", lambda msg, *a: warnings.append(msg % a))
+    for d in range(4):
+        _patch_groups(monkeypatch, 4, 2, d, 0, None, None)
+        assert gtt.vocab_parallel_draft_owner(biased) is biased
+    assert all("bias" in w for w in warnings) and len(warnings) == 4
+    # The same head without the bias takes the slices.
+    _patch_groups(monkeypatch, 4, 2, 0, 0, None, None)
+    plain = _Owner(_tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)[0])
+    assert isinstance(
+        gtt.vocab_parallel_draft_owner(plain).lm_head, gtt._VocabParallelDraftHead
+    )
+
+
+def test_the_proxy_processor_owns_the_vocab_parallel_argmax(monkeypatch):
+    """The draft reaches the vocab-parallel argmax through its owner proxy's
+    processor; the patched LogitsProcessor.get_top_tokens, which every model
+    uses, does not know the draft head type."""
+    import inspect
+
+    assert "_VocabParallelDraftHead" not in inspect.getsource(gtt.tpu_get_top_tokens)
+    shards = _tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)
+    _patch_groups(monkeypatch, 4, 2, 0, 0, None, None)
+    vp = gtt.vocab_parallel_draft_owner(_Owner(shards[0]))
+    routed = []
+    monkeypatch.setattr(
+        gtt,
+        "_vocab_parallel_draft_top_tokens",
+        lambda processor, head, hidden, bias: routed.append((processor, head)) or 7,
+    )
+    hidden = torch.randn(3, 8).to(torch.bfloat16)
+    assert vp.logits_processor.get_top_tokens(vp.lm_head, hidden) == 7
+    assert routed == [(vp.logits_processor.processor, vp.lm_head)]
 
 
 def test_vocab_parallel_head_materializes_its_slice(monkeypatch):
     """The head clones its slice of the TP shard. On TPU that clone stays
     deferred until something reads it, which would keep the whole source head
-    alive past its release (release_twin_behind_vocab_parallel_head), into the
-    KV cache's memory profile, so the head materializes its weight when built,
-    as quantize_lm_head does."""
+    alive into the KV cache's memory profile after the draft lets it go
+    (Eagle3Proposer._init_draft_greedy_head), so the head materializes its
+    weight when built, as quantize_lm_head does."""
     materialized = []
     monkeypatch.setattr(gtt, "_materialize", materialized.append)
     shard = _tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)[0]

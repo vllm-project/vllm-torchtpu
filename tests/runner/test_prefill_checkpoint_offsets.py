@@ -303,6 +303,40 @@ def test_prepare_inputs_uploads_logical_offsets_under_pcp(monkeypatch):
 
     offsets = runner._attn_metadata_builder_ctx.mamba_prefill_ckpt_offsets
     assert offsets.tolist() == [64] + [0] * (runner.num_reqs_max_model_len - 1)
+    assert runner._attn_metadata_builder_ctx.mamba_prefill_ckpt_offsets_zero is False
+
+
+def test_prepare_inputs_flags_all_zero_offsets(monkeypatch):
+    # A 20-token prompt reaches no 32-token checkpoint: every offset is 0,
+    # which lets the staged-products cache reuse its entry.
+    scheduled = [20]
+    runner = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=scheduled,
+        scheduled_tokens=scheduled,
+        token_paddings=[256],
+        pcp_size=2,
+    )
+    runner._prefill_ckpt_units = PrefillCheckpointUnits(
+        hash_block_size=32,
+        cache_hit_alignment_tokens=32,
+        mamba_block_size=32,
+        alignment=16,
+        drop_eagle_block=False,
+    )
+    runner._prefill_ckpt_offsets_cpu = torch.full(
+        (runner.max_num_reqs,), 7, dtype=torch.int32
+    )
+    monkeypatch.setattr(_PCP_LAYOUT_RANK, lambda: 0)
+    monkeypatch.setattr(_PCP_LAYOUT_WORLD_SIZE, lambda: 2)
+
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output(scheduled), 0, 0)
+
+    ctx = runner._attn_metadata_builder_ctx
+    assert ctx.mamba_prefill_ckpt_offsets.tolist() == [0] * (
+        runner.num_reqs_max_model_len
+    )
+    assert ctx.mamba_prefill_ckpt_offsets_zero is True
 
 
 def test_prepare_inputs_without_units_sets_no_offsets(monkeypatch):

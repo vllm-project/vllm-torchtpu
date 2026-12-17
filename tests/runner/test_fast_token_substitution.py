@@ -22,6 +22,7 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.runner.tpu_runner import (
     TPUModelRunner,
+    _substitute_and_extract_draft_token_ids,
     _substitute_placeholder_token,
 )
 
@@ -95,39 +96,6 @@ def test_substitution_enabled_fast_path():
         assert torch.equal(out, torch.tensor([201, 202, 203, 204], dtype=torch.int32))
 
 
-def test_spec_verify_step_skips_the_fast_slice():
-    """A spec-verify step (spec_decode_metadata set) goes through the
-    substitution kernel even when the fast slice would apply: the verify path
-    needs the substituted ids, not a slice view of the previous step's tokens.
-    On TPU that step runs the fused draft-token extract instead; this CPU test
-    checks only the kernel call, not the TPU fused path."""
-    runner = SimpleNamespace(
-        _fast_token_substitution=True,
-        device=torch.device("cpu"),
-        _pre_async_results=SimpleNamespace(
-            next_tokens_tpu=torch.tensor([201, 202, 203, 204], dtype=torch.int64)
-        ),
-        _async_subst_dev_cache={},
-        _cached_subst_key=None,
-        _cached_substitution_indices=None,
-    )
-    input_ids = torch.tensor([-1, -1, -1, -1], dtype=torch.int32)
-    indices = np.array([0, 1, 2, 3], dtype=np.int32)
-    metadata = SimpleNamespace(
-        final_logits_indices=torch.arange(4, dtype=torch.int32),
-        target_logits_indices=torch.arange(4, dtype=torch.int32),
-    )
-
-    with patch(
-        "vllm_torchtpu.runner.tpu_runner._substitute_placeholder_token"
-    ) as mock_kernel:
-        mock_kernel.return_value = torch.tensor([201, 202, 203, 204], dtype=torch.int32)
-        TPUModelRunner._apply_async_token_substitution(
-            runner, input_ids, indices, indices.copy(), spec_decode_metadata=metadata
-        )
-        assert mock_kernel.called
-
-
 def test_substitute_placeholder_token_rejects_mismatched_lengths():
     """The shape check names the index rows' shape and the input length."""
     with (
@@ -144,3 +112,38 @@ def test_substitute_placeholder_token_rejects_mismatched_lengths():
             torch.zeros((2, 3), dtype=torch.int32),
             torch.zeros(2, dtype=torch.int32),
         )
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_both_compiled_substitutions_run_the_shared_body(fused):
+    """`_substitute_placeholder_token` and the fused substitution plus draft
+    extraction both substitute through `_substitute_placeholder_token_impl`:
+    the same tokens land in the same slots, padding slots keep their values,
+    and a misshaped index tensor fails with the same message."""
+    input_ids = torch.tensor([10, 11, 12, 13, 14, 15], dtype=torch.int32)
+    # Slots 1, 2 and 4 take tokens 2, 0 and 3; the other slots are padding.
+    indices = torch.tensor([[1, 2, 4, 0, 3, 5], [2, 0, 3, -1, -1, -1]])
+    next_tokens = torch.tensor([100, 101, 102, 103], dtype=torch.int64)
+    expected = [10, 102, 100, 13, 103, 15]
+    with torch.compiler.set_stance("force_eager"):
+        if fused:
+            out, drafts = _substitute_and_extract_draft_token_ids(
+                input_ids.clone(),
+                indices,
+                next_tokens,
+                torch.tensor([0, 1, 3, 4]),
+                torch.tensor([0, 2]),
+            )
+            # Drafts read the substituted input at logits_indices[t + 1].
+            assert drafts.tolist() == [102, 103]
+        else:
+            out = _substitute_placeholder_token(input_ids.clone(), indices, next_tokens)
+        assert out.tolist() == expected
+        with pytest.raises(AssertionError, match=r"must be \[2, len\(input_ids\)\]"):
+            args = (input_ids.clone(), indices[:, :5], next_tokens)
+            if fused:
+                _substitute_and_extract_draft_token_ids(
+                    *args, torch.tensor([0]), torch.tensor([0])
+                )
+            else:
+                _substitute_placeholder_token(*args)

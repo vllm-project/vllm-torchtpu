@@ -24,17 +24,16 @@ padded drafts from the drafter. These tests run the real ``propose`` and the
 real assembly on CPU and check that every request finds its own drafts in the
 substitution source."""
 
-import ast
-import inspect
-import textwrap
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+import vllm_torchtpu.runner.tpu_runner as tpu_runner
 import vllm_torchtpu.runner.tpu_runner_async_output as async_output
-from tests.spec_decode.test_eagle3 import _make_chunk, _make_proposer
+from tests.spec_decode.proposer_test_utils import make_proposer
+from tests.spec_decode.test_eagle3 import _make_chunk
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
@@ -71,7 +70,7 @@ def _proposer(monkeypatch, num_reqs: list[int]) -> Eagle3Proposer:
     """An MTP proposer with a TP-sharded draft (draft TP 2) whose draft model
     is replaced by stand-ins: chunk ``c``'s request ``r`` drafts
     ``_draft_code(c, r) + s`` at draft step ``s``."""
-    proposer = _make_proposer(draft_tp=2, target_tp=2, method="mtp")
+    proposer = make_proposer(draft_tp=2, target_tp=2, method="mtp")
     proposer.speculative_config.num_speculative_tokens = K
     proposer.draft_model = SimpleNamespace()
     proposer.runner = SimpleNamespace(
@@ -120,7 +119,7 @@ def _proposer(monkeypatch, num_reqs: list[int]) -> Eagle3Proposer:
 
     monkeypatch.setattr(Eagle3Proposer, "_prepare_draft_inputs", prepare)
     monkeypatch.setattr(Eagle3Proposer, "_forward_draft", forward)
-    monkeypatch.setattr(Eagle3Proposer, "_draft_gather_carries", gather)
+    monkeypatch.setattr(Eagle3Proposer, "_draft_gather_rows", gather)
     monkeypatch.setattr(Eagle3Proposer, "_draft_propose_token", propose_token)
     proposer.draft_chunks = [
         _make_chunk(
@@ -178,19 +177,26 @@ def _runner(
     )
     runner.drafter = drafter
     runner._adaptive_verification = None
+    runner._zero_draft_lengths_cache = {}
+    # One chunk of up to max_num_reqs requests: the parked source holds
+    # max_num_reqs rows (_async_spec_source_rows).
+    runner.scheduler_config = SimpleNamespace(max_num_seqs=2 * REQ_BUCKET)
+    runner.num_reqs_max_model_len = 2 * REQ_BUCKET
+    runner.most_model_len = None
+    runner.num_reqs_most_model_len = None
     return runner
 
 
 def _eager_assembly(monkeypatch):
     """The compiled assembly programs run their eager bodies on CPU."""
-    for name in (
-        "_compiled_assemble_spec_and_rejected",
-        "_compiled_assemble_two_chunks_spec_and_rejected",
+    for name, body in (
+        ("_compiled_assemble_spec_and_rejected", "assemble_spec_source_and_rejected"),
+        (
+            "_compiled_assemble_two_chunks_spec_and_rejected",
+            "assemble_two_chunks_spec_source_and_rejected",
+        ),
     ):
-        compiled = getattr(async_output, name)
-        monkeypatch.setattr(
-            async_output, name, compiled.__wrapped__._torchdynamo_orig_callable
-        )
+        monkeypatch.setattr(tpu_runner, name, getattr(async_output, body))
 
 
 def _assert_each_request_has_its_drafts(num_reqs, assembled):
@@ -297,6 +303,7 @@ def test_without_the_skip_propose_concatenates_the_chunks(monkeypatch):
         "not_on_tpu",
         "other_drafter",
         "kv_producer_fencing_its_kv_writes",
+        "adaptive_verification",
     ],
 )
 def test_the_concat_stays_where_nothing_takes_each_chunks_drafts(monkeypatch, case):
@@ -323,6 +330,9 @@ def test_the_concat_stays_where_nothing_takes_each_chunks_drafts(monkeypatch, ca
         runner.max_num_reqs = 2 * REQ_BUCKET - 1
     if case == "other_drafter":
         runner.drafter = SimpleNamespace()
+    if case == "adaptive_verification":
+        # The assembly takes the general path, which slices the returned drafts.
+        runner._adaptive_verification = object()
     is_async = case != "sync"
     assert (
         runner._skips_multi_chunk_draft_cat(is_async, next_tokens, scheduler_output)
@@ -330,29 +340,45 @@ def test_the_concat_stays_where_nothing_takes_each_chunks_drafts(monkeypatch, ca
     )
 
 
-def test_sample_tokens_sets_the_flag_by_the_rule_before_proposing():
-    """sample_tokens sets the flag exactly when _skips_multi_chunk_draft_cat
-    holds, before the drafter's propose call (structural: sample_tokens needs a
-    TPU-backed runner)."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(TPUModelRunner.sample_tokens)))
-    setters = [
-        (block, n)
-        for block in ast.walk(tree)
-        if isinstance(block, ast.If)
-        for n in block.body
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Attribute) and t.attr == FLAG for t in n.targets)
-    ]
-    assert len(setters) == 1
-    block, setter = setters[0]
-    assert "self._skips_multi_chunk_draft_cat(" in ast.unparse(block.test)
-    assert isinstance(setter.value, ast.Constant) and setter.value.value is True
-    proposes = [
-        c.lineno
-        for c in ast.walk(tree)
-        if isinstance(c, ast.Call)
-        and isinstance(c.func, ast.Attribute)
-        and c.func.attr == "propose_draft_token_ids"
-        and c.lineno > setter.lineno
-    ]
-    assert proposes, "the flag must be set before the drafter proposes"
+def test_skipped_concat_reaches_each_chunk_under_adaptive_verification(monkeypatch):
+    """If the drafter skipped the concat while adaptive verification is on,
+    the general assembly (the only one that runs then) still takes each
+    chunk's drafts from its own padded block: the check for a skipped concat
+    does not depend on the compiled assembly's adaptive-verification guard."""
+    num_reqs = [3, 2]
+    drafter = _proposer(monkeypatch, num_reqs)
+    runner = _runner(drafter)
+    runner._adaptive_verification = SimpleNamespace(step_trimmed={})
+    next_tokens, state = _verify_outputs(num_reqs, tpu_typed=True)
+    setattr(drafter, FLAG, True)
+    drafts = drafter.propose(
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+        return_device=True,
+        next_tokens_per_chunk=next_tokens,
+    )
+    assert drafts is drafter._last_padded_drafts_per_chunk[0]
+    assembled = runner._assemble_async_spec_substitution(drafts, next_tokens, state)
+    assert len(assembled[0]) == 2
+    _assert_each_request_has_its_drafts(num_reqs, assembled)
+
+
+def test_propose_resets_the_flag_even_without_requests(monkeypatch):
+    """propose() reads and clears the flag before anything else, so a call
+    that returns early (no requests) does not leave it set for the next one."""
+    drafter = _proposer(monkeypatch, [1, 1])
+    drafter.runner.input_batch = SimpleNamespace(num_reqs=0)
+    setattr(drafter, FLAG, True)
+    assert (
+        drafter.propose(
+            sampled_token_ids=None,
+            discard_sampled_tokens_req_indices=[],
+            num_rejected_tokens_np=None,
+            scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+            return_device=True,
+        )
+        == []
+    )
+    assert getattr(drafter, FLAG) is False

@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 from vllm.config import ParallelConfig
 
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.worker import tpu_rank_binding as binding
 
 
@@ -453,3 +454,203 @@ def test_executor_slice_binding_rejects_pcp():
 
     with pytest.raises(NotImplementedError, match="context parallelism"):
         binding.get_tpu_worker_binding(pc, rank=1, local_rank=1, env=env)
+
+
+def test_slice_local_world_size_prefers_ray_executor_env_for_dense_dp():
+    """Multi-host Ray dense DP workers inherit the driver's data_parallel_size_local.
+
+    Reading TORCH_TPU_SLICE_LOCAL_WORLD_SIZE first ensures a 1-chip host reports
+    slice_local_world_size=1 instead of the cluster-wide DP count.
+    """
+    pc = _parallel_config(
+        world_size=1,
+        local_world_size=1,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        data_parallel_index=1,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=False,
+    )
+    env = {
+        "TORCH_TPU_DP_SIZE": "2",
+        "LOCAL_WORLD_SIZE": "1",
+        **binding.slice_binding_env(
+            rank=1, local_rank=0, world_size=2, local_world_size=1
+        ),
+    }
+    b = binding.get_tpu_worker_binding(pc, rank=0, local_rank=0, env=env)
+    assert b.slice_local_world_size == 1
+    assert b.local_world_size == 1
+
+    # Multi-chip host on Ray dense DP reports the host's chip count (4).
+    env_4chip = {
+        "TORCH_TPU_DP_SIZE": "8",
+        "LOCAL_WORLD_SIZE": "4",
+        **binding.slice_binding_env(
+            rank=5, local_rank=1, world_size=8, local_world_size=4
+        ),
+    }
+    pc_8 = _parallel_config(
+        world_size=1,
+        local_world_size=1,
+        data_parallel_size=8,
+        data_parallel_size_local=8,
+        data_parallel_index=5,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=False,
+    )
+    b4 = binding.get_tpu_worker_binding(pc_8, rank=0, local_rank=0, env=env_4chip)
+    assert b4.slice_local_world_size == 4
+
+
+def test_slice_local_world_size_dense_dp_mp_and_collapsed_paths():
+    # Uncollapsed single-host dense DP (dp_local=8, world=1).
+    pc_single = _parallel_config(
+        world_size=1,
+        local_world_size=1,
+        data_parallel_size=8,
+        data_parallel_size_local=8,
+        data_parallel_index=2,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=False,
+    )
+    assert (
+        binding.get_tpu_worker_binding(
+            pc_single, rank=0, local_rank=0, env={}
+        ).slice_local_world_size
+        == 8
+    )
+
+    # Collapsed by run_engine_core (data_parallel_size=1) on multi-host mp:
+    # count entries matching this replica's host in TORCH_TPU_SLICEBUILDER_ADDRESSES.
+    pc_collapsed = _parallel_config(
+        world_size=1,
+        local_world_size=1,
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        data_parallel_index=1,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=False,
+    )
+    env_two_hosts = {
+        "TORCH_TPU_DP_SIZE": "2",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": "host0:8070,host1:8070",
+    }
+    assert (
+        binding.get_tpu_worker_binding(
+            pc_collapsed, rank=0, local_rank=0, env=env_two_hosts
+        ).slice_local_world_size
+        == 1
+    )
+
+    env_one_host = {
+        "TORCH_TPU_DP_SIZE": "4",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": (
+            "host0:8070,host0:8071,host0:8072,host0:8073"
+        ),
+    }
+    assert (
+        binding.get_tpu_worker_binding(
+            pc_collapsed, rank=0, local_rank=0, env=env_one_host
+        ).slice_local_world_size
+        == 4
+    )
+
+
+@pytest.mark.parametrize(
+    ("rank", "local_rank", "slice_rank"),
+    [(0, 0, 0), (7, 7, 7), (8, 0, 0), (15, 7, 7)],
+)
+def test_a_sliced_pipeline_binds_each_worker_into_its_slices_world(
+    rank, local_rank, slice_rank
+):
+    """PP16 of one device a stage over two slices of one host each: every
+    slice is a torch.distributed world of eight ranks from 0, and the chip
+    a worker opens is unchanged."""
+    layout = PipelineSlices(ranks=(8, 8), stages=16, nnodes=2)
+    config = _parallel_config(
+        pipeline_parallel_size=16,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        world_size=16,
+        nnodes=2,
+        local_world_size=8,
+    )
+    b = binding.get_tpu_worker_binding(
+        config, rank=rank, local_rank=local_rank, env={}, layout=layout
+    )
+
+    assert (b.rank, b.world_size) == (slice_rank, 8)
+    assert (b.init_rank, b.init_world_size) == (slice_rank, 8)
+    assert (b.init_local_rank, b.native_local_rank) == (local_rank, local_rank)
+    assert b.as_env() == {
+        "RANK": str(slice_rank),
+        "LOCAL_RANK": str(local_rank),
+        "WORLD_SIZE": "8",
+        "LOCAL_WORLD_SIZE": "8",
+    }
+
+
+def test_a_sliced_pipeline_of_pcp_stages_rebases_the_spawned_worker():
+    """PP4 x PCP4 over two slices of one host each: engine rank 12 is rank 4
+    of slice 1."""
+    layout = PipelineSlices(ranks=(8, 8), stages=4, nnodes=2)
+    config = _parallel_config(
+        pipeline_parallel_size=4,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=4,
+        world_size=16,
+        nnodes=2,
+        local_world_size=8,
+    )
+    b = binding.get_tpu_worker_binding(
+        config,
+        rank=12,
+        local_rank=4,
+        env={"LOCAL_RANK": "4"},
+        use_spawned_pcp_local_rank=True,
+        layout=layout,
+    )
+
+    assert (b.rank, b.world_size, b.init_rank, b.init_world_size) == (4, 8, 4, 8)
+    assert (b.local_rank, b.init_local_rank) == (4, 4)
+
+
+def test_one_slice_keeps_engine_ranks():
+    config = _parallel_config(
+        pipeline_parallel_size=16,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        world_size=16,
+        nnodes=2,
+        local_world_size=8,
+    )
+    b = binding.get_tpu_worker_binding(config, rank=12, local_rank=4, env={})
+    assert (b.rank, b.world_size, b.init_rank, b.init_world_size) == (12, 16, 12, 16)
+
+
+@pytest.mark.parametrize(
+    ("rank", "local_rank", "slice_rank", "slice_world"),
+    [(0, 0, 0, 8), (7, 3, 7, 8), (8, 0, 0, 4), (11, 3, 3, 4)],
+)
+def test_a_rank_of_a_smaller_slice_binds_into_its_slices_world(
+    rank, local_rank, slice_rank, slice_world
+):
+    """PP12 of one device a stage on three hosts of four, as stages (8, 4):
+    slice 0 on two hosts, slice 1 on one."""
+    layout = PipelineSlices(ranks=(8, 4), stages=12, nnodes=3)
+    config = _parallel_config(
+        pipeline_parallel_size=12,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        world_size=12,
+        nnodes=3,
+        local_world_size=4,
+    )
+    b = binding.get_tpu_worker_binding(
+        config, rank=rank, local_rank=local_rank, env={}, layout=layout
+    )
+
+    assert (b.rank, b.world_size) == (slice_rank, slice_world)
+    assert (b.init_rank, b.init_world_size) == (slice_rank, slice_world)
+    assert (b.local_rank, b.local_world_size) == (local_rank, 4)

@@ -11,15 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The MTP draft's LM head runs at the checkpoint's BF16 precision.
+"""The target's LM head computes in W8A8 FP8 while the draft's stays BF16.
 
 Qwen3.5-397B-A17B-FP8 ships ``lm_head`` in BF16, and its MTP draft has no head
-of its own: it borrows the target's. The Qwen3.5 ``quantize_target_lm_head``
-setting quantizes the target's head to W8A8 FP8 in place, which would leave
-the draft sharing an FP8 head. These tests pin the behaviour with the
-setting on: the target's head is FP8, the draft gets a BF16 twin holding the
-checkpoint weight, and the draft's greedy head uses that twin; no quantized
-draft head exists.
+of its own: it binds the target's when it loads. With
+``tpu_draft_path.quantize_target_lm_head`` the runner then gives the target a
+W8A8 FP8 copy of that head (``greedy_top_tokens.quantize_target_lm_head``),
+after the draft bound the BF16 module, which the draft keeps; a BF16 head no
+draft holds is freed with the target's reference to it.
 """
 
 from __future__ import annotations
@@ -45,8 +44,8 @@ class _UnquantizedMethod:
 
 
 class ParallelLMHead(torch.nn.Module):
-    """Stands in for vLLM's ParallelLMHead; the fixture below makes the
-    post-load hook's exact-type check match this class."""
+    """Stands in for vLLM's ParallelLMHead; the fixture below makes
+    quantize_target_lm_head's type check match this class."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -87,118 +86,57 @@ class _Draft(torch.nn.Module):
         self.logits_processor = _Processor()
 
 
-def _target_with_head() -> SimpleNamespace:
-    return SimpleNamespace(model=SimpleNamespace(), lm_head=ParallelLMHead())
+@pytest.fixture(autouse=True)
+def _stand_in_lm_head_class(monkeypatch):
+    from vllm.model_executor.layers import vocab_parallel_embedding
+
+    monkeypatch.setattr(vocab_parallel_embedding, "ParallelLMHead", ParallelLMHead)
 
 
-def _quantize_target_head_like_the_hook(head: torch.nn.Module) -> None:
-    gtt.keep_bf16_head_for_draft(head)
-    gtt.quantize_lm_head(head, mode="fp8", in_place=True)
+class _Target(torch.nn.Module):
+    """A target with a top-level lm_head and an embedding of its own."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.embed_tokens = torch.nn.Embedding(VOCAB, HIDDEN)
+        self.lm_head = ParallelLMHead()
 
 
-def test_twin_keeps_the_bf16_weight_after_in_place_fp8():
-    head = ParallelLMHead()
-    w = head.weight
-    method = head.quant_method
-
-    _quantize_target_head_like_the_hook(head)
-    twin = gtt.draft_bf16_head_of(head)
-
-    # Target: FP8 in place, BF16 weight gone from the module.
-    assert head._quant_mode == "fp8"
-    assert "weight" not in head._parameters
-    assert isinstance(head.quant_method, gtt._W8A8EmbeddingQuantMethod)
-    # Draft twin: the very same BF16 tensor, the original method, no quant.
-    assert twin is not None and twin is not head
-    assert twin.weight is w and twin.weight.dtype == torch.bfloat16
-    assert twin.quant_method is method
-    assert twin._quant_mode is None and twin._quant_desc == "bf16"
-    assert not hasattr(twin, "_w8a8_weight_kn")
-    assert gtt.head_precision(twin) == "bf16"
-    assert gtt.head_precision(head) == "w8a8"
-    # The twin is not a submodule of the target head.
-    assert twin not in list(head.modules())
-
-
-def test_maybe_share_lm_head_binds_the_bf16_twin_not_the_fp8_head():
-    target = _target_with_head()
-    _quantize_target_head_like_the_hook(target.lm_head)
-    draft = _Draft()
-
-    utils.maybe_share_lm_head(
-        draft, target, draft_replicated=False, tp_layout_matches=True
-    )
-
-    assert draft.lm_head is gtt.draft_bf16_head_of(target.lm_head)
-    assert draft.lm_head is not target.lm_head
-    assert draft.lm_head.weight.dtype == torch.bfloat16
-    assert getattr(draft.lm_head, "_quant_mode", None) is None
-    assert target.lm_head._quant_mode == "fp8"
-
-
-def test_without_a_twin_the_draft_still_shares_the_target_head():
-    # An unquantized target (quantize_target_lm_head off): nothing changes.
-    target = _target_with_head()
+def _shared_draft() -> tuple[_Draft, _Target]:
+    target = _Target()
     draft = _Draft()
     utils.maybe_share_lm_head(
         draft, target, draft_replicated=False, tp_layout_matches=True
     )
     assert draft.lm_head is target.lm_head
+    return draft, target
 
 
-@pytest.mark.parametrize("materialize", [False, True])
-def test_a_draft_on_another_tp_layout_releases_the_twin(monkeypatch, materialize):
-    """A draft on another TP layout (a replicated MTP draft, or DFlash, which
-    gathers a replicated copy from the twin) never binds the twin, so it is
-    released."""
-    target = _target_with_head()
-    _quantize_target_head_like_the_hook(target.lm_head)
-    twin = gtt.draft_bf16_head_of(target.lm_head)
-    draft = _Draft()
-    own = draft.lm_head
-    copied = []
-    monkeypatch.setattr(
-        utils,
-        "populate_draft_lm_head_from_target",
-        lambda _draft, head: copied.append(head),
-    )
+def test_the_target_gets_an_fp8_copy_and_the_draft_keeps_the_bf16_head():
+    draft, target = _shared_draft()
+    bf16 = target.lm_head
+    weight, method = bf16.weight, bf16.quant_method
 
-    utils.maybe_share_lm_head(
-        draft,
-        target,
-        draft_replicated=False,
-        tp_layout_matches=False,
-        materialize_if_mismatched=materialize,
-    )
+    quantized = gtt.quantize_target_lm_head(target)
 
-    assert draft.lm_head is own
-    assert copied == ([twin] if materialize else [])
-    assert gtt.draft_bf16_head_of(target.lm_head) is None
+    assert quantized is target.lm_head and quantized is not bf16
+    assert quantized._quant_mode == "fp8"
+    assert "weight" not in quantized._parameters
+    assert isinstance(quantized.quant_method, gtt._W8A8EmbeddingQuantMethod)
+    # The draft's head is the module it bound, unchanged.
+    assert draft.lm_head is bf16
+    assert bf16.weight is weight and bf16.weight.dtype == torch.bfloat16
+    assert bf16.quant_method is method
+    assert getattr(bf16, "_quant_mode", None) is None
+    assert gtt.head_precision(bf16) == "bf16"
+    assert gtt.head_precision(quantized) == "w8a8"
 
 
-def test_a_draft_with_its_own_head_releases_the_twin():
-    target = _target_with_head()
-    _quantize_target_head_like_the_hook(target.lm_head)
-    draft = _Draft()
-    own = draft.lm_head
-    draft.has_own_lm_head = True
-
-    utils.maybe_share_lm_head(
-        draft, target, draft_replicated=False, tp_layout_matches=True
-    )
-
-    assert draft.lm_head is own
-    assert gtt.draft_bf16_head_of(target.lm_head) is None
-
-
-def test_draft_head_logits_are_bf16_exact_target_logits_are_fp8():
-    target = _target_with_head()
+def test_draft_logits_stay_bf16_exact_target_logits_are_fp8():
+    draft, target = _shared_draft()
     w = target.lm_head.weight.detach().clone()
-    _quantize_target_head_like_the_hook(target.lm_head)
-    draft = _Draft()
-    utils.maybe_share_lm_head(
-        draft, target, draft_replicated=False, tp_layout_matches=True
-    )
+    gtt.quantize_target_lm_head(target)
     x = torch.randn(4, HIDDEN).to(torch.bfloat16)
     ref = x @ w.t()
 
@@ -209,256 +147,346 @@ def test_draft_head_logits_are_bf16_exact_target_logits_are_fp8():
     assert not torch.equal(target_logits, ref)
 
 
-@pytest.fixture(autouse=True)
-def _stand_in_lm_head_class(monkeypatch):
-    from vllm_torchtpu.models.vllm import qwen3_next_patch
+@pytest.mark.parametrize("draft", ["none", "own_head"])
+def test_no_bf16_head_stays_when_no_draft_holds_it(draft):
+    """Without a draft, or with a draft that keeps its own head, nothing holds
+    the target's BF16 head once the target holds its FP8 copy, so it is
+    freed."""
+    import gc
+    import weakref
 
-    monkeypatch.setattr(qwen3_next_patch, "ParallelLMHead", ParallelLMHead)
-
-
-def _fake_qwen3_next_model(head: torch.nn.Module) -> torch.nn.Module:
-    from vllm.model_executor.models import qwen3_next
-
-    marker = qwen3_next.Qwen3NextModel.__new__(qwen3_next.Qwen3NextModel)
-    torch.nn.Module.__init__(marker)
-    model = torch.nn.Module()
-    model.model = marker
-    model.lm_head = head
-    return model
-
-
-def test_post_load_hook_keeps_a_bf16_twin_when_quantize_target_lm_head_is_on(
-    monkeypatch,
-):
-    from vllm_torchtpu.models.vllm import qwen3_next_patch
-
-    monkeypatch.setattr(qwen3_next_patch, "_quantize_target_lm_head", lambda: True)
-    monkeypatch.setattr(qwen3_next_patch, "_draft_borrows_target_head", lambda: True)
-    head = ParallelLMHead()
-    w = head.weight
-
-    qwen3_next_patch.setup_qwen3_next_v6_after_loading(_fake_qwen3_next_model(head))
-
-    assert head._quant_mode == "fp8"  # target stays FP8
-    twin = gtt.draft_bf16_head_of(head)
-    assert twin is not None and twin.weight is w
-
-    # End to end: the draft that borrows the head gets the BF16 twin.
-    draft = _Draft()
-    utils.maybe_share_lm_head(
-        draft,
-        SimpleNamespace(model=SimpleNamespace(), lm_head=head),
-        draft_replicated=False,
-        tp_layout_matches=True,
-    )
-    assert draft.lm_head is twin
-    assert gtt.head_precision(draft.lm_head) == "bf16"
-
-
-def test_post_load_hook_keeps_no_twin_without_a_draft(monkeypatch):
-    from vllm_torchtpu.models.vllm import qwen3_next_patch
-
-    monkeypatch.setattr(qwen3_next_patch, "_quantize_target_lm_head", lambda: True)
-    # No speculative decoding: no twin, so no extra memory.
-    monkeypatch.setattr(qwen3_next_patch, "_draft_borrows_target_head", lambda: False)
-    head = ParallelLMHead()
-    qwen3_next_patch.setup_qwen3_next_v6_after_loading(_fake_qwen3_next_model(head))
-    assert head._quant_mode == "fp8" and gtt.draft_bf16_head_of(head) is None
-
-
-@pytest.mark.parametrize(
-    ("method", "borrows"),
-    [
-        ("mtp", True),
-        ("eagle3", True),
-        ("dflash", True),
-        ("dspark", True),
-        ("ngram", False),
-        (None, False),
-    ],
-)
-def test_only_a_draft_that_borrows_the_target_head_keeps_a_twin(
-    monkeypatch, method, borrows
-):
-    """The BF16 twin is kept only for an EAGLE/MTP, DFlash or DSpark draft,
-    the drafts that bind the target's head; an n-gram drafter or no drafter
-    keeps none."""
-    import vllm.config
-
-    from vllm_torchtpu.models.vllm import qwen3_next_patch
-
-    spec = (
-        None
-        if method is None
-        else SimpleNamespace(
-            method=method, use_eagle=lambda: method in ("eagle", "eagle3", "mtp")
+    target = _Target()
+    held = None
+    if draft == "own_head":
+        held = _Draft()
+        held.has_own_lm_head = True
+        own = held.lm_head
+        utils.maybe_share_lm_head(
+            held, target, draft_replicated=False, tp_layout_matches=True
         )
-    )
-    monkeypatch.setattr(
-        vllm.config,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(speculative_config=spec),
-    )
-    assert qwen3_next_patch._draft_borrows_target_head() is borrows
+        assert held.lm_head is own
+    bf16 = weakref.ref(target.lm_head)
+
+    assert gtt.quantize_target_lm_head(target) is not None
+    gc.collect()
+
+    assert bf16() is None
 
 
-def _init_greedy_head(draft: torch.nn.Module):
+def test_a_head_tied_to_the_embedding_keeps_its_precision():
+    target = _Target()
+    target.model.embed_tokens.weight = target.lm_head.weight
+    head = target.lm_head
+    assert gtt.quantize_target_lm_head(target) is None
+    assert target.lm_head is head and getattr(head, "_quant_mode", None) is None
+
+
+def _init_greedy_head(draft: torch.nn.Module, lockstep: bool = False):
     from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
     proposer = SimpleNamespace(
         draft_model=draft,
         vllm_config=None,
-        runner=SimpleNamespace(_dp_lockstep_enabled=lambda: False),
-        _dp_lockstep_sharded=lambda: False,
+        runner=SimpleNamespace(_dp_lockstep_enabled=lambda: lockstep),
+        _dp_lockstep_sharded=lambda: lockstep,
+        _draft_replicated=False,
     )
     Eagle3Proposer._init_draft_greedy_head(proposer)
     return proposer._draft_greedy_head_owner
 
 
-def _shared_draft() -> tuple[_Draft, SimpleNamespace]:
-    target = _target_with_head()
-    _quantize_target_head_like_the_hook(target.lm_head)
-    draft = _Draft()
-    utils.maybe_share_lm_head(
-        draft, target, draft_replicated=False, tp_layout_matches=True
-    )
-    return draft, target
-
-
-def test_draft_greedy_head_defaults_to_bf16_with_no_proxy(monkeypatch):
+def test_draft_greedy_head_stays_bf16_with_no_proxy(monkeypatch):
     set_greedy_top_tokens(monkeypatch)
     draft, target = _shared_draft()
+    gtt.quantize_target_lm_head(target)
 
     owner = _init_greedy_head(draft)
 
     assert owner is not None
-    assert owner.lm_head is draft.lm_head  # the twin itself, no proxy
+    assert owner.lm_head is draft.lm_head  # the BF16 head itself, no proxy
     assert getattr(owner.lm_head, "_quant_desc", "bf16") == "bf16"
-    assert owner.lm_head.weight.dtype == torch.bfloat16
-
-    # TPU_GREEDY_TOP_TOKENS still works: the argmax equals the BF16 logits'.
     x = torch.randn(5, HIDDEN).to(torch.bfloat16)
     tokens = owner.logits_processor.get_top_tokens(owner.lm_head, x)
     ref = (x @ draft.lm_head.weight.t()).argmax(dim=-1)
     assert torch.equal(tokens, ref)
 
 
-def _vocab_parallel_owner(base_head: torch.nn.Module):
-    """The owner vocab_parallel_draft_owner builds at DP2 x TP1 on DP rank 1:
-    a proxy holding a _VocabParallelDraftHead over the upper half of
-    ``base_head``'s rows."""
-    head = gtt._VocabParallelDraftHead(base_head, dp_rank=1, dp_size=2, tp_size=1)
-    return gtt._DraftHeadOwnerProxy(_Processor(), head)
+def test_under_lockstep_the_draft_holds_its_vocab_parallel_slice(monkeypatch):
+    """Under EP-DP lockstep the vocab-parallel draft head keeps its own slice
+    of the head the draft bound, and the draft's modules hold it instead; the
+    BF16 head then lives only through the target, so the target's FP8 copy
+    frees it."""
+    import gc
+    import weakref
 
-
-def test_a_vocab_parallel_draft_head_releases_the_bf16_twin():
-    """Under EP-DP lockstep the vocab-parallel head clones its slice of the
-    BF16 twin, so the twin is released: the target head drops it, and the
-    draft's own reference now holds the vocab-parallel head. The head the
-    draft's tokens come from keeps its own copy of the same rows."""
+    set_greedy_top_tokens(monkeypatch)
     draft, target = _shared_draft()
-    twin = gtt.draft_bf16_head_of(target.lm_head)
-    assert twin is not None and draft.lm_head is twin
-    upper_rows = twin.weight.detach()[VOCAB // 2 :].clone()
-    owner = _vocab_parallel_owner(twin)
+    bf16 = target.lm_head
+    upper_rows = bf16.weight.detach()[VOCAB // 2 :].clone()
+    monkeypatch.setattr(
+        gtt,
+        "vocab_parallel_draft_owner",
+        lambda owner: gtt._DraftHeadOwnerProxy(
+            owner.logits_processor,
+            gtt._VocabParallelDraftHead(owner.lm_head, dp_rank=1, dp_size=2, tp_size=1),
+        ),
+    )
 
-    assert gtt.release_twin_behind_vocab_parallel_head(owner, draft, target.lm_head)
+    owner = _init_greedy_head(draft, lockstep=True)
 
-    assert gtt.draft_bf16_head_of(target.lm_head) is None
+    assert isinstance(owner.lm_head, gtt._VocabParallelDraftHead)
     assert draft.lm_head is owner.lm_head
-    assert all(module is not twin for module in draft.modules())
+    assert all(module is not bf16 for module in draft.modules())
     assert torch.equal(owner.lm_head.weight, upper_rows)
-    assert owner.lm_head.weight.data_ptr() != twin.weight.data_ptr()
+    ref = weakref.ref(bf16)
+    del bf16
+    gtt.quantize_target_lm_head(target)
+    gc.collect()
+    assert ref() is None
 
 
-@pytest.mark.parametrize("owner_kind", ["fallback", "per_tp_group"])
-def test_the_bf16_twin_stays_while_the_draft_reads_it(owner_kind):
-    """Without a greedy head (compute_logits + argmax reads the draft's head)
-    or with the per-TP-group head (the twin itself), the twin is kept."""
-    draft, target = _shared_draft()
-    twin = gtt.draft_bf16_head_of(target.lm_head)
-    owner = None if owner_kind == "fallback" else gtt.resolve_head_owner(draft, False)
-
-    assert not gtt.release_twin_behind_vocab_parallel_head(owner, draft, target.lm_head)
-
-    assert gtt.draft_bf16_head_of(target.lm_head) is twin
-    assert draft.lm_head is twin
-
-
-@pytest.mark.parametrize("vocab_parallel", [True, False])
-def test_the_proposer_releases_the_twin_behind_a_vocab_parallel_head(vocab_parallel):
-    """load_model releases the twin after resolving the greedy head, and
-    only when that head is the vocab-parallel one."""
-    import ast
-    import inspect
-    import textwrap
-
-    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
-
-    draft, target = _shared_draft()
-    twin = gtt.draft_bf16_head_of(target.lm_head)
-    proposer = SimpleNamespace(
-        draft_model=draft,
-        _draft_greedy_head_owner=_vocab_parallel_owner(twin)
-        if vocab_parallel
-        else None,
-    )
-
-    Eagle3Proposer._release_unread_draft_bf16_head(proposer, target)
-
-    assert (gtt.draft_bf16_head_of(target.lm_head) is None) is vocab_parallel
-    tree = ast.parse(textwrap.dedent(inspect.getsource(Eagle3Proposer.load_model)))
-    lines = {
-        node.func.attr: node.lineno
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-    }
-    assert lines["_release_unread_draft_bf16_head"] > lines["_init_draft_greedy_head"]
-
-
-def test_target_lm_head_stays_bf16_by_default(monkeypatch):
-    """quantize_target_lm_head is off unless set: the target head keeps its
-    BF16 weight and no twin is made, whatever the draft."""
-    from vllm_torchtpu.models.vllm import qwen3_next_patch
-
-    monkeypatch.setattr(qwen3_next_patch, "_draft_borrows_target_head", lambda: True)
-    monkeypatch.setattr(qwen3_next_patch, "_quantize_target_lm_head", lambda: False)
-    head = ParallelLMHead()
-    w = head.weight
-    qwen3_next_patch.setup_qwen3_next_v6_after_loading(_fake_qwen3_next_model(head))
-    assert getattr(head, "_quant_mode", None) is None
-    assert head.weight is w
-    assert gtt.draft_bf16_head_of(head) is None
-
-
-def _engine_config(architectures, section=None):
-    """An engine config of Qwen3.5-397B-A17B's text config, the checkpoint the
-    target-head quantization runs on (with a TPU7x chip, which the test sets)."""
-    from types import SimpleNamespace as NS
-
-    text = NS(num_experts=512, hidden_size=4096, num_hidden_layers=60)
-    return NS(
-        model_config=NS(architectures=architectures, hf_text_config=text),
-        additional_config={} if section is None else {"qwen3_5": section},
+def _engine_options(qwen3_5=None, draft_path=None):
+    additional = {}
+    if qwen3_5 is not None:
+        additional["qwen3_5"] = qwen3_5
+    if draft_path is not None:
+        additional["tpu_draft_path"] = draft_path
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="Qwen3_5MoeForConditionalGeneration",
+            architectures=["Qwen3_5MoeForConditionalGeneration"],
+            hf_text_config=SimpleNamespace(
+                num_experts=512, hidden_size=4096, num_hidden_layers=60
+            ),
+        ),
+        speculative_config=None,
+        additional_config=additional,
     )
 
 
-def test_quantize_target_lm_head_follows_the_qwen3_5_setting(monkeypatch):
-    import vllm.config
-
+@pytest.mark.parametrize(
+    ("qwen3_5", "draft_path", "expected"),
+    [
+        (None, None, False),
+        ({"quantize_target_lm_head": True}, None, True),
+        ({"quantize_target_lm_head": False}, None, False),
+        (None, {"quantize_target_lm_head": True}, True),
+    ],
+)
+def test_the_qwen3_5_setting_reaches_the_runner_field(
+    monkeypatch, qwen3_5, draft_path, expected
+):
+    """The Qwen3.5 setting fills the runner's tpu_draft_path field when the
+    user left that key unset; a key the user set keeps its value."""
     from vllm_torchtpu.models.qwen3_5 import hooks
-    from vllm_torchtpu.models.vllm import qwen3_next_patch
+    from vllm_torchtpu.spec_decode import draft_path_options
 
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "tpu7x-8")
+    config = _engine_options(qwen3_5, draft_path)
+    hooks.apply_serving_defaults(config)
+    assert draft_path_options.get(config).quantize_target_lm_head is expected
 
-    qwen35 = ["Qwen3_5MoeForConditionalGeneration"]
-    cases = [
-        (_engine_config(qwen35), False),
-        (_engine_config(qwen35, {"quantize_target_lm_head": True}), True),
-        (_engine_config(qwen35, {"quantize_target_lm_head": False}), False),
-        # Qwen3-Next (and an MTP draft's own config) keep the BF16 head.
-        (_engine_config(["Qwen3NextForCausalLM"]), False),
+
+@pytest.mark.parametrize(
+    ("qwen3_5", "draft_path"),
+    [
+        ({"quantize_target_lm_head": True}, {"quantize_target_lm_head": False}),
+        ({"quantize_target_lm_head": False}, {"quantize_target_lm_head": True}),
+    ],
+    ids=["setting_on_key_off", "setting_off_key_on"],
+)
+def test_a_setting_and_a_section_key_that_disagree_are_refused(
+    monkeypatch, qwen3_5, draft_path
+):
+    """When the user sets both the Qwen3.5 setting and the runner's key and
+    they differ, the engine start fails and names both, instead of the key
+    winning without a word."""
+    from vllm_torchtpu.models.qwen3_5 import hooks
+
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "tpu7x-8")
+    config = _engine_options(qwen3_5, draft_path)
+    with pytest.raises(ValueError, match="qwen3_5.*tpu_draft_path"):
+        hooks.apply_serving_defaults(config)
+
+
+def test_a_setting_and_a_section_key_that_agree_are_accepted(monkeypatch):
+    from vllm_torchtpu.models.qwen3_5 import hooks
+    from vllm_torchtpu.spec_decode import draft_path_options
+
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "tpu7x-8")
+    config = _engine_options(
+        {"quantize_target_lm_head": True}, {"quantize_target_lm_head": True}
+    )
+    hooks.apply_serving_defaults(config)
+    assert draft_path_options.get(config).quantize_target_lm_head is True
+
+
+def _quantizing_runner(target, draft):
+    """A stand-in runner for TPUModelRunner._quantize_target_lm_head."""
+    return SimpleNamespace(
+        model=target,
+        _is_async_drafter=draft is not None,
+        _async_drafter=SimpleNamespace(draft_model=draft),
+    )
+
+
+@pytest.mark.parametrize("draft", ["bound", "none"])
+def test_the_runner_quantizes_the_target_head_and_names_who_keeps_bf16(
+    monkeypatch, draft
+):
+    """TPUModelRunner._quantize_target_lm_head gives the target its FP8 copy.
+    A draft that bound the BF16 head keeps that module; the log line says
+    whether a draft holds it."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    if draft == "bound":
+        held, target = _shared_draft()
+    else:
+        held, target = None, _Target()
+    bf16 = target.lm_head
+    lines = []
+    monkeypatch.setattr(
+        tpu_runner.logger, "info", lambda msg, *a, **k: lines.append(msg % a)
+    )
+
+    tpu_runner.TPUModelRunner._quantize_target_lm_head(_quantizing_runner(target, held))
+
+    assert target.lm_head is not bf16
+    assert target.lm_head._quant_mode == "fp8"
+    if held is not None:
+        assert held.lm_head is bf16
+        assert gtt.head_precision(held.lm_head) == "bf16"
+    expected = (
+        "keeps the BF16 head it bound"
+        if held is not None
+        else "does not hold the BF16 head, which is freed"
+    )
+    assert [line for line in lines if line.startswith("Target lm_head: ")] == [
+        f"Target lm_head: w8a8; the draft {expected}."
     ]
-    for config, expected in cases:
-        monkeypatch.setattr(vllm.config, "get_current_vllm_config", lambda c=config: c)
-        assert qwen3_next_patch._quantize_target_lm_head() is expected
+
+
+def _load_model_runner(monkeypatch, quantize, pp_is_last):
+    """A CPU stand-in on which the real TPUModelRunner.load_model runs, as in
+    tests/runner/test_model_hooks.py: the loader returns a _Target, and the
+    drafter's load binds the target's BF16 head to a _Draft."""
+    import contextlib
+
+    from vllm_torchtpu import model_loader_patches, rope_in_graph_flag
+    from vllm_torchtpu.layers.adapter import (
+        dp_vocab_parallel,
+        expert_placement,
+        moe_skip_policy,
+    )
+    from vllm_torchtpu.runner import distributed_sampling, tpu_runner
+
+    nullctx = lambda *a, **k: contextlib.nullcontext()  # noqa: E731
+    real_device = torch.device
+    monkeypatch.setattr(
+        tpu_runner.torch,
+        "device",
+        lambda dev, *a, **k: real_device("cpu" if dev == "tpu" else dev, *a, **k),
+    )
+    monkeypatch.setattr(tpu_runner, "get_tpu_quantization_config", lambda cfg: None)
+    monkeypatch.setattr(tpu_runner, "set_vllm_model_wrapper_context", nullctx)
+    monkeypatch.setattr(tpu_runner, "set_current_vllm_config", nullctx)
+    monkeypatch.setattr(moe_skip_policy, "bf16_policy_scope", nullctx)
+    monkeypatch.setattr(expert_placement, "reset_model_state", lambda: None)
+    monkeypatch.setattr(expert_placement, "check_routers_permuted", lambda: None)
+    target = _Target()
+    monkeypatch.setattr(
+        tpu_runner,
+        "get_model_loader",
+        lambda cfg: SimpleNamespace(load_model=lambda **kw: target),
+    )
+    monkeypatch.setattr(tpu_runner, "validate_online_fp8", lambda *a: None)
+    monkeypatch.setattr(
+        dp_vocab_parallel, "check_layers_sharded_over_dp", lambda m: False
+    )
+    monkeypatch.setattr(
+        distributed_sampling, "get_vocab_parallel_sampling_config", lambda c: None
+    )
+    monkeypatch.setattr(rope_in_graph_flag, "in_graph_enabled", lambda c: False)
+    monkeypatch.setattr(
+        model_loader_patches, "evict_loaded_weights_page_cache", lambda: None
+    )
+    monkeypatch.setattr(tpu_runner.megakernel_adapter, "maybe_create", lambda r: None)
+    for flag in (
+        "TPU_GREEDY_TOP_TOKENS",
+        "TPU_ROPE_CACHE_TRUNCATE",
+        "TPU_ROPE_CACHE_ROW_MAJOR",
+        "TPU_MOE_HASH_TABLE_ROW_MAJOR",
+        "FUSED_MOE_DECODE_KERNEL",
+        "TPU_MOE_SKIP_PADDED_TOKENS",
+        "USE_MOE_TP_DECODE_KERNEL",
+    ):
+        monkeypatch.setattr(tpu_runner.envs, flag, False)
+
+    def load_async_drafter():
+        draft = _Draft()
+        utils.maybe_share_lm_head(
+            draft, runner.model, draft_replicated=False, tp_layout_matches=True
+        )
+        runner._async_drafter = runner.drafter = SimpleNamespace(draft_model=draft)
+
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DraftHeadStandInForCausalLM", quantization=None
+        ),
+        kv_cache_manager=SimpleNamespace(),
+        device_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            additional_config={"tpu_draft_path": {"quantize_target_lm_head": quantize}},
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+        ),
+        load_config=None,
+        mesh=None,
+        lora_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        is_pooling_model=False,
+        _pp_is_last=pp_is_last,
+        _is_async_drafter=True,
+        _get_sampling_generator=lambda: None,
+        _resolve_bf16_moe_skip_policy=lambda: None,
+        _prompt_logprobs_unsupported_reason=lambda: None,
+        _load_async_drafter=load_async_drafter,
+        _relayout_tables=lambda model: None,
+        _initialize_pallas_kernels=lambda: None,
+        _install_model_all_reduce=lambda: None,
+        _arm_hier_reduce_scatter=lambda: None,
+        _update_num_xla_graphs=lambda case: None,
+    )
+    runner._quantize_target_lm_head = (
+        lambda: tpu_runner.TPUModelRunner._quantize_target_lm_head(runner)
+    )
+    return runner, target
+
+
+@pytest.mark.parametrize(
+    ("quantize", "pp_is_last", "quantized"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+    ids=["on", "off", "not_last_stage"],
+)
+def test_load_model_quantizes_the_target_head_after_the_draft_binds_it(
+    monkeypatch, quantize, pp_is_last, quantized
+):
+    """load_model quantizes the target's head only with the field on and on
+    the last pipeline stage, and only after the drafter loaded: the draft
+    binds the BF16 head, and the target gets the FP8 copy."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    runner, target = _load_model_runner(monkeypatch, quantize, pp_is_last)
+    bf16 = target.lm_head
+
+    TPUModelRunner.load_model(runner)
+
+    draft = runner._async_drafter.draft_model
+    assert runner.model is target
+    assert draft.lm_head is bf16
+    assert getattr(bf16, "_quant_mode", None) is None
+    assert gtt.head_precision(draft.lm_head) == "bf16"
+    if quantized:
+        assert target.lm_head is not bf16
+        assert target.lm_head._quant_mode == "fp8"
+    else:
+        assert target.lm_head is bf16

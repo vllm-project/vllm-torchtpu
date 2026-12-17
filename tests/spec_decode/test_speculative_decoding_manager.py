@@ -18,12 +18,12 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
 )
+from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
@@ -425,7 +425,6 @@ def test_spec_decode_metadata_deferred_draft_token_ids_and_lru_cache(device):
     host = m1_cached.deferred_draft_token_ids_host()
     assert host is not None
     assert np.array_equal(host, m1.draft_token_ids.cpu().numpy())
-    assert m1_cached.max_draft_input_index == m1.max_draft_input_index
 
 
 def _staged_metadata_manager(input_ids):
@@ -487,3 +486,25 @@ def test_metadata_cache_evicts_the_least_recently_used_layout():
     build(32)  # Evicts layout 1, the least recently used, not layout 0.
     assert build(0).final_logits_indices is first[0].final_logits_indices
     assert build(1).final_logits_indices is not first[1].final_logits_indices
+
+
+def test_deferred_cache_hit_extracts_the_host_drafts_only_on_first_use():
+    """A deferred build that hits the metadata cache keeps no host drafts
+    until the caller asks for them (an async step whose drafts are all
+    substituted never does); on first use they equal an uncached build's."""
+    input_ids = torch.arange(1, 21, dtype=torch.int32)
+    manager = _staged_metadata_manager(input_ids)
+    nd = np.array([3, 2], dtype=np.int32)
+    cu = np.array([4, 7], dtype=np.int32)
+    first = manager.get_spec_decode_metadata(nd, cu, 4, defer_draft_token_ids=True)
+    assert first.deferred_draft_token_ids_cpu is not None
+    hit = manager.get_spec_decode_metadata(nd, cu, 4, defer_draft_token_ids=True)
+    assert hit.draft_token_ids is None
+    assert hit.deferred_draft_token_ids_cpu is None
+    assert hit.final_logits_indices is first.final_logits_indices
+    host = hit.deferred_draft_token_ids_host()
+    assert np.array_equal(host, first.deferred_draft_token_ids_cpu)
+    assert hit.deferred_draft_token_ids_host() is host
+    assert torch.equal(
+        hit.upload_deferred_draft_token_ids(manager.runner), torch.from_numpy(host)
+    )

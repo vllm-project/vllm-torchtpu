@@ -14,29 +14,33 @@
 """Steady-state device carry for async speculative decode.
 
 Every async-spec decode step uploads three small host arrays (input_ids, positions,
-seq_lens) from the worker's main thread, only for the fused subtract-and-substitute
-program to correct positions / seq_lens by the previous step's rejected-draft count
-and to overwrite every real input id from the device-resident draft source.
+seq_lens) from the worker's main thread, only for the device to correct positions /
+seq_lens by the previous step's rejected-draft count and to overwrite every real
+input id from the device-resident draft source.
 
 In steady state (same requests in the same order, the same 1+K scheduled tokens each,
-a fused draft-token step last time too) the host's optimistic counts advance by
-exactly `step_delta` minus the rejected count the device subtracted last step. The
-runner checks that on the host, per request, from values it already holds (its own
-host arrays from the previous step and the rejected counts `_modify_prev_results`
-just read back). When it holds, `prev_corrected + step_delta` on every slot the
-subtraction touches equals what the upload would bring, so the step feeds the
-previous step's corrected device tensors to
-`carry_subtract_and_substitute_draft_token_ids` and skips the uploads. Any mismatch
-takes the normal upload path. Padding slots keep their previous values. The check
-compares the seq_lens padding; the other padding matches because, on this layout,
-the host zeroes the input-id and mrope position padding every step and never
-writes the 1-D position padding. Every real input slot takes its id from the
-device-resident source, because the check requires every request to map to the
-previous step's results.
+and last time a draft-token step: one that subtracted on TPU and verified drafts over
+its whole token bucket) the host's optimistic counts advance by exactly `step_delta`
+minus the rejected count the device subtracted last step. The runner checks that on
+the host, per request, from values it already holds (its own host arrays from the
+previous step and the rejected counts `_modify_prev_results` just read back). When it
+holds, `prev_corrected + step_delta` on every slot the subtraction touches equals what
+the upload would bring, so the step feeds the previous step's corrected device
+tensors to `carry_subtract_and_substitute_draft_token_ids`, which also subtracts,
+substitutes and extracts the drafts in the same program, and skips the uploads. Any
+mismatch takes the normal upload path, and every step that is not carried takes the
+same unfused subtraction and substitution as an engine without the carry. Padding
+slots keep their previous values. The check compares the seq_lens padding; the other
+padding matches because, on this layout, the host zeroes the input-id and mrope
+position padding every step and never writes the 1-D position padding. Every real
+input slot takes its id from the device-resident source, because the check requires
+every request to map to the previous step's results.
 
-It runs on batch-1 asynchronous decode (max_num_seqs == 1) of a configuration a
-model-provided draft-path rule covers (spec_decode/draft_path_rules.py), the
-configuration it was measured on; every other engine keeps the uploads.
+It runs on batch-1 asynchronous decode (max_num_seqs == 1) where the engine's
+``tpu_draft_path.decode_carry`` option is on (spec_decode/draft_path_options.py).
+A model turns it on by default only for the configuration it was measured on
+(Qwen3.5-397B-A17B with an MTP draft on TPU7x, models/qwen3_5/hooks.py); every
+other engine keeps the uploads.
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
     SequenceLayoutPlan,
 )
-from vllm_torchtpu.spec_decode import draft_path_rules
+from vllm_torchtpu.spec_decode import draft_path_options
 
 if TYPE_CHECKING:
     import torch
@@ -64,14 +68,13 @@ _SEQ = itertools.count(1)
 
 
 def rule_holds(scheduler_config: SchedulerConfig, vllm_config: VllmConfig) -> bool:
-    """The carry's rule: asynchronous scheduling, max_num_seqs == 1, and a
-    configuration a model-provided draft-path rule covers
-    (spec_decode/draft_path_rules.py). The runner decides it once, in
-    __init__ (TPUModelRunner._decode_carry_enabled)."""
+    """The carry's rule: asynchronous scheduling, max_num_seqs == 1, and the
+    engine's ``tpu_draft_path.decode_carry`` option. The runner decides it
+    once, in __init__ (TPUModelRunner._decode_carry_enabled)."""
     return bool(
         scheduler_config.async_scheduling
         and scheduler_config.max_num_seqs == 1
-        and draft_path_rules.holds(vllm_config)
+        and draft_path_options.get(vllm_config).decode_carry
     )
 
 
@@ -266,8 +269,8 @@ def record(
     sub_pairs: tuple[tuple[int | None, int], ...] | None,
     seq_lens: torch.Tensor,
 ) -> bool:
-    """After a fused draft-token subtract: keep its corrected device tensors
-    for the next step."""
+    """After a draft-token step (carried or not): keep its corrected device
+    tensors for the next step."""
     if not enabled(runner):
         return False
     pre = runner._pre_async_results

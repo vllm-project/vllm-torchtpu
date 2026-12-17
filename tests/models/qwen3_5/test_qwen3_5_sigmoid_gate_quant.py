@@ -50,9 +50,14 @@ def test_pal_gate_q_interpreter_parity(m, cols):
     rng = np.random.default_rng(42)
     a = jnp.asarray(rng.standard_normal((m, cols)), dtype=jnp.bfloat16)
     g = jnp.asarray(rng.standard_normal((m, cols)), dtype=jnp.bfloat16)
+    # An all-zero live row (the pad rows are sliced off): scale 1, not 0, and
+    # fp8 values 0, not NaN.
+    a = a.at[1].set(0)
     q_pal, s_pal = pallas_sigmoid_gate_quant(a, g, interpret=True)
     q_ref, s_ref = sigmoid_gate_quant_reference(a, g)
     assert q_pal.shape == (m, cols) and s_pal.shape == (m, 1)
+    assert float(s_pal[1, 0]) == 1.0
+    assert not np.asarray(q_pal[1], np.float32).any()
     np.testing.assert_allclose(
         np.asarray(s_pal, np.float32),
         np.asarray(s_ref, np.float32),
@@ -179,6 +184,8 @@ def test_compiled_kernel_matches_the_eager_gate_on_tpu(rows, cols):
     rng = np.random.default_rng(rows + cols)
     a = jnp.asarray(rng.standard_normal((rows, cols)), dtype=jnp.bfloat16)
     g = jnp.asarray(rng.standard_normal((rows, cols)), dtype=jnp.bfloat16)
+    # An all-zero live row: scale 1, not 0, and fp8 values 0, not NaN.
+    a = a.at[1].set(0)
     q, s = jax.block_until_ready(pallas_sigmoid_gate_quant(a, g))
     # The reference runs on the host, so it shares no TPU lowering with the
     # kernel.
@@ -194,3 +201,5 @@ def test_compiled_kernel_matches_the_eager_gate_on_tpu(rows, cols):
         np.asarray(s, np.float32), np.asarray(s_ref, np.float32), rtol=2.0**-7, atol=0
     )
     assert float(_e4m3_steps(q, q_ref).max()) <= 1.0
+    assert float(s[1, 0]) == 1.0
+    assert not np.asarray(q[1], np.float32).any()

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
-import functools
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -34,13 +34,13 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutPlan,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import greedy_top_tokens
-from vllm_torchtpu.spec_decode import draft_path_rules
+from vllm_torchtpu.spec_decode import draft_path_options
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.model_executor.models.interfaces import SupportsMultiModal
 
     from vllm_torchtpu.layers.core.attention_metadata import (
@@ -54,65 +54,24 @@ _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
 )
 
 
-def _static_shape_args(fn):
-    """Strip dynamo dynamic-dim marks from a compiled region's tensor args.
-
-    vLLM's `@support_torch_compile` marks the model's `input_ids`/`positions`
-    dynamic on every forward (`vllm/compilation/decorators.py:585`), and
-    `torch._dynamo.mark_dynamic` records that by stamping a
-    `_dynamo_dynamic_indices` attribute onto the tensor *object*. The stamp
-    outlives the forward that applied it, and it has strictly higher precedence
-    than `dynamic=False` -- `mark_static` is documented as the lower-precedence
-    of the pair, so it cannot undo it. Hand such a tensor to one of the draft's
-    static regions and dynamo lifts a SymInt into the graph, which torch-tpu
-    rejects outright (`torch_tpu/_internal/compile/_backend.py:_raise_on_symint`
-    -> "TPU backend: does not support dynamic shape").
-
-    That is how `propose` used to die on its first draft step: `_forward_draft`
-    runs the draft model on `positions`, marking it, and the very next line
-    passed the same object to `_draft_gather_carries`. It presented as flaky and
-    rank-dependent only because a warm compile cache short-circuits the backend
-    call, so whether it fired depended on cache state rather than on shapes.
-
-    A view is a distinct Python object and carries no stamp, so aliasing is
-    enough; it copies nothing. Tensors that were never marked are passed through
-    untouched.
-    """
-
-    def _unmark(a):
-        if isinstance(a, torch.Tensor) and getattr(a, "_dynamo_dynamic_indices", None):
-            return a[:]
-        return a
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        if any(
-            isinstance(a, torch.Tensor) and getattr(a, "_dynamo_dynamic_indices", None)
-            for a in args
-        ):
-            args = tuple(_unmark(a) for a in args)
-        if kwargs:
-            kwargs = {k: _unmark(v) for k, v in kwargs.items()}
-            return fn(*args, **kwargs)
-        return fn(*args)
-
-    return wrapper
-
-
 def greedy_top_tokens_enabled(vllm_config: Any) -> bool:
-    """TPU_GREEDY_TOP_TOKENS when it is set, else a model-provided draft-path
-    rule (spec_decode/draft_path_rules.py). Greedy steps (all requests greedy,
-    no logprobs, no grammar) then take the vocab-parallel argmax; the tokens
-    are those of the full-logits argmax."""
+    """TPU_GREEDY_TOP_TOKENS when it is set, else the engine's
+    ``tpu_draft_path.greedy_top_tokens`` (spec_decode/draft_path_options.py).
+    Greedy steps (all requests greedy, no logprobs, no grammar) then take the
+    vocab-parallel argmax; the tokens are those of the full-logits argmax."""
     knob = envs.TPU_GREEDY_TOP_TOKENS
-    return draft_path_rules.holds(vllm_config) if knob is None else knob
+    if knob is not None:
+        return knob
+    return draft_path_options.get(vllm_config).greedy_top_tokens
 
 
 def fast_token_substitution_enabled(vllm_config: Any) -> bool:
-    """VLLM_TPU_FAST_TOKEN_SUBSTITUTION when it is set, else a model-provided
-    draft-path rule."""
+    """VLLM_TPU_FAST_TOKEN_SUBSTITUTION when it is set, else the engine's
+    ``tpu_draft_path.fast_token_substitution``."""
     knob = envs.VLLM_TPU_FAST_TOKEN_SUBSTITUTION
-    return draft_path_rules.holds(vllm_config) if knob is None else knob
+    if knob is not None:
+        return knob
+    return draft_path_options.get(vllm_config).fast_token_substitution
 
 
 def fused_draft_loop_enabled(
@@ -120,14 +79,15 @@ def fused_draft_loop_enabled(
 ) -> bool:
     """Never under EP-DP lockstep, where propose runs the per-step loop (main
     lists it as unsupported by the fused loop). Otherwise
-    VLLM_TPU_FUSED_DRAFT_LOOP when it is set, else a model-provided draft-path
-    rule, which also leaves out a draft that shares the target's KV cache."""
+    VLLM_TPU_FUSED_DRAFT_LOOP when it is set, else the engine's
+    ``tpu_draft_path.fused_draft_loop`` for a draft that does not share the
+    target's KV cache."""
     if dp_lockstep:
         return False
     knob = envs.VLLM_TPU_FUSED_DRAFT_LOOP
     if knob is not None:
         return knob
-    return draft_path_rules.holds(vllm_config) and not draft_kv_shared
+    return draft_path_options.get(vllm_config).fused_draft_loop and not draft_kv_shared
 
 
 def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:
@@ -218,6 +178,23 @@ def _force_draft_tp1():
     finally:
         tp.world_size = saved_ws
         tp.rank_in_group = saved_rank
+
+
+def disable_ep_weight_filter_for_replicated_draft(
+    draft_vllm_config: "VllmConfig",
+) -> None:
+    """Disable EP weight filtering on a replicated draft's VllmConfig copy.
+
+    When a draft is replicated below the target's TP (``draft_tp == 1`` with
+    ``target_tp > 1``), ``_force_draft_tp1()`` collapses the TP group to
+    world_size=1 / rank=0 while ``parallel_config.tensor_parallel_size`` stays
+    at the target's width; leaving ``enable_ep_weight_filter=True`` causes both
+    model loaders to slice a replicated MoE draft down to TP-rank-0's experts
+    only.
+    """
+    draft_parallel_config = copy.copy(draft_vllm_config.parallel_config)
+    draft_parallel_config.enable_ep_weight_filter = False
+    draft_vllm_config.parallel_config = draft_parallel_config
 
 
 def handoff_seed_tokens(
@@ -452,16 +429,6 @@ def populate_draft_lm_head_from_target(
     )
 
 
-def target_lm_head_of(target_model: torch.nn.Module) -> torch.nn.Module | None:
-    """The target's LM head, on its language model when it wraps one."""
-    target_lm = (
-        cast("SupportsMultiModal", target_model).get_language_model()
-        if hasattr(target_model, "get_language_model")
-        else target_model
-    )
-    return getattr(target_lm, "lm_head", None)
-
-
 def maybe_share_lm_head(
     draft_model: torch.nn.Module,
     target_model: torch.nn.Module,
@@ -470,7 +437,12 @@ def maybe_share_lm_head(
     force_share: bool = False,
     materialize_if_mismatched: bool = True,
 ) -> None:
-    target_lm_head = target_lm_head_of(target_model)
+    target_lm = (
+        cast("SupportsMultiModal", target_model).get_language_model()
+        if hasattr(target_model, "get_language_model")
+        else target_model
+    )
+    target_lm_head = getattr(target_lm, "lm_head", None)
 
     if target_lm_head is None:
         raise RuntimeError("Draft expects the target model to have an lm_head.")
@@ -486,16 +458,7 @@ def maybe_share_lm_head(
         )
         share_lm_head = True
 
-    if not share_lm_head:
-        greedy_top_tokens.release_draft_bf16_head(
-            target_lm_head, "the draft has its own lm_head"
-        )
-    else:
-        # The target's head may be quantized in place (W8A8 FP8, the Qwen3.5
-        # quantize_target_lm_head setting); the draft then takes the BF16 twin
-        # kept for it, so it computes at the checkpoint's precision.
-        bf16_head = greedy_top_tokens.draft_bf16_head_of(target_lm_head)
-        draft_lm_head = target_lm_head if bf16_head is None else bf16_head
+    if share_lm_head:
         if tp_layout_matches:
             logger.info(
                 "Sharing the target's lm_head with the draft using the same TP layout."
@@ -508,7 +471,7 @@ def maybe_share_lm_head(
             shared_heads = list(iter_mtp_shared_heads(draft_model))
             for shared_head in shared_heads:
                 del shared_head.head
-                shared_head.head = draft_lm_head
+                shared_head.head = target_lm_head
             if shared_heads:
                 logger.info(
                     "Shared the target's lm_head with %d MTP "
@@ -517,46 +480,19 @@ def maybe_share_lm_head(
                 )
 
             if hasattr(draft_model, "lm_head"):
-                draft_model.lm_head = draft_lm_head
+                draft_model.lm_head = target_lm_head
             elif hasattr(draft_model, "model") and hasattr(
                 draft_model.model, "lm_head"
             ):
-                draft_model.model.lm_head = draft_lm_head
+                draft_model.model.lm_head = target_lm_head
             elif not shared_heads:
-                draft_model.lm_head = draft_lm_head
+                draft_model.lm_head = target_lm_head
         elif materialize_if_mismatched:
             logger.info(
                 "Populating draft's own lm_head with a host-gathered, "
                 "per-worker replicated copy of the target lm_head."
             )
-            populate_draft_lm_head_from_target(
-                draft_model, cast("VocabParallelEmbedding", draft_lm_head)
-            )
-        if not tp_layout_matches:
-            # The draft did not bind the BF16 twin: it keeps the head it
-            # loaded, or the replicated copy just gathered from the twin.
-            greedy_top_tokens.release_draft_bf16_head(
-                target_lm_head,
-                "the draft keeps another TP layout's head (its own, or a "
-                "replicated copy gathered from this one)",
-            )
-        if tp_layout_matches or materialize_if_mismatched:
-            if not tp_layout_matches:
-                source = "a replicated copy the draft gathered from " + (
-                    "the BF16 copy of the checkpoint head"
-                    if bf16_head is not None
-                    else "the target's head"
-                )
-            elif bf16_head is not None:
-                source = "the draft's own BF16 copy of the checkpoint head"
-            else:
-                source = "the draft shares the target's head module"
-            logger.info(
-                "Draft lm_head precision: %s (target lm_head: %s; %s).",
-                greedy_top_tokens.head_precision(draft_lm_head),
-                greedy_top_tokens.head_precision(target_lm_head),
-                source,
-            )
+            populate_draft_lm_head_from_target(draft_model, target_lm_head)
 
     # We must override _gather_logits for replicated draft models even if we don't share
     # the lm_head, because the draft model's logits_processor will still try to gather
@@ -612,12 +548,6 @@ def normalize_draft_config(hf_config) -> dict:
     DFlashProposer and DSparkProposer read dflash_config.mask_token_id and
     load_model reads dflash_config.target_layer_ids; feed both the
     resolved values so the whole base machinery applies unchanged.
-
-    This must also run BEFORE GPUModelRunner.__init__: the upstream V1
-    runner transiently constructs its own EagleProposer for any
-    use_eagle() method (the TPU runner replaces it afterwards), and its
-    _init_parallel_drafting_params only knows pard_token / ptd_token_id /
-    dflash_config.mask_token_id — not dspark_noise_token_id.
     """
     hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
 

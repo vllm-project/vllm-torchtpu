@@ -351,7 +351,16 @@ def test_tp_only_lm_head_keeps_the_stock_path():
 
 
 def _config(
-    dp=4, ep=True, pp=1, pcp=1, dcp=1, spec=None, lora=None, runner="generate", mm=False
+    dp=4,
+    ep=True,
+    pp=1,
+    pcp=1,
+    dcp=1,
+    spec=None,
+    lora=None,
+    runner="generate",
+    mm=False,
+    draft_path=None,
 ):
     pc = SimpleNamespace(
         data_parallel_size=dp,
@@ -367,6 +376,7 @@ def _config(
         model_config=SimpleNamespace(
             runner_type=runner, get_vocab_size=lambda: VOCAB, is_multimodal_model=mm
         ),
+        additional_config={} if draft_path is None else {"tpu_draft_path": draft_path},
     )
 
 
@@ -415,6 +425,21 @@ def _group_for(
         pytest.param({"config": _config(mm=True)}, None, id="multimodal_model"),
         pytest.param(
             {"env": [("TPU_GREEDY_TOP_TOKENS", "1")]}, None, id="greedy_top_tokens"
+        ),
+        # The section turns greedy top tokens on when the key is unset, as
+        # load_model resolves it; a key set to 0 wins over the section.
+        pytest.param(
+            {"config": _config(draft_path={"greedy_top_tokens": True})},
+            None,
+            id="greedy_top_tokens_from_the_section",
+        ),
+        pytest.param(
+            {
+                "config": _config(draft_path={"greedy_top_tokens": True}),
+                "env": [("TPU_GREEDY_TOP_TOKENS", "0")],
+            },
+            "ep",
+            id="greedy_top_tokens_key_off_over_the_section",
         ),
         # 250 rows pad to 256 (padding_size 64): 8 ranks split it, 6 do not.
         pytest.param({"dp_size": 3}, None, id="vocab_does_not_split_over_dp_x_tp"),

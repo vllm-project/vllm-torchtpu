@@ -16,6 +16,7 @@ program reproduces the upload path exactly, the host-side check refuses every
 step where it would not, and _prepare_inputs wires it in.
 """
 
+import contextlib
 import types
 
 import numpy as np
@@ -24,57 +25,52 @@ import torch
 
 from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.runner import decode_carry as dc
-from vllm_torchtpu.runner.tpu_runner import _padded_substitution_indices
+from vllm_torchtpu.runner.tpu_runner import (
+    _padded_substitution_indices,
+    _substitute_placeholder_token_impl,
+)
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     carry_subtract_and_substitute_draft_token_ids,
+    extract_draft_token_ids,
     subtract_and_substitute_draft_token_ids,
+    subtract_num_rejected_tokens,
 )
 
 K = 3
 D = K + 1
-QWEN35 = ["Qwen3_5MoeForConditionalGeneration"]
 
 
-@pytest.fixture
-def qwen3_5_draft_path_rule(monkeypatch):
-    """The registry holding Qwen3.5's rule, as register_models leaves it, on
-    the checkpoint and device the rule was validated on."""
-    from vllm_torchtpu.models.qwen3_5 import hooks
-    from vllm_torchtpu.spec_decode import draft_path_rules
-
-    monkeypatch.setattr(draft_path_rules, "_RULES", [hooks.mtp_draft_path])
-    monkeypatch.setattr(hooks, "_has_calibrated_shape", lambda _model_config: True)
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
-
-
-def _engine(*, arch=QWEN35, method="mtp", max_num_seqs=1, async_scheduling=True):
+def _engine(*, max_num_seqs=1, async_scheduling=True, section=None):
+    """A scheduler config and an engine config whose ``tpu_draft_path`` section
+    is `section` (the decode carry on unless given)."""
     ns = types.SimpleNamespace
     scheduler_config = ns(max_num_seqs=max_num_seqs, async_scheduling=async_scheduling)
-    vllm_config = ns(
-        model_config=ns(architectures=arch),
-        speculative_config=None if method is None else ns(method=method),
-    )
-    return scheduler_config, vllm_config
+    if section is None:
+        section = {"decode_carry": True}
+    return scheduler_config, ns(additional_config={"tpu_draft_path": section})
 
 
-def test_the_rule_holds_for_a_batch1_async_qwen3_5_mtp_engine(
-    qwen3_5_draft_path_rule,
-):
+def test_the_rule_holds_for_a_batch1_async_engine_with_the_option():
     assert dc.rule_holds(*_engine()) is True
 
 
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"arch": ["Qwen3NextForCausalLM"]},
-        {"method": None},
-        {"method": "eagle3"},
+        {"section": {}},
+        {"section": {"decode_carry": False}},
         {"max_num_seqs": 2},
         {"async_scheduling": False},
     ],
 )
-def test_the_rule_is_off_outside_it(qwen3_5_draft_path_rule, kwargs):
+def test_the_rule_is_off_outside_it(kwargs):
     assert dc.rule_holds(*_engine(**kwargs)) is False
+
+
+def test_the_rule_is_off_without_an_additional_config():
+    scheduler_config, _ = _engine()
+    vllm_config = types.SimpleNamespace(additional_config=None)
+    assert dc.rule_holds(scheduler_config, vllm_config) is False
 
 
 def test_off_never_carries_records_or_tags():
@@ -208,6 +204,22 @@ def test_carry_matches_upload_path_over_many_steps(
             logits_idx,
             target_logits_idx,
         )
+        # The unfused path every step without the carry takes: subtract in
+        # _prepare_inputs, then substitute and extract in execute_model.
+        un_seq, un_pos = subtract_num_rejected_tokens(
+            seq_h, pos_h, torch.from_numpy(r_now), seq_idx, pos_idx
+        )
+        un_ids = _substitute_placeholder_token_impl(
+            torch.zeros(padded_total, dtype=torch.int32), subst, nt
+        )
+        unfused = (
+            un_seq,
+            un_pos,
+            un_ids,
+            extract_draft_token_ids(un_ids, logits_idx, target_logits_idx),
+        )
+        for a, b in zip(unfused, ref):
+            assert torch.equal(a, b), (step, a, b)
         got = carry(
             prev[0],
             prev[1],
@@ -349,12 +361,13 @@ def test_disabled_never_carries_the_steady_state():
     )
 
 
-# The runner wiring: _prepare_inputs with the carry on, against the upload path.
+# The runner wiring: _prepare_inputs with the carry on, against the same steps
+# with it off.
 
 
 class _TpuTyped(torch.Tensor):
     """A CPU tensor whose ``device`` reads as a TPU device, so _prepare_inputs
-    takes its TPU-only fused subtraction (the only path the carry runs on)."""
+    takes the steps the carry runs on (a subtraction on TPU)."""
 
     @property
     def device(self):
@@ -362,40 +375,62 @@ class _TpuTyped(torch.Tensor):
 
 
 _SUBTRACT_PROGRAMS = (
-    "_compiled_subtract_and_substitute_draft_token_ids",
-    "_compiled_carry_subtract_and_substitute_draft_token_ids",
-    "_compiled_subtract_and_substitute_placeholder_token",
-    "_compiled_subtract_num_rejected_tokens",
+    "compiled_carry_subtract_and_substitute_draft_token_ids",
+    "compiled_subtract_num_rejected_tokens",
+    "compiled_subtract_rejected_packed",
 )
 
 
 @pytest.fixture
-def eager_subtract_programs(monkeypatch):
-    """The compiled subtraction programs run their eager bodies, and TPU events
-    are stand-ins; yields the names of the programs called, in order."""
+def subtract_programs(monkeypatch):
+    """The runner's subtraction programs, recorded (they run their eager bodies
+    off TPU), the placeholder substitution as its eager body, and TPU events
+    as stand-ins; yields the names of the programs called, in order."""
     from runner_input_test_utils import _fake_tpu_events
 
-    import vllm_torchtpu.runner.tpu_runner_async_output as async_output
+    import vllm_torchtpu.runner.tpu_runner as tpu_runner
 
     _fake_tpu_events(monkeypatch)
+    monkeypatch.setattr(
+        tpu_runner, "_substitute_placeholder_token", _substitute_placeholder_token_impl
+    )
     called: list[str] = []
     for name in _SUBTRACT_PROGRAMS:
-        body = getattr(async_output, name).__wrapped__._torchdynamo_orig_callable
+        program = getattr(tpu_runner, name)
 
-        def run(*args, _body=body, _name=name):
+        def run(*args, _program=program, _name=name):
             called.append(_name)
-            return _body(*args)
+            return _program(*args)
 
-        monkeypatch.setattr(async_output, name, run)
+        monkeypatch.setattr(tpu_runner, name, run)
     return called
 
 
-def _prepare_runner(carry_on, token_paddings):
+def _mrope_fill(runner):
+    """M-RoPE positions as a text request has them, three distinct rows: each
+    token's position, + 1000 and + 2000 (the stub's default fill is by
+    column, which no real step has)."""
+
+    def fill(scheduler_output):
+        cpu = runner.mrope_positions.cpu
+        pos = runner.input_batch.num_computed_tokens_cpu[0] + np.arange(
+            scheduler_output.num_scheduled_tokens["req0"]
+        )
+        n = len(pos)
+        for row in range(3):
+            cpu[row, :n] = torch.from_numpy(pos + 1000 * row)
+
+    return fill
+
+
+def _prepare_runner(carry_on, token_paddings, uses_mrope=False, room=0):
     """A batch-1 async MTP decode runner (K=3) on the _prepare_inputs stand-in
     of the runner tests, its sequence lengths staged on 'TPU' and its host
-    input ids still holding an earlier step's."""
+    input ids still holding an earlier step's. `room` sizes the stand-in's
+    token and block tables for that many more tokens."""
     from runner_input_test_utils import _make_runner
 
+    from vllm_torchtpu.bounded_cache import BoundedCache
     from vllm_torchtpu.runner.speculative_decoding_manager import (
         SpeculativeDecodingManager,
     )
@@ -404,10 +439,13 @@ def _prepare_runner(carry_on, token_paddings):
     runner = _make_runner(
         num_computed_tokens=[20],
         prompt_tokens=[20],
-        scheduled_tokens=[D],
+        scheduled_tokens=[D + room],
         token_paddings=list(token_paddings),
         pcp_size=1,
+        uses_mrope=uses_mrope,
     )
+    if uses_mrope:
+        runner._calc_mrope_positions = _mrope_fill(runner)
     runner.input_ids_cpu += 1000 + torch.arange(
         len(runner.input_ids_cpu), dtype=torch.int32
     )
@@ -420,22 +458,26 @@ def _prepare_runner(carry_on, token_paddings):
     runner._decode_carry_state = None
     runner._decode_carry_rej = None
     runner._mrope_np_view = None
+    runner._fused_async_subst_done = False
     runner._prepare_async_token_substitution_indices = types.MethodType(
         TPUModelRunner._prepare_async_token_substitution_indices, runner
     )
-    runner._async_subst_prep_cache = {}
+    runner._async_subst_prep_cache = BoundedCache(16)
     runner._last_sequence_layout_plan = None
-    runner._async_subst_dev_cache = {}
+    # The Qwen3.5 MTP default: substitution indices cached on the device.
+    runner._fast_token_substitution = True
+    runner._async_subst_dev_cache = BoundedCache(16)
     runner._cached_subst_key = None
     runner._cached_substitution_indices = None
     runner.seq_lens_cpu = runner.seq_lens_cpu.as_subclass(_TpuTyped)
     return runner
 
 
-def _results(runner, req_state, rejected, step):
+def _results(runner, req_state, rejected, step, n_sched=D, mapped=True):
     """The previous step's async results for the one request: `rejected` of its
-    K drafts rejected, so its copied-back row holds 1 + K - rejected sampled
-    tokens, and its next tokens distinct per step."""
+    n_sched - 1 drafts rejected, so its copied-back row holds n_sched - rejected
+    sampled tokens, and its next tokens distinct per step. Unmapped: the
+    results map another request only."""
     from runner_output_test_utils import _host_copy_state
 
     from vllm_torchtpu.runner.tpu_runner_async_output import (
@@ -444,26 +486,83 @@ def _results(runner, req_state, rejected, step):
     )
 
     bound = runner.max_num_reqs * D
-    row = [500 + 10 * step + j for j in range(D - rejected)]
-    row += [INVALID_TOKEN_ID] * rejected
+    row = [500 + 10 * step + j for j in range(n_sched - rejected)]
+    row += [INVALID_TOKEN_ID] * (D - len(row))
     pre = AsyncPreResults(
         req_ids=["req0"],
         next_tokens_tpu=torch.arange(bound, dtype=torch.int32) + 100 * step,
         request_seq_lens=[(0, req_state, 0, "req0")],
         discard_sampled_tokens_req_indices=[],
-        req_id_to_index_copy={"req0": 0},
+        req_id_to_index_copy={"req0": 0} if mapped else {"gone": 0},
         copy_state=_host_copy_state([torch.tensor([row], dtype=torch.int32)], [1]),
         spec_decode_num_rejected_tokens=torch.tensor(
             [rejected] + [0] * (runner.max_num_reqs - 1), dtype=torch.int32
         ),
-        num_draft_per_req={0: K},
+        num_draft_per_req={0: n_sched - 1},
     )
     dc.tag_results(runner, pre)
     return pre
 
 
+def _execute_model_inputs(runner, out):
+    """The step's input ids and drafts as execute_model finishes them after
+    _prepare_inputs (its async substitution block, line for line): a carried
+    step's program already substituted and extracted; any other step
+    substitutes now and re-sources the drafts from the device."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.runner.tpu_runner_async_output import (
+        compiled_extract_draft_token_ids,
+    )
+
+    cur, src, md = out[5], out[6], out[7]
+    if runner._fused_async_subst_done:
+        runner._fused_async_subst_done = False
+        before = None
+        input_ids = runner.input_ids
+    else:
+        before = None if md is None else md.draft_token_ids
+        input_ids = TPUModelRunner._apply_async_token_substitution(
+            runner,
+            runner.input_ids,
+            cur,
+            src,
+            spec_decode_metadata=md if len(cur) > 0 else None,
+        )
+    if md is not None and len(cur) > 0 and md.draft_token_ids is before:
+        md.draft_token_ids = compiled_extract_draft_token_ids(
+            input_ids, md.final_logits_indices, md.target_logits_indices
+        )
+    return input_ids, None if md is None else md.draft_token_ids
+
+
+def _step(runner, called, scheduler_output):
+    """One step through _prepare_inputs and execute_model's substitution:
+    (seq_lens, positions, input_ids, drafts) as lists, and the subtraction
+    programs it called, then _SUBSTITUTED if _prepare_inputs left execute_model
+    nothing to substitute."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    del called[:]
+    out = TPUModelRunner._prepare_inputs(runner, scheduler_output, 0, 0)
+    if runner._fused_async_subst_done:
+        called.append(_SUBSTITUTED)
+    input_ids, drafts = _execute_model_inputs(runner, out)
+    values = (
+        out[0]["layer.0"].seq_lens.tolist(),
+        runner.position_ids.tolist(),
+        input_ids.tolist(),
+        None if drafts is None else drafts.tolist(),
+    )
+    return values, list(called)
+
+
 def _decode_steps(
-    called, *, carry_on, verify_drafts_at_last_step=True, token_paddings=(4, 8, 16)
+    called,
+    *,
+    carry_on,
+    verify_drafts_at_last_step=True,
+    token_paddings=(4, 8, 16),
+    uses_mrope=False,
 ):
     """Two steady async-spec decode steps through _prepare_inputs, as the
     runner runs them: step N consumes step N-1's results (2 drafts rejected),
@@ -475,7 +574,7 @@ def _decode_steps(
     runner's recorded rejected counts."""
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-    runner = _prepare_runner(carry_on, token_paddings)
+    runner = _prepare_runner(carry_on, token_paddings, uses_mrope)
     req_state = types.SimpleNamespace(output_token_ids=[0] * D)
     outs, calls, recorded = [], [], []
     pre_prev = _results(runner, req_state, rejected=2, step=0)
@@ -486,18 +585,9 @@ def _decode_steps(
             num_scheduled_tokens={"req0": D},
             scheduled_spec_decode_tokens={"req0": [1, 2, 3]} if verify else {},
         )
-        del called[:]
-        out = TPUModelRunner._prepare_inputs(runner, scheduler_output, 0, 0)
-        md = out[7]
-        outs.append(
-            (
-                out[0]["layer.0"].seq_lens.tolist(),
-                runner.position_ids.tolist(),
-                runner.input_ids.tolist(),
-                None if md is None else md.draft_token_ids.tolist(),
-            )
-        )
-        calls.append(list(called))
+        values, step_calls = _step(runner, called, scheduler_output)
+        outs.append(values)
+        calls.append(step_calls)
         # sample_tokens: roll back the previous step's placeholders (with the
         # carry on, recording its rejected count), then add this step's.
         TPUModelRunner._modify_prev_results(runner)
@@ -510,54 +600,65 @@ def _decode_steps(
     return runner, outs, calls, recorded
 
 
+_UNFUSED = "compiled_subtract_num_rejected_tokens"
+_CARRY = "compiled_carry_subtract_and_substitute_draft_token_ids"
+_SUBSTITUTED = "substituted in _prepare_inputs"
+
+
+@pytest.mark.parametrize("uses_mrope", [False, True])
 def test_prepare_inputs_carries_a_steady_step_like_the_upload_path(
-    eager_subtract_programs,
+    subtract_programs, uses_mrope
 ):
     """With the carry on, _modify_prev_results records each step's rejected
-    count under that step's number, the second steady step feeds the previous
-    step's corrected device tensors to the carry program instead of uploading,
-    and its sequence lengths, positions, input ids and drafts equal the upload
-    path's."""
+    count under that step's number; the first step takes the unfused path of
+    an engine without the carry and keeps its corrected tensors; the second
+    steady step feeds them to the carry program instead of uploading, and its
+    sequence lengths, positions (every M-RoPE row), input ids and drafts equal
+    the upload path's."""
     upload, upload_outs, upload_calls, upload_rec = _decode_steps(
-        eager_subtract_programs, carry_on=False
+        subtract_programs, carry_on=False, uses_mrope=uses_mrope
     )
     carried, carried_outs, carried_calls, carried_rec = _decode_steps(
-        eager_subtract_programs, carry_on=True
+        subtract_programs, carry_on=True, uses_mrope=uses_mrope
     )
     assert [rej for _, rej in upload_rec] == [None, None]
     (seq1, rej1), (seq2, rej2) = carried_rec
     assert rej1 == (seq1, {"req0": 2}) and rej2 == (seq2, {"req0": 1})
-    assert upload_calls == [["_compiled_subtract_and_substitute_draft_token_ids"]] * 2
-    assert carried_calls == [
-        ["_compiled_subtract_and_substitute_draft_token_ids"],
-        ["_compiled_carry_subtract_and_substitute_draft_token_ids"],
-    ]
+    assert upload_calls == [[_UNFUSED]] * 2
+    assert carried_calls == [[_UNFUSED], [_CARRY, _SUBSTITUTED]]
     assert carried_outs == upload_outs
     # 20 computed + 4 scheduled - 2 rejected, then + 4 - 1.
     assert upload_outs[0][0][0] == 22 and upload_outs[1][0][0] == 25
+    if uses_mrope:
+        # Host positions 22..25 (20 + 4 - 2 computed) less the 1 rejected, in
+        # all three rows.
+        assert upload_outs[1][1] == [
+            [21 + 1000 * row + j for j in range(D)] for row in range(3)
+        ]
     assert carried._decode_carry_state is not None
     assert upload._decode_carry_state is None
 
 
-def test_prepare_inputs_reuploads_when_the_fused_path_is_not_taken(
-    eager_subtract_programs,
+def test_prepare_inputs_reuploads_when_the_draft_step_is_not_taken(
+    subtract_programs,
 ):
-    """A carried step whose subtraction does not take the draft-token program
-    (no drafts to verify) uploads its inputs after all, matches the upload path
-    and clears the carried state."""
+    """A carried step that verifies no drafts uploads its inputs after all,
+    subtracts with the unfused program, matches the upload path and clears
+    the carried state; execute_model then substitutes as without the carry."""
     _, upload_outs, _, _ = _decode_steps(
-        eager_subtract_programs, carry_on=False, verify_drafts_at_last_step=False
+        subtract_programs, carry_on=False, verify_drafts_at_last_step=False
     )
     carried, carried_outs, carried_calls, _ = _decode_steps(
-        eager_subtract_programs, carry_on=True, verify_drafts_at_last_step=False
+        subtract_programs, carry_on=True, verify_drafts_at_last_step=False
     )
-    assert carried_calls[1] == ["_compiled_subtract_and_substitute_placeholder_token"]
+    assert carried_calls[1] == [_UNFUSED]
     assert carried_outs == upload_outs
     assert carried._decode_carry_state is None
+    assert carried._fused_async_subst_done is False
 
 
 def test_a_padded_carried_step_substitutes_every_real_slot_over_zero_padding(
-    eager_subtract_programs,
+    subtract_programs,
 ):
     """What makes a carried step equal the upload path, where the step pads
     (4 tokens in an 8-token bucket) and the host buffer holds an earlier
@@ -565,14 +666,12 @@ def test_a_padded_carried_step_substitutes_every_real_slot_over_zero_padding(
     tokens (source index above -1, padding sources -1), and the input-id
     padding is zero on the host and in the carried tensor."""
     _, upload_outs, _, _ = _decode_steps(
-        eager_subtract_programs, carry_on=False, token_paddings=(8, 16)
+        subtract_programs, carry_on=False, token_paddings=(8, 16)
     )
     carried, carried_outs, carried_calls, _ = _decode_steps(
-        eager_subtract_programs, carry_on=True, token_paddings=(8, 16)
+        subtract_programs, carry_on=True, token_paddings=(8, 16)
     )
-    assert carried_calls[1] == [
-        "_compiled_carry_subtract_and_substitute_draft_token_ids"
-    ]
+    assert carried_calls[1] == [_CARRY, _SUBSTITUTED]
     destinations, sources = carried._cached_substitution_indices.tolist()
     assert destinations[:D] == list(range(D))
     assert min(sources[:D]) >= 0 and sources[D:] == [-1] * (8 - D)
@@ -585,7 +684,7 @@ def test_a_padded_carried_step_substitutes_every_real_slot_over_zero_padding(
     ("case", "expected"),
     [
         ("all_hold", True),
-        ("no_pending_counts", False),
+        ("no_subtraction", False),
         ("inputs_off_tpu", False),
         ("no_device_inputs", False),
         ("no_previous_results", False),
@@ -594,11 +693,11 @@ def test_a_padded_carried_step_substitutes_every_real_slot_over_zero_padding(
         ("verify_rows_short_of_the_bucket", False),
     ],
 )
-def test_draft_token_program_predicate(case, expected):
-    """_subtracts_with_draft_token_program, which both _prepare_inputs and the
-    carry follow: each condition on its own turns the fused draft-token
-    program (and so the carry) off, including a verify step whose final logits
-    rows fall short of the token bucket."""
+def test_draft_token_step_predicate(case, expected):
+    """_subtracts_with_draft_token_program, which decides both a carried
+    step's program and whether a step's tensors may be carried: each condition
+    on its own turns it off, including a verify step whose final logits rows
+    fall short of the token bucket."""
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     t = torch.zeros(4, dtype=torch.int32)
@@ -606,12 +705,12 @@ def test_draft_token_program_predicate(case, expected):
         _pre_async_results=types.SimpleNamespace(next_tokens_tpu=t),
         input_ids=torch.zeros(16, dtype=torch.int32),
     )
-    pending = (t, t, t)
+    subtracts = True
     seq_lens = t.as_subclass(_TpuTyped)
     indices = np.arange(4)
     md = types.SimpleNamespace(final_logits_indices=torch.zeros(16, dtype=torch.int32))
-    if case == "no_pending_counts":
-        pending = None
+    if case == "no_subtraction":
+        subtracts = False
     elif case == "inputs_off_tpu":
         seq_lens = t
     elif case == "no_device_inputs":
@@ -627,7 +726,125 @@ def test_draft_token_program_predicate(case, expected):
 
     assert (
         TPUModelRunner._subtracts_with_draft_token_program(
-            runner, pending, seq_lens, indices, md
+            runner, subtracts, seq_lens, indices, md
         )
         is expected
     )
+
+
+# The warm-up: the carry program at every shape a carried step serves.
+
+
+def _warmup_runner(*, carry_on, paddings, lockstep=False, uses_mrope=False):
+    """The fields _precompile_async_spec_glue reads, for a K=3 MTP engine at
+    max_num_seqs 1 with max-model-len and most-model-len chunks (8 and 4)."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    runner = types.SimpleNamespace(
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=K),
+        scheduler_config=types.SimpleNamespace(max_num_seqs=1, async_scheduling=True),
+        _is_async_drafter=True,
+        drafter=Eagle3Proposer.__new__(Eagle3Proposer),
+        max_num_reqs=8,
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=4,
+        most_model_len=1024,
+        num_tokens_paddings=list(paddings),
+        uses_mrope=uses_mrope,
+        device=torch.device("cpu"),
+        _decode_carry_enabled=carry_on,
+        _dp_lockstep_enabled=lambda: lockstep,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _mtp_prefill_only=False,
+    )
+    for name in (
+        "_chunk_request_capacities",
+        "_async_spec_source_rows",
+        "_async_spec_glue_shapes",
+        "_verify_logits_paddings",
+        "_precompile_decode_carry",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    runner.structured_decoding_manager = types.SimpleNamespace(
+        target_grammar_bitmask_cpu=torch.zeros((max(paddings), 1))
+    )
+    return runner
+
+
+def _record_carry_warmup(monkeypatch):
+    import vllm_torchtpu.runner.tpu_runner as tpu_runner
+
+    calls: list = []
+
+    def carry(*args):
+        calls.append((torch.is_grad_enabled(), args))
+        return args[0], args[1], args[6], args[6]
+
+    monkeypatch.setattr(
+        tpu_runner, "compiled_carry_subtract_and_substitute_draft_token_ids", carry
+    )
+    for name in (
+        "compiled_subtract_num_rejected_tokens",
+        "compiled_subtract_rejected_packed",
+        "compiled_extract_draft_token_ids",
+    ):
+        monkeypatch.setattr(tpu_runner, name, lambda *a: (a[0], a[0]))
+    return calls
+
+
+@pytest.mark.parametrize("uses_mrope", [False, True])
+@pytest.mark.parametrize("lockstep", [False, True])
+@pytest.mark.parametrize("paddings", [[4, 8, 16, 32], [2, 4, 16, 32]])
+def test_decode_carry_program_is_warmed_at_every_carried_shape(
+    monkeypatch, paddings, lockstep, uses_mrope
+):
+    """A carried step is one request (max_num_seqs == 1) with its bonus token
+    and 1 to K drafts, padded to the first token bucket at or above that count
+    (under EP-DP lockstep, to the DP-wide bucket, which can be any), at either
+    chunk request count (8 and 4), with step_delta = 1 + K. The warm-up
+    compiles exactly those shapes, with serving's dtypes and argument shapes:
+    int32 throughout, positions [3, N] under M-RoPE, the parked source
+    rows * (1 + K) and rejected counts of rows, and the final and target logits
+    indices [N] as two tensors, under no_grad as execute_model runs it. With
+    K = 3 the carried counts 2 to 4 pad to bucket 4 alone, or to 2 and 4."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    calls = _record_carry_warmup(monkeypatch)
+    runner = _warmup_runner(
+        carry_on=True, paddings=paddings, lockstep=lockstep, uses_mrope=uses_mrope
+    )
+    TPUModelRunner._precompile_async_spec_glue(runner)
+    buckets = (
+        set(paddings)
+        if lockstep
+        else {min(t for t in paddings if t >= n) for n in range(2, K + 2)}
+    )
+    served = {(t, c) for t in buckets for c in (8, 4)}
+    warmed = [(args[6].shape[0], args[0].shape[0]) for _, args in calls]
+    assert set(warmed) == served and len(warmed) == len(served)
+    rows = runner._async_spec_source_rows()
+    for grad, args in calls:
+        n = args[6].shape[0]
+        assert not grad
+        assert args[2] == 1 + K
+        assert tuple(args[1].shape) == ((3, n) if uses_mrope else (n,))
+        assert tuple(args[3].shape) == (rows,)
+        assert tuple(args[4].shape) == (args[0].shape[0],)
+        assert tuple(args[5].shape) == (n,)
+        assert tuple(args[7].shape) == (2, n)
+        assert tuple(args[8].shape) == (rows * (1 + K),)
+        assert tuple(args[9].shape) == tuple(args[10].shape) == (n,)
+        assert args[9] is not args[10]
+        tensors = [a for i, a in enumerate(args) if i != 2]
+        assert all(a.dtype == torch.int32 for a in tensors)
+
+
+def test_decode_carry_program_is_not_warmed_without_the_carry(monkeypatch):
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    calls = _record_carry_warmup(monkeypatch)
+    TPUModelRunner._precompile_async_spec_glue(
+        _warmup_runner(carry_on=False, paddings=[4, 8, 16])
+    )
+    assert calls == []

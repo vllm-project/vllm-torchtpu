@@ -47,6 +47,42 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   }'
 ```
 
+### Draft-path programs
+
+Four programs of the draft path, all off on main, are chosen per engine in the
+`tpu_draft_path` section of `--additional-config`. Each field is a bool:
+
+| Field | Program | Env key that overrides it |
+|---|---|---|
+| `greedy_top_tokens` | Greedy steps (and the draft's tokens) take the vocabulary-parallel argmax instead of the full logits. | `TPU_GREEDY_TOP_TOKENS` |
+| `fast_token_substitution` | The runner's steady-decode upload fast paths. | `VLLM_TPU_FAST_TOKEN_SUBSTITUTION` |
+| `fused_draft_loop` | An MTP draft's loop steps 1..K-1 run as one compiled program. Never under EP-DP lockstep, nor for a draft that shares the target's KV cache. | `VLLM_TPU_FUSED_DRAFT_LOOP` |
+| `quantize_target_lm_head` | After the draft loads and binds the target's LM head, the target computes its logits with a W8A8 FP8 copy of the head; the draft keeps the BF16 head. A quality/speed trade-off. | none |
+
+```bash
+--additional-config '{"tpu_draft_path": {"greedy_top_tokens": true, "fused_draft_loop": false}}'
+```
+
+- **Unset keys.** A key left out of the section takes the target model's
+  serving default, written into the section when the engine config is built,
+  so every worker reads the same value. Without a model default it is `false`.
+  A key set in the section keeps its value.
+- **Env keys.** A set env key (`1` or `0`) overrides its field in every
+  process; an unset one follows the section.
+- **Qwen3.5 default.** For an MTP draft of `Qwen3.5-397B-A17B` on TPU7x (its
+  checkpoint shape, read from the text config, and the chip, read from
+  `TPU_ACCELERATOR_TYPE`), the Qwen3.5 config hook sets `greedy_top_tokens`,
+  `fast_token_substitution` and `fused_draft_loop` to `true`. Any other model,
+  checkpoint or device keeps them `false`. The Qwen3.5 setting
+  `additional_config["qwen3_5"]["quantize_target_lm_head"]` sets
+  `quantize_target_lm_head` when the section leaves it unset; it is refused at
+  engine start off that checkpoint and device, and when the section sets the
+  key to the other value.
+- **Compile cache.** The section changes compiled programs, so it is part of
+  the compile-cache key.
+- **Log line.** At runner start an engine with a drafter logs
+  `Draft-path options for this engine: DraftPathOptions(...)`.
+
 ---
 
 ## 3. DFlash & DSpark Speculative Decoding
@@ -105,6 +141,14 @@ The startup profile times decode-shaped verify steps at several request counts, 
 - Not supported with LoRA, pipeline parallelism, prefill context parallelism, or `--enforce-eager`.
 - vLLM's acceptance-rate metric counts unverified drafts as rejected; the mean acceptance length stays comparable.
 
+### DFlash and DSpark with decode context parallelism
+
+With `--decode-context-parallel-size` (DCP) above 1, each draft attention layer keeps its KV whole on every rank: the draft attends over the full context with its own (non-causal) mask, as without DCP, and reads its KV through the target's block table.
+
+- Requires `--disable-hybrid-kv-cache-manager`. The draft layer must share the target's single KV cache group, so the server rejects at startup: the hybrid KV cache manager (on by default), models with Mamba or linear-attention layers (for example GDN hybrids such as `Qwen3.5`, which cannot turn the hybrid manager off), and the unified KV block pool.
+- The draft layer's KV page must match the target's at `--block-size` (same KV heads per rank and head size). Otherwise the attention layers' page sizes differ and the server rejects at startup, for example a `draft_tensor_parallel_size` 1 draft that holds more KV heads on each rank than the target.
+- The draft KV takes more HBM: a draft page holds a whole DCP block (`--block-size` × DCP tokens) on every rank, so the draft KV bytes per rank grow by the DCP factor, and fewer KV blocks fit in the same memory.
+
 ---
 
 ## 4. Draft-Model-Free Speculative Decoding (`ngram` & `suffix`)
@@ -133,3 +177,30 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
     "num_speculative_tokens": 5
   }'
 ```
+
+---
+
+## 5. Grammar-as-a-Drafter (GaaD)
+
+Grammar-as-a-Drafter (GaaD) combines speculative decoding with structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`). When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row alongside model-drafted tokens.
+
+Enable GaaD by passing a `"gaad"` entry in `--additional-config` together with `--speculative-config`. For example:
+
+```bash
+vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
+  --tensor-parallel-size 4 \
+  --enable-expert-parallel \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 7
+  }' \
+  --additional-config '{
+    "gaad": {
+      "draft_tokens": 3
+    }
+  }'
+```
+
+- **`"gaad"`**: Enables GaaD. Must be a JSON object (empty `{}` is valid) and requires `--speculative-config`.
+- **`"draft_tokens"`** (optional integer in `[1, num_speculative_tokens]`, defaults to `num_speculative_tokens`): Maximum number of slots in each draft row filled by the model drafter. Any remaining slots up to `num_speculative_tokens` can still be filled by grammar-forced tokens, letting a wider row amortize longer forced spans without extra draft-model work.
+- **Async scheduling**: Because GaaD plans each draft row on the host from the committed grammar state after the previous step, `vllm-torchtpu` automatically disables unrequested async scheduling when GaaD is enabled. Passing `--async-scheduling` explicitly with GaaD raises an error (`NotImplementedError`); pass `--no-async-scheduling` or omit `--async-scheduling`.

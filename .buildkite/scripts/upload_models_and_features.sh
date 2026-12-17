@@ -24,11 +24,6 @@ FEATURE_LIST_KEY="feature-list"
 # SHAPE=${MODEL_SHAPE_MULTI} or ${MODEL_SHAPE_SINGLE}; each generation's group
 # below exports the pod shapes those name before its upload interpolates them.
 
-if [[ ! "${JOB_PRIORITY:-1}" =~ ^-?[0-9]+$ ]]; then
-  echo "ERROR: JOB_PRIORITY must be an integer, got: '${JOB_PRIORITY:-}'"
-  exit 1
-fi
-
 failure_handler() {
   local exit_code=$?
   local line_no=$1
@@ -40,6 +35,23 @@ failure_handler() {
 
 # Catch ERR signals
 trap 'failure_handler $LINENO' ERR
+
+# Each generation's pod shapes, "<single> <multi>", from tpu_generations.py.
+# Asked here, outside any pipe or process substitution, so a failure stops the
+# script through the trap above.
+SCRIPTS="$(dirname "${BASH_SOURCE[0]}")"
+V6E_SHAPES="$(python3 "${SCRIPTS}/bootstrap.py" tpu-shapes v6e)"
+V7X_SHAPES="$(python3 "${SCRIPTS}/bootstrap.py" tpu-shapes v7x)"
+
+# The build's job priority, which bootstrap.py records in meta-data: this step
+# runs on the cpu queue without it in its env, and the TPU steps it uploads
+# must queue at the same priority as the rest of the build.
+JOB_PRIORITY="${JOB_PRIORITY:-$(buildkite-agent meta-data get JOB_PRIORITY --default 1)}"
+if [[ ! "${JOB_PRIORITY}" =~ ^-?[0-9]+$ ]]; then
+  echo "ERROR: JOB_PRIORITY must be an integer, got: '${JOB_PRIORITY}'"
+  exit 1
+fi
+
 declare -a TARGET_FOLDERS=()
 
 # Append the kernel_microbenchmarks subdirectories
@@ -135,14 +147,14 @@ fi
 if [[ "${#pipeline_v6e_fragments[@]}" -gt 0 ]]; then
   echo "--- Uploading TPU v6e Pipeline Group"
   # Export v6e specific variables
-  export MODEL_SHAPE_SINGLE="ct6e-standard-1t/1x1"
-  export MODEL_SHAPE_MULTI="ct6e-standard-8t/2x4"
+  read -r MODEL_SHAPE_SINGLE MODEL_SHAPE_MULTI <<< "${V6E_SHAPES}"
+  export MODEL_SHAPE_SINGLE MODEL_SHAPE_MULTI
   export TPU_VERSION="tpu6e"
   export TENSOR_PARALLEL_SIZE_SINGLE=1
   export TENSOR_PARALLEL_SIZE_MULTI=8
   buildkite-agent meta-data set "run_v6_matrix" "true"
   {
-    echo "priority: ${JOB_PRIORITY:-1}"
+    echo "priority: ${JOB_PRIORITY}"
     echo "steps:"
     echo "  - group: \"TPU v6e nightly Tests\""
     echo "    key: \"v6e-group\""
@@ -158,14 +170,14 @@ fi
 if [[ "${#pipeline_v7x_fragments[@]}" -gt 0 ]]; then
   echo "--- Uploading TPU v7x Pipeline Group"
   # Export v7x specific variables
-  export MODEL_SHAPE_SINGLE="tpu7x-standard-1t/1x1x1"
-  export MODEL_SHAPE_MULTI="tpu7x-standard-4t/2x2x1"
+  read -r MODEL_SHAPE_SINGLE MODEL_SHAPE_MULTI <<< "${V7X_SHAPES}"
+  export MODEL_SHAPE_SINGLE MODEL_SHAPE_MULTI
   export TPU_VERSION="tpu7x"
   export TENSOR_PARALLEL_SIZE_SINGLE=2
   export TENSOR_PARALLEL_SIZE_MULTI=8
   buildkite-agent meta-data set "run_v7_matrix" "true"
   {
-    echo "priority: ${JOB_PRIORITY:-1}"
+    echo "priority: ${JOB_PRIORITY}"
     echo "steps:"
     echo "  - group: \"TPU v7x nightly Tests\""
     echo "    key: \"v7x-group\""

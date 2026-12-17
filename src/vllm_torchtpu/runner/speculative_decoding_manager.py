@@ -11,12 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Speculative decoding lifecycle and draft-step orchestration for TPU Runner.
-
-Manages Eagle3 and Qwen3.5 MTP draft model invocation, token verification
-metadata construction, and accepted-token state compaction.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -25,9 +19,9 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 if TYPE_CHECKING:
@@ -68,10 +62,6 @@ class SpecDecodeMetadata:
     # hit leaves it None and extracts it on first use instead
     # (deferred_draft_token_ids_host).
     deferred_draft_token_ids_cpu: np.ndarray | None = None
-    # Largest input_ids index extract_draft_token_ids reads
-    # (logits_indices[target_logits_indices + 1]); lets the caller cut
-    # input_ids to a copy of the logits length before the on-device extract.
-    max_draft_input_index: int = 0
     # (runner, draft_input_indices, padded_logits_length) of a metadata-cache
     # hit whose host drafts are extracted from the runner's input ids on first
     # use.
@@ -84,10 +74,9 @@ class SpecDecodeMetadata:
         metadata-cache hit; None when the upload was not deferred."""
         if self.deferred_draft_token_ids_cpu is None and self._lazy_draft_extract:
             runner, draft_input_indices, padded_logits_length = self._lazy_draft_extract
-            draft_token_ids = runner.input_ids_cpu.numpy()[draft_input_indices]
-            padded = np.zeros(padded_logits_length, dtype=np.int32)
-            padded[: draft_token_ids.shape[0]] = draft_token_ids
-            self.deferred_draft_token_ids_cpu = padded
+            self.deferred_draft_token_ids_cpu = _padded_draft_token_ids(
+                runner, draft_input_indices, padded_logits_length
+            )
             self._lazy_draft_extract = None
         return self.deferred_draft_token_ids_cpu
 
@@ -95,6 +84,22 @@ class SpecDecodeMetadata:
         cpu_arr = self.deferred_draft_token_ids_host()
         assert cpu_arr is not None
         return stage_h2d_upload(runner, torch.from_numpy(cpu_arr))
+
+
+def _padded_draft_token_ids(
+    runner: TPUModelRunner, draft_input_indices: np.ndarray, padded_logits_length: int
+) -> np.ndarray:
+    """This step's draft tokens from the runner's host input ids, zero-padded to
+    the logits length."""
+    draft_token_ids = runner.input_ids_cpu.numpy()[draft_input_indices]
+    padded = np.zeros(padded_logits_length, dtype=np.int32)
+    padded[: draft_token_ids.shape[0]] = draft_token_ids
+    return padded
+
+
+# Built metadata kept per (draft counts, cumulative scheduled tokens, padded
+# requests); a step whose key is cached reuses the device index tensors.
+_META_LRU_SIZE = 32
 
 
 class SpeculativeDecodingManager:
@@ -119,13 +124,13 @@ class SpeculativeDecodingManager:
         # step at steady state. Only draft_token_ids carries per-step values.
         self._meta_cache_key: tuple | None = None
         self._meta_cache: SpecDecodeMetadata | None = None
-        # (logits_indices, target_logits_indices, padded_logits_length,
-        # draft_input_indices) from the cached build — needed to re-extract
-        # draft_token_ids on a hit.
-        self._meta_cache_np: tuple[np.ndarray, np.ndarray, int, Any] | None = None
+        # (draft_input_indices, padded_logits_length) from the cached build —
+        # needed to re-extract draft_token_ids on a hit.
+        self._meta_cache_np: tuple[np.ndarray, int] | None = None
+        # Least recently used first; a hit moves its entry to the end.
         self._meta_lru_cache: dict[
             tuple[bytes, bytes, int],
-            tuple[SpecDecodeMetadata, tuple[np.ndarray, np.ndarray, int, Any]],
+            tuple[SpecDecodeMetadata, tuple[np.ndarray, int]],
         ] = {}
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
@@ -338,48 +343,33 @@ class SpeculativeDecodingManager:
             padded_num_reqs,
         )
         if cache_key == self._meta_cache_key and self._meta_cache is not None:
+            assert self._meta_cache_np is not None
             cached_entry = (self._meta_cache, self._meta_cache_np)
         else:
             cached_entry = self._meta_lru_cache.pop(cache_key, None)
             if cached_entry is not None:
-                # Most recently used last; eviction takes the first entry.
                 self._meta_lru_cache[cache_key] = cached_entry
         if cached_entry is not None:
             cached_meta, cached_np = cached_entry
-            assert cached_meta is not None
-            assert cached_np is not None
             self._meta_cache_key = cache_key
-            self._meta_cache = cached_meta
-            self._meta_cache_np = cached_np
-            _, _, padded_logits_length, draft_input_indices = cached_np
-            if defer_draft_token_ids:
-                return SpecDecodeMetadata(
-                    draft_token_ids=None,
-                    draft_lengths=cached_meta.draft_lengths,
-                    draft_lengths_cpu=cached_meta.draft_lengths_cpu,
-                    target_logits_indices=cached_meta.target_logits_indices,
-                    bonus_logits_indices=cached_meta.bonus_logits_indices,
-                    final_logits_indices=cached_meta.final_logits_indices,
-                    segment_ids=cached_meta.segment_ids,
-                    group_indices=cached_meta.group_indices,
-                    deferred_draft_token_ids_cpu=None,
-                    max_draft_input_index=cached_meta.max_draft_input_index,
-                    _lazy_draft_extract=(
-                        self.runner,
-                        draft_input_indices,
-                        padded_logits_length,
-                    ),
-                )
+            self._meta_cache, self._meta_cache_np = cached_entry
+            draft_input_indices, padded_logits_length = cached_np
             # draft_token_ids depends on this step's input_ids_cpu content:
-            # always re-extracted and uploaded (the deferred case returned
-            # above).
-            all_token_ids = self.runner.input_ids_cpu.numpy()
-            draft_token_ids = all_token_ids[draft_input_indices]
-            padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
-            padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
+            # re-extracted and uploaded, or, when deferred, extracted only if
+            # the caller asks for the host copy.
+            deferred = defer_draft_token_ids
             return SpecDecodeMetadata(
-                draft_token_ids=stage_h2d_upload(
-                    self.runner, torch.from_numpy(padded_draft_token_ids)
+                draft_token_ids=(
+                    None
+                    if deferred
+                    else stage_h2d_upload(
+                        self.runner,
+                        torch.from_numpy(
+                            _padded_draft_token_ids(
+                                self.runner, draft_input_indices, padded_logits_length
+                            )
+                        ),
+                    )
                 ),
                 draft_lengths=cached_meta.draft_lengths,
                 draft_lengths_cpu=cached_meta.draft_lengths_cpu,
@@ -388,8 +378,11 @@ class SpeculativeDecodingManager:
                 final_logits_indices=cached_meta.final_logits_indices,
                 segment_ids=cached_meta.segment_ids,
                 group_indices=cached_meta.group_indices,
-                deferred_draft_token_ids_cpu=None,
-                max_draft_input_index=cached_meta.max_draft_input_index,
+                _lazy_draft_extract=(
+                    (self.runner, draft_input_indices, padded_logits_length)
+                    if deferred
+                    else None
+                ),
             )
 
         # [num_reqs]
@@ -436,11 +429,8 @@ class SpeculativeDecodingManager:
         all_token_ids = self.runner.input_ids_cpu.numpy()
         draft_input_indices = logits_indices[target_logits_indices + 1]
         draft_token_ids = all_token_ids[draft_input_indices]
-        max_draft_input_index = (
-            int(draft_input_indices.max()) if draft_input_indices.size > 0 else 0
-        )
 
-        # Padding. Imported here because tpu_runner imports this module.
+        # Padding
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         padded_logits_length = _get_padded_token_len(
@@ -483,8 +473,9 @@ class SpeculativeDecodingManager:
         padded_group_indices = np.zeros(padded_logits_length, dtype=np.int32)
         padded_group_indices[: group_indices.shape[0]] = group_indices
 
-        # CPU -> TPU copy. stage_h2d_upload keeps the temporaries alive until the
-        # runner's input-staging fence (the metadata is cached and reused).
+        # CPU -> TPU copies of per-call host arrays: staged, so each array
+        # stays alive until the transfer has finished (the index tensors are
+        # cached and reused by later steps).
         metadata = SpecDecodeMetadata(
             draft_token_ids=(
                 None
@@ -515,23 +506,14 @@ class SpeculativeDecodingManager:
             deferred_draft_token_ids_cpu=(
                 padded_draft_token_ids if defer_draft_token_ids else None
             ),
-            max_draft_input_index=max_draft_input_index,
         )
         # draft_lengths_cpu aliases the caller's array; copy so a later caller
         # mutation can't diverge the cache from its key.
         metadata.draft_lengths_cpu = num_draft_tokens.copy()
         self._meta_cache_key = cache_key
         self._meta_cache = metadata
-        self._meta_cache_np = (
-            logits_indices,
-            target_logits_indices,
-            padded_logits_length,
-            draft_input_indices,
-        )
-        if len(self._meta_lru_cache) >= 32:
+        self._meta_cache_np = (draft_input_indices, padded_logits_length)
+        if len(self._meta_lru_cache) >= _META_LRU_SIZE:
             self._meta_lru_cache.pop(next(iter(self._meta_lru_cache)))
-        self._meta_lru_cache[cache_key] = (
-            metadata,
-            self._meta_cache_np,
-        )
+        self._meta_lru_cache[cache_key] = (metadata, self._meta_cache_np)
         return metadata
