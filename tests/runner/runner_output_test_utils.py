@@ -46,7 +46,6 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
     and returns before the copy is waited on."""
     req_ids = [f"r{i}" for i in range(sum(num_reqs_list))]
     runner = SimpleNamespace(
-        _pad_substitute_source=lambda next_tokens: next_tokens,
         execute_model_state=SimpleNamespace(
             scheduler_output=SimpleNamespace(
                 num_scheduled_tokens={r: 1 for r in req_ids},
@@ -120,6 +119,10 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
+        # Multi-chunk async sources keep their concatenated rows here;
+        # test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count
+        # runs the real padding.
+        _pad_substitute_source=lambda next_tokens: next_tokens,
         _stage_timing=MagicMock(),
     )
     runner._stage_timing.take_samples.return_value = ([], [])
@@ -382,17 +385,6 @@ def step_runner(
         _update_num_xla_graphs=lambda *_args: None,
         _prepare_inputs=prepare_inputs,
         forward_model=forward_model,
-        # The adapter path forwards through _forward_model_with_kwargs; route it
-        # to the same stand-in so tests see the adapter's kwargs.
-        _forward_model_with_kwargs=lambda ids, pos, embeds, inter, kw: (
-            forward_model(
-                input_ids=ids,
-                positions=pos,
-                inputs_embeds=embeds,
-                intermediate_tensors=inter,
-                model_kwargs=kw,
-            )
-        ),
         model_adapter=None,
     )
     attributes.update(overrides)

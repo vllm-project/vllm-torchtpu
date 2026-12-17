@@ -44,8 +44,8 @@ from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
+    _register_tpu_kv_connectors,
     extra_supported_tpu_kv_connectors,
-    extra_tpu_kv_connector_specs,
     kv_connector_names,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
@@ -341,7 +341,6 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
         )
 
 
-_tpu_kv_connectors_registered = False
 _tpu_weight_transfer_engines_registered = False
 
 
@@ -723,50 +722,6 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
             "--enable-return-routed-experts on TPU does not support "
             f"{'; '.join(rejected)} yet. Change these settings or disable it."
         )
-
-
-def _register_tpu_kv_connectors() -> None:
-    """Register TPU-specific KV connectors in vLLM's factory name registry.
-
-    Ensures connectors loaded dynamically via module paths (e.g., TPURaidenConnector,
-    TPUMultiConnector, TPURaidenOffloadingConnector) are discoverable by name.
-
-    Required for the API server metrics pipeline: TPUMultiConnector aggregates child
-    connector statistics by looking up classes via get_connector_class_by_name().
-    Without registry registration, the first metrics collection triggers an unhandled
-    exception in the AsyncLLM output handler, causing HTTP 500 errors on
-    subsequent requests.
-
-    Applied at platform, engine-core and worker startup, including spawned
-    workers that receive an existing VllmConfig. Connector imports remain lazy.
-    """
-    global _tpu_kv_connectors_registered
-    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-
-    if not _tpu_kv_connectors_registered:
-        _tpu_kv_connectors_registered = True
-
-        # Every Raiden P/D name (TPUConnector is an alias) loads the one class.
-        for name in RAIDEN_PD_CONNECTOR_NAMES:
-            if name not in KVConnectorFactory._registry:
-                KVConnectorFactory.register_connector(
-                    name,
-                    "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
-                    "TPURaidenConnector",
-                )
-        for name, module_path in (
-            (
-                "TPUMultiConnector",
-                "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
-            ),
-            ("TPURaidenOffloadingConnector", "vllm_torchtpu.offload.raiden_connector"),
-        ):
-            if name not in KVConnectorFactory._registry:
-                KVConnectorFactory.register_connector(name, module_path, name)
-
-    for name, (module_path, class_name) in extra_tpu_kv_connector_specs().items():
-        if name not in KVConnectorFactory._registry:
-            KVConnectorFactory.register_connector(name, module_path, class_name)
 
 
 def _register_tpu_weight_transfer_engines() -> None:

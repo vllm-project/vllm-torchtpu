@@ -85,6 +85,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncPreResults,
     AsyncTPUModelRunnerOutput,
+    assemble_spec_next_tokens,
 )
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -719,7 +720,6 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     one = MagicMock(return_value=True)
     batch = MagicMock()
     runner = SimpleNamespace(
-        _shard_head_owner=None,
         enforce_eager=False,
         _is_async_drafter=True,
         input_batch=SimpleNamespace(num_reqs=0),
@@ -733,6 +733,7 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
         _precompile_timed=lambda _label: contextlib.nullcontext(),
         _warmup_one_spec_request=one,
         _warmup_spec_batch=batch,
+        _shard_head_owner=None,
     )
     with (
         patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
@@ -1414,7 +1415,8 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
     connector.build_connector_worker_meta.return_value = {"jobs": []}
     connector.get_kv_connector_stats.return_value = stats
     runner = SimpleNamespace(
-        _submit_deferred_kv_loads=lambda: None, _stage_timing=MagicMock()
+        _stage_timing=MagicMock(),
+        _submit_deferred_kv_loads=lambda: None,
     )
     runner._stage_timing.take_samples.return_value = (cpu_samples, device_samples)
     scheduler_output = SimpleNamespace(finished_req_ids={"finished"})
@@ -2991,12 +2993,7 @@ class TestUnifiedReadOffsetMigration:
         runner._mamba_ckpt_window = ckpt_window
         runner._bucket_len = TPUModelRunner._bucket_len
         runner._pad_to_bucket = TPUModelRunner._pad_to_bucket
-        for name in (
-            "_pad_dev_to_bucket",
-            "_expand_pool_split",
-            "_spec_seed_copies",
-            "_mamba_column_stride",
-        ):
+        for name in ("_spec_seed_copies", "_mamba_column_stride"):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
         # The collector strides the mamba block tables by the mamba groups'
         # spec block size (times the cp world), not by the attention block
@@ -4196,6 +4193,7 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
         ),
         kv_connector_no_forward=lambda _so, _config: "no-forward",
         vllm_config=None,
+        _mtp_prefill_only=False,
     )
     runner._unmap_disjoint_async_results = (
         lambda: TPUModelRunner._unmap_disjoint_async_results(runner)
@@ -4928,17 +4926,26 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
 
     runner = SimpleNamespace(
         _substitute_source_rows=lambda: [8],
-        scheduler_config=SimpleNamespace(async_scheduling=True),
+        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_seqs=8),
         num_reqs_paddings=[8],
         num_tokens_paddings=[16],
         _is_async_drafter=False,
         speculative_config=None,
         max_num_reqs=8,
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=None,
+        most_model_len=None,
         device=torch.device("cpu"),
         _fast_token_substitution=False,
         _update_num_xla_graphs=lambda _name: None,
     )
-    runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
+    for name in (
+        "_precompile_timed",
+        "_chunk_request_capacities",
+        "_async_spec_source_rows",
+        "_substitute_source_rows",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
 
     with torch.enable_grad():
         TPUModelRunner._precompile_substitute_placeholder_token(runner)
@@ -5171,30 +5178,6 @@ class TestLogitsAtDpVocabRows:
             )
 
 
-def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
-    """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
-    does not hold the host source of an async copy, so the padded host mask
-    stays registered until the next input-staging fence."""
-    runner = object.__new__(TPUModelRunner)
-    runner.supports_mm_inputs = True
-    runner._unfenced_h2d_sources = []
-    seen = {}
-
-    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
-        seen["mask"] = is_multimodal
-        return torch.zeros(input_ids.shape[0], 4)
-
-    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
-    mask = torch.tensor([False, True, True, False, False])
-    input_ids = torch.zeros(8, dtype=torch.int32)
-    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
-
-    assert seen["mask"].device.type == "cpu"
-    assert seen["mask"].tolist() == [False, True, True] + [False] * 5
-    [(source, _)] = runner._unfenced_h2d_sources
-    assert source is seen["mask"]
-
-
 @pytest.mark.parametrize("fatal", [False, True])
 def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
     spec = FullAttentionSpec(
@@ -5307,8 +5290,8 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
 
     monkeypatch.setattr(tpu_runner.envs, "SPEC_WARMUP", True)
     runner = SimpleNamespace(
-        _spec_warmup_failure_is_fatal=lambda exc: False,
         _shard_head_owner=None,
+        _spec_warmup_failure_is_fatal=lambda exc: False,
         enforce_eager=False,
         _is_async_drafter=True,
         input_batch=SimpleNamespace(num_reqs=0),
@@ -5355,12 +5338,16 @@ def _glue_runner(
     max_seqs: int = 48,
     K: int = 7,
     num_tokens_paddings: list[int] = SERVED_PADDINGS,
+    async_drafter: bool = True,
 ):
     runner = SimpleNamespace(
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, async_scheduling=True),
-        _is_async_drafter=True,
+        _is_async_drafter=async_drafter,
         max_num_reqs=max(max_seqs, tpu_runner.MIN_NUM_SEQS),
+        num_reqs_paddings=tpu_runner._get_req_paddings(
+            tpu_runner.MIN_NUM_SEQS, max(max_seqs, tpu_runner.MIN_NUM_SEQS)
+        ),
         num_reqs_max_model_len=chunk_reqs,
         num_reqs_most_model_len=None,
         most_model_len=None,
@@ -5384,9 +5371,9 @@ def _glue_runner(
         "_async_spec_source_rows",
         "_async_spec_glue_shapes",
         "_park_async_spec_source",
-        "_verify_logits_paddings",
         "_substitute_source_rows",
         "_pad_substitute_source",
+        "_verify_logits_paddings",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
@@ -5554,3 +5541,311 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+def _warmed_substitute_sources(runner, monkeypatch) -> set:
+    """(shape, dtype) of every source the substitution precompile warms."""
+    warmed = set()
+
+    def substitute(input_ids, cur, pre, next_tokens):
+        warmed.add((tuple(next_tokens.shape), next_tokens.dtype))
+        return input_ids
+
+    monkeypatch.setattr(tpu_runner, "_substitute_placeholder_token", substitute)
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    TPUModelRunner._precompile_substitute_placeholder_token(runner)
+    return warmed
+
+
+@pytest.mark.parametrize("draft_dtype", [torch.int32, torch.int64])
+def test_parked_async_drafter_span_is_warmed_in_its_drafts_dtype(
+    monkeypatch, draft_dtype
+):
+    """The async drafter parks [bonus, drafts] in the drafts' dtype (int32
+    for eagle3, int64 for DFlash); the parked span, single chunk or several
+    chunks, has a shape and dtype the precompile warmed."""
+    runner = _glue_runner(chunk_reqs=20)
+    K = runner.speculative_config.num_speculative_tokens
+    warmed = _warmed_substitute_sources(runner, monkeypatch)
+    for chunk_rows in ([32], [32, 32], [32, 16]):
+        spans = [
+            assemble_spec_next_tokens(
+                torch.zeros((n, 1 + K), dtype=torch.int64),
+                torch.ones((n, K), dtype=draft_dtype),
+            )
+            for n in chunk_rows
+        ]
+        source = spans[0] if len(spans) == 1 else torch.cat(spans)
+        parked, _ = runner._park_async_spec_source(
+            source, torch.zeros(sum(chunk_rows), dtype=torch.int32)
+        )
+        assert parked.dtype == draft_dtype
+        assert (tuple(parked.shape), parked.dtype) in warmed, chunk_rows
+
+
+def test_multi_chunk_stride_one_source_pads_to_a_warmed_row_count(monkeypatch):
+    """Without an async drafter, several chunks' [num_reqs, 1] sampled tokens
+    concatenated give a row count no single chunk parks; it is padded to a
+    warmed one."""
+    runner = _glue_runner(chunk_reqs=20, async_drafter=False)
+    warmed = _warmed_substitute_sources(runner, monkeypatch)
+    rows = runner._async_spec_source_rows()
+    paddings = runner.num_reqs_paddings
+    assert rows > paddings[-1]
+    assert runner._substitute_source_rows() == [*paddings, rows]
+    assert warmed == {((n, 1), torch.int64) for n in [*paddings, rows]}
+    # Chunks of 20 and 20 requests park 32 + 32 rows.
+    src = torch.arange(64, dtype=torch.int64).view(64, 1)
+    out = runner._pad_substitute_source(src)
+    assert out.shape == (rows, 1)
+    assert torch.equal(out[:64], src) and not out[64:].any()
+    assert (tuple(out.shape), out.dtype) in warmed
+    single = torch.arange(32, dtype=torch.int64).view(32, 1)
+    assert runner._pad_substitute_source(single) is single
+    flat = torch.arange(40, dtype=torch.int64)
+    assert runner._pad_substitute_source(flat) is flat
+
+
+def test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count(monkeypatch):
+    """An async step of two plain chunks (20 requests each, 32 + 32 padded
+    rows) parks its concatenated [rows, 1] source through the real
+    `_pad_substitute_source`, at a row count the substitution precompile
+    warmed: 64 rows is no num_reqs bucket, so it pads to the multi-chunk
+    count."""
+    monkeypatch.setattr(
+        torch, "tpu", SimpleNamespace(Event=_FakeTpuEvent), raising=False
+    )
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tpu_runner, "has_kv_transfer_group", lambda: False, raising=False
+    )
+    glue = _glue_runner(chunk_reqs=20, async_drafter=False)
+    warmed = _warmed_substitute_sources(glue, monkeypatch)
+    g = torch.Generator().manual_seed(0)
+    logits_list = [torch.randn(32, 64, generator=g) for _ in range(2)]
+    runner = _sample_tokens_runner(
+        logits_list,
+        [20, 20],
+        scheduler_config=glue.scheduler_config,
+        model_config=SimpleNamespace(max_logprobs=None),
+        # The runner's greedy sample keeps a [rows, 1] column.
+        _greedy_sample=lambda x: torch.argmax(x, dim=-1, keepdim=True),
+    )
+    for name in (
+        "max_num_reqs",
+        "num_reqs_paddings",
+        "num_reqs_max_model_len",
+        "num_reqs_most_model_len",
+        "most_model_len",
+    ):
+        setattr(runner, name, getattr(glue, name))
+    for name in (
+        "_chunk_request_capacities",
+        "_async_spec_source_rows",
+        "_substitute_source_rows",
+        "_pad_substitute_source",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    TPUModelRunner.sample_tokens(runner, None)
+    parked = runner._pre_async_results.next_tokens_tpu
+    assert parked.shape == (glue._async_spec_source_rows(), 1)
+    assert (tuple(parked.shape), parked.dtype) in warmed
+    expected = torch.cat([lg.argmax(dim=-1) for lg in logits_list])
+    assert torch.equal(parked[:64, 0], expected) and not parked[64:].any()
+
+
+def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
+    """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
+    does not hold the host source of an async copy, so the padded host mask
+    stays registered until the next input-staging fence."""
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner._unfenced_h2d_sources = []
+    seen = {}
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        seen["mask"] = is_multimodal
+        return torch.zeros(input_ids.shape[0], 4)
+
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+    mask = torch.tensor([False, True, True, False, False])
+    input_ids = torch.zeros(8, dtype=torch.int32)
+    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
+
+    assert seen["mask"].device.type == "cpu"
+    assert seen["mask"].tolist() == [False, True, True] + [False] * 5
+    [(source, _)] = runner._unfenced_h2d_sources
+    assert source is seen["mask"]
+
+
+def test_submit_deferred_kv_loads_calls_connector_hook_and_ordering(monkeypatch):
+    """`_submit_deferred_kv_loads` invokes `submit_deferred_loads` when the
+    active KV connector provides it, stays a no-op otherwise, and runs before
+    `_modify_prev_results` / `get_finished_kv_transfers` in `sample_tokens`."""
+    runner = object.__new__(TPUModelRunner)
+    calls: list[str] = []
+
+    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: False)
+    runner._submit_deferred_kv_loads()
+    assert calls == []
+
+    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: SimpleNamespace())
+    runner._submit_deferred_kv_loads()
+    assert calls == []
+
+    connector = SimpleNamespace(submit_deferred_loads=lambda: calls.append("submitted"))
+    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: connector)
+    runner._submit_deferred_kv_loads()
+    assert calls == ["submitted"]
+
+    sample_src = inspect.getsource(TPUModelRunner.sample_tokens)
+    submit = sample_src.index("self._submit_deferred_kv_loads()")
+    wait = sample_src.index("self._modify_prev_results()", submit)
+    poll = sample_src.index("self._build_kv_connector_output(scheduler_output)", submit)
+    assert submit < wait < poll
+
+    finished_src = inspect.getsource(TPUModelRunner.get_finished_kv_transfers)
+    assert finished_src.index("self._submit_deferred_kv_loads()") < finished_src.index(
+        "kv_connector.clear_connector_metadata()"
+    )
+
+
+def test_mtp_prefill_warmup_block_ids_uses_per_group_spec_units():
+    """Each KV-cache group sizes its synthetic warmup block list using its own
+    `max_num_blocks_per_req` (e.g. CircularBufferSpec=1, DCP-sharded share)."""
+    ring_spec = SimpleNamespace(
+        block_size=16, max_num_blocks_per_req=lambda _cfg, _n: 1
+    )
+    sharded_spec = SimpleNamespace(
+        block_size=16, max_num_blocks_per_req=lambda _cfg, n: max(1, (n + 63) // 64)
+    )
+    groups = [
+        SimpleNamespace(kv_cache_spec=ring_spec),
+        SimpleNamespace(kv_cache_spec=sharded_spec),
+    ]
+    ids, most = tpu_runner.mtp_prefill_warmup_block_ids(
+        groups, vllm_config=object(), max_pos=129, max_model_len=512, top=100
+    )
+    assert ids == [[99], [97, 98, 99]]
+    assert most == 3
+
+
+@pytest.mark.parametrize("apply_topk_topp", [False, True])
+@pytest.mark.parametrize("synthetic_mode", [False, True])
+def test_verify_fused_impl_matches_separate_path(apply_topk_topp, synthetic_mode):
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        _random_rejection_sample_impl,
+    )
+
+    gen = torch.Generator().manual_seed(42)
+    num_reqs, k, vocab = 2, 3, 64
+    rows = num_reqs * (k + 1)
+    logits = torch.randn((rows, vocab), dtype=torch.bfloat16, generator=gen)
+    bonus_idx = torch.tensor([k, 2 * k + 1], dtype=torch.int64)
+    target_idx = torch.tensor([0, 1, 2, 4, 5, 6], dtype=torch.int64)
+    temps = torch.tensor([[0.8], [0.0]], dtype=torch.bfloat16)
+    top_k = torch.tensor([[16], [0]], dtype=torch.int32)
+    top_p = torch.tensor([[0.9], [1.0]], dtype=torch.float32)
+    draft_ids = torch.randint(
+        0, vocab, (num_reqs * k,), dtype=torch.int32, generator=gen
+    )
+    draft_lens = torch.tensor([k, k], dtype=torch.int32)
+    seg_ids = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64)
+    grp_idx = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int32)
+    bonus_u = torch.rand((num_reqs, vocab), dtype=torch.float32, generator=gen)
+    accept_u = torch.rand((num_reqs * k,), dtype=torch.float32, generator=gen)
+    recover_u = torch.rand((num_reqs * k, vocab), dtype=torch.float32, generator=gen)
+    rates = (
+        torch.tensor([0.7, 0.5, 0.3], dtype=torch.float32) if synthetic_mode else None
+    )
+
+    fused = tpu_runner._verify_fused_impl(
+        logits,
+        bonus_idx,
+        target_idx,
+        temps,
+        top_k,
+        top_p,
+        bonus_u,
+        accept_u,
+        recover_u,
+        draft_ids,
+        draft_lens,
+        seg_ids,
+        grp_idx,
+        rates,
+        k,
+        synthetic_mode,
+        0,
+        apply_topk_topp=apply_topk_topp,
+    )
+    bonus_tokens = tpu_runner._sample_from_logits_impl(
+        torch.index_select(logits, 0, bonus_idx),
+        temps,
+        bonus_u,
+        top_k,
+        top_p,
+        0,
+        apply_topk_topp=apply_topk_topp,
+    ).view(-1)
+    separate = _random_rejection_sample_impl(
+        draft_ids,
+        torch.index_select(logits, 0, target_idx),
+        draft_lens,
+        bonus_tokens,
+        seg_ids,
+        grp_idx,
+        k,
+        temps[seg_ids],
+        top_k[seg_ids],
+        top_p[seg_ids],
+        accept_u,
+        recover_u,
+        rates,
+        synthetic_mode,
+        0,
+        apply_topk_topp=apply_topk_topp,
+    )
+    assert torch.equal(fused, separate)
+
+
+def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():
+    import dataclasses
+
+    @dataclasses.dataclass
+    class _FakeSchedulerOutput:
+        scheduled_new_reqs: list
+        scheduled_cached_reqs: object
+        num_scheduled_tokens: dict[str, int]
+        total_num_scheduled_tokens: int
+        scheduled_spec_decode_tokens: dict[str, list[int]]
+
+    runner = object.__new__(TPUModelRunner)
+    runner.input_batch = SimpleNamespace(
+        req_id_to_index={"r_trim": 0, "r_skip": 1},
+        num_prompt_tokens=[10, 10],
+    )
+    cached = SimpleNamespace(req_ids=["r_trim", "r_skip"], num_computed_tokens=[9, 10])
+    orig_num = {"r_trim": 4, "r_skip": 3}
+    orig_spec = {"r_trim": [-1, -1, -1], "r_skip": [-1, -1, -1]}
+    sched = _FakeSchedulerOutput(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=cached,
+        num_scheduled_tokens=orig_num,
+        total_num_scheduled_tokens=7,
+        scheduled_spec_decode_tokens=orig_spec,
+    )
+
+    out = runner._strip_prefill_only_padding(sched)
+    assert out is not sched
+    # Original SchedulerOutput is untouched.
+    assert sched.num_scheduled_tokens == {"r_trim": 4, "r_skip": 3}
+    assert sched.total_num_scheduled_tokens == 7
+    assert "r_trim" in sched.scheduled_spec_decode_tokens
+    # r_trim (9 + 4 > 10, 9 + 4 - 3 <= 10, n > 3) was trimmed;
+    # r_skip (n == len(drafts)) was kept.
+    assert out.num_scheduled_tokens == {"r_trim": 1, "r_skip": 3}
+    assert out.total_num_scheduled_tokens == 4
+    assert "r_trim" not in out.scheduled_spec_decode_tokens
+    assert out.scheduled_spec_decode_tokens["r_skip"] == [-1, -1, -1]

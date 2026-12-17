@@ -137,54 +137,18 @@ def _normalized_module_code(
 
 
 # Ops whose result depends on the calling rank even though the traced code is
-# the same on every rank (vLLM's `sequence_parallel_chunk` calls this op, which
-# keeps this rank's shard): a graph calling one is never replayed across ranks.
-_RANK_DEPENDENT_SCHEMAS = frozenset({"vllm::sequence_parallel_chunk_impl"})
-# Schema-name prefixes a model directory marks rank-dependent with
-# `mark_rank_dependent`: its custom ops whose lowering depends on the calling
-# rank although the traced call is the same on every rank (e.g. a JAX callable
-# over the TP mesh specialised to the rank's mesh position).
-_RANK_DEPENDENT_SCHEMA_PREFIXES: set[str] = set()
+# the same on every rank (sequence_parallel_chunk keeps this rank's shard): a
+# graph calling one is never replayed across ranks.
+_RANK_DEPENDENT_OPS: set[str] = {"sequence_parallel_chunk"}
 
 
-def mark_rank_dependent(schema_prefix: str) -> None:
-    """Never replay across ranks a graph that calls an op whose schema name
-    starts with `schema_prefix` (`"<namespace>::<name prefix>"`).
-
-    `schema_prefix` must have a non-empty namespace and a non-empty name
-    prefix around exactly one `::`; anything else raises ValueError.
-
-    The registry is per process: every rank must call this, in every process
-    that compiles (worker included), before the first compile of a graph that
-    calls such an op, such as from the runner's `__init__` (like
-    `tpu_compiler.register_compile_cache_key`). A rank that has not called it
-    computes an unsalted fingerprint for the graph, so it could replay a
-    peer's artifact, and it skips the compile agreement its peers enter.
-    """
-    namespace, sep, name_prefix = schema_prefix.partition("::")
-    if not sep or not namespace or not name_prefix or "::" in name_prefix:
-        raise ValueError(
-            f"mark_rank_dependent takes a schema-name prefix "
-            f"'<namespace>::<name prefix>', got {schema_prefix!r}"
-        )
-    _RANK_DEPENDENT_SCHEMA_PREFIXES.add(schema_prefix)
+def mark_rank_dependent(op_fragment: str) -> None:
+    """Never replay a graph whose code mentions `op_fragment` across ranks."""
+    _RANK_DEPENDENT_OPS.add(op_fragment)
 
 
-def _schema_is_rank_dependent(name: str) -> bool:
-    return name in _RANK_DEPENDENT_SCHEMAS or any(
-        name.startswith(prefix) for prefix in _RANK_DEPENDENT_SCHEMA_PREFIXES
-    )
-
-
-def _rank_salt(module: fx.GraphModule) -> str:
-    """The rank, if a call node of `module` runs a rank-dependent op; else ""."""
-    for node in module.graph.nodes:
-        if node.op != "call_function":
-            continue
-        schema = _node_schema(node.target)
-        if schema is not None and _schema_is_rank_dependent(schema.name):
-            break
-    else:
+def _rank_salt(code: str) -> str:
+    if not any(fragment in code for fragment in _RANK_DEPENDENT_OPS):
         return ""
     import torch.distributed as dist
 
@@ -196,11 +160,14 @@ def graph_is_rank_dependent(graph: fx.GraphModule) -> bool:
     """Whether `graph` (or a submodule) calls a rank-dependent op: its
     fingerprint is salted with the rank, so no peer ever replays its artifacts
     and waiting for a peer's is pointless."""
-    return any(
-        _rank_salt(module)
-        for _, module in graph.named_modules()
-        if isinstance(module, fx.GraphModule)
-    )
+    try:
+        return any(
+            _rank_salt(module.code)
+            for _, module in graph.named_modules()
+            if isinstance(module, fx.GraphModule)
+        )
+    except Exception:
+        return False
 
 
 def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
@@ -209,8 +176,7 @@ def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
     Two ranks with the same fingerprint traced the same program, so either can
     replay the other's artifact. A rank-dependent value baked into the graph,
     e.g. a Python int from `rank_in_group`, changes the code and so the hash;
-    a call to a rank-dependent op (`_RANK_DEPENDENT_SCHEMAS`, or a prefix passed to
-    `mark_rank_dependent`) salts it with the rank.
+    a call to a rank-dependent op (`_RANK_DEPENDENT_OPS`) salts it with the rank.
     Rank-local `c10d` `group_name` identifiers on symmetric subgroup collectives
     are canonicalized via `_normalized_module_code` because TorchTPU lowers
     symmetric subgroup collectives into global SPMD HLO covering all partitions.
@@ -225,7 +191,7 @@ def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
             if not isinstance(module, fx.GraphModule):
                 continue
             code = _normalized_module_code(module, canonical_by_raw)
-            h.update(f"{name}\n{code}{_rank_salt(module)}".encode())
+            h.update(f"{name}\n{code}{_rank_salt(module.code)}".encode())
             for node in module.graph.nodes:
                 if node.op != "get_attr":
                     continue

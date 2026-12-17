@@ -17,6 +17,7 @@ of that file does not carry.
 Kept beside it unchanged (both sides kept); the helpers and imports are main's.
 """
 
+import copy
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
@@ -29,9 +30,12 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilderContext,
     stage_block_table_uploads,
 )
-from vllm_torchtpu.runner import model_adapters, tpu_runner
+from vllm_torchtpu.runner import kv_cache_manager, model_adapters, tpu_runner
+from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.model_adapters import (
     ModelAdapter,
+    register_model_adapter,
+    select_model_adapter,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -76,6 +80,12 @@ class _Adapter(ModelAdapter):
     def dummy_run(self, num_tokens, num_reqs, profile_prefix=None, *, dp_lockstep):
         self.calls.append(("dummy", num_tokens, num_reqs, profile_prefix, dp_lockstep))
         return 1.5
+
+
+def test_a_factory_must_return_model_hooks():
+    register_model_adapter([ARCH], lambda runner: NS())
+    with pytest.raises(TypeError, match="is not a ModelHooks"):
+        select_model_adapter(_runner())
 
 
 class _MetadataAdapter(_Adapter):
@@ -147,6 +157,59 @@ def staged(monkeypatch):
     return calls
 
 
+@pytest.mark.parametrize("connector", [False, True])
+def test_kv_cache_manager_delegates_spec_and_cache(monkeypatch, connector):
+    registered = []
+    fake_connector = NS(
+        register_kv_caches=registered.append,
+        register_runner=lambda runner: registered.append(("runner", runner)),
+    )
+    monkeypatch.setattr(kv_cache_manager, "has_kv_transfer_group", lambda: connector)
+    monkeypatch.setattr(
+        kv_cache_manager, "get_kv_transfer_group", lambda: fake_connector
+    )
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = _fresh_runner()
+    manager.model_adapter = adapter = _Adapter(manager.runner)
+    assert manager.get_kv_cache_spec() == {"layer.0": "spec"}
+    # The ordinary path would assert on num_blocks.
+    config = NS(num_blocks=None, kv_cache_groups=["g0", "g1"])
+    manager.initialize_kv_cache(config)
+    assert adapter.calls == [("init", config)]
+    # The manager keeps the bookkeeping the adapter does not own.
+    assert {
+        gid: tuple(t.shape) for gid, t in manager.runner.empty_slot_mappings.items()
+    } == {0: (0,), 1: (0,)}
+    assert manager.runner.precompiled == ["substitute"]
+    assert registered == []
+    if connector:
+        assert manager.has_pending_kv_connector_caches is True
+        assert manager.register_kv_connector_caches() is True
+        assert list(registered[0]) == ["layer.0"]
+        assert registered[1] == ("runner", manager.runner)
+    else:
+        assert manager.has_pending_kv_connector_caches is False
+        assert manager.register_kv_connector_caches() is False
+        assert registered == []
+
+
+def test_kv_connector_needs_the_adapter_caches(monkeypatch):
+    monkeypatch.setattr(kv_cache_manager, "has_kv_transfer_group", lambda: True)
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = _fresh_runner()
+    adapter = _Adapter(manager.runner)
+    full_init = adapter.initialize_kv_cache
+
+    def init_without_named_caches(config):
+        full_init(config)
+        return None
+
+    adapter.initialize_kv_cache = init_without_named_caches
+    manager.model_adapter = adapter
+    with pytest.raises(NotImplementedError):
+        manager.initialize_kv_cache(NS(num_blocks=None, kv_cache_groups=[]))
+
+
 def _fresh_runner(enforce_eager=False):
     runner = NS(
         kv_cache_config=None,
@@ -160,6 +223,38 @@ def _fresh_runner(enforce_eager=False):
         "substitute"
     )
     return runner
+
+
+def test_kv_cache_manager_accepts_an_adapter_that_deep_copies_the_config(
+    monkeypatch,
+):
+    monkeypatch.setattr(kv_cache_manager, "has_kv_transfer_group", lambda: False)
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = _fresh_runner()
+    adapter = _Adapter(manager.runner)
+    full_init = adapter.initialize_kv_cache
+
+    def init_with_copy(config):
+        caches = full_init(config)
+        manager.runner.kv_cache_config = copy.deepcopy(config)
+        return caches
+
+    adapter.initialize_kv_cache = init_with_copy
+    manager.model_adapter = adapter
+    config = NS(num_blocks=None, kv_cache_groups=["g0"])
+    manager.initialize_kv_cache(config)
+    assert manager.runner.kv_cache_config is not config
+    assert manager.runner.precompiled == ["substitute"]
+
+
+def test_kv_cache_manager_skips_the_substitute_precompile_when_eager(monkeypatch):
+    monkeypatch.setattr(kv_cache_manager, "has_kv_transfer_group", lambda: False)
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = _fresh_runner(enforce_eager=True)
+    manager.model_adapter = _Adapter(manager.runner)
+    manager.initialize_kv_cache(NS(num_blocks=None, kv_cache_groups=["g0"]))
+    assert manager.runner.precompiled == []
+    assert list(manager.runner.empty_slot_mappings) == [0]
 
 
 class _RunnerNS(NS):
