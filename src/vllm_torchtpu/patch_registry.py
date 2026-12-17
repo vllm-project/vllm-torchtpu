@@ -126,42 +126,7 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     Patch(
-        "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
-        ("engine_core",),
-    ),
-    Patch(
-        "vllm_torchtpu.core.preproc_in_wait:patch_preproc_in_wait",
-        ("engine_core",),
-    ),
-    Patch(
-        "vllm_torchtpu.core.defer_fin:patch_defer_fin",
-        ("engine_core",),
-    ),
-    Patch(
-        "vllm_torchtpu.core.fanin_late:patch_fanin_late",
-        ("engine_core",),
-    ),
-    Patch(
-        "vllm_torchtpu.core.admit_off:patch_admit_off",
-        ("engine_core",),
-    ),
-    # After every patch that wraps SpinCondition.wait: inert unless one did.
-    Patch(
-        "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
-        ("engine_core",),
-    ),
-    Patch(
-        "vllm_torchtpu.core.kv_twin_groups:patch_kv_cache_manager_for_twins",
-        ("engine_core",),
-    ),
-    # After the twins patch so it wraps their coordinator hooks (inert unless
-    # VLLM_TPU_L6_ENGINE_ALLOC_FAST is set).
-    Patch(
-        "vllm_torchtpu.core.l6_engine_alloc:patch_kv_cache_manager_for_engine_alloc",
-        ("engine_core",),
-    ),
-    Patch(
-        "vllm_torchtpu.core.l6_engine_alloc:patch_engine_core_for_engine_alloc",
+        "vllm_torchtpu.core.prefix_cache_policy:patch_demote_stale_checkpoints",
         ("engine_core",),
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
