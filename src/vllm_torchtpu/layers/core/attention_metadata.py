@@ -111,6 +111,7 @@ class HostScheduleSnapshot:
         "mamba_request_distribution",
         "mamba_prefill_ckpt_offsets",
         "mamba_prefill_ckpt_indices",
+        "qsa_raw_ring_indices",
         "pcp_metadata",
     ],
     meta_fields=[
@@ -168,6 +169,11 @@ class AttentionMetadata:
     # checkpoint (-1 if none). Present iff the group declares prefill
     # checkpoint blocks and mamba_prefill_ckpt_offsets is set.
     mamba_prefill_ckpt_indices: jax.Array | torch.Tensor | None = None
+    # (max_num_seqs,) int32: the raw-key ring slot of the request in each
+    # batch row, for sparse QSA layers. A request keeps its slot across steps;
+    # rows without a request hold -1, which the QSA op drops. None on Mamba
+    # groups and for models without sparse QSA.
+    qsa_raw_ring_indices: jax.Array | torch.Tensor | None = None
     # PCP manager only (see `runner/pcp/manager.py`); None elsewhere.
     pcp_metadata: PcpMetadata | None = None
     use_pcp_streaming: bool = False
@@ -224,6 +230,10 @@ class AttentionMetadataBuilderContext:
     # read-offset scatter can address every group's state block (groups
     # allocate distinct blocks, unlike the compact pool's shared slots).
     unified_mamba_state_indices: list[torch.Tensor] | None = None
+    # Device int32 (target_num_reqs,) raw-key ring slots; only attention
+    # groups' builders read it. None for models without sparse QSA. See
+    # AttentionMetadata.qsa_raw_ring_indices.
+    qsa_raw_ring_indices: torch.Tensor | None = None
     use_pcp_streaming: bool = False
     # Per-chunk cache of the shared mamba row-offset plan, keyed by
     # (target_block_size, target_num_blocks) -> (state_index, ckpt_index,
@@ -754,6 +764,9 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             pcp_metadata=pcp_metadata,
             mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
             mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
+            qsa_raw_ring_indices=(
+                None if self.is_mamba_group else ctx.qsa_raw_ring_indices
+            ),
             use_pcp_streaming=ctx.use_pcp_streaming,
         )
         metadata.host_schedule = ctx.host_schedule
