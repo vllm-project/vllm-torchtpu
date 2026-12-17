@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import bucket_filter
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
@@ -46,7 +47,6 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
-from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -173,6 +173,11 @@ def _async_draft_seed_impl(
     return last_token_indices, next_token_ids, num_rejected
 
 
+_async_draft_seed_compiled = _static_shape_args(
+    torch.compile(backend="tpu", fullgraph=True, dynamic=False)(_async_draft_seed_impl)
+)
+
+
 def _async_seed_inputs_impl(
     next_tokens: torch.Tensor,
     num_draft: torch.Tensor,
@@ -240,6 +245,8 @@ def _device_int64_indices(indices_i32: torch.Tensor) -> torch.Tensor:
         else _device_int64_indices_impl
     )
     return fn(indices_i32)
+
+
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -399,28 +406,22 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        # Draft step 0 evaluated at each request's last token only
+        # (VLLM_TPU_MTP_DRAFT_ROWS). Resolved in load_model.
+        self._draft_rows = False
+        # VLLM_TPU_MTP_DRAFT_DECODE_ROWS: step 0 at decode_rows_count(T) rows
+        # as its own program (_build_step0_programs), whether it has run once,
+        # and whether the capacity-row program (the draft's own) has.
+        self._decode_rows_model: torch.nn.Module | None = None
+        self._decode_rows_warm = False
+        self._draft_step0_warm = False
+        # The draft's QSA modules with a no-indexer-writes op
+        # (VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES); found on first use.
+        self._skip_write_modules: list[torch.nn.Module] | None = None
         # Per-chunk seed extras (draft_rows, padded rejected counts) populated
         # by DraftAsm / DraftOne's folded seed.
         self._seed_extras: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._draft_asm: Any = None
-        if envs.VLLM_TPU_DRAFT_ASM_FOLD:
-            from vllm_torchtpu.spec_decode import draft_asm
-
-            if envs.VLLM_TPU_DRAFT_ASM_CARRY_LOOP or envs.VLLM_TPU_DRAFT_ASM_ONE:
-                from vllm_torchtpu.spec_decode import draft_one
-
-                self._draft_asm = draft_one.DraftOne(self)
-            else:
-                self._draft_asm = draft_asm.DraftAsm(self)
-        elif (
-            envs.VLLM_TPU_DRAFT_ASM_CARRY_LOOP
-            or envs.VLLM_TPU_DRAFT_ASM_ONE
-            or envs.VLLM_TPU_DRAFT_ASM_CAP
-        ):
-            logger.warning_once(
-                "VLLM_TPU_DRAFT_ASM_CARRY_LOOP / _ONE / _CAP require "
-                "VLLM_TPU_DRAFT_ASM_FOLD=1; ignoring Draft ASM stage flags."
-            )
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -469,7 +470,6 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
-        self._draft_head_owner = self._resolve_draft_head_owner()
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -627,13 +627,6 @@ class Eagle3Proposer:
                 dynamic_arg_dims=draft_dims,
                 tokens_per_request=K + 1,
             )
-            decode_model = self._decode_rows_model
-            bucket_filter.assign(
-                lambda tokens: (
-                    decode_model if self._decode_rows_serves(tokens) else None
-                ),
-                [decode_model],
-            )
             logger.info(
                 "MTP draft step 0 of a step with at most %d * ceil(T / %d) "
                 "requests evaluates that many rows.",
@@ -658,6 +651,28 @@ class Eagle3Proposer:
 
         K = self.speculative_config.num_speculative_tokens
         return decode_rows_count(tokens, K + 1) < self._min_draft_rows_len()
+
+    def _set_skip_indexer_writes(self, skip: bool) -> None:
+        """Pick the draft QSA ops traced next: without (``skip``) or with the
+        indexer cache writes. Only a program's first call reads it."""
+        modules = self._skip_write_modules
+        if modules is None:
+            assert self.draft_model is not None
+            modules_fn = getattr(self.draft_model, "modules", None)
+            modules = [
+                m
+                for m in (modules_fn() if callable(modules_fn) else ())
+                if getattr(m, "_shared_skip_ops", None) is not None
+            ]
+            self._skip_write_modules = modules
+            if envs.VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES:
+                logger.info(
+                    "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: %d draft QSA layer(s) "
+                    "write their main KV only.",
+                    len(modules),
+                )
+        for m in modules:
+            m.skip_indexer_writes = skip
 
     def _validate_mtp_layer_count(self) -> None:
         """One nextn layer only: the proposer's per-step wiring assumes it.
@@ -1463,28 +1478,8 @@ class Eagle3Proposer:
             indexer_names,
         )
 
-    def _resolve_draft_head_owner(self) -> torch.nn.Module | None:
-        """The draft module whose LM head serves the vocabulary-parallel
-        argmax (VLLM_TPU_DRAFT_TOP_TOKENS), or None when the flag is off."""
-        if not envs.VLLM_TPU_DRAFT_TOP_TOKENS:
-            return None
-        assert self.draft_model is not None
-        if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
-            raise NotImplementedError(
-                "VLLM_TPU_DRAFT_TOP_TOKENS: the draft head emits draft-vocabulary "
-                "ids that need draft_id_to_target_id; unset it."
-            )
-        owner = greedy_top_tokens.resolve_head_owner(
-            self.draft_model, self.runner._dp_lockstep_enabled()
-        )
-        logger.info(
-            "Draft tokens take the vocabulary-parallel argmax "
-            "(VLLM_TPU_DRAFT_TOP_TOKENS); the draft logits are not gathered."
-        )
-        return owner
-
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("eagle3_draft_propose_token")
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
         # Draft lm-head + greedy argmax, wrapped in one tpu_compile region
         # keyed on input shape only (mirrors the target's compute_selected_logits).
@@ -1493,8 +1488,6 @@ class Eagle3Proposer:
         # the K-step propose loop -> a fresh fused program per context. Enclosing
         # them makes a fixed, bucketed program per [n, hidden] shape.
         assert self.draft_model is not None
-        if self._draft_head_owner is not None:
-            return greedy_top_tokens.top_token_ids(self._draft_head_owner, hidden)
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
             # No draft->target mapping table. Upstream compute_logits then asserts
@@ -1507,6 +1500,28 @@ class Eagle3Proposer:
             self.draft_model.lm_head, hidden
         ).argmax(dim=-1)
         return (draft_id + d2t[draft_id]).to(torch.int32)
+
+    def _mark_draft_padding(self, num_valid: int, num_rows: int) -> None:
+        """VLLM_TPU_MTP_DRAFT_PADDING_MASK: the MoE padding mask for a draft
+        forward over ``num_rows`` rows of which the first ``num_valid`` are
+        real. The next target forward writes its own (_token_padding_update)."""
+        state = token_padding._padding_state
+        if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
+            return
+        if envs.VLLM_TPU_HOST_LEAN:
+            state.write_lean(num_valid, num_rows)
+            return
+        state.held = None
+        length = state.local_padding_mask.shape[0]
+
+        def build() -> torch.Tensor:
+            host = torch.zeros(length, dtype=torch.bool)
+            host[num_valid:num_rows] = True
+            return host
+
+        state.local_padding_mask.copy_(
+            self._device_constant(("draft_padding", num_valid, num_rows, length), build)
+        )
 
     def vfy_seed_static(self) -> bool:
         """Whether this proposer's async seed block runs the fused seed program."""
@@ -1628,7 +1643,7 @@ class Eagle3Proposer:
         return t
 
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("eagle3_draft_gather_rows")
     def _draft_gather_rows(
         self,
         x: torch.Tensor,
@@ -1654,32 +1669,8 @@ class Eagle3Proposer:
             torch.index_select(y, 0, indices),
         )
 
-    def _carry_and_token_body(
-        self, positions: torch.Tensor, indices: torch.Tensor, last_hidden: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Position carry + first draft token body (used by DraftAsm carry)."""
-        assert self.draft_model is not None
-        indices = indices.clamp_min(0)
-        positions_carry = torch.index_select(positions, positions.ndim - 1, indices)
-        if self._draft_head_owner is not None:
-            token = greedy_top_tokens.top_token_ids(self._draft_head_owner, last_hidden)
-        else:
-            d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
-            if d2t is None:
-                token = (
-                    self.draft_model.compute_logits(last_hidden)
-                    .argmax(dim=-1)
-                    .to(torch.int32)
-                )
-            else:
-                draft_id = self.draft_model.logits_processor(
-                    self.draft_model.lm_head, last_hidden
-                ).argmax(dim=-1)
-                token = (draft_id + d2t[draft_id]).to(torch.int32)
-        return positions_carry, token
-
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("eagle3_draft_gather_positions")
     def _draft_gather_positions(
         self, positions: torch.Tensor, indices: torch.Tensor
     ) -> torch.Tensor:
@@ -1689,7 +1680,7 @@ class Eagle3Proposer:
         return torch.index_select(positions, positions.ndim - 1, indices)
 
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("eagle3_draft_combine_hidden_states")
     def _draft_combine_hidden_states(
         self, aux0: torch.Tensor, aux1: torch.Tensor, aux2: torch.Tensor
     ) -> torch.Tensor:
@@ -1705,8 +1696,8 @@ class Eagle3Proposer:
             torch.cat((aux0, aux1, aux2), dim=-1)
         )
 
-    @static_shape_args_owned
-    @tpu_compile
+    @_static_shape_args
+    @helper_compile("eagle3_draft_seed_input_ids")
     def _draft_seed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -1855,18 +1846,17 @@ class Eagle3Proposer:
             ):
                 last_hidden, hidden = asm_fwd0
             else:
-                last_hidden, hidden = self._forward_draft(
-                    chunk=chunk,
-                    input_ids=input_ids,
-                    positions=positions,
-                    target_hidden_states=target_hidden_states,
-                    step_idx=0,
-                    seq_lens_delta=0,
-                    num_rejected_np=rejected_np_per_chunk[ci],
-                    num_tokens_padded=input_ids.shape[0],
+                last_hidden, hidden = self._forward_draft_step0(
+                    chunk,
+                    input_ids,
+                    positions,
+                    target_hidden_states,
+                    rejected_np_per_chunk[ci],
+                    last_token_indices,
                 )
             untrimmed = None
-            if getattr(self, "_draft_rows", False):
+            if self._draft_rows:
+                # Back from the fixed draft_rows length to the p carry rows.
                 rows = last_token_indices.shape[0]
                 if (
                     self._draft_asm is not None
@@ -1874,6 +1864,15 @@ class Eagle3Proposer:
                     and hidden.shape[0] > rows
                 ):
                     untrimmed = (last_hidden, hidden, rows)
+                if (
+                    self._draft_asm is not None
+                    and getattr(self._draft_asm, "keep_rows", None) is not None
+                    and self._draft_asm.keep_rows(chunk, last_hidden, hidden, rows)
+                ):
+                    pass
+                else:
+                    last_hidden = self._fit_draft_rows_output(last_hidden, rows)
+                    hidden = self._fit_draft_rows_output(hidden, rows)
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
@@ -1902,6 +1901,12 @@ class Eagle3Proposer:
             ):
                 positions_carry, fused_token0, hidden_carry, last_hidden_carry = (
                     asm_carry
+                )
+            elif self._draft_rows:
+                # The draft already returned one row per last token.
+                hidden_carry, last_hidden_carry = hidden, last_hidden
+                positions_carry = self._draft_gather_positions(
+                    positions, last_token_indices
                 )
             else:
                 hidden_carry, positions_carry, last_hidden_carry = (
@@ -2066,16 +2071,6 @@ class Eagle3Proposer:
             torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
         ]
         if return_device:
-            if pp_last_async_drafter.enabled() and getattr(
-                runner, "_pp_last_async_output", False
-            ):
-                # Under VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER, the
-                # prefill-only producer's device drafts only root the copy-gate
-                # fence; nothing reads them. Keep them at the bucketed [p, K]
-                # shapes the synchronous .cpu() below materializes (the real
-                # num_reqs stays on the host), so no slice / cat program of a
-                # new shape is compiled at serving time.
-                return per_chunk_stacked
             return torch.cat(
                 [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
             )
@@ -2159,6 +2154,88 @@ class Eagle3Proposer:
             lambda: torch.tensor([n] * 3, dtype=torch.int32),
         )
         return rejected_dev, qsl, reqdist
+
+    def _forward_draft_step0(
+        self,
+        chunk: DraftChunkInputs,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        num_rejected_np: np.ndarray | None,
+        last_token_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draft step 0 of one chunk on the program that serves it.
+
+        With VLLM_TPU_MTP_DRAFT_ROWS the draft's own program evaluates the
+        chunk's request capacity of rows. VLLM_TPU_MTP_DRAFT_DECODE_ROWS runs a
+        chunk with at most decode_rows_count(T) requests on a second program
+        that evaluates that many.
+        """
+        from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
+
+        tokens = input_ids.shape[0]
+        K = self.speculative_config.num_speculative_tokens
+
+        def run(rows_len, step0_model=None, serves=None):
+            if rows_len:
+                # The MoE runs on the evaluated rows: decode rows for the
+                # decode-row program (rows_len is then the token bucket).
+                evaluated = (
+                    decode_rows_count(rows_len, K + 1)
+                    if step0_model is self._decode_rows_model
+                    and step0_model is not None
+                    else rows_len
+                )
+                self._mark_draft_padding(chunk.num_reqs, evaluated)
+            return self._forward_draft(
+                chunk=chunk,
+                input_ids=input_ids,
+                positions=positions,
+                target_hidden_states=target_hidden_states,
+                step_idx=0,
+                seq_lens_delta=0,
+                num_rejected_np=num_rejected_np,
+                num_tokens_padded=tokens,
+                draft_rows=(
+                    (
+                        self._seed_extras[id(chunk)][0]
+                        if id(chunk) in self._seed_extras
+                        and rows_len == self._draft_rows_len(chunk)
+                        else self._padded_draft_rows(last_token_indices, rows_len)
+                    )
+                    if rows_len
+                    else None
+                ),
+                step0_model=step0_model,
+                serves=serves,
+            )
+
+        if not self._draft_rows:
+            return run(0)
+        capacity = self._draft_rows_len(chunk)
+        decode = self._decode_rows_model
+        if (
+            decode is None
+            or not self._decode_rows_serves(tokens)
+            or chunk.num_reqs > decode_rows_count(tokens, K + 1)
+        ):
+            if not self._draft_step0_warm and decode is not None:
+                # The first call compiles; its outputs can carry symbolic
+                # sizes, so run again compiled (same KV writes).
+                run(capacity)
+            self._draft_step0_warm = True
+            return run(capacity)
+        if not self._draft_step0_warm:
+            # Compile the capacity-row program now, inside the warmup, rather
+            # than on the first step with more requests than decode rows. It
+            # writes the same KV entries the call below writes again.
+            run(capacity)
+            self._draft_step0_warm = True
+        serves = self._decode_rows_serves
+        if not self._decode_rows_warm:
+            run(tokens, decode, serves)
+            self._decode_rows_warm = True
+        return run(tokens, decode, serves)
 
     def _prepare_draft_inputs(
         self,
@@ -2831,8 +2908,8 @@ class Eagle3Proposer:
 
         model = step0_model or self._draft_model_for_step(step_idx)
         with (
-            bucket_filter.serving(model)
-            if serves is not None and bucket_filter.is_assigned(model)
+            bucket_filter.serving(serves)
+            if serves is not None
             else contextlib.nullcontext(),
             set_model_tag("eagle_head"),
             set_forward_context(
