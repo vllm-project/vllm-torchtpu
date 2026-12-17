@@ -28,6 +28,7 @@ that record how they were called.
 
 import json
 import pathlib
+import re
 import shutil
 import socket
 import stat
@@ -353,8 +354,10 @@ def test_a_router_that_exits_at_startup_fails_the_run_before_any_cell(
     proc, _ = _run_pod(tmp_path, make_gateway().port, _ROUTER_DIES)
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "ERROR: vllm-router (pid " in proc.stdout
-    assert "exited before answering /health." in proc.stdout
+    assert re.search(
+        r"ERROR: vllm-router \(pid [1-9][0-9]*\) exited before answering /health\.",
+        proc.stdout,
+    ), proc.stdout
     assert (tmp_path / "vllm-router.args").exists()
     assert _calls(tmp_path, "vllm") == []
 
@@ -367,7 +370,10 @@ def test_a_router_that_exits_mid_sweep_stops_it_at_the_next_cell(
     )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "exited; nothing can reach the engines." in proc.stdout
+    assert re.search(
+        r"ERROR: the proxy \(pid [1-9][0-9]*\) exited; nothing can reach the engines\.",
+        proc.stdout,
+    ), proc.stdout
     assert len(_calls(tmp_path, "vllm")) == 1
 
 
