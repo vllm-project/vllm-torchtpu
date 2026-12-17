@@ -5692,6 +5692,23 @@ class TPUModelRunner(GPUModelRunner):
                         "rejected_pos_idx", torch.from_numpy(pos_idx_np)
                     ),
                 )
+                if envs.VLLM_TPU_POSTFWD_FUSED and self.position_ids.ndim == 1:
+                    postfwd_pending = (num_rejected, *subtract_idx)
+                elif packed_rejected:
+                    seq_lens, self.position_ids = compiled_subtract_rejected_packed(
+                        self._stage_seq_lens_positions(
+                            self.seq_lens_cpu[:target_num_reqs],
+                            self.positions_cpu[local_token_slice],
+                        ),
+                        target_num_reqs,
+                        num_rejected,
+                        *subtract_idx,
+                    )
+                else:
+                    assert seq_lens is not None
+                    seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
+                        seq_lens, self.position_ids, num_rejected, *subtract_idx
+                    )
         assert seq_lens is not None
 
         # For decode-only case, cache constant device tensors to skip H2D.
