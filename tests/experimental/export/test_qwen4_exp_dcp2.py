@@ -125,6 +125,7 @@ def test_default_mk_env_enables_dcp2_and_xreq_prefetch() -> None:
     assert env["VLLM_TPU_QSA_MTP_KV_DCP"] == "0"
     assert env["VLLM_TPU_MK_QSA_XREQ_PREFETCH"] == "2"
     assert "wholekeyslots=auto" in env["VLLM_TPU_MEGAKERNEL"].split(",")
+    assert "mkdraft=1" in env["VLLM_TPU_MEGAKERNEL"].split(",")
     assert "VLLM_TPU_QSA_PREFILL_VPU" not in env
 
 
