@@ -264,8 +264,9 @@ def test_weight_load_refuses_before_replacing_the_weights(monkeypatch):
 
 @pytest.mark.parametrize("skip_padded", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("placed", [False, True])
 def test_forward_hands_unscaled_experts_to_the_ragged_op(
-    monkeypatch, shared, skip_padded
+    monkeypatch, shared, skip_padded, placed
 ):
     """With TPU_MOE_SKIP_PADDED_TOKENS the op gets this rank's padded rows
     routed nowhere (id -1, weight 0); without it the routing passes as is."""
@@ -300,6 +301,7 @@ def test_forward_hands_unscaled_experts_to_the_ragged_op(
     setattr(layer, decode_switches.OWNER_COMBINE_ATTR, shared)
     exchange = (("owner_combine", shared), ("streamed_combine", True))
     setattr(layer, ragged_a2a.EXCHANGE_ATTR, exchange)
+    setattr(layer, ragged_a2a.PLACED_ATTR, placed)
     method = _method()
     setattr(method, ragged_a2a.RAGGED_A2A_ARMED_ATTR, True)
     # The last two of the four rows are padding.
@@ -325,6 +327,7 @@ def test_forward_hands_unscaled_experts_to_the_ragged_op(
     assert seen["owner_combine"] is shared
     assert seen["shared_output"] is shared_output
     assert seen["exchange"] is exchange
+    assert seen["placed"] is placed
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -357,6 +360,7 @@ def test_unscaled_op_takes_no_scale_operands(monkeypatch, shared):
         topk=10,
         activation="silu",
         rhs_quant_dtype=None,
+        local_num_experts=16,
         shared=shared,
         scaled=False,
         exchange=ragged_a2a.layer_exchange(

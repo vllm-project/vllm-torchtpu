@@ -45,7 +45,9 @@ logits from a gate it holds and selects among single experts rather than
 groups of them (DeepSeek-V4, GLM-5 and Qwen3-MoE, for example).
 
 Every MoE kernel then sees an ordinary layer whose experts sit in contiguous
-blocks, so no kernel and no compiled program changes. The router computes the
+blocks, so no kernel and no compiled program changes, except that the ragged
+exchange sizes a placed layer's capacity buffers apart
+(`ragged_a2a_moe.capacity_factors`). The router computes the
 same scores in slot order, so tokens select the same experts with the same
 weights. Only an exact tie between two experts' selection scores can resolve
 differently, since top-k breaks ties by index. With bf16 router logits such
