@@ -3340,7 +3340,7 @@ def test_max_loop_bucket_is_the_padded_max_num_reqs():
 
 def _draft_rows_proposer(monkeypatch, enabled=True, **runner):
     monkeypatch.setenv("VLLM_TPU_MTP_DRAFT_ROWS", "1" if enabled else "0")
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.draft_model = SimpleNamespace(supports_draft_rows=True)
     proposer.runner = SimpleNamespace(
         _pcp_enabled=runner.get("pcp", False),
@@ -3375,7 +3375,7 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
     device = torch.device("cpu")
     torch._dynamo.reset()
     hidden_size, vocab = 8, 32
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = 2
     proposer._draft_rows = True
     proposer.runner = SimpleNamespace(
@@ -3464,7 +3464,7 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     """draft_rows always has the chunk's request capacity as its length
     (whatever the padded request count p), so every token bucket's compiled
     draft program sees one static draft_rows shape; outputs go back to p."""
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
         max_num_reqs=32,
         num_reqs_max_model_len=capacity if use_max_model_len else 32,
