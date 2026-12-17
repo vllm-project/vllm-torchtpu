@@ -1396,9 +1396,7 @@ class Qwen4ExpExportableLLM:
             ple = getattr(layers[idx], "ple", None)
             if ple is None or getattr(ple, "_finalized", True):
                 continue
-            if hasattr(ple, "storage") and not getattr(
-                ple.storage, "_finalized", True
-            ):
+            if hasattr(ple, "storage") and not getattr(ple.storage, "_finalized", True):
                 if not getattr(ple.storage, "_owned_ranges", None):
                     ple.storage._owned_ranges = [
                         (0, ple.storage.shard_indices.num_org_elements)
