@@ -1743,3 +1743,41 @@ def test_qsa_attend_skips_unused_indexer_weights_under_shared_selection(
     args2 = captured_args[-1]
     assert args2[6] is not q_ln_w
     assert args2[7] is k_ln_w
+
+
+def test_write_main_cache_single_row_uses_in_place_pallas_writer(monkeypatch):
+    """Single-row main-KV writes must route through the in-place ``write_main_rows``
+    Pallas kernel rather than ``pool.at[...].set(...)``.
+
+    In ``draft_bucket4`` (``active_reqs == 1``), XLA lowers a 1-row scatter to
+    ``dynamic-update-slice`` with a transposed size-1 dimension layout, which
+    prevents aliasing across ``stablehlo.case`` branches and forces a full
+    10+ GiB HBM copy of the MTP KV pool.
+    """
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels import pooled_qsa
+
+    calls: list[tuple[jnp.ndarray, jnp.ndarray]] = []
+
+    def _fake_write_main_rows(pool, rows, page, offsets):
+        calls.append((page, offsets))
+        return pool
+
+    monkeypatch.setattr(pooled_qsa, "write_main_rows", _fake_write_main_rows)
+
+    pool = jnp.zeros((8, 512, 1, 4, 256), dtype=jnp.float8_e4m3fn)
+    row = jnp.zeros((1, 1, 4, 256), dtype=jnp.float8_e4m3fn)
+    page = jnp.array([3], dtype=jnp.int32)
+    logical = jnp.array([519], dtype=jnp.int32)
+
+    # Valid row: passes page=3, offset=519 % 512 = 7.
+    pooled_qsa._write_main_cache_universal(pool, row, page, logical, jnp.array([True]))
+    assert len(calls) == 1, "single-row write must call write_main_rows"
+    assert int(calls[0][0][0]) == 3
+    assert int(calls[0][1][0]) == 7
+
+    # Invalid row: masks page to len(pool) so write_main_rows skips the DMA.
+    pooled_qsa._write_main_cache_universal(pool, row, page, logical, jnp.array([False]))
+    assert len(calls) == 2
+    assert int(calls[1][0][0]) == 8
