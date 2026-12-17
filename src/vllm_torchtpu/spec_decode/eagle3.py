@@ -105,6 +105,7 @@ def _static_shape_args(fn):
 
     return wrapper
 
+
 def _maybe_pad_dim0(t: torch.Tensor, target_len: int) -> torch.Tensor:
     """Right-pad a 1-D or 2-D tensor along dim 0 to `target_len` with zeros.
 
