@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """q38 W0: the shadow step's compare and its planted failure, the read-back
 on a small pool, and the executable hash (runner/w0_check.py with the pool
 kernels of kernels/q38_w0_pool.py in interpret mode)."""
@@ -379,7 +391,7 @@ def test_artifact_hash_reads_each_artifact_key_and_graph_fingerprint(tmp_path):
     """Gate 5 compares each artifact's key and graph fingerprint across ranks,
     not file bytes: the artifact carries the compile's wall time and a
     process counter, its neighbours the rank's path and records (resource
-    gate B j-314980ff: the executable bytes equal on all eight ranks, every
+    gate B a TPU run: the executable bytes equal on all eight ranks, every
     file differing); another graph differs."""
     _artifacts(tmp_path, 0, "model_w0", b"exe, 101 ns")
     _artifacts(tmp_path, 1, "model_w0", b"exe, 202 ns")
