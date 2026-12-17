@@ -64,6 +64,7 @@ def _align(x: int, a: int) -> int:
     return _cdiv(x, a) * a
 
 
+# The _nn_* helpers need x >= 0: a negative x reads as a huge unsigned value.
 def _nn_div(x, m: int):
     """``x // m`` for a traced ``x >= 0``: no sign fix-ups in the scalar code."""
     if m & (m - 1) == 0:
@@ -786,6 +787,7 @@ def _decode_kernel(
             n_cache = pos - first
             page0 = s * pages_per_seq + _nn_div(first, page_size)
 
+            # Window blocks and short full blocks: one group, sizes per page.
             def pages(g, carry):
                 for j in range(dma_group):
                     i = g * dma_group + j
@@ -817,12 +819,14 @@ def _decode_kernel(
                         page(g * dma_group + j)
                     return carry
 
+                def one(i, carry):
+                    page(i)
+                    return carry
+
                 n_full = _nn_div(n_cache, page_size)
                 n_groups = _nn_div(n_full, dma_group)
                 lax.fori_loop(0, n_groups, group, 0)
-                lax.fori_loop(
-                    n_groups * dma_group, n_full, lambda i, c: (page(i), c)[1], 0
-                )
+                lax.fori_loop(n_groups * dma_group, n_full, one, 0)
                 page(n_full, n_cache - n_full * page_size)
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(qi, 1)],
