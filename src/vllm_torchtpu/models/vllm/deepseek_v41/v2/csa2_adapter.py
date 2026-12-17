@@ -1282,7 +1282,7 @@ def build_project_out_pairs():
     -> project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
     splitting the work in decode steps (TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT).
     ``ids`` is the rank's ``chip_pair_ids``; ``wa_head`` is its half's first
-    wo_a group (``output_projection.pair_head_columns``), which the split
+    wo_a groups (``output_projection.pair_head_columns``), which the split
     kernel reads from VMEM. Every EP rank calls it in the same order. Build it
     outside a trace: it builds the EP mesh."""
     from jax.sharding import PartitionSpec as P

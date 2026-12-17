@@ -2327,7 +2327,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
 
     def _stage_oproj_head(self) -> None:
         """The paired output projection's ``wa_head``: a copy of this core's
-        half's first wo_a group, rebuilt whenever wo_a is (re)loaded or
+        half's first wo_a groups, rebuilt whenever wo_a is (re)loaded or
         paired."""
         half = csa2_adapter.chip_pair_ids()[1]
         first, last = output_projection.pair_head_columns(
