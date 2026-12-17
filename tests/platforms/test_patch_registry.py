@@ -274,6 +274,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
+        "patch_prefix_lookup_log",
         "patch_block_pool_victims",
         "patch_arrival_touch",
         "patch_pin_waiting_prefix",

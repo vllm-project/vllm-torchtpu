@@ -122,6 +122,7 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    Patch("vllm_torchtpu.offload.lookup_log:patch_prefix_lookup_log", _ENGINE),
     Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
     # Refresh cached prefix LRU on arrival (inert unless VLLM_TPU_ARRIVAL_TOUCH).
     Patch("vllm_torchtpu.core.arrival_touch:patch_arrival_touch", _ENGINE),

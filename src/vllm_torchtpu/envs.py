@@ -196,6 +196,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_OFFLOAD_TELEMETRY_S: float = 60.0
+    VLLM_TPU_PREFIX_LOOKUP_LOG: bool = False
     VLLM_TPU_OFFLOAD_TIER_CLASSES: bool = False
     VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO: float = 4.7
     VLLM_TPU_OFFLOAD_TIER_KEY_ROWS: bool = False
@@ -1329,6 +1330,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Offload connector: period in seconds for cumulative host-tier telemetry
     # logs (<= 0 disables). Host-only.
     "VLLM_TPU_OFFLOAD_TELEMETRY_S": env_float("VLLM_TPU_OFFLOAD_TELEMETRY_S", 60.0),
+    # Offload connector: one line per request at its first lookup with the HBM
+    # and tier hits and what each level held of its blocks
+    # (offload/lookup_log.py). Host-only.
+    "VLLM_TPU_PREFIX_LOOKUP_LOG": env_bool("VLLM_TPU_PREFIX_LOOKUP_LOG", default=False),
     # Host tier in size classes: one Raiden store for each set of pool regions
     # a group of offloaded caches uses, so an entry moves only the rows its
     # group occupies (offload/tier_classes.py). Local host DRAM tier only.
