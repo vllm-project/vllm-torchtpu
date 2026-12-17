@@ -218,15 +218,14 @@ def supported(
 ) -> bool:
     """Shapes the fused call takes: tc_combine_shared's at `padded_tokens`
     (each rank's chunk in whole ring tiles, at most 1.5x the step), and its
-    VMEM at `parts` row parts."""
+    VMEM at `parts` row parts (`_vmem_bytes`: one column half of the tiles,
+    where tc_combine_shared's budget prices the full width)."""
     if num_tokens % _N or 2 * padded_tokens(num_tokens) > 3 * num_tokens:
         return False
     num_tokens = padded_tokens(num_tokens)
-    if not tc.supported_shared(
-        num_tokens, hidden, topk, num_experts, dtype, shared_k, weight_dtype
-    ):
+    if not tc.shapes_supported(num_tokens, hidden, topk, num_experts, dtype):
         return False
-    if hidden % (2 * 256):
+    if shared_k % 128 or hidden % (2 * 256):
         return False
     w = hidden // 2
     if w // ring_cols(w) > 4:  # at most one ring tile per grid step (tile_steps)

@@ -58,7 +58,7 @@ def tpu7x(monkeypatch):
     monkeypatch.setattr(tpu_info, "get_num_device_cores", lambda: 1)
 
 
-def _rank_inputs(r, t, h, seed, crowded):
+def _rank_inputs(r, t, h, seed, crowded, extra=0):
     """Rank r's combine operands (experts [16 r, 16 r + 16) local); rows past
     the GMM's written prefix are NaN. `crowded`: the first token block routes
     all its picks locally (more than two contraction chunks)."""
@@ -75,6 +75,7 @@ def _rank_inputs(r, t, h, seed, crowded):
     pos = np.empty_like(order)
     pos[order] = np.arange(order.size)
     gs = np.bincount(lid[valid], minlength=LOCAL)[:LOCAL].astype(np.int32)
+    gs = np.concatenate([gs, np.zeros(extra, np.int32)])  # empty trailing groups
     y = (rng.standard_normal((t * TOPK, h)) * 3).astype(np.float32)
     y[int(valid.sum()) :] = np.nan
     w = rng.uniform(0.05, 1, (t, TOPK)).astype(np.float32)
@@ -119,24 +120,27 @@ def _run(body, args):
 
 
 @pytest.mark.parametrize(
-    "t,h,parts,routed_scale,crowded,wire",
+    "t,h,parts,routed_scale,crowded,wire,extra",
     [
-        (4096, 512, 2, 1.0, False, "int8"),  # chunk 512: two parts of one block
-        (4096, 512, 2, 2.0, True, "int8"),  # routed scale; a block of > 2 chunks
-        (6144, 512, 4, 1.0, False, "int8"),  # chunk 768: three parts of one block
-        (8192, 1536, 4, 1.0, False, "int8"),  # chunk 1024: four parts; 768-lane tiles
-        (8192, 1536, 2, 1.0, False, "int8"),  # two parts of two blocks
-        (4096, 3072, 2, 1.0, False, "int8"),  # 1536-lane ring tiles
-        (4096, 512, 2, 2.0, True, "e4m3"),
-        (6144, 512, 4, 1.0, False, "e4m3"),
-        (8192, 1536, 4, 1.0, False, "e4m3"),
-        (3072, 512, 4, 1.0, False, "e4m3"),  # chunk 384: padded to 512 rows
-        (3072, 1536, 2, 2.0, True, "int8"),
-        (3328, 512, 4, 1.0, False, "e4m3"),  # chunk 416: a scale block of real + pad rows
+        (4096, 512, 2, 1.0, False, "int8", 0),  # chunk 512: two parts of one block
+        (4096, 512, 2, 2.0, True, "int8", 0),  # routed scale; a block of > 2 chunks
+        (6144, 512, 4, 1.0, False, "int8", 0),  # chunk 768: three parts of one block
+        (8192, 1536, 4, 1.0, False, "int8", 0),  # chunk 1024: 4 parts; 768-lane tiles
+        (8192, 1536, 2, 1.0, False, "int8", 0),  # two parts of two blocks
+        (4096, 3072, 2, 1.0, False, "int8", 0),  # 1536-lane ring tiles
+        (4096, 512, 2, 2.0, True, "e4m3", 0),
+        (6144, 512, 4, 1.0, False, "e4m3", 0),
+        (8192, 1536, 4, 1.0, False, "e4m3", 0),
+        (3072, 512, 4, 1.0, False, "e4m3", 0),  # chunk 384: padded to 512 rows
+        (3072, 1536, 2, 2.0, True, "int8", 0),
+        (3328, 512, 4, 1.0, False, "e4m3", 0),  # chunk 416: real + pad rows per scale
+        (4096, 512, 2, 1.0, False, "e4m3", 2),  # two trailing (replica) groups
     ],
 )
-def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded, wire):
-    per = [_rank_inputs(r, t, h, t + h, crowded) for r in range(8)]
+def test_fused_matches_chain_bitwise(
+    tpu7x, t, h, parts, routed_scale, crowded, wire, extra
+):
+    per = [_rank_inputs(r, t, h, t + h, crowded, extra) for r in range(8)]
     args = [
         jnp.asarray(np.concatenate([p[i] for p in per])).astype(d)
         for i, d in enumerate(_DTYPES)
@@ -399,19 +403,20 @@ def test_row_parts_fall_back_to_whole_tiles():
 
 
 @pytest.mark.parametrize(
-    "t,parts,wire",
+    "t,parts,wire,experts",
     [
-        (4096, 4, "int8"),
-        (6144, 4, "int8"),
-        (8192, 4, "int8"),
-        (8192, 2, "int8"),
-        (4096, 4, "e4m3"),
-        (6144, 4, "e4m3"),
-        (8192, 4, "e4m3"),
-        (3072, 4, "e4m3"),
+        (4096, 4, "int8", LOCAL),
+        (6144, 4, "int8", LOCAL),
+        (8192, 4, "int8", LOCAL),
+        (8192, 2, "int8", LOCAL),
+        (4096, 4, "e4m3", LOCAL),
+        (6144, 4, "e4m3", LOCAL),
+        (8192, 4, "e4m3", LOCAL),
+        (3072, 4, "e4m3", LOCAL),
+        (8192, 4, "e4m3", LOCAL + 2),  # replica slots in the combine
     ],
 )
-def test_compiles_for_tpu7x(t, parts, wire):
+def test_compiles_for_tpu7x(t, parts, wire, experts):
     """Mosaic lowers the fused call for 8 TensorCores (deviceless tpu7x
     2x2x1, the serving shard_map, hidden 6144, e4m3 shared weight) at the
     row parts each served bucket runs (2, 3 and 4 at the default)."""
@@ -443,7 +448,7 @@ def test_compiles_for_tpu7x(t, parts, wire):
         (t * TOPK,),
         (t * TOPK,),
         (t * TOPK,),
-        (LOCAL,),
+        (experts,),
         (t, KS),
         (KS, h),
         (h,),

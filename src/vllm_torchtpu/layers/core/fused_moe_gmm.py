@@ -1497,17 +1497,32 @@ def _tc_shared_applies(
     use_ep: bool,
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int,
+    reduce_scatter: "combine_rs.RowScatter | None" = None,
 ) -> bool:
     """Whether moe_gmm combines on the TensorCore (its EP branch with
-    TPU_MOE_TC_COMBINE) with room for the shared expert's resident weight."""
+    TPU_MOE_TC_COMBINE) with room for the shared expert's resident weight;
+    with ``reduce_scatter``, in the fused combine reduce-scatter kernel."""
+    if reduce_scatter is not None:
+        fits = combine_rs.supported(
+            num_tokens,
+            hidden,
+            topk,
+            local_num_experts,
+            dtype,
+            shared_k,
+            shared_w_dtype,
+            parts=reduce_scatter.parts,
+        )
+    else:
+        fits = tc_combine_mod.supported_shared(
+            num_tokens, hidden, topk, local_num_experts, dtype, shared_k, shared_w_dtype
+        )
     return (
         use_ep
         and use_sparse_core
         and num_tokens * topk > onehot_moe_permute_threshold
         and envs.TPU_MOE_TC_COMBINE
-        and tc_combine_mod.supported_shared(
-            num_tokens, hidden, topk, local_num_experts, dtype, shared_k, shared_w_dtype
-        )
+        and fits
     )
 
 
@@ -1590,7 +1605,9 @@ def fused_moe_func(
     TensorCore combine plans for these groups only (a replica group more
     would push the combine past its VMEM budget). This holds because
     ``moe_redundant.to_physical`` maps to native slots on the same
-    ``T * K > MAX_ROUTES`` gate, over the same routes.
+    ``T * K > MAX_ROUTES`` gate, over the same routes, except on batches of
+    at least TPU_MOE_REPLICA_SPLIT_MIN_TOKENS tokens, which it may split
+    onto the replica slots: those combine every group.
 
     With ``shared_act`` [T, Ks], ``shared_w`` [Ks, H] and ``shared_scale``
     [H], the result is ``bf16(routed) * shared_routed_scale`` plus the shared
@@ -1902,6 +1919,9 @@ def fused_moe_func(
         native_experts
         if native_experts is not None
         and num_tokens * topk > moe_replica_assign.MAX_ROUTES
+        and not moe_replica_assign.splits(
+            num_tokens, topk, envs.TPU_MOE_REPLICA_SPLIT_MIN_TOKENS
+        )
         else None
     )
     tc_shared = shared is not None and _tc_shared_applies(
@@ -1915,6 +1935,7 @@ def fused_moe_func(
         use_ep=use_ep,
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        reduce_scatter=reduce_scatter,
     ) and padded_hidden_size == hidden_size
     if reduce_scatter is not None and not tc_shared:
         raise ValueError(

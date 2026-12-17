@@ -712,3 +712,142 @@ def replica_moves(
         interpret=interpret,
         name="moe_replica_moves",
     )(hit, load, moves, ids)
+
+
+# ---------------------------------------------------------------------------
+# Large batches: split replicated experts' routes between copies
+# (TPU_MOE_REPLICA_SPLIT_MIN_TOKENS)
+# ---------------------------------------------------------------------------
+
+# Tokens per block of the split's cut points.
+SPLIT_BLOCK = 128
+
+
+def splits(num_tokens: int, topk: int, min_tokens: int) -> bool:
+    """Whether a batch takes `replica_split` (from ``min_tokens`` tokens, 0 =
+    never) rather than the native copies above MAX_ROUTES routes."""
+    return 0 < min_tokens <= num_tokens and num_tokens * topk > MAX_ROUTES
+
+
+def _split_kernel(
+    load_ref, suf_ref, mv_ref, cut_ref, ld_ref, done_ref, *, local, slots, k, nb
+):
+    # suf_ref[b * k + i]: routes of copy i's expert in token blocks b..
+    # (b <= nb). Out: per copy, the block it takes its expert's routes from.
+    for r in range(load_ref.shape[0]):
+        ld_ref[r] = load_ref[r]
+    for i in range(k):
+        done_ref[i] = 0
+
+    def heaviest(i, best):
+        more = suf_ref[i] > suf_ref[jnp.maximum(best, 0)]
+        return jnp.where((done_ref[i] == 0) & ((best < 0) | more), i, best)
+
+    def take_copy(_, c):
+        i = lax.fori_loop(0, k, heaviest, jnp.int32(-1))
+        done_ref[i] = 1
+        h = mv_ref[2 * i] // local
+        r = mv_ref[2 * i + 1] // slots
+        take = jnp.maximum(ld_ref[h] - ld_ref[r], 0) // 2
+
+        # The first cut whose tail of routes is at most `take`.
+        def bisect(_, lohi):
+            lo, hi = lohi
+            mid = (lo + hi) // 2
+            fits = suf_ref[mid * k + i] <= take
+            return jnp.where(fits, lo, mid + 1), jnp.where(fits, mid, hi)
+
+        cut, _ = lax.fori_loop(
+            0, max(nb, 1).bit_length(), bisect, (jnp.int32(0), jnp.int32(nb))
+        )
+        moved = suf_ref[cut * k + i]
+        ld_ref[h] = ld_ref[h] - moved
+        ld_ref[r] = ld_ref[r] + moved
+        cut_ref[i] = cut
+        return c
+
+    lax.fori_loop(0, k, take_copy, 0)
+
+
+def _split_cuts_reference(load, suf, moves, *, local, slots):
+    pairs = moves.reshape(-1, 2)
+    cut = jnp.zeros((pairs.shape[0],), jnp.int32)
+    # Heaviest expert first; ties keep table order.
+    order = jnp.argsort(-suf[0], stable=True)
+    for j in range(pairs.shape[0]):
+        i = order[j]
+        h, r = pairs[i, 0] // local, pairs[i, 1] // slots
+        take = jnp.maximum(load[h] - load[r], 0) // 2
+        c = jnp.argmax(suf[:, i] <= take).astype(jnp.int32)
+        moved = suf[c, i]
+        load = load.at[h].add(-moved).at[r].add(moved)
+        cut = cut.at[i].set(c)
+    return cut
+
+
+@functools.partial(
+    jax.jit, static_argnames=("num_experts", "ep", "local", "slots", "interpret")
+)
+def replica_split(
+    ids: jax.Array,
+    moves: jax.Array,
+    *,
+    num_experts: int,
+    ep: int,
+    local: int,
+    slots: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Physical slot ids ``[T, K]`` for logical routed ids ``[T, K]`` of a
+    batch whose grouped matmuls are compute bound, where a rank's time
+    follows its routed rows and the combine after the layer waits for the
+    busiest rank.
+
+    Every route starts on its expert's native copy. The copies of
+    ``moves`` (`moves_table`, at most one per expert) are then taken in
+    order of their expert's routes, most first: a copy takes the expert's
+    routes of the tokens from a cut on, as many as halve the routes its
+    rank has fewer than the expert's home rank (none when it has no fewer).
+    Cuts fall on SPLIT_BLOCK-token boundaries, the last one whose tail does
+    not take more than that. The result is a function of the routed ids
+    alone, identical on every rank; each (token, expert) pair is computed
+    once, on one of the expert's copies. Negative ids come back as ``-1``.
+    """
+    del num_experts  # in ``moves``; kept for replica_moves' op signature
+    num_tokens, topk = ids.shape
+    ids = ids.astype(jnp.int32)
+    moves = moves.astype(jnp.int32)
+    rep_e, rep_p = moves[0::2], moves[1::2]
+    k = rep_e.shape[0]
+    nb = -(-num_tokens // SPLIT_BLOCK)
+    pad = nb * SPLIT_BLOCK - num_tokens
+    blocks = jnp.pad(ids, ((0, pad), (0, 0)), constant_values=-1).reshape(nb, -1)
+    # Each rank's routes (negative ids match no rank) and, per token block,
+    # each copy's expert's routes: one-hots over the ranks and the copies.
+    home = jnp.where(blocks >= 0, blocks // local, -1)
+    load = jnp.sum(home[..., None] == jnp.arange(ep), axis=(0, 1), dtype=jnp.int32)
+    hist = jnp.sum(blocks[..., None] == rep_e, axis=1, dtype=jnp.int32)  # [nb, k]
+    suf = jnp.concatenate(
+        [jnp.cumsum(hist[::-1], axis=0)[::-1], jnp.zeros((1, k), jnp.int32)]
+    )  # [nb + 1, k]
+    if jax.default_backend() != "tpu" and not interpret:
+        cut = _split_cuts_reference(load, suf, moves, local=local, slots=slots)
+    else:
+        smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+        cut = pl.pallas_call(
+            functools.partial(_split_kernel, local=local, slots=slots, k=k, nb=nb),
+            out_shape=jax.ShapeDtypeStruct((k,), jnp.int32),
+            in_specs=[smem, smem, smem],
+            out_specs=smem,
+            scratch_shapes=[pltpu.SMEM((ep,), jnp.int32), pltpu.SMEM((k,), jnp.int32)],
+            interpret=interpret,
+            name="moe_replica_split",
+        )(load, suf.reshape(-1), moves)
+    # Per route, its expert's copy and cut (at most one copy per expert).
+    hot = ids[..., None] == rep_e
+    cut_r = jnp.sum(jnp.where(hot, cut, 0), axis=-1)
+    rep_r = jnp.sum(jnp.where(hot, rep_p + 1, 0), axis=-1) - 1
+    block = (jnp.arange(num_tokens, dtype=jnp.int32) // SPLIT_BLOCK)[:, None]
+    take = (rep_r >= 0) & (block >= cut_r)
+    phys = jnp.where(take, rep_r, _native(ids, local=local, slots=slots))
+    return phys

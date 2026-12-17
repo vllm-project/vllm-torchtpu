@@ -510,7 +510,7 @@ class MiniMaxM3MoE(nn.Module):
         topk = routed.moe_config.experts_per_token
         experts = routed.w13_weight.shape[0]
         native = moe_redundant.native_experts(routed)
-        if native is not None and num_tokens * topk > moe_redundant.MAX_ROUTES:
+        if native is not None and moe_redundant.native_only(num_tokens, topk):
             # Such batches route to native slots only, and the combine plans
             # for those groups (fused_moe_gmm `combine_experts`).
             experts = native
