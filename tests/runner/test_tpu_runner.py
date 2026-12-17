@@ -1016,7 +1016,9 @@ def test_only_the_last_pipeline_stage_hosts_a_drafter():
     last = SimpleNamespace(speculative_config=spec, _pp_is_last=True)
     middle = SimpleNamespace(
         _init_vps_state=lambda: None,
-        speculative_config=spec, _pp_is_last=False, vllm_config=vllm_config
+        speculative_config=spec,
+        _pp_is_last=False,
+        vllm_config=vllm_config,
     )
     assert TPUModelRunner._is_async_drafter.fget(last) is True
     assert TPUModelRunner._is_async_drafter.fget(middle) is False

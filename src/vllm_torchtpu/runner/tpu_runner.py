@@ -1603,6 +1603,7 @@ def _group_uses_rpa_smem_page_table(
         for layer in resolved
     )
 
+
 def _dflash_proposer_cls(
     architectures: list[str] | None,
 ) -> type[DFlashProposer]:
@@ -1618,6 +1619,7 @@ def _dflash_proposer_cls(
             "--speculative-config."
         )
     return DFlashProposer
+
 
 def _prefill_only_strip_log_due(requests: int) -> bool:
     """Log the running strip count at powers of two up to 1024, then every 1024."""
