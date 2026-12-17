@@ -208,6 +208,7 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_GDN_HOIST_METADATA": "1",
     "VLLM_TPU_GDN_PREFILL_RAW_QKV": "1",
     "VLLM_TPU_GDN_V3_SINGLE_LAUNCH": "1",
+    "VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR": "1",
     "VLLM_TPU_PLE_FUSED_GATE": "1",
     "VLLM_TPU_PLE_CONV_HISTORY_FAST": "1",
     "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS": "1024",
@@ -383,6 +384,70 @@ _MODULE_RANK_BUFFER_MODULES: tuple[str, ...] = (
     "vllm_torchtpu.layers.adapter.fused_moe_decode",
     "vllm_torchtpu.layers.adapter.moe_tp_decode",
 )
+
+
+_EXPORT_SP_TP_RANK_BUFFER = "_export_sp_tp_rank"
+
+
+def _register_sp_tp_rank_buffer(model: nn.Module, tp_size: int) -> None:
+    """Registers each rank's TP index as a ``[1]`` ``int32`` buffer on ``model``.
+
+    ``sequence_parallel.chunk_rows`` normally calls vLLM's rank-dependent
+    ``sequence_parallel_chunk`` op, which bakes rank 0's slice into a single
+    SPMD exported StableHLO program. Exposing the rank as a per-rank sharded
+    buffer lets ``_spmd_sequence_parallel_chunk`` slice each rank's rows
+    identically across all TP shards.
+    """
+    if tp_size <= 1 or _EXPORT_SP_TP_RANK_BUFFER in dict(model.named_buffers()):
+        return
+    tp_rank = 0
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            model_parallel_is_initialized,
+        )
+
+        if model_parallel_is_initialized():
+            tp_rank = int(get_tensor_model_parallel_rank())
+    except Exception:
+        logger.debug("TP rank lookup unavailable; falling back to module tp_rank")
+    if tp_rank == 0:
+        for sub in model.modules():
+            r = getattr(sub, "tp_rank", None)
+            if isinstance(r, int) and r != 0:
+                tp_rank = r
+                break
+    dev: torch.device | str = "cpu"
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        if not tensor.is_meta:
+            dev = tensor.device
+            break
+    model.register_buffer(
+        _EXPORT_SP_TP_RANK_BUFFER,
+        torch.full((1,), tp_rank, dtype=torch.int32, device=dev),
+        persistent=False,
+    )
+
+
+@contextlib.contextmanager
+def _spmd_sequence_parallel_chunk(model: nn.Module, tp_size: int) -> Iterator[None]:
+    """Replaces ``sequence_parallel.chunk_rows`` with a per-rank buffer slice."""
+    if tp_size <= 1 or not hasattr(model, _EXPORT_SP_TP_RANK_BUFFER):
+        yield
+        return
+    from vllm_torchtpu.models.qwen4_exp.experimental import sequence_parallel as sp
+
+    orig = sp.chunk_rows
+
+    def _spmd_chunk_rows(x: torch.Tensor) -> torch.Tensor:
+        rank = getattr(model, _EXPORT_SP_TP_RANK_BUFFER)
+        return x.unflatten(0, (tp_size, -1)).index_select(0, rank).squeeze(0)
+
+    sp.chunk_rows = _spmd_chunk_rows
+    try:
+        yield
+    finally:
+        sp.chunk_rows = orig
 
 
 def _register_module_rank_buffers(model: nn.Module) -> None:
@@ -658,7 +723,11 @@ class Qwen4ExpExportableLLM:
                         _configure_attn_dcp(attn, mtp_dcp)
         if enable_megakernel and len(layers) == 48:
             self._maybe_attach_megakernel()
+        self._finalize_ple_weights()
         _register_module_rank_buffers(self._model)
+        _register_sp_tp_rank_buffer(
+            self._model, self._export_config.tensor_parallel_size
+        )
 
     @property
     def model(self) -> nn.Module:
@@ -1317,6 +1386,26 @@ class Qwen4ExpExportableLLM:
 
         return md
 
+    def _finalize_ple_weights(self) -> None:
+        """Finalizes PLE storage weights eagerly outside FX tracing."""
+        backbone = getattr(self._model, "model", self._model)
+        layers = getattr(backbone, "layers", ())
+        for idx in self._ple_layer_ids:
+            if idx >= len(layers):
+                continue
+            ple = getattr(layers[idx], "ple", None)
+            if ple is None or getattr(ple, "_finalized", True):
+                continue
+            if hasattr(ple, "storage") and not getattr(
+                ple.storage, "_finalized", True
+            ):
+                if not getattr(ple.storage, "_owned_ranges", None):
+                    ple.storage._owned_ranges = [
+                        (0, ple.storage.shard_indices.num_org_elements)
+                    ]
+                ple.storage.finalize_weights()
+            ple._finalized = True
+
     def _bind_pools_for_layers(
         self,
         qsa_pool_view: torch.Tensor,
@@ -1356,6 +1445,21 @@ class Qwen4ExpExportableLLM:
                     ple.storage.finalize_weights()
                 ple._finalized = True
             ple.bind_pool(state_mb_view)
+
+    def _select_backbone_mode(self, num_tokens: int) -> tuple[bool, bool]:
+        """Returns ``(sequence_parallel, replicated_token_shard)`` matching
+        ``Qwen4ExpForCausalLM.forward``'s ``model_sp`` / ``model_rp`` router."""
+        model_sp = getattr(self._model, "model_sp", None)
+        model_rp = getattr(self._model, "model_rp", None)
+        if model_sp is None and model_rp is None:
+            return False, False
+        from vllm_torchtpu.compilation import bucket_filter
+
+        if model_sp is not None and bucket_filter.module_serves(model_sp, num_tokens):
+            return True, False
+        if model_rp is not None and bucket_filter.module_serves(model_rp, num_tokens):
+            return False, True
+        return False, False
 
     def _forward_layers(
         self,
@@ -1421,21 +1525,50 @@ class Qwen4ExpExportableLLM:
             mamba_slot_read_offsets=mamba_slot_read_offsets,
         )
         backbone = self._model.model
+        sequence_parallel, replicated_token_shard = self._select_backbone_mode(
+            int(input_ids.shape[0])
+        )
+        sp_ctx = (
+            _spmd_sequence_parallel_chunk(
+                self._model, self._export_config.tensor_parallel_size
+            )
+            if sequence_parallel
+            else contextlib.nullcontext()
+        )
         with (
             _bind_all_weights(self._model, self._expand_aliases(weights)),
             set_forward_context(attn_md, self._vllm_config),
+            sp_ctx,
         ):
-            out = backbone(
-                input_ids,
-                positions,
-                query_start_loc=query_start_loc,
-                ngram_context=ngram_context,
-                state_slots=state_slots,
-                context_lens=context_lens,
-                valid_tokens=valid_tokens,
-                main_block_table=block_tables,
-                compressed_block_table=block_tables,
-            )
+            if (sequence_parallel or replicated_token_shard) and hasattr(
+                backbone, "_forward_impl"
+            ):
+                out = backbone._forward_impl(
+                    input_ids,
+                    positions,
+                    None,
+                    sequence_parallel=sequence_parallel,
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                    state_slots=state_slots,
+                    context_lens=context_lens,
+                    valid_tokens=valid_tokens,
+                    main_block_table=block_tables,
+                    compressed_block_table=block_tables,
+                    replicated_token_shard=replicated_token_shard,
+                )
+            else:
+                out = backbone(
+                    input_ids,
+                    positions,
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                    state_slots=state_slots,
+                    context_lens=context_lens,
+                    valid_tokens=valid_tokens,
+                    main_block_table=block_tables,
+                    compressed_block_table=block_tables,
+                )
         if self._unified_hybrid_pool:
             ngram_pool = qwen4_exp_pool.write_ngram_context_unified(
                 ngram_pool,
