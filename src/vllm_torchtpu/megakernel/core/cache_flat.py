@@ -219,8 +219,8 @@ def make_flat_pooled_step(
     `CacheExec.act_mode` (`"from_ckpt"`, read as `"all"` without recurrent
     pools, or `"all"`); `"ref"` needs an `active_seqs` input, which this
     signature does not have, so it raises `MegakernelConfigError` before any
-    kernel is built. The per-rank body is `run_local`, shared with
-    `make_pooled_step`.
+    kernel is built. Each rank executes `run_local` to unpack weights, run the
+    kernel, and scatter or return the updated pools.
     """
     if cache_exec(ex).act_mode == "ref":
         raise MegakernelConfigError(

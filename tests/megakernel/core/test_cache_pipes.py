@@ -35,6 +35,7 @@ from vllm_torchtpu.megakernel.core import (
     cache,
     cache_common,
     cache_experimental,
+    cache_flat,
     decls,
     fused_io_hook,
     model_def,
@@ -43,7 +44,8 @@ from vllm_torchtpu.megakernel.core import (
 )
 from vllm_torchtpu.megakernel.core import kernel as mk_kernel
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
-from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.exec_spec import DebugOptions, ExecSpec
+from vllm_torchtpu.megakernel.core.modules import MoEDebug
 from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule
 from vllm_torchtpu.megakernel.core.ops import F32
 from vllm_torchtpu.megakernel.core.pool.config import CacheExec, cache_exec
@@ -494,15 +496,196 @@ def test_pooled_steps_validate_only_the_resolved_exec_spec(monkeypatch):
 
 @pytest.mark.usefixtures("fused_io_registered")
 def test_should_fuse_pool_io_requires_the_fused_conv_window_to_fit():
-    """`"auto"` falls back to split when the fused conv window misses one page."""
+    """`"auto"` enforces the `(max_b_low, min_b_hi)` band and conv-window fit."""
     spec = _f32_conv(synth_hybrid_spec(L=2, att_every=2, R=R, KH=8, VH=16))
     ex_fit, ex_big = _make_paged_ex(B=4, T=1), _make_paged_ex(B=6, T=6)
-    assert cache.should_fuse_pool_io(spec, ex_fit, fused_pool_io="auto") is True
-    assert cache.should_fuse_pool_io(spec, ex_big, fused_pool_io="auto") is False
+    assert cache_common.should_fuse_pool_io(spec, ex_fit, fused_pool_io="auto") is True
+    assert (
+        cache_common.should_fuse_pool_io(
+            spec, ex_fit, fused_pool_io="auto", max_b_low=2, min_b_hi=8
+        )
+        is False
+    )
+    assert (
+        cache_common.should_fuse_pool_io(
+            spec, ex_fit, fused_pool_io="auto", max_b_low=4
+        )
+        is True
+    )
+    assert (
+        cache_common.should_fuse_pool_io(
+            spec, ex_fit, fused_pool_io="auto", max_b_low=2, min_b_hi=4
+        )
+        is True
+    )
+    assert cache_common.should_fuse_pool_io(spec, ex_big, fused_pool_io="auto") is False
     with pytest.raises(MegakernelConfigError, match="conv window"):
-        cache.should_fuse_pool_io(spec, ex_big, fused_pool_io=True)
+        cache_common.should_fuse_pool_io(spec, ex_big, fused_pool_io=True)
     with pytest.raises(ValueError, match="'auto'"):
-        cache.should_fuse_pool_io(spec, ex_fit, fused_pool_io="sometimes")
+        cache_common.should_fuse_pool_io(spec, ex_fit, fused_pool_io="sometimes")
+
+
+@pytest.mark.usefixtures("fused_io_registered")
+def test_cache_common_backend_pool_gather_fused_io_and_donation_guards():
+    """`cache_common` guards missing backends, `pool_gather`, `fused_pool_io`,
+    and donation."""
+    spec = synth_hybrid_spec(L=2, att_every=2, R=R)
+    pb = spec.cache_backend
+    assert pb is not None
+
+    # `require_pool_backend` rejects a ModelSpec without `cache_backend`.
+    spec_no_pb = dataclasses.replace(spec, cache_backend=None)
+    with pytest.raises(ValueError, match="does not configure a cache_backend"):
+        cache_common.require_pool_backend(spec_no_pb)
+
+    # `should_use_pool_gather`: unsupported backend, failing hook, and None hook.
+    ex_t1_true = _make_paged_ex(B=4, T=1, gpr=True)
+    ex_t4_elig = _make_paged_ex(B=4, T=4, gpr="eligible")
+    ex_t4_none = _make_paged_ex(B=4, T=4, gpr=None)
+    pb_no_gpr = dataclasses.replace(pb, supports_pool_gather=False)
+    assert (
+        cache_common.should_use_pool_gather(
+            spec, pb_no_gpr, ex_t4_elig, use_fused=False
+        )
+        is False
+    )
+    with pytest.raises(MegakernelConfigError, match="does not support pool_gather"):
+        cache_common.should_use_pool_gather(
+            spec, pb_no_gpr, ex_t1_true, use_fused=False
+        )
+    with pytest.raises(
+        MegakernelConfigError, match="pool_gather=True is not supported"
+    ):
+        cache_common.should_use_pool_gather(spec, pb, ex_t1_true, use_fused=False)
+    pb_no_hook = dataclasses.replace(pb, can_pool_gather=None)
+    assert (
+        cache_common.should_use_pool_gather(
+            spec, pb_no_hook, ex_t4_elig, use_fused=False
+        )
+        is True
+    )
+    assert (
+        cache_common.should_use_pool_gather(
+            spec, pb_no_hook, ex_t4_none, use_fused=False
+        )
+        is False
+    )
+
+    # `should_fuse_pool_io`: string true/false aliases, bad type, unsupported backend.
+    ex_fit = _make_paged_ex(B=4, T=1)
+    assert cache_common.should_fuse_pool_io(spec, ex_fit, fused_pool_io="fused") is True
+    assert (
+        cache_common.should_fuse_pool_io(spec, ex_fit, fused_pool_io="split") is False
+    )
+    with pytest.raises(TypeError, match="Unsupported fused_pool_io type int"):
+        cache_common.should_fuse_pool_io(spec, ex_fit, fused_pool_io=123)  # type: ignore[arg-type]
+
+    spec_no_fuse = dataclasses.replace(
+        spec, cache_backend=dataclasses.replace(pb, supports_fused_io=False)
+    )
+    assert (
+        cache_common.should_fuse_pool_io(spec_no_fuse, ex_fit, fused_pool_io="auto")
+        is False
+    )
+    with pytest.raises(MegakernelConfigError, match="does not support fused_pool_io"):
+        cache_common.should_fuse_pool_io(spec_no_fuse, ex_fit, fused_pool_io=True)
+
+    # `require_fused_donation`: rejects `use_fused=True, donate_pools=False`.
+    cache_common.require_fused_donation(spec, use_fused=True, donate_pools=True)
+    with pytest.raises(MegakernelConfigError, match="requires donate_pools=True"):
+        cache_common.require_fused_donation(spec, use_fused=True, donate_pools=False)
+
+
+def test_cache_flat_local_meta_trim_run_local_fused_and_extra_inputs(monkeypatch):
+    """`cache_flat` trims wide page tables, runs fused/KV-only `run_local` with
+    scalar outputs and `act_mode='ref'`, and rejects module `extra_inputs`."""
+    spec = synth_hybrid_spec(L=2, att_every=2, R=R)
+    ex = _make_paged_ex(B=4, T=1)
+    pb = spec.cache_backend
+    assert pb is not None
+
+    # 1. `local_meta` trims `page_table` wider than `b.max_pt`.
+    # 2. `run_local` handles `has_rec=False`, `use_fused=True`, `act_mode='ref'`,
+    #    and a non-tuple single-array kernel return (falling back to `raw_in`).
+    captured: dict[str, Any] = {}
+
+    def _stub_fused_call(pos: Any, hidden: Any, *args: Any) -> Any:
+        captured["args"] = args
+        return hidden + 1.0
+
+    stub_plan = type(
+        "_P",
+        (),
+        {"s_names": ("raw", "page_table", "active_seqs"), "o_names": ("hidden",)},
+    )()
+
+    def _get_compiled(act_mode: str, ckpt_2d: bool, ckpt_k: int, roff_1d: bool):
+        captured["variant"] = (act_mode, ckpt_2d, ckpt_k, roff_1d)
+        return _stub_fused_call, {"plan": stub_plan}
+
+    b_stub = cache_common.PooledBuild(
+        mesh=None,
+        ms=spec,
+        pb=pb,
+        ex_paged=ex,
+        use_fused=True,
+        use_gpr=False,
+        extras=(),
+        n_extra=0,
+        get_compiled=_get_compiled,
+        call=_stub_fused_call,
+        p=stub_plan,
+        w_names=(),
+        s_names=("raw", "page_table"),
+        o_names=("hidden",),
+        wsh={},
+        has_rec=False,
+        rec_slots=0,
+        pool_key="raw",
+        pt_key="page_table",
+        max_pt=2,
+        info={},
+    )
+    wide_pt = jax.numpy.arange(ex.NS * 5, dtype=jax.numpy.int32).reshape(ex.NS, 5)
+    pt_trim, ck_out, ro_out, act_out = cache_flat.local_meta(
+        b_stub, wide_pt, None, None, None
+    )
+    assert pt_trim.shape == (ex.NS, 2)
+    np.testing.assert_array_equal(np.asarray(pt_trim), np.asarray(wide_pt[:, :2]))
+    assert ck_out is None and ro_out is None and act_out is None
+
+    raw_pool = (jax.numpy.zeros((8, 2, 64, 4, 128), dtype=jax.numpy.float8_e4m3fn),)
+    hid_in = jax.numpy.ones((ex.M, 16), dtype=jax.numpy.float32)
+    pos_in = jax.numpy.arange(ex.B, dtype=jax.numpy.int32)
+    act_mask = jax.numpy.array([1, 0, 1, 0], dtype=jax.numpy.int32)
+    hid_out, raw_out = cache_flat.run_local(
+        b_stub, pos_in, hid_in, {}, raw_pool, wide_pt, None, None, (), act_mask
+    )
+    assert captured["variant"] == ("ref", False, ex.T, False)
+    assert captured["args"][1].shape == (ex.NS, 2)
+    np.testing.assert_array_equal(
+        np.asarray(captured["args"][2]), np.asarray(act_mask, dtype=bool)
+    )
+    np.testing.assert_array_equal(np.asarray(hid_out), np.asarray(hid_in + 1.0))
+    assert raw_out[0] is raw_pool[0]
+
+    # 3. `make_flat_pooled_step` rejects specs that declare module `extra_inputs`.
+    ex_extra = dataclasses.replace(
+        ex, debug=DebugOptions(modules={"moe": MoEDebug(forced_routing=True)})
+    )
+    mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
+    stub_info_plan = type(
+        "_P2", (), {"w_names": (), "s_names": (), "o_names": ("hidden",)}
+    )()
+    monkeypatch.setattr(
+        mk_kernel,
+        "build",
+        lambda _ms, _ex: (None, {"plan": stub_info_plan, "wshape": {}}),
+    )
+    with pytest.raises(
+        MegakernelConfigError, match="has no module extra inputs.*rbias"
+    ):
+        cache_flat.make_flat_pooled_step(mesh, spec, ex_extra)
 
 
 def test_cache_layout_helpers_and_direct_hbm_pipe_on_synth_spec():

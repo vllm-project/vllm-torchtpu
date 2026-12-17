@@ -35,16 +35,23 @@ from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
 from vllm_torchtpu.megakernel.core.model_def import ModelDef
 from vllm_torchtpu.megakernel.core.module import Module
 from vllm_torchtpu.megakernel.core.modules import MoEModule, Norm
+from vllm_torchtpu.megakernel.core.modules.norm import NormModule
 from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, round_up
 from vllm_torchtpu.megakernel.core.spec import (
     LayerType,
     ModelSpec,
     SmallField,
+    SwitchSlot,
     WeightDecl,
 )
 from vllm_torchtpu.megakernel.core.weights.loader import (
     MappingWeightSource,
     load_weights,
+)
+from vllm_torchtpu.megakernel.core.weights.logical import (
+    _resolve_norm_mod,
+    load_logical_weights,
+    resolve_spec_and_norms,
 )
 
 
@@ -852,3 +859,208 @@ def test_load_weights_validation_errors():
 
     with pytest.raises(AssertionError, match="requires a final_norm module"):
         load_weights(no_final_norm_model, ex, MappingWeightSource(logical), g=g)
+
+
+def test_load_weights_switch_slot_aliases_and_logical_edges():
+    """Cover `SwitchSlot` dispatch, optional scale aliases, flat expert
+    aliases, unresolved `small_field`, and `logical.py` edge branches."""
+    L, H, R = 2, 256, 2
+    g = _mini_geom(L=L, H=H)
+    tiles = dataclasses.replace(TINY_TILES, bank=64 << 10, nbd=4)
+    ex = ExecSpec(B=4, T=1, R=R, ctx=128, tiles=tiles, interpret=True)
+    logical, full = _build_mini_logical_and_full(L=L, H=H, R=R, seed=71)
+
+    # 1. `MappingWeightSource.resolve_alias` skips optional scale keys absent from map.
+    opt_s_decl = HFParamDecl(
+        name="opt_scale",
+        hf_name="opt_scale",
+        shape=(H,),
+        dtype=F32,
+        transform=ParamTransform(shard_axis=-1),
+    )
+    w2_decl = _MiniLinearModule().hf_params(g=g)[4]
+    res_opt = MappingWeightSource(logical).resolve_alias(
+        0,
+        0,
+        VLLMAlias(source="w2", targets=("w2",), scale_targets=("opt_scale",)),
+        [w2_decl],
+        {"opt_scale": opt_s_decl},
+        R=R,
+        tp_rank=0,
+    )
+    assert "w2" in res_opt and "opt_scale" not in res_opt
+
+    # 2. `SwitchSlot` dispatches per-layer branches with per-branch `ord_idx`.
+    class _AltBranchMod(Module):
+        name = "alt_branch"
+        reduction = "allreduce"
+        input_norm = "in_norm"
+
+        def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [
+                WeightDecl("w_alt", K=int(g.H), N=128, dtype=BF16, stream_ring="static")
+            ]
+
+        def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
+            del ex
+            return [SmallField("in_norm", int(g.H))]
+
+        def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
+            del ex
+            return {"acc": int(g.H)}
+
+        def hf_params(self, *, g: Any = None) -> list[HFParamDecl]:
+            return [HFParamDecl("w_alt", "w_alt.weight", (int(g.H), 128), BF16)]
+
+    sw_slot = SwitchSlot(
+        "mixer", branches=(_MiniLinearModule(), _AltBranchMod()), branch_counts=(1, 1)
+    )
+    sw_model = _spec_model_def(
+        "test_switch_active",
+        (sw_slot,),  # type: ignore[arg-type]
+        pre_norm=NormModule("input_layernorm", zero_centered=True, small_field=None),
+    )
+    # Also verifies `logical._resolve_norm_mod` injects `default_small_field` onto
+    # an instantiated `NormModule(small_field=None)` and returns `None` for non-norms.
+    _, _, pre_n, _, _ = resolve_spec_and_norms(sw_model, ex, g=g)
+    assert isinstance(pre_n, NormModule) and pre_n.small_field == "in_norm"
+    assert _resolve_norm_mod("not_a_norm", g) is None
+
+    rng_sw = np.random.default_rng(73)
+    w_alt = jnp.asarray(
+        rng_sw.normal(0.0, 0.1, size=(1, H, 128)).astype(np.float32)
+    ).astype(BF16)
+    sw_map = {**logical, "w_alt": w_alt}
+    w_sw = load_weights(sw_model, ex, MappingWeightSource(sw_map), g=g, tp_rank=0)
+    # Branch 0 ran on layer 0 (1 layer); branch 1 ran on layer 1 (1 layer).
+    assert w_sw["w2"].shape[0] == 1
+    assert w_sw["w_alt"].shape[0] == 1
+    np.testing.assert_array_equal(
+        np.asarray(w_sw["w2"]).reshape(1, H // R, H).view(np.uint16),
+        np.asarray(full["w2"][:1, : H // R, :]).view(np.uint16),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(w_sw["w_alt"]).reshape(1, H, 128).view(np.uint16),
+        np.asarray(w_alt).view(np.uint16),
+    )
+
+    # 3. `small_field` whose source key is omitted by `source.resolve_alias`.
+    class _DroppingSource(MappingWeightSource):
+        def resolve_alias(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            out = super().resolve_alias(*args, **kwargs)
+            out.pop("bias_pad", None)
+            return out
+
+    with pytest.raises(
+        ValueError,
+        match=r"small_field 'bias_pad' source 'bias_pad' was not resolved",
+    ):
+        load_weights(_MiniLinearModel, ex, _DroppingSource(logical), g=g)
+
+    # 4. Expert `vllm_aliases[0].source` without a `.` preserves default `experts_path`.
+    seen_paths: list[str] = []
+
+    class _FlatExpertMod(Module):
+        name = "flat_exp"
+        reduction = "allreduce"
+        input_norm = "in_norm"
+
+        def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [
+                WeightDecl(
+                    "w_exp",
+                    K=int(g.H),
+                    N=128,
+                    dtype=FP8,
+                    stream_ring="dynamic",
+                    lead_dims=(2,),
+                )
+            ]
+
+        def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
+            del ex
+            return [SmallField("in_norm", int(g.H)), SmallField("ecopy", 128)]
+
+        def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
+            del ex
+            return {"acc": int(g.H)}
+
+        def hf_params(self, *, g: Any = None) -> list[HFParamDecl]:
+            return [
+                HFParamDecl(
+                    name="w_exp",
+                    hf_name="flat_experts",
+                    shape=(2, int(g.H), 128),
+                    dtype=FP8,
+                    transform=ParamTransform(expert_axis=0),
+                    vllm_aliases=(
+                        VLLMAlias(source="flat_experts", targets=("w_exp",)),
+                    ),
+                )
+            ]
+
+    class _SpyEcopySource(MappingWeightSource):
+        def read_layer_ecopy(
+            self,
+            lyr: int,
+            g: Any,
+            ex: ExecSpec,
+            *,
+            expert_placement: Any = None,
+            experts_path: str = "mlp.experts",
+        ) -> Any | None:
+            del lyr, g, ex, expert_placement
+            seen_paths.append(experts_path)
+            return None
+
+    flat_exp_model = _spec_model_def(
+        "test_flat_exp",
+        (_FlatExpertMod(),),
+        pre_norm=Norm.bind(
+            "input_layernorm", zero_centered=True, small_field="in_norm"
+        ),
+    )
+    flat_map = {
+        "w_exp": jnp.zeros((L, 2, H, 128), dtype=FP8),
+        "in_norm": jnp.ones((L, H), dtype=F32),
+        "final_norm": jnp.ones((H,), dtype=F32),
+    }
+    load_weights(flat_exp_model, ex, _SpyEcopySource(flat_map), g=g, tp_rank=0)
+    assert seen_paths == ["mlp.experts", "mlp.experts"]
+
+    # 5. `logical.load_logical_weights` EPLB expert shape check (wrong layer count).
+    E, inter, IS, EW = 128, 128, 256, 68
+    g_eplb = _mini_geom(L=L, H=H, e_slots=EW)
+    moe_only_model = _spec_model_def(
+        "test_eplb_bad_shape",
+        (MoEModule(geometry=g_eplb, moe_tp=False, e_slots=EW),),
+        post_norm=Norm.bind(
+            "post_attention_layernorm", zero_centered=True, small_field="post_norm"
+        ),
+    )
+    hf_bad = {
+        "post_norm": jnp.ones((L, H), dtype=F32),
+        "final_norm": jnp.ones((H,), dtype=F32),
+        "router": jnp.zeros((L, H, E), dtype=BF16),
+        "sh_gate": jnp.zeros((L, H), dtype=F32),
+        "sh_gate_proj": jnp.zeros((L, H, IS), dtype=FP8),
+        "sh_gate_proj_s": jnp.ones((L, IS), dtype=F32),
+        "sh_up_proj": jnp.zeros((L, H, IS), dtype=FP8),
+        "sh_up_proj_s": jnp.ones((L, IS), dtype=F32),
+        "sh2": jnp.zeros((L, IS, H), dtype=FP8),
+        "sh2_s": jnp.ones((L, H), dtype=F32),
+        # Leading layer dim is `L + 1` (3 != 2), trailing `d.shape` is valid.
+        "e_gate_proj": jnp.zeros((L + 1, E, H, inter), dtype=FP8),
+        "e_gate_proj_s": jnp.ones((L, E, inter), dtype=F32),
+        "e_up_proj": jnp.zeros((L, E, H, inter), dtype=FP8),
+        "e_up_proj_s": jnp.ones((L, E, inter), dtype=F32),
+        "e2": jnp.zeros((L, E, inter, H), dtype=FP8),
+        "e2_s": jnp.ones((L, E, H), dtype=F32),
+    }
+    with pytest.raises(
+        ValueError,
+        match=r"EPLB 'e_gate_proj' shape \(3, 128, 256, 128\) != \(2, 128, 256, 128\)",
+    ):
+        load_logical_weights(moe_only_model, ex, hf_bad, g=g_eplb)

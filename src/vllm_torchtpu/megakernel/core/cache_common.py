@@ -72,8 +72,8 @@ def validate_page_table_shape(
 
     Each rank needs one `(NS, K)` table with `K >= resolved_max_pages_per_seq`
     (wider tables are trimmed; narrower ones would make the kernel read past
-    the table). `(1, NS, K)` is accepted too. With `rank_folded=True` (metadata
-    sharded over `"tp"`, see `cache_pooled_local`), `(R * NS, K)` and
+    the table). `(1, NS, K)` is accepted too. With `rank_folded=True` (for
+    callers that shard metadata over `"tp"`), `(R * NS, K)` and
     `(R, NS, K)` per-rank tables are also accepted.
     """
     ns, r, max_pt = ex.NS, ex.R, resolved_max_pages_per_seq(ex)
