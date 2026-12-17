@@ -3322,18 +3322,18 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         attn_heads = layer.num_heads * (self.dcp_size if use_qrep else 1)
 
         # Evaluate projection matrices directly across input precision
-        # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting
-        # right before `torch.bmm`.
-        q_nope_t = q_nope.transpose(0, 1)
+        # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting.
+        # `einsum("thd,hdk->thk")` keeps `[T, H, D]` token-major and eliminates the
+        # explicit `{2,1,0} <-> {0,2,1}` layout copies around `torch.bmm`.
         w_uk_t = (
-            w_uk_t_src.to(q_nope_t.dtype)
-            if w_uk_t_src.dtype != q_nope_t.dtype
+            w_uk_t_src.to(q_nope.dtype)
+            if w_uk_t_src.dtype != q_nope.dtype
             else w_uk_t_src
         )
-        ql_nope = torch.bmm(q_nope_t, w_uk_t)
+        ql_nope = torch.einsum("thd,hdk->thk", q_nope, w_uk_t)
         if w_uk_t_scale is not None:
-            ql_nope = ql_nope * w_uk_t_scale
-        ql_nope = ql_nope.transpose(0, 1).to(input_dtype)
+            ql_nope = ql_nope * w_uk_t_scale.transpose(0, 1)
+        ql_nope = ql_nope.to(input_dtype)
 
         ql_nope_flat = ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
         q_pe_flat = q_pe.view(-1, attn_heads, layer.qk_rope_head_dim)
@@ -3456,21 +3456,17 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 attn_metadata.request_distribution,
             )
 
-        outputs_t = outputs.reshape(-1, layer.num_heads, layer.kv_lora_rank).transpose(
-            0, 1
-        )
+        outputs_3d = outputs.reshape(-1, layer.num_heads, layer.kv_lora_rank)
         w_uv = (
-            layer.W_UV.to(outputs_t.dtype)
-            if layer.W_UV.dtype != outputs_t.dtype
+            layer.W_UV.to(outputs_3d.dtype)
+            if layer.W_UV.dtype != outputs_3d.dtype
             else layer.W_UV
         )
-        out_proj = torch.bmm(outputs_t, w_uv)
+        out_proj = torch.einsum("thk,hkd->thd", outputs_3d, w_uv)
         if hasattr(layer, "W_UV_scale"):
-            out_proj = out_proj * layer.W_UV_scale
-        outputs = (
-            out_proj.transpose(0, 1)
-            .to(input_dtype)
-            .reshape(-1, layer.num_heads * layer.v_head_dim)
+            out_proj = out_proj * layer.W_UV_scale.transpose(0, 1)
+        outputs = out_proj.to(input_dtype).reshape(
+            -1, layer.num_heads * layer.v_head_dim
         )
 
         if output is not None and outputs is not output:
