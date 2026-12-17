@@ -112,6 +112,18 @@ class FakeConfiguredGdnModel:
         return (torch.bfloat16, torch.float32)
 
 
+class FakeSpecGdnModel(FakeConfiguredGdnModel):
+    """FakeConfiguredGdnModel whose conv state vLLM widens by the drafts."""
+
+    @staticmethod
+    def get_mamba_state_shape_from_config(vllm_config):
+        (taps, conv_dim), ssm = (
+            FakeConfiguredGdnModel.get_mamba_state_shape_from_config(vllm_config)
+        )
+        num_spec = vllm_config.speculative_config.num_speculative_tokens
+        return (taps + num_spec, conv_dim), ssm
+
+
 class FakeCompactMambaModel:
     @staticmethod
     def get_mamba_state_shape_from_config(_):
@@ -510,6 +522,35 @@ def test_spec_ckpt_blocks_keep_block_size_independent_of_num_spec(
     # One checkpoint's 1056 tokens padded to this backend's 256-token
     # kernel block = 1280, versus 2560 for K=1 on the affine path.
     assert sizes[1] == 1280, sizes
+
+
+@pytest.mark.parametrize(("setting", "block_size"), [("0", 576), ("1", 640)])
+def test_two_slot_ckpts_reserve_the_window_tokens_in_the_conv_region(
+    vllm_config, monkeypatch, setting, block_size
+):
+    """16 key / 32 value heads at TP4 with 5 drafts: the conv state widened by
+    the drafts is 8 * 2048 fp32 values (64 rows of 1 KiB), exactly the
+    power-of-two region; two-slot checkpoints also keep each draft's b and a
+    rows, (3 * 2048 + 5 * (2048 + 256)) * 4 B = 69 rows, so the region grows
+    to 128 rows after the 512 rows of SSM state."""
+    monkeypatch.setenv("TPU_GDN_TWO_SLOT_CKPT", setting)
+    _configure_hybrid(vllm_config, tp_size=4)
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+    )
+    vllm_config.speculative_config = MagicMock()
+    vllm_config.speculative_config.num_speculative_tokens = 5
+
+    _update(
+        vllm_config, backend_cls=FakePlainAttentionBackend, model_cls=FakeSpecGdnModel
+    )
+
+    assert vllm_config.cache_config.block_size == block_size
+    assert vllm_config.cache_config.mamba_page_size_padded == block_size * 1024
 
 
 def test_hybrid_mode_none_still_sizes_the_envelope_slot(vllm_config):

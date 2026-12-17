@@ -228,6 +228,14 @@ class AttentionMetadataBuilderContext:
     # its own block). 1 means a single state per request, so the builder
     # emits no `mamba_ckpt_indices`.
     mamba_ckpt_window: int = 1
+    # Two-slot GDN checkpoints (window 2): checkpoint rows also name the
+    # block a mamba block boundary inside the window completes and the
+    # window position whose state it needs (gdn v3
+    # `MetadataRef.s_idx_to_ckpt_indices`). The builders then leave the
+    # requests' positions in `mamba_window_boundary` for the post-sampling
+    # read-code update.
+    mamba_two_slot_ckpts: bool = False
+    mamba_window_boundary: torch.Tensor | None = None
     mamba_request_distribution: torch.Tensor | None = None
     # Device int32 (target_num_reqs,); populated on main-model steps and dummy
     # runs when GDN layers declare prefill checkpoint blocks.
@@ -301,6 +309,45 @@ def _gather_prefill_ckpt_ids(
     return torch.where(reserved, ids, torch.full_like(ids, -1))
 
 
+def _two_slot_boundary_plan(
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    state_offsets: torch.Tensor,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Group-independent part of the two-slot checkpoint rows' boundary
+    columns (`MetadataRef.s_idx_to_ckpt_indices`).
+
+    A request's window covers tokens `[seq_len - query_len, seq_len)`.
+    When the first mamba block boundary past its start lies in it, the
+    state after window position `boundary - 1 - start` belongs to the
+    block that boundary completes; that position is -1 when the window
+    completes no block. A boundary strictly inside the window completes
+    the block one column before the window's state column (the pair's
+    first); returns that column, whether such a block is written, and the
+    position.
+    """
+    n = seq_lens.shape[0]
+    query_lens = query_start_loc[1 : n + 1] - query_start_loc[:n]
+    start = seq_lens - query_lens
+    boundary = (start // block_size + 1) * block_size
+    reached = (seq_lens > 0) & (query_lens > 0) & (boundary <= seq_lens)
+    pos = torch.where(reached, boundary - 1 - start, torch.full_like(start, -1))
+    inside = reached & (boundary < seq_lens) & (state_offsets >= 1)
+    return (state_offsets - 1).clamp(min=0), inside, pos
+
+
+def _two_slot_ckpt_rows(
+    tbl: torch.Tensor, pair: torch.Tensor, boundary_plan: tuple
+) -> torch.Tensor:
+    """Two-slot checkpoint rows of one mamba group: the pair's blocks, the
+    block a boundary inside the window completes (0 if none) and the
+    window position whose state it needs (-1 if none)."""
+    col, inside, pos = boundary_plan
+    block = torch.gather(tbl, 1, col.unsqueeze(1)) * inside.unsqueeze(1)
+    return torch.cat([pair, block, pos.to(pair.dtype).unsqueeze(1)], dim=1)
+
+
 def _staged_walk_products(
     staged_dev: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -308,6 +355,8 @@ def _staged_walk_products(
     mamba_geom: tuple,
     ckpt_window: int,
     prefill_ckpt_offsets: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    two_slot: bool = False,
 ) -> tuple:
     """Splits the staged flat block-table buffer into per-group tables and
     derives unified-pool mamba state and checkpoint indices."""
@@ -316,6 +365,7 @@ def _staged_walk_products(
         outs.append(staged_dev[off : off + n * t].clone())
     states = []
     ckpts = []
+    window_boundary = []
     prefill_ckpts = []
     if mamba_geom:
         active = seq_lens > 0
@@ -333,7 +383,16 @@ def _staged_walk_products(
                 ).unsqueeze(0)
                 in_row = (ckpt_offsets < t) & active.unsqueeze(1)
                 safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
-                ckpts.append(torch.gather(tbl, 1, safe) * in_row)
+                ckpt = torch.gather(tbl, 1, safe) * in_row
+                if two_slot:
+                    assert query_start_loc is not None
+                    plan = _two_slot_boundary_plan(
+                        seq_lens, query_start_loc, state_offsets, bs
+                    )
+                    ckpt = _two_slot_ckpt_rows(tbl, ckpt, plan)
+                    if not window_boundary:
+                        window_boundary.append(plan[2])
+                ckpts.append(ckpt)
             if (
                 prefill_ckpt_offsets is not None
                 and prefill_ckpt_spec_blocks is not None
@@ -346,7 +405,13 @@ def _staged_walk_products(
                         prefill_ckpt_spec_blocks,
                     )
                 )
-    return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
+    return (
+        tuple(outs)
+        + tuple(states)
+        + tuple(ckpts)
+        + tuple(window_boundary)
+        + tuple(prefill_ckpts)
+    )
 
 
 @tpu_compile
@@ -357,6 +422,8 @@ def _staged_walk_products_compiled(
     mamba_geom: tuple,
     ckpt_window: int,
     prefill_ckpt_offsets: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    two_slot: bool = False,
 ) -> tuple:
     """Fused device program for per-group block-table splits and unified-pool
     mamba state/checkpoint gathers.
@@ -366,7 +433,8 @@ def _staged_walk_products_compiled(
       prefill_ckpt_spec_blocks), ...), where prefill_ckpt_spec_blocks is the
       group's speculative block count when it declares prefill checkpoints and
       None otherwise. Both geoms are static per padding bucket.
-    - Returns: tables + states + (ckpts if ckpt_window > 1) + (prefill_ckpts
+    - Returns: tables + states + (ckpts if ckpt_window > 1) + (with
+      two_slot, the requests' window boundary positions) + (prefill_ckpts
       for declaring groups if prefill_ckpt_offsets is given).
 
     Issued for every staged walk, dummy runs included, so warmup and lockstep
@@ -379,6 +447,8 @@ def _staged_walk_products_compiled(
         mamba_geom,
         ckpt_window,
         prefill_ckpt_offsets,
+        query_start_loc,
+        two_slot,
     )
 
 
@@ -715,6 +785,17 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                         dim=1,
                         index=ckpt_index,
                     ) * cast(torch.Tensor, ckpt_in_row)
+                if ctx.mamba_two_slot_ckpts and mamba_ckpt_indices is not None:
+                    boundary_plan = _two_slot_boundary_plan(
+                        ctx.seq_lens,
+                        ctx.query_start_loc,
+                        state_index.squeeze(1),
+                        self.target_block_size,
+                    )
+                    mamba_ckpt_indices = _two_slot_ckpt_rows(
+                        block_tables_2d, mamba_ckpt_indices, boundary_plan
+                    )
+                    ctx.mamba_window_boundary = boundary_plan[2]
                 if (
                     ctx.mamba_prefill_ckpt_offsets is not None
                     and self.prefill_ckpt_spec_blocks is not None
@@ -877,6 +958,7 @@ def stage_block_table_uploads(
         ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
+    two_slot = ctx.mamba_two_slot_ckpts and ctx.mamba_ckpt_window > 1
     walk = (
         _staged_walk_products_compiled
         if staged_dev.device.type == "tpu"
@@ -889,6 +971,8 @@ def stage_block_table_uploads(
         tuple(mamba_geom),
         ctx.mamba_ckpt_window,
         ctx.mamba_prefill_ckpt_offsets,
+        ctx.query_start_loc if two_slot else None,
+        two_slot,
     )
 
     n_tables = len(entries)
@@ -904,6 +988,9 @@ def stage_block_table_uploads(
             rest = rest[n_mamba:]
         else:
             ckpts = (None,) * n_mamba
+        if two_slot:
+            ctx.mamba_window_boundary = rest[0]
+            rest = rest[1:]
         # Prefill checkpoint ids follow, one per group that declares them.
         prefill_ckpts = iter(rest)
         ctx.staged_mamba_products = {}

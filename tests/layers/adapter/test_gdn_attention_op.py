@@ -693,6 +693,91 @@ class TestVllmGatedDeltaNetAttention:
 
         assert mock_jax_op.call_count == len(settings) - 1
 
+    @pytest.mark.parametrize(
+        ("setting", "num_spec", "two_slot"),
+        [("1", 3, True), ("1", 2, True), ("1", 1, False), ("0", 3, False)],
+    )
+    def test_pooled_op_passes_two_slot_ckpts(
+        self, setting, num_spec, two_slot, monkeypatch, cpu_vllm_config_context
+    ):
+        monkeypatch.setenv("TPU_GDN_TWO_SLOT_CKPT", setting)
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        attn.num_spec = num_spec
+        captured = {}
+
+        def fake_jax_op(_name, wrapped_fn, **_kwargs):
+            captured["wrapped_fn"] = wrapped_fn
+            return MagicMock()
+
+        with (
+            set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "pallas.jax_op",
+                side_effect=fake_jax_op,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "gdn_attention_pooled_core_tpu",
+            ) as mock_core,
+        ):
+            attn._build_pooled_gdn_op()
+            captured["wrapped_fn"](*([MagicMock()] * 12))
+
+        assert mock_core.call_args.kwargs["two_slot_ckpts"] is two_slot
+
+    @pytest.mark.parametrize(
+        ("setting", "num_spec", "blocks"),
+        [("1", 3, 1), ("1", 2, 1), ("1", 1, 1), ("0", 3, 3)],
+    )
+    def test_two_slot_ckpts_declare_one_speculative_block(
+        self, setting, num_spec, blocks, monkeypatch
+    ):
+        """Two state blocks per request, from two drafts up: the speculative
+        block holds the window's last state."""
+        monkeypatch.setenv("TPU_GDN_TWO_SLOT_CKPT", setting)
+        attn = _qwen38_gdn_attn("language_model.model.layers.0.linear_attn")
+        attn.num_spec = num_spec
+        attn.get_state_dtype = lambda: (torch.float32, torch.float32)
+        vllm_config = _vllm_config()
+        vllm_config.num_speculative_tokens = num_spec
+
+        spec = attn.get_kv_cache_spec(vllm_config)
+
+        assert isinstance(spec, MambaSpec)
+        assert spec.num_speculative_blocks == blocks
+
+    @pytest.mark.parametrize(
+        ("num_k_heads", "num_v_heads", "head_k_dim", "tp_size", "match"),
+        [
+            # Qwen3.5-397B at TP8: 2 key and 8 value heads per rank give a qkv
+            # width of 1536, which does not fill whole vector registers.
+            (16, 64, 128, 8, "qkv width 1536"),
+            # A qkv width of 18432 (18 x 1024), but more value heads than a
+            # lane row holds b and a values for.
+            (4, 136, 128, 1, "4 key and 136 value heads"),
+            # A qkv width of 2048, but key heads narrower than a lane row.
+            (8, 8, 64, 1, "heads of 64 / 128 per rank"),
+        ],
+    )
+    def test_two_slot_ckpts_refuse_heads_the_kernel_cannot_run(
+        self, num_k_heads, num_v_heads, head_k_dim, tp_size, match, monkeypatch
+    ):
+        monkeypatch.setenv("TPU_GDN_TWO_SLOT_CKPT", "1")
+        attn = _qwen35_397b_gdn_attn(
+            "language_model.model.layers.0.linear_attn", tp_size=tp_size
+        )
+        attn.num_k_heads = num_k_heads
+        attn.num_v_heads = num_v_heads
+        attn.head_k_dim = head_k_dim
+        attn.num_spec = 3
+        attn.get_state_dtype = lambda: (torch.float32, torch.float32)
+        vllm_config = _vllm_config(tp_size=tp_size)
+        vllm_config.num_speculative_tokens = 3
+
+        with pytest.raises(ValueError, match=match):
+            attn.get_kv_cache_spec(vllm_config)
+
     @pytest.mark.parametrize("fast", [False, True])
     def test_dense_op_bakes_in_the_window_tile_path(
         self, fast, cpu_vllm_config_context
