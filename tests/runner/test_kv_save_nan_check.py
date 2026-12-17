@@ -248,15 +248,11 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
             )
         ),
     ]
-    pcp_manager = (
-        SimpleNamespace(
-            local_to_request_major_token_indices=None,
-            maybe_select_logits_hidden_states=lambda hs: hs[:1],
-            finalize_hidden_states=lambda hs: hs,
-        )
-        if use_pcp_manager
-        else None
-    )
+    chunk_attn_metadata = [{"chunk": 0}, {"chunk": 1}]
+    chunk_input_ids = [
+        torch.tensor([11, 12], dtype=torch.int32),
+        torch.tensor([21, 0], dtype=torch.int32),
+    ]
     runner = step_runner(
         [[("r0", 2)], [("r1", 1)]],
         2,
