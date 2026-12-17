@@ -862,6 +862,12 @@ class TpuPlatform(Platform):
         "TPU_EXPERT_PLACEMENT",
         # Every rank must count or not: it changes the compiled MoE graphs.
         "TPU_MOE_ROUTING_COUNTS_DIR",
+        # Every EP rank must run the same exchange with the same buffer
+        # sizes, or their collectives no longer match.
+        "TPU_MOE_RAGGED_A2A",
+        "TPU_MOE_SKIP_PADDED_TOKENS",
+        "TPU_MOE_A2A_CAPACITY",
+        "TPU_MOE_A2A_ROUTE_CAPACITY",
         "VLLM_TPU_INDEXER_KV_CACHE_MODE",
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
