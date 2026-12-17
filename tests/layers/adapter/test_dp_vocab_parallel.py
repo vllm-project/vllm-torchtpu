@@ -34,10 +34,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 
 from vllm_torchtpu import _patch_vllm_vocab_parallel_embedding
+from vllm_torchtpu.additional_config_flags import DP_VOCAB_EMBED_ROWS_KEY
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 
 VOCAB = 250  # pads to 256 = 8 shards of 32 at DP 4 x TP 2
 HIDDEN = 16
+EMBED_ROWS_ON = {DP_VOCAB_EMBED_ROWS_KEY: True}
 
 
 class _Exchange:
@@ -235,6 +237,19 @@ def _over_tp():
     )
 
 
+class _OtherEmbeddingMethod:
+    """A quantized table's method: not UnquantizedEmbeddingMethod, which the
+    owned-row lookup needs; looks up the stored rows as they are."""
+
+    def embedding(self, layer, ids):
+        return torch.nn.functional.embedding(ids, layer.weight)
+
+
+def _quantized(layer):
+    layer.quant_method = _OtherEmbeddingMethod()
+    return layer
+
+
 def _fp8_layout(head):
     # The TPU FP8 method stores an lm_head weight as [hidden, vocab shard].
     head.weight = torch.nn.Parameter(torch.zeros(HIDDEN, 256 // 8))
@@ -351,7 +366,18 @@ def test_tp_only_lm_head_keeps_the_stock_path():
 
 
 def _config(
-    dp=4, ep=True, pp=1, pcp=1, dcp=1, spec=None, lora=None, runner="generate", mm=False
+    dp=4,
+    ep=True,
+    pp=1,
+    pcp=1,
+    dcp=1,
+    spec=None,
+    lora=None,
+    runner="generate",
+    mm=False,
+    tp=2,
+    tied=False,
+    mm_inputs=None,
 ):
     pc = SimpleNamespace(
         data_parallel_size=dp,
@@ -359,23 +385,39 @@ def _config(
         pipeline_parallel_size=pp,
         prefill_context_parallel_size=pcp,
         decode_context_parallel_size=dcp,
+        tensor_parallel_size=tp,
     )
     return SimpleNamespace(
         parallel_config=pc,
         speculative_config=spec,
         lora_config=lora,
         model_config=SimpleNamespace(
-            runner_type=runner, get_vocab_size=lambda: VOCAB, is_multimodal_model=mm
+            runner_type=runner,
+            get_vocab_size=lambda: VOCAB,
+            is_multimodal_model=mm,
+            supports_multimodal_inputs=mm if mm_inputs is None else mm_inputs,
+            hf_text_config=SimpleNamespace(tie_word_embeddings=tied),
         ),
     )
 
 
+def _spec(method="mtp", draft_tp=None):
+    return SimpleNamespace(method=method, draft_tensor_parallel_size=draft_tp)
+
+
 def _group_for(
-    monkeypatch, config=None, vocab=(VOCAB, None, 64), dp_size=4, ep_rank=None, env=()
+    monkeypatch,
+    config=None,
+    vocab=(VOCAB, None, 64),
+    dp_size=4,
+    ep_rank=None,
+    env=(),
+    lm_head=False,
 ):
-    """group_for_new_layer for a table of `vocab` under `config` (default: an
-    eligible DP x TP 2 layout), at DP rank 1, TP rank 0, with the flag and `env`
-    set, and the EP rank dp-major unless given."""
+    """group_for_new_layer for a table of `vocab` (an lm_head when `lm_head`)
+    under `config` (default: an eligible DP x TP 2 layout), at DP rank 1, TP
+    rank 0, with the flag and `env` set, and the EP rank dp-major unless
+    given."""
     tp_size, dp_rank, tp_rank = 2, 1, 0
     for name in ("TPU_GREEDY_TOP_TOKENS", "TORCH_TPU_DP_SIZE"):
         monkeypatch.delenv(name, raising=False)
@@ -396,23 +438,51 @@ def _group_for(
         patch("vllm.distributed.parallel_state.get_dp_group", return_value=dp),
         patch("vllm.distributed.parallel_state.get_tp_group", return_value=tp),
     ):
-        return ep, dp_vocab_parallel.group_for_new_layer(*vocab)
+        return ep, dp_vocab_parallel.group_for_new_layer(*vocab, lm_head=lm_head)
 
 
 @pytest.mark.parametrize(
     "kwargs, expected",
     [
         pytest.param({}, "ep", id="eligible"),
+        pytest.param({"lm_head": True}, "ep", id="eligible_lm_head"),
         pytest.param({"env": [("TPU_DP_VOCAB_PARALLEL", "0")]}, None, id="flag_off"),
         pytest.param({"config": _config(dp=1)}, None, id="no_dp"),
         pytest.param({"config": _config(ep=False)}, None, id="no_ep"),
         pytest.param({"config": _config(pp=2)}, None, id="pipeline_parallelism"),
         pytest.param({"config": _config(pcp=2)}, None, id="prefill_context_parallel"),
         pytest.param({"config": _config(dcp=2)}, None, id="decode_context_parallel"),
-        pytest.param({"config": _config(spec=object())}, None, id="spec_decoding"),
+        # Under speculative decoding the embedding only, with an EAGLE or MTP
+        # draft sharded over the TP group, whose forwards every engine runs.
+        pytest.param({"config": _config(spec=_spec())}, "ep", id="spec_mtp"),
+        pytest.param({"config": _config(spec=_spec("eagle"))}, "ep", id="spec_eagle"),
+        pytest.param(
+            {"config": _config(spec=_spec("eagle3", draft_tp=2))},
+            "ep",
+            id="spec_eagle3_sharded_draft",
+        ),
+        pytest.param(
+            {"config": _config(spec=_spec()), "lm_head": True},
+            None,
+            id="spec_mtp_lm_head",
+        ),
+        pytest.param(
+            {"config": _config(spec=_spec(draft_tp=1))}, None, id="spec_replicated"
+        ),
+        pytest.param({"config": _config(spec=_spec(), tp=1)}, None, id="spec_tp1"),
+        pytest.param({"config": _config(spec=_spec("ngram"))}, None, id="spec_ngram"),
+        pytest.param(
+            {"config": _config(spec=_spec(), tied=True)}, None, id="spec_tied"
+        ),
         pytest.param({"config": _config(lora=object())}, None, id="lora"),
         pytest.param({"config": _config(runner="pooling")}, None, id="pooling_model"),
         pytest.param({"config": _config(mm=True)}, None, id="multimodal_model"),
+        # --language-model-only: the engine embeds the ids in the forward.
+        pytest.param(
+            {"config": _config(spec=_spec(), mm=True, mm_inputs=False)},
+            "ep",
+            id="spec_mtp_multimodal_language_model_only",
+        ),
         pytest.param(
             {"env": [("TPU_GREEDY_TOP_TOKENS", "1")]}, None, id="greedy_top_tokens"
         ),
@@ -425,9 +495,10 @@ def _group_for(
 )
 def test_group_for_new_layer(monkeypatch, kwargs, expected):
     """The EP group only for a table over the text vocabulary on an eligible DP
-    + EP layout whose padded vocab splits over DP x TP; else None (vLLM's TP
-    sharding), or an error for an EP group laid out other than ep_rank =
-    dp_rank * tp_size + tp_rank."""
+    + EP layout whose padded vocab splits over DP x TP (the embedding only
+    under speculative decoding); else None (vLLM's TP sharding), or an error
+    for an EP group laid out other than ep_rank = dp_rank * tp_size +
+    tp_rank."""
     if expected is RuntimeError:
         with pytest.raises(RuntimeError, match="dp_rank \\* tp_size"):
             _group_for(monkeypatch, **kwargs)
@@ -476,9 +547,12 @@ def test_patched_init_marks_layers_built_over_the_dp_group(monkeypatch):
         assert getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
         assert layer.parallel_group is ranks[0].ep
     assert flagged.weight.shape[0] == 128
-    # The vocab arguments reach the split check, positional ones included.
+    # The vocab arguments reach the split check, positional ones included, and
+    # whether the layer is an lm_head.
     assert group_for.call_args_list[0].args == (VOCAB, None, 32)
     assert group_for.call_args_list[1].args == (VOCAB, None, 64)
+    assert group_for.call_args_list[0].kwargs == {"lm_head": False}
+    assert group_for.call_args_list[1].kwargs == {"lm_head": True}
     assert group_for.call_count == 2
     for layer in untouched:
         assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
@@ -496,3 +570,212 @@ def test_patched_init_skips_the_dp_check_with_the_flag_off(monkeypatch):
         layer = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.float32)
     group_for.assert_not_called()
     assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+
+
+def test_shards_lm_head_only_without_speculative_decoding():
+    """The runner pads logits batches for an lm_head over DP only where one can
+    be built."""
+    assert dp_vocab_parallel.shards_lm_head(_config())
+    assert not dp_vocab_parallel.shards_lm_head(_config(spec=_spec()))
+
+
+def test_embed_rows_op_gets_the_rank_local_operands(monkeypatch):
+    """With the owned-row op built, an unquantized embedding over the text
+    vocabulary hands it this engine's ids, this rank's table and its first row
+    as [1, 1, ...] operands; only such tables take it."""
+    (layer,) = _build(
+        VocabParallelEmbedding, _layout(4, 2)[3:4], torch.randn(VOCAB, HIDDEN)
+    )
+    calls = []
+
+    def op(ids, table, start):
+        calls.append((ids, table, start))
+        return table.new_zeros((*ids.shape, table.shape[-1]))
+
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", (op, VOCAB))
+    ids = torch.randint(0, VOCAB, (2, 3))
+    out = dp_vocab_parallel.embedding_forward(layer, ids)
+
+    assert out.shape == (2, 3, HIDDEN)
+    ((got_ids, table, start),) = calls
+    assert got_ids.dtype == torch.int32 and torch.equal(got_ids, ids.reshape(1, 1, 6))
+    assert table.shape == (1, 1, 32, HIDDEN)
+    assert torch.equal(table[0, 0], layer.weight)
+    assert start.dtype == torch.int32 and start.tolist() == [[[3 * 32]]]
+
+    assert dp_vocab_parallel._takes_embed_rows(layer, VOCAB)
+    assert not dp_vocab_parallel._takes_embed_rows(layer, VOCAB + 1)
+    layer.num_added_embeddings = 1
+    assert not dp_vocab_parallel._takes_embed_rows(layer, VOCAB)
+    layer.num_added_embeddings = 0
+    _quantized(layer)
+    assert not dp_vocab_parallel._takes_embed_rows(layer, VOCAB)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("table_kind", ["quantized", "added_vocab", "other_vocab"])
+def test_embedding_forward_keeps_the_lookup_for_tables_the_op_skips(
+    monkeypatch, table_kind, compiled
+):
+    """With the owned-row op built, a table it does not take skips the op and
+    gets the reduce-scatter lookup's rows, also in one graph under
+    torch.compile(fullgraph=True)."""
+    torch.manual_seed(0)
+    table = torch.randn(VOCAB, HIDDEN)
+    (rank,) = _layout(1, 1)
+    (layer,) = _build(VocabParallelEmbedding, [rank], table)
+    vocab = VOCAB
+    if table_kind == "quantized":
+        _quantized(layer)
+    elif table_kind == "added_vocab":
+        layer.num_added_embeddings = 1
+    else:
+        vocab = VOCAB + 1
+    calls = []
+
+    def op(ids, table, start):
+        calls.append(ids)
+        return table.new_zeros((*ids.shape, table.shape[-1]))
+
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", (op, vocab))
+    monkeypatch.setattr(dp_vocab_parallel, "_groups", lambda: (rank.dp, rank.tp))
+    forward = dp_vocab_parallel.embedding_forward
+    if compiled:
+        torch._dynamo.reset()
+        forward = torch.compile(forward, backend="eager", fullgraph=True)
+    ids = torch.randint(0, VOCAB, (2, 3))
+
+    out = forward(layer, ids)
+
+    assert calls == []
+    torch.testing.assert_close(out, table[ids], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "build, additional_config, orders, built",
+    [
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)],
+            EMBED_ROWS_ON,
+            (),
+            True,
+            id="built",
+        ),
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)],
+            {DP_VOCAB_EMBED_ROWS_KEY: False},
+            (),
+            False,
+            id="key_off",
+        ),
+        # TPU_DP_VOCAB_PARALLEL alone keeps its reduce-scatter lookup.
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)], {}, (), False, id="key_unset"
+        ),
+        pytest.param(
+            lambda: [_over_tp()], EMBED_ROWS_ON, (), False, id="no_layer_over_dp"
+        ),
+        pytest.param(
+            lambda: [_quantized(_over_dp(VocabParallelEmbedding))],
+            EMBED_ROWS_ON,
+            (),
+            False,
+            id="only_a_table_it_skips",
+        ),
+        pytest.param(
+            lambda: [
+                _quantized(_over_dp(VocabParallelEmbedding)),
+                _over_dp(VocabParallelEmbedding),
+            ],
+            EMBED_ROWS_ON,
+            (),
+            True,
+            id="one_table_it_takes",
+        ),
+        pytest.param(
+            lambda: [_over_dp(ParallelLMHead)],
+            EMBED_ROWS_ON,
+            (),
+            False,
+            id="lm_head_only",
+        ),
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)],
+            EMBED_ROWS_ON,
+            ((0, 1, 2, 3, 4, 5, 6, 7),),
+            False,
+            id="ep_mesh_in_device_id_order",
+        ),
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)],
+            EMBED_ROWS_ON,
+            ((0, 1, 4, 5, 6, 7, 2, 3),),
+            True,
+            id="ep_mesh_in_rank_order",
+        ),
+    ],
+)
+def test_prebuild_embed_rows(monkeypatch, build, additional_config, orders, built):
+    """The owned-row op is built, for decode buckets of up to `max_tokens`
+    ids, with the key on and an embedding over DP that it takes, unless an EP
+    mesh orders the devices other than by rank: every JAX op of one compiled
+    program shares one device order."""
+    from vllm_torchtpu.distributed import ep_mesh
+
+    model = torch.nn.ModuleList(build())
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", "1")
+    config = SimpleNamespace(additional_config=additional_config)
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", None)
+    monkeypatch.setattr(
+        dp_vocab_parallel,
+        "_build_embed_rows_op",
+        lambda vocab_size, max_tokens: ("op", vocab_size, max_tokens),
+    )
+    # Rank r on device ids[r], as on a tpu7x host.
+    monkeypatch.setattr(ep_mesh, "ep_device_ids", lambda: (0, 1, 4, 5, 6, 7, 2, 3))
+    monkeypatch.setattr(ep_mesh, "built_ep_mesh_orders", lambda: orders)
+
+    dp_vocab_parallel.prebuild_embed_rows(model, max_tokens=128, vllm_config=config)
+
+    armed = dp_vocab_parallel._EMBED_ROWS
+    assert armed == ((("op", VOCAB, 128), VOCAB) if built else None)
+
+
+@pytest.mark.parametrize("dp_vocab", [False, True])
+def test_prebuild_embed_rows_warns_with_nothing_over_dp(monkeypatch, dp_vocab):
+    """The key on with no embedding sharded over DP logs that it does nothing,
+    naming the key and TPU_DP_VOCAB_PARALLEL."""
+    model = torch.nn.ModuleList([_over_tp()])
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", str(int(dp_vocab)))
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", None)
+    warnings = []
+    monkeypatch.setattr(
+        dp_vocab_parallel.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+
+    dp_vocab_parallel.prebuild_embed_rows(
+        model,
+        max_tokens=128,
+        vllm_config=SimpleNamespace(additional_config=EMBED_ROWS_ON),
+    )
+
+    assert dp_vocab_parallel._EMBED_ROWS is None
+    assert len(warnings) == 1
+    assert DP_VOCAB_EMBED_ROWS_KEY in warnings[0]
+    assert f"TPU_DP_VOCAB_PARALLEL={int(dp_vocab)}" in warnings[0]
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_prebuild_embed_rows_refuses_a_non_bool_key(monkeypatch, value):
+    """A non-bool value of the key fails at load like at startup."""
+    config = SimpleNamespace(additional_config={DP_VOCAB_EMBED_ROWS_KEY: value})
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", None)
+
+    with pytest.raises(ValueError, match=DP_VOCAB_EMBED_ROWS_KEY):
+        dp_vocab_parallel.prebuild_embed_rows(
+            torch.nn.ModuleList([_over_dp(VocabParallelEmbedding)]),
+            max_tokens=128,
+            vllm_config=config,
+        )
