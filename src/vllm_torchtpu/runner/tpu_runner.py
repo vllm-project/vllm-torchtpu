@@ -1572,6 +1572,22 @@ def _is_async_spec_method(spec: SpeculativeConfig) -> bool:
 _PREFILL_ONLY_STRIP = {"requests": 0, "rows": 0}
 
 
+def _dflash_proposer_cls(
+    architectures: list[str] | None,
+) -> type[DFlashProposer]:
+    """Select the proposer class for ``method == 'dflash'`` by architecture."""
+    archs = set(architectures or ())
+    if archs and archs <= DFLASH2_DRAFT_ARCHITECTURES:
+        return DFlash2Proposer
+    if archs & CANDIDATE_HEAD_DRAFT_ARCHITECTURES:
+        raise NotImplementedError(
+            "Unsupported DFlash2/candidate-head draft architectures on TPU: "
+            f"{sorted(archs)}; pass only architectures from "
+            f"{sorted(DFLASH2_DRAFT_ARCHITECTURES)} or run without "
+            "--speculative-config."
+        )
+    return DFlashProposer
+
 def _prefill_only_strip_log_due(requests: int) -> bool:
     """Log the running strip count at powers of two up to 1024, then every 1024."""
     return requests > 0 and (requests & (requests - 1) == 0 or requests % 1024 == 0)
