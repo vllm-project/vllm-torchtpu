@@ -119,9 +119,26 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
-    # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
-    # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
-    Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    Patch(
+        "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.preproc_in_wait:patch_preproc_in_wait",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.defer_fin:patch_defer_fin",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.fanin_late:patch_fanin_late",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.admit_off:patch_admit_off",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),

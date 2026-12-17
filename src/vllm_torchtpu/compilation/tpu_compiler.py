@@ -331,10 +331,21 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
-    # Packed H2D upload for mamba seed-copy index tensors (host-only; values
-    # and compiled programs are unchanged).
-    "VLLM_TPU_GDN_SEED_COPY_PACKED",
-    "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
+    # Host-only decode scheduler, engine-core, runner, GC, and precompile
+    # orchestration knobs; none of these affect the compiled device program.
+    "VLLM_TPU_ADMIT_OFF",
+    "VLLM_TPU_DEFER_FIN",
+    "VLLM_TPU_FANIN_LATE",
+    "VLLM_TPU_PREPROC_IN_WAIT",
+    "VLLM_TPU_NEWREQ_BLKARR",
+    "VLLM_TPU_PAM_INCR",
+    "VLLM_TPU_GC_WORKER",
+    "VLLM_TPU_GC_WORKER_LOG",
+    "VLLM_TPU_HD_REQVEC",
+    "VLLM_TPU_HD_STAGE_CPU",
+    "VLLM_TPU_L6_SEED_SPEC",
+    "VLLM_TPU_PEER_REPLAY_CLAIMS",
+    "VLLM_TPU_PEER_REPLAY_GROUPS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -409,15 +420,14 @@ _RUNTIME_CACHE_KEY_PATHS = (
 )
 
 # Model directories may hold copy-on-write specializations of the reference
-# kernels (`kernels/`) and the custom-op bridges that call them (`ops/` or
-# `adapter/`), e.g. `models/<model>/kernels/` or `models/<model>/adapter/`.
-# All sit behind the same custom-op boundaries as `vllm_torchtpu/kernels`, so
-# they are hashed the same way. They are discovered rather than listed, so a
-# model that adds one is covered without editing this file. Only directories
-# with one of these names are discovered: a custom-op wrapper anywhere else in
-# a model directory is hashed only if it is listed in _RUNTIME_CACHE_KEY_PATHS
-# or registered by the model directory with `register_compile_cache_key`
-# (below), which also adds the model's own settings.
+# kernels (`kernels/`), custom-op bridges (`ops/` or `adapter/`), and model
+# sampling helpers (`sample/`), e.g. `models/<model>/kernels/` or
+# `models/<model>/sample/`. All sit behind the same custom-op boundaries as
+# `vllm_torchtpu/kernels`, so they are hashed the same way. They are discovered
+# rather than listed, so a model that adds one is covered without editing this
+# file. Only directories with one of these names are discovered: a custom-op
+# wrapper anywhere else in a model directory is hashed only if it is listed in
+# _RUNTIME_CACHE_KEY_PATHS.
 _MODEL_KERNELS_ROOT = "vllm_torchtpu/models"
 _MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops", "adapter", "sample")
 
