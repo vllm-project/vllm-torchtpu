@@ -192,47 +192,6 @@ class _Stage3TransferGroup:
     page_tokens: int
     window_tokens: int | None = None
     request_state: bool = False
-    # A request-state group whose block table is indexed by block column
-    # (align-mode Mamba under prefix caching): the running state is the last
-    # of ``ceil(num_tokens / page_tokens)`` entries, and only it moves.
-    positional_state: bool = False
-    # A request-state group with speculative checkpoints (an MTP decode):
-    # the committed state is followed by ``K`` speculative entries, and only
-    # the committed one is a transfer target. In none mode the table is
-    # exactly those ``K + 1`` entries; in align mode (a positional table) the
-    # ``K`` entries follow the block columns, so the committed state is the
-    # ``-(K + 1)``th of ``ceil(num_tokens / page_tokens) + K`` entries.
-    speculative_blocks: int = 0
-
-    def page_count(self, num_tokens: int) -> int:
-        if num_tokens < 0:
-            raise ValueError("Stage-3 transfer prefix cannot be negative")
-        if self.request_state:
-            return int(num_tokens > 0)
-        return (num_tokens + self.page_tokens - 1) // self.page_tokens
-
-    def transfer_pages(self, ids: Sequence[int], num_tokens: int) -> list[int] | None:
-        """The pages of this group's table that a transfer of ``num_tokens``
-        moves: the live state page of a positional state table (None if the
-        table is not a committed prefix of that length), the table otherwise.
-        """
-        speculative = self.speculative_blocks if self.request_state else 0
-        if speculative and not self.positional_state:
-            pages = list(ids)
-            if num_tokens <= 0 or len(pages) != speculative + 1:
-                return None
-            return pages[:1]
-        if not self.positional_state:
-            return list(ids)
-        pages = list(ids)
-        if (
-            num_tokens <= 0
-            or len(pages)
-            != (num_tokens + self.page_tokens - 1) // self.page_tokens + speculative
-        ):
-            return None
-        committed = pages[-(speculative + 1)]
-        return [committed]
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
@@ -1094,20 +1053,21 @@ class TPURaidenConnectorScheduler:
         self.reqs_to_release: dict[ReqId, int] = {}
 
     def _maybe_truncate_prompt_for_handoff(self, request: "Request") -> None:
-        """P-side: drop the last prompt token so P stops where the handoff does.
+        """P-side: truncate the prompt so P stops where the handoff does.
 
-        The transfer always excludes the final prompt token, since D recomputes
-        it to get its first logits. If P computes it anyway, P sits one token
-        ahead of what it publishes, and anything derived from how far P ran
-        disagrees with the transfer extent.
+        By default P drops the final prompt token, since D recomputes it to
+        get its first logits. For state-bearing models, setting
+        ``TPU_RAIDEN_HANDOFF_ALIGN_TOKENS`` truncates further to a multiple of
+        that alignment unit so the published state lands on a cacheable block
+        boundary (prompts shorter than one unit keep the one-token handoff).
 
-        Two things depend on that. Mamba state advances with every token, so
-        shipping h(N) would have D advance the recurrence over token N a second
-        time; stopping at N-1 ships h(N-1) and D's recompute gives h(N). A
-        sliding window frees pages against `num_computed_tokens` while the
-        connector skips those pages against the transfer extent, and the two
-        disagree whenever `N - W + 1` lands on a page boundary. Stopping at N-1
-        feeds both formulas the same input.
+        Two things depend on stopping at the published prefix. Mamba state
+        advances with every token, so shipping h(N) would have D advance the
+        recurrence over token N a second time; stopping at the handoff keeps
+        the published state aligned with D's recompute start. A sliding window
+        frees pages against ``num_computed_tokens`` while the connector skips
+        those pages against the transfer extent, so stopping at N-1 feeds both
+        formulas the same input.
         """
         if request.num_prompt_tokens <= 1:
             return
@@ -1116,9 +1076,25 @@ class TPURaidenConnectorScheduler:
             return
         if request.prompt_token_ids is None:
             return
-        next_prompt_token_id = request.prompt_token_ids.pop()
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
+        align_tokens = (
+            int(tpu_envs.TPU_RAIDEN_HANDOFF_ALIGN_TOKENS)
+            if self._stage3_has_state_groups()
+            else 0
+        )
+        keep = _stage3_handoff_prefix(int(request.num_prompt_tokens), align_tokens)
+        # The first dropped token: the continuation of the published prefix.
+        next_prompt_token_id = request.prompt_token_ids[keep]
+        while len(request.prompt_token_ids) > keep:
+            request.prompt_token_ids.pop()
+            request._all_token_ids.pop()
+        request.num_prompt_tokens = keep
+        if (
+            isinstance(request, Request)
+            and request.block_hashes
+            and request._block_hasher is not None
+        ):
+            request.block_hashes.clear()
+            request.update_block_hashes()
         if request.kv_transfer_params is None:
             request.kv_transfer_params = {}
         request.kv_transfer_params["_p_side_truncated"] = True
@@ -1929,7 +1905,8 @@ class TPURaidenConnectorScheduler:
         if isinstance(finish_params, dict) and bool(
             finish_params.get("_p_side_truncated")
         ):
-            # The producer already dropped one token; N-1 is already applied.
+            # The producer already stopped at the handoff prefix (N-1, or
+            # shorter when TPU_RAIDEN_HANDOFF_ALIGN_TOKENS is set).
             # It also makes num_tokens equal computed_tokens, which the
             # sliding-window skip needs: the allocator freed against
             # computed_tokens, and any other value picks a different page
