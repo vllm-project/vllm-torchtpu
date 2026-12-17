@@ -46,6 +46,11 @@ ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 # sequencing only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 
+# Opt-in startup log line with the engine's parallel configuration. Off by
+# default. It changes no compiled graph, so it is listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+EMIT_PLACEMENT_KEY = "tpu_emit_placement"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",
