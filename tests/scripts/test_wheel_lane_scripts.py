@@ -208,22 +208,10 @@ class TestWheelLaneScripts(unittest.TestCase):
         if shutil.which("git") is None:
             self.skipTest("needs git")
         root = self._tree(["release/lib.sh", "release/set_test_wheel_version.sh"], {})
-        git_env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
-
-        def git(*args: str) -> str:
-            return subprocess.run(
-                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
-                + list(args),
-                env={**self.env, **git_env},
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.strip()
-
-        git("init", "-q")
-        git("add", "-A")
-        git("commit", "-q", "-m", "a commit")
-        version = f"0.0.0+g{git('rev-parse', 'HEAD')[:12]}"
+        self._git(root, "init", "-q")
+        self._git(root, "add", "-A")
+        self._git(root, "commit", "-q", "-m", "a commit")
+        version = f"0.0.0+g{self._git(root, 'rev-parse', 'HEAD')[:12]}"
         script = str(root / ".buildkite/release/set_test_wheel_version.sh")
 
         # Run from another directory: the version is the script's checkout's.
@@ -439,6 +427,7 @@ class TestWheelLaneScripts(unittest.TestCase):
 
         done = self._bash_release(script)
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"Commit: {gated}", done.stdout)
         self.assertEqual(
             self._log("build.log").splitlines(), ["version=1.2.3 vllm=pin"]
         )
