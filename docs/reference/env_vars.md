@@ -190,6 +190,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
 | `VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION` | `False` | On a pipeline Stage-3 KV producer, enqueues the finishing-step KV materialization without waiting, records a device event behind it, and parks send registration until the next `process_send_load` drains it once the event completes. |
+| `VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S` | `60.0` | Stage-3 consumer workers under QWEN4_EXP_PD_LOCAL_ADMISSION (distributed/kv_transfer/tpu_connector.py): how long a rank keeps a native receive terminal whose source request ID it has not bound yet (its own submit pass for that load has not run), replaying it once the binding exists; past that the terminal is dropped. 0 drops such a terminal at once. Host-only. |
 
 ---
 
