@@ -135,6 +135,8 @@ def _run(body, args):
         (3072, 1536, 2, 2.0, True, "int8", 0),
         (3328, 512, 4, 1.0, False, "e4m3", 0),  # chunk 416: real + pad rows per scale
         (4096, 512, 2, 1.0, False, "e4m3", 2),  # two trailing (replica) groups
+        (4096, 2048, 4, 1.0, False, "e4m3", 0),  # 2 column tiles (served layout)
+        (8192, 2048, 4, 1.0, False, "e4m3", 0),  # 4 parts x 2 column tiles
     ],
 )
 def test_fused_matches_chain_bitwise(

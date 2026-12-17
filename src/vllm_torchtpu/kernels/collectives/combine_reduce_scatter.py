@@ -29,11 +29,12 @@ stay in VMEM (two units deep). The combine output never goes to HBM.
 The ring step of a unit runs one (256-row, up to 1536-lane) tile per grid
 step, beside the next unit's combine items: each step starts the local copies of
 the next tile's HBM inputs (the sibling's pair partial, the previous step's
-int8 and scales), runs its combine item while they land, then dequantizes,
-adds and requantizes its tile and sends it to the ring neighbour straight
-from VMEM. So the ring's copies hide under the combine's MXU work instead of
-blocking the TensorCore between items. Every element's arithmetic is the two
-kernels' (same combine roundings, same ring order), except that the ring's
+int8 and scales), dequantizes, adds and requantizes its own tile and sends it
+to the ring neighbour straight from VMEM, then runs its combine item while the
+copies land. So the ring's copies hide under the combine's MXU work instead of
+blocking the TensorCore between items, and each send leaves a combine
+earlier. Every element's arithmetic is the two kernels' (same combine
+roundings, same ring order), except that the ring's
 int8 carries one scale per SCALE_ROWS rows instead of qar_reduce_scatter's 32:
 qrs.reduce_scatter_ref(..., scale_rows=SCALE_ROWS) is its exact reference.
 
@@ -66,6 +67,10 @@ assert _CHUNK_ROWS <= 256
 _TILES_PER_CHUNK = _CHUNK_ROWS // _TILE_ROWS
 _N_CHUNK = 256  # output columns per MXU product / store
 _FUSED_MAX_CHUNKS = 2
+# Row windows per item whose DMAs start straight-line (more take a loop).
+_ISSUE_UNROLL = 16
+# ystage slots before the own-row slots (the sibling items' double buffer).
+_OWN_SLOT0 = 2
 _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 _FP8_WEIGHTS = (jnp.float8_e4m3fn, jnp.float8_e5m2)
 # Ring tile send buffers (a tile's send is waited that many tiles later), the
@@ -197,10 +202,10 @@ def _vmem_bytes(
     return (
         2 * tiles * _TILE_ROWS * w * 2  # double-buffered routed row tiles
         + TB * w * 4  # f32 accumulator (blocks of > 2 chunks)
-        + 2 * TB * w * 2  # output staging
+        + 2 * TB * w * 2  # output staging (ystage's first _OWN_SLOT0 slots)
         + shared_k * hidden * (3 if fp8 else 2)  # resident bf16 weight (+ fp8 stage)
         + 2 * TB * shared_k * 2  # activation blocks
-        + 2 * 2 * th * w * 2  # own rows of two ring units
+        + 2 * 2 * th * w * 2  # own rows of two ring units (ystage's other slots)
         + 2 * 2 * tile * (2 + 1)  # ring tile inputs: bf16 partials, 8-bit previous
         + (nob * 2 + 2 * 2 * 2) * tile  # 8-bit sends, bf16 final rows
     )
@@ -448,7 +453,6 @@ def _fused_call(
         acc,
         sems,
         ystage,
-        ysem,
         ws_vmem,
         ws_sem,
         *rest,
@@ -459,7 +463,6 @@ def _fused_call(
             sib_recv,
             rs_send,
             rs_recv,
-            yown,
             rbuf,
             pq,
             ps,
@@ -617,14 +620,12 @@ def _fused_call(
                 for cp in prev:
                     cp.wait()
 
-            rows = pl.ds(
-                pl.multiple_of((lax.rem(g // ntile, 2) * bpp + r) * TB, TB), TB
-            )
+            own = lax.rem(g // ntile, 2) * bpp + r
 
             def acc_of(d, with_prev):
-                a = yown[d, rows, pl.ds(c * wb, wb)].astype(F32) + rbuf[sl, d].astype(
+                a = ystage[_OWN_SLOT0 + d * 2 * bpp + own, :, pl.ds(c * wb, wb)].astype(
                     F32
-                )
+                ) + rbuf[sl, d].astype(F32)
                 if with_prev:
                     a = a + _deq_tile(pq[sl, d], ps[sl, d])
                 return a
@@ -673,6 +674,15 @@ def _fused_call(
         @pl.when(g_next >= 0)
         def _():
             prefetch(g_next)
+
+        # ---- this step's ring tile, before the step's combine item so its
+        # sends reach the links one combine earlier. It reads the own rows of
+        # a unit whose last own item was the previous step's.
+        g_now = tstep_ref[k]
+
+        @pl.when(g_now >= 0)
+        def _():
+            process(g_now)
 
         # ---- the combine of item k (token block sched[k], column half half[k])
         def ws_copies():
@@ -723,20 +733,41 @@ def _fused_call(
         def _():
             issue(0)
 
-        @pl.when(k + 1 < K)
-        def _():
-            issue(k + 1)
+        def issue_flat(item):
+            # issue(item) for its first _ISSUE_UNROLL windows as straight-line
+            # predicated starts whose SMEM reads all come first: in a loop, each
+            # start's DMA descriptor stores order the next start's reads.
+            nxt = jnp.minimum(item, K - 1)
+            blk = sched_ref[nxt]
+            count = jnp.where(item < K, count_ref[blk], 0)
+            cols = pl.ds(pl.multiple_of(half_ref[nxt] * w, 128), w)
+            par = item % 2
+            firsts = [tiles_ref[blk * maxt + i] for i in range(_ISSUE_UNROLL)]
+            for i, t_ in enumerate(firsts):
+
+                @pl.when(i < count)
+                def _(i=i, t_=t_):
+                    x0 = pl.multiple_of(t_ * _WINDOW_ALIGN, _WINDOW_ALIGN)
+                    pltpu.make_async_copy(
+                        x_hbm.at[pl.ds(x0, _TILE_ROWS), cols],
+                        buf.at[par, pl.ds(i * _TILE_ROWS, _TILE_ROWS)],
+                        sems.at[par],
+                    ).start()
+
+            @pl.when(count > _ISSUE_UNROLL)
+            def _():
+                def body(i, c):
+                    tile_copy(nxt, i, par).start()
+                    return c
+
+                lax.fori_loop(_ISSUE_UNROLL, count, body, 0)
+
+        issue_flat(k + 1)
 
         blk = sched_ref[kc]
         d = half_ref[kc]
         parity = k % 2
         n = count_ref[blk]
-
-        def own_write(item, par):
-            rows = pl.ds(pl.multiple_of(own_ref[item] * TB, TB), TB)
-            return pltpu.make_async_copy(
-                ystage.at[par], yown.at[half_ref[item], rows], ysem.at[par]
-            )
 
         @pl.when(k < K)
         def _():
@@ -830,6 +861,12 @@ def _fused_call(
                     xs = jnp.where(live, xs, jnp.zeros_like(xs))
                 return xs.astype(p_dtype)
 
+            # Own items land in their ring unit's slot, sibling items in the
+            # staging slot their d2d send reads.
+            yslot = jnp.where(
+                own_ref[kc] >= 0, _OWN_SLOT0 + d * 2 * bpp + own_ref[kc], parity
+            )
+
             def output_pass(routed):
                 # tc_combine_shared's roundings: out = bf16(bf16(routed) *
                 # routed_scale + bf16(act @ W) * w_scale).
@@ -841,7 +878,7 @@ def _fused_call(
                     r = routed(sl).astype(BF16)
                     if routed_scale != 1.0:
                         r = r * jnp.asarray(routed_scale, BF16)
-                    ystage[parity, :, sl] = (r.astype(F32) + s.astype(F32)).astype(BF16)
+                    ystage[yslot, :, sl] = (r.astype(F32) + s.astype(F32)).astype(BF16)
 
             for ncs in range(1, _FUSED_MAX_CHUNKS + 1):
 
@@ -893,30 +930,15 @@ def _fused_call(
                     )
                 pl.semaphore_wait(barrier, _N)
 
-            @pl.when(own_ref[k] >= 0)
-            def _():
-                own_write(k, parity).start()
-
             @pl.when(own_ref[k] < 0)
             def _():
                 sib_copy(k, parity).start()
 
         prev_item = kc - jnp.where(k < K, 1, 0)
 
-        @pl.when((k > 0) & (k <= K) & (own_ref[prev_item] >= 0))
-        def _():
-            own_write(prev_item, 1 - parity).wait()
-
         @pl.when((k > 0) & (k <= K) & (own_ref[prev_item] < 0))
         def _():
             sib_copy(prev_item, 1 - parity).wait_send()
-
-        # ---- this step's ring tile
-        g_now = tstep_ref[k]
-
-        @pl.when(g_now >= 0)
-        def _():
-            process(g_now)
 
         @pl.when(k == KG - 1)
         def _():
@@ -953,8 +975,8 @@ def _fused_call(
         pltpu.VMEM((2, maxt * _TILE_ROWS, w), BF16),
         pltpu.VMEM((TB, w), F32),
         pltpu.SemaphoreType.DMA((2,)),
-        pltpu.VMEM((2, TB, w), BF16),
-        pltpu.SemaphoreType.DMA((2,)),
+        # staging slots, then own rows of two ring units per column half
+        pltpu.VMEM((_OWN_SLOT0 + 4 * bpp, TB, w), BF16),
         pltpu.VMEM((2, ks, w), BF16),
         pltpu.SemaphoreType.DMA((2,)),
     ]
@@ -965,7 +987,6 @@ def _fused_call(
         pltpu.SemaphoreType.DMA((n_sib,)),
         pltpu.SemaphoreType.DMA((4 * G,)),
         pltpu.SemaphoreType.DMA((4 * G,)),
-        pltpu.VMEM((2, 2 * th, w), BF16),  # own rows of two ring units
         pltpu.VMEM((2, 2, qrs.TILE, wb), BF16),  # rbuf: sibling partial tiles
         pltpu.VMEM((2, 2, qrs.TILE, wb), rdt),  # pq
         pltpu.VMEM((2, 2, sr, sw), jnp.uint32),  # ps
