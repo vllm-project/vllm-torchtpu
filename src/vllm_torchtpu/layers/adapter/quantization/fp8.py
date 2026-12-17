@@ -1215,6 +1215,13 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             prebuild_routing_moe(layer, activation=activation_str),
         )
 
+    def _checked_activation(self) -> str:
+        activation_str = self._tpu_activation_str
+        assert activation_str is not None, (
+            "[moe] process_weights_after_loading did not run for this layer"
+        )
+        return activation_str
+
     def apply_monolithic(
         self,
         layer: RoutedExperts,
@@ -1228,10 +1235,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # gather, which this method does not request.
         assert x_scale is None, "TPU FP8 MoE takes unquantized input"
         layer = cast("TpuRoutedExperts", layer)
-        activation_str = self._tpu_activation_str
-        assert activation_str is not None, (
-            "[moe] process_weights_after_loading did not run for this layer"
-        )
+        self._checked_activation()
         # The fused EP kernel takes this rank's own tokens and returns this
         # rank's own tokens: it routes, exchanges, computes and combines inside
         # one program. Keyed on the same predicate `supports_internal_mk` uses,
@@ -1305,16 +1309,67 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(
+        topk_weights, topk_ids = self.route(layer, x, router_logits)
+        return self._apply_gmm(layer, x, topk_weights, topk_ids)
+
+    def route(
+        self, layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(topk_weights, topk_ids)`` of ``x``'s rows, as ``apply_routed``
+        takes them."""
+        return moe_routing.route(
             layer,
             x,
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
 
+    def takes_routes(self) -> bool:
+        """Whether ``apply_routed`` runs this layer: it is not armed for a
+        fused kernel that routes inside its own program."""
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+        from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
+        from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
+
+        return not (
+            self._use_adaptive_fused_moe
+            or fused_moe_ep_supported(self)
+            or routing_moe_supported(self)
+            or moe_tp_decode_supported(self)
+        )
+
+    def apply_routed(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """``apply_monolithic`` on routes the caller computed (``route``), for
+        a model that routes its tokens apart from where it runs the experts;
+        the layer must ``takes_routes()``. A runner armed for fused_moe_decode
+        does not see these calls, so they run the GMM whatever the token
+        count."""
+        if not self.takes_routes():
+            raise NotImplementedError(
+                "Precomputed routes run on the GMM path, but this layer is "
+                "armed for a fused MoE kernel that routes itself."
+            )
+        return self._apply_gmm(
+            cast("TpuRoutedExperts", layer), x, topk_weights, topk_ids
+        )
+
+    def _apply_gmm(
+        self,
+        layer: TpuRoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
         # Either reason to take the collectives from vLLM leaves the routing
         # tensors local here, still holding this rank's own tokens. (The third
-        # reason, the fused EP kernel, returned above.)
+        # reason, the fused EP kernel, routes in its own program and never
+        # gets here.)
         owns_collectives = moe_owns_collectives()
 
         if envs.TPU_MOE_SKIP_PADDED_TOKENS:
@@ -1340,7 +1395,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             "topk_ids": topk_ids,
             "experts_start": layer._experts_start,
             "topk": layer.moe_config.experts_per_token,
-            "activation": activation_str,
+            "activation": self._checked_activation(),
         }
         if self.ring_replicas is not None:
             kwargs["ring_replicas"] = self.ring_replicas
