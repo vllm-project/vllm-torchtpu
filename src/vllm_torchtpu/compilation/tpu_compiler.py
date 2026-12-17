@@ -363,29 +363,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
-    # Host-only decode scheduler, engine-core, runner, GC, and precompile
-    # orchestration knobs; none of these affect the compiled device program.
-    "VLLM_TPU_ADMIT_OFF",
-    "VLLM_TPU_FAST_COMPILED_CALL",
-    "VLLM_TPU_FAST_CALL_GUARD_MEMO",
-    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
-    "VLLM_TPU_FAST_CALL_LOG_EVERY",
-    "VLLM_TPU_FAST_CALL_HELPERS",
-    "VLLM_TPU_DEFER_FIN",
-    "VLLM_TPU_FANIN_LATE",
-    "VLLM_TPU_PREPROC_IN_WAIT",
-    "VLLM_TPU_REASONING_COUNT_FAST",
-    "VLLM_TPU_NEWREQ_BLKARR",
-    "VLLM_TPU_NEWREQ_REFRESH_SKIP",
-    "VLLM_TPU_LOG_STEP_BUCKETS",
-    "VLLM_TPU_PAM_INCR",
-    "VLLM_TPU_GC_WORKER",
-    "VLLM_TPU_GC_WORKER_LOG",
-    "VLLM_TPU_HD_REQVEC",
-    "VLLM_TPU_HD_STAGE_CPU",
-    "VLLM_TPU_L6_SEED_SPEC",
-    "VLLM_TPU_PEER_REPLAY_CLAIMS",
-    "VLLM_TPU_PEER_REPLAY_GROUPS",
+    # Host-only spec-decode staging knob: never affects compiled model graphs.
+    "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
