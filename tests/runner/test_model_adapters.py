@@ -245,7 +245,7 @@ def test_kv_cache_manager_checks_the_runner_state_the_adapter_must_set(
     adapter.initialize_kv_cache = init_but_skip
     manager.model_adapter = adapter
     with pytest.raises(RuntimeError, match=skipped):
-        manager.initialize_kv_cache(NS(num_blocks=None))
+        manager.initialize_kv_cache(NS(num_blocks=None, kv_cache_groups=[]))
 
 
 def _spec(method, *, eagle=False, adaptive=False):
@@ -408,6 +408,7 @@ def test_capture_model_precompiles_the_adapter_inputs(monkeypatch):
     runner.vllm_config = runner.device = runner.model = None
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner._megakernel = None
     runner.num_tokens_paddings = [16, 32]
     runner.num_reqs_max_model_len, runner.num_reqs_most_model_len = 4, None
     calls = []
