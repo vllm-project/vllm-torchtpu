@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call
 
 import pytest
+from vllm.config import ParallelConfig
 
 from vllm_torchtpu.distributed import pp_slices
 from vllm_torchtpu.distributed import tpu_mp_multihost as mp
@@ -55,6 +56,13 @@ def test_rendezvous_port(monkeypatch, override, expected):
     assert mp._rendezvous_port(9000) == expected
 
 
+@pytest.mark.parametrize("seconds", [None, 10800])
+def test_rendezvous_waits_default_300_s_unless_vllm_sets_a_cpu_timeout(seconds):
+    config = ParallelConfig(cpu_distributed_timeout_seconds=seconds)
+    expected = timedelta(seconds=300 if seconds is None else seconds)
+    assert mp._rendezvous_timeout(config) == expected
+
+
 @pytest.mark.parametrize(
     "slices", [None, [], [4, 2]], ids=["unset", "one_slice", "agreed"]
 )
@@ -86,6 +94,7 @@ def test_rendezvous_orders_peers_and_shares_session(monkeypatch, rank, slices):
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="test",
+        timeout=timedelta(seconds=77),
         slices=slices,
     ) == (["10.0.0.1", "10.0.0.2"], ["10.0.0.1", "10.0.0.2"], "12345")
     create_store.assert_called_once_with(
@@ -93,7 +102,7 @@ def test_rendezvous_orders_peers_and_shares_session(monkeypatch, rank, slices):
         port=9001,
         world_size=2,
         is_master=rank == 0,
-        timeout=timedelta(seconds=300),
+        timeout=timedelta(seconds=77),
     )
     expected_sets = [
         call(f"test_ip_{rank}", f"10.0.0.{rank + 1}"),
@@ -104,7 +113,7 @@ def test_rendezvous_orders_peers_and_shares_session(monkeypatch, rank, slices):
     if rank == 0:
         expected_sets.append(call("test_xprof_session_id", "12345"))
     assert store.set.call_args_list == expected_sets
-    store.wait.assert_called_once_with(list(values), timedelta(seconds=300))
+    store.wait.assert_called_once_with(list(values), timedelta(seconds=77))
     assert mp._keepalive_stores == ([store] if rank == 0 else [])
 
 
@@ -130,6 +139,7 @@ def test_rendezvous_rejects_duplicate_slicebuilder_hosts(monkeypatch):
             master_addr="2001:db8::1",
             port=9001,
             key_prefix="test",
+            timeout=mp._RENDEZVOUS_TIMEOUT,
         )
 
 
@@ -146,7 +156,14 @@ def bootstrap(monkeypatch):
 
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("base_port", [None, "8500"])
-def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
+@pytest.mark.parametrize(
+    "cpu_timeout, rendezvous_timeout",
+    [(None, timedelta(seconds=300)), (timedelta(hours=3), timedelta(hours=3))],
+    ids=["default", "cpu-timeout"],
+)
+def test_mp_bootstrap_and_reentry(
+    monkeypatch, bootstrap, rank, base_port, cpu_timeout, rendezvous_timeout
+):
     rendezvous, topology = bootstrap
     if base_port is not None:
         monkeypatch.setenv("TORCH_TPU_BASE_PORT", base_port)
@@ -156,6 +173,7 @@ def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
         local_world_size=4,
         master_addr="10.0.0.1",
         master_port=9000,
+        cpu_distributed_timeout=cpu_timeout,
     )
     mp.prepare_mp_multihost_env(config)
     rendezvous.assert_called_once_with(
@@ -164,6 +182,7 @@ def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_nnodes",
+        timeout=rendezvous_timeout,
         slices=[],
     )
     topology.assert_called_once_with(8)
@@ -219,6 +238,7 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         data_parallel_master_ip="10.0.0.1",
         world_size=2,
         local_world_size=2,
+        cpu_distributed_timeout=timedelta(seconds=10800),
     )
     assert mp.prepare_mp_multihost_dp_env(config, 8)
     rendezvous.assert_called_once_with(
@@ -227,6 +247,7 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_dp",
+        timeout=timedelta(seconds=10800),
         check_host_ips=ANY,
     )
     topology.assert_called_once_with(8)
@@ -252,6 +273,7 @@ def test_failed_bootstrap_can_retry(bootstrap):
         local_world_size=4,
         master_addr="10.0.0.1",
         master_port=9000,
+        cpu_distributed_timeout=None,
     )
     with pytest.raises(RuntimeError, match="peer timeout"):
         mp.prepare_mp_multihost_env(config)
@@ -341,8 +363,6 @@ def test_dp_refuses_two_slices_on_one_host(monkeypatch, host_ips, repeated):
     ],
 )
 def test_local_tpu_worker_count(tp_size, dp_size, dp_local, nnodes, expected):
-    from vllm.config import ParallelConfig
-
     pc = ParallelConfig(
         tensor_parallel_size=tp_size,
         data_parallel_size=dp_size,
@@ -372,6 +392,7 @@ def test_mp_ipv6_slicebuilder_uses_self_published_hosts(monkeypatch, bootstrap, 
                 local_world_size=4,
                 master_addr=leader_dns,
                 master_port=9000,
+                cpu_distributed_timeout=None,
             )
         )
     else:
@@ -384,6 +405,7 @@ def test_mp_ipv6_slicebuilder_uses_self_published_hosts(monkeypatch, bootstrap, 
                 data_parallel_master_ip=leader_dns,
                 world_size=2,
                 local_world_size=2,
+                cpu_distributed_timeout=None,
             ),
             8,
         )
@@ -429,6 +451,7 @@ def test_rendezvous_publishes_local_lws_ipv6_hostname(monkeypatch):
         master_addr=leader_dns,
         port=9001,
         key_prefix="test",
+        timeout=mp._RENDEZVOUS_TIMEOUT,
     )
     assert host_ips == ["2001:db8::9", "fd00:1::a"]
     assert sb_hosts == [leader_dns, worker1_dns]
@@ -472,6 +495,7 @@ def test_hosts_that_cut_the_pipeline_differently_stop_at_the_rendezvous(monkeypa
             master_addr="10.0.0.1",
             port=9001,
             key_prefix="test",
+            timeout=mp._RENDEZVOUS_TIMEOUT,
             slices=[],
         )
     assert stored["test_slices_1"] == b""
@@ -486,6 +510,7 @@ def _sliced_config(rank, nnodes, local_world_size, pp):
         master_port=9000,
         pipeline_parallel_size=pp,
         world_size=nnodes * local_world_size,
+        cpu_distributed_timeout=None,
     )
 
 
@@ -517,6 +542,7 @@ def test_a_slice_of_two_hosts_describes_its_own_hosts(bootstrap, rank):
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_nnodes",
+        timeout=timedelta(seconds=300),
         slices=[4, 4],
     )
     first = rank // 2 * 2

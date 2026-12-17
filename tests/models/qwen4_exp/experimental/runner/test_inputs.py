@@ -663,6 +663,7 @@ def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
         max_num_tokens=8,
         drafter=None,
         _pp_is_last=True,
+        speculative_config=None,
         _is_async_drafter=False,
         _check_model_adapter_support=lambda: None,
         _resolve_bf16_moe_skip_policy=lambda: NS(enabled=False),
@@ -673,6 +674,10 @@ def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
         _arm_hier_reduce_scatter=lambda: None,
         _update_num_xla_graphs=lambda case: None,
     )
+    # The real draft-load barrier step: without a speculative config it waits
+    # for nothing.
+    barrier_step = tpu_runner.TPUModelRunner._maybe_draft_load_barrier
+    runner._maybe_draft_load_barrier = barrier_step.__get__(runner)
     tpu_runner.TPUModelRunner.load_model(runner)
     assert adapter.cache == "cache"
     assert armed == [
