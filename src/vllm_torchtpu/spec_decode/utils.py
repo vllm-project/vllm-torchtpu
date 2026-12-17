@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
+    from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 
 
 def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:
