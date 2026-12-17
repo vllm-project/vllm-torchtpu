@@ -84,8 +84,8 @@ window line, plus one install line.
 from __future__ import annotations
 
 import inspect
-import os
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.core import l6_ab as _ab
 from vllm_torchtpu.logger import init_logger
 
@@ -183,13 +183,7 @@ def configured() -> bool:
 
 
 def _check_every() -> int:
-    raw = os.environ.get(CHECK_ENV, "").strip()
-    if not raw:
-        return 0
-    v = int(raw)
-    if v < 0:
-        raise ValueError(f"{CHECK_ENV} must be >= 0, got {v}")
-    return v
+    return envs.VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK
 
 
 def _code_file(fn) -> str:
@@ -886,7 +880,7 @@ def install(kvm, check: int | None = None) -> EngineAllocFast | None:
         "scheduler block %d, partial hash hits %s, twins %s "
         "(certificates read %d managers)",
         ENV,
-        os.environ.get(ENV, ""),
+        envs.VLLM_TPU_L6_ENGINE_ALLOC_FAST,
         ea.check,
         len(kvm.coordinator.single_type_managers),
         *(
