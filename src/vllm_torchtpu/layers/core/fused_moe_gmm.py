@@ -35,6 +35,7 @@ from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
 )
+from vllm_torchtpu.kernels.megablox.row_copy import gather_rows
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
 )
@@ -1212,6 +1213,7 @@ def onehot_permute(hidden_states: jax.Array, token_sorted: jax.Array) -> jax.Arr
         "axis",
         "num_members",
         "collective_id",
+        "row_gather",
     ),
 )
 def fused_moe_scatter_planned(
@@ -1227,6 +1229,7 @@ def fused_moe_scatter_planned(
     me: jax.Array,
     expected: jax.Array,
     extra: tuple[jax.Array, ...] | None = None,
+    src_rows=None,
     tail=None,
     *,
     activation: str,
@@ -1236,17 +1239,35 @@ def fused_moe_scatter_planned(
     axis,
     num_members,
     collective_id: int,
+    row_gather: bool = False,
 ):
     """`fused_moe_scatter` from its route plan (see `scatter_route_plan`):
     sorted route ``j`` computes row ``token_sorted[j]`` of ``hidden_states``
     (out of range: a zero row) with the expert its position in
     ``group_sizes`` names, and its output goes to row ``dest_row[j]`` of
-    member ``dest_member[j]``."""
+    member ``dest_member[j]``.
+
+    ``row_gather``: ``hidden_states`` holds whole-tile rows [R, 16, H / 16]
+    and `gather_rows` copies out the computed routes' rows, the same rows
+    the one-hot permute gives; ``src_rows`` [1] (default R) bounds the rows
+    they come from."""
     if w1_scale.ndim == 3:
         w1_scale = jnp.expand_dims(w1_scale, 2)
     if w2_scale.ndim == 3:
         w2_scale = jnp.expand_dims(w2_scale, 2)
-    x = onehot_permute(hidden_states, token_sorted)
+    if row_gather:
+        # The expert kernel takes rows in whole 16-row tiles; it pads the
+        # same way when the routes are not.
+        pad = -token_sorted.shape[0] % 16
+        if pad:
+            token_sorted, dest_member, dest_row = (
+                jnp.pad(a, (0, pad)) for a in (token_sorted, dest_member, dest_row)
+            )
+        if src_rows is None:
+            src_rows = jnp.full((1,), hidden_states.shape[0], jnp.int32)
+        x = gather_rows(hidden_states, token_sorted, group_sizes, src_rows)
+    else:
+        x = onehot_permute(hidden_states, token_sorted)
     return gmm_v2_mlp_scatter(
         x,
         w1,

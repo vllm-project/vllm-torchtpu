@@ -161,8 +161,8 @@ def layer_exchange(
     return tuple(sorted(keywords.items()))
 
 
-def _get_op(*, topk, activation, rhs_quant_dtype, shared=False, exchange):
-    key = (topk, activation, rhs_quant_dtype, shared, exchange)
+def _get_op(*, topk, activation, rhs_quant_dtype, shared=False, scaled=True, exchange):
+    key = (topk, activation, rhs_quant_dtype, shared, scaled, exchange)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -226,14 +226,48 @@ def _get_op(*, topk, activation, rhs_quant_dtype, shared=False, exchange):
             shared=shared_output,
         )
 
-    body = fn_shared if shared else fn
+    def fn_unscaled(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        experts_start: jax.Array,
+    ) -> jax.Array:
+        return run(x, w1, w2, None, None, topk_weights, topk_ids, experts_start)
+
+    def fn_unscaled_shared(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        experts_start: jax.Array,
+        shared_output: jax.Array,
+    ) -> jax.Array:
+        return run(
+            x,
+            w1,
+            w2,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            experts_start,
+            shared=shared_output,
+        )
+
+    if scaled:
+        body = fn_shared if shared else fn
+    else:
+        body = fn_unscaled_shared if shared else fn_unscaled
     # One mesh axis per dimension: the operands carry two leading unit axes.
     spec = PartitionSpec(DP_AXIS, TP_AXIS)
     op = pallas.jax_op(
         f"pallas::ragged_a2a_moe_{len(_OPS)}",
         body,
         mesh=mesh,
-        input_partition_specs=(spec,) * (8 + shared),
+        input_partition_specs=(spec,) * (6 + 2 * scaled + shared),
         # A tuple of per-output specs: a bare PartitionSpec is not a tuple, so
         # torch_tpu would read its first axis name as the whole spec.
         output_partition_specs=(spec,),
@@ -244,7 +278,8 @@ def _get_op(*, topk, activation, rhs_quant_dtype, shared=False, exchange):
     logger.info_once(
         "Ragged A2A MoE armed | topk=%d activation=%s dp=%d tp=%d | one-hot "
         "permute threshold %d routed rows (full decode step: %d routed rows) | "
-        "streamed combine %s, owner combine %s, owner tail %s",
+        "streamed combine %s, owner combine %s, row gather %s, row scatter %s, "
+        "owner tail %s, routing dma %s, send index rows minor %s",
         topk,
         activation,
         mesh.shape[DP_AXIS],
@@ -253,7 +288,11 @@ def _get_op(*, topk, activation, rhs_quant_dtype, shared=False, exchange):
         step_routed_rows,
         "on" if keywords["streamed_combine"] else "off",
         "on" if keywords["owner_combine"] else "off",
+        "on" if keywords["row_gather"] else "off",
+        "on" if keywords["row_scatter"] else "off",
         "on" if keywords["owner_tail"] else "off",
+        "on" if keywords["routing_dma"] else "off",
+        "on" if keywords["send_index_rows_minor"] else "off",
     )
     _log_capacity(mesh, topk, onehot_threshold, step_routed_rows)
     return op
@@ -367,14 +406,15 @@ def admit_ragged_a2a(layer, quant_method) -> None:
 
 
 def prebuild_ragged_a2a_moe(
-    layer, quant_method, *, activation, rhs_quant_dtype=None
+    layer, quant_method, *, activation, rhs_quant_dtype=None, scaled=True
 ) -> None:
     """Arm ``quant_method`` for the exchange of ``layer`` (admitted by
     ``admit_ragged_a2a``) and build the mesh and ops at weight load, outside
-    the traced forward. Decides the layer's owner combine
-    (``decode_switches.arm_owner_combine``) for the op and the MoE runner from
-    the current config's switches, which also give the exchange paths recorded
-    in ``EXCHANGE_ATTR`` for the forwards."""
+    the traced forward. ``scaled=False``: the op for unscaled (bf16) experts.
+    Decides the layer's owner combine (``decode_switches.arm_owner_combine``)
+    for the op and the MoE runner from the current config's switches, which
+    also give the exchange paths recorded in ``EXCHANGE_ATTR`` for the
+    forwards."""
     switches = decode_switches.get(get_current_vllm_config_or_none())
     owner_combine = decode_switches.arm_owner_combine(layer, switches)
     exchange = layer_exchange(switches, owner_combine=owner_combine)
@@ -386,6 +426,7 @@ def prebuild_ragged_a2a_moe(
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
             shared=shared,
+            scaled=scaled,
             exchange=exchange,
         )
     setattr(quant_method, RAGGED_A2A_ARMED_ATTR, True)
@@ -395,8 +436,8 @@ def ragged_a2a_fused_moe_gmm(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     experts_start: torch.Tensor,
@@ -411,7 +452,11 @@ def ragged_a2a_fused_moe_gmm(
     vLLM's TP all-reduce, except with ``owner_combine`` (the owner combine
     armed for the layer), where it is already summed over TP and includes
     ``shared_output`` (this rank's shared-expert partial) when given.
-    ``exchange``: the layer's ``EXCHANGE_ATTR``."""
+    Unscaled (bf16) experts pass ``None`` for both scales; ``exchange``: the
+    layer's ``EXCHANGE_ATTR``."""
+    scaled = w1_scale is not None
+    if scaled != (w2_scale is not None):
+        raise ValueError("TPU_MOE_RAGGED_A2A needs both expert scales or neither")
     if shared_output is not None and not owner_combine:
         raise ValueError("shared_output needs the owner combine of the layer")
     op = _get_op(
@@ -419,14 +464,15 @@ def ragged_a2a_fused_moe_gmm(
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
         shared=shared_output is not None,
+        scaled=scaled,
         exchange=exchange,
     )
+    scales = (w1_scale, w2_scale) if scaled else ()
     stacked = (
         hidden_states,
         w1,
         w2,
-        w1_scale,
-        w2_scale,
+        *scales,
         topk_weights,
         topk_ids.to(torch.int32),
         experts_start.reshape(1),

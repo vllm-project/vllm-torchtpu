@@ -20,9 +20,13 @@ belongs to one parent switch, which turns it on; the section's ``off`` list
 (path names) turns single paths off again. ``PATHS`` is the one list of
 paths, and ``PARENTS`` reads each parent switch. A path stays off by default
 until its owner has timed what its ``default_when`` names; it then runs by
-default and leaves the table. The ragged exchange's streamed and owner
-combines are the exception: they also change the order, and the owner
-combine the precision, of the additions that sum a token's outputs.
+default and leaves the table. Some of the ragged exchange's paths are the
+exception: its streamed and owner combines also change the order, and the
+owner combine the precision, of the additions that sum a token's outputs;
+the unquantized layers it takes return partials that can round differently.
+A path that needs another path (``Path.needs``) is refused without it; a path
+that acts only with a layer's own decision (the owner tail) follows that
+decision in ``exchange_keywords``.
 
 The section travels in ``VllmConfig.additional_config``, so every process
 that holds the engine's config resolves the same switches. It stays in the
@@ -69,13 +73,14 @@ class Path:
     """A path: its name in the off list, the switch that turns it on, what it
     does, its owner (a GitHub handle), and what must be timed before it runs
     by default: a decode step with the path on against off, on the models and
-    TPU generations it names."""
+    TPU generations it names; ``needs`` names a path it cannot run without."""
 
     name: str
     parent: str
     what: str
     owner: str
     default_when: str
+    needs: str = ""
 
 
 # Each parent switch, and how to read whether it is on.
@@ -193,6 +198,56 @@ PATHS: tuple[Path, ...] = (
         default_when=_A2A_DEFAULT_WHEN,
     ),
     Path(
+        "a2a_sorted_plan",
+        RAGGED_A2A,
+        "the expert side orders its routes with one sort over the group's "
+        "gathered routing",
+        owner="yinlin09",
+        default_when=_A2A_DEFAULT_WHEN,
+    ),
+    Path(
+        "a2a_row_gather",
+        RAGGED_A2A,
+        "a row-DMA kernel copies the routes' token rows out of the receive buffer",
+        owner="yinlin09",
+        default_when=_A2A_DEFAULT_WHEN,
+        needs="a2a_sorted_plan",
+    ),
+    Path(
+        "a2a_row_scatter",
+        RAGGED_A2A,
+        "one kernel writes the send buffer",
+        owner="yinlin09",
+        default_when=_A2A_DEFAULT_WHEN,
+        needs="a2a_sorted_plan",
+    ),
+    Path(
+        "a2a_send_rows_minor",
+        RAGGED_A2A,
+        "the row scatter builds its send index with the send rows on the minor axis",
+        owner="yinlin09",
+        default_when=_A2A_DEFAULT_WHEN,
+        needs="a2a_row_scatter",
+    ),
+    Path(
+        "a2a_routing_dma",
+        RAGGED_A2A,
+        "one kernel of remote DMAs all-gathers the packed routing",
+        owner="yinlin09",
+        default_when=_A2A_DEFAULT_WHEN,
+    ),
+    Path(
+        "a2a_unquantized",
+        RAGGED_A2A,
+        "unquantized layers without expert biases take the exchange",
+        owner="yinlin09",
+        default_when=(
+            "a same-rig decode A/B of bf16 Qwen3.5 MoE models, and of NVFP4 ones "
+            "with their bf16 MTP layer, under DP + EP on v7x and v6e shows no "
+            "step slower with the path on"
+        ),
+    ),
+    Path(
         "a2a_owner_combine",
         RAGGED_A2A,
         "expert outputs go to their token's owner rank, which sums them over "
@@ -240,21 +295,29 @@ def resolve(
     parents: Mapping[str, bool], off: Sequence[object], paths: tuple[Path, ...]
 ) -> Switches:
     """The switches that ``parents`` (each parent switch's value) and ``off``
-    (the off list) set. Refuses an unknown name in the off list."""
+    (the off list) set. Refuses an unknown name in the off list and a path
+    that is on without the path it needs."""
     names = tuple(p.name for p in paths)
     off_names = _off_list(off, paths)
     on = frozenset(
         p.name for p in paths if p.name not in off_names and parents[p.parent]
     )
+    for p in paths:
+        if p.name in on and p.needs and p.needs not in on:
+            raise ValueError(
+                f"{p.name} needs {p.needs}: remove {p.needs} from "
+                f"additional_config.{SECTION}.off."
+            )
     return Switches(names=names, paths=on)
 
 
 def get(vllm_config: "VllmConfig | None") -> Switches:
     """The switches of ``vllm_config``; None (no config) takes the section's
     defaults. ``config_section.parse`` refuses an unknown key or a value of
-    another type, and ``resolve`` an unknown name in the off list, with
-    ValueError; ``TpuPlatform.check_and_update_config`` calls this, so they
-    fail at startup."""
+    another type, and ``resolve`` an unknown name in the off list or a path
+    on without the path it needs, with ValueError;
+    ``TpuPlatform.check_and_update_config`` calls this, so they fail at
+    startup."""
     options = (
         DecodeFastPaths()
         if vllm_config is None
@@ -268,9 +331,14 @@ def exchange_keywords(sw: Switches, *, owner_combine: bool) -> dict[str, object]
     """The keywords ``ragged_a2a_moe`` takes from the switches, for a layer
     whose owner combine is ``owner_combine`` (see ``owner_combine_layer``)."""
     return dict(
+        row_gather=sw.path("a2a_row_gather"),
+        row_scatter=sw.path("a2a_row_scatter"),
         streamed_combine=sw.path("a2a_streamed_combine"),
         owner_combine=owner_combine,
+        sorted_plan=sw.path("a2a_sorted_plan"),
         owner_tail=owner_combine and sw.path("a2a_owner_tail"),
+        routing_dma=sw.path("a2a_routing_dma"),
+        send_index_rows_minor=sw.path("a2a_send_rows_minor"),
     )
 
 

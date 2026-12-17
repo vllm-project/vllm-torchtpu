@@ -85,29 +85,30 @@ def _shared(dp_size, tp_size, num_tokens, seed=3):
 
 
 # (dp, tp, tokens per engine, topk, rows x, routes x, padded tokens, experts,
-# shared expert). Factor 0: the full-size
+# shared expert, sorted plan with the row copies). Factor 0: the full-size
 # kernel only; the capacity layouts leave the busiest rank's rows and routes
 # well inside the buffers (a few standard deviations) unless marked.
 LAYOUTS = [
-    (2, 4, 24, 10, 0.0, 0.0, "", 64, True),  # TP4: chip-pair forward
-    (2, 4, 4, 10, 0.0, 0.0, "", 64, True),  # one owned token per core
-    (2, 4, 12, 10, 0.0, 0.0, "", 64, True),
-    (2, 4, 13, 10, 0.0, 0.0, "", 64, True),  # padded owner block
-    (2, 4, 22, 10, 0.0, 0.0, "unrouted", 64, True),
-    (2, 4, 92, 10, 1.2, 2.0, "", 64, True),  # capacity: 6 chunks per core
-    (2, 4, 24, 10, 0.0, 0.0, "", 64, False),  # no shared expert
-    (4, 2, 48, 10, 1.15, 1.5, "", 64, True),  # capacity, TP2
-    (4, 2, 24, 2, 2.0, 0.0, "", 64, True),  # capacity, top-2
-    (4, 2, 24, 10, 0.5, 2.0, "skip", 64, True),  # overflows: full size
-    (4, 2, 24, 10, 0.0, 0.0, "", 72, True),  # 9 experts per rank
-    (8, 1, 24, 10, 1.15, 1.5, "", 64, True),  # capacity, TP1
-    (8, 1, 24, 10, 0.0, 0.0, "", 64, False),
-    (1, 8, 88, 10, 0.0, 0.0, "", 64, True),  # TP8: 7 peers, 2-token chunks
+    (2, 4, 24, 10, 0.0, 0.0, "", 64, True, True),  # TP4: chip-pair forward
+    (2, 4, 4, 10, 0.0, 0.0, "", 64, True, True),  # one owned token per core
+    (2, 4, 12, 10, 0.0, 0.0, "", 64, True, True),
+    (2, 4, 13, 10, 0.0, 0.0, "", 64, True, True),  # padded owner block
+    (2, 4, 22, 10, 0.0, 0.0, "unrouted", 64, True, True),
+    (2, 4, 92, 10, 1.2, 2.0, "", 64, True, True),  # capacity: 6 chunks per core
+    (2, 4, 24, 10, 0.0, 0.0, "", 64, False, True),  # no shared expert
+    (4, 2, 48, 10, 1.15, 1.5, "", 64, True, True),  # capacity, TP2
+    (4, 2, 24, 2, 2.0, 0.0, "", 64, True, True),  # capacity, top-2
+    (4, 2, 24, 10, 0.5, 2.0, "skip", 64, True, True),  # overflows: full size
+    (4, 2, 24, 10, 0.0, 0.0, "", 72, True, True),  # 9 experts per rank
+    (4, 2, 24, 10, 0.0, 0.0, "", 64, True, False),  # no sorted plan, row copies
+    (8, 1, 24, 10, 1.15, 1.5, "", 64, True, True),  # capacity, TP1
+    (8, 1, 24, 10, 0.0, 0.0, "", 64, False, True),
+    (1, 8, 88, 10, 0.0, 0.0, "", 64, True, True),  # TP8: 7 peers, 2-token chunks
 ]
 
 
 def _setup(layout):
-    dp_size, tp_size, num_tokens, topk, factor, route_factor, padded, ne, shared = (
+    dp_size, tp_size, num_tokens, topk, factor, route_factor, padded, ne, shared, sp = (
         LAYOUTS[layout]
     )
     devices = _require_eight_tpu_devices()
@@ -135,7 +136,10 @@ def _setup(layout):
         skip_padded_tokens=padded == "skip",
         capacity_factor=factor,
         route_factor=route_factor,
+        row_gather=sp,
+        row_scatter=sp,
         owner_combine=True,
+        sorted_plan=sp,
     )
     kwargs = {"shared": _shared(dp_size, tp_size, num_tokens)} if shared else {}
     return common, stacked, kwargs
@@ -162,7 +166,8 @@ def test_owner_tail_keeps_every_output_bit(layout):
     """Every TP rank's result bitwise the owner combine without the tail: TP 1
     / 2 / 4 / 8, 1 to 24 owned tokens per core (padded owner blocks), with and
     without the shared expert, padded tokens skipped or unrouted, capacity
-    and full-size kernels, a step that overflows, 9 experts per rank."""
+    and full-size kernels, a step that overflows, 9 experts per rank, with
+    and without the sorted plan and the row copies."""
     _check_tail(*_setup(layout))
 
 
@@ -191,7 +196,10 @@ def test_owner_tail_with_all_routes_on_one_core(dp_size, tp_size):
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(
             dp_size * num_tokens * topk
         ),
+        row_gather=True,
+        row_scatter=True,
         owner_combine=True,
+        sorted_plan=True,
     )
     _check_tail(common, stacked, {"shared": _shared(dp_size, tp_size, num_tokens)})
 
@@ -215,6 +223,55 @@ def test_owner_tail_runs_both_branches():
         base = np.asarray(base_run(*args, **kwargs)).view(np.uint16)
         got = np.asarray(run(*args, **kwargs)).view(np.uint16)
         np.testing.assert_array_equal(got, base)
+
+
+@pytest.mark.timeout(900, method="thread")
+@pytest.mark.multichip
+def test_owner_tail_leaves_unscaled_experts_alone():
+    """Unscaled (bf16) experts, as an MTP draft layer's exchange runs them, do
+    not take the fused kernel, so the flag changes nothing."""
+    devices = _require_eight_tpu_devices()
+    dp_size, tp_size, num_tokens, topk = 2, 4, 96, 2
+    mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
+    x, _, _, _, _, weights, ids, es = _inputs(
+        8, tp_size, num_tokens, 64, topk=topk, skew=False
+    )
+    k1, k2 = jax.random.split(jax.random.key(17))
+    w1 = (jax.random.normal(k1, (64, HIDDEN, 2 * INTER)) / 32).astype(jnp.bfloat16)
+    w2 = (jax.random.normal(k2, (64, INTER, HIDDEN)) / 16).astype(jnp.bfloat16)
+    stacked = tuple(
+        a.reshape(dp_size, tp_size, -1, *a.shape[1:])
+        for a in (x, w1, w2, weights, ids, es)
+    )
+    common = dict(
+        mesh=mesh,
+        topk=topk,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(
+            dp_size * num_tokens * topk
+        ),
+        capacity_factor=2.0,
+        route_factor=2.0,
+        row_gather=True,
+        row_scatter=True,
+        owner_combine=True,
+        sorted_plan=True,
+    )
+    shared = _shared(dp_size, tp_size, num_tokens, seed=8)
+
+    def build(**tail):
+        call = functools.partial(ragged_a2a_moe, **common, **tail)
+        return jax.jit(
+            lambda x, w1, w2, w, i, e, **kw: call(x, w1, w2, None, None, w, i, e, **kw)
+        )
+
+    run = build(owner_tail=True)
+    assert "gmm_v2_mlp_scatter" not in run.lower(*stacked, shared=shared).as_text()
+    base = np.asarray(build()(*stacked, shared=shared))
+    got = np.asarray(run(*stacked, shared=shared))
+    assert np.abs(base.astype(np.float32)).max() > 0
+    np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
 
 
 def _late(value, nanos, after):
@@ -281,7 +338,10 @@ def test_owner_tail_survives_late_members(
         ),
         capacity_factor=factor,
         route_factor=route_factor,
+        row_gather=True,
+        row_scatter=True,
         owner_combine=True,
+        sorted_plan=True,
     )
     shared = _shared(dp_size, tp_size, num_tokens, seed=5)
 

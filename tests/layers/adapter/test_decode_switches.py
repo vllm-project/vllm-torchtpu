@@ -253,12 +253,27 @@ def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():
 
 # The ragged exchange's paths.
 
-EXCHANGE_PATHS = {"a2a_streamed_combine", "a2a_owner_combine", "a2a_owner_tail"}
+EXCHANGE_PATHS = {
+    "a2a_streamed_combine",
+    "a2a_sorted_plan",
+    "a2a_row_gather",
+    "a2a_row_scatter",
+    "a2a_send_rows_minor",
+    "a2a_routing_dma",
+    "a2a_unquantized",
+    "a2a_owner_combine",
+    "a2a_owner_tail",
+}
 RAGGED_ON = {name: name == ds.RAGGED_A2A for name in ds.PARENTS}
 EXCHANGE_OF_THE_SWITCH = {
+    "row_gather": True,
+    "row_scatter": True,
     "streamed_combine": True,
     "owner_combine": True,
+    "sorted_plan": True,
     "owner_tail": True,
+    "routing_dma": True,
+    "send_index_rows_minor": True,
 }
 
 
@@ -291,7 +306,11 @@ def test_the_exchange_switch_sets_every_exchange_keyword():
     assert kw == EXCHANGE_OF_THE_SWITCH
 
 
-@pytest.mark.parametrize("path", sorted(EXCHANGE_PATHS))
+# Paths another path needs (a2a_sorted_plan, a2a_row_scatter) go off only with
+# it.
+@pytest.mark.parametrize(
+    "path", sorted(EXCHANGE_PATHS - {"a2a_sorted_plan", "a2a_row_scatter"})
+)
 def test_the_off_list_leaves_one_exchange_path_off(path):
     assert _exchange([path]).paths == EXCHANGE_PATHS - {path}
 
@@ -303,6 +322,41 @@ def test_the_streamed_combine_off_reaches_the_op(owner_combine):
     )
     assert kw["streamed_combine"] is False
     assert kw["owner_combine"] is owner_combine
+
+
+@pytest.mark.parametrize("path", ["a2a_row_gather", "a2a_row_scatter"])
+def test_row_copies_refuse_without_the_sorted_plan(path):
+    other = {"a2a_row_gather": "a2a_row_scatter", "a2a_row_scatter": "a2a_row_gather"}
+    with pytest.raises(ValueError, match=f"{path} needs a2a_sorted_plan"):
+        _exchange(["a2a_sorted_plan", other[path]])
+    # Leaving the copies (and the send index layout of the row scatter) off
+    # too is fine.
+    sw = _exchange(
+        ["a2a_sorted_plan", "a2a_row_gather", "a2a_row_scatter", "a2a_send_rows_minor"]
+    )
+    assert not sw.path("a2a_sorted_plan")
+
+
+def test_a_path_that_needs_another_refuses_without_it():
+    table = (
+        ds.Path("base", OTHER, "a", "owner-a", WHEN),
+        ds.Path("needs_base", OTHER, "b", "owner-b", WHEN, needs="base"),
+    )
+    assert ds.resolve(ON, [], table).paths == {"base", "needs_base"}
+    match = r"needs_base needs base: remove base from .*tpu_decode_fast_paths\.off"
+    with pytest.raises(ValueError, match=match):
+        ds.resolve(ON, ["base"], table)
+    assert ds.resolve(ON, ["base", "needs_base"], table).paths == set()
+
+
+def test_the_send_index_layout_needs_the_row_scatter():
+    with pytest.raises(ValueError, match="a2a_send_rows_minor needs a2a_row_scatter"):
+        _exchange(["a2a_row_scatter"])
+    sw = _exchange(["a2a_row_scatter", "a2a_send_rows_minor"])
+    kw = ds.exchange_keywords(sw, owner_combine=True)
+    assert kw["row_scatter"] is False and kw["send_index_rows_minor"] is False
+    kw = ds.exchange_keywords(_exchange(["a2a_send_rows_minor"]), owner_combine=True)
+    assert kw["row_scatter"] is True and kw["send_index_rows_minor"] is False
 
 
 def test_the_exchange_keywords_follow_the_layer_not_the_switch():

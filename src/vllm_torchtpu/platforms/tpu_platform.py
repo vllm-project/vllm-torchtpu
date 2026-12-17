@@ -1266,9 +1266,10 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
-        # Rejects a malformed tpu_decode_fast_paths section, or an unknown path
-        # in its off list, before any worker starts. Lazy: vllm_torchtpu.layers
-        # loads the model layers, which need vllm.platforms while it loads.
+        # Rejects a malformed tpu_decode_fast_paths section, an unknown path in
+        # its off list, or a path left on without the path it needs, before any
+        # worker starts. Lazy: vllm_torchtpu.layers loads the model layers,
+        # which need vllm.platforms while it loads.
         from vllm_torchtpu.layers.adapter import decode_switches
 
         decode_switches.get(vllm_config)

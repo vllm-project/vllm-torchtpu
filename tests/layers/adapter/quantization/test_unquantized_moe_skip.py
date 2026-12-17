@@ -269,30 +269,60 @@ def test_init_consumes_runner_policy_scope(monkeypatch):
     assert m_off._skip_padded_tokens is False
 
 
-def test_init_logs_the_fallback_reason(monkeypatch):
-    """A BF16 MoE layer logs why the flag is not applied; nothing is logged
-    with the flag off, with skipping on, or outside the runner's scope."""
+def test_weight_load_logs_the_fallback_reason(monkeypatch):
+    """A BF16 MoE layer logs at weight load why the flag is not applied;
+    nothing is logged with the flag off, with skipping on, or outside the
+    runner's scope."""
     monkeypatch.setattr(
-        module.UnquantizedFusedMoEMethod, "__init__", lambda self, moe: None
+        module.UnquantizedFusedMoEMethod,
+        "__init__",
+        lambda self, moe: setattr(self, "moe", moe),
     )
+
+    class _Experts(SimpleNamespace):
+        pass
+
+    monkeypatch.setattr(module, "RoutedExperts", _Experts)
+    monkeypatch.setattr(
+        module.moe_routing, "register_experts_start_buffer", lambda *a, **k: None
+    )
+    monkeypatch.setattr(module, "prebuild_fused_moe_kernel", lambda **kw: None)
     logged: list[tuple] = []
     monkeypatch.setattr(
         module.logger, "warning_once", lambda msg, *args: logged.append(args)
     )
+
+    def build_and_load():
+        method = VllmUnquantizedFusedMoEMethod(_moe_cfg())
+        method._set_tpu_activation = lambda layer: "silu"
+        method.process_weights_after_loading(
+            _Experts(
+                w13_weight=torch.nn.Parameter(
+                    torch.zeros(2, 256, 128, dtype=torch.bfloat16),
+                    requires_grad=False,
+                ),
+                w2_weight=torch.nn.Parameter(
+                    torch.zeros(2, 128, 128, dtype=torch.bfloat16),
+                    requires_grad=False,
+                ),
+                moe_config=_moe_cfg(),
+            )
+        )
+
     for policy in (
         moe_skip_policy.Bf16MoeSkipPolicy(enabled=False),
         moe_skip_policy.Bf16MoeSkipPolicy(enabled=True),
     ):
         with moe_skip_policy.bf16_policy_scope(policy):
-            VllmUnquantizedFusedMoEMethod(_moe_cfg())
-    VllmUnquantizedFusedMoEMethod(_moe_cfg())
+            build_and_load()
+    build_and_load()
     assert logged == []
 
     fallback = moe_skip_policy.Bf16MoeSkipPolicy(
         enabled=False, fallback_reason="expert parallelism"
     )
     with moe_skip_policy.bf16_policy_scope(fallback):
-        VllmUnquantizedFusedMoEMethod(_moe_cfg())
+        build_and_load()
     assert logged == [("expert parallelism",)]
 
 

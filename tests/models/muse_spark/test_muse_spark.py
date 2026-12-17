@@ -416,6 +416,18 @@ def test_model_loader_routes_experts_and_ignores_modality_tensors(dist_ctx):
     )
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_experts_never_offer_the_ragged_exchange(dist_ctx, packed):
+    """_expert_rows runs the experts itself, so neither MoE method arms the
+    ragged all-to-all exchange (TPU_MOE_RAGGED_A2A) for them."""
+    experts = _make_experts(8, 32, 64, packed=packed, ep=2, ep_rank=1)
+    method = experts.quant_method
+    if packed:
+        assert method.allow_fused_ep is False
+    else:
+        assert method.allow_ragged_a2a is False
+
+
 def test_bf16_loader_shards_gate_up_and_down_without_quantization(dist_ctx):
     tp, rank = 32, 17
     experts = _make_experts(2, 32, 64, packed=False, tp=tp, tp_rank=rank)

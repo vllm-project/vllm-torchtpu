@@ -613,6 +613,17 @@ class TestTpuPlatform:
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_a_decode_fast_path_without_the_path_it_needs_is_refused_at_startup(
+        self, mock_apply_patches, monkeypatch, vllm_config
+    ):
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+        section = {"off": ["a2a_sorted_plan"]}
+        vllm_config.additional_config = {"tpu_decode_fast_paths": section}
+        with pytest.raises(ValueError, match="a2a_row_gather needs a2a_sorted_plan"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
     @pytest.mark.parametrize(
         "section,match",
         [
