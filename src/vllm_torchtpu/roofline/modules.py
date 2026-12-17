@@ -37,6 +37,7 @@ from .constants import (
     INT4_INDEX_SCALE_BYTES,
     INT4_PER_TOKEN_HEAD_KV_DTYPE,
     INT4_PER_TOKEN_HEAD_SCALE_BYTES_PER_HEAD,
+    KV_DTYPE_BYTES,
     MATMUL_FLOP_PER_MAC,
     NON_GATED_MATMUL_COUNT,
     SPARSE_MLA_SCALE_BYTES,
@@ -131,6 +132,10 @@ class Dtypes:
     # Roles the checkpoint quantizes exactly as the dense weights, so a dense
     # weight flag moves them too.
     tied_to_dense: tuple[Literal["lm_head", "router", "conv"], ...] = ()
+    draft_kv_dtype: str | None = None
+    draft_kv_source: Literal["flag", "draft_config", "arch_default", "default"] = (
+        "default"
+    )
     lm_head_dtype: str = ""
 
 
@@ -379,6 +384,33 @@ def kv_group_for_tp(geometry: ModelGeometry, tp: int) -> int:
     ):
         return max(1, eff_tp // geometry.num_kv_heads)
     return eff_tp
+
+
+def draft_kv_dtypes(geometry: ModelGeometry, dtypes: Dtypes) -> Dtypes:
+    """Return Dtypes with explicit or draft-config KV dtype applied when non-unit."""
+    if _is_unit_dtypes(dtypes):
+        return dtypes
+    if dtypes.draft_kv_dtype:
+        draft_kv = dtypes.draft_kv_dtype
+        return replace(dtypes, kv=KV_DTYPE_BYTES[draft_kv], kv_dtype=draft_kv)
+    draft = geometry.draft
+    if draft is None or not draft.draft_kv_dtype:
+        return dtypes
+    draft_kv_dtype = draft.draft_kv_dtype
+    return replace(dtypes, kv=KV_DTYPE_BYTES[draft_kv_dtype], kv_dtype=draft_kv_dtype)
+
+
+def draft_parallel_for_geometry(
+    draft_geom: ModelGeometry, parallel: Parallel
+) -> Parallel:
+    """Return PP=1 Parallel with kv_split clamped to divide draft kv_group."""
+    kv_group = kv_group_for_tp(draft_geom, parallel.tp)
+    eff_kv_split = (
+        parallel.kv_split
+        if kv_group % parallel.kv_split == 0
+        else math.gcd(parallel.kv_split, kv_group)
+    )
+    return replace(parallel, pp=1, kv_split=max(1, eff_kv_split))
 
 
 def kv_heads_on_rank(geometry: ModelGeometry, parallel: Parallel) -> int:
@@ -4291,12 +4323,17 @@ def _compute_lm_head_cost(
         else ()
     )
     # Pure prefill charges 1 sampled row/req; mixed steps charge decode_rows
-    # (runner discards logits for incomplete prefill chunks).
-    sampled_rows = (
-        eval_context.decode_rows
-        if eval_context.decode_rows > 0
-        else (0 if eval_context.rows == 0 else max(1, eval_context.batch))
-    )
+    # unless DraftSpec specifies single-row LM-head verification per sequence.
+    if (
+        eval_context.decode_rows > 0
+        and geometry.draft is not None
+        and geometry.draft.single_row_lm_head_verify
+    ):
+        sampled_rows = eval_context.batch
+    elif eval_context.decode_rows > 0:
+        sampled_rows = eval_context.decode_rows
+    else:
+        sampled_rows = 0 if eval_context.rows == 0 else max(1, eval_context.batch)
     # Last pipeline stage holds lm_head whole (sharded only across TP).
     lm_elems = float(geometry.vocab * geometry.hidden // tp)
     lm_weight_dtype = (
