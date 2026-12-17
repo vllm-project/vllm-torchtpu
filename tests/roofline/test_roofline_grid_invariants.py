@@ -686,7 +686,9 @@ def test_clamped_prefill_floor_is_continuous_in_hit_rate(fixture_name: str) -> N
     """Check the prefill TTFT floor does not jump when the hit rate is clamped."""
     hit_rate = 0.9
     context = _mixed_context_with_hit(fixture_name, hit_rate)
-    options, _ = _find_prefill_options(context, [TOPOLOGIES["2x2x1"]])
+    options, _ = _find_prefill_options(
+        replace(context, mode="disagg"), [TOPOLOGIES["2x2x1"]]
+    )
     assert options
     failing: list[tuple[str, float, float]] = []
     for option in options:
@@ -768,6 +770,7 @@ def _solve_pairs(
             max_instances=4,
             topologies=(TOPOLOGIES["2x2x1"],),
             include_pairs=True,
+            compute_crossovers=False,
         ),
     )
 
@@ -838,7 +841,7 @@ def test_decode_pool_tpot_never_rises_with_think_time() -> None:
         ["--mode", "mixed", "--pairs"],
         ["--mode", "auto", "--pairs", "--max-instances", "1"],
         ["--mode", "disagg", "--pairs", "--max-instances", "1"],
-        ["--mode", "auto", "--max-instances", "4"],
+        ["--mode", "disagg", "--max-instances", "4"],
     ],
 )
 def test_flags_that_cannot_act_are_rejected_in_every_mode(
@@ -848,6 +851,7 @@ def test_flags_that_cannot_act_are_rejected_in_every_mode(
     config_path = str(FIXTURES_DIR / "qwen3_5_397b_fp8.json")
     argv = [
         "solve",
+        "--no-crossover",
         "--config",
         config_path,
         "--example-scenario",
@@ -876,6 +880,7 @@ def test_dropped_pairs_warn_in_every_pair_mode(mode: str) -> None:
             max_chips=4,
             topologies=(TOPOLOGIES["2x2x1"],),
             include_pairs=True,
+            compute_crossovers=False,
         ),
     )
     assert not any(point.mode == "disagg" for point in plan.candidates)
@@ -940,6 +945,7 @@ def test_text_output_prints_recommended_and_hbm_setting(
     """
     argv = [
         "solve",
+        "--no-crossover",
         "--config",
         str(FIXTURES_DIR / "qwen3_5_397b_fp8.json"),
         "--example-scenario",
@@ -1315,7 +1321,10 @@ def test_mixed_rate_and_latency_hold_past_the_knee() -> None:
         _TPU_CHIP,
         scenario,
         SolveOptions(
-            mode="mixed", topologies=(TOPOLOGIES["2x2x1"],), hbm_utilization=0.8
+            mode="mixed",
+            topologies=(TOPOLOGIES["2x2x1"],),
+            hbm_utilization=0.8,
+            compute_crossovers=False,
         ),
     )
     by_layout: dict[tuple[object, ...], dict[int, ParetoPoint]] = {}
@@ -1378,7 +1387,11 @@ def test_prefill_ttft_never_rises_with_kv_offload() -> None:
             bundle.dtypes,
             _TPU_CHIP,
             scenario,
-            SolveOptions(mode="disagg", topologies=(TOPOLOGIES["2x2x2"],)),
+            SolveOptions(
+                mode="disagg",
+                topologies=(TOPOLOGIES["2x2x2"],),
+                compute_crossovers=False,
+            ),
         )
         rows_by_offload[offload_gb] = {
             _prefill_layout_key(record): record for record in plan.prefill_pools
@@ -1424,7 +1437,11 @@ def _prefill_rows(
         bundle.dtypes,
         _TPU_CHIP,
         scenario,
-        SolveOptions(mode="disagg", topologies=(TOPOLOGIES["2x2x2"],)),
+        SolveOptions(
+            mode="disagg",
+            topologies=(TOPOLOGIES["2x2x2"],),
+            compute_crossovers=False,
+        ),
     )
     return {_pool_key(record): record for record in plan.prefill_pools}
 
@@ -1483,6 +1500,7 @@ def test_chunk_budget_flag_applies_only_where_prefill_is_chunked(
     """Check --max-num-batched-tokens is rejected only under --mode disagg."""
     argv = [
         "solve",
+        "--no-crossover",
         "--config",
         str(FIXTURES_DIR / "qwen3_5_397b_fp8.json"),
         "--example-scenario",
@@ -1529,6 +1547,7 @@ def _pair_plan_warnings(max_instances: int | None) -> tuple[str, ...]:
             max_instances=max_instances,
             topologies=(TOPOLOGIES["2x2x1"],),
             include_pairs=True,
+            compute_crossovers=False,
         ),
     )
     return plan.warnings
@@ -1578,7 +1597,11 @@ def _mixed_ttft_floor_ms(prefill_chunk: int, hit_rate: float) -> float:
         bundle.dtypes,
         _TPU_CHIP,
         scenario,
-        SolveOptions(mode="mixed", topologies=(TOPOLOGIES["2x2x2"],)),
+        SolveOptions(
+            mode="mixed",
+            topologies=(TOPOLOGIES["2x2x2"],),
+            compute_crossovers=False,
+        ),
     )
     matches = [
         _SLO_FLOOR_PATTERN.search(warning)
@@ -1636,6 +1659,7 @@ def test_recommended_reason_distinguishes_empty_candidates_from_slo(
     """Check # Recommended distinguishes pairs skipped, empty budget, OOM, and SLO."""
     argv = [
         "solve",
+        "--no-crossover",
         "--config",
         str(FIXTURES_DIR / "qwen3_5_397b_fp8.json"),
         "--example-scenario",
@@ -1724,7 +1748,11 @@ def test_fp8_flag_overrides_fp8_block_to_one_byte(fixture_name: str) -> None:
             accept_len=2.99,
             concurrencies=(1,),
         )
-        opts = SolveOptions(mode="mixed", topologies=(TOPOLOGIES["2x2x2"],))
+        opts = SolveOptions(
+            mode="mixed",
+            topologies=(TOPOLOGIES["2x2x2"],),
+            compute_crossovers=False,
+        )
         native_plan = solve_serving_plan(
             bundle.geometry, bundle.dtypes, _TPU_CHIP, scenario, opts
         )
@@ -1895,7 +1923,7 @@ def test_pp_chunk_search_matches_brute_force_and_binding_cap_at_64k() -> None:
             glm_bundle.dtypes,
             _TPU_CHIP,
             sc,
-            SolveOptions(mode="mixed", topologies=(topo_8,)),
+            SolveOptions(mode="mixed", topologies=(topo_8,), compute_crossovers=False),
         )
         matches = [
             _SLO_FLOOR_PATTERN.search(w)
@@ -2012,7 +2040,7 @@ def test_mixed_point_reports_operating_batch() -> None:
         bundle.dtypes,
         _TPU_CHIP,
         scenario,
-        SolveOptions(mode="mixed", topologies=(topology,)),
+        SolveOptions(mode="mixed", topologies=(topology,), compute_crossovers=False),
     )
     assert plan.candidates
     throttled_checked = 0
@@ -2126,6 +2154,7 @@ def test_auto_pairs_top_k_does_not_emit_false_budget_warning() -> None:
             max_chips=8,
             topologies=(TOPOLOGIES["2x2x1"],),
             include_pairs=True,
+            compute_crossovers=False,
         ),
     )
     assert any(pt.mode == "disagg" for pt in plan_fits.candidates)
@@ -2142,6 +2171,7 @@ def test_auto_pairs_top_k_does_not_emit_false_budget_warning() -> None:
             max_chips=4,
             topologies=(TOPOLOGIES["2x2x1"],),
             include_pairs=True,
+            compute_crossovers=False,
         ),
     )
     assert any(w.startswith("NO_DISAGG_PAIR_FITS_BUDGET") for w in plan_empty.warnings)

@@ -1940,14 +1940,24 @@ def test_mtp_kv_allocated_when_spec_active() -> None:
         q35.dtypes,
         chip,
         base_scen,
-        SolveOptions(mode="mixed", hbm_reserve_gb=25.0, topologies=(topo,)),
+        SolveOptions(
+            mode="mixed",
+            hbm_reserve_gb=25.0,
+            topologies=(topo,),
+            compute_crossovers=False,
+        ),
     )
     plan_on = solve_serving_plan(
         q35.geometry,
         q35.dtypes,
         chip,
         spec_scen,
-        SolveOptions(mode="mixed", hbm_reserve_gb=25.0, topologies=(topo,)),
+        SolveOptions(
+            mode="mixed",
+            hbm_reserve_gb=25.0,
+            topologies=(topo,),
+            compute_crossovers=False,
+        ),
     )
     pt_off = next(
         p

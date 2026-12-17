@@ -55,7 +55,9 @@ from .emit import (
 )
 from .families import (
     attach_reference_report,
+    candidate_matches_layout,
     parse_layout,
+    parse_layout_specs,
     reference_layout_report,
 )
 from .geometry import (
@@ -92,6 +94,7 @@ from .solver import (
     TrafficScenario,
     build_example_scenario,
     explain_layout_rejection,
+    explain_layout_topology_rejection,
     resolve_solve_topologies,
     solve_serving_plan,
 )
@@ -327,10 +330,12 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "Maximum prefill plus decode instances per disagg pair; needs "
-            "--pairs (allowed without --max-chips only in --mode disagg). "
-            "Unset caps pair search at the default instance count and warns "
-            "when --max-chips would allow more."
+            "Maximum mixed slice instances (1..N; requires --max-chips) or "
+            "disagg pair instances (2 <= P+D <= N with --pairs or ceiling; "
+            "allowed without --max-chips only in --mode disagg). In --mode "
+            "auto without --pairs only mixed pools are evaluated. Unset caps "
+            "pair search at the default instance count and emits "
+            "PAIR_INSTANCES_CAPPED when --max-chips would allow more."
         ),
     )
     parser.add_argument(
@@ -521,6 +526,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Compare a reference layout (e.g. 'TP8 x EP8' or "
             "'P: PP4 / D: TP8') against solver candidates."
         ),
+    )
+    solve_parser.add_argument(
+        "--no-crossover",
+        action="store_true",
+        help="Skip the prefix-hit crossover sensitivity sweep.",
     )
 
     ceiling_parser = sub.add_parser(
@@ -746,7 +756,7 @@ def _format_pool_label(point: ParetoPoint) -> str:
 
     Returns:
         ``<n>x<topology>(<axes>)P+<n>x<topology>(<axes>)D`` for a pair, else
-        ``1x<topology>(<axes>)``.
+        ``<n>x<topology>(<axes>)``.
     """
     if point.prefill_pool is not None:
         return (
@@ -755,7 +765,10 @@ def _format_pool_label(point: ParetoPoint) -> str:
             f"{point.decode_pool.instances}x{point.decode_pool.topology}"
             f"({_format_pool_axes(point.decode_pool)})D"
         )
-    return f"1x{point.decode_pool.topology}({_format_pool_axes(point.decode_pool)})"
+    return (
+        f"{point.decode_pool.instances}x{point.decode_pool.topology}"
+        f"({_format_pool_axes(point.decode_pool)})"
+    )
 
 
 def _format_solve_settings(serving_plan: ServingPlan) -> str:
@@ -985,9 +998,21 @@ def _dispatch_solve(
     include_pairs = bool(args.pairs) or (
         args.cmd == "ceiling" and args.mode in ("auto", "disagg")
     )
-    if args.max_instances is not None and not include_pairs:
-        parser.error("--max-instances only bounds pair search; pass --pairs.")
-    if args.max_instances is not None and args.max_instances < MIN_DISAGG_INSTANCES:
+    if (
+        args.max_instances is not None
+        and args.cmd == "solve"
+        and args.mode == "disagg"
+        and not include_pairs
+    ):
+        parser.error(
+            "--max-instances without --pairs does not apply to disagg pools; "
+            "pass --pairs or use --mode mixed."
+        )
+    if (
+        include_pairs
+        and args.max_instances is not None
+        and args.max_instances < MIN_DISAGG_INSTANCES
+    ):
         parser.error(
             f"--max-instances must be >= {MIN_DISAGG_INSTANCES} with pairs "
             "(one prefill and one decode instance)."
@@ -1019,6 +1044,7 @@ def _dispatch_solve(
         decode_topology=args.decode_topology,
         pd_ratio=pd_ratio,
         hbm_utilization=args.hbm_utilization,
+        compute_crossovers=(False if args.cmd == "ceiling" else not args.no_crossover),
     )
     serving_plan = solve_serving_plan(
         geometry,
@@ -1031,7 +1057,11 @@ def _dispatch_solve(
         return _dispatch_ceiling(args, serving_plan, dtypes=resolved_dtypes)
     model_source = args.model if args.model is not None else (model_ref or args.config)
     ref_report = _build_reference_report_for_cli(
-        args.reference_layout, geometry, serving_plan, chip, solve_opts
+        args.reference_layout,
+        geometry,
+        serving_plan,
+        (chip, solve_opts),
+        top_k=args.top_k,
     )
     payload = (
         build_solve_payload(
@@ -1065,24 +1095,68 @@ def _build_reference_report_for_cli(
     ref_layout: str | None,
     geometry: ModelGeometry,
     serving_plan: ServingPlan,
-    chip: ChipSpec,
-    solve_opts: SolveOptions,
+    chip_and_opts: tuple[ChipSpec, SolveOptions],
+    *,
+    top_k: int | None = None,
 ) -> ReferenceLayoutReport | None:
     """Build optional reference-layout diagnostic report for solve CLI."""
     if ref_layout is None:
         return None
-    resolved_ref = parse_layout(ref_layout)
+    chip, solve_opts = chip_and_opts
+    parsed_axes, parsed_topos = parse_layout_specs(ref_layout)
     ref_opts = (
         replace(solve_opts, max_chips=serving_plan.budget)
-        if solve_opts.max_chips is None and serving_plan.budget > 0
+        if solve_opts.max_chips is None
+        and serving_plan.budget > 0
+        and serving_plan.budget_source != "max_instances"
         else solve_opts
     )
     topos = resolve_solve_topologies(ref_opts, chip=chip)
-    rejected_by = explain_layout_rejection(geometry, resolved_ref, topos, solve_opts)
+    is_found = any(
+        candidate_matches_layout(candidate, parsed_axes, parsed_topos)
+        for candidate in (
+            *serving_plan.candidates,
+            *serving_plan.ruled_out_candidates,
+        )
+    )
+    if is_found:
+        rejected_by = ""
+    else:
+        topo_reason = explain_layout_topology_rejection(
+            parsed_axes,
+            parsed_topos,
+            topos,
+            ref_opts,
+            chip=chip,
+        )
+        if topo_reason is not None:
+            rejected_by = topo_reason
+        else:
+            ref_solve_opts = (
+                replace(
+                    ref_opts,
+                    decode_topology=(
+                        parsed_topos.get("decode") or ref_opts.decode_topology
+                    ),
+                    prefill_topology=(
+                        parsed_topos.get("prefill") or ref_opts.prefill_topology
+                    ),
+                )
+                if parsed_topos
+                else ref_opts
+            )
+            rejected_by = explain_layout_rejection(
+                geometry,
+                parsed_axes,
+                topos,
+                ref_solve_opts,
+                concurrencies=serving_plan.scenario.concurrencies,
+            )
     return reference_layout_report(
         serving_plan,
         ref_layout,
         rejected_by,
+        top_k=top_k,
     )
 
 
