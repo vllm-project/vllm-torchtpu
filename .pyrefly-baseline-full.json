@@ -131,6 +131,11 @@
       "concise_description": "Type `None` is not iterable"
     },
     {
+      "path": "src/vllm_torchtpu/compilation/tpu_compiler.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.collectives`"
+    },
+    {
       "path": "src/vllm_torchtpu/core/arrival_touch.py",
       "name": "bad-function-definition",
       "concise_description": "Default `tuple[()]` is not assignable to parameter `sw_groups` with type `list[tuple[int, int]]`"
