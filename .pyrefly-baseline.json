@@ -66,6 +66,16 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_same_step_prefix_hit_patch`"
     },
     {
+      "path": "src/vllm_torchtpu/core/divergent_hybrid_hits.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.core.producer_draft_cache`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/divergent_hybrid_hits.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.core.producer_draft_cache`"
+    },
+    {
       "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector.py",
       "name": "unbound-name",
       "concise_description": "`payload` may be uninitialized"
