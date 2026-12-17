@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
+from vllm_torchtpu.spec_decode.dspark import sampling_drafter
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.model_adapters import VerifyChunk
@@ -50,6 +51,11 @@ class SpecVerifyInputs:
     from `_build_padded_sampling_params`). `bonus_u` [num_reqs, vocab],
     `accept_u` (shaped like `draft_token_ids`) and `recover_u`
     [num_tokens, vocab] are the runner's draws, in its order.
+    `draft_probs` [num_tokens, vocab] float32 is q, the distribution each
+    draft token was sampled from, when the drafter samples its drafts
+    (probabilistic DSpark); the runner's branch passes it to the rejection
+    sampler as `draft_probs`. None for greedy drafting, which the sampler
+    verifies as one-hot.
     `topk_candidates` and `apply_topk_topp` are the runner's per-step sampler
     choices; `any_top_k` is False when no running request sets top-k.
 
@@ -72,6 +78,7 @@ class SpecVerifyInputs:
     bonus_u: torch.Tensor
     accept_u: torch.Tensor
     recover_u: torch.Tensor
+    draft_probs: torch.Tensor | None
     synthetic_conditional_rates: torch.Tensor | None
     synthetic_mode: bool
     max_draft_tokens: int
@@ -142,6 +149,7 @@ def verify_inputs(
         bonus_u=bonus_u,
         accept_u=accept_u,
         recover_u=recover_u,
+        draft_probs=runner._gather_spec_draft_probs(md, start, end),
         synthetic_conditional_rates=runner.rejection_sampler.synthetic_conditional_rates,
         synthetic_mode=runner.rejection_sampler.synthetic_mode,
         max_draft_tokens=runner.speculative_config.num_speculative_tokens,
@@ -158,6 +166,8 @@ def warm_verify_inputs(
     pair of the runner's verify sweep (`_spec_verify_warm_pairs`), with the
     dtypes of `get_spec_decode_metadata` and `verify_inputs`, at
     ``topk_candidates=0``, ``apply_topk_topp=True`` and ``any_top_k=True``.
+    `draft_probs` is a zero q when the drafter samples its drafts, else None,
+    as in `verify_inputs`.
     """
     assert runner.rejection_sampler is not None
     assert runner.speculative_config is not None
@@ -182,6 +192,11 @@ def warm_verify_inputs(
         bonus_u=zeros((num_reqs, vocab), torch.float32),
         accept_u=zeros((num_tokens,), torch.float32),
         recover_u=zeros((num_tokens, vocab), torch.float32),
+        draft_probs=(
+            zeros((num_tokens, vocab), torch.float32)
+            if sampling_drafter(runner.drafter) is not None
+            else None
+        ),
         synthetic_conditional_rates=runner.rejection_sampler.synthetic_conditional_rates,
         synthetic_mode=runner.rejection_sampler.synthetic_mode,
         max_draft_tokens=runner.speculative_config.num_speculative_tokens,

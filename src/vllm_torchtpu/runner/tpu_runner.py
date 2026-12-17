@@ -259,7 +259,7 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
     DFLASH2_DRAFT_ARCHITECTURES,
 )
-from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer, sampling_drafter
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
 from vllm_torchtpu.spec_decode.utils import (
@@ -6246,12 +6246,11 @@ class TPUModelRunner(GPUModelRunner):
         from, `[padded_logits_length, vocab]`, when the drafter sampled
         probabilistically (DSparkProposer.gather_draft_probs); None for
         greedy drafting, which the sampler verifies as one-hot."""
-        if not (
-            isinstance(self.drafter, DSparkProposer) and self.drafter.probabilistic
-        ):
+        drafter = sampling_drafter(self.drafter)
+        if drafter is None:
             return None
         req_ids = self.input_batch.req_ids[cur_start_idx:cur_end_idx]
-        return self.drafter.gather_draft_probs(
+        return drafter.gather_draft_probs(
             req_ids, md.draft_lengths_cpu, md.segment_ids, md.group_indices
         )
 
@@ -8751,12 +8750,10 @@ class TPUModelRunner(GPUModelRunner):
                 # drafter gathers q as a verify chunk does, which compiles
                 # that gather at this length too.
                 warm_draft_probs: list[torch.Tensor | None] = [None]
-                if (
-                    isinstance(self.drafter, DSparkProposer)
-                    and self.drafter.probabilistic
-                ):
+                drafter = sampling_drafter(self.drafter)
+                if drafter is not None:
                     warm_draft_probs.append(
-                        self.drafter.warmup_draft_probs(segment_ids, group_indices)
+                        drafter.warmup_draft_probs(segment_ids, group_indices)
                     )
                 passes = itertools.product(
                     warm_draft_probs,

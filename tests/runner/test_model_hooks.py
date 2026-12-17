@@ -31,6 +31,7 @@ from vllm_torchtpu.runner.model_adapters import (
     run_model_setup,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
 ARCH = "ToyHooksForCausalLM"
 
@@ -685,7 +686,26 @@ def _sv_runner(hooks=None, *, no_top_k=True):
     runner._sampler_topk_candidates = lambda *_args: 0
     runner.device = torch.device("cpu")
     runner._hidden_states_dtype = torch.bfloat16
+    # Greedy drafting: the verify takes no q (draft_probs).
+    runner.drafter = None
     return runner
+
+
+def _sv_sampling_drafter(runner, q):
+    """Make `runner`'s drafter sample its drafts, from the distributions q
+    [num_tokens, vocab], which its verify then takes as draft_probs."""
+    drafter = object.__new__(DSparkProposer)
+    drafter.probabilistic = True
+    drafter.gather_draft_probs = lambda *_args: q
+    runner.drafter = drafter
+    runner.input_batch.req_ids = ["r0", "r1"]
+    return runner
+
+
+def _sv_q(seed=0):
+    # Not one-hot, so accepting x at p(x)/q(x) differs from p(x).
+    noise = torch.randn((4, _SV_VOCAB), generator=torch.Generator().manual_seed(seed))
+    return torch.softmax(noise, dim=-1)
 
 
 def _sv_verify(runner, logits, *, grammar_output=None, all_greedy=False, seed=0):
@@ -750,6 +770,7 @@ class _ReferenceVerify(ModelHooks):
             do_sampling=True,
             topk_candidates=inputs.topk_candidates,
             apply_topk_topp=inputs.apply_topk_topp,
+            draft_probs=inputs.draft_probs,
         )
 
 
@@ -768,6 +789,21 @@ def test_verify_inputs_reproduce_the_stock_non_greedy_verify(seed, no_top_k):
     assert torch.equal(got, want)
     # The stop token is never selected below min_tokens (positions 0-1).
     assert _SV_STOP not in want[0, :2].tolist()
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_verify_inputs_carry_q_from_a_sampling_drafter(seed):
+    """Under a drafter that samples its drafts, the stock verify takes q;
+    `verify_inputs` carries the same q, so a hook that passes it to the
+    rejection sampler returns the stock verify's tokens. Verifying the
+    drafts as one-hot instead accepts them at p(x), not p(x)/q(x)."""
+    logits, q = _sv_logits(seed), _sv_q(100 + seed)
+    want = _sv_verify(_sv_sampling_drafter(_sv_runner(), q), logits, seed=seed)
+    hooks = _ReferenceVerify()
+    got = _sv_verify(_sv_sampling_drafter(_sv_runner(hooks), q), logits, seed=seed)
+    assert len(hooks.inputs) == 1
+    assert hooks.inputs[0].draft_probs is q
+    assert torch.equal(got, want)
 
 
 def test_verify_inputs_hold_the_runner_draws_and_params():
@@ -891,9 +927,11 @@ def test_verify_inputs_leave_other_chunks_to_the_runner(case):
         assert torch.equal(got, _sv_verify(control, _sv_logits(), **kwargs))
 
 
-def test_warm_verify_inputs_match_the_live_inputs():
+@pytest.mark.parametrize("sampling_drafter", [False, True])
+def test_warm_verify_inputs_match_the_live_inputs(sampling_drafter):
     """The warm-up inputs have the live inputs' shapes and dtypes at the same
-    bucket, so a program the model warms with them is the one serving runs."""
+    bucket, so a program the model warms with them is the one serving runs.
+    A drafter that samples its drafts adds q to both."""
     import dataclasses
 
     from vllm_torchtpu.runner.spec_verify_inputs import (
@@ -902,6 +940,8 @@ def test_warm_verify_inputs_match_the_live_inputs():
     )
 
     runner = _sv_runner()
+    if sampling_drafter:
+        _sv_sampling_drafter(runner, _sv_q())
     md = _sv_md(padded_num_reqs=2)
     # A verify bucket (padded logits length 4, padded request count 2):
     # logits rows and draft slots are padded to the logits length, the
@@ -925,6 +965,8 @@ def test_warm_verify_inputs_match_the_live_inputs():
         a, b = getattr(live, field.name), getattr(warm, field.name)
         if isinstance(a, torch.Tensor):
             assert (b.shape, b.dtype) == (a.shape, a.dtype), field.name
+    assert (live.draft_probs is None) == (warm.draft_probs is None)
+    assert (warm.draft_probs is not None) == sampling_drafter
     assert warm.temperatures.view(-1).tolist() == [1.0] * 2
     assert warm.top_p.view(-1).tolist() == [1.0] * 2
     assert (warm.topk_candidates, warm.apply_topk_topp, warm.any_top_k) == (

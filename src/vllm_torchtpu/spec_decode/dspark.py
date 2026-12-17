@@ -625,3 +625,12 @@ class DSparkProposer(DFlashProposer):
             torch.stack(markov_embeds, dim=1).flatten(0, 1),
         )
         return draft_tokens_chunk, confidence.view(padded_num_reqs, -1)
+
+
+def sampling_drafter(drafter: object) -> DSparkProposer | None:
+    """`drafter` when it samples its drafts (probabilistic DSpark), so the
+    verify takes q, the distribution each draft was sampled from; else None
+    (greedy drafting, verified as one-hot)."""
+    if isinstance(drafter, DSparkProposer) and drafter.probabilistic:
+        return drafter
+    return None
