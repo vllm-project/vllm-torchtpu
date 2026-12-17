@@ -169,7 +169,10 @@ from vllm_torchtpu.utils import synchronize_device, synchronize_tensors
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
-    from vllm_torchtpu.distributed.host_allreduce import HostMaxAllReduce
+    from vllm_torchtpu.distributed.host_allreduce import (
+        HostMaxAllReduce,
+        MultiHostMaxAllReduce,
+    )
 
 
 @dataclass
@@ -778,7 +781,9 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_index: int = 0
         # Decided on the first step (_dp_step_max): the shared-memory reducer,
         # or False to keep the gloo all-reduce.
-        self._dp_step_reduce: HostMaxAllReduce | Literal[False] | None = None
+        self._dp_step_reduce: (
+            HostMaxAllReduce | MultiHostMaxAllReduce | Literal[False] | None
+        ) = None
         self._expert_relayout: Any = None
         self.check_recompilation = vllm_envs.VLLM_XLA_CHECK_RECOMPILATION
         self.use_spmd = vllm_envs.VLLM_XLA_USE_SPMD
@@ -3624,27 +3629,39 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         """Element-wise max of `t` over the DP group, once per step.
 
-        A one-host group reduces through shared memory: a gloo all-reduce over
-        8 ranks costs ~1 ms of loopback round trips on every rank's serving
-        thread, on the path to the step's first device program.
+        The group reduces through shared memory on each host (and one exchange
+        between hosts): a gloo all-reduce costs ~1 ms of loopback round trips
+        over 8 ranks, ~1.4 ms over 16 ranks on two hosts, on every rank's
+        serving thread, on the path to the step's first device program.
         """
         if self._dp_step_reduce is None:
             from torch.distributed.constants import default_pg_timeout
 
             from vllm_torchtpu.distributed import host_allreduce
 
-            use_shm = host_allreduce.usable(cpu_group)
-            self._dp_step_reduce = (
-                host_allreduce.HostMaxAllReduce(
-                    cpu_group, t.numel(), default_pg_timeout.total_seconds()
-                )
-                if use_shm
-                else False
+            timeout_s = default_pg_timeout.total_seconds()
+            nodes = (
+                host_allreduce.node_ranks(cpu_group)
+                if host_allreduce.memory_order_ok()
+                else []
             )
+            if not nodes:
+                self._dp_step_reduce = False
+                how = "gloo (not an x86 host, or no shared memory)"
+            elif len(nodes) == 1:
+                self._dp_step_reduce = host_allreduce.HostMaxAllReduce(
+                    cpu_group, t.numel(), timeout_s
+                )
+                how = "shared memory"
+            else:
+                self._dp_step_reduce = host_allreduce.MultiHostMaxAllReduce(
+                    cpu_group, t.numel(), timeout_s, nodes
+                )
+                how = f"shared memory per host, gloo between {len(nodes)} hosts"
             logger.info_once(
                 "DP step metadata all-reduce over %d ranks: %s",
                 torch.distributed.get_world_size(cpu_group),
-                "shared memory" if use_shm else "gloo (ranks not on one x86 host)",
+                how,
             )
         if self._dp_step_reduce is False:
             torch.distributed.all_reduce(
