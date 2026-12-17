@@ -196,6 +196,14 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Selects `"controller"` or `"host"` KV cache resharding when Prefill and Decode topologies differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
+| `VLLM_TPU_KVL_INWAIT` | `False` | Staged PD consumer: plan landed loads' repacks inside host waits (token copy, message queue, Stage-3 admission collective) and run the step's Stage-3 submit pass before deferred repacks. Host-only. |
+| `VLLM_TPU_KVL_OFFTHREAD` | `False` | With VLLM_TPU_KVL_INWAIT (runner/kvl_offthread.py): each rank plans a load's repack in a planner process from the inputs snapshotted when the load is reserved; the named step's repack takes that plan (inline if it is missing or no longer valid). With QWEN4_EXP_PD_EARLY_POLL a rank whose previous-results copy has landed skips that step's Raiden poll, for at most 4 steps in a row. Every program and its inputs are the same. Host-only. |
+| `VLLM_TPU_KV_TWIN_GROUPS` | `False` | KV cache groups of one class skip per-request coordinator work when the class's representative group did nothing (core/kv_twin_groups.py). |
+| `VLLM_TPU_PD_PROMPT_TAIL` | `0` | Ship only the trailing W prompt tokens (from num_computed_tokens - W) in NewRequestData on kv_consumer decode engines (0=off, >=16 to engage). Host-only. |
+| `VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT` | `False` | Demote superseded hit-on align-mode Mamba checkpoints to the evict-first end of the cached free-block queue under memory pressure. Host-only. |
+| `VLLM_TPU_QSA_DCP_FINE_PREFIX` | `False` | With blocks split over ranks inside the model (Qwen3.8's main-KV DCP): prefix-cache hits at the hash unit (B) instead of the D*B scheduler block, with copy-on-write of a partially hit block (vllm_torchtpu/__init__.py _patch_vllm_qsa_dcp_fine_prefix_hits). |
+| `VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR` | `False` | With it: keep VLLM_TPU_QSA_DCP_FINE_PREFIX on when the KV connector is a CPU offloading one. Off: any KV connector turns the fine hits off. |
+| `VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL` | `False` | With it: at request free, also register partial entries at the hash boundaries inside the request's last block (next turns resuming past the previous output), not only at the prompt's last boundary. |
 
 ---
 
@@ -262,3 +270,139 @@ Enable the Raiden backend via `weight_transfer_config=WeightTransferConfig(backe
 | `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when `init_info` omits `parallelism`. |
 | `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when `init_info` omits `bind_ip` (falls back to `get_ip()`). |
 | `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `init_weight_transfer_engine` and computes per-worker L1 checksums on `update_weights`. |
+
+---
+
+## 9. Prefill/Decode Serving Options (Qwen3.8 configuration)
+
+Host or kernel options of the prefill/decode configuration validated for Qwen3.8. Each defaults to unset or off, which keeps the stock behaviour; a key that changes a compiled program is keyed into the compile cache only when set.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `TPU_NO_CODE_FUNCTIONS_MAX_TOKENS` | `0` | Disable XLA deduplicated call outlining for static token buckets with size <= limit (0 disables). |
+| `TPU_PP_MTP_WARMUP_BARRIER` | `False` | Pipeline parallelism: meet every stage on the world CPU barrier before each prompt length of MTP prefill warmup so stages enter hand-off together (runner/tpu_runner.py _pp_warmup_barrier). |
+| `TPU_PP_WARMUP_BARRIER` | `False` | Pipeline parallelism: meet every stage on the world CPU barrier before the hand-off warmup so cross-host compile skew does not time out the first hand-off transfer (runner/tpu_runner.py _pp_warmup_barrier). |
+| `TPU_QWEN4_HC_UP_ROW_MAJOR` | `False` | Materialize each hyper-connection's input_mix_weight_up with a row-major ({1,0}) device layout at load (runner/utils.py). |
+| `VLLM_TPU_ADMIT_OFF` | `0` | High-concurrency decode host-cycle, scheduler, and compiler optimizations (all default-OFF): Max remote-KV admissions run during the engine core's token wait between schedule() passes (0 disables). |
+| `VLLM_TPU_ADMIT_OFF_DEFER` | `0` | With VLLM_TPU_ADMIT_OFF and the KV load pacing cap on: while a step is in flight and the waiting head is a fresh async remote-KV load, a schedule pass starts no remote load, so the wait that follows admits the head; after this many such passes with no in-wait admission, passes admit as without it (core/admit_off.py). 0 disables. Host-only. |
+| `VLLM_TPU_AFFINITY_POOL_WIDTH` | `""` | See `envs.py`. |
+| `VLLM_TPU_AFFINITY_TOPOLOGY` | `""` | TOPOLOGY: the host node CPU lists the sets were written for (";" between nodes); required with any set, and on a host that differs the hook stays off with a log line. POOL_WIDTH: the CPUs each worker is created on (its MAIN set's first whole cores), which sizes the libtpu / XLA thread pools; MAIN replaces it at warmup end. |
+| `VLLM_TPU_BLOCK_TABLE_STAGE_INC` | `False` | Incremental block-table staging (layers/core/attention_metadata.py): track dirty rows per BlockTable and pack only mutated rows when geometry is unchanged. |
+| `VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK` | `0` | Compare each of the first N incremental packs with a full pack and raise on any difference (0 = off). |
+| `VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE` | `False` | Metadata walk: reuse the previous step's staged block-table upload when its geometry and contents are unchanged. |
+| `VLLM_TPU_CPU_IRQ_DUMP_S` | `0.0` | Rank 0 logs /proc/interrupts and /proc/softirqs (gzip + base64) every N s (0 = off). Read-only, log-only. |
+| `VLLM_TPU_CPU_PIN` | `"off"` | Worker CPU pinning mode ("off", "numa", "slice", or "core") + reserve cores + skip CPUs + NUMA page migration + IRQ dump + probe. |
+| `VLLM_TPU_CPU_PIN_ENGINE` | `"off"` | Pin EngineCore and API-server processes to the cores worker slices leave free under VLLM_TPU_CPU_PIN=slice ("off", "reserved", or "reserved:<node>"). |
+| `VLLM_TPU_CPU_PIN_MIGRATE` | `False` | Move each pinned worker's private pages to its chip's NUMA node (migrate_pages) and prefer that node for the step thread's new allocations (worker/cpu_pinning.py, default off). |
+| `VLLM_TPU_CPU_PIN_RESERVE` | `2` | See `envs.py`. |
+| `VLLM_TPU_CPU_PIN_SKIP_CPUS` | `""` | CPU list (e.g. "0", "0-23") whose physical cores are omitted from worker slices and the engine reserve while keeping each slice's size. |
+| `VLLM_TPU_CPU_PROBE_S` | `0.0` | See `envs.py`. |
+| `VLLM_TPU_DEFER_FIN` | `False` | Defer finished-request KV block frees and Request deallocation from update_from_output() to the engine core's message-queue waits. |
+| `VLLM_TPU_DEFER_PREV_RESULTS_WAIT` | `False` | Async scheduling: wait for the previous step's sampled-token copy after launching this step's draft rather than before it (sample_tokens). |
+| `VLLM_TPU_DRAFT_ASM_AB` | `""` | Optional Draft ASM window switch ("", "0", "1"). Host-only. |
+| `VLLM_TPU_DRAFT_ASM_CAP` | `False` | Run each combined draft-one program over min(loop_bucket, capacity) request slots instead of full request capacity (spec_decode/draft_cap.py). Requires VLLM_TPU_DRAFT_ASM_ONE. Compile-keyed. |
+| `VLLM_TPU_DRAFT_ASM_CARRY_LOOP` | `False` | Fold draft step 0's carry into the fused draft-loop program (spec_decode/draft_one.py). Requires VLLM_TPU_DRAFT_ASM_FOLD. Compile-keyed. |
+| `VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB` | `""` | Optional Draft ASM stage window switches ("", "0", "1"). Host-only. |
+| `VLLM_TPU_DRAFT_ASM_CHECK_STEPS` | `0` | Run the folded Draft ASM programs beside the base path for the first N eligible serving steps and compare outputs (0 = off). Host-only. |
+| `VLLM_TPU_DRAFT_ASM_FOLD` | `False` | Draft ASM fold (spec_decode/draft_asm.py): on steady async decode verify steps, fold step-1 seq_lens / tail bonus / rejected into seed, step-1 positions into carry, and the stride-(1+K) substitution source into the fused draft loop. Compile-keyed (hashed). |
+| `VLLM_TPU_DRAFT_ASM_ONE` | `False` | Run draft step 0, the hidden/position carry, and the K-1 fused loop steps as one compiled program per loop bucket (spec_decode/draft_one.py). Requires VLLM_TPU_DRAFT_ASM_FOLD. Compile-keyed. |
+| `VLLM_TPU_DRAFT_ASM_ONE_AB` | `""` | See `envs.py`. |
+| `VLLM_TPU_DRAFT_SEED_DEVICE_INDICES` | `False` | Build int64 seed/gather index vectors on-device from int32 H2D uploads. |
+| `VLLM_TPU_DRAFT_SEED_FUSED` | `False` | Async draft seed + input shift/scatter + gather pad as one program (eagle3._async_seed_inputs_impl). |
+| `VLLM_TPU_DRAFT_TOP_TOKENS` | `False` | Greedy draft tokens come from the vocabulary-parallel argmax (runner/greedy_top_tokens.py) without gathering full draft logits. |
+| `VLLM_TPU_ENVS_FREEZE` | `False` | After warmup, the first read of each variable in a worker stores its value as a module attribute, so later reads skip the lazy parse (freeze_reads). Default off. |
+| `VLLM_TPU_FANIN_LATE` | `False` | Read non-output ranks' step RPC replies one call late in MultiprocExecutor.collective_rpc. |
+| `VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE` | `False` | Compile eligible helpers without Dynamo's GLOBAL_STATE guard. |
+| `VLLM_TPU_FAST_CALL_GUARD_MEMO` | `""` | Memoize fast-call cache entry per argument signature ("", "0", "1", or "check"). |
+| `VLLM_TPU_FAST_CALL_HELPERS` | `False` | The fast-call options also cover helper_compile helpers (their helper-cache backend compiles like "tpu"). |
+| `VLLM_TPU_FAST_CALL_LOG_EVERY` | `200` | Log fast-call engagement every N runner steps (0 = off). |
+| `VLLM_TPU_FAST_COMPILED_CALL` | `False` | Direct cache-entry dispatch for eligible torch.compile(backend="tpu") helpers. |
+| `VLLM_TPU_FUSED_READ_OFFSET_UPDATE` | `False` | Spec decode on hybrid models: scatter post-verify mamba read offsets of all groups in one compiled program. |
+| `VLLM_TPU_GC_GEN2_THRESHOLD` | `0` | Engine core: generation-2 threshold set with the freeze; 0 keeps CPython's. Host-only. |
+| `VLLM_TPU_GC_WORKER` | `0` | Worker lockstep generation-2 GC period in steps (0 disables policy). |
+| `VLLM_TPU_GC_WORKER_LOG` | `False` | Install worker GC counters and periodic stats logging without changing GC policy. |
+| `VLLM_TPU_GDN_SEED_COPY_PACKED` | `False` | Upload a step's mamba seed-copy index tensors in one H2D per dtype and take device views, instead of one upload per tensor (host-only). |
+| `VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK` | `0` | Compare packed device views with per-tensor host arrays for the first N packed crossing steps and raise on any mismatch (0 = off). |
+| `VLLM_TPU_GDN_WINDOW_LOG` | `False` | Pooled GDN with MTP: keep the state after verify window position 0 in checkpoint block 0 and log draft positions 1..K in that block's spare rows; the runner copies checkpoint 0 and migrates the read offset on block crossings. |
+| `VLLM_TPU_GLUE_FOLD` | `False` | Fold async spec step integer glue (post-verify read offsets + rejected count + bonus; draft source assembly + pad; cross-step subtract; substitution + draft extraction) into four compiled programs (runner/glue_fold.py). Single-chunk async spec steps only. |
+| `VLLM_TPU_HD_REQVEC` | `False` | Vectorize per-request input-preparation, async substitution, and previous-results commit loops when batch size >= 48. |
+| `VLLM_TPU_HD_STAGE_CPU` | `False` | Keep CPU samples only in RunnerStageTiming.stage, skipping per-stage TpuEvent pairs. |
+| `VLLM_TPU_HOST_LEAN` | `False` | Reuse cached device token-padding masks and skip redundant mask writes and CPU tensor indexing in vocab-shard verification. |
+| `VLLM_TPU_HXS_VERIFY_FUSE` | `"0"` | "1": the VPS fallback verify's glue gathers run packed (one candidate-row gather, one parameter gather per index vector, int32 flag math and accept-length sums); bitwise identical. |
+| `VLLM_TPU_L4_SAMP_FB_ORDER` | `False` | Skip the redundant top-k candidate check on the VPS fallback path where fallback eligibility decides VPS routing. Host-only. |
+| `VLLM_TPU_L4_SAMP_SNAP` | `False` | Cache per-batch VPS verify host-built inputs across steady decode steps. Host-only. |
+| `VLLM_TPU_L4_VPS_STATS_ASYNC` | `False` | Copy VPS_FALLBACK stats counters to host non-blockingly behind an event. Host-only. |
+| `VLLM_TPU_L6_AB_CLASSES` | `2` | See `envs.py`. |
+| `VLLM_TPU_L6_AB_CONFIRM` | `16` | See `envs.py`. |
+| `VLLM_TPU_L6_AB_DIR` | `""` | See `envs.py`. |
+| `VLLM_TPU_L6_AB_PERIOD_MS` | `0` | q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per process, read per step, never at trace time). A lever value is 0 / 1 / ab:<classes>: the A/B window clock (period in ms, or a step count; set one), the class count, the lockstep confirm distance D (steps) and the lockstep fingerprint directory. |
+| `VLLM_TPU_L6_AB_STEPS` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_ADAPT_CARRY` | `""` | Merged post-forward/carry + Qwen4 adapter step-inputs program (runner/adapt_carry.py): runs subtract/substitute/extract and fused_step_inputs as one compiled program and reuses steady-state row-map scalars and n-gram windows. An L6 lever: 0 / 1 / ab:<classes>. |
+| `VLLM_TPU_L6_ADAPT_CARRY_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_AOT_SKIP` | `""` | Lever aotskip (compilation/l6_aotskip.py): toggle AOT artifact per-call guard checks per l6_ab window (0 / 1 / ab:<classes>; host-only). |
+| `VLLM_TPU_L6_AOT_SKIP_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_CARRY_LEAN` | `""` | Lean decode-carry host check and in-place record using STEADY's reorder verdict (runner/l6_carry_lean.py). An L6 lever: 0 / 1 / ab:<classes>. |
+| `VLLM_TPU_L6_CARRY_LEAN_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_CHECK_STEPS` | `0` | Bound every L6 lever's CHECK mode to the first N worker steps (0 = unbounded). |
+| `VLLM_TPU_L6_DECODE_CARRY` | `""` | Steady-state decode carry for async speculative decode (runner/decode_carry.py): skips input_ids/positions/seq_lens uploads and reuses steady index uploads. An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py). |
+| `VLLM_TPU_L6_DECODE_CARRY_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_ENGINE_ALLOC_FAST` | `""` | Lever engalloc (core/l6_engine_alloc.py): quiet decode calls of KVCacheManager.allocate_slots / cache_blocks skip the per-group walk in the engine core (0 / 1 / ab:<classes>, read per schedule). |
+| `VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_FENCE_SKIP` | `""` | Skip recording _record_input_staging_fence when no non-blocking H2D upload occurred since the previous fence site (runner/l6_fskip.py). An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py). |
+| `VLLM_TPU_L6_MK_CTX` | `""` | Levers mkctx / mkthin (runner/l6_mk.py): host trims for MK whole-step driver contexts and single-partition torch_tpu split-executable dispatch (0 / 1 / ab:<classes>). |
+| `VLLM_TPU_L6_MK_CTX_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_MK_THIN_TT` | `""` | See `envs.py`. |
+| `VLLM_TPU_L6_MK_THIN_TT_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_PREP_SHORT` | `""` | Short _prepare_inputs path for carried steady steps (runner/l6_prep_short.py). An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py). |
+| `VLLM_TPU_L6_PREP_SHORT_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_SEED_SPEC` | `False` | Stage canonical block-edge GDN seed copies speculatively without waiting on the previous step's sampled-token D2H copy. |
+| `VLLM_TPU_L6_STEADY_STEP` | `""` | Steady-step fast path (runner/l6_steady.py): reuses attention metadata, reorder/chunk count, upstream reorder no-op, and adapter block tables on unchanged decode steps. An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py). |
+| `VLLM_TPU_L6_STEADY_STEP_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_L6_TOKEN_LISTS` | `""` | Convert async-copied token rows to Python lists once and share between get_output and _modify_prev_results (runner/tpu_runner_async_output.py). An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py). |
+| `VLLM_TPU_L6_TOKEN_LISTS_CHECK` | `0` | See `envs.py`. |
+| `VLLM_TPU_LOG_STEP_BUCKETS` | `0` | Log each rank's cumulative model-step counts by padded token bucket every N steps (0 disables; runner/step_buckets.py). |
+| `VLLM_TPU_MTP_DRAFT_DECODE_ROWS` | `False` | With VLLM_TPU_MTP_DRAFT_ROWS: run a decode-row step-0 program when request count fits within decode_rows_count(T, K + 1). |
+| `VLLM_TPU_MTP_DRAFT_PADDING_MASK` | `False` | With TPU_MOE_SKIP_PADDED_TOKENS: write the MoE padding mask for draft row-evaluated forwards before launching them. |
+| `VLLM_TPU_MTP_DRAFT_ROWS` | `False` | MTP draft step 0 on a draft declaring `supports_draft_rows`: evaluate only at each request's last token. |
+| `VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES` | `False` | MTP draft attending shared selection: skip indexer cache writes in draft. |
+| `VLLM_TPU_NEWREQ_BLKARR` | `False` | Ship NewRequestData.block_ids across pickle as a single int32 buffer. |
+| `VLLM_TPU_NEWREQ_REFRESH_SKIP` | `False` | Skip the unread sampling-metadata rebuild in the TPU runner's InputBatch.refresh_metadata (runner/newreq_refresh.py). |
+| `VLLM_TPU_PADDING_STATE_BEFORE_ARM` | `False` | TPUModelRunner.load_model creates the MoE padded-row state (TokenPaddingState) right after the target loads, before the model adapter's bind_model and arm_runner_models arm the fused MoE decode kernel, so FUSED_MOE_DECODE_KERNEL_PADDING_MASK can take over the padded rows' masks (it declines when no state exists at arming). Changes the armed MoE decode programs only with the padding mask on; keyed in _tpu_compile_env_factors() only when set. |
+| `VLLM_TPU_PAM_INCR` | `False` | Compatibility alias for VLLM_TPU_BLOCK_TABLE_STAGE_INC (unified row-incremental block-table staging in attention_metadata.py). |
+| `VLLM_TPU_PEER_REPLAY_CLAIMS` | `False` | Enable dynamic claim-based peer replay scheduling during parallel precompile. |
+| `VLLM_TPU_PEER_REPLAY_GROUPS` | `False` | Group same-host ranks by graph fingerprint during static snake-deal peer replay so ranks only wait on peers tracing the same subgraph. |
+| `VLLM_TPU_PINNED_TOKEN_COPY` | `False` | Copy sampled tokens into reused pinned host buffers instead of a fresh pageable tensor every step (runner/tpu_runner_async_output.py). |
+| `VLLM_TPU_POSTFWD_FUSED` | `False` | Fuse deferred rejected-draft subtraction, placeholder substitution, and draft-token extraction into one compiled program per chunk. |
+| `VLLM_TPU_PREPROC_IN_WAIT` | `0` | Max defer budget (ms) to gate EngineCore.preprocess_add_request block hashing into the engine core's token waits (0 disables). |
+| `VLLM_TPU_PROPOSE_DEVICE_CONSTANTS` | `False` | MTP propose: upload per-request-count constants once and reuse them. |
+| `VLLM_TPU_REASONING_COUNT_FAST` | `False` | API server: count a finished stream's reasoning tokens from the counting engine's feed and finish only, without building its deltas (core/reasoning_count_patch.py). Same count. |
+| `VLLM_TPU_REASONING_COUNT_SKIP_TOOLS` | `False` | API server: count a streamed response's reasoning tokens without re-parsing its tool calls (core/reasoning_count_patch.py). The full re-parse is quadratic in tool-argument length and freezes the server. |
+| `VLLM_TPU_SAMPLING_COPY_FULL` | `False` | Copy full fixed-length 1-D sampling parameter buffers in InputBatch instead of [:num_reqs] slices (runner/sampling_copy_full.py). |
+| `VLLM_TPU_SAMPLING_PARAMS_REUSE` | `False` | Reuse padded per-request temperature / top-k / top-p uploads while their values repeat (tpu_runner._build_padded_sampling_params). |
+| `VLLM_TPU_SEEDED_SAMPLING` | `False` | Seeded sampling (runner/seedfix.py; default off): a request with its own SamplingParams.seed is admitted (tpu_platform.validate_request) and its rows draw their uniforms from its per-request generator (input_batch.generators), overwriting their slices of the shared draws, so its output is reproducible by seed (except under VLLM_TPU_VPS_DRAWS=candidate, where exact-tie fallback rows read the shared uniform and in-range rows depend on verify route); unseeded rows read the same uniforms as without it. Off: seeded requests are rejected at admission, as before. Host-only (eager overlay; no compiled program changes): in _TPU_COMPILE_ENV_IGNORED. |
+| `VLLM_TPU_SERIALIZE_COPY_WAIT` | `False` | Let only one thread synchronize a sampled-token copy at a time (the async-output thread and the deferred previous-results wait share one). |
+| `VLLM_TPU_SPEC_TAIL_COMPILED` | `False` | Compile the async spec-decode substitution tail into one steady-decode program (read by spec_decode/draft_asm.py and Qwen38Runner). |
+| `VLLM_TPU_SPEC_TAIL_REJ_PAD` | `False` | Pad async spec_num_rejected to max_num_reqs so downstream substitution sees a fixed rejected-count shape across request counts. |
+| `VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS` | `0` | Extend VPS served-only precompile with full-draft (n*(K+1)) buckets up to N requests beyond VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS (0=off). Host-only. |
+| `VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS` | `0` | Cap request buckets precompiled in _precompile_rejection_sampler (0=no cap); request buckets above the cap compile lazily if encountered at serving time. |
+| `VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY` | `False` | Precompile only the served VPS verify path (at its in-range F=0 width) during rejection-sampler warmup; non-VPS or F>0 paths compile lazily if encountered at serving time. |
+| `VLLM_TPU_STAGED_WALK_CLASS_GATHER` | `False` | Staged walk: one gather per mamba geometry class instead of per group. |
+| `VLLM_TPU_STAGE_ENTRIES_CACHE` | `False` | Cache the per-group (block table, width) list built by the staged metadata walk instead of re-walking every KV cache group each step. |
+| `VLLM_TPU_STAGE_TIMING_OFF` | `False` | Disable runner stage timing completely (no TpuEvent.record() even with a KV connector sink). |
+| `VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK` | `False` | Record stage-timing device events only when a KV connector consumes them. |
+| `VLLM_TPU_VERIFY_FUSED` | `False` | Non-greedy spec verify as one program (tpu_runner._verify_fused_impl). |
+| `VLLM_TPU_VERIFY_SHARD_TOPK` | `0` | Spec verify on vocabulary-shard candidates (runner/vocab_shard_verify.py). Unit: candidates per TP shard per row. 0 = off; valid active values are >= 2 (up to the per-rank vocab shard size), and steps qualify when every request samples greedily or with 1 <= top_k < width. |
+| `VLLM_TPU_VFY_WARM_ALIAS` | `False` | Warm VFY-ONE seed programs with serving's draft_lengths tensor aliasing. Host-only. |
+| `VLLM_TPU_VPS_DRAWS` | `"full"` | VPS uniform draw mode: "full"/"vpbx" (full-vocab draws gathered at candidate IDs) or "candidate"/"vpb" (per-candidate draws). |
+| `VLLM_TPU_VPS_FALLBACK_ROWS` | `0` | Maximum per-chunk rows served by the VPS per-row full-vocab fallback (0 disables the fallback). |
+| `VLLM_TPU_VPS_FUSED_READ_OFFSETS` | `False` | Fold Mamba read-offset scatter operand computation into the VPS verify compiled program. |
+| `VLLM_TPU_VPS_INGRAPH_RNG` | `False` | Compute VPS uniform draws in-graph from a device int32 counter instead of eager torch.rand programs. |
+| `VLLM_TPU_VPS_STATS_EVERY` | `1000` | Log VPS_FALLBACK stats every N fallback chunks (0 disables). Host-only. |
+| `VLLM_TPU_VPS_TOPK_CUTOFF` | `False` | Replace the 32-step float32 bisection in VPS candidate top-k masking with a single descending top-k cutoff (bitwise identical). |
+| `VLLM_TPU_VPS_TOPK_KEYS` | `False` | Use tie-free int32 key top-k in VPS local candidate preselection for bf16 logits (exact match to stable descending sort). |
+| `VLLM_TPU_VPS_VERIFY` | `False` | Vocab-parallel speculative-decode verify (VPS): keep per-rank vocab shards of target logits and exchange top-KC candidates across TP ranks instead of all-gathering full logits. |
+| `VLLM_TPU_VPS_VFY_ONE` | `False` | Fuse local logit selection, local LM head, VPS verify, folded read offsets, and stats accumulation into one compiled program (0=off, 1=verify+RO, 2=also fold drafter seed when supported). Compile cache keys on bool(val). |
+| `VLLM_TPU_VPS_WARM_DRAWS` | `0` | Rounds of scratch uniform draws issued during VPS precompile to warm torch_tpu's eager RNG programs (0 disables). Host-only. |
+| `VLLM_TPU_WARMED_SUBSTITUTE_SOURCE` | `False` | Async substitution: pad next_tokens to a precompiled source length. |
+| `VLLM_TPU_WARMUP_HOST_RELEASE` | `False` | Emit per-rank HOSTRELEASE memory diagnostics around load and warm-up, collect garbage before releasing post-load host heap, and enable VLLM_TPU_WARMUP_DROP_FILES cleanup (worker/host_release.py). Host-only. |
+| `VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS` | `True` | Precompile compute_selected_logits under no_grad and at spec-verify logits lengths (num_tokens_paddings up to max_num_reqs * (K + 1)). |
