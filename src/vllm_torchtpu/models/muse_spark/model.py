@@ -52,7 +52,6 @@ from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
-    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
@@ -176,28 +175,6 @@ class MuseRoutedExperts(RoutedExperts):
                     )
             loaded.add(param_name)
         return loaded
-
-    def initialize_dummy_quantized_weights(self, seed: int) -> None:
-        """Finite, non-zero NVFP4 experts for ``--load-format dummy``.
-
-        The dummy loader's packed bytes and block scales do not decode to
-        usable experts. After the NVFP4 MoE method lays the experts out
-        (native FP4 [E, K, N] and FP32 block scales), use random +/-0.5 FP4
-        values and a fan-in block scale, generated on CPU so no full-size
-        random tensor lands in HBM.
-        """
-        layer = cast("TpuRoutedExperts", self)
-        if layer.w13_weight.dtype != torch.float4_e2m1fn_x2:
-            return
-        generator = torch.Generator(device="cpu").manual_seed(seed)
-        for prefix in ("w13", "w2"):
-            weight = getattr(layer, f"{prefix}_weight")
-            values = torch.randint(
-                0, 256, weight.shape, dtype=torch.uint8, generator=generator
-            )
-            values = values.bitwise_and_(0x88).bitwise_or_(0x11)
-            weight.data.copy_(values.view(torch.float4_e2m1fn_x2))
-            getattr(layer, f"{prefix}_weight_scale").data.fill_(weight.shape[1] ** -0.5)
 
 
 def _expert_rows(
@@ -615,10 +592,7 @@ class MuseSparkForCausalLM(nn.Module):
             raise ValueError(
                 f"Muse TPU supports BF16 and NVFP4 checkpoints, got {quant}"
             )
-        self._dummy_load = vllm_config.load_config.load_format == "dummy"
-        self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
-        self.ep_rank = get_ep_group().rank_in_group if self.use_ep else 0
         self.ep_size = get_ep_group().world_size if self.use_ep else 1
         expert_tp = 1 if self.use_ep else self.tp_size
         if self.use_ep and config.num_local_experts % self.ep_size:
@@ -671,15 +645,6 @@ class MuseSparkForCausalLM(nn.Module):
         if self.soft_cap is not None:
             return self.soft_cap(logits)
         return logits.float() * self.multiplier
-
-    def process_weights_after_loading(self) -> None:
-        if not self._dummy_load:
-            return
-        experts = (m for m in self.modules() if isinstance(m, MuseRoutedExperts))
-        for layer, module in enumerate(experts):
-            module.initialize_dummy_quantized_weights(
-                1234 + 104729 * (layer * self.ep_size + self.ep_rank) + self.tp_rank
-            )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def bf16_dense(weights: Iterable[tuple[str, torch.Tensor]]):
