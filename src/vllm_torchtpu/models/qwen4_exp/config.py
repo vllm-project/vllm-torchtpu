@@ -146,6 +146,7 @@ ONLINE_FP8_KEY = "tpu_online_fp8"
 # `qkv_proj` and `o_proj` are quantized to FP8 at load instead; the indexer's
 # `index_qk_proj` and every GDN projection stay BF16.
 QSA_ONLINE_FP8_TARGETS = ("*.self_attn.qkv_proj", "*.self_attn.o_proj")
+# Matches the single QSA layer built under `prefix="mtp"` by `Qwen4ExpMTP` (mtp.py).
 _MTP_QSA_ATTENTION_PREFIX = "mtp.layers.0.self_attn"
 _MTP_ONLINE_FP8_EXCLUDE = ("mtp.*",)
 # Checkpoints name the text model `model.language_model.`; the model's
@@ -225,10 +226,11 @@ def default_qsa_online_fp8(vllm_config: VllmConfig) -> None:
     projections in BF16, on a chip with a native FP8 MXU, and never over an
     explicit `tpu_online_fp8` setting (including a disabled one) or a
     `QUANTIZE_ON_LOAD_PREFIXES` that already selects them. When MTP drafting is
-    enabled and the draft QSA projections are already FP8 or selected by
-    `QUANTIZE_ON_LOAD_PREFIXES`, excludes `mtp.*` so draft initialization does
-    not collide with the wildcard targets. The chip comes from the accelerator
-    type, so this host-side check never opens the TPU.
+    enabled, the wildcard targets also convert the draft's BF16 QSA projections
+    unless those projections are already FP8 or selected by
+    `QUANTIZE_ON_LOAD_PREFIXES`, in which case `mtp.*` is excluded so draft
+    initialization does not collide. The chip comes from the accelerator type,
+    so this host-side check never opens the TPU.
     """
     model_config = vllm_config.model_config
     additional_config = vllm_config.additional_config
