@@ -2059,19 +2059,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         # a bucket another rank compiled, through the store. With both off,
         # nothing replays another rank's artifact and none records a
         # fingerprint: `load` replays a rank's own artifact without one, and a
-        # peer with replay on refuses it.
-        # A rank-dependent graph always records its rank-salted fingerprint:
-        # `load` checks it (see there).
-        caching = save_path is not None
+        # peer with replay on refuses it. A rank-dependent graph always
+        # records its rank-salted fingerprint (so its store key differs per
+        # rank too): `load` checks it (see there).
+        caching = compiled_fn is None and save_path is not None
         peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
         rank_dependent = caching and graph_is_rank_dependent(graph)
         fingerprint = (
             _graph_fingerprint(graph)
-            if compiled_fn is None
-            and save_path is not None
-            and (
-                envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled or rank_dependent
-            )
+            if peer_replay or rank_dependent or (caching and self._store_enabled)
             else None
         )
         store_path = (
@@ -2205,15 +2201,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         # peer's artifact hard-linked into this rank's dir (an earlier peer
         # replay), which would compute the peer's shard: such an artifact, or
         # one with no fingerprint, is recompiled once and overwritten below.
+        # A graph with no fingerprint at all (`_graph_fingerprint` is None:
+        # e.g. a rooted collective) is never peer-replayed or stored, so the
+        # artifact in this rank's dir is its own: replay it as any other.
         rank_fingerprint = None
         rank_dependent = graph_is_rank_dependent(graph)
         if rank_dependent:
             rank_fingerprint = _graph_fingerprint(graph)
-        compiled_fn = (
-            None
-            if rank_dependent and rank_fingerprint is None
-            else self._replay(path, graph, was_wrapped, rank_fingerprint)
-        )
+        compiled_fn = self._replay(path, graph, was_wrapped, rank_fingerprint)
         if compiled_fn is None:
             fingerprint = (
                 rank_fingerprint
