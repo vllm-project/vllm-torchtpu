@@ -461,3 +461,70 @@ def test_dense_multi_tile_windows_with_conv_bias_match_inner_kernel():
         states, out = _dense_call(states, on, weights, geo, {"wt": True})
         ref_states, ref_out = _dense_call(ref_states, step, weights, geo, {"wt": False})
         _assert_same((out, states), (ref_out, ref_states), f"step {i}")
+
+
+@pytest.mark.parametrize("schedule", sorted(SCHEDULES))
+def test_packed_tokens_match_per_token_tiles(schedule):
+    # Packed activations change only the operand layout: verify windows and
+    # prefill chunks after them keep every bit. One-token decodes have no
+    # verify windows and keep per-token tiles.
+    num_spec, steps = SCHEDULES[schedule]
+    seqs = len(steps[0]["lens"])
+    weights = _weights(7)
+    pool = _pool(8, 1 + seqs * (num_spec + 1) + 1)
+    ref_pool = jnp.array(pool, copy=True)
+    for i, spec in enumerate(steps):
+        step = dict(_step(40 + i, num_spec, **spec), window_tile=True)
+        on, packed = dict(step, packed_tokens=True), {"packed": num_spec > 0}
+        pool, out = _pooled_call(pool, on, weights, marks=packed)
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, marks={"packed": False}
+        )
+        _assert_same((out, pool), (ref_out, ref_pool), f"{schedule} step {i}")
+
+
+# Verify-window tiles of the single-launch tests: inner_kernel's, then
+# window_tile's on per-token and on packed activations.
+TILES = {
+    "inner": {},
+    "window": dict(window_tile=True),
+    "window_packed": dict(window_tile=True, packed_tokens=True),
+}
+
+
+@pytest.mark.parametrize("tiles", sorted(TILES))
+@pytest.mark.parametrize("schedule", sorted(SCHEDULES))
+def test_single_launch_matches_two_launches(schedule, tiles):
+    # One kernel running both segments keeps every bit of the two calls.
+    num_spec, steps = SCHEDULES[schedule]
+    seqs = len(steps[0]["lens"])
+    weights = _weights(9)
+    pool = _pool(10, 1 + seqs * (num_spec + 1) + 1)
+    ref_pool = jnp.array(pool, copy=True)
+    for i, spec in enumerate(steps):
+        step = dict(_step(50 + i, num_spec, **spec), **TILES[tiles])
+        on = dict(step, single_launch=True)
+        pool, out = _pooled_call(pool, on, weights, marks={"and_per_seq": True})
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, marks={"and_per_seq": False}
+        )
+        _assert_same((out, pool), (ref_out, ref_pool), f"{schedule} step {i}")
+
+
+@pytest.mark.parametrize("knobs", ["packed", "single", "packed_single"])
+def test_dense_packed_and_single_launch_match(knobs):
+    num_spec, steps = SCHEDULES["verify_prefill"]
+    seqs = len(steps[0]["lens"])
+    states = _dense_states(11, 1 + seqs * (num_spec + 1), SERVED, jnp.bfloat16)
+    ref_states = jax.tree.map(lambda x: jnp.array(x, copy=True), states)
+    options = dict(packed_tokens=knobs != "single", single_launch=knobs != "packed")
+    marks = {"packed": knobs != "single", "and_per_seq": knobs != "packed"}
+    weights = _weights(12)
+    for i, spec in enumerate(steps):
+        step = dict(_step(60 + i, num_spec, **spec), window_tile=True)
+        on = dict(step, **options)
+        states, out = _dense_call(states, on, weights, marks=marks)
+        ref_states, ref_out = _dense_call(
+            ref_states, step, weights, marks=dict.fromkeys(marks, False)
+        )
+        _assert_same((out, states), (ref_out, ref_states), f"{knobs} step {i}")

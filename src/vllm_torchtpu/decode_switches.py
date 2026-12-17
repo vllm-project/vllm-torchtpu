@@ -51,6 +51,16 @@ PATHS: tuple[Path, ...] = (
         FAST_PATHS,
         "GDN verify windows run one position and one value head at a time",
     ),
+    Path(
+        "gdn_packed",
+        FAST_PATHS,
+        "pooled GDN verify windows hand qkv, b and a to window_tile as one array",
+    ),
+    Path(
+        "gdn_single_launch",
+        FAST_PATHS,
+        "pooled GDN runs its batched and per-sequence segments in one kernel",
+    ),
 )
 
 
