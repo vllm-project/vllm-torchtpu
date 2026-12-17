@@ -392,9 +392,7 @@ class TestStepNamesFromPipelines(unittest.TestCase):
     def test_heavy_perf_steps_count_and_light_ones_dont(self) -> None:
         heavy = 0
         for item, kind in self._kinds(".buildkite/pipeline_perf.yml"):
-            # Gated on NIGHTLY today; on HEAVY_PERF once that gate lands.
-            cond = item.get("if", "")
-            gated = "NIGHTLY" in cond or "HEAVY_PERF" in cond
+            gated = "HEAVY_PERF" in item.get("if", "")
             with self.subTest(label=item["label"]):
                 self.assertEqual(kind, ci_gate.HEAVY_PERF if gated else None)
             heavy += gated
