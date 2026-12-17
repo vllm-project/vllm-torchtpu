@@ -4892,7 +4892,7 @@ class TPURaidenConnectorWorker:
                         error_text,
                     )
                     continue
-                self._stage3_controller_accepted.add(destination_req_id)
+                self._mark_stage3_load_accepted(destination_req_id)
                 logger.info(
                     "%s",
                     json.dumps(
@@ -5443,7 +5443,7 @@ class TPURaidenConnectorWorker:
                 exc,
             )
             return
-        self._stage3_controller_accepted.add(destination_req_id)
+        self._mark_stage3_load_accepted(destination_req_id)
         logger.info(
             "%s",
             json.dumps(
@@ -5524,12 +5524,19 @@ class TPURaidenConnectorWorker:
             self._stage3_inflight_submits.remove(req_id)
             if state == "failed":
                 self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
-            else:
+            elif state == "uncertain":
                 self._stage3_controller_accepted.add(req_id)
-                if state == "uncertain":
-                    self._stage3_pending_controller_failures[req_id] = (
-                        time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
-                    )
+                self._stage3_pending_controller_failures[req_id] = time.time() + float(
+                    dist_utils.get_p2p_wait_pull_timeout()
+                )
+            else:
+                self._mark_stage3_load_accepted(req_id)
+
+    def _mark_stage3_load_accepted(self, req_id: str) -> None:
+        self._stage3_controller_accepted.add(req_id)
+        load_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
+        if load_timeout_s > 0:
+            self._stage3_load_deadlines[req_id] = time.perf_counter() + load_timeout_s
 
     def _drain_stage3_pending_submits(self, finished_req_ids: set[str] | None) -> None:
         """Re-attempts parked Stage-3 loads once per scheduler step, paced
