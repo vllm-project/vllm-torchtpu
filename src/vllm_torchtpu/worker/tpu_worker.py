@@ -64,6 +64,11 @@ from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.structured_decoding.shm_bitmask_ring import (
+    register_shm_reader_idx,
+    release_shm_bitmask,
+    unwrap_shm_bitmask,
+)
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
@@ -283,6 +288,11 @@ class TPUWorker(WorkerBase):
             distributed_init_method=distributed_init_method,
             is_driver_worker=is_driver_worker,
         )
+        # Preserve MultiprocExecutor's per-EngineCore local_rank
+        # (0..local_world_size-1) for shm bitmask acks; os.environ["LOCAL_RANK"]
+        # is rewritten under DP > 1.
+        self._shm_reader_idx = int(local_rank)
+        register_shm_reader_idx(self._shm_reader_idx)
 
         # Multi-host object-storage serve: ranks on hosts other than the API
         # server's receive a model_config.model rewritten to a local aux-file
@@ -909,7 +919,15 @@ class TPUWorker(WorkerBase):
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(self, grammar_output):
-        return self.model_runner.sample_tokens(grammar_output)
+        shm_handle = unwrap_shm_bitmask(grammar_output)
+        try:
+            return self.model_runner.sample_tokens(grammar_output)
+        finally:
+            if shm_handle is not None:
+                release_shm_bitmask(
+                    shm_handle,
+                    getattr(self, "_shm_reader_idx", getattr(self, "local_rank", 0)),
+                )
 
     def profile_pipeline_chunks(self) -> dict:
         return self.model_runner.profile_pipeline_chunks()

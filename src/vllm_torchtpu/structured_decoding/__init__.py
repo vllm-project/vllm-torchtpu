@@ -25,7 +25,7 @@ __all__ = ["StructuredDecodingManager"]
 
 def __getattr__(name: str) -> Any:
     # Lazily load StructuredDecodingManager so importing EngineCore-only
-    # submodules (e.g. engine_core_patches) never triggers
+    # submodules (shm_bitmask_ring, engine_core_patches) never triggers
     # vllm_torchtpu.layers / torch_tpu / jax imports.
     if name == "StructuredDecodingManager":
         from vllm_torchtpu.structured_decoding.structured_decoding_manager import (

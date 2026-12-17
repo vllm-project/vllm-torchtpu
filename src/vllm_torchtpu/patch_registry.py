@@ -128,6 +128,10 @@ PATCHES = (
         "vllm_torchtpu.structured_decoding.engine_core_patches:patch_xgrammar_prewarm",
         _ENGINE,
     ),
+    Patch(
+        "vllm_torchtpu.structured_decoding.shm_bitmask_ring:patch_shm_bitmask_ring",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
