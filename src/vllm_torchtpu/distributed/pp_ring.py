@@ -89,13 +89,8 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.sequence import IntermediateTensors
 
-from vllm_torchtpu.distributed.pp_buffered import (
-    HIDDEN_STATES,
-    RESIDUAL,
-    _fence,
-    _flush,
-)
 from vllm_torchtpu.distributed.pp_push import ring_extra_steps
+from vllm_torchtpu.distributed.pp_wave import HIDDEN_STATES, RESIDUAL, _fence, _flush
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
@@ -410,7 +405,7 @@ class PPRing:
         self._log_self_test_passed()
 
     def _log_self_test_passed(self) -> None:
-        """One line per worker confirming that the ring runs there: the
+        """One line per worker that proves the ring runs there (q38): the
         wave logs ``PP wave: rank`` instead."""
         logger.info(
             "PP ring rank %d: hand-off self-test passed (from %s, to %s)",
@@ -570,13 +565,8 @@ class PPRing:
                 f"PP ring rank {self.rank}: the forward produced no "
                 f"{missing} to hand on"
             )
-        # Summed in the model dtype; see pp_wave's module docstring. A model
-        # that returns no residual (VLLM_TPU_QWEN4_PP_NO_RESIDUAL) hands on its
-        # hidden states as they are.
-        if RESIDUAL in tensors:
-            total = tensors[HIDDEN_STATES] + tensors[RESIDUAL]
-        else:
-            total = tensors[HIDDEN_STATES]
+        # Summed in the model dtype; see pp_wave's module docstring.
+        total = tensors[HIDDEN_STATES] + tensors[RESIDUAL]
         outgoing = (total, *(tensors[key] for key in self.carried[1:]))
         # Sending a view would build its copy on the send thread; the copy is
         # made here, on the thread that traces the step.
