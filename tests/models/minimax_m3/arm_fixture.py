@@ -928,8 +928,13 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 512
         n_ops = sum(1 for nd in graphs["gm"].graph.nodes if nd.op == "call_function")
         mkb_ops = sorted({str(nd.target).split(".")[1] for nd in graphs["gm"].graph.nodes
                           if nd.op == "call_function" and "mkb" in str(nd.target)})
+        # graph inputs (shape_variants hands a bucket's executable over only between traces of equal input lists)
+        ph = [nd for nd in graphs["gm"].graph.nodes if nd.op == "placeholder"]
+        sym = [nd.name for nd in ph
+               if isinstance(nd.meta.get("example_value", nd.meta.get("val")), (torch.SymInt, int))]
         print(f"[arm_fixture] trace T{t} OK ({num_reqs} reqs, ws step {ws}): {n_ops} graph ops, MKB ops "
-              f"{mkb_ops}, {time.perf_counter() - t0:.1f} s", flush=True)
+              f"{mkb_ops}, {time.perf_counter() - t0:.1f} s; {len(ph)} graph inputs, scalar inputs {sym}",
+              flush=True)
         TRACED.append(t)
     if FAILED and raise_on_fail:
         raise RuntimeError(f"trace failed at buckets {[f[0] for f in FAILED]}: " +

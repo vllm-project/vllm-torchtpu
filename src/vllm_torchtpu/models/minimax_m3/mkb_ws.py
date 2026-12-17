@@ -18,6 +18,7 @@ layer, clamped for the last layer's stand-in qkvn):
 """
 
 import dataclasses
+import functools
 import logging
 import os
 from typing import Any
@@ -164,19 +165,23 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
             raise RuntimeError("MODE=ws EP tail: EP stack rows != MoE order (the moves copy's rows)")
         e_, local, groups = mkb_c32_ep.layer_geom(prog[0], n)
         spec = gds.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
+        from vllm_torchtpu.kernels.experimental.mkb import ws_period
+        # skip_padded: the served flags, or TPU_MKB_WS_VALID_MASK (padding rows masked: no expert slot)
         ep_geo = (e_, local, groups, int(moe_redundant.MOVES_REFINE),
-                  bool(envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS),
+                  bool(envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS)
+                  or ws_period.valid_mask_on(),
                   int(spec[0]) if spec else 1536)
     # ---- per-bucket ops
     aux = tuple(a - 1 for a in plan.aux if first <= a - 1 < first + nl)
     ar_map = _ar_forms()
-    for t in mb.ws_buckets():
+    for t in mb.ws_program_buckets():  # TPU_MINIMAX_M3_MK_WS_PAD srcs run their dst's program (build_pad_ops)
         c = WsCfg(t=t, axis=plan.axis, n=n, dcp=st["dcp"], hq=st["q_heads"], d=int(a0.head_dim), topk=st["topk"],
                   decode_rows=st["decode_rows"], eps=float(a0.q_norm.variance_epsilon), first=first, layers=nl,
                   rows0=rows0, sc_share=share, offs=tuple(offs), aux_rows=aux, ar=ar_map.get(t), moe=moe_kind,
                   ep=ep_geo + ((EP_SLOTS.get(t, 3),) if ep_geo else ()))
         plan.ws_ops[t] = build_ws_op(plan.mesh, c, f"pallas::minimax_m3_mkb_ws_t{t}")
     plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind}
+    plan.ws_pad_ops = build_pad_ops(plan.mesh, plan.axis, sorted(set(mb.ws_pad_map().values())))
     logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s)", first,
                    first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs)
     return nl
@@ -291,6 +296,44 @@ def build_ws_op(mesh, c: WsCfg, name: str):
     spec = P(c.axis)
     return mb._jax_op(name, mesh, ws_body(c), args, tuple(spec for _ in args), (spec, spec, P(None, c.axis)), fake,
                       over={})
+
+
+def build_pad_ops(mesh, axis: str, dsts) -> dict:
+    """TPU_MINIMAX_M3_MK_WS_PAD: per dst row count a pad op ([T, ...] -> [dst, ...], zero rows appended) and one
+    "unpad" op ((y [dst, ...], like [T, ...]) -> y[:T]). Per-rank bodies (P(axis) on dim 0, as the WS op's operands);
+    the fakes give static dst / like's T, so model.forward's trace never allocates from the symbolic T (a lifted
+    SymInt input would differ from the served trace's input list, shape_variants)."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    if not dsts:
+        return {}
+    spec = P(axis)
+    ops = {}
+    for d in dsts:
+        def pad_fake(x, d=d):
+            return x.new_empty((d,) + tuple(x.shape[1:]))
+
+        ops[d] = mb._jax_op(f"pallas::minimax_m3_mkb_ws_pad_t{d}", mesh, functools.partial(pad_rows_body, rows=d),
+                            ("x",), (spec,), spec, pad_fake, over={})
+
+    def unpad_fake(y, like):
+        return y.new_empty((like.shape[0],) + tuple(y.shape[1:]))
+
+    ops["unpad"] = mb._jax_op("pallas::minimax_m3_mkb_ws_unpad", mesh, unpad_rows_body, ("y", "like"), (spec, spec),
+                              spec, unpad_fake, over={})
+    return ops
+
+
+def pad_rows_body(x, rows: int):
+    """The pad op's per-rank body: x [T, ...] with rows - T zero rows appended."""
+    if x.shape[0] > rows:
+        raise ValueError(f"MODE=ws pad: {x.shape[0]} rows > dst {rows}")
+    return jnp.pad(x, ((0, rows - x.shape[0]),) + ((0, 0),) * (x.ndim - 1))
+
+
+def unpad_rows_body(y, like):
+    """The unpad op's per-rank body: y's first like.shape[0] rows."""
+    return y[:like.shape[0]]
 
 
 def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.Tensor) -> list:

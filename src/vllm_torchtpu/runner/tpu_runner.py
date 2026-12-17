@@ -11447,7 +11447,10 @@ class TPUModelRunner(GPUModelRunner):
         else:
             # Padding-mask support is currently limited to the ALL layout.
             num_valid_tokens = num_tokens_padded
-        padding_state.update(num_valid_tokens, num_tokens_padded)
+        # TPU_MINIMAX_M3_MK_WS_PAD: a src-bucket step may run its backbone on dst rows; mark the extra rows as
+        # padding too (the src-sized served paths read only the first src rows of the mask).
+        pad_rows = _mkb_ws_pad_rows().get(int(num_tokens_padded))
+        padding_state.update(num_valid_tokens, pad_rows or num_tokens_padded)
 
     def forward_model(
         self,
@@ -12284,6 +12287,16 @@ def _spec_warmup_draft_bucket_fn(drafter, block: int, tok_bucket):
             return default(n)
 
     return real
+
+
+@functools.cache
+def _mkb_ws_pad_rows() -> dict:
+    """TPU_MINIMAX_M3_MK_WS_PAD (MODE=ws only): src bucket -> dst rows its backbone runs on; {} otherwise."""
+    if not (envs.TPU_MINIMAX_M3_MK_BACKBONE and envs.TPU_MINIMAX_M3_MK_BACKBONE_MODE == "ws"):
+        return {}
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+    return mkb_backbone.ws_pad_map()
 
 
 def _get_padded_num_reqs_with_upper_limit(x: int, upper_limit: int) -> int:

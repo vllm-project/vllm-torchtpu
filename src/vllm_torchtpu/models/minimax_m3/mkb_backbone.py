@@ -354,6 +354,72 @@ def ws_windows(buckets=None, paddings=None) -> tuple:
     return tuple(out)
 
 
+def ws_pad_map(spec: str | None = None) -> dict:
+    """TPU_MINIMAX_M3_MK_WS_PAD ("24:32"): WS bucket -> the larger WS bucket whose whole-step program it runs on
+    zero-padded rows (model.forward pads the backbone, ws_pad_target). {} = every WS bucket has its own program."""
+    spec = envs.TPU_MINIMAX_M3_MK_WS_PAD if spec is None else spec
+    out = {}
+    for item in str(spec or "").replace("+", ",").replace(";", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        a, sep, b = item.partition(":")
+        try:
+            if not sep:
+                raise ValueError(item)
+            out[int(a)] = int(b)
+        except ValueError as e:
+            raise ValueError(f"TPU_MINIMAX_M3_MK_WS_PAD={spec!r}: src:dst pairs of WS buckets (e.g. 24:32)") from e
+    return out
+
+
+def ws_pad_refusals(pad: dict, buckets) -> list[str]:
+    """TPU_MINIMAX_M3_MK_WS_PAD against the WS buckets: src and dst are WS buckets, dst > src, dst has a program
+    of its own (no chains). One line per problem; empty = OK."""
+    out, bs = [], {int(b) for b in buckets}
+    for s, d in sorted(pad.items()):
+        if s not in bs or d not in bs:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_PAD {s}:{d}: both must be TPU_MINIMAX_M3_MK_WS_BUCKETS ({sorted(bs)})")
+        if d <= s:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_PAD {s}:{d}: dst must be larger than src")
+        if d in pad:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_PAD {s}:{d}: dst {d} is itself padded (no chains)")
+    return out
+
+
+def ws_program_buckets() -> tuple:
+    """The WS buckets with a whole-step program of their own (ws_buckets minus TPU_MINIMAX_M3_MK_WS_PAD's srcs)."""
+    pad = ws_pad_map()
+    return tuple(b for b in ws_buckets() if b not in pad)
+
+
+def ws_pad_target(plan: Any, num_tokens: int) -> int | None:
+    """Trace time (model.forward, after select): the static row count a MODE=ws step pads its backbone to (its T is
+    in the window of a TPU_MINIMAX_M3_MK_WS_PAD src bucket), else None. Bound comparisons on T only (ws_windows):
+    the windows are the ones ws_step already tests, so the trace gets no new guard."""
+    if getattr(plan, "mode", None) != "ws":
+        return None
+    pad = ws_pad_map()
+    if not pad:
+        return None
+    for (lo, hi), b in zip(ws_windows(), ws_buckets()):
+        if b in pad and lo < num_tokens < hi:
+            return pad[b]
+    return None
+
+
+def ws_pad_rows(plan: Any, rows: int, *xs: torch.Tensor) -> tuple:
+    """Each of `xs` ([T, ...], T symbolic) zero-padded to `rows` rows by the plan's pad op (a jax_op: its fake gives
+    the static shape, so the trace never allocates from the symbolic T)."""
+    op = plan.ws_pad_ops[rows]
+    return tuple(op(x) for x in xs)
+
+
+def ws_unpad_rows(plan: Any, y: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """y's first like.shape[0] rows (the inverse of ws_pad_rows; a jax_op, as the pad)."""
+    return plan.ws_pad_ops["unpad"](y, like)
+
+
 def ws_step(plan: Any, num_tokens: int) -> bool:
     """Whether a step applies() already admitted runs the MODE=ws whole-step program: its T is in a WS bucket's
     window. Steps of other T in the MKB window keep the plan's c32 attention path (mode attn behaviour)."""
@@ -394,8 +460,10 @@ def ws_refusals(buckets, paddings, *, min_tokens: int, max_tokens: int, skip, op
         if not max(min_tokens, 1) <= b <= max_tokens or b in skip:
             out.append(f"WS bucket {b} is outside the MKB window (MIN..MAX_TOKENS {min_tokens}..{max_tokens}, "
                        f"SKIP_TOKENS {sorted(skip)})")
-        if ops is not None and b not in ops:
+        prog = ws_pad_map().get(b, b)  # TPU_MINIMAX_M3_MK_WS_PAD: a src bucket runs dst's program
+        if ops is not None and prog not in ops:
             out.append(f"WS bucket {b} has no whole-step program in Plan.ws_ops (built: {sorted(ops)})")
+    out += ws_pad_refusals(ws_pad_map(), buckets)
     if route_on and route_bound is None:
         out.append("MODE=ws needs TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE active (large-class steps routed to the "
                    "served bucket above MAX_TOKENS)")
@@ -415,9 +483,10 @@ def arm_ws(model: Any, paddings, route_bound: int | None) -> tuple:
     if bad:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=ws: " + "; ".join(bad))
     _WS_WARM.clear()
-    logger.warning("[mkb] MODE=ws: decode steps of T %s (windows %s) run layers %d.. in the whole-step program; "
-                   "other T in %d..%d (skip %s) keep the c32 attention path", list(buckets), list(ws_windows()),
-                   plan.first, MIN_TOKENS, MAX_TOKENS, sorted(SKIP_TOKENS) or "-")
+    logger.warning("[mkb] MODE=ws: decode steps of T %s (windows %s) run layers %d.. in the whole-step program "
+                   "(padded %s); other T in %d..%d (skip %s) keep the c32 attention path", list(buckets),
+                   list(ws_windows()), plan.first, ws_pad_map() or "-", MIN_TOKENS, MAX_TOKENS,
+                   sorted(SKIP_TOKENS) or "-")
     return buckets
 
 
@@ -632,6 +701,7 @@ class Plan:
     rh_tab: tuple = ()  # MK_MOE_AR rh*: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
     ws_ops: dict = dataclasses.field(default_factory=dict)  # MODE=ws: decode T -> the whole-step program jax_op
     ws_cfg: dict = dataclasses.field(default_factory=dict)  # MODE=ws: first / layers / aux rows (mkb_ws.arm_ws)
+    ws_pad_ops: dict = dataclasses.field(default_factory=dict)  # TPU_MINIMAX_M3_MK_WS_PAD: dst -> pad op, "unpad"
     last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
     # TPU_MINIMAX_M3_MK_BACKBONE_PLANS: an extra plan's spec (its mode and T range; None: the main plan, whose range is
     # the module globals MIN_TOKENS / MAX_TOKENS / SKIP_TOKENS, read at call time) and its EP moe offset (None: read
@@ -1131,6 +1201,11 @@ def ws_env_refusals(env: Mapping[str, str]) -> list[str]:
         if b % 8 or not max(lo, 1) <= b <= hi or b in skip:
             out.append(f"TPU_MINIMAX_M3_MK_WS_BUCKETS: {b} must be a multiple of 8 inside MIN..MAX_TOKENS "
                        f"{lo}..{hi} and not in SKIP_TOKENS {sorted(skip)}")
+    try:
+        pad = ws_pad_map(env.get("TPU_MINIMAX_M3_MK_WS_PAD", "") or "")
+    except ValueError as e:
+        return out + [str(e)]
+    out += ws_pad_refusals(pad, buckets)
     return out
 
 

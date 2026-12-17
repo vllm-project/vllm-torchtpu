@@ -135,6 +135,22 @@ def _onebar_on(spec, t):
     return int(t) in {int(x) for x in spec.split("+") if x}
 
 
+def valid_mask_on() -> bool:
+    """TPU_MKB_WS_VALID_MASK=1: Kernel A's row mask is the step's real rows (msa.token_positions' valid: row <
+    cu_q_lens[-1]), so padding rows get zero router weights (and, with the EP tail's skip_padded, no expert slot);
+    default 0: every row is live (jnp.ones). Real rows' bits are the same either way (rows are independent; the
+    replicas a real row's expert maps to hold the same weights). Pays off for TPU_MINIMAX_M3_MK_WS_PAD steps
+    (T24 on the T32 program: 8 padding rows of 32)."""
+    return os.environ.get("TPU_MKB_WS_VALID_MASK", "0") == "1"
+
+
+def valid_mask(t: int, cu) -> jax.Array:
+    """Kernel A's [T, 1] f32 row mask (valid_mask_on)."""
+    if not valid_mask_on():
+        return jnp.ones((t, 1), F32)
+    return (jnp.arange(t, dtype=I32)[:, None] < cu[-1]).astype(F32)
+
+
 def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ep_ops, nxt_ops,
                    *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, ka_barrier_skip=None,
                    ka_pre=None, aux_rows=(), hook=None):
@@ -248,7 +264,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                  *plan.fsp]
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(d, g.rotary))
     staged = [qkv0, cos_sin, partner, factors, plan.fold_src, plan.cand_pos, plan.local_page, plan.local_limit,
-              plan.base, plan.hadamard, res0, jnp.ones((t, 1), F32)]
+              plan.base, plan.hadamard, res0, valid_mask(t, cu)]
     n_staged = len(staged)
     tab_ops = [jnp.asarray(ar_tab, I32)] if has_tab else []
     ep_list = [ep_ops[k] for k in names]

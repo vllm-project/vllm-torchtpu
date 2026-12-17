@@ -702,6 +702,15 @@ class MiniMaxM3Model(nn.Module):
             else:
                 mkb = None
             mkb_on = mkb is not None
+            # TPU_MINIMAX_M3_MK_WS_PAD: a step of a padded WS bucket (e.g. T24) runs the backbone on `pad_to`
+            # zero-padded rows (the dst bucket's c32 prologue / layers / whole-step program; rows past the
+            # step's query_start_loc are padding there: no KV write, row-local everywhere else) and slices the
+            # final hidden states and the aux hidden states back to its own T below.
+            pad_to = mkb_backbone.ws_pad_target(mkb, inputs_embeds.shape[0]) if mkb_on else None
+            if pad_to is not None:
+                unpadded, aux_from = inputs_embeds, len(aux_hidden_states)
+                inputs_embeds, positions = mkb_backbone.ws_pad_rows(mkb, pad_to, inputs_embeds, positions)
+                hidden_states = inputs_embeds
             if mkb_on and mkb.mode in ("attn", "ws"):
                 # Tier A: the layers stay served; their attention reads the step's MKB plan.
                 # MODE=ws: a step of a WS bucket serves layers < mkb.first this way, then the
@@ -743,6 +752,10 @@ class MiniMaxM3Model(nn.Module):
                     )
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
+            if pad_to is not None:
+                hidden_states = mkb_backbone.ws_unpad_rows(mkb, hidden_states, unpadded)
+                for k in range(aux_from, len(aux_hidden_states)):
+                    aux_hidden_states[k] = mkb_backbone.ws_unpad_rows(mkb, aux_hidden_states[k], unpadded)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
