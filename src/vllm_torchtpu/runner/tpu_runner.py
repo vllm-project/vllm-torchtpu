@@ -871,8 +871,9 @@ class TPUModelRunner(GPUModelRunner):
     empty_slot_mappings: dict[int, torch.Tensor]
     # Defaults for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
-    _pp_wave: PPWave | PPRing | None = None
-    _pp_last_async_output: bool = False
+    # Mamba group ids whose state lives in checkpoint block 0 plus the GDN
+    # draft log (VLLM_TPU_GDN_WINDOW_LOG); see `_build_mamba_copy_plan`.
+    _mamba_window_log_gids: frozenset[int] = frozenset()
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
@@ -2623,7 +2624,12 @@ class TPUModelRunner(GPUModelRunner):
         # checkpoint the request is about to resume from — which becomes
         # checkpoint 0 of the new group, so the read offset resets to 0.
         # That index lives in the device-resident read-offset buffer, hence
-        # the device-side gather in `_spec_seed_sources` / `_spec_seed_copies`.
+        # the device-side gather in `_spec_seed_sources`.
+        # A window-log GDN group (VLLM_TPU_GDN_WINDOW_LOG) slides the same way,
+        # but only checkpoint 0 holds a state: the resumed state is checkpoint
+        # 0 with the first read-offset draft positions of its log applied.
+        # Its copy is checkpoint 0 of the old group, whole block rows with the
+        # log, and the offset moves with it rather than resetting.
         window = self._mamba_ckpt_window
         spec_seed = self.mamba_slot_read_offsets is not None and window > 1
         log_gids = getattr(self, "_mamba_window_log_gids", ())
@@ -2670,6 +2676,19 @@ class TPUModelRunner(GPUModelRunner):
                 pairs.append((src, dst))
                 if spec_seed:
                     new_owner = req_ids[row] not in self._mamba_offset_seeded
+                    state_srcs.append(src)
+                    new_owners.append(new_owner)
+                    if window_log:
+                        # Every column names checkpoint 0, so the device-side
+                        # selection copies it whatever the offset. A new
+                        # owner's offset is 0: a recycled source block can
+                        # carry another request's offset.
+                        ckpt_rows.append([src] * window)
+                        if new_owner:
+                            spec_dsts.append(dst)
+                        else:
+                            log_offset_pairs.append((src, dst))
+                        continue
                     # The pre-crossing group's checkpoint blocks. A column
                     # the manager has not filled reads past the row or lands
                     # on the null block; either way fall back to the state
@@ -2681,14 +2700,8 @@ class TPUModelRunner(GPUModelRunner):
                         col = prev + t
                         ckpt = int(bt[row, col]) if col < row_width else 0
                         row_ckpts.append(ckpt if ckpt != 0 else src)
-                    if fused_seed:
-                        spec_rows.append(
-                            spec_seed_rows.spec_row(src, new_owner, dst, row_ckpts)
-                        )
-                    else:
-                        state_srcs.append(src)
-                        new_owners.append(new_owner)
-                        ckpt_rows.append(row_ckpts)
+                    ckpt_rows.append(row_ckpts)
+                    spec_dsts.append(dst)
             if not pairs:
                 continue
             if fused_seed:
@@ -2720,12 +2733,20 @@ class TPUModelRunner(GPUModelRunner):
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
 
-        # Select the sources before `_rollback_offsets_seed` zeroes the
-        # destinations' offsets, as the eager path does above: a destination
-        # block can be another crossing's state block.
-        for raws, rows in per_raw_spec.values():
-            src_t, dst_t = self._spec_seed_copies(rows, window)
-            self._pending_mamba_state_copies.append((raws, src_t, dst_t))
+        if spec_seed and log_offset_pairs:
+            # Writes only new checkpoint 0 blocks, which no other crossing
+            # reads, so it is free to run before the reset.
+            log_offset_pairs = self._pad_to_bucket(log_offset_pairs, pad=(0, 0))
+            src_t = stage_h2d_upload(
+                self,
+                torch.tensor([s for s, _ in log_offset_pairs], dtype=torch.long),
+            )
+            dst_t = stage_h2d_upload(
+                self,
+                torch.tensor([d for _, d in log_offset_pairs], dtype=torch.long),
+            )
+            assert self.mamba_slot_read_offsets is not None
+            _rollback_offsets_migrate(self.mamba_slot_read_offsets, src_t, dst_t)
 
         if spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
