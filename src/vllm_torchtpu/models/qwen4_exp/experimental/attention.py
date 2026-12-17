@@ -1062,15 +1062,43 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             )
             op = self._shared_main_kv_op
         assert op is not None
+        skip_indexer_k = use_shared and (
+            op is self._shared_main_kv_op
+            or op is getattr(self, "_shared_rows_main_kv_op", None)
+        )
+        skip_indexer_q = use_shared or skip_indexer_k
+        index_qk = (
+            hidden.new_zeros(
+                (hidden.shape[0], (self.index_n_heads + 1) * self.index_head_dim)
+            )
+            if skip_indexer_k
+            else self.indexer.index_qk_proj(hidden)
+        )
+        index_q_norm = (
+            hidden.new_zeros(
+                (self.index_head_dim,),
+                dtype=self.indexer.q_layernorm.weight.dtype,
+            )
+            if skip_indexer_q
+            else self.indexer.q_layernorm.weight
+        )
+        index_k_norm = (
+            hidden.new_zeros(
+                (self.index_head_dim,),
+                dtype=self.indexer.k_layernorm.weight.dtype,
+            )
+            if skip_indexer_k
+            else self.indexer.k_layernorm.weight
+        )
         output, selected = op(
             self.q_proj(hidden),
             self.k_proj(hidden),
             self.v_proj(hidden),
-            self.indexer.index_qk_proj(hidden),
+            index_qk,
             self.q_norm.weight,
             self.k_norm.weight,
-            self.indexer.q_layernorm.weight,
-            self.indexer.k_layernorm.weight,
+            index_q_norm,
+            index_k_norm,
             positions,
             self.rope_cache,
             *self.cache_owners,
