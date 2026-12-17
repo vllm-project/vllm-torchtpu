@@ -125,6 +125,9 @@ from vllm_torchtpu.runner.w0_check import Schedule
 
 logger = init_logger(__name__)
 
+# `try_forward`'s `positions` when the base runner asks with one `StepContext`.
+_BASE_ASK = object()
+
 ENV = "VLLM_TPU_W0"
 TAG = "model_w0"
 STOCK_TAG = "model_w0_stock"
@@ -2051,6 +2054,15 @@ class W0:
         return None
 
     def bind_and_warmup(self, runner: Any) -> None:
+        """Bind once: the model runner's capture_model and the base runner's
+        capture_model may both call this, and the submitted runner bound
+        once; a later call after a completed bind does nothing."""
+        if self.__dict__.get("_bound"):
+            return
+        self._bind_and_warmup_once(runner)
+        self.__dict__["_bound"] = True
+
+    def _bind_and_warmup_once(self, runner: Any) -> None:
         """Program, operands, op, step model, stock program and the shadow
         programs (capture_model, before the precompile). A failure here, before
         arm, on any rank leaves W0 not loaded on every rank, the ranks agreeing
@@ -3172,15 +3184,32 @@ class W0:
 
     # Forward ---------------------------------------------------------------------
 
+    def hbm_reserve_bytes(self, runner: Any) -> int:
+        """The runner's megakernel HBM reserve (`megakernel_hbm_reserve_bytes`):
+        0. The KV cache budget already leaves W0's programs and bind buffers
+        free (the submitted runner reserved nothing for them either)."""
+        return 0
+
+    def on_warmup_done(self, runner: Any) -> None:
+        """The worker's once-per-bind hook after capture_model: nothing to do.
+        W0 warms up in the model runner's spec-decode warmup (`warmup`), as in
+        the submitted runner, which never called this hook."""
+
     def try_forward(
         self,
         runner,
         input_ids,
-        positions,
-        inputs_embeds,
-        intermediate_tensors,
+        positions=_BASE_ASK,
+        inputs_embeds=None,
+        intermediate_tensors=None,
         model_kwargs=None,
     ):
+        if positions is _BASE_ASK:
+            # The base runner's second ask (`_forward_model_with_kwargs`, one
+            # `StepContext`) after the model runner's own `forward_model` has
+            # already asked W0 for this step: decline, so the stock model
+            # serves it as in the submitted runner (which asked only once).
+            return False, None
         d, self.pending = self.pending, None
         if d is None:
             return False, None
@@ -5409,6 +5438,15 @@ class DualW0:
         return self.big.reports
 
     def bind_and_warmup(self, runner: Any) -> None:
+        """Bind once: the model runner's capture_model and the base runner's
+        capture_model may both call this, and the submitted runner bound
+        once; a later call after a completed bind does nothing."""
+        if self.__dict__.get("_bound"):
+            return
+        self._bind_and_warmup_once(runner)
+        self.__dict__["_bound"] = True
+
+    def _bind_and_warmup_once(self, runner: Any) -> None:
         """The 64-slot program's bind, then the 32-slot one's sharing its
         equal weights and bind operands; a program that did not load leaves
         the other not loaded too (the same on every rank: each bind's
@@ -5495,15 +5533,32 @@ class DualW0:
                 if _rank(x.tp) <= 0:
                     logger.error("q38 W0 DUAL (%s program): %s", x.label, x.entry_off)
 
+    def hbm_reserve_bytes(self, runner: Any) -> int:
+        """The runner's megakernel HBM reserve (`megakernel_hbm_reserve_bytes`):
+        0. The KV cache budget already leaves the two programs' and bind buffers
+        free (the submitted runner reserved nothing for them either)."""
+        return 0
+
+    def on_warmup_done(self, runner: Any) -> None:
+        """The worker's once-per-bind hook after capture_model: nothing to do.
+        DualW0 warms up in the model runner's spec-decode warmup (`warmup`), as in
+        the submitted runner, which never called this hook."""
+
     def try_forward(
         self,
         runner,
         input_ids,
-        positions,
-        inputs_embeds,
-        intermediate_tensors,
+        positions=_BASE_ASK,
+        inputs_embeds=None,
+        intermediate_tensors=None,
         model_kwargs=None,
     ):
+        if positions is _BASE_ASK:
+            # The base runner's second ask (`_forward_model_with_kwargs`, one
+            # `StepContext`) after the model runner's own `forward_model` has
+            # already asked W0 for this step: decline, so the stock model
+            # serves it as in the submitted runner (which asked only once).
+            return False, None
         if self.cur is None:
             return False, None
         return self.cur.try_forward(
