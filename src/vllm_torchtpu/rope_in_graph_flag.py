@@ -27,8 +27,7 @@ if TYPE_CHECKING:
 # Compute rotary cos/sin in-graph from positions instead of indexing a
 # precomputed [max_position, rotary_dim] HBM table. On by default; set to
 # false in `--additional-config` to keep the precomputed table.
-# TODO(#2747): remove this key together with TPU_ROPE_CACHE_TRUNCATE and
-# TPU_ROPE_CACHE_ROW_MAJOR one release after the default flipped to true.
+# TODO(#2747): remove this key one release after the default flipped to true.
 KEY = "tpu_rope_in_graph"
 
 
