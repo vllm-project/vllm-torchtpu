@@ -112,6 +112,7 @@ With `--decode-context-parallel-size` (DCP) above 1, each draft attention layer 
 - Requires `--disable-hybrid-kv-cache-manager`. The draft layer must share the target's single KV cache group, so the server rejects at startup: the hybrid KV cache manager (on by default), models with Mamba or linear-attention layers (for example GDN hybrids such as `Qwen3.5`, which cannot turn the hybrid manager off), and the unified KV block pool.
 - The draft layer's KV page must match the target's at `--block-size` (same KV heads per rank and head size). Otherwise the attention layers' page sizes differ and the server rejects at startup, for example a `draft_tensor_parallel_size` 1 draft that holds more KV heads on each rank than the target.
 - The draft KV takes more HBM: a draft page holds a whole DCP block (`--block-size` × DCP tokens) on every rank, so the draft KV bytes per rank grow by the DCP factor, and fewer KV blocks fit in the same memory.
+- A draft model may instead keep a layer's KV DCP-sharded like the target's and supply the attention of that layer itself (`DraftDcpAttentionProvider` in `vllm_torchtpu/layers/adapter/draft_dcp_attention.py`). Its page is then `--block-size` tokens of every KV head of the DCP group (`max(1, DCP / kv_head_replicas)` KV heads, where `kv_head_replicas` is the tensor-parallel ranks per draft KV head) on each rank, instead of a whole DCP block (`--block-size` × DCP tokens) of the rank's own KV heads.
 
 ---
 
@@ -141,3 +142,30 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
     "num_speculative_tokens": 5
   }'
 ```
+
+---
+
+## 5. Grammar-as-a-Drafter (GaaD)
+
+Grammar-as-a-Drafter (GaaD) combines speculative decoding with structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`). When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row alongside model-drafted tokens.
+
+Enable GaaD by passing a `"gaad"` entry in `--additional-config` together with `--speculative-config`. For example:
+
+```bash
+vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
+  --tensor-parallel-size 4 \
+  --enable-expert-parallel \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 7
+  }' \
+  --additional-config '{
+    "gaad": {
+      "draft_tokens": 3
+    }
+  }'
+```
+
+- **`"gaad"`**: Enables GaaD. Must be a JSON object (empty `{}` is valid) and requires `--speculative-config`.
+- **`"draft_tokens"`** (optional integer in `[1, num_speculative_tokens]`, defaults to `num_speculative_tokens`): Maximum number of slots in each draft row filled by the model drafter. Any remaining slots up to `num_speculative_tokens` can still be filled by grammar-forced tokens, letting a wider row amortize longer forced spans without extra draft-model work.
+- **Async scheduling**: Because GaaD plans each draft row on the host from the committed grammar state after the previous step, `vllm-torchtpu` automatically disables unrequested async scheduling when GaaD is enabled. Passing `--async-scheduling` explicitly with GaaD raises an error (`NotImplementedError`); pass `--no-async-scheduling` or omit `--async-scheduling`.

@@ -21,6 +21,7 @@ from importlib import metadata as importlib_metadata
 
 import requests
 from jax.experimental.pallas import tpu as pltpu
+from jax.typing import DTypeLike
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -98,6 +99,26 @@ def get_chip_version(accelerator_type: str | None = None) -> pltpu.ChipVersion:
             accelerator_type,
         )
         return pltpu.ChipVersion.TPU_7X
+
+
+def is_matmul_supported(
+    tpu_type: str | None, lhs_dtype: DTypeLike, rhs_dtype: DTypeLike
+) -> bool:
+    """Whether an accelerator type names a chip whose MXU multiplies the dtypes.
+
+    Asks JAX's static per-chip table (`TpuInfo.is_matmul_supported`), so
+    host-side callers can check without initializing a TPU client. False for a
+    missing or unrecognized type; an invalid dtype raises.
+    """
+    if not tpu_type:
+        return False
+    try:
+        chip = parse_chip_version(tpu_type)
+    except ValueError:
+        return False
+    return bool(
+        pltpu.get_tpu_info_for_chip(chip, 1).is_matmul_supported(lhs_dtype, rhs_dtype)
+    )
 
 
 def get_libtpu_version() -> str | None:
