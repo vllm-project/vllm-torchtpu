@@ -702,14 +702,6 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             config.kv_cache_groups, multi_group=_use_raiden_dsv4_admission()
         )
 
-    @staticmethod
-    def _supports_stage3_grouped_transfer() -> bool:
-        return _use_raiden_dsv4_admission()
-
-    @staticmethod
-    def _raiden_worker_type() -> type["TPURaidenConnectorWorker"]:
-        return TPURaidenConnectorWorker
-
     @property
     def owns_raiden_telemetry_drain(self) -> bool:
         """Whether this connector's worker drains Raiden C++ telemetry samples.
@@ -4192,20 +4184,6 @@ class TPURaidenConnectorWorker:
             for pool in self._stage3_dsv4_plan
         ]
         return tuple(tuple(group.pages) for group in groups), spans
-
-    def _stage3_grouped_destination_pages(
-        self, req_meta: LoadMeta, num_tokens: int
-    ) -> tuple[list[str], list[int], list[int]]:
-        if not self._stage3_dsv4_plan:
-            raise RuntimeError("DSv4 pool plan is missing; admission did not complete")
-        groups = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
-        tags, blocks, counts = [], [], []
-        for pool in self._stage3_dsv4_plan:
-            pages = groups[pool.plan_position].pages
-            tags.append(pool.tag)
-            blocks.extend(pages)
-            counts.append(len(pages))
-        return tags, blocks, counts
 
     def _register_stage3_request_blocks_grouped(
         self, metadata: TPUConnectorMetadata
