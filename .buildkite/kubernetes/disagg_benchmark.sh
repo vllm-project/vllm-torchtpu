@@ -14,7 +14,9 @@
 # limitations under the License.
 
 # The client of the 1P1D disaggregated benchmark: brings up vllm-router in
-# front of the two engines, sweeps concurrency and publishes each cell.
+# front of the two engines, sweeps concurrency and publishes each cell, then
+# runs the pair's accuracy suites through the router with run_eval_flow.sh
+# (scripts/vllm/benchmarking/configs/qwen3.5-397b-fp8-1p1d.sh).
 #
 # Run as the `benchmark` role of manifests/workloads/qwen3.5-397b-1p1d.yaml,
 # which passes WORKLOAD_NAME. The engines are reached by JobSet's per-pod DNS,
@@ -92,6 +94,13 @@ fi
 # The image ships libtpu, which makes vLLM's platform
 # detection pick TPU on this CPU-only pod and fail.
 pip uninstall -y libtpu libtpu-nightly >/dev/null 2>&1 || true
+
+# run_eval_flow.sh writes its results under $ARTIFACTS_DIR and runs from the
+# repo root, so a relative directory is resolved here, where the pod started.
+ARTIFACTS_DIR=${ARTIFACTS_DIR:-perf_eval_results}
+mkdir -p "$ARTIFACTS_DIR"
+ARTIFACTS_DIR=$(cd "$ARTIFACTS_DIR" && pwd)
+export ARTIFACTS_DIR
 
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/disagg_proxy_lib.sh"
@@ -226,9 +235,27 @@ done
 
 echo "Benchmark complete! Results saved in $bench_results_dir."
 
+# The accuracy rows stay out of BigQuery (--skip-db-upload) until a run of this
+# flow has passed; until then the artifact uploaded below is their record.
+require_proxy
+echo "Running the accuracy suites against vllm-router..."
+eval_rc=0
+(
+  cd "$repo_dir" &&
+    bash ./scripts/vllm/benchmarking/run_eval_flow.sh \
+      --config qwen3.5-397b-fp8-1p1d \
+      --baseline-config qwen3.5-397b-fp8-tp1-dp8-ep \
+      --base-url "http://127.0.0.1:$proxy_port" \
+      --skip-db-upload
+) || eval_rc=$?
+(cd "$(dirname "$ARTIFACTS_DIR")" && buildkite-agent artifact upload "$(basename "$ARTIFACTS_DIR")/**/*") \
+  || { echo "WARNING: could not upload $ARTIFACTS_DIR"; publish_failed=1; }
+
 # A sweep whose numbers are missing from the table looks
 # identical to a sweep that never ran.
 if [ "$publish_failed" -ne 0 ]; then
   echo "ERROR: the benchmark completed but at least one result was not published."
   exit 1
 fi
+
+exit "$eval_rc"
