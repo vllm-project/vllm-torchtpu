@@ -2066,14 +2066,24 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 f"{self.prefix}: TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT=1 needs the "
                 "fused TP1 FP8 output projection (CSA2 FP8 KV)"
             )
-        ids = torch.tensor(
-            [csa2_adapter.chip_pair_ids()],
-            dtype=torch.int32,
-            device=self.wo_a.weight.device,
+        self.register_buffer(
+            "_oproj_pair_rank", self._chip_pair_rank(self.wo_a.weight), persistent=False
         )
-        self.register_buffer("_oproj_pair_ids", ids, persistent=False)
         self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
         self._stage_oproj_head()
+
+    @staticmethod
+    def _chip_pair_rank(weight: torch.Tensor) -> torch.Tensor:
+        """[1, 1] i32: this rank's EP mesh index, the chip-pair ops' ``rank``
+        (one word: the kernels take it by value and look the chip-mate up in
+        ``csa2_adapter.chip_pair_table``)."""
+        from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+        table = csa2_adapter.chip_pair_table()  # raises without an EP mesh
+        rank = ep_mesh_index()
+        if rank is None or not 0 <= rank < len(table):
+            raise ValueError(f"EP rank {rank} is not in a chip pair")
+        return torch.tensor([[rank]], dtype=torch.int32, device=weight.device)
 
     def _stage_oproj_head(self) -> None:
         """The paired output projection's ``wa_head``: a copy of this core's
@@ -2169,7 +2179,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.wo_a.weight_scale.reshape(1, -1),
                     self.wo_b.weight,
                     self.wo_b.weight_scale.reshape(1, -1),
-                    self._oproj_pair_ids,
+                    self._oproj_pair_rank,
                     self._wo_a_head,
                 )
             if self._fused_wo_b:
