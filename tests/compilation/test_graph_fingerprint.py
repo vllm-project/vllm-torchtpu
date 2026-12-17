@@ -628,7 +628,7 @@ def _run_worker(result_dir: Path) -> None:
 
             def _adaptor_backend(graph, example_inputs):
                 ctx = (
-                    wait_for_peer_artifact(120.0)
+                    wait_for_peer_artifact(120.0, run_id=result_dir.name)
                     if wait_for_leader
                     else wait_for_peer_artifact(0.0)
                 )

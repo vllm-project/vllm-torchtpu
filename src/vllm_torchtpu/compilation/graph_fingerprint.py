@@ -207,24 +207,10 @@ def graph_is_rank_dependent(graph: fx.GraphModule) -> bool:
 
 
 def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
-    """Hash of the code of `graph` and its submodules and of their constants.
+    """Hash the canonicalized code and small constants of `graph`, or return None.
 
-    Two ranks with the same fingerprint traced the same program, so either can
-    replay the other's artifact. A rank-dependent value baked into the graph,
-    e.g. a Python int from `rank_in_group`, changes the code and so the hash;
-    a call to a rank-dependent op (`_RANK_DEPENDENT_SCHEMAS`, or a prefix passed to
-    `mark_rank_dependent`) salts it with the rank.
-    Rank-local `c10d` `group_name` identifiers on symmetric subgroup collectives
-    are canonicalized via `_normalized_module_code` into tokens naming each
-    group's layout: TorchTPU runs a program that combines the collectives of
-    several groups on every device, so it is the same on all ranks. A program
-    whose collectives all run on the same devices is compiled for those
-    devices only and loaded at the origin of their subslice, so another
-    subgroup cannot run it ("local device count is 0"); its fingerprint also
-    names those ranks, so it is shared only within the subgroup.
-    None if the graph cannot be hashed (including when a group cannot be
-    resolved or a non-symmetric collective is present); its artifact is then
-    only replayed by the rank that saved it.
+    Rank-dependent ops salt the hash with the rank; graphs whose collectives all
+    run on one device set include those ranks so only that subgroup shares them.
     """
     try:
         h = hashlib.sha256()

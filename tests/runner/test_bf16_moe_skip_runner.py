@@ -73,7 +73,11 @@ def test_every_step_updates_padding_state_including_full_buckets():
     """Single graph: every step, full buckets included, writes the padding
     mask before forward."""
     runner = _runner()
-    state = token_padding.TokenPaddingState.create(256, "cpu")
+    state = token_padding.TokenPaddingState.create(
+        256,
+        "cpu",
+        retain_host=lambda host: runner._unfenced_h2d_sources.append((host, None)),
+    )
     runner._token_padding_state = state
     for valid, padded in [(15, 16), (16, 16), (255, 256), (256, 256), (3, 32)]:
         _step(runner, valid, padded)

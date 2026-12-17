@@ -109,33 +109,38 @@ _PEER_POLL_S = 0.5
 _FAILED_SUFFIX = ".failed"
 _FP_SUFFIX = ".fp"
 _PROCESS_START = time.time()
-# Directory, next to a host's `rank_*` cache dirs, for static-scheduler
-# subgroup claims (`allowed_dirs is None`); kept separate from
-# `peer_replay.py`'s `peer_claims/<run_id>/` tree so pruning does not overlap.
-_STATIC_CLAIM_DIR = "peer_claims_static"
 
 _peer_wait = threading.local()
 _KEYED_RUNNABLES: dict[tuple[str | None, str], Callable[..., Any]] = {}
 
 
 @contextlib.contextmanager
-def wait_for_peer_artifact(timeout_s: float, allowed_dirs: set[str] | None = None):
+def wait_for_peer_artifact(
+    timeout_s: float,
+    allowed_dirs: set[str] | None = None,
+    run_id: str | None = None,
+):
     """Within this block, `compile` waits up to `timeout_s` for another rank
     of this host to save the bucket, and replays it, before compiling it.
 
     If `allowed_dirs` is given (e.g. `{"rank_0_1"}`), only artifacts from those
-    rank directories are considered. Outside this block, `compile` still
-    replays an artifact a peer has already saved, but does not wait for one.
+    rank directories are considered. `run_id` scopes static-scheduler subgroup
+    claims under `<cache_hash>/peer_claims/<run_id>/static/`. Outside this
+    block, `compile` still replays an artifact a peer has already saved, but
+    does not wait for one.
     """
     prev_timeout = getattr(_peer_wait, "timeout_s", 0.0)
     prev_allowed = getattr(_peer_wait, "allowed_dirs", None)
+    prev_run_id = getattr(_peer_wait, "run_id", None)
     _peer_wait.timeout_s = timeout_s
     _peer_wait.allowed_dirs = allowed_dirs
+    _peer_wait.run_id = run_id
     try:
         yield
     finally:
         _peer_wait.timeout_s = prev_timeout
         _peer_wait.allowed_dirs = prev_allowed
+        _peer_wait.run_id = prev_run_id
 
 
 def _deserialize_entry(entry: Any) -> Callable[..., Any]:
@@ -1324,58 +1329,38 @@ class TpuCompilerAdaptor(CompilerInterface):
         )
         return False
 
-    def _static_claim_dir(self) -> str | None:
-        """Where static-scheduler waiters elect one owner per subgroup."""
-        parsed = self.parse_cache_dir(self.cache_dir)
-        if parsed is None:
-            return None
-        cache_hash_dir, _, prefix = parsed
-        return os.path.join(cache_hash_dir, _STATIC_CLAIM_DIR, prefix)
-
-    @staticmethod
-    def _read_claim(claim: str) -> str | None:
-        """The artifact path a claim made this run names, or None."""
-        try:
-            if os.path.getmtime(claim) < _PROCESS_START:
-                return None
-            with open(claim) as f:
-                return f.read() or None
-        except OSError:
-            return None
-
-    def _claim(self, key: str, fingerprint: str) -> str:
-        """Claim compiling `key` for `fingerprint` on this host."""
+    def _claim(self, key: str, fingerprint: str, run_id: str | None) -> str:
+        """Claim compiling `key` for `fingerprint` in this run's claim directory."""
         assert self.cache_dir is not None
         mine = os.path.join(self.cache_dir, key)
-        claim_dir = self._static_claim_dir()
-        if claim_dir is None:
+        if run_id is None:
             return mine
-        claim = os.path.join(claim_dir, f"{key}.{fingerprint}")
-        tmp = f"{claim}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        parsed = self.parse_cache_dir(self.cache_dir)
+        if parsed is None:
+            return mine
+        cache_hash_dir, rank_dir, prefix = parsed
+        from vllm_torchtpu.compilation import peer_replay
+
+        claims_root = os.path.join(cache_hash_dir, "peer_claims")
+        peer_replay._prune_once(claims_root)
+        claim_dir = os.path.join(claims_root, run_id, "static", prefix)
         try:
             os.makedirs(claim_dir, exist_ok=True)
-            with open(tmp, "w") as f:
-                f.write(mine)
-            for _ in range(2):
-                try:
-                    os.link(tmp, claim)
-                    return mine
-                except FileExistsError:
-                    owner = self._read_claim(claim)
-                    if owner is not None:
-                        return owner
-                    with contextlib.suppress(OSError):
-                        os.remove(claim)
         except OSError as e:
             logger.warning(
                 "[TpuCompilerAdaptor] Could not claim %s; compiling it here: %s",
-                claim,
+                claim_dir,
                 e,
             )
-        finally:
-            with contextlib.suppress(OSError):
-                os.remove(tmp)
-        return mine
+            return mine
+        claim = os.path.join(claim_dir, f"{key}.{fingerprint}")
+        claimed = peer_replay._try_claim(claim, rank_dir)
+        if claimed is not False:
+            return mine
+        owner_dir = peer_replay._read_claim_owner(claim)
+        if not owner_dir:
+            return mine
+        return os.path.join(cache_hash_dir, owner_dir, prefix, key)
 
     @staticmethod
     def _owner_failed(owner: str, fingerprint: str) -> bool:
@@ -1463,7 +1448,8 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         assert self.cache_dir is not None
         mine = os.path.join(self.cache_dir, key)
-        owner = self._claim(key, fingerprint)
+        run_id = getattr(_peer_wait, "run_id", None)
+        owner = self._claim(key, fingerprint, run_id)
         if owner == mine:
             return None
         while not os.path.exists(owner):

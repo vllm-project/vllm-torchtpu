@@ -581,20 +581,11 @@ def _first_divergence(a: tuple[int, ...], b: tuple[int, ...]) -> int:
     return min(len(a), len(b))
 
 
-# How far apart the logprob of the same chosen token may be in two runs.
-# Chunking changes the vision encoder's matmul shapes, so its output differs
-# from the unchunked one by bf16 rounding (~4% relative L2 after 32 ViT
-# layers, on every torch_tpu tested), which moves token logprobs a little:
-# at most 0.14 over every budget, both encoders and two prompts, on torch_tpu
-# 0.2.0 and 0.3.0.
+# Max per-token logprob drift between chunked and unchunked runs before first flip.
 LOGPROB_ATOL = 0.25
-# Two runs may pick different tokens only where the reference was nearly
-# undecided: a top-2 gap that the noise above can close from both sides.
+# Greedy token flips require the reference top-2 gap to fit within 2x drift.
 NEAR_TIE_GAP = 2 * LOGPROB_ATOL
-# Largest relative L2 error of one temporal patch of the chunked encoder output
-# against the unchunked one. bf16 rounding gives at most 0.08 (every budget,
-# both encoders, torch_tpu 0.2.0 and 0.3.0); a patch from another frame, a
-# stale patch or a dropped one gives 0.8 to 1.05.
+# Max per-temporal-patch relative L2 error for chunked vs unchunked encoder output.
 ENCODER_PATCH_MAX_REL_L2 = 0.25
 
 
@@ -612,6 +603,10 @@ def _encoder_mismatch(
     if out.shape != ref.shape:
         return f"encoder output shape {out.shape} differs from {ref.shape}"
     n = TOKENS_PER_TEMPORAL_PATCH
+    if ref.shape[0] == 0 or ref.shape[0] % n != 0:
+        return (
+            f"encoder output length {ref.shape[0]} must be a positive multiple of {n}"
+        )
     for i in range(ref.shape[0] // n):
         ref_patch = ref[i * n : (i + 1) * n]
         err = float(
@@ -813,6 +808,10 @@ def test_video_baseline_is_deterministic(
     if cudagraph_mm_encoder:
         _assert_matches_reference(reference_result, rerun, label)
     else:
+        assert (
+            reference_result.encoder_output is not None
+            and rerun.encoder_output is not None
+        ), f"{label}: the vision encoder output was not captured."
         assert rerun == reference_result and np.array_equal(
             rerun.encoder_output, reference_result.encoder_output
         ), (
