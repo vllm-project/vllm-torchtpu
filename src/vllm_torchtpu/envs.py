@@ -195,7 +195,21 @@ if TYPE_CHECKING:
     EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK: bool = False
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
+    VLLM_TPU_OFFLOAD_TELEMETRY_S: float = 60.0
+    VLLM_TPU_OFFLOAD_TIER_CLASSES: bool = False
+    VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO: float = 4.7
+    VLLM_TPU_OFFLOAD_TIER_KEY_ROWS: bool = False
+    VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
+    VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
+    VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
+    VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
+    VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
+    VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_ARRIVAL_TOUCH: bool = False
+    VLLM_TPU_PIN_WAITING_PREFIX: bool = False
+    VLLM_TPU_PIN_WAITING_MAX_FRAC: float = 0.35
+    VLLM_TPU_PIN_WAITING_RESERVE_FRAC: float = 0.25
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -382,6 +396,21 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
         return value
 
     return _get_nonnegative_float_env
+
+
+def env_unit_float(env_name: str, default: float) -> Callable[[], float]:
+    """Fraction knob in ``[0, 1]``."""
+    parse = env_nonnegative_float(env_name, default)
+
+    def _get_unit_float_env() -> float:
+        value = parse()
+        if value > 1.0:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be in [0, 1]."
+            )
+        return value
+
+    return _get_unit_float_env
 
 
 def env_str(env_name: str, default: str) -> Callable[[], str]:
@@ -1297,10 +1326,113 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # How many times an offload save whose transfer failed is retried.
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES": env_int("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
+    # Offload connector: period in seconds for cumulative host-tier telemetry
+    # logs (<= 0 disables). Host-only.
+    "VLLM_TPU_OFFLOAD_TELEMETRY_S": env_float("VLLM_TPU_OFFLOAD_TELEMETRY_S", 60.0),
+    # Host tier in size classes: one Raiden store for each set of pool regions
+    # a group of offloaded caches uses, so an entry moves only the rows its
+    # group occupies (offload/tier_classes.py). Local host DRAM tier only.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CLASSES": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_CLASSES", default=False
+    ),
+    # Token-blocks held per checkpoint when the tier classes split the byte
+    # budget: attention classes hold this many entries per state-class entry.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO": env_float(
+        "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO", 4.7
+    ),
+    # With the tier classes: the compressed-key class keeps only the keys'
+    # leading bytes of each page, registering each region as a view of
+    # finer rows. Needs a Raiden build that accepts that view. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS", default=False
+    ),
+    # Host-tier eviction policy layered over Raiden's stock KVCacheStore LRU
+    # (offload/slru.py). Empty or "lru" (default): untouched C++ LRU. "slru":
+    # scan-resistant Segmented LRU on attention (token-block) classes / flat
+    # store. "slru_all": SLRU on all classes (with per-class host tiers, state
+    # checkpoints require 2 reuse hits to promote; on a flat store, both enable
+    # the single SLRU tracker). 100% lossless; requires no custom tpu_sync wheel.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY": env_with_choices(
+        "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
+        "",
+        ["", "lru", "slru", "slru_all"],
+        case_sensitive=False,
+    ),
+    # Fraction of each SLRU-managed host-tier class reserved for probation
+    # (strictly in (0, 1); default 0.25 -> 25% probation, 75% protected).
+    # Only read when VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY enables SLRU. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC": env_float(
+        "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC", 0.25
+    ),
+    # With VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 and
+    # VLLM_TPU_OFFLOAD_TIER_POLICY=victim: a state checkpoint a request resumed
+    # from and passed with a newer checkpoint of its own is skipped by the
+    # victim host tier when HBM evicts it (marked at request free in
+    # core/mamba_checkpoint_retention.py; peeked in async victim top-up and
+    # consumed in offload/victim.py select_victims as victim_superseded). A
+    # checkpoint published by a request strictly below its own newest (a
+    # shared-prefix junction) is never marked, and a resumed checkpoint not
+    # passed by a newer one is unmarked. Default off. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", default=False
+    ),
+    # Prefill with the host tier (TPURaidenOffloadingConnector) on a hybrid model:
+    # report "divergent local hybrid hits", so the local prefix hit is the
+    # attention groups' cached run even when HBM keeps no recurrent-state
+    # checkpoint at its end, and the host tier's load supplies the state at the
+    # boundary it restores. A pure PD producer child of the multi connector
+    # never loads and does not veto. 100% lossless; host-only.
+    "VLLM_TPU_OFFLOAD_DIVERGENT_HITS": env_bool(
+        "VLLM_TPU_OFFLOAD_DIVERGENT_HITS", default=False
+    ),
+    # Host-tier store policy for the Raiden offloading connector ("write_through"
+    # or "victim"). Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_POLICY": env_with_choices(
+        "VLLM_TPU_OFFLOAD_TIER_POLICY",
+        "write_through",
+        ["write_through", "victim"],
+        case_sensitive=False,
+    ),
+    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: N > 0 evicts ahead up to N
+    # blocks per pool from the head of the free queue, stores them without
+    # waiting, and holds them out of the free queue and prefix cache until each
+    # store job is terminal, so allocations take clean blocks instead of
+    # evicting and draining a store in the schedule pass. An allocation the free
+    # queue cannot hold drains the parked jobs first (synchronous fallback).
+    # 0 (default) off. Scheduler-only; device programs unchanged.
+    "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": env_nonnegative_int(
+        "VLLM_TPU_OFFLOAD_VICTIM_ASYNC", 0
+    ),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
+    ),
+    # Scheduler: on request arrival (Scheduler.add_request), rotate any
+    # already-cached unreferenced HBM prefix blocks and resident host-tier
+    # offload blocks to the MRU end without modifying ref counts or holding
+    # pins (core/arrival_touch.py). Default off. Host-only.
+    "VLLM_TPU_ARRIVAL_TOUCH": env_bool("VLLM_TPU_ARRIVAL_TOUCH", default=False),
+    # Scheduler: pin the cached prefix of waiting requests at the start of
+    # Scheduler.schedule() up to VLLM_TPU_PIN_WAITING_MAX_FRAC of the pool
+    # while keeping VLLM_TPU_PIN_WAITING_RESERVE_FRAC free
+    # (core/pin_waiting_prefix.py). Default off. Host-only.
+    "VLLM_TPU_PIN_WAITING_PREFIX": env_bool(
+        "VLLM_TPU_PIN_WAITING_PREFIX", default=False
+    ),
+    # Max fraction of the KV block pool that waiting-prefix pins may hold;
+    # must be in [0, 1]. Default 0.35.
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC": env_unit_float(
+        "VLLM_TPU_PIN_WAITING_MAX_FRAC", 0.35
+    ),
+    # Minimum fraction of the KV block pool kept free for active scheduling
+    # (pins are released latest-queued first to maintain it); must be in [0, 1].
+    # Default 0.25.
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": env_unit_float(
+        "VLLM_TPU_PIN_WAITING_RESERVE_FRAC", 0.25
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
@@ -1439,6 +1571,43 @@ def enable_envs_cache() -> None:
     # Cache all environment variables
     for key in environment_variables:
         __getattr__(key)
+
+
+_freeze_hooks: list[Callable[[], None]] = []
+
+
+def register_freeze_hook(hook: Callable[[], None]) -> None:
+    """Run `hook` from freeze_reads (e.g. a model directory's own env module)."""
+    if hook not in _freeze_hooks:
+        _freeze_hooks.append(hook)
+
+
+def freeze_reads() -> None:
+    """VLLM_TPU_ENVS_FREEZE: from now on, the first read of a variable stores
+    its value as a module attribute, so later reads never reach __getattr__.
+
+    Values are computed lazily, on the same read that computed them before:
+    a variable that is never read is never parsed, and a malformed value
+    raises where it raised before. Call it once the process has finished
+    setting its environment (a worker after warmup). Registered freeze hooks
+    run too.
+    """
+    global __getattr__
+    for hook in _freeze_hooks:
+        hook()
+    if getattr(__getattr__, "_tpu_frozen", False):
+        return
+    module = sys.modules[__name__]
+
+    def _getattr_and_keep(name: str) -> Any:
+        if name in environment_variables:
+            value = environment_variables[name]()
+            setattr(module, name, value)
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    _getattr_and_keep._tpu_frozen = True  # type: ignore[attr-defined]
+    __getattr__ = _getattr_and_keep
 
 
 def __dir__() -> list[str]:

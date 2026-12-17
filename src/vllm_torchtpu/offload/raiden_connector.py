@@ -211,6 +211,30 @@ class _ParkedStore:
     acks: int = 0
 
 
+@dataclass
+class _ParkedLoad:
+    """A load job whose destinations are young (offload/load_fence.py), parked
+    until every worker rank acknowledges the device fence."""
+
+    keys: list[OffloadKey]
+    device_block_ids: list[int]
+    req_id: str
+    pinned: bool
+    parked_at: float
+    acks: int = 0
+
+
+# Load-fence counters, on the telemetry line only while the fence is on or
+# counting (VLLM_TPU_OFFLOAD_LOAD_FENCE).
+_LOAD_FENCE_TELEMETRY_KEYS = (
+    "loads_waited",
+    "loads_violating",
+    "load_wait_us",
+    "load_wait_max_us",
+    "loads_wide_only",
+)
+
+
 class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     """Scheduler for the store-backed offload path.
 
@@ -283,6 +307,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        fence = self.__dict__.get("_load_fence")
+        if fence is not None:
+            fence.tag(scheduler_output)
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
 
@@ -409,16 +436,18 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
-        """Complete a deeper full-attention local hit, behind the Stage-3 flag.
+        """Complete a deeper full-attention local hit when enabled.
 
-        Upstream offload lookup treats a Mamba group as a one-chunk window, so
-        a hit from this store ends where it holds the recurrent state for its
-        last chunk: a load restores the state the local hit lacks, and a miss
-        lets the scheduler reconcile to the common boundary. Decode composes
-        this connector with TPURaidenConnector in TPUMultiConnector, which
-        needs every child to agree before Stage-3 suffix loads can run. Gated
-        on the prefix-aware flag so standalone offload keeps today's lookup.
+        Enabled when either:
+        - ``VLLM_TPU_OFFLOAD_DIVERGENT_HITS=1`` and the host tier offloads every
+          prefix-cacheable state group, or
+        - The Stage-3 prefix-aware load flag is enabled (for decode composing
+          this connector with TPURaidenConnector in TPUMultiConnector).
         """
+        if tpu_envs.VLLM_TPU_OFFLOAD_DIVERGENT_HITS:
+            scheduler = self.__dict__.get("connector_scheduler")
+            if scheduler is not None and scheduler.restores_state_with_every_load:
+                return True
         # Deferred: tpu_connector is heavy and only this property needs it.
         from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
             _prefix_aware_load_enabled,
@@ -496,6 +525,22 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             self._pending_fences: list[tuple[set[int], torch.Event]] = []
 
     # -- scheduler-side hooks ----------------------------------------------
+    def host_tier_hit_tokens(self, request: Request, num_local_tokens: int) -> int:
+        """Prompt tokens past ``num_local_tokens`` a load from the host pool
+        would give ``request`` now, estimated without touching connector or
+        store state (``TPURaidenOffloadingScheduler.host_resident_tokens``)
+        and held to the bound of the groups this connector does not offload.
+        """
+        scheduler = self.connector_scheduler
+        assert scheduler is not None
+        if request.skip_reading_external_kv:
+            return 0
+        hit = scheduler.host_resident_tokens(request, num_local_tokens)
+        if hit == 0:
+            return 0
+        bound = self._max_loadable_tokens(request, num_local_tokens)
+        return hit if bound is None else min(hit, bound)
+
     def reset_cache(self) -> bool | None:
         # External cache reset is unsupported by the Raiden store. Report
         # failure through the endpoint's documented channel instead of raising an

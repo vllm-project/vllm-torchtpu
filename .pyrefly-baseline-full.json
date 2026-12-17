@@ -171,6 +171,16 @@
       "concise_description": "Object of class `TpuCompilerAdaptor` has no attribute `prefix`"
     },
     {
+      "path": "src/vllm_torchtpu/core/arrival_touch.py",
+      "name": "bad-function-definition",
+      "concise_description": "Default `tuple[()]` is not assignable to parameter `sw_groups` with type `list[tuple[int, int]]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/pin_waiting_prefix.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
       "path": "src/vllm_torchtpu/core/pp_chunk_scheduler.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Self@TpuPipelineChunkScheduler` is not assignable to parameter `self` with type `PrefixAwareScheduler` in function `vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler._prefix_warmth`"
@@ -1019,6 +1029,11 @@
       "path": "src/vllm_torchtpu/offload/raiden_connector.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `GPULoadStoreSpec` has no attribute `pinned`"
+    },
+    {
+      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TPURaidenOffloadingScheduler` has no attribute `host_resident_tokens`"
     },
     {
       "path": "src/vllm_torchtpu/offload/raiden_store.py",
