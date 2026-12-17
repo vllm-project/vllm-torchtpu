@@ -27,7 +27,8 @@ of operations.
 
 A decode step (one token per request, each in its own slot) skips that
 per-request work: it convolves in slot order, where a slot's carried rows are
-its own, and moves the tokens' rows to their slots and back by DMA.
+its own, and moves the tokens' rows to their slots and back by one-hot
+matmuls (exact: one nonzero product per output).
 """
 
 from __future__ import annotations
@@ -97,22 +98,15 @@ def _takes_decode_path(
     return vmem <= _VMEM_BUDGET_BYTES
 
 
-def _decode_lanes(block_channels: int, dyn_width: int) -> tuple[int, int]:
-    """``(first lane of the dynamic taps, lanes)`` of the f32 input rows
-    ``decode`` moves: the inputs, then ``dyn_width`` taps from a 128-lane
-    boundary."""
-    dyn_lane = pl.cdiv(block_channels, _LANES) * _LANES
-    if not dyn_width:
-        return dyn_lane, block_channels
-    return dyn_lane, dyn_lane + pl.cdiv(dyn_width, _LANES) * _LANES
-
-
 def _decode_vmem_bytes(
     block_tokens: int, block_channels: int, num_slots: int, dyn_width: int
 ) -> int:
-    """VMEM of ``decode``'s f32 input and output rows, by token and by slot."""
-    _, lanes = _decode_lanes(block_channels, dyn_width)
-    return (block_tokens + pl.cdiv(num_slots, 8) * 8) * (lanes + block_channels) * 4
+    """VMEM of ``decode``'s rows in slot order (f32 inputs and dynamic taps,
+    outputs in their dtype, at most 4 bytes) and its one-hot matrices."""
+    slot_rows = pl.cdiv(num_slots, 8) * 8
+    dyn_lanes = pl.cdiv(dyn_width, _LANES) * _LANES
+    one_hots = 2 * 2 * pl.cdiv(num_slots, _LANES) * _LANES * block_tokens
+    return slot_rows * (2 * block_channels + dyn_lanes) * 4 + one_hots
 
 
 def _vmem_bytes(
@@ -155,6 +149,45 @@ def _channel_block(
     )
 
 
+def _decode_tables(
+    read_slot: jax.Array,
+    write_slot: jax.Array,
+    query_lens: jax.Array,
+    total_tokens: jax.Array,
+    end: jax.Array,
+    *,
+    num_slots: int,
+    block_tokens: int,
+    lanes: int,
+    dtype: jnp.dtype,
+) -> tuple[jax.Array, ...]:
+    """What ``decode`` reads, from step metadata shared by every call of a
+    step: whether the step is one token per request, each in a slot no other
+    request writes (``[1]`` int32); the one-hot ``[num_slots, block_tokens]``
+    taking token rows to slot rows and its transpose; and each slot's kind
+    ``[num_slots, lanes]`` int32 (1: written with its carried state, 2:
+    written without, 0: not written). Token ``r`` is request ``r`` there."""
+    requests = min(write_slot.shape[0], block_tokens)
+    live = jnp.arange(write_slot.shape[0], dtype=jnp.int32) < end
+    owns = live[None, :] & (
+        write_slot[None, :] == jnp.arange(num_slots, dtype=jnp.int32)[:, None]
+    )
+    one_token = (write_slot >= 0) & (query_lens == 1)
+    fast = (
+        jnp.all(one_token | ~live)
+        & jnp.all(jnp.sum(owns, axis=1) <= 1)
+        & (total_tokens == end)
+    )
+    to_slots = jnp.pad(owns[:, :requests], ((0, 0), (0, block_tokens - requests)))
+    kind = jnp.sum(jnp.where(owns, jnp.where(read_slot >= 0, 1, 2), 0), axis=1)
+    return (
+        fast.astype(jnp.int32)[None],
+        to_slots.astype(dtype),
+        to_slots.T.astype(dtype),
+        jnp.broadcast_to(kind.astype(jnp.int32)[:, None], (num_slots, lanes)),
+    )
+
+
 def _branch(pred: jax.Array, body) -> None:
     """``body()`` under ``pred`` as a real branch: a ``pl.when`` inside a loop
     was measured to cost its body on every iteration."""
@@ -178,6 +211,7 @@ def _kernel(
     total_ref,
     first_ref,
     end_ref,
+    fast_ref,
     *refs,
     kernel_size: int,
     num_slots: int,
@@ -188,7 +222,6 @@ def _kernel(
     chan_offset: int,
     scale: float,
     decode_path: bool,
-    dyn_lane: int,
 ):
     history = kernel_size - 1
     refs = list(refs)
@@ -196,9 +229,13 @@ def _kernel(
     halo_ref = refs.pop(0) if has_halo else None
     taps_ref = refs.pop(0)
     dyn_ref = refs.pop(0) if num_heads else None
+    if decode_path:
+        to_slots_ref, to_tokens_ref, kind_ref = refs[:3]
+        refs = refs[3:]
     _, y_ref, pool_ref, x_ext, override, offsets, shift, staged, slots, sems = refs[:10]
     if decode_path:
-        xf, xs, ys, yt, taken, row_sems = refs[10:]
+        xs, ys = refs[10:12]
+        dyn_s = refs[12] if dyn_ref is not None else None
     block_tokens, block_channels = y_ref.shape
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -260,59 +297,35 @@ def _kernel(
             parts.append(jnp.broadcast_to(dyn[:, col : col + 1], (rows, width)))
         return tap + (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
 
-    def one_token_per_slot() -> jax.Array:
-        """Whether every request has one token and a slot no other request
-        writes: the case ``decode`` takes."""
-
-        @pl.loop(0, num_slots)
-        def _(s):
-            taken[s] = 0
-
-        def check(r, ok):
-            slot = write_slot_ref[r]
-            ok &= (slot >= 0) & (qsl_ref[r + 1] - qsl_ref[r] == 1)
-            ok &= taken[jnp.maximum(slot, 0)] == 0
-            taken[jnp.maximum(slot, 0)] = 1
-            return ok
-
-        return jax.lax.fori_loop(0, end, check, total_tokens == end)
-
-    def row_copy(src, src_row, dst, dst_row, sem):
-        return pltpu.make_async_copy(
-            src.at[pl.ds(src_row, 1)], dst.at[pl.ds(dst_row, 1)], sem
+    def permute(one_hot_ref, a: jax.Array) -> jax.Array:
+        """``one_hot @ a``: rows of ``a`` reordered, exactly."""
+        exact = jax.lax.Precision.HIGHEST if a.dtype == jnp.float32 else None
+        return jnp.dot(
+            one_hot_ref[...].astype(a.dtype),
+            a,
+            precision=exact,
+            preferred_element_type=jnp.float32,
         )
 
     def decode() -> None:
         """One token per request: convolve in slot order, where each slot's
         carried rows are its own. The tokens' inputs (with their dynamic
-        taps) move to their slots' rows and the outputs back, as f32 row
-        DMAs, in place of per-request vector work."""
-        xf[:, pl.ds(0, block_channels)] = x_ref[...].astype(jnp.float32)
+        taps) move to their slots' rows and the outputs back by one-hot
+        matmuls, in place of per-request work. Padding tokens are zeroed
+        first: a zero weight times a non-finite value is not zero."""
+        token = jax.lax.broadcasted_iota(jnp.int32, (block_tokens, 1), 0)
+        live = token < total_tokens
+        xs[...] = permute(to_slots_ref, jnp.where(live, x_ref[...], 0))
         if dyn_ref is not None:
-            xf[:, pl.ds(dyn_lane, dyn_ref.shape[1])] = dyn_ref[...]
-        # shift[s] = 1 for a slot written with its carried state, 2 for one
-        # written without (its inputs before this token are zero), else 0.
-        shift[...] = jnp.zeros(shift.shape, jnp.int32)
-
-        @pl.loop(0, end)
-        def _(r):
-            slot = write_slot_ref[r]
-            kind = jnp.where(read_slot_ref[r] >= 0, 1, 2)
-            shift[pl.ds(slot, 1), :] = jnp.full((1, shift.shape[1]), kind, jnp.int32)
-            row_copy(xf, r, xs, slot, row_sems.at[0]).start()
-
+            dyn_s[...] = permute(to_slots_ref, jnp.where(live, dyn_ref[...], 0.0))
         for copy in slot_copies(to_pool=False):
             copy.wait()
 
-        @pl.loop(0, end)
-        def _(r):
-            row_copy(xf, 0, xs, 0, row_sems.at[0]).wait()
-
-        kind = shift[:, :lane]
+        # kind[s] = 1 for a slot written with its carried state, 2 for one
+        # written without (its inputs before this token are zero), else 0.
+        kind = kind_ref[:, :lane]
         carried, fresh = kind == 1, kind == 2
-        dyn = None
-        if dyn_ref is not None:
-            dyn = xs[:, pl.ds(dyn_lane, dyn_ref.shape[1])]
+        dyn = None if dyn_ref is None else dyn_s[...]
 
         def convolve(c):
             cols = lanes_of(c)
@@ -322,7 +335,7 @@ def _kernel(
             for lag in range(kernel_size):
                 src = x if lag == 0 else jnp.where(carried, rows[history - lag], 0.0)
                 acc = acc + tap_rows(lag, c, dyn, num_slots) * src
-            ys[:, cols] = acc / scale
+            ys[:, cols] = (acc / scale).astype(ys.dtype)
             for k in range(history - 1):
                 row = jnp.where(fresh, 0.0, rows[k])
                 staged[k, :, cols] = jnp.where(carried, rows[k + 1], row).astype(
@@ -336,23 +349,7 @@ def _kernel(
         copies = slot_copies(to_pool=True)
         for copy in copies:
             copy.start()
-
-        @pl.loop(0, end)
-        def _(r):
-            row_copy(ys, write_slot_ref[r], yt, r, row_sems.at[1]).start()
-
-        @pl.loop(0, end)
-        def _(r):
-            row_copy(ys, 0, yt, 0, row_sems.at[1]).wait()
-
-        token = jax.lax.broadcasted_iota(jnp.int32, (block_tokens, lane), 0)
-
-        def store(c):
-            cols = lanes_of(c)
-            y = jnp.where(token < total_tokens, yt[:, cols], 0.0)
-            y_ref[:, cols] = y.astype(y_ref.dtype)
-
-        _lane_tiles(num_tiles, True, store)
+        y_ref[...] = permute(to_tokens_ref, ys[...]).astype(y_ref.dtype)
         for copy in copies:
             copy.wait()
 
@@ -546,7 +543,7 @@ def _kernel(
                 copy.wait()
 
     if decode_path:
-        fast = one_token_per_slot()
+        fast = fast_ref[0] == 1
         _branch(fast, decode)
         _branch(jnp.logical_not(fast), general)
     else:
@@ -608,7 +605,8 @@ def short_conv(
     block_start = jnp.arange(0, padded, block_tokens, dtype=jnp.int32)[:, None]
     first = jnp.sum(qsl[None, 1:] <= block_start, axis=1, dtype=jnp.int32)
     end = jnp.sum(qsl[None, :-1] < block_start + block_tokens, axis=1, dtype=jnp.int32)
-    scalars += (first, jnp.minimum(end, num_valid).astype(jnp.int32))
+    end = jnp.minimum(end, num_valid).astype(jnp.int32)
+    scalars += (first, end)
     block_channels = _channel_block(block_tokens, channels, num_slots, kernel_size)
     num_token_blocks = padded // block_tokens
     has_halo = num_token_blocks > 1
@@ -621,7 +619,22 @@ def short_conv(
         kernel_size,
         dyn_width,
     )
-    dyn_lane, decode_lanes = _decode_lanes(block_channels, dyn_width)
+    decode_operands = ()
+    if decode_path:
+        fast, *decode_operands = _decode_tables(
+            scalars[1],
+            scalars[2],
+            query_lens,
+            total_tokens,
+            end[0],
+            num_slots=num_slots,
+            block_tokens=block_tokens,
+            lanes=_table_lanes(block_channels),
+            dtype=x.dtype,
+        )
+    else:
+        fast = jnp.zeros((1,), jnp.int32)
+    scalars += (fast,)
 
     def pad_tokens(a: jax.Array) -> jax.Array:
         return jnp.pad(a, ((0, padded - num_tokens), (0, 0)))
@@ -660,6 +673,9 @@ def short_conv(
             pl.BlockSpec((block_tokens, dyn.shape[1]), lambda c, t, *_: (t, 0))
         )
         operands.append(dyn)
+    for table in decode_operands:
+        in_specs.append(pl.BlockSpec(table.shape, lambda c, t, *_: (0, 0)))
+        operands.append(table)
     in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
     # [history, num_slots, D]: a bitcast of the pool's TPU layout.
     operands.append(jnp.transpose(pool, (1, 0, 2)))
@@ -676,20 +692,17 @@ def short_conv(
         chan_offset=chan_offset,
         scale=math.sqrt(num_tap_sets * kernel_size + 1),
         decode_path=decode_path,
-        dyn_lane=dyn_lane,
     )
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
     decode_scratch = []
     if decode_path:
         decode_scratch = [
-            pltpu.VMEM((block_tokens, decode_lanes), jnp.float32),
-            pltpu.VMEM((num_slots, decode_lanes), jnp.float32),
             pltpu.VMEM((num_slots, block_channels), jnp.float32),
-            pltpu.VMEM((block_tokens, block_channels), jnp.float32),
-            pltpu.SMEM((num_slots,), jnp.int32),
-            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.VMEM((num_slots, block_channels), x.dtype),
         ]
+        if dyn_width:
+            decode_scratch.append(pltpu.VMEM((num_slots, dyn_width), jnp.float32))
     y, pool_t = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
