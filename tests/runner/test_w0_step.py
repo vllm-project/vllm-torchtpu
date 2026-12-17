@@ -2171,9 +2171,12 @@ def test_real_chip_arm_needs_the_timeout_lane():
 
 # fb94c309c1179a0f77818144's sidecar on the share (cmp-w0timeout's store of
 # 1380ba5b9): live_rows in the static pack at (1024, 2), 256 on every rank.
+# W0_COMPARE_STORE names that store's directory (not in the repo); the test skips without it.
+_W0_STORE = __import__("os").environ.get("W0_COMPARE_STORE", "")
 FB94_SIDECAR = (
-    "/home/benliangw_google_com/workspace/tmp/v2-compare/cmp-w0timeout/data/store/"
-    "fb94c309c1179a0f77818144.json"
+    __import__("os").path.join(_W0_STORE, "fb94c309c1179a0f77818144.json")
+    if _W0_STORE
+    else ""
 )
 # Its static layout's first ten tables, copied from that sidecar.
 FB94_STATIC_HEAD = {
