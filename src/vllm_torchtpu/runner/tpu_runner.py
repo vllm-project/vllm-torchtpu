@@ -3737,36 +3737,69 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
+        async_subtract = bool(
+            self.scheduler_config.async_scheduling
+            and self.speculative_config
+            and self._pre_async_results is not None
+            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
+            and self._pre_async_results.req_id_to_index_copy
+        )
+        packed = (
+            async_subtract
+            and envs.TPU_HOST_PACK_PREP_UPLOAD
+            and envs.TPU_SPEC_GLUE_FUSION
+            and not self.uses_mrope
+            and self.input_ids_cpu[local_token_slice].shape[0]
+            == padded_total_num_scheduled_tokens
         )
         if envs.TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE:
             # Host image of the upload; not rewritten before the next chunk's
             # input-staging fence wait, after this chunk's drafts are planned.
             self._input_ids_host_image = self.input_ids_cpu[local_token_slice]
-        if self.uses_mrope:
-            if layout_plan.kind is SequenceLayoutKind.ALL:
-                self.mrope_positions.cpu[
-                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
-                ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
+        if packed:
+            target_num_reqs = (
+                self.num_reqs_max_model_len
+                if use_max_model_len
+                else self.num_reqs_most_model_len
+            )
+            assert target_num_reqs is not None
+            seq_idx_np, pos_idx_np = self._rejected_subtract_indices(
+                target_num_reqs,
+                padded_total_num_scheduled_tokens,
+                num_reqs,
+                start_index,
+                num_scheduled_tokens_per_req,
+            )
+            self.input_ids, seq_lens, self.position_ids = self._packed_prep_upload(
+                local_token_slice, target_num_reqs, seq_idx_np, pos_idx_np
             )
         else:
-            self.position_ids = self.positions_cpu[local_token_slice].to(
+            self.input_ids = self.input_ids_cpu[local_token_slice].to(
                 self.device, non_blocking=True
             )
-        if use_max_model_len:
-            seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
-                self.device, non_blocking=True
-            )
-            target_num_reqs = self.num_reqs_max_model_len
-        else:
-            assert self.num_reqs_most_model_len is not None
-            seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
-                self.device, non_blocking=True
-            )
-            target_num_reqs = self.num_reqs_most_model_len
+            if self.uses_mrope:
+                if layout_plan.kind is SequenceLayoutKind.ALL:
+                    self.mrope_positions.cpu[
+                        :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+                    ] = 0
+                self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
+                    self.device, non_blocking=True
+                )
+            else:
+                self.position_ids = self.positions_cpu[local_token_slice].to(
+                    self.device, non_blocking=True
+                )
+            if use_max_model_len:
+                seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
+                    self.device, non_blocking=True
+                )
+                target_num_reqs = self.num_reqs_max_model_len
+            else:
+                assert self.num_reqs_most_model_len is not None
+                seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
+                    self.device, non_blocking=True
+                )
+                target_num_reqs = self.num_reqs_most_model_len
 
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
@@ -3775,13 +3808,7 @@ class TPUModelRunner(GPUModelRunner):
         # _flush_disjoint_async_results() keeps until sample_tokens() waits on
         # their copy. Nothing maps then, and under PCP the full-size index arrays
         # below would not match this rank's shard of position_ids.
-        if (
-            self.scheduler_config.async_scheduling
-            and self.speculative_config
-            and self._pre_async_results is not None
-            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
-            and self._pre_async_results.req_id_to_index_copy
-        ):
+        if async_subtract and not packed:
             from vllm_torchtpu.runner.tpu_runner_async_output import (
                 subtract_num_rejected_tokens,
                 subtract_num_rejected_tokens_compiled,
@@ -3796,17 +3823,13 @@ class TPUModelRunner(GPUModelRunner):
 
                     subtract = direct_function(subtract_num_rejected_tokens_compiled)
 
-            seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
-            pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
-            acc = 0
-            for i in range(num_reqs):
-                req_id = self.input_batch.req_ids[start_index + i]
-                n_sched = int(num_scheduled_tokens_per_req[i])
-                pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
-                if pos is not None:
-                    seq_idx_np[i] = pos
-                    pos_idx_np[acc : acc + n_sched] = pos
-                acc += n_sched
+            seq_idx_np, pos_idx_np = self._rejected_subtract_indices(
+                target_num_reqs,
+                padded_total_num_scheduled_tokens,
+                num_reqs,
+                start_index,
+                num_scheduled_tokens_per_req,
+            )
             seq_lens, self.position_ids = subtract(
                 seq_lens,
                 self.position_ids,
@@ -4055,6 +4078,69 @@ class TPUModelRunner(GPUModelRunner):
             spec_decode_metadata,
             request_major_input_ids,
             layout_plan,
+        )
+
+    def _rejected_subtract_indices(
+        self,
+        target_num_reqs: int,
+        num_tokens: int,
+        num_reqs: int,
+        start_index: int,
+        num_scheduled_tokens_per_req,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Index of each seq_lens slot / position slot into the previous
+        async step's rejected counts (-1: unchanged)."""
+        seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
+        pos_idx_np = np.full(num_tokens, -1, dtype=np.int32)
+        index_of = self._pre_async_results.req_id_to_index_copy
+        acc = 0
+        for i in range(num_reqs):
+            req_id = self.input_batch.req_ids[start_index + i]
+            n_sched = int(num_scheduled_tokens_per_req[i])
+            pos = index_of.get(req_id)
+            if pos is not None:
+                seq_idx_np[i] = pos
+                pos_idx_np[acc : acc + n_sched] = pos
+            acc += n_sched
+        return seq_idx_np, pos_idx_np
+
+    def _packed_prep_upload(
+        self,
+        token_slice: slice,
+        num_reqs: int,
+        seq_idx_np: np.ndarray,
+        pos_idx_np: np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """TPU_HOST_PACK_PREP_UPLOAD: input_ids, positions, seq_lens and the
+        rejected-count indices in one host buffer and one H2D copy (instead of
+        three to five); `subtract_packed` splits it on device and applies the
+        async-spec rejected-token subtraction. Returns (input_ids, seq_lens,
+        positions) as the unpacked path computes them."""
+        from vllm_torchtpu.layers.core.attention_metadata import (
+            stage_h2d_upload,
+            zeros_h2d_source,
+        )
+        from vllm_torchtpu.runner.tpu_runner_async_output import subtract_packed
+
+        ids = self.input_ids_cpu[token_slice]
+        t = ids.shape[0]
+        r = num_reqs
+        host = zeros_h2d_source(self, 3 * t + 2 * r, torch.int32)
+        host[:t].copy_(ids)
+        host[t : 2 * t].copy_(self.positions_cpu[token_slice])
+        host[2 * t : 2 * t + r].copy_(self.seq_lens_cpu[:r])
+        hn = host.numpy()
+        hn[2 * t + r : 2 * t + 2 * r] = seq_idx_np
+        hn[2 * t + 2 * r :] = pos_idx_np
+        packed = stage_h2d_upload(self, host)
+        fn = subtract_packed
+        if envs.TPU_HOST_DYNAMO_DIRECT:
+            from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+            fn = direct_function(subtract_packed)
+        self._log_spec_glue_once("TPU_HOST_PACK_PREP_UPLOAD")
+        return fn(
+            packed, self._pre_async_results.spec_decode_num_rejected_tokens, t, r
         )
 
     def _record_input_staging_fence(self) -> None:
@@ -9717,6 +9803,16 @@ class TPUModelRunner(GPUModelRunner):
                         seq_lens, positions, num_rejected, seq_idx, pos_idx
                     )
                     synchronize_tensors(out)
+                    if envs.TPU_HOST_PACK_PREP_UPLOAD:
+                        from vllm_torchtpu.runner.tpu_runner_async_output import (
+                            subtract_packed,
+                        )
+
+                        packed = torch.zeros(
+                            3 * num_tokens + 2 * num_reqs, dtype=torch.int32
+                        ).to(self.device)
+                        out = subtract_packed(packed, num_rejected, num_tokens, num_reqs)
+                        synchronize_tensors(out)
 
     def _fused_post_warm_keys(self) -> list[tuple[int, int, int, int]]:
         """(token bucket, verify rows, padded requests, draft bucket) of every

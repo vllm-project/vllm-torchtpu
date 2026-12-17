@@ -595,3 +595,27 @@ def compute_num_rejected(
     num_reqs = num_draft.shape[0]
     num_valid = (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1)
     return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+
+
+def _subtract_packed_impl(
+    packed: torch.Tensor, num_rejected: torch.Tensor, num_tokens: int, num_reqs: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """TPU_HOST_PACK_PREP_UPLOAD: split ``packed`` = [input_ids (T) | positions
+    (T) | seq_lens (R) | seq_lens subtract indices (R) | positions subtract
+    indices (T)] and apply `subtract_num_rejected_tokens`. Returns
+    (input_ids, seq_lens, positions)."""
+    t, r = num_tokens, num_reqs
+    input_ids = packed[:t].clone()
+    positions = packed[t : 2 * t]
+    seq_lens = packed[2 * t : 2 * t + r]
+    seq_idx = packed[2 * t + r : 2 * t + 2 * r]
+    pos_idx = packed[2 * t + 2 * r : 3 * t + 2 * r]
+    seq_lens, positions = subtract_num_rejected_tokens(
+        seq_lens, positions, num_rejected, seq_idx, pos_idx
+    )
+    return input_ids, seq_lens, positions
+
+
+subtract_packed = torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
+    _subtract_packed_impl
+)

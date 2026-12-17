@@ -278,6 +278,7 @@ if TYPE_CHECKING:
     TPU_HOST_SPLIT_DIRECT_CALL: bool = False
     TPU_HOST_DYNAMO_DIRECT: bool = False
     TPU_HOST_ENVS_FREEZE: bool = False
+    TPU_HOST_PACK_PREP_UPLOAD: bool = False
     TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
     TPU_HOST_FWD_DIRECT: int = 0
     TPU_HOST_FWD_DIRECT_RECHECK: int = 32
@@ -2417,6 +2418,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the worker main thread). Mutable values (lists, dicts, sets) are not
     # stored. Changes to os.environ after the warm-up are not seen.
     "TPU_HOST_ENVS_FREEZE": env_bool("TPU_HOST_ENVS_FREEZE", default=False),
+    # With TPU_SPEC_GLUE_FUSION, async spec decode: _prepare_inputs packs
+    # input_ids, positions, seq_lens and the rejected-count indices into one
+    # host buffer and one H2D copy (instead of three to five); one compiled
+    # program (`subtract_packed`) splits it and applies the rejected-token
+    # subtraction. Same values; one more program shape per (tokens, reqs)
+    # bucket, warmed with the spec glue.
+    "TPU_HOST_PACK_PREP_UPLOAD": env_bool("TPU_HOST_PACK_PREP_UPLOAD", default=False),
     # Dynamo installs module parameters and buffers as graph attributes, lifted
     # once by AOTAutograd, instead of re-reading them as graph inputs on every
     # call (runner/aot_fast_path.py). Reorders graph inputs; changes the
