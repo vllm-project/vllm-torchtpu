@@ -115,9 +115,10 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
 # Public names resolve on first access (PEP 562): importing a submodule
 # (e.g. `runtime.contract`) doesn't import jax through this package. The
 # framework-free part is `constants`, `contract`, and `policy` (stdlib) and
-# `stats` (numpy); `eligibility` imports jax through the chip table and
-# `layout_facts` imports jax (dtype names) and the pool layout, so both load on
-# first access, and the rest is policy- / kernel-bound.
+# `stats` (numpy); `eligibility` imports jax through the chip table,
+# `layout_facts` imports jax (dtype names) and the pool layout, and
+# `step_meta` imports jax and numpy, so those load on first access; the rest is
+# policy- / kernel-bound.
 _SUBMODULES = frozenset(
     {
         "constants",

@@ -17,7 +17,9 @@ and traces under Dynamo `fullgraph=True`."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
@@ -29,10 +31,21 @@ from vllm_torchtpu.megakernel.adapter import TorchStepMetaOps
 from vllm_torchtpu.megakernel.core.runtime import (
     JaxStepMetaOps,
     StepMetaOps,
+    check_ckpt_write_cols_distinct,
     pack_step_meta,
 )
 
 _TORCH_OPS = TorchStepMetaOps()
+_BOTH_OPS = pytest.mark.parametrize(
+    "ops", [JaxStepMetaOps(), _TORCH_OPS], ids=["jax", "torch"]
+)
+
+
+def _array_fn(ops: StepMetaOps) -> Callable[[list], Any]:
+    """int32 arrays of the framework `ops` packs."""
+    if isinstance(ops, JaxStepMetaOps):
+        return lambda x: jnp.asarray(x, dtype=jnp.int32)
+    return lambda x: torch.tensor(x, dtype=torch.int32)
 
 
 def _pack_torch(
@@ -510,23 +523,18 @@ def test_duplicate_write_slots_checked_only_under_validate() -> None:
     assert pack(True, c_ok)[0].tolist() == [[3, 6], [4, 5]]
 
 
-@pytest.mark.parametrize("ops", [JaxStepMetaOps(), _TORCH_OPS], ids=["jax", "torch"])
+@_BOTH_OPS
 def test_validate_ignores_inactive_rows_and_rejects_non_positive_slots(
     ops: StepMetaOps,
 ) -> None:
     """Eager `pack_step_meta(validate=True)` over either ops: an inactive or
-    padded sequence (its checkpoint row masked to `[0, 0]`) passes, and an
-    active sequence with a non-positive or repeated slot raises."""
-    if isinstance(ops, JaxStepMetaOps):
-
-        def arr(x: list) -> object:
-            return jnp.asarray(x, dtype=jnp.int32)
-    else:
-
-        def arr(x: list) -> object:
-            return torch.tensor(x, dtype=torch.int32)
+    padded sequence (its checkpoint row masked to `[0, 0]`, whatever its slots
+    were) passes, and an active sequence with a non-positive or repeated slot
+    raises, also a repeat past column 2 at T=4."""
+    arr = _array_fn(ops)
 
     def pack(s: list[int], c: list[list[int]], bucket_t: int = 4) -> list:
+        T = len(c[0])
         return np.asarray(
             pack_step_meta(
                 arr(list(range(bucket_t))),
@@ -534,7 +542,7 @@ def test_validate_ignores_inactive_rows_and_rejects_non_positive_slots(
                 arr([[7], [8]]),
                 ((arr(s), arr(c), arr([0, 0, 0, 0])),),
                 bucket_t=bucket_t,
-                tokens_per_seq=2,
+                tokens_per_seq=T,
                 max_pages_per_seq=1,
                 has_roff=True,
                 use_ckpt_2d=True,
@@ -545,11 +553,106 @@ def test_validate_ignores_inactive_rows_and_rejects_non_positive_slots(
 
     # Sequence 1 inactive (state slot 0): its row is masked to [0, 0].
     assert pack([1, 0], [[3, 6], [4, 5]]) == [[[3, 6], [0, 0]]]
+    # Also with a repeated slot: an inactive row isn't checked.
+    assert pack([1, 0], [[3, 6], [4, 4]]) == [[[3, 6], [0, 0]]]
     # bucket_t=6 pads a third sequence with a [0, 0] row.
     assert pack([1, 2], [[3, 6], [4, 5]], bucket_t=6) == [[[3, 6], [4, 5], [0, 0]]]
     for bad in ([[3, 0], [4, 5]], [[3, -1], [4, 5]], [[3, 3], [4, 5]]):
         with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
             pack([1, 2], bad)
+    # T=4 (one sequence): a repeat in the last column is caught too.
+    assert pack([1], [[1, 2, 3, 4]], bucket_t=4) == [[[1, 2, 3, 4]]]
+    with pytest.raises(ValueError, match="4 distinct positive checkpoint slots"):
+        pack([1], [[1, 2, 3, 2]], bucket_t=4)
+
+
+def test_check_ckpt_write_cols_distinct_is_a_no_op_for_one_token() -> None:
+    """With one token per sequence there is only one checkpoint column to
+    write, so there is nothing to check (`pack_step_meta` only calls it for
+    T > 1)."""
+    check_ckpt_write_cols_distinct(np.array([[3, 3], [0, 9]], dtype=np.int32), 1)
+    with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
+        check_ckpt_write_cols_distinct(np.array([[3, 3]], dtype=np.int32), 2)
+
+
+@_BOTH_OPS
+@pytest.mark.parametrize("T", [1, 2])
+def test_pack_reads_state_slots_from_column_0_of_2d_state_ids(
+    ops: StepMetaOps, T: int
+) -> None:
+    """2-D state ids (`(num_seqs, k)`) pack exactly like their column 0; the
+    other columns are distinct, positive and would change every output."""
+    arr = _array_fn(ops)
+    s_2d = [[1, 11, 12], [2, 21, 22]]
+    c = [[3, 6], [4, 5]]
+    # Column 0's slots (1, 2) have read offsets; column 1's (11, 21) don't.
+    roff = [0, 1, -1] + [0] * 29
+
+    def pack(s: list) -> tuple:
+        return pack_step_meta(
+            arr([5, 6, 7, 8]),
+            arr([10, 11, 12, 13]),
+            arr([[7], [8]]),
+            ((arr(s), arr(c), arr(roff)),),
+            bucket_t=4,
+            tokens_per_seq=T,
+            max_pages_per_seq=1,
+            has_roff=True,
+            use_ckpt_2d=True,
+            ops=ops,
+        ).as_tuple()
+
+    got, want = pack(s_2d), pack([row[0] for row in s_2d])
+    for g, w in zip(got, want, strict=True):
+        assert np.asarray(g).tolist() == np.asarray(w).tolist()
+    # Column 1 would read other read offsets / write slots.
+    other = pack([row[1] for row in s_2d])
+    assert any(
+        np.asarray(g).tolist() != np.asarray(o).tolist()
+        for g, o in zip(got, other, strict=True)
+    )
+
+
+@_BOTH_OPS
+@pytest.mark.parametrize("T", [1, 2])
+def test_pack_without_recurrent_groups(ops: StepMetaOps, T: int) -> None:
+    """No recurrent groups (attention-only): empty checkpoint / read-offset
+    stacks, ids and positions unmasked, and a 1-D block table reshaped by
+    `max_pages_per_seq` (there is no state-id row count to go by)."""
+    arr = _array_fn(ops)
+    B, nseq = 4, 4 // T
+    meta = pack_step_meta(
+        arr([5, 6, 7, 8]),
+        arr([10, 11, 12, 13]),
+        arr([20, 21, 30, 31]),
+        (),
+        bucket_t=B,
+        tokens_per_seq=T,
+        max_pages_per_seq=2,
+        has_roff=True,
+        use_ckpt_2d=True,
+        ops=ops,
+    )
+    assert tuple(meta.ckpt_b.shape) == (0, nseq, 2 if T == 1 else T)
+    assert tuple(meta.roff_b.shape) == (0, nseq)
+    assert np.asarray(meta.ids_b).tolist() == [5, 6, 7, 8]
+    assert np.asarray(meta.pos_b).tolist() == [10, 11, 12, 13]
+    want_pt = [[20, 21], [30, 31]] + [[0, 0]] * (nseq - 2)
+    assert np.asarray(meta.pt_b).tolist() == want_pt
+
+
+def test_torch_distinct_slot_check_is_skipped_while_tracing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While Dynamo traces (`torch.compiler.is_compiling()`), the check
+    returns without reading the values (eager coverage of the branch the
+    compiled test takes)."""
+    dup = torch.tensor([[3, 3]], dtype=torch.int32)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    _TORCH_OPS.check_distinct_cols_2d(dup, 2)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
+        _TORCH_OPS.check_distinct_cols_2d(dup, 2)
 
 
 class _DeviceTensor:
