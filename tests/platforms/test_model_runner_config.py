@@ -62,6 +62,16 @@ def _config(device="tpu", method=None, pcp=1):
     return config
 
 
+def _model_config(**overrides):
+    fields = {
+        "is_diffusion": False,
+        "architecture": "",
+        "logits_processors": None,
+        "enable_trace_replay": False,
+    }
+    return SimpleNamespace(**(fields | overrides))
+
+
 @pytest.fixture(autouse=True)
 def _install_patch():
     plugin._patch_vllm_tpu_runner_validation()
@@ -71,6 +81,12 @@ def _install_patch():
 def test_tpu_allows_what_tpu_model_runner_implements(method, pcp):
     # Prefill context parallelism, DSpark and mixed sliding/full DFlash drafts.
     _validate_tpu_runner_features(_config(method=method, pcp=pcp))
+
+
+def test_tpu_allows_trace_replay_without_speculative_decoding():
+    config = _config()
+    config.model_config = _model_config(enable_trace_replay=True)
+    _validate_tpu_runner_features(config)
 
 
 def test_tpu_allows_dspark_adaptive_verification():
@@ -90,6 +106,7 @@ def test_tpu_allows_dspark_adaptive_verification():
         ("diffusion", "diffusion models"),
         ("step5", "Step5"),
         ("logits_processors", "custom logits processors"),
+        ("trace_replay", "trace replay with speculative decoding"),
         ("batch_sharded", "batch-sharded sampling"),
     ],
 )
@@ -108,18 +125,14 @@ def test_tpu_rejects_what_tpu_model_runner_lacks(feature, reason):
     elif feature == "lm_head_quantization":
         spec.draft_lm_head_quantization = "fp8"
     elif feature == "diffusion":
-        config.model_config = SimpleNamespace(
-            is_diffusion=True, architecture="", logits_processors=None
-        )
+        config.model_config = _model_config(is_diffusion=True)
     elif feature == "step5":
-        config.model_config = SimpleNamespace(
-            is_diffusion=False, architecture="Step5ForCausalLM", logits_processors=None
-        )
+        config.model_config = _model_config(architecture="Step5ForCausalLM")
     elif feature == "logits_processors":
         # vLLM's frontend accepts only Model Runner V2 logits processors.
-        config.model_config = SimpleNamespace(
-            is_diffusion=False, architecture="", logits_processors=["pkg.mod:Proc"]
-        )
+        config.model_config = _model_config(logits_processors=["pkg.mod:Proc"])
+    elif feature == "trace_replay":
+        config.model_config = _model_config(enable_trace_replay=True)
     else:
         config.parallel_config.enable_batch_sharded_sampling = True
     with pytest.raises(ValueError, match=reason):
@@ -132,6 +145,22 @@ def test_tpu_allows_dflash_only_draft_architectures_under_other_methods(arch):
     config = _config(method="eagle3")
     config.speculative_config.draft_model_config.architectures = [arch]
     _validate_tpu_runner_features(config)
+
+
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "DFlash2DraftModel",
+        "DFlash2BeamDraftModel",
+        "DFlash2RicursiveDraftModel",
+        "LiLiCorrDraftModel",
+    ],
+)
+def test_tpu_rejects_all_dflash2_draft_architectures(arch):
+    config = _config(method="dflash")
+    config.speculative_config.draft_model_config.architectures = [arch]
+    with pytest.raises(ValueError, match="DFlash candidate-head drafts"):
+        _validate_tpu_runner_features(config)
 
 
 def test_tpu_validate_model_runner_runs_the_tpu_runner_check():
@@ -153,6 +182,7 @@ def test_non_tpu_validate_model_runner_skips_the_tpu_runner_check():
     [
         ("ngram", False),
         ("draft_model", False),
+        ("gaad", False),
         ("pp", False),
         ("dflash", None),
         ("plain", None),
@@ -175,9 +205,17 @@ def test_tpu_post_init_disables_default_async_scheduling_where_unsupported(
     )
     plugin._patch_vllm_tpu_runner_validation()
 
-    method = mode if mode in ("ngram", "draft_model", "dflash") else None
+    method = (
+        "mtp"
+        if mode == "gaad"
+        else mode
+        if mode in ("ngram", "draft_model", "dflash")
+        else None
+    )
     config = _config(method=method)
-    if mode == "pp":
+    if mode == "gaad":
+        config.additional_config = {"gaad": {"draft_tokens": 3}}
+    elif mode == "pp":
         config.parallel_config.pipeline_parallel_size = 2
 
     config.__post_init__()
