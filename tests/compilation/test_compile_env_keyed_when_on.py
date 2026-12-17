@@ -17,6 +17,7 @@ and with the stripped value, as they did before they moved into
 _TPU_COMPILE_ENV_KEYED_WHEN_ON. Unset or empty leaves the factors unchanged."""
 
 import pytest
+
 from vllm_torchtpu.compilation import tpu_compiler
 
 KEYS = ("VLLM_TPU_FP4_DECODE_EXPERTS", "FUSED_MOE_DECODE_KERNEL_PRIME_EARLY")
