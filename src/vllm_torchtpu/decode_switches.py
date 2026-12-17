@@ -45,7 +45,13 @@ PARENTS: Mapping[str, Callable[[], bool]] = {
     FAST_PATHS: lambda: envs.TPU_DECODE_FAST_PATHS,
 }
 
-PATHS: tuple[Path, ...] = ()
+PATHS: tuple[Path, ...] = (
+    Path(
+        "gdn_window_tile",
+        FAST_PATHS,
+        "GDN verify windows run one position and one value head at a time",
+    ),
+)
 
 
 @dataclasses.dataclass(frozen=True)

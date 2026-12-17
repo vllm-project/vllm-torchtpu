@@ -100,3 +100,16 @@ def test_get_reads_the_switches_through_envs(monkeypatch, parent, paths):
     monkeypatch.setenv(ds.FAST_PATHS, parent)
     monkeypatch.setenv(ds.FAST_PATHS_OFF, "fast_b")
     assert ds.get().paths == paths
+
+
+GDN_PATHS = {"gdn_window_tile"}
+
+
+def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():
+    only_fast = {name: name == ds.FAST_PATHS for name in ds.PARENTS}
+    on = ds.resolve(only_fast, "", ds.PATHS).paths
+    assert on >= GDN_PATHS
+    off = {name: False for name in ds.PARENTS}
+    assert not GDN_PATHS & ds.resolve(off, "", ds.PATHS).paths
+    for path in GDN_PATHS:
+        assert ds.resolve(only_fast, path, ds.PATHS).paths == on - {path}
