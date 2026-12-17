@@ -28,19 +28,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-# TODO: drop this guard once #2608, #4212 are on main. Until then the shared
-# code this module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.compilation.graph_fingerprint import (
-        mark_rank_dependent,  # noqa: F401
-    )
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608, #4212 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
     qwen38_wholestep_inputs as wsi,
 )
