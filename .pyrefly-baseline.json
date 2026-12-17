@@ -81,6 +81,11 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_l6_aotskip`"
     },
     {
+      "path": "src/vllm_torchtpu/compilation/shape_variants.py",
+      "name": "not-iterable",
+      "concise_description": "Type `None` is not iterable"
+    },
+    {
       "path": "src/vllm_torchtpu/core/arrival_touch.py",
       "name": "bad-function-definition",
       "concise_description": "Default `tuple[()]` is not assignable to parameter `sw_groups` with type `list[tuple[int, int]]`"
