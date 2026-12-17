@@ -910,6 +910,9 @@ def fused_qb_rope_pair(
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit,
             collective_id=PAIR_COLLECTIVE_ID,
+            # Every semaphore wait is matched; Mosaic's exit checks of the
+            # ~34 semaphores cost 0.3 us a call (v7 T16).
+            disable_semaphore_checks=True,
         ),
         name=f"qb_rope_pair_t{rows}_p{pairs}_s{slots}",
     )(
