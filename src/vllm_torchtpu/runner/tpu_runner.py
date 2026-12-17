@@ -78,6 +78,7 @@ from vllm.v1.attention.backend import AttentionLayer
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroupSpec,
     KVCacheSpec,
     MambaSpec,
     UniformTypeKVCacheSpecs,
@@ -301,6 +302,10 @@ from vllm_torchtpu.spec_decode.adaptive_verification import (
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
+from vllm_torchtpu.spec_decode.dflash2_architectures import (
+    CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+    DFLASH2_DRAFT_ARCHITECTURES,
+)
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer, _static_shape_args
 from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
