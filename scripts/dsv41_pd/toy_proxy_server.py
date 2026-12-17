@@ -874,10 +874,10 @@ class _PrefixRouter:
     the blocks sent to it, sized like its KV cache. A request goes to the rank
     holding its longest cached prefix, so a conversation follows its cache and
     so does a subagent whose context starts with its parent's; it moves to the
-    cheapest rank (queued work + tokens to compute) only when staying costs
-    more than PROXY_PREFIX_MIGRATE_FACTOR times that (default 0 = never: on
-    AgentX c512 the recompute a move causes cost more than the imbalance it
-    fixed). Queued work is charged at routing time and released when the
+    cheapest rank (queued work + tokens to compute) only when that rank has
+    no queued work and staying costs more than PROXY_PREFIX_MIGRATE_FACTOR
+    times recomputing there (default 0 = never: on AgentX c512 the recompute a
+    move causes cost more than the imbalance it fixed). Queued work is charged at routing time and released when the
     prefill returns.
     """
 
@@ -930,15 +930,18 @@ class _PrefixRouter:
                 n += 1
             matches.append(n)
             costs.append(self.work[r] + total - n * step / self.CHARS_PER_TOKEN)
-        # Stay with the longest cached prefix (least loaded among ties); move
-        # only if that costs more than `migrate_factor` x the cheapest rank,
-        # since a move recomputes the prefix and adds load P cannot spare.
+        # Stay with the longest cached prefix (least loaded among ties). A move
+        # recomputes the prefix, so it pays only on capacity that would idle:
+        # move to a rank with no queued work, and only when staying costs more
+        # than `migrate_factor` x recomputing there. Moving to a busy rank
+        # cascades (bc-p19l: hit 93% -> 0.6%).
         home = max(range(self.dp), key=lambda r: (matches[r], -costs[r]))
         cheapest = min(range(self.dp), key=lambda r: (costs[r], -matches[r]))
         best = home
         if (
             matches[home] > 0
             and self.migrate_factor > 0
+            and self.work[cheapest] == 0
             and costs[home] > self.migrate_factor * costs[cheapest]
         ):
             best = cheapest
