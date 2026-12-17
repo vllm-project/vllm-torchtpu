@@ -73,6 +73,7 @@ def run_jax_gdn_attention(
     kernel_size: int,
     mesh: jax.sharding.Mesh,
     num_spec_tokens: int = 0,
+    window_tile: bool = False,
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """Runs the Jax GDN attention mechanism.
 
@@ -106,6 +107,8 @@ def run_jax_gdn_attention(
         d_v: Dimension of value.
         kernel_size: Convolution kernel size.
         mesh: The device mesh for distributed computation.
+        window_tile: Compute verify windows one window position and one
+          value head at a time (`fused_conv1d_gdn`).
 
     Returns:
         A tuple containing:
@@ -154,6 +157,7 @@ def run_jax_gdn_attention(
         d_v=d_v,
         kernel_size=kernel_size,
         num_spec_tokens=num_spec_tokens,
+        window_tile=window_tile,
     )
 
     mapped_fn = jax.shard_map(
@@ -848,6 +852,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_block_tokens: int,
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
+    window_tile: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -886,6 +891,7 @@ def run_jax_gdn_attention_pooled_local(
         num_spec_tokens=num_spec_tokens,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
+        window_tile=window_tile,
     )
     return pool.reshape(pool_shape), output
 
@@ -917,6 +923,7 @@ def run_jax_gdn_attention_pooled(
     num_spec_tokens: int = 0,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    window_tile: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -953,6 +960,8 @@ def run_jax_gdn_attention_pooled(
           checkpoint query offsets (0 for none).
         prefill_ckpt_indices: Optional (max_reqs,) int32 destination block IDs
           for prefill checkpoints (-1 for none).
+        window_tile: Compute verify windows one window position and one
+          value head at a time (`fused_conv1d_gdn`).
 
     Returns:
         A tuple containing:
@@ -1026,6 +1035,7 @@ def run_jax_gdn_attention_pooled(
         pool_block_tokens=pool_block_tokens,
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
+        window_tile=window_tile,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
