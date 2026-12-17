@@ -597,12 +597,15 @@ def _pallas_rpa_kernel_batched(
     subpage_split: int = 1,
     verify_window: bool = False,
     one_query_steps: bool = False,
+    unmasked_interior_blocks: bool = False,
+    static_full_block_copies: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`. verify_window computes each verify
     window in one query chunk per KV block (TPU_BATCHED_RPA_VERIFY_BLOCK);
     one_query_steps adds the one-query kernel for calls whose sequences all
-    carry one query."""
+    carry one query. unmasked_interior_blocks and static_full_block_copies are
+    passed to the kernel as they are."""
     rpa_func = (
         functools.partial(
             ragged_paged_attention_batched, decode_query_size=decode_query_size
@@ -614,6 +617,13 @@ def _pallas_rpa_kernel_batched(
         rpa_func = functools.partial(rpa_func, decode_window=decode_query_size)
     if one_query_steps and decode_query_size > 1:
         rpa_func = _with_one_query_steps(rpa_func, decode_query_size)
+    kernel_flags = {
+        "unmasked_interior_blocks": unmasked_interior_blocks,
+        "static_full_block_copies": static_full_block_copies,
+    }
+    kernel_flags = {name: True for name, on in kernel_flags.items() if on}
+    if kernel_flags:
+        rpa_func = functools.partial(rpa_func, **kernel_flags)
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -701,9 +711,13 @@ def _with_one_query_steps(verify_func, decode_query_size: int):
 
 def _batched_rpa_options() -> tuple[str, ...]:
     """Flags of the batched RPA entry that the environment turns on:
-    TPU_BATCHED_RPA_VERIFY_BLOCK."""
+    TPU_BATCHED_RPA_VERIFY_BLOCK and the batched RPA paths of
+    `decode_switches`."""
+    switches = decode_switches.get()
     flags = {
         "verify_window": decode_switches.PARENTS[decode_switches.VERIFY_BLOCK](),
+        "unmasked_interior_blocks": switches.path("interior_blocks"),
+        "static_full_block_copies": switches.path("full_block_copies"),
     }
     return tuple(name for name, on in flags.items() if on)
 

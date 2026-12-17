@@ -13,6 +13,7 @@
 # limitations under the License.
 import abc
 import dataclasses
+import functools
 from typing import Any, cast
 
 import jax
@@ -176,8 +177,60 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         assert self.window_ref is not None
         sem = self.sem_recvs.at[slot]
         vmem_dst_lane = cast(jax.Ref, self.window_ref.at[slot])
+        copy_pages = functools.partial(
+            self._copy_pages,
+            kv_cache_hbm,
+            new_kv_hbm,
+            schedule_ref,
+            vmem_dst_lane,
+            sem,
+            is_no_op,
+            block_idx,
+        )
+        if (
+            not self.cfgs.serve.static_full_block_copies
+            or self.cfgs.mode != configs.RpaCase.DECODE
+        ):
+            copy_pages(full_blocks=False)
+            return
+        # When every lane fetches all bkv_p_cache pages and no new tokens, the
+        # copies have static sizes and offsets: skip their per-page lookups.
+        last = self.cfgs.bkv_p_cache - 1
+        full = jnp.logical_not(is_no_op)
+        for b in range(self.cfgs.batch_size):
+            last_page_sz = schedule_ref.dma_kv_cache[block_idx, b, last, 2]
+            no_new = schedule_ref.dma_kv_new[block_idx, b, 0].fetch_val == 0
+            full &= (last_page_sz == self.cfgs.serve.page_size) & no_new
+        jax.lax.cond(
+            full,
+            functools.partial(copy_pages, full_blocks=True),
+            functools.partial(copy_pages, full_blocks=False),
+        )
+
+    def _copy_pages(
+        self,
+        kv_cache_hbm: jax.Ref,
+        new_kv_hbm: jax.Ref,
+        schedule_ref: Any,
+        vmem_dst_lane: jax.Ref,
+        sem: jax.Ref,
+        is_no_op: jax.Array,
+        block_idx: jax.Array,
+        *,
+        full_blocks: bool,
+    ):
+        page_size = self.cfgs.serve.page_size
         num_lanes = pltpu.get_tpu_info().num_lanes
         for b in range(self.cfgs.batch_size):
+            if full_blocks:
+                for i in range(self.cfgs.bkv_p_cache):
+                    hbm_p_idx = schedule_ref.dma_kv_cache[block_idx, b, i, 0]
+                    pltpu.make_async_copy(
+                        kv_cache_hbm.at[hbm_p_idx],
+                        vmem_dst_lane.at[b, :, :, :, pl.ds(i * page_size, page_size)],
+                        sem,
+                    ).start()
+                continue
             for i in range(self.cfgs.bkv_p_cache):
                 hbm_p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(block_idx, b, i)
                 sz = jnp.where(is_no_op, 0, sz)
