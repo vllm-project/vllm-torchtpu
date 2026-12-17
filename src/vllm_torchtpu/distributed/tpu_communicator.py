@@ -31,6 +31,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
+import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
     moe_combine_reduce_scatter,
@@ -54,9 +55,10 @@ def moe_collective_group(is_sequence_parallel: bool):
 class ModelAllReduce(Protocol):
     """A model's own all-reduce for the tensors of one process group.
 
-    Off by default: a model opts in through `SupportsModelAllReduce`. Every
-    other all-reduce, and every model that does not opt in, keeps vLLM's
-    all-reduce.
+    Off by default: a model opts in through `SupportsModelAllReduce`, or
+    `TPU_TP4_HIER_ALL_REDUCE` installs the hierarchical TP4 all-reduce
+    (`tp4_all_reduce.Tp4HierAllReduce`). Every other all-reduce, and every
+    model that does not opt in, keeps vLLM's all-reduce.
     """
 
     def setup(
@@ -108,25 +110,36 @@ _model_all_reduce: _Installed | None = None
 def install_model_all_reduce(
     model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device
 ) -> bool:
-    """Install the loaded model's `ModelAllReduce`, if it supplies one;
-    returns whether one is in use. Every rank loads the same model; the
-    ranks then agree, so every rank installs or none does."""
+    """Install the loaded model's `ModelAllReduce`, if it supplies one, else
+    the hierarchical TP4 all-reduce under `TPU_TP4_HIER_ALL_REDUCE`; returns
+    whether one is in use. Every rank loads the same model; the ranks then
+    agree, so every rank installs or none does."""
     global _model_all_reduce
     _model_all_reduce = None
+    impl = None
     # nn.Module.__getattr__ makes the overlap check fire; the protocol
     # only tests for get_model_all_reduce on the model class.
     # pyrefly: ignore[unsafe-overlap]
-    if not isinstance(model, SupportsModelAllReduce):
-        return False
-    impl = model.get_model_all_reduce()
+    if isinstance(model, SupportsModelAllReduce):
+        impl = model.get_model_all_reduce()
+    if envs.TPU_TP4_HIER_ALL_REDUCE:
+        if impl is not None:
+            raise NotImplementedError(
+                "TPU_TP4_HIER_ALL_REDUCE: the model supplies its own all-reduce "
+                f"({type(impl).__name__}), and only one can serve the TP group. "
+                "Unset TPU_TP4_HIER_ALL_REDUCE for this model."
+            )
+        from vllm_torchtpu.distributed.tp4_all_reduce import Tp4HierAllReduce
+
+        impl = Tp4HierAllReduce()
     if impl is None:
         return False
     ranks = impl.setup(model, vllm_config, device)
     reason = _agreed_reason(None if ranks is not None else "setup() declined")
     if reason is not None:
         logger.warning_once(
-            "The model's own all-reduce is not installed; vLLM's all-reduce "
-            "is used: %s.",
+            "%s is not installed; vLLM's all-reduce is used: %s.",
+            type(impl).__name__,
             reason,
         )
         return False
