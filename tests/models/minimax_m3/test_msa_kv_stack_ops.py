@@ -341,13 +341,17 @@ def _split_bodies(monkeypatch, row0, stacked):
     return recs[name]
 
 
-@pytest.mark.parametrize("layer", [1, 6])
-def test_c32_split_score_stacked(c32, monkeypatch, layer):
+@pytest.mark.parametrize("layer,q", [(1, 8), (6, 8), (6, 16)], ids=["l1_t32", "l6_t32", "l6_t64"])
+def test_c32_split_score_stacked(c32, monkeypatch, layer, q):
     """The c32 split index scoring (MSA_INDEX_SPLIT, c32 MIN 1 / MAX 224) on the layer-stacked caches: every lane's
-    parts, the rotated q and the written rows equal the per-layer op; the other rows are untouched."""
+    parts, the rotated q and the written rows equal the per-layer op; the other rows are untouched. T64: 256 folded
+    index rows > block_q, so the indexer has its large/small conditional (the stacked candidates run inside it)."""
     for name in ("msa_write_dcp", "split_candidates"):
         monkeypatch.setattr(msa_dcp, name, functools.partial(getattr(msa_dcp, name), interpret=True))
-    x = _case([900, 40, 300, 1500], [8, 8, 8, 8], seed=40 + layer)
+    if q > 8:  # the c32 dash fold / lookup env: the conditional's small branch composes the scores
+        monkeypatch.setenv("TPU_MINIMAX_M3_INDEX_FOLD_OPT", "gather+compose+lookup+heads")
+        monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_COL_LOOKUP", "1")
+    x = _case([900, 40, 300, 1500], [q] * 4, seed=40 + layer)
     lanes = 4
     rng = np.random.default_rng(7 + layer)
     iq = jnp.asarray(rng.standard_normal((x["k"].shape[0], lanes, D))).astype(jnp.bfloat16)

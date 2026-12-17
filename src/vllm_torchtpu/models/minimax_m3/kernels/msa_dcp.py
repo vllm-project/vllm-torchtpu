@@ -2045,6 +2045,17 @@ def split_candidates(
         index_q = msa_fp4.rotate_queries(index_q)
     lens = local_seq_lens(seq_lens, block_size=block_size, rank=vrank, dcp=vdcp)
     tables = split_part_tables(block_tables, max_num_seqs, part, parts)
+    candidates = functools.partial(
+        _split_part_candidates,
+        num_heads=num_heads,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        dcp=vdcp,
+        interpret=interpret,
+        scores_vmem=layer is not None,
+    )
     scores = msa.partial_block_scores(
         index_q,
         index_cache,
@@ -2058,29 +2069,36 @@ def split_candidates(
         scale_row=msa_fp4.index_scale_row(cache_heads) if fp4 else None,
         **({"loop": True} if loop else {}),
         **_lay(layer),
-    )  # [H, T, P']
-    scores = scores.reshape(num_heads * num_tokens, 1, -1)
+        # KV_STACK: the candidates inside the indexer's decode conditional (its
+        # f32 scores bounced VMEM -> HBM -> VMEM between the two under the
+        # stacks, +2.9 us per layer at T128); same values.
+        **({} if layer is None else {"post": candidates, "post_args": (pos, vrank)}),
+    )  # [H, T, P'] (with `layer`: the packed candidates)
+    packed = scores if layer is not None else candidates(scores, pos, vrank)
+    return packed.reshape(num_heads, num_tokens, -1)
+
+
+def _split_part_candidates(scores, pos, rank, *, num_heads, block_size, topk, init_blocks, local_blocks, dcp,
+                           interpret, scores_vmem):
+    """`split_candidates`' part candidates: scores ``[H, T, P']`` -> packed ``[H * T, 2 * topk]``."""
+    scores = scores.reshape(num_heads * pos.shape[0], 1, -1)
     picks = dict(
         block_size=block_size,
         topk=topk,
         init_blocks=init_blocks,
         local_blocks=local_blocks,
-        rank=vrank,
-        dcp=vdcp,
+        rank=rank,
+        dcp=dcp,
         interpret=interpret,
     )
     depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
     if slot_candidates_supported(scores.shape[-1], topk, depth):
         # Copies only the column chunks the rows see (a part's columns span
         # max-model-len): ~1 / 4 of them at a 200k context.
-        packed = decode_candidates_packed(
-            scores, jnp.tile(pos, num_heads), depth=depth, scores_vmem=layer is not None, **picks
+        return decode_candidates_packed(
+            scores, jnp.tile(pos, num_heads), depth=depth, scores_vmem=scores_vmem, **picks
         )
-    else:
-        packed = pack_candidates(
-            *local_candidates(scores, jnp.tile(pos, num_heads), **picks)
-        )
-    return packed.reshape(num_heads, num_tokens, -1)
+    return pack_candidates(*local_candidates(scores, jnp.tile(pos, num_heads), **picks))
 
 
 class SplitIndexerPlan(typing.NamedTuple):

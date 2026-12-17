@@ -2816,6 +2816,7 @@ def class_plan(
         "fp8_q",
         "col_lookup",
         "loop",
+        "post",
     ),
 )
 def block_scores(
@@ -2842,6 +2843,8 @@ def block_scores(
     q_heads: jax.Array | None = None,
     loop: bool = False,
     layer: jax.Array | int | None = None,
+    post: Callable[..., jax.Array] | None = None,
+    post_args: tuple = (),
 ) -> jax.Array:
     """Block-max index scores ``[T, 1, P]`` (``P`` padded to the page group).
 
@@ -2881,6 +2884,12 @@ def block_scores(
         (`_class_scores(loop=True)`, `mkb.indexer_loop`): the same bits.
       layer: `index_cache` is an ``[L, ...]`` layer stack read at row `layer`
         in place (`kernels.stacked`; kernel v3; may be traced).
+      post: returns ``post(scores, *post_args)`` instead of the scores,
+        applied inside each branch of the decode large/small conditional, so
+        the scores never leave it (KV_STACK: the split candidates kernel;
+        under the stacks XLA bounced the conditional's f32 output VMEM -> HBM
+        -> VMEM before the candidates call, +2.9 us per layer at T128). Same
+        values.
     Pages past a token's own page hold scores of keys it must not see, and
     pages past its request's last page are not written; callers mask both.
     """
@@ -2907,12 +2916,16 @@ def block_scores(
     num_tokens = index_q.shape[0]
     max_num_seqs = seq_lens.shape[0]
     max_large, is_large, token_major = plan.max_large, plan.is_large, plan.token_major
+    if post is None:
+        post = _identity
+    else:
+        post = functools.partial(_apply, post, post_args)
     if q_heads is not None:
         if loop:
             raise NotImplementedError("loop: folded query rows only (no q_heads)")
         small = plan.small(q_heads=q_heads).scores  # [H, T, P]
         pages = max(small.shape[2], plan.large_pages)
-        return jnp.pad(small, ((0, 0), (0, 0), (0, pages - small.shape[2])))
+        return post(jnp.pad(small, ((0, 0), (0, 0), (0, pages - small.shape[2]))))
     small, small_col, *_ = plan.small(loop=True) if loop else plan.small()
     # The classes may pad pages to different group multiples; pad to the wider.
     pages = max(small.shape[1 if token_major else 0], plan.large_pages)
@@ -2928,6 +2941,16 @@ def block_scores(
         # Metadata only (the same for every layer of the step): a one-hot over
         # the small table, outside the conditional, rather than a gather the
         # conditional's branch offloads to the SparseCore and waits for.
+        if layer is not None and max_large:
+            # KV_STACK: the row order and its one-hot after the small class's
+            # kernel. Under the stacks XLA computed their [H, T] pieces before
+            # the cache write, put them in HBM and prefetched them back for the
+            # large/small conditional (~6 us of HBM-resident iota / broadcast
+            # per layer, T128 mb); same values. Without the conditional
+            # (max_large 0) the barrier only splits fusions.
+            small, small_col, row_order = jax.lax.optimization_barrier(
+                (small, small_col, row_order)
+            )
         small_col_rows = lookup(small_col, row_order.astype(small_col.dtype))
 
     def small_only():
@@ -2939,7 +2962,7 @@ def block_scores(
         return jnp.pad(rows, ((0, 0), (0, pages - rows.shape[1])))
 
     if max_large == 0:
-        return small_only()[:, None, :]
+        return post(small_only()[:, None, :])
 
     def with_large():
         large, large_col, *_ = plan.large()
@@ -2966,6 +2989,20 @@ def block_scores(
         # conditional would wait for the gather (offloaded to the SparseCore)
         # and its neighbours' collectives at its end (c4 mixed twin +50 us
         # per layer, j-08c5e333).
-        return with_large()[:, None, :]
+        return post(with_large()[:, None, :])
     # Decode steps have no large request: skip its kernel call and gather.
-    return jax.lax.cond(jnp.any(is_large), with_large, small_only)[:, None, :]
+    if post is _identity:
+        return jax.lax.cond(jnp.any(is_large), with_large, small_only)[:, None, :]
+    return jax.lax.cond(
+        jnp.any(is_large),
+        lambda: post(with_large()[:, None, :]),
+        lambda: post(small_only()[:, None, :]),
+    )
+
+
+def _identity(x):
+    return x
+
+
+def _apply(fn, args, x):
+    return fn(x, *args)

@@ -375,6 +375,8 @@ def _block_scores(
     q_heads=None,
     loop=False,
     layer=None,
+    post=None,
+    post_args=(),
 ):
     """`index_q` must already be rotated for a 4-bit cache; its rows fold
     `index_heads` heads per token (`block_score_options`). `loop`: the small
@@ -403,6 +405,7 @@ def _block_scores(
         interpret=interpret,
         **extra,
         **({} if layer is None else {"layer": layer}),
+        **({} if post is None else {"post": post, "post_args": post_args}),
     )
 
 
@@ -670,12 +673,16 @@ def partial_block_scores(
     scale_row: int | None = None,
     loop: bool = False,
     layer: jax.Array | int | None = None,
+    post=None,
+    post_args: tuple = (),
 ) -> jax.Array:
     """``[H, T, P]`` per-page maxima of all ``H`` index heads over this
     rank's keys (``index_q [T, H, D]``; the cache holds ``1 / shards`` of
     each page's tokens). A 4-bit cache (unsharded) takes its scale cache and
     rotated `index_q`. `loop`: the folded rows' small class by the gridless
-    decode indexer (`block_scores(loop=True)`, the same bits).
+    decode indexer (`block_scores(loop=True)`, the same bits). `post`:
+    return ``post(scores, *post_args)``, applied inside the indexer's decode
+    conditional where the scores come from one (`block_scores(post=)`).
 
     The heads are folded into each request's query rows (request ``s`` owns
     rows ``[H * cu[s], H * cu[s + 1])`` in (head, token) order), so one
@@ -703,7 +710,7 @@ def partial_block_scores(
         )
 
         def heads():
-            return _block_scores(
+            scores = _block_scores(
                 index_q.reshape(num_heads * num_tokens, 1, -1),
                 index_cache,
                 -(-seq_lens // shards),
@@ -717,6 +724,7 @@ def partial_block_scores(
                 q_heads=index_q,
                 layer=layer,
             )
+            return scores if post is None else post(scores, *post_args)
 
         def folded():
             return _partial_block_scores_folded(
@@ -731,6 +739,8 @@ def partial_block_scores(
                 scale_cache=scale_cache,
                 scale_row=scale_row,
                 layer=layer,
+                post=post,
+                post_args=post_args,
             )
 
         return jax.lax.cond(uniform, heads, folded)
@@ -747,6 +757,8 @@ def partial_block_scores(
         scale_cache=scale_cache,
         scale_row=scale_row,
         layer=layer,
+        post=post,
+        post_args=post_args,
         **extra,
     )
 
@@ -765,6 +777,8 @@ def _partial_block_scores_folded(
     scale_row,
     loop=False,
     layer=None,
+    post=None,
+    post_args=(),
 ):
     """`partial_block_scores` by folding the heads into query rows."""
     num_heads = index_q.shape[1]
@@ -772,6 +786,9 @@ def _partial_block_scores_folded(
     # block_scores counts a request's pages from its length and the cache's
     # tokens per page; a shard page holds block_size / shards tokens, so give
     # it ceil(len / shards) tokens: ceil(ceil(L / S) / (B / S)) = ceil(L / B).
+    compose = "compose" in index_fold_opt()
+    # `post` sees the [H, T', P] scores, inside block_scores' conditional.
+    inner = functools.partial(_heads_post, post, num_heads) if post is not None and compose else None
     scores = _block_scores(
         folded[:, None],
         index_cache,
@@ -783,13 +800,23 @@ def _partial_block_scores_folded(
         scale_cache,
         scale_row,
         index_heads=num_heads,
-        row_order=rows.reshape(-1) if "compose" in index_fold_opt() else None,
+        row_order=rows.reshape(-1) if compose else None,
         loop=loop,
         layer=layer,
+        post=inner,
+        post_args=post_args,
     )
-    if "compose" in index_fold_opt():
-        return scores.reshape(num_heads, -1, scores.shape[-1])
-    return scores[rows, 0]
+    if inner is not None:
+        return scores
+    if compose:
+        scores = scores.reshape(num_heads, -1, scores.shape[-1])
+    else:
+        scores = scores[rows, 0]
+    return scores if post is None else post(scores, *post_args)
+
+
+def _heads_post(post, num_heads, x, *args):
+    return post(x.reshape(num_heads, -1, x.shape[-1]), *args)
 
 
 def msa_write_and_score_sharded(
