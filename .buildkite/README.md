@@ -399,3 +399,36 @@ Post-merge and Nightly therefore catch a change whose needed step was
 skipped. The variable is temporary: once the split has run with no misses (no
 skipped step whose change then broke Nightly or post-merge), `on` becomes the
 default and the variable is removed.
+
+### Recording which code each step runs
+
+The rules above can only route test, script and CI files; any source change
+runs every step. To route source changes too, steps can record which
+`vllm_torchtpu` and `tests/` functions they run. With `CI_DIFF_AWARE_RECORD=1`
+(forwarded into the pod, off by default), `kubernetes/run.sh` sources
+`scripts/diff_aware/record_env.sh` before the step's command. That installs
+`scripts/diff_aware/fnrec.py`, a function recorder adapted from
+vllm-project/ci-infra. Each Python process of the pod, subprocesses
+included, starts recording at its first `vllm_torchtpu` import. From then on
+it records each `vllm_torchtpu` and `tests/` function the process enters and
+the lines of them that run (each once per process), plus which installed
+packages it entered. A process that never imports `vllm_torchtpu` records
+nothing, and `tests/` code that runs before that import (such as
+`conftest.py` module-level code) is not recorded; changes under `tests/` are
+routed by the rules above instead. Recordings land under
+`diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
+build artifacts after the step; a failed upload only warns. `ARTIFACTS_DIR`
+is left alone. A pod without `buildkite-agent` (the prod image), or one where
+the recorder cannot be installed, runs the step unrecorded. Steps that span
+several pods (`kubernetes/run_multihost.sh`) do not go through `run.sh` and
+are not recorded yet. Nothing sets the variable yet.
+
+The recorder only sees code Python actually runs. Code inside a
+`torch.compile` region is traced by Dynamo, not run, so it leaves no record:
+the model forward runs under `torch.compile(backend="tpu", fullgraph=True)`
+(`compilation/decorators.py`), and the layer code an integration step runs
+compiled is missing from its recording, even when a unit test that runs the
+same code eagerly records it. The step → function map built from these
+recordings must therefore treat code that can run inside a compiled region
+as unseen, so a change to it never allows a skip, unless a later change also
+records what Dynamo traces.

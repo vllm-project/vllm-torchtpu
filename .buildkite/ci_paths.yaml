@@ -58,6 +58,9 @@ cpu_only:
   - .buildkite/pipeline_nightly_image.yml
   # Read only by the CPU typecheck step.
   - .pyrefly-baseline-full.json
+  # The diff-aware recorder: run.sh sources it only when CI_DIFF_AWARE_RECORD
+  # is 1, which no PR step sets.
+  - .buildkite/scripts/diff_aware/
 
 # Integration scripts run by exactly these steps, including through another
 # listed script (the 2tp2dp script execs the p4d2 one) or a JobSet manifest
