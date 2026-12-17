@@ -13,9 +13,7 @@
 # limitations under the License.
 """Checks staged patch execution without importing the TPU runtime."""
 
-import contextlib
 import importlib.util
-import logging
 import multiprocessing
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +26,7 @@ import pytest
 from vllm.config.parallel import ParallelConfig
 
 import vllm_torchtpu.envs as envs
+from tests.log_capture import captured_records
 from vllm_torchtpu import _patch_sequence_parallel_moe_admission
 
 _REGISTRY_PATH = (
@@ -58,33 +57,6 @@ def _patch(registry, callbacks, name, stages, **kwargs):
     patch = registry.Patch(f"{callbacks.__name__}:{name}", stages, **kwargs)
     registry.PATCHES += (patch,)
     return patch
-
-
-@contextlib.contextmanager
-def captured_records(logger):
-    """Collect the INFO records emitted on `logger`.
-
-    Deliberately not pytest's `caplog`: vLLM's dictConfig sets
-    `propagate=False` on the `vllm` logger, so records from its children never
-    reach the root logger where `caplog` installs its handler. Any test that
-    imports vLLM first leaves this one capturing nothing.
-    """
-    records: list[logging.LogRecord] = []
-    handler = logging.Handler(logging.INFO)
-    handler.emit = records.append
-    old_level = logger.level
-    # Another test may have raised the level or called logging.disable();
-    # either drops the record before any handler runs.
-    old_disable = logging.root.manager.disable
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logging.disable(logging.NOTSET)
-    try:
-        yield records
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(old_level)
-        logging.disable(old_disable)
 
 
 def test_order_and_idempotence_across_stages(registry):
@@ -257,7 +229,11 @@ def test_manifest_preserves_lifecycle_dependencies():
         stage: [p.target.split(":")[-1] for p in reg.PATCHES if stage in p.stages]
         for stage in get_args(reg.Stage)
     }
-    assert stages["plugin_load"] == ["_patch_vllm_gqa_dcp_limit"]
+    assert stages["plugin_load"] == [
+        "_patch_vllm_gqa_dcp_limit",
+        "register_mamba3_config",
+        "install_device_ids_patch",
+    ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
@@ -270,6 +246,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (
@@ -282,6 +259,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
         "maybe_patch_gemma4_dense_sequence_parallel",
+        "maybe_patch_bailing_moe_v3",
     ]
     gemma4_patch_entry = next(
         p
