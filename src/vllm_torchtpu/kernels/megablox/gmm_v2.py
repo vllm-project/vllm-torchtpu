@@ -1489,6 +1489,7 @@ def gmm_v2(
             per output tile.
         max_group_size: Optional bound on any group's size; small bounds
             (decode) get tiles that fit one group and one-sublane buckets.
+            A performance hint: a larger group spans more grid steps.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -1652,3 +1653,301 @@ def gmm_v2(
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
     )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
+
+
+# Fused expert MLP: gmm(act(gmm(lhs, rhs1)), rhs2) with one grid step per gm tile.
+
+
+def _matmul_tile(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
+    """lhs @ rhs in MXU-wide column chunks with an FP32 result, as the
+    unquantized path of inner_kernel computes a dequantized tile."""
+    mxu_size = pltpu.get_tpu_info().mxu_column_size
+    acc_list = []
+    for start_n in range(0, rhs.shape[1], mxu_size):
+        end_n = min(rhs.shape[1], start_n + mxu_size)
+        acc_n = jnp.zeros((lhs.shape[0], end_n - start_n), dtype=jnp.float32)
+        acc_n += jnp.matmul(
+            lhs, rhs[:, start_n:end_n], preferred_element_type=jnp.float32
+        )
+        acc_list.append(acc_n)
+    return jnp.concatenate(acc_list, axis=1)
+
+
+def inner_kernel_mlp(
+    tiled_lhs_ref: jax.Array,
+    tiled_rhs1_ref: RhsRef,  # [size_k, 2 * hidden] (gate and up)
+    tiled_rhs2_ref: RhsRef,  # [hidden, size_n2]
+    tiled_out_ref: jax.Array,
+    partial_out_ref: jax.Array,  # [size_lhs_sublane, size_n2]
+    metadata_ref: MetadataRef,
+    *,
+    cfgs1: GmmConfigs,
+    cfgs2: GmmConfigs,
+):
+    """Both projections of one group's rows; the hidden rows stay in VMEM."""
+    sublane = cfgs1.dims.size_lhs_sublane
+    gm_id = pl.program_id(1)
+    m_start = metadata_ref.gm_id_to_m_offset[gm_id]
+    m_end = metadata_ref.gm_id_to_m_offset[gm_id + 1]
+    m_offset = m_start - m_start % sublane
+    m_start_local = m_start - m_offset
+    m_end_local = m_end - m_offset
+
+    def run(bucket_m: int):
+        lhs = tiled_lhs_ref.reshape(-1, cfgs1.tiles.tile_k)[:bucket_m]
+        rhs1 = _dequantize_tile(tiled_rhs1_ref.get_weight(), tiled_rhs1_ref, cfgs1)
+        hidden = apply_act_fn(_matmul_tile(lhs, rhs1), cfgs1.fuse_act)
+        # Rounded as gmm_v2 rounds the first projection's output.
+        hidden = hidden.astype(cfgs1.out_dtype)
+        rhs2 = _dequantize_tile(tiled_rhs2_ref.get_weight(), tiled_rhs2_ref, cfgs2)
+        _write_group_rows(
+            _matmul_tile(hidden, rhs2),
+            tiled_out_ref,
+            partial_out_ref,
+            gm_id=gm_id,
+            m_start_local=m_start_local,
+            m_end_local=m_end_local,
+            size_lhs_sublane=sublane,
+        )
+
+    bucket_base = cfgs1.tiles.bucket_base
+    branches = [
+        jax.named_scope(f"bm{bucket_base * (i + 1)}")(
+            functools.partial(run, bucket_base * (i + 1))
+        )
+        for i in range(cfgs1.tiles.tile_m // bucket_base)
+    ]
+    lax.switch((m_end_local - 1) // bucket_base, branches)
+
+
+def kernel_mlp(
+    # Scalar prefetch
+    lhs_group_sizes_ref: jax.Array,  # int32[size_lhs_group]
+    group_offset_ref: jax.Array,  # int32[1]
+    # In
+    lhs_ref: jax.Array,  # [size_m, size_k]
+    rhs1_ref: WeightsRef,  # [size_group, size_k, 2 * hidden]
+    rhs2_ref: WeightsRef,  # [size_group, hidden, size_n2]
+    # Out
+    out_ref: jax.Array,  # [size_m, size_n2]
+    # Scratch memory
+    partial_out_ref: jax.Array,  # [size_lhs_sublane, size_n2]
+    metadata_ref: MetadataRef,
+    *,
+    cfgs1: GmmConfigs,
+    cfgs2: GmmConfigs,
+):
+    """Entry point of gmm_v2_mlp: kernel_main's pipeline with both
+    projections' weight tiles in each grid step."""
+    if cfgs1.rhs_cfgs.should_unpack:
+        weight = rhs1_ref.weight.bitcast(cfgs1.rhs_cfgs.quant_dtype)
+        rhs1_ref = dataclasses.replace(rhs1_ref, weight=weight)
+    if cfgs2.rhs_cfgs.should_unpack:
+        weight = rhs2_ref.weight.bitcast(cfgs2.rhs_cfgs.quant_dtype)
+        rhs2_ref = dataclasses.replace(rhs2_ref, weight=weight)
+
+    num_gm = fill_metadata(
+        lhs_group_sizes_ref, group_offset_ref, metadata_ref, cfgs=cfgs1
+    )
+    (lhs_spec, rhs1_spec), _ = generate_block_specs(metadata_ref, cfgs1)
+    (_, rhs2_spec), out_spec = generate_block_specs(metadata_ref, cfgs2)
+    rhs1_up_ref = jax.tree.map(lambda x: x.at[..., cfgs1.out_size_n :], rhs1_ref)
+    rhs1_ref = FusedWeightsRef(gate=rhs1_ref, up=rhs1_up_ref)
+    rhs1_spec = FusedWeightsRef(gate=rhs1_spec, up=rhs1_spec)
+
+    sublane = cfgs1.dims.size_lhs_sublane
+    pipeline_fn = pltpu.emit_pipeline(
+        functools.partial(inner_kernel_mlp, cfgs1=cfgs1, cfgs2=cfgs2),
+        grid=(1, num_gm, 1),
+        in_specs=(lhs_spec, rhs1_spec, rhs2_spec),
+        out_specs=out_spec,
+    )
+    pipeline_fn(
+        lhs_ref.reshape(-1, sublane, lhs_ref.shape[-1]),
+        rhs1_ref,
+        rhs2_ref,
+        out_ref.reshape(-1, sublane, out_ref.shape[-1]),
+        scratches=[partial_out_ref, metadata_ref],
+    )
+
+
+def make_mlp_configs(
+    lhs: jax.Array,
+    rhs1: jax.Array,
+    rhs2: jax.Array,
+    group_sizes: jax.Array,
+    rhs1_scale: jax.Array | None,
+    rhs2_scale: jax.Array | None,
+    *,
+    fuse_act: str,
+    max_group_size: int,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    vmem_limit_bytes: int | None = None,
+) -> tuple[GmmConfigs, GmmConfigs] | None:
+    """Configs of both projections for gmm_v2_mlp, or None when it cannot run
+    them in one grid step per gm tile.
+
+    It can when each projection is one weight tile per group that is
+    dequantized before its matmul, and calculate_tiling gave both the
+    group-sized tiles of a small max_group_size (decode).
+    """
+    if vmem_limit_bytes is None:
+        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+    group_offset = jnp.zeros((1,), jnp.int32)
+    common = dict(
+        tile_info=calculate_tiling,
+        vmem_limit_bytes=vmem_limit_bytes,
+        out_dtype=lhs.dtype,
+        acc_dtype=None,
+        maybe_quantize_lhs=False,
+        zero_initialize=False,
+        rhs_quant_dtype=rhs_quant_dtype,
+        max_group_size=max_group_size,
+    )
+    cfgs1 = make_gmm_configs(
+        lhs,
+        rhs1,
+        rhs1_scale,
+        None,
+        group_sizes,
+        group_offset,
+        fuse_act=fuse_act,
+        **common,
+    )
+    packing_factor = get_packing_factor(rhs2.dtype, rhs_quant_dtype)
+    if rhs2.shape[1] * packing_factor != cfgs1.out_size_n:
+        return None
+    hidden = jax.ShapeDtypeStruct((lhs.shape[0], cfgs1.out_size_n), lhs.dtype)
+    cfgs2 = make_gmm_configs(
+        hidden, rhs2, rhs2_scale, None, group_sizes, group_offset, **common
+    )
+
+    def one_tile_dequantized(cfgs: GmmConfigs) -> bool:
+        rhs = cfgs.rhs_cfgs
+        return (
+            cfgs.tiles.tile_k == cfgs.dims.size_k
+            and cfgs.tiles.tile_n == cfgs.out_size_n
+            and cfgs.tiles.bucket_base == cfgs.dims.size_lhs_sublane
+            and rhs.should_dequantize_before_matmul
+            and not (rhs.has_compact_scale or rhs.has_global_scale)
+        )
+
+    if not (
+        one_tile_dequantized(cfgs1)
+        and one_tile_dequantized(cfgs2)
+        and cfgs1.tiles
+        == dataclasses.replace(
+            cfgs2.tiles, tile_k=cfgs1.tiles.tile_k, tile_n=cfgs1.tiles.tile_n
+        )
+    ):
+        return None
+
+    # Resident at once: both projections' triple-buffered weights,
+    # double-buffered FP32 scales and dequantized tiles, the FP32 results and
+    # the double-buffered lhs / out tiles.
+    tile_m = cfgs1.tiles.tile_m
+    act_bytes = jnp.dtype(lhs.dtype).itemsize
+
+    def rhs_bytes(cfgs: GmmConfigs) -> int:
+        rhs_bits = jax.dtypes.itemsize_bits(cast(jnp.dtype, cfgs.rhs_cfgs.quant_dtype))
+        k, n = cfgs.dims.size_k, cfgs.dims.size_n
+        weight = 3 * k * n * rhs_bits // 8
+        scale = 2 * cfgs.num_quant_blocks_per_tile_k * n * 4
+        return weight + scale + k * n * act_bytes + tile_m * n * 4
+
+    io_bytes = 2 * tile_m * (cfgs1.dims.size_k + cfgs2.dims.size_n) * act_bytes
+    if rhs_bytes(cfgs1) + rhs_bytes(cfgs2) + io_bytes > vmem_limit_bytes:
+        return None
+    return cfgs1, cfgs2
+
+
+@jax.jit(
+    static_argnames=[
+        "fuse_act",
+        "max_group_size",
+        "rhs_quant_dtype",
+        "vmem_limit_bytes",
+    ]
+)
+def gmm_v2_mlp(
+    lhs: jax.Array,  # [size_m, size_k]
+    rhs1: jax.Array,  # [size_group, size_k, 2 * hidden]
+    rhs2: jax.Array,  # [size_group, hidden, size_n2]
+    group_sizes: jax.Array,  # int32[size_group]
+    rhs1_scale: jax.Array | None = None,
+    rhs2_scale: jax.Array | None = None,
+    *,
+    fuse_act: str,
+    max_group_size: int,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    vmem_limit_bytes: int | None = None,
+) -> jax.Array:
+    """gmm_v2(act(gmm_v2(lhs, rhs1)), rhs2) for small groups, in one kernel.
+
+    Each grid step runs one gm tile through both projections, so a decode
+    group costs one step and the call one pipeline instead of two. Results
+    equal the two gmm_v2 calls' up to the f32 summation order of the compiled
+    matmuls (same block products, roundings and masking). Only for the
+    configs make_mlp_configs accepts.
+    """
+    if vmem_limit_bytes is None:
+        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+    # As in gmm_v2: pad the rows to the sublane block; no group owns them.
+    size_m = lhs.shape[0]
+    padded_size_m = align_to(size_m, _get_lhs_sublane_size(lhs.dtype, size_m))
+    if padded_size_m != size_m:
+        lhs = jnp.pad(lhs, ((0, padded_size_m - size_m), (0, 0)))
+    configs = make_mlp_configs(
+        lhs,
+        rhs1,
+        rhs2,
+        group_sizes,
+        rhs1_scale,
+        rhs2_scale,
+        fuse_act=fuse_act,
+        max_group_size=max_group_size,
+        rhs_quant_dtype=rhs_quant_dtype,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )
+    if configs is None:
+        raise ValueError(
+            "gmm_v2_mlp: these shapes need two gmm_v2 calls (make_mlp_configs)"
+        )
+    cfgs1, cfgs2 = configs
+    dims = cfgs1.dims
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    weights_spec = WeightsRef(weight=hbm, scale=hbm, bias=None)
+    max_num_gm = dims.size_group + pl.cdiv(dims.size_m, cfgs1.tiles.tile_m) - 1
+    size_n2 = cfgs2.out_size_n
+    return pl.pallas_call(
+        functools.partial(kernel_mlp, cfgs1=cfgs1, cfgs2=cfgs2),
+        out_shape=jax.ShapeDtypeStruct((dims.size_m, size_n2), lhs.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[hbm, weights_spec, weights_spec],
+            out_specs=hbm,
+            scratch_shapes=[
+                pltpu.VMEM((dims.size_lhs_sublane, size_n2), lhs.dtype),
+                MetadataRef(
+                    gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),
+                    gm_id_to_m_offset=pltpu.SMEM((max_num_gm + 1,), jnp.int32),
+                ),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=vmem_limit_bytes,
+            disable_bounds_checks=True,
+        ),
+        name=f"{get_scope_name(cfgs1)}-mlp-n_{size_n2}",
+    )(
+        group_sizes,
+        jnp.zeros((1,), jnp.int32),
+        lhs,
+        WeightsRef(weight=rhs1, scale=_f32_or_none(rhs1_scale), bias=None),
+        WeightsRef(weight=rhs2, scale=_f32_or_none(rhs2_scale), bias=None),
+    )[:size_m]
+
+
+def _f32_or_none(scale: jax.Array | None) -> jax.Array | None:
+    return None if scale is None else scale.astype(jnp.float32)

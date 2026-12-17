@@ -33,10 +33,13 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     Dimensions,
     InputConfigs,
     TileSizes,
+    align_to,
     apply_act_fn,
     calculate_tiling,
     gmm_v2,
+    gmm_v2_mlp,
     interleave_lane,
+    make_mlp_configs,
     silu_and_mul_bf16,
     situ_and_mul,
 )
@@ -807,6 +810,57 @@ def test_gmm_v2_nvfp4_global_scale_fused_silu_matches_reference():
     )
 
 
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "group_sizes",
+    [
+        [3, 16, 0, 5, 1, 7, 0, 0],  # mid-slab starts, a group ending on a slab
+        [0, 0, 40, 1, 0, 2, 0, 3],  # a group larger than max_group_size
+        [16, 16, 16, 16, 0, 0, 0, 0],  # groups exactly one slab each
+    ],
+)
+@pytest.mark.parametrize("weight_dtype", [jnp.float4_e2m1fn, jnp.float8_e4m3fn])
+@pytest.mark.parametrize("fuse_act", ["silu", "situ:4.0:25.0"])
+def test_gmm_v2_mlp_matches_two_gmm_v2_calls(group_sizes, weight_dtype, fuse_act):
+    """gmm_v2_mlp is the decode gate-up + activation and down calls up to the
+    f32 summation order of the compiled matmuls (one bf16 ulp), also when a
+    group exceeds max_group_size (it then spans gm tiles)."""
+    _require_tpu()
+    num_tokens, size_k, hidden, num_groups = 16, 512, 256, len(group_sizes)
+    block = 16 if weight_dtype == jnp.float4_e2m1fn else 32
+    keys = jax.random.split(jax.random.key(21), 5)
+    lhs = jax.random.uniform(keys[0], (8 * num_tokens, size_k), jnp.bfloat16, -1, 1)
+    w1 = jax.random.normal(keys[1], (num_groups, size_k, 2 * hidden)).astype(
+        weight_dtype
+    )
+    w2 = jax.random.normal(keys[2], (num_groups, hidden, size_k)).astype(weight_dtype)
+    s1 = jax.random.uniform(
+        keys[3], (num_groups, size_k // block, 1, 2 * hidden), minval=1e-3, maxval=0.1
+    )
+    s2 = jax.random.uniform(
+        keys[4], (num_groups, hidden // block, 1, size_k), minval=1e-3, maxval=0.1
+    )
+    sizes = jnp.array(group_sizes, jnp.int32)
+    common = dict(zero_initialize=False, maybe_quantize_lhs=False)
+    hidden_rows = gmm_v2(
+        lhs, w1, sizes, s1, fuse_act=fuse_act, max_group_size=num_tokens, **common
+    )
+    expected = gmm_v2(hidden_rows, w2, sizes, s2, max_group_size=num_tokens, **common)
+
+    actual = gmm_v2_mlp(
+        lhs, w1, w2, sizes, s1, s2, fuse_act=fuse_act, max_group_size=num_tokens
+    )
+
+    rows = int(sizes.sum())
+    expected = np.asarray(expected[:rows].astype(jnp.float32))
+    _assert_allclose(
+        actual[:rows].astype(jnp.float32),
+        expected,
+        rtol=2**-7,
+        atol=1e-6 * float(np.max(np.abs(expected))),
+    )
+
+
 def _validation_tpu_info(monkeypatch, mxu_column_size: int = 256) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
@@ -957,6 +1011,32 @@ def test_calculate_tiling_fits_tiles_to_small_groups(
     lhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
     tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, 58 * 1024 * 1024, "silu")
     assert (tiles.tile_m, tiles.bucket_base) == (tile_m, bucket_base), tiles
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "fusable"),
+    [(32, True), (16, True), (1024, False)],  # decode b32 / b16; prefill tiles
+)
+def test_make_mlp_configs_fuses_decode_sized_groups(monkeypatch, num_tokens, fusable):
+    """gmm_v2_mlp takes both projections when each is one dequantized weight
+    tile per group on the group-sized decode tiles."""
+    _validation_tpu_info(monkeypatch)
+    m, k, hidden = 8 * num_tokens, 2304, 1152
+    configs = make_mlp_configs(
+        jax.ShapeDtypeStruct((m, k), jnp.bfloat16),
+        jax.ShapeDtypeStruct((16, k, 2 * hidden), jnp.float4_e2m1fn),
+        jax.ShapeDtypeStruct((16, hidden, k), jnp.float4_e2m1fn),
+        jax.ShapeDtypeStruct((16,), jnp.int32),
+        jax.ShapeDtypeStruct((16, k // 16, 1, 2 * hidden), jnp.float32),
+        jax.ShapeDtypeStruct((16, hidden // 16, 1, k), jnp.float32),
+        fuse_act="silu",
+        max_group_size=num_tokens,
+    )
+    assert (configs is not None) == fusable
+    if fusable:
+        cfgs1, cfgs2 = configs
+        assert cfgs1.tiles.tile_m == cfgs2.tiles.tile_m == align_to(num_tokens + 15, 16)
+        assert cfgs2.dims.size_k == cfgs1.out_size_n == hidden
 
 
 def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
