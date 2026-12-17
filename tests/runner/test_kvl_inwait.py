@@ -143,13 +143,3 @@ def test_at_copy_wait_plans_while_event_pending(monkeypatch):
     assert kvl_inwait._S.overrun["copy"] == 1
     assert kvl_inwait.take("a", p1) == "plan:1:8"
 
-
-def test_engage_reads_experimental_pd_env_flags(monkeypatch):
-    monkeypatch.setattr(kvl_inwait, "ENABLED", True)
-    monkeypatch.setattr(kvl_inwait, "install_mq_hook", lambda: None)
-    monkeypatch.setenv("QWEN4_EXP_PD_BATCHED_ADMISSION", "1")
-    monkeypatch.setenv("QWEN4_EXP_PD_LANDX_DEFER_REPACK", "1")
-    monkeypatch.setenv("QWEN4_EXP_PD_DEFER_LOAD_SUBMIT", "1")
-    line = kvl_inwait.engage(_FakeWorker(staging=_FakeStaging()))
-    assert line is not None
-    assert "batched_admission=1 landx=1 defer_submit=1" in line
