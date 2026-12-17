@@ -1702,16 +1702,58 @@ def _matmul_tile(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class RouteRefs:
+    """gmm_v2_mlp_routed's token-side operands (HBM) or their VMEM copies.
+
+    rows[t, k] is the grouped row of token t's k-th route; weights[t, k]
+    scales that row in the token's output.
+    """
+
+    rows: jax.Array  # int32[num_tokens, topk]
+    weights: jax.Array  # [num_tokens, topk]
+
+
+jax.tree_util.register_dataclass(
+    RouteRefs, data_fields=["rows", "weights"], meta_fields=[]
+)
+
+
+def _route_matrix(route: RouteRefs, num_rows: int, weighted: bool) -> jax.Array:
+    """[num_tokens, num_rows]: 1 (or the route's weight) where a route of the
+    token owns the row. A token's routes own distinct rows, so each entry is
+    one value, exact in any dtype that holds it."""
+    route_rows = route.rows[...]
+    shape = (route_rows.shape[0], num_rows)
+    rows = lax.broadcasted_iota(jnp.int32, shape, 1)
+    weights = route.weights[...].astype(jnp.float32)
+    matrix = jnp.zeros(shape, jnp.float32)
+    for k in range(route_rows.shape[1]):
+        value = weights[:, k : k + 1] if weighted else 1.0
+        matrix = jnp.where(route_rows[:, k : k + 1] == rows, value, matrix)
+    return matrix
+
+
+def _route_buckets(size_m: int, sublane: int) -> list[int]:
+    """Row counts the routed dispatch and combine compile for: sublane times
+    powers of two, then all size_m rows."""
+    buckets = [sublane]
+    while buckets[-1] * 2 < size_m:
+        buckets.append(buckets[-1] * 2)
+    return [b for b in buckets if b < size_m] + [size_m]
+
+
 def kernel_mlp(
     # Scalar prefetch
     lhs_group_sizes_ref: jax.Array,  # int32[size_lhs_group]
     group_offset_ref: jax.Array,  # int32[1]
     # In (HBM)
-    lhs_hbm: jax.Array,  # [size_m, size_k]
+    lhs_hbm: jax.Array,  # [size_m, size_k]; routed: the tokens [num_tokens, size_k]
     rhs1_hbm: WeightsRef,  # [size_group, size_k, 2 * hidden]
     rhs2_hbm: WeightsRef,  # [size_group, hidden, size_n2]
+    route_hbm: RouteRefs | None,
     # Out (HBM)
-    out_hbm: jax.Array,  # [size_m, size_n2]
+    out_hbm: jax.Array,  # [size_m, size_n2]; routed: [num_tokens, size_n2]
     # Scratch memory
     lhs_ref: jax.Array,  # [size_m, size_k]
     out_ref: jax.Array,  # [size_m, size_n2]
@@ -1720,6 +1762,10 @@ def kernel_mlp(
     metadata_ref: MetadataRef,
     weight_sems: jax.Array,  # DMA [4, slots]
     io_sems: jax.Array,  # DMA [2]
+    tokens_ref: jax.Array | None,  # [num_tokens, size_k]
+    route_ref: RouteRefs | None,
+    tokens_out_ref: jax.Array | None,  # [num_tokens, size_n2]
+    route_sems: jax.Array | None,  # DMA [3]
     *,
     cfgs1: GmmConfigs,
     cfgs2: GmmConfigs,
@@ -1731,7 +1777,13 @@ def kernel_mlp(
     pipeline step, and each tile waits for the second projection's weights
     only before using them, so the first tile's down projection weights land
     during its gate-up matmul.
+
+    Routed (``route_hbm`` given, gmm_v2_mlp_routed): the grouped rows are
+    gathered from the tokens in VMEM and the output rows are combined back
+    into weighted token sums there, both as one-hot matmuls over the rows
+    the groups own.
     """
+    routed = route_hbm is not None
     sublane = cfgs1.dims.size_lhs_sublane
     hidden = cfgs1.out_size_n
     num_slots = rhs1_ref.weight.shape[0]
@@ -1781,6 +1833,18 @@ def kernel_mlp(
         return carry
 
     lax.fori_loop(0, jnp.where(first_group >= 0, 1, 0), start_first_copies, 0)
+    if routed:
+        route_copies = [
+            pltpu.make_async_copy(src, dst, route_sems.at[i])
+            for i, (src, dst) in enumerate(
+                zip(
+                    [lhs_hbm, *jax.tree.leaves(route_hbm)],
+                    [tokens_ref, *jax.tree.leaves(route_ref)],
+                )
+            )
+        ]
+        for copy in route_copies:
+            copy.start()
     num_gm = fill_metadata(
         lhs_group_sizes_ref, group_offset_ref, metadata_ref, cfgs=cfgs1
     )
@@ -1808,9 +1872,37 @@ def kernel_mlp(
         out_slabs[slab] = jnp.zeros(out_slabs.shape[1:], out_slabs.dtype)
         return carry
 
-    lax.fori_loop(0, num_slabs, start_lhs_copy, 0)
-    lax.fori_loop(0, num_slabs, zero_slab, 0)
-    lax.fori_loop(0, num_slabs, wait_lhs_copy, 0)
+    if routed:
+        # The dispatch and the combine run over the first `bucket` rows; the
+        # rows past the groups' are zero, so stale VMEM cannot reach a token.
+        buckets = _route_buckets(lhs_ref.shape[0], sublane)
+        bucket_id = sum(
+            (num_slabs * sublane > b).astype(jnp.int32) for b in buckets[:-1]
+        )
+        for copy in route_copies:
+            copy.wait()
+
+        # A non-finite token value would reach every row through the one-hot
+        # matmul (0 * inf is NaN): it reads as zero.
+        tokens = tokens_ref[...].astype(jnp.float32)
+        tokens = jnp.where(jnp.isfinite(tokens), tokens, 0.0).astype(lhs_ref.dtype)
+
+        def dispatch(bucket: int):
+            onehot = _route_matrix(route_ref, bucket, weighted=False)
+            # Exact: each row takes one token.
+            lhs_ref[:bucket] = lax.dot_general(
+                onehot.astype(lhs_ref.dtype),
+                tokens,
+                (((0,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            ).astype(lhs_ref.dtype)
+            out_ref[:bucket] = jnp.zeros((bucket, out_ref.shape[-1]), out_ref.dtype)
+
+        lax.switch(bucket_id, [functools.partial(dispatch, b) for b in buckets])
+    else:
+        lax.fori_loop(0, num_slabs, start_lhs_copy, 0)
+        lax.fori_loop(0, num_slabs, zero_slab, 0)
+        lax.fori_loop(0, num_slabs, wait_lhs_copy, 0)
 
     def run_gm_tile(gm_id, carry):
         slot = gm_id % num_slots
@@ -1872,6 +1964,22 @@ def kernel_mlp(
 
     lax.fori_loop(0, num_gm, run_gm_tile, 0)
 
+    if routed:
+
+        def combine(bucket: int):
+            matrix = _route_matrix(route_ref, bucket, weighted=True)
+            tokens_out_ref[...] = jnp.dot(
+                matrix.astype(out_ref.dtype),
+                out_ref[:bucket],
+                preferred_element_type=jnp.float32,
+            ).astype(tokens_out_ref.dtype)
+
+        lax.switch(bucket_id, [functools.partial(combine, b) for b in buckets])
+        out_copy = pltpu.make_async_copy(tokens_out_ref, out_hbm, io_sems.at[1])
+        out_copy.start()
+        out_copy.wait()
+        return
+
     def start_out_copy(slab, carry):
         slab_copy(out_ref, out_hbm, slab, io_sems.at[1]).start()
         return carry
@@ -1896,13 +2004,15 @@ def make_mlp_configs(
     max_group_size: int,
     rhs_quant_dtype: jnp.dtype | None = None,
     vmem_limit_bytes: int | None = None,
+    num_tokens: int = 0,
 ) -> tuple[GmmConfigs, GmmConfigs] | None:
     """Configs of both projections for gmm_v2_mlp, or None when it cannot run
     them in one loop iteration per gm tile.
 
     It can when each projection is one weight tile per group that is
     dequantized before its matmul, and calculate_tiling gave both the
-    group-sized tiles of a small max_group_size (decode).
+    group-sized tiles of a small max_group_size (decode). ``num_tokens``
+    budgets gmm_v2_mlp_routed's token rows in VMEM as well.
     """
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
@@ -1973,7 +2083,15 @@ def make_mlp_configs(
         scale = _MLP_WEIGHT_SLOTS * cfgs.num_quant_blocks_per_tile_k * n * 4
         return weight + scale + k * n * act_bytes + tile_m * n * 4
 
-    io_bytes = padded_size_m * (cfgs1.dims.size_k + cfgs2.dims.size_n) * act_bytes
+    io_bytes = (
+        (padded_size_m + num_tokens)
+        * (cfgs1.dims.size_k + cfgs2.dims.size_n)
+        * act_bytes
+    )
+    if num_tokens:
+        # gmm_v2_mlp_routed's FP32 tokens and its FP32 route matrices over all
+        # rows (a few live at once while one is built).
+        io_bytes += num_tokens * (cfgs1.dims.size_k + 4 * padded_size_m) * 4
     if rhs_bytes(cfgs1) + rhs_bytes(cfgs2) + io_bytes > 0.9 * vmem_limit_bytes:
         return None
     return cfgs1, cfgs2
@@ -2031,6 +2149,112 @@ def gmm_v2_mlp(
         raise ValueError(
             "gmm_v2_mlp: these shapes need two gmm_v2 calls (make_mlp_configs)"
         )
+    return _mlp_call(
+        lhs,
+        rhs1,
+        rhs2,
+        group_sizes,
+        rhs1_scale,
+        rhs2_scale,
+        None,
+        configs,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )[:size_m]
+
+
+@jax.jit(
+    static_argnames=[
+        "fuse_act",
+        "max_group_size",
+        "rhs_quant_dtype",
+        "vmem_limit_bytes",
+    ]
+)
+def gmm_v2_mlp_routed(
+    tokens: jax.Array,  # [num_tokens, size_k]
+    route_rows: jax.Array,  # int32[num_tokens, topk]
+    route_weights: jax.Array,  # [num_tokens, topk]
+    rhs1: jax.Array,  # [size_group, size_k, 2 * hidden]
+    rhs2: jax.Array,  # [size_group, hidden, size_n2]
+    group_sizes: jax.Array,  # int32[size_group]
+    rhs1_scale: jax.Array | None = None,
+    rhs2_scale: jax.Array | None = None,
+    *,
+    fuse_act: str,
+    max_group_size: int,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    vmem_limit_bytes: int | None = None,
+) -> jax.Array:
+    """gmm_v2_mlp of the routed rows, gathered from and combined back into
+    the tokens in the same kernel.
+
+    With ``lhs[route_rows[t, k]] = tokens[t]`` and ``y = gmm_v2_mlp(lhs, ...)``,
+    returns ``out[t] = sum_k route_weights[t, k] * y[route_rows[t, k]]`` over
+    the rows the groups own, as a one-hot matmul with an FP32 accumulator
+    rounded to the tokens' dtype: the one-hot combine's products, equal to it
+    up to the f32 summation order of the compiled matmuls. ``route_rows`` is
+    a permutation of the ``num_tokens * topk`` rows, with each group's rows
+    contiguous in group order (the routes' stable sort by group); routes past
+    the groups' rows add nothing. ``route_weights`` take the dtype of the
+    output rows, and non-finite token values read as zero. Only for the
+    configs make_mlp_configs accepts with ``num_tokens``.
+    """
+    if vmem_limit_bytes is None:
+        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+    num_tokens, topk = route_rows.shape
+    sublane = _get_lhs_sublane_size(tokens.dtype, num_tokens)
+    padded_tokens = align_to(num_tokens, sublane)
+    lhs = jax.ShapeDtypeStruct((num_tokens * topk, tokens.shape[1]), tokens.dtype)
+    configs = make_mlp_configs(
+        lhs,
+        rhs1,
+        rhs2,
+        group_sizes,
+        rhs1_scale,
+        rhs2_scale,
+        fuse_act=fuse_act,
+        max_group_size=max_group_size,
+        rhs_quant_dtype=rhs_quant_dtype,
+        vmem_limit_bytes=vmem_limit_bytes,
+        num_tokens=padded_tokens,
+    )
+    if configs is None:
+        raise ValueError(
+            "gmm_v2_mlp_routed: these shapes need two gmm_v2 calls (make_mlp_configs)"
+        )
+    # Padding tokens own no rows (-1) and take no weight.
+    pad = padded_tokens - num_tokens
+    tokens = jnp.pad(tokens, ((0, pad), (0, 0)))
+    route_rows = jnp.pad(
+        route_rows.astype(jnp.int32), ((0, pad), (0, 0)), constant_values=-1
+    )
+    route_weights = jnp.pad(route_weights.astype(tokens.dtype), ((0, pad), (0, 0)))
+    route = RouteRefs(rows=route_rows, weights=route_weights)
+    return _mlp_call(
+        tokens,
+        rhs1,
+        rhs2,
+        group_sizes,
+        rhs1_scale,
+        rhs2_scale,
+        route,
+        configs,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )[:num_tokens]
+
+
+def _mlp_call(
+    lhs: jax.Array,  # [size_m, size_k]; routed: the tokens
+    rhs1: jax.Array,
+    rhs2: jax.Array,
+    group_sizes: jax.Array,
+    rhs1_scale: jax.Array | None,
+    rhs2_scale: jax.Array | None,
+    route: RouteRefs | None,
+    configs: tuple[GmmConfigs, GmmConfigs],
+    *,
+    vmem_limit_bytes: int,
+) -> jax.Array:
     cfgs1, cfgs2 = configs
     dims = cfgs1.dims
 
@@ -2048,15 +2272,28 @@ def gmm_v2_mlp(
             bias=None,
         )
 
+    out_rows = dims.size_m if route is None else lhs.shape[0]
+    if route is None:
+        route_specs = route_scratch = None
+    else:
+        # Wherever XLA left them (often VMEM): the kernel only DMAs them.
+        route_specs = jax.tree.map(lambda _: pl.BlockSpec(memory_space=pl.ANY), route)
+        route_scratch = [
+            pltpu.VMEM(lhs.shape, lhs.dtype),
+            jax.tree.map(lambda x: pltpu.VMEM(x.shape, x.dtype), route),
+            pltpu.VMEM((out_rows, size_n2), lhs.dtype),
+            pltpu.SemaphoreType.DMA((3,)),
+        ]
+
     return pl.pallas_call(
         functools.partial(kernel_mlp, cfgs1=cfgs1, cfgs2=cfgs2),
-        out_shape=jax.ShapeDtypeStruct((dims.size_m, size_n2), lhs.dtype),
+        out_shape=jax.ShapeDtypeStruct((out_rows, size_n2), lhs.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[hbm, weights_spec, weights_spec],
+            in_specs=[hbm, weights_spec, weights_spec, route_specs],
             out_specs=hbm,
             scratch_shapes=[
-                pltpu.VMEM(lhs.shape, lhs.dtype),
+                pltpu.VMEM((dims.size_m, dims.size_k), lhs.dtype),
                 pltpu.VMEM((dims.size_m, size_n2), lhs.dtype),
                 weight_slots(rhs1, rhs1_scale),
                 weight_slots(rhs2, rhs2_scale),
@@ -2066,13 +2303,15 @@ def gmm_v2_mlp(
                 ),
                 pltpu.SemaphoreType.DMA((4, _MLP_WEIGHT_SLOTS)),
                 pltpu.SemaphoreType.DMA((2,)),
+                *(route_scratch or [None] * 4),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit_bytes,
             disable_bounds_checks=True,
         ),
-        name=f"{get_scope_name(cfgs1)}-mlp-n_{size_n2}",
+        name=f"{get_scope_name(cfgs1)}-mlp-n_{size_n2}"
+        + ("" if route is None else "-routed"),
         cost_estimate=_sum_cost_estimates(cfgs1, cfgs2),
         metadata=get_metadata(cfgs1),
     )(
@@ -2081,7 +2320,8 @@ def gmm_v2_mlp(
         lhs,
         WeightsRef(weight=rhs1, scale=rhs1_scale, bias=None),
         WeightsRef(weight=rhs2, scale=rhs2_scale, bias=None),
-    )[:size_m]
+        route,
+    )
 
 
 def _sum_cost_estimates(*cfgs: GmmConfigs) -> pl.CostEstimate:

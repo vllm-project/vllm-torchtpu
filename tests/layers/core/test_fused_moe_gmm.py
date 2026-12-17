@@ -1653,3 +1653,73 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
     )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [5, 32])
+@pytest.mark.parametrize("skip_padded_tokens", [False, True])
+def test_fused_moe_routed_mlp_matches_onehot_path(
+    monkeypatch, num_tokens, skip_padded_tokens
+):
+    """The EP one-hot path through gmm_v2_mlp_routed equals the XLA one-hot
+    dispatch, gmm_v2_mlp and one-hot combine, also with dropped routes, a zero
+    routing weight and a non-finite hidden state."""
+    _require_tpu()
+    num_experts, num_local, hidden, inter, topk, start = 64, 16, 512, 256, 8, 16
+    keys = jax.random.split(jax.random.key(3), 5)
+    rng = np.random.default_rng(num_tokens)
+    topk_ids = jnp.asarray(
+        np.stack(
+            [rng.choice(num_experts, topk, replace=False) for _ in range(num_tokens)]
+        ),
+        jnp.int32,
+    )
+    hidden_states = jax.random.normal(keys[0], (num_tokens, hidden), jnp.bfloat16)
+    hidden_states = hidden_states.at[1, 7].set(jnp.nan)
+    topk_weights = jax.random.uniform(keys[1], (num_tokens, topk), minval=0.1)
+    topk_weights = topk_weights.at[0, 0].set(0.0).astype(jnp.bfloat16)
+    w1 = jax.random.normal(keys[2], (num_local, hidden, 2 * inter)).astype(
+        jnp.float8_e4m3fn
+    )
+    w2 = jax.random.normal(keys[3], (num_local, inter, hidden)).astype(
+        jnp.float8_e4m3fn
+    )
+    s1 = jnp.full((num_local, hidden // 32, 2 * inter), 0.05, jnp.float32)
+    s2 = jnp.full((num_local, inter // 32, hidden), 0.05, jnp.float32)
+
+    def run():
+        return fused_moe_func(
+            hidden_states,
+            w1,
+            w2,
+            s1,
+            s2,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            jnp.asarray(start, jnp.int32),
+            topk=topk,
+            activation="situ:4.0:25.0",
+            use_ep=True,
+            onehot_moe_permute_threshold=511,
+            skip_padded_tokens=skip_padded_tokens,
+        )
+
+    routed_calls = []
+    real_routed = fused_moe_gmm.gmm_v2_mlp_routed
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "gmm_v2_mlp_routed",
+        lambda *a, **k: routed_calls.append(1) or real_routed(*a, **k),
+    )
+    jax.clear_caches()
+    actual = run()
+    assert routed_calls, "the routed kernel was not selected"
+    monkeypatch.setattr(fused_moe_gmm, "_can_route_mlp", lambda *a, **k: False)
+    jax.clear_caches()
+    expected = run()
+
+    np.testing.assert_array_equal(
+        np.asarray(actual, np.float32), np.asarray(expected, np.float32)
+    )

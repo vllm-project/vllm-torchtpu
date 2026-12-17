@@ -27,6 +27,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     get_packing_factor,
     gmm_v2,
     gmm_v2_mlp,
+    gmm_v2_mlp_routed,
     make_mlp_configs,
 )
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
@@ -399,8 +400,12 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     row_info: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    dispatch: bool = True,
+) -> tuple[jax.Array | None, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Prepare the local-only routing layout using already-local expert ids.
+
+    With ``dispatch=False`` the routed rows themselves (the first result) are
+    not built: the caller gathers them from the tokens.
 
     With ``skip_padded_tokens=True`` the valid mask also drops the padded rows'
     routes. With ``row_info`` (BF16 MoE: a 1-element int32 array holding the
@@ -513,7 +518,9 @@ def prepare_routed_gmm_inputs(
         else:
             token_indices_sorted = token_indices_flat[sorted_indices]
 
-    if use_ep and use_sparse_core:
+    if not dispatch:
+        x = None
+    elif use_ep and use_sparse_core:
         if token_indices_sorted.shape[0] <= onehot_moe_permute_threshold:
             # Use one-hot matmul for permutation, which can be faster for small
             # batch size. When `argsort_revert_indices` came from the counting
@@ -817,6 +824,59 @@ def moe_gmm_rows(
     return rows.reshape(num_tokens, topk, rows.shape[-1])
 
 
+def _can_route_mlp(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    *,
+    padded_hidden_size: int,
+    activation: str,
+    use_ep: bool,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> bool:
+    """Whether moe_gmm's one-hot EP path (one-hot permute, gmm_v2_mlp, one-hot
+    combine) can run as one gmm_v2_mlp_routed kernel: the same products, with
+    the dispatch and combine moved into the kernel's VMEM."""
+    num_tokens, topk = topk_weights.shape
+    if not (
+        use_ep
+        and use_sparse_core
+        and num_tokens * topk <= onehot_moe_permute_threshold
+        and w1_bias is None
+        and w2_bias is None
+        # The one-hot combine's matrix is in the output rows' dtype.
+        and topk_weights.dtype == hidden_states.dtype
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+    ):
+        return False
+    lhs = jax.ShapeDtypeStruct(
+        (num_tokens * topk, padded_hidden_size), hidden_states.dtype
+    )
+    sublane = pltpu.get_tpu_info().get_sublane_tiling(hidden_states.dtype)
+    return (
+        make_mlp_configs(
+            lhs,
+            w1,
+            w2,
+            jax.ShapeDtypeStruct((w1.shape[0],), jnp.int32),
+            w1_scale,
+            w2_scale,
+            fuse_act=activation,
+            max_group_size=num_tokens,
+            rhs_quant_dtype=rhs_quant_dtype,
+            num_tokens=-(-num_tokens // sublane) * sublane,
+        )
+        is not None
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -903,27 +963,13 @@ def fused_moe_func(
         jnp.float32 if topk_weights_float32 else hidden_states.dtype
     )
 
-    if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
-        # The one-hot permute and unpermute are matmuls across all tokens, and
-        # 0 * NaN == NaN: one token with a non-finite hidden state or routing
-        # weight would turn every token's output into NaN. Zero those values
-        # so the damage stays with that token.
-        hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
-        topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
-
-    if use_ep and experts_start is not None:
-        local_ids = topk_ids - experts_start
-        valid = (local_ids >= 0) & (local_ids < w1.shape[0])
-        topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
-        topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
-
     # Decode services also compile large prefill buckets. Apply the token
     # threshold before kernel admission so those buckets retain routed GMM.
     # The row-count filter (``row_info``) is implemented only in the routed
     # path below; BF16 does not reach the dense-expert kernel today (it admits
     # FP8 weights only), and the first condition keeps it that way if that
     # changes.
-    if (
+    dense_expert = (
         row_info is None
         and not return_rows
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
@@ -939,7 +985,40 @@ def fused_moe_func(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
         )
-    ):
+    )
+    routed_mlp = not (dense_expert or return_rows) and _can_route_mlp(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        padded_hidden_size=padded_hidden_size,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
+        # The one-hot permute and unpermute are matmuls across all tokens, and
+        # 0 * NaN == NaN: one token with a non-finite hidden state or routing
+        # weight would turn every token's output into NaN. Zero those values
+        # so the damage stays with that token (gmm_v2_mlp_routed zeroes the
+        # hidden states itself).
+        if not routed_mlp:
+            hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
+        topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
+
+    if use_ep and experts_start is not None:
+        local_ids = topk_ids - experts_start
+        valid = (local_ids >= 0) & (local_ids < w1.shape[0])
+        topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
+        topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
+
+    if dense_expert:
         logger.info_once("Selected experimental dense-expert decode MoE")
         return dense_expert_moe(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
@@ -963,7 +1042,29 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
+        dispatch=not routed_mlp,
     )
+    if routed_mlp:
+        logger.info_once(
+            "MoE expert GMMs run fused with their one-hot dispatch and combine "
+            "(gmm_v2_mlp_routed)"
+        )
+        # The one-hot combine's weights: a dropped route adds nothing.
+        route_weights = (topk_weights_flat * valid_mask).reshape(num_tokens, topk)
+        x = gmm_v2_mlp_routed(
+            jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size))),
+            argsort_revert_indices.reshape(num_tokens, topk),
+            route_weights,
+            w1,
+            w2,
+            group_sizes,
+            w1_scale,
+            w2_scale,
+            fuse_act=activation,
+            max_group_size=num_tokens,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        return x[:, :hidden_size]
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:
         rows = moe_gmm_rows(

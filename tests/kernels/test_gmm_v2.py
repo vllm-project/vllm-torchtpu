@@ -38,6 +38,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     calculate_tiling,
     gmm_v2,
     gmm_v2_mlp,
+    gmm_v2_mlp_routed,
     interleave_lane,
     make_mlp_configs,
     silu_and_mul_bf16,
@@ -860,6 +861,96 @@ def test_gmm_v2_mlp_matches_two_gmm_v2_calls(group_sizes, weight_dtype, fuse_act
         rtol=2**-7,
         atol=1e-6 * float(np.max(np.abs(expected), initial=0.0)),
     )
+
+
+def _stable_group_rows(local_ids: np.ndarray, num_groups: int) -> np.ndarray:
+    """Each route's row in the routes' stable sort by group (dropped routes,
+    id -1, after every group)."""
+    keys = np.where(local_ids >= 0, local_ids, num_groups).ravel()
+    order = np.argsort(keys, kind="stable")
+    rows = np.empty_like(order)
+    rows[order] = np.arange(order.size)
+    return rows.reshape(local_ids.shape).astype(np.int32)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [5, 16, 32])
+@pytest.mark.parametrize("routing", ["uniform", "one_group", "none_local"])
+@pytest.mark.parametrize("weight_dtype", [jnp.float4_e2m1fn, jnp.float8_e4m3fn])
+def test_gmm_v2_mlp_routed_matches_onehot_dispatch_and_combine(
+    num_tokens, routing, weight_dtype
+):
+    """gmm_v2_mlp_routed is the EP one-hot path (one-hot dispatch, gmm_v2_mlp,
+    one-hot combine of the owned rows) bit for bit at these sizes (in general
+    up to the f32 summation order of the combine), and a non-finite token
+    value reads as zero."""
+    _require_tpu()
+    size_k, hidden, num_groups, topk, num_experts = 512, 256, 8, 4, 32
+    block = 16 if weight_dtype == jnp.float4_e2m1fn else 32
+    keys = jax.random.split(jax.random.key(5), 6)
+    rng = np.random.default_rng(num_tokens)
+    if routing == "uniform":
+        ids = np.stack(
+            [rng.choice(num_experts, topk, replace=False) for _ in range(num_tokens)]
+        )
+    elif routing == "one_group":
+        ids = np.stack(
+            [
+                [
+                    2,
+                    *rng.choice(
+                        np.arange(num_groups, num_experts), topk - 1, replace=False
+                    ),
+                ]
+                for _ in range(num_tokens)
+            ]
+        )
+    else:
+        ids = np.stack(
+            [
+                rng.choice(np.arange(num_groups, num_experts), topk, replace=False)
+                for _ in range(num_tokens)
+            ]
+        )
+    local_ids = np.where(ids < num_groups, ids, -1)
+    rows = _stable_group_rows(local_ids, num_groups)
+    sizes = jnp.asarray(
+        np.bincount(local_ids[local_ids >= 0], minlength=num_groups), jnp.int32
+    )
+    tokens = jax.random.uniform(keys[0], (num_tokens, size_k), jnp.bfloat16, -1, 1)
+    tokens = tokens.at[0, 3].set(jnp.inf)
+    weights = jax.random.uniform(keys[1], (num_tokens, topk), jnp.float32, 0.1, 2.0)
+    weights = jnp.where(jnp.asarray(local_ids) >= 0, weights, 0).astype(jnp.bfloat16)
+    w1 = jax.random.normal(keys[2], (num_groups, size_k, 2 * hidden)).astype(
+        weight_dtype
+    )
+    w2 = jax.random.normal(keys[3], (num_groups, hidden, size_k)).astype(weight_dtype)
+    s1 = jax.random.uniform(
+        keys[4], (num_groups, size_k // block, 1, 2 * hidden), minval=1e-3, maxval=0.1
+    )
+    s2 = jax.random.uniform(
+        keys[5], (num_groups, hidden // block, 1, size_k), minval=1e-3, maxval=0.1
+    )
+    kwargs = dict(fuse_act="situ:4.0:25.0", max_group_size=num_tokens)
+
+    finite = jnp.where(jnp.isfinite(tokens), tokens, 0)
+    onehot = jax.nn.one_hot(
+        jnp.asarray(rows).reshape(-1), num_tokens * topk, dtype=jnp.bfloat16
+    )
+    dispatch = onehot.reshape(num_tokens, topk, -1).sum(axis=1).T
+    lhs = dispatch @ finite
+    out_rows = gmm_v2_mlp(lhs, w1, w2, sizes, s1, s2, **kwargs)
+    owned = jnp.arange(out_rows.shape[0])[:, None] < sizes.sum()
+    out_rows = jnp.where(owned, out_rows, 0)
+    combine = (onehot.reshape(num_tokens, topk, -1) * weights[..., None]).sum(axis=1)
+    expected = combine @ out_rows
+
+    actual = gmm_v2_mlp_routed(
+        tokens, jnp.asarray(rows), weights, w1, w2, sizes, s1, s2, **kwargs
+    )
+
+    assert actual.shape == (num_tokens, size_k)
+    _assert_bitwise_equal(actual, expected)
 
 
 def _validation_tpu_info(monkeypatch, mxu_column_size: int = 256) -> None:
