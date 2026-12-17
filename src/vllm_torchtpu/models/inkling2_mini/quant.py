@@ -81,7 +81,7 @@ def ring_replicated_experts(fraction: float) -> Iterator[None]:
     """Make the MXFP8 expert methods built inside this context manager hold,
     under expert parallelism, a copy of the last ``fraction`` of the previous
     EP group's experts after their own, and place each step's routes over
-    both (``layers/core/moe_ring_replicas.py``)."""
+    both (``kernels/moe_ring_placement.py``)."""
     if not 0.0 <= fraction <= 1.0:
         raise ValueError(f"replicated fraction {fraction} outside [0, 1]")
     token = _REPLICATED_FRACTION.set(fraction)

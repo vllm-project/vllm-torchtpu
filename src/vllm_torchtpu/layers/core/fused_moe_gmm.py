@@ -28,6 +28,7 @@ from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
 )
+from vllm_torchtpu.kernels.moe_ring_placement import ring_replica_local_ids
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
 )
@@ -42,7 +43,6 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
-from vllm_torchtpu.layers.core.moe_ring_replicas import ring_replica_local_ids
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -838,7 +838,7 @@ def fused_moe_func(
     ``ring_replicas = (num_groups, replicas)`` (EP only) says the experts sit
     on ``num_groups`` groups whose local weights end with a copy of the
     previous group's last ``replicas`` experts; each call then places the
-    routes by ``moe_ring_replicas.ring_replica_local_ids`` instead of the
+    routes with ``kernels/moe_ring_placement.ring_replica_local_ids`` instead of the
     linear ``experts_start`` remap.
     """
 
