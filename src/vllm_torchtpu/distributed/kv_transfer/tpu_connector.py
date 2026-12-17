@@ -24,7 +24,7 @@ import os
 import queue
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -541,6 +541,17 @@ class _Stage3RegisteredSend:
     local_block_ids: tuple[int, ...]
     num_tokens: int
     expiration_time: float
+
+
+@dataclass
+class _FencedSends:
+    """A producer send batch held until the KV writes queued before it retire."""
+
+    metadata: "TPUConnectorMetadata"
+    fence: torch.Event
+    recorded_s: float
+    # Step-thread time spent queuing the writes and recording the fence.
+    sync_ms: float
 
 
 def _stage3_profiled(label: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -2769,6 +2780,10 @@ class TPURaidenConnectorWorker:
         self._stage3_submitted_load_metas: dict[str, _Stage3LoadMeta] = {}
         self._stage3_load_start_times: dict[str, float] = {}
         self._legacy_registered_sends: set[str] = set()
+        # Producer send batches awaiting their KV-write fence, in step order.
+        self._fenced_sends: deque[_FencedSends] = deque()
+        self._stage3_last_sync_ms = 0.0
+        self._stage3_last_fence_ms = 0.0
         self._legacy_submitted_loads: set[str] = set()
         # Consumer-side facades for the producers' controllers, keyed by
         # controller address: the consumer coordinates each load with the
@@ -4046,47 +4061,38 @@ class TPURaidenConnectorWorker:
         if not self.is_producer:
             self._stage3_dsv4_debug_digest_finished(metadata)
         if self.is_producer:
-            if (
-                metadata.reqs_to_send
+            fenced = (
+                bool(metadata.reqs_to_send)
                 and self.vllm_config.speculative_config is not None
-            ):
+            )
+            if fenced:
                 # Publishing a source lets Raiden read its pinned buffers
-                # immediately, including on a no-forward scheduler step.
-                # Draft KV writes can still be deferred after forward returns;
-                # materialize the model's typed KV views and wait before
-                # handing them to the external transfer engine. Admission's
-                # raw storage buffers alone do not express those writes.
-                t_sync = time.perf_counter()
-                synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-                self._stage3_last_sync_ms = (time.perf_counter() - t_sync) * 1000
-            if self._raiden_stage3_enabled():
-                if _use_raiden_dsv4_admission():
-                    if metadata.reqs_to_send:
-                        _stage3_profiled(
-                            "producer register",
-                            self._register_stage3_request_blocks_dsv4,
-                            metadata,
-                        )
-                    else:
-                        self._register_stage3_request_blocks_dsv4(metadata)
-                elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                    self.vllm_config
-                ):
-                    self._register_stage3_request_row_spans(metadata)
-                else:
-                    self._register_stage3_request_blocks(metadata)
-                return
-            for req_id, req_meta in metadata.reqs_to_send.items():
-                engine.register_read(req_id, req_meta.uuid, req_meta.local_block_ids)
-                self._legacy_registered_sends.add(str(req_id))
-                logger.debug(
-                    "TPURaidenConnectorWorker rank%d --> registered send "
-                    "req_id=%s uuid=%s blocks=%d",
-                    self.tp_rank,
-                    req_id,
-                    req_meta.uuid,
-                    len(req_meta.local_block_ids),
+                # immediately, including on a no-forward scheduler step, and
+                # its raw D2H does not wait for pending writes. Draft KV
+                # writes can still be deferred after forward returns, so
+                # queue them through the model's typed KV views (admission's
+                # raw storage buffers alone do not express those writes) and
+                # publish once a fence recorded after them retires. Waiting
+                # here instead held every EP peer for the rest of the forward
+                # (11.6 ms mean per completion, bc-p18b).
+                from vllm_torchtpu.offload.raiden_connector import (
+                    _record_fence_event,
                 )
+
+                t_fence = time.perf_counter()
+                synchronize_tensors(self._flattened_kv_cache_tensors(), wait=False)
+                fence = _record_fence_event()
+                self._fenced_sends.append(
+                    _FencedSends(
+                        metadata=metadata,
+                        fence=fence,
+                        recorded_s=t_fence,
+                        sync_ms=(time.perf_counter() - t_fence) * 1000,
+                    )
+                )
+            self._publish_retired_sends(engine)
+            if not fenced:
+                self._publish_sends(metadata, engine)
             return
 
         if self._raiden_stage3_enabled():
@@ -4158,6 +4164,53 @@ class TPURaidenConnectorWorker:
             self._wait_for_recving(submitted_loads)
             if not report_completion:
                 self._suppress_done_recving.update(submitted_loads)
+
+    def _publish_retired_sends(self, engine: "KVCacheManager") -> None:
+        """Publishes fenced send batches, oldest first, once their fence retires.
+
+        A fence that surfaces a device error raises before its batch is
+        published, so Raiden never reads a source whose writes failed; the
+        batch is dropped so it cannot block the ones queued behind it.
+        """
+        while self._fenced_sends and self._fenced_sends[0].fence.query():
+            batch = self._fenced_sends.popleft()
+            batch.fence.synchronize()  # Surfaces a deferred device error.
+            self._stage3_last_sync_ms = batch.sync_ms
+            self._stage3_last_fence_ms = (time.perf_counter() - batch.recorded_s) * 1000
+            self._publish_sends(batch.metadata, engine)
+
+    def _publish_sends(
+        self, metadata: TPUConnectorMetadata, engine: "KVCacheManager"
+    ) -> None:
+        """Registers metadata.reqs_to_send as sources Raiden may read at once."""
+        if self._raiden_stage3_enabled():
+            if _use_raiden_dsv4_admission():
+                if metadata.reqs_to_send:
+                    _stage3_profiled(
+                        "producer register",
+                        self._register_stage3_request_blocks_dsv4,
+                        metadata,
+                    )
+                else:
+                    self._register_stage3_request_blocks_dsv4(metadata)
+            elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
+                self.vllm_config
+            ):
+                self._register_stage3_request_row_spans(metadata)
+            else:
+                self._register_stage3_request_blocks(metadata)
+            return
+        for req_id, req_meta in metadata.reqs_to_send.items():
+            engine.register_read(req_id, req_meta.uuid, req_meta.local_block_ids)
+            self._legacy_registered_sends.add(str(req_id))
+            logger.debug(
+                "TPURaidenConnectorWorker rank%d --> registered send "
+                "req_id=%s uuid=%s blocks=%d",
+                self.tp_rank,
+                req_id,
+                req_meta.uuid,
+                len(req_meta.local_block_ids),
+            )
 
     def _require_stage3_controller(self) -> tuple[Any, str]:
         facade = self._raiden_controller_facade
@@ -5016,7 +5069,8 @@ class TPURaidenConnectorWorker:
                 json.dumps(
                     {
                         "event": "raiden_stage3_dsv4_request_blocks_registered",
-                        "sync_ms": round(getattr(self, "_stage3_last_sync_ms", 0.0), 1),
+                        "sync_ms": round(self._stage3_last_sync_ms, 1),
+                        "fence_ms": round(self._stage3_last_fence_ms, 1),
                         "lower_ms": round((t_rpc - t_lower) * 1000, 1),
                         "rpc_ms": round((time.perf_counter() - t_rpc) * 1000, 1),
                         "req_id": req_id,

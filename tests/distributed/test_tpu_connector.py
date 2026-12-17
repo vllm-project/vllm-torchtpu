@@ -4633,18 +4633,36 @@ class TestTPURaidenConnectorWorker:
 
         monkeypatch.setattr(facade, "register_request_blocks", read_source)
         monkeypatch.setattr(self.engine, "register_read", read_source)
+
+        class Fence:
+            """Retires when the test lands the queued writes."""
+
+            retired = False
+
+            def query(self):
+                return self.retired
+
+            def synchronize(self):
+                if write_fails:
+                    raise RuntimeError("device KV write failed")
+
         fences = []
+        calls = []
 
-        def complete_writes(tensors, *, wait):
+        def queue_writes(tensors, *, wait):
             assert [id(t) for t in tensors] == [id(t) for t in caches]
-            assert wait is True
-            fences.append(1)
-            if write_fails:
-                raise RuntimeError("device KV write failed")
-            for value, tensor in enumerate(tensors, 1):
-                tensor.fill_(value)
+            assert wait is False  # The step thread never waits out the forward.
+            calls.append("queue")
 
-        monkeypatch.setattr(f"{_MOD}.synchronize_tensors", complete_writes)
+        def record_fence():
+            calls.append("record")
+            fences.append(Fence())
+            return fences[-1]
+
+        monkeypatch.setattr(f"{_MOD}.synchronize_tensors", queue_writes)
+        monkeypatch.setattr(
+            "vllm_torchtpu.offload.raiden_connector._record_fence_event", record_fence
+        )
         meta = TPUConnectorMetadata()
         for index in range(2):
             meta.reqs_to_send[f"req-{index}"] = SendMeta(
@@ -4653,16 +4671,22 @@ class TestTPURaidenConnectorWorker:
                 num_tokens=1,
                 expiration_time=1e20,
             )
+        worker.process_send_load(meta)
+        worker.process_send_load(TPUConnectorMetadata())
+        assert published == []  # The writes are still in flight.
+        assert calls == ["queue", "record"]  # One fence, after the writes.
+        for value, tensor in enumerate(caches, 1):
+            tensor.fill_(value)
+        fences[0].retired = True
         if write_fails:
             with pytest.raises(RuntimeError, match="device KV write failed"):
-                worker.process_send_load(meta)
+                worker.process_send_load(TPUConnectorMetadata())
             assert published == []
             assert worker._stage3_registered_sends == {}
             assert worker._legacy_registered_sends == set()
         else:
-            worker.process_send_load(meta)
+            worker.process_send_load(TPUConnectorMetadata())
             assert published == [[1, 2, 3, 4], [1, 2, 3, 4]]
-        assert fences == [1]  # One completion boundary for the whole send batch.
 
     @pytest.mark.parametrize(
         "producer,method,send",
