@@ -349,8 +349,10 @@ def test_pallas_attention_decode_groups(window: int | None, decode_group) -> Non
     )  # fmt: skip
 
 
-@pytest.mark.parametrize("decode_group", [None, 3])
-def test_pallas_attention_decodes_skip_unwritten_rows(decode_group) -> None:
+@pytest.mark.parametrize("decode_group,decode_sets", [(None, 3), (2, 2), (3, 4)])
+def test_pallas_attention_decodes_skip_unwritten_rows(
+    decode_group, decode_sets
+) -> None:
     """Window decodes whose blocks reach cache rows no request wrote (NaN
     here) on either side of the last two pages, and short contexts whose
     block holds pages past the context."""
@@ -363,6 +365,7 @@ def test_pallas_attention_decodes_skip_unwritten_rows(decode_group) -> None:
         ),
         attend=_PALLAS,
         decode_group=decode_group,
+        decode_sets=decode_sets,
     )  # fmt: skip
 
 

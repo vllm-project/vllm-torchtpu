@@ -84,6 +84,7 @@ class _Geometry:
     block_kv_decode: int
     kv_slots: int
     decode_group: int
+    decode_sets: int
     decode_width_step: int
     dma_pages: int
     sm_scale: float
@@ -183,9 +184,9 @@ def _kernel(
     out_hbm,  # [T, 1, Hq * D] f32
     cache_hbm,  # [pages, page_size, kv_rows, packing, D]
     # Scratch.
-    kv_buf,  # [max(kv_slots, 2 * decode_group), block_kv_max, kv_rows, packing, D]
-    q_buf,  # [2, max(block_q, decode_group), 1, Hq * D] f32
-    aux_buf,  # [2, max(block_q, decode_group), 1, Hq * R + Hq] f32
+    kv_buf,  # [kv_buffers, block_kv_max, kv_rows, packing, D]
+    q_buf,  # [max(2, decode_sets), max(block_q, decode_group), 1, Hq * D] f32
+    aux_buf,  # [max(2, decode_sets), max(block_q, decode_group), 1, Hq * R + Hq] f32
     out_buf,  # [2, max(block_q, decode_group), 1, Hq * D] f32
     m_ref,  # [Hkv, rows_max, 128] f32
     l_ref,  # [Hkv, rows_max, 128] f32
@@ -193,7 +194,7 @@ def _kernel(
     lists_ref,  # SMEM [3, n]: decode requests; prefill (request, q block)
     counters_ref,  # SMEM [_KV_ROWS + kv_buffers]
     kv_sems,  # DMA [kv_buffers]
-    in_sems,  # DMA [2, 2]
+    in_sems,  # DMA [max(2, decode_sets), 2]
     out_sems,  # DMA [2]
     write_sem,  # DMA
     *,
@@ -643,8 +644,9 @@ def _kernel(
 
     def run_decode_groups(num_items, block_kv):
         """Single-block decodes, ``decode_group`` at a time with no branch
-        between them, so their DMA waits, matmuls and softmaxes overlap;
-        groups are double-buffered. The last group repeats its last item."""
+        between them, so their matmuls and softmaxes overlap; the page copies
+        of the next ``decode_sets - 1`` groups are in flight meanwhile. The
+        last group repeats its last item."""
         size = g.decode_group
         rows, stack = stacker(1)
         sink_col = g.num_q_heads * R
@@ -669,94 +671,139 @@ def _kernel(
         def start_group(j, gslot):
             for c in row_copies(j, gslot):
                 c.start()
+            # Every page of the block, unbranched: a window decode needs all
+            # but at most one of them, and the rest is masked.
             for p, i in enumerate(group_items(j)):
                 seq, _, _, pos0 = decode_item(i)
-                k_first = first_key(pos0)
-                slot = gslot * size + p
-                start_kv(seq, k_first, pos0 + 1, slot, block_kv)
-                counters_ref[_KV_ROWS + slot] = (
-                    kv_pages(k_first, pos0 + 1, block_kv) * ps
-                )
+                first_page = _div(first_key(pos0), ps)
+                for page in range(block_kv // ps):
+                    pltpu.make_async_copy(
+                        cache_hbm.at[phys_page(seq, first_page + page)],
+                        kv_buf.at[gslot * size + p, pl.ds(page * ps, ps)],
+                        kv_sems.at[gslot * size + p],
+                    ).start()
 
-        def attend(i, gslot, p):
-            """Output rows ``[rows, D]`` per KV head of decode item ``i``."""
-            _, _, _, pos0 = decode_item(i)
-            k_first = first_key(pos0)
-            slot = gslot * size + p
-            q_row = q_buf[gslot, pl.ds(p, 1), 0, :]
-            aux_row = aux_buf[gslot, pl.ds(p, 1), 0, :]
-            key = lax.broadcasted_iota(jnp.int32, (rows, block_kv), 1)
-            dist = pos0 - k_first - key
-            mask = dist >= 0
-            if g.window is not None:
-                mask &= dist < g.window
-            outs = []
-            for kh, hs in enumerate(heads):
-                q = stack([q_row[:, h * D : (h + 1) * D] for h in hs])
-                rels = [
-                    aux_row[:, h * R : (h + 1) * R].astype(g.bias_dtype) for h in hs
-                ]
-                sink = stack([aux_row[:, sink_col + h : sink_col + h + 1] for h in hs])
-                k, v = load_kv(slot, kh, block_kv, last_key=pos0 - k_first)
-                s = lax.dot_general(
-                    q.astype(g.compute_dtype),
+        def wait_group(j, gslot):
+            for c in row_copies(j, gslot):
+                c.wait()
+            for p in range(size):
+                rows = kv_buf.at[gslot * size + p, pl.ds(0, block_kv)]
+                pltpu.make_async_copy(rows, rows, kv_sems.at[gslot * size + p]).wait()
+
+        def attend_group(items, gslot):
+            """Output rows ``[rows, D]`` per item and KV head. Stage-major
+            over the group's items (all biases, then all scores, softmaxes and
+            PVs): the MXU then runs one item's matmul while another item's
+            softmax is in flight, instead of waiting on each in turn."""
+            work = []
+            for p, i in enumerate(items):
+                _, _, _, pos0 = decode_item(i)
+                k_first = first_key(pos0)
+                q_row = q_buf[gslot, pl.ds(p, 1), 0, :]
+                aux_row = aux_buf[gslot, pl.ds(p, 1), 0, :]
+                for kh, hs in enumerate(heads):
+                    work.append(
+                        dict(
+                            p=p,
+                            kh=kh,
+                            pos0=pos0,
+                            k_first=k_first,
+                            q=stack([q_row[:, h * D : (h + 1) * D] for h in hs]),
+                            rels=[
+                                aux_row[:, h * R : (h + 1) * R].astype(g.bias_dtype)
+                                for h in hs
+                            ],
+                            sink=stack(
+                                [
+                                    aux_row[:, sink_col + h : sink_col + h + 1]
+                                    for h in hs
+                                ]
+                            ),
+                        )
+                    )
+            for w in work:
+                w["bias"] = rel_bias(w["rels"], w["pos0"], w["k_first"], 1, block_kv)
+            for w in work:
+                k, w["v"] = load_kv(
+                    gslot * size + w["p"],
+                    w["kh"],
+                    block_kv,
+                    last_key=w["pos0"] - w["k_first"],
+                )
+                w["s"] = lax.dot_general(
+                    w["q"].astype(g.compute_dtype),
                     k,
                     (((1,), (1,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
-                s = s * g.sm_scale + rel_bias(rels, pos0, k_first, 1, block_kv)
-                s = jnp.where(mask, s, _NEG)
-                m = jnp.maximum(sink, jnp.max(s, axis=1, keepdims=True))
-                prob = jnp.exp(s - m)
-                denom = jnp.exp(sink - m) + jnp.sum(prob, axis=1, keepdims=True)
-                pv = jnp.dot(
-                    prob.astype(v.dtype), v, preferred_element_type=jnp.float32
+            key = lax.broadcasted_iota(jnp.int32, (rows, block_kv), 1)
+            for w in work:
+                dist = w["pos0"] - w["k_first"] - key
+                mask = dist >= 0
+                if g.window is not None:
+                    mask &= dist < g.window
+                s = jnp.where(mask, w["s"] * g.sm_scale + w["bias"], _NEG)
+                m = jnp.maximum(w["sink"], jnp.max(s, axis=1, keepdims=True))
+                w["prob"] = jnp.exp(s - m)
+                w["denom"] = jnp.exp(w["sink"] - m) + jnp.sum(
+                    w["prob"], axis=1, keepdims=True
                 )
-                outs.append(pv / denom)
+            outs = [[None] * len(heads) for _ in items]
+            for w in work:
+                pv = jnp.dot(
+                    w["prob"].astype(w["v"].dtype),
+                    w["v"],
+                    preferred_element_type=jnp.float32,
+                )
+                outs[w["p"]][w["kh"]] = pv / w["denom"]
             return outs
+
+        def run_group(j, gslot):
+            oslot = j & 1
+            items = group_items(j)
+            wait_group(j, gslot)
+            for p, i in enumerate(items):
+                pos0 = decode_item(i)[3]
+                last_key = pos0 - first_key(pos0)
+                pl.when(last_key + 1 < decode_tail(block_kv))(
+                    functools.partial(
+                        zero_keys_before_tail, gslot * size + p, last_key, block_kv
+                    )
+                )
+            pending = counters_ref[_OUT_PEND + oslot]
+            pl.when(pending > 0)(functools.partial(wait_out, oslot, pending))
+            for p, outs in enumerate(attend_group(items, gslot)):
+                for kh, hs in enumerate(heads):
+                    for jj, h in enumerate(hs):
+                        out_buf[oslot, pl.ds(p, 1), 0, h * D : (h + 1) * D] = outs[kh][
+                            jj : jj + 1
+                        ]
+            for p, i in enumerate(items):
+                pltpu.make_async_copy(
+                    out_buf.at[oslot, pl.ds(p, 1)],
+                    out_hbm.at[pl.ds(decode_item(i)[1], 1)],
+                    out_sems.at[oslot],
+                ).start()
+            counters_ref[_OUT_PEND + oslot] = size
 
         @pl.when(num_items > 0)
         def _():
             num_groups = _cdiv(num_items, size)
-            start_group(0, 0)
+            sets = g.decode_sets
+            for k in range(sets - 1):
+                pl.when(k < num_groups)(functools.partial(start_group, k, k))
 
             @pl.loop(0, num_groups)
             def _(j):
-                gslot = j & 1
+                # Group j + sets - 1 issues before group j is waited for, so
+                # the copies of sets - 1 groups are in flight behind compute.
+                ahead = j + sets - 1
 
-                @pl.when(j + 1 < num_groups)
+                @pl.when(ahead < num_groups)
                 def _():
-                    start_group(j + 1, 1 - gslot)
+                    start_group(ahead, lax.rem(ahead, sets))
 
-                for c in row_copies(j, gslot):
-                    c.wait()
-                items = group_items(j)
-                for p, i in enumerate(items):
-                    slot = gslot * size + p
-                    wait_kv(slot)
-                    pos0 = decode_item(i)[3]
-                    last_key = pos0 - first_key(pos0)
-                    pl.when(last_key + 1 < decode_tail(block_kv))(
-                        functools.partial(
-                            zero_keys_before_tail, slot, last_key, block_kv
-                        )
-                    )
-                pending = counters_ref[_OUT_PEND + gslot]
-                pl.when(pending > 0)(functools.partial(wait_out, gslot, pending))
-                for p, i in enumerate(items):
-                    outs = attend(i, gslot, p)
-                    for kh, hs in enumerate(heads):
-                        for jj, h in enumerate(hs):
-                            out_buf[gslot, pl.ds(p, 1), 0, h * D : (h + 1) * D] = outs[
-                                kh
-                            ][jj : jj + 1]
-                for p, i in enumerate(items):
-                    pltpu.make_async_copy(
-                        out_buf.at[gslot, pl.ds(p, 1)],
-                        out_hbm.at[pl.ds(decode_item(i)[1], 1)],
-                        out_sems.at[gslot],
-                    ).start()
-                counters_ref[_OUT_PEND + gslot] = size
+                run_group(j, lax.rem(j, sets))
 
             # The prefill phase starts from clean output slots.
             for slot in range(2):
@@ -788,7 +835,7 @@ def default_block_sizes(
     covers its whole window (a decode row's keys; a 384-query block's), a
     global decode reads its context in one block and computes the smallest
     multiple of ``decode_width_step`` keys that holds it. Local layers
-    prefetch two prefill blocks ahead and run decodes in pairs; global ones
+    prefetch two prefill blocks ahead and run decodes four at a time; global ones
     lose more to zeroing a third slot or masking V per request than they
     hide."""
     if sliding_window is None:
@@ -802,7 +849,7 @@ def default_block_sizes(
         )
         decode_width_step = align_to(1024, page_size)
     else:
-        block_q, kv_slots, decode_group = 384, 3, 2
+        block_q, kv_slots, decode_group = 384, 3, 4
         block_kv_prefill = align_to(sliding_window + block_q - 2, page_size) + page_size
         block_kv_decode = align_to(sliding_window - 1, page_size) + page_size
         decode_width_step = block_kv_decode  # unused: local decodes run in groups
@@ -837,6 +884,7 @@ def rel_sink_paged_attention(
     block_kv_decode: int | None = None,
     kv_slots: int | None = None,
     decode_group: int | None = None,
+    decode_sets: int = 3,
     decode_width_step: int | None = None,
     dma_pages: int = 8,
     interpret: bool | pltpu.InterpretParams = False,
@@ -888,7 +936,7 @@ def rel_sink_paged_attention(
     for size in (block_kv_prefill, block_kv_decode):
         if size % page_size:
             raise ValueError(f"KV block {size} is not a whole number of pages.")
-    if kv_slots < 2 or decode_group < 1 or dma_pages < 1:
+    if kv_slots < 2 or decode_group < 1 or decode_sets < 2 or dma_pages < 1:
         raise ValueError(
             f"Bad kv_slots {kv_slots}, decode_group {decode_group} or dma_pages "
             f"{dma_pages}."
@@ -918,6 +966,7 @@ def rel_sink_paged_attention(
         block_kv_decode=block_kv_decode,
         kv_slots=kv_slots,
         decode_group=decode_group,
+        decode_sets=decode_sets,
         decode_width_step=decode_width_step,
         dma_pages=dma_pages,
         sm_scale=sm_scale,
@@ -926,9 +975,10 @@ def rel_sink_paged_attention(
     )
     rows_max = align_to(geo.group * block_q, 8)
     rows_buf = max(block_q, decode_group)
-    kv_buffers = kv_slots
+    kv_buffers, in_slots = kv_slots, 2
     if geo.decode_groups:
-        kv_buffers = max(kv_slots, 2 * decode_group)
+        kv_buffers = max(kv_slots, decode_sets * decode_group)
+        in_slots = max(in_slots, decode_sets)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     f32 = jnp.float32
     grid_spec = pltpu.PrefetchScalarGridSpec(
@@ -945,8 +995,8 @@ def rel_sink_paged_attention(
                 ),
                 kv_cache.dtype,
             ),
-            pltpu.VMEM((2, rows_buf, 1, num_q_heads * head_dim), f32),
-            pltpu.VMEM((2, rows_buf, 1, num_q_heads * (rank + 1)), f32),
+            pltpu.VMEM((in_slots, rows_buf, 1, num_q_heads * head_dim), f32),
+            pltpu.VMEM((in_slots, rows_buf, 1, num_q_heads * (rank + 1)), f32),
             pltpu.VMEM((2, rows_buf, 1, num_q_heads * head_dim), f32),
             pltpu.VMEM((num_kv_heads, rows_max, _LANES), f32),
             pltpu.VMEM((num_kv_heads, rows_max, _LANES), f32),
@@ -954,7 +1004,7 @@ def rel_sink_paged_attention(
             pltpu.SMEM((3, cdiv(num_tokens, block_q) + max_num_seqs), jnp.int32),
             pltpu.SMEM((_KV_ROWS + kv_buffers,), jnp.int32),
             pltpu.SemaphoreType.DMA((kv_buffers,)),
-            pltpu.SemaphoreType.DMA((2, 2)),
+            pltpu.SemaphoreType.DMA((in_slots, 2)),
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA,
         ],
@@ -969,7 +1019,8 @@ def rel_sink_paged_attention(
         # Operand 8 (after the 4 scalar-prefetch ones) is the cache.
         input_output_aliases={8: 1},
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",), vmem_limit_bytes=48 << 20
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=48 << 20,
         ),
         interpret=interpret,
     )(
