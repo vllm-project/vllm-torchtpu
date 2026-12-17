@@ -336,6 +336,29 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
             new_fence_ids.add(job_id)
 
+        # Submit load jobs immediately: destination HBM blocks are freshly
+        # allocated and safe to write into.
+        for job_id, job in meta.load_jobs.items():
+            src_spec, dst_spec = job.src_spec, job.dst_spec
+            assert isinstance(src_spec, RaidenLoadStoreSpec)
+            assert isinstance(dst_spec, GPULoadStoreSpec)
+            device_block_ids = dst_spec.block_ids.tolist()
+            assert len(device_block_ids) == len(src_spec.keys), (
+                len(device_block_ids),
+                len(src_spec.keys),
+            )
+            manager.submit_load_job(
+                job_id,
+                src_spec.keys,
+                device_block_ids,
+                job.req_id,
+                pinned=src_spec.pinned,
+            )
+
+        # Handle jobs_to_flush (source blocks are about to be recycled):
+        # - Cancel fence-pending stores before they start.
+        # - Synchronously drain launched stores so DMA finishes before blocks
+        #   are overwritten.
         finished_store_ids: list[int] = []
         finished_loads: dict[int, str] = {}
         failed_load_req_ids: set[str] = set()
@@ -352,10 +375,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     "TPURaidenOffloadingConnector: cancelled fence-pending "
                     "store job %d (source blocks reused)",
                     job_id,
-                    src_spec.keys,
-                    device_block_ids,
-                    job.req_id,
-                    src_spec.pinned,
                 )
             elif manager.is_job_launched(job_id):
                 launched_flush_ids.add(job_id)
