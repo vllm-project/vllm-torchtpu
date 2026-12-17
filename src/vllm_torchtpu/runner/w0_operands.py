@@ -112,8 +112,6 @@ class Operands:
     # The weights and bind operands that are another program's tensors
     # (``bind(share=...)``), by name.
     shared: tuple[str, ...] = ()
-    # Engine tensors read in place by role (``IN_PLACE_ROLES``), by operand.
-    inplace: dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
 
 
 def _is_whole_base(t: torch.Tensor) -> bool:
@@ -210,45 +208,6 @@ def hbm_line(ops: Operands, model: Any) -> str:
             "are the first program's tensors, not counted above"
         )
     return line
-
-
-def _whole_storage(t: torch.Tensor) -> bool:
-    """A contiguous tensor at offset 0 whose storage holds exactly its bytes
-    (a base tensor, or a view of one over all of it: the resident PLE table
-    is its loaded weight's storage reshaped, which stock's lookup takes every
-    step the same way)."""
-    if t.storage_offset() != 0 or not t.is_contiguous():
-        return False
-    return t.untyped_storage().nbytes() == t.numel() * t.element_size()
-
-
-def bind_in_place(slots, engine_tensor) -> dict[str, torch.Tensor]:
-    """Each slot's engine tensor (``engine_tensor(what)``), checked to be of
-    the slot's shape and dtype over its whole storage (``_whole_storage``):
-    read in place, never a copy or a partial view."""
-    out, bad = {}, []
-    for o in slots:
-        if engine_tensor is None:
-            bad.append(f"{o.name} ({o.role} {o.what!r}): no engine tensors to bind")
-            continue
-        t = engine_tensor(o.what)
-        if t is None:
-            bad.append(f"{o.name} ({o.role}): the engine holds no {o.what!r}")
-        elif tuple(t.shape) != tuple(o.shape) or t.dtype != o.dtype:
-            bad.append(
-                f"{o.name} ({o.role} {o.what!r}): engine {tuple(t.shape)} {t.dtype}, "
-                f"the program {tuple(o.shape)} {o.dtype}"
-            )
-        elif not _whole_storage(t):
-            bad.append(
-                f"{o.name} ({o.role} {o.what!r}): partial storage "
-                f"(offset {t.storage_offset()}, contiguous {t.is_contiguous()})"
-            )
-        else:
-            out[o.name] = t
-    if bad:
-        raise W0BindError("W0 engine tensors not readable in place: " + "; ".join(bad))
-    return out
 
 
 def bind_pools(slots, pool: torch.Tensor) -> dict[str, torch.Tensor]:

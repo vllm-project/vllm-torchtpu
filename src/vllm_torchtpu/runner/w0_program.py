@@ -357,12 +357,6 @@ def snapshot_differences(a: str, b: str) -> list[str]:
     return differ
 
 
-def start_layer_of(path: str) -> int:
-    """The program file's first layer (``ProgramFile.start_layer``), read
-    before the bind lays the engine's binding."""
-    return ProgramFile.read(path).start_layer
-
-
 def plan_config(plan: str, step: str) -> dict:
     """The plan step's config; a config naming an absolute path is refused,
     each such entry by name (its inputs are named relative to the workspace
@@ -436,8 +430,6 @@ class StepServeProgram:
     fill_export: FillExport | None = None
     # Each packed weight's ``array_digest`` (``pack_weights``).
     weight_digests: dict[str, str] = {}
-    fin_entry: int | None = None
-    entry_role = "rowfinite"
 
     @classmethod
     def load(

@@ -1345,6 +1345,42 @@ def parse_fault(raw: str) -> tuple[int, str, int]:
 
 
 @dataclasses.dataclass
+class ReportState:
+    """Rank 0's report on one step: taken on the main thread when its tokens
+    are sampled (``W0.take_report``), finished on the output thread once the
+    summary's copy, issued with the tokens' copy, has landed."""
+
+    w0: Any
+    seq: int | None
+    ran: bool
+    armed: bool
+    summary: Any = None
+    # {program request slots: the core's capacity description}.
+    capacity: dict | None = None
+    summary_cpu: Any = None
+
+    def start_copy(self) -> None:
+        if self.summary is not None:
+            self.summary_cpu = self.summary.to("cpu", non_blocking=True)
+            self.summary = None
+
+    def finish(self):
+        from vllm_torchtpu.core.w0_core import W0Report
+
+        if self.summary is not None:
+            self.summary_cpu = self.summary.cpu()
+        faults, lines = {}, []
+        if self.summary_cpu is not None:
+            rows = np.asarray(self.summary_cpu).reshape(-1, SUMMARY_LANES)
+            faults, lines = self.w0.summary_faults(self.seq, rows)
+        for line in lines:
+            logger.warning("q38 W0 %s", line)
+        return W0Report(
+            self.seq, self.ran, self.armed, faults, tuple(lines), self.capacity
+        )
+
+
+@dataclasses.dataclass
 class Pending:
     kind: str
     reason: str | None
@@ -4836,3 +4872,29 @@ def _host(t: torch.Tensor, rows: int) -> np.ndarray:
         if t.dtype.is_floating_point
         else t[:rows].cpu().numpy()
     )
+
+
+def maybe_create(runner: Any) -> W0 | DualW0 | None:
+    """W0 when the switch is set, else None. A set switch that cannot arm
+    gives a W0 that is not loaded (stock serves every step) unless ``strict``
+    raises; a switch that does not parse gives None unless it names
+    ``strict``."""
+    try:
+        mode, _ = mode_and_schedule()
+    except ValueError as e:
+        # The switch itself does not parse: strict only where it asks for it.
+        tokens = [p.strip() for p in envs.VLLM_TPU_W0.replace(";", ",").split(",")]
+        if any(t.startswith("strict") and t != "strict=0" for t in tokens):
+            raise
+        logger.error(
+            "q38 W0 NOT LOADED (init, rank %d): %s; stock serves every step; W0 "
+            "allocated nothing on the device",
+            _rank(None),
+            e,
+        )
+        return None
+    if mode == "off":
+        return None
+    if envs.VLLM_TPU_W0_PROGRAM_32:
+        return DualW0(runner)
+    return W0(runner)
