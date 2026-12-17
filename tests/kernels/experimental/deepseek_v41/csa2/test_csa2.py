@@ -437,9 +437,7 @@ def test_prefill_traces_dynamic_tile_grid(bq, banked, non_causal):
     assert traced.out_avals[0].shape == args[0].shape
 
 
-@pytest.mark.parametrize("tokens", [128, 288])
-@pytest.mark.parametrize("requests", [1, 8])
-def test_prefill_warmup_with_mostly_padding_traces(tokens, requests):
+def _warmup_inputs(tokens, requests):
     args, _ = _prefill_inputs(heads=64, page_size=32)
     q, _, _, swa, _, _, sink, _ = args
     args = (
@@ -459,6 +457,25 @@ def test_prefill_warmup_with_mostly_padding_traces(tokens, requests):
         ),
         main_lengths=jnp.zeros(tokens, jnp.int32),
     )
+    return args, kwargs
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens,requests", [(128, 1), (288, 8)])
+def test_warmup_with_mostly_padding_matches_reference(tokens, requests):
+    if jax.default_backend() != "tpu":
+        pytest.skip("Async MXU operations require TPU")
+    args, kwargs = _warmup_inputs(tokens, requests)
+    actual = csa2(*args, **kwargs, bq=6)
+    expected = prefill_reference(*args, **kwargs)
+    np.testing.assert_allclose(actual, expected, atol=3e-3, rtol=3e-2)
+    np.testing.assert_array_equal(actual[requests:], 0)
+
+
+@pytest.mark.parametrize("tokens", [128, 288])
+@pytest.mark.parametrize("requests", [1, 8])
+def test_prefill_warmup_with_mostly_padding_traces(tokens, requests):
+    args, kwargs = _warmup_inputs(tokens, requests)
     with jax.sharding.use_abstract_mesh(_tpu7x_abstract_mesh()):
         traced = jax.make_jaxpr(lambda *x: csa2(*x, **kwargs, bq=6))(*args)
     assert traced.out_avals[0].shape == (tokens, 64, 512)

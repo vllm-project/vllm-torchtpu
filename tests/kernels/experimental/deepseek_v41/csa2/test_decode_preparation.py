@@ -117,7 +117,7 @@ def tpu(monkeypatch):
 BUCKETS = frozenset({96, 288})
 
 
-def test_admit_auto_logs_once(tpu, policy_logger):
+def test_admit_auto_warns_on_decode_miss(tpu, policy_logger):
     assert prep.admit("r", tokens=288, buckets=BUCKETS)
     policy_logger.warning_once.assert_not_called()
     assert not prep.admit("r", tokens=128, buckets=BUCKETS)
