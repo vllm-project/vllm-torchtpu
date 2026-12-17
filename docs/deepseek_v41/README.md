@@ -97,7 +97,8 @@ a one-copy-per-rank constraint) and vetted with `check_layout.py`:
 `dsv41_flash_dp32_c768` (32 ranks x 13 slots, DSpark draft 5) for DP32 at
 24 requests per rank, `dsv41_flash_dp8_c384_r1` (49 slots) and
 `dsv41_flash_dp8_c384_perm` (48, a permutation) for the single-host
-qualification. `TPU_EXPERT_PLACEMENT=<name|path>` is the harness alias for a
+qualification, and `dsv41_flash_p8_agentx` (8 ranks x 49 slots, the 20 CED
+encoder layers) for the EP8 prefill server under AgentX prompts. `TPU_EXPERT_PLACEMENT=<name|path>` is the harness alias for a
 launcher whose `--additional-config` is fixed; it fills the field in when the
 policy left it out and conflicts with a policy that set a different one.
 
