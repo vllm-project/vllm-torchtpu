@@ -3600,8 +3600,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
         self.raiden_controller_port = dp_rank_local + self._controller_port_base
-        if isinstance(self.raiden_controller_port, int):
-            refuse_ephemeral_ports([self.raiden_controller_port])
         self.raiden_job_name = str(
             self.extra_config.get("raiden_job_name", f"vllm-offload-{config.engine_id}")
         )
