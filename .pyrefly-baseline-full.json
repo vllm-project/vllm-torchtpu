@@ -2448,12 +2448,7 @@
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "missing-attribute",
-      "concise_description": "Object of type `TokenPaddingState | _RowSubsetPadding` has no attribute `write_lean`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TokenPaddingState` has no attribute `held`"
+      "concise_description": "Object of class `_RowSubsetPadding` has no attribute `write_lean`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
