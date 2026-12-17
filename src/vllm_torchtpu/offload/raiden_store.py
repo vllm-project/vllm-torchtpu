@@ -2183,6 +2183,16 @@ class RaidenOffloadingManager(OffloadingManager):
             self._unloadable.setdefault(req_id, set()).update(unloadable)
         return len(unloadable)
 
+    def _clear_inflight_load_tracking(
+        self, done: list[bytes], failed: list[bytes]
+    ) -> None:
+        if self._inflight_loads:
+            self._inflight_loads.difference_update(done)
+            self._inflight_loads.difference_update(failed)
+        if self._inflight_run_starts:
+            self._inflight_run_starts.difference_update(done)
+            self._inflight_run_starts.difference_update(failed)
+
     def _poll_once(self) -> None:
         if not self._admissions:
             return
@@ -2218,14 +2228,14 @@ class RaidenOffloadingManager(OffloadingManager):
         if has_loads:
             done, failed, _pending = self._store.poll_load_status()
             load_poll_done.update(done)
-            self._inflight_loads.difference_update(done)
-            self._inflight_loads.difference_update(failed)
-            if self._inflight_run_starts:
-                self._inflight_run_starts.difference_update(done)
-                self._inflight_run_starts.difference_update(failed)
+            self._clear_inflight_load_tracking(done, failed)
             results.append((done, failed))
         if has_remote:
             done, failed, _pending = self._store.poll_remote_read_status()
+            # C++ Raiden's PollRemoteReadStatus() delegates to PollLoadStatus()
+            # and drains the shared load tracker, so local paced loads landing
+            # between the two calls surface here and must release their slots.
+            self._clear_inflight_load_tracking(done, failed)
             results.append((done, failed))
         # Keyed by job_id: a mixed batch whose last hashes resolve in the
         # same poll (some done, some failed) must finalize exactly once.

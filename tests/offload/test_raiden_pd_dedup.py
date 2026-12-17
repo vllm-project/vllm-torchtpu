@@ -675,3 +675,86 @@ def test_unstaged_build_connector_meta_submits_loads_before_urgent_stores(monkey
     assert len(store.calls_named("read_remote")) == 1
     assert out.finished_store_job_ids == [20]
     assert set(mgr._admissions) == {10}
+
+
+def test_remote_poll_draining_local_paced_loads_releases_inflight_slots(monkeypatch):
+    """Regression: C++ Raiden's poll_remote_read_status() shares load_tracker_
+    with poll_load_status(). Local paced loads (done or failed) drained by
+    poll_remote_read_status() must clear _inflight_loads and _inflight_run_starts
+    so queued local loads do not deadlock."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        max_inflight_load_sub_blocks=2,
+        max_inflight_load_runs=1,
+    )
+    k_rem = _key(1)
+    k_loc1, k_loc2 = _key(2), _key(3)
+    k_loc3, k_loc4 = _key(4), _key(5)
+    seed_global_entries(store, k_rem, 1)
+    for k in (k_loc1, k_loc2, k_loc3, k_loc4):
+        seed_host_entries(store, k, 1)
+
+    # Launch a remote read and two local paced loads (cap=2 sub-blocks, 1 run).
+    # Job 1 fills both inflight slots; job 2 stays queued until job 1 clears.
+    assert mgr.lookup(k_rem, _ctx("R_rem")) == LookupResult.HIT
+    spec_rem = mgr.prepare_load([k_rem], _ctx("R_rem"))
+    mgr.submit_load_job(10, [k_rem], [1], "R_rem", remote_slices=spec_rem.remote_slices)
+
+    assert mgr.lookup(k_loc1, _ctx("R1")) == LookupResult.HIT
+    assert mgr.lookup(k_loc2, _ctx("R1")) == LookupResult.HIT
+    spec_1 = mgr.prepare_load([k_loc1, k_loc2], _ctx("R1"))
+    mgr.submit_load_job(
+        11, [k_loc1, k_loc2], [2, 3], "R1", host_block_ids=spec_1.host_block_ids
+    )
+
+    assert mgr.lookup(k_loc3, _ctx("R2")) == LookupResult.HIT
+    assert mgr.lookup(k_loc4, _ctx("R2")) == LookupResult.HIT
+    spec_2 = mgr.prepare_load([k_loc3, k_loc4], _ctx("R2"))
+    mgr.submit_load_job(
+        12, [k_loc3, k_loc4], [4, 5], "R2", host_block_ids=spec_2.host_block_ids
+    )
+
+    h_rem = sub_hashes(k_rem, 1)[0]
+    h_loc1 = sub_hashes(k_loc1, 1)[0]
+    h_loc2 = sub_hashes(k_loc2, 1)[0]
+    h_loc3 = sub_hashes(k_loc3, 1)[0]
+    h_loc4 = sub_hashes(k_loc4, 1)[0]
+    assert mgr._inflight_loads == {h_loc1, h_loc2}
+    assert len(mgr._inflight_run_starts) == 1
+    assert len(mgr._queued_loads) == 1
+
+    # Simulate C++ PollLoadStatus() returning empty on the first call, then
+    # PollRemoteReadStatus() returning the remote hash plus job 11's local
+    # hashes (one done, one failed) that landed in the window between the two.
+    poll_calls = 0
+
+    def fake_poll_load():
+        nonlocal poll_calls
+        poll_calls += 1
+        if poll_calls == 1:
+            return [], [], [h_loc1, h_loc2]
+        return [h_loc3, h_loc4], [], []
+
+    def fake_poll_remote():
+        return [h_rem, h_loc1], [h_loc2], []
+
+    store.poll_load_status = fake_poll_load
+    store.poll_remote_read_status = fake_poll_remote
+
+    finished_1 = {j.job_id: j.success for j in mgr.poll_finished_jobs()}
+    assert finished_1 == {10: True, 11: False}
+    # Job 11's slots were released -> job 12 immediately launched!
+    assert not mgr._queued_loads
+    assert mgr._inflight_loads == {h_loc3, h_loc4}
+    assert len(mgr._inflight_run_starts) == 1
+
+    finished_2 = {j.job_id: j.success for j in mgr.poll_finished_jobs()}
+    assert finished_2 == {12: True}
+    assert not mgr._inflight_loads
+    assert not mgr._inflight_run_starts
