@@ -128,8 +128,13 @@ def test_prepare_main_records_native_matches_numpy_reference(width, onehot):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("fused", [False, True])
-def test_prepare_main_records_tpu(sparsecore_device, fused, monkeypatch):
+@pytest.mark.parametrize(
+    "fused,onehot,page_size",
+    [(False, False, 128), (False, True, 128), (True, False, 128), (True, False, 64)],
+)
+def test_prepare_main_records_tpu(
+    sparsecore_device, fused, onehot, page_size, monkeypatch
+):
     if problem := prep.tpu_version_problem():
         pytest.skip(problem)
     from vllm_torchtpu.kernels.deepseek_v4.core_attention import sparse_mla
@@ -150,17 +155,19 @@ def test_prepare_main_records_tpu(sparsecore_device, fused, monkeypatch):
                 sparse_mla, "gather_page_ids", wraps=sparse_mla.gather_page_ids
             ) as gather,
         ):
-            _check_main_records(512, True, starts, 96)
+            _check_main_records(512, onehot, starts, 96, page_size)
             assert matrix.called == fused
             assert gather.called != fused
     finally:
         prepare_main_records.clear_cache()
 
 
-def _check_main_records(width, onehot, starts, tokens):
+def _check_main_records(width, onehot, starts, tokens, page_size=128):
     rng = np.random.default_rng(19)
-    requests, page_size, cols = len(starts) - 1, 128, 128
-    physical_pages = rng.integers(1, 200, (requests, cols), dtype=np.int32)
+    requests, cols = len(starts) - 1, prep.MAIN_RECORD_MAX_COLUMNS
+    physical_pages = rng.integers(1, 1 << 23, (requests, cols), dtype=np.int32)
+    # Use all four byte limbs without exceeding signed int32 record IDs.
+    physical_pages[:, -1] = 0x01020304 if page_size == 64 else 0x010203
     selected = np.full((tokens, width), -1, dtype=np.int32)
     for t in range(tokens):
         valid_count = int(rng.integers(0, width + 1))
@@ -168,6 +175,8 @@ def _check_main_records(width, onehot, starts, tokens):
             selected[t, :valid_count] = rng.integers(
                 0, cols * page_size, valid_count, dtype=np.int32
             )
+    # Cross the first 128-column boundary and reach the last partial chunk.
+    selected[0, :4] = [0, 128 * page_size - 1, 128 * page_size, cols * page_size - 1]
     got_records, got_counts = prepare_main_records(
         jnp.asarray(selected),
         jnp.asarray(physical_pages),
