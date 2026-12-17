@@ -13,6 +13,7 @@
 # limitations under the License.
 """Wrapper for RPA kernel to match expected interface."""
 
+import dataclasses
 from typing import cast
 
 import jax
@@ -501,6 +502,11 @@ def calculate_block_sizes(
 
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
+    )
+    # A decode tile holds a few query tokens per sequence; chunking them only
+    # pushes every KV tile into the MXU once per chunk.
+    decode_block_sizes = dataclasses.replace(
+        decode_block_sizes, bq_c_sz=decode_block_sizes.bq_sz
     )
     prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
 
