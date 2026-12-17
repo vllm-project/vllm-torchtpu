@@ -28,6 +28,10 @@ from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
 )
+from vllm_torchtpu.kernels.megablox.moe_range_unpermute import (
+    can_use_range_onehot_unpermute,
+    range_onehot_unpermute,
+)
 from vllm_torchtpu.kernels.moe_ring_placement import ring_replica_local_ids
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
@@ -59,6 +63,8 @@ def _select_ragged_gather_reduce(version: str):
 # The server sets its environment before importing model code, so the selected
 # EP combine remains fixed for the process lifetime. The default is v2; set
 # RAGGED_GATHER_REDUCE_VERSION=v3 to select the destination-major kernel for EP.
+# Where the TensorCore range combine applies (TPU_MOE_RANGE_COMBINE, on by
+# default) it takes precedence over either.
 # The non-EP combine in moe_gmm selects that kernel directly.
 ragged_gather_reduce = _select_ragged_gather_reduce(envs.RAGGED_GATHER_REDUCE_VERSION)
 
@@ -67,6 +73,9 @@ _ONEHOT_AUTO_CAP = 512
 _DENSE_EXPERT_THRESHOLD = envs.TPU_MOE_DENSE_EXPERT_THRESHOLD
 # Fixed at import: build the MoE permutation from one packed sort.
 _SINGLE_SORT = envs.TPU_MOE_SINGLE_SORT
+# Fixed at import: combine the EP ragged path on the TensorCore by expert row
+# ranges instead of the SparseCore gather-reduce.
+_RANGE_COMBINE = envs.TPU_MOE_RANGE_COMBINE
 # Fixed at import: let the counting sort replace the comparison sorts on the
 # non-ragged paths (EP one-hot permute and non-EP TP). Off, those paths run
 # the packed single sort or the three-sort form; ragged permute is unaffected.
@@ -702,6 +711,20 @@ def moe_gmm(
                 axis=1
             )
             return (combine @ gmm2_res).astype(x.dtype)
+        if _RANGE_COMBINE and can_use_range_onehot_unpermute(
+            gmm2_res, topk_weights_flat, group_sizes, topk
+        ):
+            # The SparseCore gather-reduce leaves the TensorCore waiting on it
+            # and writes f32 rows to cast; the TensorCore combines the
+            # expert-contiguous rows itself, in bf16, faster.
+            return range_onehot_unpermute(
+                gmm2_res,
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                group_sizes,
+                topk=topk,
+            ).astype(x.dtype)
         return ragged_gather_reduce(
             gmm2_res,
             argsort_revert_indices,

@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
+    TPU_MOE_RANGE_COMBINE: bool = True
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
@@ -763,6 +764,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_OWNER_OUTPUT_MODE": env_with_choices(
         "TPU_MOE_OWNER_OUTPUT_MODE", "off", ["off", "on"], case_sensitive=False
     ),
+    # Combine the EP MoE output of the ragged (SparseCore-dispatch) path on the
+    # TensorCore from contiguous expert row ranges
+    # (kernels/megablox/moe_range_unpermute.py) instead of the SparseCore
+    # gather-reduce. Off returns to ragged_gather_reduce.
+    "TPU_MOE_RANGE_COMBINE": env_bool("TPU_MOE_RANGE_COMBINE", True),
     # Maximum hidden-state row count (after any EP all-gather) for dense
     # expert MoE. 0 disables it; larger shapes and unsupported layouts use
     # the original GMM path. This counts tokens, not tokens * topk.
