@@ -305,7 +305,9 @@ it upload `pipeline_nightly_publish.yml`, which:
   elsewhere;
 - builds the experimental `rvllm` image from the promoted `dev` digest;
 - triggers the vLLM canary at the promoted commit (it builds its own image
-  with upstream vLLM `HEAD`, so it takes no base image);
+  with upstream vLLM `HEAD`, so it takes no base image), with
+  `LKG_PROMOTE_ENABLED=false`: a pin pushed on top of `origin/main` would land
+  on merges this canary did not test;
 - triggers the torch-tpu and tpu-sync canaries at the promoted commit with
   `BASE_IMAGE_OVERRIDE` set to that digest, so their pipeline files and base
   image agree (the torch-tpu one with `NIGHTLY=1`, as its schedule runs it);
