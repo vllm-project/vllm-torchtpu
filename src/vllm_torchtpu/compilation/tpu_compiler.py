@@ -328,6 +328,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_W0_PLANT_FAULT",
     "VLLM_TPU_W0_MIN_LIVE",
     "VLLM_TPU_W0_SERVE_UNWALKED",
+    # The second program and its fewest live requests; the 32-slot program
+    # enters only its own step model, under its own model tags.
+    "VLLM_TPU_W0_PROGRAM_32",
+    "VLLM_TPU_W0_MIN_LIVE_32",
     # KV-transfer wiring: transport selector, ports, staging leases, and
     # Stage-3 timeouts/probes. Same reasoning as the Raiden group above.
     # Every registry entry not named here joins the cache key, so omitting
@@ -505,6 +509,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Reloads newly compiled executables from their serialized artifact to drop
     # compile-only host metadata without changing the artifact bytes.
     "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE",
+    # MFC-AR (models/qwen4_exp/experimental/collectives/moe_ar_h8.py): keyed
+    # conditionally in _tpu_compile_env_factors() only when set, so unset
+    # leaves compile-cache keys unchanged.
+    "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
     # Keyed only when on, through _TPU_COMPILE_ENV_KEYED_WHEN_ON.
     "VLLM_TPU_PADDING_STATE_BEFORE_ARM",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
@@ -592,18 +600,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DRAFT_ASM_AB",
     "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB",
     "VLLM_TPU_DRAFT_ASM_ONE_AB",
-    "TPU_MK_PROGRAM_ROOT",
-    "VLLM_TPU_W0",
-    "VLLM_TPU_W0_DRY_BOUND_MS",
-    "VLLM_TPU_W0_MARKER_DIR",
-    "VLLM_TPU_W0_MIN_LIVE",
-    "VLLM_TPU_W0_PLANT_COMPILE_FAILURE",
-    "VLLM_TPU_W0_PLANT_FAULT",
-    "VLLM_TPU_W0_PROGRAM",
-    "VLLM_TPU_W0_SERVE_UNWALKED",
-    "VLLM_TPU_W0_PROGRAM_32",
-    "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
-    "VLLM_TPU_W0_MIN_LIVE_32",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -619,6 +615,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Pallas implementations execute behind torch custom-op boundaries, so
     # Dynamo's traced-file validation cannot see their source changes.
     "vllm_torchtpu/kernels",
+    "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
     "vllm_torchtpu/layers/core",
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
@@ -851,6 +848,31 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     return relpaths
 
 
+# Knobs that change compiled programs, each with the values that leave its
+# programs unchanged. A knob joins the compile factors only when set to another
+# value (compared stripped and lower-cased), so an unset or off knob leaves every
+# key unchanged. Most are not registered in envs.py and are read at trace or
+# arming time by the qwen4_exp experimental code; a registered one is also in
+# _TPU_COMPILE_ENV_IGNORED, so the registry loop never keys its default.
+_TPU_COMPILE_ENV_KEYED_WHEN_ON: dict[str, tuple[str, ...]] = {
+    # models/qwen4_exp/experimental/kernels/batched_rpa/flash_attention.py
+    "VLLM_TPU_DECODE_ROW_ISOLATION": ("", "0"),
+    # models/qwen4_exp/experimental/kernels/qsa_fused_union_keys.py
+    "VLLM_TPU_QSA_DECODE_FUSED_UNION_THREADS": ("", "1"),
+    # models/qwen4_exp/experimental/gdn_batched_only.py
+    "VLLM_TPU_GDN_DECODE_BATCHED_ONLY": ("", "0"),
+    # models/qwen4_exp/experimental/ops/gdn_attention_op.py
+    "VLLM_TPU_GDN_NORM_WEIGHT_F32": ("", "0"),
+    # models/qwen4_exp/experimental/moe_decode.py
+    "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK": ("", "0"),
+    # models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py
+    "VLLM_TPU_DECODE_ROWS_GLUE": ("", "0"),
+    # Registered. runner/tpu_runner.py load_model: the padding state exists
+    # when the fused MoE decode kernel arms, so its padding mask can arm.
+    "VLLM_TPU_PADDING_STATE_BEFORE_ARM": ("", "0", "false", "no", "off"),
+}
+
+
 def _tpu_compile_env_factors() -> dict[str, Any]:
     """Return TorchTPU plugin env values that can affect compilation."""
     factors = {}
@@ -863,6 +885,30 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    # FP4MK (megakernel/core/dma/pool_alias.py:fp4_decode_experts): unregistered
+    # so it keys the compile cache only when set; unset leaves factors unchanged.
+    fp4_decode = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
+    if fp4_decode:
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4_decode
+    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
+    if pe:
+        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
+    for name, off in _TPU_COMPILE_ENV_KEYED_WHEN_ON.items():
+        val = os.environ.get(name, "").strip()
+        if val.lower() not in off:
+            factors[name] = val
+    if envs.VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS:
+        from vllm_torchtpu.models.qwen4_exp.experimental.collectives import moe_ar_h8
+
+        factors.update(moe_ar_h8.compile_factors())
+    for name in (
+        "VLLM_TPU_QSA_STEP_PLAN",
+        "VLLM_TPU_QSA_UNION_META_FIRST",
+        "VLLM_TPU_QSA_SELECTED_SELECTS",
+    ):
+        val = os.environ.get(name, "").strip()
+        if val:
+            factors[name] = val
     return factors
 
 
@@ -2016,15 +2062,18 @@ class TpuCompilerAdaptor(CompilerInterface):
         # a bucket another rank compiled, through the store. With both off,
         # nothing replays another rank's artifact and none records a
         # fingerprint: `load` replays a rank's own artifact without one, and a
-        # peer with replay on refuses it. A rank-dependent graph always
-        # records its rank-salted fingerprint (so its store key differs per
-        # rank too): `load` checks it (see there).
-        caching = compiled_fn is None and save_path is not None
-        peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
+        # peer with replay on refuses it.
+        # A rank-dependent graph always records its rank-salted fingerprint:
+        # `load` checks it (see there).
+        caching = save_path is not None
         rank_dependent = caching and graph_is_rank_dependent(graph)
         fingerprint = (
             _graph_fingerprint(graph)
-            if peer_replay or rank_dependent or (caching and self._store_enabled)
+            if compiled_fn is None
+            and save_path is not None
+            and (
+                envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled or rank_dependent
+            )
             else None
         )
         store_path = (
@@ -2158,14 +2207,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         # peer's artifact hard-linked into this rank's dir (an earlier peer
         # replay), which would compute the peer's shard: such an artifact, or
         # one with no fingerprint, is recompiled once and overwritten below.
-        # A graph with no fingerprint at all (`_graph_fingerprint` is None:
-        # e.g. a rooted collective) is never peer-replayed or stored, so the
-        # artifact in this rank's dir is its own: replay it as any other.
         rank_fingerprint = None
         rank_dependent = graph_is_rank_dependent(graph)
         if rank_dependent:
             rank_fingerprint = _graph_fingerprint(graph)
-        compiled_fn = self._replay(path, graph, was_wrapped, rank_fingerprint)
+        compiled_fn = (
+            None
+            if rank_dependent and rank_fingerprint is None
+            else self._replay(path, graph, was_wrapped, rank_fingerprint)
+        )
         if compiled_fn is None:
             fingerprint = (
                 rank_fingerprint
