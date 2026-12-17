@@ -74,7 +74,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
-from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
@@ -93,6 +93,13 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import resolve_online_fp8
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import map_online_fp8
+from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
+    admit_ragged_a2a,
+    prebuild_ragged_a2a_moe,
+    ragged_a2a_enabled,
+    ragged_a2a_fused_moe_gmm,
+    ragged_a2a_supported,
+)
 from vllm_torchtpu.layers.core.quant_methods import NVFP4, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import (
     dequantize_tensor,
@@ -323,7 +330,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
     # False for layers whose model calls gmm_v2 itself: an admitted fused EP op
-    # would requantize the experts to its block size and never run.
+    # would requantize the experts to its block size and never run, and the
+    # ragged all-to-all exchange would never run either.
     allow_fused_ep: bool = True
 
     def __init__(self, quant_config: VllmNvfp4Config, moe_config):
@@ -347,6 +355,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
         return (
             enable_pipelined_collective_and_compute()
+            or ragged_a2a_supported(self)
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
         )
@@ -411,6 +420,19 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             self.allow_fused_ep and envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         )
         activation_str = self._set_tpu_activation(layer)
+        ragged_a2a = ragged_a2a_enabled() and self.allow_fused_ep
+        if ragged_a2a_enabled() and not self.allow_fused_ep:
+            logger.info_once(
+                "TPU_MOE_RAGGED_A2A: NVFP4 MoE layers whose model runs the "
+                "experts itself keep the model's own exchange"
+            )
+        if ragged_a2a:
+            if self._use_adaptive_fused_moe:
+                raise NotImplementedError(
+                    "TPU_MOE_RAGGED_A2A and MOE_FUSED_EP_KERNEL_IMPL=adaptive both "
+                    "own the EP exchange; set one"
+                )
+            admit_ragged_a2a(layer, self)
 
         # --- fuse E4M3 block scale * FP32 per-tensor global -> FP32 block scale.
         # w13: global is [E, 2] (separate w1/w3 per-tensor scales); apply to the
@@ -444,6 +466,11 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             op, requant_block = _prebuild_w4a8(layer, activation_str, configured_block)
         else:
             op, requant_block = None, configured_block
+        if ragged_a2a and op is not None:
+            raise NotImplementedError(
+                "TPU_MOE_RAGGED_A2A and USE_MOE_FUSED_EP_KERNEL both own the EP "
+                "exchange of this layer; set one"
+            )
         weights, mode = _prepare_moe_weights(
             layer, w13_scale_f, w2_scale_f, requant_block
         )
@@ -512,6 +539,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 activation=activation_str,
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
             )
+        if ragged_a2a:
+            prebuild_ragged_a2a_moe(layer, self, activation=activation_str)
 
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = op
@@ -584,6 +613,23 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
+        if ragged_a2a_supported(self):
+            if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+                topk_ids, topk_weights = token_padding.drop_padded_routes(
+                    topk_ids, topk_weights
+                )
+            return ragged_a2a_fused_moe_gmm(
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                w1_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                experts_start=layer._experts_start,
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+            )
         kwargs = {
             "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
