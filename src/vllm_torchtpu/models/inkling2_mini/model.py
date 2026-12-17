@@ -108,20 +108,27 @@ def _config(vllm_config: VllmConfig) -> Inkling2LoopTextConfig:
     return config
 
 
-# Steps of at least this many (padded) tokens run the MoE in two row halves.
-# A half's expert all-reduce, bf16 [4096, 2304] (18.9 MB), stays above the
-# served SparseCore all-reduce offload threshold (16 MiB), so it runs on the
-# SparseCore beside the TensorCore; the plan's
-# --xla_tpu_sparse_core_all_reduce_offload_max_num_operands=1 keeps XLA from
-# merging the two halves' all-reduces back into one.
-MOE_ROW_CHUNK_MIN_TOKENS = 8192
+# Steps of at least this many (padded) tokens run the ops that end in a TP
+# all-reduce in two row halves, each half with its own all-reduce, so the
+# first half's all-reduce runs while the second half computes. A half's
+# all-reduce, bf16 [4096, 2304] (18.9 MB), stays above the 16 MiB SparseCore
+# all-reduce offload threshold of the TP8 + EP8 plan's serve flags, which runs
+# it on the SparseCore beside the TensorCore. XLA merges independent offloaded
+# all-reduces into one that waits for both halves unless
+# --xla_tpu_sparse_core_all_reduce_offload_max_num_operands=1 is set.
+ROW_HALVES_MIN_TOKENS = 8192
 
 
-def _chunk_moe_rows(num_tokens: int | torch.SymInt) -> bool:
-    return (
+def _row_halves(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``x``'s two row halves when its step runs in halves, else None."""
+    if not (
         shape_variants.can_branch_on_token_count()
-        and num_tokens >= MOE_ROW_CHUNK_MIN_TOKENS
-    )
+        and x.shape[0] >= ROW_HALVES_MIN_TOKENS
+        and get_tensor_model_parallel_world_size() > 1
+    ):
+        return None
+    half = x.shape[0] // 2
+    return x[:half], x[half:]
 
 
 def _local_kv_heads(config: Inkling2LoopTextConfig) -> int:
@@ -525,17 +532,13 @@ class Inkling2MoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Given a gate, the runner computes the router logits from x itself.
-        if not _chunk_moe_rows(x.shape[0]):
+        # Rows are independent through routing, the expert GEMMs and the
+        # combine: every token's output is what the unsplit call computes.
+        halves = _row_halves(x)
+        if halves is None:
             return self.experts(hidden_states=x, router_logits=x)
-        # Each half's all-reduce is its own collective, so the first runs
-        # while the second half's experts compute. Rows are independent:
-        # every token's output is what the unsplit call computes.
-        half = x.shape[0] // 2
         return torch.cat(
-            [
-                self.experts(hidden_states=part, router_logits=part)
-                for part in (x[:half], x[half:])
-            ]
+            [self.experts(hidden_states=h, router_logits=h) for h in halves]
         )
 
 

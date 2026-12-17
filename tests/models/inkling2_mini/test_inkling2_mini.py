@@ -1045,3 +1045,36 @@ def test_head_logits_match_transformers(tiny_model):
     model, reference, _ = tiny_model
     head_logits = model.compute_logits(reference["hidden_states"])
     torch.testing.assert_close(head_logits, reference["logits"], rtol=2**-8, atol=1e-3)
+
+
+class _RowwiseExperts(nn.Module):
+    """Stands in for the FusedMoE layer: a per-row function, call sizes kept."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls: list[int] = []
+
+    def forward(self, hidden_states, router_logits):
+        self.calls.append(hidden_states.shape[0])
+        return hidden_states * 3 + hidden_states.square().sum(-1, keepdim=True)
+
+
+_BIG = model_mod.ROW_HALVES_MIN_TOKENS
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "tp", "calls"),
+    [(_BIG, 8, [_BIG // 2] * 2), (_BIG // 2, 8, [_BIG // 2]), (_BIG, 1, [_BIG])],
+)
+def test_moe_row_halves_match_one_call(monkeypatch, num_tokens, tp, calls):
+    """Big TP steps run the MoE in two row halves (each with its own
+    all-reduce); every row's output is the single call's."""
+    monkeypatch.setattr(model_mod, "get_tensor_model_parallel_world_size", lambda: tp)
+    moe = model_mod.Inkling2MoE.__new__(model_mod.Inkling2MoE)
+    nn.Module.__init__(moe)
+    moe.experts = _RowwiseExperts()
+    x = torch.randn(num_tokens, 16)
+    expected = moe.experts(hidden_states=x, router_logits=x)
+    moe.experts.calls.clear()
+    torch.testing.assert_close(moe(x), expected, rtol=0, atol=0)
+    assert moe.experts.calls == calls
