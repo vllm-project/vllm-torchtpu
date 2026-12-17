@@ -141,3 +141,22 @@ def test_startup_rejects_an_unknown_decode_fast_path(monkeypatch, vllm_config):
 
     with pytest.raises(ValueError, match="names unknown path"):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "env,match",
+    [
+        ({"TPU_DECODE_FAST_PATHS_OFF": "no_such_path"}, "unknown path"),
+        ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "windows"}, "TPU_BATCHED_RPA_VERIFY_BLOCK"),
+    ],
+)
+def test_startup_rejects_unresolvable_decode_switches(
+    monkeypatch, vllm_config, env, match
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match=match):
+        TpuPlatform.check_and_update_config(vllm_config)

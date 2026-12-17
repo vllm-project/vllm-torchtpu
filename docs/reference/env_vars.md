@@ -162,6 +162,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
+| `TPU_BATCHED_RPA_VERIFY_BLOCK` | `None` | Opt-in. Decode block of the batched RPA kernel for speculative verify windows: `"window"` keeps the kernel's default KV block and sequences per block but computes the whole window per KV block in one pass (bit-identical outputs). Other values are refused. Set, it is the parent switch of the `draft_one_query` path of `decode_switches.PATHS`: draft passes of one query per sequence run the one-query kernel at the verify window's KV block. |
 
 ### Sparse MLA SparseCore gather ring
 

@@ -87,3 +87,36 @@ def test_get_reads_the_switches_through_envs(monkeypatch, parent, paths):
     monkeypatch.setenv(ds.FAST_PATHS, parent)
     monkeypatch.setenv(ds.FAST_PATHS_OFF, "fast_b")
     assert ds.get().paths == paths
+
+
+@pytest.mark.parametrize(
+    "env,paths",
+    [
+        ({}, set()),
+        ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, {"draft_one_query"}),
+    ],
+)
+def test_the_table_paths_follow_their_parent_variables(monkeypatch, env, paths):
+    for name in (
+        "TPU_BATCHED_RPA_VERIFY_BLOCK",
+        "TPU_DECODE_FAST_PATHS",
+        "TPU_DECODE_FAST_PATHS_OFF",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert ds.get().paths == paths
+
+
+def test_the_off_list_leaves_draft_one_query_off(monkeypatch):
+    monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", "window")
+    monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", "draft_one_query")
+    sw = ds.get()
+    assert not sw.path("draft_one_query")
+
+
+@pytest.mark.parametrize("value", ["windows", "4096,4", ""])
+def test_an_invalid_verify_block_refuses_when_the_switches_resolve(monkeypatch, value):
+    monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", value)
+    with pytest.raises(ValueError, match="TPU_BATCHED_RPA_VERIFY_BLOCK"):
+        ds.get()
