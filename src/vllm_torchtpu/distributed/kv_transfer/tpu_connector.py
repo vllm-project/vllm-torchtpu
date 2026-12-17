@@ -189,47 +189,6 @@ class _Stage3TransferGroup:
     page_tokens: int
     window_tokens: int | None = None
     request_state: bool = False
-    # A request-state group whose block table is indexed by block column
-    # (align-mode Mamba under prefix caching): the running state is the last
-    # of ``ceil(num_tokens / page_tokens)`` entries, and only it moves.
-    positional_state: bool = False
-    # A request-state group with speculative checkpoints (an MTP decode):
-    # the committed state is followed by ``K`` speculative entries, and only
-    # the committed one is a transfer target. In none mode the table is
-    # exactly those ``K + 1`` entries; in align mode (a positional table) the
-    # ``K`` entries follow the block columns, so the committed state is the
-    # ``-(K + 1)``th of ``ceil(num_tokens / page_tokens) + K`` entries.
-    speculative_blocks: int = 0
-
-    def page_count(self, num_tokens: int) -> int:
-        if num_tokens < 0:
-            raise ValueError("Stage-3 transfer prefix cannot be negative")
-        if self.request_state:
-            return int(num_tokens > 0)
-        return (num_tokens + self.page_tokens - 1) // self.page_tokens
-
-    def transfer_pages(self, ids: Sequence[int], num_tokens: int) -> list[int] | None:
-        """The pages of this group's table that a transfer of ``num_tokens``
-        moves: the live state page of a positional state table (None if the
-        table is not a committed prefix of that length), the table otherwise.
-        """
-        speculative = self.speculative_blocks if self.request_state else 0
-        if speculative and not self.positional_state:
-            pages = list(ids)
-            if num_tokens <= 0 or len(pages) != speculative + 1:
-                return None
-            return pages[:1]
-        if not self.positional_state:
-            return list(ids)
-        pages = list(ids)
-        if (
-            num_tokens <= 0
-            or len(pages)
-            != (num_tokens + self.page_tokens - 1) // self.page_tokens + speculative
-        ):
-            return None
-        committed = pages[-(speculative + 1)]
-        return [committed]
 
 
 def _stage3_handoff_prefix(num_prompt_tokens: int, align_tokens: int) -> int:

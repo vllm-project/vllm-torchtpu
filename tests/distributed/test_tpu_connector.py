@@ -7894,3 +7894,95 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+class TestStage3HandoffAlign:
+    @pytest.mark.parametrize(
+        ("prompt_tokens", "align_tokens", "expected"),
+        [
+            (33, 0, 32),
+            (33, 16, 32),
+            (40, 16, 32),
+            (10, 16, 9),
+        ],
+    )
+    def test_handoff_prefix_alignment(self, prompt_tokens, align_tokens, expected):
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            _stage3_handoff_prefix,
+        )
+
+        assert _stage3_handoff_prefix(prompt_tokens, align_tokens) == expected
+
+    def test_negative_handoff_align_env_raises(self, monkeypatch):
+        monkeypatch.setenv("TPU_RAIDEN_HANDOFF_ALIGN_TOKENS", "-1")
+        with pytest.raises(ValueError, match="must be >= 0"):
+            _ = tpu_envs.TPU_RAIDEN_HANDOFF_ALIGN_TOKENS
+
+    @pytest.mark.parametrize(
+        ("prompt_tokens", "align", "expected_keep"),
+        [
+            (33, 16, 32),
+            (40, 16, 32),
+            (10, 16, 9),
+            (64, 16, 48),
+            (48, 32, 32),
+            (32, 0, 31),
+        ],
+    )
+    def test_mamba_truncation_aligns_and_refreshes_block_hashes(
+        self, monkeypatch, prompt_tokens, align, expected_keep
+    ):
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.kv_cache_utils import (
+            get_request_block_hasher,
+            init_none_hash,
+        )
+        from vllm.v1.request import Request
+
+        init_none_hash(lambda x: str(x).encode())
+        block_hasher = get_request_block_hasher(16, lambda x: str(x).encode())
+        req = Request(
+            request_id="req-align",
+            prompt_token_ids=list(range(prompt_tokens)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=block_hasher,
+        )
+        expected_req = Request(
+            request_id="req-align-expected",
+            prompt_token_ids=list(range(expected_keep)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=block_hasher,
+        )
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16)
+        producer._stage3_mamba_group_indices = [1]
+        monkeypatch.setenv("TPU_RAIDEN_HANDOFF_ALIGN_TOKENS", str(align))
+
+        producer.on_new_request(req)
+
+        assert req.num_prompt_tokens == expected_keep
+        assert req.prompt_token_ids == list(range(expected_keep))
+        assert req._all_token_ids == list(range(expected_keep))
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == expected_keep
+        assert len(req.block_hashes) == expected_keep // 16
+        assert req.block_hashes == expected_req.block_hashes
+
+    def test_windowed_only_producer_ignores_handoff_align(self, monkeypatch):
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16)
+        producer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16, window_tokens=64),
+        )
+        req = SimpleNamespace(
+            request_id="req-swa",
+            prompt_token_ids=list(range(40)),
+            _all_token_ids=list(range(40)),
+            num_prompt_tokens=40,
+            kv_transfer_params=None,
+        )
+        monkeypatch.setenv("TPU_RAIDEN_HANDOFF_ALIGN_TOKENS", "16")
+
+        producer.on_new_request(req)
+
+        assert req.num_prompt_tokens == 39
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == 39
