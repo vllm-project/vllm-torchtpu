@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -1665,13 +1664,19 @@ def test_dtypes_from_hf_config_tpu_serving_bound_and_hf_config_diffs() -> None:
     assert glm_no_fp8.kv_source == "default"
     assert glm_no_fp8.hf_config_diffs == ()
 
-    restored_ns = argparse.Namespace(
-        weight_dtype=None,
-        expert_weight_dtype=None,
-        aux_dtype=None,
-        kv_dtype="bf16",
-        state_dtype="fp32",
-        act=None,
+    parser = cli.build_parser()
+    restored_ns = parser.parse_args(
+        [
+            "solve",
+            "--config",
+            "unused.json",
+            "--max-chips",
+            "4",
+            "--kv-dtype",
+            "bf16",
+            "--state-dtype",
+            "fp32",
+        ]
     )
     restored = cli.resolve_dtypes_from_args(
         restored_ns, qwen_fp8_cfg, chip=CHIPS["tpu7x"]
@@ -1682,13 +1687,16 @@ def test_dtypes_from_hf_config_tpu_serving_bound_and_hf_config_diffs() -> None:
     assert restored.state_source == "flag"
     assert restored.hf_config_diffs == ()
 
-    int8_ns = argparse.Namespace(
-        weight_dtype=None,
-        expert_weight_dtype=None,
-        aux_dtype=None,
-        kv_dtype="int8",
-        state_dtype=None,
-        act=None,
+    int8_ns = parser.parse_args(
+        [
+            "solve",
+            "--config",
+            "unused.json",
+            "--max-chips",
+            "4",
+            "--kv-dtype",
+            "int8",
+        ]
     )
     int8_override = cli.resolve_dtypes_from_args(
         int8_ns, qwen_fp8_cfg, chip=CHIPS["tpu7x"]
