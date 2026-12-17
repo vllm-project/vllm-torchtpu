@@ -200,6 +200,8 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC` | `0.25` | Fraction of each SLRU-managed host-tier class reserved for probation (strictly in (0, 1); default 0.25 -> 25% probation, 75% protected). Only read when VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY enables SLRU. Host-only. |
 | `VLLM_TPU_OFFLOAD_VICTIM_ASYNC` | `0` | With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: N > 0 evicts ahead up to N blocks per pool from the head of the free queue, stores them without waiting, and holds them out of the free queue and prefix cache until each store job is terminal, so allocations take clean blocks instead of evicting and draining a store in the schedule pass. An allocation the free queue cannot hold drains the parked jobs first (synchronous fallback). 0 (default) off. Scheduler-only; device programs unchanged. |
 | `VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE` | `False` | With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: exclusive restore. Once a load from the host tier lands, its local host copy is evicted via KVCacheStore.evict (which erases only unpinned host entries), so the tier does not hold a duplicate of a block HBM now holds; HBM's later eviction stores it again. Needs a Raiden build with KVCacheStore.evict. Host-only. |
+| `QWEN4_EXP_PD_DRAFT_CACHE` | `False` | P/D producer: make the producer's draft KV prefix-cacheable (core/producer_draft_cache.py). Unset, "" or "0": off; "1": on; any other value raises. Requires QWEN4_EXP_PD_DRAFT_KV on the same engine. Host-only. |
+| `QWEN4_EXP_PD_DRAFT_KV` | `False` | P/D producer: the engine sends its draft KV with the target KV. Checked only with QWEN4_EXP_PD_DRAFT_CACHE=1, which requires it. Host-only. |
 
 ---
 
