@@ -19,10 +19,9 @@ buildkite/ci_selector/recorders/fnrec/fnrec.py at ec20a876f0b9. Changes:
     vllm-torchtpu sets it to `vllm_torchtpu`.
   * FNREC_TESTS_ROOT: the tests directory, for repos whose tests/ is not an
     importable package (upstream reads it off the `tests` module only).
-  * A forked multiprocessing child writes `#end`: the fork hook opens its
-    file without arming the exit hooks, a Finalize that multiprocessing
-    cleared is registered again on the next write, and a
-    multiprocessing after-fork hook arms them in a child that never writes.
+  * A forked multiprocessing child writes `#end`: a Finalize that
+    multiprocessing cleared is registered again on the next write, and a
+    multiprocessing after-fork hook arms it in a child that never writes.
 Otherwise kept as upstream, so a few comments describe upstream's setup:
 here recording starts on the first FNREC_PACKAGE (vllm_torchtpu) import, and
 no test pins _LIBS to a handwritten list.
@@ -180,18 +179,17 @@ def _resolve_tests_root():
     """
     mod = sys.modules.get("tests")
     path = getattr(mod, "__path__", None)
-    if not path:
-        if _TESTS_ROOT_ENV and os.path.isdir(_TESTS_ROOT_ENV):
-            return os.path.join(_TESTS_ROOT_ENV, "")
-        return None
-    try:
-        # A namespace package can span several directories.
-        for entry in list(path):
-            root = os.path.join(entry, "")
-            if not any(d in root for d in _SITE_DIRS):
-                return root
-    except Exception:
-        pass
+    if path:
+        try:
+            # A namespace package can span several directories.
+            for entry in list(path):
+                root = os.path.join(entry, "")
+                if not any(d in root for d in _SITE_DIRS):
+                    return root
+        except Exception:
+            pass
+    if _TESTS_ROOT_ENV and os.path.isdir(_TESTS_ROOT_ENV):
+        return os.path.join(_TESTS_ROOT_ENV, "")
     return None
 
 
@@ -216,11 +214,8 @@ def _package_of(filename):
     return None
 
 
-def _out(arm_hooks=True):
+def _out():
     """Append-only descriptor for this process, created with a header.
-
-    The fork hook passes arm_hooks=False: multiprocessing drops a Finalize
-    registered there, so the child's first write arms the hooks instead.
 
     Written as each function is first seen, not batched. With DISABLE that is
     one write per function. Batching lost the teardown functions, which run
@@ -243,8 +238,7 @@ def _out(arm_hooks=True):
         _fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
         _fd_pid = pid
         _write(_fd, _header(pid))
-    if arm_hooks:
-        _arm_exit_hooks(pid)
+    _arm_exit_hooks(pid)
     return _fd
 
 
@@ -285,13 +279,9 @@ def _emit(text):
 def _arm_exit_hooks(pid):
     """Register the clean-exit marker in whichever process we are now in.
 
-    Not at startup or in the fork hook: multiprocessing clears the inherited
-    finalizer registry in the child after fork hooks run, so anything earlier
-    is dropped. Doing it on first write lands after that in every process.
-    A write can still happen inside a fork hook (fnrec installed in
-    site-packages records its own calls as `#pkg`, and so does a later
-    library's fork hook), so a Finalize that was cleared since is registered
-    again, here on the next write and by `_after_mp_fork`.
+    multiprocessing clears the inherited finalizer registry in a forked child
+    after os.register_at_fork hooks run, so a Finalize registered there is
+    dropped and re-registered on the next write and by `_after_mp_fork`.
     """
     global _hooks_pid, _finalizer
     if _hooks_pid != pid:
@@ -583,7 +573,7 @@ def _after_in_child():
         sys.monitoring.restart_events()
     except Exception:
         pass
-    _out(arm_hooks=False)
+    _out()
 
 
 def _claim_tool_id():
