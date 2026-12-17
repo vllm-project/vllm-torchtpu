@@ -189,6 +189,9 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
 
 # EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits): T96 needs 2 next to the program (AOT 12-16)
 EP_SLOTS = {}  # 3 everywhere (T96 fits: see ws_period SCORES_SCOPED / SHARE_XA, bf16 gate)
+# MKB_WS_EP_SLOTS="128:4" (or ";"-joined): per-T override (with MKB_EP_SCOPE c768 at T128: 4 slots, AOT 12-17)
+EP_SLOTS.update({int(a): int(b) for a, b in (kv.split(":") for kv in
+                                             os.environ.get("MKB_WS_EP_SLOTS", "").replace(";", ",").split(",") if kv)})
 
 
 def envs_kv_stack() -> bool:

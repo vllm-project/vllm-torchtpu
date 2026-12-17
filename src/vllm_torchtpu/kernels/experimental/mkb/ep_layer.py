@@ -78,10 +78,11 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     if mk.rh_form(hier) is not None:
         hier = mk.rh_normalize(hier, mp, h, n)
     sk = epr.scope_knobs(scope, t)
-    chunk = epr.scope_chunk(sk, chunk)
-    assert h % chunk == 0 and f % chunk == 0, ("stream chunk rows divide H and F", chunk, h, f)
+    if epr.scope_chunk(sk, None) is not None:  # scope c<N>
+        chunk = epr.scope_chunk(sk, chunk)
+        assert h % chunk == 0 and f % chunk == 0, ("stream chunk rows divide H and F", chunk, h, f)
     tc = t if row_chunk is None or int(row_chunk) >= t else int(row_chunk)
-    assert t % tc == 0 and tc % 16 == 0, ("row_chunk: a multiple of 16 dividing T", t, tc)
+    assert tc == t or (t % tc == 0 and tc % 16 == 0), ("row_chunk: a multiple of 16 dividing T", t, tc)
     assert tc == t or num_moves == 0, "row_chunk < T: replica moves count hits over the whole step (num_moves 0 only)"
     assert num_moves or (groups == local and not refine), "num_moves 0: groups == local, refine 0"
     geom = epr.EpGeom(t=tc, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
