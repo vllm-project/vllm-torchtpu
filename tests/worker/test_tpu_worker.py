@@ -1460,7 +1460,16 @@ def _check_engine_patches(stage: str = "engine_core"):
         for p in patch_registry.PATCHES
         if "engine_core" in p.stages and stage in p.stages
     }
-    assert expected <= patch_registry._applied
+    # The L6 engine-alloc hooks decline (their callbacks return False and this
+    # registry records only applied patches) unless their lever is set.
+    from vllm_torchtpu.core import l6_engine_alloc
+
+    declined = set()
+    if not l6_engine_alloc.configured():
+        declined = {
+            t for t in expected if t.startswith("vllm_torchtpu.core.l6_engine_alloc:")
+        }
+    assert expected - declined <= patch_registry._applied
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes
     )
