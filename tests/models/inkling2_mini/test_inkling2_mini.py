@@ -804,7 +804,8 @@ _ATTENTION_METADATA = (
 
 def _host_attention(*args, sm_scale, sliding_window, **meta):
     """``attention.inkling2_attention`` on the host; ``args`` = (q, k, v,
-    rel, rel_proj, sink, kv_cache)."""
+    rel, rel_proj_reversed, sink, kv_cache)."""
+    args = (*args[:4], args[4].flip(-1), *args[5:])
     kv_cache = args[-1]
     fn = _jitted(
         attention.rel_sink_paged_attention,

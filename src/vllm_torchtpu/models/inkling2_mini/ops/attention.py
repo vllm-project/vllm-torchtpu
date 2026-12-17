@@ -340,7 +340,7 @@ def inkling2_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     rel_states: torch.Tensor,
-    rel_proj: torch.Tensor,
+    rel_proj_reversed: torch.Tensor,
     sink: torch.Tensor,
     kv_cache: torch.Tensor,
     *,
@@ -352,14 +352,17 @@ def inkling2_attention(
     sliding_window: int | None,
 ) -> torch.Tensor:
     """Torch entry of the Pallas ``rel_sink_attention`` kernel; updates
-    ``kv_cache`` in place and returns the attention output."""
+    ``kv_cache`` in place and returns the attention output. Arguments as
+    ``rel_sink_paged_attention`` but ``rel_proj_reversed``, ``rel_proj`` with
+    its columns reversed once at weight load (a per-call reverse costs ~0.7 us
+    a layer)."""
     new_kv_cache, out = _attention_op(
         kv_cache,
         q,
         k,
         v,
         rel_states,
-        rel_proj,
+        rel_proj_reversed,
         sink,
         block_tables,
         seq_lens,
@@ -380,7 +383,7 @@ def _attention_op(
     k: jax.Array,
     v: jax.Array,
     rel_states: jax.Array,
-    rel_proj: jax.Array,
+    rel_proj_reversed: jax.Array,
     sink: jax.Array,
     block_tables: jax.Array,
     seq_lens: jax.Array,
@@ -394,7 +397,7 @@ def _attention_op(
         k,
         v,
         rel_states,
-        rel_proj,
+        rel_proj_reversed,
         sink,
         kv_cache,
         block_tables,
@@ -403,6 +406,7 @@ def _attention_op(
         request_distribution,
         sm_scale=sm_scale,
         sliding_window=sliding_window or None,
+        rel_proj_reversed=True,
     )
     return kv_cache, out
 

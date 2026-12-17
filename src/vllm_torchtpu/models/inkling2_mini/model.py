@@ -223,6 +223,10 @@ def _parameter(
     return param
 
 
+def _load_reversed_columns(param: nn.Parameter, weight: torch.Tensor) -> None:
+    default_weight_loader(param, weight.flip(-1))
+
+
 def _kv_head_linear(
     input_size: int, total_heads: int, head_size: int, quant_config, prefix: str
 ) -> ReplicatedLinear:
@@ -360,7 +364,9 @@ class Inkling2Attention(nn.Module):
         self.r_scale = _parameter(
             (self.num_heads, config.d_rel), dtype, head_shard_loader(num_heads)
         )
-        self.rel_proj = _parameter((config.d_rel, config.rel_extent), dtype)
+        self.rel_proj_reversed = _parameter(
+            (config.d_rel, config.rel_extent), dtype, _load_reversed_columns
+        )
         kv_channels = self.num_kv_heads * self.head_dim
         taps_loader = (
             head_shard_loader(num_kv_heads, transform=_load_conv_taps)
@@ -465,7 +471,7 @@ class Inkling2Attention(nn.Module):
             k,
             v,
             rel,
-            self.rel_proj,
+            self.rel_proj_reversed,
             sink,
             kv_cache,
             block_tables=metadata.block_tables,
@@ -897,7 +903,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         ("model.llm.", "model."),
         (".q_l2_clip.scale", ".q_scale"),
         (".rel_l2_clip.scale", ".r_scale"),
-        (".rel_logits_proj.proj", ".rel_proj"),
+        (".rel_logits_proj.proj", ".rel_proj_reversed"),
         (".k_sconv.weight_proj", ".k_dyn_proj.weight"),
         (".v_sconv.weight_proj", ".v_dyn_proj.weight"),
         (".k_sconv.weight", ".k_taps"),

@@ -171,11 +171,12 @@ def _cdiv(x: jax.Array, d: int) -> jax.Array:
     return _div(x + d - 1, d)
 
 
-def _padded_reversed_proj(rel_proj: jax.Array, geo: _Geometry) -> jax.Array:
-    """``[R, W]``: column ``y`` is ``rel_proj[:, anchor - y]``, 0 outside."""
+def _padded_reversed_proj(reversed_proj: jax.Array, geo: _Geometry) -> jax.Array:
+    """``[R, W]``: column ``y`` is ``rel_proj[:, anchor - y]``, 0 outside;
+    ``reversed_proj`` is ``rel_proj[:, ::-1]``."""
     left = geo.anchor - geo.rel_extent + 1
     right = geo.padded_proj_width - left - geo.rel_extent
-    return jnp.pad(rel_proj[:, ::-1], ((0, 0), (left, right))).astype(geo.bias_dtype)
+    return jnp.pad(reversed_proj, ((0, 0), (left, right))).astype(geo.bias_dtype)
 
 
 def _kernel(
@@ -902,10 +903,13 @@ def rel_sink_paged_attention(
     decode_sets: int = 3,
     decode_width_step: int | None = None,
     dma_pages: int = 8,
+    rel_proj_reversed: bool = False,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Returns ``(out [T, Hq, D] in q.dtype, updated kv_cache)``; arguments as
-    ``ops.attention.rel_sink_paged_attention``.
+    ``ops.attention.rel_sink_paged_attention``. With ``rel_proj_reversed``,
+    ``rel_proj`` holds its columns in reverse order (column ``j`` for distance
+    ``rel_extent - 1 - j``), as the model stores it.
 
     bf16 ``rel_states`` (as the model passes them) run the bias matmul in one
     bf16 pass with an fp32 accumulator; fp32 ones at HIGHEST precision.
@@ -1052,7 +1056,9 @@ def rel_sink_paged_attention(
         jnp.concatenate(
             [rel_states.reshape(num_tokens, -1).astype(f32), sink.astype(f32)], axis=1
         )[:, None],
-        _padded_reversed_proj(rel_proj, geo),
+        _padded_reversed_proj(
+            rel_proj if rel_proj_reversed else rel_proj[:, ::-1], geo
+        ),
         kv_cache,
     )
     return out.reshape(q.shape).astype(q.dtype), kv_cache

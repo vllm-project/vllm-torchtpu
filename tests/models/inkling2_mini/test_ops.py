@@ -333,6 +333,26 @@ def test_pallas_attention_model_geometry(window: int | None) -> None:
     )  # fmt: skip
 
 
+def _pallas_reversed_proj(q, k, v, rel_states, rel_proj, *args, **kwargs):
+    """The kernel fed ``rel_proj`` as the model stores it (columns reversed)."""
+    return _PALLAS(
+        q, k, v, rel_states, rel_proj[:, ::-1], *args, rel_proj_reversed=True, **kwargs
+    )
+
+
+@pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
+def test_pallas_attention_reversed_rel_proj(window: int | None) -> None:
+    """The model's load-time reversed ``rel_proj`` gives the same attention."""
+    reqs = [Req(1023, 1), Req(5073, 1), Req(1100, 130), Req(0, 60)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
+            num_tokens=200, kv_dtype=jnp.float8_e4m3fn,
+        ),
+        attend=_pallas_reversed_proj,
+    )  # fmt: skip
+
+
 @pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
 @pytest.mark.parametrize("decode_group", [None, 3])
 def test_pallas_attention_decode_groups(window: int | None, decode_group) -> None:
