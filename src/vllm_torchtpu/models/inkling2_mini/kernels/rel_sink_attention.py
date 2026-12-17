@@ -1021,6 +1021,10 @@ def rel_sink_paged_attention(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=48 << 20,
+            # Page indices are clipped (phys_page) and token ranges follow
+            # query_start_loc; the checks cost ~12 scalar ops per page copy,
+            # serial on the decode path.
+            disable_bounds_checks=True,
         ),
         interpret=interpret,
     )(
