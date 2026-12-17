@@ -218,7 +218,9 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 vocabulary-parallel LM-head sampling (off by default, `"off"`):
 
 - `"greedy"` enables vocabulary-parallel argmax on all-greedy steps without
-  logprobs, structured outputs, `min_tokens`, or `repetition_penalty`.
+  logprobs, `min_tokens`, or `repetition_penalty`, including non-speculative
+  structured-output steps when the LM head shard is 32-aligned and has no added
+  vocabulary.
 - `"all"` enables both `"greedy"` and non-greedy sampling directly from each TP
   rank's LM head shard (`layers/adapter/sample/distributed_sampling.py`),
   avoiding the `[batch, vocab]` logit `all-gather` and full-vocabulary uniform
@@ -232,9 +234,9 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
   - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
     greedy rows run both paths and select per row.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
-`thinking_token_budget` fall back to full logits. Ineligible model/parallelism
+Chunks with `top_p` without `top_k` or `top_k > 100`, non-greedy structured
+outputs, speculative structured outputs, and steps with logprobs, `min_tokens`,
+`repetition_penalty`, or `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
 log one warning at load and fall back to full logits.

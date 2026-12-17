@@ -308,6 +308,9 @@ class ExecuteModelState:
     # logits_list holds the greedy tokens ([rows, 1]), not logits
     # (TPU_GREEDY_TOP_TOKENS).
     top_tokens: bool = False
+    # logits_list holds selected hidden states ([rows, hidden_size]) for the
+    # TP-sharded greedy structured-output path (masked_greedy_top_tokens).
+    sharded_greedy_sd: bool = False
     # Per chunk, the distributed sampling mode when logits_list[i] holds
     # selected hidden states ([rows, hidden_size]), or None for full logits.
     distributed_sampling_modes: list[
@@ -1396,6 +1399,9 @@ class TPUModelRunner(GPUModelRunner):
         self._bf16_moe_skip_policy = moe_skip_policy.Bf16MoeSkipPolicy(enabled=False)
         # Set at load when TPU_GREEDY_TOP_TOKENS is on.
         self._greedy_head_owner: torch.nn.Module | None = None
+        # Set at load when _greedy_head_owner supports TP-sharded greedy
+        # structured-output masking (32-aligned shard, registered bounds, non-spec).
+        self._sharded_greedy_sd_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
 
@@ -4932,8 +4938,15 @@ class TPUModelRunner(GPUModelRunner):
         ] = []
         is_draft_model = self._is_async_drafter
         top_tokens = self._greedy_top_tokens_this_step()
+        sharded_greedy_sd = (
+            not top_tokens
+            and getattr(self, "_sharded_greedy_sd_owner", None) is not None
+            and self._sharded_greedy_sd_this_step()
+        )
         can_use_distributed = (
-            not top_tokens and self._distributed_sampling_step_eligible()
+            not top_tokens
+            and not sharded_greedy_sd
+            and self._distributed_sampling_step_eligible()
         )
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
@@ -5235,7 +5248,7 @@ class TPUModelRunner(GPUModelRunner):
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
-                    elif chunk_dist_mode is not None:
+                    elif sharded_greedy_sd or chunk_dist_mode is not None:
                         logits = self.select_sample_hidden_states(
                             hidden_states, logits_indices
                         )
@@ -5265,7 +5278,7 @@ class TPUModelRunner(GPUModelRunner):
                     logits = self.compute_top_tokens_from_hidden_states(
                         sample_hidden_states
                     )
-                elif chunk_dist_mode is not None:
+                elif sharded_greedy_sd or chunk_dist_mode is not None:
                     logits = sample_hidden_states
                 else:
                     logits = self.compute_logits_from_hidden_states(
@@ -5358,6 +5371,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_state_indices_list=mamba_state_indices_list,
             mamba_boundary_plans=mamba_boundary_plans,
             top_tokens=top_tokens,
+            sharded_greedy_sd=sharded_greedy_sd,
             distributed_sampling_modes=distributed_sampling_modes,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
@@ -5960,6 +5974,7 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         top_tokens: bool,
+        sharded_greedy_sd: bool = False,
         distributed_mode: (
             distributed_sampling_ops.DistributedSamplingMode | None
         ) = None,
@@ -5989,6 +6004,23 @@ class TPUModelRunner(GPUModelRunner):
         default raw_logprobs mode precedes its logits processors (the TPU runner
         has no logprobs_mode).
         """
+        if sharded_greedy_sd:
+            assert (
+                not top_tokens
+                and distributed_mode is None
+                and not is_spec_step
+                and not min_toks
+                and not rep_pen
+                and not processors
+            )
+            with self._stage_timing.stage("sample"):
+                selected = self._sample_sharded_greedy_sd(
+                    logits,
+                    grammar_output,
+                    cur_start_idx,
+                    cur_end_idx,
+                )
+            return selected, logits
         if distributed_mode is not None:
             assert (
                 not top_tokens
@@ -6312,6 +6344,16 @@ class TPUModelRunner(GPUModelRunner):
             "distributed_sampling chosen with grammar, logprobs, a request below "
             "min_tokens, or repetition_penalty"
         )
+        assert not state.sharded_greedy_sd or (
+            not state.top_tokens
+            and not has_distributed_sampling
+            and not needs_logprobs
+            and not min_toks
+            and not rep_pen
+        ), (
+            "sharded_greedy_sd chosen with top_tokens, distributed_sampling, "
+            "logprobs, a request below min_tokens, or repetition_penalty"
+        )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
         # request counts; kept at bucketed shapes so the async D2H copy hits
@@ -6332,6 +6374,8 @@ class TPUModelRunner(GPUModelRunner):
         is_spec_step = any(md is not None for md in state.spec_decode_metadata_list)
         if state.top_tokens:
             greedy_top_tokens.log_step_path(is_spec_step, self.input_batch.req_ids)
+        elif state.sharded_greedy_sd:
+            greedy_top_tokens.log_sharded_sd_path(self.input_batch.req_ids)
         # Per-chunk mamba slot ids (hybrid + spec decode only; None entries
         # otherwise) for the read-offset scatter after sampling.
         mamba_idx_list = state.mamba_state_indices_list or [None] * len(
@@ -6392,6 +6436,9 @@ class TPUModelRunner(GPUModelRunner):
         elif is_spec_step:
             assert not has_distributed_sampling, (
                 "distributed_sampling chosen on a speculative verify step"
+            )
+            assert not state.sharded_greedy_sd, (
+                "sharded_greedy_sd chosen on a speculative verify step"
             )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
@@ -6542,6 +6589,7 @@ class TPUModelRunner(GPUModelRunner):
                     cur_start_idx=cur_start_idx,
                     cur_end_idx=cur_end_idx,
                     top_tokens=state.top_tokens,
+                    sharded_greedy_sd=state.sharded_greedy_sd,
                     distributed_mode=dist_mode,
                     all_greedy=all_greedy,
                     sampling_generator=sampling_generator,
@@ -7030,6 +7078,19 @@ class TPUModelRunner(GPUModelRunner):
                         self.model, self._dp_lockstep_enabled(), vp_sampling
                     )
                 )
+            if self._greedy_head_owner is not None:
+                self._sharded_greedy_sd_owner = (
+                    greedy_top_tokens.resolve_sharded_greedy_sd_owner(
+                        self.model,
+                        self._dp_lockstep_enabled(),
+                        self.vocab_size,
+                        speculative=self.speculative_config is not None,
+                    )
+                )
+                if self._sharded_greedy_sd_owner is not None:
+                    self.structured_decoding_manager.configure_sharded_vocab(
+                        self._sharded_greedy_sd_owner
+                    )
             if vp_sampling is distributed_sampling.VocabParallelSamplingConfig.ALL:
                 self._distributed_sampling_owner = (
                     distributed_sampling.resolve_head_owner(
@@ -8102,16 +8163,60 @@ class TPUModelRunner(GPUModelRunner):
                     synchronize_tensors(out)
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
-        if not self.get_pcp_planner().uses_selected_logits_hidden_states:
+        if self.get_pcp_planner().uses_selected_logits_hidden_states:
+            with self._precompile_timed("compute_top_tokens_from_hidden_states"):
+                for num_reqs in self.num_reqs_paddings:
+                    dummy_hidden = torch.zeros(
+                        (num_reqs, hsize),
+                        dtype=self._hidden_states_dtype,
+                    ).to(self.device)
+                    out = self.compute_top_tokens_from_hidden_states(dummy_hidden)
+                    synchronize_tensors(out)
+        self._precompile_sharded_greedy_sd()
+
+    def _precompile_sharded_greedy_sd(self) -> None:
+        if self._sharded_greedy_sd_owner is None:
             return
-        with self._precompile_timed("compute_top_tokens_from_hidden_states"):
+        hsize = self.model_config.get_hidden_size()
+        if (
+            self._distributed_sampling_owner is None
+            and not self.get_pcp_planner().uses_selected_logits_hidden_states
+        ):
+            with self._precompile_timed("select_sample_hidden_states"):
+                for num_tokens in self.num_tokens_paddings:
+                    dummy_hidden = torch.zeros(
+                        (num_tokens, hsize),
+                        dtype=self._hidden_states_dtype,
+                        device=self.device,
+                    )
+                    for num_reqs in self.num_reqs_paddings:
+                        indices = torch.zeros(
+                            num_reqs, dtype=torch.int32, device=self.device
+                        )
+                        out = self.select_sample_hidden_states(dummy_hidden, indices)
+                        synchronize_tensors(out)
+                        if num_reqs >= min(num_tokens, self.max_num_reqs):
+                            break
+        # Iterate unrotated: sample_sharded_greedy_sd executes a TP all-gather,
+        # so every TP rank must warm buckets in identical order.
+        sd_mgr = self.structured_decoding_manager
+        assert sd_mgr.device_dummy_sharded_bitmask is not None
+        arange = sd_mgr.structured_decode_arange
+        with self._precompile_timed("sample_sharded_greedy_sd"):
             for num_reqs in self.num_reqs_paddings:
                 dummy_hidden = torch.zeros(
                     (num_reqs, hsize),
                     dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                out = self.compute_top_tokens_from_hidden_states(dummy_hidden)
+                    device=self.device,
+                )
+                out = self.sample_sharded_greedy_sd(
+                    dummy_hidden,
+                    sd_mgr.device_all_false_require[:num_reqs],
+                    sd_mgr.device_dummy_sharded_bitmask[:num_reqs],
+                    arange,
+                )
                 synchronize_tensors(out)
+                logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_distributed_sampling(self) -> None:
         if self._distributed_sampling_owner is None:
@@ -10917,9 +11022,88 @@ class TPUModelRunner(GPUModelRunner):
         # logits before picking a token.
         return (
             self._greedy_head_owner is not None
-            and greedy_top_tokens.step_eligible(self.input_batch, self.requests)
+            and greedy_top_tokens.step_eligible(
+                self.input_batch,
+                self.requests,
+                warn_on_structured_output=(
+                    getattr(self, "_sharded_greedy_sd_owner", None) is None
+                ),
+            )
             and not _step_has_min_tokens_or_rep_pen(self)
         )
+
+    def _sharded_greedy_sd_this_step(self) -> bool:
+        return (
+            self._sharded_greedy_sd_owner is not None
+            and self.speculative_config is None
+            and greedy_top_tokens.step_eligible_sharded_sd(
+                self.input_batch, self.requests
+            )
+            and not _step_has_min_tokens_or_rep_pen(self)
+            and not (
+                self._thinking_budget
+                and any(
+                    req_id in self._thinking_budget.requests
+                    for req_id in self.input_batch.req_id_to_index
+                )
+            )
+        )
+
+    @tpu_compile
+    def sample_sharded_greedy_sd(
+        self,
+        hidden_states: torch.Tensor,
+        require_sd: torch.Tensor,
+        local_bitmask: torch.Tensor,
+        arange: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._sharded_greedy_sd_owner is None:
+            raise RuntimeError(
+                "sharded greedy structured-output path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.masked_greedy_top_tokens(
+            self._sharded_greedy_sd_owner,
+            hidden_states,
+            require_sd,
+            local_bitmask,
+            arange,
+        )
+
+    def _sample_sharded_greedy_sd(
+        self,
+        sample_hidden_states: torch.Tensor,
+        grammar_output: "GrammarOutput | None",
+        cur_start_idx: int,
+        cur_end_idx: int,
+    ) -> torch.Tensor:
+        num_reqs = cur_end_idx - cur_start_idx
+        padded_num_reqs = sample_hidden_states.shape[0]
+        with TraceAnnotation(
+            "SD:PrepareShardedInput",
+            num_reqs=num_reqs,
+            padded_num_reqs=padded_num_reqs,
+            cur_start_idx=cur_start_idx,
+            cur_end_idx=cur_end_idx,
+        ):
+            require_sd, local_bitmask, arange = (
+                self.structured_decoding_manager.prepare_sharded_structured_decoding_input(
+                    padded_num_reqs,
+                    sample_hidden_states.device,
+                    grammar_output,
+                    cur_start_idx,
+                    cur_end_idx,
+                )
+            )
+        with TraceAnnotation(
+            "SD:ShardedGreedySample",
+            num_reqs=num_reqs,
+            padded_num_reqs=padded_num_reqs,
+            cur_start_idx=cur_start_idx,
+            cur_end_idx=cur_end_idx,
+        ):
+            return self.sample_sharded_greedy_sd(
+                sample_hidden_states, require_sd, local_bitmask, arange
+            )
 
     @helper_compile("compute_selected_top_tokens")
     def compute_selected_top_tokens(
