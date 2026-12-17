@@ -31,7 +31,8 @@ def scatter_row_pairs(
     """``dst`` with ``dst[2 * p : 2 * p + 2] = rows[2 * i : 2 * i + 2]`` for
     every ``p = pairs[i] >= 0``.
 
-    The non-negative ``pairs`` must be distinct and below ``len(dst) // 2``.
+    The non-negative ``pairs`` must be distinct and below ``len(dst) // 2``
+    (not checked at run time: the kernel runs without DMA bounds checks).
     Every other row of ``dst`` is left in place (the output aliases ``dst``),
     so the cost is the ``len(pairs)`` copies, independent of ``len(dst)``.
     """
@@ -75,5 +76,11 @@ def scatter_row_pairs(
             scratch_shapes=[pltpu.SemaphoreType.DMA((num_pairs,))],
         ),
         input_output_aliases={2: 0},
+        # One small DMA per pair, each waited on under the predicate that
+        # started it. With the checks off, the contract above (pairs distinct
+        # and in range) is not checked at run time.
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True, disable_semaphore_checks=True
+        ),
         interpret=interpret,
     )(pairs.astype(jnp.int32), rows, dst)

@@ -366,7 +366,16 @@ def short_conv_step(
         ),
         # The pool follows the 5 scalar-prefetch operands, the xs and weights.
         input_output_aliases={5 + 2 * num_streams: num_streams},
-        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT_BYTES),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+            # Each call issues one state-row DMA in and one out per request,
+            # their slots in range by construction (``read_slots`` /
+            # ``write_slots``), and waits on every DMA it starts under the
+            # same predicate: the checks only cost scalar work (~1 us of a
+            # 5 us call at 32 requests on tpu7x).
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        ),
         interpret=interpret,
     )(
         starts.astype(jnp.int32),

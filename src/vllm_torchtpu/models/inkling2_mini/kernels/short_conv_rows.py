@@ -355,7 +355,14 @@ def tiled_short_conv(
         # The pool follows the 6 scalar-prefetch operands, x twice and the taps.
         input_output_aliases={9: 1},
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",), vmem_limit_bytes=_VMEM_LIMIT_BYTES
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+            # Per-request state DMAs to slots in range. A write starts in the
+            # tile of its request's last token and is waited on at the last
+            # step: write_slots names only requests whose tokens all lie
+            # below total (ops/sconv.py), so that tile always runs.
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         interpret=interpret,
     )(
