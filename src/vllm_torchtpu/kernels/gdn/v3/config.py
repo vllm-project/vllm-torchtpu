@@ -103,6 +103,11 @@ class GDNConfig:
     # window position and one value head at a time, with dense activations.
     # False computes them in wrapper.inner_kernel like every other tile.
     window_tile: bool = False
+    # The activations arrive as one [tokens, dim_size / num_lanes + 2,
+    # num_lanes] FP32 array: each token's qkv rows, then its b row and its a
+    # row (lanes padded with zeros), which window_tile reads directly. Only
+    # tiles that window_tile computes take it.
+    packed_tokens: bool = False
 
     @property
     def pair_v_heads(self) -> bool:
@@ -232,6 +237,8 @@ class GDNConfig:
         suffix = f"_w{self.window_size}" if self.window_size > 1 else ""
         if self.per_head_windows:
             suffix += "_wt"
+        if self.packed_tokens:
+            suffix += "_packed"
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
         if self.is_kda and self.beta_scale != 1.0:
