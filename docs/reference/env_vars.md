@@ -346,7 +346,12 @@ Host or kernel options of the prefill/decode configuration validated for Qwen3.8
 | `VLLM_TPU_FAST_CALL_LOG_EVERY` | `200` | Log fast-call engagement every N runner steps (0 = off). |
 | `VLLM_TPU_FAST_COMPILED_CALL` | `False` | Direct cache-entry dispatch for eligible torch.compile(backend="tpu") helpers. |
 | `VLLM_TPU_FUSED_READ_OFFSET_UPDATE` | `False` | Spec decode on hybrid models: scatter post-verify mamba read offsets of all groups in one compiled program. |
+| `VLLM_TPU_GC_AT_WAITS` | `False` | Engine core and workers: run due garbage collections while the main thread waits on a message queue or a token copy (runner/gc_at_waits.py). Host-only. |
+| `VLLM_TPU_GC_CENSUS` | `""` | Engine core: held-request counts separated by colons or commas ("0:60:90:120"); the first wait at or above each logs a census of the tracked heap and the length of one generation-2 pass. "" is off. Host-only. |
+| `VLLM_TPU_GC_FREEZE` | `False` | Engine core: gc.freeze() once the engine core is built, before the busy loop (runner/gc_at_waits.py). Host-only. |
+| `VLLM_TPU_GC_GEN2_PERIOD_S` | `0.0` | Engine core: seconds between generation-2 collections run at a message-queue wait; 0 leaves generation 2 to CPython. Host-only. |
 | `VLLM_TPU_GC_GEN2_THRESHOLD` | `0` | Engine core: generation-2 threshold set with the freeze; 0 keeps CPython's. Host-only. |
+| `VLLM_TPU_GC_UNTRACK_TOKEN_LISTS` | `False` | Engine core: untrack a request's prompt and all-token lists when the Request is built. Host-only. |
 | `VLLM_TPU_GC_WORKER` | `0` | Worker lockstep generation-2 GC period in steps (0 disables policy). |
 | `VLLM_TPU_GC_WORKER_LOG` | `False` | Install worker GC counters and periodic stats logging without changing GC policy. |
 | `VLLM_TPU_GDN_SEED_COPY_PACKED` | `False` | Upload a step's mamba seed-copy index tensors in one H2D per dtype and take device views, instead of one upload per tensor (host-only). |
