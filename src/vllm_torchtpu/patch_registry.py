@@ -224,6 +224,9 @@ PATCHES = (
 )
 
 _applied: set[str] = set()
+# Targets whose callback returned False (declined: inert in this process, may
+# apply at a later call). Bookkeeping only; nothing reads it to decide.
+_declined: set[str] = set()
 _applying: set[str] = set()
 _active_stages: set[Stage] = set()
 _lock = RLock()
@@ -288,7 +291,9 @@ def apply(
                 finally:
                     _applying.discard(patch.target)
                 if result is False:
+                    _declined.add(patch.target)
                     continue
+                _declined.discard(patch.target)
                 _applied.add(patch.target)
                 applied.append(patch.target)
         finally:

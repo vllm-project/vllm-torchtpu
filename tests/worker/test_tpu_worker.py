@@ -1423,6 +1423,28 @@ def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
     assert counter.frame_count == 1
 
 
+def test_a_declined_engine_patch_is_recorded_and_reached(monkeypatch):
+    """A callback that returns False declines: the target is recorded in
+    _declined, not in _applied, and the spawned-process check counts it as
+    reached."""
+    import sys
+    import types
+
+    probe = types.ModuleType("_tpu_declining_patch_probe")
+    probe.__dict__["decline"] = lambda: False
+    monkeypatch.setitem(sys.modules, probe.__name__, probe)
+    target = f"{probe.__name__}:decline"
+    monkeypatch.setattr(
+        patch_registry, "PATCHES", (patch_registry.Patch(target, ("engine_core",)),)
+    )
+    monkeypatch.setattr(patch_registry, "_applied", set())
+    monkeypatch.setattr(patch_registry, "_declined", set())
+    patch_registry.apply("engine_core")
+    assert target in patch_registry._declined
+    assert target not in patch_registry._applied
+    assert not _engine_patches_unreached()
+
+
 def test_real_patch_entrypoints_in_spawned_processes():
     import subprocess
     import sys
@@ -1449,14 +1471,24 @@ _original_engine_run = EngineCoreProc.run_engine_core
 _PARENT_MARKER = "parent_process_only"
 
 
+def _engine_patches_unreached(stage: str = "engine_core") -> set[str]:
+    """Engine-core patches of `stage` this process neither applied nor saw
+    decline (a callback that returns False is inert here, and reached)."""
+    expected = {
+        p.target
+        for p in patch_registry.PATCHES
+        if "engine_core" in p.stages and stage in p.stages
+    }
+    return expected - patch_registry._applied - patch_registry._declined
+
+
 def _check_engine_patches():
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine import core
 
     assert _PARENT_MARKER not in patch_registry._applied
-    expected = {p.target for p in patch_registry.PATCHES if "engine_core" in p.stages}
-    assert expected <= patch_registry._applied
+    assert not _engine_patches_unreached()
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes
     )
