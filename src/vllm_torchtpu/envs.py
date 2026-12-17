@@ -436,6 +436,8 @@ if TYPE_CHECKING:
     VLLM_TPU_STEP_MIX_FILE: str = ""
     VLLM_TPU_SIBLING_HOLD: bool = False
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
+    VLLM_TPU_PAW_LOCAL_REFRESH_STEPS: int = 0
+    VLLM_TPU_ENGINE_GC_FREEZE_S: float = 0.0
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
@@ -3168,6 +3170,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it is admitted as usual (bounds the TTFT added by the hold).
     "VLLM_TPU_SIBLING_HOLD_MAX_S": env_nonnegative_float(
         "VLLM_TPU_SIBLING_HOLD_MAX_S", 4.0
+    ),
+    # Warmth-first scheduling re-scores the waiting window every step; the
+    # local prefix hit (find_longest_cache_hit over the prompt's block hashes)
+    # of a waiting request is reused for this many steps while its hash count
+    # is unchanged. 0 (default): recomputed every step.
+    "VLLM_TPU_PAW_LOCAL_REFRESH_STEPS": env_int("VLLM_TPU_PAW_LOCAL_REFRESH_STEPS", 0),
+    # EngineCore: gc.freeze() every this many seconds from the scheduler, so a
+    # full (gen 2) collection only walks objects allocated since the last
+    # freeze. 0 (default): off.
+    "VLLM_TPU_ENGINE_GC_FREEZE_S": env_nonnegative_float(
+        "VLLM_TPU_ENGINE_GC_FREEZE_S", 0.0
     ),
     # MiniMax M3 DCP steps of at most this many tokens merge the attention
     # partials with one packed all-to-all instead of an LSE all-gather plus an

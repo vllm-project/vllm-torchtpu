@@ -585,6 +585,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             live = {r.request_id for r in window}
             for req_id in [k for k in cache if k not in live]:
                 del cache[req_id]
+        lcache = self._paw_local_cache
+        if lcache and len(lcache) > 4 * self.WINDOW:
+            live = {r.request_id for r in window}
+            for req_id in [k for k in lcache if k not in live]:
+                del lcache[req_id]
         ordered = [r for _, r in scored]
         if ordered != window:
             queue.remove_requests(window)
