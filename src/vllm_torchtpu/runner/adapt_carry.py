@@ -917,9 +917,9 @@ def precompile(runner: Any) -> int:
                 else torch.zeros(rows, dtype=state_dtype).to(device)
             )
             if window:
-                store = torch.zeros(
-                    (rows, _width(adapter) + 1), dtype=torch.int32
-                ).to(device)
+                store = torch.zeros((rows, _width(adapter) + 1), dtype=torch.int32).to(
+                    device
+                )
             else:
                 t = runner.input_batch.token_ids_cpu_tensor
                 store = torch.zeros(tuple(t.shape), dtype=t.dtype).to(device)

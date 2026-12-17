@@ -424,9 +424,7 @@ def rejected_indices(
     return seq_idx_np, pos_idx_np
 
 
-def reuse_upload(
-    runner: Any, slot: str, host: torch.Tensor, what: str
-) -> torch.Tensor:
+def reuse_upload(runner: Any, slot: str, host: torch.Tensor, what: str) -> torch.Tensor:
     """``_upload_unless_unchanged`` with an engagement count."""
     prev = runner._h2d_reuse.get(slot)
     dev = runner._upload_unless_unchanged(slot, host)

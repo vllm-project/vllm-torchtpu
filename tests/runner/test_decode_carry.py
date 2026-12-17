@@ -114,9 +114,7 @@ def test_decode_carry_check_steady_and_refusals(monkeypatch):
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
         seq_lens_np=np.array([10, 20, 0, 0], dtype=np.int32),
-        positions_np=np.array(
-            [6, 7, 8, 9, 16, 17, 18, 19, 0, 0, 0, 0], dtype=np.int32
-        ),
+        positions_np=np.array([6, 7, 8, 9, 16, 17, 18, 19, 0, 0, 0, 0], dtype=np.int32),
         _pre_async_results=pre1,
     )
 

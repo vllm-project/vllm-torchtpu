@@ -593,7 +593,7 @@ def upstream_reorder_noop(runner: Any, so: Any) -> bool:
 
 
 def upstream_verdict(runner: Any, so: Any) -> str | None:
-    """"skip" | "check" (run it and require no swap) | None (run it)."""
+    """ "skip" | "check" (run it and require no swap) | None (run it)."""
     if not upstream_reorder_noop(runner, so):
         _l6_ab.note(LEVER, "up_run")
         return None
