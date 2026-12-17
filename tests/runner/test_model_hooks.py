@@ -606,6 +606,7 @@ def test_load_model_ends_with_on_load(monkeypatch):
         _install_model_all_reduce=lambda: events.append("all_reduce"),
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
         _update_num_xla_graphs=lambda case: events.append(case),
+        _create_token_padding_state=lambda: None,
     )
     TPUModelRunner.load_model(runner)
     assert isinstance(runner.model_hooks, _LoadRecorder)
