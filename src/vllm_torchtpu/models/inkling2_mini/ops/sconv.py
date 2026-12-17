@@ -212,6 +212,34 @@ def exchange_rows(
     return jnp.concatenate([*halos, picked]).astype(partial.dtype)
 
 
+def shard_exchange_rows(
+    x_shard: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    rank: jax.Array,
+    *,
+    tp_size: int,
+    history: int,
+) -> jax.Array:
+    """``exchange_rows`` of a conv input this rank holds complete rows of:
+    the rows of its shard ``[S, C]`` (``rank`` a 1-element int32 array), zero
+    where another rank owns the row. Their sum over the ranks is
+    ``exchange_rows`` of the whole input, exactly (one nonzero term a row)."""
+    shard_rows = x_shard.shape[0]
+    num_tokens = tp_size * shard_rows
+    _, qsl, _ = clip_query_start_loc(query_start_loc, request_distribution)
+    lags = jnp.arange(history, dtype=jnp.int32) - history
+    halo_ends = jnp.arange(1, tp_size, dtype=jnp.int32) * shard_rows
+    rows = jnp.concatenate(
+        [(halo_ends[:, None] + lags).reshape(-1), (qsl[1:, None] + lags).reshape(-1)]
+    )
+    local = rows - rank[0] * shard_rows
+    owned = (rows >= 0) & (rows < num_tokens) & (local >= 0) & (local < shard_rows)
+    return jnp.where(
+        owned[:, None], x_shard[jnp.clip(local, 0, shard_rows - 1)], 0
+    ).astype(x_shard.dtype)
+
+
 def sharded_short_conv(
     x_shard: jax.Array,
     exchanged: jax.Array,
@@ -427,6 +455,21 @@ def inkling2_exchange_rows(
     )
 
 
+def inkling2_shard_exchange_rows(
+    x_shard: torch.Tensor,
+    *,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    rank: torch.Tensor,
+    tp_size: int,
+    history: int,
+) -> torch.Tensor:
+    """Torch entry of ``shard_exchange_rows``."""
+    return _shard_exchange_rows_op(
+        x_shard, query_start_loc, request_distribution, rank, tp_size, history
+    )
+
+
 def inkling2_sharded_short_conv(
     x_shard: torch.Tensor,
     exchanged: torch.Tensor,
@@ -487,6 +530,39 @@ def _(
     del request_distribution
     rows = (tp_size - 1 + query_start_loc.shape[0] - 1) * history
     return partial.new_empty((rows, partial.shape[1]))
+
+
+@pallas.jax_op("pallas::inkling2_mini_shard_exchange_rows")
+def _shard_exchange_rows_op(
+    x_shard: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    rank: jax.Array,
+    tp_size: int,
+    history: int,
+) -> jax.Array:
+    return shard_exchange_rows(
+        x_shard,
+        query_start_loc,
+        request_distribution,
+        rank,
+        tp_size=tp_size,
+        history=history,
+    )
+
+
+@_shard_exchange_rows_op.register_fake
+def _(
+    x_shard: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    rank: torch.Tensor,
+    tp_size: int,
+    history: int,
+) -> torch.Tensor:
+    del request_distribution, rank
+    rows = (tp_size - 1 + query_start_loc.shape[0] - 1) * history
+    return x_shard.new_empty((rows, x_shard.shape[1]))
 
 
 @pallas.jax_op("pallas::inkling2_mini_sharded_short_conv", donate_argnums=(0,))

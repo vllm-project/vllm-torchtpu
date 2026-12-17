@@ -55,6 +55,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.attention import Attention
@@ -79,6 +80,8 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backend import AttentionType
 
+from vllm_torchtpu.compilation import bucket_filter
+from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.moe_hierarchical import expert_tp_parallel_config
 
@@ -124,6 +127,8 @@ class TokenShard:
     def __init__(
         self, num_tokens: int | torch.SymInt, rank: torch.Tensor, size: int
     ) -> None:
+        # Equal shards: the token count divides by the ranks.
+        torch._check(num_tokens % size == 0)
         self.num_tokens = num_tokens
         self.rank = rank
         self.size = size
@@ -135,6 +140,11 @@ class TokenShard:
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         return dense_sequence_parallel.all_gather_tokens(x, self.num_tokens)
+
+    def exchange(self, x: torch.Tensor) -> torch.Tensor:
+        """All-to-all over the ranks: block ``d`` of ``x``'s leading axis goes
+        to rank ``d``, block ``r`` of the result came from rank ``r``."""
+        return all_to_all(x, get_tp_group())
 
 
 def rms_norm(
@@ -297,6 +307,111 @@ class Inkling2VisitCaches(nn.Module):
         )
 
 
+class _RowProjections(nn.Module):
+    """Full (unsharded) copies of a layer's attention projections, for
+    ``Inkling2Attention.forward_token_shard``: each rank projects its own
+    rows onto every head, beside the TP shards the replicated steps use.
+
+    The projections sharing an input are one matmul (a local layer's q, k and
+    v inputs are one). ``sources`` maps each attention parameter a copy loads
+    from to ``(parameter of this module, first row)``.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        *,
+        total_heads: int,
+        total_kv_heads: int,
+        head_dim: int,
+        is_local: bool,
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        config = _config(vllm_config)
+        hidden, kernel = config.hidden_size, config.sconv_kernel_size
+        self.size = get_tensor_model_parallel_world_size()
+        self.total_kv_heads = total_kv_heads
+        widths = {
+            "wq_du": total_heads * head_dim,
+            "wk_dv": total_kv_heads * head_dim,
+            "wv_dv": total_kv_heads * head_dim,
+            "wr_du": total_heads * config.d_rel,
+            "attn_sink_proj": total_heads,
+            "k_dyn_proj": total_kv_heads * kernel,
+            "v_dyn_proj": total_kv_heads * kernel,
+        }
+        # Input -> its projections, in output column order.
+        self.inputs: dict[str, tuple[str, ...]] = (
+            {"q": ("wq_du", "wk_dv", "wv_dv", "wr_du", "attn_sink_proj")}
+            if is_local
+            else {
+                "q": ("wq_du", "wr_du", "attn_sink_proj"),
+                "k": ("wk_dv", "k_dyn_proj"),
+                "v": ("wv_dv", "v_dyn_proj"),
+            }
+        )
+        self.widths = widths
+        quant_config = vllm_config.quant_config
+
+        def linear(input_size: int, output_size: int, name: str) -> ReplicatedLinear:
+            return ReplicatedLinear(
+                input_size,
+                output_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.rows.{name}",
+            )
+
+        self.proj = nn.ModuleDict(
+            {
+                x: linear(hidden, sum(widths[n] for n in names), f"proj.{x}")
+                for x, names in self.inputs.items()
+            }
+        )
+        self.gate = linear(hidden, total_heads * head_dim, "gate")
+        self.out = linear(total_heads * head_dim, hidden, "out")
+        dtype = vllm_config.model_config.dtype
+        self.q_scale = _parameter((total_heads, head_dim), dtype)
+        self.r_scale = _parameter((total_heads, config.d_rel), dtype)
+        self.sources: dict[str, tuple[str, int]] = {
+            "gate_attn.weight": ("gate.weight", 0),
+            "wo_ud.weight": ("out.weight", 0),
+            "q_scale": ("q_scale", 0),
+            "r_scale": ("r_scale", 0),
+        }
+        for x, names in self.inputs.items():
+            start = 0
+            for n in names:
+                self.sources[f"{n}.weight"] = (f"proj.{x}.weight", start)
+                start += widths[n]
+
+    def forward(
+        self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Each projection's output ``[rows, width]``, by parameter name."""
+        out: dict[str, torch.Tensor] = {}
+        for x, names in self.inputs.items():
+            y, _ = self.proj[x]({"q": xq, "k": xk, "v": xv}[x])
+            out.update(
+                zip(
+                    names, y.split([self.widths[n] for n in names], dim=-1), strict=True
+                )
+            )
+        return out
+
+    def per_rank_kv(self, x: torch.Tensor) -> torch.Tensor:
+        """``[rows, kv_heads * w]`` -> ``[rows, size, w']``: block ``d`` the
+        KV heads rank ``d`` holds, as ``head_shard_loader`` places them."""
+        rows, heads = x.shape[0], self.total_kv_heads
+        if heads < self.size:
+            # Each head to its size // heads ranks. Not expand: the TPU export
+            # refuses its symbolic row count.
+            x = x.reshape(rows, heads, 1, -1)
+            x = torch.cat([x] * (self.size // heads), dim=2)
+        return x.reshape(rows, self.size, -1)
+
+
 class Inkling2Attention(nn.Module):
     """Relative-bias, sink and gated-output attention of one layer.
 
@@ -305,7 +420,13 @@ class Inkling2Attention(nn.Module):
     the relative states by ``tau``.
     """
 
-    def __init__(self, vllm_config: VllmConfig, layer_id: int, prefix: str) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        layer_id: int,
+        prefix: str,
+        sequence_parallel: bool = False,
+    ) -> None:
         super().__init__()
         config = _config(vllm_config)
         quant_config = vllm_config.quant_config
@@ -383,10 +504,49 @@ class Inkling2Attention(nn.Module):
             self.v_dyn_proj = _kv_head_linear(
                 hidden, num_kv_heads, self.kernel_size, quant_config, f"{prefix}.v_dyn"
             )
+        self.rows = (
+            _RowProjections(
+                vllm_config,
+                total_heads=num_heads,
+                total_kv_heads=num_kv_heads,
+                head_dim=self.head_dim,
+                is_local=self.is_local,
+                prefix=prefix,
+            )
+            if sequence_parallel
+            else None
+        )
 
     def _dynamic_taps(self, proj: ReplicatedLinear, x: torch.Tensor) -> torch.Tensor:
         taps, _ = proj(x)
         return taps.float().view(x.shape[0], self.num_kv_heads, self.kernel_size)
+
+    def _conv_kv(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        dyn_taps: torch.Tensor | None,
+        caches: Inkling2VisitCaches,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """This rank's KV heads ``[T, kv_heads * head_dim]`` of the k / v
+        projections -> the attention's k and v ``[T, kv_heads, head_dim]``."""
+        num_tokens, dtype = k.shape[0], k.dtype
+        # The key and value streams are adjacent in the conv-state pool and
+        # their convs are per channel: one call convolves both.
+        kv = caches.conv_state.conv(
+            torch.cat([k, v], dim=1),
+            torch.cat([self.k_taps, self.v_taps], dim=1),
+            ConvStream.KEY,
+            dyn_taps,
+        )
+        k, v = kv.split(k.shape[1], dim=1)
+        k = l2_clip(k.reshape(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(
+            dtype
+        )
+        v = rms_norm(
+            v.reshape(num_tokens, self.num_kv_heads, -1), None, self.eps, dtype
+        )
+        return k, v
 
     def forward(
         self,
@@ -395,12 +555,9 @@ class Inkling2Attention(nn.Module):
         xv: torch.Tensor,
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
-        reduce: bool = True,
     ) -> torch.Tensor:
-        """The attention output, or with ``reduce=False`` this rank's partial
-        sum of it."""
+        """The attention output of a replicated step."""
         num_tokens, dtype = xq.shape[0], xq.dtype
-        conv_state = caches.conv_state
         q, _ = self.wq_du(xq)
         q = l2_clip(q.view(num_tokens, self.num_heads, -1), self.qk_clip, self.q_scale)
         rel, _ = self.wr_du(xq)
@@ -414,8 +571,6 @@ class Inkling2Attention(nn.Module):
 
         k, _ = self.wk_dv(xk)
         v, _ = self.wv_dv(xv)
-        # The key and value streams are adjacent in the conv-state pool and
-        # their convs are per channel: one call convolves both.
         dyn_taps = None
         if self.k_dyn_proj is not None and self.v_dyn_proj is not None:
             dyn_taps = torch.cat(
@@ -425,19 +580,7 @@ class Inkling2Attention(nn.Module):
                 ],
                 dim=1,
             )
-        kv = conv_state.conv(
-            torch.cat([k, v], dim=1),
-            torch.cat([self.k_taps, self.v_taps], dim=1),
-            ConvStream.KEY,
-            dyn_taps,
-        )
-        k, v = kv.split(k.shape[1], dim=1)
-        k = l2_clip(k.reshape(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(
-            dtype
-        )
-        v = rms_norm(
-            v.reshape(num_tokens, self.num_kv_heads, -1), None, self.eps, dtype
-        )
+        k, v = self._conv_kv(k, v, dyn_taps, caches)
         sink, _ = self.attn_sink_proj(xq)
 
         out = self._attend(q, k, v, rel, sink.float(), caches)
@@ -445,11 +588,73 @@ class Inkling2Attention(nn.Module):
         out = (out.reshape(num_tokens, -1).float() * torch.sigmoid(gate.float())).to(
             dtype
         )
-        if not reduce:
-            # The partial sum of the matmul alone: wo_ud has no bias to add.
-            assert self.wo_ud.quant_method is not None and self.wo_ud.bias is None
-            return self.wo_ud.quant_method.apply(self.wo_ud, out, None)
         out, _ = self.wo_ud(out)
+        return out
+
+    def forward_token_shard(
+        self,
+        xq: torch.Tensor,
+        xk: torch.Tensor,
+        xv: torch.Tensor,
+        tau: torch.Tensor | None,
+        caches: Inkling2VisitCaches,
+        shard: TokenShard,
+    ) -> torch.Tensor:
+        """``forward`` of a sequence-parallel step, on this rank's rows: the
+        inputs and the result are this rank's token shard (``tau`` is of all
+        rows).
+
+        Every rank projects its own rows with the full weights; an all-to-all
+        hands each head's rows to the rank that owns its KV cache, attention
+        runs there over all rows, and a second all-to-all returns each row's
+        head outputs for the gate and the output projection."""
+        rows_proj = self.rows
+        assert rows_proj is not None
+        rows, dtype, size = xq.shape[0], xq.dtype, shard.size
+        proj = rows_proj(xq, xk, xv)
+        q = l2_clip(
+            proj["wq_du"].view(rows, -1, self.head_dim), self.qk_clip, rows_proj.q_scale
+        )
+        rel = l2_clip(
+            proj["wr_du"].view(rows, q.shape[1], -1), self.rel_clip, rows_proj.r_scale
+        )
+        q, rel = q.to(dtype), rel.to(dtype)
+        # [rows, size, width]: rank d's heads, then the inputs of its KV heads.
+        kv_inputs = ("wk_dv", "wv_dv", "k_dyn_proj", "v_dyn_proj")
+        pieces = [x.reshape(rows, size, -1) for x in (q, rel, proj["attn_sink_proj"])]
+        pieces += [rows_proj.per_rank_kv(proj[n]) for n in kv_inputs if n in proj]
+        widths = [x.shape[-1] for x in pieces]
+        send = torch.cat(pieces, dim=-1).transpose(0, 1)
+        num_tokens = shard.num_tokens
+        received = shard.exchange(send).flatten(0, 1).narrow(0, 0, num_tokens)
+        q, rel, sink, k, v, *dyn = received.split(widths, dim=-1)
+        q = q.reshape(num_tokens, self.num_heads, -1)
+        rel = rel.reshape(num_tokens, self.num_heads, -1)
+        if tau is not None:
+            # On all rows, as in ``forward``. ``tau``'s rows come from the
+            # positions, not the token count: multiplying ties the two for the
+            # TPU export, which refuses sizes it cannot reduce to numbers.
+            q = (q.float() * tau[:, None, None]).to(dtype)
+            rel = (rel.float() * tau[:, None, None]).to(dtype)
+        dyn_taps = None
+        if dyn:
+            dyn_taps = torch.cat(
+                [
+                    t.float().view(num_tokens, self.num_kv_heads, self.kernel_size)
+                    for t in dyn
+                ],
+                dim=1,
+            )
+        k, v = self._conv_kv(k, v, dyn_taps, caches)
+        out = self._attend(q, k, v, rel, sink.float(), caches)
+        # [size, rows, heads * head_dim] back to the rows' owners, who stack
+        # the ranks' heads in head order (a concatenation: the TPU export
+        # refuses the reshape of a transpose at a symbolic row count).
+        out = out.reshape(size, rows, self.num_heads * self.head_dim)
+        out = torch.cat(shard.exchange(out).unbind(0), dim=-1)
+        gate, _ = rows_proj.gate(xq)
+        out = (out.float() * torch.sigmoid(gate.float())).to(dtype)
+        out, _ = rows_proj.out(out)
         return out
 
     def _attend(
@@ -614,6 +819,7 @@ class Inkling2DecoderLayer(nn.Module):
         prefix: str,
         moe_expert_tp_size: int = 1,
         moe_replicated_fraction: float = 0.0,
+        sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         config = _config(vllm_config)
@@ -622,7 +828,9 @@ class Inkling2DecoderLayer(nn.Module):
         self.eps = config.rms_norm_eps
         hidden = config.hidden_size
         dtype = vllm_config.model_config.dtype
-        self.attn = Inkling2Attention(vllm_config, layer_id, f"{prefix}.attn")
+        self.attn = Inkling2Attention(
+            vllm_config, layer_id, f"{prefix}.attn", sequence_parallel
+        )
         input_norms = (
             ("attn_norm",)
             if self.is_local
@@ -670,7 +878,9 @@ class Inkling2DecoderLayer(nn.Module):
         """``h`` the layer input, ``blocks`` the completed blocks so far,
         ``messages`` the (q, k, v, mlp) messages of a core layer's pass >= 1.
         With ``shard``, ``h``, ``blocks`` and the result are this rank's token
-        shard; attention and the MoE run on the gathered rows."""
+        shard; attention exchanges rows with the head owners
+        (``Inkling2Attention.forward_token_shard``) and the MoE runs on the
+        gathered rows."""
         dtype = h.dtype
         norms = list(self.input_norms.values())
         if self.attn_query is None:
@@ -687,16 +897,16 @@ class Inkling2DecoderLayer(nn.Module):
                 for kind, x, m in zip(MESSAGE_KINDS, inputs, messages, strict=False)
             ]
         xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
-        if shard is not None:
-            if self.is_local and messages is None:
-                # One input for q, k and v: gather it once.
-                xq = xk = xv = shard.gather(xq)
-            else:
-                xq, xk, xv = (shard.gather(x) for x in (xq, xk, xv))
-        a = self.attn(
-            xq, xk, xv, None if self.is_local else tau, caches, reduce=shard is None
-        )
-        a = self._output_conv(a, self.attn_taps, ConvStream.ATTN_OUT, caches, shard)
+        if self.is_local:
+            tau = None
+        if shard is None:
+            a = self.attn(xq, xk, xv, tau, caches)
+            a = caches.conv_state.conv(a, self.attn_taps, ConvStream.ATTN_OUT)
+        else:
+            a = self.attn.forward_token_shard(xq, xk, xv, tau, caches, shard)
+            a = caches.conv_state.conv_rows(
+                a, self.attn_taps, ConvStream.ATTN_OUT, shard.rank, shard.size
+            )
 
         if self.is_block_boundary:
             blocks = [*blocks, h]
@@ -710,26 +920,17 @@ class Inkling2DecoderLayer(nn.Module):
         mlp_in = self.mlp_norm(mlp_in, dtype)
         if shard is None:
             out = tensor_model_parallel_all_reduce(self.mlp(mlp_in))
+            out = caches.conv_state.conv(out, self.mlp_taps, ConvStream.MLP_OUT)
         else:
-            out = self.mlp(shard.gather(mlp_in))
-        out = self._output_conv(out, self.mlp_taps, ConvStream.MLP_OUT, caches, shard)
+            # The conv of the ranks' summed partials, on this rank's rows.
+            out = caches.conv_state.conv_token_shard(
+                self.mlp(shard.gather(mlp_in)),
+                self.mlp_taps,
+                ConvStream.MLP_OUT,
+                shard.rank,
+                shard.size,
+            )
         return (partial + out.float()).to(dtype)
-
-    @staticmethod
-    def _output_conv(
-        x: torch.Tensor,
-        taps: torch.Tensor,
-        stream: int,
-        caches: Inkling2VisitCaches,
-        shard: TokenShard | None,
-    ) -> torch.Tensor:
-        """A sublayer output's short conv; under ``shard``, of the sum over
-        the ranks of the partial sum ``x``, on this rank's rows."""
-        if shard is None:
-            return caches.conv_state.conv(x, taps, stream)
-        return caches.conv_state.conv_token_shard(
-            x, taps, stream, shard.rank, shard.size
-        )
 
 
 @support_torch_compile(
@@ -766,6 +967,12 @@ class Inkling2LoopModel(nn.Module):
             prefix=f"{prefix}.embed",
         )
         self.embed_norm = Inkling2RMSNorm(hidden, self.eps)
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.sequence_parallel = sequence_parallel and self.tp_size > 1
+        if self.sequence_parallel and config.loop_core_layers:
+            raise NotImplementedError(
+                "Inkling2 sequence-parallel steps support a plain stack only."
+            )
         self.layers = nn.ModuleList(
             Inkling2DecoderLayer(
                 vllm_config,
@@ -773,6 +980,7 @@ class Inkling2LoopModel(nn.Module):
                 prefix=f"{prefix}.layers.{idx}",
                 moe_expert_tp_size=moe_expert_tp_size,
                 moe_replicated_fraction=moe_replicated_fraction,
+                sequence_parallel=self.sequence_parallel,
             )
             for idx in range(config.num_hidden_layers)
         )
@@ -793,12 +1001,6 @@ class Inkling2LoopModel(nn.Module):
             if config.loop_core_layers
             else None
         )
-        self.tp_size = get_tensor_model_parallel_world_size()
-        self.sequence_parallel = sequence_parallel and self.tp_size > 1
-        if self.sequence_parallel and config.loop_core_layers:
-            raise NotImplementedError(
-                "Inkling2 sequence-parallel steps support a plain stack only."
-            )
         if self.sequence_parallel:
             # This rank's index as a tensor: slicing by a Python int would
             # give every rank its own graph.
@@ -816,14 +1018,17 @@ class Inkling2LoopModel(nn.Module):
         embeds = self.embed(input_ids)
         return self.embed_norm(embeds, embeds.dtype)
 
-    def _token_shard(self, num_tokens: int | torch.SymInt) -> TokenShard | None:
-        """The sharding of a step that runs sequence-parallel (a large prefill
-        or mixed bucket, see ``dense_sequence_parallel``), else None."""
-        if not self.sequence_parallel or not (
-            dense_sequence_parallel.use_sequence_parallel(num_tokens, self.tp_size)
-        ):
-            return None
-        return TokenShard(num_tokens, self.tp_rank, self.tp_size)
+    def serves_sequence_parallel(self, num_tokens: int) -> bool:
+        """Whether a step of ``num_tokens`` (a padded bucket) runs
+        sequence-parallel, in ``Inkling2LoopModelSP``: a large prefill or
+        mixed bucket. Arithmetic only, so the router, both modules' compile
+        filters and retraces read the same rule in any context."""
+        return (
+            self.sequence_parallel
+            and num_tokens % self.tp_size == 0
+            and num_tokens // self.tp_size
+            >= dense_sequence_parallel.MIN_TOKENS_PER_RANK
+        )
 
     def forward(
         self,
@@ -831,6 +1036,17 @@ class Inkling2LoopModel(nn.Module):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        return self.forward_impl(input_ids, positions, inputs_embeds)
+
+    def forward_impl(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+        sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        """The backbone's forward; with ``sequence_parallel``, of a step whose
+        residual stream stays sharded by token (``TokenShard``)."""
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
@@ -844,17 +1060,10 @@ class Inkling2LoopModel(nn.Module):
         layers = cast(Sequence[Inkling2DecoderLayer], self.layers)
         visits = cast(Sequence[Inkling2VisitCaches], self.visits)
         core = self.config.loop_core_layers
-        num_tokens = positions.shape[0]
-        shard = self._token_shard(num_tokens)
-        if shard is not None:
+        shard = None
+        if sequence_parallel:
+            shard = TokenShard(positions.shape[0], self.tp_rank, self.tp_size)
             inputs_embeds = shard.split(inputs_embeds)
-        elif self.sequence_parallel:
-            # Lifts the same graph inputs (the token count and tp_rank) as the
-            # split, so the replicated and sharded traces can hand buckets to
-            # each other (compilation/shape_variants).
-            inputs_embeds = dense_sequence_parallel.replicated_tokens(
-                inputs_embeds, num_tokens, self.tp_rank
-            )
         h, blocks = inputs_embeds, []
         pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
         message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None
@@ -882,6 +1091,42 @@ class Inkling2LoopModel(nn.Module):
         (final,) = attn_res.block_attn_res(blocks, h, self.output_query, self.eps)
         final = self.norm(final, h.dtype)
         return final if shard is None else shard.gather(final)
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+    }
+)
+class Inkling2LoopModelSP(nn.Module):
+    """The backbone's sequence-parallel graph: a compiled module of its own
+    over the backbone's layers and parameters. It holds the backbone without
+    registering it, so parameters, loading and state dicts see one copy. The
+    model's forward routes the sequence-parallel buckets here and each module
+    compiles only its own buckets (compilation/bucket_filter), so the graphs
+    need not take the same inputs: this one reads the full-weight copies of
+    ``_RowProjections`` and not the attention's TP shards."""
+
+    _backbone: Inkling2LoopModel
+
+    def __init__(self, *, vllm_config: VllmConfig, backbone: Inkling2LoopModel):
+        super().__init__()
+        object.__setattr__(self, "_backbone", backbone)
+        # Keys the compile cache directory apart from the backbone's (see
+        # _patch_vllm_compile_prefix_isolation).
+        self.prefix = f"{backbone.prefix}_sp"
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self._backbone.forward_impl(
+            input_ids, positions, inputs_embeds, sequence_parallel=True
+        )
 
 
 class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
@@ -924,6 +1169,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
     )
     _attn_res_query = re.compile(r"^model\.attn_res\.(attn|mlp)_queries\.(\d+)$")
     _layer_index = re.compile(r"^model\.layers\.(\d+)\.")
+    _attention_param = re.compile(r"^(model\.layers\.\d+\.attn)\.(.+)$")
     # forget_weight / gain_weight -> the rows of forget_gain they load into.
     _gate_projection = re.compile(r"\.(forget|gain)_weight$")
     # Message-query checkpoint tensors [2 * core layers, hidden]: rows 2l and
@@ -950,6 +1196,17 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             moe_replicated_fraction=self.moe_replicated_fraction,
             sequence_parallel=self.sequence_parallel,
         )
+        self.model_sp = None
+        if self.model.sequence_parallel:
+            self.model_sp = Inkling2LoopModelSP(
+                vllm_config=vllm_config, backbone=self.model
+            )
+            model, model_sp = self.model, self.model_sp
+
+            def route(num_tokens: int) -> nn.Module:
+                return model_sp if model.serves_sequence_parallel(num_tokens) else model
+
+            bucket_filter.assign(route, [model, model_sp])
         self.lm_head = ParallelLMHead(
             config.padded_vocab_size,
             config.hidden_size,
@@ -975,7 +1232,16 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert intermediate_tensors is None, "TPUInkling2LoopConfig rejects PP"
-        return self.model(input_ids, positions, inputs_embeds)
+        if self.model_sp is None:
+            return self.model(input_ids, positions, inputs_embeds)
+        # The route reads the padded bucket size outside both compiled graphs.
+        module = (
+            self.model_sp
+            if bucket_filter.module_serves(self.model_sp, positions.shape[0])
+            else self.model
+        )
+        with bucket_filter.serving(module):
+            return module(input_ids, positions, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
@@ -1030,6 +1296,18 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             return None
         return name
 
+    def _row_copies(self, name: str) -> list[tuple[str, int]]:
+        """The full-weight copies (``_RowProjections``) parameter ``name``
+        also loads into: ``(parameter, first row)``."""
+        match = self._attention_param.match(name)
+        if match is None:
+            return []
+        rows = getattr(self.get_submodule(match.group(1)), "rows", None)
+        if rows is None or match.group(2) not in rows.sources:
+            return []
+        copy, start = rows.sources[match.group(2)]
+        return [(f"{match.group(1)}.rows.{copy}", start)]
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         # Checkpoint tensors loaded into each parameter; message_queries and
@@ -1054,11 +1332,21 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             else:
                 getattr(param, "weight_loader", default_weight_loader)(param, weight)
             sources.setdefault(name, set()).add(checkpoint_name)
+            for copy, start in self._row_copies(name):
+                _rows_loader(start)(params[copy], weight)
+                sources.setdefault(copy, set()).add(checkpoint_name)
+        expected = dict.fromkeys(params, 1)
+        for name in params:
+            if name.endswith((".message_queries", ".forget_gain")):
+                expected[name] = 2
+        for module_name, module in self.named_modules():
+            if isinstance(module, _RowProjections):
+                for copy, _ in module.sources.values():
+                    expected[f"{module_name}.{copy}"] = sum(
+                        c == copy for c, _ in module.sources.values()
+                    )
         incomplete = [
-            name
-            for name in params
-            if len(sources.get(name, ()))
-            < (2 if name.endswith((".message_queries", ".forget_gain")) else 1)
+            name for name in params if len(sources.get(name, ())) < expected[name]
         ]
         if incomplete:
             raise ValueError(f"Missing Inkling2 checkpoint tensors for {incomplete}")

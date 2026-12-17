@@ -154,7 +154,6 @@ class Inkling2ConvState(nn.Module, MambaBase):
         metadata = runtime_metadata(self.prefix)
         if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
             return x_shard
-        assert metadata.mamba_state_indices is not None
         # Its own sum of the partials: the halo and state rows may round
         # differently from the same rows of the reduce-scattered shard.
         exchanged = tensor_model_parallel_all_reduce(
@@ -166,6 +165,50 @@ class Inkling2ConvState(nn.Module, MambaBase):
                 history=taps.shape[0] - 1,
             )
         )
+        return self._sharded_conv(
+            x_shard, exchanged, taps, stream, tp_rank, tp_size, metadata
+        )
+
+    def conv_rows(
+        self,
+        x_shard: torch.Tensor,
+        taps: torch.Tensor,
+        stream: int,
+        tp_rank: torch.Tensor,
+        tp_size: int,
+    ) -> torch.Tensor:
+        """``conv`` of a static-tap stream on this rank's token shard ``[T /
+        tp_size, C]`` of a sequence-parallel step, given complete rows: a
+        small all-reduce of the rows each rank owns brings every shard its
+        halo and every rank the requests' next states."""
+        metadata = runtime_metadata(self.prefix)
+        if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
+            return x_shard
+        exchanged = tensor_model_parallel_all_reduce(
+            sconv.inkling2_shard_exchange_rows(
+                x_shard,
+                query_start_loc=metadata.query_start_loc,
+                request_distribution=metadata.request_distribution,
+                rank=tp_rank,
+                tp_size=tp_size,
+                history=taps.shape[0] - 1,
+            )
+        )
+        return self._sharded_conv(
+            x_shard, exchanged, taps, stream, tp_rank, tp_size, metadata
+        )
+
+    def _sharded_conv(
+        self,
+        x_shard: torch.Tensor,
+        exchanged: torch.Tensor,
+        taps: torch.Tensor,
+        stream: int,
+        tp_rank: torch.Tensor,
+        tp_size: int,
+        metadata: AttentionMetadata,
+    ) -> torch.Tensor:
+        assert metadata.mamba_state_indices is not None
         return sconv.inkling2_sharded_short_conv(
             x_shard,
             exchanged,

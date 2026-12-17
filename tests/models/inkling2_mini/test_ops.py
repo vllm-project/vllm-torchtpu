@@ -748,8 +748,9 @@ _SHARDED_CONV_REQS = [
 @pytest.mark.parametrize("num_reqs", [8, 4], ids=["full", "padded"])
 def test_sharded_short_conv_matches_full(tp_size: int, num_reqs: int) -> None:
     """Each rank's shard convolved with the summed exchange rows of the
-    ranks' partial sums equals its rows of the unsharded conv (the
-    reference, and so the kernel), and every rank writes the unsharded pool.
+    ranks' partial sums (or of their complete shards) equals its rows of the
+    unsharded conv (the reference, and so the kernel), and every rank writes
+    the unsharded pool.
     At tp 16 a shard (2 rows) is shorter than the history, so a lag reads two
     shards back."""
     rng = np.random.default_rng(4)
@@ -778,6 +779,18 @@ def test_sharded_short_conv_matches_full(tp_size: int, num_reqs: int) -> None:
     exchanged = sum(
         exchange(p, meta[1], meta[2], tp_size=tp_size, history=_KERNEL - 1)
         for p in partials
+    )
+    # The same rows from complete shards: each rank fills the rows it owns.
+    shard_exchange = jax.jit(
+        sconv.shard_exchange_rows, static_argnames=("tp_size", "history")
+    )
+    from_shards = sum(
+        shard_exchange(s, meta[1], meta[2], r, tp_size=tp_size, history=_KERNEL - 1)
+        for s, r in zip(shards, ranks, strict=True)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(from_shards).view(np.uint16),
+        np.asarray(exchanged).view(np.uint16),
     )
     sharded = jax.jit(
         sconv.sharded_short_conv, static_argnames=("tp_size", "chan_offset")
@@ -872,6 +885,13 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             tp_size=tp_size, history=_KERNEL - 1,
         )  # fmt: skip
         assert exchanged.shape == ((tp_size - 1 + seqs) * (_KERNEL - 1), 32)
+        from_shard = sconv.inkling2_shard_exchange_rows(
+            shard, query_start_loc=meta["query_start_loc"],
+            request_distribution=meta["request_distribution"], rank=rank,
+            tp_size=tp_size, history=_KERNEL - 1,
+        )  # fmt: skip
+        assert from_shard.shape == exchanged.shape
+        assert from_shard.dtype == shard.dtype
         y = sconv.inkling2_sharded_short_conv(
             shard, exchanged, pool, torch.empty(_KERNEL, 32),
             state_indices=torch.empty(seqs, dtype=torch.int32), rank=rank,
