@@ -409,16 +409,26 @@ class IndexMaps:
 
 
 def generate_block_specs(
-    metadata_ref: MetadataRef, cfgs: GmmConfigs
+    metadata_ref: MetadataRef, cfgs: GmmConfigs, input_buffer_count: int | None = None
 ) -> tuple[tuple[pl.BlockSpec, WeightsRef], pl.BlockSpec]:
-    """Generates block specs for the given lhs, rhs, and out refs."""
+    """Generates block specs for the given lhs, rhs, and out refs.
+
+    input_buffer_count, when given, is how many lhs and rhs scale blocks the
+    pipeline keeps in flight (default two).
+    """
 
     index_map = IndexMaps(metadata_ref, cfgs)
     bounded_slice_gm = pl.BoundedSlice(cfgs.tiles.tile_m // cfgs.dims.size_lhs_sublane)
+    input_mode = (
+        None
+        if input_buffer_count is None
+        else pl.Buffered(buffer_count=input_buffer_count)
+    )
 
     lhs_block_spec = pl.BlockSpec(
         (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_k),
         index_map.lhs_index_map,
+        pipeline_mode=input_mode,
     )
 
     rhs_weight_spec = pl.BlockSpec(
@@ -439,6 +449,7 @@ def generate_block_specs(
         rhs_scale_block_spec = pl.BlockSpec(
             scale_shape,
             index_map.rhs_scale_index_map,
+            pipeline_mode=input_mode,
         )
     if cfgs.rhs_cfgs.has_global_scale:
         rhs_global_scale_spec = pl.BlockSpec(
@@ -1658,19 +1669,24 @@ def gmm_v2(
 # Fused expert MLP: gmm(act(gmm(lhs, rhs1)), rhs2) with one grid step per gm tile.
 
 
+# Buffers in flight for gmm_v2_mlp's lhs and scale blocks: a decode step is
+# short, and a deeper prefetch measured faster for block-32 (MXFP8) scales.
+_MLP_INPUT_BUFFER_COUNT = 4
+
+
 def _matmul_tile(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
-    """lhs @ rhs in MXU-wide column chunks with an FP32 result, as the
-    unquantized path of inner_kernel computes a dequantized tile."""
-    mxu_size = pltpu.get_tpu_info().mxu_column_size
-    acc_list = []
-    for start_n in range(0, rhs.shape[1], mxu_size):
-        end_n = min(rhs.shape[1], start_n + mxu_size)
-        acc_n = jnp.zeros((lhs.shape[0], end_n - start_n), dtype=jnp.float32)
-        acc_n += jnp.matmul(
-            lhs, rhs[:, start_n:end_n], preferred_element_type=jnp.float32
-        )
-        acc_list.append(acc_n)
-    return jnp.concatenate(acc_list, axis=1)
+    """lhs @ rhs with an FP32 result, as two column halves: for decode rows
+    that measured faster than MXU-wide column chunks."""
+    half = rhs.shape[1] // 2
+    if rhs.shape[1] % 2 or half % pltpu.get_tpu_info().num_lanes:
+        return jnp.matmul(lhs, rhs, preferred_element_type=jnp.float32)
+    return jnp.concatenate(
+        [
+            jnp.matmul(lhs, rhs[:, :half], preferred_element_type=jnp.float32),
+            jnp.matmul(lhs, rhs[:, half:], preferred_element_type=jnp.float32),
+        ],
+        axis=1,
+    )
 
 
 def inner_kernel_mlp(
@@ -1749,8 +1765,12 @@ def kernel_mlp(
     num_gm = fill_metadata(
         lhs_group_sizes_ref, group_offset_ref, metadata_ref, cfgs=cfgs1
     )
-    (lhs_spec, rhs1_spec), _ = generate_block_specs(metadata_ref, cfgs1)
-    (_, rhs2_spec), out_spec = generate_block_specs(metadata_ref, cfgs2)
+    (lhs_spec, rhs1_spec), _ = generate_block_specs(
+        metadata_ref, cfgs1, _MLP_INPUT_BUFFER_COUNT
+    )
+    (_, rhs2_spec), out_spec = generate_block_specs(
+        metadata_ref, cfgs2, _MLP_INPUT_BUFFER_COUNT
+    )
     rhs1_up_ref = jax.tree.map(lambda x: x.at[..., cfgs1.out_size_n :], rhs1_ref)
     rhs1_ref = FusedWeightsRef(gate=rhs1_ref, up=rhs1_up_ref)
     rhs1_spec = FusedWeightsRef(gate=rhs1_spec, up=rhs1_spec)
@@ -1846,10 +1866,10 @@ def make_mlp_configs(
     ):
         return None
 
-    # Resident at once: both projections' triple-buffered weights,
-    # double-buffered FP32 scales and dequantized tiles, the FP32 results and
-    # the double-buffered lhs / out tiles. Mosaic's other temporaries (the
-    # interleaved gate/up tile, broadcast scales) take the 10% margin.
+    # Resident at once: both projections' triple-buffered weights, FP32
+    # scales and dequantized tiles, the FP32 results and the lhs / out tiles.
+    # Mosaic's other temporaries (the interleaved gate/up tile, broadcast
+    # scales) take the 10% margin.
     tile_m = cfgs1.tiles.tile_m
     act_bytes = jnp.dtype(lhs.dtype).itemsize
 
@@ -1857,10 +1877,14 @@ def make_mlp_configs(
         rhs_bits = jax.dtypes.itemsize_bits(cast(jnp.dtype, cfgs.rhs_cfgs.quant_dtype))
         k, n = cfgs.dims.size_k, cfgs.dims.size_n
         weight = 3 * k * n * rhs_bits // 8
-        scale = 2 * cfgs.num_quant_blocks_per_tile_k * n * 4
+        scale = _MLP_INPUT_BUFFER_COUNT * cfgs.num_quant_blocks_per_tile_k * n * 4
         return weight + scale + k * n * act_bytes + tile_m * n * 4
 
-    io_bytes = 2 * tile_m * (cfgs1.dims.size_k + cfgs2.dims.size_n) * act_bytes
+    io_bytes = (
+        tile_m
+        * (_MLP_INPUT_BUFFER_COUNT * cfgs1.dims.size_k + 2 * cfgs2.dims.size_n)
+        * act_bytes
+    )
     if rhs_bytes(cfgs1) + rhs_bytes(cfgs2) + io_bytes > 0.9 * vmem_limit_bytes:
         return None
     return cfgs1, cfgs2
