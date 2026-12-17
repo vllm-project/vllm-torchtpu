@@ -68,10 +68,9 @@ logger = init_logger(__name__)
 _BLOCK_SIZE = 128
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
-# Native IO in flash_attention/v2 pads query heads up to a multiple of 16 and
-# computes each padded head. On TPU v7x (D64/D128 non-causal), v2 regresses vs
-# v1 at 2H (0.42x-0.80x) and on single-image 4H (0.66x-0.67x), and beats v1 on
-# both single-image (1.03x-1.06x) and packed (2.69x-2.92x) workloads from 8H.
+# Native IO computes query heads in groups of 16. In the v7x D64/D128/D256
+# sweep, 4 heads lost on single images. At 8 heads v2 won for both one 4K
+# image and four packed 4K images.
 _MIN_V2_AUTO_HEADS = 8
 
 # `--additional-config` key ("auto" | "v1" | "v2", default "auto"): select the
@@ -224,6 +223,7 @@ class TpuMMEncoderAttention(MMEncoderAttention):
             reason = "vision_flash_attention_v2 op is not initialized"
         elif not self._is_tpu_v7x:
             reason = "flash_attention/v2 requires TPU v7x"
+        # Keep the traceable dtype guard in sync with v2.api._unsupported_reason.
         elif (
             not self._v2_geometry_supported
             or query.dtype != torch.bfloat16

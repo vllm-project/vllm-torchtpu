@@ -116,6 +116,33 @@ def test_vision_attention_init_config(
             assert attn._v2_geometry_supported is True
 
 
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize("dim,expected", [(256, "v2"), (320, "v1")])
+def test_auto_dispatch_uses_constructed_geometry(monkeypatch, dim, expected):
+    monkeypatch.setattr(
+        vision_attention, "get_chip_version", lambda: pltpu.ChipVersion.TPU_7X
+    )
+    calls = []
+
+    def record(backend):
+        def op(q, *args):
+            calls.append(backend)
+            return q
+
+        return op
+
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op", record("v1"))
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", record("v2"))
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        attn = TpuMMEncoderAttention(num_heads=16, head_size=dim)
+    q = torch.ones((1, 5, 16, dim), dtype=torch.bfloat16)
+    assert attn._vision_attn_backend == "auto"
+    assert attn._v2_geometry_supported is (expected == "v2")
+    assert attn._can_use_flash_attention_v2(q, q, q, 1, None) is (expected == "v2")
+    assert attn.forward_oot(q, q, q).shape == q.shape
+    assert calls == [expected]
+
+
 def test_vision_flash_attention_pads_and_builds_segments(monkeypatch):
     calls = {}
 
