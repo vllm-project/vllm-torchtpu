@@ -100,3 +100,24 @@ def test_get_reads_the_switches_through_envs(monkeypatch, parent, paths):
     monkeypatch.setenv(ds.FAST_PATHS, parent)
     monkeypatch.setenv(ds.FAST_PATHS_OFF, "fast_b")
     assert ds.get().paths == paths
+
+
+@pytest.mark.parametrize(
+    "env, on",
+    [
+        ({"TPU_DECODE_FAST_PATHS": "1"}, True),
+        (
+            {"TPU_DECODE_FAST_PATHS": "1", "TPU_DECODE_FAST_PATHS_OFF": "embed_rows"},
+            False,
+        ),
+        # TPU_DP_VOCAB_PARALLEL alone keeps its reduce-scatter lookup.
+        ({"TPU_DP_VOCAB_PARALLEL": "1"}, False),
+        ({}, False),
+    ],
+)
+def test_fast_paths_turn_on_embed_rows(monkeypatch, env, on):
+    for name in ("TPU_DP_VOCAB_PARALLEL", ds.FAST_PATHS, ds.FAST_PATHS_OFF):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert ds.get().path("embed_rows") is on

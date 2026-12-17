@@ -45,7 +45,13 @@ PARENTS: Mapping[str, Callable[[], bool]] = {
     FAST_PATHS: lambda: envs.TPU_DECODE_FAST_PATHS,
 }
 
-PATHS: tuple[Path, ...] = ()
+PATHS: tuple[Path, ...] = (
+    Path(
+        "embed_rows",
+        FAST_PATHS,
+        "each rank sends only the embedding rows it owns to their engines",
+    ),
+)
 
 
 @dataclasses.dataclass(frozen=True)
