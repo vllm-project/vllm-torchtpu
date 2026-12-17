@@ -30,9 +30,19 @@ and loads them back on a later prefix hit. It is vLLM's
 - Worker side (this module): each KV block is a fixed byte range of every
   physical KV buffer ("block-outer" layout: block `b` occupies bytes
   `[b * stride, (b + 1) * stride)` of a buffer, whichever cache group owns the
-  block). The worker copies whole blocks between HBM and a host pool with
+  block). The worker copies blocks between HBM and a host pool with
   tpu_sync's `KVCacheManager` DMA (`d2h` / `h2d`), so the restored bytes are
   the stored bytes, whatever packing the kernels use inside a page.
+- Host block size: by default a host block holds the whole device stride. Only
+  prefix-cacheable blocks reach the host tier, and in such a block only the
+  span of the prefix-cacheable groups' pages is live: the rest of the stride
+  is other groups' layouts of that block, dead while a cacheable group owns
+  it. With `host_block_bytes` set, a host block holds just that span, packed
+  (DeepSeek-V4.1: 424,960 of 528,384 bytes, so 37.5 GiB holds 94,750 blocks
+  instead of 76,800). The scheduler sizes its pool from the key, as it cannot
+  see the span: its KV cache config has lost the per-layer page geometry. The
+  worker derives the span from the pool manifest and refuses to start unless
+  the key matches it.
 
 Enable it on the prefill instance of a P/D deployment as the second child of
 `TPUMultiConnector`:
@@ -45,9 +55,12 @@ Enable it on the prefill instance of a P/D deployment as the second child of
         {"kv_connector": "TPUHostPrefixConnector",
          "kv_connector_module_path": "vllm_torchtpu.offload.host_prefix_connector",
          "kv_role": "kv_both",
-         "kv_connector_extra_config": {"cpu_bytes_to_use": 42949672960}}]}}
+         "kv_connector_extra_config": {"cpu_bytes_to_use": 42949672960,
+                                       "host_block_bytes": 424960}}]}}
 
 `cpu_bytes_to_use` is the host pool of one engine (one DP rank), in bytes.
+`host_block_bytes` (optional) is the packed host block; the worker's
+`HOSTKV registered` line reports the value that matches the model.
 
 Ordering rules the worker follows:
 
@@ -159,13 +172,28 @@ def _accept_uniform_full_attention():
 class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
     """Upstream scheduler-side manager, accepting wrapped full-attention groups."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, host_block_bytes: int = 0, **kwargs: Any) -> None:
+        self._host_block_bytes = host_block_bytes
         with _accept_uniform_full_attention():
             super().__init__(*args, **kwargs)
         if self._lazy_mode:
             # Probe knob (Probe BC): store window in multiples of one max-length request.
             scale = int(os.environ.get("VLLM_TPU_HOST_KV_WINDOW_SCALE", "1"))
             self._target_free = scale * lazy_window_blocks(self.vllm_config, self.kv_cache_config)
+
+    def _derive_cpu_config(self, gpu_config, cpu_capacity_bytes):
+        """Upstream's host pool config, sized in host blocks.
+
+        Upstream scales the device block count by host bytes over device KV
+        bytes. Handing it the device-byte budget of `num_host_blocks` blocks
+        (rounded up, so its floor lands on exactly that count) keeps the rest
+        of its derivation.
+        """
+        blocks = num_host_blocks(gpu_config, cpu_capacity_bytes, self._host_block_bytes)
+        device_bytes = -(
+            -blocks * gpu_config.kv_cache_tensors[0].size // gpu_config.num_blocks
+        )
+        return super()._derive_cpu_config(gpu_config, device_bytes)
 
     def _prepare_lazy_store_specs(self):
         """Store the cacheable blocks among the next `_target_free` to be evicted.
@@ -216,14 +244,19 @@ def lazy_window_blocks(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) 
     )
 
 
-def num_host_blocks(kv_cache_config: KVCacheConfig, cpu_capacity_bytes: int) -> int:
+def num_host_blocks(
+    kv_cache_config: KVCacheConfig, cpu_capacity_bytes: int, host_block_bytes: int = 0
+) -> int:
     """Host pool size in KV blocks, the same on the scheduler and the worker.
 
-    Mirrors `SimpleCPUOffloadScheduler._derive_cpu_config`: device blocks
-    scaled by the ratio of host bytes to device KV bytes. Example: 8,636 device
-    blocks in 4,563,124,224 bytes (528,384 bytes per block) and 40 GiB of host
-    memory give 81,284 host blocks.
+    With `host_block_bytes`, the host bytes over that (37.5 GiB of 424,960-byte
+    packed blocks: 94,750). Without, `SimpleCPUOffloadScheduler`'s formula:
+    device blocks scaled by the ratio of host bytes to device KV bytes. Example:
+    8,636 device blocks in 4,563,124,224 bytes (528,384 bytes per block) and
+    40 GiB of host memory give 81,284 host blocks.
     """
+    if host_block_bytes:
+        return max(1, cpu_capacity_bytes // host_block_bytes)
     gpu_total_bytes = kv_cache_config.kv_cache_tensors[0].size
     return max(1, kv_cache_config.num_blocks * cpu_capacity_bytes // gpu_total_bytes)
 
@@ -245,51 +278,85 @@ class HostStorage:
             transfers in these units.
         units_per_block: Leading-dimension units per KV block, so block `b`
             is units `[b * units_per_block, (b + 1) * units_per_block)`.
+        offset_units: First unit of the host span inside a device block.
+        host_units_per_block: Units of the span, which is one host block:
+            device units `b * units_per_block + offset_units` onward are host
+            units `h * host_units_per_block` onward.
     """
 
     tensor: torch.Tensor
     unit_bytes: int
     units_per_block: int
+    offset_units: int
+    host_units_per_block: int
 
     @property
-    def block_bytes(self) -> int:
-        return self.unit_bytes * self.units_per_block
+    def host_block_bytes(self) -> int:
+        return self.unit_bytes * self.host_units_per_block
+
+    def ranges(
+        self, gpu_blocks: Sequence[int], cpu_blocks: Sequence[int]
+    ) -> tuple[list[int], list[int], list[int]]:
+        """(device starts, host starts, sizes) in units for block pairs.
+
+        A whole-stride span merges blocks consecutive on both sides into one
+        range; a packed span leaves gaps between device blocks, so it moves
+        one range per block.
+        """
+        if self.host_units_per_block == self.units_per_block:
+            gpu, cpu, sizes = coalesce_runs(gpu_blocks, cpu_blocks)
+        else:
+            gpu, cpu, sizes = list(gpu_blocks), list(cpu_blocks), [1] * len(gpu_blocks)
+        span = self.host_units_per_block
+        return (
+            [b * self.units_per_block + self.offset_units for b in gpu],
+            [h * span for h in cpu],
+            [n * span for n in sizes],
+        )
 
 
 def resolve_block_outer_storages(
     raw_tensors: Sequence[Any],
-    block_strides: Mapping[int, int],
+    block_spans: Mapping[int, tuple[int, int, int]],
     num_blocks: int,
+    host_block_bytes: int = 0,
 ) -> list[HostStorage]:
     """Describe each physical buffer's KV block geometry, or refuse.
 
     Args:
         raw_tensors: The physical KV buffers, in a fixed order.
-        block_strides: Storage index -> bytes between consecutive KV blocks in
-            that buffer.
+        block_spans: Storage index -> (block stride, span start, span end) in
+            bytes: the bytes between consecutive KV blocks in that buffer, and
+            the byte range inside a block that host blocks hold.
         num_blocks: KV blocks in the device pool.
+        host_block_bytes: 0 to hold whole strides (spans ignored); otherwise
+            the packed host block, which must equal the spans' total. A buffer
+            with an empty span then takes no part in the host tier.
 
     Returns:
-        One `HostStorage` per buffer that holds KV blocks.
+        One `HostStorage` per buffer that holds host block bytes.
 
     Raises:
-        ValueError: If a buffer's block stride is not a whole number of
-            leading-dimension units, or the buffer is too small.
+        ValueError: If a buffer's block stride or span is not a whole number
+            of leading-dimension units, the buffer is too small, or the spans
+            do not add up to `host_block_bytes`.
     """
     storages: list[HostStorage] = []
     for index, tensor in enumerate(raw_tensors):
-        if index not in block_strides:
+        if index not in block_spans:
             raise ValueError(f"KV buffer {index} has no block stride")
-        stride = int(block_strides[index])
+        stride, lo, hi = (int(v) for v in block_spans[index])
+        if not host_block_bytes:
+            lo, hi = 0, stride
         shape = tuple(int(d) for d in tensor.shape)
         nbytes = int(tensor.numel()) * int(tensor.element_size())
         if not shape or nbytes % shape[0]:
             raise ValueError(f"KV buffer {index} shape {shape} has no byte unit")
         unit = nbytes // shape[0]
-        if stride % unit:
+        if stride % unit or lo % unit or hi % unit or not 0 <= lo <= hi <= stride:
             raise ValueError(
-                f"KV buffer {index}: block stride {stride} is not a multiple of "
-                f"its {unit}-byte leading unit"
+                f"KV buffer {index}: block stride {stride} or span [{lo}, {hi}) is "
+                f"not whole {unit}-byte leading units inside the stride"
             )
         units = stride // unit
         if units * num_blocks > shape[0]:
@@ -297,23 +364,38 @@ def resolve_block_outer_storages(
                 f"KV buffer {index}: {num_blocks} blocks of {units} units exceed "
                 f"its {shape[0]} units"
             )
-        storages.append(HostStorage(tensor, unit, units))
+        if hi > lo:
+            storages.append(
+                HostStorage(tensor, unit, units, lo // unit, (hi - lo) // unit)
+            )
+    packed = sum(s.host_block_bytes for s in storages)
+    if host_block_bytes and packed != host_block_bytes:
+        raise ValueError(
+            f"host_block_bytes={host_block_bytes}, but the prefix-cacheable "
+            f"span of a block is {packed} bytes"
+        )
     return storages
 
 
-def dsv41_block_strides(
+def dsv41_block_spans(
     *,
     named_kv_caches: Mapping[str, Any],
     kv_cache_config: KVCacheConfig,
     raw_tensors: Sequence[Any],
     materialized: Any,
-) -> dict[int, int]:
-    """Block stride per physical buffer of the DeepSeek-V4.1 native KV pools.
+) -> dict[int, tuple[int, int, int]]:
+    """Block stride and prefix-cacheable span per physical buffer of DeepSeek-V4.1.
 
     Reads the P/D transfer manifest (`pool_manifest._build_dsv41_pool_manifest`),
-    which describes every layer's page in every buffer. A buffer is block-outer
-    when all its pools share one block stride and the device block count, and
-    every page starts inside its block.
+    which describes every cache group's pages in every buffer as one slab per
+    (group, buffer). A buffer is block-outer when all its pools share one
+    block stride and the device block count, and every page starts inside its
+    block. The span is the union of the slabs of the prefix-cacheable groups
+    (`kv_cache_config.prefix_cacheable_group_ids`, as the scheduler selects
+    the blocks it stores), empty on a buffer that holds none of them.
+
+    Returns:
+        Storage index -> (block stride, span start, span end) in bytes.
 
     Raises:
         ValueError: If a buffer is not block-outer, for example a private CSA2
@@ -327,7 +409,9 @@ def dsv41_block_strides(
         raw_tensors=tuple(raw_tensors),
         dsv41_materialized_kv=materialized,
     )
+    cacheable = set(kv_cache_config.prefix_cacheable_group_ids)
     strides: dict[int, set[int]] = {}
+    spans: dict[int, tuple[int, int]] = {}
     for pool in manifest.pools:
         if pool.num_blocks != kv_cache_config.num_blocks:
             raise ValueError(
@@ -342,11 +426,19 @@ def dsv41_block_strides(
                 f"{pool.block_stride_bytes}"
             )
         strides.setdefault(pool.storage_index, set()).add(pool.block_stride_bytes)
-    result: dict[int, int] = {}
+        if int(pool.tag.rsplit(".g", 1)[1]) in cacheable:
+            lo = pool.base_offset_bytes
+            hi = lo + max(region.extent_end_bytes for region in pool.regions)
+            if pool.storage_index in spans:
+                prev_lo, prev_hi = spans[pool.storage_index]
+                lo, hi = min(lo, prev_lo), max(hi, prev_hi)
+            spans[pool.storage_index] = (lo, hi)
+    result: dict[int, tuple[int, int, int]] = {}
     for index, values in strides.items():
         if len(values) != 1:
             raise ValueError(f"KV buffer {index} has several block strides {values}")
-        result[index] = values.pop()
+        stride = values.pop()
+        result[index] = (stride, *spans.get(index, (0, 0)))
     # The manifest numbers storages in raw-tensor order.
     if [id(t) for t in manifest.storages] != [id(t) for t in raw_tensors]:
         raise ValueError("pool manifest storages are not the runner's raw tensors")
@@ -407,20 +499,26 @@ class _Transfer:
     fence: Any = None
     futures: list[Any] = field(default_factory=list)
     issued: float = 0.0
+    # DMA ranges issued, over all buffers.
+    ranges: int = 0
 
 
 class TPUHostPrefixWorker:
-    """Copies whole KV blocks between HBM and a host pool with tpu_sync DMA."""
+    """Copies KV blocks between HBM and a host pool with tpu_sync DMA."""
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         cpu_capacity_bytes: int,
+        host_block_bytes: int = 0,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
-        self.num_cpu_blocks = num_host_blocks(kv_cache_config, cpu_capacity_bytes)
+        self.host_block_bytes = host_block_bytes
+        self.num_cpu_blocks = num_host_blocks(
+            kv_cache_config, cpu_capacity_bytes, host_block_bytes
+        )
         self._kv_caches: Mapping[str, Any] = {}
         self._storages: list[HostStorage] = []
         self._managers: list[Any] = []
@@ -447,14 +545,14 @@ class TPUHostPrefixWorker:
                 "TPUHostPrefixConnector supports the DeepSeek-V4.1 native KV "
                 "pools only (runner.dsv41_materialized_kv is not set)"
             )
-        strides = dsv41_block_strides(
+        spans = dsv41_block_spans(
             named_kv_caches=self._kv_caches,
             kv_cache_config=self.kv_cache_config,
             raw_tensors=raw_tensors,
             materialized=materialized,
         )
         self._storages = resolve_block_outer_storages(
-            raw_tensors, strides, self.kv_cache_config.num_blocks
+            raw_tensors, spans, self.kv_cache_config.num_blocks, self.host_block_bytes
         )
         from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
 
@@ -470,23 +568,31 @@ class TPUHostPrefixWorker:
                     kv_caches=[[storage.tensor]],
                     local_control_port=0,
                     host_blocks_to_allocate=self.num_cpu_blocks
-                    * storage.units_per_block,
+                    * storage.host_units_per_block,
                     raiden_worker_port=0,
                     raiden_controller_address=None,
                     worker_id=f"host-prefix-{os.getpid()}-{index}",
                     node_id=0,
                 )
             )
-        block_bytes = sum(s.block_bytes for s in self._storages)
+        block_bytes = sum(s.host_block_bytes for s in self._storages)
         logger.info(
             "HOSTKV registered: %d host blocks x %d bytes = %.1f GiB in %.1f s; "
-            "buffers %s",
+            "prefix-cacheable span %d bytes; buffers (shape, dtype, units per "
+            "block, span offset, span units) %s",
             self.num_cpu_blocks,
             block_bytes,
             self.num_cpu_blocks * block_bytes / 2**30,
             time.monotonic() - started,
+            sum(hi - lo for _, lo, hi in spans.values()),
             [
-                (tuple(s.tensor.shape), str(s.tensor.dtype), s.units_per_block)
+                (
+                    tuple(s.tensor.shape),
+                    str(s.tensor.dtype),
+                    s.units_per_block,
+                    s.offset_units,
+                    s.host_units_per_block,
+                )
                 for s in self._storages
             ],
         )
@@ -601,32 +707,27 @@ class TPUHostPrefixWorker:
         self._pending = []
 
     def _issue(self, transfer: _Transfer) -> None:
-        if transfer.is_store:
-            src, dst = transfer.gpu_blocks, transfer.cpu_blocks
-        else:
-            src, dst = transfer.cpu_blocks, transfer.gpu_blocks
-        starts_src, starts_dst, sizes = coalesce_runs(src, dst)
         transfer.issued = time.monotonic()
         for storage, manager in zip(self._storages, self._managers):
-            units = storage.units_per_block
-            args = (
-                [s * units for s in starts_src],
-                [d * units for d in starts_dst],
-                [n * units for n in sizes],
+            device, host, sizes = storage.ranges(
+                transfer.gpu_blocks, transfer.cpu_blocks
             )
+            transfer.ranges += len(sizes)
             if transfer.is_store:
-                transfer.futures.append(manager.d2h(*args))
+                transfer.futures.append(manager.d2h(device, host, sizes))
             else:
-                transfer.futures.append(manager.h2d(*args))
+                transfer.futures.append(manager.h2d(host, device, sizes))
 
     def _complete(self, transfer: _Transfer) -> None:
         for future in transfer.futures:
             _future_wait(future)  # Surfaces a transfer error.
         done = time.monotonic()
-        nbytes = len(transfer.gpu_blocks) * sum(s.block_bytes for s in self._storages)
+        block_bytes = sum(s.host_block_bytes for s in self._storages)
+        nbytes = len(transfer.gpu_blocks) * block_bytes
         self._stats.add(
             transfer.is_store,
             len(transfer.gpu_blocks),
+            transfer.ranges,
             nbytes,
             done - transfer.issued,
             done - transfer.created,
@@ -641,23 +742,27 @@ class TPUHostPrefixWorker:
     # -- checksum mode ---------------------------------------------------
 
     def _device_digest(self, block: int) -> str:
-        """SHA-256 of one device block, read through torch (not tpu_sync)."""
+        """SHA-256 of a device block's host span, read through torch (not tpu_sync)."""
         digest = hashlib.sha256()
         for index, storage in enumerate(self._storages):
-            units = storage.units_per_block
             base = self._checksum_index.get(index)
             if base is None:
-                base = torch.arange(units, dtype=torch.int32).to(storage.tensor.device)
+                base = torch.arange(
+                    storage.offset_units,
+                    storage.offset_units + storage.host_units_per_block,
+                    dtype=torch.int32,
+                ).to(storage.tensor.device)
                 self._checksum_index[index] = base
-            rows = storage.tensor.index_select(0, base + block * units)
+            first = block * storage.units_per_block
+            rows = storage.tensor.index_select(0, base + first)
             digest.update(rows.cpu().contiguous().view(torch.uint8).numpy().tobytes())
         return digest.hexdigest()
 
     def _host_digest(self, block: int) -> str:
         digest = hashlib.sha256()
         for storage, manager in zip(self._storages, self._managers):
-            units = storage.units_per_block
-            for unit in range(block * units, (block + 1) * units):
+            span = storage.host_units_per_block
+            for unit in range(block * span, (block + 1) * span):
                 digest.update(bytes(manager.read_block_bytes(0, unit)))
         return digest.hexdigest()
 
@@ -698,14 +803,24 @@ class _Stats:
     def _reset(self) -> None:
         self.n = {True: 0, False: 0}
         self.blocks = {True: 0, False: 0}
+        self.ranges = {True: 0, False: 0}
         self.bytes = {True: 0, False: 0}
         self.dma_s = {True: 0.0, False: 0.0}
         self.max_dma_s = {True: 0.0, False: 0.0}
         self.max_total_s = {True: 0.0, False: 0.0}
 
-    def add(self, is_store: bool, blocks: int, nbytes: int, dma_s: float, total_s: float):
+    def add(
+        self,
+        is_store: bool,
+        blocks: int,
+        ranges: int,
+        nbytes: int,
+        dma_s: float,
+        total_s: float,
+    ):
         self.n[is_store] += 1
         self.blocks[is_store] += blocks
+        self.ranges[is_store] += ranges
         self.bytes[is_store] += nbytes
         self.dma_s[is_store] += dma_s
         self.max_dma_s[is_store] = max(self.max_dma_s[is_store], dma_s)
@@ -720,6 +835,7 @@ class _Stats:
             if self.n[is_store]:
                 parts.append(
                     f"{name}: events={self.n[is_store]} blocks={self.blocks[is_store]} "
+                    f"dmas={self.ranges[is_store]} "
                     f"GB={self.bytes[is_store] / 1e9:.2f} "
                     f"GBps={self.bytes[is_store] / max(self.dma_s[is_store], 1e-9) / 1e9:.2f} "
                     f"max_dma_ms={self.max_dma_s[is_store] * 1e3:.1f} "
@@ -754,6 +870,7 @@ class TPUHostPrefixConnector(SimpleCPUOffloadConnector):
         cpu_capacity_per_rank = int(
             extra.get("cpu_bytes_to_use_per_rank", cpu_capacity_bytes // world_size)
         )
+        host_block_bytes = int(extra.get("host_block_bytes", 0))
         self._cache_hit_source = None
         from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -781,19 +898,22 @@ class TPUHostPrefixConnector(SimpleCPUOffloadConnector):
                 scheduler_block_size=scheduler_block_size,
                 hash_block_size=hash_block_size,
                 lazy_offload=bool(extra.get("lazy_offload", False)),
+                host_block_bytes=host_block_bytes,
             )
             logger.info(
-                "HOSTKV scheduler: %d host blocks (%.1f GiB per engine), "
-                "block %d tokens, hash block %d tokens, prefix-cacheable groups %s",
+                "HOSTKV scheduler: %d host blocks (%.1f GiB per engine, host block "
+                "%s bytes), block %d tokens, hash block %d tokens, prefix-cacheable "
+                "groups %s",
                 self.scheduler_manager.num_cpu_blocks,
                 cpu_capacity_per_rank / 2**30,
+                host_block_bytes or "device",
                 scheduler_block_size,
                 hash_block_size,
                 list(self.scheduler_manager.prefix_cacheable_group_ids),
             )
         elif role == KVConnectorRole.WORKER:
             self.worker_handler = TPUHostPrefixWorker(
-                vllm_config, kv_cache_config, cpu_capacity_per_rank
+                vllm_config, kv_cache_config, cpu_capacity_per_rank, host_block_bytes
             )
 
     @classmethod

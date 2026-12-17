@@ -25,6 +25,8 @@ request served from a host hit finds, in every block of its block table that
 the hit covers, the value a fresh computation would have written.
 """
 
+import types
+
 import pytest
 import torch
 from vllm import SamplingParams
@@ -66,6 +68,7 @@ from vllm_torchtpu.offload.host_prefix_connector import (
     HostStorage,
     TPUHostPrefixScheduler,
     coalesce_runs,
+    dsv41_block_spans,
     num_host_blocks,
     resolve_block_outer_storages,
 )
@@ -122,7 +125,9 @@ def _kv_cache_config(num_blocks: int = NUM_GPU_BLOCKS) -> KVCacheConfig:
     )
 
 
-def _vllm_config(cpu_bytes: int, lazy: bool = False) -> VllmConfig:
+def _vllm_config(
+    cpu_bytes: int, lazy: bool = False, host_block_bytes: int = 0
+) -> VllmConfig:
     config = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=8,
@@ -148,7 +153,11 @@ def _vllm_config(cpu_bytes: int, lazy: bool = False) -> VllmConfig:
             kv_connector="TPUHostPrefixConnector",
             kv_connector_module_path="vllm_torchtpu.offload.host_prefix_connector",
             kv_role="kv_both",
-            kv_connector_extra_config={"cpu_bytes_to_use": cpu_bytes, "lazy_offload": lazy},
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": cpu_bytes,
+                "lazy_offload": lazy,
+                "host_block_bytes": host_block_bytes,
+            },
         ),
     )
     config.cache_config.num_gpu_blocks = NUM_GPU_BLOCKS
@@ -158,12 +167,12 @@ def _vllm_config(cpu_bytes: int, lazy: bool = False) -> VllmConfig:
 class _Harness:
     """A real scheduler and a worker that moves block content values."""
 
-    def __init__(self, lazy: bool = False):
+    def __init__(self, lazy: bool = False, host_block_bytes: int = 0):
         # The engine core hands the scheduler the worker configuration with
         # every `UniformTypeKVCacheSpecs` replaced by one of its leaves.
         kv_cache_config = generate_scheduler_kv_cache_config([_kv_cache_config()])
         cpu_bytes = HOST_BLOCKS * PAGE_BYTES
-        config = _vllm_config(cpu_bytes, lazy)
+        config = _vllm_config(cpu_bytes, lazy, host_block_bytes)
         register_all_kvcache_specs(config)
         # The engine core of a served instance runs with these patches; one of
         # them wraps vLLM's coordinator factory, which the host pool also uses.
@@ -288,12 +297,22 @@ def test_full_attention_probe_accepts_a_wrapped_group():
     ]
 
 
-def test_scheduler_finds_the_full_attention_group(harness):
+@pytest.mark.parametrize(
+    "host_block_bytes, num_cpu_blocks",
+    [
+        (0, HOST_BLOCKS),
+        (PAGE_BYTES, HOST_BLOCKS),
+        (1000, HOST_BLOCKS * PAGE_BYTES // 1000),
+    ],
+)
+def test_scheduler_finds_the_full_attention_group(host_block_bytes, num_cpu_blocks):
+    harness = _Harness(host_block_bytes=host_block_bytes)
     manager = harness.scheduler.connector.scheduler_manager
     assert isinstance(manager, TPUHostPrefixScheduler)
     assert manager.fa_gidx == 2
     assert list(manager.prefix_cacheable_group_ids) == [0, 1, 2]
-    assert manager.num_cpu_blocks == HOST_BLOCKS
+    assert manager.num_cpu_blocks == num_cpu_blocks
+    assert manager.cpu_block_pool.num_gpu_blocks == num_cpu_blocks
 
 
 def test_host_hit_restores_every_covered_block(harness):
@@ -363,10 +382,20 @@ def test_without_a_host_hit_nothing_is_loaded(harness):
     assert not harness.loads
 
 
-def test_num_host_blocks_matches_the_scheduler_formula():
-    config = _kv_cache_config(num_blocks=8636)
-    config.kv_cache_tensors[0].size = 4_563_124_224
-    assert num_host_blocks(config, 40 * 2**30) == 81_284
+@pytest.mark.parametrize(
+    "num_blocks, device_bytes, cpu_bytes, host_block_bytes, want",
+    [
+        (8636, 4_563_124_224, 40 * 2**30, 0, 81_284),
+        # DeepSeek-V4.1 P: 300 GiB per host over 8 engines, 524,288-byte word
+        # pool stride; packed group-6 span 422,400 + 2,560 scale bytes.
+        (29_716, 29_716 * 524_288, 300 * 2**30 // 8, 0, 76_800),
+        (29_716, 29_716 * 524_288, 300 * 2**30 // 8, 424_960, 94_750),
+    ],
+)
+def test_num_host_blocks(num_blocks, device_bytes, cpu_bytes, host_block_bytes, want):
+    config = _kv_cache_config(num_blocks=num_blocks)
+    config.kv_cache_tensors[0].size = device_bytes
+    assert num_host_blocks(config, cpu_bytes, host_block_bytes) == want
 
 
 def test_coalesce_runs():
@@ -378,14 +407,30 @@ def test_coalesce_runs():
 def test_block_outer_storage_geometry():
     word = torch.zeros((8 * 1024, 128), dtype=torch.int32)
     scale = torch.zeros((8 * 1024,), dtype=torch.float32)
-    storages = resolve_block_outer_storages([word, scale], {0: 512 * 1024, 1: 4096}, 8)
-    assert [(s.unit_bytes, s.units_per_block) for s in storages] == [(512, 1024), (4, 1024)]
-    assert isinstance(storages[0], HostStorage)
-    assert storages[0].block_bytes == 512 * 1024
-    with pytest.raises(ValueError, match="multiple"):
-        resolve_block_outer_storages([word], {0: 1000}, 8)
+    spans = {0: (512 * 1024, 1024, 4096), 1: (4096, 8, 40)}
+    whole = resolve_block_outer_storages([word, scale], spans, 8)
+    assert [
+        (s.unit_bytes, s.units_per_block, s.offset_units, s.host_units_per_block)
+        for s in whole
+    ] == [(512, 1024, 0, 1024), (4, 1024, 0, 1024)]
+    packed = resolve_block_outer_storages([word, scale], spans, 8, 3072 + 32)
+    assert [(s.offset_units, s.host_units_per_block) for s in packed] == [
+        (2, 6),
+        (2, 8),
+    ]
+    # A buffer without cacheable pages takes no part in a packed tier.
+    (only,) = resolve_block_outer_storages(
+        [word, scale], {0: spans[0], 1: (4096, 0, 0)}, 8, 3072
+    )
+    assert only.tensor is word
+    with pytest.raises(ValueError, match="span of a block is 3104"):
+        resolve_block_outer_storages([word, scale], spans, 8, 3072)
+    with pytest.raises(ValueError, match="units"):
+        resolve_block_outer_storages([word], {0: (512 * 1024, 100, 612)}, 8, 512)
+    with pytest.raises(ValueError, match="units"):
+        resolve_block_outer_storages([word], {0: (1000, 0, 1000)}, 8)
     with pytest.raises(ValueError, match="exceed"):
-        resolve_block_outer_storages([word], {0: 512 * 1024}, 9)
+        resolve_block_outer_storages([word], {0: (512 * 1024, 0, 0)}, 9)
 
 
 class _FakeFuture:
@@ -430,18 +475,18 @@ class _FakeEvent:
         self.retired[0] = True
 
 
-def _worker(monkeypatch, retired):
+def _worker(monkeypatch, retired, storages=None, managers=None):
     from vllm_torchtpu.offload import host_prefix_connector as hp
     from vllm_torchtpu.offload import raiden_connector as rc
 
     monkeypatch.setattr(rc, "_enqueue_pool_writes", lambda tensors: None)
     monkeypatch.setattr(rc, "_record_fence_event", lambda: _FakeEvent(retired))
     worker = hp.TPUHostPrefixWorker.__new__(hp.TPUHostPrefixWorker)
-    worker._storages = [
-        HostStorage(torch.zeros(8 * 1024, 128, dtype=torch.int32), 512, 1024),
-        HostStorage(torch.zeros(8 * 1024), 4, 1024),
+    worker._storages = storages or [
+        HostStorage(torch.zeros(8 * 1024, 128, dtype=torch.int32), 512, 1024, 0, 1024),
+        HostStorage(torch.zeros(8 * 1024), 4, 1024, 0, 1024),
     ]
-    worker._managers = [_FakeManager(), _FakeManager()]
+    worker._managers = managers or [_FakeManager(), _FakeManager()]
     worker._metadata = None
     worker._pending = []
     worker._completed_store_events = {}
@@ -515,3 +560,146 @@ def test_worker_drains_on_preemption(monkeypatch):
     worker.handle_preemptions(meta)
     assert not worker._pending
     assert worker.build_connector_worker_meta().completed_store_events == {1: 1}
+
+
+# A DeepSeek-V4.1-like block: a non-cacheable SWA group (0) fills the whole
+# word-pool stride; the cacheable main group (1) is two FP8 CSA pages with
+# FP32 scale companions and a halfplane indexer page, starting 2 pages in.
+SPAN_PAGE = 32768
+SPAN_STRIDE = 6 * SPAN_PAGE
+SPAN_BLOCKS = 4
+
+
+def _span_fixture():
+    word = torch.zeros((SPAN_BLOCKS * SPAN_STRIDE // 512, 128), dtype=torch.int32)
+    scale = torch.zeros((word.shape[0],), dtype=torch.float32)
+    swa = "model.layers.0.swa_cache"
+    attn = ["model.layers.4.attn", "model.layers.5.attn"]
+    idx = "model.layers.4.attn.indexer.k_cache"
+    layouts = {
+        swa: ((SPAN_BLOCKS, 6 * 32, 512), torch.bfloat16, SPAN_STRIDE, 0),
+        attn[0]: ((SPAN_BLOCKS, 64, 512), torch.uint8, SPAN_STRIDE, 2 * SPAN_PAGE),
+        attn[1]: ((SPAN_BLOCKS, 64, 512), torch.uint8, SPAN_STRIDE, 3 * SPAN_PAGE),
+        idx: ((SPAN_BLOCKS, 128, 256), torch.uint8, SPAN_STRIDE, 4 * SPAN_PAGE),
+    }
+    materialized = types.SimpleNamespace(
+        native_cache_layouts=layouts,
+        native_raw_cache=dict.fromkeys(layouts, word),
+        rope_pools={},
+        scale_pools=dict.fromkeys(attn, scale),
+        csa2_layers=frozenset(attn),
+        swa_word_layers=frozenset(),
+    )
+    spec = types.SimpleNamespace(block_size=256, tokens_per_state=1)
+    groups = [
+        types.SimpleNamespace(layer_names=[swa], kv_cache_spec=spec),
+        types.SimpleNamespace(layer_names=[*attn, idx], kv_cache_spec=spec),
+    ]
+    config = types.SimpleNamespace(
+        kv_cache_groups=groups, num_blocks=SPAN_BLOCKS, prefix_cacheable_group_ids=(1,)
+    )
+    named = {name: torch.empty(0) for name in layouts}
+    return named, config, [word, scale], materialized
+
+
+def test_dsv41_span_is_the_cacheable_groups_pages():
+    named, config, raw, materialized = _span_fixture()
+    spans = dsv41_block_spans(
+        named_kv_caches=named,
+        kv_cache_config=config,
+        raw_tensors=raw,
+        materialized=materialized,
+    )
+    # Word pool: pages 2..4 (indexer: 128 records in 64 owner rows = 1 page).
+    # Scale: one FP32 per 512-byte row of the two CSA pages.
+    assert spans == {
+        0: (SPAN_STRIDE, 2 * SPAN_PAGE, 5 * SPAN_PAGE),
+        1: (SPAN_STRIDE // 128, 2 * SPAN_PAGE // 128, 4 * SPAN_PAGE // 128),
+    }
+
+
+class _ByteManager:
+    """tpu_sync's KVCacheManager over one CPU buffer: copies unit ranges."""
+
+    def __init__(self, tensor, host_units):
+        flat = tensor.view(-1).view(torch.uint8)
+        self.device = flat.view(tensor.shape[0], -1)
+        self.host = torch.zeros((host_units, self.device.shape[1]), dtype=torch.uint8)
+
+    @staticmethod
+    def _copy(to, src, frm, dst, sizes):
+        for s, d, n in zip(src, dst, sizes, strict=True):
+            to[d : d + n] = frm[s : s + n]
+        future = _FakeFuture()
+        future.done = True
+        return future
+
+    def d2h(self, src, dst, sizes):
+        return self._copy(self.host, src, self.device, dst, sizes)
+
+    def h2d(self, src, dst, sizes):
+        return self._copy(self.device, src, self.host, dst, sizes)
+
+    def read_block_bytes(self, index, unit):
+        assert index == 0
+        return self.host[unit].numpy().tobytes()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_host_block_round_trip_moves_exactly_the_span(monkeypatch, packed):
+    from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+
+    named, config, raw, materialized = _span_fixture()
+    spans = dsv41_block_spans(
+        named_kv_caches=named,
+        kv_cache_config=config,
+        raw_tensors=raw,
+        materialized=materialized,
+    )
+    span_bytes = sum(hi - lo for _, lo, hi in spans.values())
+    assert span_bytes == 3 * SPAN_PAGE + 2 * SPAN_PAGE // 128
+    host_block_bytes = span_bytes if packed else 0
+    storages = resolve_block_outer_storages(raw, spans, SPAN_BLOCKS, host_block_bytes)
+    num_cpu_blocks = 3
+    managers = [
+        _ByteManager(s.tensor, num_cpu_blocks * s.host_units_per_block)
+        for s in storages
+    ]
+    # Host buffers: whole strides, or 1 - 3/6 of the word pool and 1/3 of the scales.
+    host_bytes = sum(m.host.numel() for m in managers)
+    whole = SPAN_STRIDE * 129 // 128
+    assert host_bytes == num_cpu_blocks * (span_bytes if packed else whole)
+    gen = torch.Generator().manual_seed(0)
+    for tensor in raw:
+        flat = tensor.view(-1).view(torch.uint8)
+        flat.copy_(torch.randint(0, 256, flat.shape, generator=gen, dtype=torch.uint8))
+    before = [t.clone() for t in raw]
+    worker = _worker(monkeypatch, [True], storages, managers)
+
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(
+            store_event=0, store_gpu_blocks=[2], store_cpu_blocks=[1]
+        )
+    )
+    worker.wait_for_save()
+    assert worker.build_connector_worker_meta().completed_store_events == {0: 1}
+    assert worker._host_digest(1) == worker._device_digest(2)
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(
+            load_event=0,
+            load_gpu_blocks=[0],
+            load_cpu_blocks=[1],
+            load_event_to_reqs={0: ["r"]},
+        )
+    )
+    worker.start_load_kv()
+    assert worker.get_finished(set()) == (None, {"r"})
+
+    for (stride, lo, hi), tensor, old in zip(spans.values(), raw, before, strict=True):
+        if not packed:
+            lo, hi = 0, stride
+        now, old = tensor.view(-1).view(torch.uint8), old.view(-1).view(torch.uint8)
+        # Block 0 holds block 2's span, and nothing else of the buffer moved.
+        assert torch.equal(now[lo:hi], old[2 * stride + lo : 2 * stride + hi])
+        assert torch.equal(now[hi:], old[hi:])
+        assert torch.equal(now[:lo], old[:lo])
