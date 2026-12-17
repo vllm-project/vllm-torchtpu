@@ -324,12 +324,13 @@ class Qwen4ExpAdapter(ModelAdapter):
             self.cache = Qwen4ExpCache(self.runner, model)
         # Deferred: the fused decode adapter loads its kernel copy.
         # pyrefly: ignore[missing-import]
-        from .moe_decode import arm_model
+        from .moe_decode import arm_model, fp4_experts_requested
 
         arm_model(
             model,
             "target model",
             padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
+            fp4_experts=fp4_experts_requested(),
         )
         from .ops import tp_ar_decode
 
