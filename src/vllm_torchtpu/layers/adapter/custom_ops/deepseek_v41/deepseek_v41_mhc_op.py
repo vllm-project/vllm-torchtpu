@@ -234,19 +234,43 @@ def _ffn_entry_jax(
     post_multiplier: float,
     repeats: int,
     norm_eps: float,
-    ranges: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """wo_b(wo_a(o)) then the FFN's shifted mHC with fused RMS, `ranges`
-    consecutive row ranges at a time.
+    """wo_b(wo_a(o)) then the FFN's shifted mHC with fused RMS, in the row
+    ranges ffn_entry_ranges gives this token count (a static shape here, so
+    the torch graph never branches on it).
 
     Each range's output projection and mHC are their own calls, so the
     range's FFN input exists, and its expert dispatch can start, before the
     next range is projected. The residual of every range is written in place
     into one buffer; the per-row results are the whole batch's, bit for bit.
+    One range is the attention's own projection and the mHC op, unchanged.
     """
     from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 
     tokens = pre.shape[0]
+    ranges = ffn_entry_ranges(tokens)
+    if ranges == 1:
+        from vllm_torchtpu.models.vllm.deepseek_v41.v2.csa2_adapter import (
+            _project_out,
+        )
+
+        return _post_pre_rms_jax(
+            _project_out(o, wa, sa, wb, sb),
+            flat,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            pre,
+            norm_weight,
+            rms_eps,
+            pre_eps,
+            sinkhorn_eps,
+            post_multiplier,
+            repeats,
+            norm_eps,
+        )
     rows = tokens // ranges
     residual = None
     outs = []
@@ -317,7 +341,7 @@ def initialize_ffn_entry() -> None:
         _ffn_entry_jax,
         mesh=get_pallas_op_mesh(),
         input_partition_specs=cast(
-            tuple[tuple[str, ...], ...], (P(),) * 13 + (None,) * 7
+            tuple[tuple[str, ...], ...], (P(),) * 13 + (None,) * 6
         ),
     )
 

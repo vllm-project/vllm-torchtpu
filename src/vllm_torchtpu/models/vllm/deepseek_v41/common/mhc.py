@@ -932,7 +932,6 @@ class DeferredOutputProjection(NamedTuple):
     sa: torch.Tensor
     wb: torch.Tensor
     sb: torch.Tensor
-    ranges: int
 
 
 def shifted_post_pre_ranges(
@@ -1003,7 +1002,6 @@ def shifted_post_pre_ranges(
         hc_post_mult_value,
         sinkhorn_repeat,
         norm_eps,
-        x.ranges,
     )
     residual = flat_new.view_as(residual)
     if capture_aux:
