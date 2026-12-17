@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypedDict, Unpack
 from .collectives import CollectiveConfig, LinkCutLoad, make
 from .constants import ACTIVATION_BYTES_BF16, CAUSAL_MIDPOINT_HALF
 from .geometry import (
+    HostTableResidency,
     balanced_pp_stage_ranges,
     layer_ffn_kinds,
     slice_geometry_layers,
@@ -233,6 +234,7 @@ class PpStageOptions:
 
     max_stage_layers: int | None = None
     include_mtp_kv: bool = False
+    host_table_residency: HostTableResidency = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,7 +268,7 @@ class _DpTables:
     prev: list[list[int]]
 
 
-type _LayerExtraKey = tuple[bool, bool, bool, bool]
+type _LayerExtraKey = tuple[bool, bool, bool, tuple[tuple[bool, bool], ...], bool]
 type _LayerAttrKey = tuple[
     str, str, tuple[bool, float], tuple[bool, str], bool, _LayerExtraKey
 ]
@@ -299,7 +301,7 @@ def _layer_extra_key(
     geometry: ModelGeometry,
     layer_idx: int,
 ) -> _LayerExtraKey:
-    """Return per-layer sparse, CED, and draft membership signature."""
+    """Return per-layer sparse, CED, host-table, and draft membership signature."""
     sparse = geometry.sparse_attn
     if sparse is not None:
         is_kv_source = layer_idx in sparse.kv_source_layer_ids
@@ -307,8 +309,15 @@ def _layer_extra_key(
         is_ced_post = sparse.ced_post_only or (0 < sparse.ced_boundary <= layer_idx)
     else:
         is_kv_source, is_index_source, is_ced_post = False, False, False
+    host_table_mask = tuple(
+        (
+            (not spec.layer_ids) or (layer_idx in spec.layer_ids),
+            (layer_idx == min(spec.layer_ids)) if spec.layer_ids else (layer_idx == 0),
+        )
+        for spec in geometry.host_tables
+    )
     is_last_draft = geometry.mtp_layers > 0 and layer_idx == geometry.num_layers - 1
-    return (is_kv_source, is_index_source, is_ced_post, is_last_draft)
+    return (is_kv_source, is_index_source, is_ced_post, host_table_mask, is_last_draft)
 
 
 def _layer_attr_key(
@@ -593,6 +602,7 @@ def pp_stage_breakdowns(
         seqs_per_dp=seqs_per_dp,
         context=context,
         include_mtp_kv=opts.include_mtp_kv,
+        host_table_residency=opts.host_table_residency,
     )
     if pp <= 1 or num_layers <= 0:
         breakdown = hbm_breakdown_per_core_bytes(
@@ -633,6 +643,7 @@ def pp_stage_per_stage_breakdowns(
         seqs_per_dp=seqs_per_dp,
         context=context,
         include_mtp_kv=opts.include_mtp_kv,
+        host_table_residency=opts.host_table_residency,
     )
     if pp <= 1 or pp_part is None or len(pp_part) <= 1:
         return (
@@ -663,6 +674,7 @@ class _PpStageKvKwargs(TypedDict, total=False):
 
     chip: ChipSpec | None
     include_mtp_kv: bool
+    host_table_residency: HostTableResidency
 
 
 def _stage_slice_kv_parts(
@@ -720,18 +732,21 @@ def pp_stage_kv_parts(
 @lru_cache(maxsize=_PP_PREFIX_CACHE_MAXSIZE)
 def _pp_stage_memory_parts_cached(
     arch_spec: tuple[ModelGeometry, Dtypes, Parallel, ChipSpec | None],
-    stage_spec: tuple[tuple[int, ...], int, bool],
+    stage_spec: tuple[tuple[int, ...], int, bool, HostTableResidency],
 ) -> tuple[tuple[float, float, float, float], ...]:
     """Return cached per-stage (weights_b, state_per_seq_b, kv_tok_b, fixed_seq_b)."""
     geometry, dtypes, parallel, chip = arch_spec
-    pp_part, ctx_tokens, include_mtp_kv = stage_spec
+    pp_part, ctx_tokens, include_mtp_kv, host_table_residency = stage_spec
     per_stage = pp_stage_per_stage_breakdowns(
         geometry,
         dtypes,
         parallel,
         (ctx_tokens, 1),
         pp_part,
-        options=PpStageOptions(include_mtp_kv=include_mtp_kv),
+        options=PpStageOptions(
+            include_mtp_kv=include_mtp_kv,
+            host_table_residency=host_table_residency,
+        ),
         chip=chip,
     )
     stage_pairs = _stage_slice_kv_parts(
@@ -758,7 +773,12 @@ def pp_stage_memory_parts(
     pp_part, ctx_tokens = stage_workload
     return _pp_stage_memory_parts_cached(
         (geometry, dtypes, parallel, kwargs.get("chip")),
-        (pp_part, ctx_tokens, kwargs.get("include_mtp_kv", False)),
+        (
+            pp_part,
+            ctx_tokens,
+            kwargs.get("include_mtp_kv", False),
+            kwargs.get("host_table_residency", "auto"),
+        ),
     )
 
 
@@ -829,6 +849,7 @@ def _merge_stage_floors(
                 floor_result.envelope_floor_s for floor_result in stage_floors
             ),
             link_load=peak_coll.link_load,
+            pcie_s=max(floor_result.pcie_s for floor_result in stage_floors),
         )
     sum_hbm_b = sum(floor_result.hbm_bound_s for floor_result in stage_floors)
     sum_mm_b = sum(floor_result.matmul_bound_s for floor_result in stage_floors)
@@ -838,7 +859,7 @@ def _merge_stage_floors(
     # hard_floor_s = sum(stage.hard_floor_s) >= resource_bound_s and
     # coll_bound_s = sum(stage.coll_bound_s) >= eval_link_subset_bound_s(link_load).
     # Attribute binding to the resource carrying the largest sum of stage floors.
-    binding_order = ("hbm", "matmul", "vector", "chain", "ici")
+    binding_order = ("hbm", "matmul", "vector", "pcie", "chain", "ici")
     by_binding: dict[str, float] = {}
     for floor_result in stage_floors:
         by_binding[floor_result.binding] = (
@@ -884,6 +905,7 @@ def _merge_stage_floors(
             floor_result.serial_estimate_s for floor_result in stage_floors
         ),
         link_load=total_link_load,
+        pcie_s=sum(floor_result.pcie_s for floor_result in stage_floors),
     )
 
 
@@ -940,6 +962,7 @@ def scale_pp_stage_floor(
                     context=shape.context,
                     spec_k=spec_k,
                     shared_prefix_tokens=shape.shared_prefix_tokens,
+                    host_table_residency=shape.host_table_residency,
                 ),
                 options,
             )
@@ -1020,6 +1043,7 @@ def _scale_pp_stage_floor_cached(
                 context=shape.context,
                 spec_k=spec_k,
                 shared_prefix_tokens=shape.shared_prefix_tokens,
+                host_table_residency=shape.host_table_residency,
             ),
             options,
         )

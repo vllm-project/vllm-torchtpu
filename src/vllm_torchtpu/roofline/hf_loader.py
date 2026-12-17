@@ -110,6 +110,7 @@ _KNOWN_QUANT_CFG_KEYS: frozenset[str] = frozenset(
         "config_groups",
         "ignore",
         "ignored_layers",
+        "modules_to_convert",
         "modules_to_not_convert",
         "kv_cache_scheme",
         "kv_cache_dtype",
@@ -2041,15 +2042,18 @@ def _require_positive_scale_bytes(value: object, field_name: str) -> None:
         raise ValueError(msg)
 
 
-def _require_str_sequence(value: object, field_name: str) -> None:
+def _require_str_sequence(value: object, field_name: str) -> tuple[str, ...]:
     """Validate that a JSON field is a non-string sequence of strings."""
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
         msg = f"Invalid {field_name}: expected sequence of strings, got {value!r}"
         raise TypeError(msg)
+    items: list[str] = []
     for item in value:
         if not isinstance(item, str):
             msg = f"Invalid {field_name} entry: expected str, got {item!r}"
             raise TypeError(msg)
+        items.append(item)
+    return tuple(items)
 
 
 def _validate_quant_identifier(
@@ -2206,11 +2210,53 @@ def _validate_quant_block_and_bits(qcfg: Mapping[str, object]) -> None:
     )
 
 
+_HOST_TABLE_CONVERT_TOKENS: frozenset[str] = frozenset(
+    {
+        "ple",
+        "ple_embedding",
+        "ngram",
+        "ngram_embedding",
+        "per_layer",
+        "per_layer_embedding",
+        "engram",
+    }
+)
+_DISALLOWED_CONVERT_TOKENS: frozenset[str] = frozenset(
+    {"self_attn", "mlp", "experts", "lm_head", "embed_tokens"}
+)
+
+
+def _is_host_table_convert_entry(pattern: str) -> bool:
+    """Return True if a modules_to_convert entry targets a host-table component."""
+    parts = [part.strip().lower() for part in pattern.split(".") if part.strip()]
+    if not parts or any(part in _DISALLOWED_CONVERT_TOKENS for part in parts):
+        return False
+    return any(part in _HOST_TABLE_CONVERT_TOKENS for part in parts)
+
+
+def _validate_modules_to_convert(entries: tuple[str, ...]) -> None:
+    """Accept host-table modules_to_convert entries; fail closed otherwise."""
+    bad_entries = [
+        entry for entry in entries if not _is_host_table_convert_entry(entry)
+    ]
+    if bad_entries:
+        msg = (
+            "quantization_config.modules_to_convert is only supported for "
+            f"host-table components, got {bad_entries!r}"
+        )
+        raise ValueError(msg)
+
+
 def _validate_quant_scalar_fields(qcfg: Mapping[str, object]) -> None:
     """Validate structural types of quantization_config scalar and list fields."""
     for list_key in ("modules_to_not_convert", "ignore", "ignored_layers"):
         if qcfg.get(list_key) is not None:
             _require_str_sequence(qcfg[list_key], f"quantization_config.{list_key}")
+    if qcfg.get("modules_to_convert") is not None:
+        entries = _require_str_sequence(
+            qcfg["modules_to_convert"], "quantization_config.modules_to_convert"
+        )
+        _validate_modules_to_convert(entries)
     _validate_quant_block_and_bits(qcfg)
     for kv_key in ("kv_cache_scheme", "kv_cache_dtype", "kv_cache_quant_algo"):
         kv_val = qcfg.get(kv_key)

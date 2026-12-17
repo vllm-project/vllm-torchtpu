@@ -117,7 +117,7 @@ from vllm_torchtpu.roofline.solver import (
     _eval_pp_bound_decode_cycle,
     _eval_pp_decode_cycle,
     _eval_pp_step_serial,
-    _eval_unpadded_decode_buckets,
+    _eval_unpadded_decode_buckets_with_pcie,
     _find_prefill_options,
     _offload_bytes_per_core,
     _PpDecodeQuery,
@@ -4012,9 +4012,13 @@ def test_pp_bound_decode_cycle_uses_pp_microbatch_plan() -> None:
             assert cycle.hard_floor_s == pytest.approx(
                 expected_hard, rel=_BOUND_PARITY_REL_TOL
             )
-            b_hbm, b_mm, b_vec, _ = _eval_unpadded_decode_buckets(bound_in, batch)
-            f_hbm, f_mm, f_vec, _ = _eval_unpadded_decode_buckets(bound_pp1, floor_mb)
-            full_hbm, full_mm, full_vec, _ = _eval_unpadded_decode_buckets(
+            b_hbm, b_mm, b_vec, _, _ = _eval_unpadded_decode_buckets_with_pcie(
+                bound_in, batch
+            )
+            f_hbm, f_mm, f_vec, _, _ = _eval_unpadded_decode_buckets_with_pcie(
+                bound_pp1, floor_mb
+            )
+            full_hbm, full_mm, full_vec, _, _ = _eval_unpadded_decode_buckets_with_pcie(
                 bound_pp1, batch
             )
             assert b_hbm == pytest.approx(
