@@ -40,11 +40,13 @@ _MIXED = ((3, 3), (16, 70), (40, 300), (7, 64), (100, 120))
 
 
 def _page_table(seqs, page_size):
+    """(page indices, max_num_seqs, pages_per_seq, num_pages) for `seqs`."""
     max_num_seqs = len(seqs) + 2  # with padding rows
     pages_per_seq = -(-max(kv for _, kv in seqs) // page_size)
     num_pages = max_num_seqs * pages_per_seq + 3
     rng = np.random.default_rng(1)
-    return rng.permutation(num_pages)[: max_num_seqs * pages_per_seq], pages_per_seq
+    pages = rng.permutation(num_pages)[: max_num_seqs * pages_per_seq]
+    return pages, max_num_seqs, pages_per_seq, num_pages
 
 
 def _run(
@@ -63,9 +65,7 @@ def _run(
 ):
     rng = np.random.default_rng(0)
     num_tokens = sum(q for q, _ in seqs) + 5  # with padding tokens
-    max_num_seqs = len(seqs) + 2  # with padding rows
-    pages_per_seq = -(-max(kv for _, kv in seqs) // page_size)
-    num_pages = max_num_seqs * pages_per_seq + 3
+    pages, max_num_seqs, _, num_pages = _page_table(seqs, page_size)
     num_q_heads = num_kv_heads * _Q_HEADS_PER_KV_HEAD
 
     def rand(shape, dtype):
@@ -79,7 +79,6 @@ def _run(
         num_pages, page_size, num_kv_heads, _HEAD_DIM, kv_dtype
     )
     kv_cache = rand(cache_shape, kv_dtype)
-    pages, _ = _page_table(seqs, page_size)
     kv_lens = [kv for _, kv in seqs] + [0] * (max_num_seqs - len(seqs))
     cu_q_lens = np.cumsum([0] + [q for q, _ in seqs]).tolist()
     cu_q_lens += [cu_q_lens[-1]] * (max_num_seqs + 1 - len(cu_q_lens))
@@ -134,7 +133,7 @@ def _assert_sliding_window_cache(**case):
     # The case has a request whose last query block skips some new tokens.
     assert (normal != got).any()
     page_size, window = case["page_size"], case["sliding_window"]
-    pages, pages_per_seq = _page_table(case["seqs"], page_size)
+    pages, _, pages_per_seq, _ = _page_table(case["seqs"], page_size)
     for page, row in {tuple(i[:2]) for i in np.argwhere(normal != got)}:
         seq, page_in_seq = divmod(int(np.flatnonzero(pages == page)[0]), pages_per_seq)
         position = page_in_seq * page_size + row
@@ -181,7 +180,12 @@ _CASES = {
 }
 
 
-@pytest.mark.parametrize("case", list(_CASES), ids=str)
+# The reference ignores chunk_prefill_size and the block sizes, so most cases
+# reach the same few lines of it; these cover its stages, fp8 and packed rows.
+_REF_CASES = ("all_stages", "fp8", "one_kv_head_fp8")
+
+
+@pytest.mark.parametrize("case", _REF_CASES, ids=str)
 def test_ref_kv_update_only_matches_normal_cache(case):
     _assert_same_cache("ref", **_CASES[case])
 

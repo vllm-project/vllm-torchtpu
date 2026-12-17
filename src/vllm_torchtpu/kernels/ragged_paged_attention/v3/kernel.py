@@ -424,26 +424,23 @@ def _ragged_paged_attention_kernel_loop(
     cur_seq_start_bkv_idx = 0
     next_seq_start_bkv_idx = 0
 
-    if kv_update_only:
-        # Start at the KV block holding the first new token: the blocks before
-        # it hold only cached tokens, which this mode neither reads nor writes.
-        # Every new token is written, even with a sliding window.
-        cur_seq_start_bkv_idx = kv_q_gap // bkv_sz
+    if kv_update_only or sliding_window is not None:
         next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
         next_q_len = cu_q_lens_ref[next_seq_idx + 1] - cu_q_lens_ref[next_seq_idx]
-        next_seq_start_bkv_idx = (kv_lens_ref[next_seq_idx] - next_q_len) // bkv_sz
-    elif sliding_window is not None:
-        # TODO: can skip by page_size instead of bkv_sz.
-        cur_seq_start_bkv_idx = jnp.maximum(kv_q_gap - sliding_window, 0) // bkv_sz
-        next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
-        next_q_start = cu_q_lens_ref[next_seq_idx]
-        next_q_end = cu_q_lens_ref[next_seq_idx + 1]
-        next_q_len = next_q_end - next_q_start
-        next_kv_len = kv_lens_ref[next_seq_idx]
-        next_kv_q_gap = next_kv_len - next_q_len
-        next_seq_start_bkv_idx = (
-            jnp.maximum(next_kv_q_gap - sliding_window, 0) // bkv_sz
-        )
+        next_kv_q_gap = kv_lens_ref[next_seq_idx] - next_q_len
+        if kv_update_only:
+            # Start at the KV block holding the first new token: the blocks
+            # before it hold only cached tokens, which this mode neither reads
+            # nor writes. Every new token is written, even with a sliding
+            # window.
+            cur_seq_start_bkv_idx = kv_q_gap // bkv_sz
+            next_seq_start_bkv_idx = next_kv_q_gap // bkv_sz
+        else:
+            # TODO: can skip by page_size instead of bkv_sz.
+            cur_seq_start_bkv_idx = jnp.maximum(kv_q_gap - sliding_window, 0) // bkv_sz
+            next_seq_start_bkv_idx = (
+                jnp.maximum(next_kv_q_gap - sliding_window, 0) // bkv_sz
+            )
 
     def debug_print(msg, *args):
         if debug_mode:
