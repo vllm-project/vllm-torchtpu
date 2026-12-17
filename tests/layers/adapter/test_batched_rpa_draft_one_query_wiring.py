@@ -88,6 +88,15 @@ def test_one_query_steps_wrap_only_verify_window_kernels(monkeypatch):
     # Layers without verify windows keep the one-query decode path.
     run(verify_window=True, one_query_steps=True)
     assert entries[-1] is adapter.ragged_paged_attention_batched
+    # Kernel flags reach both kernels of the switch.
+    flags = {"unmasked_interior_blocks": True, "static_full_block_copies": True}
+    run(decode_query_size=4, verify_window=True, one_query_steps=True, **flags)
+    assert entries[-1].func.__qualname__.startswith("_with_one_query_steps")
+    assert entries[-1].keywords == flags
+    assert switch_calls(entries[-1]) == [
+        {"decode_query_size": 4, "decode_window": 4, **flags},
+        {"decode_window": 4, **flags},
+    ]
 
 
 @pytest.mark.cpu_test
@@ -216,9 +225,14 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
     # The flags the environment turns on are bound, and keyed: a layer built
     # with them gets its own kernel.
     monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", "window")
+    monkeypatch.setenv("TPU_DECODE_FAST_PATHS", "1")
     keywords = bound(False)
     options = adapter._batched_rpa_options()
-    assert "verify_window" in options
+    assert set(options) == {
+        "verify_window",
+        "unmasked_interior_blocks",
+        "static_full_block_copies",
+    }
     assert all(keywords[name] is True for name in options)
     assert len(captured) == 3
 
@@ -229,6 +243,17 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
     [
         ({}, ()),
         ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, ("verify_window",)),
+        (
+            {"TPU_DECODE_FAST_PATHS": "1"},
+            ("unmasked_interior_blocks", "static_full_block_copies"),
+        ),
+        (
+            {
+                "TPU_DECODE_FAST_PATHS": "1",
+                "TPU_DECODE_FAST_PATHS_OFF": "interior_blocks",
+            },
+            ("static_full_block_copies",),
+        ),
     ],
 )
 def test_batched_rpa_options_follow_the_environment(monkeypatch, env, options):

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import functools
 from collections.abc import Callable
 from typing import cast
 
@@ -441,6 +442,27 @@ def generate_mask(
     return masks
 
 
+def _skips_masks_on_interior_blocks(cfgs: configs.RpaConfigs) -> bool:
+    """Whether decode steps whose every lane reads a full KV block from the
+    cache skip the causal and V masks (all-true there) and the new-token
+    stitch: `unmasked_interior_blocks` and a config where a full cache block
+    implies all-true masks.
+
+    With the FULL scope a sequence's queries start at its cache length, so a
+    block read entirely from the cache precedes every query, and every token
+    of it is valid. KV sharing (cache includes the step's tokens), sliding
+    windows, other scopes and CP shards break that implication.
+    """
+    return (
+        cfgs.serve.unmasked_interior_blocks
+        and cfgs.mode == configs.RpaCase.DECODE
+        and cfgs.model.sliding_window is None
+        and cfgs.serve.attention_scope == configs.AttentionScope.FULL
+        and not cfgs.serve.skip_kv_update
+        and cfgs.serve.cp_group_size is None
+    )
+
+
 def rpa_body(
     step: jax.Array,
     slot: int | jax.Array,
@@ -484,6 +506,14 @@ def rpa_body(
         kv_new_lens_ref,
         cfgs=cfgs,
     )
+    # Whether every lane reads a full KV block from the cache, where the masks
+    # are all-true (see `_skips_masks_on_interior_blocks`).
+    interior = None
+    if _skips_masks_on_interior_blocks(cfgs):
+        interior = functools.reduce(
+            jnp.logical_and,
+            [n == cfgs.bkv_sz for n in stitch_meta.bkv_sz_frm_cache],
+        )
 
     always_true = kv_cache_lens_ref[0] >= 0
 
@@ -498,38 +528,96 @@ def rpa_body(
     @jax.named_scope("stitch_and_issue_writeback")
     def _kv_store_fence():
         if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-            stitch_results = []
-            for b_idx in range(cfgs.batch_size):
-                res = stitch_utils.stitch_new_kv_lane(
-                    kv_in_vref,
-                    b_idx,
-                    stitch_meta.bkv_sz_frm_cache[b_idx],
-                    stitch_meta.new_kv_len_start[b_idx],
-                    stitch_meta.bkv_sz_frm_new[b_idx],
-                    cfgs=cfgs,
-                )
-                stitch_results.append(res)
-            for b_idx in range(cfgs.batch_size):
-                stitch_utils.store_new_kv_lane(
-                    kv_in_vref,
-                    b_idx,
-                    stitch_results[b_idx],
-                    cfgs=cfgs,
-                )
+
+            def stitch():
+                stitch_results = []
+                for b_idx in range(cfgs.batch_size):
+                    res = stitch_utils.stitch_new_kv_lane(
+                        kv_in_vref,
+                        b_idx,
+                        stitch_meta.bkv_sz_frm_cache[b_idx],
+                        stitch_meta.new_kv_len_start[b_idx],
+                        stitch_meta.bkv_sz_frm_new[b_idx],
+                        cfgs=cfgs,
+                    )
+                    stitch_results.append(res)
+                for b_idx in range(cfgs.batch_size):
+                    stitch_utils.store_new_kv_lane(
+                        kv_in_vref,
+                        b_idx,
+                        stitch_results[b_idx],
+                        cfgs=cfgs,
+                    )
+
+            if interior is None:
+                stitch()
+            else:
+                # A full cache block has no new tokens: the stitch would only
+                # touch the lanes past bkv_sz, which this step neither reads
+                # nor writes back.
+                pl.when(jnp.logical_not(interior))(stitch)
 
         start_kv_writeback()
 
     start_next_fetch()
 
-    # Step 2a: Fetch mask metadata after the fence to overlap with compute and
-    # in-flight writeback.
-    step_meta = fetch_compute_metadata(
+    compute = functools.partial(
+        _load_and_compute,
         step,
+        q_vref,
+        kv_in_vref,
+        o_vref,
+        lse_o_vref,
         schedule_ref,
-        q_offsets_ref,
-        kv_cache_lens_ref,
+        m_scratch_ref,
+        l_scratch_ref,
+        acc_scratch_ref,
+        stitch_meta,
+        q_offsets_ref=q_offsets_ref,
+        kv_cache_lens_ref=kv_cache_lens_ref,
         cfgs=cfgs,
     )
+    if interior is None:
+        compute(masked=True)
+    else:
+        lax.cond(
+            interior,
+            functools.partial(compute, masked=False),
+            functools.partial(compute, masked=True),
+        )
+
+
+def _load_and_compute(
+    step: jax.Array,
+    q_vref: jax.Ref,
+    kv_in_vref: jax.Ref,
+    o_vref: jax.Ref,
+    lse_o_vref: jax.Ref | None,
+    schedule_ref: schedule.RpaSchedule,
+    m_scratch_ref: jax.Ref,
+    l_scratch_ref: jax.Ref,
+    acc_scratch_ref: jax.Ref,
+    stitch_meta: StitchMetadata,
+    *,
+    q_offsets_ref: jax.Ref,
+    kv_cache_lens_ref: jax.Ref,
+    cfgs: configs.RpaConfigs,
+    masked: bool,
+):
+    """Steps 2-4 of one pipeline step; `masked=False` (interior steps) skips
+    the all-true QK and V masks."""
+    # Step 2a: Fetch mask metadata after the fence to overlap with compute and
+    # in-flight writeback.
+    step_meta = None
+    if masked:
+        step_meta = fetch_compute_metadata(
+            step,
+            schedule_ref,
+            q_offsets_ref,
+            kv_cache_lens_ref,
+            cfgs=cfgs,
+        )
+    mask_invalid_v = masked and cfgs.serve.mask_invalid_v
 
     # Step 2b: Fetch inputs.
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
@@ -560,12 +648,14 @@ def rpa_body(
         pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
         token = (
             lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
-            if cfgs.serve.mask_invalid_v
+            if mask_invalid_v
             else None
         )
         for b_idx in range(cfgs.batch_size):
             valid = (
-                _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
+                _compute_valid_kv_mask(
+                    token, b_idx, stitch_meta, cast(ComputeMetadata, step_meta)
+                )
                 if token is not None
                 else None
             )
@@ -609,13 +699,15 @@ def rpa_body(
             v_b.append(jnp.stack(vs, axis=0))
     else:
         token = None
-        if cfgs.serve.mask_invalid_v:
+        if mask_invalid_v:
             token = lax.broadcasted_iota(
                 jnp.int32, (cfgs.bkv_sz, cfgs.aligned_kv_head_dim), 0
             )
         for b_idx in range(cfgs.batch_size):
             valid = (
-                _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
+                _compute_valid_kv_mask(
+                    token, b_idx, stitch_meta, cast(ComputeMetadata, step_meta)
+                )
                 if token is not None
                 else None
             )
@@ -663,18 +755,20 @@ def rpa_body(
         q_end = bq_end * cfgs.aligned_num_q_heads_per_kv_head
         q_slice = slice(q_start, q_end)
 
-        custom_mask = generate_mask(
-            shape=(
-                cfgs.batch_size,
-                cfgs.model.num_kv_heads,
-                q_end - q_start,
-                cfgs.bkv_sz,
-            ),
-            bq_start=bq_start,
-            step_meta=step_meta,
-            stitch_meta=stitch_meta,
-            cfgs=cfgs,
-        )
+        custom_mask = None
+        if step_meta is not None:
+            custom_mask = generate_mask(
+                shape=(
+                    cfgs.batch_size,
+                    cfgs.model.num_kv_heads,
+                    q_end - q_start,
+                    cfgs.bkv_sz,
+                ),
+                bq_start=bq_start,
+                step_meta=step_meta,
+                stitch_meta=stitch_meta,
+                cfgs=cfgs,
+            )
 
         p, alpha_list, m_next, l_next, m_carry, l_carry = (
             flash_attention.flash_attention_qk_softmax(
