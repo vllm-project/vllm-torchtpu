@@ -65,12 +65,13 @@ from vllm_torchtpu.megakernel.core.ops import (
 )
 from vllm_torchtpu.megakernel.core.pool.config import resolved_max_pages_per_seq
 from vllm_torchtpu.megakernel.core.spec import SwitchSlot, combined_hf_param_shapes
+from vllm_torchtpu.megakernel.core.weights import JaxArrayOps, slice_alias_targets
 from vllm_torchtpu.megakernel.core.weights.logical import (
     resolve_spec_and_norms,
     switch_branch_for_layer,
 )
 from vllm_torchtpu.megakernel.core.weights.spec_inputs import (
-    pack_spec_logical_weights,
+    draw_hf_param,
     random_spec_inputs,
 )
 
@@ -189,26 +190,14 @@ def _draw_synth_hf_weights(
     total_decls = 3 + sum(len(m.hf_params(g=geom)) for m, _ in active_mods)
     it = iter(jax.random.split(key, max(16, total_decls)))
 
-    def _draw(d: Any, lead: tuple[int, ...]) -> jax.Array:
-        hf_sh = d.shape if d.hf_shape is None else d.hf_shape
-        sh = (*lead, *hf_sh)
-        if d.transform.scale_for is not None:
-            return jnp.abs(jax.random.normal(next(it), sh, dtype=F32)) * 0.02 + 0.01
-        if d.transform.quantize is not None or jnp.dtype(d.dtype) == jnp.dtype(FP8):
-            return (jax.random.normal(next(it), sh, dtype=F32) * 0.25).astype(FP8)
-        mean = 0.0 if d.init is None else float(d.init.mean)
-        std = 0.05 if d.init is None else float(d.init.std)
-        raw = jax.random.normal(next(it), sh, dtype=d.dtype) * std
-        return jnp.ones(sh, dtype=d.dtype) + raw if mean == 1.0 else raw + mean
-
     hf: dict[str, jax.Array] = {}
     for nm in (pre_n, post_n):
         if nm is not None:
             nd = nm.hf_params(g=geom)[0]
-            hf[nd.name] = _draw(nd, (L_,))
+            hf[nd.name] = draw_hf_param(next(it), nd, (L_,))
     if final_n is not None:
         fd = final_n.hf_params(g=geom)[0]
-        hf[fd.name] = _draw(fd, ())
+        hf[fd.name] = draw_hf_param(next(it), fd, ())
 
     split_sources: dict[tuple[str, str], jax.Array] = {}
     for mod, n_l in active_mods:
@@ -218,10 +207,10 @@ def _draw_synth_hf_weights(
             if d.transform.split_from is not None:
                 src_key = (mod.name, d.transform.split_from)
                 if src_key not in split_sources:
-                    split_sources[src_key] = _draw(d, (n_l,))
+                    split_sources[src_key] = draw_hf_param(next(it), d, (n_l,))
                 hf[d.name] = split_sources[src_key]
             else:
-                hf[d.name] = _draw(d, (n_l,))
+                hf[d.name] = draw_hf_param(next(it), d, (n_l,))
     return hf
 
 
@@ -383,11 +372,24 @@ def test_hf_params_transforms_and_vllm_aliases():
         assert hf_decl_only[d.name].shape == (g_c.L, *d.hf_shape)
     del hf_decl_only
 
-    # Verify load_logical_weights + pack_logical_weights match load_hf bitwise
-    # across TP, EP, and EPLB geometries and stack_e=False/True.
+    # Verify `load_logical_weights` and `load_hf` against independent NumPy
+    # references built directly from `hf` across TP, EP, and EPLB geometries.
     ex_base = ExecSpec(R=2, B=2, T=1, ctx=2048)
+    R = ex_base.R
     g_eplb = dataclasses.replace(_SYNTH_COMPACT_EP, e_slots=72)
-    e_cores_eplb = mk.default_eplb_cores(g_eplb, ex_base.R)
+    er_eplb = g_eplb.ER(R)
+    p0 = list(range(0, er_eplb))
+    p1 = list(range(er_eplb, g_eplb.E))
+    # Non-default per-layer placement distinct on every layer.
+    e_cores_eplb = [
+        [
+            p0 + [er_eplb + ((7 * lyr + 3 * k + 5) % er_eplb) for k in range(8)],
+            p1 + [(11 * lyr + 5 * k + 2) % er_eplb for k in range(8)],
+        ]
+        for lyr in range(g_eplb.L)
+    ]
+    assert e_cores_eplb != mk.default_eplb_cores(g_eplb, R)
+
     for g_case, e_cores in (
         (_SYNTH_COMPACT, None),
         (_SYNTH_COMPACT_EP, None),
@@ -397,35 +399,160 @@ def test_hf_params_transforms_and_vllm_aliases():
         w_l = mk.load_logical_weights(
             _SynthModel, ex_base, hf, g=g_case, e_cores=e_cores
         )
-        ms, _, pre_n, post_n, final_n = resolve_spec_and_norms(
-            _SynthModel, ex_base, g=g_case
+        ms, _, _, _, _ = resolve_spec_and_norms(_SynthModel, ex_base, g=g_case)
+
+        # Independent NumPy references for `in_norm`, `sh13`, `sh2`, `e13`, `e2`.
+        exp_in_norm = np.asarray(hf["in_norm"], dtype=np.float32)
+        np.testing.assert_array_equal(
+            np.asarray(w_l["in_norm"], dtype=np.float32), exp_in_norm
         )
+
+        isr = g_case.IS // R
+        sh_gate_kn = np.transpose(
+            np.asarray(hf["sh_gate_proj"]).view(np.uint8), (0, 2, 1)
+        )
+        sh_up_kn = np.transpose(np.asarray(hf["sh_up_proj"]).view(np.uint8), (0, 2, 1))
+        exp_sh13 = np.stack(
+            [
+                np.concatenate(
+                    [
+                        sh_gate_kn[:, :, r * isr : (r + 1) * isr],
+                        sh_up_kn[:, :, r * isr : (r + 1) * isr],
+                    ],
+                    axis=-1,
+                )
+                for r in range(R)
+            ],
+            axis=0,
+        )
+        sh2_kn = np.transpose(np.asarray(hf["sh2"]).view(np.uint8), (0, 2, 1))
+        exp_sh2 = np.stack(
+            [sh2_kn[:, r * isr : (r + 1) * isr, :] for r in range(R)], axis=0
+        )
+        np.testing.assert_array_equal(np.asarray(w_l["sh13"]).view(np.uint8), exp_sh13)
+        np.testing.assert_array_equal(np.asarray(w_l["sh2"]).view(np.uint8), exp_sh2)
+
+        e_gate_kn = np.transpose(
+            np.asarray(hf["e_gate_proj"]).view(np.uint8), (0, 1, 3, 2)
+        )
+        e_up_kn = np.transpose(np.asarray(hf["e_up_proj"]).view(np.uint8), (0, 1, 3, 2))
+        e2_kn = np.transpose(np.asarray(hf["e2"]).view(np.uint8), (0, 1, 3, 2))
+        exp_ecopy: np.ndarray | None = None
+        if g_case.moe_tp:
+            ir = g_case.I // R
+            exp_e13 = np.stack(
+                [
+                    np.concatenate(
+                        [
+                            e_gate_kn[:, :, :, r * ir : (r + 1) * ir],
+                            e_up_kn[:, :, :, r * ir : (r + 1) * ir],
+                        ],
+                        axis=-1,
+                    )
+                    for r in range(R)
+                ],
+                axis=0,
+            )
+            exp_e2 = np.stack(
+                [e2_kn[:, :, r * ir : (r + 1) * ir, :] for r in range(R)], axis=0
+            )
+        elif e_cores is None:
+            er = g_case.ER(R)
+            e13_full = np.concatenate([e_gate_kn, e_up_kn], axis=-1)
+            exp_e13 = np.stack(
+                [e13_full[:, r * er : (r + 1) * er] for r in range(R)], axis=0
+            )
+            exp_e2 = np.stack(
+                [e2_kn[:, r * er : (r + 1) * er] for r in range(R)], axis=0
+            )
+        else:
+            e13_full = np.concatenate([e_gate_kn, e_up_kn], axis=-1)
+            e13_s_full = np.concatenate(
+                [
+                    np.asarray(hf["e_gate_proj_s"], dtype=np.float32),
+                    np.asarray(hf["e_up_proj_s"], dtype=np.float32),
+                ],
+                axis=-1,
+            )
+            idx_np = np.asarray(e_cores, dtype=np.int32)
+            l_idx = np.arange(g_case.L, dtype=np.int32)[:, None, None]
+            exp_e13 = np.transpose(e13_full[l_idx, idx_np], (1, 0, 2, 3, 4))
+            exp_e2 = np.transpose(e2_kn[l_idx, idx_np], (1, 0, 2, 3, 4))
+            exp_e13_s = np.transpose(e13_s_full[l_idx, idx_np], (1, 0, 2, 3))
+            np.testing.assert_array_equal(
+                np.asarray(w_l["e13_s"], dtype=np.float32), exp_e13_s
+            )
+            assert w_l["e_cores"] == e_cores
+            exp_ecopy = np.asarray(
+                [
+                    planner.encode_ecopy(
+                        g_case.E, g_case.ER(R), g_case.EW(R), False, e_cores[lyr]
+                    )
+                    for lyr in range(g_case.L)
+                ],
+                dtype=np.float32,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(w_l["ecopy"], dtype=np.float32), exp_ecopy
+            )
+        np.testing.assert_array_equal(np.asarray(w_l["e13"]).view(np.uint8), exp_e13)
+        np.testing.assert_array_equal(np.asarray(w_l["e2"]).view(np.uint8), exp_e2)
+
+        # Verify `load_hf` packs those same reference bytes for `stack_e=False/True`.
         for stack_e in (False, True):
             ex_c = mk.fit_default_tiles(
                 ms, dataclasses.replace(ex_base, stack_e=stack_e)
             )
             w_mk = mk.load_hf(_SynthModel, ex_c, hf, g=g_case, e_cores=e_cores)
-            w_mk_direct = pack_spec_logical_weights(
-                ms, ex_c, w_l, pre_norm=pre_n, post_norm=post_n, final_norm=final_n
-            )
             p = planner.plan(ms, ex_c)
             assert set(w_mk.keys()) == set(p.w_names)
-            for k in p.w_names:
-                v_a, v_b = w_mk[k], w_mk_direct[k]
-                if isinstance(v_a, tuple):
-                    assert len(v_a) == len(v_b)
-                    for xa, xb in zip(v_a, v_b):
-                        np.testing.assert_array_equal(
-                            np.asarray(xa).view(np.uint8),
-                            np.asarray(xb).view(np.uint8),
-                        )
-                else:
+            np.testing.assert_array_equal(
+                np.asarray(w_mk["sh13"]).view(np.uint8).reshape(exp_sh13.shape),
+                exp_sh13,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(w_mk["sh2"]).view(np.uint8).reshape(exp_sh2.shape),
+                exp_sh2,
+            )
+            if stack_e:
+                np.testing.assert_array_equal(
+                    np.asarray(w_mk["e13"]).view(np.uint8).reshape(exp_e13.shape),
+                    exp_e13,
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(w_mk["e2"]).view(np.uint8).reshape(exp_e2.shape),
+                    exp_e2,
+                )
+            else:
+                assert isinstance(w_mk["e13"], tuple) and len(w_mk["e13"]) == g_case.L
+                for lyr in range(g_case.L):
                     np.testing.assert_array_equal(
-                        np.asarray(v_a).view(np.uint8),
-                        np.asarray(v_b).view(np.uint8),
+                        np.asarray(w_mk["e13"][lyr])
+                        .view(np.uint8)
+                        .reshape(exp_e13[:, lyr].shape),
+                        exp_e13[:, lyr],
                     )
-            del w_mk, w_mk_direct
-        del hf, w_l
+            sm_np = np.asarray(w_mk["smalls"], dtype=np.float32)
+            in_o, in_w = p.smalls_layout["in_norm"]
+            for r in range(R):
+                np.testing.assert_array_equal(
+                    sm_np[r, :, 0, in_o : in_o + in_w], exp_in_norm
+                )
+                if exp_ecopy is not None:
+                    ec_o, ec_w = p.smalls_layout["ecopy"]
+                    np.testing.assert_array_equal(
+                        sm_np[r, :, 0, ec_o : ec_o + ec_w], exp_ecopy
+                    )
+            del w_mk
+        ex_mt = mk.fit_default_tiles(ms, dataclasses.replace(ex_base, stack_e=True))
+        w_mk_mt = mk.load_hf(
+            _SynthModel, ex_mt, hf, g=g_case, e_cores=e_cores, merged_tiles=True
+        )
+        assert w_mk_mt["sh13"].shape == exp_sh13.shape
+        np.testing.assert_array_equal(
+            np.asarray(w_mk_mt["sh13"]).view(np.uint8), exp_sh13
+        )
+        del hf, w_l, w_mk_mt
 
     # Verify apply_hf_transforms rejects wrong shapes and unsupported transform fields.
     q_decl = gqa_by_name["q_proj"]
@@ -978,11 +1105,6 @@ def test_moe_module_reference_matches_kernel_make_step_cpu(moe_tp: bool):
 
 def test_slice_alias_targets_jax_array_ops_and_loader_validations():
     """Unit test `slice_alias_targets` (`JaxArrayOps`) and loader validations."""
-    from vllm_torchtpu.megakernel.core.weights import (
-        JaxArrayOps,
-        slice_alias_targets,
-    )
-
     ops = JaxArrayOps()
     g = _SYNTH_COMPACT
     ex = ExecSpec(R=2, B=2, T=1, ctx=128)

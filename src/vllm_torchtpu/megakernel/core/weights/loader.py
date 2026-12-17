@@ -22,7 +22,7 @@ from .. import planner
 from ..decls import HFParamDecl, VLLMAlias
 from ..exec_spec import ExecSpec
 from ..module import Module
-from ..ops import F32, round_up
+from ..ops import F32
 from ..spec import SwitchSlot
 from .eplb import resolve_mapping_ecopy
 from .logical import resolve_spec_and_norms, switch_branch_for_layer
@@ -53,8 +53,12 @@ class MappingWeightSource:
         return self._ops
 
     def has_layer_alias(self, lyr: int, ord_idx: int, source_name: str) -> bool:
+        del lyr, ord_idx, source_name
+        return False
+
+    def has_layer_param(self, lyr: int, ord_idx: int, param_name: str) -> bool:
         del lyr, ord_idx
-        return source_name in self._w
+        return param_name in self._w
 
     def resolve_alias(
         self,
@@ -114,13 +118,14 @@ def load_weights(
 ) -> dict[str, Any]:
     """Generic per-rank weight loader over any `WeightSource` via `source.ops`."""
     ops = source.ops
-    use_merged_tiles = bool(merged_tiles or getattr(source, "merged_tiles", False))
+    use_merged_tiles = bool(merged_tiles)
     ms, geom, pre_n, post_n, final_n = resolve_spec_and_norms(model_def, ex, g=g)
     p = planner.plan(ms, ex)
     R, L = ex.R, int(geom.L)
     w_shapes = planner.weight_shapes(ms, ex, p)
 
-    assert final_n is not None, f"ModelSpec {ms.name!r} requires a final_norm module"
+    if final_n is None:
+        raise ValueError(f"ModelSpec {ms.name!r} requires a final_norm module")
     fn_decl = final_n.hf_params(g=geom)[0]
     fn_raw = source.read_model_param(fn_decl, R=R, tp_rank=tp_rank)
     final_norm_w = ops.own(ops.reshape(ops.cast(fn_raw, F32), (1, int(geom.H))))
@@ -173,8 +178,8 @@ def load_weights(
                         break
                 if chosen is None:
                     f_in = d.transform.fuse_into
-                    if source.has_layer_alias(lyr, ord_idx, d.name) or (
-                        f_in is not None and source.has_layer_alias(lyr, ord_idx, f_in)
+                    if source.has_layer_param(lyr, ord_idx, d.name) or (
+                        f_in is not None and source.has_layer_param(lyr, ord_idx, f_in)
                     ):
                         chosen = VLLMAlias(source=d.name, targets=(d.name,))
                     else:
@@ -243,6 +248,7 @@ def load_weights(
                             f"Layer {lyr} weight {wd.name!r} has shape {got_raw}, "
                             f"expected {exp_raw}"
                         )
+                    raw = ops.cast(raw, wd.dtype)
                     is_passthrough = (
                         wd.layout == "per_layer"
                         and wd.stream_ring == "dynamic"
@@ -290,22 +296,28 @@ def load_weights(
                 small_fields["ecopy"] = ec
 
         parts: list[Any] = []
-        for field_name, (_, width) in p.smalls_layout.items():
-            padded_w = round_up(width, 128)
+        cursor = 0
+        for field_name, (offset, width) in sorted(
+            p.smalls_layout.items(), key=lambda kv: kv[1][0]
+        ):
+            if offset > cursor:
+                parts.append(ops.zeros((offset - cursor,), F32))
             v = small_fields.get(field_name)
             if v is None:
-                parts.append(ops.zeros((padded_w,), F32))
+                parts.append(ops.zeros((width,), F32))
             else:
                 v_1d = ops.cast(ops.reshape(v, (-1,)), F32)
                 n_el = int(v_1d.shape[0])
                 if n_el > width:
                     raise ValueError(f"smalls field {field_name!r}: {n_el} > {width}")
-                if padded_w > n_el:
-                    v_1d = ops.pad(v_1d, ((0, padded_w - n_el),))
+                if width > n_el:
+                    v_1d = ops.pad(v_1d, ((0, width - n_el),))
                 parts.append(v_1d)
-        smalls_list.append(
-            ops.own(ops.reshape(ops.concat(parts, axis=0), (1, p.smalls_width)))
-        )
+            cursor = offset + width
+        if cursor < p.smalls_width:
+            parts.append(ops.zeros((p.smalls_width - cursor,), F32))
+        row_1d = parts[0] if len(parts) == 1 else ops.concat(parts, axis=0)
+        smalls_list.append(ops.own(ops.reshape(row_1d, (1, p.smalls_width))))
 
     weights: dict[str, Any] = {}
     for mod in ms.all_modules():

@@ -337,6 +337,9 @@ class SyntheticVLLMWeightSource:
     def has_layer_alias(self, lyr: int, ord_idx: int, source_name: str) -> bool:
         return source_name in self._buffers.get((lyr, ord_idx, 0), {})
 
+    def has_layer_param(self, lyr: int, ord_idx: int, param_name: str) -> bool:
+        return self.has_layer_alias(lyr, ord_idx, param_name)
+
     def resolve_alias(
         self,
         lyr: int,

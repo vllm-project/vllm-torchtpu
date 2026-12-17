@@ -11,26 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""All-ranks declarative HF sharding (`load_logical_weights`) and packing."""
+"""All-ranks declarative parameter sharding (`load_logical_weights`) and packing."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
 
-import jax
-import jax.numpy as jnp
-
 from ..decls import HFParamDecl, ModuleBinding, ResolvedModuleGeometry
 from ..exec_spec import ExecSpec
 from ..model_def import ModelDef
 from ..module import Module
 from ..modules.norm import NormModule
-from ..modules.transforms import _validate_decl_and_array, apply_hf_transforms
-from ..ops import I32
+from ..modules.transforms import apply_hf_transforms
 from ..spec import ModelSpec
-from .eplb import default_eplb_cores, encode_eplb_ecopy
-from .spec_inputs import _coerce_canonical_hf_entry, coerce_canonical_hf_entry
+from .spec_inputs import (
+    _coerce_canonical_hf_entry,
+    coerce_canonical_hf_entry,
+    shard_eplb_hf_params,
+)
 from .spec_pack import pack_spec_logical_weights, switch_branch_for_layer
 
 
@@ -57,7 +56,7 @@ def _resolve_norm_mod(
         vals = {
             "hidden": int(g.H),
             "H": int(g.H),
-            "eps": float(getattr(g, "eps", 1e-6)),
+            "eps": float(g.eps),
         }
         opts = {
             **b.options,
@@ -101,12 +100,19 @@ def load_logical_weights(
     g: Any = None,
     e_cores: list[list[list[int]]] | None = None,
 ) -> dict[str, Any]:
-    """Shard unsharded HF weights across `R = ex.R` ranks from `hf_params()`."""
+    """Shard layer-stacked canonical parameter arrays across `R = ex.R` ranks.
+
+    `hf` maps canonical `HFParamDecl.name` (or `fuse_into`) keys to arrays
+    stacked over layers in either `d.hf_shape` or canonical `d.shape` layout
+    (not raw HF checkpoint dotted names). `e_cores` is only valid for EPLB
+    geometries (`moe_tp=False` and `EW(R) > ER(R)`); passing it otherwise
+    raises `ValueError`.
+    """
     ms, geom, pre_n, post_n, final_n = resolve_spec_and_norms(model_def, ex, g=g)
     geom.check(ex)
-    R, L = ex.R, int(geom.L)
+    R = ex.R
     er, ew = int(geom.ER(R)), int(geom.EW(R))
-    moe_tp = bool(getattr(geom, "moe_tp", True))
+    moe_tp = bool(geom.moe_tp)
 
     mods_l = [m for m in (pre_n, post_n) if m is not None] + list(ms.all_modules())
     per_layer = [d for m in mods_l for d in m.hf_params(g=geom)]
@@ -128,39 +134,12 @@ def load_logical_weights(
     }
 
     if not moe_tp and ew > er:
-        e_cores = default_eplb_cores(geom, R) if e_cores is None else e_cores
-        known_names = {d.name for d in decls}
-        non_exp = [d for d in decls if d.transform.expert_axis is None]
-        exp_decls = [d for d in decls if d.transform.expert_axis is not None]
-        logical_weights: dict[str, Any] = apply_hf_transforms(non_exp, canon_hf, R=R)
-        idx = jnp.maximum(jnp.asarray(e_cores, dtype=I32), 0)
-        l_idx = jnp.arange(L, dtype=I32)[:, None, None]
-        exp_sharded: dict[str, jax.Array] = {}
-        exp_fuse: dict[str, list[HFParamDecl]] = {}
-        for d in exp_decls:
-            arr_d = canon_hf[d.name]
-            _validate_decl_and_array(d, arr_d, known_names)
-            if arr_d.shape != (L, *d.shape):
-                raise ValueError(
-                    f"EPLB {d.name!r} shape {arr_d.shape} != {(L, *d.shape)}"
-                )
-            gathered = arr_d[l_idx, idx]
-            exp_sharded[d.name] = jnp.transpose(
-                gathered, (1, 0, *range(2, gathered.ndim))
-            )
-            if d.transform.fuse_into is not None:
-                exp_fuse.setdefault(d.transform.fuse_into, []).append(d)
-            else:
-                logical_weights[d.name] = exp_sharded[d.name]
-        for target, members in exp_fuse.items():
-            ms_sorted = sorted(members, key=lambda m: m.transform.fuse_order)
-            logical_weights[target] = jnp.concatenate(
-                [exp_sharded[m.name] for m in ms_sorted],
-                axis=ms_sorted[0].transform.fuse_axis,
-            )
-        logical_weights["e_cores"] = e_cores
-        logical_weights["ecopy"] = encode_eplb_ecopy(geom, R, e_cores)
-        return logical_weights
+        return shard_eplb_hf_params(decls, canon_hf, geom, R, e_cores=e_cores)
+    if e_cores is not None:
+        raise ValueError(
+            "e_cores is only valid for EPLB geometries (moe_tp=False and "
+            f"EW={ew} > ER={er}), got moe_tp={moe_tp}, EW={ew}, ER={er}"
+        )
 
     return apply_hf_transforms(decls, canon_hf, R=R)
 
@@ -189,7 +168,7 @@ def pack_logical_weights(
 def load_hf(
     model_def: Any, ex: ExecSpec, hf: Mapping[str, Any], *, g: Any = None, **kw: Any
 ) -> dict[str, Any]:
-    """Load and pack unsharded HF weights across `R = ex.R` ranks."""
+    """Shard and pack layer-stacked canonical parameters across `R = ex.R` ranks."""
     mt = bool(kw.pop("merged_tiles", False))
     logical = load_logical_weights(model_def, ex, hf, g=g, **kw)
     return pack_logical_weights(model_def, ex, logical, g=g, merged_tiles=mt)

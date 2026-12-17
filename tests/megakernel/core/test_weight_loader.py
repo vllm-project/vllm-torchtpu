@@ -171,7 +171,7 @@ _DEFAULT_FINAL_NORM = Norm.bind("norm", zero_centered=True)
 
 def _spec_model_def(
     name: str,
-    slots: tuple[Module, ...],
+    slots: tuple[Module | SwitchSlot, ...],
     *,
     pre_norm: Any = None,
     post_norm: Any = None,
@@ -326,13 +326,6 @@ def test_load_weights_default_vs_merged_tiles_and_multirank_reassembly():
     p = loaded_tiled[0]["plan"]
     assert p.nt["w13"] == 2 and p.tk["w13"] == 128
     assert p.nt["w2"] == 1 and p.tk["w2"] == 128
-
-    # Also verify `source.merged_tiles = True` attribute fallback triggers merged mode.
-    src_attr = MappingWeightSource(logical)
-    src_attr.merged_tiles = True  # type: ignore[attr-defined]
-    loaded_attr = load_weights(_MiniLinearModel, ex, src_attr, g=g, tp_rank=0)
-    assert loaded_attr["w13"].shape == loaded_merged[0]["w13"].shape
-    assert loaded_attr["ws"].shape == loaded_merged[0]["ws"].shape
 
     # Check every per-rank packed tensor against independent numpy construction.
     hr = H // R
@@ -637,8 +630,8 @@ def test_load_weights_eplb_expert_placement_copies_and_per_layer_layout():
 
 
 def test_load_weights_dtype_handling_alias_lookup_and_passthrough():
-    """Dtype preservation/casting, rank-indexed `final_norm`, `vllm_aliases`
-    resolution, and `supports_passthrough()` work as specified."""
+    """Dtype casting (static, dynamic, HBM, smalls, final_norm), rank-indexed
+    `final_norm`, real `vllm_aliases` dispatch, and `supports_passthrough()`."""
     L, H, R = 2, 256, 2
     g = _mini_geom(L=L, H=H)
     tiles = dataclasses.replace(TINY_TILES, bank=64 << 10, nbd=4)
@@ -652,16 +645,135 @@ def test_load_weights_dtype_handling_alias_lookup_and_passthrough():
         norm_dtype=jnp.float16,
         rank_final_norm=True,
     )
-    # Trigger the `VLLMAlias` branch (`proj_w13`) on `MappingWeightSource`.
-    logical_with_alias = {**logical, "proj_w13": logical["w_gate"]}
-    src = MappingWeightSource(logical_with_alias)
+    # Supply BF16-declared static weight `w2` as F32 to verify `load_weights`
+    # casts static weights to `wd.dtype` (matching `pack_spec_logical_weights`).
+    rng_w2 = np.random.default_rng(42)
+    full_w2_f32 = rng_w2.normal(0.0, 0.1, size=(L, H, H)).astype(np.float32)
+    logical_f32_w2 = {
+        **logical,
+        "w2": jnp.stack(jnp.split(jnp.asarray(full_w2_f32), R, axis=1), axis=0),
+    }
 
+    # Build a stub `WeightSource` holding ONLY the fused alias `proj_w13` (+ its
+    # scale `proj_w13_s`), with `w_gate`/`w_up`/`w_gate_s`/`w_up_s` removed, and
+    # record every `resolve_alias` invocation to prove the `vllm_aliases` branch
+    # actually ran.
+    half_r = H
+    proj_w13_buf = jnp.concatenate([logical["w_gate"], logical["w_up"]], axis=-1)
+    proj_w13_s_buf = jnp.concatenate([logical["w_gate_s"], logical["w_up_s"]], axis=-1)
+    alias_only_base = {
+        k: v
+        for k, v in logical_f32_w2.items()
+        if k not in ("w_gate", "w_up", "w_gate_s", "w_up_s")
+    }
+    alias_calls: list[tuple[int, str, tuple[str, ...], tuple[str, ...]]] = []
+
+    class _AliasRecordingSource(MappingWeightSource):
+        def has_layer_alias(self, lyr: int, ord_idx: int, source_name: str) -> bool:
+            del lyr, ord_idx
+            return source_name == "proj_w13"
+
+        def resolve_alias(
+            self,
+            lyr: int,
+            ord_idx: int,
+            alias: VLLMAlias,
+            target_decls: Any,
+            scale_decls: Any,
+            *,
+            R: int,
+            tp_rank: int,
+            fuse_groups: Any = None,
+        ) -> dict[str, Any]:
+            alias_calls.append(
+                (
+                    lyr,
+                    alias.source,
+                    tuple(d.name for d in target_decls),
+                    tuple(scale_decls),
+                )
+            )
+            if alias.source == "proj_w13":
+                w_slice = proj_w13_buf[tp_rank, ord_idx]
+                s_slice = proj_w13_s_buf[tp_rank, ord_idx]
+                return {
+                    "w_gate": w_slice[:, :half_r],
+                    "w_up": w_slice[:, half_r:],
+                    "w_gate_s": s_slice[:half_r],
+                    "w_up_s": s_slice[half_r:],
+                }
+            return super().resolve_alias(
+                lyr,
+                ord_idx,
+                alias,
+                target_decls,
+                scale_decls,
+                R=R,
+                tp_rank=tp_rank,
+                fuse_groups=fuse_groups,
+            )
+
+    src = _AliasRecordingSource(alias_only_base)
     w0 = load_weights(_MiniLinearModel, ex, src, g=g, tp_rank=0)
+    w0_merged = load_weights(
+        _MiniLinearModel, ex, src, g=g, tp_rank=0, merged_tiles=True
+    )
     w1 = load_weights(_MiniLinearModel, ex, src, g=g, tp_rank=1)
 
-    # Static weights keep their declared FP8 / BF16 dtypes.
+    # Confirm the `proj_w13` alias was chosen once per layer with both target
+    # decls and both scale decls, and `w_up`/`w_gate_s`/`w_up_s` were skipped.
+    per_run = len(alias_calls) // 3
+    run0_calls = alias_calls[:per_run]
+    proj_calls = [c for c in run0_calls if c[1] == "proj_w13"]
+    assert proj_calls == [
+        (0, "proj_w13", ("w_gate", "w_up"), ("w_gate_s", "w_up_s")),
+        (1, "proj_w13", ("w_gate", "w_up"), ("w_gate_s", "w_up_s")),
+    ]
+    assert not any(c[1] in ("w_gate", "w_up", "w_gate_s", "w_up_s") for c in run0_calls)
+    # Verify the alias-resolved `w13` and `w13_s` match independent numpy arrays.
+    p0 = w0["plan"]
+    w13s_o, w13s_w = p0.smalls_layout["w13_s"]
+    for r, wr in ((0, w0), (1, w1)):
+        exp_w13 = np.concatenate(
+            [
+                np.asarray(full["w_gate"][:, :, r * half_r : (r + 1) * half_r]).view(
+                    np.uint8
+                ),
+                np.asarray(full["w_up"][:, :, r * half_r : (r + 1) * half_r]).view(
+                    np.uint8
+                ),
+            ],
+            axis=-1,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(wr["w13"]).view(np.uint8).reshape(exp_w13.shape), exp_w13
+        )
+        exp_w13_s = np.concatenate(
+            [
+                full["w_gate_s"][:, r * half_r : (r + 1) * half_r],
+                full["w_up_s"][:, r * half_r : (r + 1) * half_r],
+            ],
+            axis=-1,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(wr["smalls"])[:, 0, w13s_o : w13s_o + w13s_w], exp_w13_s
+        )
+
+    # Static weights keep FP8 and cast F32 `w2` to BF16 (tiled and merged).
     assert jnp.dtype(w0["w13"].dtype) == jnp.dtype(FP8)
     assert jnp.dtype(w0["w2"].dtype) == jnp.dtype(BF16)
+    assert jnp.dtype(w0_merged["w2"].dtype) == jnp.dtype(BF16)
+    exp_w2_r0_bf16 = np.asarray(
+        jnp.asarray(full_w2_f32[:, : H // R, :], dtype=BF16)
+    ).view(np.uint16)
+    np.testing.assert_array_equal(
+        np.asarray(w0["w2"]).view(np.uint16).reshape(exp_w2_r0_bf16.shape),
+        exp_w2_r0_bf16,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(w0_merged["w2"]).view(np.uint16), exp_w2_r0_bf16
+    )
+
     # HBM weight (`ws`), `smalls`, and `final_norm` cast BF16/F16 inputs to F32.
     assert jnp.dtype(w0["ws"].dtype) == jnp.dtype(F32)
     assert jnp.dtype(w0["smalls"].dtype) == jnp.dtype(F32)
@@ -680,11 +792,16 @@ def test_load_weights_dtype_handling_alias_lookup_and_passthrough():
         np.asarray(full["final_norm"][1], dtype=np.float32).reshape(1, H),
     )
 
-    # `supports_passthrough() == True` passes `per_layer` dynamic weights untiled.
+    # `supports_passthrough() == True` passes `per_layer` dynamic weights untiled
+    # and casts mismatched dtypes to `wd.dtype`.
     class _DynMod(Module):
         name = "dyn_mod"
         reduction = "allreduce"
         input_norm = "in_norm"
+
+        def __init__(self, dt: Any = FP8) -> None:
+            super().__init__()
+            self._dt = dt
 
         def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
             lay = "stacked" if ex.stack_e else "per_layer"
@@ -693,7 +810,7 @@ def test_load_weights_dtype_handling_alias_lookup_and_passthrough():
                     "edyn",
                     K=int(g.H),
                     N=128,
-                    dtype=FP8,
+                    dtype=self._dt,
                     stream_ring="dynamic",
                     layout=lay,
                     lead_dims=(2,),
@@ -714,13 +831,13 @@ def test_load_weights_dtype_handling_alias_lookup_and_passthrough():
                     name="edyn",
                     hf_name="edyn.weight",
                     shape=(2, int(g.H), 128),
-                    dtype=FP8,
+                    dtype=self._dt,
                 )
             ]
 
     dyn_model = _spec_model_def(
         "test_dyn_passthrough",
-        (_DynMod(),),
+        (_DynMod(FP8),),
         pre_norm=Norm.bind(
             "input_layernorm", zero_centered=True, small_field="in_norm"
         ),
@@ -743,6 +860,28 @@ def test_load_weights_dtype_handling_alias_lookup_and_passthrough():
     assert w_pt["edyn"][0].shape == (2, H, 128)
     np.testing.assert_array_equal(
         np.asarray(w_pt["edyn"][1]).view(np.uint8), np.asarray(edyn[1]).view(np.uint8)
+    )
+
+    # Passthrough with mismatched F32 input casts to declared BF16.
+    dyn_bf16_model = _spec_model_def(
+        "test_dyn_passthrough_bf16",
+        (_DynMod(BF16),),
+        pre_norm=Norm.bind(
+            "input_layernorm", zero_centered=True, small_field="in_norm"
+        ),
+    )
+    edyn_f32 = jnp.asarray(rng.normal(0.0, 0.2, size=(L, 2, H, 128)), dtype=F32)
+    w_pt_bf16 = load_weights(
+        dyn_bf16_model,
+        ex_pt,
+        _PassthroughSource({**pt_map, "edyn": edyn_f32}),
+        g=g,
+        tp_rank=0,
+    )
+    assert jnp.dtype(w_pt_bf16["edyn"][0].dtype) == jnp.dtype(BF16)
+    np.testing.assert_array_equal(
+        np.asarray(w_pt_bf16["edyn"][0]).view(np.uint16),
+        np.asarray(edyn_f32[0].astype(BF16)).view(np.uint16),
     )
 
 
@@ -769,6 +908,25 @@ def test_load_weights_validation_errors():
         ),
     ):
         load_weights(_MiniLinearModel, ex, MappingWeightSource(missing_gate), g=g)
+
+    # 2b. `MappingWeightSource.has_layer_alias` does NOT treat a vLLM alias key
+    #     (`proj_w13`) as a logical layer key: a mapping holding only `proj_w13`
+    #     raises `missing parameter` instead of `KeyError: 'w13'`.
+    alias_only = {
+        **{k: v for k, v in logical.items() if k not in ("w_gate", "w_up")},
+        "proj_w13": logical["w_gate"],
+    }
+    alias_src = MappingWeightSource(alias_only)
+    assert alias_src.has_layer_alias(0, 0, "proj_w13") is False
+    assert alias_src.has_layer_param(0, 0, "w2") is True
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Layer 0 \(mini_linear\[0\]\): missing parameter 'w_gate';"
+            r" tried aliases \['proj_w13'\]"
+        ),
+    ):
+        load_weights(_MiniLinearModel, ex, alias_src, g=g)
 
     # 3. Missing `final_norm` key in mapping raises KeyError.
     missing_fn = {k: v for k, v in logical.items() if k != "final_norm"}
@@ -847,7 +1005,7 @@ def test_load_weights_validation_errors():
     ):
         load_weights(unpopulated_sf_model, ex, MappingWeightSource(logical), g=g)
 
-    # 8. `ModelDef` without `final_norm` raises AssertionError.
+    # 8. `ModelDef` without `final_norm` raises ValueError (not `assert`).
     no_final_norm_model = _spec_model_def(
         "test_no_final_norm",
         (_MiniLinearModule(),),
@@ -857,20 +1015,25 @@ def test_load_weights_validation_errors():
         final_norm=None,
     )
 
-    with pytest.raises(AssertionError, match="requires a final_norm module"):
+    with pytest.raises(ValueError, match="requires a final_norm module"):
         load_weights(no_final_norm_model, ex, MappingWeightSource(logical), g=g)
 
 
-def test_load_weights_switch_slot_aliases_and_logical_edges():
-    """Cover `SwitchSlot` dispatch, optional scale aliases, flat expert
-    aliases, unresolved `small_field`, and `logical.py` edge branches."""
+def test_load_weights_switch_slot_aliases_and_logical_edges(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Cover hybrid `SwitchSlot` dispatch (`ord_idx != lyr` and inactive-branch
+    zero-fill in `smalls`), empty `smalls_layout`, explicit `smalls_layout`
+    offsets, `resolve_alias` scale handling, flat expert aliases, and
+    `logical.py` edge branches."""
     L, H, R = 2, 256, 2
     g = _mini_geom(L=L, H=H)
     tiles = dataclasses.replace(TINY_TILES, bank=64 << 10, nbd=4)
     ex = ExecSpec(B=4, T=1, R=R, ctx=128, tiles=tiles, interpret=True)
-    logical, full = _build_mini_logical_and_full(L=L, H=H, R=R, seed=71)
+    logical, _ = _build_mini_logical_and_full(L=L, H=H, R=R, seed=71)
 
-    # 1. `MappingWeightSource.resolve_alias` skips optional scale keys absent from map.
+    # 1. `MappingWeightSource.resolve_alias` resolves present scale keys and
+    #    skips optional scale keys absent from the mapping.
     opt_s_decl = HFParamDecl(
         name="opt_scale",
         hf_name="opt_scale",
@@ -878,72 +1041,264 @@ def test_load_weights_switch_slot_aliases_and_logical_edges():
         dtype=F32,
         transform=ParamTransform(shard_axis=-1),
     )
+    gate_s_decl = _MiniLinearModule().hf_params(g=g)[2]
     w2_decl = _MiniLinearModule().hf_params(g=g)[4]
     res_opt = MappingWeightSource(logical).resolve_alias(
         0,
         0,
-        VLLMAlias(source="w2", targets=("w2",), scale_targets=("opt_scale",)),
+        VLLMAlias(
+            source="w2",
+            targets=("w2",),
+            scale_targets=("opt_scale", "w_gate_s"),
+        ),
         [w2_decl],
-        {"opt_scale": opt_s_decl},
+        {"opt_scale": opt_s_decl, "w_gate_s": gate_s_decl},
         R=R,
         tp_rank=0,
     )
-    assert "w2" in res_opt and "opt_scale" not in res_opt
+    assert "w2" in res_opt and "opt_scale" not in res_opt and "w_gate_s" in res_opt
 
-    # 2. `SwitchSlot` dispatches per-layer branches with per-branch `ord_idx`.
+    # 2. Hybrid `SwitchSlot` (`L=4`, `period=2`) checks `ord_idx != lyr` slicing
+    #    for both branches and zero-padded inactive `smalls` fields.
+    L_hyb = 4
+    g_hyb = _mini_geom(L=L_hyb, H=H)
+
     class _AltBranchMod(Module):
         name = "alt_branch"
         reduction = "allreduce"
         input_norm = "in_norm"
 
         def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
-            del ex
             return [
-                WeightDecl("w_alt", K=int(g.H), N=128, dtype=BF16, stream_ring="static")
+                WeightDecl(
+                    "w_alt",
+                    K=int(g.H),
+                    N=256 // ex.R,
+                    dtype=BF16,
+                    stream_ring="static",
+                )
             ]
 
         def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
             del ex
-            return [SmallField("in_norm", int(g.H))]
+            return [SmallField("in_norm", int(g.H)), SmallField("alt_bias", 32)]
 
         def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
             del ex
             return {"acc": int(g.H)}
 
         def hf_params(self, *, g: Any = None) -> list[HFParamDecl]:
-            return [HFParamDecl("w_alt", "w_alt.weight", (int(g.H), 128), BF16)]
+            return [
+                HFParamDecl(
+                    "w_alt",
+                    "w_alt.weight",
+                    (int(g.H), 256),
+                    BF16,
+                    transform=ParamTransform(shard_axis=-1),
+                ),
+                HFParamDecl(
+                    "alt_bias",
+                    "alt_bias.weight",
+                    (64,),
+                    F32,
+                    transform=ParamTransform(shard_axis=-1, small_field="alt_bias"),
+                ),
+            ]
 
     sw_slot = SwitchSlot(
         "mixer", branches=(_MiniLinearModule(), _AltBranchMod()), branch_counts=(1, 1)
     )
     sw_model = _spec_model_def(
         "test_switch_active",
-        (sw_slot,),  # type: ignore[arg-type]
+        (sw_slot,),
         pre_norm=NormModule("input_layernorm", zero_centered=True, small_field=None),
     )
     # Also verifies `logical._resolve_norm_mod` injects `default_small_field` onto
     # an instantiated `NormModule(small_field=None)` and returns `None` for non-norms.
-    _, _, pre_n, _, _ = resolve_spec_and_norms(sw_model, ex, g=g)
+    _, _, pre_n, _, _ = resolve_spec_and_norms(sw_model, ex, g=g_hyb)
     assert isinstance(pre_n, NormModule) and pre_n.small_field == "in_norm"
-    assert _resolve_norm_mod("not_a_norm", g) is None
+    assert _resolve_norm_mod("not_a_norm", g_hyb) is None
 
+    # Branch 0 runs on layers (0, 2) -> n_l=2; branch 1 on layers (1, 3) -> n_l=2.
+    # Sizing per-branch arrays to n_l=2 (< L_hyb=4) ensures indexing by `lyr` fails.
+    hyb_b0, full_b0 = _build_mini_logical_and_full(L=2, H=H, R=R, seed=72)
     rng_sw = np.random.default_rng(73)
-    w_alt = jnp.asarray(
-        rng_sw.normal(0.0, 0.1, size=(1, H, 128)).astype(np.float32)
+    full_in_norm_4 = rng_sw.normal(1.0, 0.05, size=(L_hyb, H)).astype(np.float32)
+    full_w_alt = jnp.asarray(
+        rng_sw.normal(0.0, 0.1, size=(2, H, 256)).astype(np.float32)
     ).astype(BF16)
-    sw_map = {**logical, "w_alt": w_alt}
-    w_sw = load_weights(sw_model, ex, MappingWeightSource(sw_map), g=g, tp_rank=0)
-    # Branch 0 ran on layer 0 (1 layer); branch 1 ran on layer 1 (1 layer).
-    assert w_sw["w2"].shape[0] == 1
-    assert w_sw["w_alt"].shape[0] == 1
-    np.testing.assert_array_equal(
-        np.asarray(w_sw["w2"]).reshape(1, H // R, H).view(np.uint16),
-        np.asarray(full["w2"][:1, : H // R, :]).view(np.uint16),
+    full_alt_bias = rng_sw.normal(0.5, 0.1, size=(2, 64)).astype(np.float32)
+    sw_map = {
+        **hyb_b0,
+        "in_norm": jnp.asarray(full_in_norm_4),
+        "w_alt": jnp.stack(jnp.split(full_w_alt, R, axis=-1), axis=0),
+        "alt_bias": jnp.stack(
+            jnp.split(jnp.asarray(full_alt_bias), R, axis=-1), axis=0
+        ),
+    }
+    for r in range(R):
+        w_sw = load_weights(
+            sw_model, ex, MappingWeightSource(sw_map), g=g_hyb, tp_rank=r
+        )
+        p_sw = w_sw["plan"]
+        assert w_sw["w2"].shape[0] == 2
+        assert w_sw["w_alt"].shape[0] == 2
+        hr = H // R
+        np.testing.assert_array_equal(
+            np.asarray(w_sw["w2"]).reshape(2, hr, H).view(np.uint16),
+            np.asarray(full_b0["w2"][:, r * hr : (r + 1) * hr, :]).view(np.uint16),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(w_sw["w_alt"]).reshape(2, H, 128).view(np.uint16),
+            np.asarray(full_w_alt[:, :, r * 128 : (r + 1) * 128]).view(np.uint16),
+        )
+        sm_sw = np.asarray(w_sw["smalls"], dtype=np.float32)
+        assert sm_sw.shape == (L_hyb, 1, p_sw.smalls_width)
+        in_o, in_w = p_sw.smalls_layout["in_norm"]
+        bp_o, bp_w = p_sw.smalls_layout["bias_pad"]
+        ab_o, ab_w = p_sw.smalls_layout["alt_bias"]
+        np.testing.assert_array_equal(sm_sw[:, 0, in_o : in_o + in_w], full_in_norm_4)
+        # Active branch-0 layers (0, 2) hold `bias_pad` and zero `alt_bias`.
+        for ord_i, lyr_i in ((0, 0), (1, 2)):
+            np.testing.assert_array_equal(
+                sm_sw[lyr_i, 0, bp_o : bp_o + bp_w],
+                np.asarray(full_b0["bias_pad"][ord_i, r * 32 : (r + 1) * 32], F32),
+            )
+            np.testing.assert_array_equal(sm_sw[lyr_i, 0, ab_o : ab_o + ab_w], 0.0)
+        # Active branch-1 layers (1, 3) hold `alt_bias` and zero `bias_pad`.
+        for ord_i, lyr_i in ((0, 1), (1, 3)):
+            np.testing.assert_array_equal(
+                sm_sw[lyr_i, 0, ab_o : ab_o + ab_w],
+                full_alt_bias[ord_i, r * 32 : (r + 1) * 32],
+            )
+            np.testing.assert_array_equal(sm_sw[lyr_i, 0, bp_o : bp_o + bp_w], 0.0)
+
+    # 2b. `ModelSpec` with empty `smalls_layout` produces zero `(L, 1, 128)` smalls.
+    class _NoSmallsMod(Module):
+        name = "no_smalls_mod"
+        reduction = "allreduce"
+        input_norm = None
+
+        def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [
+                WeightDecl(
+                    "w_plain", K=int(g.H), N=128, dtype=BF16, stream_ring="static"
+                )
+            ]
+
+        def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
+            del g, ex
+            return []
+
+        def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
+            del ex
+            return {"acc": int(g.H)}
+
+        def hf_params(self, *, g: Any = None) -> list[HFParamDecl]:
+            return [HFParamDecl("w_plain", "w_plain.weight", (int(g.H), 128), BF16)]
+
+    no_smalls_model = _spec_model_def(
+        "test_no_smalls", (_NoSmallsMod(),), pre_norm=None, post_norm=None
     )
-    np.testing.assert_array_equal(
-        np.asarray(w_sw["w_alt"]).reshape(1, H, 128).view(np.uint16),
-        np.asarray(w_alt).view(np.uint16),
+    w_empty_sm = load_weights(
+        no_smalls_model,
+        ex,
+        MappingWeightSource(
+            {
+                "w_plain": jnp.zeros((L, H, 128), dtype=BF16),
+                "final_norm": jnp.ones((H,), dtype=F32),
+            }
+        ),
+        g=g,
+        tp_rank=0,
     )
+    assert w_empty_sm["plan"].smalls_layout == {}
+    assert w_empty_sm["plan"].smalls_width == 128
+    assert w_empty_sm["smalls"].shape == (L, 1, 128)
+    np.testing.assert_array_equal(np.asarray(w_empty_sm["smalls"]), 0.0)
+
+    # 2c. `load_weights` places each smalls field at its exact `p.smalls_layout`
+    #     offset (even when out of dict order with gaps) and zero-pads `n_el < width`.
+    class _OffsetSmallsMod(Module):
+        name = "offset_smalls_mod"
+        reduction = "allreduce"
+        input_norm = None
+
+        def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [
+                WeightDecl(
+                    "w_plain", K=int(g.H), N=128, dtype=BF16, stream_ring="static"
+                )
+            ]
+
+        def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
+            del g, ex
+            return [SmallField("late_f", 32), SmallField("early_f", 32)]
+
+        def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
+            del ex
+            return {"acc": int(g.H)}
+
+        def hf_params(self, *, g: Any = None) -> list[HFParamDecl]:
+            return [
+                HFParamDecl("w_plain", "w_plain.weight", (int(g.H), 128), BF16),
+                HFParamDecl(
+                    "late_f",
+                    "late_f",
+                    (16,),
+                    F32,
+                    transform=ParamTransform(small_field="late_f"),
+                ),
+                HFParamDecl(
+                    "early_f",
+                    "early_f",
+                    (32,),
+                    F32,
+                    transform=ParamTransform(small_field="early_f"),
+                ),
+            ]
+
+    offset_model = _spec_model_def(
+        "test_offset_smalls", (_OffsetSmallsMod(),), pre_norm=None, post_norm=None
+    )
+    orig_plan = planner.plan
+
+    def _custom_offset_plan(ms_: Any, ex_: Any) -> Any:
+        base_p = orig_plan(ms_, ex_)
+        # Dict order puts `late_f` first, but its offset (256) is after `early_f` (128).
+        return dataclasses.replace(
+            base_p,
+            smalls_layout={"late_f": (256, 32), "early_f": (128, 32)},
+            smalls_width=384,
+        )
+
+    late_vals = np.arange(1, L * 16 + 1, dtype=np.float32).reshape(L, 16)
+    early_vals = np.arange(101, 101 + L * 32, dtype=np.float32).reshape(L, 32)
+    with monkeypatch.context() as mp:
+        mp.setattr(planner, "plan", _custom_offset_plan)
+        w_off = load_weights(
+            offset_model,
+            ex,
+            MappingWeightSource(
+                {
+                    "w_plain": jnp.zeros((L, H, 128), dtype=BF16),
+                    "late_f": jnp.asarray(late_vals),
+                    "early_f": jnp.asarray(early_vals),
+                    "final_norm": jnp.ones((H,), dtype=F32),
+                }
+            ),
+            g=g,
+            tp_rank=0,
+        )
+    sm_off = np.asarray(w_off["smalls"], dtype=np.float32)
+    assert sm_off.shape == (L, 1, 384)
+    np.testing.assert_array_equal(sm_off[:, 0, 0:128], 0.0)
+    np.testing.assert_array_equal(sm_off[:, 0, 128:160], early_vals)
+    np.testing.assert_array_equal(sm_off[:, 0, 160:256], 0.0)
+    np.testing.assert_array_equal(sm_off[:, 0, 256:272], late_vals)
+    np.testing.assert_array_equal(sm_off[:, 0, 272:384], 0.0)
 
     # 3. `small_field` whose source key is omitted by `source.resolve_alias`.
     class _DroppingSource(MappingWeightSource):
@@ -1064,3 +1419,42 @@ def test_load_weights_switch_slot_aliases_and_logical_edges():
         match=r"EPLB 'e_gate_proj' shape \(3, 128, 256, 128\) != \(2, 128, 256, 128\)",
     ):
         load_logical_weights(moe_only_model, ex, hf_bad, g=g_eplb)
+
+    # 6. `load_logical_weights` rejects `e_cores` on non-EPLB geometries.
+    hf_valid_moe = {
+        **hf_bad,
+        "e_gate_proj": jnp.zeros((L, E, H, inter), dtype=FP8),
+    }
+    dummy_cores = [[list(range(E // R)) for _ in range(R)] for _ in range(L)]
+    g_no_eplb_ep = _mini_geom(L=L, H=H, e_slots=0)
+    moe_ep_model = _spec_model_def(
+        "test_non_eplb_ep",
+        (MoEModule(geometry=g_no_eplb_ep, moe_tp=False, e_slots=0),),
+        post_norm=Norm.bind(
+            "post_attention_layernorm", zero_centered=True, small_field="post_norm"
+        ),
+    )
+    with pytest.raises(ValueError, match="e_cores is only valid for EPLB geometries"):
+        load_logical_weights(
+            moe_ep_model, ex, hf_valid_moe, g=g_no_eplb_ep, e_cores=dummy_cores
+        )
+    g_no_eplb_tp = dataclasses.replace(g_no_eplb_ep, moe_tp=True, I=256)
+    moe_tp_model = _spec_model_def(
+        "test_non_eplb_tp",
+        (MoEModule(geometry=g_no_eplb_tp, moe_tp=True, e_slots=0),),
+        post_norm=Norm.bind(
+            "post_attention_layernorm", zero_centered=True, small_field="post_norm"
+        ),
+    )
+    hf_valid_tp = {
+        **hf_valid_moe,
+        "e_gate_proj": jnp.zeros((L, E, H, 256), dtype=FP8),
+        "e_gate_proj_s": jnp.ones((L, E, 256), dtype=F32),
+        "e_up_proj": jnp.zeros((L, E, H, 256), dtype=FP8),
+        "e_up_proj_s": jnp.ones((L, E, 256), dtype=F32),
+        "e2": jnp.zeros((L, E, 256, H), dtype=FP8),
+    }
+    with pytest.raises(ValueError, match="e_cores is only valid for EPLB geometries"):
+        load_logical_weights(
+            moe_tp_model, ex, hf_valid_tp, g=g_no_eplb_tp, e_cores=dummy_cores
+        )

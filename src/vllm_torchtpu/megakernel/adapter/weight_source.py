@@ -249,6 +249,9 @@ class VLLMWeightSource:
             getattr(val, "weight", None), torch.Tensor
         )
 
+    def has_layer_param(self, lyr: int, ord_idx: int, param_name: str) -> bool:
+        return self.has_layer_alias(lyr, ord_idx, param_name)
+
     def _read_scale(
         self, layer: Any, proj_or_parent: Any, alias: VLLMAlias
     ) -> torch.Tensor | None:
