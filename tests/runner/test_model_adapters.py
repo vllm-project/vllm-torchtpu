@@ -388,6 +388,7 @@ def _support_runner(pp=1, lora=None, spec=None, async_drafter=False, mm=False):
         supports_mm_inputs=mm,
         speculative_config=spec,
         _is_async_drafter=async_drafter,
+        model_adapter=None,
         model_config=NS(architecture=ARCH),
     )
 

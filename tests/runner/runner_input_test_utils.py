@@ -374,6 +374,9 @@ def _make_sample_runner(
     )
     is_eagle3 = spec_k is not None and spec_method == "eagle3"
     runner = SimpleNamespace(
+        _pad_rejected=lambda num_rejected: num_rejected,
+        _pp_last_async_output=False,
+        _shard_head_owner=None,
         device=torch.device("cpu"),
         model_config=SimpleNamespace(max_logprobs=2, seed=7),
         execute_model_state=None,

@@ -144,6 +144,16 @@ NAMED_EXCEPTIONS = {
         "the L6 decode-carry program (submitted image); tpu_compile is a TPU "
         "A/B follow-up"
     ),
+    ("runner/tpu_runner.py", ""): (
+        "module-level runner programs of the submitted image "
+        "(_postfwd_subst_compiled); tpu_compile is a TPU A/B follow-up"
+    ),
+    ("runner/tpu_runner.py", "TPUModelRunner"): (
+        "the submitted vocab-shard methods (compute_selected_local_logits, "
+        "compute_local_logits_from_hidden_states, "
+        "compute_selected_candidates), decorated in the class body; "
+        "tpu_compile is a TPU A/B follow-up"
+    ),
 }
 
 

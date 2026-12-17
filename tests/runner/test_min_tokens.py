@@ -427,7 +427,9 @@ def test_update_states_tracks_new_requests_and_forgets_finished_ones():
     runner.requests = {}
     runner._install_spec_token_room_guard = lambda: None
     new_req = SimpleNamespace(
-        req_id="new", sampling_params=SamplingParams(min_tokens=2, stop_token_ids=[9])
+        prompt_token_ids=[],
+        req_id="new",
+        sampling_params=SamplingParams(min_tokens=2, stop_token_ids=[9]),
     )
     scheduler_output = SimpleNamespace(
         finished_req_ids={"old"},
@@ -785,7 +787,7 @@ def test_draft_less_chunk_of_a_spec_step_masks_below_min_tokens(num_output, expe
     runner.speculative_config = SimpleNamespace(
         method="ngram", num_speculative_tokens=1
     )
-    runner._sample_spec_verify_chunk = lambda *_args: torch.tensor([[7, -1]])
+    runner._sample_spec_verify_chunk = lambda *_args, **_kwargs: torch.tensor([[7, -1]])
 
     with (
         patch(
