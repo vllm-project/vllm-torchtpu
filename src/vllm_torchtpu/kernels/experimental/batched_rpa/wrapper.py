@@ -269,8 +269,11 @@ def calculate_block_sizes(
     else:
         aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
 
-    def calculate_vmem_usage(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
-        """Given tile size, calculate VMEM usage of the kernel."""
+    def calculate_vmem_usage(
+        batch_size: int, bq_sz: int, bkv_sz: int, page_major: bool = False
+    ) -> int:
+        """Given tile size, calculate VMEM usage of the kernel. `page_major`:
+        the KV window is page-major (`configs.uses_page_runs`)."""
 
         # Step 1: Calculate buffer sizes.
 
@@ -278,9 +281,11 @@ def calculate_block_sizes(
         bq_array_size = bq_sz * aligned_num_q_heads * aligned_head_dim
         vmem_bkv_sz = bkv_sz
         if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-            # Allocate extra buffer to perform lane stitching. Must match
-            # RpaConfigs.kv_vmem_lanes.
-            vmem_bkv_sz += 2 * num_lanes
+            # Allocate extra buffer to perform lane stitching, as
+            # RpaConfigs.kv_vmem_lanes does.
+            vmem_bkv_sz = configs.kv_window_lanes(
+                bkv_sz, num_lanes, serve_cfgs.page_size, page_major
+            )
         bkv_array_size = vmem_bkv_sz * aligned_num_kv_heads_x2 * aligned_kv_head_dim_val
 
         # Get output buffer size as well - which has same size as query size.
@@ -373,6 +378,7 @@ def calculate_block_sizes(
         max_batch_size: int,
         fixed_bq_sz: int | None = None,
         max_bkv_sz: int | None = None,
+        page_major: bool = False,
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -398,7 +404,7 @@ def calculate_block_sizes(
         # fits within VMEM limit.
         while (
             batch_size > 1
-            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
+            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz, page_major)
             > capped_vmem_limit_bytes
         ):
             batch_size -= 1
@@ -412,7 +418,8 @@ def calculate_block_sizes(
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
         while (
-            calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
+            calculate_vmem_usage(batch_size, bq_sz, bkv_sz, page_major)
+            < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
             and bkv_sz <= 4096  # TEMP PATCH
         ):
@@ -492,7 +499,12 @@ def calculate_block_sizes(
         )
 
     decode_block_sizes = find_best_block_sizes(
-        decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
+        decode_batch_size,
+        decode_query_size,
+        max_bkv_sz=decode_max_bkv_sz,
+        page_major=configs.uses_page_runs(
+            serve_cfgs, model_cfgs, configs.RpaCase.DECODE
+        ),
     )
     prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
 
@@ -529,6 +541,7 @@ def calculate_block_sizes(
         "decode_window",
         "unmasked_interior_blocks",
         "static_full_block_copies",
+        "kv_run_pages",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -577,6 +590,7 @@ def ragged_paged_attention(
     decode_window: int | None = None,
     unmasked_interior_blocks: bool = False,
     static_full_block_copies: bool = False,
+    kv_run_pages: int | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -663,6 +677,15 @@ def ragged_paged_attention(
             lane fetches a full cache block and no new tokens copy its pages
             with static offsets and sizes, behind one branch per step; the
             HEAD_ALONG_SUBLANE layout ignores it. Defaults to False.
+        kv_run_pages: Pages per physically contiguous run of every sequence:
+            logical pages [r * kv_run_pages, (r + 1) * kv_run_pages) occupy
+            consecutive physical pages, as vLLM lays out the kernel pages of a
+            manager block. If set, SEQ_ALONG_LANE decode steps copy each run
+            of a block's cache pages with one DMA into a page-major VMEM
+            window; at the same block sizes, outputs are unchanged. The
+            window pads the block to whole pages, so for pages wider than two
+            lane tiles the default decode block may be smaller. Defaults to
+            None (one DMA per page).
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -761,6 +784,7 @@ def ragged_paged_attention(
         mask_invalid_v=mask_invalid_v,
         unmasked_interior_blocks=unmasked_interior_blocks,
         static_full_block_copies=static_full_block_copies,
+        kv_run_pages=kv_run_pages,
     )
 
     if prepared_inputs is None:
