@@ -52,6 +52,9 @@ from vllm_torchtpu.models.minimax_m3.ops.shared_gate_up import get_words_gate_up
 from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod
 
 logger = init_logger(__name__)
+# Width of the zero shared product the local shared expert's steps hand the
+# fused combine reduce-scatter (its smallest: a multiple of 128).
+_ZERO_SHARED_K = 128
 
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
 _DEFAULT_SWIGLU_BETA = 1.0
@@ -83,8 +86,8 @@ class GatherRoute(NamedTuple):
     before the routing bias as the gathered-rows path reads them; or, with
     TPU_MINIMAX_M3_SP_LOCAL_SHARED, ``residual``: this rank's residual rows
     with the shared expert's output for them already added, which replace
-    the caller's (``shared_gate_up`` is then None and the MoE runs the
-    routed experts alone)."""
+    the caller's (``shared_gate_up`` is then None, ``shared_down`` a zero
+    weight, and the MoE runs the routed experts alone)."""
 
     weights: torch.Tensor
     ids: torch.Tensor
@@ -421,7 +424,14 @@ class MiniMaxM3MoE(nn.Module):
             # (the next layer's residual add), XLA schedules it after the
             # last combine block, exposed at the layer's end.
             residual, weights = self._shared_fence(residual, weights)
-            return GatherRoute(weights, ids, None, self._shared_down(), residual)
+            # The fused combine reduce-scatter still takes a shared product
+            # (`_forward_shared_in_combine`): a zero one of its narrowest width,
+            # so no slice of the replicated down_proj is copied for it.
+            zero_down = (
+                q8.new_zeros((_ZERO_SHARED_K, q8.shape[1]), dtype=torch.bfloat16),
+                self.shared_experts.down_proj.weight_scale.view(-1),
+            )
+            return GatherRoute(weights, ids, None, zero_down, residual)
         gate_up = self.shared_experts.e4m3_gate_up()
         if gate_up is None:
             return None
@@ -583,8 +593,9 @@ class MiniMaxM3MoE(nn.Module):
                     routed, q8, row_scale, picks=(route.weights, route.ids)
                 )
             # The fused combine reduce-scatter adds a shared product in its
-            # output pass: give it a zero activation (same routed roundings;
-            # the product is not what bounds that kernel).
+            # output pass: a zero activation into `route_before_gather`'s zero
+            # weight (same routed roundings; the product is not what bounds
+            # that kernel).
             shared_w, shared_scale = route.shared_down
             act = row_scale.new_zeros(
                 (row_scale.shape[0], shared_w.shape[0]), dtype=torch.bfloat16
