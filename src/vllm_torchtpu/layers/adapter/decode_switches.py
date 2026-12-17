@@ -87,6 +87,28 @@ PATHS: tuple[Path, ...] = (
             "with the path on"
         ),
     ),
+    Path(
+        "interior_blocks",
+        FAST_PATHS,
+        "batched RPA decode steps whose lanes all read a full KV block skip the "
+        "masks and the new-token stitch",
+        owner="yinlin09",
+        default_when=(
+            "a same-rig decode A/B of Qwen3.5 on the batched RPA backend on v7x "
+            "and v6e shows no step slower with the path on"
+        ),
+    ),
+    Path(
+        "full_block_copies",
+        FAST_PATHS,
+        "batched RPA decode steps whose lanes all read a full KV block copy its "
+        "pages with static offsets and sizes (HND layout)",
+        owner="yinlin09",
+        default_when=(
+            "a same-rig decode A/B of Qwen3.5 on the batched RPA backend with HND "
+            "pages on v7x and v6e shows no step slower with the path on"
+        ),
+    ),
 )
 
 

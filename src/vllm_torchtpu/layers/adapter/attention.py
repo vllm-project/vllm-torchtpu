@@ -88,6 +88,7 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
 )
 from vllm_torchtpu.kernels.mla.v2 import kernel as mla_v2_kernel
 from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp_mla_attention
+from vllm_torchtpu.layers.adapter import decode_switches
 from vllm_torchtpu.layers.adapter.cp_attention import (
     build_dcp_kernels as _build_dcp_kernels,
 )
@@ -603,12 +604,15 @@ def _pallas_rpa_kernel_batched(
     subpage_split: int = 1,
     verify_window: bool = False,
     one_query_steps: bool = False,
+    unmasked_interior_blocks: bool = False,
+    static_full_block_copies: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`. verify_window computes each verify
     window in one query chunk per KV block (TPU_BATCHED_RPA_VERIFY_BLOCK);
     one_query_steps adds the one-query kernel for calls whose sequences all
-    carry one query."""
+    carry one query. unmasked_interior_blocks and static_full_block_copies are
+    passed to the kernel as they are."""
     rpa_func = (
         functools.partial(
             ragged_paged_attention_batched, decode_query_size=decode_query_size
@@ -620,6 +624,13 @@ def _pallas_rpa_kernel_batched(
         rpa_func = functools.partial(rpa_func, decode_window=decode_query_size)
     if one_query_steps and decode_query_size > 1:
         rpa_func = _with_one_query_steps(rpa_func, decode_query_size)
+    kernel_flags = {
+        "unmasked_interior_blocks": unmasked_interior_blocks,
+        "static_full_block_copies": static_full_block_copies,
+    }
+    kernel_flags = {name: True for name, on in kernel_flags.items() if on}
+    if kernel_flags:
+        rpa_func = functools.partial(rpa_func, **kernel_flags)
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -705,11 +716,15 @@ def _with_one_query_steps(verify_func, decode_query_size: int):
     return call
 
 
-def _batched_rpa_options() -> tuple[str, ...]:
-    """Flags of the batched RPA entry that the environment turns on:
-    TPU_BATCHED_RPA_VERIFY_BLOCK."""
+def _batched_rpa_options(vllm_config: VllmConfig) -> tuple[str, ...]:
+    """Flags of the batched RPA entry that the environment and `vllm_config`
+    turn on: TPU_BATCHED_RPA_VERIFY_BLOCK and the batched RPA paths of
+    `decode_switches`."""
+    switches = decode_switches.get(vllm_config)
     flags = {
         "verify_window": envs.TPU_BATCHED_RPA_VERIFY_BLOCK is not None,
+        "unmasked_interior_blocks": switches.path("interior_blocks"),
+        "static_full_block_copies": switches.path("full_block_copies"),
     }
     return tuple(name for name, on in flags.items() if on)
 
@@ -1134,9 +1149,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             isinstance(self, PallasBatchedRPAAttentionBackendImpl)
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
         )
-        # Flags of the batched RPA entry that the environment turns on; read
-        # here because compiled forwards must not read the environment.
-        self._batched_rpa_options = _batched_rpa_options()
+        # Flags of the batched RPA entry that the environment and the decode
+        # switches turn on; compiled forwards must not read either.
+        self._batched_rpa_options = _batched_rpa_options(vllm_config)
         self.rpa_kernel = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP

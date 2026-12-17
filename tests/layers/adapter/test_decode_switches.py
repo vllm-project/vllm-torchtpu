@@ -179,18 +179,27 @@ def test_get_refuses_a_malformed_section(monkeypatch, section, match):
         ds.get(_config(section))
 
 
+_BATCHED_RPA_FAST_PATHS = {"interior_blocks", "full_block_copies"}
+
+
 @pytest.mark.parametrize(
-    "env,paths",
+    "env,section,paths",
     [
-        ({}, set()),
-        ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, {"draft_one_query"}),
+        ({}, None, set()),
+        ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, None, {"draft_one_query"}),
+        ({}, {"enabled": True}, _BATCHED_RPA_FAST_PATHS),
+        (
+            {},
+            {"enabled": True, "off": ["interior_blocks"]},
+            _BATCHED_RPA_FAST_PATHS - {"interior_blocks"},
+        ),
     ],
 )
-def test_the_table_paths_follow_their_parent_switches(monkeypatch, env, paths):
+def test_the_table_paths_follow_their_parent_switches(monkeypatch, env, section, paths):
     monkeypatch.delenv("TPU_BATCHED_RPA_VERIFY_BLOCK", raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    assert ds.get(_config()).paths == paths
+    assert ds.get(_config(section)).paths == paths
 
 
 def test_the_off_list_leaves_draft_one_query_off(monkeypatch):

@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Wiring of the batched RPA entry's options: the one-query draft path
-(draft_one_query) onto the draft layers, and the flags the environment sets.
+(draft_one_query) onto the draft layers, and the flags the environment and the
+config set.
 
 The real-kernel equivalence is in test_batched_rpa_draft_one_query.py (TPU).
 """
@@ -28,6 +29,7 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as batched_rpa_configs,
 )
 from vllm_torchtpu.layers.adapter import attention as adapter
+from vllm_torchtpu.layers.adapter import decode_switches
 
 KVLayout = batched_rpa_configs.KVLayout
 _LANE = KVLayout.SEQ_ALONG_LANE
@@ -84,6 +86,15 @@ def test_one_query_steps_wrap_only_verify_window_kernels(monkeypatch):
     # Layers without verify windows keep the one-query decode path.
     run(verify_window=True, one_query_steps=True)
     assert entries[-1] is adapter.ragged_paged_attention_batched
+    # Kernel flags reach both kernels of the switch.
+    flags = {"unmasked_interior_blocks": True, "static_full_block_copies": True}
+    run(decode_query_size=4, verify_window=True, one_query_steps=True, **flags)
+    assert entries[-1].func.__qualname__.startswith("_with_one_query_steps")
+    assert entries[-1].keywords == flags
+    assert switch_calls(entries[-1]) == [
+        {"decode_query_size": 4, "decode_window": 4, **flags},
+        {"decode_window": 4, **flags},
+    ]
 
 
 @pytest.mark.cpu_test
@@ -190,7 +201,8 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
     def bound(
         one_query_steps, impl_cls=PallasBatchedRPAAttentionBackendImpl, entry=None
     ):
-        # The environment's flags resolve when the layer is built.
+        # The flags of the environment and the config resolve when the layer
+        # is built.
         with set_current_vllm_config(config):
             impl = impl_cls(
                 num_heads=2,
@@ -217,12 +229,17 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
     assert bound(True)["one_query_steps"] is True
     # Draft and target layers of one geometry get separate kernels.
     assert len(captured) == 2
-    # The flags the environment turns on are bound, and keyed: a layer built
-    # with them gets its own kernel.
+    # The flags the environment and the config turn on are bound, and keyed:
+    # a layer built with them gets its own kernel.
     monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", "window")
+    config.additional_config[decode_switches.SECTION] = {"enabled": True}
     keywords = bound(False)
-    options = adapter._batched_rpa_options()
-    assert "verify_window" in options
+    options = adapter._batched_rpa_options(config)
+    assert set(options) == {
+        "verify_window",
+        "unmasked_interior_blocks",
+        "static_full_block_copies",
+    }
     assert all(keywords[name] is True for name in options)
     assert len(captured) == 3
     # Entries without these options (RPA v3, and the local kernel of
@@ -237,18 +254,32 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "env,options",
+    "env,section,options",
     [
-        ({}, ()),
-        ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, ("verify_window",)),
+        ({}, None, ()),
+        ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, None, ("verify_window",)),
+        (
+            {},
+            {"enabled": True},
+            ("unmasked_interior_blocks", "static_full_block_copies"),
+        ),
+        (
+            {},
+            {"enabled": True, "off": ["interior_blocks"]},
+            ("static_full_block_copies",),
+        ),
     ],
 )
-def test_batched_rpa_options_follow_the_environment(monkeypatch, env, options):
+def test_batched_rpa_options_follow_the_environment_and_config(
+    monkeypatch, env, section, options
+):
     for name in _OPTION_ENV:
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    assert adapter._batched_rpa_options() == options
+    additional = {} if section is None else {decode_switches.SECTION: section}
+    config = SimpleNamespace(additional_config=additional)
+    assert adapter._batched_rpa_options(config) == options
 
 
 @pytest.mark.cpu_test
