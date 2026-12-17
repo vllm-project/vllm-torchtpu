@@ -138,6 +138,12 @@ class GDNConfig:
     # (`ckpt_indices[s, 2:]`). See `window_tile` and
     # `memory_ref.StateOutBufferedRef`.
     two_slot_ckpts: bool = False
+    # window_tile multiplies [k; q] with two value heads of one key head at a
+    # time where `pair_v_heads` allows it: one [kq_head_dim, 2 * v_head_dim]
+    # MXU weight per dot instead of one [kq_head_dim, v_head_dim] weight per
+    # head. Its window loop then selects no whole states either
+    # (`window_tile`).
+    paired_heads: bool = False
 
     @property
     def two_slot_tiles(self) -> bool:
@@ -293,6 +299,10 @@ class GDNConfig:
             suffix += "_packed"
         if self.two_slot_tiles:
             suffix += "_2slot"
+        # "_pairs" names the switch: tiles that inner_kernel computes and key
+        # heads whose value heads do not pair keep one head per dot.
+        if self.paired_heads and self.per_head_windows:
+            suffix += "_pairs"
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
         if self.is_kda and self.beta_scale != 1.0:
