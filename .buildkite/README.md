@@ -419,9 +419,14 @@ routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
 build artifacts after the step; a failed upload only warns. `ARTIFACTS_DIR`
 is left alone. A pod without `buildkite-agent` (the prod image), or one where
-the recorder cannot be installed, runs the step unrecorded. Steps that span
-several pods (`kubernetes/run_multihost.sh`) do not go through `run.sh` and
-are not recorded yet. Nothing sets the variable yet.
+the recorder cannot be installed, runs the step unrecorded. Multi-pod JobSet
+steps launched through `kubernetes/run_multihost.sh` record in
+`kubernetes/single_host_engine.sh` (the two-replica GPC and P/D disagg
+manifests) and `kubernetes/multihost_entry.sh` (Ray slices): each pod writes
+under `diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role
+name or `host-<index>`) so peers do not collide on artifact paths, and traps
+`SIGTERM` so peer pods torn down once the head succeeds still stop cleanly and
+upload their recordings. Nothing sets the variable yet.
 
 The recorder only sees code Python actually runs. Code inside a
 `torch.compile` region is traced by Dynamo, not run, so it leaves no record:

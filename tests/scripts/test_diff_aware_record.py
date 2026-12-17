@@ -26,11 +26,15 @@ import multiprocessing
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
+
+import yaml  # pyrefly: ignore[missing-import]
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _RECORDER_DIR = _REPO_ROOT / ".buildkite/scripts/diff_aware"
@@ -159,6 +163,25 @@ class RecordEnvTest(unittest.TestCase):
             self.assertEqual(got[name], _UNSET, name)
         self.assertIn("could not arm the diff-aware recorder", proc.stderr)
 
+    def test_pod_tag_nests_output_directory(self) -> None:
+        self._stub("python3", "echo /fake/vllm_torchtpu")
+        self._stub("buildkite-agent", "exit 0")
+        env = {
+            **self.base_env,
+            "CI_DIFF_AWARE_RECORD": "1",
+            "BUILDKITE_STEP_KEY": "integration_qwen35_gpc_correctness",
+            "BUILDKITE_PARALLEL_JOB": "0",
+            "DIFF_AWARE_POD": "worker",
+        }
+        got = _left_set(_source_record_env(env, self.tmp))
+        expected = (
+            self.tmp.resolve()
+            / "diff_aware_recordings/fnrec/integration_qwen35_gpc_correctness/0/worker"
+        )
+        self.assertEqual(pathlib.Path(got["FNREC_OUT"]).resolve(), expected)
+        self.assertTrue(expected.is_dir())
+        self.assertEqual(got["diff_aware_upload"], "diff_aware_recordings")
+
 
 class WiringTest(unittest.TestCase):
     def _pod_program(self) -> str:
@@ -229,6 +252,440 @@ class WiringTest(unittest.TestCase):
         assert match is not None
         names = re.sub(r"#.*", "", match.group(1)).split()
         self.assertIn("CI_DIFF_AWARE_RECORD", names)
+
+    def test_multihost_manifests_use_recorded_entrypoints(self) -> None:
+        manifests_dir = _REPO_ROOT / ".buildkite/kubernetes/manifests/workloads"
+        for name in (
+            "qwen3.5-gpc-two-replica.yaml",
+            "qwen3.5-p8d8-disagg.yaml",
+            "dsv4-pd-disagg.yaml",
+            "ray-multihost-slice.yaml",
+        ):
+            raw = (manifests_dir / name).read_text(encoding="utf-8")
+            # Manifests use ${VAR} placeholders; swap in plain tokens so PyYAML
+            # parses the structure cleanly.
+            doc = yaml.safe_load(re.sub(r"\$\{[A-Z0-9_]+\}", "placeholder", raw))
+            jobs = doc["spec"]["replicatedJobs"]
+            self.assertTrue(jobs, name)
+            for job in jobs:
+                containers = job["template"]["spec"]["template"]["spec"]["containers"]
+                for container in containers:
+                    args_text = " ".join(container.get("args") or [])
+                    self.assertTrue(
+                        ".buildkite/kubernetes/single_host_engine.sh" in args_text
+                        or ".buildkite/kubernetes/multihost_entry.sh" in args_text,
+                        (name, job["name"], container["name"]),
+                    )
+
+
+class MultihostRecordingTest(unittest.TestCase):
+    """Runs the real single_host_engine.sh and multihost_entry.sh scripts."""
+
+    _SCRIPTS = (
+        ".buildkite/scripts/diff_aware/record_env.sh",
+        ".buildkite/kubernetes/single_host_engine.sh",
+        ".buildkite/kubernetes/multihost_entry.sh",
+        ".buildkite/kubernetes/multihost_lib.sh",
+    )
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+
+    def _make_env(
+        self, name: str, stubs: dict[str, str]
+    ) -> tuple[pathlib.Path, dict[str, str]]:
+        root = self.tmp / name
+        for rel in self._SCRIPTS:
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(
+                (_REPO_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8"
+            )
+        bin_dir = root / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for cmd, body in stubs.items():
+            stub = bin_dir / cmd
+            stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            stub.chmod(0o755)
+        env = {"PATH": os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"])}
+        return root, env
+
+    def _wait_file(self, path: pathlib.Path, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {path}")
+
+    def test_single_host_engine_off_and_unrecorded_fallbacks(self) -> None:
+        # Off: never calls install.py or creates diff_aware_recordings.
+        root, base = self._make_env(
+            "off",
+            {
+                "python3": "echo should-not-run >&2; exit 1",
+                "buildkite-agent": "echo should-not-upload >&2; exit 1",
+            },
+        )
+        for value in (None, "0"):
+            for rc in (0, 4):
+                env = dict(base)
+                if value is not None:
+                    env["CI_DIFF_AWARE_RECORD"] = value
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        ".buildkite/kubernetes/single_host_engine.sh",
+                        "sh",
+                        "-c",
+                        f"exit {rc}",
+                    ],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, rc, proc.stderr)
+                self.assertFalse((root / "diff_aware_recordings").exists())
+
+        # On without buildkite-agent, and with a failing install.py: warns and
+        # still runs the command unrecorded with its own exit code.
+        for case, stubs, warning in (
+            ("no_agent", {"python3": "echo /fake/vllm_torchtpu"}, "no buildkite-agent"),
+            (
+                "bad_install",
+                {"python3": "exit 1", "buildkite-agent": "exit 0"},
+                "could not arm the diff-aware recorder",
+            ),
+        ):
+            with self.subTest(case=case):
+                c_root, c_env = self._make_env(case, stubs)
+                c_env["CI_DIFF_AWARE_RECORD"] = "1"
+                for rc in (0, 4):
+                    proc = subprocess.run(
+                        [
+                            "bash",
+                            ".buildkite/kubernetes/single_host_engine.sh",
+                            "sh",
+                            "-c",
+                            f"exit {rc}",
+                        ],
+                        cwd=c_root,
+                        env=c_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, rc, proc.stderr)
+                    self.assertIn(warning, proc.stderr)
+
+    def test_single_host_engine_records_uploads_and_preserves_exit_code(self) -> None:
+        for role_var, role_val in (("ROLE", "head"), ("GPC_ROLE", "worker")):
+            with self.subTest(role_var=role_var, role_val=role_val):
+                uploads_log = self.tmp / f"uploads_{role_val}.log"
+                root, env = self._make_env(
+                    f"rec_{role_val}",
+                    {
+                        "python3": "echo /fake/vllm_torchtpu",
+                        "buildkite-agent": f'echo "$@" >> "{uploads_log}"\nexit 0',
+                    },
+                )
+                env.update(
+                    {
+                        "CI_DIFF_AWARE_RECORD": "1",
+                        "BUILDKITE_STEP_KEY": "step_multi",
+                        "BUILDKITE_PARALLEL_JOB": "0",
+                        role_var: role_val,
+                    }
+                )
+                seen_file = root / "seen.txt"
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        ".buildkite/kubernetes/single_host_engine.sh",
+                        "sh",
+                        "-c",
+                        f'printf "%s\\n%s\\n%s\\n" "$FNREC_OUT" "$FNREC_ROOT" '
+                        f'"$FNREC_PACKAGE" > "{seen_file}"',
+                    ],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = seen_file.read_text(encoding="utf-8").splitlines()
+                expected_out = (
+                    root.resolve()
+                    / f"diff_aware_recordings/fnrec/step_multi/0/{role_val}"
+                )
+                self.assertEqual(pathlib.Path(lines[0]).resolve(), expected_out)
+                self.assertEqual(lines[1], "/fake/vllm_torchtpu")
+                self.assertEqual(lines[2], "vllm_torchtpu")
+                self.assertIn(
+                    "artifact upload diff_aware_recordings/**/*",
+                    uploads_log.read_text(encoding="utf-8"),
+                )
+
+        # A failing upload only warns and preserves the command's exit code.
+        root, env = self._make_env(
+            "fail_upload",
+            {
+                "python3": "echo /fake/vllm_torchtpu",
+                "buildkite-agent": '[ "$1 $2" = "artifact upload" ] && exit 1\nexit 0',
+            },
+        )
+        env.update({"CI_DIFF_AWARE_RECORD": "1", "ROLE": "head"})
+        for rc in (0, 3):
+            proc = subprocess.run(
+                [
+                    "bash",
+                    ".buildkite/kubernetes/single_host_engine.sh",
+                    "sh",
+                    "-c",
+                    f"exit {rc}",
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, rc, proc.stderr)
+            self.assertIn("could not upload the diff-aware recordings", proc.stderr)
+
+    def test_single_host_engine_uploads_on_sigterm(self) -> None:
+        for mode in ("clean", "stubborn"):
+            with self.subTest(mode=mode):
+                uploads_log = self.tmp / f"term_uploads_{mode}.log"
+                root, env = self._make_env(
+                    f"term_{mode}",
+                    {
+                        "python3": "echo /fake/vllm_torchtpu",
+                        "buildkite-agent": f'echo "$@" >> "{uploads_log}"\nexit 0',
+                    },
+                )
+                ready = root / "ready"
+                cleaned = root / "cleaned"
+                env.update(
+                    {
+                        "CI_DIFF_AWARE_RECORD": "1",
+                        "BUILDKITE_STEP_KEY": "step_term",
+                        "ROLE": "decode",
+                        "DIFF_AWARE_TERM_WAIT": "1",
+                    }
+                )
+                if mode == "clean":
+                    cmd = (
+                        f'trap "touch {cleaned}; exit 0" TERM; '
+                        f'touch "{ready}"; while :; do sleep 0.1; done'
+                    )
+                else:
+                    cmd = f'trap "" TERM; touch "{ready}"; exec sleep 30'
+                with subprocess.Popen(
+                    [
+                        "bash",
+                        ".buildkite/kubernetes/single_host_engine.sh",
+                        "bash",
+                        "-c",
+                        cmd,
+                    ],
+                    cwd=root,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as proc:
+                    self._wait_file(ready)
+                    proc.send_signal(signal.SIGTERM)
+                    _, stderr = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 143, stderr)
+                if mode == "clean":
+                    self.assertTrue(cleaned.is_file(), stderr)
+                self.assertTrue(uploads_log.is_file(), stderr)
+                self.assertIn(
+                    "artifact upload diff_aware_recordings/**/*",
+                    uploads_log.read_text(encoding="utf-8"),
+                )
+
+    def test_multihost_entry_head_records_and_preserves_exit_code(self) -> None:
+        alive_case = (
+            'if [ "$1" = "-c" ]; then\n'
+            "  p=$(printf '%s' \"$2\" | sed -n \"s/.*open('\\([^']*\\)'.*/\\1/p\")\n"
+            '  [ -n "$p" ] && echo 2 > "$p"\n'
+            "  exit 0\n"
+            "fi\n"
+        )
+        python_stub = (
+            'if [ "$1" = ".buildkite/scripts/diff_aware/install.py" ]; then\n'
+            '  [ "$FNREC_PACKAGE" = vllm_torchtpu ] && [ -d "$FNREC_OUT" ] || exit 1\n'
+            "  echo /fake/vllm_torchtpu\n"
+            "  exit 0\n"
+            "fi\n" + alive_case + "exit 1"
+        )
+        # Off: runs head without calling install.py or uploading recordings.
+        off_root, off_env = self._make_env(
+            "mh_head_off",
+            {
+                "python3": alive_case + "echo unexpected-python >&2; exit 1",
+                "ray": "exit 0",
+                "buildkite-agent": "echo unexpected-upload >&2; exit 1",
+            },
+        )
+        off_env.update(
+            {
+                "REPO_DIR": str(off_root),
+                "HEAD_HOST": "127.0.0.1",
+                "NUM_HOSTS": "2",
+                "JOB_COMPLETION_INDEX": "0",
+            }
+        )
+        proc = subprocess.run(
+            ["bash", ".buildkite/kubernetes/multihost_entry.sh", "true"],
+            cwd=off_root,
+            env=off_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((off_root / "diff_aware_recordings").exists())
+
+        # On: records under host-0, stops Ray, uploads, and a failing upload
+        # never alters the step's exit code.
+        ray_log = self.tmp / "mh_head_ray.log"
+        uploads_log = self.tmp / "mh_head_uploads.log"
+        root, env = self._make_env(
+            "mh_head_on",
+            {
+                "python3": python_stub,
+                "ray": f'echo "$1" >> "{ray_log}"\nexit 0',
+                "buildkite-agent": (
+                    f'echo "$@" >> "{uploads_log}"\n'
+                    '[ "${FAIL_UPLOAD:-0}" = "1" ] && exit 1\nexit 0'
+                ),
+            },
+        )
+        env.update(
+            {
+                "REPO_DIR": str(root),
+                "HEAD_HOST": "127.0.0.1",
+                "NUM_HOSTS": "2",
+                "JOB_COMPLETION_INDEX": "0",
+                "BUILDKITE_STEP_KEY": "vllm_torchtpu_multihost_presubmit",
+                "CI_DIFF_AWARE_RECORD": "1",
+                "DIFF_AWARE_TERM_WAIT": "1",
+            }
+        )
+        seen_file = root / "seen.txt"
+        proc = subprocess.run(
+            [
+                "bash",
+                ".buildkite/kubernetes/multihost_entry.sh",
+                "sh",
+                "-c",
+                f'printf "%s\\n" "$FNREC_OUT" > "{seen_file}"',
+            ],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        expected_out = (
+            root.resolve()
+            / "diff_aware_recordings/fnrec/vllm_torchtpu_multihost_presubmit/0/host-0"
+        )
+        self.assertEqual(
+            pathlib.Path(seen_file.read_text(encoding="utf-8").strip()).resolve(),
+            expected_out,
+        )
+        self.assertIn("stop", ray_log.read_text(encoding="utf-8").splitlines())
+        self.assertIn(
+            "artifact upload diff_aware_recordings/**/*",
+            uploads_log.read_text(encoding="utf-8"),
+        )
+
+        for rc in (0, 3):
+            proc = subprocess.run(
+                [
+                    "bash",
+                    ".buildkite/kubernetes/multihost_entry.sh",
+                    "sh",
+                    "-c",
+                    f"exit {rc}",
+                ],
+                cwd=root,
+                env={**env, "FAIL_UPLOAD": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, rc, proc.stderr)
+            self.assertIn("could not upload the diff-aware recordings", proc.stderr)
+
+    def test_multihost_entry_worker_uploads_on_sigterm(self) -> None:
+        ray_log = self.tmp / "mh_worker_ray.log"
+        uploads_log = self.tmp / "mh_worker_uploads.log"
+        ready = self.tmp / "mh_worker_ready"
+        root, env = self._make_env(
+            "mh_worker",
+            {
+                "python3": "echo /fake/vllm_torchtpu",
+                # Lets head_listening succeed so run_worker joins and waits.
+                "timeout": "exit 0",
+                "ray": (
+                    f'echo "$1" >> "{ray_log}"\n'
+                    f'if [ "$1" = "start" ]; then\n'
+                    f'  printf "%s\\n" "$FNREC_OUT" > "{ready}"\n'
+                    "fi\n"
+                    "exit 0"
+                ),
+                "buildkite-agent": f'echo "$@" >> "{uploads_log}"\nexit 0',
+            },
+        )
+        env.update(
+            {
+                "REPO_DIR": str(root),
+                "HEAD_HOST": "127.0.0.1",
+                "NUM_HOSTS": "2",
+                "JOB_COMPLETION_INDEX": "1",
+                "BUILDKITE_STEP_KEY": "vllm_torchtpu_multihost_presubmit",
+                "CI_DIFF_AWARE_RECORD": "1",
+                "DIFF_AWARE_TERM_WAIT": "1",
+            }
+        )
+        with subprocess.Popen(
+            ["bash", ".buildkite/kubernetes/multihost_entry.sh", "true"],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            self._wait_file(ready)
+            proc.send_signal(signal.SIGTERM)
+            _, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143, stderr)
+        expected_out = (
+            root.resolve()
+            / "diff_aware_recordings/fnrec/vllm_torchtpu_multihost_presubmit/0/host-1"
+        )
+        self.assertEqual(
+            pathlib.Path(ready.read_text(encoding="utf-8").strip()).resolve(),
+            expected_out,
+        )
+        self.assertIn("stop", ray_log.read_text(encoding="utf-8").splitlines())
+        self.assertTrue(uploads_log.is_file(), stderr)
+        self.assertIn(
+            "artifact upload diff_aware_recordings/**/*",
+            uploads_log.read_text(encoding="utf-8"),
+        )
 
 
 @unittest.skipIf(sys.version_info < (3, 12), "fnrec needs sys.monitoring")
