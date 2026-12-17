@@ -91,19 +91,15 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_reset_compile_wrapper", _ACTIVE),
+    # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
+    # disables the guard check after a fresh aot_compile.
+    Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
     # Per-window AOT guard-check toggle (VLLM_TPU_L6_AOT_SKIP, off by default).
     Patch("vllm_torchtpu:_patch_vllm_l6_aotskip", _ACTIVE),
-    Patch("vllm_torchtpu.runner.l6_mk:install_worker_patches", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
-    # API server: reasoning token count without building the re-parse's
-    # deltas (VLLM_TPU_REASONING_COUNT_FAST, off by default).
-    Patch(
-        "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_fast",
-        _ACTIVE,
-    ),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
@@ -117,6 +113,9 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
+    # Hash-unit prefix hits for model-internal DCP (VLLM_TPU_QSA_DCP_FINE_PREFIX,
+    # off by default).
+    Patch("vllm_torchtpu:_patch_vllm_qsa_dcp_fine_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
@@ -125,18 +124,12 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
-    Patch(
-        "vllm_torchtpu.core.prefix_cache_policy:patch_demote_stale_checkpoints",
-        _ENGINE,
-    ),
+    # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
+    # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
+    Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
-    Patch(
-        "vllm_torchtpu.runner.pp_last_async_output:maybe_install_worker_output_thread",
-        _ACTIVE,
-        vllm_config=True,
-    ),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
         ("pre_register", *_ACTIVE),
@@ -184,13 +177,18 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
-    # EngineCore / API-server CPU affinity (inert unless VLLM_TPU_CPU_PIN_ENGINE
-    # is set, which requires VLLM_TPU_CPU_PIN=slice).
+    # vLLM config validation, before any VllmConfig is built (the API server
+    # validates the parallel config before platform activation).
+    # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
+    # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
+    Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
+    # Register Mamba3Config with transformers AutoConfig and
+    # `--config-format mamba3` before any ModelConfig is parsed; kept out of
+    # models/mamba.register() so that hook stays framework-free.
     Patch(
-        "vllm_torchtpu.worker.cpu_pinning:patch_engine_core_cpu_pin",
-        ("engine_core",),
+        "vllm_torchtpu.models.mamba.config:register_mamba3_config",
+        ("plugin_load",),
     ),
-    Patch("vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

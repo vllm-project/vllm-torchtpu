@@ -39,7 +39,6 @@ from __future__ import annotations
 import functools
 import os
 
-from vllm_torchtpu.core import l6_ab
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -100,20 +99,6 @@ def _not_kept(reason: str = "evaluate_guards=True") -> None:
     )
 
 
-def _want() -> bool:
-    """The skip state for this step: lever on, and not a CHECK step."""
-    if not l6_ab.on(LEVER):
-        return False
-    n = _check_every()
-    if n > 0 and l6_ab.check_allowed():
-        _state["check_n"] += 1
-        if _state["check_n"] >= n:
-            _state["check_n"] = 0
-            l6_ab.note(LEVER, "check")
-            return False
-    return True
-
-
 def apply(skip: bool) -> int:
     """Write ``orig and not skip`` into every kept artifact; returns the number
     written."""
@@ -123,21 +108,6 @@ def apply(skip: bool) -> int:
         n += 1
     _state["applied"] = skip
     return n
-
-
-def on_step() -> None:
-    """Per worker step, after ``l6_ab.begin_step()``. Writes only when the state
-    changes."""
-    if _state["new"]:
-        l6_ab.note(LEVER, "handles", _state["new"])
-        _state["new"] = 0
-    if _state["not_kept"]:
-        l6_ab.note(LEVER, "not_kept", _state["not_kept"])
-        _state["not_kept"] = 0
-    skip = _want()
-    l6_ab.note(LEVER, "on_steps" if skip else "off_steps")
-    if skip != _state["applied"]:
-        l6_ab.note(LEVER, "flips", apply(skip))
 
 
 def reset() -> None:

@@ -273,9 +273,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
-        "patch_demote_stale_checkpoints",
+        "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
-        "patch_engine_core_cpu_pin",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
