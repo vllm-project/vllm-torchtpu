@@ -5876,8 +5876,7 @@ class TPUModelRunner(GPUModelRunner):
         calls it before it rebuilds a request's state from its outputs."""
         pre = self._pre_async_results
         if pre is not None and req_id in pre.req_ids:
-            self._modify_prev_results()
-            self._pre_async_results = None
+            self._settle_prev_async_results()
 
     def _mask_min_tokens(
         self,
@@ -6392,7 +6391,6 @@ class TPUModelRunner(GPUModelRunner):
                 discard_sampled_tokens_req_ids,
                 self._settle_in_flight_outputs,
             )
-
         if self.is_pooling_model:
             self._update_num_xla_graphs("pooling_step")
         elif is_spec_step:
