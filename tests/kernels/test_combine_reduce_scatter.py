@@ -130,6 +130,9 @@ def _run(body, args):
         (4096, 512, 2, 2.0, True, "e4m3"),
         (6144, 512, 4, 1.0, False, "e4m3"),
         (8192, 1536, 4, 1.0, False, "e4m3"),
+        (3072, 512, 4, 1.0, False, "e4m3"),  # chunk 384: padded to 512 rows
+        (3072, 1536, 2, 2.0, True, "int8"),
+        (3328, 512, 4, 1.0, False, "e4m3"),  # chunk 416: a scale block of real + pad rows
     ],
 )
 def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded, wire):
@@ -367,9 +370,19 @@ def test_supported():
             assert crs.supported(
                 t, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn, parts=parts
             )
-    assert not crs.supported(
-        3072, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn
-    )
+    # Chunks of part of a token block run padded to whole blocks.
+    assert crs.supported(3072, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn)
+    assert [crs.padded_tokens(t) for t in (1024, 2048, 3072, 6144)] == [
+        2048,
+        2048,
+        4096,
+        6144,
+    ]
+    # Not whole rows per rank, and a pad past 1.5x the step (1024 -> 2048).
+    for t in (3076, 1024):
+        assert not crs.supported(
+            t, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn
+        )
 
 
 def test_send_bufs_fall_back_where_vmem_is_short():
@@ -395,6 +408,7 @@ def test_row_parts_fall_back_to_whole_tiles():
         (4096, 4, "e4m3"),
         (6144, 4, "e4m3"),
         (8192, 4, "e4m3"),
+        (3072, 4, "e4m3"),
     ],
 )
 def test_compiles_for_tpu7x(t, parts, wire):

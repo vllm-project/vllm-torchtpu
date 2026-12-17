@@ -216,13 +216,17 @@ def supported(
     weight_dtype=BF16,
     parts: int = 2,
 ) -> bool:
-    """Shapes the fused call takes: tc_combine_shared's, a chunk of whole
-    ring tiles (no padding), and its VMEM at `parts` row parts."""
+    """Shapes the fused call takes: tc_combine_shared's at `padded_tokens`
+    (each rank's chunk in whole ring tiles, at most 1.5x the step), and its
+    VMEM at `parts` row parts."""
+    if num_tokens % _N or 2 * padded_tokens(num_tokens) > 3 * num_tokens:
+        return False
+    num_tokens = padded_tokens(num_tokens)
     if not tc.supported_shared(
         num_tokens, hidden, topk, num_experts, dtype, shared_k, weight_dtype
     ):
         return False
-    if num_tokens % (_N * TB) or hidden % (2 * 256):
+    if hidden % (2 * 256):
         return False
     w = hidden // 2
     if w // ring_cols(w) > 4:  # at most one ring tile per grid step (tile_steps)
@@ -231,6 +235,22 @@ def supported(
         send_bufs(num_tokens, hidden, topk, num_experts, shared_k, weight_dtype, parts)
         > 0
     )
+
+
+def padded_tokens(num_tokens: int) -> int:
+    """Tokens the fused call runs for a step of num_tokens: each rank's
+    chunk of num_tokens / 8 rows rounded up to whole token blocks (one ring
+    tile each). The pad rows route nowhere and reduce to zeros."""
+    return _N * (-(-(num_tokens // _N) // TB) * TB)
+
+
+def _pad_chunks(a: jax.Array, num_tokens: int, per_token: int) -> jax.Array:
+    """Token-major a ([num_tokens * per_token, ...]) with each rank's chunk
+    zero-padded to padded_tokens(num_tokens) / 8 tokens."""
+    cr, cp = num_tokens // _N, padded_tokens(num_tokens) // _N
+    b = a.reshape((_N, cr * per_token) + a.shape[1:])
+    pad = [(0, 0), (0, (cp - cr) * per_token)] + [(0, 0)] * (a.ndim - 1)
+    return jnp.pad(b, pad).reshape((_N * cp * per_token,) + a.shape[1:])
 
 
 def send_bufs(
@@ -244,6 +264,7 @@ def send_bufs(
 ) -> int:
     """The ring tile send buffers the call takes (_SEND_BUFS), 0 if none fit."""
     fp8 = weight_dtype in _FP8_WEIGHTS
+    num_tokens = padded_tokens(num_tokens)
     nh = row_parts(num_tokens // _N, parts)
     for nob in _SEND_BUFS:
         vmem = _vmem_bytes(
@@ -1010,7 +1031,9 @@ def combine_reduce_scatter(
     of each rank's combine + shared down projection. Call under shard_map
     over the 1-D mesh `tab` (qrs.layout_table) describes; `supported` must
     hold. The routes come from a stable sort by expert (no gather fallback).
-    `wire`: the ring's payload (WIRES)."""
+    `wire`: the ring's payload (WIRES). A step whose T / 8 rows are not whole
+    token blocks runs at `padded_tokens`, each rank's chunk padded with
+    tokens that route nowhere."""
     num_tokens = pos.shape[0] // topk
     h = x.shape[1]
     num_experts = group_sizes.shape[0]
@@ -1028,6 +1051,13 @@ def combine_reduce_scatter(
             f"combine_reduce_scatter does not take T={num_tokens}, H={h}, "
             f"topk={topk}, E={num_experts}, Ks={shared_act.shape[1]}"
         )
+    rows_out = num_tokens // _N
+    if padded_tokens(num_tokens) != num_tokens:
+        pos = _pad_chunks(pos, num_tokens, topk)
+        weights = _pad_chunks(weights, num_tokens, topk)
+        valid = _pad_chunks(valid, num_tokens, topk)
+        shared_act = _pad_chunks(shared_act, num_tokens, 1)
+        num_tokens = padded_tokens(num_tokens)
     nb = num_tokens // TB
     maxt = tc.max_tiles(TB, topk, num_experts)
     if x.shape[0] % _TILE_ROWS:
@@ -1076,4 +1106,4 @@ def combine_reduce_scatter(
         shared_act.astype(BF16),
         ws,
         wscale,
-    )[0]
+    )[0][:rows_out]
