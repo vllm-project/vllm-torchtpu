@@ -245,7 +245,8 @@ def test_large_group_offsets_and_skip(skip):
     expected[:2049] = np.arange(0, 4097, 2)
     np.testing.assert_array_equal(metadata.offsets, expected)
     np.testing.assert_array_equal(metadata.valid_queries, np.arange(tokens) < 4096)
-    # A skipped kernel does not initialize its output buffers.
+    # With skip=True only completion and the host-computed grouping are
+    # defined. The skipped SparseCore output buffers are uninitialized.
     if not skip:
         np.testing.assert_array_equal(metadata.candidate_block_ids[:-1, 0], 1)
         np.testing.assert_array_equal(metadata.physical_block_ids[:2048, 0], 33)
