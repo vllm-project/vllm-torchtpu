@@ -235,22 +235,6 @@ class _Stage3TransferGroup:
         return [committed]
 
 
-def _stage3_handoff_prefix(num_prompt_tokens: int, align_tokens: int) -> int:
-    """Prompt tokens a state-bearing Stage-3 producer computes and publishes.
-
-    One short of the prompt (the decode peer computes the last token for its
-    first logits), or, with ``align_tokens`` (TPU_RAIDEN_HANDOFF_ALIGN_TOKENS),
-    the largest multiple of it below that, so the published running state sits
-    on the decode's block boundary and becomes its cacheable replay
-    checkpoint; the decode recomputes the rest. A prompt shorter than one unit
-    keeps the one-token handoff.
-    """
-    keep = num_prompt_tokens - 1
-    if align_tokens > 0 and keep >= align_tokens:
-        keep = keep // align_tokens * align_tokens
-    return keep
-
-
 # vLLM reserves block 0 as the null block and points every freed sliding-window
 # entry at it, so a transfer range containing it is a range whose KV is gone.
 _STAGE3_NULL_BLOCK_ID = 0
@@ -3714,8 +3698,8 @@ class TPURaidenConnectorWorker:
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-            if _use_raiden_dsv4_admission():
-                self._register_stage3_request_blocks_dsv4(metadata)
+            if self._uses_stage3_grouped_pages():
+                self._register_stage3_request_blocks_grouped(metadata)
             elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
                 self.vllm_config
             ):
@@ -4529,150 +4513,6 @@ class TPURaidenConnectorWorker:
                         "transfer_rank": transfer_rank,
                         "parallelism": parallelism,
                         "group_pages": [len(pages) for pages in group_ids],
-                        "declared_bytes": {
-                            reg.tag: reg.declared_bytes for reg in pool_spans
-                        },
-                    },
-                    sort_keys=True,
-                ),
-            )
-
-    def _register_stage3_request_blocks_dsv4(
-        self, metadata: TPUConnectorMetadata
-    ) -> None:
-        """Registers this producer's span set, one registration per pool tag.
-
-        Under DP attention this rank owns every page it prefilled, so the
-        striping degenerates to `parallelism=1`. Unlike GLM, the tags no longer
-        share a block table: each is lowered against its own group's pages.
-        """
-        from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
-            lower_dsv4_row_spans,
-        )
-
-        facade, _ = self._require_stage3_controller()
-        if self._raiden_work_unit is None:
-            raise RuntimeError("Stage-3 producer work unit is not registered")
-        if not self._stage3_dsv4_plan:
-            raise RuntimeError("DSv4 pool plan is missing; admission did not complete")
-        parallelism = self._raiden_transfer_parallelism()
-        transfer_rank = self._local_raiden_transfer_rank()
-
-        now = time.time()
-        for req_id in [
-            req_id
-            for req_id, registration in self._stage3_terminal_sends.items()
-            if registration.expiration_time <= now
-        ]:
-            self._stage3_terminal_sends.pop(req_id, None)
-            self._stage3_reported_sends.discard(req_id)
-            self._stage3_prune_state_send_tracking(req_id)
-
-        for req_id, req_meta in metadata.reqs_to_send.items():
-            uuid = int(req_meta.uuid)
-            num_tokens = int(req_meta.num_tokens or 0)
-            expiration_time = float(req_meta.expiration_time)
-            if num_tokens <= 0:
-                raise ValueError("Stage-3 producer send metadata requires num_tokens")
-            if expiration_time <= 0:
-                raise ValueError(
-                    "Stage-3 producer send metadata requires a positive expiration_time"
-                )
-            group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
-            pool_spans = []
-            for pool in self._stage3_dsv4_plan:
-                group = group_blocks[pool.plan_position]
-                pool_spans.append(
-                    lower_dsv4_row_spans(
-                        tag=pool.tag,
-                        num_tokens=group.num_tokens,
-                        transfer_rank=transfer_rank,
-                        parallelism=parallelism,
-                        page_tokens=pool.page_tokens,
-                        live_bytes_per_block=pool.live_bytes_per_block,
-                        row_bytes=pool.row_bytes,
-                        block_ids=group.pages,
-                    )
-                )
-            owned_spans = sum(len(reg.spans) for reg in pool_spans)
-            # The controller keys D5 on one block list per request, so the
-            # per-tag pages ride in the span registrations and this list is
-            # the primary group's.
-            registered_ids = tuple(group_blocks[0].pages) if owned_spans else ()
-            if not owned_spans:
-                pool_spans = []
-            terminal = self._stage3_terminal_sends.get(req_id)
-            if terminal is not None:
-                if (
-                    terminal.uuid != uuid
-                    or terminal.local_block_ids != registered_ids
-                    or terminal.num_tokens != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting replay after terminal Stage-3 producer "
-                        f"registration for req_id={req_id}"
-                    )
-                continue
-            existing = self._stage3_registered_sends.get(req_id)
-            if existing is not None:
-                if (
-                    existing.uuid != uuid
-                    or existing.local_block_ids != registered_ids
-                    or existing.num_tokens != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting duplicate Stage-3 producer registration "
-                        f"for req_id={req_id}"
-                    )
-                continue
-            try:
-                facade.register_request_blocks(
-                    req_id=req_id,
-                    uuid=uuid,
-                    unit=self._raiden_work_unit,
-                    block_ids=list(registered_ids),
-                    pool_spans=pool_spans,
-                )
-            except (RuntimeError, ValueError) as exc:
-                if _STAGE3_REGISTRATION_CANCELLED_ERROR not in str(exc):
-                    raise
-                tombstone_deadline = time.time() + float(
-                    dist_utils.get_p2p_wait_pull_timeout()
-                )
-                self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
-                    uuid=uuid,
-                    local_block_ids=registered_ids,
-                    num_tokens=num_tokens,
-                    expiration_time=tombstone_deadline,
-                )
-                self._done_sending.add(req_id)
-                logger.warning(
-                    "TPURaidenConnectorWorker rank%d --> Stage-3 DSv4 "
-                    "registration was already cancelled req_id=%s uuid=%d",
-                    self.tp_rank,
-                    req_id,
-                    uuid,
-                )
-                continue
-            self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
-                uuid=uuid,
-                local_block_ids=registered_ids,
-                num_tokens=num_tokens,
-                expiration_time=expiration_time,
-            )
-            if not owned_spans:
-                self._stage3_send_outcomes.setdefault(req_id, "done")
-            logger.info(
-                "%s",
-                json.dumps(
-                    {
-                        "event": "raiden_stage3_dsv4_request_blocks_registered",
-                        "req_id": req_id,
-                        "uuid": uuid,
-                        "num_tokens": num_tokens,
-                        "transfer_rank": transfer_rank,
-                        "parallelism": parallelism,
-                        "group_pages": [len(group.pages) for group in group_blocks],
                         "declared_bytes": {
                             reg.tag: reg.declared_bytes for reg in pool_spans
                         },
@@ -5513,6 +5353,16 @@ class TPURaidenConnectorWorker:
         if tp_group is not None and synchronous:
             self._drain_stage3_submit_outcomes()
 
+    def _stage3_dst_skip_bytes(
+        self, req_meta: Any, skip_tokens: int, num_tags: int, fa_tag_count: int
+    ) -> list[int]:
+        """Per-tag destination clips of a prefix-aware load, in transfer-tag
+        order: the FA classes skip the locally cached prefix, GDN state classes
+        always transfer whole. Models with grouped pages override this."""
+        del req_meta
+        fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
+        return [fa_skip_bytes] * fa_tag_count + [0] * (num_tags - fa_tag_count)
+
     def _stage3_fa_skip_bytes(self, skip_tokens: int) -> int:
         """Use the same destination byte space for inline and queued submits."""
         if _raiden_seq_on_lane_layout():
@@ -5591,10 +5441,11 @@ class TPURaidenConnectorWorker:
         fa_skip_bytes = 0
         clip_kwargs: dict[str, Any] = {}
         if skip_tokens > 0:
-            fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-            clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
-                len(transfer_tags) - fa_tag_count
+            dst_skip_bytes = self._stage3_dst_skip_bytes(
+                req_meta, skip_tokens, len(transfer_tags), fa_tag_count
             )
+            fa_skip_bytes = max(dst_skip_bytes, default=0)
+            clip_kwargs["dst_skip_bytes"] = dst_skip_bytes
         # Bounded-staging window: a request with more FA pages than one lease
         # holds is pulled as a chain of sub-transfers (the source controller
         # slices every paged tag identically; state tags ride whole in the
