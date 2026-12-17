@@ -69,6 +69,20 @@ if [[ -n "${CI_IMAGE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
   exit 0
 fi
 
+# CI_IMAGE_PROD=<image> (the prod target only): the same for the prod image, so
+# a build qualifies that exact prod image (vllm-torchtpu-nightly passes the
+# candidate prod digest it promotes) rather than building its own.
+if [[ -n "${CI_IMAGE_PROD:-}" && "${TARGET}" == "prod" ]]; then
+  if ! docker manifest inspect "${CI_IMAGE_PROD}" >/dev/null 2>&1; then
+    echo "[FATAL] CI_IMAGE_PROD=${CI_IMAGE_PROD} is not in the registry." >&2
+    exit 1
+  fi
+  echo "--- Image given: ${CI_IMAGE_PROD}"
+  buildkite-agent meta-data set "CI_IMAGE_TAG-prod" "${CI_IMAGE_PROD}"
+  echo "--- Done setup_docker_env.sh"
+  exit 0
+fi
+
 # A single-leg build accepts at most one wheel version override.
 if [[ -n "${TORCH_TPU_VERSION_OVERRIDE:-}" && -n "${TPU_SYNC_TORCH_VERSION_OVERRIDE:-}" ]]; then
   echo "[FATAL] Both TORCH_TPU_VERSION_OVERRIDE and TPU_SYNC_TORCH_VERSION_OVERRIDE are set; set only one version override per build." >&2
@@ -97,7 +111,7 @@ fi
 # which (the commits matching) is this checkout's pin. A build asking for
 # another vLLM (VLLM_COMMIT_HASH_OVERRIDE) would test the pinned one, and the
 # wheel build and the verified-commit report would credit it to the other.
-# Checked on every target, so a -prod or -omni build stops here too.
+# Checked on every target, so a -prod build stops here too.
 if [[ -n "${BASE_IMAGE_OVERRIDE:-}" ]]; then
   PINNED_VLLM="$(python3 "${SCRIPT_DIR}/bootstrap.py" vllm-pin)" || {
     echo "[FATAL] Could not read the pinned vLLM from pyproject.toml." >&2
@@ -186,8 +200,7 @@ esac
 # org.opencontainers.image.revision label (release/lib.sh image_revision_label)
 # must equal BUILDKITE_COMMIT, or the build fails before anything is built. A
 # tag is pinned to its digest first, so every step of the build tests the same
-# base. The -prod and -omni images (a NIGHTLY=1 canary builds -prod) stay
-# per-commit.
+# base. The -prod image (a NIGHTLY=1 canary builds it) stays per-commit.
 if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
   # Resolve the digest even for a digest reference, so a missing image fails
   # here rather than in the delta build.

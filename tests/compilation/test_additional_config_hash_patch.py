@@ -26,7 +26,10 @@ import pytest
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
-from vllm_torchtpu.additional_config_flags import DEFER_KV_CONNECTOR_INIT_KEY
+from vllm_torchtpu.additional_config_flags import (
+    DEFER_KV_CONNECTOR_INIT_KEY,
+    EMIT_PLACEMENT_KEY,
+)
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.runner.utils import (
     FRONTEND_OPTIONS_SECTION,
@@ -224,6 +227,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         SAMPLING_KEY,
         STORE_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
+        EMIT_PLACEMENT_KEY,
         cpu_pinning.KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,

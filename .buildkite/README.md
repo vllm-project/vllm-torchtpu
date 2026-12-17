@@ -9,9 +9,12 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
 | `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR two-stage suites, `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
+| `vllm-torchtpu-nightly` | Daily 02:00 PT (pending: once `vllm-torchtpu-nightly-image` is renamed) | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` and `prod` digests, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
+| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`, and `KUBE_OWNS_NIGHTLY=1` for the scheduled run only) | CPU checks, test wheels, unit, integration, verify, and light perf |
+| `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`) | Light and heavy perf/eval |
 | `vllm-torchtpu-canary-vllm` | Daily 16:00 PT | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
-| `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC | `default` + `torch-tpu` leg (auto-selected by slug); schedule adds `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
-| `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow | `default` + `tpu-sync` leg (auto-selected by slug) | Daily and on-demand `tpu-sync-torch` wheel canary |
+| `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `torch-tpu` leg (auto-selected by slug); the schedule and the nightly's trigger add `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
+| `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `tpu-sync` leg (auto-selected by slug) | Daily and on-demand `tpu-sync-torch` wheel canary |
 | `vllm-torchtpu-release` | Scheduled `main` (nightly images) and manual `releases/vX.Y.Z` branches (TPU Release cluster) | `release/pipeline.yml` | Publishes nightly `ci`/`dev`/`prod` images on `main` and cuts official releases on `releases/vX.Y.Z` |
 | `vllm-torchtpu-dev` | Manual / experimental | `bootstrap_dev.sh` | Developer sandbox |
 
@@ -47,8 +50,8 @@ label), so the pipeline files and the image's code agree; otherwise it fails
 before building anything. A tag is pinned to its digest first, and the build is
 annotated with the pinned image. It refuses a build with no wheel leg, one that
 also sets `CI_IMAGE`, or one that asks for a vLLM other than the image's pinned
-one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` and `-omni` images (a
-`NIGHTLY=1` canary builds `-prod`) stay per-commit.
+one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` image (a `NIGHTLY=1` canary
+builds it) stays per-commit.
 
 **Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
 (aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
@@ -67,7 +70,8 @@ pair fails the gate. `vllm-torchtpu-functional`, `vllm-torchtpu-performance`
 and `vllm-torchtpu-nightly` are not created in Buildkite yet.
 `vllm-torchtpu-nightly-image` (`pipeline_nightly_image.yml`) runs alongside
 `vllm-torchtpu-release` until the nightly-image cut-over in
-`.buildkite/release/README.md` completes.
+`.buildkite/release/README.md` completes and the pipeline is renamed to
+`vllm-torchtpu-nightly` (`pipeline_nightly.yml`).
 
 ## Lanes, labels, and scheduling
 
@@ -114,7 +118,7 @@ no TPU.
 vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the
 `vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane
-runs beside the image build in every suite but `perf`. No step of another lane
+runs beside the image build in every suite but `perf` and `performance`. No step of another lane
 depends on it. On a build with two stages the TPU lanes still go up only after
 every stage-0 step passes, this lane included; on a one-stage build a failed
 wheel step fails the build and holds back no TPU step. In the
@@ -168,8 +172,8 @@ and no change to a step.
 
 The one thing a new step may need: if it can only run on v7x, give it its
 file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
-`pipeline_integration.yml` and `pipeline_perf.yml`), so v6e's upload leaves it
-out.
+`pipeline_integration.yml`; `*v7x_only` or `*heavy_v7x_only` in
+`pipeline_perf.yml`), so v6e's upload leaves it out.
 
 The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
 `tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
@@ -192,10 +196,23 @@ runs the full nightly suite across every lane: `cpu`, `tests`, `integration`,
 builds (`releases/vX.Y.Z` branches and release tags) select the `full` suite with
 `NIGHTLY=1` and run all of them across every lane. Between nightlies, schedules on
 `vllm-torchtpu-ci` that set `CI_SUITE=perf` run the perf lane alone; without
-`NIGHTLY` that is only the steps not gated on it. The schedules keep clear of
+`NIGHTLY` that is only the light steps. The schedules keep clear of
 the hours the nightly's perf steps take. The `vllm-torchtpu-canary-vllm`
 pipeline also runs the lane, because its LKG promotion waits on two of its
 steps.
+
+The perf lane's light steps (the general suites and `qwen3-0.6b-tp1`) always
+run with it. Its heavy steps (multi-hour models, multi-host, P/D) run only when
+`bootstrap.py` sets `HEAVY_PERF=1`, which it substitutes into the YAML before
+upload. It is not a build setting: the suite decides it, else it follows
+`NIGHTLY`, so the `full` suite and the `run-full-ci` label run them, and
+`CI_SUITE=perf` runs them only with `NIGHTLY=1`. Two suites decide it
+themselves: `CI_SUITE=functional` (every lane, `NIGHTLY=1`, light perf only)
+for `vllm-torchtpu-functional`, and `CI_SUITE=performance` (image build and the
+perf lane, light and heavy) for `vllm-torchtpu-performance`. Either way, by
+pipeline or by `CI_SUITE`, those two test the branch as it stands (a
+`[skip ci]` or docs-only last commit doesn't skip them) and run at the nightly
+class on `main`.
 
 A PR labeled `skip-tpu-ci` (it still needs `ready`) uploads only the `cpu` lane,
 the image build and the test wheels (skipping every TPU lane), so what runs is
@@ -239,7 +256,70 @@ A release publishes the
 `prod` image as `vX.Y.Z`, and `latest` if the approver chooses (see
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
-the new pipeline's schedule takes over.
+it is renamed to `vllm-torchtpu-nightly` (below).
+
+`vllm-torchtpu-nightly` (`pipeline_nightly.yml`) publishes only images that
+passed. Its settings step refuses a commit that `main` doesn't have, since the
+images it builds reach Docker Hub (the release pipeline's step does the same,
+see `release/README.md`):
+
+```yaml
+steps:
+  - label: ":pipeline: Upload the nightly pipeline"
+    branches: "main"
+    command: |
+      if [ "$$(git rev-parse --is-shallow-repository)" = true ]; then
+        git fetch --quiet --unshallow origin
+      fi
+      git fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main"
+      git merge-base --is-ancestor HEAD origin/main || {
+        echo "Refusing $${BUILDKITE_COMMIT}: it is not on main."
+        exit 1
+      }
+      buildkite-agent pipeline upload .buildkite/pipeline_nightly.yml
+```
+
+`scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod` images of
+the commit once (`main` only), checks that `prod` imports
+`vllm_torchtpu`, pushes them to GAR as `candidate-<date>-<commit>-<build>`
+(with the commit and vLLM ref as OCI labels), and uploads
+`pipeline_nightly_qualify.yml` with the `dev` and `prod` digests. That triggers
+`vllm-torchtpu-functional` and `vllm-torchtpu-performance` at the same commit
+with `CI_IMAGE=<dev digest>` and `CI_IMAGE_PROD=<prod digest>`, so neither
+rebuilds them, and the prod serve smoke test runs on the prod digest that gets
+promoted. Only the scheduled build sets `KUBE_OWNS_NIGHTLY=1` on the functional
+build, so a build started by hand never commits the support matrices. `scripts/annotate_nightly_failures.py`
+annotates the nightly build with a link to every failed job of either child
+(it needs a read_builds API token in the `NIGHTLY_READ_BUILDS_TOKEN` secret).
+
+When both pass, `scripts/promote_nightly_images.sh` copies the tested digests,
+one promotion at a time, to `latest`, `nightly-YYYYMMDD` and, last, `lkg` in
+GAR (`vllm-torchtpu-dev:lkg` last of all). It skips a commit older than the
+current `lkg` (read from that image's commit label). Only when it promoted does
+it upload `pipeline_nightly_publish.yml`, which:
+- triggers `vllm-torchtpu-release` to copy the `dev` digest to Docker Hub as
+  `nightly` and `nightly-YYYYMMDD-<commit>-<vllm>`
+  (`release/promote_nightly_dockerhub.sh`), since only the release queue can
+  read the Docker Hub token. `PUBLISH_DOCKERHUB=0` skips it; the destination
+  is always `vllm/vllm-torchtpu`, so a CI build can't point the release token
+  elsewhere;
+- builds the experimental `rvllm` image from the promoted `dev` digest;
+- triggers the torch-tpu and tpu-sync canaries at the promoted commit with
+  `BASE_IMAGE_OVERRIDE` set to that digest, so their pipeline files and base
+  image agree (the torch-tpu one with `NIGHTLY=1`, as its schedule runs it);
+- refreshes the failure summary.
+
+Once `vllm-torchtpu-nightly` is live it should be the only nightly. The
+rename makes `vllm-torchtpu-nightly-image`'s `main` schedule the new nightly's
+(set it to 02:00 PT). At the same time, turn off the `main` nightly schedule of
+`vllm-torchtpu-release` (it pushes untested images over the qualified ones)
+and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci` (it also runs
+the nightly suites and, with `KUBE_OWNS_NIGHTLY=1`, pushes the support
+matrices). Turn off the daily schedules of `vllm-torchtpu-canary-torchtpu` and
+`vllm-torchtpu-canary-tpu-sync` too, since the nightly now triggers both after
+each promotion; otherwise their TPU time doubles. (tpu-sync's API trigger from
+the `tpu-sync` golden workflow stays. A night that doesn't promote runs no
+canary; start one by hand if needed.)
 
 Each nightly and release image carries the commit it was built from in the
 `org.opencontainers.image.revision` label, which maps a tag that names no
@@ -319,3 +399,36 @@ Post-merge and Nightly therefore catch a change whose needed step was
 skipped. The variable is temporary: once the split has run with no misses (no
 skipped step whose change then broke Nightly or post-merge), `on` becomes the
 default and the variable is removed.
+
+### Recording which code each step runs
+
+The rules above can only route test, script and CI files; any source change
+runs every step. To route source changes too, steps can record which
+`vllm_torchtpu` and `tests/` functions they run. With `CI_DIFF_AWARE_RECORD=1`
+(forwarded into the pod, off by default), `kubernetes/run.sh` sources
+`scripts/diff_aware/record_env.sh` before the step's command. That installs
+`scripts/diff_aware/fnrec.py`, a function recorder adapted from
+vllm-project/ci-infra. Each Python process of the pod, subprocesses
+included, starts recording at its first `vllm_torchtpu` import. From then on
+it records each `vllm_torchtpu` and `tests/` function the process enters and
+the lines of them that run (each once per process), plus which installed
+packages it entered. A process that never imports `vllm_torchtpu` records
+nothing, and `tests/` code that runs before that import (such as
+`conftest.py` module-level code) is not recorded; changes under `tests/` are
+routed by the rules above instead. Recordings land under
+`diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
+build artifacts after the step; a failed upload only warns. `ARTIFACTS_DIR`
+is left alone. A pod without `buildkite-agent` (the prod image), or one where
+the recorder cannot be installed, runs the step unrecorded. Steps that span
+several pods (`kubernetes/run_multihost.sh`) do not go through `run.sh` and
+are not recorded yet. Nothing sets the variable yet.
+
+The recorder only sees code Python actually runs. Code inside a
+`torch.compile` region is traced by Dynamo, not run, so it leaves no record:
+the model forward runs under `torch.compile(backend="tpu", fullgraph=True)`
+(`compilation/decorators.py`), and the layer code an integration step runs
+compiled is missing from its recording, even when a unit test that runs the
+same code eagerly records it. The step → function map built from these
+recordings must therefore treat code that can run inside a compiled region
+as unseen, so a change to it never allows a skip, unless a later change also
+records what Dynamo traces.
