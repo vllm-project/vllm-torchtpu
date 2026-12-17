@@ -21,11 +21,10 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.block_topk import (
     block_topk,
+    can_skip_short_rows,
     default_blocks,
     is_supported,
 )
-
-pytestmark = pytest.mark.tpu_test
 
 K, BLOCK, PUBLISH = 512, 8, 2048
 # Empty, at most k, fewer than the scanned blocks' keys (4224), and full rows.
@@ -44,6 +43,7 @@ def _scores(distribution, rows, width, rng):
     return scores
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "rows,width,distribution,publish",
     [
@@ -110,6 +110,7 @@ def _block_maxima(scores, block=BLOCK):
     return maxima
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "rows,width,distribution,publish,block,maxima_block",
     [
@@ -164,12 +165,14 @@ def test_given_maxima_match_reduced(
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
+@pytest.mark.tpu_test
 def test_unaligned_publish_uses_fallback():
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore top-k requires TPU")
     assert not is_supported(96, 49408, K, BLOCK, publish=17)
 
 
+@pytest.mark.tpu_test
 def test_folded_publication_selects_tokens_from_fine_blocks():
     """Folded 1M selection uses the 8-key IDs and stable FP32 cutoff ties."""
     if jax.default_backend() != "tpu":
@@ -230,6 +233,7 @@ def test_folded_publication_selects_tokens_from_fine_blocks():
         )
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "width,block_size,given_maxima,publish",
     [
@@ -346,6 +350,7 @@ def _assert_exact_topk(
             np.testing.assert_array_equal(published[row], exp_pub)
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("publish,skip_short_rows", [(0, False), (512, True)])
 def test_multibatch_k2048_interleaved_lengths(publish, skip_short_rows):
     """Multi-batch Stage-2 gathers and row-to-row maxima prefetch stay exact."""
@@ -411,12 +416,41 @@ def test_multibatch_k2048_interleaved_lengths(publish, skip_short_rows):
     )
 
 
+@pytest.mark.parametrize(
+    "publish,expected", [(0, True), (16, False), (63, False), (64, True), (2048, True)]
+)
+def test_can_skip_short_rows(publish, expected):
+    assert can_skip_short_rows(K, BLOCK, publish) is expected
+
+
+@pytest.mark.tpu_test
+def test_block_topk_rejects_short_publication_and_flat_maxima():
+    rows, width = 32, 49408
+    if not is_supported(rows, width, K, BLOCK, publish=16):
+        pytest.skip("Requires a supported SparseCore shape with publish=16")
+    scores = jnp.zeros((rows, width), jnp.float32)
+    lengths = jnp.full((rows,), K, jnp.int32)
+    with pytest.raises(ValueError, match="skip_short_rows requires"):
+        block_topk(
+            scores, lengths, k=K, block_size=BLOCK, publish=16, skip_short_rows=True
+        )
+    with pytest.raises(ValueError, match="Block maxima must be"):
+        block_topk(
+            scores,
+            lengths,
+            k=K,
+            block_size=BLOCK,
+            maxima=jnp.zeros((rows,), jnp.float32),
+        )
+
+
 def test_default_blocks_reserves_extra_block():
     """default_blocks always reserves +1 block for forced or unmasked tails."""
     assert default_blocks(512, 16) == 528
     assert default_blocks(2048, 16) == 2064
 
 
+@pytest.mark.tpu_test
 def test_block_topk_unpublished_unmasked_tail_matches_exact_top_k():
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore top-k requires TPU")
@@ -438,6 +472,7 @@ def test_block_topk_unpublished_unmasked_tail_matches_exact_top_k():
     _assert_exact_topk(selected, scores, lengths, K)
 
 
+@pytest.mark.tpu_test
 def test_folded_publish_equal_to_k_1m():
     """Folded block_topk supports 1M contexts where publish == k == 2048."""
     if jax.default_backend() != "tpu":

@@ -317,6 +317,8 @@ def test_block_maxima_match_scores(weight_sign, page_size, max_model_len, block)
     for row, length in enumerate(lengths):
         np.testing.assert_array_equal(trimmed[row, :length], plain[row, :length])
         blocks = -(-length // block)
+        assert not np.isnan(plain[row, : blocks * block]).any()
+        assert np.isneginf(plain[row, length : blocks * block]).all()
         # Scores are unchanged; maxima cover every block a reader may load.
         np.testing.assert_array_equal(
             scores[row, : blocks * block], plain[row, : blocks * block]

@@ -223,35 +223,32 @@ def canonical_candidate_blocks(
         Segments ascend; invalid IDs and padding are -1. Rows of trailing
         empty pairs remain unset.
     """
-    sc = plsc.get_sparse_core_info()
-    lanes, units = sc.num_lanes, sc.num_cores * sc.num_subcores
-    alignment = pltpu.get_tpu_info().num_lanes
-    unroll = alignment // lanes
-    # TODO: retry 2 on libtpu > 0.0.50; it gave wrong windows with correct counts.
-    classify_unroll = 4
+    if block <= 0 or block > PAGE_RECORDS or PAGE_RECORDS % block or page_size % block:
+        raise NotImplementedError(
+            f"Candidate metadata requires block dividing both {PAGE_RECORDS} and "
+            f"page_size={page_size}; got block={block}"
+        )
     tokens, per_query = candidates.shape
     pairs = offsets.shape[0] - 1
     blocks = pl.cdiv(width, block)
-    if (
-        block <= 0
-        or block > PAGE_RECORDS
-        or PAGE_RECORDS % block
-        or per_query % alignment
-        or page_size % block
-    ):
-        raise NotImplementedError(
-            f"Candidate metadata needs {alignment}-aligned candidate rows, "
-            f"block dividing {PAGE_RECORDS}, and page_size // block a power of two; "
-            f"got per_query={per_query}, block={block}, page_size={page_size}"
-        )
     per_page = page_size // block
     shift = per_page.bit_length() - 1
     if per_page & (per_page - 1):
         raise NotImplementedError(
-            f"Candidate metadata needs {alignment}-aligned candidate rows and "
-            f"page_size // block a power of two; got per_query={per_query}, "
-            f"block={block}, page_size={page_size}"
+            f"Candidate metadata needs page_size // block a power of two; "
+            f"got block={block}, page_size={page_size}"
         )
+    sc = plsc.get_sparse_core_info()
+    lanes, units = sc.num_lanes, sc.num_cores * sc.num_subcores
+    alignment = pltpu.get_tpu_info().num_lanes
+    if per_query % alignment:
+        raise NotImplementedError(
+            f"Candidate metadata needs {alignment}-aligned candidate rows; "
+            f"got per_query={per_query}"
+        )
+    unroll = alignment // lanes
+    # TODO: retry 2 on libtpu > 0.0.50; it gave wrong windows with correct counts.
+    classify_unroll = 4
     shr = lax.shift_right_logical
     table = jnp.pad(
         table, ((0, 0), (0, -table.shape[1] % alignment)), constant_values=-1

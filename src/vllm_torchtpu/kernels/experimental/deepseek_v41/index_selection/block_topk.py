@@ -197,8 +197,9 @@ def block_topk(
         publish_maxima: Publish IDs at the supplied maxima granularity.
         skip_short_rows: When True, rows with `lengths <= k` bypass score/maxima
             reads and radix selection inside the kernel, emitting ascending
-            `0..length-1` (and `0..cdiv(length, publish_block)-1`) directly.
-            Only valid when every key `< length` has a finite score.
+            `0..length-1` (and `0..cdiv(length, fetch_block)-1`) directly.
+            Only valid when every key `< length` has a finite score. Raises
+            ValueError if publication cannot cover all blocks of a short row.
         scheduling_group_id: Optional XLA scheduling-group ID.
     """
     rows, width = scores.shape
@@ -231,7 +232,8 @@ def block_topk(
     cache_live_scores = fine or (given and fold == 1 and not publish)
     candidates = fetch_limit * fetch_block
     if given and (
-        maxima.dtype != jnp.float32
+        maxima.ndim != 2
+        or maxima.dtype != jnp.float32
         or maxima.shape[0] != rows
         or maxima.shape[1] < pl.cdiv(width, maxima_block)
     ):
