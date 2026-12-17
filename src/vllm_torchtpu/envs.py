@@ -3849,7 +3849,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # each all-gather over the DCP group whose per-rank payload is at most this
     # many bytes (the query heads, the packed candidates, the merge's LSEs) runs
     # as one-round Pallas remote DMAs (`kernels.collectives.axis_all_gather`,
-    # collective id 7; the query heads and candidates share one call) instead
+    # collective id 13; the query heads and candidates share one call) instead
     # of XLA's latency-bound all-gather (~6 us each at decode sizes). Bitwise:
     # a gather only moves bytes. 0 (default) = off.
     "TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES": env_nonnegative_int(

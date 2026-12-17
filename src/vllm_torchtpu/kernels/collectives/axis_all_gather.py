@@ -40,7 +40,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-COLLECTIVE_ID = 7
+# Own barrier id: 7 is rows_all_to_all (TPU_MINIMAX_M3_SP_A2A_PALLAS) on this line,
+# 11 the DCP-4 stage, 6 the draft pair merge (collective_id_audit).
+COLLECTIVE_ID = 13
 _MESH = pl.DeviceIdType.MESH
 
 
