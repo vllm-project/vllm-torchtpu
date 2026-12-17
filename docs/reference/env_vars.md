@@ -226,11 +226,15 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     per shard plus cross-shard logsumexp sampling.
   - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
     greedy rows run both paths and select per row.
+  - Speculative verify chunks whose sampled rows all set `1 <= top_k <= 100`:
+    the bonus tokens and the rejection sampler's accept/recover draws come
+    from the merged candidates, cut to the global top 128 (other verify
+    chunks, and synthetic acceptance rates, keep the full logits).
 
 Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
 structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
-configs (`TP == 1`, speculative decoding, LoRA LM heads,
+configs (`TP == 1`, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
 log one warning at load and fall back to full logits.
 

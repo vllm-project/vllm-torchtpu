@@ -721,3 +721,75 @@ def _assemble_random_rejection(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size]
+
+
+def random_rejection_sample_from_candidates(
+    draft_token_ids: torch.Tensor,
+    candidate_logits: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    target_argmax: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    accept_u: torch.Tensor,
+    recover_u: torch.Tensor,
+) -> torch.Tensor:
+    """`_random_rejection_sample_with_segment` for greedy drafts, on each target
+    row's candidate tokens instead of the whole vocabulary.
+
+    Row t's ``candidate_logits`` [T, W] (float32) and ``candidate_ids`` [T, W]
+    must hold every token its top-k can keep (top_k >= 1 on every sampled row),
+    so p is zero off the candidates and every step below matches the vocab-wide
+    one: accept iff u < p(x), else recover from p with x removed. A draft that
+    is not a candidate has p(x) = 0 and is rejected. ``target_argmax`` [T] is
+    the full-vocabulary greedy token, for greedy rows. ``recover_u`` is [T, W].
+    """
+    draft_token_ids = draft_token_ids.to(torch.int64)
+    valid_draft_token_ids = draft_token_ids >= 0
+    is_greedy = temperatures.squeeze(-1) == 0
+    target_argmax = target_argmax.to(torch.int32)
+
+    scaled_logits = candidate_logits / (
+        temperatures.to(torch.float32) + TEMPERATURE_EPS
+    )
+    target_probs = torch.softmax(apply_top_k_top_p(scaled_logits, top_k, top_p), dim=-1)
+    is_draft = candidate_ids.to(torch.int64) == draft_token_ids.unsqueeze(-1)
+    zero = torch.zeros_like(target_probs)
+    target_token_probs = torch.where(is_draft, target_probs, zero).sum(dim=-1)
+    accepted = torch.where(
+        is_greedy,
+        draft_token_ids == target_argmax,
+        accept_u < target_token_probs,
+    )
+    accepted = accepted & valid_draft_token_ids
+
+    recovered_dist = torch.where(
+        is_draft & valid_draft_token_ids.unsqueeze(-1), zero, target_probs
+    )
+    finfo = torch.finfo(target_probs.dtype)
+    recover_u = torch.clamp(recover_u, min=finfo.tiny, max=1.0 - finfo.eps)
+    picked = torch.argmax(
+        recovered_dist / (-torch.log(recover_u) + finfo.tiny), dim=-1, keepdim=True
+    )
+    recovered_token_ids = torch.gather(candidate_ids, -1, picked).squeeze(-1)
+    has_recovery_mass = torch.any(recovered_dist > 0, dim=-1)
+    recovered_token_ids = torch.where(
+        is_greedy | ~has_recovery_mass,
+        target_argmax,
+        recovered_token_ids.to(torch.int32),
+    )
+    return _assemble_random_rejection(
+        accepted,
+        recovered_token_ids,
+        draft_token_ids,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )

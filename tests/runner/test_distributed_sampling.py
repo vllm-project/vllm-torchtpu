@@ -37,6 +37,7 @@ from vllm_torchtpu.layers.adapter.sample import (
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.runner import distributed_sampling, tpu_runner
+from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
@@ -634,29 +635,25 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
     lora_owner.logits_processor.scale = 1.0
 
     ineligible_cases = [
-        (_Owner(shard, 16), False, True, "speculative decoding"),
-        (_Owner(tp1_shard, 8), False, False, "tp_size <= 1"),
-        (_Owner(shard, 16), True, False, "expert-parallel data parallelism"),
-        (_Owner(dp_shard, 16), True, False, "TPU_DP_VOCAB_PARALLEL"),
-        (_Owner(shard, 16, logits_as_input=True), False, False, "logits_as_input=True"),
-        (_Owner(shard, 16, soft_cap=0.0), False, False, "non-positive soft_cap"),
-        (_Owner(shard, 16, scale=0.0), False, False, "non-positive logit scale"),
-        (_Owner(added_shard, 16), False, False, "added vocabulary"),
+        (_Owner(tp1_shard, 8), False, "tp_size <= 1"),
+        (_Owner(shard, 16), True, "expert-parallel data parallelism"),
+        (_Owner(dp_shard, 16), True, "TPU_DP_VOCAB_PARALLEL"),
+        (_Owner(shard, 16, logits_as_input=True), False, "logits_as_input=True"),
+        (_Owner(shard, 16, soft_cap=0.0), False, "non-positive soft_cap"),
+        (_Owner(shard, 16, scale=0.0), False, "non-positive logit scale"),
+        (_Owner(added_shard, 16), False, "added vocabulary"),
         (
             _Owner(shard, 16, processor_cls=_CustomLogitsProcessor),
             False,
-            False,
             "_CustomLogitsProcessor",
         ),
-        (lora_owner, False, False, "LoRA-wrapped"),
-        (_Owner(no_buf_shard, 16), False, False, "not registered as buffers"),
+        (lora_owner, False, "LoRA-wrapped"),
+        (_Owner(no_buf_shard, 16), False, "not registered as buffers"),
     ]
-    for model, dp_lockstep, speculative, expected_substr in ineligible_cases:
+    for model, dp_lockstep, expected_substr in ineligible_cases:
         with _capture_vllm_logs(logging.WARNING) as records:
             assert (
-                distributed_sampling.resolve_head_owner(
-                    model, dp_lockstep=dp_lockstep, speculative=speculative
-                )
+                distributed_sampling.resolve_head_owner(model, dp_lockstep=dp_lockstep)
                 is None
             )
         assert any(expected_substr in r.getMessage() for r in records), (
@@ -1263,3 +1260,318 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         assert len(codes) == tp_size
         for r in range(1, tp_size):
             assert codes[r] == codes[0]
+
+
+def _verify_case(vocab: int, gen: torch.Generator, full: torch.Tensor):
+    """Three requests with 3, 2 and 3 drafts over ``full`` [10, vocab] target
+    logits (8 target rows, padded to 10, the padding in a 4th request slot);
+    the second request is greedy. Drafts mix each row's argmax, its second
+    token and a random token, plus one placeholder."""
+    segment_ids = torch.tensor([0, 0, 0, 1, 1, 2, 2, 2, 3, 3], dtype=torch.int64)
+    ranked = torch.argsort(full, dim=-1, descending=True)
+    draft = torch.randint(0, vocab, (10,), generator=gen, dtype=torch.int32)
+    draft[::3] = ranked[::3, 0].to(torch.int32)
+    draft[1::3] = ranked[1::3, 1].to(torch.int32)
+    draft[4] = -1
+    req_temps = torch.tensor([[0.7], [0.0], [1.0], [1.0]], dtype=torch.float32)
+    req_top_k = torch.tensor([[5], [0], [20], [0]], dtype=torch.int32)
+    req_top_p = torch.tensor([[0.9], [1.0], [0.95], [1.0]], dtype=torch.float32)
+    request = segment_ids.clamp(max=3)
+    return SimpleNamespace(
+        num_draft=torch.tensor([3, 2, 3, 0], dtype=torch.int32),
+        segment_ids=segment_ids,
+        group_indices=torch.tensor([0, 1, 2, 0, 1, 0, 1, 2, 0, 0], dtype=torch.int32),
+        draft=draft,
+        req_temps=req_temps,
+        req_top_k=req_top_k,
+        req_top_p=req_top_p,
+        temps=req_temps[request],
+        top_k=req_top_k[request],
+        top_p=req_top_p[request],
+    )
+
+
+@pytest.mark.parametrize("seed", range(16))
+def test_candidate_rejection_matches_vocab_wide_sampler_on_full_candidates(seed):
+    """With every token a candidate and the same draws, the candidate verify
+    returns the vocab-wide rejection sampler's tokens."""
+    from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
+
+    vocab = 64
+    gen = torch.Generator().manual_seed(seed)
+    logits = (2 * torch.randn((10, vocab), generator=gen)).to(torch.bfloat16).float()
+    c = _verify_case(vocab, gen, logits)
+    bonus = torch.tensor([11, 12, 13, 0], dtype=torch.int64)
+    accept_u = torch.rand((10,), generator=gen)
+    recover_u = torch.rand((10, vocab), generator=gen)
+    vocab_wide = getattr(
+        rs._random_rejection_sample_with_segment,
+        "__wrapped__",
+        rs._random_rejection_sample_with_segment,
+    )
+    expected = vocab_wide(
+        c.draft, logits, c.num_draft, bonus, c.segment_ids, c.group_indices,
+        3, c.temps, c.top_k, c.top_p, accept_u, recover_u, None, False,
+    )  # fmt: skip
+    ids = torch.arange(vocab, dtype=torch.int32).expand(10, vocab)
+    got = rs.random_rejection_sample_from_candidates(
+        c.draft, logits, ids, torch.argmax(logits, dim=-1), c.num_draft,
+        bonus, c.segment_ids, c.group_indices, 3, c.temps, c.top_k, c.top_p,
+        accept_u, recover_u,
+    )  # fmt: skip
+    assert torch.equal(got, expected)
+
+
+def _shard_owners(vocab: int, hidden: int, tp_size: int, gen: torch.Generator):
+    weight = torch.randn((vocab, hidden), generator=gen)
+    shards = _shards(weight, tp_size)
+    return weight, [_Owner(shards[r], vocab) for r in range(tp_size)]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_spec_verify_from_shards_matches_vocab_wide_decisions(seed, monkeypatch):
+    """Across TP ranks, every rank returns the same verify output; accept
+    decisions and greedy rows follow the vocab-wide p, and every recovered or
+    bonus token is one its row's top-k/top-p keeps."""
+    vocab, hidden, tp_size = 512, 16, 2
+    gen = torch.Generator().manual_seed(seed)
+    weight, owners = _shard_owners(vocab, hidden, tp_size, gen)
+    hidden_states = torch.randn((10, hidden), generator=gen)
+    full = hidden_states @ weight.T
+    c = _verify_case(vocab, gen, full)
+    bonus_rows = torch.tensor([3, 6, 9, 0], dtype=torch.int32)
+    width = distributed_sampling_ops.verify_candidate_width(tp_size, vocab // tp_size)
+    u = torch.rand((4 + 10, width + 1), generator=gen)
+
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.spec_verify_topk_topp(
+            owners[r],
+            hidden_states,
+            bonus_rows,
+            torch.arange(10, dtype=torch.int32),
+            c.draft,
+            c.num_draft,
+            c.segment_ids,
+            c.group_indices,
+            3,
+            c.req_temps,
+            c.req_top_k,
+            c.req_top_p,
+            u,
+        ),  # fmt: skip
+        tp_size,
+        monkeypatch,
+    )
+    assert torch.equal(outs[0], outs[1])
+    out = outs[0]
+    assert out.shape == (4, 4)
+
+    keeps = apply_top_k_top_p(full / (c.temps + 1e-9), c.top_k, c.top_p) > -1e11
+    probs = torch.softmax(
+        apply_top_k_top_p(full / (c.temps + 1e-9), c.top_k, c.top_p), dim=-1
+    )
+    argmax = torch.argmax(full, dim=-1)
+    for req, (start, n) in enumerate([(0, 3), (3, 2), (5, 3)]):
+        greedy = float(c.req_temps[req]) == 0.0
+        accepted = 0
+        for t in range(start, start + n):
+            d = int(c.draft[t])
+            if greedy:
+                ok = d == int(argmax[t])
+            else:
+                ok = d >= 0 and float(u[4 + t, width]) < float(probs[t, d])
+            if not ok:
+                break
+            accepted += 1
+        assert (
+            out[req, :accepted].tolist() == c.draft[start : start + accepted].tolist()
+        )
+        tok = int(out[req, accepted])
+        row = start + accepted if accepted < n else int(bonus_rows[req])
+        if greedy:
+            assert tok == int(argmax[row])
+        elif accepted < n:
+            assert bool(keeps[row, tok]) and tok != int(c.draft[row])
+        else:
+            bonus_keep = apply_top_k_top_p(
+                full[row : row + 1] / c.req_temps[req],
+                c.req_top_k[req : req + 1],
+                c.req_top_p[req : req + 1],
+            )
+            assert bool(bonus_keep[0, tok] > -1e11)
+        assert (out[req, accepted + 1 :] == -1).all()
+
+
+def test_spec_verify_from_shards_samples_bonus_and_recovery_from_p(monkeypatch):
+    """Bonus tokens (no drafts) and recovered tokens (a draft p rejects) follow
+    the vocab-wide top-k/top-p distribution of their own request's row."""
+    vocab, hidden, tp_size, reqs = 512, 16, 2, 4096
+    gen = torch.Generator().manual_seed(11)
+    weight, owners = _shard_owners(vocab, hidden, tp_size, gen)
+    row = torch.randn((1, hidden), generator=gen)
+    full = (row @ weight.T)[0]
+    temp, top_k, top_p = 0.8, 20, 0.9
+    p = torch.softmax(
+        apply_top_k_top_p(
+            (full / temp).view(1, -1),
+            torch.tensor([[top_k]]),
+            torch.tensor([[top_p]]),
+        ),
+        dim=-1,
+    )[0]
+    # Request i's verify rows are hidden rows 2i (one draft) and 2i + 1
+    # (bonus); even requests draft no token, odd ones draft the argmax and
+    # are always rejected (accept u = 1).
+    draft_id = int(torch.argmax(full))
+    hidden_states = row.expand(2 * reqs, hidden).contiguous()
+    num_draft = torch.tensor([i % 2 for i in range(reqs)], dtype=torch.int32)
+    segment_ids = torch.repeat_interleave(torch.arange(reqs), num_draft)
+    pad = 2 * reqs - segment_ids.shape[0]
+    segment_ids = torch.cat([segment_ids, torch.full((pad,), reqs)])
+    target_rows = torch.cat(
+        [torch.arange(1, reqs, 2) * 2, torch.zeros(pad, dtype=torch.int64)]
+    ).to(torch.int32)
+    width = distributed_sampling_ops.verify_candidate_width(tp_size, vocab // tp_size)
+    u = torch.rand((reqs + 2 * reqs, width + 1), generator=gen)
+    u[reqs:, width] = 1.0
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.spec_verify_topk_topp(
+            owners[r],
+            hidden_states,
+            (torch.arange(reqs) * 2 + 1).to(torch.int32),
+            target_rows,
+            torch.full((2 * reqs,), draft_id, dtype=torch.int32),
+            num_draft,
+            segment_ids,
+            torch.zeros(2 * reqs, dtype=torch.int32),
+            1,
+            torch.full((reqs, 1), temp),
+            torch.full((reqs, 1), top_k, dtype=torch.int32),
+            torch.full((reqs, 1), top_p),
+            u,
+        ),  # fmt: skip
+        tp_size,
+        monkeypatch,
+    )
+    out = outs[0]
+    bonus = out[0::2, 0]
+    recovered = out[1::2, 0]
+    assert (recovered != draft_id).all()
+    q = p.clone()
+    q[draft_id] = 0
+    q = q / q.sum()
+    for tokens, dist in ((bonus, p), (recovered, q)):
+        freq = torch.bincount(tokens.to(torch.int64), minlength=vocab).float()
+        tv = 0.5 * (freq / freq.sum() - dist).abs().sum()
+        assert tv < 0.06, float(tv)
+
+
+def test_verify_mode_supported_only_for_topk_topp_without_synthetic_rates():
+    plain = SimpleNamespace(synthetic_mode=False)
+    synthetic = SimpleNamespace(synthetic_mode=True)
+    assert distributed_sampling.verify_mode_supported(Mode.TOPK_TOPP, plain)
+    assert not distributed_sampling.verify_mode_supported(Mode.TOPK_TOPP, synthetic)
+    assert not distributed_sampling.verify_mode_supported(Mode.PURE_TEMP, plain)
+    assert not distributed_sampling.verify_mode_supported(Mode.MIXED, plain)
+    assert not distributed_sampling.verify_mode_supported(None, plain)
+
+
+def test_draft_less_chunk_of_a_spec_step_samples_from_the_shards():
+    """A speculative step can carry a chunk without drafts (fresh prefills
+    behind the verify chunk); it samples its hidden rows from the shards."""
+    runner = object.__new__(TPUModelRunner)
+    runner._stage_timing = MagicMock()
+    runner._stage_timing.stage.return_value = contextlib.nullcontext()
+    calls = []
+    runner._sample_distributed = lambda h, mode, s, e, _g: (
+        calls.append((mode, s, e)) or torch.full((h.shape[0], 1), 5)
+    )
+    selected, _ = runner._sample_plain_chunk(
+        torch.zeros((8, 4)),
+        cur_start_idx=2,
+        cur_end_idx=5,
+        top_tokens=False,
+        distributed_mode=Mode.TOPK_TOPP,
+        all_greedy=False,
+        sampling_generator=None,
+        grammar_output=None,
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={"r0": [1]}),
+        is_spec_step=True,
+        min_toks={},
+    )
+    assert calls == [(Mode.TOPK_TOPP, 2, 5)]
+    assert selected.shape == (8, 1)
+
+
+def test_runner_verify_distributed_draws_one_uniform_table_per_chunk():
+    """`_sample_spec_verify_chunk` with a mode skips the model hook and the
+    vocab-wide sampler: one [num_reqs + target rows, width + 1] draw and the
+    float32 per-request params go to the verify program."""
+    vocab, tp_size = 512, 2
+    shard = _shards(torch.zeros(vocab, 8), tp_size)[0]
+    owner = distributed_sampling.resolve_head_owner(
+        _Owner(shard, vocab), dp_lockstep=False
+    )
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.7, top_k=20, top_p=0.95),
+        SamplingParams(temperature=0.0, top_k=20, top_p=0.95),
+        vocab_size=vocab,
+    )
+    runner = object.__new__(TPUModelRunner)
+    runner._distributed_sampling_owner = owner
+    runner.input_batch = ib
+    runner.vocab_size = vocab
+    runner.model_hooks = MagicMock()
+    seen = {}
+
+    def verify(h, bonus, target, draft, lengths, seg, grp, temps, k, p, u):
+        seen.update(rows=h.shape[0], temps=temps, top_k=k, u=tuple(u.shape))
+        return torch.zeros((bonus.shape[0], 4), dtype=torch.int32)
+
+    runner.verify_distributed_topk_topp = verify
+    md = SimpleNamespace(
+        draft_token_ids=torch.zeros(8, dtype=torch.int32),
+        draft_lengths=torch.tensor([3, 3, 0, 0], dtype=torch.int32),
+        bonus_logits_indices=torch.zeros(4, dtype=torch.int32),
+        target_logits_indices=torch.zeros(8, dtype=torch.int32),
+        segment_ids=torch.zeros(8, dtype=torch.int64),
+        group_indices=torch.zeros(8, dtype=torch.int32),
+    )
+    out = runner._sample_spec_verify_chunk(
+        torch.zeros((8, 8), dtype=torch.bfloat16),
+        md,
+        None,
+        None,
+        0,
+        2,
+        False,
+        None,
+        distributed_mode=Mode.TOPK_TOPP,
+    )
+    assert out.shape == (4, 4)
+    runner.model_hooks.sample_verify_chunk.assert_not_called()
+    width = distributed_sampling_ops.verify_candidate_width(
+        tp_size, shard.weight.shape[0]
+    )
+    assert seen["u"] == (4 + 8, width + 1)
+    assert seen["temps"].dtype == torch.float32
+    assert seen["temps"][:2, 0].tolist() == pytest.approx([0.7, 0.0])
+    assert int(seen["top_k"][0, 0]) == 20
+
+
+def test_verify_from_shards_defers_to_a_model_that_owns_its_verify():
+    class _OwnVerify(ModelHooks):
+        def sample_verify_chunk(self, runner, chunk):
+            return None
+
+    runner = object.__new__(TPUModelRunner)
+    runner.rejection_sampler = SimpleNamespace(synthetic_mode=False)
+    runner._pp_is_last = True
+    runner.speculative_config = SimpleNamespace(use_eagle=lambda: True, method="mtp")
+    assert runner._verify_from_shards_supported(Mode.TOPK_TOPP)
+    runner.model_hooks = _OwnVerify()
+    assert not runner._verify_from_shards_supported(Mode.TOPK_TOPP)
+    runner.model_hooks = ModelHooks()
+    # An ngram drafter's verify is not warmed: it keeps the full logits.
+    runner.speculative_config = SimpleNamespace(use_eagle=lambda: False, method="ngram")
+    assert not runner._verify_from_shards_supported(Mode.TOPK_TOPP)

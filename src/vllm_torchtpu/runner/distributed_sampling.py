@@ -89,11 +89,7 @@ def get_vocab_parallel_sampling_config(
 def _ineligible_reason(
     model: torch.nn.Module,
     dp_lockstep: bool,
-    *,
-    speculative: bool,
 ) -> tuple[torch.nn.Module | None, str | None]:
-    if speculative:
-        return None, "speculative decoding uses the full-logits rejection sampler"
     owner, reason = find_passthrough_head_owner(model)
     if owner is None:
         return None, reason
@@ -129,14 +125,11 @@ def _ineligible_reason(
 
 
 def resolve_head_owner(
-    model: torch.nn.Module,
-    dp_lockstep: bool,
-    *,
-    speculative: bool = False,
+    model: torch.nn.Module, dp_lockstep: bool
 ) -> torch.nn.Module | None:
     """Returns the module holding ``lm_head`` and ``logits_processor``, or
     ``None`` (with one ``warning_once``) when the config is ineligible."""
-    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=speculative)
+    owner, reason = _ineligible_reason(model, dp_lockstep)
     if reason is not None:
         logger.warning_once(
             "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
@@ -250,8 +243,34 @@ def select_chunk_mode(
     return None
 
 
+def verify_mode_supported(
+    mode: DistributedSamplingMode | None, rejection_sampler: Any
+) -> bool:
+    """Whether a speculative verify chunk in ``mode`` samples from the LM head
+    shards: ``TOPK_TOPP`` chunks only, whose every sampled row keeps a small
+    top-k, and not under synthetic acceptance rates."""
+    return mode is DistributedSamplingMode.TOPK_TOPP and not (
+        rejection_sampler is not None and rejection_sampler.synthetic_mode
+    )
+
+
+def _warmup_only(req_ids: Sequence[str | None]) -> bool:
+    return all(req_id is None or req_id.startswith("__") for req_id in req_ids)
+
+
 def log_step_path(mode: DistributedSamplingMode, req_ids: Sequence[str | None]) -> None:
     """Logs once per mode when served traffic (not warmup) takes this path."""
-    if all(req_id is None or req_id.startswith("__") for req_id in req_ids):
+    if _warmup_only(req_ids):
         return
     logger.info_once("%s: step took mode=%s", VOCAB_PARALLEL_SAMPLING_KEY, mode.value)
+
+
+def log_verify_path(req_ids: Sequence[str | None]) -> None:
+    """Logs once when served traffic (not warmup) verifies drafts from the
+    LM head shards."""
+    if _warmup_only(req_ids):
+        return
+    logger.info_once(
+        "%s: a speculative verify step sampled from the LM head shards",
+        VOCAB_PARALLEL_SAMPLING_KEY,
+    )

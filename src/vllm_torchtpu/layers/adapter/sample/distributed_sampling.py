@@ -29,6 +29,10 @@ TP:
   the winning shard is drawn with ``argmax(shard_lse + Gumbel)``. All ranks
   share the in-shard uniform columns because only the winning shard's draw is
   observed and the cross-shard draw is independent, keeping the marginal exact.
+
+A speculative verify chunk in ``TOPK_TOPP`` mode (``spec_verify_topk_topp``)
+samples its bonus tokens and runs the rejection sampler on the same merged
+candidates, cut to the global top ``CANDIDATES_PER_SHARD``.
 """
 
 from __future__ import annotations
@@ -41,6 +45,9 @@ import torch.nn.functional as F
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.utils.math_utils import cdiv
 
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    random_rejection_sample_from_candidates,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
@@ -186,15 +193,12 @@ def _safe_temperatures(temperatures: torch.Tensor) -> torch.Tensor:
     return torch.where(temps <= SAMPLING_EPS, 1.0, temps)
 
 
-def sample_topk_topp(
-    owner: torch.nn.Module,
-    hidden_states: torch.Tensor,
-    temperatures: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
-    u: torch.Tensor,
-) -> torch.Tensor:
-    """``TOPK_TOPP`` mode: sample from merged exact per-shard top candidates."""
+def _gathered_candidates(
+    owner: torch.nn.Module, hidden_states: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Every shard's exact top ``CANDIDATES_PER_SHARD`` as float32 logits and
+    int32 global ids, ``[B, tp_size * CANDIDATES_PER_SHARD]`` each, and the
+    greedy tokens ``[B, 1]``, from one all-gather across TP."""
     rows = hidden_states.shape[0]
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
         owner, hidden_states
@@ -208,7 +212,20 @@ def sample_topk_topp(
     gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
     all_logits = gathered[:, :, :num_cands].reshape(rows, -1).view(torch.float32)
     all_ids = gathered[:, :, num_cands : 2 * num_cands].reshape(rows, -1)
+    return all_logits, all_ids, greedy
 
+
+def _sample_candidates(
+    all_logits: torch.Tensor,
+    all_ids: torch.Tensor,
+    greedy: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    u: torch.Tensor,
+) -> torch.Tensor:
+    """``[B, 1]`` tokens: Gumbel-max over each row's top-k/top-p candidates,
+    the greedy token on greedy rows."""
     scaled = all_logits / _safe_temperatures(temperatures)
     masked = apply_top_k_top_p(scaled, top_k, top_p, topk_candidates=0)
     masked = torch.where(
@@ -217,6 +234,102 @@ def sample_topk_topp(
     noisy = masked + gumbel_noise_from_uniform(u[:, : all_logits.shape[-1]])
     sampled = _select_column(all_ids, torch.argmax(noisy, dim=-1, keepdim=True))
     return torch.where(temperatures <= SAMPLING_EPS, greedy, sampled)
+
+
+def sample_topk_topp(
+    owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    u: torch.Tensor,
+) -> torch.Tensor:
+    """``TOPK_TOPP`` mode: sample from merged exact per-shard top candidates."""
+    all_logits, all_ids, greedy = _gathered_candidates(owner, hidden_states)
+    return _sample_candidates(
+        all_logits, all_ids, greedy, temperatures, top_k, top_p, u
+    )
+
+
+def verify_candidate_width(tp_size: int, shard_vocab: int) -> int:
+    """Candidates per row ``spec_verify_topk_topp`` samples from: the merged
+    shard candidates, cut to the global top ``CANDIDATES_PER_SHARD``."""
+    return min(tp_size * min(shard_vocab, CANDIDATES_PER_SHARD), CANDIDATES_PER_SHARD)
+
+
+def _keep_top_candidates(
+    logits: torch.Tensor, ids: torch.Tensor, keep: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row's ``keep`` largest candidates (all of them if fewer)."""
+    if logits.shape[-1] <= keep:
+        return logits, ids
+    values, cols = torch.topk(logits, keep, dim=-1, sorted=False)
+    return values, torch.gather(ids, -1, cols)
+
+
+def spec_verify_topk_topp(
+    owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    u: torch.Tensor,
+) -> torch.Tensor:
+    """``TOPK_TOPP`` speculative verify from the LM head shards: the bonus
+    tokens and the rejection sampler's ``[num_reqs, max_draft_tokens + 1]``
+    output, from the verify chunk's ``hidden_states`` (one row per logits
+    index).
+
+    Every sampled row keeps at most ``MAX_DISTRIBUTED_TOPK`` tokens, all among
+    its global top ``CANDIDATES_PER_SHARD`` candidates (exact unless more than
+    ``CANDIDATES_PER_SHARD - top_k + 1`` tokens tie at the top_k-th logit), so
+    the bonus draw and every accept/recover decision see the same p as the
+    vocab-wide sampler. ``temperatures``, ``top_k`` and ``top_p`` are
+    ``[num_reqs, 1]``; ``u`` is ``[num_reqs + num_target_rows, width + 1]``
+    uniforms (``verify_candidate_width``): the bonus rows' Gumbel noise, then
+    each target row's recovery noise and, in the last column, its accept draw.
+    """
+    all_logits, all_ids, greedy = _gathered_candidates(owner, hidden_states)
+    all_logits, all_ids = _keep_top_candidates(
+        all_logits, all_ids, CANDIDATES_PER_SHARD
+    )
+    width = all_logits.shape[-1]
+    num_reqs = bonus_logits_indices.shape[0]
+
+    bonus_token_ids = _sample_candidates(
+        torch.index_select(all_logits, 0, bonus_logits_indices),
+        torch.index_select(all_ids, 0, bonus_logits_indices),
+        torch.index_select(greedy, 0, bonus_logits_indices),
+        temperatures,
+        top_k,
+        top_p,
+        u[:num_reqs, :width],
+    ).view(-1)
+
+    request = segment_ids.clamp(min=0, max=num_reqs - 1)
+    return random_rejection_sample_from_candidates(
+        draft_token_ids,
+        torch.index_select(all_logits, 0, target_logits_indices),
+        torch.index_select(all_ids, 0, target_logits_indices),
+        torch.index_select(greedy, 0, target_logits_indices).view(-1),
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        torch.index_select(temperatures, 0, request),
+        torch.index_select(top_k, 0, request),
+        torch.index_select(top_p, 0, request),
+        accept_u=u[num_reqs:, width],
+        recover_u=u[num_reqs:, :width],
+    )
 
 
 def _sample_within_shard(
