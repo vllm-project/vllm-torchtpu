@@ -217,10 +217,14 @@ def _has_structured_output(
 def step_eligible(
     input_batch: InputBatch, requests: Mapping[str, CachedRequestState]
 ) -> bool:
-    """Whether a step may use distributed non-greedy sampling."""
+    """Whether a step may use distributed non-greedy sampling.
+
+    Of the logprobs requests, only ``logprobs=0`` (the sampled token alone) is
+    served from the shards.
+    """
     if (
         input_batch.all_greedy
-        or input_batch.max_num_logprobs is not None
+        or input_batch.max_num_logprobs not in (None, 0)
         or token_id_logprobs.has_active(input_batch.logprob_token_ids)
     ):
         return False
