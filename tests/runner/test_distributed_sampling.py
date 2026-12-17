@@ -331,6 +331,56 @@ def test_softcap_preserves_masked_vocab_padding(monkeypatch):
     assert int(outs_temp[0].max().item()) < vocab
 
 
+@pytest.mark.parametrize("mode", [Mode.TOPK_TOPP, Mode.PURE_TEMP])
+def test_head_rows_past_processor_vocab_are_never_sampled(monkeypatch, mode):
+    """A head padded in the checkpoint (rows past the processor's
+    ``org_vocab_size``, no shard padding) samples only real tokens, as the
+    full-logits path, which drops those rows after its gather."""
+    gen = torch.Generator().manual_seed(7)
+    head_rows, vocab, hidden, tp_size = 512, 450, 8, 4
+    weight = torch.randn(head_rows, hidden, generator=gen, dtype=torch.float32)
+    weight[vocab:] = 1e4  # the padded rows would win every draw
+    shards = _shards(weight, tp_size, min_shard_rows=128)
+    assert all(int(s.num_org_vocab_padding) == 0 for s in shards)
+    owners = []
+    for r in range(tp_size):
+        owner = _Owner(shards[r], head_rows, soft_cap=30.0)
+        owner.logits_processor.org_vocab_size = vocab
+        owners.append(distributed_sampling.resolve_head_owner(owner, False))
+    assert all(o is not None for o in owners)
+
+    rows = 64
+    hidden_states = torch.ones((rows, hidden), dtype=torch.float32)
+    temps = torch.ones((rows, 1), dtype=torch.float32)
+    temps[0] = 0.0
+    top_k = torch.full((rows, 1), 64, dtype=torch.int32)
+    top_p = torch.ones((rows, 1), dtype=torch.float32)
+    u = torch.rand(
+        (rows, distributed_sampling_ops.rng_width(mode, tp_size, 128)),
+        generator=gen,
+        dtype=torch.float32,
+    )
+    if mode is Mode.TOPK_TOPP:
+        outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_topk_topp(
+                owners[r], hidden_states, temps, top_k, top_p, u
+            ),
+            tp_size,
+            monkeypatch,
+        )
+    else:
+        outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_pure_temp(
+                owners[r], hidden_states, temps, u
+            ),
+            tp_size,
+            monkeypatch,
+        )
+    assert int(outs[0].max().item()) < vocab
+    full = torch.tanh((hidden_states[:1] @ weight[:vocab].T) / 30.0) * 30.0
+    assert int(outs[0][0].item()) == int(full.argmax(dim=-1).item())
+
+
 def test_quantized_transposed_head_weight_and_bias(monkeypatch):
     """Transposed [hidden, shard_vocab] quantized weights and head bias work."""
     gen = torch.Generator().manual_seed(21)

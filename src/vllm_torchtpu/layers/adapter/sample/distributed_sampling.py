@@ -79,16 +79,25 @@ def rng_width(mode: DistributedSamplingMode, tp_size: int, shard_vocab: int) -> 
     raise ValueError(f"rng_width expects TOPK_TOPP or PURE_TEMP, got {mode!r}")
 
 
-def _mask_shard_padding(
-    logits: torch.Tensor, num_padding: torch.Tensor
+def _mask_outside_vocab(
+    logits: torch.Tensor,
+    vocab_start: torch.Tensor,
+    num_padding: torch.Tensor,
+    org_vocab_size: int,
 ) -> torch.Tensor:
-    """Sets trailing ``num_padding`` padding columns of ``logits`` to ``-inf``."""
+    """Sets this shard's trailing ``num_padding`` columns, and every column whose
+    global id is ``>= org_vocab_size``, to ``-inf``.
+
+    A head may hold rows past the processor's ``org_vocab_size`` (a vocabulary
+    padded in the checkpoint); ``LogitsProcessor`` drops them after its gather.
+    Unlike vLLM's ``LogitsProcessor._mask_outside_vocab`` (per-rank Python
+    ints), the bounds come from buffers, so every TP rank traces one graph.
+    """
     shard_vocab = logits.shape[-1]
     cols = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
+    keep = (cols < shard_vocab - num_padding) & (cols + vocab_start < org_vocab_size)
     return torch.where(
-        cols.unsqueeze(0) < shard_vocab - num_padding,
-        logits,
-        torch.full_like(logits, float("-inf")),
+        keep.unsqueeze(0), logits, torch.full_like(logits, float("-inf"))
     )
 
 
@@ -103,7 +112,9 @@ def _prepare_shard_logits(
     assert logits is not None
     vocab_start = cast(torch.Tensor, head.org_vocab_start_index).to(torch.int32)
     num_padding = cast(torch.Tensor, head.num_org_vocab_padding).to(torch.int32)
-    logits = _mask_shard_padding(logits, num_padding)
+    logits = _mask_outside_vocab(
+        logits, vocab_start, num_padding, processor.org_vocab_size
+    )
     shard_max, shard_argmax = torch.max(logits, dim=-1, keepdim=True)
     greedy_pair = torch.cat(
         [
