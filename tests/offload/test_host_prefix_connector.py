@@ -676,9 +676,10 @@ def test_host_block_round_trip_moves_exactly_the_span(monkeypatch, packed):
     before = [t.clone() for t in raw]
     worker = _worker(monkeypatch, [True], storages, managers)
 
+    # Blocks consecutive on both sides: one range only when strides are whole.
     worker.bind_connector_metadata(
         SimpleCPUOffloadMetadata(
-            store_event=0, store_gpu_blocks=[2], store_cpu_blocks=[1]
+            store_event=0, store_gpu_blocks=[1, 2], store_cpu_blocks=[0, 1]
         )
     )
     worker.wait_for_save()
@@ -687,8 +688,8 @@ def test_host_block_round_trip_moves_exactly_the_span(monkeypatch, packed):
     worker.bind_connector_metadata(
         SimpleCPUOffloadMetadata(
             load_event=0,
-            load_gpu_blocks=[0],
-            load_cpu_blocks=[1],
+            load_gpu_blocks=[2, 3],
+            load_cpu_blocks=[0, 1],
             load_event_to_reqs={0: ["r"]},
         )
     )
@@ -699,7 +700,8 @@ def test_host_block_round_trip_moves_exactly_the_span(monkeypatch, packed):
         if not packed:
             lo, hi = 0, stride
         now, old = tensor.view(-1).view(torch.uint8), old.view(-1).view(torch.uint8)
-        # Block 0 holds block 2's span, and nothing else of the buffer moved.
-        assert torch.equal(now[lo:hi], old[2 * stride + lo : 2 * stride + hi])
-        assert torch.equal(now[hi:], old[hi:])
-        assert torch.equal(now[:lo], old[:lo])
+        # Blocks 2 and 3 hold blocks 1 and 2's spans; nothing else moved.
+        want = old.clone()
+        want[2 * stride + lo : 2 * stride + hi] = old[stride + lo : stride + hi]
+        want[3 * stride + lo : 3 * stride + hi] = old[2 * stride + lo : 2 * stride + hi]
+        assert torch.equal(now, want)

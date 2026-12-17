@@ -38,11 +38,12 @@ and loads them back on a later prefix hit. It is vLLM's
   span of the prefix-cacheable groups' pages is live: the rest of the stride
   is other groups' layouts of that block, dead while a cacheable group owns
   it. With `host_block_bytes` set, a host block holds just that span, packed
-  (DeepSeek-V4.1: 424,960 of 528,384 bytes, so 37.5 GiB holds 94,750 blocks
-  instead of 76,800). The scheduler sizes its pool from the key, as it cannot
-  see the span: its KV cache config has lost the per-layer page geometry. The
-  worker derives the span from the pool manifest and refuses to start unless
-  the key matches it.
+  (DeepSeek-V4.1: 424,960 of the 528,384 bytes a block spans in its two
+  buffers; 37.5 GiB holds 94,750 packed blocks, where the default sizing
+  gives 76,800 whole ones, 37.8 GiB). The scheduler sizes its pool from the
+  key, as it cannot see the span: its KV cache config has lost the per-layer
+  page geometry. The worker derives the span from the pool manifest and
+  refuses to start unless the key matches it.
 
 Enable it on the prefill instance of a P/D deployment as the second child of
 `TPUMultiConnector`:
