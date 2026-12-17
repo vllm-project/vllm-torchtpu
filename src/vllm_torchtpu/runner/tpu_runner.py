@@ -833,6 +833,12 @@ def _dflash_proposer_cls(
 #      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
+def _pp_forward_handoff(runner: Any) -> PPBuffered | PPWave | PPRing | None:
+    """Resolve the active pipeline hand-off on ``runner`` (works on both
+    ``TPUModelRunner`` instances and ``SimpleNamespace`` test stand-ins that
+    only set ``_pp_handoff``)."""
+    handoff = getattr(runner, "_pp_handoff", None)
+    return handoff if handoff is not None else getattr(runner, "_pp_wave", None)
 
 
 class TPUModelRunner(GPUModelRunner):
