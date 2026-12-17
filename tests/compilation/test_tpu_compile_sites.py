@@ -154,6 +154,10 @@ NAMED_EXCEPTIONS = {
         "the submitted async draft seed / seed inputs / int64 index programs, "
         "wrapped by _static_shape_args; tpu_compile is a TPU A/B follow-up"
     ),
+    ("runner/w0_step.py", "_compile"): (
+        "passes options=_no_guards() (one dynamo cache per W0 step, no "
+        "guards), which tpu_compile does not take"
+    ),
 }
 
 

@@ -29,6 +29,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import gc_at_waits, kvl_inwait
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -306,6 +307,18 @@ class AsyncTPUCopyState:
     def wait(self) -> None:
         if self.completed:
             return
+        if not envs.VLLM_TPU_SERIALIZE_COPY_WAIT:
+            self._wait()
+            return
+        with self._wait_lock:
+            if not self.completed:
+                self._wait()
+
+    def _wait(self) -> None:
+        if gc_at_waits.ENABLED and gc_at_waits.event_pending(self.copy_ready_event):
+            gc_at_waits.collect_due()
+        if kvl_inwait.ACTIVE:
+            kvl_inwait.at_copy_wait(self.copy_ready_event)
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._logprobs_tpu = None
@@ -321,7 +334,10 @@ class AsyncTPUCopyState:
         if self._sampled_token_ids_cpu is None:
             trimmed = [t[:n] for t, n in zip(self.chunks_cpu, self.chunk_real_lens)]
             if len(trimmed) == 1:
-                self._sampled_token_ids_cpu = trimmed[0]
+                # Pinned buffers are reused: copy the tokens out of the ring.
+                self._sampled_token_ids_cpu = (
+                    trimmed[0].clone() if self.pinned else trimmed[0]
+                )
             else:
                 self._sampled_token_ids_cpu = torch.cat(trimmed, dim=0)
         return self._sampled_token_ids_cpu
