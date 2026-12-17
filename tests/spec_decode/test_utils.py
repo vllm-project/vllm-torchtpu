@@ -215,3 +215,78 @@ def test_disable_ep_weight_filter_for_replicated_draft_copies_parallel_config():
     assert draft_cfg.parallel_config is not target_pc
     assert draft_cfg.parallel_config.enable_ep_weight_filter is False
     assert target_cfg.parallel_config.enable_ep_weight_filter is True
+
+
+class _TopTokensProcessor(torch.nn.Module):
+    scale = 1.0
+
+    def forward(self, lm_head, hidden_states, embedding_bias=None):
+        return hidden_states
+
+    def get_top_tokens(self, lm_head, hidden_states, embedding_bias=None):
+        return hidden_states.argmax(dim=-1)
+
+
+class _MtpDraft(torch.nn.Module):
+    def __init__(self, tp_size: int, num_added: int = 0):
+        super().__init__()
+        self.logits_processor = _TopTokensProcessor()
+        self.lm_head = SimpleNamespace(
+            shard_indices=SimpleNamespace(num_added_elements=num_added),
+            tp_size=tp_size,
+            bias=None,
+        )
+
+    def compute_logits(self, hidden_states):
+        return self.logits_processor(self.lm_head, hidden_states)
+
+
+@pytest.fixture
+def tp4(monkeypatch):
+    monkeypatch.setattr(utils, "get_tp_group", lambda: SimpleNamespace(world_size=4))
+
+
+def test_draft_local_argmax_takes_the_heads_processor_not_the_models_override(tp4):
+    """A draft model's own get_top_tokens (Gemma-4's assistant masks by
+    centroids) is never called: the token comes from the passthrough head's
+    processor, which is what compute_logits(h).argmax(-1) argmaxes."""
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    class _OverridingDraft(_MtpDraft):
+        def get_top_tokens(self, hidden_states):
+            raise AssertionError("model-level get_top_tokens must not be used")
+
+    draft = _OverridingDraft(tp_size=4)
+    owner, reason = utils.resolve_draft_local_argmax_owner(draft)
+    assert reason is None and owner is draft
+    hidden = torch.tensor([[0.0, 3.0, 1.0], [2.0, 0.0, 2.0]])
+    tokens = greedy_top_tokens.top_tokens(owner, hidden).view(-1)
+    assert tokens.tolist() == draft.compute_logits(hidden).argmax(-1).tolist()
+
+
+def test_draft_local_argmax_refuses_a_head_not_split_over_tp(tp4):
+    owner, reason = utils.resolve_draft_local_argmax_owner(_MtpDraft(tp_size=1))
+    assert owner is None and "TP group" in reason
+
+
+def test_draft_local_argmax_refuses_added_vocabulary(tp4):
+    owner, reason = utils.resolve_draft_local_argmax_owner(
+        _MtpDraft(tp_size=4, num_added=8)
+    )
+    assert owner is None and "added vocabulary" in reason
+
+
+def test_draft_local_argmax_refuses_a_d2t_draft(tp4):
+    draft = _MtpDraft(tp_size=4)
+    draft.draft_id_to_target_id = torch.zeros(4, dtype=torch.int64)
+    owner, reason = utils.resolve_draft_local_argmax_owner(draft)
+    assert owner is None and "d2t" in reason
+
+
+def test_draft_local_argmax_refuses_custom_compute_logits(tp4):
+    class _SoftcapDraft(_MtpDraft):
+        def compute_logits(self, hidden_states):
+            return torch.tanh(super().compute_logits(hidden_states))
+
+    owner, reason = utils.resolve_draft_local_argmax_owner(_SoftcapDraft(tp_size=4))
+    assert owner is None and "compute_logits" in reason

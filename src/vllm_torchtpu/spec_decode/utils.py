@@ -348,6 +348,48 @@ def resolve_draft_logits_processor(draft_model: torch.nn.Module):
     return lp
 
 
+def resolve_draft_local_argmax_owner(
+    draft_model: torch.nn.Module,
+) -> tuple[torch.nn.Module | None, str | None]:
+    """``(owner, None)`` when the draft's greedy token can come from the
+    vocab-parallel argmax ``greedy_top_tokens.top_tokens(owner, h)`` instead of
+    ``draft_model.compute_logits(h).argmax(-1)``, else ``(None, reason)``.
+
+    ``LogitsProcessor.get_top_tokens`` (``use_local_argmax_reduction``
+    upstream) argmaxes each rank's vocab shard and all-gathers one (value, id)
+    pair per row instead of the [rows, vocab] logits. The pick is the same
+    token: ``compute_logits`` is checked to be a plain pass through the owner's
+    processor, the shard logits are the ones the full path gathers, shards are
+    contiguous ascending vocab ranges in rank order, and both argmaxes keep the
+    first maximum.
+    """
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
+    from vllm_torchtpu.layers.adapter import dp_vocab_parallel
+    from vllm_torchtpu.runner.greedy_top_tokens import find_passthrough_head_owner
+
+    if getattr(draft_model, "draft_id_to_target_id", None) is not None:
+        return None, "the draft maps its vocabulary to the target's (d2t)"
+    owner, reason = find_passthrough_head_owner(draft_model)
+    if owner is None:
+        return None, reason
+    if isinstance(owner.logits_processor, LogitsProcessorWithLoRA):
+        return None, "the logits processor is LoRA-wrapped"
+    head = owner.lm_head
+    if (
+        getattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+        or getattr(head, "parallel_group", None) is not None
+    ):
+        return None, "the lm_head is sharded over a group other than TP"
+    if head.tp_size <= 1 or head.tp_size != get_tp_group().world_size:
+        return None, (
+            f"the lm_head is not split over the TP group (tp_size={head.tp_size})"
+        )
+    if head.shard_indices.num_added_elements > 0:
+        return None, "the lm_head has added vocabulary elements"
+    return owner, None
+
+
 def populate_draft_lm_head_from_target(
     draft_model: torch.nn.Module, target_lm_head: VocabParallelEmbedding
 ) -> None:

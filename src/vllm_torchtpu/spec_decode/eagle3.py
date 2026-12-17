@@ -43,6 +43,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -51,6 +52,7 @@ from vllm_torchtpu.spec_decode.utils import (
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
+    resolve_draft_local_argmax_owner,
 )
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
@@ -248,6 +250,9 @@ class Eagle3Proposer:
         self._draft_tp_matches_target = draft_tp == target_tp
         # Lazily resolved by _draft_has_moe once the draft model exists.
         self._draft_has_moe_cache: bool | None = None
+        # Set in load_model: the head owner whose vocab-parallel argmax gives
+        # the greedy draft tokens, or None.
+        self._draft_argmax_owner: torch.nn.Module | None = None
         logger.info(
             "%s draft parallelism: %s (draft_tp=%s).",
             self.speculative_config.method,
@@ -339,6 +344,7 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        self._draft_argmax_owner = self._resolve_draft_argmax_owner()
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -1162,6 +1168,24 @@ class Eagle3Proposer:
             indexer_names,
         )
 
+    def _resolve_draft_argmax_owner(self) -> torch.nn.Module | None:
+        """The head owner `_draft_propose_token` takes the vocab-parallel
+        argmax of instead of argmaxing the all-gathered logits. Both pick the
+        same token (`resolve_draft_local_argmax_owner`), so it is used whenever
+        the sharded draft head allows it."""
+        if self._draft_replicated or not self._draft_tp_matches_target:
+            return None
+        assert self.draft_model is not None
+        owner, reason = resolve_draft_local_argmax_owner(self.draft_model)
+        if owner is None:
+            logger.info("Draft tokens argmax the gathered logits: %s.", reason)
+            return None
+        logger.info(
+            "Draft tokens take the vocab-parallel argmax: (value, id) pairs "
+            "cross TP instead of the draft logits."
+        )
+        return owner
+
     @static_shape_args_owned
     @tpu_compile
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -1174,6 +1198,12 @@ class Eagle3Proposer:
         assert self.draft_model is not None
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
+            if self._draft_argmax_owner is not None:
+                return (
+                    greedy_top_tokens.top_tokens(self._draft_argmax_owner, hidden)
+                    .view(-1)
+                    .to(torch.int32)
+                )
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
