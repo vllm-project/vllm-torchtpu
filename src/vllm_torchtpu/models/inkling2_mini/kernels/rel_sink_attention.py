@@ -138,11 +138,14 @@ def default_block_sizes(
         # Decode buckets: query blocks no longer than the bucket, so the
         # (mostly empty) mixed call's code is small.
         bq = _align(num_tokens, 16)
-    if sliding_window is not None:
+    if sliding_window is not None and wide:
+        # The keys of one query block, from its first key (``_kernel``).
+        bkv = bkv_c = min(_align(sliding_window + bq - 1, page_size), max_kv)
+    elif sliding_window is not None:
         # Pages spanned by the keys of one query block.
         pages = _cdiv(sliding_window + bq - 1 + page_size - 1, page_size)
         bkv = min(pages * page_size, max_kv)
-        bkv_c = bkv if wide else min(2 * page_size, bkv)
+        bkv_c = min(2 * page_size, bkv)
     else:
         # Capped in tokens (not below a page) for large pages and many KV heads.
         bkv = min(32 * page_size, max(4096, page_size), max_kv)
@@ -280,7 +283,7 @@ def _kernel(
     bkv_x2_ref,  # [2, bkv, Hkv, 2, D]
     bq_x2_ref,  # [2, Hkv, 2, G, bq, 128] f32
     bo_x2_ref,  # [2, Hkv, G, bq, D] f32
-    sems,  # DMA [4, 2]: kv, q, o, kv write
+    sems,  # DMA [4 (5), 2]: kv, q, o, kv write (, kv gap write)
     l_ref,  # [Hkv, G * bq, 128] f32
     m_ref,  # [Hkv, G * bq, 128] f32
     acc_ref,  # [Hkv, G * bq, D] f32
@@ -321,12 +324,20 @@ def _kernel(
     def num_q_blocks(q_len):
         return _cdiv(q_len, bq)
 
+    # Wide buckets read a query block's keys from its first window key; others
+    # from that key's page, so their (mostly empty) calls keep a small body.
+    exact_start = sliding_window is not None and num_tokens >= WIDE_MIXED_MIN_TOKENS
+    # Pages a block's keys can span, from its first key.
+    block_pages = _cdiv(bkv + page_size - 1, page_size)
+
     def kv_start(seq, bq_idx):
-        """First (page-aligned) key position read by query block ``bq_idx``."""
+        """First key position read by query block ``bq_idx``."""
         if sliding_window is None:
             return 0
         _, _, _, ctx = seq_info(seq)
         first = jnp.maximum(ctx + bq_idx * bq - sliding_window + 1, 0)
+        if exact_start:
+            return first
         return first // page_size * page_size
 
     # ---- DMAs ----
@@ -352,14 +363,32 @@ def _kernel(
         # The buffer's previous KV write must be done before it is refilled.
         wait_kv_write(buf)
         page0 = seq * pages_per_seq + start // page_size
-        for i in range(bkv_p):
-            sz = jnp.clip(n_cache - i * page_size, 0, page_size)
-            idx = jnp.minimum(page0 + i, num_page_indices - 1)
-            pltpu.make_async_copy(
-                kv_cache_hbm_ref.at[page_indices_ref[idx], pl.ds(0, sz)],
-                vmem.at[pl.ds(i * page_size, sz)],
-                sem,
-            ).start()
+        if exact_start:
+            # Block row r is key ``start + r``: page i's rows land at
+            # ``i * page_size - off``, the first page's from row ``off``.
+            off = _nn_rem(start, page_size)
+            for i in range(block_pages):
+                idx = jnp.minimum(page0 + i, num_page_indices - 1)
+                if i == 0:
+                    src_row, dst_row = off, 0
+                    sz = jnp.minimum(n_cache, page_size - off)
+                else:
+                    src_row, dst_row = 0, i * page_size - off
+                    sz = jnp.clip(n_cache - dst_row, 0, page_size)
+                pltpu.make_async_copy(
+                    kv_cache_hbm_ref.at[page_indices_ref[idx], pl.ds(src_row, sz)],
+                    vmem.at[pl.ds(dst_row, sz)],
+                    sem,
+                ).start()
+        else:
+            for i in range(bkv_p):
+                sz = jnp.clip(n_cache - i * page_size, 0, page_size)
+                idx = jnp.minimum(page0 + i, num_page_indices - 1)
+                pltpu.make_async_copy(
+                    kv_cache_hbm_ref.at[page_indices_ref[idx], pl.ds(0, sz)],
+                    vmem.at[pl.ds(i * page_size, sz)],
+                    sem,
+                ).start()
         q_start, _, _, ctx = seq_info(seq)
         new_start = q_start + jnp.maximum(start - ctx, 0)
         pltpu.make_async_copy(
@@ -415,6 +444,24 @@ def _kernel(
                 buf,
                 wait=True,
             )
+
+    def gap_copy(seq):
+        """This step's K/V between the page of the last query block's first
+        key and that key, straight to the cache. The block does not hold
+        them, and a later call that reads from that page (``kv_start`` of a
+        small bucket) must find them written."""
+        q_start, q_len, _, ctx = seq_info(seq)
+        start = kv_start(seq, num_q_blocks(q_len) - 1)
+        g0 = jnp.maximum(ctx, start - _nn_rem(start, page_size))
+        n = jnp.maximum(start - g0, 0)
+        page = page_indices_ref[seq * pages_per_seq + _nn_div(g0, page_size)]
+        return pltpu.make_async_copy(
+            kv_hbm_ref.at[pl.ds(q_start + g0 - ctx, n)],
+            _as_kv(out_cache_hbm_ref, kv_hbm_ref.dtype).at[
+                page, pl.ds(_nn_rem(g0, page_size), n)
+            ],
+            sems.at[4, 0],
+        )
 
     def q_copy(seq, bq_idx, buf):
         q_start, q_len, _, _ = seq_info(seq)
@@ -574,6 +621,11 @@ def _kernel(
                 q_copy(nxt_seq, nxt_bq, 1 - q_buf).start()
 
             q_copy(seq, bq_idx, q_buf).wait()
+            if exact_start:
+
+                @pl.when(bq_idx == n_bq - 1)
+                def _():
+                    gap_copy(seq).start()
 
             q0 = ctx + bq_idx * bq
             kv_end = jnp.minimum(kv_len, q0 + bq)
@@ -649,6 +701,11 @@ def _kernel(
                 out = acc_ref[h] / l_ref[h][:, :1]
                 bo_x2_ref[o_buf, h] = out.reshape(group, bq, head_dim)
             start_send_o(seq, bq_idx, o_buf)
+            if exact_start:
+
+                @pl.when(bq_idx == n_bq - 1)
+                def _():
+                    gap_copy(seq).wait()
 
     sem_ids_ref[0] = sem_ids_ref[1] = sem_ids_ref[2] = 0
     for i in range(4):
@@ -773,6 +830,7 @@ def _decode_kernel(
         )
 
     num_page_indices = page_indices_ref.shape[0]
+    assert bkv % page_size == 0, (bkv, page_size)
     bkv_p = bkv // page_size
     # A window block starts at the window's first key, mid-page: its keys
     # span one page more than the block.
@@ -1147,12 +1205,14 @@ def _call(
         ]
     else:
         kernel_fn = _kernel
+        exact_start = sliding_window is not None and num_tokens >= WIDE_MIXED_MIN_TOKENS
         rows = group * bs.bq
         scratch = [
             pltpu.VMEM((2, bs.bkv, *kv_cache.shape[2:]), kv_cache.dtype),
             pltpu.VMEM((2, num_kv_heads, 2, group, bs.bq, 128), q.dtype),
             pltpu.VMEM((2, num_kv_heads, group, bs.bq, head_dim), jnp.float32),
-            pltpu.SemaphoreType.DMA((4, 2)),
+            # The gap write (``gap_copy``) of wide window blocks has a fifth.
+            pltpu.SemaphoreType.DMA((5 if exact_start else 4, 2)),
             pltpu.VMEM((num_kv_heads, rows, 128), jnp.float32),
             pltpu.VMEM((num_kv_heads, rows, 128), jnp.float32),
             pltpu.VMEM((num_kv_heads, rows, head_dim), jnp.float32),

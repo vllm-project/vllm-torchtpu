@@ -420,11 +420,11 @@ def test_decode_block_sizes(page_size, pages_per_seq, window, kv_heads, fits) ->
         (128, 64, None, 128, (128, 4096, 1024)),
         (128, 64, 1024, 32, (32, 1280, 256)),  # a decode bucket
         (128, 64, None, 16, (16, 4096, 1024)),
-        (128, 64, 1024, 8192, (256, 1408, 1408)),  # wide: one tile per block
+        (128, 64, 1024, 8192, (256, 1280, 1280)),  # wide: one tile per block
         (128, 64, None, 8192, (256, 4096, 1024)),
         (256, 64, None, 128, (128, 4096, 1024)),
         (16, 24, 40, 512, (128, 192, 32)),
-        (16, 24, 40, 1024, (256, 320, 320)),
+        (16, 24, 40, 1024, (256, 304, 304)),
     ],
 )
 def test_mixed_block_sizes(page_size, pages_per_seq, window, num_tokens, expected):
