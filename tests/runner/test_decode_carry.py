@@ -680,6 +680,83 @@ def test_a_padded_carried_step_substitutes_every_real_slot_over_zero_padding(
     assert carried_outs == upload_outs
 
 
+_EVENTS = ("steady", "no_drafts", "fewer_drafts", "unmapped", "position_jump")
+
+
+def _drive(called, *, carry_on, uses_mrope, seed, steps=60):
+    """`steps` async-spec decode steps of one request through _prepare_inputs
+    and execute_model's substitution, with random rejections and random events
+    drawn from `seed`: a step with no drafts to verify (a carried step falls
+    back to the upload), a step with fewer drafts (a different token count),
+    results that do not map the request (a changed batch), and a scheduler
+    that advanced by one more token than the rejections give. Returns each
+    step's values and subtraction programs."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    rng = np.random.default_rng(seed)
+    runner = _prepare_runner(carry_on, (2, 4, 8, 16), uses_mrope, room=8 * steps)
+    req_state = types.SimpleNamespace(output_token_ids=[0] * D)
+    pre_prev = _results(runner, req_state, rejected=int(rng.integers(0, D)), step=0)
+    outs, calls = [], []
+    weights = [0.7, 0.075, 0.075, 0.075, 0.075]
+    for step in range(1, steps + 1):
+        event = _EVENTS[rng.choice(len(_EVENTS), p=weights)]
+        n_sched = 2 if event == "fewer_drafts" else D
+        runner._pre_async_results = pre_prev
+        drafts = [] if event == "no_drafts" else list(range(1, n_sched))
+        scheduler_output = types.SimpleNamespace(
+            total_num_scheduled_tokens=n_sched,
+            num_scheduled_tokens={"req0": n_sched},
+            scheduled_spec_decode_tokens={"req0": drafts} if drafts else {},
+        )
+        values, step_calls = _step(runner, called, scheduler_output)
+        outs.append(values)
+        calls.append(step_calls)
+        TPUModelRunner._modify_prev_results(runner)
+        runner.input_batch.num_tokens_no_spec[0] += n_sched
+        req_state.output_token_ids += [0] * n_sched
+        consumed = int(pre_prev.spec_decode_num_rejected_tokens[0])
+        rejected = int(rng.integers(0, n_sched)) if drafts else 0
+        pre_prev = _results(
+            runner,
+            req_state,
+            rejected=rejected,
+            step=step,
+            n_sched=n_sched,
+            mapped=event != "unmapped",
+        )
+        advance = n_sched - consumed + (event == "position_jump")
+        runner.input_batch.num_computed_tokens_cpu[0] += advance
+    return outs, calls
+
+
+@pytest.mark.parametrize("uses_mrope", [False, True])
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_carried_steps_equal_uncarried_steps_over_random_runs(
+    subtract_programs, uses_mrope, seed
+):
+    """The same random run with the carry on and off gives every step the same
+    sequence lengths, positions (all three M-RoPE rows), substituted input
+    ids and drafts, through rejections of every count, steps without drafts
+    (a carried step falls back), steps with fewer drafts, results that do not
+    map the request and a scheduler advance the rejections do not explain.
+    The carry must actually run (at least 10 carried steps per run), and with
+    it off no step is carried."""
+    off, off_calls = _drive(
+        subtract_programs, carry_on=False, uses_mrope=uses_mrope, seed=seed
+    )
+    on, on_calls = _drive(
+        subtract_programs, carry_on=True, uses_mrope=uses_mrope, seed=seed
+    )
+    for step, (a, b) in enumerate(zip(on, off)):
+        assert a == b, (step, on_calls[step], a, b)
+    carried = sum(c == [_CARRY, _SUBSTITUTED] for c in on_calls)
+    assert not any(_CARRY in c for c in off_calls)
+    assert carried >= 10, on_calls
+    # Every other step of the carried run took the unfused path (or none).
+    assert all(c in ([_CARRY, _SUBSTITUTED], [_UNFUSED], []) for c in on_calls)
+
+
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
