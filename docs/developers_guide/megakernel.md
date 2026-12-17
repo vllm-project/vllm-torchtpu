@@ -91,6 +91,7 @@ Before `create` (config only, the same on every rank, no collective):
 | `runner_forward_unsupported` | The runner class overrides `forward_model`. |
 | `model_adapter_unsupported` | A model adapter or registered model hooks own the runner path. |
 | `multimodal_inputs`, `lora_enabled`, `aux_hidden_states`, `spec_decode_unsupported`, `mrope_unsupported`, `prefix_caching_unsupported`, `kv_offload_unsupported`, `kv_connector_unsupported:<name>`, `eplb_dynamic_unsupported`, `sleep_mode_unsupported`, `routed_experts_unsupported` | The matching capability is on and not declared. |
+| `routing_counts_unsupported` | `additional_config["tpu_moe_routing_counts_dir"]` is set: the stock MoE layers count the routes, and megakernel steps do not run them. |
 | `requires_unmet:<key>` | A `SPEC.requires` setting differs from the server's (`block_size` is checked at bind instead, once vLLM has settled it). |
 
 At `create` and in the startup agreement:

@@ -170,6 +170,10 @@ RL and distillation workloads that compare TPU rollouts with an unfused `bfloat1
 
 Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_float32": true, "tpu_moe_silu_bf16": true}'`) to reproduce the unfused `bfloat16` MoE's rounding.
 
+### MoE routing counts (`additional_config`)
+
+`--additional-config '{"tpu_moe_routing_counts_dir": "<dir>"}'` (unset by default) counts, on device, the routes of each engine's real tokens to every expert of the target model's MoE layers that a `TPU_EXPERT_PLACEMENT` table can place, and rewrites `<dir>/routing-counts-*.npz` (one file per DP engine and pipeline stage) at most once a minute and at a clean shutdown, holding only each layer's table index and its routes per checkpoint expert. `<dir>` is a local path; a URI such as `gs://...` or a non-string value fails startup. `python -m vllm_torchtpu.tools.build_expert_placement` balances these files into a table. Counting only reads the routing; the compile cache key records whether routes are counted, not the directory. Not with Qwen4Exp, Muse Spark, PCP, MoE sequence parallelism, `TPU_K3_SP_PREFILL` or a fused kernel that picks the experts itself (`USE_MOE_FUSED_EP_KERNEL`, `MOE_FUSED_EP_KERNEL_IMPL`, `USE_MOE_TP_DECODE_KERNEL`); while it is set, `VLLM_TPU_MEGAKERNEL` declines.
+
 ---
 
 ## 4. Attention & KV Cache Layouts
