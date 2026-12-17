@@ -178,6 +178,9 @@ def _serve(
     saved_env = {key: os.environ.get(key) for key in _TPU_LAUNCH_ENV_KEYS}
     llm: LLM | None = None
     try:
+        # Wait for workers spawned by an earlier test in this shard to release
+        # TPU devices and the libtpu lockfile before starting a fresh engine.
+        wait_for_tpu_release()
         for key in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
             os.environ.pop(key, None)
         llm = LLM(
