@@ -80,7 +80,9 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
 from vllm_torchtpu.kernels.flash_attention.kernel import (
+    BlockSizes,
     SegmentIds,
+    calculate_vmem_usage_bytes,
     flash_attention,
 )
 from vllm_torchtpu.kernels.mla import kv_cache_utils
@@ -1692,6 +1694,40 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 self.sinks.to(torch.float32), requires_grad=False
             )
 
+    @staticmethod
+    def _select_encoder_block_sizes(
+        seq_len: int,
+        head_dim: int,
+        q_dtype: Any,
+        k_dtype: Any,
+        sliding_window: int | None,
+        vmem_capacity_bytes: int,
+        vmem_limit_bytes: int,
+        segment_ids: SegmentIds,
+    ) -> BlockSizes | None:
+        """Select 64 MiB+ VMEM tiles (with guarded single-step promotion)."""
+        if vmem_capacity_bytes < 64 * 1024 * 1024:
+            return None
+        block_q = next(b for b in (1024, 512, 256, 128) if seq_len % b == 0)
+        block_k_major = min(block_q, 512) if sliding_window is not None else block_q
+        block_k = min(block_k_major, 256 if sliding_window is not None else 512)
+        block_sizes = BlockSizes(
+            block_q=block_q, block_k_major=block_k_major, block_k=block_k, block_b=1
+        )
+        if sliding_window is None or sliding_window >= seq_len:
+            estimated = calculate_vmem_usage_bytes(
+                block_sizes, q_dtype, k_dtype, head_dim, seq_len, None, segment_ids
+            )
+            # Reserve 2x headroom for double-buffered DMA tiles in single-step mode.
+            if estimated * 2 <= vmem_limit_bytes:
+                return BlockSizes(
+                    block_q=block_q,
+                    block_k_major=seq_len,
+                    block_k=seq_len,
+                    block_b=1,
+                )
+        return block_sizes
+
     @classmethod
     def _get_encoder_flash_op(cls, sliding_window: int | None) -> Any:
         op = cls._encoder_flash_ops.get(sliding_window)
@@ -1706,18 +1742,30 @@ class PallasAttentionBackendImpl(AttentionImpl):
             kv_seg: jax.Array,
         ) -> jax.Array:
             vmem_cap = pltpu.get_tpu_info().vmem_capacity_bytes
+            vmem_limit = int(vmem_cap * 0.85)
+            seg_ids = SegmentIds(q=q_seg, kv=kv_seg)
+            block_sizes = cls._select_encoder_block_sizes(
+                q.shape[2],
+                q.shape[3],
+                q.dtype,
+                k.dtype,
+                sliding_window,
+                vmem_cap,
+                vmem_limit,
+                segment_ids=seg_ids,
+            )
             return flash_attention(
                 q,
                 k,
                 v,
-                segment_ids=SegmentIds(q=q_seg, kv=kv_seg),
+                segment_ids=seg_ids,
                 causal=False,
                 sliding_window=sliding_window,
                 sm_scale=1.0,
-                block_sizes=None,
+                block_sizes=block_sizes,
                 # None would leave the compiler's 32 MiB default scoped limit;
                 # pass the chip's VMEM capacity with 15% headroom.
-                vmem_limit_bytes=int(vmem_cap * 0.85),
+                vmem_limit_bytes=vmem_limit,
             )
 
         suffix = f"sw{sliding_window}" if sliding_window is not None else "full"

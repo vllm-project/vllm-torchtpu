@@ -16,11 +16,14 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import jax.numpy as jnp
 import pytest
 import torch
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backend import AttentionType
 
+from vllm_torchtpu.kernels.flash_attention import kernel as flash_kernel
+from vllm_torchtpu.kernels.flash_attention.kernel import BlockSizes, SegmentIds
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
@@ -99,6 +102,46 @@ def test_supports_attn_type_and_init_validation():
     assert (
         impl.forward(MagicMock(), dummy, dummy, dummy, torch.empty(0), None).shape
         == dummy.shape
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_len,head_dim,sliding_window,vmem_mib,expected",
+    [
+        # 64 MiB+ VMEM: 8K stays tiled (double-buffered single-step exceeds budget).
+        (8192, 256, 513, 64, BlockSizes(1024, 512, 256, 1)),
+        (8192, 512, None, 64, BlockSizes(1024, 1024, 512, 1)),
+        # Guarded single-step promotion when window covers full sequence and fits 2x.
+        (2048, 512, None, 64, BlockSizes(1024, 2048, 2048, 1)),
+        (512, 256, 513, 64, BlockSizes(512, 512, 512, 1)),
+        # Smaller VMEM (<64 MiB) falls back to flash_attention defaults.
+        (8192, 512, None, 32, None),
+    ],
+)
+def test_select_encoder_block_sizes(
+    monkeypatch, seq_len, head_dim, sliding_window, vmem_mib, expected
+):
+    vmem_cap = vmem_mib * 1024 * 1024
+    monkeypatch.setattr(
+        flash_kernel.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(
+            num_lanes=128, num_sublanes=8, vmem_capacity_bytes=vmem_cap
+        ),
+    )
+    seg_ids = SegmentIds(q=None, kv=None)
+    assert (
+        PallasAttentionBackendImpl._select_encoder_block_sizes(
+            seq_len,
+            head_dim,
+            jnp.bfloat16,
+            jnp.bfloat16,
+            sliding_window,
+            vmem_cap,
+            int(vmem_cap * 0.85),
+            segment_ids=seg_ids,
+        )
+        == expected
     )
 
 
