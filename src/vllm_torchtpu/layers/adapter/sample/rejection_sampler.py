@@ -722,11 +722,11 @@ def assemble_rejection_output(
     )
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
-    return selected_tokens[:batch_size], valid_slot_mask
+    return selected_tokens[:batch_size]
 
 
-# Callers such as vocab_shard_verify trace the undecorated body inside their
-# own graph.
+# The verify-fused program (tpu_runner._verify_fused_impl) traces the
+# undecorated body inside its own graph.
 _random_rejection_sample_with_segment = helper_compile(
     "random_rejection_sample_with_segment"
 )(_random_rejection_sample_impl)
