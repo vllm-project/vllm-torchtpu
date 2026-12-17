@@ -534,6 +534,7 @@ def test_qwen4_exp_qsa_validates_indexer_config() -> None:
             head_dim=128,
             scaling=128**-0.5,
             qkv_layout=unfused_qkv(),
+            main_attn_layer_name="layers.0.self_attn.attn",
             quant_config=None,
             prefix="layers.0.self_attn",
         )

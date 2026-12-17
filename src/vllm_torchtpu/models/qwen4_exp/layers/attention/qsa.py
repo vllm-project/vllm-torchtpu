@@ -84,7 +84,8 @@ class Qwen4ExpQSA(nn.Module):
     ``bind_side_caches``:
 
     * ``index_pool``: compressed keys, ``bfloat16[num_index_pages,
-      blocks_per_index_page // 2, 2, index_head_dim]``.
+      blocks_per_index_page // 2, 2, index_head_dim]``, with one index page
+      per page of the main attention layer's KV pool.
     * ``raw_ring``: recent raw keys, ``bfloat16[num_ring_slots, ring_size,
       index_head_dim]``, one slot per request.
     """
@@ -98,6 +99,7 @@ class Qwen4ExpQSA(nn.Module):
         head_dim: int,
         scaling: float,
         qkv_layout: QKVLayout,
+        main_attn_layer_name: str,
         quant_config: QuantizationConfig | None,
         prefix: str,
     ) -> None:
@@ -120,6 +122,9 @@ class Qwen4ExpQSA(nn.Module):
         self.head_dim = head_dim
         self.scaling = scaling
         self.qkv_layout = qkv_layout
+        # The attention layer whose KV pool this layer indexes. The runner
+        # sizes `index_pool` from that pool.
+        self.main_attn_layer_name = main_attn_layer_name
         self.index_num_heads: int = config.indexer_n_heads
         self.index_head_dim: int = index_head_dim
         self.compress_ratio: int = ratio

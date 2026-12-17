@@ -918,8 +918,10 @@ def test_qwen4_exp_qsa_keeps_its_indexer_cache_out_of_the_checkpoint(
     # The main attention is the layer's only vLLM KV cache layer.
     kv_layers = [n for n, m in layer.named_modules() if isinstance(m, Attention)]
     assert kv_layers == ["attn"]
-    # The runner finds the layer through this structural protocol.
+    # The runner finds the layer through this structural protocol, and sizes
+    # the index pool from the KV pool of the layer's main attention.
     assert isinstance(qsa, QsaSideCacheOwner)
+    assert qsa.main_attn_layer_name == layer.attn.layer_name
     assert qsa.index_pool.numel() == 0
     assert qsa.raw_ring.numel() == 0
 
