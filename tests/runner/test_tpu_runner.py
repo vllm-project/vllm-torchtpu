@@ -4510,6 +4510,7 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
             ),
             _sampler_topk_candidates=lambda start, end, grammar: 0,
             _sampler_applies_topk_topp=lambda: False,
+            _pad_substitute_source=lambda next_tokens: next_tokens,
         )
         runner.input_batch.max_num_logprobs = max_logprobs
         runner.input_batch.all_greedy = False
@@ -5211,6 +5212,7 @@ def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
             return fatal
 
     runner = SimpleNamespace(
+        _spec_warmup_failure_is_fatal=lambda exc: False,
         max_model_len=40960,
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
@@ -5305,6 +5307,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
 
     monkeypatch.setattr(tpu_runner.envs, "SPEC_WARMUP", True)
     runner = SimpleNamespace(
+        _spec_warmup_failure_is_fatal=lambda exc: False,
         _shard_head_owner=None,
         enforce_eager=False,
         _is_async_drafter=True,

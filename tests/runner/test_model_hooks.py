@@ -206,6 +206,7 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
         take_draft_token_ids=lambda: None,
         _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
         model_hooks=hooks,
+        _spec_warmup_failure_is_fatal=lambda exc: False,
         requests=defaultdict(lambda: NS(output_token_ids=[])),
     )
     if fatal:

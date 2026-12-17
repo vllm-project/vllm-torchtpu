@@ -1299,7 +1299,7 @@ def _rotate_precompile_sweep(
     tests/runner/test_sampler_sweeps.py trace them to check.
     """
     items = list(items)
-    if not envs.TPU_PARALLEL_PRECOMPILE or not items:
+    if not (envs.TPU_PARALLEL_PRECOMPILE or force) or not items:
         return items
     local_rank = int(os.environ.get("LOCAL_RANK", "0")) % 8
     start = local_rank * len(items) // 8
@@ -3577,6 +3577,11 @@ class TPUModelRunner(GPUModelRunner):
                     spec_dsts.append(dst)
                     spec_rows.append([src, int(new_owner), 1, dst, *row_ckpts])
             if not pairs:
+                continue
+            if fused_seed:
+                spec_dsts.extend(d for _, d in pairs)
+                key = tuple(id(raw) for raw in raws)
+                per_raw_spec.setdefault(key, (raws, []))[1].extend(spec_rows)
                 continue
             if spec_seed:
                 key = tuple(id(raw) for raw in raws)
@@ -6992,23 +6997,13 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 self._stage_timing.stage("main_forward"),
             ):
-                if model_kwargs is None:
-                    hidden_states, aux_hidden_states = self.forward_model(
-                        input_ids=input_ids,
-                        positions=self.position_ids,
-                        inputs_embeds=inputs_embeds,
-                        intermediate_tensors=intermediate_tensors,
-                    )
-                else:
-                    # forward_model keeps its signature, so its overrides
-                    # (e.g. the omni runner) are unchanged.
-                    hidden_states, aux_hidden_states = self._forward_model_with_kwargs(
-                        input_ids,
-                        self.position_ids,
-                        inputs_embeds,
-                        intermediate_tensors,
-                        model_kwargs,
-                    )
+                hidden_states, aux_hidden_states = self.forward_model(
+                    input_ids=input_ids,
+                    positions=self.position_ids,
+                    inputs_embeds=inputs_embeds,
+                    intermediate_tensors=intermediate_tensors,
+                    model_kwargs=model_kwargs,
+                )
             if self._routed_experts is not None:
                 self._routed_experts.take_forward(
                     num_tokens_padded, int(self.query_start_loc_np[num_reqs])
@@ -9801,12 +9796,17 @@ class TPUModelRunner(GPUModelRunner):
                     next_tokens_tpu = next_tokens_tpu_chunks[0]
                 else:
                     next_tokens_tpu = torch.cat(next_tokens_tpu_chunks, dim=0)
-                # Spec only (stride 1+K); pure-non-spec async keeps its
-                # stride-1 source + existing precompile.
+                # Park the source at a warmed length: spec (stride 1+K) via
+                # _park_async_spec_source, several non-spec chunks below.
                 if spec_num_rejected is not None:
                     next_tokens_tpu, spec_num_rejected = self._park_async_spec_source(
                         next_tokens_tpu, spec_num_rejected
                     )
+                elif len(next_tokens_tpu_chunks) > 1:
+                    # Several chunks' [num_reqs, 1] sources concatenated: pad
+                    # to a warmed row count so the substitution does not
+                    # compile mid-run. A single chunk parks a warmed bucket.
+                    next_tokens_tpu = self._pad_substitute_source(next_tokens_tpu)
                 self._pre_async_results = AsyncPreResults(
                     req_ids=req_ids,
                     next_tokens_tpu=next_tokens_tpu,
@@ -10198,7 +10198,8 @@ class TPUModelRunner(GPUModelRunner):
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
                 # bucket (DFlashProposer._draft_token_paddings); it never
-                # exceeds a block per request.
+                # exceeds a block per request. The proposer exists from
+                # __init__, before its draft model loads.
                 max_padded_tokens = max(
                     max_padded_tokens, self.max_num_reqs * self.drafter.block_size
                 )
@@ -10217,20 +10218,6 @@ class TPUModelRunner(GPUModelRunner):
                 **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
-
-        # Last: arming needs the drafter's MTP layer and the padding mask.
-        if envs.USE_MOE_TP_DECODE_KERNEL:
-            from vllm_torchtpu.layers.adapter.moe_tp_decode import arm
-
-            draft = self._async_drafter.draft_model if self._is_async_drafter else None
-            arm(self.model, draft)
-        self._install_model_all_reduce()
-        self._arm_hier_reduce_scatter()
-        # Loading builds programs of its own, and which ones differs from run
-        # to run. Report them here, so that the next report holds only what a
-        # precompile case read.
-        self._update_num_xla_graphs("load_model")
-        model_hooks(self).on_load(self)
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce
@@ -11155,7 +11142,15 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
-        with self._precompile_timed("compute_selected_logits"):
+        # Serving calls this under execute_model's no_grad, and dynamo guards on
+        # grad mode: warmed outside it, every entry missed and each bucket
+        # recompiled on its first served step.
+        grad = (
+            torch.no_grad()
+            if envs.VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS
+            else contextlib.nullcontext()
+        )
+        with self._precompile_timed("compute_selected_logits"), grad:
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
                     (num_tokens, hsize),
@@ -14172,7 +14167,9 @@ class TPUModelRunner(GPUModelRunner):
                 if d and d.draft_token_ids:
                     cur = d.draft_token_ids[0]
         except Exception as exc:
-            if model_hooks(self).warmup_failure_is_fatal(self, exc, will_retry=quiet):
+            if self._spec_warmup_failure_is_fatal(exc) or model_hooks(
+                self
+            ).warmup_failure_is_fatal(self, exc, will_retry=quiet):
                 raise
             if quiet:
                 # First attempt: a SymInt from the draft forward's cold compile
@@ -14299,6 +14296,10 @@ class TPUModelRunner(GPUModelRunner):
         finally:
             cc.cache_dir = saved_cache_dir
 
+    def _on_dynamo_reset(self) -> None:
+        """Hook: profile_run just called `torch._dynamo.reset()`. A subclass
+        drops whatever holds on to the graphs that reset dropped."""
+
     def profile_run(
         self,
         num_tokens: int,
@@ -14347,6 +14348,7 @@ class TPUModelRunner(GPUModelRunner):
             cc.cache_dir, cc.local_cache_dir = saved_cache
             cc.compile_sizes = saved_sizes
             torch._dynamo.reset()
+            self._on_dynamo_reset()
             synchronize_device()
 
             # Sampling subgraphs (Phase A) — uses the restored cache_dir.

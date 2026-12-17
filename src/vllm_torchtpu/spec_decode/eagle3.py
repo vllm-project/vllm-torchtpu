@@ -31,7 +31,6 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import bucket_filter
-from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -1301,6 +1300,7 @@ class Eagle3Proposer:
             "eagle_head"
         )
         self.draft_vllm_config.compilation_config = draft_compilation_config
+
         with (
             set_model_tag("eagle_head"),
             set_vllm_model_wrapper_context(

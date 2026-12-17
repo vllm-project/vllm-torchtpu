@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING, Final, cast
 import numpy as np
 import torch
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.adapter.sample.scatter_ops import scatter_slot_rows
 
