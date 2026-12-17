@@ -9038,9 +9038,11 @@ class TPUModelRunner(GPUModelRunner):
         """Precompile every torch.compile subgraph across all input buckets,
         between the model's `before_capture` and `after_warmup` hooks."""
         self._add_pipeline_chunk_buckets()
-        # Once the token buckets are final.
-        model_hooks(self).before_capture(self)
-        if self.parallel_config.pipeline_parallel_size > 1 and self._pp_handoff is None:
+        if (
+            self.parallel_config.pipeline_parallel_size > 1
+            and self._pp_handoff is None
+            and getattr(self, "_pp_wave", None) is None
+        ):
             self._pp_intermediate_tensors(1, zeros=True)
             assert self._pp_intermediate_template is not None
             if (
@@ -9052,15 +9054,29 @@ class TPUModelRunner(GPUModelRunner):
                     f"{self._pp_topk_buffer.shape[0]} rows, fewer than the "
                     f"{self.max_num_tokens} tokens a hand-off carries"
                 )
-            self._pp_handoff = PPBuffered(
-                self.device,
-                self.max_num_tokens,
-                self._pp_intermediate_template,
-                depth=envs.TPU_PP_HANDOFF_DEPTH,
-            )
-            self._pp_handoff.warmup()
-        if self._megakernel is not None:
-            self._megakernel.bind_and_warmup(self)
+            if envs.TPU_PP_HANDOFF == "buffered":
+                self._pp_handoff = PPBuffered(
+                    self.device,
+                    self.max_num_tokens,
+                    self._pp_intermediate_template,
+                    depth=envs.TPU_PP_HANDOFF_DEPTH,
+                )
+                self._pp_handoff.warmup()
+            else:
+                if ring_handoff():
+                    self._pp_wave = PPRing(
+                        self.device,
+                        self.max_num_tokens,
+                        self._pp_intermediate_template,
+                        depth=envs.TPU_PP_RING_DEPTH,
+                    )
+                else:
+                    self._pp_wave = PPWave(
+                        self.device,
+                        self.max_num_tokens,
+                        self._pp_intermediate_template,
+                    )
+                self._pp_wave.warmup()
         if self.enforce_eager:
             model_hooks(self).after_warmup(self)
             return
@@ -9365,14 +9381,36 @@ class TPUModelRunner(GPUModelRunner):
                 "before deferred compiles finish, writing an empty artifact. "
                 "Set VLLM_USE_MEGA_AOT_ARTIFACT=0 (the TPU default)."
             )
-        shape_variants.warmup_pass(
-            self.model,
-            self.vllm_config,
-            self._backbone_token_paddings(),
-            self._backbone_dummy_runs,
-            trace_first=trace_first,
-        )
-        if self._pp_handoff is not None:
+        with shape_variants.warmup() as buckets:
+            with (
+                shape_variants.trace_only() if trace_first else contextlib.nullcontext()
+            ) as deferred:
+                for num_tokens in self._backbone_token_paddings():
+                    logger.info("  -- num_tokens: %d", num_tokens)
+                    if buckets.needs_retrace(num_tokens):
+                        shape_variants.retrace(self.model, self.vllm_config, num_tokens)
+                    self._backbone_dummy_runs(num_tokens)
+                if buckets.refused:
+                    # A refusal that no trace picked up leaves a raising
+                    # closure in the live graph, which would surface as a
+                    # failed request. Fail the start instead, where it can be
+                    # read.
+                    raise shape_variants.ShapeSpecializationError(
+                        "warmup left token buckets uncompiled: "
+                        f"{sorted(buckets.refused)}"
+                    )
+            if deferred is not None:
+                started = time.perf_counter()
+                deferred.compile()
+                logger.info(
+                    "Deferred precompile of %d traces took %.1f s",
+                    buckets.traces + 1,
+                    time.perf_counter() - started,
+                )
+        if trace_first:
+            for num_tokens in self._backbone_token_paddings():
+                self._backbone_dummy_runs(num_tokens)
+        if self._pp_forward_handoff is not None:
             self._warmup_handoff_forwards()
 
     def _resolve_bf16_moe_skip_policy(self) -> moe_skip_policy.Bf16MoeSkipPolicy:
