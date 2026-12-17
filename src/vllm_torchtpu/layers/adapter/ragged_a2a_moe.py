@@ -17,7 +17,8 @@ For a layer armed at weight load (``prebuild_ragged_a2a_moe``), the quant
 method owns the EP exchange (``supports_internal_mk``): vLLM hands it this
 engine's tokens, routing runs locally, and ``layers.core.ragged_a2a_moe``
 moves each token only to the DP group members that host its experts. vLLM's
-TP all-reduce still finishes the reduction.
+TP all-reduce still finishes the reduction, except where the layer's owner
+combine returns the sum over TP.
 """
 
 import functools
@@ -31,6 +32,7 @@ from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import decode_switches
 from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
@@ -49,6 +51,9 @@ logger = init_logger(__name__)
 
 # Set on a quant method whose layer prebuild_ragged_a2a_moe armed.
 RAGGED_A2A_ARMED_ATTR = "_tpu_ragged_a2a_armed"
+# Set on an owner-combine layer by the MoE runner around its routed forward:
+# this rank's shared-expert partial, which the routed op adds before its TP sum.
+OWNER_SHARED_OUTPUT_ATTR = "_tpu_owner_shared_output"
 
 _MESH = None
 _OPS: dict[tuple, Callable[..., Any]] = {}
@@ -139,11 +144,14 @@ def _routed_rows_per_decode_step(topk: int) -> int:
     return tokens * cfg.parallel_config.data_parallel_size * topk
 
 
-def _get_op(*, topk, activation, rhs_quant_dtype):
-    key = (topk, activation, rhs_quant_dtype)
+def _get_op(*, topk, activation, rhs_quant_dtype, shared=False, owner_combine=False):
+    key = (topk, activation, rhs_quant_dtype, shared, owner_combine)
     op = _OPS.get(key)
     if op is not None:
         return op
+    keywords = decode_switches.exchange_keywords(
+        decode_switches.get(), owner_combine=owner_combine
+    )
     mesh = get_dp_tp_mesh()
     # The full-size exchange receives into one region per DP member, sized for
     # all of that member's tokens: the local permute sees the all-gather
@@ -164,6 +172,7 @@ def _get_op(*, topk, activation, rhs_quant_dtype):
         capacity_factor=envs.TPU_MOE_A2A_CAPACITY,
         route_factor=envs.TPU_MOE_A2A_ROUTE_CAPACITY,
         capacity_row_tile=CAPACITY_ROW_TILE,
+        **keywords,
     )
 
     # torch_tpu infers static argnums from annotations: every operand is jax.Array.
@@ -179,13 +188,37 @@ def _get_op(*, topk, activation, rhs_quant_dtype):
     ) -> jax.Array:
         return run(x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, experts_start)
 
+    def fn_shared(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        experts_start: jax.Array,
+        shared_output: jax.Array,
+    ) -> jax.Array:
+        return run(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            experts_start,
+            shared=shared_output,
+        )
+
+    body = fn_shared if shared else fn
     # One mesh axis per dimension: the operands carry two leading unit axes.
     spec = PartitionSpec(DP_AXIS, TP_AXIS)
     op = pallas.jax_op(
         f"pallas::ragged_a2a_moe_{len(_OPS)}",
-        fn,
+        body,
         mesh=mesh,
-        input_partition_specs=(spec,) * 8,
+        input_partition_specs=(spec,) * (8 + shared),
         # A tuple of per-output specs: a bare PartitionSpec is not a tuple, so
         # torch_tpu would read its first axis name as the whole spec.
         output_partition_specs=(spec,),
@@ -195,13 +228,17 @@ def _get_op(*, topk, activation, rhs_quant_dtype):
     _OPS[key] = op
     logger.info_once(
         "Ragged A2A MoE armed | topk=%d activation=%s dp=%d tp=%d | one-hot "
-        "permute threshold %d routed rows (full decode step: %d routed rows)",
+        "permute threshold %d routed rows (full decode step: %d routed rows) | "
+        "streamed combine %s, owner combine %s, owner tail %s",
         topk,
         activation,
         mesh.shape[DP_AXIS],
         mesh.shape[TP_AXIS],
         onehot_threshold,
         step_routed_rows,
+        "on" if keywords["streamed_combine"] else "off",
+        "on" if keywords["owner_combine"] else "off",
+        "on" if keywords["owner_tail"] else "off",
     )
     _log_capacity(mesh, topk, onehot_threshold, step_routed_rows)
     return op
@@ -310,13 +347,19 @@ def prebuild_ragged_a2a_moe(
     layer, quant_method, *, activation, rhs_quant_dtype=None
 ) -> None:
     """Arm ``quant_method`` for the exchange of ``layer`` (admitted by
-    ``admit_ragged_a2a``) and build the mesh and op at weight load, outside
-    the traced forward."""
-    _get_op(
-        topk=layer.moe_config.experts_per_token,
-        activation=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
+    ``admit_ragged_a2a``) and build the mesh and ops at weight load, outside
+    the traced forward. Decides the layer's owner combine
+    (``decode_switches.arm_owner_combine``) for the op and the MoE runner."""
+    owner_combine = decode_switches.arm_owner_combine(layer)
+    setattr(layer, OWNER_SHARED_OUTPUT_ATTR, None)
+    for shared in (False, True) if owner_combine else (False,):
+        _get_op(
+            topk=layer.moe_config.experts_per_token,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            shared=shared,
+            owner_combine=owner_combine,
+        )
     setattr(quant_method, RAGGED_A2A_ARMED_ATTR, True)
 
 
@@ -332,10 +375,22 @@ def ragged_a2a_fused_moe_gmm(
     topk: int,
     activation: str,
     rhs_quant_dtype=None,
+    shared_output: torch.Tensor | None = None,
+    owner_combine: bool = False,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` with local tokens in and out; the result still needs
-    vLLM's TP all-reduce."""
-    op = _get_op(topk=topk, activation=activation, rhs_quant_dtype=rhs_quant_dtype)
+    vLLM's TP all-reduce, except with ``owner_combine`` (the owner combine
+    armed for the layer), where it is already summed over TP and includes
+    ``shared_output`` (this rank's shared-expert partial) when given."""
+    if shared_output is not None and not owner_combine:
+        raise ValueError("shared_output needs the owner combine of the layer")
+    op = _get_op(
+        topk=topk,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        shared=shared_output is not None,
+        owner_combine=owner_combine,
+    )
     stacked = (
         hidden_states,
         w1,
@@ -346,5 +401,7 @@ def ragged_a2a_fused_moe_gmm(
         topk_ids.to(torch.int32),
         experts_start.reshape(1),
     )
+    if shared_output is not None:
+        stacked += (shared_output.to(hidden_states.dtype),)
     out = op(*(t.reshape(1, 1, *t.shape) for t in stacked))
     return out.reshape(hidden_states.shape)
