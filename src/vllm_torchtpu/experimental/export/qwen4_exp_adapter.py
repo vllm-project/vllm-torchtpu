@@ -104,6 +104,11 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MK_DRAFT": "1",
     "VLLM_TPU_MK_DRAFT_FUSED_LOOP": "1",
     "VLLM_TPU_DRAFT_LM_HEAD_FP8": "1",
+    "VLLM_TPU_MTP_DRAFT_ROWS": "1",
+    "VLLM_TPU_DRAFT_CARRY_FUSED": "1",
+    "VLLM_TPU_DRAFT_SHARD_ARGMAX": "1",
+    "VLLM_TPU_MTP_DRAFT_PADDING_MASK": "1",
+    "VLLM_TPU_PAW_SKIP_FULL": "1",
     "VLLM_TPU_QSA_DECODE_KV_BLOCK": "3328",
     # Stock decode / QSA RPA & indexer optimizations (active above wholerows=64).
     "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE": "1",
@@ -151,6 +156,7 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "MOE_ADAPTIVE_COMBINE_LANDED": "1",
     "MOE_ADAPTIVE_PREFILL_RUNGS": "1",
     "TPU_MOE_ROUTER_TOPK": "rowmax",
+    "TPU_MOE_DENSE_EXPERT_THRESHOLD": "0",
     "TPU_MOE_SINGLE_SORT": "1",
     "TPU_MOE_SKIP_PADDED_TOKENS": "1",
     # Keep adaptive_fused_moe on the rank-ordered EP mesh so _RANK_BUFFER
@@ -194,8 +200,11 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_QSA_INDEXER_HOIST_META": "1",
     "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": "1",
     "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": "1",
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE": "1",
     "VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE": "1024",
+    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": "1",
     "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": "1",
+    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK": "0",
     "VLLM_TPU_QSA_VISIBLE_BYPASS": "1",
     "VLLM_TPU_QSA_RING_SELECT": "1",
     "VLLM_TPU_QSA_RING_DMA_BATCH": "32",
@@ -363,15 +372,25 @@ def _wholestep_qsa_budget_and_max_groups(
     return budget, max_groups
 
 
-def _valid_tokens(
+def _valid_tokens_and_count(
     query_start_loc: torch.Tensor, req_dist: torch.Tensor, bucket_size: int
-) -> torch.Tensor:
-    """Returns ``[bucket_size]`` bool mask of valid tokens without ``local_scalar_dense``."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns ``(valid_mask [bucket_size], num_valid [1] int32)``."""
     qsl = query_start_loc.to(torch.int32)
     num_seqs = req_dist[2].to(torch.int32).clamp(0, qsl.shape[0] - 1)
     qsl_idx = torch.arange(qsl.shape[0], device=qsl.device, dtype=torch.int32)
     num_valid = (qsl * (qsl_idx == num_seqs).to(torch.int32)).sum()
-    return torch.arange(bucket_size, device=qsl.device, dtype=torch.int32) < num_valid
+    valid_mask = (
+        torch.arange(bucket_size, device=qsl.device, dtype=torch.int32) < num_valid
+    )
+    return valid_mask, num_valid.reshape(1)
+
+
+def _valid_tokens(
+    query_start_loc: torch.Tensor, req_dist: torch.Tensor, bucket_size: int
+) -> torch.Tensor:
+    """Returns ``[bucket_size]`` bool mask of valid tokens without ``local_scalar_dense``."""
+    return _valid_tokens_and_count(query_start_loc, req_dist, bucket_size)[0]
 
 
 _MODULE_RANK_BUFFER_MODULES: tuple[str, ...] = (
@@ -380,6 +399,7 @@ _MODULE_RANK_BUFFER_MODULES: tuple[str, ...] = (
         "vllm_torchtpu.models.qwen4_exp.experimental.kernels"
         ".adaptive_fused_moe.vllm_adapter"
     ),
+    "vllm_torchtpu.models.qwen4_exp.experimental.moe_decode",
     "vllm_torchtpu.layers.adapter.fused_moe_ep",
     "vllm_torchtpu.layers.adapter.fused_moe_decode",
     "vllm_torchtpu.layers.adapter.moe_tp_decode",
@@ -448,6 +468,51 @@ def _spmd_sequence_parallel_chunk(model: nn.Module, tp_size: int) -> Iterator[No
         yield
     finally:
         sp.chunk_rows = orig
+
+
+@contextlib.contextmanager
+def _spmd_shard_argmax_rank(model: nn.Module, tp_size: int) -> Iterator[None]:
+    """Replaces ``shard_argmax.local_candidates``'s static ``tp_rank`` int with
+    the per-rank sharded ``_export_sp_tp_rank`` buffer for SPMD AOT export."""
+    if tp_size <= 1 or not hasattr(model, _EXPORT_SP_TP_RANK_BUFFER):
+        yield
+        return
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import shard_argmax
+
+    orig = shard_argmax.local_candidates
+
+    def _spmd_local_candidates(
+        local_logits: torch.Tensor, _tp_rank: int, org_vocab_size: int
+    ) -> torch.Tensor:
+        rank = getattr(model, _EXPORT_SP_TP_RANK_BUFFER).to(torch.int64)
+        return orig(local_logits, rank, org_vocab_size)  # type: ignore[arg-type]
+
+    shard_argmax.local_candidates = _spmd_local_candidates  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        shard_argmax.local_candidates = orig
+
+
+@contextlib.contextmanager
+def _traced_token_padding_state(
+    valid_tokens: torch.Tensor, valid_count: torch.Tensor
+) -> Iterator[None]:
+    """Binds an in-graph ``TokenPaddingState`` so fused MoE decode and adaptive
+    EP MoE mask padded rows without capturing mutable host-updated buffers."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    prev = token_padding._padding_state
+    token_padding.set_padding_state(
+        token_padding.TokenPaddingState(
+            local_padding_mask=~valid_tokens.to(torch.bool),
+            local_valid_tokens=valid_count.to(torch.int32).reshape(1),
+        )
+    )
+    try:
+        yield
+    finally:
+        token_padding.set_padding_state(prev)
 
 
 def _register_module_rank_buffers(model: nn.Module) -> None:
@@ -724,10 +789,86 @@ class Qwen4ExpExportableLLM:
         if enable_megakernel and len(layers) == 48:
             self._maybe_attach_megakernel()
         self._finalize_ple_weights()
+        if layers:
+            self._arm_decode_fast_paths()
         _register_module_rank_buffers(self._model)
         _register_sp_tp_rank_buffer(
             self._model, self._export_config.tensor_parallel_size
         )
+
+    def _arm_decode_fast_paths(self) -> None:
+        """Arms post-load decode fast paths matching vLLM's live Qwen4Exp runner:
+
+        1. ``moe_decode.arm_model`` on target (with in-kernel padding mask) and
+           MTP draft so buckets above ``wholerows`` (e.g. 96, 128, 256) run the
+           fused Pallas MoE decode kernel instead of unfused GMM MoE + AR.
+        2. ``tpu_communicator.install_model_all_reduce`` so BF16 TP all-reduces
+           at ``<= VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS`` use one-shot all-gather.
+        3. ``shard_argmax.attach_fp8_head`` on the MTP draft model so non-MK
+           draft steps run FP8 vocab-sharded argmax instead of full logits gather.
+        """
+        from vllm_torchtpu.layers.adapter import token_padding
+        from vllm_torchtpu.models.qwen4_exp.experimental import (
+            moe_decode,
+        )
+        from vllm_torchtpu.models.qwen4_exp.experimental import (
+            plan as qwen4_plan,
+        )
+
+        dev: torch.device | str = "cpu"
+        for tensor in itertools.chain(self._model.parameters(), self._model.buffers()):
+            if not tensor.is_meta:
+                dev = tensor.device
+                break
+
+        padding_mask = bool(
+            qwen4_plan.value("FUSED_MOE_DECODE_KERNEL_PADDING_MASK")
+            if qwen4_plan._bound is not None
+            else _DEFAULT_MK_ENV.get("FUSED_MOE_DECODE_KERNEL_PADDING_MASK") == "1"
+        )
+        # Provide a temporary TokenPaddingState during arm_model so
+        # _padding_mask_declined() accepts in-kernel padding mask; each traced
+        # forward supplies the live in-graph state via _traced_token_padding_state.
+        prev_padding = token_padding._padding_state
+        if padding_mask and prev_padding is None:
+            token_padding.set_padding_state(
+                token_padding.TokenPaddingState(
+                    local_padding_mask=torch.zeros(1, dtype=torch.bool, device=dev),
+                    local_valid_tokens=torch.zeros(1, dtype=torch.int32, device=dev),
+                )
+            )
+        try:
+            moe_decode.arm_model(self._model, "target model", padding_mask=padding_mask)
+            if self._has_mtp and self._mtp_draft is not None:
+                moe_decode.arm_model(self._mtp_draft, "draft model")
+        finally:
+            token_padding.set_padding_state(prev_padding)
+
+        try:
+            from vllm.distributed import model_parallel_is_initialized
+
+            mp_ready = bool(model_parallel_is_initialized())
+        except Exception:
+            mp_ready = False
+        if mp_ready:
+            from vllm_torchtpu.distributed import tpu_communicator
+
+            tpu_communicator.install_model_all_reduce(
+                self._model, self._vllm_config, torch.device(dev)
+            )
+
+        if self._has_mtp and self._mtp_draft is not None:
+            fp8_head = bool(
+                qwen4_plan.value("VLLM_TPU_DRAFT_LM_HEAD_FP8")
+                if qwen4_plan._bound is not None
+                else _DEFAULT_MK_ENV.get("VLLM_TPU_DRAFT_LM_HEAD_FP8") == "1"
+            )
+            if fp8_head:
+                from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import (
+                    shard_argmax,
+                )
+
+                shard_argmax.attach_fp8_head(self._mtp_draft)
 
     @property
     def model(self) -> nn.Module:
@@ -959,7 +1100,7 @@ class Qwen4ExpExportableLLM:
                     rotary_dim=rotary_dim,
                 )
                 self._mtp_draft.model.mk_draft = self._mk_draft
-            elif "mtp=1" in mk_parts and not self._mtp_kv_dcp:
+            if "mtp=1" in mk_parts and not self._mtp_kv_dcp:
                 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (  # noqa: E501
                     qwen38_driver,
                     qwen38_mtp_tail,
@@ -1479,7 +1620,9 @@ class Qwen4ExpExportableLLM:
         from vllm.forward_context import set_forward_context
 
         _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
-        valid_tokens = _valid_tokens(query_start_loc, req_dist, int(input_ids.shape[0]))
+        valid_tokens, valid_count = _valid_tokens_and_count(
+            query_start_loc, req_dist, int(input_ids.shape[0])
+        )
         if self._unified_hybrid_pool:
             qsa_pool, ngram_pool = kv_caches[0], kv_caches[1]
             state_pool = qsa_pool
@@ -1536,6 +1679,7 @@ class Qwen4ExpExportableLLM:
         with (
             _bind_all_weights(self._model, self._expand_aliases(weights)),
             set_forward_context(attn_md, self._vllm_config),
+            _traced_token_padding_state(valid_tokens, valid_count),
             sp_ctx,
         ):
             if (sequence_parallel or replicated_token_shard) and hasattr(
@@ -1624,7 +1768,9 @@ class Qwen4ExpExportableLLM:
 
         assert self._whole is not None and self._segments is not None
         _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
-        valid_tokens = _valid_tokens(query_start_loc, req_dist, int(input_ids.shape[0]))
+        valid_tokens, valid_count = _valid_tokens_and_count(
+            query_start_loc, req_dist, int(input_ids.shape[0])
+        )
         if self._unified_hybrid_pool:
             qsa_pool, ngram_pool = kv_caches[0], kv_caches[1]
             state_pool = qsa_pool
@@ -1974,10 +2120,13 @@ class Qwen4ExpExportableLLM:
                 block_tables=loop_comp,
             )
 
+        draft_valid_count = loop_live.sum(dtype=torch.int32).reshape(1)
         with (
             _bind_all_weights(self._model, target_weights),
             _bind_all_weights(mtp, mtp_weights),
             set_forward_context(attn_md, self._vllm_config),
+            _traced_token_padding_state(loop_live, draft_valid_count),
+            _spmd_shard_argmax_rank(self._model, cfg.tensor_parallel_size),
         ):
             if use_mk_draft:
                 carry0, tok0 = mtp.mk_draft_step(
