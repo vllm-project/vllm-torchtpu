@@ -42,6 +42,13 @@ class _Extra:
 EXTRA = _Extra()  # a module-global tensor outside the forward inputs / metadata
 
 
+class _Flags:
+    k = 1
+
+
+FLAGS = _Flags()  # module-global Python state the forward branches on (guarded)
+
+
 class Backbone(torch.nn.Module):
     """L layers; each reads P params and its layer's metadata and writes a kv
     and an index cache (2L mutated inputs), like the MiniMax decode backbone."""
@@ -50,6 +57,7 @@ class Backbone(torch.nn.Module):
         super().__init__()
         g = torch.Generator().manual_seed(0)
         self.extra = extra
+        self.k = 1  # an int module attribute: Dynamo specializes and guards it
         self.emb = torch.nn.Parameter(
             torch.randn(VOCAB, D, generator=g), requires_grad=False
         )
@@ -68,6 +76,10 @@ class Backbone(torch.nn.Module):
         md = CTX.md
         x = self.emb[input_ids] if inputs_embeds is None else inputs_embeds
         x = x + positions.unsqueeze(-1).to(x.dtype) * 0.01
+        if FLAGS.k != 1:
+            x = x * FLAGS.k
+        if self.k != 1:
+            x = x * self.k
         if self.extra:
             x = x + EXTRA.t
         for i in range(L):
@@ -133,11 +145,15 @@ def env(monkeypatch):
     monkeypatch.setattr(rw, "_create_runtime_wrapper", rw._create_runtime_wrapper)
     for cls in (FakeExe, FastExe):
         fd.register_executable_class(cls)
+    from torch._dynamo.aot_compile import AOTCompiledFunction
+
+    fd.register_aot_class(AOTCompiledFunction)
     FakeExe.calls = FastExe.fast_calls = 0
     torch._dynamo.reset()
     yield
     CTX.md = None
     EXTRA.t = torch.zeros(D)
+    FLAGS.k = 1
     torch._dynamo.reset()
 
 
@@ -296,7 +312,7 @@ def test_unmatched_varying_input_stays_on_torch(env):
         ok += _run(direct, f, ref, m, r, 1)
     assert all(ok)
     (e,) = direct.entries.values()
-    assert e.state == fd._TORCH and "another tensor" in e.why
+    assert e.state == fd._TORCH and "another object" in e.why
     assert direct.stats["direct"] == 0 and direct.stats["torch"] == 6
 
 
@@ -312,7 +328,7 @@ def test_recheck_turns_off_rebound_invariant(env):
             EXTRA.t = torch.full((D,), 0.5)
         ok += _run(direct, f, ref, m, r, 1)
     (e,) = direct.entries.values()
-    assert e.state == fd._TORCH and "another tensor" in e.why
+    assert e.state == fd._TORCH and "another object" in e.why
     assert all(ok[:6]) and all(ok[-5:])
     assert not all(ok)  # the window between rebinding and the recheck is wrong
 
@@ -350,3 +366,101 @@ def test_install_on(monkeypatch):
     fd.install_fwd_direct()
     assert fd.ACTIVE is not None and fd.ACTIVE.mode == 2 and fd.ACTIVE.recheck == 64
     assert getattr(rw._create_runtime_wrapper, "_tpu_fwd_direct", False)
+
+
+def test_recheck_default_32(monkeypatch):
+    monkeypatch.delenv("TPU_HOST_FWD_DIRECT_RECHECK", raising=False)
+    from vllm_torchtpu import envs
+
+    assert envs.TPU_HOST_FWD_DIRECT_RECHECK == 32 and fd.FwdDirect().recheck == 32
+
+
+# --- served safety: Python state Dynamo guards on -----------------------------
+
+
+def _flag_steps(direct, f, ref, m, r, flip):
+    ok = []
+    for s in range(16):
+        FLAGS.k = 3 if s in flip else 1
+        ok += _run(direct, f, ref, m, r, 1)
+    return ok
+
+
+def test_changed_guarded_flag_takes_torch_path(env):
+    """A module-global flag the forward branches on changes for a few steps:
+    the reduced guard set fails, those steps run the normal path (Dynamo
+    recompiles), outputs stay bitwise; direct resumes when the flag is back."""
+    fd.install_runtime_wrapper_recorder()
+    f, ref, m, r = _pair()
+    direct = _fd()
+    ok = _flag_steps(direct, f, ref, m, r, flip={8, 9, 10})
+    assert all(ok)
+    assert direct.stats["guard_miss"] == 3 and direct.stats["direct"] == 11
+    (e,) = direct.entries.values()
+    assert e.state == fd._DIRECT and 0 < e.plan.guards.kept < e.plan.guards.total
+
+
+def test_dropping_python_guards_is_caught(env, monkeypatch):
+    """Negative control: without the EQUALS_MATCH guards the stale executable
+    is replayed after the flag changes and the outputs differ."""
+    monkeypatch.setattr(fd, "_DROPPED_GUARDS", fd._DROPPED_GUARDS | {"EQUALS_MATCH"})
+    monkeypatch.setattr(fd, "_REDUCED", {})
+    fd.install_runtime_wrapper_recorder()
+    f, ref, m, r = _pair()
+    direct = _fd()
+    ok = _flag_steps(direct, f, ref, m, r, flip={8, 9, 10})
+    assert direct.stats["guard_miss"] == 0
+    assert all(ok[:8]) and not any(ok[8:11]) and all(ok[11:])
+
+
+def _aot_pair():
+    """Served-like: vLLM's aot_compiled_fn(self, ...) (Dynamo aot_compile)."""
+    m = Backbone()
+    r = copy.deepcopy(m)
+    kw, md = _step_inputs(0)
+    CTX.md = md
+    fns = []
+    for mod in (m, r):
+        c = torch.compile(Backbone.forward, backend=_backend(), fullgraph=True)
+        with torch.no_grad():
+            fn = c.aot_compile(((mod,), dict(kw)))
+        fns.append(lambda _fn=fn, _m=mod, **k: _fn(_m, **k))
+    return fns[0], fns[1], m, r
+
+
+def test_aot_compiled_fn_direct_and_guarded_module_attr(env):
+    fd.install_runtime_wrapper_recorder()
+    f, ref, m, r = _aot_pair()
+    direct = _fd()
+    assert all(_run(direct, f, ref, m, r, 8))
+    assert direct.stats["direct"] == 6
+    (e,) = direct.entries.values()
+    assert e.plan.guards.owner.__class__.__name__ == "AOTCompiledFunction"
+    # The specialized module int changes: the normal path's guard check raises,
+    # and the direct path goes to the normal path instead of replaying.
+    m.k = 2
+    kw, md = _step_inputs(9)
+    CTX.md = md
+    with (
+        torch.no_grad(),
+        pytest.raises(RuntimeError, match="GuardManager check failed"),
+    ):
+        direct(f, **kw)
+    assert direct.stats["guard_miss"] == 1
+
+
+def test_aot_compiled_fn_without_python_guards_replays_stale(env, monkeypatch):
+    """Negative control for the aot path: with EQUALS_MATCH dropped the changed
+    module attribute is not noticed (no raise: the stale graph is replayed)."""
+    monkeypatch.setattr(fd, "_DROPPED_GUARDS", fd._DROPPED_GUARDS | {"EQUALS_MATCH"})
+    monkeypatch.setattr(fd, "_REDUCED", {})
+    fd.install_runtime_wrapper_recorder()
+    f, ref, m, r = _aot_pair()
+    direct = _fd()
+    _run(direct, f, ref, m, r, 4)
+    m.k = 2
+    kw, md = _step_inputs(9)
+    CTX.md = md
+    with torch.no_grad():
+        direct(f, **kw)
+    assert direct.stats["guard_miss"] == 0 and direct.stats["direct"] == 3
