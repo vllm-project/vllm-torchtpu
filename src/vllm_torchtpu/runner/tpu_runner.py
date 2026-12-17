@@ -3868,25 +3868,6 @@ class TPUModelRunner(GPUModelRunner):
         )
         return fn(offsets, packed, self._pool_block_split)
 
-    def _spec_seed_copies(
-        self, rows: list[list[int]], window: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Seed-copy (src, dst) for speculative crossings in one upload and one
-        program (SharedFeatures.spec_seed_rows_compiled, `spec_seed_rows`)."""
-        offsets = self.mamba_slot_read_offsets
-        assert offsets is not None
-        split = self._pool_block_split
-        out_len = self._bucket_len(len(rows) * split)
-        packed = stage_h2d_upload(
-            self, spec_seed_rows.pack_rows(rows, out_len, split, window)
-        )
-        fn = (
-            _spec_seed_rows_compiled
-            if packed.device.type == "tpu"
-            else spec_seed_rows.spec_seed_rows_impl
-        )
-        return fn(offsets, packed, split, out_len)
-
     def _mamba_column_stride(self) -> int:
         """Logical (whole-sequence) tokens per mamba block-table column, the
         allocator's stride."""
