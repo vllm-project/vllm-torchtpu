@@ -54,7 +54,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
@@ -62,7 +62,6 @@ if TYPE_CHECKING:
     from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.request import Request
 
     from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
         PoolSpanRegistration,
@@ -234,6 +233,22 @@ class _Stage3TransferGroup:
             return None
         committed = pages[-(speculative + 1)]
         return [committed]
+
+
+def _stage3_handoff_prefix(num_prompt_tokens: int, align_tokens: int) -> int:
+    """Prompt tokens a state-bearing Stage-3 producer computes and publishes.
+
+    One short of the prompt (the decode peer computes the last token for its
+    first logits), or, with ``align_tokens`` (TPU_RAIDEN_HANDOFF_ALIGN_TOKENS),
+    the largest multiple of it below that, so the published running state sits
+    on the decode's block boundary and becomes its cacheable replay
+    checkpoint; the decode recomputes the rest. A prompt shorter than one unit
+    keeps the one-token handoff.
+    """
+    keep = num_prompt_tokens - 1
+    if align_tokens > 0 and keep >= align_tokens:
+        keep = keep // align_tokens * align_tokens
+    return keep
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
@@ -769,6 +784,10 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             not self._kv_transfer_config.is_kv_producer and _prefix_aware_load_enabled()
         )
 
+    # Subclasses that own model-specific PD admission (such as experimental
+    # pooled connectors) may set this to False to skip generic validation.
+    _validate_generic_raiden_pd_config: bool = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -777,7 +796,8 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
     ):
         super().__init__(vllm_config, role, kv_cache_config)
         assert vllm_config.kv_transfer_config is not None
-        validate_raiden_pd_config(vllm_config)
+        if self._validate_generic_raiden_pd_config:
+            validate_raiden_pd_config(vllm_config)
         # pyrefly: ignore[bad-override-mutable-attribute]
         self._connector_metadata: TPUConnectorMetadata | None = None
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = (
@@ -1128,7 +1148,7 @@ class TPURaidenConnectorScheduler:
         )
 
     def _stage3_truncates_prompt(self) -> bool:
-        """Whether P must stop one token short of the prompt.
+        """Whether P must stop at the handoff prefix instead of the full prompt.
 
         Mamba state and sliding-window page recycling both key off how far P
         actually ran. A model with neither can run to the end of the prompt,
@@ -1819,6 +1839,26 @@ class TPURaidenConnectorScheduler:
             )
             if delay_free_blocks:
                 self._stage3_early_sends[req_id] = int(params["uuid"])
+
+    def _stage3_computed_tables(
+        self, table: Sequence[Sequence[int]], computed_tokens: int
+    ) -> list[list[int]]:
+        """Clips each token group's table to the pages its computed tokens cover.
+
+        The finish's tables come clipped the same way, by vLLM's
+        get_block_ids_for_computed_tokens. The scheduler allocates slots past
+        the scheduled tokens for the speculative lookahead, so when the
+        computed tokens end on a page boundary the table carries one more
+        page, holding none of them. Request-state tables keep their layout.
+        Applied under VLLM_TPU_S3_REGISTER_AHEAD_CLIP.
+        """
+        clipped = [list(ids) for ids in table]
+        for group in self._stage3_transfer_groups:
+            index = group.cache_group_index
+            if group.request_state or index >= len(clipped):
+                continue
+            clipped[index] = clipped[index][: group.page_count(computed_tokens)]
+        return clipped
 
     def request_finished(
         self,
@@ -3674,8 +3714,8 @@ class TPURaidenConnectorWorker:
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-            if self._uses_stage3_grouped_pages():
-                self._register_stage3_request_blocks_grouped(metadata)
+            if _use_raiden_dsv4_admission():
+                self._register_stage3_request_blocks_dsv4(metadata)
             elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
                 self.vllm_config
             ):
@@ -5329,16 +5369,6 @@ class TPURaidenConnectorWorker:
         if tp_group is not None and synchronous:
             self._drain_stage3_submit_outcomes()
 
-    def _stage3_dst_skip_bytes(
-        self, req_meta: Any, skip_tokens: int, num_tags: int, fa_tag_count: int
-    ) -> list[int]:
-        """Per-tag destination clips of a prefix-aware load, in transfer-tag
-        order: the FA classes skip the locally cached prefix, GDN state classes
-        always transfer whole. Models with grouped pages override this."""
-        del req_meta
-        fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-        return [fa_skip_bytes] * fa_tag_count + [0] * (num_tags - fa_tag_count)
-
     def _stage3_fa_skip_bytes(self, skip_tokens: int) -> int:
         """Use the same destination byte space for inline and queued submits."""
         if _raiden_seq_on_lane_layout():
@@ -5417,11 +5447,10 @@ class TPURaidenConnectorWorker:
         fa_skip_bytes = 0
         clip_kwargs: dict[str, Any] = {}
         if skip_tokens > 0:
-            dst_skip_bytes = self._stage3_dst_skip_bytes(
-                req_meta, skip_tokens, len(transfer_tags), fa_tag_count
+            fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
+            clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
+                len(transfer_tags) - fa_tag_count
             )
-            fa_skip_bytes = max(dst_skip_bytes, default=0)
-            clip_kwargs["dst_skip_bytes"] = dst_skip_bytes
         # Bounded-staging window: a request with more FA pages than one lease
         # holds is pulled as a chain of sub-transfers (the source controller
         # slices every paged tag identically; state tags ride whole in the
