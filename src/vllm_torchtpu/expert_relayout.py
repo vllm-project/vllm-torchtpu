@@ -1451,7 +1451,12 @@ def arm(
         return None
     if transport is None:
         transport = expert_mover.RawTransferTransport()
-        if hasattr(transport, "prewarm"):
+        if not envs.TPU_MOE_EPLB_MOVER_HOST_IMAGE:
+            logger.info(
+                "expert relayout: TPU_MOE_EPLB_MOVER_HOST_IMAGE=0, so moves copy "
+                "slots from the device"
+            )
+        else:
             try:
                 transport.prewarm(list(kept_modules.values()))
             except Exception as e:  # noqa: BLE001
