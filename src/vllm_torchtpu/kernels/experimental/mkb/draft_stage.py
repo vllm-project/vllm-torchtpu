@@ -358,6 +358,22 @@ class _Stream:
                 self._cp(j + self.depth).start()
         return j0 + len(tiles)
 
+    def dot_acc(self, j0, tiles, x, acc_ref, first):
+        """As dot, accumulating x @ tile into the f32 acc_ref (first: overwrite) - one K block of a K-split matrix."""
+        for i, chunks in enumerate(tiles):
+            j = j0 + i
+            self._cp(j).wait()
+            s = j % self.depth
+            for r0, k, c0, w in chunks:
+                y = jnp.dot(x, self.buf[s, r0:r0 + k, :w], preferred_element_type=F32)
+                if first:
+                    acc_ref[:, pl.ds(c0, w)] = y
+                else:
+                    acc_ref[:, pl.ds(c0, w)] += y
+            if j + self.depth < self.total:
+                self._cp(j + self.depth).start()
+        return j0 + len(tiles)
+
 
 def _seg2_body(rank_ref, tab_ref, *refs, kind, arp, hier, eps, swiglu, plan, total):
     from vllm_torchtpu.kernels.experimental.mkb import dense_stage, stage
@@ -441,6 +457,130 @@ def pair_gather(me, q_ref, qall_ref, bar_sem, send_sem, recv_sem, loc_sem, *, he
     cp.wait_recv()
 
 
+# ---- F2a: the context K/V write (store_context_kv) at the head of the v2 stage ----
+#
+# Served (models/minimax_m3/dspark.py store_context_kv, ONE_KV_WRITE + CONTEXT_KV_CAT): fc column-parallel
+# [5h -> h / n] -> TP all-gather -> hidden_norm -> context_kv_weight [h, L * 2d] (each layer's own-head K | V columns
+# of qkv_proj) -> per layer k_norm + rope at the context positions -> e4m3 -> cda.write_layers (halves == 1 run DMA).
+# Here: fc (5 K blocks, f32 accumulation) and wkv are the first stream tiles, the gather is an in-kernel remote-copy
+# round, the rows are built in VMEM and DMA'd by runs (cda.write_runs_batched's copies) into the aliased caches.
+# Layer i's writes are waited for just before layer i's attention.
+
+def ctx_plan(*, h, kfc, nfc, layers, d):
+    kb = kfc // SLOT_K
+    assert kb * SLOT_K == kfc, (kfc, SLOT_K)
+    return [(f"fc{b}", matrix_plan(SLOT_K, nfc)) for b in range(kb)] + [("kv", matrix_plan(h, layers * 2 * d))]
+
+
+def tp_gather(me, n, x_ref, out_ref, bar_sem, send_sems, recv_sems):
+    """x_ref [m, w] (this rank's block) -> out_ref [n, m, w] in rank order, as XLA's / tp_all_gather_small's
+    concatenation (pure data movement). bar_sem: a REGULAR semaphore owned by this round alone."""
+    for step in range(1, n):
+        pl.semaphore_signal(bar_sem, inc=1, device_id=(lax.rem(me + step, n),), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(bar_sem, n - 1)       # every peer is in this stage: its out_ref is live
+    sends = []
+    for step in range(1, n):
+        cp = pltpu.make_async_remote_copy(x_ref, out_ref.at[me], send_sems.at[step], recv_sems.at[me],
+                                          device_id=(lax.rem(me + step, n),), device_id_type=pl.DeviceIdType.MESH)
+        cp.start()
+        sends.append(cp)
+    out_ref[me] = x_ref[...]
+    for step in range(1, n):
+        t = lax.rem(me + n - step, n)
+        pltpu.make_async_copy(out_ref.at[t], out_ref.at[t], recv_sems.at[t]).wait_recv()
+    for cp in sends:
+        cp.wait_send()
+
+
+def _run_copies(runs, rows_ref, cache_ref, sem, pieces):
+    """cda.write_runs_batched's copies of one layer: rows_ref [T, 1, p, D'] (VMEM) -> cache [pages, ps, 1, p, D']."""
+    n_ref, page_ref, lo_ref, hi_ref, tok0_ref = runs
+
+    def copies(r):
+        count = hi_ref[r] - lo_ref[r]
+        out = []
+        for size in pieces:
+            off = count & ~(2 * size - 1)       # after the larger pieces
+            out.append(((count & size) != 0, pltpu.make_async_copy(
+                rows_ref.at[pl.ds(tok0_ref[r] + off, size)], cache_ref.at[page_ref[r], pl.ds(lo_ref[r] + off, size)],
+                sem)))
+        return out
+
+    def each(method):
+        def body(r, c):
+            for todo, cp in copies(r):
+                pl.when(todo)(getattr(cp, method))
+            return c
+        lax.fori_loop(0, n_ref[0], body, 0)
+
+    return lambda: each("start"), lambda: each("wait")
+
+
+def ctx_runs(seq_lens, block_tables, qsl, num_tokens, cache_shape, *, dcp, head_ranks, rank):
+    """cda.write_kv's XLA preamble for a halves == 1 cache [pages, ps, 1, p, D']: the context tokens' (page, slot)
+    -> token_runs (num_runs [1], page, lo, hi, tok0) for ctx_in_parent's run copies."""
+    from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
+    from vllm_torchtpu.models.minimax_m3.kernels.msa_write import max_write_runs, token_runs
+    num_pages, page_size, words = cache_shape[:3]
+    assert words == 1 and cda._halves(cache_shape[1:], dcp // head_ranks) == 1, cache_shape
+    max_seqs = seq_lens.shape[0]
+    tables = block_tables.reshape(max_seqs, -1)
+    seq, pos, valid = cda._token_layout(seq_lens, qsl, num_tokens)
+    holder, slot = cda._page_slot(pos, page_size=page_size, dcp=dcp, head_ranks=head_ranks)
+    mine = valid & (holder == rank % head_ranks)
+    col = pos // page_size // dcp
+    page = jnp.where(mine, cda._token_pages(tables, seq, col), num_pages)
+    n, rp, lo, hi, t0 = token_runs(page.astype(jnp.int32), slot.astype(jnp.int32), num_pages,
+                                   max_write_runs(num_tokens, max_seqs, page_size))
+    return n.reshape(1), rp, lo, hi, t0
+
+
+def ctx_stream(wfc, wkv):
+    """ctx_plan's tiles: wfc [5h, h / n] (this rank's fc columns) in SLOT_K row blocks, then wkv [h, L * 2d]."""
+    kb = wfc.shape[0] // SLOT_K
+    return jnp.concatenate([pretile(wfc[b * SLOT_K:(b + 1) * SLOT_K]) for b in range(kb)] + [pretile(wkv)], 0)
+
+
+def ctx_tiles(*, h, kfc, nfc, layers, d):
+    return sum(len(t) for _, t in ctx_plan(h=h, kfc=kfc, nfc=nfc, layers=layers, d=d))
+
+
+def ctx_in_parent(st, j, tl, me, *, n, layers, d, rd, eps, kb, aux, hn, kn, ccos, csin, runs, caches, pieces,
+                  scr, k_scale=None, v_scale=None):
+    """The context K/V write. scr = (acc [tc, nfc] f32, part [tc, nfc] bf16, gat [n, tc, nfc] bf16, ctx [tc, h] bf16,
+    kv [tc, L * 2d] bf16, rows [L, tc, 1, p, D'] cache dtype, bar REGULAR, send DMA (n,), recv DMA (n,),
+    wsem DMA (L,)). Returns (next stream index, per-layer write waits)."""
+    acc, part, gat, ctx, kv, rows, bar, send, recv, wsem = scr
+    nfc = part.shape[1]
+    for b in range(kb):
+        j = st.dot_acc(j, tl[f"fc{b}"], aux[:, b * SLOT_K:(b + 1) * SLOT_K], acc, b == 0)
+    part[...] = acc[...].astype(BF16)
+    tp_gather(me, n, part, gat, bar, send, recv)
+    for r in range(n):
+        ctx[:, r * nfc:(r + 1) * nfc] = gat[r]
+    j = st.dot(j, tl["kv"], _norm_rows(ctx[...], hn[...], eps).astype(BF16), kv)
+    c, s = ccos[...], csin[...]
+    dt = rows.dtype
+    lim = float(jnp.finfo(dt).max)
+
+    def q8(x, scale):
+        x = x.astype(F32)
+        if scale is not None:
+            x = x / scale
+        return jnp.clip(x, -lim, lim).astype(dt)
+
+    waits = []
+    rows[...] = jnp.zeros(rows.shape, dt)
+    for i in range(layers):
+        k = _rope_vals(_norm_rows(kv[:, 2 * i * d:(2 * i + 1) * d], kn[i:i + 1, :], eps).astype(BF16), c, s, rd)
+        rows[i, :, 0, 0, :] = q8(k, k_scale)
+        rows[i, :, 0, 1, :] = q8(kv[:, (2 * i + 1) * d:(2 * i + 2) * d], v_scale)
+        start, wait = _run_copies(runs, rows.at[i], caches[i], wsem.at[i], pieces)
+        start()
+        waits.append(wait)
+    return j, waits
+
+
 # ---- v2: the whole draft layer stack (+ lm_head) in one kernel ----
 #
 # One pre-tiled stream for the step: qkv_0, then per layer (o, gu, d, next) with next = qkv_{i+1} or the lm_head.
@@ -474,16 +614,26 @@ def _rope_vals(x, c, s, rd):
 
 
 def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts, *refs, layers, t, hq, d, rd, eps,
-               swiglu, arp, hier, ag, mparts, plan, total, nreq, emb_reduced):
+               swiglu, arp, hier, ag, mparts, plan, total, nreq, emb_reduced, ctx=None):
     from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
     from vllm_torchtpu.kernels.experimental.mkb import dense_stage, layer as mkl, stage
     from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
-    emb, cos2, sin2, nw_in, nw_post, qn, kn, wt = refs[:8]
-    caches = refs[8:8 + layers]
-    logits = refs[8 + layers]
+    if ctx is not None:     # F2a: run scalars, then ctx inputs after kn; caches written through
+        runs, refs = refs[:5], refs[5:]
+    emb, cos2, sin2, nw_in, nw_post, qn, kn = refs[:7]
+    refs = refs[7:]
+    if ctx is not None:
+        aux, hn, ccos, csin = refs[:4]
+        refs = refs[4:]
+    wt = refs[0]
+    caches = refs[1:1 + layers]
+    logits = refs[1 + layers]
+    refs = refs[2 + layers:]
     (buf, sems, res_v, xa_v, s_v, gu_v, act_v, qkv_v, a_v, q_v, k_v, v_v, qall_v, att_v, lse_v, o_v,
-     pg_bar, pg_send, pg_recv, mg_bar, pg_loc) = refs[9 + layers:30 + layers]
-    rest = refs[30 + layers:]
+     pg_bar, pg_send, pg_recv, mg_bar, pg_loc) = refs[:21]
+    rest = refs[21:]
+    if ctx is not None:
+        ctx_scr, rest = rest[:10], rest[10:]
     att_scr, mg_scr = rest[:6], rest[6:]
     st = _Stream(wt, buf, sems, total)
     st.prime()
@@ -498,12 +648,18 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
     def nrm(x, w):
         return _norm_rows(x, w, eps).astype(BF16)
 
+    waits = [None] * layers
+    j = 0
+    if ctx is not None:
+        j, waits = ctx_in_parent(st, j, tl, me, n=ctx["n"], layers=layers, d=d, rd=rd, eps=eps, kb=ctx["kb"], aux=aux,
+                                 hn=hn, kn=kn, ccos=ccos, csin=csin, runs=runs, caches=caches, pieces=ctx["pieces"],
+                                 scr=ctx_scr, k_scale=ctx["k_scale"], v_scale=ctx["v_scale"])
     a_v[...] = jnp.zeros(a_v.shape, a_v.dtype)
     if emb_reduced:     # the served embedding (already all-reduced over its distinct rows)
         res_v[...] = emb[...]
     else:
         ar(emb, res_v)
-    j = st.dot(0, tl["qkv0"], nrm(res_v[...], nw_in[0:1, :]), qkv_v)
+    j = st.dot(j, tl["qkv0"], nrm(res_v[...], nw_in[0:1, :]), qkv_v)
     c, s = cos2[...], sin2[...]
     for i in range(layers):
         for hh in range(hq):
@@ -512,6 +668,8 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
         k_v[...] = _rope_vals(nrm(qkv_v[0:t, hq * d:(hq + 1) * d], kn[i:i + 1, :]), c, s, rd)
         v_v[...] = qkv_v[0:t, (hq + 1) * d:(hq + 2) * d]
         pair_gather(me, q_v, qall_v, pg_bar, pg_send, pg_recv, pg_loc, heads=hq)
+        if waits[i] is not None:
+            waits[i]()          # this layer's context K/V is in the cache
         cda.attend_in_parent(ag, nreq, scal, qall_v, caches[i], att_v, lse_v, scratch=att_scr)
         with mkl.barrier(plm, mg_bar):
             mparts.kern(meta_ref, att_v, lse_v, q_v, k_v, v_v, o_v, *mg_scr)
@@ -534,17 +692,33 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
 def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd, emb, cos2, sin2, nw_in, nw_post,
               qn, kn, wt, caches, meta, scalars, num_cols, window, sm_scale, rank, tab, depth=6, block=7,
               emb_reduced=False, attend_opt=frozenset({"pagemask", "pf3"}), dcp=2, head_ranks=2, k_scale=None,
-              v_scale=None):
+              v_scale=None, ctx=None):
     """v2 per rank: the draft layers + lm_head in one call. emb [rows, h] (pre-AR), cos2 / sin2 [t, d] f32,
     nw_in [layers + 1, h] f32 (last = final norm), nw_post [layers, h], qn / kn [layers, d], wt [tiles, SLOT_K,
     SLOT_N], caches: layers paged e4m3 caches, meta i32 [2] (peer, dcp rank), scalars: window_scalars' 5 arrays.
-    Returns logits [rows, vs] bf16."""
+    Returns logits [rows, vs] bf16.
+
+    ctx (F2a, optional): dict(aux [tc, 5h] bf16 (the target's aux hidden states), hn [h] (hidden_norm, hoisted),
+    ccos / csin [tc, d] f32 (context positions), runs = (num_runs [1], page, lo, hi, tok0) of the context tokens'
+    cache slots (cda.write_kv's layout + token_runs)). wt then starts with ctx_plan's tiles (fc K blocks, wkv); the
+    caches are written through (plain HBM-pinned operands, no input_output_aliases next to remote DMA: an aliased
+    operand of this collective call gets an XLA copy in and out, 2 x 640 MiB per step; mkb c32_layer.hbm_caches)."""
     from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
     from vllm_torchtpu.kernels.experimental.mkb import dense_stage
     from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
     q = hq * d
     qkv = q + 2 * d
     plan = full_plan(layers=layers, h=h, q=q, ff=ff, qkv=qkv, vs=vs)
+    cfg = None
+    if ctx is not None:
+        aux = ctx["aux"]
+        tc, kfc = aux.shape
+        nfc = h // n
+        plan = ctx_plan(h=h, kfc=kfc, nfc=nfc, layers=layers, d=d) + plan
+        ps = caches[0].shape[1]
+        longest = min(ps, tc)
+        cfg = dict(n=n, kb=kfc // SLOT_K, pieces=tuple(1 << b for b in reversed(range(longest.bit_length()))),
+                   k_scale=k_scale, v_scale=v_scale)
     total = sum(len(x) for _, x in plan)
     assert wt.shape == (total, SLOT_K, SLOT_N), (wt.shape, total)
     nreq = scalars[2].shape[0]          # cache_lens [R]: the padded request count of the bucket
@@ -561,23 +735,40 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
                pltpu.VMEM((t, d), BF16), pltpu.VMEM((t, 2 * hq, d), BF16), pltpu.VMEM((t, 2 * hq, d), BF16),
                pltpu.VMEM((nreq, 1, block * 2 * hq), F32), pltpu.VMEM((t, hq, d), BF16),
                pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(()), pltpu.SemaphoreType.DMA(()),
-               pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(())] + list(cda.attend_scratch(ag)) + list(mparts.scratch)
+               pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(())]
+    if ctx is not None:
+        cshape = caches[0].shape
+        scratch += [pltpu.VMEM((tc, nfc), F32), pltpu.VMEM((tc, nfc), BF16), pltpu.VMEM((n, tc, nfc), BF16),
+                    pltpu.VMEM((tc, h), BF16), pltpu.VMEM((tc, layers * 2 * d), BF16),
+                    pltpu.VMEM((layers, tc, 1, cshape[3], cshape[4]), caches[0].dtype),
+                    pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA((n,)), pltpu.SemaphoreType.DMA((n,)),
+                    pltpu.SemaphoreType.DMA((layers,))]
+    scratch += list(cda.attend_scratch(ag)) + list(mparts.scratch)
     vm, anyspec = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
-    ins = [emb, cos2, sin2, nw_in.astype(F32), nw_post.astype(F32), qn.astype(F32), kn.astype(F32), wt, *caches]
-    specs = [vm] * 7 + [anyspec] * (1 + layers)
+    ins = [emb, cos2, sin2, nw_in.astype(F32), nw_post.astype(F32), qn.astype(F32), kn.astype(F32)]
+    if ctx is not None:
+        ins += [aux, ctx["hn"].reshape(1, h).astype(F32), ctx["ccos"], ctx["csin"]]
+    ins += [wt, *caches]
+    specs = [vm] * (len(ins) - 1 - layers) + [anyspec] * (1 + layers)
     sc = [rank.reshape(1).astype(jnp.int32), jnp.asarray(tab, jnp.int32), meta.reshape(2).astype(jnp.int32),
           *[x.astype(jnp.int32) for x in scalars]]
+    if ctx is not None:
+        nr, page, lo, hi, tok0 = ctx["runs"]
+        sc += [nr.reshape(1).astype(jnp.int32), page.astype(jnp.int32), lo.astype(jnp.int32), hi.astype(jnp.int32),
+               tok0.astype(jnp.int32)]
+        # write-through: pin to HBM so XLA never stages a (read-only to it) cache in a temporary
+        ins = ins[:-layers] + [pltpu.with_memory_space_constraint(c, pltpu.HBM) for c in caches]
     return pl.pallas_call(
         functools.partial(_full_body, layers=layers, t=t, hq=hq, d=d, rd=rd, eps=float(eps), swiglu=tuple(swiglu),
                           arp=arp, hier=ar_mode != "flat", ag=ag, mparts=mparts,
                           plan=tuple((nm, tuple(tuple(c) for c in x)) for nm, x in plan), total=total, nreq=nreq,
-                          emb_reduced=bool(emb_reduced)),
+                          emb_reduced=bool(emb_reduced), ctx=cfg),
         out_shape=jax.ShapeDtypeStruct((rows, vs), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=len(sc), grid=(1,), in_specs=specs,
                                                out_specs=vm, scratch_shapes=scratch),
         compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20,
                                              disable_bounds_checks=True),
-        name=f"ds_full-t{t}-{ar_mode}",
+        name=f"ds_full-t{t}-{ar_mode}{'-ctx' if ctx is not None else ''}",
     )(*sc, *ins)
 
 
