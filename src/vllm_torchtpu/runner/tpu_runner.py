@@ -825,6 +825,7 @@ class TPUModelRunner(GPUModelRunner):
         else:
             self.kv_cache_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
         self._hidden_states_dtype = cast(torch.dtype, self.dtype)
+        self._logits_dtype = self._hidden_states_dtype
 
         # Compile bucket + padding (TPU AOT compile rounds inputs up).
         self.sliding_window = self.model_config.get_sliding_window()
@@ -6044,26 +6045,43 @@ class TPUModelRunner(GPUModelRunner):
     def _dummy_logits(self, num_reqs: int) -> torch.Tensor:
         return torch.zeros(
             (num_reqs, self.vocab_size),
-            dtype=self._hidden_states_dtype,
+            dtype=self._logits_dtype,
         ).to(self.device)
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
+        verify_paddings = self._verify_logits_paddings()
+        dp_lockstep_reqs = (
+            self.num_reqs_max_model_len if self._dp_lockstep_enabled() else None
+        )
         with self._precompile_timed("compute_selected_logits"):
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
                     (num_tokens, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
+                index_lens: set[int] = set()
                 for num_reqs in self.num_reqs_paddings:
+                    index_lens.add(num_reqs)
+                    if num_reqs >= min(num_tokens, self.max_num_reqs):
+                        break
+                # Spec-verify chunks gather up to padded_logits_length rows, and
+                # DP-lockstep idle ranks pass num_reqs_max_model_len indices
+                # regardless of the peer-driven num_tokens bucket.
+                for num_rows in verify_paddings:
+                    if num_rows <= num_tokens:
+                        index_lens.add(num_rows)
+                if dp_lockstep_reqs is not None:
+                    index_lens.add(dp_lockstep_reqs)
+                for num_reqs in sorted(index_lens):
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(dummy_hidden, indices)
+                    if not self.is_pooling_model:
+                        self._logits_dtype = out.dtype
                     synchronize_tensors(out)
                     logger.info(
                         "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
                     )
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
-                        break
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
@@ -6074,6 +6092,8 @@ class TPUModelRunner(GPUModelRunner):
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
                 out = self.compute_logits_from_hidden_states(dummy_hidden)
+                if not self.is_pooling_model:
+                    self._logits_dtype = out.dtype
                 synchronize_tensors(out)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
@@ -6144,7 +6164,7 @@ class TPUModelRunner(GPUModelRunner):
             for num_reqs in self.num_reqs_paddings:
                 dummy_logits = self._dummy_logits(num_reqs)
                 dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
+                    (num_reqs, 1), dtype=dummy_logits.dtype
                 ).to(self.device)
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
@@ -6230,12 +6250,16 @@ class TPUModelRunner(GPUModelRunner):
         # buckets (non-spec / pure-async), plus the bounded stride-(1+K) span
         # async eagle3 parks (max_num_reqs*(1+K); see sample_tokens) so the spec
         # substitute doesn't recompile per real num_reqs.
-        next_lens = list(self.num_reqs_paddings)
+        next_lens = [(n, torch.int64) for n in self.num_reqs_paddings]
         if self._is_async_drafter:
             assert self.speculative_config is not None
-            next_lens.append(
-                self.max_num_reqs * (1 + self.speculative_config.num_speculative_tokens)
+            spec_len = self.max_num_reqs * (
+                1 + self.speculative_config.num_speculative_tokens
             )
+            # Async spec assemblers match the drafter's output dtype (int32 for
+            # EAGLE3/MTP/DSpark d2t remaps, int64 for plain argmax DFlash).
+            next_lens.append((spec_len, torch.int32))
+            next_lens.append((spec_len, torch.int64))
         with self._precompile_timed("substitute_placeholder_token"):
             for num_tokens in self.num_tokens_paddings:
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
@@ -6247,8 +6271,8 @@ class TPUModelRunner(GPUModelRunner):
                 pre_next_tokens_indices = torch.full(
                     (num_tokens,), -1, dtype=torch.int32
                 ).to(self.device)
-                for nlen in next_lens:
-                    next_tokens = torch.zeros(nlen, dtype=torch.int64).to(self.device)
+                for nlen, next_dtype in next_lens:
+                    next_tokens = torch.zeros(nlen, dtype=next_dtype).to(self.device)
                     out = _substitute_placeholder_token(
                         input_ids,
                         cur_input_indices,
@@ -6256,7 +6280,12 @@ class TPUModelRunner(GPUModelRunner):
                         next_tokens,
                     )
                     synchronize_tensors(out)
-                    logger.info("  -- num_tokens: %d, next_len: %d", num_tokens, nlen)
+                    logger.info(
+                        "  -- num_tokens: %d, next_len: %d, next_dtype: %s",
+                        num_tokens,
+                        nlen,
+                        next_dtype,
+                    )
 
     def _precompile_rejection_sampler(self) -> None:
         """Warm the spec-decode verify path so it doesn't recompile at runtime.
@@ -6312,10 +6341,7 @@ class TPUModelRunner(GPUModelRunner):
                     break
                 # padded_logits_length-shaped inputs; dtypes mirror
                 # get_spec_decode_metadata so the graph is byte-identical.
-                dummy_logits = torch.zeros(
-                    (num_tokens, self.vocab_size),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
+                dummy_logits = self._dummy_logits(num_tokens)
                 draft_token_ids = torch.zeros(num_tokens, dtype=torch.int32).to(
                     self.device
                 )
@@ -6408,7 +6434,7 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     warm_temps = torch.zeros(
                         (num_tokens, 1),
-                        dtype=self._hidden_states_dtype,
+                        dtype=dummy_logits.dtype,
                     ).to(self.device)
                     warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
                         self.device
@@ -6426,11 +6452,12 @@ class TPUModelRunner(GPUModelRunner):
                         num_tokens,
                         num_reqs,
                     )
+                    bonus_ids_ng = self._greedy_sample(bonus_logits_ng).view(-1)
                     grammar_out = self.rejection_sampler(
                         draft_token_ids=draft_token_ids,
                         num_draft_tokens=draft_lengths,
                         target_logits=target_logits_ng,
-                        bonus_token_ids=self._greedy_sample(bonus_logits_ng).view(-1),
+                        bonus_token_ids=bonus_ids_ng,
                         segment_ids=segment_ids,
                         group_indices=group_indices,
                         max_draft_tokens=k,
@@ -6450,7 +6477,9 @@ class TPUModelRunner(GPUModelRunner):
                         draft_token_ids=draft_token_ids,
                         num_draft_tokens=draft_lengths,
                         target_logits=target_logits_ng,
-                        bonus_token_ids=bonus_token_ids,
+                        # int64 bonus IDs match _sample_spec_verify_chunk's
+                        # sample_from_logits output.
+                        bonus_token_ids=bonus_ids_ng,
                         segment_ids=segment_ids,
                         group_indices=group_indices,
                         max_draft_tokens=k,
@@ -6572,9 +6601,15 @@ class TPUModelRunner(GPUModelRunner):
                         "to start a producer whose first live proposal would "
                         "hit the same failure"
                     )
-        logger.info(
-            "PCP MTP prefill warmup compiled %d graphs", self.num_xla_graphs - n0
-        )
+        if self.check_recompilation:
+            logger.info(
+                "PCP MTP prefill warmup compiled %d graphs", self.num_xla_graphs - n0
+            )
+        else:
+            logger.info(
+                "PCP MTP prefill warmup finished "
+                "(set VLLM_XLA_CHECK_RECOMPILATION=1 to count compiled graphs)"
+            )
 
     def _warmup_one_pcp_mtp_prefill(self, P: int, quiet: bool = False) -> bool:
         """Run one synthetic PCP prefill through target sampling + K1 propose."""
@@ -6911,7 +6946,15 @@ class TPUModelRunner(GPUModelRunner):
                     if int(R) > 1:
                         self._warmup_spec_batch(int(R), P_small, greedy=True)
                         self._warmup_spec_batch(int(R), P_small, greedy=False)
-        logger.info("spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0)
+        if self.check_recompilation:
+            logger.info(
+                "spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0
+            )
+        else:
+            logger.info(
+                "spec-decode warmup finished "
+                "(set VLLM_XLA_CHECK_RECOMPILATION=1 to count compiled graphs)"
+            )
 
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
         """Request counts to warm: the first count at which any program bucket
