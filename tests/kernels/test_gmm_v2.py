@@ -984,7 +984,7 @@ def test_gmm_v2_rejects_partial_m_buckets_with_split_k(monkeypatch):
         (256, 32, 48, 16),  # decode: one tile per group, one-slab buckets
         (128, 16, 32, 16),
         (256, None, 256, 64),  # bound unknown
-        (1024, 128, 256, 64),  # groups too large for 4 one-slab buckets
+        (1024, 128, 384, 64),  # groups too large for 4 one-slab buckets
     ],
 )
 def test_calculate_tiling_fits_tiles_to_small_groups(
@@ -1011,6 +1011,58 @@ def test_calculate_tiling_fits_tiles_to_small_groups(
     lhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
     tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, 58 * 1024 * 1024, "silu")
     assert (tiles.tile_m, tiles.bucket_base) == (tile_m, bucket_base), tiles
+
+
+@pytest.mark.parametrize(
+    ("size_k", "size_n", "tile_m"),
+    # 2304 x 2304 fused tiles take six 64-row buckets; larger tiles keep four.
+    [(2304, 2304, 384), (4096, 4096, 256)],
+)
+def test_calculate_tiling_adds_buckets_for_small_tiles(
+    monkeypatch, size_k, size_n, tile_m
+):
+    _validation_tpu_info(monkeypatch)
+    dims = Dimensions(
+        size_m=8192,
+        size_k=size_k,
+        size_n=size_n,
+        size_group=16,
+        size_lhs_group=16,
+        size_lhs_sublane=16,
+    )
+    rhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float4_e2m1fn,
+        quant_block_size=16,
+        dtype=jnp.float4_e2m1fn,
+        has_scale=True,
+    )
+    lhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
+    tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, 58 * 1024 * 1024, "silu")
+    assert (tiles.tile_m, tiles.bucket_base) == (tile_m, 64), tiles
+
+
+def test_calculate_tiling_keeps_four_buckets_for_quantized_lhs(monkeypatch):
+    """An fp8-quantized lhs (dense quantized linears) keeps four buckets."""
+    _validation_tpu_info(monkeypatch)
+    dims = Dimensions(
+        size_m=8192,
+        size_k=2304,
+        size_n=2304,
+        size_group=1,
+        size_lhs_group=1,
+        size_lhs_sublane=16,
+    )
+    rhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=2304,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    lhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn, quant_block_size=2304, dtype=jnp.bfloat16
+    )
+    tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, 58 * 1024 * 1024)
+    assert tiles.tile_m == 4 * tiles.bucket_base, tiles
 
 
 @pytest.mark.parametrize(

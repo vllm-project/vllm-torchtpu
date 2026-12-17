@@ -1029,6 +1029,15 @@ def kernel_main(
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
 
 
+# Largest dequantized weight tile (k x n, both projections of a fused
+# activation) that gets six M buckets rather than four. Measured, not derived:
+# on 2304 x 2304 FP4 / FP8 expert tiles with ~256-row groups, five to seven
+# buckets ran 23% faster than four alone, but in the served program six ran
+# as fast as five and faster than seven, as each bucket compiles its own copy
+# of the tile body. Larger tiles keep four; smaller ones take six unmeasured.
+_MAX_ELEMS_FOR_EXTRA_BUCKETS = 2304 * 2304
+
+
 def calculate_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
@@ -1175,8 +1184,21 @@ def calculate_tiling(
     # Partial-M buckets are only correct with a single K step (see
     # run_matmul_step), so a split K keeps one bucket.
     max_num_buckets = 4 if pl.cdiv(dims.size_k, tile_k) == 1 else 1
+    # Each bucket compiles its own copy of the tile body. Block-quantized
+    # weight tiles that are dequantized for a bf16 lhs and hold up to
+    # _MAX_ELEMS_FOR_EXTRA_BUCKETS weights take two more buckets, so a group
+    # of a few hundred rows runs in one grid step instead of paying its weight
+    # tile's dequantization and MXU push again on a short remainder tile.
+    num_m_buckets = max_num_buckets
+    if (
+        max_num_buckets > 1
+        and not lhs_cfgs.should_quantize
+        and rhs_cfgs.should_dequantize_before_matmul
+        and fuse_act_factor * tile_k * tile_n <= _MAX_ELEMS_FOR_EXTRA_BUCKETS
+    ):
+        num_m_buckets += 2
     bucket_base = tile_m
-    for _ in range(1, max_num_buckets):
+    for _ in range(1, num_m_buckets):
         new_tile_m = tile_m + bucket_base
         if new_tile_m > dims.size_m:
             break
@@ -1184,6 +1206,8 @@ def calculate_tiling(
             break
         tile_m = new_tile_m
 
+    # The decode group-sized tiles below stay within max_num_buckets one-slab
+    # buckets, not num_m_buckets.
     if max_num_buckets > 1 and dims.max_group_size is not None:
         # A group starts anywhere in a sublane slab, so a tile of
         # max_group_size + sublane - 1 rows takes any group in one step, and
