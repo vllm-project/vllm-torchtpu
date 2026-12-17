@@ -36,7 +36,7 @@ TPU changes:
 
 import re
 from collections.abc import Iterable
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -68,6 +68,17 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 )
 
 from .config import ErgoConfig
+from .fused_qkv_postproc import (
+    precompute_interleaved_rope_cos_sin_128,
+    register_ergo_fused_qkv_rpa_op,
+    run_ergo_fused_qkv_rpa,
+)
+from .fused_residual_norm import (
+    can_use_fused_residual_norm,
+    fused_residual_norm,
+    fused_residual_norm_enabled,
+    register_fused_residual_norm_ops,
+)
 from .layers import ErgoResidualGate, ErgoRMSNorm
 from .moe import ErgoMLP, ErgoMoE
 from .ops.sp_fp8_ag import all_gather_tokens_fp8_wire, prebuild_sp_fp8_ag_ops
@@ -167,22 +178,56 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+    def _build_attn_op(self) -> Any:
+        return register_ergo_fused_qkv_rpa_op(
+            self.attn,
+            self.q_norm,
+            self.k_norm,
+            self.rotary_emb,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        )
+
+    @property
+    def attn_op(self) -> Any:
+        if "_attn_op_instance" not in self.__dict__:
+            self._attn_op_instance = self._build_attn_op()
+        return self._attn_op_instance
+
     def forward(
         self,
         positions: torch.Tensor,
         x: torch.Tensor,
         *,
         reduce_results: bool = True,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
-        q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
-        q = self.q_norm(q.reshape(-1, self.num_heads, self.head_dim))
-        k = self.k_norm(k.reshape(-1, self.num_kv_heads, self.head_dim))
-        if self.rotary_emb is not None:
-            # FP32 inputs keep the FP32 cos/sin table; round once afterwards.
-            q, k = self.rotary_emb(positions, q.float(), k.float())
-            q, k = q.to(x.dtype), cast(torch.Tensor, k).to(x.dtype)
-        out = self.attn(q.flatten(1), k.flatten(1), v)
+        attn_op_handle = self.__dict__.get("_attn_op_instance")
+        out = (
+            run_ergo_fused_qkv_rpa(
+                attn_op_handle,
+                qkv,
+                positions,
+                self.q_norm,
+                self.k_norm,
+                self.rotary_emb,
+                self.attn,
+                rope_cos_sin=rope_cos_sin,
+            )
+            if attn_op_handle is not None
+            else None
+        )
+        if out is None:
+            q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
+            q = self.q_norm(q.reshape(-1, self.num_heads, self.head_dim))
+            k = self.k_norm(k.reshape(-1, self.num_kv_heads, self.head_dim))
+            if self.rotary_emb is not None:
+                # FP32 inputs keep the FP32 cos/sin table; round once afterwards.
+                q, k = self.rotary_emb(positions, q.float(), k.float())
+                q, k = q.to(x.dtype), cast(torch.Tensor, k).to(x.dtype)
+            out = self.attn(q.flatten(1), k.flatten(1), v)
         partial = self.wo(out)[0]
         if reduce_results and self.tp_size > 1:
             return tensor_model_parallel_all_reduce(partial)
@@ -225,20 +270,67 @@ class ErgoDecoderLayer(nn.Module):
         *,
         sequence_parallel: bool = False,
         num_tokens: int | torch.SymInt | None = None,
-    ) -> torch.Tensor:
+        attn_in: torch.Tensor | None = None,
+        next_norm_weight: torch.Tensor | None = None,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """Maps the FP32 residual stream to the next layer's."""
-        attn_in = self.attention_norm(stream, out_dtype=self.dtype)
+        if attn_in is None:
+            attn_in = self.attention_norm(stream, out_dtype=self.dtype)
         if sequence_parallel:
             assert num_tokens is not None
-            attn_in = dense_sequence_parallel.all_gather_tokens(attn_in, num_tokens)
-            attn_partial = self.attention(positions, attn_in, reduce_results=False)
+            attn_in = (
+                all_gather_tokens_fp8_wire(attn_in, num_tokens)
+                if envs.VLLM_TPU_ERGO_SP_FP8_AG
+                else dense_sequence_parallel.all_gather_tokens(attn_in, num_tokens)
+            )
+            attn_partial = self.attention(
+                positions, attn_in, reduce_results=False, rope_cos_sin=rope_cos_sin
+            )
             branch = tensor_model_parallel_reduce_scatter(attn_partial.contiguous(), 0)
         else:
-            branch = self.attention(positions, attn_in)
-        stream = self.post_attention_residual(
-            self.post_attention_norm(branch, out_dtype=stream.dtype), stream
+            branch = self.attention(positions, attn_in, rope_cos_sin=rope_cos_sin)
+        if can_use_fused_residual_norm(branch, self.post_attention_norm.eps):
+            stream, ffn_in = fused_residual_norm(
+                branch,
+                stream,
+                self.post_attention_norm.weight,
+                self.post_attention_residual.branch_coeff,
+                self.post_attention_residual.residual_coeff,
+                self.ffn_norm.weight,
+            )
+        else:
+            stream = self.post_attention_residual(
+                self.post_attention_norm(branch, out_dtype=stream.dtype), stream
+            )
+            ffn_in = self.ffn_norm(stream, out_dtype=self.dtype)
+
+        use_fused_ffn = next_norm_weight is not None and can_use_fused_residual_norm(
+            ffn_in, self.post_ffn_norm.eps
         )
-        ffn_in = self.ffn_norm(stream, out_dtype=self.dtype)
+        if (
+            use_fused_ffn
+            and isinstance(self.feed_forward, ErgoMoE)
+            and self.feed_forward.shared_expert_output_norm.eps
+            == self.post_ffn_norm.eps
+        ):
+            routed_out, shared_sum = self.feed_forward(
+                ffn_in,
+                sequence_parallel=sequence_parallel,
+                num_tokens=num_tokens,
+                return_shared_pair=True,
+            )
+            return fused_residual_norm(
+                routed_out,
+                stream,
+                self.post_ffn_norm.weight,
+                self.post_ffn_residual.branch_coeff,
+                self.post_ffn_residual.residual_coeff,
+                next_norm_weight,
+                shared=shared_sum,
+                shared_scale=self.feed_forward.shared_expert_output_norm.scale,
+            )
+
         if sequence_parallel:
             assert num_tokens is not None
             if isinstance(self.feed_forward, ErgoMoE):
@@ -260,9 +352,26 @@ class ErgoDecoderLayer(nn.Module):
                 )
         else:
             branch = self.feed_forward(ffn_in)
-        return self.post_ffn_residual(
+
+        if use_fused_ffn and can_use_fused_residual_norm(
+            branch, self.post_ffn_norm.eps
+        ):
+            assert next_norm_weight is not None
+            return fused_residual_norm(
+                branch,
+                stream,
+                self.post_ffn_norm.weight,
+                self.post_ffn_residual.branch_coeff,
+                self.post_ffn_residual.residual_coeff,
+                next_norm_weight,
+            )
+
+        stream = self.post_ffn_residual(
             self.post_ffn_norm(branch, out_dtype=stream.dtype), stream
         )
+        if next_norm_weight is not None:
+            return stream, None
+        return stream
 
 
 def _all_gather_aux_states(
@@ -320,6 +429,18 @@ class ErgoModel(nn.Module):
         self.aux_hidden_state_layers: tuple[int, ...] = ()
         if envs.VLLM_TPU_ERGO_SP_FP8_AG:
             prebuild_sp_fp8_ag_ops()
+        self._use_fused_residual_norm = (
+            fused_residual_norm_enabled()
+            and register_fused_residual_norm_ops(config.rms_norm_eps)
+        )
+        self._first_swa_attn = next(
+            (
+                layer.attention
+                for layer in self.layers
+                if layer.attention.rotary_emb is not None
+            ),
+            None,
+        )
 
     @property
     def aux_hidden_state_dtype(self) -> torch.dtype:
@@ -397,11 +518,55 @@ class ErgoModel(nn.Module):
         aux_hidden_states: list[torch.Tensor] = []
         if 0 in self.aux_hidden_state_layers:
             aux_hidden_states.append(x)
-        for layer_idx, layer in enumerate(self.layers):
-            x = layer(positions, x, sequence_parallel=sp, num_tokens=num_tokens)
-            if layer_idx + 1 in self.aux_hidden_state_layers:
-                aux_hidden_states.append(x)
-        out = self.norm(x, out_dtype=self.dtype)
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+        first_swa = self._first_swa_attn
+        if (
+            first_swa is not None
+            and first_swa.__dict__.get("_attn_op_instance") is not None
+            and first_swa.rotary_emb is not None
+        ):
+            swa_handle = first_swa.__dict__["_attn_op_instance"]
+            rope_cos_sin = precompute_interleaved_rope_cos_sin_128(
+                first_swa.rotary_emb,
+                positions,
+                torch_mod=swa_handle.torch_mod,
+                eval_spec_cos_sin=swa_handle.eval_spec_cos_sin,
+            )
+        if self._use_fused_residual_norm and len(self.layers) > 0:
+            attn_in: torch.Tensor | None = self.layers[0].attention_norm(
+                x, out_dtype=self.dtype
+            )
+            num_layers = len(self.layers)
+            for layer_idx, layer in enumerate(self.layers):
+                next_w = (
+                    self.layers[layer_idx + 1].attention_norm.weight
+                    if layer_idx + 1 < num_layers
+                    else self.norm.weight
+                )
+                x, attn_in = layer(
+                    positions,
+                    x,
+                    sequence_parallel=sp,
+                    num_tokens=num_tokens,
+                    attn_in=attn_in,
+                    next_norm_weight=next_w,
+                    rope_cos_sin=rope_cos_sin,
+                )
+                if layer_idx + 1 in self.aux_hidden_state_layers:
+                    aux_hidden_states.append(x)
+            out = attn_in if attn_in is not None else self.norm(x, out_dtype=self.dtype)
+        else:
+            for layer_idx, layer in enumerate(self.layers):
+                x = layer(
+                    positions,
+                    x,
+                    sequence_parallel=sp,
+                    num_tokens=num_tokens,
+                    rope_cos_sin=rope_cos_sin,
+                )
+                if layer_idx + 1 in self.aux_hidden_state_layers:
+                    aux_hidden_states.append(x)
+            out = self.norm(x, out_dtype=self.dtype)
         aux_out_dtype = self.dtype if envs.VLLM_TPU_ERGO_AUX_STATES_BF16 else None
         if sp:
             out = dense_sequence_parallel.all_gather_tokens(out, num_tokens)

@@ -256,6 +256,10 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_A2A_FP8_DP: bool = False
     VLLM_TPU_ERGO_SP_FP8_AG: bool = False
     VLLM_TPU_ERGO_FP8_WIRE_PALLAS: bool = False
+    ERGO_FUSED_RESIDUAL_RMSNORM: bool = False
+    ERGO_FUSED_RESIDUAL_RMSNORM_V2: bool = False
+    ERGO_FRN_V2_FAST: bool = False
+    ERGO_FUSED_QKV_POSTPROC: bool = False
     TPU_BATCHED_RPA_SKIP_EMPTY_PASS: bool = False
     TPU_BATCHED_RPA_UNMASKED_INTERIOR: bool = False
     TPU_BATCHED_RPA_SKIP_KV_ZERO_INIT: bool = False
@@ -1683,6 +1687,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_ERGO_FP8_WIRE_PALLAS": env_bool(
         "VLLM_TPU_ERGO_FP8_WIRE_PALLAS", default=False
     ),
+    # Ergo: fused residual add + RMSNorm Pallas kernel.
+    "ERGO_FUSED_RESIDUAL_RMSNORM": env_bool(
+        "ERGO_FUSED_RESIDUAL_RMSNORM", default=False
+    ),
+    # Ergo: v2 fused residual + RMSNorm kernel (needs ERGO_FUSED_RESIDUAL_RMSNORM).
+    "ERGO_FUSED_RESIDUAL_RMSNORM_V2": env_bool(
+        "ERGO_FUSED_RESIDUAL_RMSNORM_V2", default=False
+    ),
+    # Ergo: faster tiling for the v2 fused residual + RMSNorm kernel.
+    "ERGO_FRN_V2_FAST": env_bool("ERGO_FRN_V2_FAST", default=False),
+    # Ergo: fused QKV split + norm + RoPE + KV-cache write Pallas kernel.
+    "ERGO_FUSED_QKV_POSTPROC": env_bool("ERGO_FUSED_QKV_POSTPROC", default=False),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).
     "VLLM_TPU_ERGO_EP_PLACEMENT_PATH": env_str("VLLM_TPU_ERGO_EP_PLACEMENT_PATH", ""),
