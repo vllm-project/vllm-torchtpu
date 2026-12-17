@@ -288,10 +288,15 @@ def ffn_entry_ranges(tokens: int) -> int:
     by one, where every range is a token count the fused output projection
     takes."""
     from vllm_torchtpu.kernels.deepseek_v41 import output_projection
+    from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
+        get_tpu_version,
+    )
     from vllm_torchtpu.layers.adapter.fused_moe_ep import prefill_dispatch_chunks
 
     ranges = prefill_dispatch_chunks(tokens)
-    if ranges > 1 and tokens // ranges < output_projection.TWO_TILE_MIN:
+    if ranges > 1 and (
+        tokens // ranges < output_projection.TWO_TILE_MIN or get_tpu_version() != 7
+    ):
         return 1
     return ranges
 

@@ -151,7 +151,10 @@ SPLIT_EXCHANGE_MOE_ATTR = "_split_exchange_moe"
 def prefill_dispatch_chunks(tokens: int) -> int:
     """All-gathers fused EP v2 splits its activation dispatch into at this many
     tokens per device (1 = one): MOE_FUSED_EP_V2_DISPATCH_CHUNKS from
-    MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS up, in whole 128-row ranges."""
+    MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS up, in whole 128-row ranges.
+    The split-SparseCore activation gather (a topology preprocessing backend
+    for a few hundred rows per device) takes no chunks; a token floor low
+    enough to reach it is refused by fused_ep_moe_v2."""
     chunks = envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS
     if (
         chunks <= 1
@@ -356,6 +359,13 @@ def _build_op(
         raise ValueError("shared_output_scale needs the shared expert in the op")
     returns_shared = shared_limit is not None and shared_output_scale is None
 
+    def dispatch_kw(x):
+        """fused_ep_moe_v2's dispatch_chunks for this call, where chunked."""
+        if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS <= 1:
+            return {}
+        chunks = prefill_dispatch_chunks(x.shape[0] // mesh.size)
+        return {"dispatch_chunks": chunks} if chunks > 1 else {}
+
     def _call_v2_prefill(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
         # A prefill-sized call under push runs fused EP v2 (same operands and
         # admission). v2 has no in-op shared expert, so it runs here on the
@@ -373,6 +383,7 @@ def _build_op(
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
+            **dispatch_kw(x),
             preprocess_topology=preprocess_topology,
             capacity=_TILE_M,
             block=None,
@@ -419,9 +430,7 @@ def _build_op(
         if v2_min_tokens and x.shape[0] >= v2_min_tokens * mesh.size:
             return _call_v2_prefill(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw)
         if moe_layer is fused_ep_moe_v2:
-            chunks = prefill_dispatch_chunks(x.shape[0] // mesh.size)
-            if chunks > 1:
-                bias_kw["dispatch_chunks"] = chunks
+            bias_kw.update(dispatch_kw(x))
         if shared_limit is not None:
             bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
             bias_kw["shared_limit"] = shared_limit

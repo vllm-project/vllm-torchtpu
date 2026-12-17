@@ -752,8 +752,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         self._prepare_and_attn_fn(*args)
         o = o_padded[:, : self.n_local_heads, :]
-        ranges = ffn_entry_ranges(num_tokens) if self._csa2 and self._fused_wo_b else 1
-        if ranges > 1:
+        ranges = ffn_entry_ranges(num_tokens)
+        if ranges > 1 and self._csa2 and self._fused_wo_b:
             # The layer's FFN mHC projects o range by range (common/mhc.py).
             return DeferredOutputProjection(
                 o,
