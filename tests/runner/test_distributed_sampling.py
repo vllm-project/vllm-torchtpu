@@ -202,6 +202,7 @@ def _make_batch(
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
         logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
+        generators={},
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
         temperature_cpu_tensor=torch.tensor(
