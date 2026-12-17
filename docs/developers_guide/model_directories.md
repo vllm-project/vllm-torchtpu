@@ -126,14 +126,15 @@ added there):
     - **Executable plan**: concrete implementation, testing, and rollout steps.
     - **Target date**: the planned date for executing the plan.
     - **DRI**: the directly responsible individual who owns the work.
-- Notify the team to update the model tracker.
+- In the PR description, ask a `models/` code owner (`@kyuyeunk`, `@qizzzh`, or
+  `@Nanfang-Li`) to add the model to the model tracker.
 - Obtain approval from a `/src/vllm_torchtpu/models/` code owner (`@kyuyeunk`,
   `@qizzzh`, or `@Nanfang-Li` in `.github/CODEOWNERS`).
 
-PRs that add a new model without an executable plan, target date, DRI, and team
-notification to update the model tracker will not be merged. Moving an existing
-model already under `models/vllm/` into its own model directory does not require
-a new onboarding issue.
+PRs that add a new model without an executable plan, target date, DRI, and
+PR-description request to update the model tracker will not be merged. Moving an
+existing model already under `models/vllm/` into its own model directory does
+not require a new onboarding issue.
 
 Once the plan is tracked and shared:
 

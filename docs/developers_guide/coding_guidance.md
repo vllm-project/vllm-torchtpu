@@ -149,7 +149,7 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   | `layers/adapter/quantization/`, `layers/core/quantization.py` | §2 (Quantization) of [optimization_best_practices.md](optimization_best_practices.md) (numeric verification, memory validation) |
   | `env_override.py`, `__init__.py` startup patches, version pins in `pyproject.toml` | R-2.5, R-2.6 (pins are load-bearing) |
   | `platforms/`, `runner/`, `custom_ops/*_op.py` bridges | R-2.2 (interface files stay thin) |
-  | `models/` (adding a new model) | [model_directories.md](model_directories.md#adding-a-model-directory) (tracking issue or PR description with executable plan, target date, and DRI; team notification for the model tracker; `@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li` approval) |
+  | `models/` (adding a new model) | [model_directories.md](model_directories.md#adding-a-model-directory) (tracking issue or PR description with executable plan, target date, and DRI; PR description note asking a `models/` code owner to add the model to the model tracker; `@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li` approval) |
 
 ## 3. Reuse upstream first
 
