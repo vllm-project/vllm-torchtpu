@@ -46,7 +46,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
-from vllm_torchtpu.runner import pp_last_async_drafter
+from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -1453,8 +1453,28 @@ class Eagle3Proposer:
             indexer_names,
         )
 
-    @static_shape_args_owned
-    @tpu_compile
+    def _resolve_draft_head_owner(self) -> torch.nn.Module | None:
+        """The draft module whose LM head serves the vocabulary-parallel
+        argmax (VLLM_TPU_DRAFT_TOP_TOKENS), or None when the flag is off."""
+        if not envs.VLLM_TPU_DRAFT_TOP_TOKENS:
+            return None
+        assert self.draft_model is not None
+        if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
+            raise NotImplementedError(
+                "VLLM_TPU_DRAFT_TOP_TOKENS: the draft head emits draft-vocabulary "
+                "ids that need draft_id_to_target_id; unset it."
+            )
+        owner = greedy_top_tokens.resolve_head_owner(
+            self.draft_model, self.runner._dp_lockstep_enabled()
+        )
+        logger.info(
+            "Draft tokens take the vocabulary-parallel argmax "
+            "(VLLM_TPU_DRAFT_TOP_TOKENS); the draft logits are not gathered."
+        )
+        return owner
+
+    @_static_shape_args
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
         # Draft lm-head + greedy argmax, wrapped in one tpu_compile region
         # keyed on input shape only (mirrors the target's compute_selected_logits).
@@ -1478,16 +1498,17 @@ class Eagle3Proposer:
         ).argmax(dim=-1)
         return (draft_id + d2t[draft_id]).to(torch.int32)
 
-    def _mark_draft_padding(self, num_valid: int, num_rows: int) -> None:
-        """VLLM_TPU_MTP_DRAFT_PADDING_MASK: the MoE padding mask for a draft
-        forward over ``num_rows`` rows of which the first ``num_valid`` are
-        real. The next target forward writes its own (_token_padding_update)."""
-        state = token_padding._padding_state
-        if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
-            return
-        host = torch.zeros(state.local_padding_mask.shape[0], dtype=torch.bool)
-        host[num_valid:num_rows] = True
-        state.local_padding_mask.copy_(host)
+    def _device_constant(self, key, build) -> torch.Tensor:
+        """A small read-only device tensor that depends only on `key` (e.g.
+        the request count), uploaded once instead of every step."""
+        if not envs.VLLM_TPU_PROPOSE_DEVICE_CONSTANTS:
+            return build().to(self.runner.device)
+        cache = self.__dict__.setdefault("_device_constants", {})
+        t = cache.get(key)
+        if t is None:
+            t = build().to(self.runner.device)
+            cache[key] = t
+        return t
 
     @_static_shape_args
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -1700,21 +1721,17 @@ class Eagle3Proposer:
                 saved_topk_per_chunk.append(
                     self._mtp_compact_and_save(last_token_indices.clamp_min(0))
                 )
-            if self._draft_rows:
-                # The draft already returned one row per last token.
-                hidden_carry, last_hidden_carry = hidden, last_hidden
-                positions_carry = self._draft_gather_positions(
-                    positions, last_token_indices
-                )
-            else:
-                hidden_carry, positions_carry, last_hidden_carry = (
-                    self._draft_gather_rows(
-                        hidden, positions, last_hidden, safe_gather_indices
+            hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
+                hidden, positions, last_hidden, last_token_indices
+            )
+            if (
+                getattr(chunk.sequence_layout_plan, "descriptor", None)
+                != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+            ):
+                last_hidden_carry = (
+                    chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
+                        last_hidden_carry, last_token_indices.ge(0)
                     )
-                )
-            last_hidden_carry = (
-                chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
-                    last_hidden_carry, owner_mask
                 )
             hidden_carry_per_chunk.append(hidden_carry)
             positions_carry_per_chunk.append(positions_carry)
@@ -1885,82 +1902,52 @@ class Eagle3Proposer:
                 )
         return torch.from_numpy(overrides[rows]).to(runner.device)
 
-    def _forward_draft_step0(
+    def _loop_inputs(
         self,
         chunk: DraftChunkInputs,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        target_hidden_states: torch.Tensor,
-        num_rejected_np: np.ndarray | None,
-        last_token_indices: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Draft step 0 of one chunk on the program that serves it.
+        nr: np.ndarray | torch.Tensor | None,
+        is_async: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """A chunk's loop-step device inputs: the rejected counts, the
+        query_start_loc and the request distribution.
 
-        With VLLM_TPU_MTP_DRAFT_ROWS the draft's own program evaluates the
-        chunk's request capacity of rows. VLLM_TPU_MTP_DRAFT_DECODE_ROWS runs a
-        chunk with at most decode_rows_count(T) requests on a second program
-        that evaluates that many.
+        The rejected count is padded to kernel_num_reqs so the loop's seq_lens
+        subtraction is full-length (constant) -- no per-num_reqs recompile.
+        Sync pads on the host (free, reused across the K-1 loop steps); async
+        pads the device tensor. query_start_loc and request_distribution
+        depend only on num_reqs (not the step), so they are built once per
+        chunk instead of rebuilt (with an H2D) on every one of the K-1 steps.
         """
-        from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
-
-        tokens = input_ids.shape[0]
-        K = self.speculative_config.num_speculative_tokens
-
-        def run(rows_len, step0_model=None, serves=None):
-            if rows_len:
-                # The MoE runs on the evaluated rows: decode rows for the
-                # decode-row program (rows_len is then the token bucket).
-                evaluated = (
-                    decode_rows_count(rows_len, K + 1)
-                    if step0_model is self._decode_rows_model
-                    and step0_model is not None
-                    else rows_len
-                )
-                self._mark_draft_padding(chunk.num_reqs, evaluated)
-            return self._forward_draft(
-                chunk=chunk,
-                input_ids=input_ids,
-                positions=positions,
-                target_hidden_states=target_hidden_states,
-                step_idx=0,
-                seq_lens_delta=0,
-                num_rejected_np=num_rejected_np,
-                num_tokens_padded=tokens,
-                draft_rows=(
-                    self._padded_draft_rows(last_token_indices, rows_len)
-                    if rows_len
-                    else None
-                ),
-                step0_model=step0_model,
-                serves=serves,
+        runner = self.runner
+        knr = (
+            runner.num_reqs_max_model_len
+            if chunk.attn_ctx.use_max_model_len
+            else runner.num_reqs_most_model_len
+        )
+        assert knr is not None
+        rejected_dev: torch.Tensor | None = None
+        if is_async:
+            # nr is at the sampler's request-padding width, which can
+            # sit above a chunk's kernel_num_reqs; the rows past the
+            # chunk's requests are zeros either way.
+            if nr is not None:
+                rejected_dev = _maybe_pad_dim0(cast(torch.Tensor, nr)[:knr], knr)
+        elif nr is not None and np.any(nr):
+            padded_nr = np.zeros(knr, dtype=np.int32)
+            padded_nr[: chunk.num_reqs] = cast(np.ndarray, nr).astype(
+                np.int32, copy=False
             )
-
-        if not self._draft_rows:
-            return run(0)
-        capacity = self._draft_rows_len(chunk)
-        decode = self._decode_rows_model
-        if (
-            decode is None
-            or not self._decode_rows_serves(tokens)
-            or chunk.num_reqs > decode_rows_count(tokens, K + 1)
-        ):
-            if not self._draft_step0_warm and decode is not None:
-                # The first call compiles; its outputs can carry symbolic
-                # sizes, so run again compiled (same KV writes).
-                run(capacity)
-            self._draft_step0_warm = True
-            return run(capacity)
-        if not self._draft_step0_warm:
-            # Compile the capacity-row program now, inside the warmup, rather
-            # than on the first step with more requests than decode rows. It
-            # writes the same KV entries the call below writes again.
-            run(capacity)
-            self._draft_step0_warm = True
-        serves = self._decode_rows_serves
-        if not self._decode_rows_warm:
-            run(tokens, decode, serves)
-            self._decode_rows_warm = True
-        return run(tokens, decode, serves)
+            rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
+        n = chunk.num_reqs
+        qsl = self._device_constant(
+            ("loop_qsl", knr, n),
+            lambda: torch.from_numpy(np.minimum(np.arange(knr + 1, dtype=np.int32), n)),
+        )
+        reqdist = self._device_constant(
+            ("loop_reqdist", n),
+            lambda: torch.tensor([n] * 3, dtype=torch.int32),
+        )
+        return rejected_dev, qsl, reqdist
 
     def _prepare_draft_inputs(
         self,
