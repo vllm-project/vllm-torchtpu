@@ -164,6 +164,7 @@ def test_each_injection_is_a_fresh_dict(monkeypatch: pytest.MonkeyPatch) -> None
     default_qsa_online_fp8(cast("VllmConfig", second))
     assert second.additional_config[ONLINE_FP8_KEY] == EXPECTED
     assert qsa_online_fp8_config() == EXPECTED
+    assert qsa_online_fp8_config(exclude_mtp=True) == EXPECTED_EXCLUDE_MTP
 
 
 @pytest.mark.parametrize(
@@ -342,7 +343,23 @@ def test_mtp_with_fp8_draft_qsa_excludes_mtp(
     )
     default_qsa_online_fp8(cast("VllmConfig", config))
     assert config.additional_config == {ONLINE_FP8_KEY: EXPECTED_EXCLUDE_MTP}
-    assert qsa_online_fp8_config(exclude_mtp=True) == EXPECTED_EXCLUDE_MTP
+
+
+@pytest.mark.parametrize(
+    "speculative_config",
+    [None, SimpleNamespace(method="ngram")],
+    ids=["no_speculative_config", "non_mtp_method"],
+)
+def test_fp8_draft_qsa_without_mtp_is_not_excluded(
+    monkeypatch: pytest.MonkeyPatch, speculative_config: object
+) -> None:
+    _set_tpu_type(monkeypatch, "tpu8i-4")
+    config = _config(
+        quant_cfg=_release_quant_cfg(mtp_qsa=()),
+        speculative_config=speculative_config,
+    )
+    default_qsa_online_fp8(cast("VllmConfig", config))
+    assert config.additional_config == {ONLINE_FP8_KEY: EXPECTED}
 
 
 def test_mtp_with_fp8_draft_qsa_on_non_native_fp8_chip_is_untouched(
@@ -362,6 +379,7 @@ def test_mtp_with_fp8_draft_qsa_on_non_native_fp8_chip_is_untouched(
     [
         "mtp",
         "mtp.layers.0",
+        "layers.0",
         "mtp.layers.0.self_attn.o_proj",
         "mtp.layers.0.self_attn.qkv_proj",
     ],
@@ -374,6 +392,17 @@ def test_mtp_with_quantize_on_load_on_draft_qsa_excludes_mtp(
     config = _config(speculative_config=SimpleNamespace(method="mtp"))
     default_qsa_online_fp8(cast("VllmConfig", config))
     assert config.additional_config == {ONLINE_FP8_KEY: EXPECTED_EXCLUDE_MTP}
+
+
+@pytest.mark.parametrize("prefixes", ["mtp.layers.0.mlp", "mtp.fc_hidden"])
+def test_mtp_with_quantize_on_load_off_draft_qsa_is_not_excluded(
+    monkeypatch: pytest.MonkeyPatch, prefixes: str
+) -> None:
+    _set_tpu_type(monkeypatch, "tpu8i-4")
+    monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", prefixes)
+    config = _config(speculative_config=SimpleNamespace(method="mtp"))
+    default_qsa_online_fp8(cast("VllmConfig", config))
+    assert config.additional_config == {ONLINE_FP8_KEY: EXPECTED}
 
 
 def test_mtp_without_target_qsa_layers_is_untouched(
