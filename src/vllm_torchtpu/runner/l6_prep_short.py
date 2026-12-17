@@ -85,9 +85,26 @@ def check_every() -> int:
     return v if _l6_ab.check_allowed() else 0
 
 
+# The lever is off in this stack (see on()); its setting is logged once.
+_OFF_LOGGED: list[bool] = [False]
+
+
 def on(runner: Any) -> bool:
-    """The lever's state for this step (False once a CHECK found a mismatch)."""
-    return _l6_ab.on(LEVER) and not runner.__dict__.get("_l6_pshort_off", False)
+    """Off in this stack. The W0 step driver keys the spec-decode metadata
+    cache with ``runner._w0_e_step`` as a fourth element, which this path's
+    plan never matches, and on this stack both engaging the path and leaving
+    it to build and refuse a plan every step measured slower in serving than
+    not entering it. ``VLLM_TPU_L6_PREP_SHORT`` is logged once and otherwise
+    has no effect."""
+    del runner
+    if not _OFF_LOGGED[0] and _l6_ab.on(LEVER):
+        _OFF_LOGGED[0] = True
+        logger.warning(
+            "q38 L6 pshort: VLLM_TPU_L6_PREP_SHORT is set but the short "
+            "_prepare_inputs path is off in this build (the W0 step driver's "
+            "spec-decode metadata key); every step takes the full path"
+        )
+    return False
 
 
 def _no(why: str) -> None:
