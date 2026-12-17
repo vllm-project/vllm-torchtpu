@@ -399,15 +399,19 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
-        # Draft step 0 evaluated at each request's last token only
-        # (VLLM_TPU_MTP_DRAFT_ROWS). Resolved in load_model.
-        self._draft_rows = False
-        # VLLM_TPU_MTP_DRAFT_DECODE_ROWS: step 0 at decode_rows_count(T) rows
-        # as its own program (_build_step0_programs), whether it has run once,
-        # and whether the capacity-row program (the draft's own) has.
-        self._decode_rows_model: torch.nn.Module | None = None
-        self._decode_rows_warm = False
-        self._draft_step0_warm = False
+        # Per-chunk seed extras (draft_rows, padded rejected counts) populated
+        # by DraftAsm / DraftOne's folded seed.
+        self._seed_extras: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._draft_asm: Any = None
+        if envs.VLLM_TPU_DRAFT_ASM_FOLD:
+            from vllm_torchtpu.spec_decode import draft_asm
+
+            if envs.VLLM_TPU_DRAFT_ASM_CARRY_LOOP or envs.VLLM_TPU_DRAFT_ASM_ONE:
+                from vllm_torchtpu.spec_decode import draft_one
+
+                self._draft_asm = draft_one.DraftOne(self)
+            else:
+                self._draft_asm = draft_asm.DraftAsm(self)
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -1830,19 +1834,37 @@ class Eagle3Proposer:
             rejected_np_per_chunk.append(
                 None if isinstance(num_rejected, torch.Tensor) else num_rejected
             )
-            last_hidden, hidden = self._forward_draft_step0(
-                chunk,
-                input_ids,
-                positions,
-                target_hidden_states,
-                rejected_np_per_chunk[ci],
-                last_token_indices,
-            )
-            if self._draft_rows:
-                # Back from the fixed draft_rows length to the p carry rows.
+            if (
+                self._draft_asm is not None
+                and getattr(self._draft_asm, "forward0", None) is not None
+                and (
+                    asm_fwd0 := self._draft_asm.forward0(
+                        chunk, input_ids, positions, target_hidden_states
+                    )
+                )
+                is not None
+            ):
+                last_hidden, hidden = asm_fwd0
+            else:
+                last_hidden, hidden = self._forward_draft(
+                    chunk=chunk,
+                    input_ids=input_ids,
+                    positions=positions,
+                    target_hidden_states=target_hidden_states,
+                    step_idx=0,
+                    seq_lens_delta=0,
+                    num_rejected_np=rejected_np_per_chunk[ci],
+                    num_tokens_padded=input_ids.shape[0],
+                )
+            untrimmed = None
+            if getattr(self, "_draft_rows", False):
                 rows = last_token_indices.shape[0]
-                last_hidden = self._fit_draft_rows_output(last_hidden, rows)
-                hidden = self._fit_draft_rows_output(hidden, rows)
+                if (
+                    self._draft_asm is not None
+                    and last_hidden.shape[0] > rows
+                    and hidden.shape[0] > rows
+                ):
+                    untrimmed = (last_hidden, hidden, rows)
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
