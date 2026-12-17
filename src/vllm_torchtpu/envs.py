@@ -132,6 +132,7 @@ if TYPE_CHECKING:
     TPU_PP_EQUAL_COST_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_HANDOFF_DEPTH: int = 2
+    TPU_KV_CACHE_GROUP_SIZE_RULE: str = "min"
     TPU_PP_HANDOFF: str = "buffered"
     TPU_PP_RING_DEPTH: int = 2
     TPU_PP_EXTRA_STEPS_IN_FLIGHT: int = -1
@@ -1207,6 +1208,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pipeline parallelism: the forwards a stage may queue for sending to the
     # next stage before end_forward waits for room (distributed/pp_buffered.py).
     "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
+    # KV cache group size for uniform-page hybrid models (patched
+    # kv_cache_planning._get_kv_cache_groups_uniform_page_size): "min" (default)
+    # keeps upstream vLLM; "gcd" sizes groups by the GCD of multi-layer buckets
+    # and pads smaller buckets up to it.
+    "TPU_KV_CACHE_GROUP_SIZE_RULE": env_with_choices(
+        "TPU_KV_CACHE_GROUP_SIZE_RULE", "min", ["gcd", "min"]
+    ),
     # How pipeline stages hand activations on: "buffered" (default) runs the
     # buffered point-to-point hand-off (distributed/pp_buffered.py, depth
     # TPU_PP_HANDOFF_DEPTH), "wave" runs one collective launch on every stage

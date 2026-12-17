@@ -726,6 +726,11 @@
       "concise_description": "Object of class `Ref` has no attribute `bitcast`"
     },
     {
+      "path": "src/vllm_torchtpu/kv_group_size.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 1 positional argument, got 2"
+    },
+    {
       "path": "src/vllm_torchtpu/layers/adapter/attention.py",
       "name": "bad-return",
       "concise_description": "Function declared to return `tuple[Tensor, Tensor | None]` but is missing an explicit `return`"
