@@ -906,6 +906,100 @@ def _hold_weights(module, w0) -> None:
         module.w0_names[name] = f"w0_w{i}"
 
 
+def _step_model_cls():
+    from vllm.compilation.decorators import support_torch_compile
+
+    # Imported here, before any trace: the op is built at the module's import.
+    from vllm_torchtpu.models.qwen4_exp.experimental.ops.rows_update_op import (
+        update_rows_,
+    )
+
+    @support_torch_compile(
+        dynamic_arg_dims={
+            "input_ids": 0,
+            "positions": 0,
+            "inputs_embeds": 0,
+            "valid_tokens": 0,
+        }
+    )
+    class W0StepModel(nn.Module):
+        """The served step: stock front (none for a program from the token
+        ids: the ids and the n-gram row ids instead), table fill, the
+        program, the sink's rows into ``sink`` (the engine's on served steps,
+        a private buffer on shadow steps). Returns the program's mixed rows
+        and streams, its entry streams (for the shadow steps' stock program;
+        ``entry_flags`` for a program from the token ids), its sink rows, its
+        other outputs and every rank's fault summary (``serve_summary``,
+        gathered: rank 0's report on a served step reads it)."""
+
+        def __init__(self, *, vllm_config, prefix: str = "", backbone, w0) -> None:
+            super().__init__()
+            self.prefix = prefix
+            self.backbone = backbone
+            object.__setattr__(self, "_w0", w0)
+            _hold_weights(self, w0)
+
+        def forward(
+            self,
+            input_ids,
+            positions,
+            inputs_embeds=None,
+            *,
+            query_start_loc,
+            ngram_context,
+            state_slots,
+            context_lens,
+            valid_tokens,
+            main_block_table,
+            compressed_block_table,
+            plant,
+            sink,
+            host_pack=None,
+        ):
+            w0 = self._w0
+            if w0.token_form:
+                entry = (
+                    input_ids,
+                    ple_lookup_ids(
+                        self.backbone, input_ids, query_start_loc, ngram_context
+                    ),
+                )
+            else:
+                entry = front(
+                    self.backbone,
+                    input_ids,
+                    positions,
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                    state_slots=state_slots,
+                    context_lens=context_lens,
+                    valid_tokens=valid_tokens,
+                    main_block_table=main_block_table,
+                    compressed_block_table=compressed_block_table,
+                )
+            tables = w0.fill(positions, context_lens, valid_tokens)
+            mixed, streams, rows, *others = program_part(
+                self, w0, entry, tables, plant, sink, host_pack, update_rows_
+            )
+            got = dict(zip(w0.other_roles, others))
+            ent = got.get(w0.entry_role) if w0.token_form else None
+            x = entry_flags(ent, w0.fin_entry) if w0.token_form else entry
+            summary = serve_summary(
+                got.get("meta"),
+                got.get("rowfinite"),
+                x,
+                tables["live_rows"],
+                plant,
+                w0.watch.fin_live,
+                window=w0.k + 1,
+                fin_entry=w0.fin_entry if w0.token_form else None,
+                ent=ent if w0.entry_role != "rowfinite" else None,
+            )
+            return (mixed, streams, x, rows, *others, gather_summary(summary))
+
+    return W0StepModel
+
+
 def _front_model_cls():
     from vllm.compilation.decorators import support_torch_compile
 
@@ -1058,6 +1152,102 @@ def _stock_ids_model_cls():
 
 
 # The program op ---------------------------------------------------------------
+
+
+def program_args(spec, *, rows, tables, host, weights, ops) -> list[torch.Tensor]:
+    """The operand list in the program's call order, each bound by its role:
+    the entry rows (``rows`` by role: the streams, or the ids and the n-gram
+    row ids), the engine tensors read in place, the engine's one pool tensor
+    for every pool operand,
+    the tables (the device fill's, or the host builder's from ``host``, the
+    unpacked host pack) at their operands' lengths, the host-filled step
+    operands, the step operands laid from the forward context (``tables``
+    by name), the bind operands, the packed weights (the step model's
+    parameters), the experts in place, the packed statics, the scratch, the
+    plants and the zero."""
+    from vllm_torchtpu.runner.w0_interface import FILL_FORWARD, FILL_HOST
+
+    args = []
+    for o in spec.operands:
+        if o.role in ("streams", "tokens", "ple_ids"):
+            args.append(rows[o.role])
+        elif o.role in ("embed", "ple_table"):
+            args.append(ops.inplace[o.name])
+        elif o.role == "pool":
+            args.append(ops.pools[o.name])
+        elif o.role in ("table", "step") and o.fill == FILL_HOST:
+            args.append(host[o.name])
+        elif o.role == "step" and o.fill == FILL_FORWARD:
+            args.append(tables[o.name])
+        elif o.role == "bind":
+            args.append(ops.bound[o.name])
+        elif o.role == "table":
+            t = w0_tables.ordered(tables, (o.what or o.name,))[0]
+            args.append(w0_tables.fit(t, o.shape[0]) if o.shape else t)
+        elif o.role in ("plant", "zero"):
+            args.append(ops.fixed[o.name])
+        elif o.role == "weight":
+            args.append(weights[o.name])
+        elif o.role == "expert":
+            args.append(ops.experts[o.name])
+        elif o.role == "static":
+            args.append(ops.static[o.name])
+        else:
+            args.append(ops.scratch[o.name])
+    return args
+
+
+def check_operands(program, args: Sequence[torch.Tensor]) -> None:
+    """Refuses an operand list unlike the program's signature in count, dtype
+    or a static dimension, naming each operand: at the program call a
+    mismatch shows only as the traversal's "failed to inline functions in
+    MLIR module". A dimension counts as different only when it is known to
+    differ without a guard, so a symbolic one adds none to the capture; an
+    expert the entry reshapes is compared by its leading dimension and
+    element count."""
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    from vllm_torchtpu.runner.w0_program import torch_dtype
+
+    def differs(a, b) -> bool:
+        return statically_known_true(a != b)
+
+    def count(dims):
+        n = 1
+        for d in dims:
+            n = n * d
+        return n
+
+    spec = program.spec
+    if len(args) != len(spec.operands):
+        raise RuntimeError(
+            f"{ENV}: {len(args)} operands for the program's {len(spec.operands)}"
+        )
+    reshaped = getattr(program, "reshapes", {})
+    bad = []
+    for o, t in zip(spec.operands, args):
+        if o.shape:
+            shape, dtype = tuple(o.shape), o.dtype
+        else:
+            shape, name = program.kernel_shape(o)
+            shape, dtype = tuple(shape), torch_dtype(name)
+        dims = tuple(t.shape)
+        if o.name in reshaped:
+            wrong = differs(dims[0], shape[0]) or differs(count(dims), count(shape))
+        else:
+            wrong = len(dims) != len(shape) or any(
+                differs(d, w) for d, w in zip(dims, shape)
+            )
+        if t.dtype != dtype or wrong:
+            bad.append(
+                f"{o.name} ({o.role}): {list(dims)} {t.dtype}, the program takes "
+                f"{list(shape)} {dtype}"
+            )
+    if bad:
+        raise RuntimeError(
+            f"{ENV}: {len(bad)} operands unlike the program's signature: "
+            + "; ".join(bad)
+        )
 
 
 def outputs_by_role(spec, outs) -> dict[str, Any]:
@@ -1250,6 +1440,37 @@ def ple_spans(
     ckpt: torch.Tensor,
     live: torch.Tensor,
     first: torch.Tensor,
+    requests: int,
+    window: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The PLE checkpoint class's spans of a step, one a (request slot,
+    verify position, history row), flattened in that order: page
+    ``ckpt[q, j]`` and first row ``first[w]`` (the rank's stream's rows of
+    history row w) for a live request's positive page, page -1 elsewhere (a
+    page <= 0 is written by nobody)."""
+    pages = ckpt[:requests, :window].to(torch.int32)
+    pages = torch.nn.functional.pad(
+        pages, (0, window - pages.shape[1], 0, requests - pages.shape[0])
+    )
+    req = torch.arange(requests, dtype=torch.int32, device=pages.device)[:, None]
+    pages = torch.where((req < live) & (pages > 0), pages, -1)
+    h = first.shape[0]
+    pages = pages[:, :, None].expand(requests, window, h).reshape(-1)
+    rows = first[None, None, :].expand(requests, window, h).reshape(-1)
+    return pages, torch.where(pages >= 0, rows, 0)
+
+
+def save_body(
+    gather,
+    pool,
+    buf,
+    indices,
+    read_offsets,
+    context_lens,
+    positions,
+    valid_tokens,
+    *,
+    window: int,
     requests: int,
     window: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
