@@ -1220,3 +1220,267 @@ def test_spmd_shard_argmax_uses_per_rank_buffer_not_rank0_int() -> None:
         cand = shard_argmax.local_candidates(local_logits, 0, org_vocab_size=128)
     assert cand.shape == (2, 2)
     assert cand[:, 1].to(torch.int32).tolist() == [87, 83]
+
+
+def test_exporter_extra_outputs_supports_explicit_dtype() -> None:
+    """_forward_intermediates and _draft_intermediates must preserve explicit
+    dtypes on 3-tuple (name, width, dtype) entries while defaulting 2-tuples to
+    the activation dtype."""
+    from vllm_torchtpu.experimental.export import exporter
+
+    cfg = _make_cfg(num_partitions=8, block_size=512)
+
+    class _StubModel:
+        export_config = cfg
+
+        def forward_extra_outputs(self):
+            return [
+                ("aux_hidden_states", 32),
+                ("qsa_last_selection", 512, "i32"),
+            ]
+
+        def drafter_intermediates(self):
+            return ("aux_hidden_states", "qsa_last_selection")
+
+    stub = _StubModel()
+    fwd = exporter._forward_intermediates(stub, bucket_size=16)  # type: ignore[arg-type]
+    assert list(fwd.keys()) == [
+        "hidden_states",
+        "aux_hidden_states",
+        "qsa_last_selection",
+    ]
+    assert fwd["aux_hidden_states"] == api.ShapeDtypeStruct((16, 32), "bf16")
+    assert fwd["qsa_last_selection"] == api.ShapeDtypeStruct((16, 512), "i32")
+
+    drafter = exporter._DRAFTERS["mtp"]
+    draft_ins = exporter._draft_intermediates(stub, drafter, bucket_size=16)  # type: ignore[arg-type]
+    assert draft_ins == [
+        ("aux_hidden_states", api.ShapeDtypeStruct((16, 32), "bf16")),
+        ("qsa_last_selection", api.ShapeDtypeStruct((16, 512), "i32")),
+    ]
+
+
+def test_shared_blocks_accepts_compact_group_ids() -> None:
+    """pooled_qsa.shared_blocks must accept compact [rows, block_topk] int32
+    group IDs and match the legacy [rows, token_topk + ratio - 1] token-ID
+    layout identically."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
+        shared_blocks,
+    )
+
+    compress_ratio = 4
+    token_topk = 16  # block_topk = 4
+    # Row 0: long context (lengths=40 -> 10 groups > 4): uses shared selection.
+    # Row 1: short context (lengths=12 -> 3 groups <= 4): falls back to visible_blocks.
+    compact = jnp.array([[2, 5, 8, -1], [0, 1, -1, -1]], dtype=jnp.int32)
+    expanded_cols = []
+    for g in [2, 5, 8, -1]:
+        expanded_cols.extend([g * 4 + j if g >= 0 else -1 for j in range(4)])
+    expanded_row0 = expanded_cols + [-1, -1, -1]
+    expanded_row1 = [0, 1, 2, 3, 4, 5, 6, 7] + [-1] * (
+        token_topk + compress_ratio - 1 - 8
+    )
+    expanded = jnp.array([expanded_row0, expanded_row1], dtype=jnp.int32)
+    lengths = jnp.array([40, 12], dtype=jnp.int32)
+
+    got_compact = shared_blocks(compact, lengths, compress_ratio, token_topk)
+    got_expanded = shared_blocks(expanded, lengths, compress_ratio, token_topk)
+    assert got_compact.tolist() == got_expanded.tolist()
+    assert got_compact.tolist() == [[2, 5, 8, 0], [0, 1, 2, -1]]
+
+
+def test_unpack_union_selection_matches_per_row_with_ga_and_idle() -> None:
+    """unpack_union_selection must reconstruct ascending per-row group IDs from
+    two-half DCP unions plus the recent-tile g_a flag, masking idle slots."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+        qwen38_wholestep_call,
+    )
+
+    # 2 requests (nreq=2), T=4, budget=4, W=8 (2 halves of 4).
+    # Req 0: live, context=40 (ga=10).
+    #   even half groups: [0 (rows 0,1 -> 0b0011), 4 (rows 0,2 -> 0b0101), 0, 0]
+    #   odd  half groups: [3 (rows 1,3 -> 0b1010), 7 (rows 0,1,2,3 -> 0b1111), 0, 0]
+    #   sga_row[0..3] = [0, 1, 0, 1] -> rows 1 and 3 also select ga=10!
+    # Req 1: idle (starts[1] == starts[2]), has stale union entries that must be masked.
+    qu_id = jnp.array(
+        [
+            [[0, 4, 0, 0, 3, 7, 0, 0]],
+            [[1, 2, 0, 0, 5, 6, 0, 0]],
+        ],
+        dtype=jnp.int32,
+    )
+    qu_cd = jnp.array(
+        [
+            [[0b0011, 0b0101, 0, 0, 0b1010, 0b1111, 0, 0]],
+            [[0b1111, 0b1111, 0, 0, 0b1111, 0b1111, 0, 0]],
+        ],
+        dtype=jnp.int32,
+    )
+    sga_row = (
+        jnp.zeros((1, 128), dtype=jnp.int32)
+        .at[0, :8]
+        .set(jnp.array([0, 1, 0, 1, 1, 1, 1, 1], dtype=jnp.int32))
+    )
+    context = jnp.array([40, 0], dtype=jnp.int32)
+    starts = jnp.array([0, 4, 4], dtype=jnp.int32)
+
+    got = qwen38_wholestep_call.unpack_union_selection(
+        qu_id, qu_cd, sga_row, context, starts, budget=4, T=4, B=8
+    )
+    assert got.shape == (8, 4)
+    assert got.dtype == jnp.int32
+    assert got.tolist() == [
+        [0, 4, 7, -1],  # req 0, t=0: {0, 4, 7}
+        [0, 3, 7, 10],  # req 0, t=1: {0, 3, 7} + ga=10
+        [4, 7, -1, -1],  # req 0, t=2: {4, 7}
+        [3, 7, 10, -1],  # req 0, t=3: {3, 7} + ga=10
+        [-1, -1, -1, -1],  # req 1 (idle)
+        [-1, -1, -1, -1],
+        [-1, -1, -1, -1],
+        [-1, -1, -1, -1],
+    ]
+
+
+def test_pool_layout_mtp_main_kv_only_shrinks_pool_by_60_pct() -> None:
+    """mtp_main_kv_only drops compressed K and raw ring from mtp_pool (5 -> 2
+    manager blocks/page under DCP-2 unsplit, a 60% HBM reduction)."""
+    lay = Qwen4ExpPoolLayout(
+        block_tokens=512,
+        n_qsa=12,
+        n_gdn=36,
+        main_kv_dcp=2,
+        mtp_main_kv_only=True,
+    )
+    assert lay.mtp_mb_per_page == 2
+    assert lay.mtp_shape(100) == (100, 8, KB, *ROW_SHAPE)
+
+    bt = torch.tensor([[1, 2, 4], [7, 8, 9]], dtype=torch.int32)
+    ring, main, comp = lay.unified_mtp_tables(bt)
+    assert main.shape == (2, 6)
+    assert main[0].tolist() == [2, 3, 4, 5, 8, 9]
+    assert main[1].tolist() == [14, 15, 16, 17, 18, 19]
+    assert ring.shape == (2, 1)
+    assert comp.shape == main.shape
+
+
+def test_default_mk_env_matches_c32_mtp_tail_and_zero_expert_copies() -> None:
+    """Default export env matches agentx-c32: MtpTail + shared selection +
+    main-KV-only MTP instead of MkDraft, and 0 expert copies to maximize KV HBM."""
+    env = qwen4_exp_adapter._DEFAULT_MK_ENV
+    assert env["VLLM_TPU_MK_DRAFT"] == "0"
+    assert env["VLLM_TPU_MK_DRAFT_FUSED_LOOP"] == "0"
+    assert env["VLLM_TPU_MK_EXPERT_COPIES"] == "0"
+    assert "mkdraft=1" not in env["VLLM_TPU_MEGAKERNEL"].split(",")
+    assert "mtp=1" in env["VLLM_TPU_MEGAKERNEL"].split(",")
+    assert "mtpgreedy=1" in env["VLLM_TPU_MEGAKERNEL"].split(",")
+    assert env["VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"] == "1"
+    assert env["VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"] == "1"
+
+
+def test_adapter_c32_emits_qsa_last_selection_and_main_kv_only_mtp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In default c32 mode, Qwen4ExpExportableLLM emits qsa_last_selection
+    (i32 [B, 512]) from target forward, consumes it in drafter_intermediates,
+    shrinks mtp_pool to main-KV-only (8 kb/page), and captures write_selection_sink
+    purely functionally during _forward_layers."""
+    for var in (
+        "VLLM_TPU_MK_DRAFT",
+        "VLLM_TPU_MEGAKERNEL",
+        "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION",
+        "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY",
+        "VLLM_TPU_QSA_MAIN_KV_DCP",
+        "VLLM_TPU_QSA_COMPRESSED_DCP",
+        "VLLM_TPU_QSA_MTP_KV_DCP",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    model = _FakeQwen4ExpModel(tp_rank=0)
+    last_attn = model.model.layers[47].self_attn
+    last_attn.write_selection_sink = lambda sel: None  # type: ignore[attr-defined]
+
+    def _stub_forward(
+        input_ids: torch.Tensor, positions: torch.Tensor, **kwargs: object
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        b = int(input_ids.shape[0])
+        assert getattr(last_attn, "_selection_sink", None) is not None
+        # Token indices [4*g, 4*g+1, 4*g+2, 4*g+3] for groups g=0..511 (row 0),
+        # and -1 padding on trailing groups for row 1.
+        sel = torch.full((b, 2051), -1, dtype=torch.int32)
+        for g in range(512):
+            for j in range(4):
+                sel[0, g * 4 + j] = g * 4 + j
+        sel[1, :12] = torch.arange(12, dtype=torch.int32)
+        last_attn.write_selection_sink(sel)
+        return (
+            torch.zeros((b, 8), dtype=torch.bfloat16),
+            torch.zeros((b, 32), dtype=torch.bfloat16),
+        )
+
+    model.model.forward = _stub_forward  # type: ignore[method-assign]
+    cfg = _make_cfg(num_partitions=8, block_size=512)
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model,
+        cfg,
+        SimpleNamespace(),
+        enable_megakernel=False,
+        unified_hybrid_pool=True,
+    )
+    assert adapter.forward_extra_outputs() == [
+        ("aux_hidden_states", 32),
+        ("qsa_last_selection", 512, "i32"),
+    ]
+    assert adapter.drafter_intermediates() == (
+        "aux_hidden_states",
+        "qsa_last_selection",
+    )
+    assert adapter.mtp_abstract_states()[0].shape == (128, 8, KB, *ROW_SHAPE)
+
+    monkeypatch.setattr(adapter, "_bind_pools_for_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(adapter, "_build_attn_metadata", lambda **kw: {})
+    monkeypatch.setattr(
+        "vllm.forward_context.set_forward_context",
+        lambda *a, **kw: contextlib.nullcontext(),
+    )
+
+    qsa_pool = torch.zeros(adapter._layout.qsa_shape(cfg.num_blocks), dtype=torch.uint8)
+    ngram_pool = torch.zeros(
+        adapter._layout.ngram_shape(cfg.num_blocks), dtype=torch.int32
+    )
+    bt = torch.zeros((cfg.max_num_seqs, 4), dtype=torch.int32)
+    m_sb = torch.zeros(
+        (cfg.max_num_seqs, adapter._layout.pages_per_slot), dtype=torch.int32
+    )
+    m_ck = torch.zeros(
+        (cfg.max_num_seqs, cfg.recurrent_window, adapter._layout.pages_per_slot),
+        dtype=torch.int32,
+    )
+    m_ro = torch.zeros((cfg.num_blocks,), dtype=torch.int32)
+    kv_lens = torch.tensor([4, 0, 0, 0], dtype=torch.int32)
+    qsl = torch.tensor([0, 4, 4, 4, 4], dtype=torch.int32)
+    rd = torch.tensor([0, 1, 1], dtype=torch.int32)
+
+    out = adapter._forward_layers(
+        {},
+        [qsa_pool, ngram_pool],
+        input_ids=torch.zeros((4,), dtype=torch.int32),
+        positions=torch.zeros((4,), dtype=torch.int32),
+        kv_lens=kv_lens,
+        block_tables=bt,
+        query_start_loc=qsl,
+        req_dist=rd,
+        mamba_state_blocks=m_sb,
+        mamba_ckpt_blocks=m_ck,
+        mamba_slot_read_offsets=m_ro,
+    )
+    assert len(out) == 4
+    last_sel = out[3]
+    assert last_sel.shape == (4, 512)
+    assert last_sel.dtype == torch.int32
+    assert last_sel[0].tolist() == list(range(512))
+    assert last_sel[1, :5].tolist() == [0, 1, 2, -1, -1]
+    assert getattr(last_attn, "_selection_sink", None) is None
