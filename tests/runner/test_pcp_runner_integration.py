@@ -321,7 +321,7 @@ def test_execute_model_pcp_mtp_prefill_only_boundary(
     runner.scheduler_config.async_scheduling = async_scheduling
     # The fixture already represents the batch after the scheduler update.
     runner._update_states = lambda _: None
-    runner._flush_disjoint_async_results = lambda: None
+    runner._flush_disjoint_async_results = lambda defer: None
 
     class ForwardBoundaryReached(Exception):
         pass

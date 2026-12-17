@@ -1087,6 +1087,9 @@ class TPUModelRunner(GPUModelRunner):
         self.mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         self.execute_model_state: ExecuteModelState | None = None
         self._pre_async_results: AsyncPreResults | None = None
+        # The previous step's results when this step's batch holds none of
+        # their requests; this step's sample_tokens settles them.
+        self._disjoint_async_results: AsyncPreResults | None = None
         self._min_tokens = min_tokens_mask.MinTokensTracker()
         # 1 on TP rank 0, else 0; built lazily on first use by
         # _sync_replicated_drafts_across_tp (needs the TP group initialized).
@@ -2616,14 +2619,28 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-    def _flush_disjoint_async_results(self) -> None:
+    def _flush_disjoint_async_results(self, defer: bool) -> None:
+        """Retire the previous step's results when this step's batch holds
+        none of their requests, so this step reads nothing from them.
+
+        Settling them waits for the previous step's sampled-token copy and
+        writes only those requests' tokens, which no input of this step reads.
+        With `defer` (a step that reaches sample_tokens) sample_tokens settles
+        them after this step's launches: waiting here would hold this rank out
+        of the DP step agreement until its device finishes the previous step,
+        idling every rank (~10 ms after each prefill step that finishes a
+        request).
+        """
         if self._pre_async_results is None:
             return
         current_req_ids = set(self.input_batch.req_ids[: self.input_batch.num_reqs])
         previous_req_ids = self._pre_async_results.req_id_to_index_copy
         if any(req_id in current_req_ids for req_id in previous_req_ids):
             return
-        self._modify_prev_results()
+        if defer:
+            self._disjoint_async_results = self._pre_async_results
+        else:
+            self._modify_prev_results()
         self._pre_async_results = None
 
     def _install_spec_token_room_guard(self) -> None:
@@ -4121,7 +4138,9 @@ class TPUModelRunner(GPUModelRunner):
         # with nothing scheduled, by the idle step that runs instead.
         self._dp_next_bound = self._dp_bound_next_step(scheduler_output)
         if self.scheduler_config.async_scheduling:
-            self._flush_disjoint_async_results()
+            self._flush_disjoint_async_results(
+                defer=scheduler_output.total_num_scheduled_tokens > 0
+            )
         if scheduler_output.total_num_scheduled_tokens == 0:
             if not has_kv_transfer_group():
                 return EMPTY_MODEL_RUNNER_OUTPUT
@@ -5472,6 +5491,11 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
         if self.scheduler_config.async_scheduling:
+            if self._disjoint_async_results is not None:
+                # Deferred by execute_model; nothing has replaced the (None)
+                # previous results since.
+                self._pre_async_results = self._disjoint_async_results
+                self._disjoint_async_results = None
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
@@ -8225,6 +8249,7 @@ class TPUModelRunner(GPUModelRunner):
             cleanup_succeeded = False
             logger.exception("spec-decode warmup chunk cleanup failed")
         self._pre_async_results = None
+        self._disjoint_async_results = None
         self.mm_embed_inputs = None
         if self.input_batch.num_reqs != 0:
             cleanup_succeeded = False

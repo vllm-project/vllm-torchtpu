@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Order of the KV connector calls around the drafter in sample_tokens."""
+"""What sample_tokens does around its launches: the KV connector calls
+around the drafter, and settling deferred async results."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -104,6 +105,7 @@ def _fake_runner(method, is_async, verify, propose):
         _sample_spec_verify_chunk=lambda *_args: torch.tensor([[7, -1]]),
         _update_mamba_slot_read_offsets=lambda *_args: None,
         _update_num_xla_graphs=lambda *_args: None,
+        _disjoint_async_results=None,
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
         _assemble_async_spec_substitution=lambda *_args: async_source,
@@ -246,3 +248,36 @@ def test_device_drafter_runs_before_kv_connector_save(
     )
     assert output.kv_connector_output.finished_sending == {"sent"}
     assert output.kv_connector_output.finished_recving == {"loaded"}
+
+
+def test_disjoint_previous_results_settle_after_launches():
+    """A step whose batch holds none of the previous step's sampled requests
+    waits for their copy only in sample_tokens, and still commits it there."""
+    runner = _fake_runner(None, True, False, MagicMock())
+    for name in ("_flush_disjoint_async_results", "_modify_prev_results"):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    done = SimpleNamespace(output_token_ids=[5, 0])  # 0: step k's placeholder
+    events = []
+    runner._pre_async_results = SimpleNamespace(
+        req_ids=["done"],
+        req_id_to_index_copy={"done": 0},
+        request_seq_lens=[(0, done, 16, "done")],
+        discard_sampled_tokens_req_indices=[],
+        num_draft_per_req=None,
+        wait_for_copy=lambda: events.append("wait") or torch.tensor([[71]]),
+    )
+
+    runner._flush_disjoint_async_results(defer=True)
+    assert runner._pre_async_results is None
+    assert not events and done.output_token_ids == [5, 0]
+
+    def launch(*args, **kwargs):
+        events.append("launch")
+        return _host_copy(*args, **kwargs)
+
+    with patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=launch):
+        TPUModelRunner._sample_tokens(runner, None)
+    assert events == ["launch", "wait"]
+    assert done.output_token_ids == [5, 71]
+    assert runner._disjoint_async_results is None
+    assert runner._pre_async_results.req_id_to_index_copy == {"r0": 0}
