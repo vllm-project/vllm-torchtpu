@@ -1488,3 +1488,123 @@ def test_adapter_c32_emits_qsa_last_selection_and_main_kv_only_mtp(
     assert last_sel[0].tolist() == list(range(512))
     assert last_sel[1, :5].tolist() == [0, 1, 2, -1, -1]
     assert getattr(last_attn, "_selection_sink", None) is None
+
+
+def test_forward_megakernel_reads_whole_last_selection_before_bind_restore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_forward_megakernel must read self._whole.last_selection inside
+    _bind_all_weights before the context manager restores submodule __dict__
+    attributes (including _export_mk_whole.last_selection) back to None."""
+    for var in (
+        "VLLM_TPU_MK_DRAFT",
+        "VLLM_TPU_MEGAKERNEL",
+        "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION",
+        "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY",
+        "VLLM_TPU_QSA_MAIN_KV_DCP",
+        "VLLM_TPU_QSA_COMPRESSED_DCP",
+        "VLLM_TPU_QSA_MTP_KV_DCP",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    model = _FakeQwen4ExpModel(tp_rank=0)
+
+    class _FakeWhole(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tail = True
+            self.emit_last_selection = True
+            self.last_selection: torch.Tensor | None = None
+
+        def bind_pool(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    class _FakeSegments(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layout = None
+            self.kinds: dict[object, object] = {}
+            self.head_groups: list[list[int]] = []
+            self.pool = None
+
+    whole = _FakeWhole()
+    segments = _FakeSegments()
+    model._export_mk_whole = whole  # type: ignore[attr-defined]
+    model._export_mk_segments = segments  # type: ignore[attr-defined]
+
+    expected_sel = torch.full((4, 512), -1, dtype=torch.int32)
+    expected_sel[0, :3] = torch.tensor([1, 5, 9], dtype=torch.int32)
+
+    def _stub_forward_wholestep(
+        self_backbone: object,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        seg: object,
+        w: _FakeWhole,
+        **kwargs: object,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        w.last_selection = expected_sel
+        b = int(input_ids.shape[0])
+        return (
+            torch.zeros((b, 8), dtype=torch.bfloat16),
+            torch.zeros((b, 32), dtype=torch.bfloat16),
+        )
+
+    monkeypatch.setattr(
+        type(model.model),
+        "forward_wholestep",
+        _stub_forward_wholestep,
+        raising=False,
+    )
+
+    cfg = _make_cfg(num_partitions=8, block_size=512)
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model,
+        cfg,
+        SimpleNamespace(),
+        enable_megakernel=False,
+        unified_hybrid_pool=True,
+    )
+    adapter._whole = whole
+    adapter._segments = segments
+    monkeypatch.setattr(adapter, "_bind_pools_for_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(adapter, "_build_attn_metadata", lambda **kw: {})
+    monkeypatch.setattr(
+        "vllm.forward_context.set_forward_context",
+        lambda *a, **kw: contextlib.nullcontext(),
+    )
+
+    qsa_pool = torch.zeros(adapter._layout.qsa_shape(cfg.num_blocks), dtype=torch.uint8)
+    ngram_pool = torch.zeros(
+        adapter._layout.ngram_shape(cfg.num_blocks), dtype=torch.int32
+    )
+    bt = torch.zeros((cfg.max_num_seqs, 4), dtype=torch.int32)
+    m_sb = torch.zeros(
+        (cfg.max_num_seqs, adapter._layout.pages_per_slot), dtype=torch.int32
+    )
+    m_ck = torch.zeros(
+        (cfg.max_num_seqs, cfg.recurrent_window, adapter._layout.pages_per_slot),
+        dtype=torch.int32,
+    )
+    m_ro = torch.zeros((cfg.num_blocks,), dtype=torch.int32)
+    kv_lens = torch.tensor([4, 0, 0, 0], dtype=torch.int32)
+    qsl = torch.tensor([0, 4, 4, 4, 4], dtype=torch.int32)
+    rd = torch.tensor([0, 1, 1], dtype=torch.int32)
+
+    out = adapter._forward_megakernel(
+        {},
+        [qsa_pool, ngram_pool],
+        input_ids=torch.zeros((4,), dtype=torch.int32),
+        positions=torch.zeros((4,), dtype=torch.int32),
+        kv_lens=kv_lens,
+        block_tables=bt,
+        query_start_loc=qsl,
+        req_dist=rd,
+        mamba_state_blocks=m_sb,
+        mamba_ckpt_blocks=m_ck,
+        mamba_slot_read_offsets=m_ro,
+    )
+    assert len(out) == 4
+    assert torch.equal(out[3], expected_sel)
+    # _bind_all_weights restores the module attribute so traced tensors do not leak.
+    assert whole.last_selection is None
