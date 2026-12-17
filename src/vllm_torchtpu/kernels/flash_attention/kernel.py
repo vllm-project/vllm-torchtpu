@@ -141,6 +141,7 @@ def calculate_vmem_usage_bytes(
     jax.jit,
     static_argnames=[
         "causal",
+        "sliding_window",
         "sm_scale",
         "block_sizes",
         "vmem_limit_bytes",
@@ -155,11 +156,14 @@ def flash_attention(
     segment_ids=None,  # q of [batch_size, q_seq_len] and kv of [batch_size, kv_seq_len]
     *,
     causal: bool = False,
+    sliding_window: int | None = None,
     sm_scale: float = 1.0,
     block_sizes: BlockSizes | None = None,
     vmem_limit_bytes: int | None,
     debug: bool = False,
 ):
+    if sliding_window is not None and sliding_window <= 0:
+        raise ValueError(f"sliding_window must be positive, got {sliding_window}.")
     batch_size, num_heads, q_seq_len, d_model = q.shape
     batch_size_k, num_heads_k, kv_seq_len, d_model_k = k.shape
     batch_size_v, num_heads_v, kv_seq_len_v, d_model_v = v.shape
@@ -209,7 +213,7 @@ def flash_attention(
             )
     if block_sizes is None:
         tuned_params = None
-        if num_heads == num_heads_k:
+        if sliding_window is None and num_heads == num_heads_k:
             tuning_key = make_tuning_key(
                 q,
                 k,
@@ -232,7 +236,9 @@ def flash_attention(
                 if vmem_limit_bytes is None
                 else vmem_limit_bytes
             )
-            if estimated_vmem <= vmem_limit * 0.9:
+            if estimated_vmem <= vmem_limit * 0.9 and (
+                sliding_window is None or sliding_window >= kv_seq_len
+            ):
                 block_sizes = BlockSizes(
                     block_q=block_sizes.block_q,
                     block_b=block_sizes.block_b,
@@ -258,6 +264,7 @@ def flash_attention(
         block_sizes,
         vmem_limit_bytes,
         debug,
+        sliding_window,
     )
 
 
@@ -273,6 +280,7 @@ def _flash_attention(
     block_sizes,
     vmem_limit_bytes,
     debug,
+    sliding_window,
 ):
     return _flash_attention_impl(
         q,
@@ -282,6 +290,7 @@ def _flash_attention(
         segment_ids,
         save_residuals,
         causal,
+        sliding_window,
         sm_scale,
         block_sizes.block_b,
         block_sizes.block_q,
@@ -296,10 +305,99 @@ MIN_BLOCK_SIZE = 128
 TRANS_B_DIM_NUMBERS = (((1,), (1,)), ((), ()))
 
 
+def _swa_grid_kv_blocks(
+    q_seq_len: int,
+    kv_seq_len: int,
+    block_q: int,
+    block_k_major: int,
+    sliding_window: int | None,
+    causal: bool,
+) -> int:
+    """Tight number of KV grid iterations per Q tile when sliding_window is active."""
+    num_kv_blocks = kv_seq_len // block_k_major
+    if sliding_window is None:
+        return num_kv_blocks
+    num_q_blocks = pl.cdiv(q_seq_len, block_q)
+    max_span = 1
+    for q_idx in range(num_q_blocks):
+        q_start = q_idx * block_q
+        q_end = min((q_idx + 1) * block_q - 1, q_seq_len - 1)
+        k_start_blk = max(0, (q_start - (sliding_window - 1)) // block_k_major)
+        k_max = (
+            min(kv_seq_len - 1, q_end)
+            if causal
+            else min(kv_seq_len - 1, q_end + (sliding_window - 1))
+        )
+        k_end_blk = k_max // block_k_major
+        max_span = max(max_span, k_end_blk - k_start_blk + 1)
+    return min(num_kv_blocks, max_span)
+
+
 def below_or_on_diag(r, r_blk_size, c, c_blk_size):
     # A block is considered below or on diagonal as long as the bottom left
     # corner of the block is below or on diagonal.
     return ((r + 1) * r_blk_size - 1) > (c * c_blk_size)
+
+
+def _block_overlaps_window(
+    r, r_blk_size, c, c_blk_size, sliding_window: int | None, causal: bool
+):
+    """Return whether Q tile `r` and KV tile `c` overlap the active mask."""
+    conds = []
+    if causal:
+        conds.append(below_or_on_diag(r, r_blk_size, c, c_blk_size))
+    if sliding_window is not None:
+        q_start = r * r_blk_size
+        q_end = (r + 1) * r_blk_size - 1
+        k_start = c * c_blk_size
+        k_end = (c + 1) * c_blk_size - 1
+        conds.append((q_start - k_end) < sliding_window)
+        if not causal:
+            conds.append((k_start - q_end) < sliding_window)
+    if not conds:
+        return True
+    return functools.reduce(jnp.logical_and, conds)
+
+
+def _resolve_kv_block(
+    q_seq_idx,
+    local_kv_idx,
+    block_q: int,
+    block_k_major: int,
+    num_kv_blocks: int,
+    sliding_window: int | None,
+    causal: bool,
+):
+    """Map local KV grid index to (real_kv_idx, valid) for causal / SWA."""
+    if sliding_window is not None:
+        kv_start = jnp.maximum(
+            0, (q_seq_idx * block_q - (sliding_window - 1)) // block_k_major
+        )
+        real_kv_idx = kv_start + local_kv_idx
+    else:
+        real_kv_idx = local_kv_idx
+    valid = _block_overlaps_window(
+        q_seq_idx, block_q, real_kv_idx, block_k_major, sliding_window, causal
+    )
+    if sliding_window is not None:
+        valid = jnp.logical_and(real_kv_idx < num_kv_blocks, valid)
+    return real_kv_idx, valid
+
+
+def _causal_or_swa_mask(
+    row_ids, col_ids, causal: bool, sliding_window: int | None
+):
+    """Build combined causal and/or sliding-window boolean mask."""
+    conds = []
+    if causal:
+        conds.append(col_ids <= row_ids)
+    if sliding_window is not None:
+        conds.append(
+            (row_ids - col_ids) < sliding_window
+            if causal
+            else jnp.abs(row_ids - col_ids) < sliding_window
+        )
+    return functools.reduce(jnp.logical_and, conds)
 
 
 def _flash_attention_kernel(q_tile_ref, *args, **kwargs):
@@ -329,6 +427,7 @@ def _flash_attention_kernel_single_batch(
     acc_scratch_ref,
     *,
     causal,
+    sliding_window,
     sm_scale,
     block_k,
     kv_seq_len,
@@ -337,10 +436,11 @@ def _flash_attention_kernel_single_batch(
     block_k_major = k_tile_ref.shape[2]
     block_q = q_tile_ref.shape[2]
     head_dim = q_tile_ref.shape[-1]
+    num_kv_blocks = kv_seq_len // block_k_major
 
-    kv_seq_idx = pl.program_id(3)
+    local_kv_idx = pl.program_id(3)
 
-    @pl.when(kv_seq_idx == 0)
+    @pl.when(local_kv_idx == 0)
     def start_new_sequence():
         m_scratch_ref[batch_idx] = jnp.full(
             m_scratch_ref.shape[2:], -jnp.inf, jnp.float32
@@ -349,10 +449,15 @@ def _flash_attention_kernel_single_batch(
         acc_scratch_ref[batch_idx] = jnp.zeros(acc_scratch_ref.shape[2:], jnp.float32)
 
     q_seq_idx = pl.program_id(2)
-    if causal:
-        should_run = below_or_on_diag(q_seq_idx, block_q, kv_seq_idx, block_k_major)
-    else:
-        should_run = True
+    kv_seq_idx, should_run = _resolve_kv_block(
+        q_seq_idx,
+        local_kv_idx,
+        block_q,
+        block_k_major,
+        num_kv_blocks,
+        sliding_window,
+        causal,
+    )
 
     @pl.when(should_run)
     def run():
@@ -396,16 +501,14 @@ def _flash_attention_kernel_single_batch(
                 ]  # [1, block_k].
                 mask = jnp.equal(q_segment_ids, kv_segment_ids).astype(jnp.bool_)
 
-            if causal:
+            if causal or sliding_window is not None:
                 mask_shape = (block_q, block_k)
                 row_ids = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 0)
                 row_ids += q_seq_idx * block_q
                 col_ids = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 1)
                 col_ids += kv_seq_idx * block_k_major + start_k
-                causal_mask = col_ids <= row_ids
-                mask = (
-                    causal_mask if mask is None else jnp.logical_and(mask, causal_mask)
-                )
+                win_mask = _causal_or_swa_mask(row_ids, col_ids, causal, sliding_window)
+                mask = win_mask if mask is None else jnp.logical_and(mask, win_mask)
 
             s = s if mask is None else s + jnp.where(mask, 0.0, mask_value)
 
@@ -445,7 +548,7 @@ def _flash_attention_kernel_single_batch(
             )
             acc_scratch_ref[batch_idx] += o_curr * l_broadcast(l_next_inv_safe)
 
-    @pl.when(kv_seq_idx == (kv_seq_len // block_k_major) - 1)
+    @pl.when(local_kv_idx == pl.num_programs(3) - 1)
     def store_output():
         o_tile_ref[batch_idx] = acc_scratch_ref[batch_idx].astype(o_tile_ref.dtype)
         if l_ref is not None:
@@ -469,6 +572,7 @@ def _flash_attention_kernel_single_batch_single_step(
     m_ref: Any | None = None,
     *,
     causal,
+    sliding_window,
     sm_scale,
     block_k,
     kv_seq_len,
@@ -502,14 +606,14 @@ def _flash_attention_kernel_single_batch_single_step(
         kv_segment_ids = kv_segment_ids_tile_ref[batch_idx[0], :1]  # [1, block_k].
         mask = jnp.equal(q_segment_ids, kv_segment_ids).astype(jnp.bool_)
 
-    if causal:
+    if causal or sliding_window is not None:
         q_seq_idx = pl.program_id(2)
         mask_shape = (block_q, block_k)
         row_ids = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 0)
         row_ids += q_seq_idx * block_q
         col_ids = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 1)
-        causal_mask = col_ids <= row_ids
-        mask = causal_mask if mask is None else jnp.logical_and(mask, causal_mask)
+        win_mask = _causal_or_swa_mask(row_ids, col_ids, causal, sliding_window)
+        mask = win_mask if mask is None else jnp.logical_and(mask, win_mask)
     s = s if mask is None else s + jnp.where(mask, 0.0, mask_value)
 
     m = jnp.max(s, axis=1)[:, None]
@@ -540,12 +644,21 @@ def _fwd_cost_estimate(
     segment_ids: SegmentIds | None,
     *,
     causal: bool,
+    sliding_window: int | None,
     sm_scale: jax.Array | None,
     kernel_inputs_specs,
     kernel_outputs_specs,
 ) -> pl.CostEstimate | None:
     body_cost = pl.estimate_cost(
-        mha_reference, q, k, v, ab, segment_ids, causal=causal, sm_scale=sm_scale
+        mha_reference,
+        q,
+        k,
+        v,
+        ab,
+        segment_ids,
+        causal=causal,
+        sliding_window=sliding_window,
+        sm_scale=sm_scale,
     )
     input_bytes = sum(_bytes(x) for x in jax.tree.leaves(kernel_inputs_specs))
     output_bytes = sum(_bytes(x) for x in jax.tree.leaves(kernel_outputs_specs))
@@ -564,6 +677,7 @@ def _flash_attention_impl(
     segment_ids,
     save_residuals,
     causal,
+    sliding_window,
     sm_scale,
     block_b,
     block_q,
@@ -580,36 +694,45 @@ def _flash_attention_impl(
     _verify_block("block_k", "kv_seq_len", block_k, kv_seq_len)
     _verify_block("block_b", "batch", block_b, batch_size, should_divide=False)
 
+    num_kv_blocks = kv_seq_len // block_k_major
+    grid_kv_blocks = _swa_grid_kv_blocks(
+        q_seq_len, kv_seq_len, block_q, block_k_major, sliding_window, causal
+    )
+
     # TODO: Tile over heads as well.
     grid = (
         pl.cdiv(batch_size, block_b),
         num_heads,
         pl.cdiv(q_seq_len, block_q),
-        kv_seq_len // block_k_major,
+        grid_kv_blocks,
     )
 
     def q_index_map(batch_index, head_index, q_seq_index, _):
         return (batch_index, head_index, q_seq_index, 0)
 
+    resolve_kv = functools.partial(
+        _resolve_kv_block,
+        block_q=block_q,
+        block_k_major=block_k_major,
+        num_kv_blocks=num_kv_blocks,
+        sliding_window=sliding_window,
+        causal=causal,
+    )
+
     def kv_index_map(batch_index, head_index, q_seq_index, kv_seq_index):
         kv_head_index = head_index // num_q_heads_per_kv_head
-        if causal:
+        if causal or sliding_window is not None:
             # If the kv block is skipped, prefetch the next valid kv block, i.e. the
             # 0th one to be used for the next block_q rows.
-            next_kv_index = lax.select(
-                below_or_on_diag(q_seq_index, block_q, kv_seq_index, block_k_major),
-                kv_seq_index,
-                0,
-            )
+            real_kv_idx, valid = resolve_kv(q_seq_index, kv_seq_index)
+            next_kv_index = lax.select(valid, real_kv_idx, 0)
         else:
             next_kv_index = kv_seq_index
         return (batch_index, kv_head_index, next_kv_index, 0)
 
     def ab_index_map(batch_index, head_index, q_seq_index, kv_seq_index):
-        if causal:
-            should_run = below_or_on_diag(
-                q_seq_index, block_q, kv_seq_index, block_k_major
-            )
+        if causal or sliding_window is not None:
+            real_kv_idx, should_run = resolve_kv(q_seq_index, kv_seq_index)
             # If the ab block is skipped, prefetch the next valid ab block, i.e. the
             # 0th kv to be used for the next block_q rows.
             next_q_index = lax.select(
@@ -619,7 +742,7 @@ def _flash_attention_impl(
                     q_seq_index == (q_seq_len // block_q) - 1, 0, q_seq_index + 1
                 ),
             )
-            next_kv_index = lax.select(should_run, kv_seq_index, 0)
+            next_kv_index = lax.select(should_run, real_kv_idx, 0)
         else:
             next_q_index = q_seq_index
             next_kv_index = kv_seq_index
@@ -635,6 +758,7 @@ def _flash_attention_impl(
     kernel = functools.partial(
         _flash_attention_kernel,
         causal=causal,
+        sliding_window=sliding_window,
         mask_value=DEFAULT_MASK_VALUE,
         sm_scale=sm_scale,
         block_k=block_k,
@@ -687,12 +811,9 @@ def _flash_attention_impl(
             batch_index, head_index, q_seq_index, kv_seq_index
         ):
             del head_index
-            if causal:
-                next_kv_index = lax.select(
-                    below_or_on_diag(q_seq_index, block_q, kv_seq_index, block_k_major),
-                    kv_seq_index,
-                    0,
-                )
+            if causal or sliding_window is not None:
+                real_kv_idx, valid = resolve_kv(q_seq_index, kv_seq_index)
+                next_kv_index = lax.select(valid, real_kv_idx, 0)
             else:
                 next_kv_index = kv_seq_index
             return (batch_index, 0, next_kv_index)
@@ -757,6 +878,7 @@ def _flash_attention_impl(
             ab,
             segment_ids,
             causal=causal,
+            sliding_window=sliding_window,
             sm_scale=sm_scale,
             kernel_inputs_specs=(q, k, v, ab, q_segment_ids, kv_segment_ids),
             kernel_outputs_specs=out_shape,
@@ -778,6 +900,7 @@ def mha_reference_no_custom_vjp(
     segment_ids: SegmentIds | None = None,
     *,
     causal: bool = False,
+    sliding_window: int | None = None,
     mask_value: float = DEFAULT_MASK_VALUE,
     sm_scale: float = 1.0,
     save_residuals: bool = False,
@@ -796,14 +919,16 @@ def mha_reference_no_custom_vjp(
         mask = segment_ids.q[:, :, None] == segment_ids.kv[:, None, :]
         mask = mask[:, None, :, :]
 
-    if causal:
+    if causal or sliding_window is not None:
         _, _, q_seq_len, _ = q.shape
         _, _, kv_seq_len, _ = k.shape
         mask_shape = (q_seq_len, kv_seq_len)
         row_ids = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 0)
         col_ids = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 1)
-        causal_mask = (col_ids <= row_ids)[None, None, :, :]
-        mask = causal_mask if mask is None else jnp.logical_and(mask, causal_mask)
+        win_mask = _causal_or_swa_mask(row_ids, col_ids, causal, sliding_window)[
+            None, None, :, :
+        ]
+        mask = win_mask if mask is None else jnp.logical_and(mask, win_mask)
 
     logits = logits if mask is None else logits + jnp.where(mask, 0.0, mask_value)
 
@@ -817,7 +942,9 @@ def mha_reference_no_custom_vjp(
     return out
 
 
-@functools.partial(jax.jit, static_argnames=["causal", "mask_value", "sm_scale"])
+@functools.partial(
+    jax.jit, static_argnames=["causal", "sliding_window", "mask_value", "sm_scale"]
+)
 @jax.default_matmul_precision("bfloat16")
 def mha_reference(
     q,
@@ -826,6 +953,7 @@ def mha_reference(
     ab,
     segment_ids: SegmentIds | None = None,
     causal: bool = False,
+    sliding_window: int | None = None,
     mask_value: float = DEFAULT_MASK_VALUE,
     sm_scale=1.0,
 ):
@@ -836,6 +964,7 @@ def mha_reference(
         ab,
         segment_ids,
         causal=causal,
+        sliding_window=sliding_window,
         mask_value=mask_value,
         sm_scale=sm_scale,
         save_residuals=False,
@@ -849,6 +978,7 @@ def _mha_reference(
     ab,
     segment_ids: SegmentIds | None,
     causal: bool,
+    sliding_window: int | None,
     mask_value: float,
     sm_scale: float,
     save_residuals: bool,
@@ -860,6 +990,7 @@ def _mha_reference(
         ab,
         segment_ids,
         causal=causal,
+        sliding_window=sliding_window,
         mask_value=mask_value,
         sm_scale=sm_scale,
         save_residuals=save_residuals,
