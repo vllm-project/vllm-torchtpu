@@ -32,17 +32,6 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
     AllSequenceLayoutPlanner,
     SequenceLayoutPlan,
-    _first_ge,
-)
-from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import l6_fskip as _l6_fskip
-
-logger = init_logger(__name__)
-
-PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR = SequenceLayoutDescriptor(
-    kind=SequenceLayoutKind.PARTIAL,
-    protocol=PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-    version=1,
 )
 
 
@@ -505,7 +494,6 @@ class PcpSequenceLayoutPlanner:
         if plan.logits_local_indices_cpu is None or plan.logits_owner_mask_cpu is None:
             return None
 
-        _l6_fskip.S.n += 1
         local_indices = plan.logits_local_indices_cpu.to(
             hidden_states.device, non_blocking=True
         )

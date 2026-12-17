@@ -140,15 +140,6 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
 
 
-def local_valid_count(num_tokens: int) -> torch.Tensor:
-    """The rows before this rank's padding among its first `num_tokens`, as
-    int32 [1]: the mask marks a suffix of the rows (TokenPaddingState.update).
-    Needs a padding state."""
-    assert _padding_state is not None, "local_valid_count needs a padding state"
-    padding = _padding_state.get_local_padding_mask(num_tokens)
-    return (num_tokens - padding.sum(dtype=torch.int32)).reshape(1)
-
-
 def _local_padding_mask(
     state: "TokenPaddingState | _RowSubsetPadding",
     num_tokens: int,
@@ -186,47 +177,13 @@ def _local_padding_mask(
     return shards.index_select(0, state.sequence_parallel_rank)[0]
 
 
-def get_padding_mask_for_tokens(
-    num_tokens: int,
-    *,
-    is_local_tensor: bool = False,
-    is_sequence_parallel: bool = False,
-) -> torch.Tensor | None:
-    """Return a 1-D bool padding mask (True = padded) for ``num_tokens`` rows.
-
-    Returns ``None`` when no padding state is active. When ``is_local_tensor``
-    is True, skips DP/PCP all_gather (and under sequence-parallel MoE slices
-    this TP rank's shard of ``local_padding_mask``). Otherwise gathers the
-    local mask across DP and PCP when either group has more than one rank.
-    """
-    if _padding_state is None:
-        return None
-    if is_sequence_parallel and isinstance(_padding_state, _RowSubsetPadding):
-        # Raise for gathered rows too: a selection has no TP shard to gather.
-        raise NotImplementedError(
-            "Sequence-parallel MoE inside padding_of_rows is not supported."
-        )
-    if is_local_tensor:
-        return _local_padding_mask(_padding_state, num_tokens, is_sequence_parallel)
-    from vllm.distributed.parallel_state import get_dp_group
-
-    from vllm_torchtpu.distributed.pcp import get_pcp_group
-
-    dp_group = get_dp_group()
-    pcp_group = get_pcp_group()
-    dp_size = int(dp_group.world_size) if dp_group is not None else 1
-    pcp_size = int(pcp_group.world_size) if pcp_group is not None else 1
-    if dp_size > 1 or pcp_size > 1:
-        local_padding = _padding_state.get_local_padding_mask(
-            num_tokens // (dp_size * pcp_size)
-        ).to(torch.int8)
-        # TPU collectives may not support bool, so encode the mask as int8.
-        if dp_group is not None and dp_size > 1:
-            local_padding = dp_group.all_gather(local_padding, dim=0)
-        if pcp_group is not None and pcp_size > 1:
-            local_padding = pcp_group.all_gather(local_padding, dim=0)
-        return local_padding.ne(0)
-    return _padding_state.get_local_padding_mask(num_tokens)
+def local_valid_count(num_tokens: int) -> torch.Tensor:
+    """The rows before this rank's padding among its first `num_tokens`, as
+    int32 [1]: the mask marks a suffix of the rows (TokenPaddingState.update).
+    Needs a padding state."""
+    assert _padding_state is not None, "local_valid_count needs a padding state"
+    padding = _padding_state.get_local_padding_mask(num_tokens)
+    return (num_tokens - padding.sum(dtype=torch.int32)).reshape(1)
 
 
 def zero_routing_weights_for_padding(
