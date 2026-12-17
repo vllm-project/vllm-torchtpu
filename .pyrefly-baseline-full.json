@@ -1027,11 +1027,6 @@
     },
     {
       "path": "src/vllm_torchtpu/offload/raiden_store.py",
-      "name": "unexpected-keyword",
-      "concise_description": "Unexpected keyword argument `stored_keys` in function `FinishedJob.__init__`"
-    },
-    {
-      "path": "src/vllm_torchtpu/offload/raiden_store.py",
       "name": "missing-attribute",
       "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
     },
@@ -1947,11 +1942,6 @@
     },
     {
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
-      "name": "unexpected-keyword",
-      "concise_description": "Unexpected keyword argument `track_valid_tokens` in function `vllm_torchtpu.layers.adapter.token_padding.TokenPaddingState.create`"
-    },
-    {
-      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `tuple[type[AttentionLayerBase], type[MambaBase]]` is not assignable to parameter `layer_type` with type `type[@_]` in function `vllm.config.vllm.get_layers_from_vllm_config`"
     },
@@ -2144,11 +2134,6 @@
       "path": "src/vllm_torchtpu/tpu_info.py",
       "name": "bad-return",
       "concise_description": "Returned type `None` is not assignable to declared return type `str`"
-    },
-    {
-      "path": "src/vllm_torchtpu/worker/tpu_worker.py",
-      "name": "missing-import",
-      "concise_description": "Cannot find module `vllm_torchtpu.runner.compile_watch`"
     }
   ]
 }
