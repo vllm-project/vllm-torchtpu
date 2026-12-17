@@ -184,6 +184,53 @@ def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded, 
     np.testing.assert_array_equal(got, want)
 
 
+def test_fused_zero_narrow_bf16_shared_is_the_routed_chain(tpu7x):
+    """The local shared expert's steps hand the fused call a zero [T, 128]
+    activation and a zero bf16 [128, H] weight (the unstaged bf16 branch at
+    the narrowest shared width): it gives tc_combine's routed rows reduce-
+    scattered, bit for bit."""
+    t, h, ks, wire = 4096, 512, 128, "e4m3"
+    per = [_rank_inputs(r, t, h, 3 + t, False) for r in range(8)]
+    for p in per:
+        p[5] = np.zeros((t, ks), np.float32)
+        p[6] = np.zeros((ks, h), np.float32)
+    dtypes = _DTYPES[:6] + [jnp.bfloat16, jnp.bfloat16]
+    args = [
+        jnp.asarray(np.concatenate([p[i] for p in per])).astype(d)
+        for i, d in enumerate(dtypes)
+    ]
+    tab = qrs.layout_table(_devices())
+
+    def chain(y, pos, w, v, gs, act, ws, sc, r):
+        out = K.tc_combine(y, pos, w, v, gs, topk=TOPK, fallback=False, interpret=True)
+        return qrs.reduce_scatter_ref(
+            out, r[0], tab, qar.ppermute_exchange("x", tab), crs.SCALE_ROWS, wire
+        )
+
+    def fused(y, pos, w, v, gs, act, ws, sc, r):
+        return crs.combine_reduce_scatter(
+            y,
+            pos,
+            w,
+            v,
+            gs,
+            act,
+            ws,
+            sc,
+            r[0],
+            tab,
+            topk=TOPK,
+            parts=2,
+            interpret=pltpu.InterpretParams(),
+            wire=wire,
+        )
+
+    want = _run(chain, args)
+    got = _run(fused, args)
+    assert np.isfinite(want).all()
+    np.testing.assert_array_equal(got, want)
+
+
 def test_ring_scale_rows_error(tpu7x):
     """The ring's SCALE_ROWS-row scales against qar_reduce_scatter's 32-row
     ones, both against an f64 sum of the ranks' combine outputs."""
