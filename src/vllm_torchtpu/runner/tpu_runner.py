@@ -5166,11 +5166,6 @@ class TPUModelRunner(GPUModelRunner):
             if num_rejected_chunks
             else None
         )
-        md0 = (
-            state.spec_decode_metadata_list[0]
-            if state.spec_decode_metadata_list
-            else None
-        )
         return (
             next_tokens_tpu_chunks,
             next_token_indices,
