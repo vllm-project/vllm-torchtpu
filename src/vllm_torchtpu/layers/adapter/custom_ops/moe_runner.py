@@ -21,10 +21,16 @@ import torch
 from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
     RoutingSimulatorRouter,
 )
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+    ZeroExpertRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as _moe_runner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import decode_switches, envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
     adaptive_fused_moe_supported,
@@ -38,6 +44,7 @@ from vllm_torchtpu.layers.adapter.fused_moe_decode import (
 )
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
+from vllm_torchtpu.layers.adapter.ragged_a2a_moe import OWNER_SHARED_OUTPUT_ATTR
 from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 
 # Taken once at import, outside any trace: the MoE forward is traced by
@@ -85,6 +92,13 @@ class VllmMoERunner(MoERunner):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._take_over_moe_quant_config_init()
+        # Read by the quant method at weight load, after model patches have
+        # set the config (decode_switches.arm_owner_combine).
+        setattr(
+            self.routed_experts,
+            decode_switches.OWNER_FACTS_ATTR,
+            self._owner_combine_facts,
+        )
         if isinstance(self.router, RoutingSimulatorRouter):
             # With VLLM_MOE_ROUTING_SIMULATION_STRATEGY set, the simulator
             # replaces the logits before a monolithic kernel (or raises for
@@ -160,6 +174,11 @@ class VllmMoERunner(MoERunner):
         # Not super()._fused_output_is_reduced: under torch.compile dynamo
         # reads that as truthy, and the routed output then skips its TP
         # all-reduce.
+        #
+        # The ragged all-to-all owner combine returns the final sum, shared
+        # expert included.
+        if self._owner_combine_armed():
+            return True
         # A layer armed by moe_tp_decode reduces shared + routed in its op.
         if moe_tp_decode_supported(self._quant_method) and not getattr(
             self.moe_config, "skip_final_all_reduce", False
@@ -248,4 +267,75 @@ class VllmMoERunner(MoERunner):
             if self.shared_experts is not None:
                 return shared_output, hidden_states
             return hidden_states
+        if self._owner_combine_armed():
+            # The routed op returned the final sum, shared expert included.
+            if self.shared_experts is not None:
+                return None, hidden_states
+            return hidden_states
         return super()._maybe_combine(shared_output, hidden_states)
+
+    def _owner_combine_facts(self) -> decode_switches.OwnerCombineFacts:
+        """What this layer's owner combine is decided from, as configured
+        now (a model patch may set ``skip_final_all_reduce`` after the runner
+        is built)."""
+        config = self.moe_config
+        return decode_switches.OwnerCombineFacts(
+            sequence_parallel=bool(config.is_sequence_parallel),
+            pcp_size=config.pcp_size,
+            skip_final_all_reduce=bool(config.skip_final_all_reduce),
+            has_output_transform=self.routed_output_transform is not None,
+            scaling_factor=self.routed_scaling_factor,
+            zero_expert_router=isinstance(self.router, ZeroExpertRouter),
+        )
+
+    def _owner_combine_armed(self) -> bool:
+        """Whether the ragged all-to-all op returns this rank's tokens summed
+        over TP, shared expert included (the owner combine). Decided once per
+        layer, at weight load, by ``decode_switches.arm_owner_combine`` for
+        the op and for this runner; False for a layer the exchange does not
+        serve."""
+        return getattr(self.routed_experts, decode_switches.OWNER_COMBINE_ATTR, False)
+
+    def _apply_quant_method(
+        self,
+        hidden_states,
+        router_logits,
+        shared_experts_input,
+        input_ids=None,
+        shared_experts_overlapping=False,
+        hidden_states_scale=None,
+    ):
+        if not self._owner_combine_armed():
+            return super()._apply_quant_method(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                shared_experts_overlapping,
+                hidden_states_scale,
+            )
+        # The monolithic branch of upstream MoERunner._apply_quant_method
+        # (vLLM v0.34), with the shared experts first so the routed op can add
+        # their partial before its TP sum. Only monolithic TPU methods arm the
+        # owner combine.
+        assert self.routed_experts.quant_method.is_monolithic
+        self._maybe_apply_shared_experts(
+            shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+        )
+        if shared_experts_overlapping and self._shared_experts is not None:
+            self._shared_experts.wait()
+        shared = (
+            self._shared_experts.output if self._shared_experts is not None else None
+        )
+        routed = self.routed_experts
+        setattr(routed, OWNER_SHARED_OUTPUT_ATTR, shared)
+        try:
+            fused_out = routed.forward_monolithic(
+                x=hidden_states,
+                router_logits=self.router.prepare_monolithic_logits(router_logits),
+                input_ids=input_ids,
+                x_scale=hidden_states_scale,
+            )
+        finally:
+            setattr(routed, OWNER_SHARED_OUTPUT_ATTR, None)
+        return None, fused_out

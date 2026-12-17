@@ -27,7 +27,9 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     get_packing_factor,
     gmm_v2,
     gmm_v2_mlp,
+    gmm_v2_mlp_scatter,
     mlp_unsupported_reason,
+    scatter_rows_supported,
 )
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
@@ -886,6 +888,21 @@ def moe_gmm_rows(
     return rows.reshape(num_tokens, topk, rows.shape[-1])
 
 
+def local_expert_routing(
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    local_num_experts: int,
+) -> tuple[jax.Array, jax.Array]:
+    """EP routing in local expert ids: a route to another rank's expert gets
+    id -1 and weight 0."""
+    local_ids = topk_ids - experts_start
+    valid = (local_ids >= 0) & (local_ids < local_num_experts)
+    topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
+    topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
+    return topk_weights, topk_ids
+
+
 def sort_local_routes(
     topk_weights: jax.Array,
     topk_ids: jax.Array,
@@ -986,6 +1003,270 @@ def onehot_moe_local_routes(
     gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
     combine = onehot.T.astype(gmm2_res.dtype) * weights_sorted * valid_sorted
     return (combine @ gmm2_res).astype(x.dtype)
+
+
+def scatter_moe_supported(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    *,
+    num_routes: int,
+    max_local_routes: int,
+    activation: str,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype=None,
+) -> bool:
+    """Whether `fused_moe_scatter` takes these static shapes: the EP step runs
+    the local-routes one-hot path of `fused_moe_func` with the fused expert
+    kernel, within `expert_mlp`'s row cap and `gmm_v2_mlp`'s admission.
+
+    The exchange calls `gmm_v2_mlp_scatter` itself, so this admission does not
+    depend on TPU_MOE_FUSED_EXPERT_MLP, which picks `expert_mlp`'s kernels."""
+    if w1_scale is None or w2_scale is None:
+        return False
+    if w1_scale.ndim == 3:
+        w1_scale = jax.ShapeDtypeStruct(
+            w1_scale.shape[:2] + (1,) + w1_scale.shape[2:], w1_scale.dtype
+        )
+    if w2_scale.ndim == 3:
+        w2_scale = jax.ShapeDtypeStruct(
+            w2_scale.shape[:2] + (1,) + w2_scale.shape[2:], w2_scale.dtype
+        )
+    num_tokens, hidden_size = hidden_states.shape
+    local_routes = min(max_local_routes or num_routes, num_routes)
+    if not (
+        use_sparse_core
+        and local_routes <= onehot_moe_permute_threshold
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+        and not (0 < num_tokens <= _DENSE_EXPERT_THRESHOLD)
+        and local_routes <= _MLP_KERNEL_MAX_ROWS
+        and w1.dtype == w2.dtype
+        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
+        and w1.shape[1] == hidden_size
+        and w2.shape[2] == hidden_size
+        and scatter_rows_supported(hidden_states.dtype, hidden_size)
+    ):
+        return False
+    rows = jax.ShapeDtypeStruct((local_routes, hidden_size), hidden_states.dtype)
+    reason = mlp_unsupported_reason(
+        rows,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        jax.ShapeDtypeStruct((w1.shape[0],), jnp.int32),
+        fuse_act=activation,
+        maybe_quantize_lhs=not _is_fp4_weight(w1),
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    return reason is None
+
+
+def scatter_route_plan(
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    row_member: jax.Array,
+    row_dest: jax.Array,
+    *,
+    local_num_experts: int,
+    topk: int,
+    skip_padded_tokens: bool,
+    max_local_routes: int,
+    dtype,
+):
+    """The local routes of `fused_moe_scatter`'s rows in expert order: per
+    sorted route, its row and destination (member, row), and the routes per
+    local expert. Sorted entries past the local routes are never computed.
+    The routing is masked as `fused_moe_func`'s one-hot EP path masks it and
+    sorted by its `sort_local_routes`, so the rows are the ones it computes."""
+    topk_weights = topk_weights.astype(dtype)
+    topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
+    topk_weights, topk_ids = local_expert_routing(
+        topk_weights, topk_ids, experts_start, local_num_experts
+    )
+    route_sorted, _, _, group_sizes = sort_local_routes(
+        topk_weights,
+        topk_ids,
+        local_num_experts=local_num_experts,
+        max_local_routes=max_local_routes,
+        skip_padded_tokens=skip_padded_tokens,
+    )
+    token_sorted = route_sorted // topk
+    dest_member = row_member[token_sorted]
+    dest_row = row_dest.reshape(-1)[route_sorted]
+    return token_sorted, group_sizes, dest_member, dest_row
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "topk",
+        "activation",
+        "rhs_quant_dtype",
+        "skip_padded_tokens",
+        "max_local_routes",
+        "num_recv_rows",
+        "num_extra_recv_rows",
+        "axis",
+        "num_members",
+        "collective_id",
+    ),
+)
+def fused_moe_scatter(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    row_member: jax.Array,
+    row_dest: jax.Array,
+    me: jax.Array,
+    expected: jax.Array,
+    extra=None,
+    tail=None,
+    *,
+    topk: int,
+    activation: str,
+    rhs_quant_dtype=None,
+    skip_padded_tokens: bool = False,
+    max_local_routes: int,
+    num_recv_rows: int,
+    num_extra_recv_rows: int = 0,
+    axis,
+    num_members,
+    collective_id: int,
+):
+    """The EP local-routes path of `fused_moe_func` up to the expert outputs,
+    which go to their owners instead of being combined here.
+
+    Row `r` of ``hidden_states`` belongs to member ``row_member[r]``; its
+    route ``k`` lands at row ``row_dest[r, k]`` of that member's receive
+    buffer, unweighted (the owner applies the routing weights). Returns this
+    member's receive buffer (see `gmm_v2_mlp_scatter`); ``expected`` counts the
+    rows other members send here. Expert outputs are the ones `fused_moe_func`
+    combines (same permute, same GMM rows).
+    """
+    token_sorted, group_sizes, dest_member, dest_row = scatter_route_plan(
+        topk_weights,
+        topk_ids,
+        experts_start,
+        row_member,
+        row_dest,
+        local_num_experts=w1.shape[0],
+        topk=topk,
+        skip_padded_tokens=skip_padded_tokens,
+        max_local_routes=max_local_routes,
+        dtype=hidden_states.dtype,
+    )
+    return fused_moe_scatter_planned(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        token_sorted,
+        group_sizes,
+        dest_member,
+        dest_row,
+        me,
+        expected,
+        extra,
+        tail=tail,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        num_recv_rows=num_recv_rows,
+        num_extra_recv_rows=num_extra_recv_rows,
+        axis=axis,
+        num_members=num_members,
+        collective_id=collective_id,
+    )
+
+
+def onehot_permute(hidden_states: jax.Array, token_sorted: jax.Array) -> jax.Array:
+    """Rows ``token_sorted`` of ``hidden_states`` (out of range: a zero row)
+    by a one-hot matmul."""
+    num_tokens = hidden_states.shape[0]
+    # As fused_moe_func's one-hot paths: non-finite values stay with their token.
+    hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
+    onehot = jax.nn.one_hot(token_sorted, num_tokens, dtype=hidden_states.dtype)
+    return onehot @ hidden_states
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "activation",
+        "rhs_quant_dtype",
+        "num_recv_rows",
+        "num_extra_recv_rows",
+        "axis",
+        "num_members",
+        "collective_id",
+    ),
+)
+def fused_moe_scatter_planned(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    token_sorted: jax.Array,
+    group_sizes: jax.Array,
+    dest_member: jax.Array,
+    dest_row: jax.Array,
+    me: jax.Array,
+    expected: jax.Array,
+    extra=None,
+    tail=None,
+    *,
+    activation: str,
+    rhs_quant_dtype=None,
+    num_recv_rows: int,
+    num_extra_recv_rows: int = 0,
+    axis,
+    num_members,
+    collective_id: int,
+):
+    """`fused_moe_scatter` from its route plan (see `scatter_route_plan`):
+    sorted route ``j`` computes row ``token_sorted[j]`` of ``hidden_states``
+    (out of range: a zero row) with the expert its position in
+    ``group_sizes`` names, and its output goes to row ``dest_row[j]`` of
+    member ``dest_member[j]``."""
+    if w1_scale.ndim == 3:
+        w1_scale = jnp.expand_dims(w1_scale, 2)
+    if w2_scale.ndim == 3:
+        w2_scale = jnp.expand_dims(w2_scale, 2)
+    x = onehot_permute(hidden_states, token_sorted)
+    return gmm_v2_mlp_scatter(
+        x,
+        w1,
+        w2,
+        group_sizes,
+        w1_scale,
+        w2_scale,
+        jnp.array([0], dtype=jnp.int32),
+        dest_member,
+        dest_row,
+        me,
+        expected,
+        extra,
+        tail,
+        num_recv_rows=num_recv_rows,
+        num_extra_recv_rows=num_extra_recv_rows,
+        axis=axis,
+        num_members=num_members,
+        collective_id=collective_id,
+        fuse_act=activation,
+        maybe_quantize_lhs=not _is_fp4_weight(w1),
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
 
 
 @functools.partial(
@@ -1105,10 +1386,9 @@ def fused_moe_func(
         topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
 
     if use_ep and experts_start is not None:
-        local_ids = topk_ids - experts_start
-        valid = (local_ids >= 0) & (local_ids < w1.shape[0])
-        topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
-        topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
+        topk_weights, topk_ids = local_expert_routing(
+            topk_weights, topk_ids, experts_start, w1.shape[0]
+        )
 
     # Decode services also compile large prefill buckets. Apply the token
     # threshold before kernel admission so those buckets retain routed GMM.
