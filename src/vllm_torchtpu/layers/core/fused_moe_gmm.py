@@ -67,6 +67,10 @@ def _select_ragged_gather_reduce(version: str):
 ragged_gather_reduce = _select_ragged_gather_reduce(envs.RAGGED_GATHER_REDUCE_VERSION)
 
 _ONEHOT_AUTO_CAP = 512
+# Largest decode step (routed rows) the auto threshold moves to the one-hot
+# path for the ragged all-to-all exchange. The one-hot matmuls grow with
+# tokens x routed rows, so larger steps keep the SparseCore kernels.
+_ONEHOT_DECODE_CAP = 3840
 # Fixed at import, like the other MoE algorithm selectors.
 _DENSE_EXPERT_THRESHOLD = envs.TPU_MOE_DENSE_EXPERT_THRESHOLD
 # Fixed at import: build the MoE permutation from one packed sort.
@@ -92,12 +96,15 @@ _COUNTING_SORT_BLOCK = 512
 _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
 
 
-def resolve_onehot_permute_threshold() -> int:
+def resolve_onehot_permute_threshold(step_routed_rows: int = 0) -> int:
     """Routed-row count at/below which MoE permute+combine run as TensorCore
     one-hot matmuls instead of the SparseCore gather/reduce kernels.
 
     Auto (env unset/empty/negative) resolves to ``min(SC block rows - 1,
-    _ONEHOT_AUTO_CAP)`` on SparseCore TPUs and 0 elsewhere. An explicit
+    _ONEHOT_AUTO_CAP)`` on SparseCore TPUs and 0 elsewhere, raised to
+    ``step_routed_rows`` (at most ``_ONEHOT_DECODE_CAP``), which the ragged
+    all-to-all exchange passes so its full decode step takes the one-hot path
+    while larger buckets keep the SparseCore kernels. An explicit
     ``ONEHOT_MOE_PERMUTE_THRESHOLD`` wins: 0 disables the one-hot path, a
     positive value forces that threshold.
     """
@@ -110,7 +117,7 @@ def resolve_onehot_permute_threshold() -> int:
     block_rows = sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
     threshold = min(block_rows - 1, _ONEHOT_AUTO_CAP)
 
-    return threshold
+    return max(threshold, min(step_routed_rows, _ONEHOT_DECODE_CAP))
 
 
 def unpack_fp4_to_e2m1(w_packed: jax.Array) -> jax.Array:
@@ -478,6 +485,16 @@ def _single_sort_permutation(
     return sorted_indices, revert, sorted_indices // topk
 
 
+def _valid_group_sizes(
+    ids: jax.Array, valid: jax.Array, local_num_experts: int
+) -> jax.Array:
+    """Routes per local expert: a one-hot count of the valid flat ``ids``."""
+    counts = jax.nn.one_hot(
+        jnp.where(valid, ids, 0), local_num_experts, dtype=jnp.int32
+    ) * valid[:, None].astype(jnp.int32)
+    return counts.sum(axis=0)
+
+
 def prepare_routed_gmm_inputs(
     hidden_states_local: jax.Array,
     topk_indices_local: jax.Array,
@@ -590,11 +607,9 @@ def prepare_routed_gmm_inputs(
             )
         else:
             argsort_revert_indices = jnp.argsort(sorted_indices)
-        topk_indices_for_count = jnp.where(valid_mask, topk_indices_flat, 0)
-        group_sizes_local = jax.nn.one_hot(
-            topk_indices_for_count, local_num_experts, dtype=jnp.int32
-        ) * valid_mask[:, None].astype(jnp.int32)
-        group_sizes_local = group_sizes_local.sum(axis=0)
+        group_sizes_local = _valid_group_sizes(
+            topk_indices_flat, valid_mask, local_num_experts
+        )
 
     if token_indices_sorted is None:
         if packable:
@@ -871,6 +886,108 @@ def moe_gmm_rows(
     return rows.reshape(num_tokens, topk, rows.shape[-1])
 
 
+def sort_local_routes(
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    *,
+    local_num_experts: int,
+    max_local_routes: int,
+    skip_padded_tokens: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The first ``max_local_routes`` flat routes (``token * topk + k``) in
+    expert order, where the one-hot path of ``prepare_routed_gmm_inputs``
+    places them: ``(route_sorted, weights_sorted, valid_sorted, group_sizes)``.
+
+    ``topk_ids`` [S, K] holds local expert ids, -1 for no local expert
+    (``skip_padded_tokens`` also drops zero-weight routes). Valid routes sort
+    first, each expert's in route order; ``valid_sorted`` flags them. One
+    sort orders packed (expert, route) keys and carries the weights, so no
+    gather or inverse permutation is needed.
+    """
+    ids = topk_ids.reshape(-1)
+    weights = topk_weights.reshape(-1)
+    num_routes = ids.shape[0]
+    valid = (ids >= 0) & (weights != 0) if skip_padded_tokens else ids >= 0
+    keys = jnp.where(valid, ids, local_num_experts)
+    route_bits = max(1, (num_routes - 1).bit_length())
+    assert local_num_experts.bit_length() + route_bits < 32
+    route = jnp.arange(num_routes, dtype=jnp.int32)
+    # Keys are unique, so the order is the stable argsort of the expert ids.
+    packed, weights_sorted = jax.lax.sort(
+        (jnp.left_shift(keys, route_bits) | route, weights), num_keys=1
+    )
+    packed = packed[:max_local_routes]
+    weights_sorted = weights_sorted[:max_local_routes]
+    route_sorted = jnp.bitwise_and(packed, (1 << route_bits) - 1)
+    valid_sorted = jnp.right_shift(packed, route_bits) < local_num_experts
+    group_sizes = _valid_group_sizes(ids, valid, local_num_experts)
+    return route_sorted, weights_sorted, valid_sorted, group_sizes
+
+
+def onehot_moe_local_routes(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    *,
+    max_local_routes: int,
+    padded_hidden_size: int,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+) -> jax.Array:
+    """One-hot permute, expert GMM and one-hot combine over the first
+    ``max_local_routes`` routes in expert order.
+
+    The caller guarantees that at most ``max_local_routes`` routes are valid
+    (local expert ids, ``topk_ids`` >= 0). Valid routes sort first, so every
+    one of them keeps the position it has in the one-hot path of
+    ``prepare_routed_gmm_inputs`` and ``moe_gmm`` (``sort_local_routes``),
+    and the permuted rows, GMM rows and combine weights are the ones that path
+    computes; the matmuls skip the rows of the invalid routes.
+    """
+    num_tokens = hidden_states.shape[0]
+    topk = topk_ids.shape[1]
+    route_sorted, weights_sorted, valid_sorted, group_sizes = sort_local_routes(
+        topk_weights,
+        topk_ids,
+        local_num_experts=w1.shape[0],
+        max_local_routes=max_local_routes,
+        skip_padded_tokens=skip_padded_tokens,
+    )
+    token_sorted = route_sorted // topk
+
+    onehot = jax.nn.one_hot(token_sorted, num_tokens, dtype=hidden_states.dtype)
+    x = onehot @ hidden_states
+    x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - x.shape[1])))
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    gmm2_res = expert_mlp(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        group_offset,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    # Rows past the computed prefix are never written by the GMM.
+    computed = jnp.arange(gmm2_res.shape[0], dtype=jnp.int32) < group_sizes.sum(
+        dtype=jnp.int32
+    )
+    gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
+    combine = onehot.T.astype(gmm2_res.dtype) * weights_sorted * valid_sorted
+    return (combine @ gmm2_res).astype(x.dtype)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -883,6 +1000,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "max_local_routes",
     ),
 )
 def fused_moe_func(
@@ -906,6 +1024,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    max_local_routes: int = 0,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -929,6 +1048,10 @@ def fused_moe_func(
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
+
+    ``max_local_routes`` > 0 promises that at most that many routes hit a local
+    expert: the one-hot EP path then runs as ``onehot_moe_local_routes`` and
+    permutes, multiplies and combines only those rows, with the same results.
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
@@ -957,7 +1080,23 @@ def fused_moe_func(
         jnp.float32 if topk_weights_float32 else hidden_states.dtype
     )
 
-    if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
+    num_routes = num_tokens * topk
+    # The local-routes path materializes only the routes it is promised, so
+    # those (not all routes) decide whether its one-hot matmuls are cheap.
+    local_routes = min(max_local_routes, num_routes)
+    local_routes_path = (
+        max_local_routes > 0
+        and use_ep
+        and use_sparse_core
+        and local_routes <= onehot_moe_permute_threshold
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+    )
+    assert not local_routes_path or (row_info is None and not return_rows), (
+        "max_local_routes takes neither row_info nor return_rows"
+    )
+    if (
+        use_ep and use_sparse_core and num_routes <= onehot_moe_permute_threshold
+    ) or local_routes_path:
         # The one-hot permute and unpermute are matmuls across all tokens, and
         # 0 * NaN == NaN: one token with a non-finite hidden state or routing
         # weight would turn every token's output into NaN. Zero those values
@@ -998,6 +1137,24 @@ def fused_moe_func(
         return dense_expert_moe(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
         )
+
+    if local_routes_path:
+        return onehot_moe_local_routes(
+            hidden_states,
+            w1,
+            w1_scale,
+            w1_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            topk_weights,
+            topk_ids,
+            max_local_routes=local_routes,
+            padded_hidden_size=padded_hidden_size,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            skip_padded_tokens=skip_padded_tokens,
+        )[:num_tokens, :hidden_size]
 
     (
         x,
