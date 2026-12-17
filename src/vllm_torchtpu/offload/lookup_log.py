@@ -251,29 +251,25 @@ def is_key_host_resident(manager, key) -> bool:
     at the first miss). Supports both flat ``RaidenOffloadingManager`` and
     per-class ``TieredOffloadingManager`` (including mirror classes).
     """
-    hrp = getattr(manager, "host_resident_prefix", None)
-    if callable(hrp):
-        try:
-            return hrp([key]) == 1
-        except (KeyError, IndexError, TypeError):
-            return False
     class_of = getattr(manager, "class_of", None)
     managers = getattr(manager, "managers", None)
     if callable(class_of) and managers is not None:
         try:
-            class_manager = managers[class_of(key)]
+            manager = managers[class_of(key)]
         except (KeyError, IndexError, TypeError):
             return False
-        class_hrp = getattr(class_manager, "host_resident_prefix", None)
-        if callable(class_hrp):
-            return class_hrp([key]) == 1
-        manager = class_manager
     sub_hashes_fn = getattr(manager, "_sub_hashes", None)
     probe_fn = getattr(manager, "_probe", None)
     block_status = getattr(manager, "_block_status", None)
     if not (
         callable(sub_hashes_fn) and callable(probe_fn) and block_status is not None
     ):
+        hrp = getattr(manager, "host_resident_prefix", None)
+        if callable(hrp):
+            try:
+                return hrp([key]) == 1
+            except (KeyError, IndexError, TypeError):
+                return False
         return False
     subs = list(sub_hashes_fn(key))
     if not subs:
@@ -353,6 +349,9 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
             cap,
         )
     )
+    tail = sched.__dict__.get("_tail")
+    if tail is not None:
+        line["tail_tokens"] = tail.tail_tokens(request.request_id)
     if (
         getattr(manager, "classes", None) is not None
         and getattr(manager, "managers", None) is not None
