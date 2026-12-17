@@ -145,12 +145,10 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     """Reject configurations the TPU pipeline-parallel path does not serve.
 
     Raises NotImplementedError naming the unsupported feature, and
-    ValueError for a removed pipeline env var that is still set, a
-    buffered hand-off depth below one or deeper than a device's receive
-    flags allow, or slices (``additional_config["pp_slices"]``) that do not
-    split the stages and hosts into whole slices, which also refuses slices
-    on an engine without a pipeline. Resolves the slices
-    (``pp_slices.resolve_pipeline_slices``).
+    ValueError for a removed pipeline env var that is still set, or a
+    hand-off depth (TPU_PP_HANDOFF_DEPTH for the buffered hand-off,
+    TPU_PP_RING_DEPTH for the ring) below one or deeper than a device's
+    receive flags allow.
     """
     from vllm_torchtpu.distributed.pp_slices import (
         resolve_pipeline_slices,
