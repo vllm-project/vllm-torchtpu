@@ -1996,6 +1996,61 @@
       "concise_description": "Object of class `Tensor` has no attribute `org_vocab_size`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `int` is not assignable to parameter `kinds` with type `tuple[str, ...]` in function `Schedule.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `ndarray[tuple[Any, ...], dtype[Unknown]]` is not assignable to parameter `rows` with type `int` in function `row_max_rel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 3 positional arguments, got 4 in function `row_max_rel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `ndarray[tuple[Any, ...], dtype[Unknown]]` is not assignable to parameter `rows` with type `int` in function `row_max_rel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 3 positional arguments, got 4 in function `row_max_rel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `ndarray[tuple[Any, ...], dtype[Unknown]]` is not assignable to parameter `rows` with type `int` in function `top1_agree`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 3 positional arguments, got 4 in function `top1_agree`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-index",
+      "concise_description": "Cannot index into `Sequence[int]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `ndarray[tuple[int], dtype[signedinteger]] | ndarray[tuple[Any, ...], dtype[signedinteger[_64Bit]]] | None` is not assignable to parameter `rows` with type `Sequence[int] | None` in function `sink_check`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-assignment",
+      "concise_description": "`float` is not assignable to dict key `median` with type `int`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_check.py",
+      "name": "bad-assignment",
+      "concise_description": "`float` is not assignable to dict key `max` with type `int`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/w0_step.py",
       "name": "missing-module-attribute",
       "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
