@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Wiring of the GDN decode paths: the keyword each path's op passes reaches
-the fused conv1d + GDN kernel call through the layer functions, and the
-kernel's name says which verify-window kernel the wrapper builds."""
+the fused conv1d + GDN kernel call through the layer functions, the
+kernel's name says which verify-window kernel the wrapper builds, and
+gdn_paired_heads forms every dot of that kernel over two value heads of one
+key head."""
 
 import re
 from unittest.mock import MagicMock
@@ -23,7 +25,7 @@ import jax.numpy as jnp
 import pytest
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
-from vllm_torchtpu.kernels.gdn.v3 import wrapper
+from vllm_torchtpu.kernels.gdn.v3 import config, window_tile, wrapper
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
 from vllm_torchtpu.layers.core import gdn_attention
 
@@ -35,7 +37,13 @@ BLOCK_ROWS = 256
 
 # The kernel keywords of the pooled GDN op's decode paths and two-slot
 # checkpoints.
-POOLED_KEYWORDS = ("window_tile", "packed_tokens", "single_launch", "two_slot_ckpts")
+POOLED_KEYWORDS = (
+    "window_tile",
+    "packed_tokens",
+    "single_launch",
+    "paired_heads",
+    "two_slot_ckpts",
+)
 
 
 @pytest.fixture
@@ -89,8 +97,8 @@ def test_pooled_paths_stay_off_unless_set(kernel_kwargs, keywords):
         assert kernel_kwargs[keyword] is False
 
 
-@pytest.mark.parametrize("window_tile", [False, True])
-def test_window_tile_reaches_the_dense_kernel(kernel_kwargs, window_tile):
+@pytest.mark.parametrize("on", [False, True])
+def test_window_tile_reaches_the_dense_kernel(kernel_kwargs, on):
     gdn_attention_op.gdn_attention_core_tpu(
         *([None] * 3),
         jnp.zeros((2, KERNEL_SIZE - 1, DIM)),
@@ -104,9 +112,9 @@ def test_window_tile_reaches_the_dense_kernel(kernel_kwargs, window_tile):
         d_v=D,
         kernel_size=KERNEL_SIZE,
         num_spec_tokens=3,
-        window_tile=window_tile,
+        window_tile=on,
     )
-    assert kernel_kwargs["window_tile"] is window_tile
+    assert kernel_kwargs["window_tile"] is on
 
 
 def _verify_jaxpr(
@@ -269,8 +277,11 @@ def test_single_launch_runs_both_segments_up_to_256_rows(tokens):
 WINDOW_KERNELS = [
     ("pool", "_wt", dict(window_tile=True)),
     ("dense", "_wt", dict(window_tile=True)),
+    ("pool", "_wt_pairs", dict(window_tile=True, paired_heads=True)),
+    ("dense", "_wt_pairs", dict(window_tile=True, paired_heads=True)),
     # Two-slot checkpoints need the unified pool.
     ("pool", "_wt_2slot", dict(two_slot_ckpts=True)),
+    ("pool", "_wt_2slot_pairs", dict(two_slot_ckpts=True, paired_heads=True)),
 ]
 
 
@@ -287,3 +298,64 @@ def test_window_kernels_trace_on_each_state_layout(
     )
     (name,) = _kernel_names(jaxpr)
     assert name.endswith("_w4" + suffix)
+
+
+def _cfg(n_kq: int, n_v: int, paired: bool) -> config.GDNConfig:
+    f32 = jnp.dtype(jnp.float32)
+    return config.GDNConfig(
+        mode=config.GDNMode.BATCHED,
+        dtypes=config.Dtypes(
+            act_in=f32,
+            act_out=jnp.dtype(jnp.bfloat16),
+            compute=f32,
+            recurrent_state=f32,
+            conv_state=f32,
+        ),
+        batch_size=8,
+        dim_size=(2 * n_kq + n_v) * D,
+        kernel_size=KERNEL_SIZE,
+        tile_size=2,
+        num_kq_heads=n_kq,
+        num_v_heads=n_v,
+        kq_head_dim=D,
+        v_head_dim=D,
+        window_size=4,
+        window_tile=True,
+        paired_heads=paired,
+    )
+
+
+@pytest.mark.parametrize(
+    ("n_kq", "n_v", "paired", "groups"),
+    [
+        # Key head 1 of 4: value heads 8-15, head j of the first half with
+        # head j of the second, or one per dot.
+        (4, 32, True, [(8, 12), (9, 13), (10, 14), (11, 15)]),
+        (4, 32, False, [(head,) for head in range(8, 16)]),
+        (4, 8, True, [(2, 3)]),
+        # An odd count per key head (a TP split of the value heads): one head
+        # per dot.
+        (4, 12, True, [(3,), (4,), (5,)]),
+        (8, 8, True, [(1,)]),
+    ],
+)
+def test_value_heads_pair_within_their_key_head(n_kq, n_v, paired, groups):
+    assert window_tile._head_groups(_cfg(n_kq, n_v, paired), 1) == groups
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_kernel_name_marks_paired_windows(paired):
+    cfg = _cfg(4, 32, paired)
+    assert cfg.get_kernel_name().endswith("_pairs") is paired
+
+
+def test_switch_pairs_every_dot_of_the_window_kernel():
+    two_slot = dict(two_slot_ckpts=True, packed_tokens=True)
+    off = _verify_jaxpr(**two_slot, paired_heads=False)
+    on = _verify_jaxpr(**two_slot, paired_heads=True)
+    (off_name,), (on_name,) = (_kernel_names(t) for t in (off, on))
+    assert off_name.endswith("_w4_wt_packed_2slot")
+    assert on_name == off_name + "_pairs"
+    # Window positions, pending-token replays and boundary recomputes alike:
+    # one dot per two value heads.
+    assert off.count("dot_general") == 2 * on.count("dot_general") > 0

@@ -61,6 +61,12 @@ PATHS: tuple[Path, ...] = (
         FAST_PATHS,
         "pooled GDN runs its batched and per-sequence segments in one kernel",
     ),
+    Path(
+        "gdn_paired_heads",
+        FAST_PATHS,
+        "pooled GDN window_tile multiplies two value heads per MXU dot and "
+        "selects no whole states",
+    ),
 )
 
 

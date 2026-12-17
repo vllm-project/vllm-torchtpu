@@ -31,6 +31,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import config, wrapper
 
@@ -548,14 +550,16 @@ TWO_SLOT_SCHEDULES = {
 }
 
 
-# Options of the two-slot calls; "inner_ref" computes the one-block-per-
-# position reference with wrapper.inner_kernel instead of window_tile.
+# Options of the two-slot calls; "inner_ref" options compute the one-block-
+# per-position reference with wrapper.inner_kernel instead of window_tile.
 TWO_SLOT_KNOBS = {
     "plain": {},
     "inner_ref": {},
     "packed": dict(packed_tokens=True),
     "single": dict(single_launch=True),
     "packed_single": dict(packed_tokens=True, single_launch=True),
+    # Every decode path on, as served.
+    "served_inner_ref": dict(packed_tokens=True, single_launch=True, paired_heads=True),
 }
 
 
@@ -612,7 +616,7 @@ def _check_two_slot_steps(
         step2 = dict(step, ckpt_indices=jnp.asarray(ckpt2, jnp.int32))
         step2["read_offsets"] = jnp.asarray(codes)
         # Two-slot windows run window_tile whatever `window_tile` says.
-        step4["window_tile"] = knobs != "inner_ref"
+        step4["window_tile"] = "inner_ref" not in knobs
         marks4 = {"2slot": False, "wt": step4["window_tile"]}
         pool4, out4 = _pooled_call(
             pool4, step4, weights, SERVED, recurrent_dtype, marks4
@@ -706,3 +710,283 @@ def test_two_slot_checkpoints_refuse_a_block_without_room_for_the_tokens():
     step.update(ckpt_indices=jnp.asarray(ckpt2, jnp.int32), two_slot_ckpts=True)
     with pytest.raises(ValueError, match="2294 lane rows per state block"):
         _pooled_call(pool, step, _weights(1))
+
+
+# Paired value heads (the path gdn_paired_heads): the switch on against off,
+# from the same inputs, must keep every output and pool bit.
+
+PAIRED_KNOBS = {
+    "plain": dict(window_tile=True),
+    "packed_single": dict(window_tile=True, packed_tokens=True, single_launch=True),
+}
+
+
+@pytest.mark.parametrize("knobs", sorted(PAIRED_KNOBS))
+@pytest.mark.parametrize("schedule", sorted(SCHEDULES))
+def test_paired_heads_match_single_heads(schedule, knobs):
+    """One block per window position: 1-4 token windows, fresh and padded
+    slots, prefill chunks after the windows, one-token decodes."""
+    num_spec, steps = SCHEDULES[schedule]
+    seqs = len(steps[0]["lens"])
+    weights = _weights(11)
+    pool = _pool(12, 1 + seqs * (num_spec + 1) + 1)
+    ref_pool = jnp.array(pool, copy=True)
+    for i, spec in enumerate(steps):
+        step = dict(_step(60 + i, num_spec, **spec), **PAIRED_KNOBS[knobs])
+        on, pairs = dict(step, paired_heads=True), {"pairs": num_spec > 0}
+        pool, out = _pooled_call(pool, on, weights, marks=pairs)
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, marks={"pairs": False}
+        )
+        _assert_same((out, pool), (ref_out, ref_pool), f"{schedule} step {i}")
+
+
+@pytest.mark.parametrize("num_spec", [1, 7])
+@pytest.mark.parametrize("geometry", WINDOW_GEOMETRIES)
+def test_paired_heads_geometries_match_single_heads(geometry, num_spec):
+    """Every admitted ratio of value to key heads (an odd ratio keeps one head
+    per dot) at windows of 2 and 8 tokens, on an fp32 recurrent state with a
+    conv bias."""
+    geo = GEOMETRIES[geometry]
+    steps = _geometry_steps(num_spec)
+    seqs = len(steps[0]["lens"])
+    block_rows = _block_rows(geo, jnp.float32, num_spec)
+    weights = _weights(27, geo, conv_bias=True)
+    pool = _pool(28, 1 + seqs * (num_spec + 1) + 1, block_rows)
+    ref_pool = jnp.array(pool, copy=True)
+    for i, spec in enumerate(steps):
+        step = dict(_step(29 + i, num_spec, geo=geo, **spec), window_tile=True)
+        on = dict(step, paired_heads=True)
+        pool, out = _pooled_call(pool, on, weights, geo, jnp.float32, {"pairs": True})
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, geo, jnp.float32, {"pairs": False}
+        )
+        _assert_same((out, pool), (ref_out, ref_pool), f"{geometry} step {i}")
+
+
+PAIRED_TWO_SLOT = {
+    "served": dict(TWO_SLOT_SCHEDULES["served"], fresh=lambda t: ()),
+    # Slots 3 and 7 start fresh at steps 0 and 3: a new request in a reused
+    # slot, whose blocks still hold the previous request's states.
+    "mixed": dict(
+        TWO_SLOT_SCHEDULES["mixed"], fresh=lambda t: (3, 7) if t in (0, 3) else ()
+    ),
+    "prefill": dict(
+        TWO_SLOT_SCHEDULES["prefill"], fresh=lambda t: (2,) if t == 1 else ()
+    ),
+}
+
+
+def _two_slot_paired_steps(pool, schedule, knobs, boundaries, weights, seed, edit=None):
+    """Six two-slot steps of `schedule` from `pool`, with paired heads on one
+    copy and off on the other; every step's outputs and pool bytes must
+    match. Windows complete mamba blocks at every position when
+    `boundaries`; the acceptance pattern covers every count, so later steps
+    recompute pending tokens. `edit(step)` may change a step's inputs."""
+    spec = PAIRED_TWO_SLOT[schedule]
+    seqs, live = spec["seqs"], spec["live"]
+    windowed = 6 if schedule == "prefill" else live
+    blocks2 = 1 + np.arange(seqs)[:, None] * 3 + np.array([1, 0, 2])[None]
+    ref_pool = jnp.array(pool, copy=True)
+    codes = np.zeros(seqs, np.int32)
+    for t in range(6):
+        lens = np.array([spec["lens"](t, s) for s in range(seqs)])
+        fresh = spec["fresh"](t)
+        codes[list(fresh)] = 0
+        bpos = np.full(seqs, -1)
+        if boundaries:
+            for s in range(windowed):
+                bpos[s] = (s + 2 * t) % (lens[s] + 1) - 1
+        inside = (bpos >= 0) & (bpos < lens - 1)
+        ckpt2 = np.stack(
+            [blocks2[:, 0], blocks2[:, 1], np.where(inside, blocks2[:, 2], 0), bpos],
+            axis=1,
+        )
+        step = _step(
+            seed + t, 3, lens, (windowed, live, live), fresh, num_tokens=int(lens.sum())
+        )
+        step.update(
+            ckpt_indices=jnp.asarray(ckpt2, jnp.int32),
+            read_offsets=jnp.asarray(codes),
+            two_slot_ckpts=True,
+            **PAIRED_KNOBS[knobs],
+        )
+        if edit is not None:
+            step = edit(step)
+        on = dict(step, paired_heads=True)
+        pool, out = _pooled_call(pool, on, weights, marks={"pairs": True})
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, marks={"pairs": False}
+        )
+        _assert_same((out, pool), (ref_out, ref_pool), f"{schedule} step {t}")
+        # The next read codes, as the scheduler sets them.
+        drafts = np.where(np.arange(seqs) < windowed, lens - 1, 0)
+        ends = (drafts > 0) & (bpos == drafts)
+        start = np.where(ends, 1, codes & 1)
+        for s in range(live):
+            accepted = (s + t) % (drafts[s] + 1)
+            if drafts[s] == 0:
+                codes[s] = 0
+            elif accepted == drafts[s]:
+                codes[s] = 1 - start[s]
+            else:
+                codes[s] = start[s] + 2 * (accepted + 1)
+
+
+@pytest.mark.parametrize("boundaries", [False, True])
+@pytest.mark.parametrize("knobs", sorted(PAIRED_KNOBS))
+@pytest.mark.parametrize("schedule", sorted(PAIRED_TWO_SLOT))
+def test_paired_heads_two_slot_match_single_heads(schedule, knobs, boundaries):
+    """Two-slot checkpoints: replays of every pending count, 1-4 token
+    windows (one-token windows commit to block 0), fresh slots, boundary
+    snapshots inside the window and windows ending on block 0, padded
+    slots, prefill chunks after the windows."""
+    seqs = PAIRED_TWO_SLOT[schedule]["seqs"]
+    pool = _pool(13, 1 + seqs * 3 + 1)
+    _two_slot_paired_steps(pool, schedule, knobs, boundaries, _weights(14), 70)
+
+
+RECURRENT_ROWS = 2048  # pool rows of one bf16 recurrent state
+
+
+def _encode_states(states: jax.Array) -> jax.Array:
+    """[n, N_V, D, D] BF16 head states -> the [n, RECURRENT_ROWS, 128] uint32
+    words of their recurrent regions, packed as window_tile stores them."""
+
+    def kernel(state_ref, word_ref):
+        for head in range(N_V):
+            word_ref[0, head] = pltpu.bitcast(state_ref[0, head], jnp.uint32)
+
+    n = states.shape[0]
+    words = pl.pallas_call(
+        kernel,
+        grid=(n,),
+        in_specs=[pl.BlockSpec((1, N_V, D, D), lambda i: (i, 0, 0, 0))],
+        out_specs=pl.BlockSpec((1, N_V, D // 2, D), lambda i: (i, 0, 0, 0)),
+        out_shape=jax.ShapeDtypeStruct((n, N_V, D // 2, D), jnp.uint32),
+    )(states)
+    return words.reshape(n, RECURRENT_ROWS, D)
+
+
+def _decode_states(words: jax.Array) -> jax.Array:
+    """Inverse of `_encode_states`: the BF16 values window_tile reads
+    (before its FP32 cast)."""
+
+    def kernel(word_ref, state_ref):
+        for head in range(N_V):
+            state_ref[0, head] = pltpu.bitcast(word_ref[0, head], jnp.bfloat16)
+
+    n = words.shape[0]
+    return pl.pallas_call(
+        kernel,
+        grid=(n,),
+        in_specs=[pl.BlockSpec((1, N_V, D // 2, D), lambda i: (i, 0, 0, 0))],
+        out_specs=pl.BlockSpec((1, N_V, D, D), lambda i: (i, 0, 0, 0)),
+        out_shape=jax.ShapeDtypeStruct((n, N_V, D, D), jnp.bfloat16),
+    )(words.reshape(n, N_V, D // 2, D))
+
+
+def _with_states(pool, blocks, bits: np.ndarray) -> jax.Array:
+    """`pool` whose state blocks `blocks` hold the BF16 head states with bit
+    patterns `bits` [len(blocks), N_V, D, D] (uint16); checks that they read
+    back bit for bit. A pool row's uint32 word spans one lane's 4 fp8
+    sublanes, as the kernel's granule view packs it."""
+    states = jax.lax.bitcast_convert_type(jnp.asarray(bits), jnp.bfloat16)
+    # Bytes move as words: no float conversion touches them.
+    words = jax.lax.bitcast_convert_type(jnp.moveaxis(pool, -2, -1), jnp.uint32)
+    encoded = _encode_states(states)
+    words = words.at[np.asarray(blocks), :RECURRENT_ROWS].set(encoded)
+    back = _decode_states(words[np.asarray(blocks), :RECURRENT_ROWS])
+    np.testing.assert_array_equal(np.asarray(back).view(np.uint16), bits)
+    raw = jax.lax.bitcast_convert_type(words, pool.dtype)
+    return jnp.moveaxis(raw, -1, -2)
+
+
+def _special_bits(rng, n: int) -> np.ndarray:
+    """[n, N_V, D, D] BF16 bit patterns, one kind per block in turn: random
+    normal values; signed zeros (whole heads of -0.0 and +0.0, and a mix);
+    subnormals (whole heads, and a mix); large finite values (whole heads of
+    +-max, and a mix); random finite bit patterns of every exponent."""
+    shape = (N_V, D, D)
+    normal = np.asarray(
+        jnp.asarray(0.1 * rng.standard_normal((n,) + shape), jnp.float32).astype(
+            jnp.bfloat16
+        )
+    ).view(np.uint16)
+    out = normal.copy()
+    for b in range(n):
+        sign = (rng.integers(0, 2, shape) << 15).astype(np.uint16)
+        pick = rng.random(shape)
+        kind = b % 5
+        if kind == 1:
+            out[b, :8] = 0x8000
+            out[b, 8:16] = 0
+            mix = np.where(pick < 0.5, 0x8000, np.where(pick < 0.75, 0, out[b]))
+            out[b, 16:] = mix[16:]
+        elif kind == 2:
+            sub = sign | rng.integers(1, 0x80, shape).astype(np.uint16)
+            out[b, :16] = sub[:16]
+            out[b, 16:] = np.where(pick < 0.1, sub, out[b])[16:]
+        elif kind == 3:
+            big = sign | rng.integers(0x7E00, 0x7F80, shape).astype(np.uint16)
+            out[b, :8] = (sign | 0x7F7F)[:8]
+            out[b, 8:] = np.where(pick < 0.02, big, out[b])[8:]
+        elif kind == 4:
+            exponent = rng.integers(0, 255, shape).astype(np.uint16) << 7
+            out[b] = sign | exponent | rng.integers(0, 0x80, shape).astype(np.uint16)
+    return out
+
+
+def _nonfinite_bits(rng, n: int) -> np.ndarray:
+    choice = np.array([0x7FC0, 0xFFC0, 0x7F80, 0xFF80, 0x7F81, 0x7FFF], np.uint16)
+    return choice[rng.integers(0, len(choice), (n, N_V, D, D))]
+
+
+def _nonfinite_padding_rows(step):
+    """Non-finite qkv, b and a rows past the last live token, which the
+    kernel must never read: copy_in moves only each slot's live rows."""
+    end = int(np.asarray(step["query_start_loc"])[-1])
+    step = dict(step)
+    for name, value in (("qkv", jnp.nan), ("b", jnp.inf), ("a", -jnp.inf)):
+        step[name] = step[name].at[end:].set(value)
+    return step
+
+
+@pytest.mark.parametrize("knobs", sorted(PAIRED_KNOBS))
+def test_paired_heads_special_states(knobs):
+    """States holding -0.0, subnormals, large finite values and random finite
+    BF16 values in the live slots, non-finite values in the blocks of padded
+    and unused slots: two-slot (1-4 token windows, fresh slots, boundaries)
+    and one block per window position. Activation rows past the last live
+    token are non-finite too, which both forms must treat alike."""
+    rng = np.random.default_rng(15)
+    # Two-slot, 12 slots, 10 live: slots 10 and 11 are padded.
+    seqs, live = PAIRED_TWO_SLOT["mixed"]["seqs"], PAIRED_TWO_SLOT["mixed"]["live"]
+    pool = _pool(16, 1 + seqs * 3 + 1)
+    used = np.arange(1, 1 + live * 3)
+    idle = np.concatenate([[0], np.arange(1 + live * 3, 1 + seqs * 3 + 1)])
+    pool = _with_states(pool, used, _special_bits(rng, len(used)))
+    pool = _with_states(pool, idle, _nonfinite_bits(rng, len(idle)))
+    _two_slot_paired_steps(
+        pool, "mixed", knobs, True, _weights(17), 80, edit=_nonfinite_padding_rows
+    )
+    # One block per window position: verify_partial's slots 10 and 11 stay
+    # padded (slot 9 is padded in the first step only).
+    num_spec, steps = SCHEDULES["verify_partial"]
+    seqs, live = len(steps[0]["lens"]), max(spec["dist"][0] for spec in steps)
+    pool = _pool(18, 1 + seqs * (num_spec + 1) + 1)
+    used = np.arange(1, 1 + live * (num_spec + 1))
+    idle = np.concatenate([[0], np.arange(1 + live * (num_spec + 1), pool.shape[0])])
+    pool = _with_states(pool, used, _special_bits(rng, len(used)))
+    pool = _with_states(pool, idle, _nonfinite_bits(rng, len(idle)))
+    ref_pool = jnp.array(pool, copy=True)
+    weights = _weights(19)
+    for i, spec in enumerate(steps):
+        step = dict(_step(90 + i, num_spec, **spec), **PAIRED_KNOBS[knobs])
+        step = _nonfinite_padding_rows(step)
+        on = dict(step, paired_heads=True)
+        pool, out = _pooled_call(pool, on, weights, marks={"pairs": True})
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, marks={"pairs": False}
+        )
+        _assert_same((out, pool), (ref_out, ref_pool), f"verify_partial step {i}")

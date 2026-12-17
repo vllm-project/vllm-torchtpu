@@ -425,6 +425,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "packed_tokens",
     "single_launch",
     "two_slot_ckpts",
+    "paired_heads",
 )
 
 
@@ -474,6 +475,7 @@ def fused_conv1d_gdn(
     packed_tokens: bool = False,
     single_launch: bool = False,
     two_slot_ckpts: bool = False,
+    paired_heads: bool = False,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Perform conv1d and gdn in a single fused kernel.
 
@@ -574,6 +576,10 @@ def fused_conv1d_gdn(
             `read_offsets` packs the start block and the number of tokens to
             recompute (`GDNConfig.two_slot_ckpts`). window_tile computes these
             verify windows whatever `window_tile` says.
+        paired_heads: Where window_tile computes the verify windows, multiply
+            [k; q] with two value heads of one key head per MXU dot, and
+            select no whole states in its window loop
+            (`GDNConfig.paired_heads`).
 
     Returns:
         new_states: The updated state cache, aliased in place, with the same
@@ -868,6 +874,7 @@ def fused_conv1d_gdn(
             window_tile=window_tile or two_slot_ckpts,
             packed_tokens=packed,
             two_slot_ckpts=two_slot_ckpts,
+            paired_heads=paired_heads,
         )
         if window_tile and window_size > 1 and not cfg.per_head_windows:
             logger.info_once(
