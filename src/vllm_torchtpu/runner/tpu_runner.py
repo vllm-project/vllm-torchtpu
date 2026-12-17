@@ -1572,6 +1572,32 @@ def _is_async_spec_method(spec: SpeculativeConfig) -> bool:
 _PREFILL_ONLY_STRIP = {"requests": 0, "rows": 0}
 
 
+def _group_uses_rpa_smem_page_table(
+    vllm_config: VllmConfig, group: KVCacheGroupSpec
+) -> bool:
+    """Whether any attention layer in `group` stages full page tables in SMEM.
+
+    Backends whose kernels never copy full block tables into TPU RPA SMEM
+    (e.g., custom compressed or paged-window kernels) opt out by setting
+    ``uses_rpa_smem_page_table = False`` on the backend class. Defaults to
+    ``True`` when no attention layers resolve or a backend omits the flag.
+    """
+    layer_names = group.layer_names
+    if not layer_names or not vllm_config.compilation_config.static_forward_context:
+        return True
+    layers = get_layers_from_vllm_config(
+        vllm_config, cast(type[Any], AttentionLayerBase), layer_names
+    )
+    resolved = [layers[name] for name in layer_names if name in layers]
+    if not resolved:
+        return True
+    # Upstream vLLM attention backends do not declare `uses_rpa_smem_page_table`,
+    # so default to True (keep RPA SMEM request caps).
+    return any(
+        getattr(layer.get_attn_backend(), "uses_rpa_smem_page_table", True)
+        for layer in resolved
+    )
+
 def _dflash_proposer_cls(
     architectures: list[str] | None,
 ) -> type[DFlashProposer]:
