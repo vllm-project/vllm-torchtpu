@@ -144,6 +144,21 @@ def test_cp_keeps_rank_order(monkeypatch, group, cp_size_fn, cp_size):
     assert ep.ep_mesh_index() == 2
 
 
+def test_qsa_main_kv_dcp_keeps_device_order_unless_megakernel(monkeypatch, group):
+    """Non-megakernel VLLM_TPU_QSA_MAIN_KV_DCP uses torch.distributed groups,
+    not a Pallas DCP mesh, so it must keep ascending device-id order."""
+    monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "4")
+    monkeypatch.delenv("VLLM_TPU_MEGAKERNEL", raising=False)
+    monkeypatch.setattr(ep, "ep_device_ids", lambda: (40, 20, 10, 30))
+    assert ep.ep_rank_order() == (2, 1, 3, 0)
+
+    monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", "0")
+    assert ep.ep_rank_order() == (2, 1, 3, 0)
+
+    monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", "1")
+    assert ep.ep_rank_order() == (0, 1, 2, 3)
+
+
 def test_missing_rank_mapping(monkeypatch, group):
     monkeypatch.setattr(
         mesh_utils, "_collect_rank_to_device_id", lambda *args: {2: 40, 4: 20, 8: 30}

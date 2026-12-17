@@ -221,9 +221,11 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
             f"Two EP ranks report the same TPU global device id: {device_ids}"
         )
     ep_ranks = range(len(device_ids))
+    mk_raw = envs.VLLM_TPU_MEGAKERNEL.lower()
     if (
         get_pcp_world_size() > 1
         or get_dcp_world_size() > 1
+        or mk_raw not in ("", "0", "false", "off")
         or envs.MOE_FUSED_EP_SORTED_GATHER
     ):
         return tuple(ep_ranks)
