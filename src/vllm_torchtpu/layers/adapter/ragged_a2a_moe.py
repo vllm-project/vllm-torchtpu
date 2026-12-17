@@ -34,6 +34,7 @@ from vllm.config import get_current_vllm_config_or_none
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu import decode_switches
 from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
+from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
 )
@@ -54,6 +55,9 @@ RAGGED_A2A_ARMED_ATTR = "_tpu_ragged_a2a_armed"
 # Set on an owner-combine layer by the MoE runner around its routed forward:
 # this rank's shared-expert partial, which the routed op adds before its TP sum.
 OWNER_SHARED_OUTPUT_ATTR = "_tpu_owner_shared_output"
+# Set on a layer by prebuild_ragged_a2a_moe: whether TPU_EXPERT_PLACEMENT
+# places its experts, which picks the capacity factors of its op.
+PLACED_ATTR = "_tpu_ragged_a2a_placed"
 
 _MESH = None
 _OPS: dict[tuple, Callable[..., Any]] = {}
@@ -144,10 +148,57 @@ def _routed_rows_per_decode_step(topk: int) -> int:
     return tokens * cfg.parallel_config.data_parallel_size * topk
 
 
+def capacity_factors(local_num_experts: int, *, placed: bool) -> tuple[float, float]:
+    """The ``(rows, routes)`` capacity factors of a MoE layer's exchange: the
+    env knobs where set, else the defaults for ``local_num_experts`` experts
+    per rank.
+
+    With at least 16 experts per rank, a layer ``TPU_EXPERT_PLACEMENT``
+    places (``placed``) takes x2 / x2, a layer in linear placement x2.5 / x3.
+    Fewer experts per rank let real routing load the busiest rank further
+    above the mean: a placed layer takes x4 / x4 from 8 experts per rank and
+    x7 / x7 below, a layer in linear placement x4 / x5 and x7 / x8.5. A
+    placed layer's routes follow its rows, ``TPU_MOE_A2A_CAPACITY``
+    included, unless ``TPU_MOE_A2A_ROUTE_CAPACITY`` is set. Tuned for 512
+    experts, top-10 and TP 4, where 8, 16 and 32 DP members hold 16, 8 and 4
+    experts per rank.
+    """
+    if local_num_experts >= 16:
+        rows, routes = (2.0 if placed else 2.5), 3.0
+    elif local_num_experts >= 8:
+        rows, routes = 4.0, 5.0
+    else:
+        rows, routes = 7.0, 8.5
+    if envs.TPU_MOE_A2A_CAPACITY is not None:
+        rows = envs.TPU_MOE_A2A_CAPACITY
+    if placed:
+        routes = rows
+    if envs.TPU_MOE_A2A_ROUTE_CAPACITY is not None:
+        routes = envs.TPU_MOE_A2A_ROUTE_CAPACITY
+    return rows, routes
+
+
 def _get_op(
-    *, topk, activation, rhs_quant_dtype, shared=False, scaled=True, owner_combine=False
+    *,
+    topk,
+    activation,
+    rhs_quant_dtype,
+    local_num_experts,
+    shared=False,
+    scaled=True,
+    placed=False,
+    owner_combine=False,
 ):
-    key = (topk, activation, rhs_quant_dtype, shared, scaled, owner_combine)
+    key = (
+        topk,
+        activation,
+        rhs_quant_dtype,
+        local_num_experts,
+        shared,
+        scaled,
+        placed,
+        owner_combine,
+    )
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -160,6 +211,7 @@ def _get_op(
     # path's rows, so the threshold follows the full decode step.
     step_routed_rows = _routed_rows_per_decode_step(topk)
     onehot_threshold = resolve_onehot_permute_threshold(step_routed_rows)
+    capacity_factor, route_factor = capacity_factors(local_num_experts, placed=placed)
     # Padded tokens reach the op unrouted (TPU_MOE_SKIP_PADDED_TOKENS drops
     # their routes at top-k), so the op never skips routes by weight.
     run = functools.partial(
@@ -171,8 +223,8 @@ def _get_op(
         onehot_moe_permute_threshold=onehot_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=False,
-        capacity_factor=envs.TPU_MOE_A2A_CAPACITY,
-        route_factor=envs.TPU_MOE_A2A_ROUTE_CAPACITY,
+        capacity_factor=capacity_factor,
+        route_factor=route_factor,
         capacity_row_tile=CAPACITY_ROW_TILE,
         **keywords,
     )
@@ -281,11 +333,15 @@ def _get_op(
         "on" if keywords["routing_dma"] else "off",
         "on" if keywords["send_index_rows_minor"] else "off",
     )
-    _log_capacity(mesh, topk, onehot_threshold, step_routed_rows)
+    _log_capacity(
+        mesh, topk, onehot_threshold, step_routed_rows, capacity_factor, route_factor
+    )
     return op
 
 
-def _log_capacity(mesh, topk, onehot_threshold, step_routed_rows) -> None:
+def _log_capacity(
+    mesh, topk, onehot_threshold, step_routed_rows, factor, route_factor
+) -> None:
     """Log the capacity sizes of a full decode step (at op build, untraced)."""
     cfg = get_current_vllm_config_or_none()
     text = getattr(getattr(cfg, "model_config", None), "hf_text_config", None)
@@ -302,17 +358,17 @@ def _log_capacity(mesh, topk, onehot_threshold, step_routed_rows) -> None:
         num_tokens=decode_tokens,
         topk=topk,
         local_num_experts=num_experts // (dp_size * tp_size),
-        factor=envs.TPU_MOE_A2A_CAPACITY,
+        factor=factor,
         onehot_moe_permute_threshold=onehot_threshold,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
-        route_factor=envs.TPU_MOE_A2A_ROUTE_CAPACITY or None,
+        route_factor=route_factor or None,
         row_tile=CAPACITY_ROW_TILE,
     )
     if rows >= dp_size * decode_tokens:
         logger.info(
             "Ragged A2A MoE capacity x%g | decode step: full-size exchange "
             "(capacity %d rows >= %d group tokens)",
-            envs.TPU_MOE_A2A_CAPACITY,
+            factor,
             rows,
             dp_size * decode_tokens,
         )
@@ -320,8 +376,8 @@ def _log_capacity(mesh, topk, onehot_threshold, step_routed_rows) -> None:
     logger.info(
         "Ragged A2A MoE capacity x%g (routes x%g) | decode step: %d of %d rows, "
         "%d of %d routes per rank",
-        envs.TPU_MOE_A2A_CAPACITY,
-        envs.TPU_MOE_A2A_ROUTE_CAPACITY or envs.TPU_MOE_A2A_CAPACITY,
+        factor,
+        route_factor or factor,
         rows,
         dp_size * decode_tokens,
         routes,
@@ -391,16 +447,23 @@ def prebuild_ragged_a2a_moe(
     ``admit_ragged_a2a``) and build the mesh and ops at weight load, outside
     the traced forward. ``scaled=False``: the op for unscaled (bf16) experts.
     Decides the layer's owner combine (``decode_switches.arm_owner_combine``)
-    for the op and the MoE runner."""
+    for the op and the MoE runner, and sizes its capacities for the layer's
+    experts per rank and placement (``capacity_factors``), the placement
+    recorded in ``PLACED_ATTR`` for the forwards."""
     owner_combine = decode_switches.arm_owner_combine(layer)
+    placed = expert_placement.expert_order(layer) is not None
+    setattr(layer, PLACED_ATTR, placed)
     setattr(layer, OWNER_SHARED_OUTPUT_ATTR, None)
     for shared in (False, True) if owner_combine else (False,):
         _get_op(
             topk=layer.moe_config.experts_per_token,
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
+            # The forward's w1 (ragged_a2a_fused_moe_gmm) is this weight.
+            local_num_experts=layer.w13_weight.shape[0],
             shared=shared,
             scaled=scaled,
+            placed=placed,
             owner_combine=owner_combine,
         )
     setattr(quant_method, RAGGED_A2A_ARMED_ATTR, True)
@@ -420,12 +483,14 @@ def ragged_a2a_fused_moe_gmm(
     rhs_quant_dtype=None,
     shared_output: torch.Tensor | None = None,
     owner_combine: bool = False,
+    placed: bool = False,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` with local tokens in and out; the result still needs
     vLLM's TP all-reduce, except with ``owner_combine`` (the owner combine
     armed for the layer), where it is already summed over TP and includes
     ``shared_output`` (this rank's shared-expert partial) when given.
-    Unscaled (bf16) experts pass ``None`` for both scales."""
+    Unscaled (bf16) experts pass ``None`` for both scales; ``placed``: the
+    layer's ``PLACED_ATTR``."""
     scaled = w1_scale is not None
     if scaled != (w2_scale is not None):
         raise ValueError("TPU_MOE_RAGGED_A2A needs both expert scales or neither")
@@ -435,8 +500,10 @@ def ragged_a2a_fused_moe_gmm(
         topk=topk,
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        local_num_experts=w1.shape[0],
         shared=shared_output is not None,
         scaled=scaled,
+        placed=placed,
         owner_combine=owner_combine,
     )
     scales = (w1_scale, w2_scale) if scaled else ()

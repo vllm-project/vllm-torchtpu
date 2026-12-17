@@ -49,6 +49,7 @@ def _runner(monkeypatch, **config):
             _ensure_moe_quant_config_init=lambda: None,
             quant_method=SimpleNamespace(is_monolithic=True),
             moe_config=self.moe_config,
+            w13_weight=torch.empty(2, 1, 1),
         )
 
     monkeypatch.setattr(MoERunner, "__init__", base_init)
