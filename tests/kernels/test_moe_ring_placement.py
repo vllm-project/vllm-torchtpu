@@ -20,7 +20,9 @@ import pytest
 
 from vllm_torchtpu.kernels.moe_ring_placement import (
     MAX_TOKENS,
+    PREFILL_ROWS_PER_EXPERT_LOAD,
     ROWS_PER_EXPERT_LOAD,
+    SPLIT_MIN_TOKENS,
     ring_replica_local_ids,
 )
 
@@ -198,3 +200,95 @@ def test_an_immovable_busiest_group_moves_nothing():
 def test_refuses_more_tokens_than_vmem_holds():
     with pytest.raises(ValueError, match="at most"):
         _place(np.zeros((MAX_TOKENS + 8, TOPK), np.int32))
+
+
+def _split_reference(ids, start, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS):
+    """The prefill placement in int64 NumPy, as ``_place_split_rows`` says."""
+    ids = np.asarray(ids, np.int64)
+    first = per_group - replicas
+    counts = np.bincount(ids.ravel(), minlength=groups * per_group)
+    work = counts + np.where(counts > 0, PREFILL_ROWS_PER_EXPERT_LOAD, 0)
+    work = work.reshape(groups, per_group)
+    mean = work.sum()
+    load = work.sum(axis=1) * groups
+    busiest = load.max()
+    levels = mean + ((busiest - mean) * np.arange(128)) // 128
+    levels[-1] = busiest
+    movable = work[:, first:]
+    for level in levels:  # the lowest level no group must exceed its own share
+        flow = np.zeros(groups, np.int64)
+        for step in range(2 * groups):
+            g = step % groups
+            flow[g] = max(0, load[g] + flow[g - 1] - level)
+        if (flow <= movable.sum(axis=1) * groups).all():
+            break
+    passed = np.cumsum(movable, axis=1) - movable
+    moves = ((passed + movable) * groups <= flow[:, None]).sum(axis=1)
+    split_rows = np.zeros(groups, np.int64)
+    for g in range(groups):
+        if moves[g] < replicas:
+            left = (flow[g] - passed[g, moves[g]] * groups) // groups
+            left -= PREFILL_ROWS_PER_EXPERT_LOAD
+            split_rows[g] = np.clip(left, 0, counts[g * per_group + first + moves[g]])
+    home, offset = ids // per_group, ids % per_group
+    replica = offset - first
+    moved = (replica >= 0) & (replica < moves[home])
+    split = replica == moves[home]
+    flat = ids.ravel()
+    rank = np.zeros(flat.shape, np.int64)
+    seen = {}
+    for i, e in enumerate(flat):  # token-major: earlier tokens first
+        rank[i] = seen.get(e, 0)
+        seen[e] = rank[i] + 1
+    moved |= split & (rank.reshape(ids.shape) < split_rows[home])
+    placed = np.where(moved, (home + 1) % groups, home)
+    local = np.where(moved, per_group + replica, offset)
+    return np.where(placed == start // per_group, local, -1)
+
+
+@pytest.mark.parametrize("tokens", [SPLIT_MIN_TOKENS, 1536, 4096])
+@pytest.mark.parametrize("alpha", [0.1, 0.7, 50.0])
+def test_prefill_matches_the_split_reference_exactly(tokens, alpha):
+    rng = np.random.default_rng(tokens)
+    ids = _routes(tokens, rng, rng.dirichlet(np.full(GROUPS * PER_GROUP, alpha)))
+    local = _place(ids)
+    for g in range(GROUPS):
+        np.testing.assert_array_equal(local[g], _split_reference(ids, g * PER_GROUP))
+    placed = local >= 0
+    assert (placed.sum(axis=0) == 1).all()
+    np.testing.assert_array_equal(
+        _global(local)[placed], np.broadcast_to(ids, local.shape)[placed]
+    )
+
+
+def test_prefill_levels_skewed_routing_better_than_whole_experts():
+    """Hot-expert routing: the busiest group's prefill work (routes plus a
+    weight load per touched expert) falls below what whole-expert moves leave,
+    and some expert runs on two groups."""
+    rng = np.random.default_rng(5)
+    probs = rng.dirichlet(np.full(GROUPS * PER_GROUP, 0.05))
+    ids = _routes(SPLIT_MIN_TOKENS * 4, rng, probs)
+    local = _place(ids)
+    whole = np.stack([_reference(ids, g * PER_GROUP) for g in range(GROUPS)])
+
+    def excess(local):
+        work = [
+            (row := local[g][local[g] >= 0]).size
+            + PREFILL_ROWS_PER_EXPERT_LOAD * len(np.unique(row))
+            for g in range(GROUPS)
+        ]
+        return max(work) - np.mean(work)
+
+    owner = np.argmax(local >= 0, axis=0)
+    assert any(len(np.unique(owner[ids == e])) == 2 for e in np.unique(ids))
+    # Whole-expert moves already take the level search's flows.
+    assert excess(local) < 0.9 * excess(whole)
+
+
+def test_prefill_of_partial_chunks_keeps_whole_experts():
+    """The split counts whole 256-token chunks: other sizes keep whole experts."""
+    rng = np.random.default_rng(7)
+    ids = _routes(1500, rng, rng.dirichlet(np.full(GROUPS * PER_GROUP, 0.1)))
+    local = _place(ids)
+    for g in range(GROUPS):
+        np.testing.assert_array_equal(local[g], _reference(ids, g * PER_GROUP))
