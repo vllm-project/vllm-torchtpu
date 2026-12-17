@@ -197,6 +197,7 @@ def _moe_fn(
             num_tokens=x.shape[0],
             topk=topk_ids.shape[1],
             num_experts=w1.shape[0],
+            intermediate_size=w2.shape[1],
         )
         return tk_modular.routing_moe(
             x,
@@ -221,8 +222,16 @@ def _moe_fn(
     return moe
 
 
+# Width of the intermediate (w2 input) slices routing_gmm streams per step.
+_GMM_TILE_K2 = 256
+
+
 def _gmm_plan(
-    num_tokens: int, topk: int, num_experts: int
+    num_tokens: int,
+    topk: int,
+    num_experts: int,
+    intermediate_size: int,
+    remote_scatter: bool,
 ) -> tk_gmm_plan.RoutingGmmPlan:
     """routing_gmm's row tiling for one call.
 
@@ -246,17 +255,34 @@ def _gmm_plan(
         # tokamax switches the down projection's input to bf16.
         tile_m = min(2 * bucket, max(32, -(-num_tokens // 16) * 16))
         fields = dict(tile_m=tile_m, bucket_base=min(bucket, tile_m))
+    # Measured on 2048-wide experts; narrower ones keep tokamax's choice.
+    sliceable = intermediate_size >= 2048 and intermediate_size % _GMM_TILE_K2 == 0
+    # Measured with remote scatter and our row tiles only: local mode, which
+    # tokamax keeps unsliced by design, and its own tilings are left alone.
+    # Decode tiles only: with 128-row tiles slicing gave no step gain.
+    if remote_scatter and sliceable and "tile_m" in fields and fields["tile_m"] < 128:
+        # Thinner weight slices: a shorter pipeline fill and drain per call.
+        fields["tile_k2"] = _GMM_TILE_K2
     return tk_gmm_plan.RoutingGmmPlan(
         vmem_usage_fraction=envs.RMOE_GMM_VMEM_USAGE_FRACTION, **fields
     )
 
 
-def _moe_plan(remote_scatter: bool, *, num_tokens: int, topk: int, num_experts: int):
+def _moe_plan(
+    remote_scatter: bool,
+    *,
+    num_tokens: int,
+    topk: int,
+    num_experts: int,
+    intermediate_size: int,
+):
     """The kernel's plan: remote scatter when asked for, and routing_gmm's
     row tiling (`_gmm_plan`)."""
     return tk_plan.RoutingMoEPlan(
         remote_scatter=True if remote_scatter else None,
-        gmm_plan=_gmm_plan(num_tokens, topk, num_experts),
+        gmm_plan=_gmm_plan(
+            num_tokens, topk, num_experts, intermediate_size, remote_scatter
+        ),
     )
 
 

@@ -314,8 +314,14 @@ def test_identity_ep_order_needs_no_relabelling():
     assert seen[0][2] is None
 
 
-def _plan(num_tokens):
-    return bridge._gmm_plan(num_tokens, topk=10, num_experts=512)
+def _plan(num_tokens, inter=2048, remote_scatter=True):
+    return bridge._gmm_plan(
+        num_tokens,
+        topk=10,
+        num_experts=512,
+        intermediate_size=inter,
+        remote_scatter=remote_scatter,
+    )
 
 
 @pytest.mark.parametrize(
@@ -339,6 +345,28 @@ def test_gmm_plan_sizes_row_buckets_to_the_rows_per_expert(
     32/64-row buckets, a 2048-token chunk (40 rows per expert) 64/128."""
     plan = _plan(num_tokens)
     assert (plan.tile_m, plan.bucket_base) == (want_tile_m, want_bucket)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "inter", "remote_scatter", "want_k2"),
+    [
+        (64, 2048, True, 256),
+        (128, 2048, True, 256),
+        # 128-row tiles keep tokamax's slicing.
+        (2048, 2048, True, None),
+        (64, 256, True, None),
+        (64, 1024, True, None),
+        (64, 2048, False, None),
+        # tokamax's own tiling (160 rows per expert): not sliced either.
+        (8192, 2048, True, None),
+    ],
+)
+def test_gmm_plan_slices_wide_intermediates_of_decode_tiles(
+    num_tokens, inter, remote_scatter, want_k2
+):
+    plan = _plan(num_tokens, inter, remote_scatter)
+    assert plan.tile_k2 == want_k2
+    assert plan.max_num_w_buffers is None
 
 
 def test_gmm_plan_carries_the_vmem_fraction():
@@ -401,14 +429,16 @@ def _reference_moe(x, weights, ids, w1, w2):
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["in_order", "swapped"])
 @pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
 @pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
+@pytest.mark.parametrize("inter", [256, 2048], ids=["one_k2_slice", "k2_slices"])
 def test_op_body_matches_a_reference(
-    two_devices, use_sp, order, remote_scatter, padded
+    two_devices, use_sp, order, remote_scatter, padded, inter
 ):
     """The function _build_op exports, on a 2-device EP mesh with operands laid
     out by tokamax's specs, against a float32 reference. Covers both token
     layouts, the relabelling for a mesh that holds the EP ranks out of order,
-    both scatter modes, and padded rows that reach the op with zero weights."""
-    ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 2, 16
+    both scatter modes, padded rows that reach the op with zero weights, and an
+    intermediate _gmm_plan slices."""
+    ep, local, hidden, topk, rows = 2, 4, 256, 2, 16
     rng = np.random.default_rng(0)
     w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
     w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
