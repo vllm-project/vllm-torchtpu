@@ -70,6 +70,8 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 )
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+    SERVED_DFLASH2_DRAFT_ARCHITECTURES,
+    SERVED_DFLASH2_DRAFT_TARGET_ARCHITECTURES,
 )
 from vllm_torchtpu.worker import cpu_pinning
 
@@ -247,13 +249,12 @@ _dynamic_compile_unwrapped = False
 # Draft architectures TPUModelRunner does not implement: their feature name and
 # the speculative method under which they are rejected (None: any method).
 # XPress refiners exist only in vLLM's GPU speculator; DFlash candidate-head
-# drafts remain rejected until a supported TPU drafter is registered (Ricursive
-# and LiLiCorr stay rejected).
+# drafts outside SERVED_DFLASH2_DRAFT_ARCHITECTURES remain rejected.
 _UNSUPPORTED_DRAFT_ARCHITECTURES: dict[str, tuple[str, str | None]] = {
     "Qwen3XPressModel": ("xpress speculative decoding", "dflash"),
     "DFlashQwen3XPressModel": ("xpress speculative decoding", "dflash"),
     **dict.fromkeys(
-        CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+        CANDIDATE_HEAD_DRAFT_ARCHITECTURES - SERVED_DFLASH2_DRAFT_ARCHITECTURES,
         ("DFlash candidate-head drafts", "dflash"),
     ),
     "ParseAuxMTPModel": ("Parse 3.5 MTP", None),
@@ -304,6 +305,7 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
     TPUModelRunner and stay allowed.
     """
     unsupported: list[str] = []
+    model_config = vllm_config.model_config
     spec = vllm_config.speculative_config
     if spec is not None:
         if spec.enable_adaptive_verification and spec.method != "dspark":
@@ -311,11 +313,22 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
         if spec.draft_lm_head_quantization is not None:
             unsupported.append("draft lm_head quantization")
         draft_config = spec.draft_model_config
-        for arch in (draft_config.architectures or []) if draft_config else []:
+        draft_archs = (draft_config.architectures or []) if draft_config else []
+        for arch in draft_archs:
             entry = _UNSUPPORTED_DRAFT_ARCHITECTURES.get(arch)
             if entry is not None and entry[1] in (None, spec.method):
                 unsupported.append(entry[0])
-    model_config = vllm_config.model_config
+        # Synthetic VllmConfig stubs in unit tests may omit model_config; real
+        # serving always populates it (and TPUBeamConfig checks the target too).
+        if spec.method == "dflash" and model_config is not None:
+            for arch in draft_archs:
+                expected_target = SERVED_DFLASH2_DRAFT_TARGET_ARCHITECTURES.get(arch)
+                if (
+                    expected_target is not None
+                    and model_config.architecture != expected_target
+                ):
+                    target_family = expected_target.removesuffix("ForCausalLM")
+                    unsupported.append(f"{arch} with non-{target_family} targets")
     if model_config is not None:
         if model_config.is_diffusion:
             unsupported.append("diffusion models")

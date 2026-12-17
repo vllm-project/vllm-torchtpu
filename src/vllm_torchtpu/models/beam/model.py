@@ -18,9 +18,9 @@ vllm/models/beam/nvidia/model.py, which runs only on CUDA.
 Its Triton kernels are replaced by the PyTorch ops in ops.py; attention,
 linear layers, the fp32 router gate, MoE and the LM head are the stock vLLM
 layers. Left out: the fused K/V cache insert, the low-latency packed
-projection, the fused all-reduce boundary, pipeline parallelism, EAGLE-3 aux
-hidden states, and the separate QKV and gate projections that upstream uses
-when TP exceeds the KV head count.
+projection, the fused all-reduce boundary, pipeline parallelism, and the
+separate QKV and gate projections that upstream uses when TP exceeds the KV
+head count.
 """
 
 from __future__ import annotations
@@ -312,7 +312,7 @@ class BeamDecoderLayer(nn.Module):
     }
 )
 class BeamModel(nn.Module):
-    """Beam decoder stack; returns the final-normed hidden states."""
+    """Beam decoder stack; returns final-normed states and optional aux states."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -333,6 +333,8 @@ class BeamModel(nn.Module):
             for idx in range(config.num_hidden_layers)
         )
         self.norm = RMSNorm(config.hidden_size, self.rms_norm_eps)
+        # Set by BeamForCausalLM.set_aux_hidden_state_layers before compiling.
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -342,29 +344,46 @@ class BeamModel(nn.Module):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        """The final-normed hidden states, and the aux states if any are set.
+
+        Aux index 0 is the embedding output and index ``i`` the residual
+        stream after layer ``i - 1``, before the next layer's norm, as
+        upstream's ``EagleModelMixin`` captures it.
+        """
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
         hidden_states = inputs_embeds
+        aux_hidden_states: list[torch.Tensor] = []
+        if 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(hidden_states)
         layers = cast(Sequence[BeamDecoderLayer], self.layers)
         normalized_states = ops.beam_rms_norm(
             hidden_states, layers[0].input_layernorm.weight, self.rms_norm_eps
         )
         next_norm_weights = [layer.input_layernorm.weight for layer in layers[1:]]
         next_norm_weights.append(self.norm.weight)
-        for layer, next_norm_weight in zip(layers, next_norm_weights):
+        for layer_idx, (layer, next_norm_weight) in enumerate(
+            zip(layers, next_norm_weights)
+        ):
             hidden_states, normalized_states = layer(
                 positions, hidden_states, normalized_states, next_norm_weight
             )
+            if layer_idx + 1 in self.aux_hidden_state_layers:
+                aux_hidden_states.append(hidden_states)
         # The last layer applied the final norm.
+        if aux_hidden_states:
+            return normalized_states, aux_hidden_states
         return normalized_states
 
 
 class BeamForCausalLM(nn.Module, SupportsQuant):
     """Beam causal LM on TPU.
 
-    Not MixtureOfExperts (EPLB is rejected), SupportsPP or SupportsEagle3.
+    Not MixtureOfExperts (EPLB is rejected), SupportsPP or SupportsEagle3. The
+    TPU DFlash proposer selects the aux hidden states for its drafter through
+    ``set_aux_hidden_state_layers``.
     """
 
     # Checkpoint shards of the merged layers (after the mapper), for matching
@@ -414,13 +433,30 @@ class BeamForCausalLM(nn.Module, SupportsQuant):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: Sequence[int]) -> None:
+        """Captures the aux hidden states at ``layers`` (see BeamModel.forward).
+
+        Stored sorted and deduplicated, as upstream's
+        ``SupportsEagle3.set_aux_hidden_state_layers``, so a drafter's
+        concatenated input follows ascending layer order.
+        """
+        num_layers = len(self.model.layers)
+        invalid = sorted({idx for idx in layers if not 0 <= idx <= num_layers})
+        if invalid:
+            raise ValueError(
+                f"Beam aux hidden-state layers must lie in [0, {num_layers}] (0 "
+                "is the embedding output, i the output of layer i - 1), got "
+                f"{invalid}; check the drafter's target_layer_ids."
+            )
+        self.model.aux_hidden_state_layers = tuple(sorted(set(layers)))
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         assert intermediate_tensors is None, "TPUBeamConfig rejects PP"
         return self.model(input_ids, positions, inputs_embeds)
 
