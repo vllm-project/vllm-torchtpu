@@ -50,6 +50,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.utils import replace_parameter
@@ -136,19 +137,41 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
             # Left in vLLM's [n_out, n_in] for a consumer that reads it raw.
             return super().apply(layer, x, bias)
-        # layer.weight is [n_in, n_out], so this contracts x's trailing dim
-        # against axis 0 with no transpose.
-        weight = layer.weight
-        if bias is None:
-            return torch.matmul(x, weight)
-        # Keep addmm rather than `matmul(...) + bias`: addmm fuses the bias
-        # before rounding to the activation dtype (single rounding, matching
-        # compiled graphs and more accurate), whereas stock F.linear on TPU
-        # rounds the product before adding the bias and can differ by up to one
-        # rounding step (see test_unquantized_linear.py).
-        orig_out_shape = (*x.shape[:-1], weight.shape[-1])
-        x_2d = x.reshape(-1, x.shape[-1])
-        return torch.addmm(bias, x_2d, weight).reshape(orig_out_shape)
+        return kn_matmul(x, layer.weight, bias)
+
+
+def kn_matmul(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """`x @ weight (+ bias)` for a weight stored [n_in, n_out]."""
+    # weight is [n_in, n_out], so this contracts x's trailing dim against
+    # axis 0 with no transpose.
+    if bias is None:
+        return torch.matmul(x, weight)
+    # Keep addmm rather than `matmul(...) + bias`: addmm fuses the bias
+    # before rounding to the activation dtype (single rounding, matching
+    # compiled graphs and more accurate), whereas stock F.linear on TPU
+    # rounds the product before adding the bias and can differ by up to one
+    # rounding step (see test_unquantized_linear.py).
+    orig_out_shape = (*x.shape[:-1], weight.shape[-1])
+    x_2d = x.reshape(-1, x.shape[-1])
+    return torch.addmm(bias, x_2d, weight).reshape(orig_out_shape)
+
+
+class HiddenMajorLMHeadMethod(UnquantizedEmbeddingMethod):
+    """LM head whose weight is stored [hidden, vocab shard], projected as
+    `x @ weight` (`runner.utils.relayout_lm_head`)."""
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return kn_matmul(x, cast(torch.Tensor, layer.weight), bias)
+
+    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("a [hidden, vocab] LM head is not an embedding table")
 
 
 @register_quantization_config(get_tpu_quant_method(UNQUANTIZED))
