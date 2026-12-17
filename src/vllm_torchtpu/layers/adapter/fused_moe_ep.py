@@ -148,6 +148,20 @@ DSPARK_DRAFT_MOE_ATTR = "_dspark_draft_moe"
 SPLIT_EXCHANGE_MOE_ATTR = "_split_exchange_moe"
 
 
+def prefill_dispatch_chunks(tokens: int) -> int:
+    """All-gathers fused EP v2 splits its activation dispatch into at this many
+    tokens per device (1 = one): MOE_FUSED_EP_V2_DISPATCH_CHUNKS from
+    MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS up, in whole 128-row ranges."""
+    chunks = envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS
+    if (
+        chunks <= 1
+        or tokens < envs.MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS
+        or tokens % (chunks * 128)
+    ):
+        return 1
+    return chunks
+
+
 def mark_split_exchange_moe(experts) -> None:
     """Tag a layer's `ffn.experts` (a MoE runner, or the routed experts
     themselves) for the split routing exchange before its weights are
@@ -404,6 +418,10 @@ def _build_op(
     def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
         if v2_min_tokens and x.shape[0] >= v2_min_tokens * mesh.size:
             return _call_v2_prefill(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw)
+        if moe_layer is fused_ep_moe_v2:
+            chunks = prefill_dispatch_chunks(x.shape[0] // mesh.size)
+            if chunks > 1:
+                bias_kw["dispatch_chunks"] = chunks
         if shared_limit is not None:
             bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
             bias_kw["shared_limit"] = shared_limit

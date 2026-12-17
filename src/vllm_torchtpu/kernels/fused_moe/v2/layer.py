@@ -23,6 +23,8 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
@@ -80,6 +82,16 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
 # The scoring functions the router can apply to the gate logits. These
 # mirror `layers/adapter/moe_routing._apply_scoring_fn` exactly.
 SCORING_FNS = ("softmax", "sigmoid", "sqrtsoftplus")
+
+
+def _unwritten(shape, dtype):
+    """A device buffer no op writes, for a caller that writes every element."""
+    return pl.pallas_call(
+        lambda out: None,
+        out_shape=jax.ShapeDtypeStruct(shape, dtype),
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        name="unwritten",
+    )()
 
 
 def _apply_scoring_fn(logits, scoring_fn, *, specialize_softplus=False):
@@ -426,6 +438,7 @@ def fused_ep_moe_v2(
     gather_positions=None,
     preprocess_topology: PreprocessTopology | None = None,
     plan_kernel: bool = False,
+    dispatch_chunks: int = 1,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -525,6 +538,13 @@ def fused_ep_moe_v2(
     slot), the counts every shard already holds from the routing exchange.
     The caller donates the operand and writes the result back (fused stage
     only). None leaves the program as it is.
+
+    dispatch_chunks splits the activation all-gather (fused stage) into that
+    many all-gathers of consecutive local row ranges, each fed by the row
+    quantization of its own range only. A producer that computes the layer
+    input range by range then has each range's gather in flight while it
+    computes the next. The chunks' gathers land end to end in one buffer and
+    only the token-gather index follows them; values are unchanged.
     """
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
@@ -720,6 +740,19 @@ def fused_ep_moe_v2(
         )
     )
 
+    dispatch_chunks = int(dispatch_chunks)
+    if dispatch_chunks > 1 and (
+        stage != "fused"
+        or use_split_sc
+        or t_local % (dispatch_chunks * U32_SUBLANE_TILE)
+    ):
+        raise ValueError(
+            f"dispatch_chunks={dispatch_chunks} needs the fused stage without "
+            f"the split-SparseCore gather and {t_local} local rows divisible "
+            f"into chunks of whole {U32_SUBLANE_TILE}-row tiles"
+        )
+    chunk_rows = t_local // dispatch_chunks
+
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
     plan_shape = PlanShape(
         ep=ep,
@@ -819,14 +852,47 @@ def fused_ep_moe_v2(
             # Keep this boundary only for quantized replicated inputs.
             x_l = lax.optimization_barrier(x_l)
         rows_bf16 = x_l.astype(jnp.bfloat16)
+        if dispatch_chunks > 1:
+            # One quantization per chunk, so a chunk's gather waits on its
+            # own rows only. Each chunk is quantized from a buffer of its own
+            # (the barrier): a slice fused into the row quantization rounds
+            # differently from the whole-batch quantization it replaces.
+            chunks = [
+                quantize_rows(
+                    lax.optimization_barrier(
+                        rows_bf16[c * chunk_rows : (c + 1) * chunk_rows]
+                    )
+                )
+                for c in range(dispatch_chunks)
+            ]
+            q_l = [q for q, _ in chunks]
+            row_scale_l = (
+                jnp.concatenate([scale for _, scale in chunks])
+                if form.quantized_activations
+                else None
+            )
+        else:
+            q_l, row_scale_l = quantize_rows(rows_bf16)
+        return gate_l, hash_l, q_l, row_scale_l
+
+    def quantize_rows(rows_bf16):
+        """Wire rows [rows, lane blocks, 128] and their row scale."""
         if form.quantized_activations:
-            q_l, row_scale_l = rowquant_fp8(rows_bf16)
+            q, row_scale = rowquant_fp8(rows_bf16)
         else:
             # The rows go on the wire as they arrived. There is no scale to
             # carry, so nothing downstream builds or ships one.
-            q_l, row_scale_l = rows_bf16, None
-        q_l = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
-        return gate_l, hash_l, q_l, row_scale_l
+            q, row_scale = rows_bf16, None
+        q = q.reshape(-1, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
+        return q, row_scale
+
+    def chunk_major_rows(rows):
+        """Token numbers (shard-major) as rows of the dispatch chunks'
+        gathers taken end to end: chunk, then shard, then row in chunk."""
+        src = rows // t_local
+        t = rows - src * t_local
+        chunk = t // chunk_rows
+        return chunk * (ep * chunk_rows) + src * chunk_rows + (t - chunk * chunk_rows)
 
     def select_local(gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l):
         """Top-k, router weights, and this shard's routing payload.
@@ -1058,6 +1124,10 @@ def fused_ep_moe_v2(
         if use_plan_kernel:
             plan = routing_plan(exchange, rank_l, plan_shape)
             token_gather = plan.token_gather
+            if dispatch_chunks > 1:
+                token_gather = token_gather.at[:ragged_stride].set(
+                    chunk_major_rows(token_gather[:ragged_stride])
+                )
             if gather_positions is not None:
                 head = token_gather[:ragged_stride]
                 src = head // t_local
@@ -1146,6 +1216,8 @@ def fused_ep_moe_v2(
             token_gather = shard_token_gather(
                 routing, me, shard_stride=ragged_stride, rows=slab_row
             )
+        if dispatch_chunks > 1:
+            token_gather = chunk_major_rows(token_gather)
         if gather_positions is not None:
             # The rows were gathered in another order than the mesh's, so
             # token t -- row t % t_local of shard t // t_local -- sits in the
@@ -1290,7 +1362,21 @@ def fused_ep_moe_v2(
                     compiler_options={"sparse_core_config": {"core_ids": [0]}},
                 )(packed).reshape(ep, layout[-1])
         else:
-            q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
+            if dispatch_chunks > 1:
+                # Each chunk's gather is copied into its rows of one buffer as
+                # it lands. The buffer is never initialized (every row is
+                # written), and a concatenate instead would be one more copy
+                # of all of them after the last gather.
+                q_g = _unwritten((ep * t_local,) + q_l[0].shape[1:], q_l[0].dtype)
+                for c, q in enumerate(q_l):
+                    q_g = lax.dynamic_update_slice_in_dim(
+                        q_g,
+                        lax.all_gather(q, ax, axis=0, tiled=True),
+                        c * ep * chunk_rows,
+                        0,
+                    )
+            else:
+                q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
                 gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
             )
@@ -1453,6 +1539,7 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
+        dispatch_chunks,
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),

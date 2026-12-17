@@ -222,6 +222,17 @@ if envs.TPU_ASYNC_ALL_TO_ALL and not _user_has_flag(
 ):
     _libtpu_extra_args.append("--xla_tpu_enable_async_all_to_all=true")
 
+# --xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment: with the fused
+# EP v2 dispatch in chunks, the first scheduling pass issues every chunk's
+# SparseCore all-gather after the last chunk's producer; rescheduling once the
+# SparseCore work is assigned starts each chunk's gather under the next chunk.
+if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1 and not _user_has_flag(
+    "--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment"
+):
+    _libtpu_extra_args.append(
+        "--xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=true"
+    )
+
 if _libtpu_extra_args:
     _assembled = " ".join(_libtpu_extra_args)
     if _existing_libtpu_args:

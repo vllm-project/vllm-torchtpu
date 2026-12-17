@@ -120,6 +120,8 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_V2_PLAN_KERNEL: bool = False
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
+    MOE_FUSED_EP_V2_DISPATCH_CHUNKS: int = 1
+    MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS: int = 4096
     TPU_MOE_EPLB_DYNAMIC: bool = False
     TPU_MOE_EPLB_MODE: str = "decode_only"
     TPU_MOE_EPLB_WINDOW_STEPS: int = 16
@@ -1125,6 +1127,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel.
     "MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE": lambda: int(
         os.getenv("MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE", "0") or 0
+    ),
+    # Fused EP MoE v2 at prefill: gather the activations for the experts in
+    # this many all-gathers of consecutive row ranges instead of one, at
+    # MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS tokens per device or more.
+    # DeepSeek-V4.1 then projects its attention output and runs the FFN's
+    # mHC range by range, so each range's gather is in flight while the next
+    # range is computed (layers/adapter/custom_ops/deepseek_v41/
+    # deepseek_v41_mhc_op.py). Needs the scheduler rerun env_override.py
+    # adds with it, or XLA starts every gather after the last range.
+    "MOE_FUSED_EP_V2_DISPATCH_CHUNKS": env_int("MOE_FUSED_EP_V2_DISPATCH_CHUNKS", 1),
+    "MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS": env_int(
+        "MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS", 4096
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: how many destination expert-visit
     # positions the SparseCore pushes before the TensorCore MoE kernel starts
