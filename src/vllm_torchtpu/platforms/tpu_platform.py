@@ -1258,6 +1258,12 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        # Rejects a malformed tpu_decode_fast_paths section, or an unknown path
+        # in its off list, before any worker starts. Lazy: vllm_torchtpu.layers
+        # loads the model layers, which need vllm.platforms while it loads.
+        from vllm_torchtpu.layers.adapter import decode_switches
+
+        decode_switches.get(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.

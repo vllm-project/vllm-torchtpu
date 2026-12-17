@@ -33,6 +33,7 @@ from vllm_torchtpu.additional_config_flags import (
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed import tpu_multiport_dp
+from vllm_torchtpu.layers.adapter import decode_switches
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
     HELPER_COMPILE_CACHE_KEY,
@@ -170,6 +171,19 @@ def test_tpu_compile_section_changes_the_factors(patched_compile_factors):
     assert patched_compile_factors(
         _StubVllmConfig({compile_options.SECTION: {"fast_compiled_call": True}})
     ) != patched_compile_factors(_StubVllmConfig({}))
+
+
+def test_decode_fast_paths_section_changes_the_factors(patched_compile_factors):
+    """The decode paths pick which kernel variants are traced, so turning
+    the section on, or listing a path off, changes the compile-cache key."""
+    assert decode_switches.SECTION not in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    section = decode_switches.SECTION
+    unset = patched_compile_factors(_StubVllmConfig({}))
+    on = patched_compile_factors(_StubVllmConfig({section: {"enabled": True}}))
+    one_off = patched_compile_factors(
+        _StubVllmConfig({section: {"enabled": True, "off": ["a"]}})
+    )
+    assert unset != on != one_off != unset
 
 
 def test_untouched_configs_keep_their_upstream_factors(patched_compile_factors):

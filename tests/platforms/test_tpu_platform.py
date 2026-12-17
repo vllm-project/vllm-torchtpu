@@ -596,6 +596,26 @@ class TestTpuPlatform:
     @pytest.mark.parametrize(
         "section,match",
         [
+            ({"enabled": True, "of": ["a"]}, "unknown keys"),
+            ({"enabled": 1}, "must be a bool"),
+            ({"off": "a"}, "must be a list"),
+            ({"enabled": True, "off": ["bogus"]}, "names unknown path"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_decode_fast_paths_is_refused_at_startup(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """Before any worker resolves the switches: the engines take them from
+        the same config."""
+        vllm_config.additional_config = {"tpu_decode_fast_paths": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "section,match",
+        [
             ({}, "needs a speculative config"),
             ("on", "must be a dict"),
             ({"unknown": 1}, "Unknown additional_config"),
