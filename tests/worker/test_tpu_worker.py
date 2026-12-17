@@ -34,6 +34,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.runner import model_runner_registry
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.model_runner_registry import register_model_runner
