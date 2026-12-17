@@ -128,6 +128,15 @@ def _write_main_cache_universal(pool, rows, page, logical, valid):
     tile = 128
 
     if len(rows) % tile or pool.shape[1] % tile:
+        if (
+            len(rows) == 1
+            and rows.shape[1:] == pool.shape[2:]
+            and rows.dtype == pool.dtype
+        ):
+            masked_page = jnp.where(valid, page, len(pool))
+            return write_main_rows(
+                pool, rows, masked_page, logical % pool.shape[1]
+            )
         return pool.at[page, logical % pool.shape[1]].set(rows, mode="drop")
 
     offsets = logical % pool.shape[1]
