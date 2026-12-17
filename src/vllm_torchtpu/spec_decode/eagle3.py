@@ -31,6 +31,10 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter import decode_switches
+from vllm_torchtpu.layers.adapter.attention import (
+    PallasBatchedRPAAttentionBackendImpl,
+)
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -336,6 +340,8 @@ class Eagle3Proposer:
         for name in draft_attn_layer_names:
             all_attn_layers[name].is_draft_layer = True
         self._draft_attn_layer_names = draft_attn_layer_names
+        if decode_switches.get(self.vllm_config).path("draft_one_query"):
+            self._mark_one_query_draft_layers(all_attn_layers, draft_attn_layer_names)
 
         if self.runner._mtp_prefill_only:
             self._validate_prefill_only_draft_model(draft_attn_layer_names)
@@ -391,6 +397,24 @@ class Eagle3Proposer:
                 "advance per draft step, which cross-model KV sharing "
                 "freezes; the combination is unvalidated."
             )
+
+    @staticmethod
+    def _mark_one_query_draft_layers(layers: dict, names: set[str]) -> None:
+        """Give the draft's verify-window attention layers the one-query kernel.
+
+        Draft steps after the first carry one query per request; these layers
+        then pick the one-query decode kernel on device (`_with_one_query_steps`
+        in the attention adapter) instead of the verify-window kernel; the
+        adapter logs the option where a kernel takes it.
+        """
+        for name in names:
+            # A DSA draft's indexer K cache (DeepseekV32IndexerCache) has no impl.
+            impl = getattr(layers[name], "impl", None)
+            if (
+                isinstance(impl, PallasBatchedRPAAttentionBackendImpl)
+                and impl.decode_query_size > 1
+            ):
+                impl.one_query_steps = True
 
     def _validate_mtp_layer_count(self) -> None:
         """One nextn layer only: the proposer's per-step wiring assumes it.

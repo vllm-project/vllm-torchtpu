@@ -31,7 +31,7 @@ import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
-from vllm_torchtpu import config_section
+from vllm_torchtpu import config_section, envs
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -40,6 +40,8 @@ if TYPE_CHECKING:
 SECTION = "tpu_decode_fast_paths"
 # The parent switch of the paths that have no switch of their own.
 FAST_PATHS = f"{SECTION}.enabled"
+# Parent switches that are environment variables of their own.
+VERIFY_BLOCK = "TPU_BATCHED_RPA_VERIFY_BLOCK"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -70,9 +72,22 @@ class Path:
 # Each parent switch, and how to read whether it is on.
 PARENTS: Mapping[str, Callable[[DecodeFastPaths], bool]] = {
     FAST_PATHS: lambda options: options.enabled,
+    VERIFY_BLOCK: lambda _: envs.TPU_BATCHED_RPA_VERIFY_BLOCK is not None,
 }
 
-PATHS: tuple[Path, ...] = ()
+PATHS: tuple[Path, ...] = (
+    Path(
+        "draft_one_query",
+        VERIFY_BLOCK,
+        "draft passes of one query per sequence run the one-query decode kernel",
+        owner="yinlin09",
+        default_when=(
+            "a same-rig decode A/B of Qwen3.5 with MTP on the batched RPA backend with "
+            "TPU_BATCHED_RPA_VERIFY_BLOCK=window on v7x and v6e shows no step slower "
+            "with the path on"
+        ),
+    ),
+)
 
 
 @dataclasses.dataclass(frozen=True)

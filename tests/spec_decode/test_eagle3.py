@@ -389,6 +389,57 @@ def test_fused_mtp_loop_gathers_shard_pairs_not_logits(monkeypatch):
     assert counter.frame_count == 1
 
 
+@pytest.mark.parametrize(
+    "env,section,marked",
+    [
+        ({}, None, False),
+        ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, None, True),
+        (
+            {"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"},
+            {"off": ["draft_one_query"]},
+            False,
+        ),
+    ],
+)
+def test_load_model_marks_one_query_draft_layers(monkeypatch, env, section, marked):
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasBatchedRPAAttentionBackendImpl,
+    )
+
+    monkeypatch.delenv("TPU_BATCHED_RPA_VERIFY_BLOCK", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    proposer = make_proposer(method="mtp")
+    if section is not None:
+        proposer.vllm_config.additional_config = {"tpu_decode_fast_paths": section}
+    draft, target = _make_vocab_models()
+
+    def load_draft_model(_target):
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    monkeypatch.setattr(
+        spec_decode_utils, "gather_sharded_weight", _fake_gather_sharded_weight
+    )
+
+    def verify_window_layer():
+        impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+        impl.decode_query_size = 4
+        return SimpleNamespace(impl=impl)
+
+    target_layers = {"model.layers.0.self_attn.attn": verify_window_layer()}
+    draft_layer = verify_window_layer()
+    all_layers = {**target_layers, "mtp.layers.0.self_attn.attn": draft_layer}
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.eagle3.get_layers_from_vllm_config",
+        side_effect=[target_layers, all_layers],
+    ):
+        proposer.load_model(target)
+
+    assert draft_layer.impl.one_query_steps is marked
+    assert target_layers["model.layers.0.self_attn.attn"].impl.one_query_steps is False
+
+
 @pytest.mark.parametrize("draft_tp", [2, 4])
 def test_draft_tp_invalid_raises(draft_tp):
     # Only replicated (1) or fully sharded (== target tp) are supported.

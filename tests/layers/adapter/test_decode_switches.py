@@ -177,3 +177,30 @@ def test_get_refuses_a_malformed_section(monkeypatch, section, match):
     monkeypatch.setattr(ds, "PARENTS", {**ds.PARENTS, OTHER: lambda _: False})
     with pytest.raises(ValueError, match=match):
         ds.get(_config(section))
+
+
+@pytest.mark.parametrize(
+    "env,paths",
+    [
+        ({}, set()),
+        ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, {"draft_one_query"}),
+    ],
+)
+def test_the_table_paths_follow_their_parent_switches(monkeypatch, env, paths):
+    monkeypatch.delenv("TPU_BATCHED_RPA_VERIFY_BLOCK", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert ds.get(_config()).paths == paths
+
+
+def test_the_off_list_leaves_draft_one_query_off(monkeypatch):
+    monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", "window")
+    sw = ds.get(_config({"off": ["draft_one_query"]}))
+    assert not sw.path("draft_one_query")
+
+
+@pytest.mark.parametrize("value", ["windows", "4096,4", ""])
+def test_an_invalid_verify_block_refuses_when_the_switches_resolve(monkeypatch, value):
+    monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", value)
+    with pytest.raises(ValueError, match="TPU_BATCHED_RPA_VERIFY_BLOCK"):
+        ds.get(_config())
