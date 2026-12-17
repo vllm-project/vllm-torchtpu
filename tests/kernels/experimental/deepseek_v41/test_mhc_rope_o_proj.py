@@ -293,6 +293,8 @@ def test_should_apply_forward_and_inverse_rope_on_2d_and_3d_inputs(
     )
     np.testing.assert_allclose(actual_3d_wide, expected_3d_wide, rtol=1e-5, atol=1e-5)
 
+
+def test_should_pick_largest_divisor_within_cap() -> None:
     assert largest_divisor(192, 128) == 96
     assert largest_divisor(128, 128) == 128
     assert largest_divisor(0, 128) == 1
@@ -342,9 +344,9 @@ def test_should_expand_cos_sin_to_the_rope_kernel_lanes(
 
 def test_should_not_gather_when_expanding_per_token_cos_sin() -> None:
     cos_sin = jnp.zeros((4, 64), dtype=jnp.float32)
-    jaxpr = jax.make_jaxpr(lambda cs: expand_cos_sin(cs, inverse=True))(cos_sin)
-    primitives = {eqn.primitive.name for eqn in jaxpr.jaxpr.eqns}
-    assert "gather" not in primitives, primitives
+    # Check the whole lowered program, so a gather in a nested jit is caught too.
+    lowered = jax.jit(lambda cs: expand_cos_sin(cs, inverse=True)).lower(cos_sin)
+    assert "gather" not in lowered.as_text()
 
 
 def test_should_compute_fused_reverse_rope_wo_a_projection_across_quant_modes() -> None:
