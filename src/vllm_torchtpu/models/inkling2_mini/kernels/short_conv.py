@@ -28,7 +28,8 @@ of operations.
 A decode step (one token per request, each in its own slot) skips that
 per-request work: it convolves in slot order, where a slot's carried rows are
 its own, and moves the tokens' rows to their slots and back by one-hot
-matmuls (exact: one nonzero product per output).
+matmuls: one nonzero product per output, so values are exact (a zero may
+lose its sign).
 """
 
 from __future__ import annotations
@@ -50,7 +51,8 @@ _ROWS = 16
 _LANES = 128
 _MAX_TOKEN_BLOCK = 256
 _MAX_CHANNEL_BLOCK = 1536
-# Lanes of one slot-row DMA: the slot rows move as several concurrent DMAs.
+# Lanes of one slot-row DMA: the slot rows move as several concurrent DMAs,
+# which the decode path waits and starts around each chunk's convolution.
 _MAX_DMA_LANES = 1152
 # Up to this many tokens a step is one block over all channels when it fits.
 _SINGLE_BLOCK_TOKENS = 64
@@ -68,8 +70,8 @@ def _table_lanes(channels: int) -> int:
     return max(_LANES, _lane_tile(channels))
 
 
-def _dma_chunks(block_channels: int, history: int) -> list[tuple[int, int, int]]:
-    """``(row, first lane, lanes)`` of each slot-row DMA."""
+def _dma_chunks(block_channels: int) -> list[tuple[int, int]]:
+    """``(first lane, lanes)`` of each slot-row DMA (all rows of a lane chunk)."""
     width = block_channels
     if block_channels % _LANES == 0:
         width = max(
@@ -77,9 +79,7 @@ def _dma_chunks(block_channels: int, history: int) -> list[tuple[int, int, int]]
             for w in range(_LANES, min(block_channels, _MAX_DMA_LANES) + 1, _LANES)
             if block_channels % w == 0
         )
-    return [
-        (k, lo, width) for k in range(history) for lo in range(0, block_channels, width)
-    ]
+    return [(lo, width) for lo in range(0, block_channels, width)]
 
 
 def _takes_decode_path(
@@ -276,9 +276,9 @@ def _kernel(
 
     def slot_copies(to_pool: bool) -> list:
         copies = []
-        for i, (k, lo, width) in enumerate(_dma_chunks(block_channels, history)):
-            vmem = staged.at[k, :, pl.ds(lo, width)]
-            hbm = pool_ref.at[k, :, pl.ds(channel_start + lo, width)]
+        for i, (lo, width) in enumerate(_dma_chunks(block_channels)):
+            vmem = staged.at[:, :, pl.ds(lo, width)]
+            hbm = pool_ref.at[:, :, pl.ds(channel_start + lo, width)]
             src, dst = (vmem, hbm) if to_pool else (hbm, vmem)
             copies.append(pltpu.make_async_copy(src, dst, sems.at[i]))
         return copies
@@ -309,7 +309,7 @@ def _kernel(
         return tap + (parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
 
     def permute(one_hot_ref, a: jax.Array) -> jax.Array:
-        """``one_hot @ a``: rows of ``a`` reordered, exactly."""
+        """``one_hot @ a``: the rows of ``a`` reordered."""
         exact = jax.lax.Precision.HIGHEST if a.dtype == jnp.float32 else None
         return jnp.dot(
             one_hot_ref[...].astype(a.dtype),
@@ -329,9 +329,6 @@ def _kernel(
         xs[...] = permute(to_slots_ref, jnp.where(live, x_ref[...], 0))
         if dyn_ref is not None:
             dyn_s[...] = permute(to_slots_ref, jnp.where(live, dyn_ref[...], 0.0))
-        for copy in slot_copies(to_pool=False):
-            copy.wait()
-
         # kind[s] = 1 for a slot written with its carried state, 2 for one
         # written without (its inputs before this token are zero), else 0.
         kind = kind_ref[:, :lane]
@@ -356,12 +353,18 @@ def _kernel(
                 kind > 0, x, rows[history - 1]
             ).astype(staged.dtype)
 
-        _lane_tiles(num_tiles, True, convolve)
-        copies = slot_copies(to_pool=True)
-        for copy in copies:
-            copy.start()
+        # Lane chunk by lane chunk, so the slot-row DMAs in and out overlap
+        # the convolution of the other chunks.
+        copies_in, copies_out = slot_copies(to_pool=False), slot_copies(to_pool=True)
+        for (lo, width), copy_in, copy_out in zip(
+            _dma_chunks(block_channels), copies_in, copies_out, strict=True
+        ):
+            copy_in.wait()
+            for c in range(lo // lane, (lo + width) // lane):
+                convolve(c)
+            copy_out.start()
         y_ref[...] = permute(to_tokens_ref, ys[...]).astype(y_ref.dtype)
-        for copy in copies:
+        for copy in copies_out:
             copy.wait()
 
     def general() -> None:
@@ -737,7 +740,7 @@ def short_conv(
                 pltpu.VMEM((num_slots, _table_lanes(block_channels)), jnp.int32),
                 pltpu.VMEM((history, num_slots, block_channels), pool.dtype),
                 pltpu.VMEM((history * num_tiles, num_slots, lane), jnp.float32),
-                pltpu.SemaphoreType.DMA((len(_dma_chunks(block_channels, history)),)),
+                pltpu.SemaphoreType.DMA((len(_dma_chunks(block_channels)),)),
                 *decode_scratch,
             ],
         ),
