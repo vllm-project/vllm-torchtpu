@@ -11,12 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The MK draft sizes its DCP split from the draft layer pool, not the target."""
+"""The MK draft sizes its DCP split from the draft layer pool, not the target, and
+its vocab shard from the LM head's stored layout."""
+
+from types import SimpleNamespace
 
 import pytest
+import torch
+import vllm.model_executor.layers.vocab_parallel_embedding as vpe
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import pin_plan, set_features
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_draft
+from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+    HiddenMajorLMHeadMethod,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+    qwen38_draft,
+    qwen38_wholestep,
+)
 
 
 @pytest.mark.parametrize(
@@ -57,3 +68,38 @@ def test_draft_head_follows_draft_lm_head_fp8(monkeypatch, fp8):
     assert (LM_SCALE in plan.smalls_layout) == fp8
     # MkDraft packs 'smalls' flat as [S / 128, 128] (VLLM_TPU_MK_OWN_OPERANDS).
     assert plan.smalls_width % 128 == 0, plan.smalls_width
+
+
+def test_mk_draft_takes_the_vocab_shard_of_a_hidden_major_head(monkeypatch):
+    # TPU_LM_HEAD_HIDDEN_MAJOR stores the shared head [hidden, vocab shard]; the
+    # tail packer reads either layout (`qwen38_weights.kn`).
+    class Packing(Exception):
+        pass
+
+    def stop(attn):
+        raise Packing
+
+    # Past the vocab check, MkDraft builds the draft layer's cache view first.
+    monkeypatch.setattr(qwen38_wholestep, "qsa_layer_cache", stop)
+    head = vpe.ParallelLMHead.__new__(vpe.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.weight = torch.nn.Parameter(torch.zeros(16, 40), requires_grad=False)
+    head.quant_method = HiddenMajorLMHeadMethod()
+    head.org_vocab_size = 80
+    attn = SimpleNamespace(
+        prefix="mtp", main_cache_name="main", compressed_cache_name="compressed"
+    )
+    layer = SimpleNamespace(self_attn=attn)
+    draft = SimpleNamespace(model=SimpleNamespace(layers=[layer]), lm_head=head)
+    with pytest.raises(Packing):
+        qwen38_draft.MkDraft(
+            draft,
+            None,
+            SimpleNamespace(size=2),
+            None,
+            None,
+            budget=1,
+            max_groups=1,
+            norm_eps=1e-6,
+            rotary_dim=64,
+        )

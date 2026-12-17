@@ -24,7 +24,12 @@ from typing import Any
 import torch
 import torch.profiler
 from torch_tpu._internal.profiler import TpuProfilerConfig
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    UnquantizedEmbeddingMethod,
+)
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import envs, profiler_trace
@@ -509,18 +514,22 @@ def _to_row_major(tensor: torch.Tensor) -> torch.Tensor:
     tensor makes one round trip through the host. Shape and values are
     unchanged; only the physical layout differs.
     """
+    return _host_to_row_major(tensor.cpu(), tensor.device)
+
+
+def _host_to_row_major(host: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Upload the host tensor `host` to `device` with a `{1,0}` layout."""
     from torch_tpu._internal.compile import tpu_torch_compile as ttc
     from torch_tpu._internal.device_utils.annotations import LayoutContext, TpuLayout
 
     # Keep the dtype's own tiling; only the dimension order changes.
-    _, tiles, elem_bits = ttc.get_default_layout(tensor.dtype, tensor.shape)
+    _, tiles, elem_bits = ttc.get_default_layout(host.dtype, host.shape)
     row_major = TpuLayout(
         minor_to_major=[1, 0], tiles=tiles, element_size_in_bits=elem_bits
     )
-    host = tensor.cpu()
     with LayoutContext(row_major):
-        device_tensor = host.to(tensor.device)
-    _PINNED_ENTRY_LAYOUTS[(tensor.dtype, tuple(tensor.shape))] = [1, 0]
+        device_tensor = host.to(device)
+    _PINNED_ENTRY_LAYOUTS[(host.dtype, tuple(host.shape))] = [1, 0]
     return device_tensor
 
 
@@ -587,6 +596,73 @@ def relayout_hash_tables(model: torch.nn.Module):
     if num_changed:
         _install_entry_layout_pin()
     logger.info("Row-major relayouted %d hash tables", num_changed)
+
+
+def relayout_lm_head(model: torch.nn.Module) -> bool:
+    """Store an untied, unquantized LM head as [hidden, vocab shard], row-major.
+
+    Returns whether the head was changed. The head gets a new Parameter, so a
+    draft model that shares the head module follows it. The transpose runs on
+    the host copy the row-major upload makes, so the device holds no
+    transposed copy.
+    """
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        HiddenMajorLMHeadMethod,
+    )
+
+    language_model = (
+        model.get_language_model() if hasattr(model, "get_language_model") else model
+    )
+    head = getattr(language_model, "lm_head", None)
+    processor = getattr(language_model, "logits_processor", None)
+    reason = _lm_head_kept_reason(model, head, processor)
+    if reason is not None:
+        logger.warning(
+            "TPU_LM_HEAD_HIDDEN_MAJOR: LM head kept in its [vocab, hidden] layout: %s",
+            reason,
+        )
+        return False
+    assert head is not None
+    weight = head.weight
+    head.weight = torch.nn.Parameter(
+        _host_to_row_major(weight.data.cpu().t().contiguous(), weight.device),
+        requires_grad=False,
+    )
+    head.quant_method = HiddenMajorLMHeadMethod()
+    _install_entry_layout_pin()
+    logger.info(
+        "LM head stored [hidden, vocab shard] %s, row-major", tuple(head.weight.shape)
+    )
+    return True
+
+
+def _lm_head_kept_reason(
+    model: torch.nn.Module, head: Any, processor: Any
+) -> str | None:
+    """Why `relayout_lm_head` keeps `head` in vLLM's layout, or None."""
+    if not isinstance(head, ParallelLMHead):
+        return f"lm_head is a {type(head).__name__}, not a ParallelLMHead"
+    if type(head.quant_method) is not UnquantizedEmbeddingMethod:
+        return f"lm_head uses {type(head.quant_method).__name__}"
+    if head.weight.ndim != 2:
+        return f"lm_head weight has {head.weight.ndim} dimensions"
+    # A tied embedding is the same Parameter under another module path.
+    paths = sum(
+        param is head.weight
+        for _, param in model.named_parameters(remove_duplicate=False)
+    )
+    if paths > 1:
+        return "lm_head weight is tied to another module"
+    # vLLM's LogitsProcessor projects through quant_method.apply unless its
+    # head_dtype casts the weight itself; wrappers (LoRA) are not admitted.
+    if not isinstance(processor, LogitsProcessor):
+        return f"logits_processor is a {type(processor).__name__}"
+    if processor.head_dtype not in (None, head.weight.dtype):
+        return (
+            f"head_dtype {processor.head_dtype} differs from the weight's "
+            f"{head.weight.dtype}"
+        )
+    return None
 
 
 def _install_entry_layout_pin() -> None:

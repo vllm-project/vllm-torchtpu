@@ -41,6 +41,7 @@ import torch
 from jax.sharding import PartitionSpec as P
 from torch import nn
 
+from vllm_torchtpu.layers.adapter.quantization.unquantized import lm_head_vocab_shard
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
@@ -420,7 +421,7 @@ class MkDraft(nn.Module):
         attn = layer.self_attn
         lm = draft.lm_head
         R = mesh.size
-        V = int(lm.weight.shape[0])
+        V = lm_head_vocab_shard(lm)
         vocab = int(getattr(lm, "org_vocab_size", V * R) or V * R)
         if vocab != V * R:
             raise ValueError(f"draft lm_head shards {V} x {R} != vocab {vocab}")
