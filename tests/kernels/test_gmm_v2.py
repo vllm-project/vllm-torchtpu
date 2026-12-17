@@ -1015,7 +1015,8 @@ def test_calculate_tiling_fits_tiles_to_small_groups(
 
 @pytest.mark.parametrize(
     ("num_tokens", "fusable"),
-    [(32, True), (16, True), (1024, False)],  # decode b32 / b16; prefill tiles
+    # decode b32 / b16; 3 tokens (24 rows, padded to 32); prefill tiles
+    [(32, True), (16, True), (3, True), (1024, False)],
 )
 def test_make_mlp_configs_fuses_decode_sized_groups(monkeypatch, num_tokens, fusable):
     """gmm_v2_mlp takes both projections when each is one dequantized weight
