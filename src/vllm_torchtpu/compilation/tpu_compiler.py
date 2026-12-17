@@ -855,6 +855,11 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
 # arming time by the qwen4_exp experimental code; a registered one is also in
 # _TPU_COMPILE_ENV_IGNORED, so the registry loop never keys its default.
 _TPU_COMPILE_ENV_KEYED_WHEN_ON: dict[str, tuple[str, ...]] = {
+    # megakernel/core/dma/pool_alias.py (fp4_decode_experts): any non-empty
+    # value keys the compile cache.
+    "VLLM_TPU_FP4_DECODE_EXPERTS": ("",),
+    # Fused MoE decode kernel prime-early: any non-empty value keys it.
+    "FUSED_MOE_DECODE_KERNEL_PRIME_EARLY": ("",),
     # models/qwen4_exp/experimental/kernels/batched_rpa/flash_attention.py
     "VLLM_TPU_DECODE_ROW_ISOLATION": ("", "0"),
     # models/qwen4_exp/experimental/kernels/qsa_fused_union_keys.py
@@ -885,14 +890,6 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
-    # FP4MK (megakernel/core/dma/pool_alias.py:fp4_decode_experts): unregistered
-    # so it keys the compile cache only when set; unset leaves factors unchanged.
-    fp4_decode = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
-    if fp4_decode:
-        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4_decode
-    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
-    if pe:
-        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
     for name, off in _TPU_COMPILE_ENV_KEYED_WHEN_ON.items():
         val = os.environ.get(name, "").strip()
         if val.lower() not in off:
