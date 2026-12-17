@@ -21,7 +21,11 @@ from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 
 
 def test_local_suffix_update():
-    mask = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    retained: list[torch.Tensor] = []
+    mask = TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool),
+        retain_host=retained.append,
+    )
     mask.update(3, 6)
     assert mask.get_local_padding_mask(6).tolist() == [
         False,
@@ -31,8 +35,14 @@ def test_local_suffix_update():
         True,
         True,
     ]
-    mask.update(2, 2)
+    assert retained[-1][:6].tolist() == [False, False, False, True, True, True]
+    token_padding.set_padding_state(mask)
+    try:
+        token_padding.mark_padding(2, 2)
+    finally:
+        token_padding.set_padding_state(None)
     assert mask.get_local_padding_mask(8).sum().item() == 0
+    assert len(retained) == 2 and retained[-1].sum().item() == 0
 
 
 def test_dummy_batch_is_all_padding():

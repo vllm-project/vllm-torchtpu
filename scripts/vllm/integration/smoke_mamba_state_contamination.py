@@ -11,28 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Does a prefix-cache hit restore the Mamba state, or just the attention KV?
+"""Interleave two long prefixes to verify cache hits restore recurrent Mamba state.
 
-Two long prefixes are interleaved, so the recurrent slot a resumed request
-picks up was last written by the *other* prefix. Attention KV comes back from
-the cache either way; only a real state restore makes the continuation match
-the reference. Comparing token ids rather than an expected answer means a
-wrong state shows up even when it does not change the final answer.
-
-`--reference uncached` (the default) compares every interleaved hit with the
-uncached first run. That is exact when a resumed request computes its tail in
-the same chunks as the cold prefill, e.g. with one prefill chunk per KV block.
-
-`--reference cached` is for engines whose prefill chunk spans several blocks:
-there a resumed request computes only the uncached tail, in different chunks
-than the cold prefill, and that alone shifts logprobs (by up to ~0.2 on
-Qwen3.5), enough to flip a greedy token where the top two are close. Each
-prefix is then sent again right after its cold run, before the other prefix's
-first request, and that hit, resumed from a slot the same prefix just wrote,
-is the reference the interleaved hits must match exactly. A restore that loses
-the saved state, or a later cold prefill that overwrites it, makes them
-differ. How close cached runs stay to the uncached one is checked with a
-tolerance by smoke_prefix_cache_e2e_divergence.py; here it is only reported.
+`--reference uncached` compares against round 1; `--reference cached` compares
+against an immediate same-prefix hit when prefill chunks span multiple blocks.
 """
 
 import argparse

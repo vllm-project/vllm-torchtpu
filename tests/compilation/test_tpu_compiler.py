@@ -1676,7 +1676,7 @@ class TestTpuCompilerCache:
         results = {}
 
         def waiter(compiler):
-            with wait_for_peer_artifact(30.0):
+            with wait_for_peer_artifact(30.0, run_id="test_run"):
                 results[compiler.rank] = compile(compiler, _trace_all_reduce_graph("7"))
 
         start = time.monotonic()
@@ -1722,9 +1722,9 @@ class TestTpuCompilerCache:
         claim_count = 0
         orig_claim = TpuCompilerAdaptor._claim
 
-        def spy_claim(self, key, fingerprint):
+        def spy_claim(self, key, fingerprint, run_id):
             nonlocal claim_count
-            owner = orig_claim(self, key, fingerprint)
+            owner = orig_claim(self, key, fingerprint, run_id)
             with claim_lock:
                 claim_count += 1
                 if claim_count == 2:
@@ -1743,7 +1743,7 @@ class TestTpuCompilerCache:
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
 
         def waiter(compiler):
-            with wait_for_peer_artifact(30.0):
+            with wait_for_peer_artifact(30.0, run_id="test_run"):
                 compile(compiler, _trace_all_reduce_graph("7"))
 
         start = time.monotonic()
@@ -1758,11 +1758,11 @@ class TestTpuCompilerCache:
         assert sorted(compiled) == [0, 1, 2]
         assert replayed == []
 
-    def test_stale_static_claim_is_replaced_by_waiting_subgroup(
+    def test_prior_run_static_claim_does_not_block_waiting_subgroup(
         self, tmp_path, monkeypatch, group_stand_ins
     ):
-        """A claim older than `_PROCESS_START` naming a missing path is
-        replaced so one waiter of subgroup "7" compiles and the other replays."""
+        """A claim under an earlier run_id naming a missing rank does not block
+        a new run: one waiter of subgroup "7" compiles and the other replays."""
         import threading
         import time
 
@@ -1773,19 +1773,18 @@ class TestTpuCompilerCache:
             tmp_path, monkeypatch, n=3
         )
         compile(a, _trace_all_reduce_graph("1"))
-        fp7 = tpu_compiler._graph_fingerprint(_trace_all_reduce_graph("7"))
+        wrapped7, _ = tpu_compiler._ensure_tuple_output(_trace_all_reduce_graph("7"))
+        fp7 = tpu_compiler._graph_fingerprint(wrapped7)
         assert fp7 is not None
-        claim_dir = tmp_path / "hash" / "peer_claims_static" / "backbone"
-        claim_dir.mkdir(parents=True)
-        claim = claim_dir / f"artifact_bucket.{fp7}"
-        claim.write_text(str(tmp_path / "missing"))
-        old = tpu_compiler._PROCESS_START - 3600
-        os.utime(claim, (old, old))
+        old_dir = tmp_path / "hash" / "peer_claims" / "old_run" / "static" / "backbone"
+        old_dir.mkdir(parents=True)
+        old_claim = old_dir / f"artifact_bucket.{fp7}"
+        old_claim.write_text("rank_9_0")
 
         results = {}
 
         def waiter(compiler):
-            with wait_for_peer_artifact(30.0):
+            with wait_for_peer_artifact(30.0, run_id="new_run"):
                 results[compiler.rank] = compile(compiler, _trace_all_reduce_graph("7"))
 
         start = time.monotonic()
@@ -1801,7 +1800,17 @@ class TestTpuCompilerCache:
         owner_dir = (b, c)[owner - 1].cache_dir
         assert owner_dir is not None
         expected_path = os.path.join(owner_dir, "artifact_bucket")
-        assert claim.read_text() == expected_path
+        new_claim = (
+            tmp_path
+            / "hash"
+            / "peer_claims"
+            / "new_run"
+            / "static"
+            / "backbone"
+            / f"artifact_bucket.{fp7}"
+        )
+        assert new_claim.read_text() == f"rank_{owner}_0"
+        assert old_claim.read_text() == "rank_9_0"
         tag = f"entry-from-rank-{owner}"
         assert replayed.count(tag) == 2
         for rank in (1, 2):
