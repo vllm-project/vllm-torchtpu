@@ -319,9 +319,10 @@ and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci` (it also runs
 the nightly suites and, with `KUBE_OWNS_NIGHTLY=1`, pushes the support
 matrices). Turn off the daily schedules of `vllm-torchtpu-canary-vllm`,
 `vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync` too, since
-the nightly now triggers all three after each promotion; otherwise their TPU time doubles. (tpu-sync's API trigger from
-the `tpu-sync` golden workflow stays. A night that doesn't promote runs no
-canary; start one by hand if needed.)
+the nightly now triggers all three after each promotion; otherwise their TPU
+time doubles. (tpu-sync's API trigger from the `tpu-sync` golden workflow
+stays. A night that doesn't promote runs no canary; start one by hand if
+needed.)
 
 Each nightly and release image carries the commit it was built from in the
 `org.opencontainers.image.revision` label, which maps a tag that names no
