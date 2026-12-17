@@ -564,6 +564,25 @@ def _add_host_table_residency_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_execution_and_prefill_draft_args(parser: argparse.ArgumentParser) -> None:
+    """Attach prefill schedule mode and draft-prefill flags to a parser."""
+    parser.add_argument(
+        "--execution",
+        choices=("full", "ced"),
+        default="full",
+        help="Prefill execution schedule mode: full or ced (unit: enum, scope: step).",
+    )
+    parser.add_argument(
+        "--prefill-draft",
+        action="store_true",
+        default=False,
+        help=(
+            "Include draft prefill cost on the prefill path when a draft model "
+            "is configured (unit: flag, scope: step)."
+        ),
+    )
+
+
 def _add_scenario_workload_args(parser: argparse.ArgumentParser) -> None:
     """Attach sequence length, prefix caching, offload, and acceptance flags."""
     parser.add_argument(
@@ -639,6 +658,7 @@ def _add_scenario_workload_args(parser: argparse.ArgumentParser) -> None:
             "(unit: tokens, scope: step)."
         ),
     )
+    _add_execution_and_prefill_draft_args(parser)
     _add_host_table_residency_arg(parser)
 
 
@@ -849,6 +869,7 @@ def _add_plan_explain_inspect_subparsers(
         ),
     )
     _add_common_args(explain_parser)
+    _add_execution_and_prefill_draft_args(explain_parser)
     _add_host_table_residency_arg(explain_parser)
     explain_parser.add_argument(
         "--batch",
@@ -894,7 +915,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.set_defaults(
+        execution="full",
         host_table_residency="auto",
+        prefill_draft=False,
         draft_kv_dtype=None,
         model=None,
         config=None,
@@ -1154,7 +1177,9 @@ def _build_cli_scenario(
                 ttft_slo_ms=args.ttft_slo_ms,
                 tpot_slo_ms=args.tpot_slo_ms,
                 kv_offload_gb=args.kv_offload_gb,
+                execution=args.execution,
                 host_table_residency=args.host_table_residency,
+                prefill_draft=bool(args.prefill_draft),
             ),
         )
     if (
@@ -1184,7 +1209,9 @@ def _build_cli_scenario(
         ttft_slo_ms=args.ttft_slo_ms,
         tpot_slo_ms=args.tpot_slo_ms,
         kv_offload_gb=args.kv_offload_gb if args.kv_offload_gb is not None else 0.0,
+        execution=args.execution,
         host_table_residency=args.host_table_residency,
+        prefill_draft=bool(args.prefill_draft),
     )
 
 
@@ -2059,7 +2086,7 @@ def resolve_dtypes_from_args(
             (raw_dtypes.state, raw_dtypes.state_dtype),
             (st_bytes, st_label),
         )
-    raw_draft_kv_dtype = getattr(args, "draft_kv_dtype", None)
+    raw_draft_kv_dtype = args.draft_kv_dtype
     if raw_draft_kv_dtype is not None:
         draft_kv_dtype = str(raw_draft_kv_dtype)
         draft_kv_bytes = KV_DTYPE_BYTES[draft_kv_dtype]
@@ -2527,6 +2554,7 @@ def _dispatch_explain_cmd(
                 batch=args.batch,
                 context=args.context,
                 spec_k=args.spec_window,
+                execution=args.execution,
                 host_table_residency=args.host_table_residency,
             ),
             opts,
@@ -2540,7 +2568,9 @@ def _dispatch_explain_cmd(
                 batch=args.batch,
                 rows_per_seq=args.rows_per_seq,
                 context=args.context,
+                execution=args.execution,
                 host_table_residency=args.host_table_residency,
+                prefill_draft=args.prefill_draft,
             ),
             options=opts,
         )
@@ -2711,11 +2741,23 @@ def validate_cli_geometry_flags(
     args: argparse.Namespace,
     geometry: ModelGeometry,
 ) -> ModelGeometry:
-    """Validate host-table and draft flags against loaded model geometry."""
+    """Validate execution, host-table, and draft flags against loaded geometry."""
+    if args.execution == "ced" and (
+        geometry.sparse_attn is None
+        or (
+            geometry.sparse_attn.ced_boundary <= 0
+            and not geometry.sparse_attn.ced_post_only
+        )
+    ):
+        msg = "--execution ced requires a model with a CED sparse-attention boundary"
+        raise ValueError(msg)
     if args.host_table_residency != "auto" and not geometry.host_tables:
         msg = "--host-table-residency requires a model with host_tables"
         raise ValueError(msg)
-    if getattr(args, "draft_kv_dtype", None) is not None and geometry.draft is None:
+    if args.prefill_draft and geometry.draft is None and geometry.mtp_layers <= 0:
+        msg = "--prefill-draft requires a model with a draft or MTP config"
+        raise ValueError(msg)
+    if args.draft_kv_dtype is not None and geometry.draft is None:
         msg = "--draft-kv-dtype requires a model with a draft config"
         raise ValueError(msg)
     return geometry

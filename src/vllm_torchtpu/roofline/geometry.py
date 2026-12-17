@@ -46,6 +46,7 @@ from .constants import (
 
 __all__ = [
     "DraftSpec",
+    "ExecutionMode",
     "HostTableResidency",
     "HostTableSpec",
     "KeyTracker",
@@ -65,6 +66,7 @@ __all__ = [
     "supports",
 ]
 
+type ExecutionMode = Literal["full", "ced"]
 type HostTableResidency = Literal["auto", "hbm", "host", "first"]
 
 
