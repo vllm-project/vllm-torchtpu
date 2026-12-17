@@ -1922,7 +1922,11 @@ def run_bootstrap(
     if ctx.runs_precommit:
         stages = (("precommit", *stages[0]), *stages[1:])
     # A Nightly of main records which code its tests and integration steps run.
-    record_lanes = DIFF_AWARE_RECORD_LANES if records_diff_aware(ctx) else frozenset()
+    record_lanes = (
+        DIFF_AWARE_RECORD_LANES & set(stages[0])
+        if records_diff_aware(ctx)
+        else frozenset()
+    )
     if record_lanes:
         print(f"Diff-aware recording on for lanes: {', '.join(sorted(record_lanes))}")
     upload_stages(

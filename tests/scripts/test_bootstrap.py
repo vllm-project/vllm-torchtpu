@@ -1023,8 +1023,13 @@ class TestBootstrapUnits(unittest.TestCase):
             ({"BUILDKITE_BRANCH": "main", "BUILDKITE_SOURCE": "webhook"}, False),
             # A pull request, even one with NIGHTLY=1 on a branch named main.
             ({**nightly, "BUILDKITE_PULL_REQUEST": "42"}, False),
-            # Another vLLM commit's code.
+            # Another vLLM commit's code, or a vLLM canary (tests vLLM HEAD).
             ({**nightly, "VLLM_COMMIT_HASH_OVERRIDE": "abc123"}, False),
+            ({**nightly, "CI_SUITE": "vllm-canary"}, False),
+            (
+                {**nightly, "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
+                False,
+            ),
         ):
             with self.subTest(env=env):
                 ctx = bp.BuildContext.from_env(env)
@@ -2703,6 +2708,8 @@ class TestBootstrapUnits(unittest.TestCase):
             )
 
     def test_orchestration_diff_aware_recording(self) -> None:
+        bp = self.bp
+
         def recording(rec: _RunRecorder) -> dict[str, tuple[int, int]]:
             """Lane -> (command steps set to record, command steps), for the
             tests and integration uploads. No other upload may mention it."""
@@ -2741,11 +2748,28 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         for fx in (nightly, functional):
             self.assertIn("perf:v7x", [u[0] for u in fx.uploads])
+            self.assertIn(
+                "Diff-aware recording on for lanes: integration, tests", fx.stdout
+            )
             got = recording(fx)
             self.assertEqual(set(got), {"tests", "integration"})
             for lane, (on, total) in got.items():
                 self.assertGreater(total, 0, msg=lane)
                 self.assertEqual(on, total, msg=lane)
+
+        # A perf-only Nightly of main uploads neither recorded lane, so it
+        # neither sets the switch nor logs that recording is on.
+        for env in (
+            {"NIGHTLY": "1", "CI_SUITE": "perf", "BUILDKITE_BRANCH": "main"},
+            {
+                "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance",
+                "BUILDKITE_BRANCH": "main",
+            },
+        ):
+            perf_nightly = self._run_bootstrap(env)
+            self.assertIn("perf:v7x", [u[0] for u in perf_nightly.uploads])
+            self.assertEqual(recording(perf_nightly), {})
+            self.assertNotIn("Diff-aware recording on", perf_nightly.stdout)
 
         # Off main, a release, post-merge on main, and a pull request (whose
         # tests lane goes up in stage 2) record nothing.
@@ -2771,6 +2795,70 @@ class TestBootstrapUnits(unittest.TestCase):
         for fx in (off_main, release, post_merge, pr, pr_stage2):
             for lane, (on, _) in recording(fx).items():
                 self.assertEqual(on, 0, msg=lane)
+
+        # upload_with_priority with tpu_generation=None still parses and edits
+        # when diff_aware_record=True; if --dry-run or _add_record_env fails,
+        # it warns and uploads the lane unrecorded.
+        def run_upload(
+            yaml_text: str, *, dry_run_rc: int = 0
+        ) -> tuple[list[tuple[tuple[str, ...], str | None]], str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                (root / "p.yml").write_text(yaml_text, encoding="utf-8")
+                calls: list[tuple[tuple[str, ...], str | None]] = []
+
+                def agent(
+                    *args: str, input_text: str | None = None, **_: Any
+                ) -> subprocess.CompletedProcess[str]:
+                    calls.append((args, input_text))
+                    if "--dry-run" in args:
+                        if dry_run_rc != 0:
+                            return subprocess.CompletedProcess(args, dry_run_rc)
+                        doc = yaml.safe_load(input_text or "") or {}
+                        return subprocess.CompletedProcess(
+                            args, 0, stdout=json.dumps(doc)
+                        )
+                    return subprocess.CompletedProcess(args, 0)
+
+                with (
+                    mock.patch.object(bp, "_agent", side_effect=agent),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    bp.upload_with_priority(
+                        "p.yml",
+                        repo_root=root,
+                        job_priority=6,
+                        nightly=True,
+                        pr_tpu_concurrency_group=None,
+                        env={},
+                        diff_aware_record=True,
+                    )
+                return calls, err.getvalue()
+
+        # Happy path without tpu_generation: exercises the fast-path guard.
+        calls, err_text = run_upload("steps:\n  - key: unit\n    command: x\n")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--dry-run", calls[0][0])
+        self.assertEqual(err_text, "")
+        uploaded = json.loads(calls[-1][1] or "{}")
+        self.assertEqual(uploaded["steps"][0]["env"], {"CI_DIFF_AWARE_RECORD": "1"})
+
+        # _add_record_env failure (non-mapping env): warns and uploads unrecorded.
+        calls, err_text = run_upload(
+            "steps:\n  - key: odd\n    command: x\n    env:\n      - A=1\n"
+        )
+        self.assertIn("could not turn on diff-aware recording", err_text)
+        self.assertIn("non-mapping env", err_text)
+        self.assertNotIn("CI_DIFF_AWARE_RECORD", calls[-1][1] or "")
+
+        # --dry-run failure with tpu_generation=None: warns and uploads raw YAML.
+        calls, err_text = run_upload(
+            "steps:\n  - key: unit\n    command: x\n", dry_run_rc=1
+        )
+        self.assertIn("could not turn on diff-aware recording", err_text)
+        self.assertIn("--dry-run exited 1", err_text)
+        self.assertNotIn("CI_DIFF_AWARE_RECORD", calls[-1][1] or "")
 
     def test_orchestration_diff_aware_selection(self) -> None:
         bp = self.bp
