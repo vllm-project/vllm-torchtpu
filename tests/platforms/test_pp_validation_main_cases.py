@@ -6,13 +6,9 @@ Kept beside it unchanged (both sides kept); the helpers and imports are main's.
 
 from types import SimpleNamespace
 
-
 import pytest
 
-
 from vllm_torchtpu.platforms import pp_validation
-
-
 from vllm_torchtpu.platforms.pp_validation import validate_pipeline_parallel_config
 
 

@@ -1841,9 +1841,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # The fast-call options also cover helper_compile helpers (their
     # helper-cache backend compiles like "tpu").
-    "VLLM_TPU_FAST_CALL_HELPERS": env_bool(
-        "VLLM_TPU_FAST_CALL_HELPERS", default=False
-    ),
+    "VLLM_TPU_FAST_CALL_HELPERS": env_bool("VLLM_TPU_FAST_CALL_HELPERS", default=False),
     # Defer finished-request KV block frees and Request deallocation from
     # update_from_output() to the engine core's message-queue waits.
     "VLLM_TPU_DEFER_FIN": env_bool("VLLM_TPU_DEFER_FIN", default=False),
@@ -2092,9 +2090,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Lever aotskip (compilation/l6_aotskip.py): toggle AOT artifact per-call
     # guard checks per l6_ab window (0 / 1 / ab:<classes>; host-only).
     "VLLM_TPU_L6_AOT_SKIP": env_str("VLLM_TPU_L6_AOT_SKIP", ""),
-    "VLLM_TPU_L6_AOT_SKIP_CHECK": env_nonnegative_int(
-        "VLLM_TPU_L6_AOT_SKIP_CHECK", 0
-    ),
+    "VLLM_TPU_L6_AOT_SKIP_CHECK": env_nonnegative_int("VLLM_TPU_L6_AOT_SKIP_CHECK", 0),
     # q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per
     # process, read per step, never at trace time). A lever value is 0 / 1 /
     # ab:<classes>: the A/B window clock (period in ms, or a step count; set
