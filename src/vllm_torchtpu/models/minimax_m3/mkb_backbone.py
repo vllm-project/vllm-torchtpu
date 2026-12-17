@@ -1548,12 +1548,18 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
             stack_keys.add(key)
             if m._buffers.get(n) is not None:
                 stacked.add(id(m._buffers[n]))
+    # TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP: per-layer parameters / buffers (by name, fnmatch) that no trace of the
+    # model reads stay out of the anchor, so they are no graph input at all (each input is one PJRT argument per
+    # call). Every trace builds the same list. A skipped tensor some trace does read becomes an input at its first
+    # use in that trace only: the input lists differ and shape_variants raises at warmup (never a wrong program).
+    skip = anchor_skip_patterns()
     for s in sites:
         ly, attn = s.layer, s.layer.self_attn
-        for _, t in ly.named_parameters():
-            add(t)
-        for _, t in ly.named_buffers():
-            if id(t) not in stacked:
+        for n, t in ly.named_parameters():
+            if not _skipped(n, skip):
+                add(t)
+        for n, t in ly.named_buffers():
+            if id(t) not in stacked and not _skipped(n, skip):
                 add(t)
         add(attn.kv_cache.kv_cache)
         add(attn.index_cache.kv_cache)
@@ -1573,6 +1579,18 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
     if isinstance(state, token_padding.TokenPaddingState):
         add(state.local_padding_mask)
     return out
+
+
+def anchor_skip_patterns() -> tuple[str, ...]:
+    """TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP as fnmatch patterns (comma list; empty: anchor everything)."""
+    raw = envs.TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP
+    return tuple(p.strip() for p in raw.split(",") if p.strip())
+
+
+def _skipped(name: str, patterns: tuple[str, ...]) -> bool:
+    import fnmatch
+
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
 
 # torch op schemas take at most 64 arguments: the anchor is one op per chunk of operands

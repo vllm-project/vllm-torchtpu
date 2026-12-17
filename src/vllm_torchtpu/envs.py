@@ -495,6 +495,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
     TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: str = "all"
     TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS: bool = False
@@ -3581,6 +3582,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK", default=False
+    ),
+    # MKB anchor: comma list of fnmatch patterns on per-layer parameter / buffer
+    # names (e.g. "input_layernorm.weight,mlp.gate.weight") left out of the
+    # anchor op's operands, for tensors no trace of the model reads (then they
+    # are no backbone graph input). A pattern that hits a tensor some trace
+    # reads makes the traces' input lists differ: shape_variants raises at
+    # warmup. Empty: every parameter and buffer of an MKB layer is anchored.
+    "TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP", ""
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): "all" = every layer from the
     # first Kernel A layer; "ka" = the Kernel A segment only, the EP layers stay
