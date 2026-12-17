@@ -456,8 +456,11 @@ def test_tp_flag_shards_over_tp_group(monkeypatch):
 def test_both_flags_on_without_intra_chip_group_shards_over_tp_with_info(monkeypatch):
     """When both flags are on and TP sharding applies, TP wins, logs once at
     INFO, and avoids a spurious intra-chip fallback warning."""
+    import vllm.logger
+
     from vllm_torchtpu.layers.adapter import latent_proj_intra_chip as mod
 
+    vllm.logger._print_info_once.cache_clear()
     tp_group = _FakeGroup(16, rank_in_group=3)
     _patch_tp_state(monkeypatch, mod, initialized=True, group=tp_group)
     infos = _capture_infos(monkeypatch, mod)
@@ -600,3 +603,10 @@ def test_intra_chip_linear_exposes_public_shard_group_and_all_gathers(
     repr_str = proj.extra_repr()
     assert "out_per_shard=2" in repr_str
     assert "shard_group_size=2" in repr_str
+
+
+def test_tpu_platform_forwards_latent_proj_tp_env_var():
+    """Workers must receive TPU_LATENT_PROJ_TP so every TP rank agrees."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert "TPU_LATENT_PROJ_TP" in TpuPlatform.additional_env_vars
