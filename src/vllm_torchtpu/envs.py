@@ -271,6 +271,7 @@ if TYPE_CHECKING:
     TPU_HOST_DEFER_PREV_RESULTS: bool = False
     TPU_HOST_PIECEWISE_SHAPE_CACHE: bool = False
     TPU_HOST_DFLASH_CACHES: bool = False
+    TPU_HOST_DFLASH_DEFER_KV_WRITEBACK: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
     TPU_HOST_AOT_LEAN_EPILOGUE: int = 0
@@ -2370,6 +2371,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # runner buckets / chunk / block size / bucket step, bisect lookup) and
     # the per-step function-local imports.
     "TPU_HOST_DFLASH_CACHES": env_bool("TPU_HOST_DFLASH_CACHES", default=False),
+    # Under TPU_HOST_AOT_LEAN_EPILOGUE: DFlash propose runs the context-KV
+    # programs' draft KV write-back (which waits for the program's launch)
+    # after the draft host prep, just before the first draft program reads
+    # the caches, instead of right after each context-KV call. Same copies.
+    "TPU_HOST_DFLASH_DEFER_KV_WRITEBACK": env_bool(
+        "TPU_HOST_DFLASH_DEFER_KV_WRITEBACK", default=False
+    ),
     # After this many consecutive execute_model steps with no new Dynamo
     # graph, set torch.compiler stance skip_guard_eval_unsafe: Dynamo then
     # runs only the guards that ever told its cache entries apart. A later

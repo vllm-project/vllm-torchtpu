@@ -237,3 +237,73 @@ def test_propose_routes_through_the_fold(monkeypatch):
         assert torch.equal(out[0], tokens)
         assert p._folded_draft_step.called == flag
         assert p._prepare_dflash_inputs.called == (not flag)
+
+
+@pytest.mark.parametrize("fold", [True, False])
+@pytest.mark.parametrize("defer", [True, False])
+def test_deferred_kv_writeback_runs_before_the_draft_program(monkeypatch, fold, defer):
+    """TPU_HOST_DFLASH_DEFER_KV_WRITEBACK: the context-KV write-back that the
+    lean wrapper leaves pending runs after the draft host prep and before the
+    draft program (folded) / input build (unfolded); flag off: at once."""
+    import contextlib
+
+    import numpy as np
+
+    from tests.spec_decode.test_dflash import _make_chunk
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.runner import aot_fast_path as fp
+
+    monkeypatch.setattr(envs, "TPU_DSPARK_DRAFT_GLUE_FOLD", fold, raising=False)
+    monkeypatch.setenv("TPU_HOST_DFLASH_DEFER_KV_WRITEBACK", "1" if defer else "0")
+    events = []
+    dst, src = torch.zeros(4), torch.ones(4)
+
+    def kv_update(chunk):
+        # What the lean wrapper does with a context-KV call's write-back.
+        pending = getattr(fp._DEFER, "pending", None)
+        if pending is not None:
+            pending.append(([dst], [src]))
+        else:
+            dst.copy_(src)
+        events.append(("kv", float(dst.sum())))
+
+    p = _proposer()
+    p.runner.input_batch = SimpleNamespace(num_reqs=2)
+    p.runner._dp_step_num_chunks = 0
+    chunk = _make_chunk(2, 0, torch.device("cpu"), np.array([0, 4, 8]),
+                        torch.zeros(8), seq_lens=torch.tensor([20, 30]))
+    p.draft_chunks = [chunk]
+    p._update_draft_kv_cache_from_target = kv_update
+    tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    p.fused_draft_host_prep = lambda c, bs: events.append(("prep", float(dst.sum()))) or (8, None, {})
+    p.fold_contexts = lambda md, pl: contextlib.nullcontext()
+    p._fold_inputs = lambda c, nt, seed: (nt, torch.zeros(2, dtype=torch.int32))
+    p._compiled_call = lambda name, *a: events.append(("draft", float(dst.sum()))) or (tokens, None)
+    p._observe_draft_aux = lambda *a: None
+
+    def prepare(*a, **k):
+        events.append(("inputs", float(dst.sum())))
+        return (torch.zeros(8, dtype=torch.int32),) * 2 + (torch.zeros(2, dtype=torch.int32),)
+
+    p._prepare_dflash_inputs = prepare
+    p._build_draft_attn_metadata = mock.MagicMock(return_value={})
+    p._dflash_forward_and_sample = lambda *a: events.append(("draft", float(dst.sum()))) or (tokens, None)
+    p.runner.mesh = None
+    p.runner._dp_num_tokens_across_dp = lambda n: None
+    monkeypatch.setattr("vllm_torchtpu.spec_decode.dflash.set_forward_context",
+                        lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr("vllm_torchtpu.spec_decode.dflash.set_vllm_model_wrapper_context",
+                        lambda *a, **k: contextlib.nullcontext())
+    nt = torch.zeros((2, K + 1), dtype=torch.int32)
+    out = p.propose(None, [], None, None, return_device=True, next_tokens_per_chunk=[nt])
+    assert torch.equal(out[0], tokens)
+    assert float(dst.sum()) == 4.0  # written either way
+    seen = dict(events)
+    assert seen["draft"] == 4.0  # the draft program sees the written caches
+    if fold:
+        # Host prep ran before the write-back only when deferred.
+        assert seen["prep"] == (0.0 if defer else 4.0)
+    else:
+        assert seen["inputs"] == 4.0
+    assert seen["kv"] == (0.0 if defer else 4.0)
+    assert p.__dict__.get("_pending_kv_writeback") is None

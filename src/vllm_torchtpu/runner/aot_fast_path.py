@@ -38,8 +38,10 @@ TPU_HOST_PARAMS_AS_GRAPH_ATTRS
 
 from __future__ import annotations
 
+import contextlib
 import operator
-from typing import Any, Callable
+import threading
+from typing import Any, Callable, Iterator
 
 import torch
 
@@ -48,6 +50,41 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _LEAN_COUNTS = {"lean": 0, "torch": 0}
+
+# Pending write-backs of the lean wrappers called inside `deferred_writeback`.
+_DEFER = threading.local()
+
+
+@contextlib.contextmanager
+def deferred_writeback() -> Iterator[list]:
+    """Lean wrappers called inside this context leave their mutated-input
+    write-back in the yielded list instead of running it: the caller must run
+    `flush_writeback` on it before anything reads those inputs. Lets the host
+    work on while the program launches (the write-back waits for its
+    outputs). Torch's wrappers (first calls, ineligible graphs) are not
+    deferred."""
+    prev = getattr(_DEFER, "pending", None)
+    pending: list = []
+    _DEFER.pending = pending
+    try:
+        yield pending
+    finally:
+        _DEFER.pending = prev
+
+
+def flush_writeback(pending: list | None) -> None:
+    """Run the write-backs `deferred_writeback` collected, in call order, as
+    one ``torch._foreach_copy_``."""
+    if not pending:
+        return
+    dsts: list = []
+    srcs: list = []
+    for d, s in pending:
+        dsts.extend(d)
+        srcs.extend(s)
+    pending.clear()
+    with torch.no_grad():
+        torch._foreach_copy_(dsts, srcs)
 
 
 # --- TPU_HOST_AOT_LEAN_EPILOGUE ---------------------------------------------
@@ -119,7 +156,10 @@ def make_lean_wrapper(
                 raise AssertionError(f"expected {expected_outs} outputs, got {len(outs)}")
             if dsts:
                 srcs = [outs[s] for s in out_slots]
-                if use_foreach:
+                deferred = getattr(_DEFER, "pending", None)
+                if deferred is not None:
+                    deferred.append((dsts, srcs))
+                elif use_foreach:
                     foreach_copy(dsts, srcs)
                 else:
                     for d, s in zip(dsts, srcs):

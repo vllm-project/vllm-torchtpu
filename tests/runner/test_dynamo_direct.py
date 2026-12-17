@@ -255,3 +255,11 @@ def test_uncompiled_method_falls_back_to_a_plain_call(monkeypatch):
     assert calls == [1, 1]
     assert p._dynamo_direct_skip == {"_tpu_precompute_and_update_kv_cache"}
     assert sum(D.COUNTS.values()) == 0
+
+
+def test_instance_override_is_called(monkeypatch):
+    monkeypatch.setenv("TPU_HOST_DYNAMO_DIRECT", "1")
+    p = _kv_proposer()
+    p._tpu_precompute_and_update_kv_cache = lambda h, pos, md: ("override", h)
+    assert p._compiled_call("_tpu_precompute_and_update_kv_cache", 1, 2, ()) == ("override", 1)
+    assert "_dynamo_direct_calls" not in p.__dict__

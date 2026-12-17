@@ -361,3 +361,53 @@ def test_params_as_graph_attrs_rebound_param_not_noticed(attrs):
         assert _steps(model, fn, 1)
         model.w = torch.nn.Parameter(model.w * 3, requires_grad=False)  # rebound: stale
         assert not _steps(model, fn, 1)
+
+
+# --- deferred_writeback (TPU_HOST_DFLASH_DEFER_KV_WRITEBACK) ---------------------
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_deferred_writeback_holds_then_flushes_the_same_caches(lean, mode):
+    fp.install_lean_epilogue(mode)
+    model = _Layers()
+    fn = torch.compile(model, backend=_backend([]), fullgraph=True, dynamic=False)
+    x, slots, kv, idx = _inputs(0)
+    with torch.no_grad():
+        fn(x, slots, [t.clone() for t in kv], [t.clone() for t in idx])  # first call
+        for seed in (1, 2):
+            x, slots, kv, idx = _inputs(seed)
+            kv_r, idx_r = [t.clone() for t in kv], [t.clone() for t in idx]
+            before = [t.clone() for t in kv + idx]
+            ref = model(x, slots, kv_r, idx_r)
+            with fp.deferred_writeback() as pending:
+                out = fn(x, slots, kv, idx)
+            assert torch.equal(out, ref)
+            assert len(pending) == 1 and len(pending[0][0]) == 8
+            # Not written yet (fault control for the flush below).
+            assert all(torch.equal(a, b) for a, b in zip(kv + idx, before))
+            assert not all(torch.equal(a, b) for a, b in zip(kv + idx, kv_r + idx_r))
+            fp.flush_writeback(pending)
+            assert pending == []
+            assert all(torch.equal(a, b) for a, b in zip(kv + idx, kv_r + idx_r))
+        # Outside the context the write-back runs at once again.
+        x, slots, kv, idx = _inputs(3)
+        kv_r, idx_r = [t.clone() for t in kv], [t.clone() for t in idx]
+        model(x, slots, kv_r, idx_r)
+        fn(x, slots, kv, idx)
+        assert all(torch.equal(a, b) for a, b in zip(kv + idx, kv_r + idx_r))
+
+
+def test_deferred_writeback_skips_torch_wrapper_first_call(lean):
+    fp.install_lean_epilogue(1)
+    model = _Layers()
+    fn = torch.compile(model, backend=_backend([]), fullgraph=True, dynamic=False)
+    x, slots, kv, idx = _inputs(0)
+    kv_r, idx_r = [t.clone() for t in kv], [t.clone() for t in idx]
+    with torch.no_grad():
+        model(x, slots, kv_r, idx_r)
+        with fp.deferred_writeback() as pending:
+            fn(x, slots, kv, idx)  # first call: torch's wrapper, written at once
+    assert pending == []
+    assert all(torch.equal(a, b) for a, b in zip(kv + idx, kv_r + idx_r))
+    fp.flush_writeback(None)
+    fp.flush_writeback([])

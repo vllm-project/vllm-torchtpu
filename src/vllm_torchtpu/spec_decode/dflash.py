@@ -760,7 +760,11 @@ class DFlashProposer:
         direct = self.__dict__.get("_dynamo_direct_on")
         if direct is None:
             direct = self._dynamo_direct_on = envs.TPU_HOST_DYNAMO_DIRECT
-        if direct and name not in self.__dict__.get("_dynamo_direct_skip", ()):
+        if (
+            direct
+            and name not in self.__dict__  # an instance override: call it
+            and name not in self.__dict__.get("_dynamo_direct_skip", ())
+        ):
             from vllm_torchtpu.runner.dynamo_direct import direct_method
 
             try:
@@ -771,6 +775,25 @@ class DFlashProposer:
             else:
                 return dc(self, *args)
         return getattr(self, name)(*args)
+
+    def _defer_kv_writeback_on(self) -> bool:
+        on = self.__dict__.get("_defer_kv_writeback")
+        if on is None:
+            on = self._defer_kv_writeback = bool(
+                envs.TPU_HOST_DFLASH_DEFER_KV_WRITEBACK
+            )
+        return on
+
+    def _flush_kv_writeback(self) -> None:
+        """Run the context-KV write-back that `propose` deferred, if any
+        (TPU_HOST_DFLASH_DEFER_KV_WRITEBACK). Before anything reads the
+        draft KV caches."""
+        pending = self.__dict__.get("_pending_kv_writeback")
+        if pending is not None:
+            from vllm_torchtpu.runner.aot_fast_path import flush_writeback
+
+            self._pending_kv_writeback = None
+            flush_writeback(pending)
 
     def _update_context_kv(self, chunks: list[DraftChunkInputs]) -> int:
         """Update all context chunks before any draft forward (DP lockstep)."""
@@ -860,7 +883,17 @@ class DFlashProposer:
         # follow the same phase structure (never interleave per chunk).
         # 1. Hoist all KV cache updates across chunks to the top of propose
         self._wait_target_before_context_kv(chunks)
-        extra_chunks = self._update_context_kv(chunks)
+        if self._defer_kv_writeback_on():
+            # TPU_HOST_DFLASH_DEFER_KV_WRITEBACK: the context-KV programs'
+            # cache write-back runs just before the first draft program
+            # (`_flush_kv_writeback`), after the draft host prep.
+            from vllm_torchtpu.runner.aot_fast_path import deferred_writeback
+
+            with deferred_writeback() as pending:
+                extra_chunks = self._update_context_kv(chunks)
+            self._pending_kv_writeback = pending
+        else:
+            extra_chunks = self._update_context_kv(chunks)
 
         # 2. Process each chunk
         draft_logits_per_chunk = []
@@ -881,6 +914,7 @@ class DFlashProposer:
                 self._observe_draft_aux(draft_aux, i, chunk)
                 self._observe_stage_check(draft_aux, chunk)
                 continue
+            self._flush_kv_writeback()
             input_ids, positions, seq_lens = self._prepare_dflash_inputs(
                 chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
             )
@@ -914,6 +948,7 @@ class DFlashProposer:
             draft_logits_per_chunk.append(draft_tokens_chunk)
             self._observe_draft_aux(draft_aux, i, chunk)
             self._observe_stage_check(draft_aux, chunk)
+        self._flush_kv_writeback()
         for _ in range(extra_chunks):
             self._dp_dummy_forward()
 
@@ -1779,6 +1814,7 @@ class DFlashProposer:
         padded_len, seq_lens_buffer, draft_attn_metadata = (
             self.fused_draft_host_prep(chunk, block_size)
         )
+        self._flush_kv_writeback()
         ctx = chunk.attn_ctx
         with self.fold_contexts(draft_attn_metadata, padded_len):
             return self._compiled_call(
