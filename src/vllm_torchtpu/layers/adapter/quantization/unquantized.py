@@ -54,6 +54,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import replace_parameter
 
+import vllm_torchtpu.envs as envs
+from vllm_torchtpu import decode_switches
 from vllm_torchtpu.layers.adapter import moe_routing, moe_skip_policy, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
@@ -76,6 +78,14 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8Config,
     VllmFp8LinearMethodTPU,
     VllmFp8MoEMethodTPU,
+)
+from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
+    OWNER_SHARED_OUTPUT_ATTR,
+    admit_ragged_a2a,
+    prebuild_ragged_a2a_moe,
+    ragged_a2a_enabled,
+    ragged_a2a_fused_moe_gmm,
+    ragged_a2a_supported,
 )
 from vllm_torchtpu.layers.core.quant_methods import UNQUANTIZED, get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
@@ -250,6 +260,19 @@ def is_unquantized_tpu_quant_config(
     return quant_config is None or isinstance(quant_config, VllmUnquantizedConfig)
 
 
+def _offers_ragged_a2a(method) -> bool:
+    """Whether the method offers its layer to the ragged all-to-all exchange
+    (TPU_MOE_RAGGED_A2A, under EP, for a layer without expert biases whose
+    model runs it through the method; the path a2a_unquantized)."""
+    return (
+        ragged_a2a_enabled()
+        and method.allow_ragged_a2a
+        and method.moe.moe_parallel_config.use_ep
+        and not method.moe.has_bias
+        and decode_switches.get().path("a2a_unquantized")
+    )
+
+
 class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMethod):
     """
     TPU-native implementation of unquantized RoutedExperts.
@@ -258,6 +281,10 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     apply_monolithic(layer, x, router_logits) directly, bypassing the
     CUDA-only router.select_experts() path.
     """
+
+    # False for layers whose model runs the experts itself: the ragged
+    # all-to-all exchange would never run.
+    allow_ragged_a2a: bool = True
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__(moe)
@@ -269,7 +296,13 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         # (only unit tests do) runs the stock path.
         policy = moe_skip_policy.get_active_bf16_policy()
         self._skip_padded_tokens = policy is not None and policy.enabled
-        if policy is not None and policy.fallback_reason is not None:
+        # A layer offered to the ragged exchange leaves its padded tokens
+        # unrouted itself (see _forward_monolithic_tpu).
+        if (
+            policy is not None
+            and policy.fallback_reason is not None
+            and not _offers_ragged_a2a(self)
+        ):
             logger.warning_once(
                 "TPU_MOE_SKIP_PADDED_TOKENS is not applied to the bf16 MoE "
                 "(%s); falling back to the stock path.",
@@ -284,7 +317,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     def supports_internal_mk(self) -> bool:
         # We need to take control of collective communication (AllGather/ReduceScatter)
         # to pipeline them with MoE computation when chunking is enabled.
-        return enable_pipelined_collective_and_compute()
+        return enable_pipelined_collective_and_compute() or ragged_a2a_supported(self)
 
     def _select_monolithic(self):
         return self._forward_monolithic_tpu
@@ -303,6 +336,9 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         # enum in v0.17.1 but the Pallas kernel expects a plain string.
         # Resolve here, outside torch.compile.
         activation_str = self._set_tpu_activation(layer)
+        ragged_a2a = _offers_ragged_a2a(self)
+        if ragged_a2a:
+            admit_ragged_a2a(layer, self)
 
         w13_weight = layer.w13_weight.data
         w2_weight = layer.w2_weight.data
@@ -386,6 +422,10 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             # Skipping filters by the boolean padding mask, passed as row_info.
             has_row_info=self._skip_padded_tokens,
         )
+        if ragged_a2a:
+            prebuild_ragged_a2a_moe(
+                layer, self, activation=activation_str, scaled=False
+            )
 
     def _forward_monolithic_tpu(
         self,
@@ -410,6 +450,27 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
+        if ragged_a2a_supported(self):
+            if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+                topk_ids, topk_weights = token_padding.drop_padded_routes(
+                    topk_ids, topk_weights
+                )
+            return ragged_a2a_fused_moe_gmm(
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                w1_scale=None,
+                w2_scale=None,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                experts_start=layer._experts_start,
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+                # Set by the MoE runner when the owner combine takes the shared
+                # expert's partial into the routed op.
+                shared_output=getattr(layer, OWNER_SHARED_OUTPUT_ATTR),
+                owner_combine=getattr(layer, decode_switches.OWNER_COMBINE_ATTR),
+            )
 
         use_pipelined = enable_pipelined_collective_and_compute()
         row_info = None
