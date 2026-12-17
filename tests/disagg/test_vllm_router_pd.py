@@ -47,6 +47,10 @@ DECODE_CHUNKS = [
     {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "4"}}]},
     {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
 ]
+COMPLETIONS_DECODE_CHUNKS = [
+    {"choices": [{"index": 0, "text": "4"}]},
+    {"choices": [{"index": 0, "text": "", "finish_reason": "stop"}]},
+]
 
 
 def _router_binary() -> str | None:
@@ -108,10 +112,29 @@ class _StubEngine:
                         "headers": {k.lower(): v for k, v in self.headers.items()},
                     }
                 )
+                is_completions = self.path.startswith("/v1/completions")
                 if stub.role == "prefill":
-                    self._json(
-                        200,
-                        {
+                    if is_completions:
+                        prefill_body = {
+                            "id": "cmpl-prefill",
+                            "object": "text_completion",
+                            "model": "m",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "text": "",
+                                    "finish_reason": "length",
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": 12,
+                                "completion_tokens": 1,
+                                "total_tokens": 13,
+                            },
+                            "kv_transfer_params": PREFILL_KV_PARAMS,
+                        }
+                    else:
+                        prefill_body = {
                             "id": "chatcmpl-prefill",
                             "object": "chat.completion",
                             "model": "m",
@@ -128,14 +151,15 @@ class _StubEngine:
                                 "total_tokens": 13,
                             },
                             "kv_transfer_params": PREFILL_KV_PARAMS,
-                        },
-                    )
+                        }
+                    self._json(200, prefill_body)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
-                for chunk in DECODE_CHUNKS:
+                chunks = COMPLETIONS_DECODE_CHUNKS if is_completions else DECODE_CHUNKS
+                for chunk in chunks:
                     self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -263,3 +287,60 @@ def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
     data = [line[len("data:") :].strip() for line in lines if line.startswith("data:")]
     assert data[-1] == "[DONE]", lines
     assert [json.loads(x) for x in data[:-1]] == DECODE_CHUNKS
+
+
+def test_router_pd_two_hops_for_completions(pd_router):
+    """Covers the /v1/completions streaming path that disagg_benchmark.sh drives."""
+    base, prefill, decode = pd_router
+    request = {
+        "model": "m",
+        "prompt": "2+2=",
+        "max_tokens": 32,
+        "temperature": 0,
+        "ignore_eos": True,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    req = urllib.request.Request(
+        f"{base}/v1/completions",
+        data=json.dumps(request).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    lines: list[str] = []
+    with urllib.request.urlopen(req, timeout=30) as response:
+        assert response.status == 200
+        assert response.headers.get("Content-Type", "").startswith("text/event-stream")
+        for raw in response:
+            line = raw.decode().strip()
+            if line:
+                lines.append(line)
+
+    # Hop 1: prefill, one token, not streamed, told that decode happens elsewhere.
+    assert len(prefill.requests) == 1, prefill.requests
+    p = prefill.requests[0]
+    assert p["path"] == "/v1/completions"
+    assert p["body"]["prompt"] == request["prompt"]
+    assert p["body"]["max_tokens"] == 1
+    assert p["body"]["ignore_eos"] is True
+    assert p["body"]["stream"] is False
+    assert "stream_options" not in p["body"]
+    assert p["body"]["kv_transfer_params"]["do_remote_decode"] is True
+    assert p["body"]["kv_transfer_params"]["do_remote_prefill"] is False
+
+    # Hop 2: decode, the original request plus what prefill answered with.
+    assert len(decode.requests) == 1, decode.requests
+    d = decode.requests[0]
+    assert d["path"] == "/v1/completions"
+    assert d["body"]["prompt"] == request["prompt"]
+    assert d["body"]["max_tokens"] == 32
+    assert d["body"]["ignore_eos"] is True
+    assert d["body"]["stream"] is True
+    assert d["body"]["stream_options"] == {"include_usage": True}
+    assert d["body"]["kv_transfer_params"] == PREFILL_KV_PARAMS
+
+    assert p["headers"].get("x-request-id")
+    assert p["headers"]["x-request-id"] == d["headers"].get("x-request-id")
+
+    data = [line[len("data:") :].strip() for line in lines if line.startswith("data:")]
+    assert data[-1] == "[DONE]", lines
+    assert [json.loads(x) for x in data[:-1]] == COMPLETIONS_DECODE_CHUNKS
