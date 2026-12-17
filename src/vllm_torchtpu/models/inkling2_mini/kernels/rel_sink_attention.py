@@ -377,8 +377,12 @@ def _kernel(
         rows = kv_buf.at[slot, pl.ds(0, counters_ref[_KV_ROWS + slot])]
         pltpu.make_async_copy(rows, rows, kv_sems.at[slot]).wait()
 
-    def load_kv(slot, kv_head, block_kv):
-        """K, V ``[block_kv, D]`` of one KV head (``merge_kv`` packing)."""
+    def load_kv(slot, kv_head, block_kv, last_key=None):
+        """K, V ``[block_kv, D]`` of one KV head (``merge_kv`` packing). With
+        ``last_key``, keys past it in the block's last two pages read as
+        zeros: V meets their zero weights, and such rows hold whatever the
+        page or the slot held before (``zero_keys_before_tail`` clears the
+        earlier pages)."""
         row = 2 * kv_head
         words = kv_words_of(slot)
         if g.kv_rows == 1:
@@ -387,11 +391,41 @@ def _kernel(
             words = words[row // g.kv_packing :: g.kv_rows][:block_kv]
         else:
             words = words[pl.ds(row // g.kv_packing, block_kv, stride=g.kv_rows)]
+        if last_key is not None:
+            tail = decode_tail(block_kv)
+            key = tail + lax.broadcasted_iota(jnp.int32, (block_kv - tail, D), 0)
+            words = jnp.concatenate(
+                [words[:tail], jnp.where(key <= last_key, words[tail:], 0)], axis=0
+            )
         k = words >> ((row % g.kv_packing) * bits)
         v = k >> bits
         k = pltpu.bitcast(k.astype(word_ty), cache_hbm.dtype)
         v = pltpu.bitcast(v.astype(word_ty), cache_hbm.dtype)
         return k.astype(g.compute_dtype), v.astype(g.compute_dtype)
+
+    def decode_tail(block_kv):
+        """First slot row of the last two pages: a decode whose window spans
+        more than ``block_kv - 2 * ps`` keys has no stale row before it."""
+        return max(block_kv - 2 * ps, 0)
+
+    def zero_keys_before_tail(slot, last_key, block_kv):
+        """Zeros the slot's rows of keys ``(last_key, decode_tail)``: the
+        pages a short context does not fill."""
+        tail = decode_tail(block_kv)
+        if interpret:
+            token = lax.broadcasted_iota(jnp.int32, (tail, *kv_buf.shape[2:]), 0)
+            kv_buf[slot, :tail] = jnp.where(
+                token <= last_key,
+                kv_buf[slot, :tail],
+                jnp.zeros_like(token, kv_buf.dtype),
+            )
+            return
+        words = kv_words.at[slot]
+        n = tail * g.kv_rows
+        token_row = lax.broadcasted_iota(jnp.int32, (n, D), 0)
+        words[pl.ds(0, n)] = jnp.where(
+            token_row < (last_key + 1) * g.kv_rows, words[pl.ds(0, n)], 0
+        )
 
     def stacker(block_q):
         rows_real = group * block_q
@@ -656,7 +690,6 @@ def _kernel(
             mask = dist >= 0
             if g.window is not None:
                 mask &= dist < g.window
-            live = lax.broadcasted_iota(jnp.int32, (block_kv, D), 0) <= pos0 - k_first
             outs = []
             for kh, hs in enumerate(heads):
                 q = stack([q_row[:, h * D : (h + 1) * D] for h in hs])
@@ -664,8 +697,7 @@ def _kernel(
                     aux_row[:, h * R : (h + 1) * R].astype(g.bias_dtype) for h in hs
                 ]
                 sink = stack([aux_row[:, sink_col + h : sink_col + h + 1] for h in hs])
-                k, v = load_kv(slot, kh, block_kv)
-                v = jnp.where(live, v, 0)  # rows past the DMA: not finite in general
+                k, v = load_kv(slot, kh, block_kv, last_key=pos0 - k_first)
                 s = lax.dot_general(
                     q.astype(g.compute_dtype),
                     k,
@@ -698,11 +730,19 @@ def _kernel(
 
                 for c in row_copies(j, gslot):
                     c.wait()
-                for p in range(size):
-                    wait_kv(gslot * size + p)
+                items = group_items(j)
+                for p, i in enumerate(items):
+                    slot = gslot * size + p
+                    wait_kv(slot)
+                    pos0 = decode_item(i)[3]
+                    last_key = pos0 - first_key(pos0)
+                    pl.when(last_key + 1 < decode_tail(block_kv))(
+                        functools.partial(
+                            zero_keys_before_tail, slot, last_key, block_kv
+                        )
+                    )
                 pending = counters_ref[_OUT_PEND + gslot]
                 pl.when(pending > 0)(functools.partial(wait_out, gslot, pending))
-                items = group_items(j)
                 for p, i in enumerate(items):
                     outs = attend(i, gslot, p)
                     for kh, hs in enumerate(heads):

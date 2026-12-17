@@ -82,6 +82,9 @@ class _AttentionCase:
     num_tokens: int
     max_num_seqs: int = 8
     kv_dtype: jnp.dtype = jnp.bfloat16
+    # Value of the cache rows no request has written: the tails of the
+    # requests' last pages and the pages they do not own.
+    unwritten: float | None = None
 
 
 def _run_attention(
@@ -103,13 +106,20 @@ def _run_attention(
     owned = rng.permutation(np.arange(1, num_pages))
     tables = np.zeros((case.max_num_seqs, pages_per_seq), np.int32)
     used = 0
+    if case.unwritten is not None:
+        cache = np.array(cache)
     for i, (req, n) in enumerate(zip(case.reqs, pages_needed, strict=True)):
         tables[i, :n] = owned[used : used + n]
         used += n
+        if case.unwritten is not None:
+            cache[tables[i, n - 1], req.context - (n - 1) * bs :] = case.unwritten
         if case.window is not None:
             # vLLM's sliding-window manager frees pages left of the window.
             first_live = max(req.context - case.window + 1, 0) // bs
             tables[i, :first_live] = 0
+    if case.unwritten is not None:
+        cache[0] = cache[owned[used:]] = case.unwritten
+        cache = jnp.asarray(cache)
     qsl, seq_lens, dist = _metadata(case.reqs, case.max_num_seqs)
 
     t = case.num_tokens
@@ -333,6 +343,23 @@ def test_pallas_attention_decode_groups(window: int | None, decode_group) -> Non
         _AttentionCase(
             reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
             num_tokens=16, max_num_seqs=16, kv_dtype=jnp.float8_e4m3fn,
+        ),
+        attend=_PALLAS,
+        decode_group=decode_group,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("decode_group", [None, 3])
+def test_pallas_attention_decodes_skip_unwritten_rows(decode_group) -> None:
+    """Window decodes whose blocks reach cache rows no request wrote (NaN
+    here) on either side of the last two pages, and short contexts whose
+    block holds pages past the context."""
+    contexts = (0, 1, 127, 128, 500, 895, 896, 1023, 1024, 1151, 1152, 3000, 5073)
+    _run_attention(
+        _AttentionCase(
+            [Req(c, 1) for c in contexts], 3, 1, page_size=128, window=1024,
+            rel_extent=1024, num_tokens=16, max_num_seqs=16,
+            kv_dtype=jnp.float8_e4m3fn, unwritten=float("nan"),
         ),
         attend=_PALLAS,
         decode_group=decode_group,
