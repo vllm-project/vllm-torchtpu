@@ -1006,3 +1006,217 @@ def test_quantize_tensor_avoids_eager_torch_tensor_scalar(
     assert q.dtype == torch.float8_e4m3fn
     assert scale.dtype == torch.float32
     assert torch.isfinite(scale).all()
+
+
+def test_default_mk_env_enables_draft_and_moe_decode_knobs() -> None:
+    env = qwen4_exp_adapter._DEFAULT_MK_ENV
+    for key, expected in (
+        ("VLLM_TPU_MTP_DRAFT_ROWS", "1"),
+        ("VLLM_TPU_DRAFT_CARRY_FUSED", "1"),
+        ("VLLM_TPU_DRAFT_SHARD_ARGMAX", "1"),
+        ("VLLM_TPU_MTP_DRAFT_PADDING_MASK", "1"),
+        ("VLLM_TPU_PAW_SKIP_FULL", "1"),
+        ("TPU_MOE_DENSE_EXPERT_THRESHOLD", "0"),
+        ("VLLM_TPU_QSA_MAIN_RUN_WRITE", "1"),
+        ("VLLM_TPU_QSA_COMPRESSED_RUN_WRITE", "1"),
+        ("VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK", "0"),
+    ):
+        assert env.get(key) == expected, f"{key} mismatch: {env.get(key)!r}"
+
+
+def test_module_rank_buffer_includes_qwen4_exp_moe_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """qwen4_exp's moe_decode._RANK_BUFFER must be registered and rebound per rank."""
+    import sys
+
+    mod_name = "vllm_torchtpu.models.qwen4_exp.experimental.moe_decode"
+    assert mod_name in qwen4_exp_adapter._MODULE_RANK_BUFFER_MODULES
+
+    fake_mod = SimpleNamespace(_RANK_BUFFER=torch.tensor([[3, 96]], dtype=torch.int32))
+    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+
+    model = _FakeQwen4ExpModel(tp_rank=3)
+    qwen4_exp_adapter._register_module_rank_buffers(model)
+
+    idx = qwen4_exp_adapter._MODULE_RANK_BUFFER_MODULES.index(mod_name)
+    buf_name = f"_export_rank_buf_{idx}"
+    assert buf_name in dict(model.named_buffers())
+
+    replacement = torch.tensor([[7, 224]], dtype=torch.int32)
+    with qwen4_exp_adapter._bind_all_weights(model, {buf_name: replacement}):
+        assert torch.equal(fake_mod._RANK_BUFFER, replacement)
+    assert torch.equal(
+        fake_mod._RANK_BUFFER, torch.tensor([[3, 96]], dtype=torch.int32)
+    )
+
+
+def test_token_padding_local_valid_count_and_traced_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """token_padding.local_valid_count and _forward_layers' traced padding state."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    assert hasattr(token_padding, "local_valid_count")
+    state = token_padding.TokenPaddingState(
+        local_padding_mask=torch.tensor(
+            [False, False, False, False, True, True, True, True], dtype=torch.bool
+        ),
+        local_valid_tokens=torch.tensor([4], dtype=torch.int32),
+    )
+    prev = token_padding._padding_state
+    token_padding.set_padding_state(state)
+    try:
+        cnt = token_padding.local_valid_count(8)
+        assert cnt.shape == (1,)
+        assert cnt.dtype == torch.int32
+        assert cnt.item() == 4
+    finally:
+        token_padding.set_padding_state(prev)
+
+    # Also verify _forward_layers binds token_padding._padding_state in-graph
+    # from query_start_loc + req_dist and restores it on exit.
+    model = _FakeQwen4ExpModel(tp_rank=0)
+    observed: list[tuple[int, torch.Tensor]] = []
+
+    def _capture_forward(
+        input_ids: torch.Tensor, positions: torch.Tensor, **kwargs: object
+    ) -> torch.Tensor:
+        valid_cnt = token_padding.local_valid_count(int(input_ids.shape[0]))
+        logits = torch.ones((int(input_ids.shape[0]), 4), dtype=torch.float32)
+        masked = token_padding.mask_router_logits_for_padding(logits)
+        observed.append((int(valid_cnt.item()), masked))
+        return torch.zeros((int(input_ids.shape[0]), 8), dtype=torch.bfloat16)
+
+    model.model.forward = _capture_forward  # type: ignore[method-assign]
+    cfg = _make_cfg(num_partitions=8, block_size=512)
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model,
+        cfg,
+        SimpleNamespace(),
+        enable_megakernel=False,
+        unified_hybrid_pool=True,
+    )
+    monkeypatch.setattr(adapter, "_bind_pools_for_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(adapter, "_build_attn_metadata", lambda **kw: {})
+    monkeypatch.setattr(
+        "vllm.forward_context.set_forward_context",
+        lambda *a, **kw: contextlib.nullcontext(),
+    )
+
+    qsa_pool = torch.zeros(adapter._layout.qsa_shape(cfg.num_blocks), dtype=torch.uint8)
+    ngram_pool = torch.zeros(
+        adapter._layout.ngram_shape(cfg.num_blocks), dtype=torch.int32
+    )
+    bt = torch.zeros((cfg.max_num_seqs, 4), dtype=torch.int32)
+    m_sb = torch.zeros(
+        (cfg.max_num_seqs, adapter._layout.pages_per_slot), dtype=torch.int32
+    )
+    m_ck = torch.zeros(
+        (cfg.max_num_seqs, cfg.recurrent_window, adapter._layout.pages_per_slot),
+        dtype=torch.int32,
+    )
+    m_ro = torch.zeros((cfg.num_blocks,), dtype=torch.int32)
+    kv_lens = torch.tensor([5, 0, 0, 0], dtype=torch.int32)
+    qsl = torch.tensor([0, 5, 5, 5, 5], dtype=torch.int32)
+    rd = torch.tensor([1, 1, 1], dtype=torch.int32)
+
+    assert token_padding._padding_state is None
+    adapter._forward_layers(
+        {},
+        [qsa_pool, ngram_pool],
+        input_ids=torch.zeros((8,), dtype=torch.int32),
+        positions=torch.zeros((8,), dtype=torch.int32),
+        kv_lens=kv_lens,
+        block_tables=bt,
+        query_start_loc=qsl,
+        req_dist=rd,
+        mamba_state_blocks=m_sb,
+        mamba_ckpt_blocks=m_ck,
+        mamba_slot_read_offsets=m_ro,
+    )
+    assert token_padding._padding_state is None
+    assert len(observed) == 1
+    assert observed[0][0] == 5
+    assert torch.isfinite(observed[0][1][:5]).all()
+    assert torch.isnan(observed[0][1][5:]).all()
+
+
+def test_init_arms_moe_decode_oneshot_ar_and_fp8_draft_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Qwen4ExpExportableLLM.__init__ must arm fused_moe_decode (target + draft),
+    install model oneshot TP all-reduce, and attach FP8 draft lm_head."""
+    from vllm_torchtpu.distributed import tpu_communicator
+    from vllm_torchtpu.layers.adapter import token_padding
+    from vllm_torchtpu.models.qwen4_exp.experimental import moe_decode
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import shard_argmax
+
+    arm_calls: list[tuple[object, str, bool, bool]] = []
+    ar_calls: list[object] = []
+    fp8_calls: list[object] = []
+
+    def _spy_arm_model(
+        mod: torch.nn.Module, what: str = "model", padding_mask: bool = False
+    ) -> int:
+        arm_calls.append(
+            (mod, what, bool(padding_mask), token_padding._padding_state is not None)
+        )
+        return 1
+
+    def _spy_install_ar(
+        mod: torch.nn.Module, vllm_config: object, device: object
+    ) -> bool:
+        ar_calls.append(mod)
+        return True
+
+    def _spy_attach_fp8(mod: object) -> bool:
+        fp8_calls.append(mod)
+        return True
+
+    monkeypatch.setattr(moe_decode, "arm_model", _spy_arm_model)
+    monkeypatch.setattr(tpu_communicator, "install_model_all_reduce", _spy_install_ar)
+    monkeypatch.setattr(shard_argmax, "attach_fp8_head", _spy_attach_fp8)
+    monkeypatch.setattr("vllm.distributed.model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_rank", lambda: 2)
+
+    model = _FakeQwen4ExpModel(tp_rank=2)
+    qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model,
+        _make_cfg(num_partitions=8, block_size=512),
+        SimpleNamespace(),
+        enable_megakernel=False,
+        unified_hybrid_pool=True,
+    )
+
+    assert len(arm_calls) == 2
+    assert arm_calls[0][0] is model
+    assert arm_calls[0][1] == "target model"
+    assert arm_calls[0][2] is True
+    assert arm_calls[0][3] is True  # token_padding._padding_state set during arming
+    assert arm_calls[1][0] is model._export_mtp_draft
+    assert arm_calls[1][1] == "draft model"
+    assert token_padding._padding_state is None  # cleaned up after __init__
+    assert ar_calls == [model]
+    assert fp8_calls == [model._export_mtp_draft]
+
+
+def test_spmd_shard_argmax_uses_per_rank_buffer_not_rank0_int() -> None:
+    """_spmd_shard_argmax_rank must offset local vocab ids by the per-rank
+    sharded buffer instead of baking rank 0's Python int head.tp_rank."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import shard_argmax
+
+    model = _FakeQwen4ExpModel(tp_rank=5)
+    qwen4_exp_adapter._register_sp_tp_rank_buffer(model, tp_size=8)
+
+    # Local logits of width 16; max is at local index 7.
+    local_logits = torch.full((2, 16), -1.0, dtype=torch.bfloat16)
+    local_logits[0, 7] = 5.0
+    local_logits[1, 3] = 4.0
+
+    # Even when caller passes rank 0's Python int (as traced on rank 0), the
+    # SPMD wrapper must add rank=5 * 16 = 80 -> global ids 87 and 83.
+    with qwen4_exp_adapter._spmd_shard_argmax_rank(model, tp_size=8):
+        cand = shard_argmax.local_candidates(local_logits, 0, org_vocab_size=128)
+    assert cand.shape == (2, 2)
+    assert cand[:, 1].to(torch.int32).tolist() == [87, 83]
