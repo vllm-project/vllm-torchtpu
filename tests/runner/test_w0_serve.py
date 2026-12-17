@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """q38 W0 serve mode (design w0servedesign2 section 5; Flash Rulings 211 and
 215): the engine core's decision and fault handling (core/w0_core.py) over a
 real vLLM AsyncScheduler, and the ranks' side (runner/w0_step.py: the served
@@ -1208,7 +1220,7 @@ WARM_LIVE = 33
 
 
 def _warm_meta() -> torch.Tensor:
-    """ex.meta as j-1bc0ac5e's warm-up steps read it with every row non-finite
+    """ex.meta as a TPU run's warm-up steps read it with every row non-finite
     (rank 0: 40, 1280, 1) and the marker live."""
     meta = torch.zeros(8, 128, dtype=torch.int32)
     meta[0, :3] = torch.tensor([40, 1280, 1])
@@ -1266,7 +1278,7 @@ ROWS_33 = WARM_LIVE * (K + 1)
 
 
 def test_t12_served_warmup_step_with_invalid_inputs_is_not_judged(monkeypatch):
-    """j-1bc0ac5e warm-up step 2: every live row's entry stream non-finite and
+    """a TPU run warm-up step 2: every live row's entry stream non-finite and
     ex.fin flagging all 132 live rows. The served step has no stock side, so
     the entry streams say the inputs are invalid: the step is not judged, the
     all-rows-non-finite class is not read and W0 stays armed; the marker is

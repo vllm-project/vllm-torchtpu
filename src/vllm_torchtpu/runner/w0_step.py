@@ -100,10 +100,18 @@ passed; ranks that differ decline the program for the process.
 
 from __future__ import annotations
 
+import atexit
+import collections
 import contextlib
+import copy
 import dataclasses
+import functools
+import gc
+import json
 import os
-from collections.abc import Iterator, Sequence
+import time
+import traceback
+from collections.abc import Iterator, MutableSequence, Sequence
 from typing import Any
 
 import numpy as np
@@ -112,6 +120,8 @@ from torch import nn
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import w0_check, w0_tables
+from vllm_torchtpu.runner.w0_check import Schedule
 
 logger = init_logger(__name__)
 
@@ -498,6 +508,10 @@ def layout_differences(live, stored) -> list[str]:
     if at_live != at_stored:
         out.append(f"rank at each mesh index {at_live} live, {at_stored} stored")
     return out
+
+
+def mode_and_schedule() -> tuple[str, Schedule]:
+    return w0_check.parse_options(envs.VLLM_TPU_W0)
 
 
 def _rank(tp: Any) -> int:
@@ -1050,6 +1064,68 @@ def _front_model_cls():
     return W0FrontModel
 
 
+def _call_model_cls():
+    from vllm.compilation.decorators import support_torch_compile
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.ops.rows_update_op import (
+        update_rows_,
+    )
+
+    @support_torch_compile(dynamic_arg_dims={"x": 0})
+    class W0CallModel(nn.Module):
+        """Shadow steps' pieces: the program call alone on the front's
+        streams and the fill's tables (``w0_tables.FILL_ORDER``)."""
+
+        def __init__(self, *, vllm_config, prefix: str = "", w0) -> None:
+            super().__init__()
+            self.prefix = prefix
+            object.__setattr__(self, "_w0", w0)
+            _hold_weights(self, w0)
+
+        def forward(
+            self,
+            x,
+            *,
+            live,
+            ctx,
+            positions,
+            gdn_page,
+            gdn_read,
+            gdn_unf,
+            gdn_nreq,
+            gdn_req0,
+            gdn_ntiles,
+            live_rows,
+            live_rows_d,
+            plant,
+            sink,
+            host_pack=None,
+        ):
+            from vllm.forward_context import get_forward_context
+
+            tables = {
+                "live": live,
+                "ctx": ctx,
+                "positions": positions,
+                "gdn_page": gdn_page,
+                "gdn_read": gdn_read,
+                "gdn_unf": gdn_unf,
+                "gdn_nreq": gdn_nreq,
+                "gdn_req0": gdn_req0,
+                "gdn_ntiles": gdn_ntiles,
+                "live_rows": live_rows,
+                "live_rows_d": live_rows_d,
+            }
+            tables.update(
+                self._w0.forward_tables(get_forward_context().attn_metadata, ctx)
+            )
+            return program_part(
+                self, self._w0, x, tables, plant, sink, host_pack, update_rows_
+            )
+
+    return W0CallModel
+
+
 def _stock_model_cls():
     from vllm.compilation.decorators import support_torch_compile
 
@@ -1386,6 +1462,22 @@ def hbm_free(device: Any) -> int | None:
     return None if info is None else info[1] - info[0]
 
 
+def pool_op_donates(local) -> tuple[int, ...] | None:
+    """The arguments a pool kernel writes in place (its input_output_aliases),
+    donated so that the call and its ``copy_`` writeback update them in place:
+    an operand written but not donated is copied whole on every call (the
+    pool is 54 GiB a rank at the served size; resource gate B a TPU run:
+    the swap's HBM temporaries 110.19G of 94.74G). None for a kernel that
+    writes no operand."""
+    from vllm_torchtpu.kernels import q38_w0_pool as kp
+
+    return {
+        kp.gather_spans_local: (1,),
+        kp.swap_spans_local: (0, 1),
+        kp.copy_spans_local: (0,),
+    }.get(local)
+
+
 def _compile(fn, name: str):
     """A torch.compile'd function with its own code object (so its own
     dynamo cache) and no guards; called only at its warm-up shapes."""
@@ -1472,23 +1564,22 @@ def save_body(
     *,
     window: int,
     requests: int,
-    window: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The PLE checkpoint class's spans of a step, one a (request slot,
-    verify position, history row), flattened in that order: page
-    ``ckpt[q, j]`` and first row ``first[w]`` (the rank's stream's rows of
-    history row w) for a live request's positive page, page -1 elsewhere (a
-    page <= 0 is written by nobody)."""
-    pages = ckpt[:requests, :window].to(torch.int32)
-    pages = torch.nn.functional.pad(
-        pages, (0, window - pages.shape[1], 0, requests - pages.shape[0])
+):
+    """Shadow step, before the step model: the write set's spans (the GDN
+    pages of live requests, from the same fill the step model runs) copied
+    into ``buf``; returns the span pages (-1 unused)."""
+    t = w0_tables.fill_tables(
+        gdn_state_indices=indices,
+        read_offsets=read_offsets,
+        context_lens=context_lens,
+        positions=positions,
+        valid_tokens=valid_tokens,
+        window=window,
+        requests=requests,
     )
-    req = torch.arange(requests, dtype=torch.int32, device=pages.device)[:, None]
-    pages = torch.where((req < live) & (pages > 0), pages, -1)
-    h = first.shape[0]
-    pages = pages[:, :, None].expand(requests, window, h).reshape(-1)
-    rows = first[None, None, :].expand(requests, window, h).reshape(-1)
-    return pages, torch.where(pages >= 0, rows, 0)
+    pages = gdn_spans(t["gdn_page"], t["live"])
+    buf.copy_(gather(pool, buf, pages, torch.zeros_like(pages)))
+    return pages
 
 
 def swap_body(swap, pool, buf, pages):
@@ -1498,6 +1589,31 @@ def swap_body(swap, pool, buf, pages):
     pool.copy_(new_pool)
     buf.copy_(new_buf)
     return pages[:1]
+
+
+@dataclasses.dataclass
+class KvSave:
+    """The shadow steps' save set of the paired KV class: its source, its
+    save buffer (one token row a span) and its gather, swap and byte-plane
+    compare programs."""
+
+    cls: Any
+    source: w0_tables.KvSource
+    buf: Any
+    save: Any = None
+    swap: Any = None
+    compare: Any = None
+
+
+# The compressed-key class's spans (runner/w0_tables.py ``KeySource``) and
+# how each of a span's rows is compared (kind, words from 0): a key block's 8
+# pair rows, words [0, CK_LANES) as bf16 halves (the rest unwritten); a raw
+# ring's rows 0-1, the bf16 raw keys over the whole row, and row 2 the tags,
+# exact over the whole row.
+KEY_PARTS = (
+    ("keys", w0_tables.KEY_BLOCK_ROWS, (("bf16", w0_tables.CK_LANES),) * 8),
+    ("rings", w0_tables.RING_ROWS, (("bf16", 256), ("bf16", 256), ("int", 256))),
+)
 
 
 @dataclasses.dataclass
@@ -1513,6 +1629,16 @@ class SpanSave:
     save: Any = None
     swap: Any = None
     compare: Any = None
+
+
+@dataclasses.dataclass
+class KeySave:
+    """The shadow steps' save set of the compressed-key class: its source
+    and its parts (key blocks, raw rings) in ``KEY_PARTS`` order."""
+
+    cls: Any
+    source: w0_tables.KeySource
+    parts: tuple[SpanSave, ...]
 
 
 def disjoint_spans(
@@ -4128,10 +4254,13 @@ class W0:
                 (
                     cls,
                     what,
-                    (f"{label} {d.phase} step {step}: {rows.size} judged rows (rows "
-                    f"{w0_check.rows_text(rows)}, requests "
-                    f"{names(rows // window)}) non-finite on {side}; the program is "
-                    "disarmed for the rest of the run"),
+                    (
+                        f"{label} {d.phase} step {step}: {rows.size} judged rows (rows "
+                        f"{w0_check.rows_text(rows)}, requests "
+                        f"{names(rows // window)}) non-finite on {side}; the program "
+                        f"is "
+                        "disarmed for the rest of the run"
+                    ),
                 )
             )
         self.watch.judge(step, d.phase, d.req_ids, window, inputs.judged, refusals)
@@ -4563,15 +4692,19 @@ class W0:
     TIME_PIECES = (
         (
             "reject",
-            ("wait for the previous step's rejected-draft counts (the builder's "
-            "true context; Flash Ruling 211 L974)"),
+            (
+                "wait for the previous step's rejected-draft counts (the builder's "
+                "true context; Flash Ruling 211 L974)"
+            ),
         ),
         ("host", "W0 host step (owner tables read, Compare's builder; L599)"),
         ("pack", "W0 host pack and upload (L599)"),
         (
             "oracle",
-            ("W0 host builder at the true context (owner tables read; the device "
-            "fill's oracle)"),
+            (
+                "W0 host builder at the true context (owner tables read; the device "
+                "fill's oracle)"
+            ),
         ),
         ("fill_e", "W0 device fill alone (the stored fill export) and its read-back"),
         ("front", "stock front (embedding, layer 0, PLE; once, shared)"),
@@ -4579,23 +4712,83 @@ class W0:
         ("call", "W0 program call alone (dry run, writes restored)"),
         (
             "dispatch",
-            ("W0 step model call to its return on the host (dispatch; for a device "
-            "fill its step inputs from the forward context)"),
+            (
+                "W0 step model call to its return on the host (dispatch; for a device "
+                "fill its step inputs from the forward context)"
+            ),
         ),
         ("dry", "W0 step model dry run (front + fill + program, writes restored)"),
         (
             "stock",
-            ("stock layers 1-47 + mixer (their in-layer table work included; the "
-            "runner's step metadata, built before the forward and read by both "
-            "sides, in neither)"),
+            (
+                "stock layers 1-47 + mixer (their in-layer table work included; the "
+                "runner's step metadata, built before the forward and read by both "
+                "sides, in neither)"
+            ),
         ),
     )
 
+    def _bound_dry_run(self, d: Pending, times: dict) -> None:
+        """Disarms W0 on every rank once a serving shadow step's dry run (the
+        step model, or its front and program call apart) took longer than the
+        bound on any rank (Flash Ruling 170 L814), a refusal (``_refuse``);
+        the step itself completes, stock serving it. The rank over the bound
+        logs the step's pieces and its host phases (Flash Ruling 193 L897:
+        whether the excess coincided with a host stall)."""
+        if d.phase != "serving" or self.watch.dry_bound_ms is None:
+            return
+        keys = ("dry",) if "dry" in times else ("front", "call")
+        ms = sum(times[k][1] - times[k][0] for k in keys) / 1e6
+        self.watch.dry_ms.append(ms)
+        why = self.watch.dry_run(d.phase, self.shadows, ms)
+        if why is not None:
+            pieces = {k: round((e - b) / 1e6, 3) for k, (b, e) in times.items()}
+            logger.warning(
+                "q38 W0 DRY RUN OVER BOUND (rank %d): %s; the step's pieces (ms) %s",
+                0 if self.tp is None else int(self.tp.rank_in_group),
+                why,
+                pieces,
+            )
+        if self._any_rank(why is not None):
+            self._refuse("dry_bound", why or "a dry run over its bound on another rank")
 
-def warmup_batches(runner: Any, counts) -> None:
-    """The warm-up's E batches, one a request count of ``counts`` (each a
-    prefill and its short decode), with the KV transfer group suspended."""
-    from vllm_torchtpu.runner import tpu_runner as tr
+    def _log_times(self, d: Pending, times: dict) -> None:
+        """One line a shadow step on every rank: each piece's time from
+        enqueue to outputs ready (the queue drained before it), raw and as a
+        running median over the serving shadow steps past the first
+        ``TIMES_SKIP`` calls, with the step's live count and mean context.
+        With ``pieces`` the front, fill and program call are apart; without,
+        the step model's dry run and the fill alone."""
+        parts = []
+        for key, label in self.TIME_PIECES:
+            if key not in times:
+                continue
+            start, end = times[key]
+            ms = (end - start) / 1e6
+            if d.phase == "serving":
+                self.times.add(key, ms)
+            med, n = self.times.median(key)
+            parts.append(
+                f"{label} {ms:.3f} ms (median "
+                f"{'-' if med is None else f'{med:.3f}'} over {n})"
+            )
+        ctx = float(np.mean(d.ctx)) if d.ctx else 0.0
+        rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+        rejected = np.asarray(d.rejected, np.int64)
+        logger.info(
+            "q38 W0 SHADOW TIMES (%s, shadow %d, rank %d): live %d, mean ctx %.0f "
+            "(%s); %s",
+            d.phase,
+            self.shadows,
+            rank,
+            d.num_reqs,
+            ctx,
+            "no rejected-draft counts read"
+            if not rejected.size
+            else f"{int((rejected > 0).sum())} requests' contexts lowered by "
+            f"{int(rejected.sum())} rejected drafts of the step before",
+            "; ".join(parts),
+        )
 
     def _log_shadow(self, d: Pending, verdict, planted: str | None, inputs) -> None:
         """A judged shadow step's verdict with gate 3's columns (Flash Ruling

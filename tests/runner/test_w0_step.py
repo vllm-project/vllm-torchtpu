@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """q38 W0: the switch, the guard, the bucket override, the table fill, the
 shadow and read-back schedule and the step routing (runner/w0_step.py,
 runner/w0_tables.py, runner/w0_check.py)."""
@@ -870,7 +882,7 @@ def test_owner_tables_read_the_warmup_step_flat_tables_by_request_row():
     widths (main KV 128, compressed keys 512, rings 32 at 128-token alignment)
     over 64 request rows. The read gives request j its own row, so W0's KV and
     ring spans share no row. Control: the flat tables read [entries, 1], as on
-    j-a8bfef26, hand request 0's row to the first 33 requests; requests 1-32
+    a TPU run, hand request 0's row to the first 33 requests; requests 1-32
     land on page 0 and the same spans hold duplicate rows (ranks 0 and 4 name
     the KV spans first, the other ranks, with no KV rows, the rings)."""
     names = [f"model.layers.{3 + 4 * o}.self_attn" for o in range(12)]
@@ -1439,7 +1451,7 @@ def test_host_pack_round_trips_and_refuses_off_shape_arrays():
     with pytest.raises(ValueError, match="gave"):
         hp.pack({"qsa_req": req})
     # unpack is traced inside the step model, captured fullgraph (resource gate
-    # B j-d6edca01: a numpy product in it broke the capture).
+    # B a TPU run: a numpy product in it broke the capture).
     traced = torch.compile(hp.unpack, fullgraph=True, backend="eager")
     got = traced(torch.from_numpy(flat))
     assert got["qsa_req"].tolist() == req.tolist()
@@ -1498,7 +1510,7 @@ def test_plant_tables_changes_one_entry_per_kind():
 
 
 def test_plant_tables_traces_in_one_graph():
-    """The step model is captured fullgraph (resource gate B j-9059f5db:
+    """The step model is captured fullgraph (resource gate B a TPU run:
     indexing the page table by the 0-d plant[3] read its value on the host,
     "Could not extract specialized integer from data-dependent expression");
     every plant kind traces and gives the eager result."""
@@ -1542,7 +1554,7 @@ def _zero_d_integer_arithmetic(fn, *args) -> list[str]:
 def test_step_tables_have_no_zero_d_integer_arithmetic():
     """torch_tpu lowers integer arithmetic between a 0-d tensor and a Python
     number to i64 while torch types the result int32 (resource gate B
-    j-13aef01c: gdn_ntiles, derived from the live count, reached the program
+    a TPU run: gdn_ntiles, derived from the live count, reached the program
     call as tensor<2xi64>, "'func.call' op operand type mismatch", and the
     traversal's inliner failed). The device fill, the plants and the entry
     rows have none; the check flags a planted one."""
@@ -1691,7 +1703,7 @@ def test_mesh_layout_from_the_device_objects():
 
 def test_warmup_refuses_when_no_program_step_ran(monkeypatch):
     """The runner's spec warm-up logs a failed batch and goes on (resource
-    gate B j-75e22df2: every shadow step raised in the host builder and the
+    gate B a TPU run: every shadow step raised in the host builder and the
     warm-up counted only stock steps); W0's warm-up then refuses to leave the
     program armed with nothing compiled."""
     import contextlib

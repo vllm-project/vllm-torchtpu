@@ -67,6 +67,7 @@ import dataclasses
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm_torchtpu.runner.w0_interface import (
@@ -78,6 +79,7 @@ from vllm_torchtpu.runner.w0_interface import (
     FORWARD_INPUTS,
     IN_PLACE_ROLES,
     OUTPUT_ROLES,
+    ROLES,
     ROW_OUTPUT_ROLES,
 )
 
@@ -414,7 +416,7 @@ def bind(
     # In the program's call order on every rank: the packer's order varies by
     # rank, and the step model takes the weights as parameters in this order,
     # so another order is another graph on that rank (resource gate B
-    # j-314980ff: two weights swapped between ranks 0 and 1).
+    # a TPU run: two weights swapped between ranks 0 and 1).
     weights = {o.name: weights[o.name] for o in by_role["weight"]}
     _check_declared("experts", experts, by_role["expert"])
     _check_declared("static tables", static, by_role["static"])

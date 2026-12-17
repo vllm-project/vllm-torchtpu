@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """q38 W0: a store whose step fills its QSA tables on the device (Flash
 Ruling 211 L974 (B), design stage 2; runner/w0_program.py ``FillExport``,
 runner/w0_operands.py ``bind``, runner/w0_tables.py ``OwnerTables.on_device``,
@@ -20,11 +32,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from tests.runner.test_w0_shadow import PAGES_OK, REQS, Fixture, T, _run, _w0
 
 from tests.runner import test_w0_agree as agree
 from tests.runner.test_w0_inputs import _lines
 from tests.runner.test_w0_interface import _double, _model, _pool, _respec, _sink
+from tests.runner.test_w0_shadow import PAGES_OK, REQS, Fixture, T, _run, _w0
 from vllm_torchtpu.runner import w0_check, w0_step, w0_tables
 from vllm_torchtpu.runner import w0_interface as wi
 from vllm_torchtpu.runner import w0_operands as wo
@@ -650,8 +662,11 @@ def test_one_ranks_fill_difference_keeps_every_rank_out(agree_lines, monkeypatch
         assert w.refusals == {"fill": 1}
     refused = [m for n, m in agree_lines if m.startswith("q38 W0 ENTRY REFUSED")]
     assert refused == [
-        ("q38 W0 ENTRY REFUSED (serving, agreement 0): rank 3 fill; no rank enters the "
-        "program; stock serves every later step")
+        (
+            "q38 W0 ENTRY REFUSED (serving, agreement 0): rank 3 fill; no rank enters "
+            "the "
+            "program; stock serves every later step"
+        )
     ]
 
 

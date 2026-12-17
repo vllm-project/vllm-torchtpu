@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """q38 W0: gate 3's classes of a shadow step's requests (Flash Ruling 213
 L985; runner/w0_step.py ``_judge``, runner/w0_check.py ``both_nonfinite``).
 
@@ -14,10 +26,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from tests.runner.test_w0_shadow import PAGES_OK, Fixture, W, _run, _verdict_spy, _w0
 
 from tests.runner import test_w0_agree as agree
 from tests.runner.test_w0_inputs import _lines, _nan_rows, _words
+from tests.runner.test_w0_shadow import PAGES_OK, Fixture, W, _run, _verdict_spy, _w0
 from vllm_torchtpu.runner import w0_check, w0_step
 from vllm_torchtpu.runner.w0_check import Schedule
 
@@ -152,10 +164,12 @@ def test_serving_both_nonfinite_request_is_left_out_and_logged_as_served_fault(
     ]
     assert fault == (
         "warning",
-        ("q38 W0 SERVED FAULT both non-finite (serving, shadow 1, program step 1, "
-        "rank 0, live 3): 1 requests ['r2'] hold a row with finite entry streams "
-        "whose stock result is non-finite, the program's too (rows 9); left out of "
-        "the compare on both sides and of the pass and fail counts; no refusal"),
+        (
+            "q38 W0 SERVED FAULT both non-finite (serving, shadow 1, program step 1, "
+            "rank 0, live 3): 1 requests ['r2'] hold a row with finite entry streams "
+            "whose stock result is non-finite, the program's too (rows 9); left out of "
+            "the compare on both sides and of the pass and fail counts; no refusal"
+        ),
     )
     assert not any(m.startswith("q38 W0 ROWS EXCLUDED") for _, m in lines)
     assert w.watch.both_requests == {"warmup": 0, "serving": 1}
@@ -188,11 +202,14 @@ def test_warmup_both_nonfinite_request_is_expected(monkeypatch, cpu, named):
     (both,) = [(lv, m) for lv, m in lines if m.startswith("q38 W0 BOTH NON-FINITE")]
     assert both == (
         "info",
-        ("q38 W0 BOTH NON-FINITE (warmup, shadow 0, program step 1, rank 0, live 3): "
-        "1 requests ['r2'] hold a row with finite entry streams non-finite on both "
-        "stock's and the program's side (rows 9); left out of the compare on both "
-        "sides and of the pass and fail counts; expected in warm-up (the pool is "
-        "uninitialised past what the warm-up wrote)"),
+        (
+            "q38 W0 BOTH NON-FINITE (warmup, shadow 0, program step 1, rank 0, live "
+            "3): "
+            "1 requests ['r2'] hold a row with finite entry streams non-finite on both "
+            "stock's and the program's side (rows 9); left out of the compare on both "
+            "sides and of the pass and fail counts; expected in warm-up (the pool is "
+            "uninitialised past what the warm-up wrote)"
+        ),
     )
     assert w.watch.both_requests == {"warmup": 1, "serving": 0}
     assert w.watch.both_names == {}
@@ -432,9 +449,11 @@ def test_marker_reads_liveness_instead_of_the_lower_bound():
     seen, lines = _drain(np.arange(200), (0, 0, 0), 1447833687)
     assert seen is None
     assert lines == [
-        ("META serving step 1: lanes 0-2 = 0, 0, 0 (most entries, most sorted rows, "
-        "list1 tile overflow OR; lane 2 refuses nothing); marker lane 5 = "
-        "1447833687 (live 1447833687)")
+        (
+            "META serving step 1: lanes 0-2 = 0, 0, 0 (most entries, most sorted rows, "
+            "list1 tile overflow OR; lane 2 refuses nothing); marker lane 5 = "
+            "1447833687 (live 1447833687)"
+        )
     ]
     seen, _ = _drain(np.arange(200), (0, 0, 0), 1447833687, marker=None)
     assert seen == (
