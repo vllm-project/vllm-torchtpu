@@ -5193,6 +5193,27 @@ class TPUModelRunner(GPUModelRunner):
             if num_rejected_chunks
             else None
         )
+        md0 = (
+            state.spec_decode_metadata_list[0]
+            if state.spec_decode_metadata_list
+            else None
+        )
+        if (
+            envs.VLLM_TPU_GLUE_FOLD
+            and spec_num_rejected is not None
+            and len(num_rejected_chunks) == 1
+            and md0 is not None
+            and not any_trimmed
+        ):
+            glue_fold.glue_park_rejected(
+                self, spec_num_rejected, (next_tokens_per_chunk[0], md0.draft_lengths)
+            )
+        if (
+            draft_asm is not None
+            and len(next_tokens_tpu_chunks) == 1
+            and spec_num_rejected is not None
+        ):
+            draft_asm.check_tail(next_tokens_tpu_chunks[0], spec_num_rejected)
         return (
             next_tokens_tpu_chunks,
             next_token_indices,

@@ -351,6 +351,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_SEED_WARM_ALL: bool = False
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
     VLLM_TPU_GLUE_FOLD: bool = False
+    VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
     VLLM_TPU_STAGE_TIMING_OFF: bool = False
@@ -2294,6 +2295,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # substitution + draft extraction) into four compiled programs
     # (runner/glue_fold.py). Single-chunk async spec steps only.
     "VLLM_TPU_GLUE_FOLD": env_bool("VLLM_TPU_GLUE_FOLD", default=False),
+    # With VLLM_TPU_GLUE_FOLD: run the stock ops on copies for the first N
+    # folded steps and log mismatch counts once (must be 0).
+    "VLLM_TPU_GLUE_FOLD_CHECK": env_nonnegative_int("VLLM_TPU_GLUE_FOLD_CHECK", 0),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged.
     "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE": env_bool(
