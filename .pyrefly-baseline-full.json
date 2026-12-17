@@ -1086,6 +1086,31 @@
       "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/glue_fold.py",
+      "name": "unbound-name",
+      "concise_description": "`ref_offsets` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/glue_fold.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Literal['z'] | Unknown` is not assignable to parameter `next_tokens` with type `Tensor` in function `vllm_torchtpu.runner.tpu_runner_async_output.subtract_num_rejected_rows`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/glue_fold.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Literal['e'] | Unknown` is not assignable to parameter `num_draft` with type `Tensor` in function `vllm_torchtpu.runner.tpu_runner_async_output.subtract_num_rejected_rows`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/glue_fold.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Tensor | None` is not assignable to parameter `pre_next_tokens_indices` with type `Tensor` in function `_glue_pre_impl`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/glue_fold.py",
+      "name": "unbound-name",
+      "concise_description": "`ref_in` may be uninitialized"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/kv_cache_dsv4.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `dict[str, Tensor]`"
