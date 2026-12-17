@@ -490,14 +490,14 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
             e = ep_h
             if tp:
-                hook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), P.row("tw1", lay),
+                rhook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), P.row("tw1", lay),
                                           x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
             else:
                 er = P.row("w13", lay)
-                hook = ep_layer.routed_hook(ep, e["w13"].at[er], e["s13"].at[er], e["w2"].at[er],
+                rhook = ep_layer.routed_hook(ep, e["w13"].at[er], e["s13"].at[er], e["w2"].at[er],
                                             e["s2e"].at[er], e["moves"].at[er], ovl=ovl,
                                             x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
-            kern = functools.partial(parts.kern, routed=hook)
+            kern = functools.partial(parts.kern, routed=rhook)
             vm = [xa_r, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
             if ka_pre:
                 for (i, _), v in zip(KA_PRE, pre_v):
