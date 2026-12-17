@@ -101,13 +101,7 @@ def test_runner_declined_step_runs_the_stock_forward_unchanged() -> None:
     the runner passes no extra model kwargs (`StepContext.model_kwargs` stays
     `None`), only the intermediate tensors."""
     forward_model = TPUModelRunner.forward_model
-    # Before the runner change forward_model has no model_kwargs parameter; from
-    # then on it takes model_kwargs=None. The declined-step contract below is
-    # checked either way; the signature itself is pinned by the next change.
-    params = inspect.signature(forward_model).parameters
-    takes_kwargs = "model_kwargs" in params
-    if takes_kwargs:
-        assert params["model_kwargs"].default is None
+    assert inspect.signature(forward_model).parameters["model_kwargs"].default is None
     stock_calls: list[dict[str, Any]] = []
     h = torch.zeros(2, 2)
 
@@ -127,8 +121,7 @@ def test_runner_declined_step_runs_the_stock_forward_unchanged() -> None:
     ids = torch.zeros((2,), dtype=torch.int32)
     pos = torch.zeros((2,), dtype=torch.int32)
     it = object()
-    extra = {"model_kwargs": None} if takes_kwargs else {}
-    out = forward_model(runner, ids, pos, intermediate_tensors=it, **extra)
+    out = forward_model(runner, ids, pos, intermediate_tensors=it, model_kwargs=None)
     assert out[0] is h and out[1] is None
     assert drv.ctx.model_kwargs is None
     assert drv.ctx.intermediate_tensors is it
