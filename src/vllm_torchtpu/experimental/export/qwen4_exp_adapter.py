@@ -2014,6 +2014,9 @@ class Qwen4ExpExportableLLM:
             and self._qsa_layer_ids[-1] < len(backbone.layers)
             else None
         )
+        whole_last_sel: torch.Tensor | None = None
+        if whole_has_last and self._mtp_shared_selection:
+            self._whole.last_selection = None
         with (
             _bind_all_weights(self._model, self._expand_aliases(weights)),
             set_forward_context(attn_md, self._vllm_config),
@@ -2033,6 +2036,8 @@ class Qwen4ExpExportableLLM:
                 main_block_table=block_tables,
                 compressed_block_table=block_tables,
             )
+            if whole_has_last and self._mtp_shared_selection:
+                whole_last_sel = getattr(self._whole, "last_selection", None)
         if self._unified_hybrid_pool:
             ngram_pool = qwen4_exp_pool.write_ngram_context_unified(
                 ngram_pool,
@@ -2061,10 +2066,10 @@ class Qwen4ExpExportableLLM:
             mixed, raw_hidden = out[0], out[1]
             if self._mtp_shared_selection:
                 if whole_has_last:
-                    last_sel = getattr(self._whole, "last_selection", None)
-                    assert last_sel is not None, (
+                    assert whole_last_sel is not None, (
                         "Qwen38WholeStep did not emit last_selection"
                     )
+                    last_sel = whole_last_sel
                 elif captured_sel:
                     last_sel = _compact_selection_groups(
                         captured_sel[-1],
