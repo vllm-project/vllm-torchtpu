@@ -4600,42 +4600,47 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        _l6_fskip.S.n += 1
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
-        )
-        if self.uses_mrope:
-            if zero_pad_tail:
-                self.mrope_positions.cpu[
-                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
-                ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
-            )
         if use_max_model_len:
             target_num_reqs = self.num_reqs_max_model_len
         else:
             assert self.num_reqs_most_model_len is not None
             target_num_reqs = self.num_reqs_most_model_len
-        subtract_rejected = bool(
-            self.scheduler_config.async_scheduling
-            and self.speculative_config
-            and self._pre_async_results is not None
-            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
-            and self._pre_async_results.req_id_to_index_copy
+        l6 = (
+            _decode_carry.begin(
+                self,
+                start_index=start_index,
+                num_reqs=num_reqs,
+                nsched=num_scheduled_tokens_per_req,
+                total=int(total_num_scheduled_tokens),
+                padded_total=int(padded_total_num_scheduled_tokens),
+                target=target_num_reqs,
+                layout_plan=layout_plan,
+            )
+            if _decode_carry.on()
+            else None
         )
-        # On a TPU step that subtracts the rejected counts, 1-D positions and
-        # seq_lens go up as one transfer, split inside the compiled
-        # subtract (`compiled_subtract_rejected_packed`).
-        packed_rejected = (
-            subtract_rejected and not self.uses_mrope and self.device.type == "tpu"
-        )
-        if not self.uses_mrope and not packed_rejected:
-            self.position_ids = self.positions_cpu[local_token_slice].to(
+        if l6 is not None and l6.carry is not None:
+            self.input_ids = l6.carry.input_ids
+            self.position_ids = l6.carry.positions
+            seq_lens = l6.carry.seq_lens
+            _l6_fskip.S.carried = True
+        else:
+            _l6_fskip.S.n += 1
+            self.input_ids = self.input_ids_cpu[local_token_slice].to(
                 self.device, non_blocking=True
             )
-        seq_lens: torch.Tensor | None = None
-        if not packed_rejected:
+            if self.uses_mrope:
+                if zero_pad_tail:
+                    self.mrope_positions.cpu[
+                        :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+                    ] = 0
+                self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
+                    self.device, non_blocking=True
+                )
+            else:
+                self.position_ids = self.positions_cpu[local_token_slice].to(
+                    self.device, non_blocking=True
+                )
             seq_lens = self.seq_lens_cpu[:target_num_reqs].to(
                 self.device, non_blocking=True
             )
@@ -4648,30 +4653,14 @@ class TPUModelRunner(GPUModelRunner):
         # sample_tokens() waits on their copy. Nothing maps then, and under PCP
         # the full-size index arrays below would not match this rank's shard of
         # position_ids.
-        if subtract_rejected:
-            assert self._pre_async_results is not None
-            seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
-            pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
-            acc = 0
-            if hostdiet.reqvec_enabled() and self._hd_rejected_index(
-                seq_idx_np,
-                pos_idx_np,
-                start_index,
-                num_reqs,
-                num_scheduled_tokens_per_req,
-            ):
-                num_reqs_loop = 0
-            else:
-                num_reqs_loop = num_reqs
-            for i in range(num_reqs_loop):
-                req_id = self.input_batch.req_ids[start_index + i]
-                n_sched = int(num_scheduled_tokens_per_req[i])
-                pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
-                if pos is not None:
-                    seq_idx_np[i] = pos
-                    pos_idx_np[acc : acc + n_sched] = pos
-                acc += n_sched
-            if envs.VLLM_TPU_POSTFWD_FUSED and self.position_ids.ndim == 1:
+        if (
+            self.scheduler_config.async_scheduling
+            and self.speculative_config
+            and self._pre_async_results is not None
+            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
+            and self._pre_async_results.req_id_to_index_copy
+        ):
+            if l6 is not None and l6.carry is not None and l6.carry.map_same:
                 postfwd_pending: (
                     tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
                 ) = (
