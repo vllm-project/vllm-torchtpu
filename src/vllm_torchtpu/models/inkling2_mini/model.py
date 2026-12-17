@@ -84,6 +84,7 @@ from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.moe_hierarchical import expert_tp_parallel_config
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
 from . import variants  # noqa: F401  (the supported variants)
 from .conv_state import (
@@ -141,6 +142,19 @@ class TokenShard:
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         return dense_sequence_parallel.all_gather_tokens(x, self.num_tokens)
+
+    def gather_routes(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """All-gathers the shards' MoE routes in one collective: the weights'
+        fp32 bits ride beside the int32 expert ids, so both arrive exact."""
+        topk = topk_ids.shape[-1]
+        packed = torch.cat(
+            [topk_ids.to(torch.int32), topk_weights.float().view(torch.int32)], dim=-1
+        )
+        packed = self.gather(packed)
+        weights = packed[:, topk:].contiguous().view(torch.float32)
+        return weights.to(topk_weights.dtype), packed[:, :topk].contiguous()
 
     def exchange(self, x: torch.Tensor) -> torch.Tensor:
         """All-to-all over the ranks: block ``d`` of ``x``'s leading axis goes
@@ -757,11 +771,39 @@ class Inkling2MoE(nn.Module):
                 "Inkling2 sums the MoE output in the decoder layer, but this "
                 "parallel config has vLLM reduce the MoE output itself."
             )
+        # forward_token_shard runs the experts without the runner, so the
+        # runner may add nothing to their output.
+        assert self.experts.routed_scaling_factor == 1.0
+        assert self.experts.routed_input_transform is None
+        assert self.experts.routed_output_transform is None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's partial sum of the MoE output."""
         # Given a gate, the runner computes the router logits from x itself.
         return self.experts(hidden_states=x, router_logits=x)
+
+    def forward_token_shard(self, x: torch.Tensor, shard: TokenShard) -> torch.Tensor:
+        """This rank's partial sum of the MoE output over all the step's rows,
+        from its token shard ``x``. Routing is per row, so each rank routes
+        only its shard and the routes are gathered beside the rows: the
+        gate and top-k run on T / TP rows, and the routes need only the
+        shard, so they can be ready before the rows' all-gather ends. Layers
+        whose routes must be seen whole (routed-experts capture), whose runner
+        exchanges rows between DP ranks, or whose experts run on another path
+        than FP8's GMM route the gathered rows through the runner as before."""
+        routed = self.experts.routed_experts
+        method = routed.quant_method
+        if (
+            not isinstance(method, VllmFp8MoEMethodTPU)
+            or not method.takes_routes()
+            or routed.capture_fn is not None
+            or self.experts.do_naive_dispatch_combine
+        ):
+            return self(shard.gather(x))
+        logits, _ = self.gate(x)
+        topk_weights, topk_ids = method.route(routed, x, logits)
+        topk_weights, topk_ids = shard.gather_routes(topk_weights, topk_ids)
+        return method.apply_routed(routed, shard.gather(x), topk_weights, topk_ids)
 
 
 class Inkling2MessageGate(nn.Module):
@@ -928,7 +970,7 @@ class Inkling2DecoderLayer(nn.Module):
         else:
             # The conv of the ranks' summed partials, on this rank's rows.
             out = caches.conv_state.conv_token_shard(
-                self.mlp(shard.gather(mlp_in)),
+                self.mlp.forward_token_shard(mlp_in, shard),
                 self.mlp_taps,
                 ConvStream.MLP_OUT,
                 shard.rank,

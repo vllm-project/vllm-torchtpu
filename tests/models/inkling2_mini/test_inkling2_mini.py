@@ -529,6 +529,75 @@ def test_conv_taps_are_indexed_by_lag():
     torch.testing.assert_close(taps[3], weight[:, 0, 0])
 
 
+@pytest.mark.parametrize("dtype", [FP32, BF16])
+def test_token_shard_gathers_routes_exactly(monkeypatch, dtype):
+    """One int32 all-gather carries the routes; ids and weight bits arrive
+    unchanged, signed zeros and subnormals included."""
+    sent = []
+
+    def gather(self, x):
+        sent.append(x)
+        return torch.cat([x, x])  # two ranks
+
+    monkeypatch.setattr(model_mod.TokenShard, "gather", gather)
+    weights = torch.tensor([[0.5, -0.0, 1e-39, 7.25]] * 3, dtype=FP32).to(dtype)
+    ids = torch.randint(0, 384, (3, 4), dtype=torch.int32)
+    shard = model_mod.TokenShard(6, torch.zeros(1, dtype=torch.int32), 2)
+    got_weights, got_ids = shard.gather_routes(weights, ids)
+    assert [x.dtype for x in sent] == [torch.int32]
+    bits = torch.int16 if dtype == BF16 else torch.int32
+    assert got_weights.dtype == dtype
+    assert torch.equal(got_weights.view(bits), torch.cat([weights] * 2).view(bits))
+    assert torch.equal(got_ids, torch.cat([ids] * 2))
+
+
+def test_moe_routes_the_token_shard_and_runs_the_gathered_rows(monkeypatch):
+    """The gate and top-k see this rank's rows only; the experts see every
+    rank's rows with every rank's routes."""
+    calls = {}
+
+    class Method(model_mod.VllmFp8MoEMethodTPU):
+        def __init__(self):
+            pass
+
+        def takes_routes(self):
+            return True
+
+        def route(self, layer, x, logits):
+            calls["route"] = (x, logits)
+            return logits[:, :2].float(), logits[:, 2:4].to(torch.int32)
+
+        def apply_routed(self, layer, x, topk_weights, topk_ids):
+            calls["apply"] = (x, topk_weights, topk_ids)
+            return x
+
+    def gather(self, x):
+        return torch.cat([x, x + 1])  # rank 1's rows differ
+
+    monkeypatch.setattr(model_mod.TokenShard, "gather", gather)
+    moe = model_mod.Inkling2MoE.__new__(model_mod.Inkling2MoE)
+    nn.Module.__init__(moe)
+    moe.gate = lambda x: (x[:, :4] * 2, None)
+    moe.experts = SimpleNamespace(
+        routed_experts=SimpleNamespace(capture_fn=None, quant_method=Method()),
+        do_naive_dispatch_combine=False,
+    )
+    x = torch.arange(12, dtype=FP32).reshape(3, 4)
+    shard = model_mod.TokenShard(6, torch.zeros(1, dtype=torch.int32), 2)
+    out = moe.forward_token_shard(x, shard)
+    assert torch.equal(calls["route"][0], x)
+    rows, topk_weights, topk_ids = calls["apply"]
+    assert torch.equal(rows, torch.cat([x, x + 1])) and torch.equal(out, rows)
+    # gather_routes packs (ids, weight bits) and the stub gather adds 1 to rank
+    # 1's int32 payload: ids + 1, weight bits + 1.
+    want_ids = (x[:, 2:4] * 2).to(torch.int32)
+    assert torch.equal(topk_ids, torch.cat([want_ids, want_ids + 1]))
+    want_bits = (x[:, :2] * 2).view(torch.int32)
+    assert torch.equal(
+        topk_weights.view(torch.int32), torch.cat([want_bits, want_bits + 1])
+    )
+
+
 # --- Expert formats ------------------------------------------------------------
 
 
