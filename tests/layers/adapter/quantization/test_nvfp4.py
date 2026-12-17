@@ -969,14 +969,15 @@ class TestNvfp4MoEMethod:
 
     @pytest.mark.parametrize("owner_combine", [False, True])
     @pytest.mark.parametrize("skip_padded", [False, True])
+    @pytest.mark.parametrize("placed", [False, True])
     def test_apply_monolithic_ragged_a2a_drops_padded_routes(
-        self, monkeypatch, skip_padded, owner_combine
+        self, monkeypatch, skip_padded, owner_combine, placed
     ):
         """With TPU_MOE_SKIP_PADDED_TOKENS the ragged all-to-all op gets this
         rank's padded rows routed nowhere (id -1, weight 0), from the local
         mask; without it the routing passes unchanged. The layer's owner
-        combine and the shared-expert partial the runner left on it reach the
-        op."""
+        combine, the shared-expert partial the runner left on it and the
+        placement recorded on the layer reach the op."""
         from vllm_torchtpu import decode_switches
         from vllm_torchtpu.layers.adapter import ragged_a2a_moe, token_padding
 
@@ -990,6 +991,7 @@ class TestNvfp4MoEMethod:
         shared = torch.randn(4, 64) if owner_combine else None
         setattr(layer, decode_switches.OWNER_COMBINE_ATTR, owner_combine)
         setattr(layer, ragged_a2a_moe.OWNER_SHARED_OUTPUT_ATTR, shared)
+        setattr(layer, ragged_a2a_moe.PLACED_ATTR, placed)
         topk_weights = torch.full((4, 2), 0.5)
         topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=torch.int32)
         method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
@@ -1033,6 +1035,7 @@ class TestNvfp4MoEMethod:
         assert kwargs["activation"] == "silu"
         assert kwargs["owner_combine"] is owner_combine
         assert kwargs["shared_output"] is shared
+        assert kwargs["placed"] is placed
         if not skip_padded:
             assert torch.equal(kwargs["topk_ids"], topk_ids)
             assert torch.equal(kwargs["topk_weights"], topk_weights)
