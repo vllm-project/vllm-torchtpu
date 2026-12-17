@@ -22,14 +22,15 @@ import dataclasses
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.experimental.pallas import tpu as pltpu
 
+from tests.kernels.experimental.batched_rpa.mask_test_utils import (
+    BKV_SZ,
+    BQ_SZ,
+    NUM_KV_HEADS,
+    make_cfgs,
+    validate_inputs,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, schedule
-
-NUM_Q_HEADS = 8
-NUM_KV_HEADS = 2
-BQ_SZ = 16
-BKV_SZ = 32
 
 
 def _make_cfgs(
@@ -40,32 +41,14 @@ def _make_cfgs(
     cp_group_size: int | None = None,
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
 ) -> configs.RpaConfigs:
-    return configs.RpaConfigs(
-        block=configs.BlockSizes(
-            bq_sz=BQ_SZ, bq_c_sz=BQ_SZ, bkv_sz=BKV_SZ, batch_size=len(_SEQS)
-        ),
-        model=configs.ModelConfigs(
-            num_q_heads=NUM_Q_HEADS,
-            num_kv_heads=NUM_KV_HEADS,
-            head_dim=128,
-            mask_value=-1e9,
-            sliding_window=sliding_window,
-            causal=causal,
-        ),
-        serve=configs.ServingConfigs(
-            num_seqs=len(_SEQS),
-            page_size=16,
-            total_q_tokens=len(_SEQS) * BQ_SZ,
-            num_page_indices=len(_SEQS) * 32,
-            dtype_q=jnp.bfloat16,
-            dtype_kv=jnp.bfloat16,
-            dtype_out=jnp.float32,
-            decode_query_size=BQ_SZ,
-            cp_group_size=cp_group_size,
-            attention_scope=attention_scope,
-        ),
+    return make_cfgs(
+        len(_SEQS),
+        causal=causal,
         mode=mode,
-        vmem_limit_bytes=64 * 1024 * 1024,
+        sliding_window=sliding_window,
+        cp_group_size=cp_group_size,
+        attention_scope=attention_scope,
+        decode_query_size=BQ_SZ,
     )
 
 
@@ -206,35 +189,6 @@ def test_decode_end_k_idx_unchanged_by_noncausal():
     assert int(schedule.get_end_k_idx(**kw, cfgs=_make_cfgs(False))) == num_k
 
 
-@pytest.fixture
-def tpu7x_info(monkeypatch):
-    # `validate_inputs` reads lane counts from the TPU; pin them to a v7x chip.
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    monkeypatch.setattr(configs.pltpu, "get_tpu_info", lambda: info)
-
-
-def _validate_inputs(cfgs):
-    # Smallest inputs that pass `validate_inputs`' shape checks for `_make_cfgs`
-    # (HEAD_ALONG_SUBLANE layout, two sequences).
-    tokens, seqs = cfgs.serve.total_q_tokens, cfgs.serve.num_seqs
-    q = jnp.zeros((tokens, NUM_Q_HEADS, 128), jnp.bfloat16)
-    k = jnp.zeros((tokens, NUM_KV_HEADS, 128), jnp.bfloat16)
-    kv_cache = jnp.zeros(
-        (
-            4,
-            cfgs.serve.page_size,
-            cfgs.aligned_num_kv_heads_x2 // cfgs.serve.packing_kv,
-            cfgs.serve.packing_kv,
-            cfgs.aligned_kv_head_dim,
-        ),
-        jnp.bfloat16,
-    )
-    int32 = lambda n: jnp.zeros((n,), jnp.int32)  # noqa: E731
-    cfgs.validate_inputs(
-        q, k, k, kv_cache, int32(seqs), int32(2 * seqs), int32(seqs + 1), int32(3)
-    )
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -247,24 +201,24 @@ def _validate_inputs(cfgs):
 )
 def test_noncausal_rejects_unsupported_features(kwargs, tpu7x_info):
     with pytest.raises(NotImplementedError, match="Non-causal"):
-        _validate_inputs(_make_cfgs(causal=False, **kwargs))
-    _validate_inputs(_make_cfgs(causal=True, **kwargs))
+        validate_inputs(_make_cfgs(causal=False, **kwargs))
+    validate_inputs(_make_cfgs(causal=True, **kwargs))
 
 
 def test_noncausal_full_scope_passes_validation(tpu7x_info):
-    _validate_inputs(_make_cfgs(causal=False))
+    validate_inputs(_make_cfgs(causal=False))
 
 
 def test_noncausal_accepts_sliding_window(tpu7x_info):
-    _validate_inputs(_make_cfgs(causal=False, sliding_window=128))
+    validate_inputs(_make_cfgs(causal=False, sliding_window=128))
 
 
 @pytest.mark.parametrize("sliding_window", [0, -1])
 def test_rejects_non_positive_sliding_window(sliding_window, tpu7x_info):
     with pytest.raises(ValueError, match="sliding_window > 0"):
-        _validate_inputs(_make_cfgs(causal=True, sliding_window=sliding_window))
+        validate_inputs(_make_cfgs(causal=True, sliding_window=sliding_window))
     with pytest.raises(ValueError, match="sliding_window > 0"):
-        _validate_inputs(_make_cfgs(causal=False, sliding_window=sliding_window))
+        validate_inputs(_make_cfgs(causal=False, sliding_window=sliding_window))
 
 
 def test_schedule_multiplier_doubles_only_for_noncausal_mixed():
