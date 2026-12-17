@@ -545,9 +545,10 @@ def test_load_model_rejects_an_unsupported_adapter_configuration(monkeypatch):
     assert runner.kv_cache_manager.model_adapter is None
 
 
-def test_forward_model_signature_is_unchanged():
-    """forward_model keeps main's signature (overrides such as the omni
-    runner's stay valid); adapter kwargs go through _forward_model_with_kwargs."""
+def test_forward_model_signature_takes_model_kwargs():
+    """forward_model takes the adapter's model_kwargs (overrides such as the
+    experimental runner's pass them on); adapter kwargs reach
+    _forward_model_with_kwargs."""
     import inspect
 
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -559,6 +560,7 @@ def test_forward_model_signature_is_unchanged():
         "positions",
         "inputs_embeds",
         "intermediate_tensors",
+        "model_kwargs",
     ]
     assert (
         "model_kwargs"
