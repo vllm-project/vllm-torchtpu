@@ -226,8 +226,12 @@ def _stream(
     fold: "_Fold | None" = None,
     pre=None,
     under=(),
+    acc_share: bool = False,
 ):
-    """pre / under: parent hooks (mkb ep_routed overlap knobs; default none = the served body). pre() runs once the
+    """acc_share (plain stream, parent kernels only): one f32 accumulator [1, MCAP, N] for gate_up and down (the
+    gate_up sums are dead once act has read them, before the entry's first down chunk zeroes it; the next entry's
+    gate_up zeroes it after the out rows left it): the same bits, MCAP * N * 4 bytes less VMEM.
+    pre / under: parent hooks (mkb ep_routed overlap knobs; default none = the served body). pre() runs once the
     first slots - 1 weight-chunk DMAs are in flight and before entry 0's lhs copy starts (so it may still write the
     lhs rows); it is skipped when no chunk streams. under[i]() runs in step i, after that step's weight DMA issue
     and before its waits (all slots chunks in flight), or after the stream when it has at most i steps."""
@@ -242,6 +246,8 @@ def _stream(
     kbc = chunk // qb
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
+    assert not acc_share or fold is None, "acc_share: plain stream only"
+    a_out = 0 if acc_share else 1  # the down accumulator
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
     # splits it into tiles of at most mcap rows from the slab start.
@@ -379,7 +385,7 @@ def _stream(
         is_w2 = c >= c1
         cc = jnp.where(is_w2, c - c1, c)
         xs = jnp.where(is_w2, h_slot, j % 2)
-        ai = is_w2.astype(jnp.int32)
+        ai = 0 if acc_share else is_w2.astype(jnp.int32)
         bf16 = bf16_from is not None and mb >= bf16_from
 
         @pl.when(cc == 0)
@@ -459,7 +465,7 @@ def _stream(
             lo = m_off - a
             hi = lo + rows
             for c0 in range(0, n, _ACT_COLS):
-                y = a_ref[1, 0:mb, c0 : c0 + _ACT_COLS].astype(o_ref.dtype)
+                y = a_ref[a_out, 0:mb, c0 : c0 + _ACT_COLS].astype(o_ref.dtype)
                 y = jnp.where(i < hi, y, jnp.zeros_like(y))
                 # Rows before the entry in its first slab: earlier entries'.
                 carry = cs_ref[:, c0 : c0 + _ACT_COLS]
@@ -742,10 +748,10 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int) -> None:
 
 def vmem_bytes(
     k1, f, n, chunk, slots, mcap, out_itemsize=2, qb=_QB, scale_cols=None,
-    size_m=0, row_mask=False,
+    size_m=0, row_mask=False, acc_share=False,
 ) -> int:
     x = 3 * mcap * k1 * 2
-    acc = 2 * mcap * n * 4
+    acc = (1 if acc_share else 2) * mcap * n * 4
     o = (2 * (mcap + _SUB) + _SUB) * n * out_itemsize
     w = slots * chunk * n  # fp4 takes a byte per element in VMEM
     s_rows = _gmm.align_to(chunk // qb, 8)
@@ -780,6 +786,7 @@ def gmm_decode_stream_mlp(
     row_mask: bool = False,
     layer: jax.Array | int | None = None,
     parts: bool = False,
+    acc_share: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """With layer (see gmm_v2.gmm_v2), rhs1/rhs2 and their (float32) scales are
     stacked over layers and the kernel DMAs layer `layer` in place. With zero_tail, every out row past the expert-sorted prefix
@@ -803,7 +810,7 @@ def gmm_decode_stream_mlp(
     s_cols = rhs1_scale.shape[-1]
     need = vmem_bytes(
         k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize, qb, s_cols,
-        size_m=size_m, row_mask=row_mask,
+        size_m=size_m, row_mask=row_mask, acc_share=acc_share,
     )
     if zero_tail:
         need += _SUB * n * out_dtype.itemsize
@@ -823,10 +830,12 @@ def gmm_decode_stream_mlp(
         fuse_act=fuse_act,
         w_load=w_load,
         row_mask=row_mask,
+        **({"acc_share": True} if acc_share else {}),
     )
+    assert not acc_share or parts, "acc_share: parent kernels (parts=True) only"
     scratch = [
         pltpu.VMEM((3, k1 // chunk_rows, mcap, chunk_rows), lhs.dtype),
-        pltpu.VMEM((2, mcap, n), jnp.float32),
+        pltpu.VMEM((1 if acc_share else 2, mcap, n), jnp.float32),
         pltpu.VMEM((2, mcap + _SUB, n), out_dtype),
         pltpu.VMEM((_SUB, n), out_dtype),
         pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),

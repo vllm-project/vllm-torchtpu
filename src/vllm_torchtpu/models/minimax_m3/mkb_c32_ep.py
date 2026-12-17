@@ -85,6 +85,8 @@ class EpForm:
     ovl: tuple = ()  # sorted overlap knobs
     vmem: float | None = None  # the op's vmem limit in MiB (":v<MiB>"; None = ep_moe default / MKB_EP_VMEM_MIB)
     qkvn: bool = False  # ":q": the op also runs the next layer's input norm + qkv projection (Kernel A qkvn)
+    scope: str | None = None  # ":sc=<knobs>": ep_routed.scope_knobs for this T (None = MKB_EP_SCOPE)
+    row_chunk: int | None = None  # ":rc<N>": the routed experts on T / N token chunks (ep_layer.ep_stage row_chunk)
 
 
 def parse_buckets(spec: str | None) -> tuple[int, ...]:
@@ -125,11 +127,18 @@ def parse_forms(spec: str | None) -> dict[int, EpForm]:
         t, items = int(m.group(1)), m.group(2).split(":")
         ar = items[0].strip()
         _check_ar(ar, where)
-        slots, ovl, vmem, qkvn = DEFAULT_SLOTS, frozenset(), None, False
+        slots, ovl, vmem, qkvn, scope, row_chunk = DEFAULT_SLOTS, frozenset(), None, False, None, None
         for it in items[1:]:
             it = it.strip()
             if it == "q":
                 qkvn = True
+            elif re.fullmatch(r"rc\d+", it) and int(it[2:]) >= 16 and int(it[2:]) % 16 == 0:
+                row_chunk = int(it[2:])
+            elif it.startswith("sc="):
+                try:
+                    scope = "+".join(sorted(ep_routed.scope_knobs(it[3:])))
+                except AssertionError as e:
+                    raise ValueError(f"{where}: {it!r}: {e}") from None
             elif re.fullmatch(r"s\d+", it) and int(it[1:]) >= 1:
                 slots = int(it[1:])
             elif re.fullmatch(r"v\d+(\.\d+)?", it) and 16 <= float(it[1:]) <= 63:
@@ -140,10 +149,12 @@ def parse_forms(spec: str | None) -> dict[int, EpForm]:
                 except AssertionError as e:
                     raise ValueError(f"{where}: {it!r}: {e}") from None
             else:
-                raise ValueError(f"{where}: unknown item {it!r} in {entry!r} (s<slots> | v<MiB 16..63> | ovl=<knobs> | q)")
+                raise ValueError(f"{where}: unknown item {it!r} in {entry!r} (s<slots> | v<MiB 16..63> | ovl=<knobs> | q | "
+                                 "sc=<scope knobs> | rc<N>)")
         if t in out:
             raise ValueError(f"{where}: T={t} given twice")
-        out[t] = EpForm(ar=ar, slots=slots, ovl=tuple(sorted(ovl)), vmem=vmem, qkvn=qkvn)
+        out[t] = EpForm(ar=ar, slots=slots, ovl=tuple(sorted(ovl)), vmem=vmem, qkvn=qkvn, scope=scope,
+                        row_chunk=row_chunk)
     return out
 
 
@@ -190,9 +201,11 @@ def env_refusals(env: Mapping[str, str]) -> list[str]:
         if t % 16:
             out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP bucket {t}: not a multiple of 16 (the decode buckets / the "
                        "routed stream's row tiling)")
-        if t * 4 > 512:
-            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP bucket {t}: T x top-4 > 512 routes (served route_prep / "
-                       "one-hot path; T128+ serves the fold path, not mirrored)")
+        rc = forms[t].row_chunk if t in forms and forms[t].row_chunk else t
+        if rc * 4 > 512 or t % rc:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP bucket {t}: T x top-4 > 512 routes per row chunk (route_prep "
+                       "/ one-hot path); give the form a row chunk ':rc<N>' (N x 4 <= 512, N divides T; needs no "
+                       "redundant experts)")
     for t, f in forms.items():
         if f.ar.startswith("hier_") and int(env.get("TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", "0") or 0) <= 0:
             out.append(f"C32_EP_FORM T={t} {f.ar} needs TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS > 0 (the two-level layout "
@@ -246,7 +259,6 @@ def op_body(cfg: EpCfg, tabs: Mapping[str, Any] | None = None, qkvn: tuple | Non
     tp_all_reduce_rh table} (numpy; constants of the trace). qkvn = (next norm weight needs + 1, next norm eps): the
     body also takes the next layer's (input-norm weight, qkv weight [H, Nq] e4m3, qkv scale [Nq]) and returns (next
     qkv [T, Nq], new residual) (Kernel A qkvn, chunk form) on the buckets whose form has ":q"."""
-    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import ep_layer
 
     forms = dict(cfg.forms)
@@ -265,7 +277,7 @@ def op_body(cfg: EpCfg, tabs: Mapping[str, Any] | None = None, qkvn: tuple | Non
         # padded rows: token_padding marks the suffix [valid, T) (TokenPaddingState.update); the step's whole mask
         # buffer comes in unsliced (mega_moe._padding), its first T rows are this step's
         valid = jnp.sum(jnp.logical_not(is_padding.reshape(-1)[:t]).astype(I32))
-        w13, w2 = stacked_ops.as_fp4(w13), stacked_ops.as_fp4(w2)
+        # the MK stacks arrive typed (float4_e2m1fn; 81ef813b67 dropped stacked.as_fp4)
         qkv_next, eps2 = None, 1e-6
         if qkvn is not None:
             if not f.qkvn:
@@ -278,7 +290,7 @@ def op_body(cfg: EpCfg, tabs: Mapping[str, Any] | None = None, qkvn: tuple | Non
             local=cfg.local, groups=cfg.groups, topk=cfg.topk, routed_scale=cfg.routed_scale, eps=cfg.eps,
             chunk=cfg.chunk, slots=f.slots, refine=cfg.refine, skip_padded=cfg.skip_padded, valid=valid,
             ar=f.ar, ar_tab=tab, interpret=cfg.interpret, overlap=",".join(f.ovl),
-            vmem_mib=f.vmem, qkv_next=qkv_next, qkvn_eps=eps2)
+            vmem_mib=f.vmem, qkv_next=qkv_next, qkvn_eps=eps2, scope=f.scope, row_chunk=f.row_chunk)
 
     return body
 
@@ -489,7 +501,6 @@ def parse_onecall(spec: str | None = None) -> tuple[int, ...]:
 
 def onecall_body(c32c: Any, cfg: EpCfg, tabs: Mapping[str, Any] | None = None):
     """C32_LAYER_ARGS + OP_ARGS[1:] -> (moe_out [T, H] bf16 after AR2, new residual [T, H] bf16)."""
-    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import c32_ep_layer
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
@@ -508,7 +519,7 @@ def onecall_body(c32c: Any, cfg: EpCfg, tabs: Mapping[str, Any] | None = None):
             if tab is None:
                 raise ValueError(f"mkb c32 EP one-call op T={t}: AR form {f.ar} has no layout table (not armed)")
         valid = jnp.sum(jnp.logical_not(is_padding.reshape(-1)[:t]).astype(jnp.int32))
-        w13, w2 = stacked_ops.as_fp4(w13), stacked_ops.as_fp4(w2)
+        # the MK stacks arrive typed (float4_e2m1fn; 81ef813b67 dropped stacked.as_fp4)
         mo, ro, *_ = c32_ep_layer.c32_split_ep_layer(
             plan, meta3, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s2, s_table, me, res, norm_w, bias, sh_s1, sh_s2,
             gate_w, sh_w1, sh_w2, w13, s13, w2, s2, moves.reshape(-1), row0=c32c.row0, geom=geom,

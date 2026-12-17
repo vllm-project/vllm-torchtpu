@@ -50,7 +50,7 @@ class EpGeom:
     ep: int           # EP ranks
     local: int        # native experts per rank
     groups: int       # physical slots per rank (local + redundant)
-    num_moves: int    # (logical, physical) pairs in the moves table
+    num_moves: int    # (logical, physical) pairs in the moves table (0: no redundant experts, groups == local)
     chunk: int = 1536
     slots: int = 3
     # c32 served deltas (served_ep_moe_map_c32.md): expert scales as bf16 pairs (MOE_REQUANTIZE_SCALE_DTYPE=bfloat16,
@@ -59,6 +59,8 @@ class EpGeom:
     scale_pairs: bool = False
     refine: int = 0
     skip_padded: bool = False
+    # MKB_EP_SCOPE knobs (scope_knobs): VMEM layout of the routed region, same bits for every set
+    scope: frozenset = frozenset()
 
     @property
     def rows(self):
@@ -75,7 +77,7 @@ def stream_parts(g: EpGeom, interpret=False):
         sd((m, g.h), BF16), sd((g.groups, g.h, 2 * g.f), fp4), sd((g.groups, g.f, g.h), fp4),
         sd((g.groups,), I32), scale_shape(g, g.h, 2 * g.f), scale_shape(g, g.f, g.h),
         sd((1,), I32), fuse_act="swigluoai", out_dtype=BF16, chunk_rows=g.chunk, slots=g.slots,
-        max_group_size=g.t, row_mask=True, parts=True, interpret=interpret)
+        max_group_size=g.t, row_mask=True, parts=True, interpret=interpret, acc_share="a" in g.scope)
 
 
 def scale_shape(g: EpGeom, k, n):
@@ -104,11 +106,59 @@ def scratch_shapes(g: EpGeom, sparts):
         pltpu.VMEM((mp, 1), I32),              # route prep key scratch
         pltpu.VMEM((mp, 1), F32),              # route prep weight scratch
         pltpu.VMEM((m + PAD_ROWS, g.h), BF16),  # gathered rows (stream lhs) + zero rows its row DMAs may read past m
-        pltpu.VMEM((m + PAD_ROWS, g.h), BF16),  # stream out (+ rows its slab DMAs may write past m)
+        # stream out (+ rows its slab DMAs may write past m); scope x: the gathered rows' buffer (a stand-in here)
+        pltpu.VMEM((16, 128) if "x" in g.scope else (m + PAD_ROWS, g.h), BF16),
         pltpu.VMEM((m, 1), I32),               # row mask
         pltpu.SemaphoreType.DMA((3,)),
     ] + ([pltpu.SMEM((g.num_moves,), I32), pltpu.SMEM((g.ep,), I32), pltpu.SMEM((g.ep,), I32)]  # moves refine
-         if g.refine else [])
+         if g.refine and g.num_moves else [])
+
+
+SCOPE_KNOBS = frozenset({"x", "a", "g", "r", "k", "p"})
+SCOPE_ALL = "x+a+g+r+k+p"
+# scope g: gather / combine column block (lanes); every block is the full contraction, so the same bits as one dot
+GC_COLS = int(os.environ.get("MKB_EP_GC_COLS", "512"))
+
+
+def scope_knobs(spec=None, t=None):
+    """MKB_EP_SCOPE: the routed region's (and Kernel A's, k) VMEM layout per bucket, same bits for every set (default
+    none = the original layout). "<T>=<knobs>;*=<knobs>" or one knob set for all T; knobs "+"-joined:
+      x   the stream's out rows land in the gathered-rows buffer (no second [rows, H] bf16 buffer): entry j's out
+          rows [a_j, a_j+1) are written after entry j's lhs rows were read and before any later entry reads past
+          a_j+1; the combine masks rows past the prefix (stream row mask) as the served where(row_mask) does
+          (knob d's zero_out / unmasked combine are not used: they would clear / read the gathered rows).
+      a   one f32 accumulator in the stream for gate_up and down (gmm_decode_stream acc_share).
+      g   the one-hot gather and the combine in MKB_EP_GC_COLS column blocks (Mosaic holds one block's f32
+          product, not [rows, H] f32 / [T, H] f32 values).
+      r   no [T, H] routed-out buffer under knob d (the combine adds into the shared part directly).
+      p   the stream's buffers (weight ring, lhs / out slots, accumulators) in a scope of the stream step only (W0
+          recipe 1: peak = max(phase), not route prep / replica moves temporaries + the whole stream scratch).
+      k   Kernel A: the router weight's VMEM in a scope of the AR1 + norm + router phase (freed before the routed
+          experts), not the call-lifetime scratch.
+      c<N> the stream's weight chunk rows (a DMA granule: same bits; N % 128, divides H and F).
+    "1" / "all" = x+a+g+r+k+p."""
+    raw = os.environ.get("MKB_EP_SCOPE", "") if spec is None else spec
+    if not isinstance(raw, str):
+        raw = "+".join(sorted(raw))
+    if "=" in raw:
+        table = dict(e.split("=", 1) for e in raw.replace(" ", "").split(";") if e)
+        bad_t = [k for k in table if k != "*" and not k.isdigit()]
+        assert not bad_t, f"MKB_EP_SCOPE={raw!r}"
+        raw = table.get(str(t), table.get("*", "")) if t is not None else table.get("*", "")
+    raw = raw.strip()
+    if raw in ("1", "all"):
+        raw = SCOPE_ALL
+    knobs = frozenset(k.strip() for k in raw.replace("+", ",").split(",") if k.strip())
+    bad = {k for k in knobs if k not in SCOPE_KNOBS and not (k[0] == "c" and k[1:].isdigit() and int(k[1:]) % 128 == 0)}
+    assert not bad, f"MKB_EP_SCOPE={raw!r}: unknown {sorted(bad)}"
+    return knobs
+
+
+def scope_chunk(knobs, chunk):
+    """The stream chunk rows under scope knobs (c<N>), else chunk."""
+    cs = [int(k[1:]) for k in knobs if k[0] == "c"]
+    assert len(cs) <= 1, knobs
+    return cs[0] if cs else chunk
 
 
 def overlap_knobs(spec=None, t=None):
@@ -140,19 +190,30 @@ def overlap_knobs(spec=None, t=None):
 
 
 def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, g: EpGeom, skern,
-           ovl=frozenset(), pre=None, under=(), add_to=None):
+           ovl=frozenset(), pre=None, under=(), add_to=None, sshapes=None):
     """ids_v VMEM [rows, 1] i32 logical ids (token-major, -1 = none); w_v VMEM [rows, 1] f32 (bf16 values);
     h_v VMEM [T, H] bf16; mv_s SMEM [2 * num_moves] i32; start_s SMEM [1] i32 (rank * groups); w1 / s1 / w2 / s2
     this layer's expert weights (HBM refs, e.g. stack.at[l]); out_v VMEM [T, H] bf16 <- routed rows.
-    scr = scratch_shapes(...) refs, sscr = the stream body's scratch refs.
+    scr = scratch_shapes(...) refs, sscr = the stream body's scratch refs (None: allocated in a scope of the stream
+    step from sshapes = sparts["scratch"], scope p).
     ovl: overlap_knobs(); pre: a parent callable run under the stream's first weight DMAs (knob a; else ahead of
     the stream); under: parent callables for the stream's steps (gmm_decode_stream._stream); add_to (knob d): a
     VMEM [T, H] bf16 ref that gets bf16(add_to + routed) instead of out_v <- routed."""
     (hit_v, hit_s, load_v, load_s, ld_s, phys_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc, x_v, o_v, mask_v,
      sem), refine_scr = scr[:17], tuple(scr[17:])
-    e, rows = g.num_experts, g.rows
     if g.skip_padded:  # served moe_redundant: torch.where(topk_weights != 0, topk_ids, -1)
         ids_v[...] = jnp.where(w_v[...] != 0, ids_v[...], -1)
+    if g.num_moves == 0:  # no redundant experts (RE=0): the logical ids are the physical slots (served: no moves)
+        phys_v[...] = ids_v[...]
+    else:
+        _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g)
+    _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc,
+                 x_v, o_v, mask_v, sem, sscr, g=g, skern=skern, ovl=ovl, pre=pre, under=under, add_to=add_to,
+                 sshapes=sshapes)
+
+
+def _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g):
+    e, rows = g.num_experts, g.rows
     # 1. hit / load counts (served: one XLA fusion), to SMEM.
     ids = ids_v[...]
     lane_e = lax.broadcasted_iota(I32, (rows, e), 1)
@@ -169,6 +230,11 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     # 2. replica moves (served body).
     rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, *refine_scr, num_experts=e, ep=g.ep,
                       local=g.local, slots=g.groups, k=g.num_moves, refine=g.refine)
+
+
+def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc,
+                 x_v, o_v, mask_v, sem, sscr, *, g, skern, ovl, pre, under, add_to, sshapes):
+    rows = g.rows
     # 3. route prep (served body).
     mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
     c2 = pltpu.make_async_copy(sz_v, sz_s, sem.at[2])
@@ -178,15 +244,23 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     if m > rows:
         x_v[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, g.h), BF16)
 
+    alias = "x" in g.scope  # scope x: the stream's out rows land in the gathered-rows buffer
+    cn = GC_COLS if "g" in g.scope else g.h  # scope g: gather / combine column blocks
+    assert g.h % cn == 0 and cn % _LANE == 0, (g.h, cn)
+    if alias:
+        o_v = x_v
+
     def gather():
         # 4. one-hot gather (served: einsum("tm,th->mh", perm, zero_non_finite(h)); one nonzero product per row).
-        hv = h_v[...]
-        hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
-        x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
-        x_v[pl.ds(0, rows), :] = x
+        for c0 in range(0, g.h, cn):
+            hv = h_v[:, c0:c0 + cn]
+            hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
+            x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
+            x_v[pl.ds(0, rows), c0:c0 + cn] = x
 
     def zero_out():  # knob d: rows past the stream's prefix read as 0 (what the row mask gives)
-        o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
+        if not alias:  # scope x: o_v holds the gathered rows; the combine masks instead
+            o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
 
     def prologue():  # knob a: under the stream's first weight DMAs
         if pre is not None:
@@ -225,16 +299,29 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
             hooks["pre"] = stream_pre
         if under:
             hooks["under"] = tuple(under)
-        skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *sscr, **hooks)
+        def stream(*ss):
+            skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *ss, **hooks)
+        if sscr is None:  # scope p: the stream's buffers in their own scope (not next to route prep's temporaries)
+            pl.run_scoped(stream, *sshapes)
+        else:
+            stream(*sscr)
     # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
-    o = o_v[pl.ds(0, rows), :]
-    if "d" not in ovl or probe_ns:
-        o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
-    if add_to is not None:
-        assert COMBINE != "seq", "add_to: dot combine only"
-        r = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
-        add_to[...] = (add_to[...].astype(F32) + r.astype(F32)).astype(BF16)
+    masked = "d" not in ovl or probe_ns or alias
+    if add_to is not None or cn < g.h:
+        assert COMBINE != "seq", "add_to / scope g: dot combine only"
+        for c0 in range(0, g.h, cn):
+            o = o_v[pl.ds(0, rows), c0:c0 + cn]
+            if masked:
+                o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
+            r = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
+            if add_to is not None:
+                add_to[:, c0:c0 + cn] = (add_to[:, c0:c0 + cn].astype(F32) + r.astype(F32)).astype(BF16)
+            else:
+                out_v[:, c0:c0 + cn] = r
         return
+    o = o_v[pl.ds(0, rows), :]
+    if masked:
+        o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
     if COMBINE == "seq":
         # Fixed-order combine: acc += comb[:, m] * out[m] for m ascending, f32 (bf16 x bf16 products are exact),
         # so the sum order does not depend on how the MXU dot is lowered in a given parent kernel.

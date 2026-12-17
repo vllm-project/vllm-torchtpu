@@ -282,10 +282,15 @@ def front_xla(out, res, nw2, wq, sq, eps=1e-6):
     return split_e4m3_matmul(x, wq, sq), r
 
 
-def _front32(name, t, cfg, body):
+def _front32(name, t, cfg, body, compare=("residual",), gate_bf16=False):
     from vllm_torchtpu.kernels.experimental.mkb.tools import c32b_cases as S
     g = S.geom(cfg)
-    ops = S.operands(t, cfg, g) + [
+    ops = S.operands(t, cfg, g)
+    if gate_bf16:  # the bf16 router-weight copy (served MKB: WS_GATE_BF16 / gate_bf16), cast at load time
+        gw = next(o for o in ops if o.name == "gate_w_00")
+        ops = ops + [C.Operand("gate_bf16_00", gw.shape, jnp.bfloat16, gw.sharded, weight=True,
+                               derive=(lambda x: x.astype(jnp.bfloat16), (gw,)))]
+    ops = ops + [
         C.Operand("nw2_00", (g.h,), F32, False, C.normal(0.1, 1.0)),
         C.Operand("wq_00", (g.h, NQ32), C.E4M3, True, C.normal(64.0), weight=True),
         C.Operand("sq_00", (NQ32,), jnp.bfloat16, True, C.const(2.0 ** -10))]
@@ -294,7 +299,7 @@ def _front32(name, t, cfg, body):
         qkv, res = body(o, g, S)
         return {"qkv": qkv, "residual": res}
 
-    case = C.Case(name, t, cfg, ops, fn, ("qkv", "residual"), {"residual": "residual"}, compare=("residual",),
+    case = C.Case(name, t, cfg, ops, fn, ("qkv", "residual"), {"residual": "residual"}, compare=compare,
                   family="c32b_front", meta=dict(layers=1))
     return S.link(case)
 
@@ -348,6 +353,55 @@ def mkb_ep_c32_form_qkvn(t, cfg):
     return _front32("mkb_ep_c32_form_qkvn", t, cfg, lambda o, g, S: _mkb32(o, g, S, cfg, t, "form", True))
 
 
+# c32full (T56..T128 MODE=full EP block, the ws_period interface): ep_moe with qkv_next (qkvn_late), the served AR form
+# per T (ka_form), overlap / scope (ep_routed.scope_knobs) / slots from the arm name:
+#   mkb_c32q_o.<ovl knobs +>_sc.<scope knobs +>_s<slots>, e.g. mkb_c32q_o.a+b2+d_sc.none_s3 (the old layout),
+#   mkb_c32q_o.a+b2+d_sc.x+a+g+r+p_s3, mkb_c32q_o.a+b2+d_sc.x+a+g+r+p+c768_s5. Outputs (qkv, residual): pair with
+#   served_ep_c32_front (served EP MoE + XLA front) for rel-L2, with each other for bits.
+_C32Q_PREFIX = "mkb_c32q_"
+
+
+def mkb_c32q(t, cfg, *, ovl, scope, slots, name):
+    def body(o, g, S):
+        from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+        ar, tab = ka_form(t, cfg)
+        w = {nm: o[f"{nm}_00"] for nm in S.W_NAMES}
+        return ep_layer.ep_moe(o["xa"], o["residual"], w["norm_w"], o["gate_bf16_00"], w["bias"], w["sh_w1"],
+                               w["sh_s1"], w["sh_w2"], w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None],
+                               w["ep_w2"][None], w["ep_s2"][None], w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n,
+                               rank_axis="x", num_experts=g.e, local=g.local, groups=g.groups, refine=1,
+                               skip_padded=True, slots=slots, qkv_next=(o["nw2_00"], o["wq_00"], o["sq_00"]), ar=ar,
+                               ar_tab=tab, interpret=cfg.interpret, overlap=ovl, chunk=g.chunk, scope=scope,
+                               qkvn_late=True)
+    return _front32(name, t, cfg, body, compare=("qkv", "residual"), gate_bf16=True)
+
+
+def served_ep_c32_front_q(t, cfg):
+    """served_ep_c32_front comparing qkv too (the c32full kit's reference)."""
+    def body(o, g, S):
+        out, res = S.served_ep_c32_fn(o["xa"], o["residual"], *[o[f"{nm}_00"] for nm in S.W_NAMES], t=t,
+                                      valid=None, g=g, interpret=cfg.interpret)
+        return front_xla(out, res, o["nw2_00"], o["wq_00"], o["sq_00"])
+    return _front32("served_ep_c32_front_q", t, cfg, body, compare=("qkv", "residual"))
+
+
+def _c32q(attr):
+    ovl, scope, slots = "", "", 3
+    for tok in attr[len(_C32Q_PREFIX):].split("_"):
+        if tok.startswith("o."):
+            ovl = "" if tok[2:] == "none" else tok[2:]
+        elif tok.startswith("sc."):
+            scope = "" if tok[3:] == "none" else tok[3:]
+        elif tok[:1] == "s" and tok[1:].isdigit():
+            slots = int(tok[1:])
+        else:
+            raise AttributeError(attr)
+    from vllm_torchtpu.kernels.experimental.mkb import ep_routed
+    ep_routed.overlap_knobs(ovl)
+    ep_routed.scope_knobs(scope)
+    return functools.partial(mkb_c32q, ovl=ovl, scope=scope, slots=slots, name=attr)
+
+
 # A/B arms of the routed region's overlap knobs in one mb job (same bits as mkb_ep_block; ep_routed.overlap_knobs):
 #   mkb_ep_block_ovl_<knobs joined by _>[_s<slots>], e.g. mkb_ep_block_ovl_a_b, mkb_ep_block_ovl_a_b2_d_s3,
 #   mkb_ep_block_ovl_none_s3 (no knob, 3 weight slots at every T).
@@ -355,6 +409,8 @@ _OVL_PREFIX = "mkb_ep_block_ovl_"
 
 
 def __getattr__(attr):
+    if attr.startswith(_C32Q_PREFIX):
+        return _c32q(attr)
     if not attr.startswith(_OVL_PREFIX):
         raise AttributeError(attr)
     parts = attr[len(_OVL_PREFIX):].split("_")

@@ -672,12 +672,28 @@ def _expert_tiles(x_of, w, s, nkb, r0, s0, mp, f2, xbd=None, npair=0):
     return acc
 
 
+class _Pair:
+    """Two DMAs started / waited as one (gate_borrow's router weight halves)."""
+
+    def __init__(self, a, b):
+        self.cps = (a, b)
+
+    def start(self):
+        for c in self.cps:
+            c.start()
+
+    def wait(self):
+        for c in self.cps:
+            c.wait()
+
+
 def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_ref, gate_v, w1s_v, w2s_v,
             w_hbm, s_hbm,
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
-            rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False):
+            rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False,
+            gate_borrow=False):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -717,11 +733,22 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         gate_v, w1s_v, w2s_v, *rest = rest
         (ar1_sems, ar2_sems, hsem, esem, wsem) = rest
         if PRESTAGE[0] is not None:  # started by the parent: wait only
+            assert not gate_borrow, "gate_borrow: no PRESTAGE"
             (gate_v, w1s_v, w2s_v), wcp = PRESTAGE[0]["w"]
             wdma_at = "pre"
         else:
             wcp = [pltpu.make_async_copy(src, dst, wsem.at[i])
                    for i, (src, dst) in enumerate(((gate_hbm, gate_v), (w1s_hbm, w1s_v), (w2s_hbm, w2s_v)))]
+            if gate_borrow:
+                # gate_borrow (routed / EP, bf16 router weight [E, H]): its two row halves land in `part` and the
+                # output's (second all-reduce result) first E / 2 rows, both dead until the router has run: `part`
+                # is first written by the shared expert, and a peer writes this rank's second all-reduce result only
+                # once it holds this rank's contribution (sent after the router). Its VMEM scratch is a stand-in.
+                eh = gate_hbm.shape[0] // 2
+                wcp[0] = _Pair(pltpu.make_async_copy(gate_hbm.at[pl.ds(0, eh)], part.at[pl.ds(0, eh)], wsem.at[0]),
+                               pltpu.make_async_copy(gate_hbm.at[pl.ds(eh, eh)], out_ref.at[pl.ds(0, eh)],
+                                                     wsem.at[0]))
+                gate_v = (part.at[pl.ds(0, eh)], out_ref.at[pl.ds(0, eh)])
         # wdma_at: where the three DMAs start. "entry" ahead of the barrier; "bar" once the barrier round is done;
         # "ar1" once the first all-reduce's first-round sends are in flight (its ICI DMAs queue first). Each is
         # waited right before its first use (router / shared expert), so the bytes ride the HBM-idle barrier + AR1.
@@ -1012,9 +1039,15 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             xg, wg, prec = xn.astype(F32), gate_v[...], lax.Precision.HIGHEST
         else:
             # gate_pre: the bf16 router weight was cast under the first all-reduce's first round (same bits).
-            xg, wg, prec = xn, (gbf[...] if gate_pre else gate_v[...].astype(BF16)), None
+            xg, wg, prec = xn, (None if gate_borrow else gbf[...] if gate_pre else gate_v[...].astype(BF16)), None
         dims = (((1,), (1,)), ((), ())) if gate_ek else (((1,), (0,)), ((), ()))
-        logits = lax.dot_general(xg, wg, dims, precision=prec, preferred_element_type=F32)
+        if gate_borrow:  # the two row halves of the router weight (each logit: the same contraction)
+            eh = e // 2
+            for i, gh in enumerate(gate_v):
+                g_v[:, i * eh:(i + 1) * eh] = lax.dot_general(xg, gh[...], dims, preferred_element_type=F32)
+            logits = g_v[...]
+        else:
+            logits = lax.dot_general(xg, wg, dims, precision=prec, preferred_element_type=F32)
         scores = jax.nn.sigmoid(logits)
         choice = scores + bias_ref[...]
         lane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
@@ -1368,7 +1401,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
            wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False, routed=None, shared_stacked=False,
-           shared_offset=0, qkvn_late=False):
+           shared_offset=0, qkvn_late=False, gate_borrow=False):
     """The Kernel A pallas_call; parts=True returns its pieces instead (StageParts) so a parent kernel (the decode
     megakernel, kernels/experimental/mkb) can run the same body on the same scratch under pl.run_scoped.
     stacked: tw / ts are [L, ...] stacks and the call takes the layer as its LAST scalar-prefetch operand; the body
@@ -1376,6 +1409,10 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     routed (parts only): a callable that replaces step 5 (EP layers; see _kernel): the TP-dense expert operands
     (tw, ts) are passed as None and their scratch is not allocated."""
     assert routed is None or (parts and not bd2 and not debug and layers == 1), "routed: parts, no bd2 / debug"
+    # gate_borrow: the router weight's VMEM is `part` + the output's first rows (_kernel); no scratch of its own
+    assert not gate_borrow or (routed is not None and wdma and gate_ek and not gate_pre and router_prec == "bf16"
+                               and jnp.dtype(gate_dtype) == jnp.dtype(BF16) and e % 2 == 0 and e // 2 <= mp
+                               and not (layers == 2 and x2w)), "gate_borrow: routed + wdma, bf16 [E, H] gate, E <= 2 T"
     fs = f2 // 2
     assert layers in (1, 2) and not (layers == 2 and (debug or wdma)), (layers, debug, wdma)
     qkvn = nq > 0
@@ -1398,7 +1435,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis,
         wdma_at=wdma_at,
         **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps, "qkvn_late": bool(qkvn_late)} if qkvn else {}),
-        **({"routed": routed} if routed is not None else {}))
+        **({"routed": routed} if routed is not None else {}), **({"gate_borrow": True} if gate_borrow else {}))
     if qkvn:
         kern = functools.partial(_kernel_qkvn, **kern.keywords)
     outs = [jax.ShapeDtypeStruct((mp, nq) if qkvn else (mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
@@ -1440,8 +1477,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), BF16)]
     scratch += [pltpu.VMEM((n, mp, h), BF16)] * ((ar_shot & 1) + (ar_shot >> 1 & 1))
     if wdma:
-        scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), gate_dtype), pltpu.VMEM((h, is2), sw_dtype),
-                    pltpu.VMEM((is2 // 2, h), sw_dtype)]
+        scratch += [pltpu.VMEM((8, 128) if gate_borrow else (e, h) if gate_ek else (h, e), gate_dtype),
+                    pltpu.VMEM((h, is2), sw_dtype), pltpu.VMEM((is2 // 2, h), sw_dtype)]
     nsem = 8 if hier else 4  # the two-level protocol's rows only when it can run
     arsem = (pltpu.SemaphoreType.DMA((_rh_nsem(*rh),)) if rh is not None  # rh: its own flat semaphore array
              else pltpu.SemaphoreType.DMA((nsem, n)))
@@ -1454,6 +1491,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
                       hier=is_hier(hier))
     if rh is not None:
         used += 2 * _rh_bytes(rh[0], mp, cw)
+    if gate_borrow:
+        used -= _nbytes((e, h), gate_dtype)
     if routed is not None:
         used -= (_nbytes((slots, mp, 128), F32) + _nbytes((mp, h), F32) + _nbytes((slots, rows, f2), w_dtype)
                  + _nbytes((slots, srows, f2), F32))
