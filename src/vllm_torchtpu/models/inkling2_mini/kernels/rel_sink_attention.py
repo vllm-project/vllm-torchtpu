@@ -151,12 +151,23 @@ class _Geometry:
         )
 
     @property
+    def group_keys(self) -> int:
+        """Keys a grouped decode computes over: its window, in whole lanes."""
+        return align_to(self.window, _LANES)
+
+    @property
     def anchor(self) -> int:
         """Column of distance 0 in the padded reversed ``rel_proj`` (column
         ``y`` holds distance ``anchor - y``). A near block starts less than
         ``rel_extent + block_kv - 1`` keys before its first query, so its
-        window starts at a column ``>= 0``."""
-        return max(self.rel_extent + bkv + bq - 3 for bq, bkv in self.phases())
+        window starts at a column ``>= 0``. With decode groups, the
+        ``group_keys`` columns of distances ``group_keys - 1 .. 0`` start at a
+        lane-aligned column."""
+        anchor = max(self.rel_extent + bkv + bq - 3 for bq, bkv in self.phases())
+        if not self.decode_groups:
+            return anchor
+        first = self.group_keys - 1
+        return align_to(max(anchor, first) - first, _LANES) + first
 
     @property
     def padded_proj_width(self) -> int:
@@ -405,58 +416,47 @@ def _kernel(
         rows = kv_buf.at[slot, pl.ds(0, counters_ref[_KV_ROWS + slot])]
         pltpu.make_async_copy(rows, rows, kv_sems.at[slot]).wait()
 
-    def load_kv(slot, kv_head, block_kv, last_key=None):
+    def load_kv(slot, kv_head, block_kv, first_row=0, decode=False):
         """K, V ``[block_kv, D]`` of one KV head (``merge_kv`` packing) from
-        ring slot ``slot``. With ``last_key``, from decode slot ``slot``
-        instead, keys past it in the block's last two pages reading as zeros:
-        V meets their zero weights, and such rows hold whatever the page or
-        the slot held before (``zero_keys_before_tail`` clears the earlier
-        pages)."""
+        rows ``first_row ..`` of ring slot ``slot``, or of decode slot
+        ``slot`` with ``decode``."""
         row = 2 * kv_head
-        if last_key is None:
-            words = words_of(kv_buf, kv_words, slot)
-        else:
+        if decode:
             words = words_of(dec_buf, dec_words, slot)
-        if g.kv_rows == 1:
-            words = words[pl.ds(0, block_kv)]
-        elif interpret:
-            words = words[row // g.kv_packing :: g.kv_rows][:block_kv]
         else:
-            words = words[pl.ds(row // g.kv_packing, block_kv, stride=g.kv_rows)]
-        if last_key is not None:
-            tail = decode_tail(block_kv)
-            key = tail + lax.broadcasted_iota(jnp.int32, (block_kv - tail, D), 0)
-            masked = jnp.where(key <= last_key, words[tail:], 0)
-            words = jnp.concatenate([words[:tail], masked], axis=0) if tail else masked
+            words = words_of(kv_buf, kv_words, slot)
+        start = first_row * g.kv_rows + row // g.kv_packing
+        if g.kv_rows == 1:
+            words = words[pl.ds(start, block_kv)]
+        elif interpret:
+            words = words[start :: g.kv_rows][:block_kv]
+        else:
+            words = words[pl.ds(start, block_kv, stride=g.kv_rows)]
         k = words >> ((row % g.kv_packing) * bits)
         v = k >> bits
         k = pltpu.bitcast(k.astype(word_ty), cache_hbm.dtype)
         v = pltpu.bitcast(v.astype(word_ty), cache_hbm.dtype)
         return k.astype(g.kv_dtype), v.astype(g.kv_dtype)
 
-    def decode_tail(block_kv):
-        """First slot row of the last two pages: a decode whose window spans
-        more than ``block_kv - 2 * ps`` keys has no stale row before it."""
-        return max(block_kv - 2 * ps, 0)
-
-    def zero_keys_before_tail(slot, last_key, block_kv):
-        """Zeros the slot's rows of keys ``(last_key, decode_tail)``: the
-        pages a short context does not fill."""
-        tail = decode_tail(block_kv)
+    def zero_rows_before(slot, shift, first_row, block_kv):
+        """Zeros decode slot rows ``[first_row, shift)``: rows of keys a
+        short context does not have, which hold whatever the slot held
+        before (V meets their zero weights)."""
         if interpret:
-            token = lax.broadcasted_iota(jnp.int32, (tail, *dec_buf.shape[2:]), 0)
-            dec_buf[slot, :tail] = jnp.where(
-                token <= last_key,
-                dec_buf[slot, :tail],
+            token = first_row + lax.broadcasted_iota(
+                jnp.int32, (block_kv - first_row, *dec_buf.shape[2:]), 0
+            )
+            dec_buf[slot, first_row:block_kv] = jnp.where(
+                token >= shift,
+                dec_buf[slot, first_row:block_kv],
                 jnp.zeros_like(token, dec_buf.dtype),
             )
             return
         words = dec_words.at[slot]
-        n = tail * g.kv_rows
-        token_row = lax.broadcasted_iota(jnp.int32, (n, D), 0)
-        words[pl.ds(0, n)] = jnp.where(
-            token_row < (last_key + 1) * g.kv_rows, words[pl.ds(0, n)], 0
-        )
+        n = (block_kv - first_row) * g.kv_rows
+        token_row = first_row * g.kv_rows + lax.broadcasted_iota(jnp.int32, (n, D), 0)
+        rows = pl.ds(first_row * g.kv_rows, n)
+        words[rows] = jnp.where(token_row >= shift * g.kv_rows, words[rows], 0)
 
     def stacker(block_q):
         rows_real = group * block_q
@@ -678,10 +678,22 @@ def _kernel(
         """Single-block decodes, ``decode_group`` at a time with no branch
         between them, so their matmuls and softmaxes overlap; the page copies
         of the next ``decode_sets - 1`` groups are in flight meanwhile. The
-        last group repeats its last item."""
+        last group repeats its last item.
+
+        A decode's pages land in its slot shifted so that its own key is
+        the block's last row: row ``r`` then holds distance ``block_kv - 1 -
+        r`` for every decode, so the window is the slot's last
+        ``group_keys`` rows and one matmul against a fixed ``rel_proj``
+        window gives every decode's bias."""
         size = g.decode_group
         rows, stack = stacker(1)
         sink_col = g.num_q_heads * R
+        keys = g.group_keys
+        first_row = block_kv - keys
+
+        def shift_of(pos0):
+            """Row of the decode's first page: its key lands on the last row."""
+            return block_kv - 1 - (pos0 - first_key(pos0))
 
         def group_items(j):
             return [jnp.minimum(j * size + p, num_items - 1) for p in range(size)]
@@ -704,26 +716,31 @@ def _kernel(
         def start_group(j, gslot):
             for c in row_copies(j, gslot):
                 c.start()
-            # Every page of the block, unbranched: a window decode needs all
-            # but at most one of them, and the rest is masked.
+            # Every page of the block, unbranched. A page that starts past
+            # the decode's key (short contexts) lands on the spare page past
+            # the block, which nothing reads.
             for p, i in enumerate(group_items(j)):
                 seq, _, _, pos0 = decode_item(i)
                 first_page = _div(first_key(pos0), ps)
+                shift = shift_of(pos0)
                 for page in range(block_kv // ps):
                     pltpu.make_async_copy(
                         cache_hbm.at[phys_page(seq, first_page + page)],
-                        dec_buf.at[gslot * size + p, pl.ds(page * ps, ps)],
+                        dec_buf.at[
+                            gslot * size + p,
+                            pl.ds(jnp.minimum(shift + page * ps, block_kv), ps),
+                        ],
                         dec_sems.at[gslot * size + p],
                     ).start()
 
-        def put_new_row(gslot, p, slot, last_key):
-            """This step's K/V row into its slot row: the page copy may have
-            read the page before the row's write landed."""
+        def put_new_row(gslot, p, slot):
+            """This step's K/V row into the slot's last row: the page copy may
+            have read the page before the row's write landed."""
             if interpret:
-                dec_buf[slot, pl.ds(last_key, 1)] = kv_row_buf[gslot, pl.ds(p, 1)]
+                dec_buf[slot, block_kv - 1 : block_kv] = kv_row_buf[gslot, pl.ds(p, 1)]
                 return
             n = g.kv_rows
-            dec_words[slot, pl.ds(last_key * n, n)] = kv_row_words[
+            dec_words[slot, (block_kv - 1) * n : block_kv * n] = kv_row_words[
                 gslot, pl.ds(p * n, n)
             ]
 
@@ -742,7 +759,6 @@ def _kernel(
             work = []
             for p, i in enumerate(items):
                 _, _, _, pos0 = decode_item(i)
-                k_first = first_key(pos0)
                 q_row = q_buf[gslot, pl.ds(p, 1), 0, :]
                 aux_row = aux_buf[gslot, pl.ds(p, 1), 0, :]
                 for kh, hs in enumerate(heads):
@@ -750,8 +766,7 @@ def _kernel(
                         dict(
                             p=p,
                             kh=kh,
-                            pos0=pos0,
-                            k_first=k_first,
+                            shift=shift_of(pos0),
                             q=stack([q_row[:, h * D : (h + 1) * D] for h in hs]),
                             rels=[
                                 aux_row[:, h * R : (h + 1) * R].astype(g.bias_dtype)
@@ -765,14 +780,19 @@ def _kernel(
                             ),
                         )
                     )
-            for w in work:
-                w["bias"] = rel_bias(w["rels"], w["pos0"], w["k_first"], 1, block_kv)
-            for w in work:
+            # Column c of the window is distance keys - 1 - c, for every decode.
+            window = proj_ref[:, pl.ds(g.anchor - (keys - 1), keys)]
+            precision = lax.Precision.HIGHEST if g.bias_dtype == jnp.float32 else None
+            bias = jnp.dot(
+                jnp.concatenate([stack(w["rels"]) for w in work], axis=0),
+                window,
+                precision=precision,
+                preferred_element_type=jnp.float32,
+            )
+            for n, w in enumerate(work):
+                w["bias"] = bias[n * rows : (n + 1) * rows]
                 k, w["v"] = load_kv(
-                    gslot * size + w["p"],
-                    w["kh"],
-                    block_kv,
-                    last_key=w["pos0"] - w["k_first"],
+                    gslot * size + w["p"], w["kh"], keys, first_row, decode=True
                 )
                 w["s"] = lax.dot_general(
                     w["q"].astype(g.compute_dtype),
@@ -780,12 +800,13 @@ def _kernel(
                     (((1,), (1,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
-            key = lax.broadcasted_iota(jnp.int32, (rows, block_kv), 1)
+            row = first_row + lax.broadcasted_iota(jnp.int32, (rows, keys), 1)
             for w in work:
-                dist = w["pos0"] - w["k_first"] - key
-                mask = dist >= 0
-                if g.window is not None:
-                    mask &= dist < g.window
+                # Rows before the shift hold no key of this decode; rows of
+                # distance >= window exist only when it is not lane-aligned.
+                mask = row >= w["shift"]
+                if keys != g.window:
+                    mask &= row > block_kv - 1 - g.window
                 s = jnp.where(mask, w["s"] * g.sm_scale + w["bias"], _NEG)
                 m = jnp.maximum(w["sink"], jnp.max(s, axis=1, keepdims=True))
                 w["prob"] = jnp.exp(s - m)
@@ -807,17 +828,14 @@ def _kernel(
             items = group_items(j)
             wait_group(j, gslot)
             for p, i in enumerate(items):
-                pos0 = decode_item(i)[3]
-                last_key = pos0 - first_key(pos0)
-                if decode_tail(block_kv):
-                    pl.when(last_key + 1 < decode_tail(block_kv))(
-                        functools.partial(
-                            zero_keys_before_tail, gslot * size + p, last_key, block_kv
-                        )
+                shift = shift_of(decode_item(i)[3])
+                pl.when(shift > first_row)(
+                    functools.partial(
+                        zero_rows_before, gslot * size + p, shift, first_row, block_kv
                     )
-            for p, i in enumerate(items):
-                pos0 = decode_item(i)[3]
-                put_new_row(gslot, p, gslot * size + p, pos0 - first_key(pos0))
+                )
+            for p in range(size):
+                put_new_row(gslot, p, gslot * size + p)
             pending = counters_ref[_OUT_PEND + oslot]
             pl.when(pending > 0)(functools.partial(wait_out, oslot, pending))
             for p, outs in enumerate(attend_group(items, gslot)):
@@ -1038,7 +1056,8 @@ def rel_sink_paged_attention(
     rows_buf = max(block_q, decode_group)
     ring_rows, dec_slots, dec_rows, in_slots = block_kv_prefill, 1, page_size, 2
     if geo.decode_groups:
-        dec_slots, dec_rows = decode_sets * decode_group, block_kv_decode
+        # A page past the block: where short contexts' unused pages land.
+        dec_slots, dec_rows = decode_sets * decode_group, block_kv_decode + page_size
         in_slots = max(in_slots, decode_sets)
     else:
         ring_rows = max(ring_rows, block_kv_decode)
