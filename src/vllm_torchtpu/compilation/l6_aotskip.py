@@ -39,6 +39,7 @@ from __future__ import annotations
 import functools
 import os
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -55,17 +56,11 @@ _state: dict = {"applied": None, "check_n": 0, "new": 0, "not_kept": 0}
 def flag_set() -> bool:
     """Whether the lever's env var asks for anything (the patch is installed only
     then)."""
-    return (os.environ.get(ENV, "") or "").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "off",
-    )
+    return envs.VLLM_TPU_L6_AOT_SKIP.lower() not in ("", "0", "false", "off")
 
 
 def _check_every() -> int:
-    raw = (os.environ.get(CHECK_ENV, "") or "").strip()
-    return int(raw) if raw else 0
+    return envs.VLLM_TPU_L6_AOT_SKIP_CHECK
 
 
 def register(fn) -> None:

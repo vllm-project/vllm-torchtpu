@@ -182,14 +182,7 @@ def _patch_vllm_l6_aotskip() -> None:
 
     With VLLM_TPU_L6_AOT_SKIP unset this imports nothing.
     """
-    import os
-
-    if (os.environ.get("VLLM_TPU_L6_AOT_SKIP", "") or "").strip().lower() in (
-        "",
-        "0",
-        "false",
-        "off",
-    ):
+    if envs.VLLM_TPU_L6_AOT_SKIP.lower() in ("", "0", "false", "off"):
         return
     from vllm_torchtpu.compilation.l6_aotskip import install
 
