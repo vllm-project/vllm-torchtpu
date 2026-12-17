@@ -840,6 +840,8 @@ class TPUWorker(WorkerBase):
         self.model_runner.reset_serving_proof_lines()
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
+        if envs.TPU_HOST_ENVS_FREEZE:
+            envs.freeze_envs()
         set_torch_threads_for_runtime()
         heap_report = envs.TPU_HOST_HEAP_REPORT
         if heap_report:

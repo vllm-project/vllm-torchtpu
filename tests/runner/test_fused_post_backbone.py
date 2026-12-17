@@ -297,6 +297,7 @@ def _runner(calls, seed=0):
         return fn(*args)
 
     r._compiled_call = compiled_call
+    r._sample_compiled_call = compiled_call
 
     def propose(**kw):
         calls.append("propose")
@@ -998,6 +999,7 @@ def _launch_args(r, state):
         return fn(*args)
 
     r._compiled_call = compiled_call
+    r._sample_compiled_call = compiled_call
     with torch.compiler.set_stance("force_eager"):
         TPUModelRunner._fused_post_launch(r, state)
     (args,) = captured

@@ -276,6 +276,7 @@ if TYPE_CHECKING:
     TPU_HOST_AOT_LEAN_EPILOGUE: int = 0
     TPU_HOST_SPLIT_DIRECT_CALL: bool = False
     TPU_HOST_DYNAMO_DIRECT: bool = False
+    TPU_HOST_ENVS_FREEZE: bool = False
     TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
     TPU_HOST_FWD_DIRECT: int = 0
     TPU_HOST_FWD_DIRECT_RECHECK: int = 32
@@ -2401,6 +2402,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cache scan and compile_wrapper (runner/dynamo_direct.py). Guard failure
     # takes Dynamo's path. Same programs on the same tensors.
     "TPU_HOST_DYNAMO_DIRECT": env_bool("TPU_HOST_DYNAMO_DIRECT", default=False),
+    # After the worker's warm-up (compile_or_warm_up_model), freeze this
+    # module: each variable's first read stores its value as a module global,
+    # so later `envs.X` reads are plain attribute hits instead of
+    # `__getattr__` + `os.getenv` + parsing (~0.15 ms per c16 decode step on
+    # the worker main thread). Mutable values (lists, dicts, sets) are not
+    # stored. Changes to os.environ after the warm-up are not seen.
+    "TPU_HOST_ENVS_FREEZE": env_bool("TPU_HOST_ENVS_FREEZE", default=False),
     # Dynamo installs module parameters and buffers as graph attributes, lifted
     # once by AOTAutograd, instead of re-reading them as graph inputs on every
     # call (runner/aot_fast_path.py). Reorders graph inputs; changes the
@@ -4024,8 +4032,31 @@ def __getattr__(name: str) -> Any:
     initialization), all environment variables will be cached.
     """
     if name in environment_variables:
-        return environment_variables[name]()
+        value = environment_variables[name]()
+        if _frozen and isinstance(value, _FREEZABLE):
+            globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_frozen = False
+_FREEZABLE = (bool, int, float, str, type(None))
+
+
+def freeze_envs() -> None:
+    """TPU_HOST_ENVS_FREEZE: from now on, each variable's next read stores its
+    (immutable) value as a module global, which later reads hit directly."""
+    global _frozen
+    _frozen = True
+
+
+def unfreeze_envs() -> None:
+    """Undo `freeze_envs` (tests): drop the stored values."""
+    global _frozen
+    _frozen = False
+    g = globals()
+    for name in environment_variables:
+        g.pop(name, None)
 
 
 def enable_envs_cache() -> None:

@@ -3791,6 +3791,10 @@ class TPUModelRunner(GPUModelRunner):
             if envs.TPU_SPEC_GLUE_FUSION:
                 self._log_spec_glue_once("TPU_SPEC_GLUE_FUSION")
                 subtract = subtract_num_rejected_tokens_compiled
+                if envs.TPU_HOST_DYNAMO_DIRECT:
+                    from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+                    subtract = direct_function(subtract_num_rejected_tokens_compiled)
 
             seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
             pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
