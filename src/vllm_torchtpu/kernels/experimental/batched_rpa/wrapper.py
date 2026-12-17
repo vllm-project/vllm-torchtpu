@@ -491,6 +491,14 @@ def calculate_block_sizes(
             decode_bkv_stride,
         )
 
+    # A NEW_TOKENS_ONLY decode tile attends only this step's decode_query_size
+    # new tokens; a VMEM-filling tile would compute (and zero-init) thousands of
+    # masked KV columns for them.
+    if serve_cfgs.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
+        decode_max_bkv_sz = utils.align_to(
+            max(mxu_column_size, decode_query_size), serve_cfgs.page_size
+        )
+
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
     )
