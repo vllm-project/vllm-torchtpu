@@ -1888,6 +1888,27 @@ def test_prepare_routed_row_info_rejects_mismatched_length():
         )
 
 
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_gmm_wrapper_passes_the_weight_lookahead(monkeypatch, lookahead):
+    """TPU_MOE_GMM_WEIGHT_LOOKAHEAD reaches every expert gmm_v2 call."""
+    seen = []
+    monkeypatch.setattr(fused_moe_gmm, "_GMM_WEIGHT_LOOKAHEAD", lookahead)
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "gmm_v2",
+        lambda **kwargs: seen.append(kwargs["weight_lookahead"]),
+    )
+    fused_moe_gmm.gmm_wrapper(
+        jnp.zeros((8, 256), jnp.bfloat16),
+        jnp.zeros((2, 256, 256), jnp.bfloat16),
+        None,
+        None,
+        jnp.zeros((2,), jnp.int32),
+        jnp.zeros((1,), jnp.int32),
+    )
+    assert seen == [lookahead]
+
+
 def _record_expert_mlp_kernels(
     monkeypatch, reason=None, enabled=True, real_admission=False
 ):

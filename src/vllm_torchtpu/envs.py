@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     TPU_MOE_FUSED_EXPERT_MLP: bool = False
+    TPU_MOE_GMM_WEIGHT_LOOKAHEAD: bool = False
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
     TPU_MOE_SINGLE_SORT: bool = True
@@ -790,6 +791,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default needs prefill, decode and mixed A/B on the other generations and
     # on the existing MoE configs it admits.
     "TPU_MOE_FUSED_EXPERT_MLP": env_bool("TPU_MOE_FUSED_EXPERT_MLP"),
+    # The MoE layer's grouped matmuls (gmm_v2) keep two expert-weight buffers
+    # with lookahead instead of three: the next expert's weights load while the
+    # current expert computes, over all of its row tiles (with K split, plain
+    # double buffering). Same results. Off by default: untimed; making it the
+    # default needs prefill, decode and mixed A/B on two TPU generations and
+    # more than one MoE config.
+    "TPU_MOE_GMM_WEIGHT_LOOKAHEAD": env_bool("TPU_MOE_GMM_WEIGHT_LOOKAHEAD"),
     # Serve eligible MoE layers (VllmMoERunner with TP experts, or EP with TP
     # attention, dp=1, pcp=1) with the fused MoE decode kernel: routed experts,
     # shared expert and all-reduce in one Pallas call

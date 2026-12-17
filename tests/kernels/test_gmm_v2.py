@@ -350,6 +350,67 @@ def test_gmm_weight_quantized_matches_reference(weight_dtype, block_size):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "tile_info",
+    [
+        pytest.param(None, id="calculated"),
+        # Groups span several row tiles with K in one tile: the lookahead
+        # skips the steps that keep their group's weights.
+        pytest.param(
+            TileSizes(tile_m=64, bucket_base=64, tile_k=1024, tile_n=512),
+            id="row_tiles",
+        ),
+        # K split into four tiles: the weight block changes every step.
+        pytest.param(
+            TileSizes(tile_m=128, bucket_base=128, tile_k=256, tile_n=512),
+            id="split_k",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "sizes, group_offset",
+    [
+        ([300, 0, 17, 129, 31, 35], 0),
+        ([4, 6, 90, 3, 0, 140, 1, 268], 2),
+    ],
+)
+def test_gmm_v2_weight_lookahead_matches_reference(tile_info, sizes, group_offset):
+    """Two weight buffers with lookahead only change when the weights are
+    copied: the same bits as three buffers, and the reference's values."""
+    _require_tpu()
+
+    batch_size, in_size, out_size = 512, 1024, 512
+    num_local_groups = len(sizes) - group_offset
+    key_lhs, key_rhs = jax.random.split(jax.random.key(7))
+    lhs = jax.random.uniform(key_lhs, (batch_size, in_size), jnp.bfloat16, -1, 1)
+    rhs = jax.random.uniform(
+        key_rhs, (num_local_groups, in_size, out_size), jnp.bfloat16, -1, 1
+    )
+    rhs_q, rhs_scale = quantize_tensor(rhs, jnp.float8_e4m3fn, axis=1)
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    group_sizes = jnp.asarray(sizes, jnp.int32)
+    offset = jnp.array(group_offset, dtype=jnp.int32)
+    kwargs = dict(rhs_scale=rhs_scale, group_offset=offset, maybe_quantize_lhs=False)
+    if tile_info is not None:
+        kwargs["tile_info"] = tile_info
+
+    expected = reference_gmm(
+        lhs, rhs_q, group_sizes, rhs_scale=rhs_scale, group_offset=offset
+    )
+    buffered = gmm_v2(lhs, rhs_q, group_sizes, **kwargs)
+    actual = gmm_v2(lhs, rhs_q, group_sizes, weight_lookahead=True, **kwargs)
+
+    assert np.abs(np.asarray(expected, np.float32)).max() > 0
+    _assert_allclose(
+        actual.astype(jnp.float32), expected.astype(jnp.float32), atol=3e-1, rtol=3e-1
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(actual, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(buffered, jnp.uint16)),
+    )
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("fuse_act", ["silu", "silu_bf16", "swigluoai"])
 def test_gmm_fused_activation_matches_reference(fuse_act):
     _require_tpu()
