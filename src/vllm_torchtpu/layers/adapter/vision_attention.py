@@ -60,7 +60,10 @@ from vllm_torchtpu.kernels.flash_attention.v2 import (
 from vllm_torchtpu.kernels.flash_attention.v2 import (
     flash_attention as flash_attention_v2,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_info import get_chip_version
+
+logger = init_logger(__name__)
 
 # Flash v1 kernel q-block size; the packed sequence is padded up to a multiple.
 _BLOCK_SIZE = 128
@@ -96,7 +99,12 @@ def vision_attn_backend(vllm_config: VllmConfig | None) -> str:
             f"additional_config[{VISION_ATTN_BACKEND_KEY!r}] must be one of "
             f"{_VALID_VISION_ATTN_BACKENDS}, got {value!r}"
         )
-    return value.lower()
+    mode = value.lower()
+    if mode != "auto":
+        logger.info_once(
+            "Vision attention override: %s=%s", VISION_ATTN_BACKEND_KEY, mode
+        )
+    return mode
 
 
 def _vision_flash_core(
@@ -154,12 +162,36 @@ class TpuMMEncoderAttention(MMEncoderAttention):
     _is_tpu_v7x: bool = False
     _vision_attn_backend: str = "auto"
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._is_tpu_v7x = get_chip_version() == pltpu.ChipVersion.TPU_7X
-        self._vision_attn_backend = vision_attn_backend(
-            get_current_vllm_config_or_none()
-        )
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        scale: float | None = None,
+        num_kv_heads: int | None = None,
+        prefix: str = "",
+    ):
+        mode = vision_attn_backend(get_current_vllm_config_or_none())
+        chip = get_chip_version()
+        if mode == "v2":
+            if chip != pltpu.ChipVersion.TPU_7X:
+                raise ValueError(
+                    f"{VISION_ATTN_BACKEND_KEY}='v2' requires TPU v7x, got {chip}"
+                )
+            # Check static geometry before the base class computes the GQA ratio.
+            kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+            if not is_supported_by_flash_attention_v2(
+                num_heads=num_heads,
+                num_kv_heads=kv_heads,
+                head_dim=head_size,
+                q_dtype=jnp.bfloat16,
+            ):
+                raise ValueError(
+                    f"{VISION_ATTN_BACKEND_KEY}='v2' does not support "
+                    f"{num_heads=}, num_kv_heads={kv_heads}, {head_size=}"
+                )
+        super().__init__(num_heads, head_size, scale, num_kv_heads, prefix)
+        self._is_tpu_v7x = chip == pltpu.ChipVersion.TPU_7X
+        self._vision_attn_backend = mode
         if TpuMMEncoderAttention._vision_op is None:
             op = pallas.jax_op("pallas::vision_flash_attention", _vision_flash_core)
             op.register_fake(lambda q, k, v, q_seg, kv_seg: torch.empty_like(q))
@@ -187,6 +219,8 @@ class TpuMMEncoderAttention(MMEncoderAttention):
         if TpuMMEncoderAttention._vision_op_v2 is None:
             # Guard for tests that instantiate via __new__ without __init__.
             reason = "vision_flash_attention_v2 op is not initialized"
+        elif not self._is_tpu_v7x:
+            reason = "flash_attention/v2 requires TPU v7x"
         elif not is_supported_by_flash_attention_v2(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
@@ -214,7 +248,7 @@ class TpuMMEncoderAttention(MMEncoderAttention):
             return False
         if mode == "v2":
             return True
-        return self._is_tpu_v7x and self.num_heads >= _MIN_V2_AUTO_HEADS
+        return self.num_heads >= _MIN_V2_AUTO_HEADS
 
     def forward_oot(
         self,
