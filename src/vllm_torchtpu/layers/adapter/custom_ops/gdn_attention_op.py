@@ -213,6 +213,7 @@ def gdn_attention_pooled_core_tpu(
     window_tile: bool = False,
     packed_tokens: bool = False,
     single_launch: bool = False,
+    paired_heads: bool = False,
     two_slot_ckpts: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
@@ -244,6 +245,7 @@ def gdn_attention_pooled_core_tpu(
         window_tile=window_tile,
         packed_tokens=packed_tokens,
         single_launch=single_launch,
+        paired_heads=paired_heads,
         two_slot_ckpts=two_slot_ckpts,
     )
 
@@ -776,6 +778,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         window_tile = switches.path("gdn_window_tile")
         packed_tokens = switches.path("gdn_packed")
         single_launch = switches.path("gdn_single_launch")
+        paired_heads = switches.path("gdn_paired_heads")
         # Two state blocks per request instead of one per window position;
         # see get_kv_cache_spec and GDNConfig.two_slot_ckpts.
         two_slot_ckpts = gdn_two_slot_ckpts(num_spec_tokens)
@@ -840,6 +843,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 window_tile=window_tile,
                 packed_tokens=packed_tokens,
                 single_launch=single_launch,
+                paired_heads=paired_heads,
                 two_slot_ckpts=two_slot_ckpts,
             )
             if not block_major:
@@ -867,6 +871,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 window_tile,
                 packed_tokens,
                 single_launch,
+                paired_heads,
                 two_slot_ckpts,
             ),
             wrapped_fn,
