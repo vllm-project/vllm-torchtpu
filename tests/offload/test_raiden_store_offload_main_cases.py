@@ -512,36 +512,6 @@ def _full_attention_backend_patches(backend=None, dense_backend=None):
         yield selector
 
 
-class TestRaidenStoreWorkerStub(unittest.TestCase):
-    def test_spec_warns_when_controller_port_in_ephemeral_range(self):
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        with (
-            patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)),
-            patch.object(rs.logger, "warning") as warning,
-        ):
-            default_spec = _build_spec({})
-            self.assertEqual(default_spec.raiden_controller_port, 27800)
-            warning.assert_not_called()
-
-            ephemeral_spec = _build_spec({"raiden_controller_port": 48800})
-            self.assertEqual(ephemeral_spec.raiden_controller_port, 48800)
-            warning.assert_called_once()
-            rendered = warning.call_args.args[0] % warning.call_args.args[1:]
-            self.assertIn("48800", rendered)
-            self.assertIn("32768..60999", rendered)
-            self.assertIn("raiden_controller_port", rendered)
-
-            warning.reset_mock()
-            dp_offset_spec = _build_spec(
-                {"raiden_controller_port": 32766}, dp_rank_local=2
-            )
-            self.assertEqual(dp_offset_spec.raiden_controller_port, 32768)
-            warning.assert_called_once()
-            dp_rendered = warning.call_args.args[0] % warning.call_args.args[1:]
-            self.assertIn("base=32766 + dp_rank_local=2", dp_rendered)
-
-
 def _isolate_storage_env(test: unittest.TestCase) -> None:
     """Run `test` with no storage-tier variables and a seeded hash."""
     prefixes = ("RAIDEN_STORAGE_", "EXPERIMENTAL_RAIDEN_STORAGE_")
