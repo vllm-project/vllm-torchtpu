@@ -47,7 +47,6 @@ import torch
 import torch.nn.functional as F
 from jax.experimental.pallas import tpu as pltpu
 from torch.tpu import pallas
-from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
@@ -161,6 +160,7 @@ class TpuMMEncoderAttention(MMEncoderAttention):
     # Defaults for tests that instantiate via __new__ without __init__.
     _is_tpu_v7x: bool = False
     _vision_attn_backend: str = "auto"
+    _v2_geometry_supported: bool = False
 
     def __init__(
         self,
@@ -172,19 +172,21 @@ class TpuMMEncoderAttention(MMEncoderAttention):
     ):
         mode = vision_attn_backend(get_current_vllm_config_or_none())
         chip = get_chip_version()
+        # The JAX geometry check is static. Dynamo cannot trace torch_tpu's
+        # frozendict dtype lookup inside a fullgraph encoder.
+        kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+        supported = is_supported_by_flash_attention_v2(
+            num_heads=num_heads,
+            num_kv_heads=kv_heads,
+            head_dim=head_size,
+            q_dtype=jnp.bfloat16,
+        )
         if mode == "v2":
             if chip != pltpu.ChipVersion.TPU_7X:
                 raise ValueError(
                     f"{VISION_ATTN_BACKEND_KEY}='v2' requires TPU v7x, got {chip}"
                 )
-            # Check static geometry before the base class computes the GQA ratio.
-            kv_heads = num_heads if num_kv_heads is None else num_kv_heads
-            if not is_supported_by_flash_attention_v2(
-                num_heads=num_heads,
-                num_kv_heads=kv_heads,
-                head_dim=head_size,
-                q_dtype=jnp.bfloat16,
-            ):
+            if not supported:
                 raise ValueError(
                     f"{VISION_ATTN_BACKEND_KEY}='v2' does not support "
                     f"{num_heads=}, num_kv_heads={kv_heads}, {head_size=}"
@@ -192,6 +194,7 @@ class TpuMMEncoderAttention(MMEncoderAttention):
         super().__init__(num_heads, head_size, scale, num_kv_heads, prefix)
         self._is_tpu_v7x = chip == pltpu.ChipVersion.TPU_7X
         self._vision_attn_backend = mode
+        self._v2_geometry_supported = supported
         if TpuMMEncoderAttention._vision_op is None:
             op = pallas.jax_op("pallas::vision_flash_attention", _vision_flash_core)
             op.register_fake(lambda q, k, v, q_seg, kv_seg: torch.empty_like(q))
@@ -221,13 +224,11 @@ class TpuMMEncoderAttention(MMEncoderAttention):
             reason = "vision_flash_attention_v2 op is not initialized"
         elif not self._is_tpu_v7x:
             reason = "flash_attention/v2 requires TPU v7x"
-        elif not is_supported_by_flash_attention_v2(
-            num_heads=self.num_heads,
-            num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_size,
-            q_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP.get(query.dtype),
-            k_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP.get(key.dtype),
-            v_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP.get(value.dtype),
+        elif (
+            not self._v2_geometry_supported
+            or query.dtype != torch.bfloat16
+            or key.dtype != torch.bfloat16
+            or value.dtype != torch.bfloat16
         ):
             reason = (
                 "input violates flash_attention/v2 envelope "

@@ -48,6 +48,12 @@ def make_attention(
     attn.scale = scale
     attn._is_tpu_v7x = is_tpu_v7x
     attn._vision_attn_backend = backend
+    attn._v2_geometry_supported = vision_attention.is_supported_by_flash_attention_v2(
+        num_heads=num_heads,
+        num_kv_heads=attn.num_kv_heads,
+        head_dim=head_size,
+        q_dtype=jnp.bfloat16,
+    )
     return attn
 
 
@@ -106,6 +112,8 @@ def test_vision_attention_init_config(
         else:
             attn = TpuMMEncoderAttention(heads, dim, num_kv_heads=kv_heads)
             assert attn._vision_attn_backend == backend
+            assert attn._is_tpu_v7x is (chip == pltpu.ChipVersion.TPU_7X)
+            assert attn._v2_geometry_supported is True
 
 
 def test_vision_flash_attention_pads_and_builds_segments(monkeypatch):
@@ -333,6 +341,16 @@ def test_vision_attention_backend_v2_raises_on_incompatible_input(
         attn.forward_oot(q, k, v, cu_seqlens=cu_seqlens)
 
 
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_forced_v2_rejects_each_non_bf16_operand(monkeypatch, index):
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", lambda q, *args: q)
+    attn = make_attention(num_heads=16, head_size=64, backend="v2", is_tpu_v7x=True)
+    qkv = [torch.ones((1, 5, 16, 64), dtype=torch.bfloat16)] * 3
+    qkv[index] = qkv[index].float()
+    with pytest.raises(ValueError, match="dtypes"):
+        attn.forward_oot(*qkv)
+
+
 def test_vision_attention_forward_oot_compiles_fullgraph(monkeypatch):
     """Ensure forward_oot traces cleanly under torch.compile(fullgraph=True)."""
     torch._dynamo.reset()
@@ -411,7 +429,7 @@ def test_vision_flash_v2_core_normalizes_zero_padded_cu_seqlens(dim):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("kv_heads", [16, 4])
-def test_vision_attention_forward_oot_real_v2_op_matches_native(monkeypatch, kv_heads):
+def test_vision_attention_forward_oot_real_v2_op_matches_sdpa(monkeypatch, kv_heads):
     """Run forward_oot through the real pallas::vision_flash_attention_v2 op."""
     import torch_tpu  # noqa: F401
 
@@ -422,9 +440,11 @@ def test_vision_attention_forward_oot_real_v2_op_matches_native(monkeypatch, kv_
     heads, dim = 16, 64
     lengths = (63, 129)
     total_tokens = sum(lengths)
-    attn = TpuMMEncoderAttention(
-        num_heads=heads, num_kv_heads=kv_heads, head_size=dim, scale=dim**-0.5
-    )
+    config = VllmConfig(device_config=DeviceConfig(device="tpu"))
+    with set_current_vllm_config(config):
+        attn = TpuMMEncoderAttention(
+            num_heads=heads, num_kv_heads=kv_heads, head_size=dim, scale=dim**-0.5
+        )
     assert attn._is_tpu_v7x
     assert attn._vision_attn_backend == "auto"
 
@@ -448,7 +468,24 @@ def test_vision_attention_forward_oot_real_v2_op_matches_native(monkeypatch, kv_
         cu_cpu.to(tpu),
     )
 
-    out_native = attn.forward_native(q_cpu, k_cpu, v_cpu, cu_seqlens=cu_cpu)
+    # vLLM registers its SDPA wrapper on TPU only. Use independent FP32
+    # PyTorch SDPA for each image so packed boundaries are checked too.
+    parts = []
+    for q, k, v in zip(
+        q_cpu.split(lengths, dim=1),
+        k_cpu.split(lengths, dim=1),
+        v_cpu.split(lengths, dim=1),
+        strict=True,
+    ):
+        parts.append(
+            torch.nn.functional.scaled_dot_product_attention(
+                q.float().transpose(1, 2),
+                k.float().transpose(1, 2),
+                v.float().transpose(1, 2),
+                enable_gqa=kv_heads != heads,
+            ).transpose(1, 2)
+        )
+    expected = torch.cat(parts, dim=1)
 
     def fail_fallback(*args, **kwargs):
         raise AssertionError("Expected the v2 kernel")
@@ -457,9 +494,7 @@ def test_vision_attention_forward_oot_real_v2_op_matches_native(monkeypatch, kv_
     monkeypatch.setattr(attn, "forward_native", fail_fallback)
     assert attn._can_use_flash_attention_v2(q_tpu, k_tpu, v_tpu, 1, cu_tpu)
     out_oot = attn.forward_oot(q_tpu, k_tpu, v_tpu, cu_seqlens=cu_tpu)
-    torch.testing.assert_close(
-        out_oot.cpu().float(), out_native.float(), atol=0.02, rtol=0.02
-    )
+    torch.testing.assert_close(out_oot.cpu().float(), expected, atol=0.02, rtol=0.02)
 
     torch._dynamo.reset()
     compiled_oot = torch.compile(
@@ -467,5 +502,5 @@ def test_vision_attention_forward_oot_real_v2_op_matches_native(monkeypatch, kv_
     )
     out_compiled = compiled_oot(q_tpu, k_tpu, v_tpu, cu_seqlens=cu_tpu)
     torch.testing.assert_close(
-        out_compiled.cpu().float(), out_native.float(), atol=0.02, rtol=0.02
+        out_compiled.cpu().float(), expected, atol=0.02, rtol=0.02
     )
