@@ -37,6 +37,7 @@ OP_NAME = "pallas::hier_reduce_scatter"
 class _Armed(NamedTuple):
     op: Any
     ranks: tuple[int, ...]
+    fp8_comm: bool = False
 
 
 _ARMED: _Armed | None = None
@@ -78,10 +79,12 @@ def _unsupported_world_reason(draft_model: bool) -> str | None:
     topology = get_chip_topology()
     if topology is None:
         return "the chip topology is unknown"
-    if not supports_chip_topology(topology.num_chips, topology.cores_per_chip):
+    if not supports_chip_topology(
+        topology.num_chips, topology.cores_per_chip
+    ) or topology.num_chips * topology.cores_per_chip != int(ep.world_size):
         return (
-            f"the kernel needs 4 chips of 2 TensorCores, not {topology.num_chips} "
-            f"of {topology.cores_per_chip}"
+            f"the kernel needs 4 or 8 chips of 2 TensorCores matching EP="
+            f"{ep.world_size}, not {topology.num_chips} of {topology.cores_per_chip}"
         )
     from jax.experimental.pallas import tpu as pltpu
 
@@ -220,7 +223,7 @@ def prebuild_hier_reduce_scatter(draft_model: bool = False) -> bool:
         fp8_comm=fp8,
         fp8_static_scale=scale if fp8 else None,
     )
-    _ARMED = _Armed(op=op, ranks=tuple(int(r) for r in ep.ranks))
+    _ARMED = _Armed(op=op, ranks=tuple(int(r) for r in ep.ranks), fp8_comm=fp8)
     logger.info_once(
         "MoE combine reduce-scatter runs on hierrs_tc: %d devices, ici_dtype=%s%s, "
         "rank at each mesh index=%s.%s",
@@ -244,7 +247,10 @@ def _log_fallback(reason: str) -> None:
     )
 
 
-def _ineligible_reason(num_devices: int, x: torch.Tensor) -> str | None:
+def _ineligible_reason(
+    num_devices: int, x: torch.Tensor, *, fp8_comm: bool = False
+) -> str | None:
+    from vllm_torchtpu.kernels.collectives.hierrs_tc.dispatch import FP8_MIN_BYTES
     from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
         is_supported_by_hierrs_tc,
         supports_hidden,
@@ -257,7 +263,22 @@ def _ineligible_reason(num_devices: int, x: torch.Tensor) -> str | None:
     hidden = int(x.shape[1])
     if not supports_hidden(num_devices, hidden):
         return f"hidden size {hidden} does not split over {num_devices} devices"
+    # Only inspect the row count for FP8_MIN_BYTES when hidden fits BF16 but not
+    # FP8, avoiding an extra Dynamo guard on rows for normal hidden sizes.
+    if (
+        fp8_comm
+        and not supports_hidden(num_devices, hidden, fp8_comm=True)
+        and x.shape[0] * hidden * x.element_size() >= FP8_MIN_BYTES
+    ):
+        return (
+            f"hidden size {hidden} exceeds the FP8 VMEM budget on {num_devices} devices"
+        )
     if not is_supported_by_hierrs_tc(num_devices, x.shape[0], hidden):
+        if num_devices == 16:
+            return (
+                "the row count must be a positive multiple of 128 "
+                "(8+ rows per device, 8-row aligned) for 16 devices"
+            )
         return f"the row count does not give {num_devices} devices 8 rows or more each"
     return None
 
@@ -266,7 +287,7 @@ def moe_combine_reduce_scatter(group: Any, x: torch.Tensor) -> torch.Tensor:
     """`group.reduce_scatter(x, dim=0)`, on hierrs_tc when armed and eligible."""
     armed = _ARMED
     if armed is not None and tuple(int(r) for r in group.ranks) == armed.ranks:
-        reason = _ineligible_reason(len(armed.ranks), x)
+        reason = _ineligible_reason(len(armed.ranks), x, fp8_comm=armed.fp8_comm)
         if reason is None:
             return armed.op(x)
         _log_fallback(reason)
