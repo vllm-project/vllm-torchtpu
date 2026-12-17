@@ -133,10 +133,17 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
-    # Pre-warm XgrammarBackend during StructuredOutputManager.__init__ when
-    # backend == "xgrammar" to avoid compiling TokenizerInfo on the first request.
+    # Pre-warm XgrammarBackend, RuleLevelCache, shm ring slot 0, and
+    # BatchGrammarMatcher probe during StructuredOutputManager.__init__.
     Patch(
         "vllm_torchtpu.structured_decoding.engine_core_patches:patch_xgrammar_prewarm",
+        _ENGINE,
+    ),
+    # Chunked BatchGrammarMatcher(max_threads=1) fill and cached stop-token
+    # accept fast path on StructuredOutputManager / XgrammarGrammar.
+    Patch(
+        "vllm_torchtpu.structured_decoding.engine_core_patches:"
+        "patch_engine_core_structured_output",
         _ENGINE,
     ),
     Patch(
@@ -157,6 +164,12 @@ PATCHES = (
     Patch(
         "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
         ("engine_core",),
+    ),
+    # Eagerly warm xgrammar schema validation in APIServer InputProcessor.__init__.
+    Patch(
+        "vllm_torchtpu.structured_decoding.engine_core_patches:"
+        "patch_api_server_xgrammar_prewarm",
+        _ACTIVE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.

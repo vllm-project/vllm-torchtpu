@@ -306,6 +306,7 @@ ignore-missing-imports = [
     "tqdm", "tqdm.*",
     "transformers", "transformers.*",
     "vllm", "vllm.*",
+    "xgrammar", "xgrammar.*",
 ]
 
 [tool.setuptools]
