@@ -54,6 +54,8 @@ _BATCHED_RPA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 # 8-bit KV dtype whose wide heads fold into 128-lane rows; tokamax Batched RPA
 # reads it lane-folded, and it is the only 8-bit dtype that core accepts.
 _FOLDED_KV_DTYPE = torch.float8_e4m3fn
+# KV dtypes whose pools tokamax QSA reads: bf16 unfolded, fp8 lane-folded.
+_TOKAMAX_QSA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 
 
 def folded_fp8_kv_geometry(
@@ -106,6 +108,145 @@ def _batched_rpa_supported(desc: AttentionDesc) -> bool:
     )
 
 
+def _align_to(x: int, alignment: int) -> int:
+    return -(-x // alignment) * alignment
+
+
+def _is_power_of_two(x: int) -> bool:
+    return x > 0 and (x & (x - 1)) == 0
+
+
+@dataclass(frozen=True)
+class TokamaxQsaRuntime:
+    """Facts about one step's pools that gate the tokamax QSA path.
+
+    Pool geometry is only final after the KV cache is bound (unified-pool block
+    sizes are adjusted after model construction), so it is checked per call.
+
+    Attributes:
+        op_available: The tokamax ``qsa_attention`` op is loaded.
+        has_compact_cache: A producer published this layer's compact caches.
+        main_pool_dtype: dtype of the main KV pool.
+        main_pages: Pages of the main KV pool (``main_pool.shape[0]``).
+        page_size: Tokens per main KV page (``main_pool.shape[1]``).
+        pool_lane_dim: Minor (lane) dimension of the main KV pool.
+        index_pages: Pages of ``index_pool`` (``index_pool.shape[0]``).
+        index_blocks_per_page: Compressed keys per index page
+            (``2 * index_pool.shape[1]``).
+        shared_index_tables: ``index_pool`` is addressed through the main
+            block tables (no ``index_block_tables``).
+        ring_size: Raw keys per request in ``raw_ring`` (``shape[1]``).
+    """
+
+    op_available: bool
+    has_compact_cache: bool
+    main_pool_dtype: torch.dtype
+    main_pages: int
+    page_size: int
+    pool_lane_dim: int
+    index_pages: int
+    index_blocks_per_page: int
+    shared_index_tables: bool
+    ring_size: int
+
+
+def tokamax_qsa_page_geometry_ok(
+    *,
+    compress_ratio: int,
+    main_pages: int,
+    page_size: int,
+    index_pages: int,
+    index_blocks_per_page: int,
+    shared_index_tables: bool,
+) -> bool:
+    """Whether main and index pool pages fit tokamax ``QsaConfig``'s rules.
+
+    Shared block tables need one even-sized index page per main page
+    (``page_size // compress_ratio`` compressed keys); decoupled index tables
+    only need whole blocks per main page.
+    """
+    if compress_ratio <= 0 or page_size <= 0 or page_size % compress_ratio != 0:
+        return False
+    if not shared_index_tables:
+        return index_pages > 0 and index_blocks_per_page > 0
+    return (
+        page_size % (2 * compress_ratio) == 0
+        and index_pages >= main_pages
+        and index_blocks_per_page == page_size // compress_ratio
+    )
+
+
+def _tokamax_qsa_pool_layout_ok(
+    desc: AttentionDesc, runtime: TokamaxQsaRuntime
+) -> bool:
+    """Whether the bound main pool is tokamax's HEAD_ALONG_SUBLANE layout.
+
+    bf16 keeps each head in one lane row (``lanes == head_dim``); 8-bit KV
+    folds every head into 128-lane rows (the 4-slot folded layout).
+    """
+    if runtime.main_pool_dtype != desc.kv_cache_dtype:
+        return False
+    match runtime.main_pool_dtype:
+        case torch.bfloat16:
+            return runtime.pool_lane_dim == desc.head_dim
+        case torch.float8_e4m3fn:
+            return runtime.pool_lane_dim == _TPU_LANE_SIZE
+        case _:
+            return False
+
+
+def _tokamax_qsa_static_supported(desc: AttentionDesc) -> bool:
+    """Config-only part of ``_tokamax_qsa_supported`` (checked at init).
+
+    Mirrors tokamax ``QsaConfig``: a power-of-two ``compress_ratio`` (the
+    virtual page size) and an even ``rope_dim`` within ``index_head_dim``.
+    """
+    return (
+        desc.sparse
+        and desc.kv_layout is KVCacheLayout.LBNHC
+        and desc.kv_cache_dtype in _TOKAMAX_QSA_KV_DTYPES
+        and desc.head_dim > 0
+        and desc.head_dim % _TPU_LANE_SIZE == 0
+        and desc.rope_1d_unscaled
+        and desc.rope_dim >= 0
+        and desc.rope_dim % 2 == 0
+        and desc.rope_dim <= desc.index_head_dim
+        and _is_power_of_two(desc.compress_ratio)
+    )
+
+
+def _tokamax_qsa_supported(desc: AttentionDesc, runtime: TokamaxQsaRuntime) -> bool:
+    """Whether a QSA layer may run tokamax ``qsa_attention`` this step.
+
+    Otherwise the layer keeps the plain-XLA ``kernels/qsa.py`` path. Requires
+    the op and the compact indexer caches, a lane-aligned head, an LBNHC pool
+    whose pages fit the index pool (``tokamax_qsa_page_geometry_ok``),
+    unscaled 1D RoPE (tokamax computes theta RoPE from token positions), and
+    a raw-key ring covering the open block plus the step's speculative tokens.
+    """
+    if not (
+        _tokamax_qsa_static_supported(desc)
+        and runtime.op_available
+        and runtime.has_compact_cache
+    ):
+        return False
+    ratio = desc.compress_ratio
+    min_ring = _align_to(ratio - 1 + desc.num_speculative_tokens, ratio)
+    return (
+        tokamax_qsa_page_geometry_ok(
+            compress_ratio=ratio,
+            main_pages=runtime.main_pages,
+            page_size=runtime.page_size,
+            index_pages=runtime.index_pages,
+            index_blocks_per_page=runtime.index_blocks_per_page,
+            shared_index_tables=runtime.shared_index_tables,
+        )
+        and runtime.ring_size >= max(min_ring, ratio)
+        and runtime.ring_size % ratio == 0
+        and _tokamax_qsa_pool_layout_ok(desc, runtime)
+    )
+
+
 @dataclass(frozen=True)
 class AttentionDesc:
     """Static facts resolved once from vLLM configs."""
@@ -118,6 +259,12 @@ class AttentionDesc:
     kv_layout: KVCacheLayout
     sparse: bool
     batched_rpa: bool = False
+    # QSA-only facts for the tokamax path (0 / False when not applicable).
+    compress_ratio: int = 0
+    rope_1d_unscaled: bool = False
+    rope_dim: int = 0
+    index_head_dim: int = 0
+    num_speculative_tokens: int = 0
 
     @classmethod
     def from_configs(
@@ -130,6 +277,11 @@ class AttentionDesc:
         model_config: ModelConfig,
         cache_config: CacheConfig | None,
         batched_rpa: bool = False,
+        compress_ratio: int = 0,
+        rope_1d_unscaled: bool = False,
+        rope_dim: int = 0,
+        index_head_dim: int = 0,
+        num_speculative_tokens: int = 0,
     ) -> AttentionDesc:
         dtype = model_config.dtype
         assert isinstance(dtype, torch.dtype)
@@ -153,6 +305,11 @@ class AttentionDesc:
             kv_layout=kv_layout,
             sparse=sparse,
             batched_rpa=batched_rpa,
+            compress_ratio=compress_ratio,
+            rope_1d_unscaled=rope_1d_unscaled,
+            rope_dim=rope_dim,
+            index_head_dim=index_head_dim,
+            num_speculative_tokens=num_speculative_tokens,
         )
 
 
