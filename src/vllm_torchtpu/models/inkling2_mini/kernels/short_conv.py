@@ -28,8 +28,8 @@ of operations.
 A decode step (one token per request, each in its own slot) skips that
 per-request work: it convolves in slot order, where a slot's carried rows are
 its own, and moves the tokens' rows to their slots and back by one-hot
-matmuls: one nonzero product per output, so values are exact (a zero may
-lose its sign).
+matmuls: one nonzero product per output, so values are exact for finite
+inputs (a zero may lose its sign; a non-finite value reaches every row).
 """
 
 from __future__ import annotations
@@ -103,11 +103,13 @@ def _decode_vmem_bytes(
     block_tokens: int, block_channels: int, num_slots: int, dyn_width: int
 ) -> int:
     """VMEM of ``decode``'s rows in slot order (f32 inputs and dynamic taps,
-    outputs in their dtype, at most 4 bytes) and its one-hot matrices."""
+    outputs in their dtype, at most 4 bytes), its one-hot matrices (in the
+    inputs' dtype, at most 4 bytes) and its int32 slot kinds."""
     slot_rows = pl.cdiv(num_slots, 8) * 8
     dyn_lanes = pl.cdiv(dyn_width, _LANES) * _LANES
-    one_hots = 2 * 2 * pl.cdiv(num_slots, _LANES) * _LANES * block_tokens
-    return slot_rows * (2 * block_channels + dyn_lanes) * 4 + one_hots
+    one_hots = 2 * pl.cdiv(num_slots, _LANES) * _LANES * block_tokens * 4
+    kinds = slot_rows * _table_lanes(block_channels) * 4
+    return slot_rows * (2 * block_channels + dyn_lanes) * 4 + one_hots + kinds
 
 
 def _vmem_bytes(
@@ -322,8 +324,9 @@ def _kernel(
         """One token per request: convolve in slot order, where each slot's
         carried rows are its own. The tokens' inputs (with their dynamic
         taps) move to their slots' rows and the outputs back by one-hot
-        matmuls, in place of per-request work. Padding tokens are zeroed
-        first: a zero weight times a non-finite value is not zero."""
+        matmuls, in place of per-request work (exact for finite inputs).
+        Padding tokens are zeroed first: a zero weight times a non-finite
+        value is not zero."""
         token = jax.lax.broadcasted_iota(jnp.int32, (block_tokens, 1), 0)
         live = token < total_tokens
         xs[...] = permute(to_slots_ref, jnp.where(live, x_ref[...], 0))
