@@ -275,8 +275,10 @@ def test_forward_keeps_non_pcp_batch_on_disabled_mode(monkeypatch, vllm_config_c
 def test_forward_passes_kv_update_only_to_the_kernel_build(
     monkeypatch, vllm_config_context, kv_update_only
 ):
-    # The cache a kv_update_only call leaves is the same as a normal call's, so
-    # only the build arguments show whether forward asked for the fast kernel.
+    # Not a PCP test (pcp_size=1): it lives here to reuse this file's forward
+    # setup (`_capture_kernel`, `_impl`, `_tensors`, `_metadata`). The cache a
+    # kv_update_only call leaves is the same as a normal call's, so only the
+    # build arguments show whether forward asked for the fast kernel.
     captured = _capture_kernel(monkeypatch)
     query, key, value, kv_cache = _tensors()
     impl = _impl()

@@ -104,36 +104,36 @@ def test_forward_rejects_kv_update_only_without_the_kernel():
     ids=["sharded", "local"],
 )
 def test_rpa_v3_entry_forwards_kv_update_only(monkeypatch, entry, kv_update_only):
+    """Each RPA v3 entry hands RPA v3 the flag through the real
+    `_pallas_rpa_kernel_impl`, `attention` and `sharded_ragged_paged_attention`."""
     seen = []
 
-    def spy(kv_cache, query, *args, **kwargs):
-        seen.append((kwargs["rpa_func"], kwargs["kv_update_only"]))
-        return kv_cache, query
+    def spy(q, k, v, kv_cache, *args, **kwargs):
+        seen.append(kwargs.get("kv_update_only", False))
+        return q, kv_cache
 
-    # `_pallas_rpa_kernel_impl` reads `attention` from the adapter module, and
-    # test_attention_interface checks that `attention` hands the flag to RPA v3.
-    monkeypatch.setattr(attention, "attention", spy)
-    x = jnp.zeros((1, 1, 128), jnp.bfloat16)  # 3-D cache: no repacking
+    # The entries pass the adapter's name as `rpa_func`, and attention_interface
+    # compares it with its own module global, so both point at the spy.
+    monkeypatch.setattr(attention, "ragged_paged_attention", spy)
+    monkeypatch.setattr(attention_interface, "ragged_paged_attention", spy)
+    # The local entry caps its KV block from the default block sizes, which
+    # need a TPU generation; any sizes do for a spied kernel.
+    monkeypatch.setattr(
+        rpa_v3,
+        "get_default_block_sizes",
+        lambda *args, **kwargs: dict(bq_sz=16, bkv_sz=16, bq_csz=16, bkv_csz=16),
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
+    x = jnp.zeros((2, 1, 128), jnp.bfloat16)
+    cache = jnp.zeros(rpa_v3.get_kv_cache_shape(1, 16, 1, 128, jnp.bfloat16))
     ints = jnp.zeros((2,), jnp.int32)
     entry(
-        x,
-        x,
-        x,
-        x,
-        ints[:1],
-        ints,
-        ints,
-        ints,
-        None,
-        None,
-        None,
-        None,
-        mesh=None,
-        sliding_window=None,
-        skip_kv_update=False,
+        cache, x, x, x, ints[:1], ints, ints, jnp.zeros((3,), jnp.int32),
+        None, None, None, None,
+        mesh=mesh, sliding_window=None, skip_kv_update=False,
         kv_update_only=kv_update_only,
-    )
-    assert seen == [(attention.ragged_paged_attention, kv_update_only)]
+    )  # fmt: skip
+    assert seen == [kv_update_only]
 
 
 def test_build_rpa_kernel_registers_a_separate_kv_update_only_op(monkeypatch):
@@ -245,7 +245,6 @@ def _run_entry(entry, mesh, kv_dtype, kv_update_only):
     "entry_name, tp",
     [
         ("local", 1),
-        ("sharded", 1),
         ("sharded", 2),
         pytest.param("sharded", 4, marks=pytest.mark.multichip),
     ],

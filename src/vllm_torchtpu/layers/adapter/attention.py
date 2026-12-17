@@ -1739,7 +1739,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 q_scale,
                 k_scale,
                 v_scale,
-                block_major=self._bm_kernel,
+                block_major=False,
                 kv_update_only=True,
             )
 
