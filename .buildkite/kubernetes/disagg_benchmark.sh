@@ -163,7 +163,7 @@ publish_result() {
     exit 1
   fi
 
-  if [ "${BQ_UPLOAD:-0}" != "1" ] || { [ -n "${BUILDKITE_BRANCH:-}" ] && { [ "$BUILDKITE_BRANCH" != "main" ] || [ "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]; }; }; then
+  if ! should_upload_bq; then
     echo "BigQuery upload is off for this lane; $name is an artifact only."
     return 0
   fi
@@ -235,19 +235,21 @@ done
 
 echo "Benchmark complete! Results saved in $bench_results_dir."
 
-# The accuracy rows stay out of BigQuery (--skip-db-upload) until a run of this
-# flow has passed; until then the artifact uploaded below is their record.
 require_proxy
 echo "Running the accuracy suites against vllm-router..."
+flow_args=(
+  --config qwen3.5-397b-fp8-1p1d
+  --baseline-config qwen3.5-397b-fp8-tp1-dp8-ep
+  --base-url "http://127.0.0.1:$proxy_port"
+)
+# The accuracy rows follow the cells' BigQuery gate; the artifact uploaded
+# below is their record either way.
+if ! should_upload_bq; then
+  flow_args+=(--skip-db-upload)
+fi
 eval_rc=0
-(
-  cd "$repo_dir" &&
-    bash ./scripts/vllm/benchmarking/run_eval_flow.sh \
-      --config qwen3.5-397b-fp8-1p1d \
-      --baseline-config qwen3.5-397b-fp8-tp1-dp8-ep \
-      --base-url "http://127.0.0.1:$proxy_port" \
-      --skip-db-upload
-) || eval_rc=$?
+(cd "$repo_dir" && bash ./scripts/vllm/benchmarking/run_eval_flow.sh "${flow_args[@]}") \
+  || eval_rc=$?
 (cd "$(dirname "$ARTIFACTS_DIR")" && buildkite-agent artifact upload "$(basename "$ARTIFACTS_DIR")/**/*") \
   || { echo "WARNING: could not upload $ARTIFACTS_DIR"; publish_failed=1; }
 

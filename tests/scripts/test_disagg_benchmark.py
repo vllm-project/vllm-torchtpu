@@ -283,13 +283,15 @@ def _run_pod(
     vllm: str = _WRITE_RESULT,
     flow_rc: int | None = 0,
     artifacts_dir: str = "artifacts",
+    bq_env: dict[str, str] | None = None,
     *,
     fail_first_health: bool = False,
 ) -> tuple[subprocess.CompletedProcess, int]:
     """Runs the script as the manifest's pod does, from tmp_path/pod, with its
     paths, hosts and ports pointed at the stubs. flow_rc=None runs the real
-    run_eval_flow.sh; an int runs a stub that exits with it. Returns the run
-    and the proxy port."""
+    run_eval_flow.sh; an int runs a stub that exits with it. bq_env is the
+    BigQuery gate's environment, BQ_UPLOAD=1 outside Buildkite by default.
+    Returns the run and the proxy port."""
     repo = tmp_path / "repo"
     _write_exe(
         repo / ".buildkite" / "scripts" / "parse_gke_results.py",
@@ -350,7 +352,7 @@ def _run_pod(
         env={
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "STUB_LOG_DIR": str(tmp_path),
-            "BQ_UPLOAD": "1",
+            **({"BQ_UPLOAD": "1"} if bq_env is None else bq_env),
             "PYTHONPATH": str(tmp_path / "site"),
             "ARTIFACTS_DIR": artifacts_dir,
             "LM_EVAL_REQUEST_CACHE_ROOT": str(tmp_path / "lm_eval_cache"),
@@ -511,7 +513,6 @@ def test_the_accuracy_suites_run_after_the_cells_and_decide_the_exit_code(
         "qwen3.5-397b-fp8-tp1-dp8-ep",
         "--base-url",
         f"http://127.0.0.1:{proxy_port}",
-        "--skip-db-upload",
     ]
     assert _calls(tmp_path, "buildkite")[-1] == ["artifact", "upload", "artifacts/**/*"]
     assert (tmp_path / "buildkite.cwd").read_text().splitlines()[-1] == str(
@@ -519,7 +520,25 @@ def test_the_accuracy_suites_run_after_the_cells_and_decide_the_exit_code(
     )
 
 
+def _manifest_benchmark_env() -> dict[str, str]:
+    manifest = yaml.safe_load(_MANIFEST.read_text())
+    jobs = {j["name"]: j for j in manifest["spec"]["replicatedJobs"]}
+    container = jobs["benchmark"]["template"]["spec"]["template"]["spec"]["containers"][
+        0
+    ]
+    return {
+        item["name"]: str(item["value"])
+        for item in container["env"]
+        if "value" in item and not str(item["value"]).startswith("${")
+    }
+
+
 def test_the_accuracy_suites_pass_through_the_router(tmp_path, make_gateway):
+    benchmark_env = _manifest_benchmark_env()
+    assert benchmark_env["RUN_TYPE"] == "KUBE_DISAGG"
+    assert benchmark_env["TPU_ACCELERATOR_TYPE"] == "tpu7x"
+    assert benchmark_env["TPU_TOPOLOGY"] == "2x2x1"
+
     engine = make_gateway(model_ids=["Qwen/Qwen3.5-397B-A17B-FP8"])
     proc, _ = _run_pod(
         tmp_path,
@@ -527,6 +546,12 @@ def test_the_accuracy_suites_pass_through_the_router(tmp_path, make_gateway):
         _ROUTER_UP,
         flow_rc=None,
         artifacts_dir="perf_eval_results",
+        # BQ_UPLOAD=0 from the manifest keeps the real flow in dry-run SQL mode.
+        bq_env={
+            **benchmark_env,
+            "CI_RUNNER": "kube",
+            "BUILDKITE_COMMIT": "0123abcd",
+        },
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -540,11 +565,56 @@ def test_the_accuracy_suites_pass_through_the_router(tmp_path, make_gateway):
     assert schema["meta"]["total_trials"] == 24
     # json_schema's requests reached the engine through the router.
     assert ("POST", "/v1/chat/completions") in engine.requests
+    # Dry-run upload_results.py SQL reflects the chipless pod's manifest metadata.
+    assert "'KUBE_DISAGG'" in proc.stdout, proc.stdout
+    assert '"device_type": "tpu7x-2x2x1"' in proc.stdout, proc.stdout
+    assert "unknown-device" not in proc.stdout, proc.stdout
     assert _calls(tmp_path, "buildkite")[-1] == [
         "artifact",
         "upload",
         "perf_eval_results/**/*",
     ]
+
+
+# A main build outside a PR, and the one case that uploads. Each other case
+# changes one thing about it.
+_MAIN = {"BUILDKITE_BRANCH": "main", "BUILDKITE_PULL_REQUEST": "false"}
+_UPLOADS = {**_MAIN, "BQ_UPLOAD": "1"}
+_BQ_GATE = [
+    pytest.param(_UPLOADS, True, id="main"),
+    pytest.param({**_UPLOADS, "BUILDKITE_PULL_REQUEST": "123"}, False, id="pr"),
+    pytest.param({**_UPLOADS, "BUILDKITE_BRANCH": "dev"}, False, id="non-main-branch"),
+    pytest.param(_MAIN, False, id="bq-upload-unset"),
+]
+
+
+@pytest.mark.parametrize("env,uploads", _BQ_GATE)
+def test_bigquery_upload_is_on_only_with_bq_upload_on_main(env, uploads):
+    proc = subprocess.run(
+        [
+            _BASH,
+            "-c",
+            f'source "{_SCRIPT.parent / "disagg_proxy_lib.sh"}" && should_upload_bq',
+        ],
+        env={"PATH": "/usr/bin:/bin", **env},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert proc.returncode == (0 if uploads else 1), proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("env,uploads", _BQ_GATE)
+def test_the_cells_and_the_accuracy_rows_share_the_bigquery_gate(
+    tmp_path, make_gateway, env, uploads
+):
+    proc, _ = _run_pod(tmp_path, make_gateway().port, _ROUTER_UP, bq_env=env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(_calls(tmp_path, "parse_gke")) == (len(_CELLS) if uploads else 0)
+    flow_args = (tmp_path / "run_eval_flow.args").read_text().splitlines()
+    assert ("--skip-db-upload" not in flow_args) == uploads, flow_args
 
 
 def test_the_1p1d_config_matches_the_engines_it_evaluates(tmp_path):

@@ -211,6 +211,13 @@ spec:
                 # Off unless the step says otherwise; see pipeline_perf.yml.
                 - name: BQ_UPLOAD
                   value: "0"
+                # upload_results.py reads the pair's TPU shape from these env
+                # vars on kube runners; this pod is chipless, so GKE does not
+                # inject them.
+                - name: TPU_ACCELERATOR_TYPE
+                  value: "tpu7x"
+                - name: TPU_TOPOLOGY
+                  value: "2x2x1"
                 # Loading the torchtpu platform plugin on this CPU client makes
                 # vLLM's CLI call torch.device("tpu"), which fails without
                 # import torch_tpu.
