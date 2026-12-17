@@ -172,6 +172,53 @@ def test_owner_tail_follows_the_layer_owner_combine(monkeypatch):
     assert seen["streamed_combine"] is True
 
 
+@pytest.mark.parametrize("routing_dma", [False, True])
+def test_routing_dma_knob_reaches_the_exchange(monkeypatch, routing_dma):
+    seen = _exchange_keywords(monkeypatch, "" if routing_dma else "a2a_routing_dma")
+    assert seen["routing_dma"] is routing_dma
+
+
+@pytest.mark.parametrize("row_gather", [False, True])
+@pytest.mark.parametrize("row_scatter", [False, True])
+def test_row_copy_paths_reach_the_exchange(monkeypatch, row_gather, row_scatter):
+    off = [
+        name
+        for name, on in (
+            ("a2a_row_gather", row_gather),
+            ("a2a_row_scatter", row_scatter),
+            # The send index layout needs the row scatter.
+            ("a2a_send_rows_minor", row_scatter),
+        )
+        if not on
+    ]
+    seen = _exchange_keywords(monkeypatch, ",".join(off))
+    assert seen["sorted_plan"] is True
+    assert seen["row_gather"] is row_gather
+    assert seen["row_scatter"] is row_scatter
+
+
+@pytest.mark.parametrize("path", ["a2a_row_gather", "a2a_row_scatter"])
+def test_row_copy_paths_need_the_sorted_plan(monkeypatch, path):
+    other = {"a2a_row_gather": "a2a_row_scatter", "a2a_row_scatter": "a2a_row_gather"}
+    with pytest.raises(ValueError, match=f"{path} needs a2a_sorted_plan"):
+        _exchange_keywords(monkeypatch, f"a2a_sorted_plan,{other[path]}")
+
+
+@pytest.mark.parametrize("rows_minor", [False, True])
+def test_send_index_layout_reaches_the_exchange(monkeypatch, rows_minor):
+    seen = _exchange_keywords(monkeypatch, "" if rows_minor else "a2a_send_rows_minor")
+    assert seen["row_scatter"] is True
+    assert seen["send_index_rows_minor"] is rows_minor
+
+
+def test_send_index_layout_needs_the_row_scatter(monkeypatch):
+    with pytest.raises(ValueError, match="a2a_send_rows_minor needs a2a_row_scatter"):
+        _exchange_keywords(monkeypatch, "a2a_row_scatter")
+    seen = _exchange_keywords(monkeypatch, "a2a_row_scatter,a2a_send_rows_minor")
+    assert seen["row_scatter"] is False
+    assert seen["send_index_rows_minor"] is False
+
+
 # EP rank 3 of the 8 ranks the admission tests run on.
 WORLD, RANK = 8, 3
 
@@ -228,19 +275,20 @@ def test_admission_names_what_the_exchange_cannot_serve(
         ragged_a2a.admit_ragged_a2a(layer, method)
 
 
-def test_prebuild_arms_the_method_and_builds_its_ops(monkeypatch):
+@pytest.mark.parametrize("scaled", [True, False])
+def test_prebuild_arms_the_method_and_builds_its_ops(monkeypatch, scaled):
     built = []
     monkeypatch.setattr(ragged_a2a, "_get_op", lambda **kw: built.append(kw))
     method = SimpleNamespace()
     layer = _layer()
     assert not ragged_a2a.ragged_a2a_supported(method)
-    ragged_a2a.prebuild_ragged_a2a_moe(layer, method, activation="silu")
+    ragged_a2a.prebuild_ragged_a2a_moe(layer, method, activation="silu", scaled=scaled)
     assert ragged_a2a.ragged_a2a_supported(method)
     assert getattr(layer, ragged_a2a.OWNER_SHARED_OUTPUT_ATTR) is None
     # No owner-combine facts on the layer: only the plain op.
     assert getattr(layer, decode_switches.OWNER_COMBINE_ATTR) is False
     assert [kw["shared"] for kw in built] == [False]
-    assert all(kw["topk"] == 2 for kw in built)
+    assert all(kw["scaled"] is scaled and kw["topk"] == 2 for kw in built)
 
 
 def _dp2_tp4_layout(monkeypatch, **changes):
@@ -309,15 +357,17 @@ def test_mesh_refuses_devices_out_of_ep_rank_order(monkeypatch):
         ragged_a2a.get_dp_tp_mesh()
 
 
+@pytest.mark.parametrize("scaled", [True, False])
 @pytest.mark.parametrize("shared", [False, True])
 def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(
-    monkeypatch, shared
+    monkeypatch, shared, scaled
 ):
     """The torch bridge: every operand gains the two unit mesh axes, the ids
     go in as int32 and the first expert as a 1-element vector, and the op's
     [1, 1, S, H] result comes back as the tokens' [S, H]. With the owner
-    combine's shared-expert partial, the op built is the 9-operand one and
-    hands the partial to the exchange."""
+    combine's shared-expert partial, the op built takes it as a last operand
+    and hands it to the exchange; unscaled experts send no scales and the
+    exchange gets ``None`` for both."""
     monkeypatch.setattr(
         ragged_a2a, "get_dp_tp_mesh", lambda: SimpleNamespace(shape={"dp": 2, "tp": 4})
     )
@@ -354,6 +404,8 @@ def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(
     ids = torch.randint(0, 8, (tokens, topk), dtype=torch.int64)
     experts_start = torch.tensor(4, dtype=torch.int32)
     shared_output = torch.randn(tokens, hidden) if shared else None
+    if not scaled:
+        s1 = s2 = None
     out = ragged_a2a.ragged_a2a_fused_moe_gmm(
         hidden_states=x,
         w1=w1,
@@ -369,20 +421,23 @@ def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(
         owner_combine=shared,
     )
     args = seen["args"]
-    want = (x, w1, w2, s1, s2, weights, ids, experts_start.reshape(1))
+    scales = (s1, s2) if scaled else ()
+    want = (x, w1, w2, *scales, weights, ids, experts_start.reshape(1))
     if shared:
         want += (shared_output.to(x.dtype),)
     assert len(seen["specs"]) == len(want)
     assert [tuple(a.shape) for a in args] == [(1, 1, *t.shape) for t in want]
     for got, t in zip(args, want, strict=True):
         assert torch.equal(got.reshape(t.shape).to(t.dtype), t)
-    assert args[6].dtype == torch.int32
+    assert args[len(scales) + 4].dtype == torch.int32
     assert out.shape == x.shape and torch.equal(out, x + 1)
     exchange_args, exchange_kwargs = seen["exchange"]
     assert len(exchange_args) == 8
     assert exchange_kwargs["owner_combine"] is shared
+    if not scaled:
+        assert exchange_args[3] is None and exchange_args[4] is None
     if shared:
-        assert exchange_kwargs["shared"] is args[8]
+        assert exchange_kwargs["shared"] is args[-1]
     else:
         assert "shared" not in exchange_kwargs
 
@@ -396,3 +451,20 @@ def test_ray_workers_get_the_exchange_settings():
         "TPU_MOE_A2A_ROUTE_CAPACITY",
     ):
         assert name in TpuPlatform.additional_env_vars
+
+
+def test_the_op_needs_both_scales_or_neither(monkeypatch):
+    monkeypatch.setattr(ragged_a2a, "_get_op", lambda **kw: None)
+    with pytest.raises(ValueError, match="both expert scales or neither"):
+        ragged_a2a.ragged_a2a_fused_moe_gmm(
+            torch.zeros(4, 8),
+            torch.zeros(2, 8, 8),
+            torch.zeros(2, 4, 8),
+            torch.zeros(2, 1, 8),
+            None,
+            torch.zeros(4, 2),
+            torch.zeros(4, 2, dtype=torch.int32),
+            torch.zeros((), dtype=torch.int32),
+            topk=2,
+            activation="silu",
+        )
