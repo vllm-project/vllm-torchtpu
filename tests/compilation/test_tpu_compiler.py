@@ -1893,13 +1893,14 @@ class TestTpuCompilerCache:
         with open(path, "rb") as f:
             assert pickle.load(f).fingerprint is not None
 
-    def test_load_replays_a_rank_dependent_graph_without_fingerprint(
+    def test_load_recompiles_a_rank_dependent_graph_without_fingerprint(
         self, tmp_path, monkeypatch
     ):
         """A rank-dependent graph that cannot be fingerprinted (a rooted
-        collective, an unresolved group) is never peer-replayed or stored, so
-        its artifact is this rank's own: `load` replays it on every warm start
-        instead of recompiling each time."""
+        collective, an unresolved group) is never peer-replayed or stored.
+        `load` does not trust its artifact either: it recompiles the graph on
+        every warm start and overwrites the artifact (declared divergence from
+        main, which replays it from the rank's own directory)."""
         import pickle
 
         import torch
@@ -1928,7 +1929,7 @@ class TestTpuCompilerCache:
                 Range(start=1, end=4096),
             )
             assert out() == "entry-from-rank-0"
-        assert compiled == [0]
+        assert compiled == [0, 0, 0]
         assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
 
 
