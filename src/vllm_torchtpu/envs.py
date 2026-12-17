@@ -221,7 +221,9 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
+    VLLM_TPU_OFFLOAD_YOUNG_GUARD: str = "passes"
     VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE: bool = False
+    VLLM_TPU_OFFLOAD_LOAD_FENCE: str = "off"
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
@@ -344,6 +346,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEEDED_SAMPLING: bool = False
     VLLM_TPU_STAGE_ENTRIES_CACHE: bool = False
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
+    VLLM_TPU_DRAFT_SEED_WARM_ALL: bool = False
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
     VLLM_TPU_GLUE_FOLD: bool = False
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
@@ -368,6 +371,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
     VLLM_TPU_KVL_INWAIT: bool = False
     VLLM_TPU_KVL_OFFTHREAD: bool = False
+    QWEN4_EXP_PD_LOCAL_ADMISSION: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
     VLLM_TPU_KV_TWIN_GROUPS: bool = False
@@ -394,6 +398,7 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_AOT_SKIP: str = ""
     VLLM_TPU_L6_AOT_SKIP_CHECK: int = 0
     VLLM_TPU_S3_SUBMARKS: bool = False
+    VLLM_TPU_S3_REGISTER_AHEAD_CLIP: bool = False
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
     VLLM_TPU_L6_AB_CLASSES: int = 2
     VLLM_TPU_L6_AB_STEPS: int = 0
@@ -1682,6 +1687,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": env_nonnegative_int(
         "VLLM_TPU_OFFLOAD_VICTIM_ASYNC", 0
     ),
+    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: when a freed block is old enough
+    # for a victim store (either path) to copy it. "passes" (default):
+    # pipeline_parallel_size + 2 connector passes since the free. "written":
+    # the engine has taken the model output of the pass the block was freed in
+    # (or the next one, for a free between passes); the last stage replies only
+    # after the copy gate, so every stage's writes of that pass have run, at any
+    # number of passes in flight. A young block is skipped, never waited on.
+    # Host-only (offload/victim.py, offload/raiden_connector.py).
+    "VLLM_TPU_OFFLOAD_YOUNG_GUARD": env_with_choices(
+        "VLLM_TPU_OFFLOAD_YOUNG_GUARD", "passes", ["passes", "written"]
+    ),
     # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: exclusive restore. Once a load
     # from the host tier lands, its local host copy is evicted via
     # KVCacheStore.evict (which erases only unpinned host entries), so the tier
@@ -1689,6 +1705,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stores it again. Needs a Raiden build with KVCacheStore.evict. Host-only.
     "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE", default=False
+    ),
+    # Host-tier loads (TPURaidenOffloadingConnector): a load into a block that
+    # a request scheduled in a pass not yet taken held (the last pass that
+    # scheduled any holder, kept across frees) may land under that pass's
+    # last-stage write. "on": such a load waits for the device fence store jobs
+    # wait on; every other load is submitted at once. "count": every load is
+    # submitted at once and those against the rule are counted
+    # (loads_violating on the tier telemetry line). "off" (default): no hooks,
+    # no counts. Host-only (offload/load_fence.py).
+    "VLLM_TPU_OFFLOAD_LOAD_FENCE": env_with_choices(
+        "VLLM_TPU_OFFLOAD_LOAD_FENCE", "off", ["on", "count", "off"]
     ),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
@@ -2239,6 +2266,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(
         "VLLM_TPU_DEFER_PREV_RESULTS_WAIT", default=False
     ),
+    # Qwen3.8 MTP warm-up (experimental spec_decode/eagle3.py
+    # _precompile_draft_seed): a prefill-only drafter also warms the draft seed
+    # program at every request count 1..max_num_reqs, the index lengths its
+    # device_seed bootstrap can take. Warm-up only: the same programs.
+    "VLLM_TPU_DRAFT_SEED_WARM_ALL": env_bool(
+        "VLLM_TPU_DRAFT_SEED_WARM_ALL", default=False
+    ),
     # Spec decode on hybrid models: scatter post-verify mamba read offsets of
     # all groups in one compiled program.
     "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
@@ -2327,6 +2361,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # most 4 steps in a row. Every program and its inputs are the same.
     # Host-only.
     "VLLM_TPU_KVL_OFFTHREAD": env_bool("VLLM_TPU_KVL_OFFTHREAD", default=False),
+    # A staged Qwen4Exp decode admits Stage-3 loads without the TP CPU
+    # collectives of the submit pass (models/qwen4_exp/experimental/
+    # admit_local.py): staging pages are released only in an engine-named
+    # step, each rank reserves from its own free map with the engine's clock
+    # for parked deadlines, followers stage no submit task, and the engine
+    # compares a per-pass digest of every rank's admission state. The outcome
+    # broadcast stays. Read here rather than in the experimental envs, whose
+    # every name enters the qwen4_exp compile key. Host-only.
+    "QWEN4_EXP_PD_LOCAL_ADMISSION": env_bool(
+        "QWEN4_EXP_PD_LOCAL_ADMISSION", default=False
+    ),
     # Incremental block-table staging (layers/core/attention_metadata.py):
     # track dirty rows per BlockTable and pack only mutated rows when geometry
     # is unchanged.
@@ -2414,6 +2459,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Diagnostic sub-marks for Stage-3 KV load submit phases
     # (distributed/kv_transfer/stage3_async.py; host-only).
     "VLLM_TPU_S3_SUBMARKS": env_bool("VLLM_TPU_S3_SUBMARKS", default=False),
+    # Stage-3 register-ahead (TPU_RAIDEN_STAGE3_REGISTER_AHEAD) clips each
+    # token group's block table to the pages the computed tokens cover before
+    # it publishes the send, as vLLM's finish clips its tables. Without it, a
+    # prompt whose computed prefix ends on a page boundary carries the page the
+    # speculative lookahead slot opened, and the send is refused as incomplete.
+    # Host-only (scheduler side).
+    "VLLM_TPU_S3_REGISTER_AHEAD_CLIP": env_bool(
+        "VLLM_TPU_S3_REGISTER_AHEAD_CLIP", default=False
+    ),
     # q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per
     # process, read per step, never at trace time). A lever value is 0 / 1 /
     # ab:<classes>: the A/B window clock (period in ms, or a step count; set
