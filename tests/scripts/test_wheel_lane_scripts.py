@@ -41,6 +41,9 @@ import yaml
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BUILDKITE = _REPO_ROOT / ".buildkite"
 _SCRIPTS_DIR = _BUILDKITE / "scripts"
+# A full commit SHA for BUILDKITE_COMMIT, which the wheel scripts fall back to
+# when their checkout has no .git.
+_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 _spec = importlib.util.spec_from_file_location(
     "wheel_utils", _SCRIPTS_DIR / "wheel_utils.py"
@@ -247,22 +250,26 @@ class TestWheelLaneScripts(unittest.TestCase):
         (self.stub / "meta" / "release-version").write_text(version, encoding="utf-8")
         script = str(_BUILDKITE / "scripts" / "build_core_wheel.sh")
         # PYTHON=false stops the script where it would make its build venv, so
-        # nothing is built and nothing is fetched.
+        # nothing is built and nothing is fetched. The script checks which
+        # commit it builds from (release_revision) before PyPI. Where the
+        # checkout has no .git (the CI image), that is BUILDKITE_COMMIT, so a
+        # fixed one keeps the test from depending on the environment.
         venv = "could not create a venv"
+        env = {"PYTHON": "false", "BUILDKITE_COMMIT": _COMMIT}
 
-        skipped = self._bash(script, "--skip-pypi-check", PYTHON="false")
+        skipped = self._bash(script, "--skip-pypi-check", **env)
         self.assertIn(venv, skipped.stderr)
         self.assertEqual(self._log("curl.log"), "")
 
         # Without the argument the check runs, as in a release.
-        unset = self._bash(script, PYTHON="false")
+        unset = self._bash(script, **env)
         self.assertIn("PUBLISH_PYPI) is not set", unset.stderr)
         self.assertNotIn(venv, unset.stderr)
-        checked = self._bash(script, PYTHON="false", PUBLISH_PYPI="vllm-torchtpu-core")
+        checked = self._bash(script, PUBLISH_PYPI="vllm-torchtpu-core", **env)
         self.assertIn(venv, checked.stderr)
         self.assertIn(f"/pypi/vllm-torchtpu-core/{version}/json", self._log("curl.log"))
 
-        unknown = self._bash(script, "--nope", PYTHON="false")
+        unknown = self._bash(script, "--nope", **env)
         self.assertNotEqual(unknown.returncode, 0)
         self.assertIn("unknown argument '--nope'", unknown.stderr)
 
@@ -300,11 +307,10 @@ class TestWheelLaneScripts(unittest.TestCase):
         (self.stub / "meta" / "release-version").write_text("1.2.3", encoding="utf-8")
         script = str(root / ".buildkite/release/build_vllm_torchtpu_wheel.sh")
         # The tree has no .git: the commit it is built from is Buildkite's.
-        commit = "0123456789abcdef0123456789abcdef01234567"
-        done = self._bash(script, BUILDKITE_COMMIT=commit)
+        done = self._bash(script, BUILDKITE_COMMIT=_COMMIT)
         self.assertEqual(done.returncode, 0, done.stderr)
         overridden = self._bash(
-            script, BUILDKITE_COMMIT=commit, VLLM_REF_OVERRIDE="abc123"
+            script, BUILDKITE_COMMIT=_COMMIT, VLLM_REF_OVERRIDE="abc123"
         )
         self.assertEqual(overridden.returncode, 0, overridden.stderr)
         self.assertEqual(
