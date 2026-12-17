@@ -205,7 +205,8 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 ### Vocab-parallel sampling
 
 `--additional-config '{"tpu_vocab_parallel_sampling": "<mode>"}'` selects
-vocabulary-parallel LM-head sampling (off by default, `"off"`):
+vocabulary-parallel LM-head sampling (off by default, `"off"`; Inkling-2-Mini
+defaults to `"all"`):
 
 - `"greedy"` enables vocabulary-parallel argmax on all-greedy steps without
   logprobs, structured outputs, `min_tokens`, or `repetition_penalty`.

@@ -63,6 +63,7 @@ from vllm_torchtpu.models.inkling2_mini.hf_config import (
 from vllm_torchtpu.models.inkling2_mini.kernels import attn_res_mix
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 from vllm_torchtpu.models.vllm import register_models
+from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY as KEY
 from vllm_torchtpu.tpu_info import get_chip_version
 
 BF16, FP32 = torch.bfloat16, torch.float32
@@ -195,6 +196,7 @@ def _hook_config(tmp_path, *, tp=8, quantization="modelopt_fp4", **overrides):
         speculative_config=None,
         lora_config=None,
         kv_transfer_config=None,
+        additional_config={},
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -216,6 +218,14 @@ def test_hook_loads_the_checkpoint_format_and_turns_off_prefix_caching(
     assert quant_config.mxfp8_layers == frozenset(RELEASED_MXFP8_LAYERS)
     assert vllm_config.cache_config.enable_prefix_caching is False
     assert vllm_config.cache_config.sliding_window is None
+
+
+@pytest.mark.parametrize("launch,expected", [({}, "all"), ({KEY: "off"}, "off")])
+def test_hook_defaults_vocab_parallel_sampling(tmp_path, launch, expected):
+    """Vocab-parallel sampling is on unless the launch picks a mode."""
+    vllm_config = _hook_config(tmp_path, additional_config=dict(launch))
+    TPUInkling2LoopConfig.verify_and_update_config(vllm_config)
+    assert vllm_config.additional_config[KEY] == expected
 
 
 def test_quant_config_refuses_the_modelopt_stub():

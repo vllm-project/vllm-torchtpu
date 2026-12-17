@@ -48,6 +48,7 @@ class TPUInkling2LoopConfig(VerifyAndUpdateConfig):
         _check_features(vllm_config)
         _check_parallelism(vllm_config)
         _load_quant_config(vllm_config)
+        _default_vocab_parallel_sampling(vllm_config)
         cache_config = vllm_config.cache_config
         # The conv states live in per-layer runner slots (conv_state.Inkling2ConvState),
         # which a prefix-cache hit cannot restore.
@@ -60,6 +61,23 @@ class TPUInkling2LoopConfig(VerifyAndUpdateConfig):
         # Windows are set per layer (None on the global layers); Attention
         # falls back to `cache_config.sliding_window` and would window them.
         cache_config.sliding_window = None
+
+
+def _default_vocab_parallel_sampling(vllm_config: VllmConfig) -> None:
+    """Samples from each rank's LM-head shard unless the launch picks a mode:
+    only per-row (value, id) pairs cross TP, not the fp32 [rows, vocab]
+    logits (runner/distributed_sampling.py)."""
+    # Imports torch.
+    from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
+
+    additional_config = vllm_config.additional_config
+    if VOCAB_PARALLEL_SAMPLING_KEY not in additional_config:
+        additional_config[VOCAB_PARALLEL_SAMPLING_KEY] = "all"
+        logger.info(
+            "Inkling2 on TPU: additional_config[%r] defaults to 'all'; set it to "
+            "'off' to sample from the gathered full logits.",
+            VOCAB_PARALLEL_SAMPLING_KEY,
+        )
 
 
 def _load_quant_config(vllm_config: VllmConfig) -> None:
