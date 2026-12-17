@@ -204,6 +204,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `VLLM_TPU_QSA_DCP_FINE_PREFIX` | `False` | With blocks split over ranks inside the model (Qwen3.8's main-KV DCP): prefix-cache hits at the hash unit (B) instead of the D*B scheduler block, with copy-on-write of a partially hit block (vllm_torchtpu/__init__.py _patch_vllm_qsa_dcp_fine_prefix_hits). |
 | `VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR` | `False` | With it: keep VLLM_TPU_QSA_DCP_FINE_PREFIX on when the KV connector is a CPU offloading one. Off: any KV connector turns the fine hits off. |
 | `VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL` | `False` | With it: at request free, also register partial entries at the hash boundaries inside the request's last block (next turns resuming past the previous output), not only at the prompt's last boundary. |
+| `VLLM_TPU_KV_LOAD_STARTS_PER_STEP` | `0` | Scheduler: at most this many remote KV loads start in one schedule pass of a KV-consumer engine; the other waiting requests keep their queue order for the next pass (core/kv_load_pacing.py). 0 = no cap. Host-only. |
 
 ---
 

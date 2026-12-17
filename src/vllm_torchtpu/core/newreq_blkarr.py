@@ -58,7 +58,7 @@ _PATCH_FLAG = "_tpu_newreq_blkarr_patch"
 # MultiGroupBlockTable / GPUModelRunner._update_states.
 FROM_REQUEST_SHA256 = "4697db0a90704a7b3f7c3ca6b6eb1b8ccd0fe78a45ff49b4f726b1c61f41bb63"
 ADD_REQUEST_SHA256 = "9f2851de055dfe0de53c9e4a29350ca4f8f618377b90b09c9855cf79a5f88db4"
-WORKER_DEPS_SHA256 = "940d4bdad9c63c2b5d059c8c26750eed930bfa8e06d021bc516ef8cf78f774c3"
+WORKER_DEPS_SHA256 = "64eda1d7aef709438cc83951669813425647151ecf5ee7edf757ced1c3680d0a"
 
 _state: dict[str, Any] = {"runner": None}
 
