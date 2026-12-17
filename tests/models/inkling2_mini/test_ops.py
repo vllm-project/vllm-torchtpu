@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 from dataclasses import dataclass
 
@@ -689,6 +690,89 @@ def test_short_conv_row_blocks_equal_one_step(channels: int, layout: str) -> Non
     )
 
 
+@pytest.mark.parametrize(
+    "reqs,num_tokens",
+    [
+        (_CONV_DECODE_REQS, 8),
+        ([Req(5, 1)] * 9, 16),
+        (_CONV_REQS, 32),
+        ([Req(5, 1)] * 9, 32),
+        ([Req(2, 1), Req(0, 2), Req(1, 3), Req(6, 1), Req(0, 1)], 16),
+        ([Req(5, 1)] * 3 + [Req(0, 4)], 32),
+        ([Req(5, 1)] * 6 + [Req(0, 50), Req(3, 2)], sconv._STEP_KERNEL_MAX_TOKENS),
+    ],
+    ids=[
+        "decode_bucket_below",
+        "decode",
+        "mixed",
+        "decode_32",
+        "short_heads",
+        "padded",
+        "large",
+    ],
+)
+def test_planes_path_matches_per_stream_kernels(
+    reqs: list[Req], num_tokens: int
+) -> None:
+    """A visit's convs on the planes path (the key/value call reads every
+    stream's windows, the later calls take them from its planes) give bitwise
+    the ys and pools of one state read per stream, a dynamic-tap visit
+    included."""
+    rng = np.random.default_rng(5)
+    widths = (128, 128, 256, 256)  # key, value, attention output, MoE output
+    offsets = [int(o) for o in np.cumsum((0, *widths))]
+    num_visits, num_slots, max_num_seqs = 2, 12, 10
+    state_indices = np.zeros(max_num_seqs, np.int32)
+    state_indices[: len(reqs)] = rng.permutation(np.arange(1, num_slots))[: len(reqs)]
+    state_indices[-1] = -1
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    metadata = tuple(map(jnp.asarray, (state_indices, qsl, dist, seq_lens)))
+    pools = [
+        jnp.asarray(_bf16(rng, (num_slots, _KERNEL, offsets[-1])))
+        for _ in range(num_visits)
+    ]
+    xs = [[_bf16(rng, (num_tokens, w)) for w in widths] for _ in range(num_visits)]
+    taps = [[_bf16(rng, (_KERNEL, w)) for w in widths] for _ in range(num_visits)]
+    dyns = [None, tuple(_bf16(rng, (num_tokens, 1, _KERNEL)) for _ in range(2))]
+    # The planes kernels at every size they take, whatever on_planes_path picks.
+    on_path = num_tokens <= sconv.PLANES_MAX_TOKENS
+
+    def per_stream(pools):
+        ys = []
+        for v in range(num_visits):
+            for lo, hi in ((0, 2), (2, 3), (3, 4)):
+                out, pools[v] = sconv.ragged_short_convs(
+                    xs[v][lo:hi], pools[v], taps[v][lo:hi],
+                    dyns[v] if lo == 0 else None, *metadata,
+                    chan_offset=offsets[lo], interpret=True,
+                )  # fmt: skip
+                ys += out
+        return ys, pools
+
+    def planes_path(pools):
+        ys = []
+        for v in range(num_visits):
+            (k, vv), planes, pools[v] = sconv._planes_kv(
+                pools[v], tuple(xs[v][:2]), tuple(taps[v][:2]), dyns[v],
+                metadata, on_path=on_path, interpret=True,
+            )  # fmt: skip
+            ys += [k, vv]
+            for i in (2, 3):
+                y, pools[v] = sconv._planes_conv(
+                    pools[v], xs[v][i], taps[v][i], planes, metadata,
+                    chan_offset=offsets[i], interpret=True,
+                )  # fmt: skip
+                ys.append(y)
+        return ys, pools
+
+    ys_a, pools_a = jax.jit(per_stream)(list(pools))
+    ys_b, pools_b = jax.jit(planes_path)(list(pools))
+    for a, b in zip([*ys_a, *pools_a], [*ys_b, *pools_b], strict=True):
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint16), np.asarray(b).view(np.uint16)
+        )
+
+
 @pytest.mark.parametrize("heads", [None, 1], ids=["static", "dynamic"])
 @pytest.mark.parametrize(
     "num_tokens",
@@ -1005,6 +1089,22 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             )  # fmt: skip
             assert k.shape == v.shape == x.shape
             assert k.dtype == v.dtype == x.dtype
+
+        pool = torch.empty(5, _KERNEL, 128, dtype=torch.bfloat16)
+        conv_meta = (torch.empty(seqs, dtype=torch.int32), *meta.values())
+        dyn = torch.empty(t, 1, _KERNEL)
+        for on_path, dyn_taps in itertools.product((False, True), (None, (dyn, dyn))):
+            k, v, planes = sconv.planes_kv_convs(
+                pool, (x, x), (torch.empty(_KERNEL, 32),) * 2, dyn_taps,
+                conv_meta, on_path,
+            )  # fmt: skip
+            assert k.shape == v.shape == x.shape
+            assert [p.shape for p in planes] == [(t if on_path else 0, 128)] * 2
+            assert all(p.dtype == torch.int32 for p in planes)
+            y = sconv.planes_conv(
+                pool, x, torch.empty(_KERNEL, 32), planes, conv_meta, 64
+            )
+            assert y.shape == x.shape
 
         h = torch.empty(t, 256, dtype=torch.bfloat16)
         total = torch.empty(1, dtype=torch.int32)

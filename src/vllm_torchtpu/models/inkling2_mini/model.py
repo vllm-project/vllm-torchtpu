@@ -93,6 +93,7 @@ from .kernels import attn_res_mix
 from .ops import attention, attn_res
 from .ops.all_reduce import Inkling2AllReduce
 from .ops.lm_head import Inkling2LMHeadMethod, fp32_accumulate_matmul_nt
+from .ops.sconv import ConvPlanes
 
 WeightLoader = Callable[[torch.Tensor, torch.Tensor], None]
 # The message gates of a core layer, in message order (checkpoint names:
@@ -432,7 +433,9 @@ class Inkling2Attention(nn.Module):
         xv: torch.Tensor,
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, ConvPlanes | None]:
+        """The attention output and the visit's conv-state planes
+        (``Inkling2ConvState.conv_pair``)."""
         num_tokens, dtype = xq.shape[0], xq.dtype
         conv_state = caches.conv_state
         q, _ = self.wq_du(xq)
@@ -454,7 +457,7 @@ class Inkling2Attention(nn.Module):
                 self._dynamic_taps(self.k_dyn_proj, xk),
                 self._dynamic_taps(self.v_dyn_proj, xv),
             )
-        k, v = conv_state.conv_pair(
+        k, v, planes = conv_state.conv_pair(
             (k, v), (self.k_taps, self.v_taps), ConvStream.KEY, dyn_taps
         )
         k = l2_clip(k.view(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(dtype)
@@ -467,7 +470,7 @@ class Inkling2Attention(nn.Module):
             dtype
         )
         out, _ = self.wo_ud(out)
-        return out
+        return out, planes
 
     def _attend(
         self,
@@ -706,8 +709,11 @@ class Inkling2DecoderLayer(nn.Module):
                     for kind, x, m in zip(MESSAGE_KINDS, inputs, messages, strict=False)
                 ]
             xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
-        a = self.attn(xq, xk, xv, None if self.is_local else tau, caches)
-        a = caches.conv_state.conv(a, self.attn_taps, ConvStream.ATTN_OUT)
+        # planes: the visit's conv states, read once by the key/value convs.
+        a, planes = self.attn(xq, xk, xv, None if self.is_local else tau, caches)
+        a = caches.conv_state.conv(
+            a, self.attn_taps, ConvStream.ATTN_OUT, planes=planes
+        )
 
         if self.is_block_boundary:
             blocks = [*blocks, h]
@@ -743,7 +749,9 @@ class Inkling2DecoderLayer(nn.Module):
         # Row blocks stay apart through the conv, so the first block's conv
         # runs while the second block's all-reduce is still in flight.
         parts = self.mlp(mlp_parts)
-        parts = caches.conv_state.conv_rows(parts, self.mlp_taps, ConvStream.MLP_OUT)
+        parts = caches.conv_state.conv_rows(
+            parts, self.mlp_taps, ConvStream.MLP_OUT, planes
+        )
         out = parts[0] if len(parts) == 1 else torch.cat(parts)
         return (partial + out.float()).to(dtype)
 

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -43,6 +44,10 @@ from torch.tpu import pallas
 from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
 from vllm_torchtpu.models.inkling2_mini.kernels.scatter_row_pairs import (
     scatter_row_pairs,
+)
+from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_planes import (
+    planes_fit,
+    short_conv_planes_step,
 )
 from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_rows import (
     rows_fit,
@@ -57,6 +62,14 @@ from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_step import (
 # step-kernel call when it fits VMEM. Its fp32 staging grows with the token
 # count, so larger steps take the path that tiles the rows.
 _STEP_KERNEL_MAX_TOKENS = 128
+# On steps of more than PLANES_MIN_TOKENS and up to PLANES_MAX_TOKENS tokens
+# (the 32-token decode bucket) a layer visit's first conv reads every stream's
+# state and its later convs take it from there (``planes_kv_convs``); other
+# steps read state per stream. The 16-token bucket stays per stream: in that
+# program the planes made the MoE routing fusion and all-reduces slower than
+# the conv kernels they saved.
+PLANES_MIN_TOKENS = 16
+PLANES_MAX_TOKENS = 32
 
 
 def taps_by_lag(conv_weight: torch.Tensor) -> torch.Tensor:
@@ -154,28 +167,18 @@ def ragged_short_convs(
         )
     channels = offsets[-1] - chan_offset
 
-    num_valid_seqs, qsl, query_lens = clip_query_start_loc(
-        query_start_loc, request_distribution
-    )
-    total_tokens = jnp.minimum(qsl[-1], num_tokens)
-    seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
-    valid_slot = (state_indices >= 0) & (state_indices < num_slots)
-    active = valid_slot & (seq < num_valid_seqs)
-    use_state = active & (seq_lens > query_lens)
-    keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
+    slots = _request_slots(
+        num_tokens, num_slots, state_indices, query_start_loc,
+        request_distribution, seq_lens,
+    )  # fmt: skip
+    qsl, query_lens, total_tokens = slots.qsl, slots.query_lens, slots.total_tokens
+    use_state, keep = slots.use_state, slots.keep
+    read_slots, write_slots = slots.read_slots, slots.write_slots
     step_weights_shape = (
         (kernel_size, channels)
         if dyn_taps is None
         else (kernel_size, num_tokens, channels)
     )
-    # Each slot takes the new rows of the first kept request that owns it.
-    earlier = seq[None, :] < seq[:, None]
-    shadowed = jnp.any(
-        earlier & keep[None, :] & (state_indices[None, :] == state_indices[:, None]),
-        axis=1,
-    )
-    read_slots = jnp.where(use_state, state_indices, -1)
-    write_slots = jnp.where(keep & ~shadowed, state_indices, -1)
 
     # The streams take the step kernel together or not at all.
     if num_tokens > _STEP_KERNEL_MAX_TOKENS or not step_fits(
@@ -216,15 +219,7 @@ def ragged_short_convs(
             ys.append(y)
         return tuple(ys), pool
 
-    weights = list(taps)
-    if dyn_taps is not None:
-        for i, (x, dyn) in enumerate(zip(xs, dyn_taps)):
-            per_channel = jnp.repeat(
-                dyn.astype(jnp.float32), x.shape[1] // dyn.shape[1], 1
-            )
-            weights[i] = taps[i].astype(jnp.float32)[:, None, :] + jnp.transpose(
-                per_channel, (2, 0, 1)
-            )
+    weights = _step_weights(xs, taps, dyn_taps)
     return short_conv_step(
         xs,
         pool,
@@ -238,6 +233,71 @@ def ragged_short_convs(
         chan_offset=chan_offset,
         interpret=interpret,
     )
+
+
+class _RequestSlots(NamedTuple):
+    qsl: jax.Array  # [S + 1] clipped to the valid requests
+    query_lens: jax.Array  # [S]
+    total_tokens: jax.Array  # scalar: real tokens of the step
+    use_state: jax.Array  # [S] the request reads its carried state
+    keep: jax.Array  # [S] the request's new state is kept
+    read_slots: jax.Array  # [S] slot of the carried state, -1 for none (zeros)
+    write_slots: jax.Array  # [S] slot taking the new state, -1 for none
+
+
+def _request_slots(
+    num_tokens: int,
+    num_slots: int,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+) -> _RequestSlots:
+    """Which pool slot each request of the step reads and writes."""
+    max_num_seqs = state_indices.shape[0]
+    num_valid_seqs, qsl, query_lens = clip_query_start_loc(
+        query_start_loc, request_distribution
+    )
+    total_tokens = jnp.minimum(qsl[-1], num_tokens)
+    seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
+    valid_slot = (state_indices >= 0) & (state_indices < num_slots)
+    active = valid_slot & (seq < num_valid_seqs)
+    use_state = active & (seq_lens > query_lens)
+    keep = active & (query_lens > 0) & (qsl[1:] <= total_tokens)
+    # Each slot takes the new rows of the first kept request that owns it.
+    earlier = seq[None, :] < seq[:, None]
+    shadowed = jnp.any(
+        earlier & keep[None, :] & (state_indices[None, :] == state_indices[:, None]),
+        axis=1,
+    )
+    return _RequestSlots(
+        qsl=qsl,
+        query_lens=query_lens,
+        total_tokens=total_tokens,
+        use_state=use_state,
+        keep=keep,
+        read_slots=jnp.where(use_state, state_indices, -1),
+        write_slots=jnp.where(keep & ~shadowed, state_indices, -1),
+    )
+
+
+def _step_weights(
+    xs: Sequence[jax.Array],
+    taps: Sequence[jax.Array],
+    dyn_taps: Sequence[jax.Array] | None,
+) -> list[jax.Array]:
+    """The step kernels' weights per stream: the static taps ``[K, C]``, or
+    with dynamic taps fp32 per-token weights ``[K, T, C]``."""
+    if dyn_taps is None:
+        return list(taps)
+    weights = []
+    for x, stream_taps, dyn in zip(xs, taps, dyn_taps, strict=True):
+        per_channel = jnp.repeat(dyn.astype(jnp.float32), x.shape[1] // dyn.shape[1], 1)
+        weights.append(
+            stream_taps.astype(jnp.float32)[:, None, :]
+            + jnp.transpose(per_channel, (2, 0, 1))
+        )
+    return weights
 
 
 def _xla_short_conv(
@@ -416,6 +476,98 @@ def _merge_heads(
     )
 
 
+def on_planes_path(
+    num_tokens: int, pool: jax.Array | torch.Tensor, kernel_size: int, num_seqs: int
+) -> bool:
+    """Whether a step's visits share one state read per visit (the planes
+    path). Only the token count may be symbolic (in a trace), so it is
+    compared last and only against a constant: anything else would
+    specialize the traced bucket."""
+    return (
+        kernel_size == 4
+        and tuple(pool.shape[1:2]) == (4,)
+        and str(pool.dtype).endswith("bfloat16")
+        and planes_fit(PLANES_MAX_TOKENS, pool.shape[2], pool.shape[2], num_seqs)
+        and PLANES_MIN_TOKENS < num_tokens <= PLANES_MAX_TOKENS
+    )
+
+
+def _planes_kv(
+    pool: jax.Array,
+    xs: tuple[jax.Array, jax.Array],
+    taps: tuple[jax.Array, jax.Array],
+    dyn_taps: tuple[jax.Array, jax.Array] | None,
+    metadata: tuple[jax.Array, ...],
+    *,
+    on_path: bool,
+    interpret: bool = False,
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, jax.Array], jax.Array]:
+    """``(ys, planes, pool)`` of a visit's key and value convs (the pool's
+    first channels); on the planes path also every request's whole window as
+    planes for the visit's later convs, else empty planes."""
+    if not on_path:
+        ys, pool = ragged_short_convs(
+            xs, pool, taps, dyn_taps, *metadata, chan_offset=0, interpret=interpret
+        )
+        empty = jnp.zeros((0, pool.shape[2]), jnp.uint32)
+        return ys, (empty, empty), pool
+    slots = _request_slots(xs[0].shape[0], pool.shape[0], *metadata)
+    ys, planes, pool = short_conv_planes_step(
+        xs,
+        pool,
+        _step_weights(xs, taps, dyn_taps),
+        None,
+        slots.qsl[:-1],
+        slots.query_lens,
+        slots.read_slots,
+        slots.write_slots,
+        slots.total_tokens,
+        num_tap_sets=1 if dyn_taps is None else 2,
+        chan_offset=0,
+        interpret=interpret,
+    )
+    assert planes is not None
+    return ys, planes, pool
+
+
+def _planes_conv(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    planes: tuple[jax.Array, jax.Array],
+    metadata: tuple[jax.Array, ...],
+    *,
+    chan_offset: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """``(y, pool)`` of a static-tap stream after its visit's
+    ``_planes_kv``: from the planes on the planes path, else read per
+    stream."""
+    # Per stream when the visit's key/value call was off the planes path
+    # (0-row planes) or x is a row block of a big step (conv_rows).
+    if planes[0].shape[0] != x.shape[0]:
+        return ragged_short_conv(
+            x, pool, taps, None, *metadata, chan_offset=chan_offset,
+            interpret=interpret,
+        )  # fmt: skip
+    slots = _request_slots(x.shape[0], pool.shape[0], *metadata)
+    (y,), _, pool = short_conv_planes_step(
+        [x],
+        pool,
+        [taps],
+        planes,
+        slots.qsl[:-1],
+        slots.query_lens,
+        slots.read_slots,
+        slots.write_slots,
+        slots.total_tokens,
+        num_tap_sets=1,
+        chan_offset=chan_offset,
+        interpret=interpret,
+    )
+    return y, pool
+
+
 def inkling2_short_conv(
     x: torch.Tensor,
     pool: torch.Tensor,
@@ -571,6 +723,120 @@ def _dynamic_conv_pair_op(
     return pool, *ys
 
 
+# A visit's state windows per token, as two int32 planes (the 32-bit row
+# pairs of short_conv_planes; int32 across the torch boundary, same bits).
+ConvPlanes = tuple[torch.Tensor, torch.Tensor]
+
+
+def planes_kv_convs(
+    pool: torch.Tensor,
+    xs: tuple[torch.Tensor, torch.Tensor],
+    taps: tuple[torch.Tensor, torch.Tensor],
+    dyn_taps: tuple[torch.Tensor, torch.Tensor] | None,
+    metadata: tuple[torch.Tensor, ...],
+    on_path: bool,
+) -> tuple[torch.Tensor, torch.Tensor, ConvPlanes]:
+    """A visit's key and value convs; returns ``(y_k, y_v, planes)``, the
+    planes empty off the planes path (``on_planes_path``). Updates ``pool``
+    in place."""
+    if dyn_taps is None:
+        new_pool, y_k, y_v, even, odd = _planes_kv_op(
+            pool, *xs, *taps, *metadata, on_path
+        )
+    else:
+        new_pool, y_k, y_v, even, odd = _planes_kv_dyn_op(
+            pool, *xs, *taps, *dyn_taps, *metadata, on_path
+        )
+    pool.copy_(new_pool)
+    return y_k, y_v, (even, odd)
+
+
+def planes_conv(
+    pool: torch.Tensor,
+    x: torch.Tensor,
+    taps: torch.Tensor,
+    planes: ConvPlanes,
+    metadata: tuple[torch.Tensor, ...],
+    chan_offset: int,
+) -> torch.Tensor:
+    """A static-tap stream after its visit's ``planes_kv_convs``; updates
+    ``pool`` in place."""
+    new_pool, y = _planes_conv_op(pool, x, taps, *planes, *metadata, chan_offset)
+    pool.copy_(new_pool)
+    return y
+
+
+def _to_torch(planes: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, ...]:
+    return tuple(jax.lax.bitcast_convert_type(p, jnp.int32) for p in planes)
+
+
+def _from_torch(even: jax.Array, odd: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return tuple(jax.lax.bitcast_convert_type(p, jnp.uint32) for p in (even, odd))
+
+
+@pallas.jax_op("pallas::inkling2_mini_planes_kv", donate_argnums=(0,))
+def _planes_kv_op(
+    pool: jax.Array,
+    x0: jax.Array,
+    x1: jax.Array,
+    taps0: jax.Array,
+    taps1: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    on_path: bool,
+) -> tuple[jax.Array, ...]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    (y0, y1), planes, pool = _planes_kv(
+        pool, (x0, x1), (taps0, taps1), None, metadata, on_path=on_path
+    )
+    return pool, y0, y1, *_to_torch(planes)
+
+
+@pallas.jax_op("pallas::inkling2_mini_planes_kv_dyn", donate_argnums=(0,))
+def _planes_kv_dyn_op(
+    pool: jax.Array,
+    x0: jax.Array,
+    x1: jax.Array,
+    taps0: jax.Array,
+    taps1: jax.Array,
+    dyn_taps0: jax.Array,
+    dyn_taps1: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    on_path: bool,
+) -> tuple[jax.Array, ...]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    (y0, y1), planes, pool = _planes_kv(
+        pool, (x0, x1), (taps0, taps1), (dyn_taps0, dyn_taps1), metadata,
+        on_path=on_path,
+    )  # fmt: skip
+    return pool, y0, y1, *_to_torch(planes)
+
+
+@pallas.jax_op("pallas::inkling2_mini_planes_conv", donate_argnums=(0,))
+def _planes_conv_op(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    even: jax.Array,
+    odd: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+) -> tuple[jax.Array, jax.Array]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    y, pool = _planes_conv(
+        pool, x, taps, _from_torch(even, odd), metadata, chan_offset=chan_offset
+    )
+    return pool, y
+
+
 def _fake_conv(
     pool: torch.Tensor, x: torch.Tensor, *args: object
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -585,7 +851,19 @@ def _fake_conv_pair(
     return torch.empty_like(pool), torch.empty_like(x0), torch.empty_like(x1)
 
 
+def _fake_planes_kv(
+    pool: torch.Tensor, x0: torch.Tensor, x1: torch.Tensor, *args: object
+) -> tuple[torch.Tensor, ...]:
+    # The last argument is on_path.
+    shape = (x0.shape[0] if args[-1] else 0, pool.shape[2])
+    planes = [pool.new_empty(shape, dtype=torch.int32) for _ in range(2)]
+    return torch.empty_like(pool), torch.empty_like(x0), torch.empty_like(x1), *planes
+
+
 _static_conv_op.register_fake(_fake_conv)
 _dynamic_conv_op.register_fake(_fake_conv)
 _static_conv_pair_op.register_fake(_fake_conv_pair)
 _dynamic_conv_pair_op.register_fake(_fake_conv_pair)
+_planes_kv_op.register_fake(_fake_planes_kv)
+_planes_kv_dyn_op.register_fake(_fake_planes_kv)
+_planes_conv_op.register_fake(_fake_conv)

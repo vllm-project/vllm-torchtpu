@@ -25,6 +25,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.inkling2_mini.ops import sconv
 
@@ -133,12 +134,14 @@ class Inkling2ConvState(nn.Module, MambaBase):
         dyn_taps: torch.Tensor | None = None,
         *,
         row_start: int | None = None,
+        planes: sconv.ConvPlanes | None = None,
     ) -> torch.Tensor:
         """``stream``'s causal short conv of ``x`` ``[T, C]`` (taps ``[K, C]``
         by lag, plus per-token ``dyn_taps`` ``[T, heads, K]``), carrying the
         state across steps. With ``row_start``, ``x`` holds the step's token
         rows from ``row_start`` on, run as a step of their own
-        (``_row_block_metadata``)."""
+        (``_row_block_metadata``). ``planes`` are the windows this step's
+        ``conv_pair`` read (static taps only)."""
         metadata = runtime_metadata(self.prefix)
         if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
             # Profile run: no state pool yet.
@@ -148,6 +151,21 @@ class Inkling2ConvState(nn.Module, MambaBase):
         if row_start is not None:
             query_start_loc, seq_lens = _row_block_metadata(
                 query_start_loc, seq_lens, row_start, x.shape[0]
+            )
+        if planes is not None:
+            assert dyn_taps is None
+            return sconv.planes_conv(
+                self.kv_cache[0],
+                x,
+                taps,
+                planes,
+                (
+                    metadata.mamba_state_indices,
+                    query_start_loc,
+                    metadata.request_distribution,
+                    seq_lens,
+                ),
+                self.channel_offsets[stream],
             )
         return sconv.inkling2_short_conv(
             x,
@@ -162,7 +180,11 @@ class Inkling2ConvState(nn.Module, MambaBase):
         )
 
     def conv_rows(
-        self, parts: Sequence[torch.Tensor], taps: torch.Tensor, stream: int
+        self,
+        parts: Sequence[torch.Tensor],
+        taps: torch.Tensor,
+        stream: int,
+        planes: sconv.ConvPlanes | None = None,
     ) -> list[torch.Tensor]:
         """``conv`` of a step's ``x`` given as consecutive row blocks, one call
         per block in order, so a block's output does not wait for the inputs
@@ -171,10 +193,10 @@ class Inkling2ConvState(nn.Module, MambaBase):
         the unsplit call reads. Assumes active requests own distinct slots, as
         the runner gives them."""
         if len(parts) == 1:
-            return [self.conv(parts[0], taps, stream)]
+            return [self.conv(parts[0], taps, stream, planes=planes)]
         starts = itertools.accumulate((x.shape[0] for x in parts[:-1]), initial=0)
         return [
-            self.conv(x, taps, stream, row_start=start)
+            self.conv(x, taps, stream, row_start=start, planes=planes)
             for x, start in zip(parts, starts, strict=True)
         ]
 
@@ -184,25 +206,30 @@ class Inkling2ConvState(nn.Module, MambaBase):
         taps: tuple[torch.Tensor, torch.Tensor],
         stream: int,
         dyn_taps: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """``conv`` of streams ``stream`` and ``stream + 1`` (adjacent pool
-        channels) in one op."""
+    ) -> tuple[torch.Tensor, torch.Tensor, sconv.ConvPlanes | None]:
+        """``conv`` of the key and value streams (the pool's first channels)
+        in one op, the visit's first; also returns the planes that the visit's
+        later ``conv`` calls take (None in the profile run)."""
         metadata = runtime_metadata(self.prefix)
         if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
             # Profile run: no state pool yet.
-            return xs
+            return *xs, None
         assert metadata.mamba_state_indices is not None
-        assert self.channel_offsets[stream + 1] == (
-            self.channel_offsets[stream] + xs[0].shape[-1]
+        assert stream == ConvStream.KEY and self.channel_offsets[stream] == 0
+        assert self.channel_offsets[stream + 1] == xs[0].shape[-1]
+        pool = self.kv_cache[0]
+        state_indices = metadata.mamba_state_indices
+        # A branch on the token count only where each side gets its own trace
+        # (as every other token-count branch of this model).
+        on_path = shape_variants.can_branch_on_token_count() and (
+            sconv.on_planes_path(
+                xs[0].shape[0], pool, taps[0].shape[0], state_indices.shape[0]
+            )
         )
-        return sconv.inkling2_short_conv_pair(
-            xs,
-            self.kv_cache[0],
-            taps,
-            dyn_taps=dyn_taps,
-            state_indices=metadata.mamba_state_indices,
-            query_start_loc=metadata.query_start_loc,
-            request_distribution=metadata.request_distribution,
-            seq_lens=metadata.seq_lens,
-            chan_offset=self.channel_offsets[stream],
+        metadata_args = (
+            state_indices,
+            metadata.query_start_loc,
+            metadata.request_distribution,
+            metadata.seq_lens,
         )
+        return sconv.planes_kv_convs(pool, xs, taps, dyn_taps, metadata_args, on_path)
