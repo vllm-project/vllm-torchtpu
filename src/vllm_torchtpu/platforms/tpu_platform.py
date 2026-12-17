@@ -34,6 +34,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 
 from vllm_torchtpu import (
     additional_config_flags,
+    decode_switches,
     envs,
     kv_cache_dtypes,
     model_features,
@@ -1217,6 +1218,8 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        # Rejects an unknown TPU_DECODE_FAST_PATHS_OFF name before any worker starts.
+        decode_switches.get()
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.

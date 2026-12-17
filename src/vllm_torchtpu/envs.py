@@ -122,6 +122,8 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
+    TPU_DECODE_FAST_PATHS: bool = False
+    TPU_DECODE_FAST_PATHS_OFF: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -938,6 +940,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts and the router alike, so every MoE kernel serves it unchanged. A
     # local path or a gs:// URI. Empty: the checkpoint's contiguous blocks.
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
+    # Turns on the decode paths whose parent switch it is
+    # (decode_switches.PATHS): changes whose only effect is how fast a decode
+    # step runs. Off until each path is timed on every model and TPU
+    # generation that reaches it; a path then runs by default and leaves the
+    # table.
+    "TPU_DECODE_FAST_PATHS": env_bool("TPU_DECODE_FAST_PATHS"),
+    # Comma-separated names of decode_switches.PATHS to leave off although
+    # their parent switch is on. An unknown name fails startup.
+    "TPU_DECODE_FAST_PATHS_OFF": env_str("TPU_DECODE_FAST_PATHS_OFF", ""),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its
     # live rows, so one is the ladder off. Zero leaves the choice to the
