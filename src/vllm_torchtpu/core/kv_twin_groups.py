@@ -85,8 +85,7 @@ def _class_key(m: Any):
     attrs = tuple(
         (k, repr(v))
         for k, v in sorted(vars(m).items())
-        if (isinstance(v, (bool, int, float, str)) or v is None)
-        and k not in _ID_FIELDS
+        if (isinstance(v, (bool, int, float, str)) or v is None) and k not in _ID_FIELDS
     )
     return (type(m), type(spec), spec_key, attrs)
 
@@ -206,9 +205,7 @@ class _Class:
             if isinstance(v, (dict, set)) and not isinstance(v, frozenset):
                 cls = _counting_type(type(v))
                 new = (
-                    cls(v.default_factory, v)
-                    if isinstance(v, defaultdict)
-                    else cls(v)
+                    cls(v.default_factory, v) if isinstance(v, defaultdict) else cls(v)
                 )
                 new._q38_bump = self._bump
                 setattr(self.rep, k, new)

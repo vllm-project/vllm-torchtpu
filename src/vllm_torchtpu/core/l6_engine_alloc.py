@@ -304,8 +304,7 @@ class EngineAllocFast:
         self._wrap_coordinator()
         self._alloc = kvm.allocate_slots
         self._has_skip_zeroing = (
-            "skip_zeroing_group_ids"
-            in inspect.signature(kvm.allocate_slots).parameters
+            "skip_zeroing_group_ids" in inspect.signature(kvm.allocate_slots).parameters
         )
         self._cache = kvm.cache_blocks
         kvm.allocate_slots = self.allocate_slots
@@ -525,7 +524,8 @@ class EngineAllocFast:
                         elif lo - 1 < nhi:
                             nhi = (
                                 lo - 1
-                            # quiet only below the branch (it would register the entry)
+                                # quiet only below the branch (it would register the
+                                # entry)
                             )
                         app(reg)
             app((nb, nc))
