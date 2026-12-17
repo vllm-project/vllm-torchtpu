@@ -214,6 +214,8 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_ADMIT_OFF_DEFER: int = 0
 
 
 def env_with_choices(
@@ -1384,6 +1386,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # High-concurrency decode host-cycle, scheduler, and compiler optimizations
+    # (all default-OFF):
+    # Max remote-KV admissions run during the engine core's token wait between
+    # schedule() passes (0 disables).
+    "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # With VLLM_TPU_ADMIT_OFF and the KV load pacing cap on: while a step is in
+    # flight and the waiting head is a fresh async remote-KV load, a schedule
+    # pass starts no remote load, so the wait that follows admits the head;
+    # after this many such passes with no in-wait admission, passes admit as
+    # without it (core/admit_off.py). 0 disables. Host-only.
+    "VLLM_TPU_ADMIT_OFF_DEFER": env_nonnegative_int("VLLM_TPU_ADMIT_OFF_DEFER", 0),
 }
 
 

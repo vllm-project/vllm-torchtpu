@@ -277,6 +277,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only decode scheduler, engine-core, runner, GC, and precompile
+    # orchestration knobs; none of these affect the compiled device program.
+    "VLLM_TPU_ADMIT_OFF",
+    "VLLM_TPU_ADMIT_OFF_DEFER",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
