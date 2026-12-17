@@ -1973,6 +1973,14 @@ class KVCacheManager:
         if hasattr(kv_connector, "register_runner"):
             kv_connector.register_runner(self.runner)
 
+    def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
+        """Dummy slot mapping, not used anywhere in the TPU code flow. But
+        needed for upstream `_build_attention_metadata` call."""
+        self.runner.empty_slot_mappings = {
+            gid: torch.empty(0, device=self.runner.device)
+            for gid in range(len(kv_cache_config.kv_cache_groups))
+        }
+
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
