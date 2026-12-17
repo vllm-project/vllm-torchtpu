@@ -1793,6 +1793,10 @@ def make_mlp_configs(
     """
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+    # The rows as gmm_v2_mlp pads them to the sublane block.
+    size_m, size_k = lhs.shape
+    padded_size_m = align_to(size_m, _get_lhs_sublane_size(lhs.dtype, size_m))
+    lhs = jax.ShapeDtypeStruct((padded_size_m, size_k), lhs.dtype)
     group_offset = jnp.zeros((1,), jnp.int32)
     common = dict(
         tile_info=calculate_tiling,
@@ -1844,7 +1848,8 @@ def make_mlp_configs(
 
     # Resident at once: both projections' triple-buffered weights,
     # double-buffered FP32 scales and dequantized tiles, the FP32 results and
-    # the double-buffered lhs / out tiles.
+    # the double-buffered lhs / out tiles. Mosaic's other temporaries (the
+    # interleaved gate/up tile, broadcast scales) take the 10% margin.
     tile_m = cfgs1.tiles.tile_m
     act_bytes = jnp.dtype(lhs.dtype).itemsize
 
@@ -1856,7 +1861,7 @@ def make_mlp_configs(
         return weight + scale + k * n * act_bytes + tile_m * n * 4
 
     io_bytes = 2 * tile_m * (cfgs1.dims.size_k + cfgs2.dims.size_n) * act_bytes
-    if rhs_bytes(cfgs1) + rhs_bytes(cfgs2) + io_bytes > vmem_limit_bytes:
+    if rhs_bytes(cfgs1) + rhs_bytes(cfgs2) + io_bytes > 0.9 * vmem_limit_bytes:
         return None
     return cfgs1, cfgs2
 
@@ -1940,6 +1945,8 @@ def gmm_v2_mlp(
             disable_bounds_checks=True,
         ),
         name=f"{get_scope_name(cfgs1)}-mlp-n_{size_n2}",
+        cost_estimate=_sum_cost_estimates(cfgs1, cfgs2),
+        metadata=get_metadata(cfgs1),
     )(
         group_sizes,
         jnp.zeros((1,), jnp.int32),
@@ -1947,6 +1954,15 @@ def gmm_v2_mlp(
         WeightsRef(weight=rhs1, scale=_f32_or_none(rhs1_scale), bias=None),
         WeightsRef(weight=rhs2, scale=_f32_or_none(rhs2_scale), bias=None),
     )[:size_m]
+
+
+def _sum_cost_estimates(*cfgs: GmmConfigs) -> pl.CostEstimate:
+    estimates = [get_cost_estimate(c) for c in cfgs]
+    return pl.CostEstimate(
+        flops=sum(e.flops for e in estimates),
+        bytes_accessed=sum(e.bytes_accessed for e in estimates),
+        transcendentals=sum(e.transcendentals for e in estimates),
+    )
 
 
 def _f32_or_none(scale: jax.Array | None) -> jax.Array | None:
