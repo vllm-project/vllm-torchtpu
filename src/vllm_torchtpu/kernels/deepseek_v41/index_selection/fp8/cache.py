@@ -23,6 +23,10 @@ PAGE_ROWS = 33
 
 # Stage up to 128 touched pages, stopping at the sorted invalid-record tail.
 PACKED_FP8_WRITE_BATCH = 128
+# Writes of this many records or more (prefill chunks: a few pages of long runs)
+# take `_write_page_runs`; decode buckets (many pages of 1-3 records) keep the
+# record-walking writer, which is faster there (288 records: 40.6 vs 52.7 us).
+_PLANNED_WRITE_RECORDS = 1024
 
 
 def quantize_index_rows(values: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -97,6 +101,47 @@ def _record_addresses(records: jax.Array, layout: PackedFP8Layout):
     safe = jnp.clip(records, 0, layout.pages * layout.page_size - 1)
     base = layout.page_offset + (safe // layout.page_size) * layout.page_stride
     return base, safe % layout.page_size, valid
+
+
+def _plan_page_runs(
+    banks: tuple[jax.Array, ...],
+    bases: jax.Array,
+    columns: jax.Array,
+    page_rows: int,
+    carry: jax.Array | None = None,
+) -> tuple[jax.Array, ...]:
+    """Sort writes by page (then column) and number their pages and runs.
+
+    Returns the sort order (or ``carry``'s rows in sorted order), then per
+    sorted record its page base (``total rows`` for invalid records, which
+    sort last), its column, and the running counts of pages and of runs
+    (the records at consecutive columns of one page) up to it.
+    """
+    count = bases.shape[0]
+    first_rows = banks[0].shape[0]
+    total_rows = sum(bank.shape[0] for bank in banks)
+    bases = bases.astype(jnp.int32)
+    columns = columns.astype(jnp.int32)
+    valid = (bases >= 0) & (bases + page_rows <= first_rows)
+    if len(banks) == 2:
+        valid |= (bases >= first_rows) & (bases + page_rows <= total_rows)
+    bases, columns, order = jax.lax.sort(
+        (
+            jnp.where(valid, bases, total_rows),
+            columns,
+            jnp.arange(count, dtype=jnp.int32),
+        ),
+        num_keys=2,
+    )
+    order = order if carry is None else carry[order]
+    valid = bases < total_rows
+    page_first = valid & (bases != jnp.pad(bases[:-1], (1, 0), constant_values=-1))
+    run_first = page_first | (
+        valid & (columns != jnp.pad(columns[:-1], (1, 0), constant_values=-2) + 1)
+    )
+    pages = jnp.cumsum(page_first, dtype=jnp.int32)
+    runs = jnp.cumsum(run_first, dtype=jnp.int32)
+    return order, bases, columns, pages, runs
 
 
 def write_fp8_records(
@@ -228,6 +273,20 @@ def write_packed_pages(
     page_size = page_tokens if page_size is None else page_size
     page_rows = pl.cdiv(fields * page_size, page_tokens)
     padded_fields = page_rows * page_tokens // page_size
+    if count >= _PLANNED_WRITE_RECORDS:
+        values, *plan = _plan_page_runs(banks, bases, columns, page_rows, carry=values)
+        values = jnp.pad(
+            values.T, ((0, padded_fields - fields), (0, -count % page_tokens))
+        )
+        return _write_page_runs(
+            banks,
+            *plan,
+            values,
+            count=count,
+            fields=fields,
+            page_size=page_size,
+            interpret=interpret,
+        )
     first_rows = banks[0].shape[0]
     total_rows = sum(bank.shape[0] for bank in banks)
     batch = min(count, PACKED_FP8_WRITE_BATCH)
@@ -448,3 +507,205 @@ def _write_sorted_packed_pages(
         interpret=pltpu.InterpretParams() if interpret else False,
         name="write_packed_fp8_pages",
     )(bases, columns, values, *banks)
+
+
+def _write_page_runs(
+    banks,
+    bases,
+    columns,
+    pages,
+    runs,
+    values,
+    *,
+    count: int,
+    fields: int,
+    page_size: int,
+    interpret: bool,
+):
+    """Merge sorted records into their pages: each touched page is staged once
+    and each run of consecutive columns lands with one lane rotation.
+
+    `bases`, `columns`, `pages` and `runs` are `_plan_page_runs`' per-record
+    tables; the k-th page or run starts at the first record whose running
+    count reaches k, found by binary search.
+    """
+    page_tokens = banks[0].shape[1]
+    page_rows = pl.cdiv(fields * page_size, page_tokens)
+    padded_fields = page_rows * page_tokens // page_size
+    first_rows = banks[0].shape[0]
+    total_rows = sum(bank.shape[0] for bank in banks)
+    batch = min(count, PACKED_FP8_WRITE_BATCH)
+    value_lanes = values.shape[1]
+    parts = page_size // page_tokens
+    search_steps = count.bit_length()
+
+    def kernel(base_ref, column_ref, page_ref, run_ref, value_ref, *refs):
+        outputs = refs[len(banks) : 2 * len(banks)]
+        staged, firsts, sem = refs[2 * len(banks) :]
+        pid = pl.program_id(0)
+        lanes = jnp.arange(page_tokens)
+
+        def lower_bound(ref, value):
+            """The first record whose ref entry is at least value, else count."""
+
+            def step(_, bounds):
+                low, high = bounds
+                middle = (low + high) // 2
+                below = ref[jnp.minimum(middle, count - 1)] < value
+                open_ = low < high
+                return (
+                    jnp.where(open_ & below, middle + 1, low),
+                    jnp.where(open_ & ~below, middle, high),
+                )
+
+            low, _ = jax.lax.fori_loop(
+                0, search_steps, step, (jnp.int32(0), jnp.int32(count))
+            )
+            return low
+
+        touched, total_runs = page_ref[count - 1], run_ref[count - 1]
+        # Invalid records sort last, with base total_rows.
+        used = lower_bound(base_ref, total_rows)
+        page_count = jnp.clip(touched - pid * batch, 0, batch)
+
+        def each_page(action):
+            @pl.loop(0, page_count)
+            def _(slot):
+                action(slot, pid * batch + slot)
+
+        def find(slot, page):
+            firsts[slot] = lower_bound(page_ref, page + 1)
+
+        def copies(*, write, wait):
+            def body(slot, page):
+                base = base_ref[firsts[slot]]
+
+                def move(bank, offset):
+                    hbm = outputs[bank].at[pl.ds(base - offset, page_rows), :]
+                    vmem = staged.at[slot]
+                    src, dst = (vmem, hbm) if write else (hbm, vmem)
+                    copy = pltpu.make_async_copy(src, dst, sem)
+                    if wait:
+                        copy.wait()
+                    else:
+                        copy.start()
+
+                if len(banks) == 1:
+                    move(0, 0)
+                else:
+                    jax.lax.cond(
+                        base < first_rows,
+                        lambda: move(0, 0),
+                        lambda: move(1, first_rows),
+                    )
+
+            each_page(body)
+
+        def load_block(offset):
+            in_bounds = (offset >= 0) & (offset < value_lanes)
+            safe = jnp.where(in_bounds, offset, 0)
+            data = value_ref[:, pl.ds(pl.multiple_of(safe, page_tokens), page_tokens)]
+            return jnp.where(in_bounds, data, 0)
+
+        def window(slot, start, run_len):
+            column = column_ref[start]
+            # Offset by page_size so source >= 0 before computing modulo/floor.
+            source = start - column + page_size
+            skew = source % page_tokens
+            origin = source - skew - page_size
+            shift = (page_tokens - skew) % page_tokens
+
+            def lane_block(index):
+                base = origin + index * page_tokens
+                merged = jnp.where(
+                    lanes[None, :] >= skew,
+                    load_block(base),
+                    load_block(base + page_tokens),
+                )
+                return pltpu.roll(merged, shift, 1)
+
+            def update_part(index):
+                low = index * page_tokens
+
+                @pl.when((column < low + page_tokens) & (column + run_len > low))
+                def _():
+                    row_slice = pl.ds(index, fields, None if parts == 1 else parts)
+                    offset = low + lanes - column
+                    staged[slot, row_slice, :] = jnp.where(
+                        (offset[None, :] >= 0) & (offset[None, :] < run_len),
+                        lane_block(index),
+                        staged[slot, row_slice, :],
+                    )
+
+            for index in range(parts):
+                update_part(index)
+
+        def merge(slot, page):
+            start = firsts[slot]
+            # The page's records end where the next page starts.
+            end = jnp.where(page + 1 < touched, lower_bound(page_ref, page + 2), used)
+            if page_size >= page_tokens:
+
+                def run(start):
+                    following = run_ref[start] + 1
+                    stop = jnp.where(
+                        following <= total_runs, lower_bound(run_ref, following), used
+                    )
+                    stop = jnp.minimum(stop, end)
+                    window(slot, start, stop - start)
+                    return stop
+
+                jax.lax.while_loop(lambda start: start < end, run, start)
+            else:
+                positions = jnp.arange(page_rows * page_tokens).reshape(
+                    page_rows, page_tokens
+                )
+
+                def update(record, carry):
+                    word = jnp.take_along_axis(
+                        value_ref[
+                            :, pl.ds(record // page_tokens * page_tokens, page_tokens)
+                        ],
+                        jnp.full((padded_fields, page_tokens), record % page_tokens),
+                        axis=1,
+                        mode="fill",
+                    )
+                    word = word[:, :page_size].reshape(page_rows, page_tokens)
+                    staged[slot] = jnp.where(
+                        (positions % page_size == column_ref[record])
+                        & (positions < fields * page_size),
+                        word,
+                        staged[slot],
+                    )
+                    return carry
+
+                jax.lax.fori_loop(start, end, update, 0)
+
+        each_page(find)
+        copies(write=False, wait=False)
+        copies(write=False, wait=True)
+        each_page(merge)
+        copies(write=True, wait=False)
+        copies(write=True, wait=True)
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=tuple(jax.ShapeDtypeStruct(bank.shape, bank.dtype) for bank in banks),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            grid=(pl.cdiv(count, batch),),
+            in_specs=(
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+                *(pl.BlockSpec(memory_space=pltpu.HBM) for _ in banks),
+            ),
+            out_specs=tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in banks),
+            scratch_shapes=(
+                pltpu.VMEM((batch, page_rows, page_tokens), jnp.int32),
+                pltpu.SMEM((batch,), jnp.int32),
+                pltpu.SemaphoreType.DMA,
+            ),
+        ),
+        input_output_aliases={5 + i: i for i in range(len(banks))},
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="write_packed_fp8_pages",
+    )(bases, columns, pages, runs, values, *banks)
