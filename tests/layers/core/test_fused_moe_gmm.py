@@ -26,9 +26,11 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    expert_mlp,
     fused_moe_func,
     moe_gmm,
     prepare_routed_gmm_inputs,
+    quantize_to_native_fp4_kmajor,
 )
 
 
@@ -1884,3 +1886,224 @@ def test_prepare_routed_row_info_rejects_mismatched_length():
             skip_padded_tokens=True,
             row_info=jnp.zeros((8,), dtype=jnp.bool_),
         )
+
+
+def _record_expert_mlp_kernels(
+    monkeypatch, reason=None, enabled=True, real_admission=False
+):
+    """Replaces both kernels of `expert_mlp`, and its admission check unless
+    `real_admission`, with TPU_MOE_FUSED_EXPERT_MLP as `enabled`."""
+    calls, logs = [], []
+    monkeypatch.setattr(fused_moe_gmm, "_FUSED_EXPERT_MLP", enabled)
+
+    def gmm_wrapper(lhs, rhs, *args, fuse_act=None, **kwargs):
+        calls.append(("gmm_v2", lhs.shape, fuse_act))
+        cols = rhs.shape[-1] // 2 if fuse_act else rhs.shape[-1]
+        return jnp.zeros((lhs.shape[0], cols), lhs.dtype)
+
+    def gmm_v2_mlp(x, w1, w2, group_sizes, w1_scale, w2_scale, offset, **kwargs):
+        calls.append(("gmm_v2_mlp", x.shape, kwargs["fuse_act"], offset.shape))
+        assert kwargs["maybe_quantize_lhs"] is False  # fp4 weights
+        return jnp.zeros((x.shape[0], w2.shape[-1]), x.dtype)
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", gmm_wrapper)
+    monkeypatch.setattr(fused_moe_gmm, "gmm_v2_mlp", gmm_v2_mlp)
+    if not real_admission:
+        monkeypatch.setattr(
+            fused_moe_gmm, "mlp_unsupported_reason", lambda *a, **k: reason
+        )
+    monkeypatch.setattr(
+        fused_moe_gmm.logger, "info_once", lambda msg, *a: logs.append(msg % a)
+    )
+    return calls, logs
+
+
+def _expert_mlp_call(
+    num_rows,
+    bias=None,
+    w2_dtype=jnp.float4_e2m1fn,
+    w1_dtype=jnp.float4_e2m1fn,
+    with_w2_bias=False,
+    rhs_quant_dtype=None,
+):
+    hidden, inter, experts = 256, 256, 4
+    # Packed weights hold several values per stored element along K.
+    packing = fused_moe_gmm.get_packing_factor(jnp.dtype(w1_dtype), rhs_quant_dtype)
+    w1 = jnp.zeros((experts, hidden // packing, 2 * inter), w1_dtype)
+    w2 = jnp.zeros((experts, inter // packing, hidden), w2_dtype)
+    s1 = jnp.ones((experts, 1, 1, 2 * inter), jnp.float32)
+    s2 = jnp.ones((experts, 1, 1, hidden), jnp.float32)
+    w2_bias = jnp.zeros((experts, 1, hidden), jnp.float32) if with_w2_bias else None
+    return expert_mlp(
+        jnp.zeros((num_rows, hidden), jnp.bfloat16),
+        w1,
+        s1,
+        bias,
+        w2,
+        s2,
+        w2_bias,
+        jnp.zeros((experts,), jnp.int32),
+        jnp.zeros((1,), jnp.int32),
+        activation="silu",
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+
+
+def test_expert_mlp_runs_one_kernel_up_to_the_row_cap(monkeypatch):
+    calls, logs = _record_expert_mlp_kernels(monkeypatch)
+    cap = fused_moe_gmm._MLP_KERNEL_MAX_ROWS
+    assert _expert_mlp_call(cap).shape == (cap, 256)
+    assert calls == [("gmm_v2_mlp", (cap, 256), "silu", ())]
+    assert logs == []
+    calls.clear()
+    assert _expert_mlp_call(cap + 1).shape == (cap + 1, 256)
+    assert calls == [
+        ("gmm_v2", (cap + 1, 256), "silu"),
+        ("gmm_v2", (cap + 1, 256), None),
+    ]
+    assert logs == [
+        f"MoE expert MLP runs as two gmm_v2 kernels: {cap + 1} routed rows exceed {cap}"
+    ]
+
+
+def test_expert_mlp_keeps_two_kernels_by_default(monkeypatch):
+    calls, logs = _record_expert_mlp_kernels(monkeypatch, enabled=False)
+
+    def no_admission(*args, **kwargs):
+        raise AssertionError("admission checked with the fused kernel off")
+
+    monkeypatch.setattr(fused_moe_gmm, "mlp_unsupported_reason", no_admission)
+    _expert_mlp_call(64)
+    assert [c[0] for c in calls] == ["gmm_v2", "gmm_v2"]
+    assert logs == []
+
+
+def test_expert_mlp_logs_why_it_keeps_two_kernels(monkeypatch):
+    calls, logs = _record_expert_mlp_kernels(monkeypatch, reason="w1_scale is None")
+    _expert_mlp_call(64)
+    assert [c[0] for c in calls] == ["gmm_v2", "gmm_v2"]
+    assert logs == ["MoE expert MLP runs as two gmm_v2 kernels: w1_scale is None"]
+
+    calls, logs = _record_expert_mlp_kernels(monkeypatch)
+    _expert_mlp_call(64, bias=jnp.zeros((4, 1, 512), jnp.float32))
+    assert [c[0] for c in calls] == ["gmm_v2", "gmm_v2"]
+    assert logs == ["MoE expert MLP runs as two gmm_v2 kernels: expert biases"]
+
+    calls, logs = _record_expert_mlp_kernels(monkeypatch)
+    _expert_mlp_call(64, w2_dtype=jnp.float8_e4m3fn)
+    assert [c[0] for c in calls] == ["gmm_v2", "gmm_v2"]
+    assert logs == [
+        "MoE expert MLP runs as two gmm_v2 kernels: w1 dtype float4_e2m1fn "
+        "differs from w2 dtype float8_e4m3fn"
+    ]
+
+
+def _fp8_capable_tpu_info(monkeypatch):
+    """A chip with fp8 MXU support, as gmm_v2's tiling and admission read it."""
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: types.SimpleNamespace(
+            mxu_column_size=256,
+            num_lanes=128,
+            vmem_capacity_bytes=64 * 1024 * 1024,
+            fp8_ops_per_second=1,
+            int8_ops_per_second=0,
+            get_sublane_tiling=lambda dtype: (
+                8 * (32 // jax.dtypes.itemsize_bits(dtype))
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "inputs, reason",
+    [
+        pytest.param({}, None, id="fp4"),
+        # The two calls quantize fp8 weights' activations to fp8 on this chip.
+        pytest.param(
+            dict(w1_dtype=jnp.float8_e4m3fn, w2_dtype=jnp.float8_e4m3fn),
+            "gate/up activations quantize to float8_e4m3fn",
+            id="fp8",
+        ),
+        pytest.param(dict(with_w2_bias=True), "expert biases", id="w2_bias"),
+        # Two fp4 values per float8_e4m3fn element, as compressed-tensors W4A16
+        # stores fp4 experts.
+        pytest.param(
+            dict(
+                w1_dtype=jnp.float8_e4m3fn,
+                w2_dtype=jnp.float8_e4m3fn,
+                rhs_quant_dtype=jnp.float4_e2m1fn,
+            ),
+            "gate/up weights pack float4_e2m1fn in float8_e4m3fn",
+            id="packed_fp4",
+        ),
+    ],
+)
+def test_expert_mlp_admission_on_an_fp8_chip(monkeypatch, inputs, reason):
+    """`expert_mlp` with the real `mlp_unsupported_reason`: it passes the
+    activation quantization of the two calls and the packed dtype, and refuses
+    a down-projection bias on its own."""
+    _fp8_capable_tpu_info(monkeypatch)
+    calls, logs = _record_expert_mlp_kernels(monkeypatch, real_admission=True)
+    assert _expert_mlp_call(64, **inputs).shape == (64, 256)
+    if reason is None:
+        assert [c[0] for c in calls] == ["gmm_v2_mlp"]
+        assert logs == []
+    else:
+        assert [c[0] for c in calls] == ["gmm_v2", "gmm_v2"]
+        assert logs == [f"MoE expert MLP runs as two gmm_v2 kernels: {reason}"]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("use_ep", [False, True])
+def test_fused_moe_func_one_mlp_kernel_matches_two_bitwise(monkeypatch, use_ep):
+    """With TPU_MOE_FUSED_EXPERT_MLP, a decode-sized step runs gate/up and down
+    as one kernel, bit for bit the output of the two gmm_v2 kernels."""
+    _require_tpu()
+
+    num_tokens, hidden, inter, num_experts, topk = 32, 1024, 512, 16, 4
+    local = num_experts // 2 if use_ep else num_experts
+    k_h, k_r, k_w1, k_w2 = jax.random.split(jax.random.key(3), 4)
+    hidden_states = jax.random.normal(k_h, (num_tokens, hidden), jnp.bfloat16)
+    w1, s1 = quantize_to_native_fp4_kmajor(
+        jax.random.normal(k_w1, (local, hidden, 2 * inter)) / 8, 256, pack=False
+    )
+    w2, s2 = quantize_to_native_fp4_kmajor(
+        jax.random.normal(k_w2, (local, inter, hidden)) / 8, 256, pack=False
+    )
+    scores = jax.nn.softmax(jax.random.normal(k_r, (num_tokens, num_experts)))
+    topk_weights, topk_ids = jax.lax.top_k(scores, topk)
+    args = (
+        hidden_states,
+        w1,
+        w2,
+        s1,
+        s2,
+        None,
+        None,
+        topk_weights.astype(jnp.bfloat16),
+        topk_ids.astype(jnp.int32),
+        jnp.int32(local) if use_ep else None,
+    )
+    kwargs = dict(topk=topk, activation="silu", use_ep=use_ep, use_sparse_core=False)
+
+    fused_moe_func.clear_cache()
+    try:
+        monkeypatch.setattr(fused_moe_gmm, "_FUSED_EXPERT_MLP", True)
+        one_hlo = fused_moe_func.lower(*args, **kwargs).as_text()
+        one = fused_moe_func(*args, **kwargs)
+        monkeypatch.setattr(fused_moe_gmm, "_FUSED_EXPERT_MLP", False)
+        fused_moe_func.clear_cache()
+        two_hlo = fused_moe_func.lower(*args, **kwargs).as_text()
+        two = fused_moe_func(*args, **kwargs)
+    finally:
+        fused_moe_func.clear_cache()
+
+    assert "gmm_v2_mlp" in one_hlo
+    assert "gmm_v2_mlp" not in two_hlo
+    assert np.abs(np.asarray(two, np.float32)).max() > 0
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(one, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(two, jnp.uint16)),
+    )
