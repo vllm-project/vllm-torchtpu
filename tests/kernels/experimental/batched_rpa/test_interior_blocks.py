@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Interior decode steps: no masks, no stitch, static page copies.
+"""Interior decode steps (no masks, no stitch, static page copies) and skipped
+kernels of modes without sequences.
 
 Each kernel case runs the batched kernel on the same inputs with the options
-off (masks, stitches and per-page copy lookups on every step) and on. Outputs
-and KV caches must be bitwise equal.
+off (masks, stitches and per-page copy lookups on every step, both mode kernels
+launched) and on. Outputs and KV caches must be bitwise equal.
 """
 
 import dataclasses
@@ -37,6 +38,7 @@ _ONE = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=3072, batch_size=4)
 _ALL_ON = {
     "unmasked_interior_blocks": True,
     "static_full_block_copies": True,
+    "skip_empty_modes": True,
 }
 
 # Histories around the 3072-token block edges, short ones and 128K contexts.

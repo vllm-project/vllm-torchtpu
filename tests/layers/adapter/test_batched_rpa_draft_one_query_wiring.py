@@ -215,12 +215,16 @@ _OPTION_ENV = (
         ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, ("verify_window",)),
         (
             {"TPU_DECODE_FAST_PATHS": "1"},
-            ("unmasked_interior_blocks", "static_full_block_copies"),
+            (
+                "unmasked_interior_blocks",
+                "static_full_block_copies",
+                "skip_empty_modes",
+            ),
         ),
         (
             {
                 "TPU_DECODE_FAST_PATHS": "1",
-                "TPU_DECODE_FAST_PATHS_OFF": "interior_blocks",
+                "TPU_DECODE_FAST_PATHS_OFF": "interior_blocks,skip_empty_modes",
             },
             ("static_full_block_copies",),
         ),

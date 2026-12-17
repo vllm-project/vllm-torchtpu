@@ -529,6 +529,7 @@ def calculate_block_sizes(
         "decode_window",
         "unmasked_interior_blocks",
         "static_full_block_copies",
+        "skip_empty_modes",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -577,6 +578,7 @@ def ragged_paged_attention(
     decode_window: int | None = None,
     unmasked_interior_blocks: bool = False,
     static_full_block_copies: bool = False,
+    skip_empty_modes: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -662,6 +664,9 @@ def ragged_paged_attention(
         static_full_block_copies: SEQ_ALONG_LANE decode steps whose every
             lane fetches a full cache block and no new tokens copy its pages
             with static offsets and sizes, behind one branch per step.
+            Defaults to False.
+        skip_empty_modes: Run each mode's (decode / mixed) schedule and kernel
+            behind a cond that skips both when the mode has no sequences.
             Defaults to False.
 
     Returns:
@@ -917,36 +922,51 @@ def ragged_paged_attention(
             computer_cls = schedule.BaseMetadataComputer
             extra_scalars = ()
 
-        schedule_hbm = schedule.generate_rpa_metadata(
-            cu_q_lens,
-            q_offsets,
-            kv_cache_lens,
-            kv_new_lens,
-            distribution,
-            page_indices,
-            cfgs=cfgs,
-            computer_cls=computer_cls,
-            extra_scalars=extra_scalars,
-        )
-        result = kernel.rpa_kernel(
-            cu_q_lens,
-            q_offsets,
-            kv_cache_lens,
-            kv_new_lens,
-            schedule_hbm,
+        def run(o_hbm_alias_q_hbm, kv_cache, lse_hbm_in):
+            schedule_hbm = schedule.generate_rpa_metadata(
+                cu_q_lens,
+                q_offsets,
+                kv_cache_lens,
+                kv_new_lens,
+                distribution,
+                page_indices,
+                cfgs=cfgs,
+                computer_cls=computer_cls,
+                extra_scalars=extra_scalars,
+            )
+            result = kernel.rpa_kernel(
+                cu_q_lens,
+                q_offsets,
+                kv_cache_lens,
+                kv_new_lens,
+                schedule_hbm,
+                o_hbm_alias_q_hbm,
+                new_kv_hbm,
+                kv_cache,
+                lse_hbm_in,
+                cfgs=cfgs,
+                computer_cls=computer_cls,
+            )
+            if return_lse:
+                o_out, kv_out, lse_out = result
+            else:
+                o_out, kv_out, _ = result
+                lse_out = None
+            return o_out, kv_out, lse_out
+
+        if not skip_empty_modes:
+            return run(o_hbm_alias_q_hbm, kv_cache, lse_hbm_in)
+        # A mode without sequences schedules no step and leaves the state as
+        # it is, so its schedule and kernel are skipped.
+        lo, hi = cfgs.seq_range(distribution)
+        return jax.lax.cond(
+            hi > lo,
+            run,
+            lambda *state: state,
             o_hbm_alias_q_hbm,
-            new_kv_hbm,
             kv_cache,
             lse_hbm_in,
-            cfgs=cfgs,
-            computer_cls=computer_cls,
         )
-        if return_lse:
-            o_out, kv_out, lse_out = result
-        else:
-            o_out, kv_out, _ = result
-            lse_out = None
-        return o_out, kv_out, lse_out
 
     o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
         configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init

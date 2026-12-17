@@ -65,6 +65,12 @@ PATHS: tuple[Path, ...] = (
         "batched RPA decode steps whose lanes all read a full KV block copy its "
         "pages with static offsets and sizes",
     ),
+    Path(
+        "skip_empty_modes",
+        FAST_PATHS,
+        "batched RPA skips the schedule and kernel of a decode or mixed pass "
+        "without sequences",
+    ),
 )
 
 

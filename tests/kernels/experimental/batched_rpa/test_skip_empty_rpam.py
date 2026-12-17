@@ -38,8 +38,10 @@ def _find_pallas_eqns(jaxpr):
         if eqn.primitive.name == "pallas_call":
             eqns.append(eqn)
         for val in eqn.params.values():
-            if hasattr(val, "jaxpr"):
-                eqns.extend(_find_pallas_eqns(val.jaxpr))
+            # A cond holds its branches as a tuple of closed jaxprs.
+            for sub in val if isinstance(val, tuple) else (val,):
+                if hasattr(sub, "jaxpr"):
+                    eqns.extend(_find_pallas_eqns(sub.jaxpr))
     return eqns
 
 
@@ -188,6 +190,45 @@ def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
         assert false_prims.count("dma_wait") == 1
         assert true_prims.count("dma_start") > 1
         assert true_prims.count("dma_wait") == true_prims.count("dma_start")
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_each_mode_runs_only_when_it_has_sequences(skip):
+    """Each mode's schedule and kernel run in a cond branch taken only when the
+    mode has sequences; the other branch launches nothing."""
+    inputs = _make_dummy_inputs()
+    with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
+        closed = jax.make_jaxpr(
+            functools.partial(wrapper.ragged_paged_attention, skip_empty_modes=skip)
+        )(*inputs)
+    (call,) = [e for e in closed.jaxpr.eqns if "jaxpr" in e.params]
+    outer = call.params["jaxpr"].jaxpr
+
+    def names(eqns):
+        return sorted(e.params["name"].split("-")[0] for e in eqns)
+
+    branches = [
+        [names(_find_pallas_eqns(branch.jaxpr)) for branch in e.params["branches"]]
+        for e in outer.eqns
+        if e.primitive.name == "cond"
+    ]
+    branches = [b for b in branches if any(b)]
+    top = names(e for e in outer.eqns if e.primitive.name == "pallas_call")
+    if not skip:
+        assert not branches
+        assert top == [
+            "RPAd",
+            "RPAm",
+            "rpa_metadata_schedule",
+            "rpa_metadata_schedule",
+        ]
+        return
+    assert top == []
+    # (not taken, taken) per mode, DECODE first.
+    assert branches == [
+        [[], ["RPAd", "rpa_metadata_schedule"]],
+        [[], ["RPAm", "rpa_metadata_schedule"]],
+    ]
 
 
 @pytest.mark.tpu_test

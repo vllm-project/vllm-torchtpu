@@ -89,7 +89,7 @@ def test_get_reads_the_switches_through_envs(monkeypatch, parent, paths):
     assert ds.get().paths == paths
 
 
-_BATCHED_RPA_FAST_PATHS = {"interior_blocks", "full_block_copies"}
+_BATCHED_RPA_FAST_PATHS = {"interior_blocks", "full_block_copies", "skip_empty_modes"}
 
 
 @pytest.mark.parametrize(

@@ -599,13 +599,14 @@ def _pallas_rpa_kernel_batched(
     one_query_steps: bool = False,
     unmasked_interior_blocks: bool = False,
     static_full_block_copies: bool = False,
+    skip_empty_modes: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`. verify_window computes each verify
     window in one query chunk per KV block (TPU_BATCHED_RPA_VERIFY_BLOCK);
     one_query_steps adds the one-query kernel for calls whose sequences all
-    carry one query. unmasked_interior_blocks and static_full_block_copies are
-    passed to the kernel as they are."""
+    carry one query. unmasked_interior_blocks, static_full_block_copies and
+    skip_empty_modes are passed to the kernel as they are."""
     rpa_func = (
         functools.partial(
             ragged_paged_attention_batched, decode_query_size=decode_query_size
@@ -620,6 +621,7 @@ def _pallas_rpa_kernel_batched(
     kernel_flags = {
         "unmasked_interior_blocks": unmasked_interior_blocks,
         "static_full_block_copies": static_full_block_copies,
+        "skip_empty_modes": skip_empty_modes,
     }
     kernel_flags = {name: True for name, on in kernel_flags.items() if on}
     if kernel_flags:
@@ -718,6 +720,7 @@ def _batched_rpa_options() -> tuple[str, ...]:
         "verify_window": envs.TPU_BATCHED_RPA_VERIFY_BLOCK is not None,
         "unmasked_interior_blocks": switches.path("interior_blocks"),
         "static_full_block_copies": switches.path("full_block_copies"),
+        "skip_empty_modes": switches.path("skip_empty_modes"),
     }
     return tuple(name for name, on in flags.items() if on)
 
