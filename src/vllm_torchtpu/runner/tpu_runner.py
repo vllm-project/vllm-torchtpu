@@ -6105,7 +6105,9 @@ class TPUModelRunner(GPUModelRunner):
                 logits, md.bonus_logits_indices, md.target_logits_indices
             )
         else:
-            if envs.TPU_HOST_DYNAMO_DIRECT:
+            if envs.TPU_HOST_DYNAMO_DIRECT and hasattr(
+                type(self), "spec_gather_bonus_and_target_logits"
+            ):
                 from vllm_torchtpu.runner.dynamo_direct import direct_method
 
                 bonus_logits, target_logits = direct_method(
