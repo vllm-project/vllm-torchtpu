@@ -116,6 +116,16 @@ class _Geometry:
             and block_kv >= self.window + block_q + self.page_size - 2
         )
 
+    def reads_past_copies(self, block_q: int, block_kv: int) -> bool:
+        """Whether a ``run_phase`` block may compute over ring rows its page
+        copies did not fill: copies come in runs of ``dma_pages``, a
+        single-block decode computes ``decode_widths`` keys, the rest whole
+        blocks."""
+        run = min(self.dma_pages, block_kv // self.page_size) * self.page_size
+        if block_q == 1 and self.single_block(block_q, block_kv):
+            return run % self.decode_width_step != 0
+        return run < block_kv
+
     @property
     def decode_groups(self) -> bool:
         """Whether decodes run ``decode_group`` at a time (``run_decode_groups``):
@@ -225,20 +235,19 @@ def _kernel(
     num_seqs = jnp.clip(distribution_ref[2], 0, g.max_num_seqs)
     total = jnp.minimum(qsl_ref[num_seqs], T)
 
-    # Ring rows past a short DMA keep finite values (masked keys still meet
-    # V); single-block decodes mask V instead.
-    ring_rows = g.block_kv_prefill
-    if not g.decode_groups:
-        ring_rows = max(ring_rows, g.block_kv_decode)
-    if interpret:
-        kv_buf[: g.kv_slots, :ring_rows] = jnp.zeros(
-            (g.kv_slots, ring_rows, *kv_buf.shape[2:]), kv_buf.dtype
-        )
-    else:
-        # Through the packed-word view: a token's row of packed K/V is one
-        # sublane there, but a whole tile in the cache dtype's view.
-        rows = ring_rows * g.kv_rows
-        kv_words[: g.kv_slots, :rows] = jnp.zeros((g.kv_slots, rows, D), jnp.uint32)
+    def zero_ring(ring_rows):
+        """Ring rows past a short DMA keep finite values (masked keys still
+        meet V)."""
+        if interpret:
+            kv_buf[: g.kv_slots, :ring_rows] = jnp.zeros(
+                (g.kv_slots, ring_rows, *kv_buf.shape[2:]), kv_buf.dtype
+            )
+        else:
+            # Through the packed-word view: a token's row of packed K/V is one
+            # sublane there, but a whole tile in the cache dtype's view.
+            rows = ring_rows * g.kv_rows
+            kv_words[: g.kv_slots, :rows] = jnp.zeros((g.kv_slots, rows, D), jnp.uint32)
+
     # The zeros the padded tokens are written from.
     out_buf[0] = jnp.zeros(out_buf.shape[1:], out_buf.dtype)
     for i in range(counters_ref.shape[0]):
@@ -813,9 +822,16 @@ def _kernel(
 
     if g.decode_groups:
         run_decode_groups(counters_ref[_N_DEC], g.block_kv_decode)
+        phases = [(counters_ref[_N_PRE], prefill_item, g.block_q, g.block_kv_prefill)]
     else:
-        run_phase(counters_ref[_N_DEC], decode_item, 1, g.block_kv_decode)
-    run_phase(counters_ref[_N_PRE], prefill_item, g.block_q, g.block_kv_prefill)
+        phases = [
+            (counters_ref[_N_DEC], decode_item, 1, g.block_kv_decode),
+            (counters_ref[_N_PRE], prefill_item, g.block_q, g.block_kv_prefill),
+        ]
+    for num_items, item, block_q, block_kv in phases:
+        if g.reads_past_copies(block_q, block_kv):
+            pl.when(num_items > 0)(functools.partial(zero_ring, block_kv))
+        run_phase(num_items, item, block_q, block_kv)
 
     for slot in range(2):
         pending = counters_ref[_OUT_PEND + slot]
