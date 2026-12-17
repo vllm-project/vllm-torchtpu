@@ -268,6 +268,7 @@ if TYPE_CHECKING:
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
     TPU_HOST_ASYNC_PARSE_ONCE: bool = False
+    TPU_HOST_DEFER_PREV_RESULTS: bool = False
     TPU_HOST_PIECEWISE_SHAPE_CACHE: bool = False
     TPU_HOST_DFLASH_CACHES: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
@@ -2342,6 +2343,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step with the GIL held. Same token lists.
     "TPU_HOST_ASYNC_PARSE_ONCE": env_bool(
         "TPU_HOST_ASYNC_PARSE_ONCE", default=False
+    ),
+    # Async scheduling: run sample_tokens' _modify_prev_results (wait for the
+    # previous step's sampled-token copy, roll back its optimistic
+    # placeholders) after the draft propose and the KV-transfer poll instead of
+    # before them, so the host work of the propose overlaps the device instead
+    # of waiting on it. Still before this step's placeholders are appended.
+    "TPU_HOST_DEFER_PREV_RESULTS": env_bool(
+        "TPU_HOST_DEFER_PREV_RESULTS", default=False
     ),
     # Piecewise backend dispatch: cache the compiled range entry per runtime
     # token count (and the index of the first tensor argument), so a call

@@ -7239,7 +7239,10 @@ class TPUModelRunner(GPUModelRunner):
                     ),
                 )
 
-        if self.scheduler_config.async_scheduling:
+        defer_prev_results = (
+            self.scheduler_config.async_scheduling and envs.TPU_HOST_DEFER_PREV_RESULTS
+        )
+        if self.scheduler_config.async_scheduling and not defer_prev_results:
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
@@ -7373,6 +7376,12 @@ class TPUModelRunner(GPUModelRunner):
                 kv_connector_stats=kv_connector_stats,
             )
         )
+
+        if defer_prev_results:
+            # TPU_HOST_DEFER_PREV_RESULTS: the propose above and the KV poll
+            # read no host token state; the rollback must still precede this
+            # step's _update_placeholder below.
+            self._modify_prev_results()
 
         if self.scheduler_config.async_scheduling:
             # A replicated (draft_tp=1) drafter proposes independently per TP
