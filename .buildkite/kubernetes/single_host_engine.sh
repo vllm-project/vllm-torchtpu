@@ -87,12 +87,15 @@ fi
 
 # Background and wait so a SIGTERM (JobSet tearing a peer pod down once the
 # head succeeds) runs the trap immediately and still uploads recordings.
-"$@" &
-_da_child=$!
+# Install the trap before launching the child so an early SIGTERM cannot race
+# past it.
+_da_child=""
 # shellcheck disable=SC2317  # invoked via the TERM trap
 _da_on_term() {
   trap - TERM
-  _diff_aware_stop_child "$_da_child"
+  if [[ -n "$_da_child" ]]; then
+    _diff_aware_stop_child "$_da_child"
+  fi
   if [[ -n "$stream_pid" ]]; then
     kill "$stream_pid" 2>/dev/null || true
   fi
@@ -100,6 +103,9 @@ _da_on_term() {
   exit 143
 }
 trap _da_on_term TERM
+
+"$@" &
+_da_child=$!
 
 _da_rc=0
 wait "$_da_child" || _da_rc=$?

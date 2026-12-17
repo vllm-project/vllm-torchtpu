@@ -115,7 +115,12 @@ run_worker() {
   echo "worker ${INDEX} joined ${HEAD_HOST}; waiting for the head to finish"
   wait_for_head_to_go "$HEAD_HOST" "$RAY_PORT"
   echo "worker ${INDEX}: head is gone; exiting"
-  ray stop --force >/dev/null 2>&1 || true
+  if [ -n "$diff_aware_upload" ]; then
+    ray stop >/dev/null 2>&1 &
+    _diff_aware_wait_child "$!"
+  else
+    ray stop --force >/dev/null 2>&1 || true
+  fi
 }
 
 run_head() {
@@ -144,6 +149,12 @@ run_head() {
   ray status || true
 
   echo "--- Running on the head: $*"
+  if [ -n "$diff_aware_upload" ]; then
+    # run_head runs in a background subshell when recording, so exec lets
+    # SIGTERM from _da_on_term reach the driver directly instead of stopping
+    # only the subshell wrapper.
+    exec "$@"
+  fi
   "$@"
   local rc=$?
 

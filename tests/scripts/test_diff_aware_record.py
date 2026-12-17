@@ -14,12 +14,13 @@
 """Tests for the diff-aware function recorder and its CI wiring.
 
 `.buildkite/scripts/diff_aware/` holds the recorder (fnrec.py, adapted from
-vllm-project/ci-infra) and record_env.sh, which run.sh's pod program sources
-when CI_DIFF_AWARE_RECORD=1.
+vllm-project/ci-infra) and record_env.sh, which run.sh, single_host_engine.sh
+and multihost_entry.sh source when CI_DIFF_AWARE_RECORD=1.
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import multiprocessing
@@ -320,6 +321,38 @@ class MultihostRecordingTest(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"timed out waiting for {path}")
 
+    def _run_and_sigterm(
+        self,
+        cmd: list[str],
+        *,
+        cwd: pathlib.Path,
+        env: dict[str, str],
+        ready: pathlib.Path,
+    ) -> tuple[int, str]:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            self._wait_file(ready)
+            proc.send_signal(signal.SIGTERM)
+            _, stderr = proc.communicate(timeout=10)
+            return proc.returncode, stderr
+        finally:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
     def test_single_host_engine_off_and_unrecorded_fallbacks(self) -> None:
         # Off: never calls install.py or creates diff_aware_recordings.
         root, base = self._make_env(
@@ -383,24 +416,31 @@ class MultihostRecordingTest(unittest.TestCase):
                     self.assertIn(warning, proc.stderr)
 
     def test_single_host_engine_records_uploads_and_preserves_exit_code(self) -> None:
-        for role_var, role_val in (("ROLE", "head"), ("GPC_ROLE", "worker")):
-            with self.subTest(role_var=role_var, role_val=role_val):
-                uploads_log = self.tmp / f"uploads_{role_val}.log"
-                root, env = self._make_env(
-                    f"rec_{role_val}",
-                    {
-                        "python3": "echo /fake/vllm_torchtpu",
-                        "buildkite-agent": f'echo "$@" >> "{uploads_log}"\nexit 0',
-                    },
-                )
+        cases = (
+            ("ROLE", "head", "head"),
+            ("GPC_ROLE", "worker", "worker"),
+            # Neither ROLE nor GPC_ROLE set: falls back to hostname -s.
+            (None, None, "fake-pod-0"),
+        )
+        for role_var, role_val, expected_pod in cases:
+            with self.subTest(role_var=role_var, expected_pod=expected_pod):
+                uploads_log = self.tmp / f"uploads_{expected_pod}.log"
+                stubs = {
+                    "python3": "echo /fake/vllm_torchtpu",
+                    "buildkite-agent": f'echo "$@" >> "{uploads_log}"\nexit 0',
+                }
+                if role_var is None:
+                    stubs["hostname"] = f"echo {expected_pod}"
+                root, env = self._make_env(f"rec_{expected_pod}", stubs)
                 env.update(
                     {
                         "CI_DIFF_AWARE_RECORD": "1",
                         "BUILDKITE_STEP_KEY": "step_multi",
                         "BUILDKITE_PARALLEL_JOB": "0",
-                        role_var: role_val,
                     }
                 )
+                if role_var is not None and role_val is not None:
+                    env[role_var] = role_val
                 seen_file = root / "seen.txt"
                 proc = subprocess.run(
                     [
@@ -421,7 +461,7 @@ class MultihostRecordingTest(unittest.TestCase):
                 lines = seen_file.read_text(encoding="utf-8").splitlines()
                 expected_out = (
                     root.resolve()
-                    / f"diff_aware_recordings/fnrec/step_multi/0/{role_val}"
+                    / f"diff_aware_recordings/fnrec/step_multi/0/{expected_pod}"
                 )
                 self.assertEqual(pathlib.Path(lines[0]).resolve(), expected_out)
                 self.assertEqual(lines[1], "/fake/vllm_torchtpu")
@@ -486,7 +526,7 @@ class MultihostRecordingTest(unittest.TestCase):
                     )
                 else:
                     cmd = f'trap "" TERM; touch "{ready}"; exec sleep 30'
-                with subprocess.Popen(
+                returncode, stderr = self._run_and_sigterm(
                     [
                         "bash",
                         ".buildkite/kubernetes/single_host_engine.sh",
@@ -496,14 +536,9 @@ class MultihostRecordingTest(unittest.TestCase):
                     ],
                     cwd=root,
                     env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                ) as proc:
-                    self._wait_file(ready)
-                    proc.send_signal(signal.SIGTERM)
-                    _, stderr = proc.communicate(timeout=10)
-                    self.assertEqual(proc.returncode, 143, stderr)
+                    ready=ready,
+                )
+                self.assertEqual(returncode, 143, stderr)
                 if mode == "clean":
                     self.assertTrue(cleaned.is_file(), stderr)
                 self.assertTrue(uploads_log.is_file(), stderr)
@@ -563,7 +598,7 @@ class MultihostRecordingTest(unittest.TestCase):
             "mh_head_on",
             {
                 "python3": python_stub,
-                "ray": f'echo "$1" >> "{ray_log}"\nexit 0',
+                "ray": f'echo "$*" >> "{ray_log}"\nexit 0',
                 "buildkite-agent": (
                     f'echo "$@" >> "{uploads_log}"\n'
                     '[ "${FAIL_UPLOAD:-0}" = "1" ] && exit 1\nexit 0'
@@ -629,6 +664,34 @@ class MultihostRecordingTest(unittest.TestCase):
             self.assertEqual(proc.returncode, rc, proc.stderr)
             self.assertIn("could not upload the diff-aware recordings", proc.stderr)
 
+        # SIGTERM on index 0 reaches the head driver command itself (exec "$@")
+        # before Ray stops and recordings upload.
+        ready = root / "head_ready"
+        cleaned = root / "head_cleaned"
+        head_cmd = (
+            f'trap "touch {cleaned}; exit 0" TERM; '
+            f'touch "{ready}"; while :; do sleep 0.1; done'
+        )
+        uploads_log.unlink(missing_ok=True)
+        returncode, stderr = self._run_and_sigterm(
+            [
+                "bash",
+                ".buildkite/kubernetes/multihost_entry.sh",
+                "bash",
+                "-c",
+                head_cmd,
+            ],
+            cwd=root,
+            env=env,
+            ready=ready,
+        )
+        self.assertEqual(returncode, 143, stderr)
+        self.assertTrue(cleaned.is_file(), stderr)
+        self.assertIn(
+            "artifact upload diff_aware_recordings/**/*",
+            uploads_log.read_text(encoding="utf-8"),
+        )
+
     def test_multihost_entry_worker_uploads_on_sigterm(self) -> None:
         ray_log = self.tmp / "mh_worker_ray.log"
         uploads_log = self.tmp / "mh_worker_uploads.log"
@@ -640,7 +703,7 @@ class MultihostRecordingTest(unittest.TestCase):
                 # Lets head_listening succeed so run_worker joins and waits.
                 "timeout": "exit 0",
                 "ray": (
-                    f'echo "$1" >> "{ray_log}"\n'
+                    f'echo "$*" >> "{ray_log}"\n'
                     f'if [ "$1" = "start" ]; then\n'
                     f'  printf "%s\\n" "$FNREC_OUT" > "{ready}"\n'
                     "fi\n"
@@ -660,18 +723,13 @@ class MultihostRecordingTest(unittest.TestCase):
                 "DIFF_AWARE_TERM_WAIT": "1",
             }
         )
-        with subprocess.Popen(
+        returncode, stderr = self._run_and_sigterm(
             ["bash", ".buildkite/kubernetes/multihost_entry.sh", "true"],
             cwd=root,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        ) as proc:
-            self._wait_file(ready)
-            proc.send_signal(signal.SIGTERM)
-            _, stderr = proc.communicate(timeout=10)
-            self.assertEqual(proc.returncode, 143, stderr)
+            ready=ready,
+        )
+        self.assertEqual(returncode, 143, stderr)
         expected_out = (
             root.resolve()
             / "diff_aware_recordings/fnrec/vllm_torchtpu_multihost_presubmit/0/host-1"
