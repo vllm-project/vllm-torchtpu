@@ -1633,6 +1633,8 @@ class RaidenOffloadingManager(OffloadingManager):
         with self._eviction_lock:
             for key in keys:
                 self._evicted_sub_hashes.pop(key, None)
+        if self._demoted is not None:
+            self._demote_before_insert(keys)
         sub_hashes = self._expand_keys(keys)
         device_ids = self._expand_device_blocks(device_block_ids)
         slices = [
