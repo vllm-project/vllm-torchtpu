@@ -214,6 +214,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_SD_SHM_BITMASK: bool = False
+    VLLM_TPU_SD_BATCH_MATCHER: bool = False
 
 
 def env_with_choices(
@@ -1382,6 +1383,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buffer instead of copying the full bitmask through shm_broadcast.
     # Opt-in (disabled by default); set to 1 to enable.
     "VLLM_TPU_SD_SHM_BITMASK": env_bool("VLLM_TPU_SD_SHM_BITMASK", default=False),
+    # Enable chunked xgrammar.BatchGrammarMatcher(max_threads=1) bitmask filling
+    # and cached stop-token termination checks in EngineCore.
+    # Opt-in (disabled by default); set to 1 to enable.
+    "VLLM_TPU_SD_BATCH_MATCHER": env_bool("VLLM_TPU_SD_BATCH_MATCHER", default=False),
 }
 
 
