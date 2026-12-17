@@ -466,7 +466,7 @@ def draft_program(o, caches, next_ids, z, g: Geom, t, interpret, pk=frozenset())
     new_caches = list(caches)
     if "full" in pk or "fullc" in pk:
         return _draft_full(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs,
-                           real="fullc" in pk)
+                           real="fullc" in pk, ctx="x" in pk)
     if "seg2" in pk:
         return _draft_layers_seg2(o, new_caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs)
     if "seg" in pk or "segT" in pk:
@@ -622,7 +622,14 @@ def _draft_layers_seg2(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_ran
     return drafts, caches, logits
 
 
-def _draft_full(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs, real=False):
+def _ctx_cos_sin(cs, g):
+    half = g.rope_dim // 2
+    c = jnp.concatenate([cs[:, :half], cs[:, :half]], 1).astype(F32)
+    s_ = jnp.concatenate([cs[:, half:], cs[:, half:]], 1).astype(F32)
+    return jnp.pad(c, ((0, 0), (0, g.d - g.rope_dim))), jnp.pad(s_, ((0, 0), (0, g.d - g.rope_dim)))
+
+
+def _draft_full(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t, rows, reqs, real=False, ctx=False):
     """F1 v2: the draft layers + lm_head as ONE draft_stage.full_call (attention in-kernel), markov after. Weights =
     the pre-tiled step stream dsf (random): timing + composition only."""
     from vllm_torchtpu.kernels.collectives import markov_argmax
@@ -649,11 +656,20 @@ def _draft_full(o, caches, emb, cs, draft_seq_lens, anchor, meta, dcp_rank, g, t
         # re-tiling costs time, so timing comes from "full")
         wt = DS.full_stream([o[f"wqkv_{i}"] for i in L], [o[f"wo_{i}"] for i in L], [o[f"wgu_{i}"] for i in L],
                             [o[f"wd_{i}"] for i in L], o["lm_head"]) if real else o["dsf"]
+        cx = None
+        if ctx:     # F2a: store_context_kv folded into the stage (ctx_plan tiles first)
+            if real:
+                wt = jnp.concatenate([DS.ctx_stream(o["wfc"], o["wkv"]), wt], 0)
+            aux = jnp.concatenate([o["aux"][i] for i in range(g.aux)], axis=-1)
+            cc, cs_ = _ctx_cos_sin(rope_rows(o["rope"], o["ctx_seq_lens"] - 8, 8, t), g)
+            runs = DS.ctx_runs(o["ctx_seq_lens"], o["block_tables"], o["ctx_qsl"], t, caches[0].shape, dcp=g.dcp,
+                               head_ranks=g.head_ranks, rank=dcp_rank)
+            cx = dict(aux=aux, hn=o["nw_hidden"], ccos=cc, csin=cs_, runs=runs)
     with _scope("seg"):
         y = DS.full_call(t=t, rows=mp, h=g.h, hq=g.hq, d=g.d, ff=g.ff, vs=g.vs, n=g.n, layers=g.layers,
                          ar_mode=ar_mode, eps=EPS, swiglu=SWIGLU, rd=g.rope_dim, emb=pad(emb), cos2=c[:t], sin2=s_[:t],
                          nw_in=nw_in, nw_post=nw_post, qn=qn, kn=kn, wt=wt, caches=caches, meta=meta,
-                         scalars=scal, num_cols=ncol, window=g.window, sm_scale=g.d ** -0.5, rank=r, tab=tab)
+                         scalars=scal, num_cols=ncol, window=g.window, sm_scale=g.d ** -0.5, rank=r, tab=tab, ctx=cx)
     logits = y[:rows]
     with _scope("markov"):
         lg = logits.reshape(reqs, g.k, g.vs)
@@ -762,9 +778,11 @@ def _case(name, t, cfg, progs, barrier=True, pk=frozenset()):
     assert t % 8 == 0 and 8 <= t <= 64, t
     ops = operands(t, cfg, g)
     nl = g.layers
-    if "full" in pk:   # v2 pre-tiled step stream
+    if "full" in pk:   # v2 pre-tiled step stream (+ F2a ctx tiles first with "x")
         from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
         nt = DS.full_tiles(layers=nl, h=g.h, q=g.q, ff=g.ff, qkv=g.qkv, vs=g.vs)
+        if "x" in pk:
+            nt += DS.ctx_tiles(h=g.h, kfc=g.aux * g.h, nfc=g.fc, layers=nl, d=g.d)
         ops.append(C.Operand("dsf", (nt, DS.SLOT_K, DS.SLOT_N), BF16, True, C.normal(g.h ** -0.5), weight=True))
     if "seg2" in pk:   # v1 pre-tiled segment streams [tiles, 6144, 512]
         from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
@@ -810,7 +828,10 @@ def _case(name, t, cfg, progs, barrier=True, pk=frozenset()):
         if "draft" in progs:
             ids = o["next_ids"] if nxt is None else nxt[: t // 8]
             zz = z + sum(x * 0.0 for x in last)
-            ids, zz, *caches = bar(ids, zz, *caches)
+            if "x" in pk:   # the stage writes the caches in place: keep them off the barrier (else XLA copies them)
+                ids, zz = bar(ids, zz)
+            else:
+                ids, zz, *caches = bar(ids, zz, *caches)
             drafts, caches, dlog = draft_program(o, caches, ids, zz, g, t, cfg.interpret, pk)
             out["drafts"], out["draft_logits"] = drafts, dlog
             last = [drafts[0, 0].astype(F32)]
@@ -896,4 +917,22 @@ post_c16_dseg = _dpk("seg")
 post_c16_dsegT = _dpk("segT")
 post_c16_dseg2 = _dpk("seg2")
 post_c16_dfull = _dpk("full")
+
+
+# ---- F2a: ctx-KV folded into the v2 stage; pair post_c16_cdfull (served ctxkv + F1 stage) with post_c16_dfullx ----
+
+def post_c16_cdfull(t, cfg):
+    return _case("post_c16_cdfull", t, cfg, ("ctxkv", "draft"), pk=frozenset({"full"}))
+
+
+def post_c16_dfullx(t, cfg):
+    return _case("post_c16_dfullx", t, cfg, ("draft",), pk=frozenset({"full", "x"}))
+
+
+def post_c16_cdfullc(t, cfg):
+    return _case("post_c16_cdfullc", t, cfg, ("ctxkv", "draft"), pk=frozenset({"fullc"}))
+
+
+def post_c16_dfullxc(t, cfg):
+    return _case("post_c16_dfullxc", t, cfg, ("draft",), pk=frozenset({"fullc", "x"}))
 post_c16_dfullc = _dpk("fullc")
