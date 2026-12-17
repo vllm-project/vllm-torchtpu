@@ -1111,6 +1111,21 @@
       "concise_description": "No attribute `schedule_capacity` in module `vllm_torchtpu.kernels.experimental.batched_rpa.wrapper`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-module-attribute",
+      "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.kernels.closure_op_name`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.kernels.closure_op_name`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/w0_weights.py",
       "name": "missing-import",
       "concise_description": "Cannot find module `ml_dtypes`"

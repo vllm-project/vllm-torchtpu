@@ -1831,6 +1831,11 @@
       "concise_description": "Returned type `Tensor | list[Tensor] | list[list[int]]` is not assignable to declared return type `DraftAsmResult | Tensor | list[Tensor] | None`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TPUModelRunner` has no attribute `_w0_e_bucket`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/tpu_pooling.py",
       "name": "bad-override",
       "concise_description": "Class member `PromptTokenIdsTensor.__getitem__` overrides parent class `Tensor` in an inconsistent manner"
@@ -1989,6 +1994,21 @@
       "path": "src/vllm_torchtpu/runner/vps_wiring.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `Tensor` has no attribute `org_vocab_size`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-module-attribute",
+      "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.kernels.closure_op_name`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.kernels.closure_op_name`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/dflash.py",
