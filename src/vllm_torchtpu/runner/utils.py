@@ -29,6 +29,7 @@ from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.additional_config_flags import DEFER_KV_CONNECTOR_INIT_KEY
+from vllm_torchtpu.core.scheduler_options import SECTION as SCHEDULER_OPTIONS_SECTION
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.weight_sync.raiden_worker_sync import (
@@ -93,6 +94,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        SCHEDULER_OPTIONS_SECTION,
     }
 )
 

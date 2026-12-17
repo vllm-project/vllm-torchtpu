@@ -575,6 +575,25 @@ class TestTpuPlatform:
     @pytest.mark.parametrize(
         "section,match",
         [
+            ({"promote_warmest": 0}, "must be a bool"),
+            ({"prefetch": True}, "unknown keys"),
+            ("on", "must be a JSON object"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_scheduler_is_refused_at_startup(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """Whichever scheduler the engine runs: without this check only the
+        scheduler that reads the section parses it, when it starts."""
+        vllm_config.additional_config = {"tpu_scheduler": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "section,match",
+        [
             ({}, "needs a speculative config"),
             ("on", "must be a dict"),
             ({"unknown": 1}, "Unknown additional_config"),
