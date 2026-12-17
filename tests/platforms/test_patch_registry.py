@@ -13,9 +13,7 @@
 # limitations under the License.
 """Checks staged patch execution without importing the TPU runtime."""
 
-import contextlib
 import importlib.util
-import logging
 import multiprocessing
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +26,7 @@ import pytest
 from vllm.config.parallel import ParallelConfig
 
 import vllm_torchtpu.envs as envs
+from tests.log_capture import captured_records
 from vllm_torchtpu import _patch_sequence_parallel_moe_admission
 
 _REGISTRY_PATH = (
@@ -58,33 +57,6 @@ def _patch(registry, callbacks, name, stages, **kwargs):
     patch = registry.Patch(f"{callbacks.__name__}:{name}", stages, **kwargs)
     registry.PATCHES += (patch,)
     return patch
-
-
-@contextlib.contextmanager
-def captured_records(logger):
-    """Collect the INFO records emitted on `logger`.
-
-    Deliberately not pytest's `caplog`: vLLM's dictConfig sets
-    `propagate=False` on the `vllm` logger, so records from its children never
-    reach the root logger where `caplog` installs its handler. Any test that
-    imports vLLM first leaves this one capturing nothing.
-    """
-    records: list[logging.LogRecord] = []
-    handler = logging.Handler(logging.INFO)
-    handler.emit = records.append
-    old_level = logger.level
-    # Another test may have raised the level or called logging.disable();
-    # either drops the record before any handler runs.
-    old_disable = logging.root.manager.disable
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logging.disable(logging.NOTSET)
-    try:
-        yield records
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(old_level)
-        logging.disable(old_disable)
 
 
 def test_order_and_idempotence_across_stages(registry):

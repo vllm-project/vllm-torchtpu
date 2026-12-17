@@ -144,7 +144,7 @@ Requirements:
 - A sparse MLA model.
 - `--decode-context-parallel-size` equal to `--prefill-context-parallel-size` x `--tensor-parallel-size`.
 - `--cp-kv-cache-interleave-size` a multiple of `4` (vLLM defaults to `1`).
-- Experimental features. Do not support speculative decoding, LoRA, pipeline parallelism, data parallelism, multimodal inputs, pooling models, and KV connectors (`--kv-transfer-config`, including disaggregated serving and KV offloading) right now.
+- Experimental features on the sparse MLA plan. Do not support speculative decoding, LoRA, pipeline parallelism, data parallelism, multimodal inputs, pooling models, and KV connectors (`--kv-transfer-config`, including disaggregated serving and KV offloading) right now.
 - MoE models also need `--enable-expert-parallel`.
 
 Sizing:
@@ -168,3 +168,17 @@ When the node cannot be found or does not overlap the allowed CPUs, the worker l
 With vLLM's `--numa-bind`, the worker logs `CPU pin skipped: --numa-bind is set` and keeps the binding that `numactl` gave it at launch. On TPU, `--numa-bind` also needs `--numa-bind-nodes`, because vLLM cannot detect the node of each TPU device.
 
 With `--additional-config '{"tpu_worker": {"numa_bind": true}}'`, which binds each worker to its chip's node before warmup, the worker logs `CPU pin skipped: tpu_worker.numa_bind is set` and keeps that binding.
+
+---
+
+## 7. Telemetry: Parallel Configuration at Startup
+
+Pass `--additional-config '{"tpu_emit_placement": true}'` to record how an engine was parallelized. It is off by default. When set, the Python API server that `vllm serve` starts writes one line to its log at startup, before it accepts requests:
+
+```text
+rank_placement {"parallel": {"data_parallel_size": 2, "decode_context_parallel_size": 1, "enable_expert_parallel": false, "nnodes": 1, "pipeline_parallel_size": 1, "prefill_context_parallel_size": 1, "tensor_parallel_size": 4, "world_size": 4}}
+```
+
+The values are vLLM's `ParallelConfig` fields. `world_size` is the number of workers in one engine (`PP` x `TP` x `PCP`); data-parallel replicas are separate engines counted by `data_parallel_size` (vLLM multiplies them into `world_size` only under its external launcher), `decode_context_parallel_size` does not change `world_size`, and `nnodes` is the total node count configured for the deployment. With several API server processes, each one writes the line.
+
+The line comes from a hook on vLLM's `build_app`, so an entrypoint that does not build that app around an engine writes nothing: `vllm run-batch`, `vllm launch render`, `vllm serve --grpc`, the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), and `--headless` hosts.

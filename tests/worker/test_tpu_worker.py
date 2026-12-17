@@ -678,14 +678,34 @@ def test_drop_traced_module_refs_skips_heap_scan_without_aot_compiles(monkeypatc
     get_objects.assert_not_called()
 
 
+def _warmup_worker(
+    *,
+    capture_model=None,
+    megakernel=None,
+    register_kv_connector_caches=None,
+    additional_config=None,
+    **worker_attrs,
+):
+    """Build a stand-in worker for compile_or_warm_up_model tests (CPU pinning off)."""
+    runner = SimpleNamespace(
+        capture_model=(lambda: None) if capture_model is None else capture_model,
+        _megakernel=megakernel,
+    )
+    if register_kv_connector_caches is not None:
+        runner.register_kv_connector_caches = register_kv_connector_caches
+    return SimpleNamespace(
+        model_runner=runner,
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(
+            additional_config={} if additional_config is None else additional_config
+        ),
+        **worker_attrs,
+    )
+
+
 def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     """The dropped graphs must still be collectable when the heap is frozen."""
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=lambda: None, _megakernel=None),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        # CPU pinning is off (the default), so no pinning runs.
-        vllm_config=SimpleNamespace(additional_config={}),
-    )
+    worker = _warmup_worker()
     calls = []
 
     with (
@@ -804,7 +824,10 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     worker.model_runner = MagicMock(is_pooling_model=False, model_adapter=None)
     # No KV connector, no LoRA and no buffered hand-off, so nothing is reserved.
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=0, pp_handoff=0, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
     )
     return worker
 
@@ -845,7 +868,10 @@ def test_determine_available_memory_leaves_room_for_lora_slot_write(monkeypatch)
         peer=7 * utils.GBYTES,
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=utils.GBYTES, pp_handoff=0, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=utils.GBYTES,
+        pp_handoff=0,
+        routed_experts=0,
     )
 
     assert worker.determine_available_memory() == 6 * utils.GBYTES
@@ -858,7 +884,10 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
         monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=0, pp_handoff=utils.GBYTES, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=utils.GBYTES,
+        routed_experts=0,
     )
 
     assert worker.determine_available_memory() == 6 * utils.GBYTES
@@ -900,7 +929,10 @@ def test_determine_available_memory_takes_the_model_adapter_budget(
         monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=utils.GBYTES, lora_slot_write=0, pp_handoff=0, routed_experts=0
+        kv_connector=utils.GBYTES,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
     )
 
     class Adapter(ModelAdapter):
@@ -943,6 +975,7 @@ def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
     assert "total_hbm_used_gb=18.0GiB" in message
     assert "lora_slot_write_hbm_gb=2.0GiB" in message
     assert "pp_handoff_hbm_reserve_gb=0.0GiB" in message
+    assert "draft_step_hbm_reserve_gb=0.0GiB" in message
     assert "by 1.0GiB" in message
     assert "--max-loras" in message
     assert "--max-num-seqs" not in message
@@ -1006,6 +1039,55 @@ def test_out_of_memory_error_shows_the_megakernel_reserve(monkeypatch):
     assert "by 1.0GiB" in message
     assert "turning the megakernel off" in message
     assert "--max-loras" not in message
+
+
+def test_determine_available_memory_logs_and_reserves_draft_step(monkeypatch):
+    """The draft-step reserve is subtracted from available HBM and logged."""
+    from tests.utils.logging import captured_report
+
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_step=utils.GBYTES,
+    )
+
+    with captured_report() as logs:
+        assert worker.determine_available_memory() == 6 * utils.GBYTES
+    assert any("draft_step_hbm_reserve_gb=1.0GiB" in msg for msg in logs)
+
+
+def test_out_of_memory_error_shows_the_draft_step_reserve(monkeypatch):
+    """Only the draft-step reserve pushes the budget below zero."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_step=2 * utils.GBYTES,
+    )
+
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    message = str(error.value)
+    assert "draft_step_hbm_reserve_gb=2.0GiB" in message
+    assert "by 1.0GiB" in message
+    assert "num_speculative_tokens" in message
 
 
 def test_shutdown_stops_the_routed_experts_connector():
@@ -1200,11 +1282,9 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
 
     def worker(pin, numa_bind=False):
-        return SimpleNamespace(
-            model_runner=SimpleNamespace(capture_model=lambda: None, _megakernel=None),
-            compilation_config=SimpleNamespace(compilation_time=0.0),
+        return _warmup_worker(
+            additional_config={cpu_pinning.KEY: pin},
             speculative_config=None,
-            vllm_config=SimpleNamespace(additional_config={cpu_pinning.KEY: pin}),
             parallel_config=SimpleNamespace(numa_bind=numa_bind),
             rank=3,
             local_rank=1,
@@ -1269,12 +1349,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
 
 def test_warmup_freezes_heap_and_reports_compilation_time():
     capture_model = MagicMock()
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=capture_model, _megakernel=None),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        # CPU pinning is off (the default).
-        vllm_config=SimpleNamespace(additional_config={}),
-    )
+    worker = _warmup_worker(capture_model=capture_model)
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs") as drop,
@@ -1298,18 +1373,15 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     """The megakernel's post-warmup hook runs once, after capture_model (the
     stock precompile and the draft warmups)."""
     events = []
-    runner = SimpleNamespace(capture_model=lambda: events.append("capture"))
-    runner._megakernel = (
-        SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
-        if with_megakernel
-        else None
+    worker = _warmup_worker(
+        capture_model=lambda: events.append("capture"),
+        megakernel=(
+            SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
+            if with_megakernel
+            else None
+        ),
     )
-    worker = SimpleNamespace(
-        model_runner=runner,
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        # CPU pinning is off (the default).
-        vllm_config=SimpleNamespace(additional_config={}),
-    )
+    runner = worker.model_runner
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
@@ -1480,15 +1552,11 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
     events: list[str] = []
     cpu_group = object()
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            capture_model=lambda: events.append("capture_model"),
-            register_kv_connector_caches=lambda: events.append(
-                "register_kv_connector_caches"
-            ),
+    worker = _warmup_worker(
+        capture_model=lambda: events.append("capture_model"),
+        register_kv_connector_caches=lambda: events.append(
+            "register_kv_connector_caches"
         ),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        vllm_config=SimpleNamespace(additional_config={}),
     )
 
     with (
@@ -1657,13 +1725,9 @@ def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
     deferred KV connector initialization does not apply."""
     monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", elastic_ep)
     register_kv_connector_caches = MagicMock()
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            capture_model=MagicMock(),
-            register_kv_connector_caches=register_kv_connector_caches,
-        ),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        vllm_config=SimpleNamespace(additional_config=additional_config),
+    worker = _warmup_worker(
+        register_kv_connector_caches=register_kv_connector_caches,
+        additional_config=additional_config,
     )
 
     with (

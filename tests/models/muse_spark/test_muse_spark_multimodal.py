@@ -19,12 +19,12 @@ import pytest
 import torch
 from torch import nn
 
-from tests.models.vllm.muse_spark_test_utils import (
+from tests.models.muse_spark.muse_spark_test_utils import (
     text_config,
     text_vllm_config,
     vision_config,
 )
-from vllm_torchtpu.models.vllm.muse_spark.multimodal import (
+from vllm_torchtpu.models.muse_spark.multimodal import (
     MuseSparkForConditionalGeneration,
 )
 
@@ -121,7 +121,7 @@ def build_omni(dist_ctx, monkeypatch):
     from vllm.models.muse_spark.common import vision as upstream_vision
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from vllm_torchtpu.models.vllm.muse_spark import model, multimodal
+    from vllm_torchtpu.models.muse_spark import model, multimodal
 
     monkeypatch.setattr(model, "Attention", lambda *args, **kwargs: nn.Module())
     monkeypatch.setattr(
@@ -583,7 +583,7 @@ def test_chunk_budget_bounds_each_tower_forward(build_omni, monkeypatch):
 
 @torch.inference_mode()
 def test_dp_sharded_navit_gathers_every_rank_in_input_order(build_omni, monkeypatch):
-    from vllm_torchtpu.models.vllm.muse_spark import multimodal
+    from vllm_torchtpu.models.muse_spark import multimodal
 
     model = _image_model(build_omni)
     images = [torch.randn(3, h, w) for h, w in ((8, 8), (12, 20), (4, 4), (8, 12))]
@@ -636,7 +636,7 @@ def test_tpu_tower_with_flash_attention_matches_cpu_reference(
     """Images and a video clip through NaViT with the TPU flash attention, in
     one forward or under a 48-patch MM_ENCODER_FRAME_CHUNK_PATCH_SIZE (60, 16
     and 48 patches), whose forwards are each enqueued without waiting."""
-    from vllm_torchtpu.models.vllm.muse_spark import multimodal
+    from vllm_torchtpu.models.muse_spark import multimodal
 
     reference, model = tpu_and_reference_image_models
     model._vision_forward_patches = budget

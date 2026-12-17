@@ -15,14 +15,18 @@
 
 from __future__ import annotations
 
-import json
 import os
 import pathlib
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from command_stubs import docker_calls as _docker_calls  # noqa: E402
+from command_stubs import meta_sets as _meta_sets  # noqa: E402
+from command_stubs import read_calls  # noqa: E402
+from command_stubs import write_stub as _write_stub  # noqa: E402
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO_ROOT / ".buildkite" / "scripts" / "setup_docker_env.sh"
@@ -30,19 +34,6 @@ _IMAGE_REPO = (
     "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/"
     "vllm-torchtpu-ci/vllm-torchtpu"
 )
-
-_STUB_TEMPLATE = """#!{python}
-import json
-import os
-import pathlib
-import sys
-
-log_path = pathlib.Path(os.environ["TEST_CALL_LOG"])
-args = sys.argv[1:]
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"cmd": {cmd!r}, "args": args}}) + "\\n")
-{body}
-"""
 
 _AGENT_BODY = """
 if args[:3] == ["meta-data", "get", "VLLM_COMMIT_HASH"]:
@@ -83,35 +74,6 @@ elif url.endswith("/tpu-sync-torch/"):
 else:
     sys.exit(22)
 """
-
-
-def _write_stub(bin_dir: pathlib.Path, cmd: str, body: str) -> None:
-    path = bin_dir / cmd
-    path.write_text(
-        _STUB_TEMPLATE.format(python=sys.executable, cmd=cmd, body=body.lstrip()),
-        encoding="utf-8",
-    )
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
-
-
-def _docker_calls(calls: list[dict[str, object]], subcmd: str) -> list[list[str]]:
-    return [
-        c["args"]
-        for c in calls
-        if c["cmd"] == "docker"
-        and isinstance(c["args"], list)
-        and c["args"][:1] == [subcmd]
-    ]
-
-
-def _meta_sets(calls: list[dict[str, object]]) -> list[tuple[str, str]]:
-    return [
-        (c["args"][2], c["args"][3])
-        for c in calls
-        if c["cmd"] == "buildkite-agent"
-        and isinstance(c["args"], list)
-        and c["args"][:2] == ["meta-data", "set"]
-    ]
 
 
 def _curl_urls(calls: list[dict[str, object]]) -> list[str]:
@@ -186,15 +148,43 @@ class TestSetupDockerEnv(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            calls = (
-                [
-                    json.loads(line)
-                    for line in log_path.read_text(encoding="utf-8").splitlines()
-                ]
-                if log_path.exists()
-                else []
-            )
-            return proc, calls
+            return proc, read_calls(log_path)
+
+    def test_ci_image_prod_is_published_for_the_prod_target_only(self) -> None:
+        given = "example.com/vllm-torchtpu-prod@sha256:" + "3" * 64
+        proc, calls = self._run(
+            target="prod", manifest_rc=0, extra_env={"CI_IMAGE_PROD": given}
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(
+            _docker_calls(calls, "manifest"), [["manifest", "inspect", given]]
+        )
+        self.assertEqual(_docker_calls(calls, "build"), [])
+        self.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG-prod", given)])
+        # A missing image stops the build.
+        proc, calls = self._run(
+            target="prod", manifest_rc=1, extra_env={"CI_IMAGE_PROD": given}
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("CI_IMAGE_PROD", proc.stderr)
+        self.assertEqual(_meta_sets(calls), [])
+        # The dev target ignores it: alone, dev still resolves its own image.
+        proc, calls = self._run(
+            target="dev", manifest_rc=0, extra_env={"CI_IMAGE_PROD": given}
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(
+            _meta_sets(calls), [("CI_IMAGE_TAG", f"{_IMAGE_REPO}:deadbeef-vllmsha123")]
+        )
+        # With both set, as the triggers do, dev uses CI_IMAGE.
+        dev = f"{_IMAGE_REPO}@sha256:{'d' * 64}"
+        proc, calls = self._run(
+            target="dev",
+            manifest_rc=0,
+            extra_env={"CI_IMAGE": dev, "CI_IMAGE_PROD": given},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG", dev)])
 
     def test_non_canary_reuses_registry_image_without_building(self) -> None:
         for target, expected_key, expected_tag in (
@@ -477,8 +467,8 @@ class TestSetupDockerEnv(unittest.TestCase):
             ("missing_image", "dev", "tpu-sync", "", "Could not resolve"),
             ("bad_digest", "dev", "tpu-sync", "latest", "not a sha256 digest"),
             ("with_ci_image", "dev", "tpu-sync", "sha256:" + "0" * 64, "not both"),
-            # A misconfigured -prod or -omni build stops too, rather than
-            # ignoring the override and building in full.
+            # A misconfigured -prod build stops too, rather than ignoring the
+            # override and building in full.
             ("prod_no_leg", "prod", "", "sha256:" + "0" * 64, "not a torch-tpu"),
             (
                 "prod_with_ci_image",
@@ -487,7 +477,6 @@ class TestSetupDockerEnv(unittest.TestCase):
                 "sha256:" + "0" * 64,
                 "not both",
             ),
-            ("omni_no_leg", "omni", "", "sha256:" + "0" * 64, "not a torch-tpu"),
         ):
             with self.subTest(case=label):
                 extra_env = {"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"}
@@ -532,7 +521,7 @@ class TestSetupDockerEnv(unittest.TestCase):
         # The image has this commit's pinned vLLM; a build asking for another
         # (VLLM_COMMIT_HASH_OVERRIDE) would credit the pinned one's results to
         # it. Every target stops, so a NIGHTLY=1 -prod build doesn't run in full.
-        for target in ("dev", "prod", "omni"):
+        for target in ("dev", "prod"):
             with self.subTest(target=target):
                 proc, calls = self._run(
                     target=target,
@@ -547,10 +536,10 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(_docker_calls(calls, "build"), [])
                 self.assertEqual(_docker_calls(calls, "push"), [])
 
-    def test_base_image_override_keeps_prod_and_omni_per_commit(self) -> None:
-        # A canary's -prod (NIGHTLY=1) and -omni builds ignore the override and
-        # layer over this commit's own image.
-        for target in ("prod", "omni"):
+    def test_base_image_override_keeps_prod_per_commit(self) -> None:
+        # A canary's -prod build (NIGHTLY=1) ignores the override and layers
+        # over this commit's own image.
+        for target in ("prod",):
             with self.subTest(target=target):
                 base = f"{_IMAGE_REPO}:deadbeef-{_PINNED_VLLM}-{target}"
                 delta = f"{base}-torch-tpu_0.2.0.dev20261122_abc"
