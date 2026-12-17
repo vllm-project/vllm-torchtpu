@@ -3512,8 +3512,7 @@ class TPURaidenConnectorWorker:
             self._stage3_arm_parked_finish,
         )
         if self.vllm_config.speculative_config is not None and any(
-            not req_meta.registered_ahead
-            for req_meta in metadata.reqs_to_send.values()
+            not req_meta.registered_ahead for req_meta in metadata.reqs_to_send.values()
         ):
             # Enqueue the blocking path's materialization set without waiting;
             # the event behind it covers every write enqueued so far.
@@ -5972,8 +5971,8 @@ class TPURaidenConnectorWorker:
                 self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
             elif state == "uncertain":
                 self._stage3_controller_accepted.add(req_id)
-                self._stage3_pending_controller_failures[req_id] = (
-                    time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
+                self._stage3_pending_controller_failures[req_id] = time.time() + float(
+                    dist_utils.get_p2p_wait_pull_timeout()
                 )
             else:
                 self._mark_stage3_load_accepted(req_id)

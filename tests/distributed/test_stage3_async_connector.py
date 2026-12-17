@@ -110,18 +110,14 @@ class _Rig:
                 "_require_stage3_controller",
                 return_value=(MagicMock(), "10.0.0.2:28000"),
             ),
-            patch.object(
-                w, "_stage3_source_work_units", return_value=["src-unit-0"]
-            ),
+            patch.object(w, "_stage3_source_work_units", return_value=["src-unit-0"]),
             patch.object(
                 w,
                 "_raiden_destination_work_units",
                 return_value=["dst-unit-0", "dst-unit-1"],
             ),
             patch.object(w, "_raiden_hbm_memory_type", return_value=3),
-            patch.object(
-                w, "_stage3_reserve_destination", side_effect=reserve_dest
-            ),
+            patch.object(w, "_stage3_reserve_destination", side_effect=reserve_dest),
         ):
             yield
 
@@ -165,9 +161,7 @@ def test_submarks_records_expiry_when_destination_full():
     with (
         rig.env(),
         patch.object(_s3a, "SUBMARKS", True),
-        patch.object(
-            _s3a, "charge", side_effect=lambda name, ns: charged.append(name)
-        ),
+        patch.object(_s3a, "charge", side_effect=lambda name, ns: charged.append(name)),
     ):
         rig.step(_md(dF=_meta(62, "sFull", [1])))
     names = set(charged)
