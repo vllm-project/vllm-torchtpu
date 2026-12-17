@@ -192,20 +192,6 @@ def _get_ephemeral_port_range(
     return _DEFAULT_EPHEMERAL_PORT_RANGE
 
 
-def refuse_ephemeral_ports(ports: Sequence[int]) -> None:
-    """Fail startup when a controller port lies in the ephemeral range, where a
-    listener bound to port 0 can hold it and take its workers' registrations."""
-    lo, hi = _get_ephemeral_port_range()
-    inside = [port for port in ports if lo <= port <= hi]
-    if inside:
-        raise ValueError(
-            f"TPURaidenOffloadingConnector: controller ports {inside} fall in the "
-            f"ephemeral range {lo}-{hi}, where a listener bound to port 0 can hold "
-            "one and take its workers' registrations; set raiden_controller_port "
-            f"below {lo}"
-        )
-
-
 # Host bytes behind one offloaded block, summed over every worker rank, as
 # recorded from the per-worker KV cache configs before the offloading spec is
 # built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
@@ -2982,13 +2968,29 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         if dp_rank_local is None:
             dp_rank_local = dp_rank
         self.dp_rank = vllm_config.parallel_config.data_parallel_index
-        self._dp_rank_local = dp_rank_local
-        self._controller_port_base = int(
+        base_controller_port = int(
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
-        self.raiden_controller_port = dp_rank_local + self._controller_port_base
+        self.raiden_controller_port = dp_rank_local + base_controller_port
         if isinstance(self.raiden_controller_port, int):
-            refuse_ephemeral_ports([self.raiden_controller_port])
+            ephemeral_low, ephemeral_high = _get_ephemeral_port_range()
+            if ephemeral_low <= self.raiden_controller_port <= ephemeral_high:
+                logger.warning(
+                    "TPURaidenOffloadingConnector: raiden_controller_port %d "
+                    "(base=%d + dp_rank_local=%d) falls inside the host "
+                    "ephemeral port range %d..%d (%s); a client socket on this "
+                    "host may claim the port before KVCacheStore binds it. Set "
+                    "'raiden_controller_port' in kv_connector_extra_config "
+                    "outside ip_local_port_range (for example, < %d such as %d).",
+                    self.raiden_controller_port,
+                    base_controller_port,
+                    dp_rank_local,
+                    ephemeral_low,
+                    ephemeral_high,
+                    _IP_LOCAL_PORT_RANGE_PATH,
+                    ephemeral_low,
+                    _DEFAULT_CONTROLLER_PORT,
+                )
         self.raiden_job_name = str(
             self.extra_config.get("raiden_job_name", f"vllm-offload-{config.engine_id}")
         )

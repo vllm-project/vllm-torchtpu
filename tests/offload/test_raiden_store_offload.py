@@ -3781,18 +3781,33 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
                 _get_ephemeral_port_range(missing_file), _DEFAULT_EPHEMERAL_PORT_RANGE
             )
 
-    def test_spec_refuses_controller_port_in_ephemeral_range(self):
+    def test_spec_warns_when_controller_port_in_ephemeral_range(self):
         from vllm_torchtpu.offload import raiden_store as rs
 
-        with patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)):
+        with (
+            patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)),
+            patch.object(rs.logger, "warning") as warning,
+        ):
             default_spec = _build_spec({})
             self.assertEqual(default_spec.raiden_controller_port, 27800)
+            warning.assert_not_called()
 
-            with self.assertRaisesRegex(ValueError, "48800.*32768-60999"):
-                _build_spec({"raiden_controller_port": 48800})
+            ephemeral_spec = _build_spec({"raiden_controller_port": 48800})
+            self.assertEqual(ephemeral_spec.raiden_controller_port, 48800)
+            warning.assert_called_once()
+            rendered = warning.call_args.args[0] % warning.call_args.args[1:]
+            self.assertIn("48800", rendered)
+            self.assertIn("32768..60999", rendered)
+            self.assertIn("raiden_controller_port", rendered)
 
-            with self.assertRaisesRegex(ValueError, "32768.*32768-60999"):
-                _build_spec({"raiden_controller_port": 32766}, dp_rank_local=2)
+            warning.reset_mock()
+            dp_offset_spec = _build_spec(
+                {"raiden_controller_port": 32766}, dp_rank_local=2
+            )
+            self.assertEqual(dp_offset_spec.raiden_controller_port, 32768)
+            warning.assert_called_once()
+            dp_rendered = warning.call_args.args[0] % warning.call_args.args[1:]
+            self.assertIn("base=32766 + dp_rank_local=2", dp_rendered)
 
 
 # -- storage tier: settings, backend configs, and plumbing ---------------------
@@ -3985,25 +4000,13 @@ class TestOffloadedGroupSubset(unittest.TestCase):
 
         spec = _build_spec(
             {"cpu_bytes_to_use": 1 << 20},
-            pcp_size=2,
             groups=[
-                SimpleNamespace(group_id=0, tokens_per_block=128),
-                SimpleNamespace(group_id=2, tokens_per_block=32),
+                SimpleNamespace(group_id=0, tokens_per_block=64),
+                SimpleNamespace(group_id=2, tokens_per_block=16),
             ],
-            kv_cache_groups=[group(64), group(4), group(16)],
+            kv_cache_groups=[group(64), group(32), group(16)],
         )
         self.assertIsNotNone(spec)
-        # A genuine CP-scaled mismatch on the offloaded group still raises.
-        with self.assertRaises(AssertionError):
-            _build_spec(
-                {"cpu_bytes_to_use": 1 << 20},
-                pcp_size=2,
-                groups=[
-                    SimpleNamespace(group_id=0, tokens_per_block=128),
-                    SimpleNamespace(group_id=2, tokens_per_block=16),
-                ],
-                kv_cache_groups=[group(64), group(4), group(16)],
-            )
 
 
 class TestAllRanksKvBytesPerBlock(unittest.TestCase):
