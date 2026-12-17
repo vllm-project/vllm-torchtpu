@@ -507,7 +507,25 @@ def test_the_accuracy_suites_run_after_the_cells_and_decide_the_exit_code(
     )
 
 
+def _manifest_benchmark_env() -> dict[str, str]:
+    manifest = yaml.safe_load(_MANIFEST.read_text())
+    jobs = {j["name"]: j for j in manifest["spec"]["replicatedJobs"]}
+    container = jobs["benchmark"]["template"]["spec"]["template"]["spec"]["containers"][
+        0
+    ]
+    return {
+        item["name"]: str(item["value"])
+        for item in container["env"]
+        if "value" in item and not str(item["value"]).startswith("${")
+    }
+
+
 def test_the_accuracy_suites_pass_through_the_router(tmp_path, make_gateway):
+    benchmark_env = _manifest_benchmark_env()
+    assert benchmark_env["RUN_TYPE"] == "KUBE_DISAGG"
+    assert benchmark_env["TPU_ACCELERATOR_TYPE"] == "tpu7x"
+    assert benchmark_env["TPU_TOPOLOGY"] == "2x2x1"
+
     engine = make_gateway(model_ids=["Qwen/Qwen3.5-397B-A17B-FP8"])
     proc, _ = _run_pod(
         tmp_path,
@@ -515,8 +533,12 @@ def test_the_accuracy_suites_pass_through_the_router(tmp_path, make_gateway):
         _ROUTER_UP,
         flow_rc=None,
         artifacts_dir="perf_eval_results",
-        # BQ_UPLOAD unset, so the real flow inserts nothing into BigQuery.
-        bq_env={},
+        # BQ_UPLOAD=0 from the manifest keeps the real flow in dry-run SQL mode.
+        bq_env={
+            **benchmark_env,
+            "CI_RUNNER": "kube",
+            "BUILDKITE_COMMIT": "0123abcd",
+        },
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -530,6 +552,10 @@ def test_the_accuracy_suites_pass_through_the_router(tmp_path, make_gateway):
     assert schema["meta"]["total_trials"] == 24
     # json_schema's requests reached the engine through the router.
     assert ("POST", "/v1/chat/completions") in engine.requests
+    # Dry-run upload_results.py SQL reflects the chipless pod's manifest metadata.
+    assert "'KUBE_DISAGG'" in proc.stdout, proc.stdout
+    assert '"device_type": "tpu7x-2x2x1"' in proc.stdout, proc.stdout
+    assert "unknown-device" not in proc.stdout, proc.stdout
     assert _calls(tmp_path, "buildkite")[-1] == [
         "artifact",
         "upload",
