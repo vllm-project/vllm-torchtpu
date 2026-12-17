@@ -2063,6 +2063,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         # A rank-dependent graph always records its rank-salted fingerprint:
         # `load` checks it (see there).
         caching = save_path is not None
+        peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
         rank_dependent = caching and graph_is_rank_dependent(graph)
         fingerprint = (
             _graph_fingerprint(graph)
