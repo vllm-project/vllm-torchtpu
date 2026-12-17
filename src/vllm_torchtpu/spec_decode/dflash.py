@@ -547,9 +547,7 @@ class DFlashProposer:
             padded_len = self._get_padded_len(total_draft_tokens)
 
         query_start_loc_device = chunk.attn_ctx.query_start_loc
-        position_ids_device = chunk.position_ids
-        if position_ids_device.dim() > 1:
-            position_ids_device = position_ids_device[0]
+        position_ids_device = self._draft_token_positions(chunk)
 
         # Route to the appropriate pre-compiled XLA Graph
         if next_tokens_device is not None:
@@ -646,6 +644,47 @@ class DFlashProposer:
                 "hidden states for the configured target_layer_ids."
             )
 
+    def _draft_token_positions(self, chunk: DraftChunkInputs) -> torch.Tensor:
+        """1-D sequential token positions of the chunk for the draft.
+
+        DFlash positions also set the draft's KV slots and seq_lens, so they
+        must be the tokens' sequence indices. An M-RoPE target's `[3, N]`
+        position_ids are not: from an image on, every axis lags the sequence
+        index (all image tokens share one temporal position). Rebuild the
+        indices from the chunk's seq_lens and query_start_loc instead; async
+        scheduling already corrects both for rejected drafts.
+        """
+        positions = chunk.position_ids
+        if positions.dim() == 1:
+            return positions
+        ctx = chunk.attn_ctx
+        return self._tpu_sequential_token_positions(
+            ctx.query_start_loc, ctx.seq_lens, positions.shape[-1]
+        )
+
+    @tpu_compile
+    def _tpu_sequential_token_positions(
+        self,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """`seq_len - (query_end - token)` for each token's request.
+
+        Padded requests repeat the last query end, so the strict `>=`
+        count maps every real token to its own request. Padding tokens land
+        on the last request row and are clamped to stay non-negative.
+        """
+        ends = query_start_loc[1:][: seq_lens.shape[0]]
+        seq_lens = seq_lens[: ends.shape[0]]
+        tokens = torch.arange(
+            num_tokens, dtype=query_start_loc.dtype, device=query_start_loc.device
+        )
+        req = (tokens.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1)
+        req = torch.clamp(req, max=ends.shape[0] - 1)
+        positions = seq_lens[req] - ends[req] + tokens
+        return torch.clamp(positions, min=0).to(torch.int32)
+
     def _update_draft_kv_cache_from_target(self, chunk: DraftChunkInputs) -> None:
         """
         Projects the target model's hidden states into the draft model's KV cache.
@@ -661,10 +700,7 @@ class DFlashProposer:
         aux_hidden = target_hidden[0]
         num_tokens = aux_hidden.shape[0]
 
-        positions = chunk.position_ids
-        if positions.dim() > 1:
-            positions = positions[0]
-        positions = positions[:num_tokens]
+        positions = self._draft_token_positions(chunk)[:num_tokens]
         draft_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
 
         with set_vllm_model_wrapper_context(
