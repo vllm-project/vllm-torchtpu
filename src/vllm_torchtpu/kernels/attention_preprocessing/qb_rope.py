@@ -50,7 +50,7 @@ _DOT_ROWS = 256
 _VMEM_MARGIN = 8 * 1024 * 1024
 # Register spill area of the unrolled pair pipeline, outside the estimate's
 # buffers (the compiler asked for 2.2 MiB more than them at 6144 tokens).
-_SPILL_BYTES = 4 * 1024 * 1024
+_SPILL_BYTES = 7 * 512 * 1024
 
 
 def _qb_rope_kernel(

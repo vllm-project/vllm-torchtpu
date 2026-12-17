@@ -606,7 +606,7 @@ def fused_output_projection(
     # Ordinary JAX primitives cannot consume Pallas memory-space annotations.
     # Reshape before constraining the array at the custom-call boundary.
     sa = sa.reshape(1, wa.shape[1])
-    count, tokens, rest = token_tiles(total)
+    count, tokens, rest = token_tiles(total, PREFILL_TILE)
     # At most two kernels for any token count: the full tiles as grid steps
     # of one, a shorter remainder tile as a second, static call.
     out = None
@@ -620,13 +620,13 @@ def fused_output_projection(
     return out[:total] if out.shape[0] != total else out
 
 
-def token_tiles(total: int) -> tuple[int, int, int]:
+def token_tiles(total: int, tile: int = MAX_TILE) -> tuple[int, int, int]:
     """(count, tokens, rest): ``count`` full tiles of ``tokens`` rows, a
-    QUANT_ROWS multiple of at most PREFILL_TILE, then a shorter last tile of
-    ``rest`` rows (0 if none). One tile up to PREFILL_TILE is the whole input."""
-    if total <= PREFILL_TILE:
+    QUANT_ROWS multiple of at most ``tile``, then a shorter last tile of
+    ``rest`` rows (0 if none). One tile up to ``tile`` is the whole input."""
+    if total <= tile:
         return 0, 0, total
-    tiles = -(-total // PREFILL_TILE)
+    tiles = -(-total // tile)
     tokens = -(-total // tiles // QUANT_ROWS) * QUANT_ROWS
     count = total // tokens
     return count, tokens, total - count * tokens
