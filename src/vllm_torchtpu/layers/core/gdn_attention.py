@@ -855,6 +855,7 @@ def run_jax_gdn_attention_pooled_local(
     window_tile: bool = False,
     packed_tokens: bool = False,
     single_launch: bool = False,
+    two_slot_ckpts: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -896,6 +897,7 @@ def run_jax_gdn_attention_pooled_local(
         window_tile=window_tile,
         packed_tokens=packed_tokens,
         single_launch=single_launch,
+        two_slot_ckpts=two_slot_ckpts,
     )
     return pool.reshape(pool_shape), output
 
@@ -930,6 +932,7 @@ def run_jax_gdn_attention_pooled(
     window_tile: bool = False,
     packed_tokens: bool = False,
     single_launch: bool = False,
+    two_slot_ckpts: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -972,6 +975,9 @@ def run_jax_gdn_attention_pooled(
           (`fused_conv1d_gdn`).
         single_launch: Run the batched and per-sequence segments in one
           kernel (`fused_conv1d_gdn`).
+        two_slot_ckpts: Two state blocks per request under speculative
+          decoding (`fused_conv1d_gdn`); `ckpt_indices` then has four columns
+          and `slot_read_offsets` holds read codes.
 
     Returns:
         A tuple containing:
@@ -998,8 +1004,9 @@ def run_jax_gdn_attention_pooled(
     extra_args: tuple = ()
     if slot_read_offsets is not None:
         # `slot_read_offsets` is the per-slot offset buffer indexed by manager
-        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` for
-        # the request whose state block is `block`. Index it by
+        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` (a
+        # read code under `two_slot_ckpts`) for the request whose state block
+        # is `block`. Index it by
         # `state_indices` (each sequence's state block) to get the
         # per-sequence read offsets the kernel expects (shape (num_seqs,));
         # it then reads each request's initial state from checkpoint
@@ -1009,9 +1016,10 @@ def run_jax_gdn_attention_pooled(
         extra_args = extra_args + (slot_read_offsets[state_indices],)
         in_specs = in_specs + (P(None),)
     if ckpt_indices is not None:
-        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint. Already
-        # per-sequence (row s names sequence s's checkpoint blocks), so it
-        # needs no gather by state_indices.
+        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint (four
+        # columns under `two_slot_ckpts`). Already per-sequence (row s names
+        # sequence s's checkpoint blocks), so it needs no gather by
+        # state_indices.
         assert slot_read_offsets is not None, (
             "ckpt_indices selects a checkpoint per sequence, which needs "
             "slot_read_offsets to say which one"
@@ -1048,6 +1056,7 @@ def run_jax_gdn_attention_pooled(
         window_tile=window_tile,
         packed_tokens=packed_tokens,
         single_launch=single_launch,
+        two_slot_ckpts=two_slot_ckpts,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,

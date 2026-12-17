@@ -33,8 +33,9 @@ N_KQ, N_V, D, KERNEL_SIZE = 4, 32, 128, 4
 DIM = N_KQ * D * 2 + N_V * D
 BLOCK_ROWS = 256
 
-# The kernel keywords of the pooled GDN op's decode paths.
-POOLED_KEYWORDS = ("window_tile", "packed_tokens", "single_launch")
+# The kernel keywords of the pooled GDN op's decode paths and two-slot
+# checkpoints.
+POOLED_KEYWORDS = ("window_tile", "packed_tokens", "single_launch", "two_slot_ckpts")
 
 
 @pytest.fixture

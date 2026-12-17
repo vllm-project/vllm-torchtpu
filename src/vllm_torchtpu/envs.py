@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
+    TPU_GDN_TWO_SLOT_CKPT: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -537,6 +538,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block boundary. Set it to the same value on every rank and PP stage: the
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
+    # Speculative decoding on the unified pool: keep two GDN state blocks per
+    # request (the verify window's start state and its last state) instead of
+    # one per window position; a partially accepted window is recomputed from
+    # the start state at the next step (kernels/gdn/v3/window_tile.py). Same
+    # outputs, num_speculative_tokens - 1 fewer blocks per GDN group. Needs
+    # the unified pool and num_speculative_tokens >= 2 (no effect below, logged
+    # once). Set it to the same value on every rank and PP stage: the
+    # scheduler requires identical MambaSpecs.
+    "TPU_GDN_TWO_SLOT_CKPT": env_bool("TPU_GDN_TWO_SLOT_CKPT", default=False),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).

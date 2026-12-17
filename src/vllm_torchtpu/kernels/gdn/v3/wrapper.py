@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -412,6 +413,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "window_tile",
     "packed_tokens",
     "single_launch",
+    "two_slot_ckpts",
 )
 
 
@@ -433,7 +435,7 @@ def fused_conv1d_gdn(
     distribution: jax.Array,  # [3]
     seq_lens: jax.Array,  # [num_seqs]
     read_offsets: jax.Array | None = None,  # [num_seqs]
-    ckpt_indices: jax.Array | None = None,  # [num_seqs, num_spec_tokens + 1]
+    ckpt_indices: jax.Array | None = None,  # [num_seqs, num_spec_tokens + 1 or 4]
     prefill_ckpt_offsets: jax.Array | None = None,  # [num_seqs]
     prefill_ckpt_indices: jax.Array | None = None,  # [num_seqs]
     *,
@@ -460,6 +462,7 @@ def fused_conv1d_gdn(
     window_tile: bool = False,
     packed_tokens: bool = False,
     single_launch: bool = False,
+    two_slot_ckpts: bool = False,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Perform conv1d and gdn in a single fused kernel.
 
@@ -499,7 +502,8 @@ def fused_conv1d_gdn(
             sequences read their initial state from
             `state_indices[s] + read_offsets[s]` and write one checkpoint
             per window position to `state_indices[s] + t`. Required when
-            `num_spec_tokens > 0`.
+            `num_spec_tokens > 0`. With `two_slot_ckpts` it holds read codes
+            instead.
         prefill_ckpt_offsets: Optional [num_seqs] int32. Query token offset
             of each sequence's internal prefill checkpoint (0 for none). When
             0 < offset < query_len and prefill_ckpt_indices is non-negative,
@@ -551,6 +555,14 @@ def fused_conv1d_gdn(
             kernel instead of two, so a decode or verify step does not launch
             an empty per-sequence kernel. Programs of more than
             `_SINGLE_LAUNCH_MAX_ROWS` (256) token rows keep two launches.
+        two_slot_ckpts: Speculative decoding on the unified pool with two
+            state blocks per sequence instead of one per window position;
+            `ckpt_indices` is [num_seqs, 4]: the two blocks, then the block a
+            mamba block boundary inside the window completes and the window
+            position whose state it needs (memory_ref.two_slot_boundary).
+            `read_offsets` packs the start block and the number of tokens to
+            recompute (`GDNConfig.two_slot_ckpts`). window_tile computes these
+            verify windows whatever `window_tile` says.
 
     Returns:
         new_states: The updated state cache, aliased in place, with the same
@@ -634,11 +646,18 @@ def fused_conv1d_gdn(
     if read_offsets is None:
         read_offsets = jnp.zeros_like(state_indices)
     assert read_offsets.shape == (num_seqs,)
+    if two_slot_ckpts:
+        assert is_shared and num_spec_tokens > 0 and ckpt_indices is not None, (
+            "two-slot checkpoints need the unified pool, drafts and ckpt_indices"
+        )
     if ckpt_indices is not None:
         # One source block per checkpoint (vLLM's ssm_state_indices scheme):
         # checkpoint t of sequence s lives at block ckpt_indices[s, t], so
-        # the pool block only ever has to hold a single state.
-        assert ckpt_indices.shape == (num_seqs, num_spec_tokens + 1)
+        # the pool block only ever has to hold a single state. Two-slot rows
+        # are the pair, then a block boundary's block and window position
+        # (memory_ref.MetadataRef.s_idx_to_ckpt_indices).
+        num_ckpts = 4 if two_slot_ckpts else num_spec_tokens + 1
+        assert ckpt_indices.shape == (num_seqs, num_ckpts)
     else:
         # Iniitalize the ckpt_indices to default value.
         spec_offset = jnp.arange(num_spec_tokens + 1).reshape(1, -1)
@@ -816,8 +835,10 @@ def fused_conv1d_gdn(
             is_shared=is_shared,
             num_lanes=num_lanes,
             mxu_column_size=mxu_column_size,
-            window_tile=window_tile,
+            # Only window_tile recomputes a two-slot window's pending tokens.
+            window_tile=window_tile or two_slot_ckpts,
             packed_tokens=packed,
+            two_slot_ckpts=two_slot_ckpts,
         )
         if window_tile and window_size > 1 and not cfg.per_head_windows:
             logger.info_once(
@@ -832,6 +853,25 @@ def fused_conv1d_gdn(
                 num_lanes,
             )
         return cfg
+
+    if two_slot_ckpts:
+        # Admission refuses other geometries (`config.two_slot_ckpts_fit`),
+        # and the pool keeps room for the window's tokens past the conv state
+        # (gdn_pool_layout.pooled_gdn_two_slot_conv_bytes).
+        two_slot_cfg = make_cfg(config.GDNMode.BATCHED)
+        assert two_slot_cfg.per_head_windows and aligned_num_v_heads == num_lanes, (
+            "two-slot checkpoints need window_tile support for this geometry"
+        )
+        assert not isinstance(states, tuple)
+        block_rows = math.prod(states.shape[1:]) * states.dtype.itemsize
+        block_rows //= 4 * num_lanes
+        needed_rows = two_slot_cfg.conv_hbm_offset + two_slot_cfg.two_slot_conv_rows
+        if needed_rows > block_rows:
+            raise ValueError(
+                "Two-slot checkpoints keep each verify window's tokens after the "
+                f"conv state: {needed_rows} lane rows per state block, the pool "
+                f"block has {block_rows}."
+            )
 
     # Packed activations only where window_tile computes the verify windows.
     packed = (

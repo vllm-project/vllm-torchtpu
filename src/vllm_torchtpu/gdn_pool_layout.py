@@ -116,11 +116,32 @@ def unified_kv_layout_enabled_for_architecture(architecture: str | None) -> bool
 def pooled_gdn_conv_state_bytes(*, kernel_size: int, conv_dim: int) -> int:
     """Live bytes of one slot's conv region: (kernel_size - 1) dense bf16
     rows of conv_dim channels. The kernel keeps no spec-decode widening in
-    the pool (verify windows roll back via per-slot checkpoints instead)."""
+    the pool (verify windows roll back via per-slot checkpoints instead);
+    two-slot checkpoints store their window's tokens after it
+    (`pooled_gdn_two_slot_conv_bytes`)."""
     return (
         (kernel_size - 1)
         * conv_dim
         * pooled_gdn_state_itemsize(DEFAULT_POOLED_GDN_CONV_STATE_DTYPE)
+    )
+
+
+# Lanes of one row of the GDN v3 kernel's FP32 tiles (`GDNConfig.num_lanes`).
+_GDN_KERNEL_LANES = 128
+
+
+def pooled_gdn_two_slot_conv_bytes(
+    *, kernel_size: int, conv_dim: int, num_speculative_tokens: int
+) -> int:
+    """Bytes of one state block's conv region under two-slot checkpoints
+    (`gdn_two_slot_ckpts`): the conv state, then the conv inputs of the
+    verify window's first `num_speculative_tokens` tokens and their b and a
+    rows, one lane row each (GDN v3 `GDNConfig.two_slot_conv_rows`)."""
+    itemsize = pooled_gdn_state_itemsize(DEFAULT_POOLED_GDN_CONV_STATE_DTYPE)
+    window_tokens = num_speculative_tokens * (conv_dim + 2 * _GDN_KERNEL_LANES)
+    return (
+        pooled_gdn_conv_state_bytes(kernel_size=kernel_size, conv_dim=conv_dim)
+        + window_tokens * itemsize
     )
 
 
@@ -195,6 +216,15 @@ def derive_pooled_gdn_state_layout(
         ssm_tokens=ssm_tokens,
         conv_tokens=conv_tokens,
     )
+
+
+def gdn_two_slot_ckpts(num_speculative_tokens: int) -> bool:
+    """Whether pooled GDN layers keep two state blocks per request (the verify
+    window's start and last states, TPU_GDN_TWO_SLOT_CKPT) instead of one per
+    window position. Only saves blocks from two drafts up."""
+    from vllm_torchtpu import envs as tpu_envs
+
+    return tpu_envs.TPU_GDN_TWO_SLOT_CKPT and num_speculative_tokens >= 2
 
 
 def prefill_checkpoint_enabled(vllm_config: VllmConfig) -> bool:
