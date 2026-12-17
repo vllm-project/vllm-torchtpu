@@ -104,14 +104,24 @@ def test_without_a_model_plan_core_serves_a_non_fp8_config(arch):
         _text_config,
         _vllm_config_for_checks,
     )
+    from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
     from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
 
     cfg = _vllm_config_for_checks(_text_config())
     cfg.model_config.architecture = arch
     cfg.additional_config = {}
-    with mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp:
+    with (
+        mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp,
+        mock.patch.object(
+            TPUQwen4ExpConfig,
+            "verify_and_update_config",
+            wraps=TPUQwen4ExpConfig.verify_and_update_config,
+        ) as core,
+    ):
         MODELS_CONFIG_MAP[arch].verify_and_update_config(cfg)
     exp.assert_not_called()
+    # Core's config hook ran (its checks and normalization), not just core's model.
+    core.assert_called_once_with(cfg)
     assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
 
 
