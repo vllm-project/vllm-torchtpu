@@ -499,6 +499,27 @@ def test_kv_heads_shard_one_per_rank_at_tp8(monkeypatch, rank, first_head):
     torch.testing.assert_close(q_param, q[3 * rank : 3 * rank + 3])
 
 
+@pytest.mark.parametrize(("tp", "kv_heads"), [(16, 8), (4, 2), (2, 8)])
+def test_row_projections_send_each_rank_its_kv_heads(monkeypatch, tp, kv_heads):
+    """A sequence-parallel step's all-to-all sends block d of a KV projection
+    to rank d: the KV heads head_shard_loader gives rank d (each replicated
+    over tp // kv_heads ranks when there are fewer heads than ranks)."""
+    width, rows = 4, 3
+    weight = torch.arange(kv_heads * width, dtype=FP32).reshape(-1, 1)
+    projected = weight.t().repeat(rows, 1)  # column j: weight row j
+    layout = SimpleNamespace(size=tp, total_kv_heads=kv_heads)
+    blocks = model_mod._RowProjections.per_rank_kv(layout, projected)
+    assert blocks.shape == (rows, tp, max(1, kv_heads // tp) * width)
+    monkeypatch.setattr(model_mod, "get_tensor_model_parallel_world_size", lambda: tp)
+    for rank in range(tp):
+        monkeypatch.setattr(
+            model_mod, "get_tensor_model_parallel_rank", lambda rank=rank: rank
+        )
+        shard = torch.empty(blocks.shape[2], 1)
+        model_mod.head_shard_loader(kv_heads)(shard, weight)
+        torch.testing.assert_close(blocks[:, rank], shard.t().repeat(rows, 1))
+
+
 def test_conv_taps_are_indexed_by_lag():
     """Conv1d's last tap weights the current token; taps[0] must."""
     weight = torch.arange(2 * 4, dtype=FP32).reshape(2, 1, 4)
