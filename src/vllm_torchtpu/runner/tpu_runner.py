@@ -162,6 +162,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilderContext,
     HostScheduleSnapshot,
     attention_block_table_width,
+    persistent_h2d_source,
     retain_h2d_source,
     stage_block_table_uploads,
     stage_h2d_upload,
@@ -1321,6 +1322,8 @@ class TPUModelRunner(GPUModelRunner):
         self._fenced_h2d_sources: list[tuple[torch.Tensor, Callable[[], None]]] = []
         self._free_h2d_sources: dict[tuple[int, torch.dtype], list[torch.Tensor]] = {}
         self._registered_h2d_sources: set[int] = set()
+        # `_dp_num_tokens_across_dp`'s host counts, one per token count.
+        self._dp_token_counts: dict[int, torch.Tensor] = {}
         self._cached_query_start_loc: torch.Tensor | None = None
         self._cached_logits_indices: torch.Tensor | None = None
         self._cached_request_distribution: torch.Tensor | None = None
@@ -4756,12 +4759,20 @@ class TPUModelRunner(GPUModelRunner):
     def _dp_num_tokens_across_dp(self, num_tokens: int) -> torch.Tensor | None:
         if not self._dp_lockstep_enabled():
             return None
-        return torch.full(
-            (utils.get_dp_size(self.parallel_config),),
-            num_tokens,
-            dtype=torch.int32,
-            device="cpu",
-        )
+        counts = self._dp_token_counts.get(num_tokens)
+        if counts is None:
+            # Kept for the runner's lifetime and never rewritten, so the
+            # platform copies it to the device without blocking.
+            counts = persistent_h2d_source(
+                torch.full(
+                    (utils.get_dp_size(self.parallel_config),),
+                    num_tokens,
+                    dtype=torch.int32,
+                    device="cpu",
+                )
+            )
+            self._dp_token_counts[num_tokens] = counts
+        return counts
 
     @torch.no_grad()
     def execute_model(
@@ -5915,7 +5926,7 @@ class TPUModelRunner(GPUModelRunner):
         table = min_tokens_mask.build_stop_table(min_toks, rows, logits.shape[0])
         if table is None:
             return logits
-        return min_tokens_mask.apply_stop_table(logits, *table)
+        return min_tokens_mask.apply_stop_table(self, logits, *table)
 
     def _sample_chunk_logits(
         self,
@@ -6709,7 +6720,10 @@ class TPUModelRunner(GPUModelRunner):
                         # consumer computes, carried by this step's published
                         # send.
                         flat_seed = handoff_seed_tokens(
-                            flat_seed, req_ids, scheduler_output.kv_connector_metadata
+                            self,
+                            flat_seed,
+                            req_ids,
+                            scheduler_output.kv_connector_metadata,
                         )
                     device_seed = flat_seed
                 with self._stage_timing.stage("draft_propose"):
@@ -7536,22 +7550,31 @@ class TPUModelRunner(GPUModelRunner):
                 f"requests, the batch holds {num_reqs}"
             )
         else:
-            input_ids = torch.zeros((num_tokens), dtype=torch.int32).to(self.device)
+            input_ids = stage_h2d_upload(
+                self, torch.zeros((num_tokens), dtype=torch.int32)
+            )
             actual_num_reqs = min(num_tokens, num_reqs)
         inputs_embeds = None
         if self.uses_mrope:
-            position_ids = torch.zeros((3, num_tokens), dtype=torch.int32).to(
-                self.device
+            position_ids = stage_h2d_upload(
+                self, torch.zeros((3, num_tokens), dtype=torch.int32)
             )
         else:
-            position_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
+            position_ids = stage_h2d_upload(
+                self, torch.zeros(num_tokens, dtype=torch.int32)
+            )
         if profiling:
             query_lens = profile_query_lens + [0] * (num_reqs - actual_num_reqs)
         else:
             query_lens = [1] * actual_num_reqs + [0] * (num_reqs - actual_num_reqs)
-        query_start_loc = torch.cumsum(
-            torch.tensor([0] + query_lens, dtype=torch.int32), dim=0, dtype=torch.int32
-        ).to(self.device)
+        query_start_loc = stage_h2d_upload(
+            self,
+            torch.cumsum(
+                torch.tensor([0] + query_lens, dtype=torch.int32),
+                dim=0,
+                dtype=torch.int32,
+            ),
+        )
         seq_lens_cpu = torch.ones((num_reqs,), dtype=torch.int32)
         if profile_prefix is not None:
             for i, q in enumerate(profile_query_lens):
@@ -7560,7 +7583,7 @@ class TPUModelRunner(GPUModelRunner):
                 seq_lens_cpu[:actual_num_reqs] += profile_prefix
             else:
                 seq_lens_cpu[0] += profile_prefix
-        seq_lens = seq_lens_cpu.to(self.device)
+        seq_lens = stage_h2d_upload(self, seq_lens_cpu)
         # V3: request_distribution = [decode_end, prefill_end, mixed_end].
         # Dummy runs use one scheduled token per active request, so model
         # them as pure decode to match the real single-chip path; a profile
@@ -7574,8 +7597,8 @@ class TPUModelRunner(GPUModelRunner):
             distribution = [0, 0, actual_num_reqs]
         else:
             distribution = [actual_num_reqs] * 3
-        request_distribution = torch.tensor(distribution, dtype=torch.int32).to(
-            self.device
+        request_distribution = stage_h2d_upload(
+            self, torch.tensor(distribution, dtype=torch.int32)
         )
         if self.pcp_manager is not None:
             self.pcp_manager.prepare_dummy(
@@ -7598,7 +7621,7 @@ class TPUModelRunner(GPUModelRunner):
             # never consumed. Shape must match the GDN op's max_reqs
             # (= seq_lens length = num_reqs).
             dummy_mamba_state_indices = (
-                torch.zeros((num_reqs,), dtype=torch.int32).to(self.device)
+                stage_h2d_upload(self, torch.zeros((num_reqs,), dtype=torch.int32))
                 if self._has_mamba_state
                 else None
             )
@@ -7609,8 +7632,8 @@ class TPUModelRunner(GPUModelRunner):
             # _combined_request_distribution_cpu for why).
             dummy_mamba_request_distribution = None
             if self.mamba_slot_read_offsets is not None:
-                combined_device = torch.tensor(distribution * 2, dtype=torch.int32).to(
-                    self.device
+                combined_device = stage_h2d_upload(
+                    self, torch.tensor(distribution * 2, dtype=torch.int32)
                 )
                 request_distribution = combined_device[0:3]
                 dummy_mamba_request_distribution = combined_device[3:6]
@@ -7789,13 +7812,16 @@ class TPUModelRunner(GPUModelRunner):
                     if self._dp_vocab_logits
                     else self._prompt_logprob_rows_per_call(num_tokens)
                 )
-                # Build on CPU and transfer via .to(out.device), matching
+                # Build on CPU and transfer to the device, matching
                 # _precompile_compute_selected_logits, so the first idle step
                 # does not compile an eager device-side zeros XLA graph.
-                _idx = torch.zeros(
-                    logits_num_reqs,
-                    dtype=torch.int32,
-                ).to(out.device)
+                _idx = stage_h2d_upload(
+                    self,
+                    torch.zeros(
+                        logits_num_reqs,
+                        dtype=torch.int32,
+                    ),
+                )
                 _ = self.compute_selected_logits(out, _idx)
             if not dp_lockstep:
                 synchronize_tensors(out)

@@ -998,6 +998,8 @@ def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
     proposer = _make_proposer(draft_tp=1)
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         device=torch.device("cpu"),
         mesh=None,
         _dp_num_tokens_across_dp=lambda num_tokens: None,
@@ -1014,6 +1016,19 @@ def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
     )
 
     assert mask == [True] * 8
+
+
+def test_dummy_draft_forward_inputs_reach_device_without_blocking(
+    monkeypatch, h2d_copies
+):
+    """Idle and padding EP-DP ranks run the dummy draft forward every step: its
+    host-built inputs reach the device without blocking, so the host does not
+    wait for the device's queued work."""
+    copies = h2d_copies("vllm_torchtpu/spec_decode/dflash.py")
+    test_dummy_draft_forward_marks_all_rows_padding(monkeypatch)
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    assert copies.staged
 
 
 def test_dummy_kv_update_names_its_one_request():
