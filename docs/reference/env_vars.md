@@ -91,6 +91,10 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 `--additional-config '{"tpu_defer_kv_connector_init": false}'` (default `true`) controls whether KV connector cache and runner registration (`register_kv_caches`, `set_host_xfer_buffer_ops`, `register_runner`) is deferred from `initialize_from_config()` until after warmup compilation, traced-module cleanup, host heap release, and a world CPU-group barrier so connector host staging memory does not overlap with the compilation host DRAM peak. Setting `false` restores eager registration in `initialize_from_config()`; `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH` forces eager registration. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key.
 
+### Multi-host DCP physical-device ordering
+
+`--additional-config '{"tpu_dcp_topology_order": true}'` (default `false`) orders multi-host `tp`, `dcp`, `ep`, and `eplb` process groups by physical TPU global device ID so each DCP group stays within one contiguous physical device block when `dcp_size > local_world_size`. Applies to single-engine (`dp=1, pp=1, pcp=1`), non-MLA, non-elastic-EP configurations with `1 <= local_world_size < dcp_size < tp_size` and `tp_size % dcp_size == 0`; out-of-scope configurations log a warning once and keep the default rank order. A non-bool value fails at startup. The flag is part of the compile cache key; when active and non-default, the resolved rank layout and physical device IDs are also included so distinct host-to-device placements do not share cache entries.
+
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |
