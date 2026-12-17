@@ -672,6 +672,7 @@ def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
         _initialize_pallas_kernels=lambda: None,
         _install_model_all_reduce=lambda: None,
         _arm_hier_reduce_scatter=lambda: None,
+        _max_decode_tokens=lambda: 1,
         _update_num_xla_graphs=lambda case: None,
     )
     tpu_runner.TPUModelRunner.load_model(runner)

@@ -7036,7 +7036,7 @@ class TPUModelRunner(GPUModelRunner):
             self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
         self._dp_vocab_logits = dp_vocab_parallel.check_layers_sharded_over_dp(
             self.model
-        )
+        ) and dp_vocab_parallel.shards_lm_head(self.vllm_config)
         # Only compute_selected_logits is padded to the DP-wide row count; a
         # layout that selects the logits rows itself (context parallelism,
         # which TPU_DP_VOCAB_PARALLEL turns off) would bypass the padding.
@@ -7197,11 +7197,23 @@ class TPUModelRunner(GPUModelRunner):
             arm(self.model, draft)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
+        # After every EP mesh is built: it checks their device order.
+        dp_vocab_parallel.prebuild_embed_rows(self.model, self._max_decode_tokens())
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
         self._update_num_xla_graphs("load_model")
         model_hooks(self).on_load(self)
+
+    def _max_decode_tokens(self) -> int:
+        """The token bucket of a decode step at max_num_reqs requests, each
+        with its speculative tokens."""
+        spec = self.speculative_config
+        spec_tokens = int(spec.num_speculative_tokens or 0) if spec is not None else 0
+        return _get_padded_token_len(
+            self.num_tokens_paddings,
+            min(self.max_num_reqs * (1 + spec_tokens), self.num_tokens_paddings[-1]),
+        )
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce
