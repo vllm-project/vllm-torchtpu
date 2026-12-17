@@ -205,7 +205,9 @@ def _make_sched(tmp_path, prefetch=0, num_blocks=2000, role="kv_consumer", reser
 _none_hash_ready = False
 
 
-def _req(rid: str, remote: bool = True, max_tokens: int = 1000) -> Request:
+def _req(
+    rid: str, remote: bool = True, max_tokens: int = 1000, may_load_async=False
+) -> Request:
     global _none_hash_ready
     if not _none_hash_ready:
         init_none_hash(sha256)
@@ -221,6 +223,9 @@ def _req(rid: str, remote: bool = True, max_tokens: int = 1000) -> Request:
         block_hasher=get_request_block_hasher(BLOCK, sha256),
     )
     r.kv_transfer_params = {"remote": True} if remote else None
+    if remote and may_load_async:
+        # The connector's default may_load_async reads this flag.
+        r.kv_transfer_params["do_remote_prefill"] = True
     return r
 
 
@@ -454,6 +459,42 @@ def test_request_without_async_load_stops_prefetch_and_never_passes_cap(tmp_path
     assert [r.req_id for r in out.scheduled_new_reqs] == ["local0"]
     assert eng.loads[n_loads:] == ["w1"]  # prefetched once local0 has the slot
     assert len(eng.s.running) == CAP
+
+
+def test_prefetch_keeps_fcfs_where_max_num_inflight_kv_loads_does_not(tmp_path):
+    """The same arrivals at the cap, a local request ahead of a remote one
+    the connector may load asynchronously: prefetch starts no load ahead of
+    the local request, vLLM's --max-num-inflight-kv-loads starts one."""
+
+    def loads_ahead_of_local(prefetch, inflight_limit):
+        vllm_config, kv_cache_config = _make_configs(tmp_path, prefetch)
+        vllm_config.scheduler_config.max_num_inflight_kv_loads = inflight_limit
+        eng = _Engine(_build_sched(vllm_config, kv_cache_config, prefetch=prefetch))
+        eng.fill_running()
+        n_loads = len(eng.loads)
+        eng.s.add_request(_req("local0", remote=False))
+        eng.s.add_request(_req("w1", may_load_async=True))
+        for _ in range(3):
+            eng.step()
+        assert eng.status("local0") == RequestStatus.WAITING
+        return eng.loads[n_loads:]
+
+    assert loads_ahead_of_local(prefetch=3, inflight_limit=None) == []
+    assert loads_ahead_of_local(prefetch=0, inflight_limit=8) == ["w1"]
+
+
+def test_the_option_is_refused_with_max_num_inflight_kv_loads(tmp_path):
+    # Both start loads past a full running set; with both, the scan's stop at
+    # a request that runs without a load would start loads ahead of it.
+    vllm_config, kv_cache_config = _make_configs(tmp_path, prefetch=4)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 4
+    with pytest.raises(ValueError, match="max-num-inflight-kv-loads"):
+        _build_sched(vllm_config, kv_cache_config, prefetch=4)
+    # Either one alone builds.
+    vllm_config, kv_cache_config = _make_configs(tmp_path)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 4
+    assert _build_sched(vllm_config, kv_cache_config)._kv_prefetch_n == 0
+    assert _make_sched(tmp_path, prefetch=4)._kv_prefetch_n == 4
 
 
 def test_the_option_is_refused_on_a_kv_producer(tmp_path):

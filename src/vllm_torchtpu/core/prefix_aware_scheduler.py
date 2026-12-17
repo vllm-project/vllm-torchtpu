@@ -142,6 +142,15 @@ class PrefixAwareScheduler(AsyncScheduler):
                 f"additional_config.{scheduler_options.SECTION}.kv_prefetch "
                 "starts remote KV loads; it needs a KV consumer with a KV connector"
             )
+        if (
+            options.kv_prefetch
+            and self.scheduler_config.max_num_inflight_kv_loads is not None
+        ):
+            raise ValueError(
+                f"additional_config.{scheduler_options.SECTION}.kv_prefetch and "
+                "--max-num-inflight-kv-loads both start remote KV loads past a "
+                "full running set and order them differently; set only one"
+            )
         if options.decode_inflight_throttle and not (
             self._is_kv_consumer and self.dcp_world_size > 1
         ):
@@ -172,8 +181,8 @@ class PrefixAwareScheduler(AsyncScheduler):
     #
     # vLLM 0.34's waiting loop stops at ``len(running) >=
     # max_num_active_reqs`` before it asks the connector about the next
-    # waiting request (unless vLLM's --max-num-inflight-kv-loads is set; it
-    # is unset by default, and this note assumes so). On a PD consumer that
+    # waiting request (vLLM's --max-num-inflight-kv-loads changes that; see
+    # below, the two are refused together). On a PD consumer that
     # also defers the remote KV pull, although an async load never joins
     # ``running``: it waits in WAITING_FOR_REMOTE_KVS holding only KV
     # blocks. So pulls start only while a slot is free, and a slot that
@@ -198,6 +207,32 @@ class PrefixAwareScheduler(AsyncScheduler):
     # drains ``kv_holding_waiting`` first, so the oldest KV-ready prefetched
     # request takes it on the same step. Aborts of prefetched requests free
     # their blocks through the stock WAITING_FOR_REMOTE_KVS path.
+    #
+    # vLLM's --max-num-inflight-kv-loads also starts async loads while the
+    # running set is full, but schedules differently, so this does not
+    # build on it:
+    #   * its limit holds at every occupancy (_admits_inflight_kv_load):
+    #     a limit of N also caps the loads started while slots are free,
+    #     where this leaves the stock loop unchanged;
+    #   * it moves each request the connector may load asynchronously
+    #     (may_load_async) into ``async_kv_waiting``
+    #     (_enqueue_waiting_request), out of reach of the warmest-first
+    #     promotion, which reorders ``kv_holding_waiting`` and ``waiting``;
+    #   * at the cap (``loads_only``) it starts loads from
+    #     ``async_kv_waiting`` ahead of an older ``waiting`` request that
+    #     would run without a load, where this stops at that request.
+    # One override of _admits_inflight_kv_load (no limit below the cap; at
+    # the cap, refuse while an older request waits in ``waiting``) would
+    # match the first and third. The second is structural: the promotion
+    # would have to reach ``async_kv_waiting``, and _next_waiting_queue
+    # would have to pick between the two queue heads by warmth instead of
+    # arrival time, which changes the admission this was measured with.
+    # __init__ refuses the two together. With both, once may_load_async
+    # accepts a remote request, putting the cap back in
+    # _reserve_prefill_lookahead turns the next pass of the loop into
+    # ``loads_only``, which pulls from ``async_kv_waiting`` ahead of the
+    # request the scan stopped at; with the stock may_load_async, the
+    # option's limit caps the loads this starts below the cap.
     # ------------------------------------------------------------------
     _KV_PREFETCH_LOG_INTERVAL_S = 60.0
     # Requests held for a free slot at most, and blocks kept for the running

@@ -41,7 +41,9 @@ class SchedulerOptions:
     """Start remote KV loads for the head of ``waiting`` while the running set
     is full (``PrefixAwareScheduler`` on a KV consumer with a connector;
     refused elsewhere), holding at most 8 requests and keeping 512 blocks for
-    the running set. Every decode leg of the validation entries sets it."""
+    the running set. Refused together with vLLM's
+    ``--max-num-inflight-kv-loads``. Every decode leg of the validation
+    entries sets it."""
 
     decode_inflight_throttle: bool = False
     """Throttle remote loads (``PrefixAwareScheduler`` on a KV consumer with
