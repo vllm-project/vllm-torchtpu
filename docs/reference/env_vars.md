@@ -335,6 +335,7 @@ Host or kernel options of the prefill/decode configuration validated for Qwen3.8
 | `VLLM_TPU_DRAFT_ASM_FOLD` | `False` | Draft ASM fold (spec_decode/draft_asm.py): on steady async decode verify steps, fold step-1 seq_lens / tail bonus / rejected into seed, step-1 positions into carry, and the stride-(1+K) substitution source into the fused draft loop. Compile-keyed (hashed). |
 | `VLLM_TPU_DRAFT_ASM_ONE` | `False` | Run draft step 0, the hidden/position carry, and the K-1 fused loop steps as one compiled program per loop bucket (spec_decode/draft_one.py). Requires VLLM_TPU_DRAFT_ASM_FOLD. Compile-keyed. |
 | `VLLM_TPU_DRAFT_ASM_ONE_AB` | `""` | See `envs.py`. |
+| `VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS` | `False` | Load only safetensors shards whose keys belong to the draft model when an index file is present (model_loader_patches.py). |
 | `VLLM_TPU_DRAFT_SEED_DEVICE_INDICES` | `False` | Build int64 seed/gather index vectors on-device from int32 H2D uploads. |
 | `VLLM_TPU_DRAFT_SEED_FUSED` | `False` | Async draft seed + input shift/scatter + gather pad as one program (eagle3._async_seed_inputs_impl). |
 | `VLLM_TPU_DRAFT_TOP_TOKENS` | `False` | Greedy draft tokens come from the vocabulary-parallel argmax (runner/greedy_top_tokens.py) without gathering full draft logits. |
