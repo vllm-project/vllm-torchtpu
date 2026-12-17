@@ -388,6 +388,7 @@ def _support_runner(pp=1, lora=None, spec=None, async_drafter=False, mm=False):
         supports_mm_inputs=mm,
         speculative_config=spec,
         _is_async_drafter=async_drafter,
+        model_adapter=None,
         model_config=NS(architecture=ARCH),
     )
 
@@ -424,20 +425,6 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
 def test_adapter_rejects_unsupported_configurations_at_load(kwargs, what):
     with pytest.raises(NotImplementedError, match=what):
         TPUModelRunner._check_model_adapter_support(_support_runner(**kwargs))
-
-
-def test_adapter_rejects_a_runner_that_overrides_forward_model():
-    """The adapter path calls `_forward_model_with_kwargs` directly, so a
-    runner subclass's `forward_model` (the omni runner's, say) would be
-    skipped; the support check rejects the combination at load."""
-
-    class _OverridingRunner(_RunnerNS):
-        def forward_model(self, *args, **kwargs):
-            raise AssertionError("never called on the adapter path")
-
-    runner = _OverridingRunner(**vars(_support_runner()))
-    with pytest.raises(NotImplementedError, match="overrides forward_model"):
-        TPUModelRunner._check_model_adapter_support(runner)
 
 
 def test_a_different_factory_for_the_same_architecture_warns(monkeypatch):
@@ -544,9 +531,10 @@ def test_load_model_rejects_an_unsupported_adapter_configuration(monkeypatch):
     assert runner.kv_cache_manager.model_adapter is None
 
 
-def test_forward_model_signature_is_unchanged():
-    """forward_model keeps main's signature (overrides such as the omni
-    runner's stay valid); adapter kwargs go through _forward_model_with_kwargs."""
+def test_forward_model_signature_takes_model_kwargs():
+    """forward_model takes the adapter's model_kwargs (overrides such as the
+    experimental runner's pass them on); adapter kwargs reach
+    _forward_model_with_kwargs."""
     import inspect
 
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -558,6 +546,7 @@ def test_forward_model_signature_is_unchanged():
         "positions",
         "inputs_embeds",
         "intermediate_tensors",
+        "model_kwargs",
     ]
     assert (
         "model_kwargs"

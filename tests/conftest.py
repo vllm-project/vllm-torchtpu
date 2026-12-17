@@ -166,6 +166,27 @@ def _reset_model_features():
     reset()
 
 
+@pytest.fixture(autouse=True)
+def _reset_l6_ab():
+    """`l6_ab._resolve()` sets the L6 lever state (`ACTIVE`, ...) from the
+    environment. A test that resolves with a lever on and lets `monkeypatch`
+    restore the environment leaves the levers armed for every later test, whose
+    runner then takes the L6 step path. Re-resolve from the environment before
+    and after each test that finds a lever armed.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        l6_ab = sys.modules.get("vllm_torchtpu.core.l6_ab")
+        if l6_ab is not None and l6_ab.ACTIVE:
+            l6_ab._resolve()
+
+    reset()
+    yield
+    reset()
+
+
 @pytest.fixture
 def raiden_pd_env(monkeypatch):
     """Isolate Raiden P/D env vars and enable GLM admission by default.

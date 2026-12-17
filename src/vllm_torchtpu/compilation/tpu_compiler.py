@@ -30,6 +30,7 @@ import os
 import pickle
 import re
 import shutil
+import socket
 import threading
 import time
 import uuid
@@ -134,6 +135,116 @@ def wait_for_peer_artifact(timeout_s: float, allowed_dirs: set[str] | None = Non
         _peer_wait.allowed_dirs = prev_allowed
 
 
+# Model tags whose failed compile the compiling rank publishes next to the
+# artifact, so a rank waiting for that artifact stops at once instead of
+# waiting out TPU_PRECOMPILE_PEER_WAIT_S (q38 W0, runner/w0_step.py). The value
+# is the message a planted failure raises on this rank in place of the backend
+# (a test switch), or None. Every other tag waits as it always has.
+_PUBLISHED_FAILURES: dict[str, str | None] = {}
+# The failure marker sits at the artifact's own path plus this suffix.
+FAILED_SUFFIX = ".compile_failed"
+_FAILURE_CHARS = 4000
+# The failed compile of a published tag this process met last, by tag.
+_compile_failures: dict[str, "CompileFailure"] = {}
+_ignored_markers: set[str] = set()
+
+
+def _this_rank() -> int:
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank()
+    return int(os.environ.get("LOCAL_RANK", "-1"))
+
+
+@dataclasses.dataclass(frozen=True)
+class CompileFailure:
+    """A failed compile of an artifact of a published tag: this rank's own, or
+    the one the compiling rank published (``peer``), with its class and
+    error. ``path`` is the marker ("" where none was written)."""
+
+    prefix: str
+    key: str
+    rank: int
+    cls: str
+    error: str
+    path: str
+    peer: bool
+
+
+class PeerCompileFailed(RuntimeError):
+    """The rank compiling this artifact published that its compile failed."""
+
+    def __init__(self, failure: CompileFailure):
+        super().__init__(
+            f"rank {failure.rank}'s compile of {failure.prefix} ({failure.key}) "
+            f"failed, published at {failure.path}: {failure.error}"
+        )
+        self.failure = failure
+
+
+def publish_compile_failures(prefix: str, plant: str | None = None) -> None:
+    """Has a failed compile of model tag ``prefix`` published by the rank that
+    ran it, so the ranks waiting for that artifact stop at once with its
+    reason. ``plant``: this rank's compiles of the tag raise it in place of
+    the backend (a test switch)."""
+    _PUBLISHED_FAILURES[prefix] = plant
+
+
+def take_compile_failure(prefixes) -> CompileFailure | None:
+    """The failed compile of one of ``prefixes`` this process met last (its
+    own, or the one a peer published), cleared."""
+    for prefix in prefixes:
+        failure = _compile_failures.pop(prefix, None)
+        if failure is not None:
+            return failure
+    return None
+
+
+def replay_peer_group(
+    graph: fx.GraphModule,
+    rank_dir: str | None = None,
+) -> list[tuple[int, int, str | None]] | None:
+    """Return ``(global_rank, host_slot, rank_dir)`` for peers on this host
+    whose ``graph`` matches this rank's fingerprint, in host-slot order.
+
+    Uses an ``all_gather_object`` over the world CPU group, so every rank must
+    call it for the same subgraph; returns ``None`` if distributed grouping is
+    unavailable or the graph cannot be fingerprinted.
+    """
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    try:
+        from vllm.distributed.parallel_state import get_world_group
+
+        group = get_world_group().cpu_group
+        try:
+            fingerprint = _graph_fingerprint(graph)
+        except Exception:  # noqa: BLE001 - still join collective with None fp
+            fingerprint = None
+        slot = int(os.environ.get("LOCAL_RANK", "0")) - envs.TPU_LOCAL_RANK_OFFSET
+        host = os.uname().nodename
+        mine = (dist.get_rank(), slot, host, fingerprint, rank_dir)
+        gathered: list[Any] = [None] * dist.get_world_size(group)
+        dist.all_gather_object(gathered, mine, group=group)
+    except Exception as e:  # noqa: BLE001 - grouping is an optimization only
+        logger.warning("[TpuCompilerAdaptor] peer grouping unavailable: %s", e)
+        return None
+    if fingerprint is None:
+        return None
+    peers = [
+        (int(r), int(lr), rd)
+        for item in gathered
+        if item is not None
+        for r, lr, h, fp, rd in (item,)
+        if fp is not None and h == host and fp == fingerprint
+    ]
+    peers.sort(key=lambda pair: pair[1])
+    return peers or None
+
+
 def _deserialize_entry(entry: Any) -> Callable[..., Any]:
     """Rebuild a runnable from a bundled AOTAutograd entry.
 
@@ -229,8 +340,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PP_LONE_PROMPT_CHUNKS",
     "TPU_PP_EQUAL_COST_CHUNKS",
     "TPU_PP_CHUNK_SLACK",
-    # The depth of the hand-off between pipeline stages: it runs outside the
-    # compiled forwards, which take the same inputs at any depth.
+    # The depth and transport of the hand-off between pipeline stages: it runs
+    # outside the compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
     # Producer handoff prompt alignment runs in the scheduler before forward;
     # compiled graphs see the same bucketed inputs regardless of its value.
@@ -238,17 +349,96 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler Mamba prefix-cache checkpoint retention (host-only).
     "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    "TPU_PP_HANDOFF",
+    "TPU_PP_RING_DEPTH",
+    "TPU_PP_EXTRA_STEPS_IN_FLIGHT",
+    # The chunk scheduler's waiting order (engine side): it changes which
+    # requests/buckets a step carries, not the compiled programs.
+    "TPU_PP_WARM_FIRST",
+    "TPU_PP_WARM_FIRST_AGING",
+    "TPU_PP_WARM_FIRST_TIER",
+    "TPU_PP_WARM_FIRST_WINDOW",
+    # Last pipeline stage replies from the output thread (host only;
+    # runner/pp_last_async_output.py).
+    "VLLM_TPU_PP_LAST_ASYNC_OUTPUT",
+    # Last pipeline stage async output with a prefill-only MTP drafter (host
+    # only: the drafter's graph is unchanged; runner/pp_last_async_drafter.py).
+    "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER",
+    # Host-only CPU barriers during startup warmup (runner/tpu_runner.py
+    # _pp_warmup_barrier); they change no compiled program.
+    "TPU_PP_WARMUP_BARRIER",
+    "TPU_PP_MTP_WARMUP_BARRIER",
     # Scheduler remote KV load pacing (host-only).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # Scheduler steady-state decode KV bookkeeping fast path (host-only).
     "VLLM_TPU_KV_DECODE_FAST_PATH",
+    # Packed H2D upload for mamba seed-copy index tensors (host-only; values
+    # and compiled programs are unchanged).
+    "VLLM_TPU_GDN_SEED_COPY_PACKED",
+    "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
     # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
     "VLLM_TPU_ARRIVAL_TOUCH",
     "VLLM_TPU_PIN_WAITING_PREFIX",
     "VLLM_TPU_PIN_WAITING_MAX_FRAC",
     "VLLM_TPU_PIN_WAITING_RESERVE_FRAC",
+    # Host-only worker CPU pinning / probe / IRQ dump and stage timing disable.
+    "VLLM_TPU_CPU_PIN",
+    "VLLM_TPU_CPU_PIN_RESERVE",
+    "VLLM_TPU_CPU_PIN_ENGINE",
+    "VLLM_TPU_CPU_PIN_MIGRATE",
+    "VLLM_TPU_CPU_PIN_SKIP_CPUS",
+    "VLLM_TPU_CPU_IRQ_DUMP_S",
+    "VLLM_TPU_CPU_PROBE_S",
+    # Placement hook: process and thread CPU affinity only, read solely by
+    # worker/cpu_pinning.py (affinity_config). MAIN is applied at worker
+    # creation, before anything compiles, but a mask decides where threads run,
+    # never what is compiled.
+    "VLLM_TPU_AFFINITY_MAIN",
+    "VLLM_TPU_AFFINITY_STEP",
+    "VLLM_TPU_AFFINITY_RAIDEN",
+    "VLLM_TPU_AFFINITY_ENGINE",
+    "VLLM_TPU_AFFINITY_API",
+    "VLLM_TPU_AFFINITY_TOPOLOGY",
+    "VLLM_TPU_AFFINITY_POOL_WIDTH",
+    "VLLM_TPU_STAGE_TIMING_OFF",
+    "VLLM_TPU_SERIALIZE_COPY_WAIT",
+    "VLLM_TPU_KVL_INWAIT",
+    "VLLM_TPU_KVL_OFFTHREAD",
     "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S",
+    "VLLM_TPU_BLOCK_TABLE_STAGE_INC",
+    "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK",
+    "VLLM_TPU_KV_TWIN_GROUPS",
+    "VLLM_TPU_SAMPLING_COPY_FULL",
+    "VLLM_TPU_L6_FENCE_SKIP",
+    "VLLM_TPU_L6_STEADY_STEP",
+    "VLLM_TPU_L6_STEADY_STEP_CHECK",
+    "VLLM_TPU_L6_DECODE_CARRY",
+    "VLLM_TPU_L6_DECODE_CARRY_CHECK",
+    "VLLM_TPU_L6_CARRY_LEAN",
+    "VLLM_TPU_L6_CARRY_LEAN_CHECK",
+    "VLLM_TPU_L6_PREP_SHORT",
+    "VLLM_TPU_L6_PREP_SHORT_CHECK",
+    "VLLM_TPU_L6_TOKEN_LISTS",
+    "VLLM_TPU_L6_TOKEN_LISTS_CHECK",
+    "VLLM_TPU_L6_ADAPT_CARRY",
+    "VLLM_TPU_L6_ADAPT_CARRY_CHECK",
+    "VLLM_TPU_L6_ENGINE_ALLOC_FAST",
+    "VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK",
+    "VLLM_TPU_L6_MK_CTX",
+    "VLLM_TPU_L6_MK_CTX_CHECK",
+    "VLLM_TPU_L6_MK_THIN_TT",
+    "VLLM_TPU_L6_MK_THIN_TT_CHECK",
+    "VLLM_TPU_L6_AOT_SKIP",
+    "VLLM_TPU_L6_AOT_SKIP_CHECK",
     "VLLM_TPU_S3_SUBMARKS",
+    # q38 L6-HOST lever harness (core/l6_ab.py): host-only windows and CHECK
+    # bound, read per step, never at trace time.
+    "VLLM_TPU_L6_AB_PERIOD_MS",
+    "VLLM_TPU_L6_AB_CLASSES",
+    "VLLM_TPU_L6_AB_STEPS",
+    "VLLM_TPU_L6_AB_CONFIRM",
+    "VLLM_TPU_L6_AB_DIR",
+    "VLLM_TPU_L6_CHECK_STEPS",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
@@ -295,11 +485,15 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler block accounting for GDN/KDA groups only: block-table shapes and
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
+    # Post-load / post-warmup host memory release telemetry and cache file drop.
+    "VLLM_TPU_WARMUP_HOST_RELEASE",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop
     # compile-only host metadata without changing the artifact bytes.
     "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE",
+    # Keyed only when on, through _TPU_COMPILE_ENV_KEYED_WHEN_ON.
+    "VLLM_TPU_PADDING_STATE_BEFORE_ARM",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
@@ -315,10 +509,65 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    "VLLM_TPU_GC_GEN2_THRESHOLD",
+    # Host-only spec-decode staging knob: never affects compiled model graphs.
+    "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS",
+    # Host-only VPS runtime, precompile-bound, PD prompt-tail, and prefix-cache
+    # eviction knobs; none of them alter compiled XLA program semantics.
+    "VLLM_TPU_VPS_WARM_DRAWS",
+    "VLLM_TPU_VPS_STATS_EVERY",
+    # Seeded sampling (runner/seedfix.py): admission of seeded requests and an
+    # eager overlay of their rows on shared uniform draws; no traced code reads it.
+    "VLLM_TPU_SEEDED_SAMPLING",
+    "VLLM_TPU_VFY_WARM_ALIAS",
+    "VLLM_TPU_L4_SAMP_FB_ORDER",
+    "VLLM_TPU_L4_SAMP_SNAP",
+    "VLLM_TPU_L4_VPS_STATS_ASYNC",
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY",
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS",
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS",
+    "VLLM_TPU_PD_PROMPT_TAIL",
+    "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT",
     # Host-only decode scheduler, engine-core, runner, GC, and precompile
     # orchestration knobs; none of these affect the compiled device program.
     "VLLM_TPU_ADMIT_OFF",
     "VLLM_TPU_ADMIT_OFF_DEFER",
+    "VLLM_TPU_FAST_COMPILED_CALL",
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
+    "VLLM_TPU_FAST_CALL_LOG_EVERY",
+    "VLLM_TPU_FAST_CALL_HELPERS",
+    "VLLM_TPU_DEFER_FIN",
+    "VLLM_TPU_FANIN_LATE",
+    "VLLM_TPU_PREPROC_IN_WAIT",
+    "VLLM_TPU_REASONING_COUNT_FAST",
+    "VLLM_TPU_NEWREQ_BLKARR",
+    "VLLM_TPU_NEWREQ_REFRESH_SKIP",
+    "VLLM_TPU_LOG_STEP_BUCKETS",
+    "VLLM_TPU_PAM_INCR",
+    "VLLM_TPU_GC_WORKER",
+    "VLLM_TPU_GC_WORKER_LOG",
+    "VLLM_TPU_HD_REQVEC",
+    "VLLM_TPU_HD_STAGE_CPU",
+    "VLLM_TPU_L6_SEED_SPEC",
+    # Async spec integer glue fold (runner/glue_fold.py): selects between the
+    # four folded helper programs and stock ops; no model program changes.
+    "VLLM_TPU_GLUE_FOLD",
+    "VLLM_TPU_PEER_REPLAY_CLAIMS",
+    "VLLM_TPU_PEER_REPLAY_GROUPS",
+    "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK",
+    "VLLM_TPU_PINNED_TOKEN_COPY",
+    "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+    "VLLM_TPU_DEFER_PREV_RESULTS_WAIT",
+    "VLLM_TPU_STAGE_ENTRIES_CACHE",
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER",
+    # Draft ASM host-only check/window switches (VLLM_TPU_DRAFT_ASM_FOLD,
+    # _CARRY_LOOP, _ONE, and _CAP alter compiled programs and remain hashed).
+    "VLLM_TPU_DRAFT_ASM_CHECK_STEPS",
+    "VLLM_TPU_DRAFT_ASM_AB",
+    "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB",
+    "VLLM_TPU_DRAFT_ASM_ONE_AB",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -362,6 +611,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
+    # Builds the vllm_torchtpu::pp_permute custom op for PP wave hand-off.
+    "vllm_torchtpu/distributed/pp_shift.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
@@ -401,7 +652,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
 # or registered by the model directory with `register_compile_cache_key`
 # (below), which also adds the model's own settings.
 _MODEL_KERNELS_ROOT = "vllm_torchtpu/models"
-_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops", "adapter")
+_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops", "adapter", "sample")
 
 
 def _model_cache_key_relpaths(repo_root: Path) -> list[str]:
@@ -734,6 +985,33 @@ def artifact_store_enabled(vllm_config: VllmConfig) -> bool:
     return enabled
 
 
+def code_layout_overrides(size: int | None) -> dict[str, str]:
+    """Return per-bucket XLA code-layout options for ``size``.
+
+    Disables XLA deduplicated call outlining when the static token bucket is at
+    most ``TPU_NO_CODE_FUNCTIONS_MAX_TOKENS`` tokens.
+    """
+    limit = envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
+    if size is None or limit <= 0 or size > limit:
+        return {}
+    return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+
+
+def code_layout_options(size: int | None):
+    """Context manager applying ``code_layout_overrides(size)`` during compile."""
+    overrides = code_layout_overrides(size)
+    if not overrides:
+        return contextlib.nullcontext()
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    logger.info(
+        "[TpuCompilerAdaptor] Compiling the %d-token program with %s",
+        size,
+        overrides,
+    )
+    return custom_compiler_options(overrides)
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -747,6 +1025,7 @@ class TpuCompilerAdaptor(CompilerInterface):
     def __init__(self):
         self.cache_dir: str | None = None
         self._disable_cache = False
+        self.prefix = ""
         # compute_tpu_compilation_hash of this run, set by compile_factors, which
         # vLLM calls before compiling. Part of the artifact store key.
         self._tpu_hash: str | None = None
@@ -765,6 +1044,7 @@ class TpuCompilerAdaptor(CompilerInterface):
     ) -> None:
         self.cache_dir = cache_dir
         self._disable_cache = disable_cache
+        self.prefix = prefix
 
     def compile_factors(self, vllm_config: VllmConfig) -> CompileFactors:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
@@ -903,6 +1183,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -942,8 +1223,13 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
-            compiled_fn = _tpu_backend(graph, example_inputs)
+        # q38 W0 (runner/w0_step.py): name W0 HLO modules by model tag so XLA
+        # dumps can match them with --xla_dump_hlo_module_re=model_w0.
+        backend_kwargs: dict[str, Any] = {}
+        if self.prefix.startswith("model_w0"):
+            backend_kwargs["options"] = {"custom_module_name": self.prefix}
+        with torch._guards.tracing(tracing_ctx), code_layout_options(size):
+            compiled_fn = _tpu_backend(graph, example_inputs, **backend_kwargs)
 
         # Read `serialize` off the object TpuBackend returned, before any
         # wrapping: the unwrap below replaces it with a plain closure that does
@@ -1023,6 +1309,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
 
@@ -1032,8 +1319,21 @@ class TpuCompilerAdaptor(CompilerInterface):
         `orig_graph` is the caller's untouched graph, copied again only if a
         fallback recompile is needed.
         """
-        with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+        if self.prefix in _PUBLISHED_FAILURES:
+            try:
+                plant = _PUBLISHED_FAILURES[self.prefix]
+                if plant is not None:
+                    raise RuntimeError(plant)
+                with executable_reload.track_compilation() as compile_tracker:
+                    compiled_fn, entry = self._run_backend(
+                        graph, example_inputs, size=size
+                    )
+            except Exception as e:
+                self._publish_failure(key, fingerprint, e)
+                raise
+        else:
+            with executable_reload.track_compilation() as compile_tracker:
+                compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -1114,7 +1414,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
-        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        compiled_fn, entry = self._run_backend(
+            fallback_graph, example_inputs, size=size
+        )
         if saved:
             assert save_path is not None
             saved = save(entry, fallback_graph)
@@ -1407,6 +1709,121 @@ class TpuCompilerAdaptor(CompilerInterface):
             seen_inodes.add(inode)
         return None
 
+    def _publish_failure(
+        self, key: str | None, fingerprint: str | None, e: Exception
+    ) -> None:
+        """Record this rank's failed compile of a published tag and write a
+        peer-visible JSON marker at ``<artifact>.compile_failed`` when caching
+        with a graph fingerprint."""
+        error = f"{type(e).__name__}: {e}"[:_FAILURE_CHARS]
+        rank = _this_rank()
+        path = ""
+        if fingerprint is not None and key is not None and self.cache_dir is not None:
+            path = os.path.join(self.cache_dir, key + FAILED_SUFFIX)
+            marker = {
+                "prefix": self.prefix,
+                "key": key,
+                "class": "compile",
+                "error": error,
+                "fingerprint": fingerprint,
+                "rank": rank,
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "process_start": _PROCESS_START,
+                "written": time.time(),
+            }
+            tmp = f"{path}.{os.getpid()}.tmp"
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(tmp, "w") as f:
+                    json.dump(marker, f)
+                os.replace(tmp, path)
+                logger.error(
+                    "[TpuCompilerAdaptor] Compile of %s (%s) failed on rank %d; "
+                    "published to the ranks waiting for it at %s: %s",
+                    self.prefix,
+                    key,
+                    rank,
+                    path,
+                    error,
+                )
+            except Exception as w:
+                logger.warning(
+                    "[TpuCompilerAdaptor] Could not publish the failed compile of "
+                    "%s (%s) at %s, its peers wait up to %.0f s: %s",
+                    self.prefix,
+                    key,
+                    path,
+                    envs.TPU_PRECOMPILE_PEER_WAIT_S,
+                    w,
+                )
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+                path = ""
+        _compile_failures[self.prefix] = CompileFailure(
+            prefix=self.prefix,
+            key=key or "",
+            rank=rank,
+            cls="compile",
+            error=error,
+            path=path,
+            peer=False,
+        )
+
+    def _raise_if_published(
+        self,
+        key: str,
+        fingerprint: str,
+        allowed_dirs: set[str] | None = None,
+    ) -> None:
+        """Raise ``PeerCompileFailed`` if another rank on this host published a
+        matching compile-failure marker for ``key`` during this process."""
+        for path in self._peer_paths(key + FAILED_SUFFIX, allowed_dirs=allowed_dirs):
+            try:
+                with open(path) as f:
+                    m = json.load(f)
+                written, host, fp = float(m["written"]), m["host"], m["fingerprint"]
+            except Exception:
+                continue  # being replaced, or not a marker: read again next poll
+            why = None
+            if written < _PROCESS_START:
+                why = (
+                    f"written at {written:.0f}, before this process started "
+                    f"({_PROCESS_START:.0f})"
+                )
+            elif host != socket.gethostname():
+                why = f"written on host {host}"
+            elif fp != fingerprint:
+                why = f"for another graph ({fp} vs {fingerprint})"
+            if why is not None:
+                if path not in _ignored_markers:
+                    _ignored_markers.add(path)
+                    logger.warning(
+                        "[TpuCompilerAdaptor] Ignoring failure marker %s: %s",
+                        path,
+                        why,
+                    )
+                continue
+            failure = CompileFailure(
+                prefix=self.prefix,
+                key=key,
+                rank=int(m["rank"]),
+                cls=str(m["class"]),
+                error=str(m["error"]),
+                path=path,
+                peer=True,
+            )
+            _compile_failures[self.prefix] = failure
+            logger.error(
+                "[TpuCompilerAdaptor] Rank %d published its failed compile of %s "
+                "(%s); not waiting for the artifact: %s",
+                failure.rank,
+                self.prefix,
+                key,
+                failure.error,
+            )
+            raise PeerCompileFailed(failure)
+
     @staticmethod
     def _link_artifact(src: str, dst: str) -> bool:
         """Make `dst` the same file as `src`: a hard link, a copy if `src`
@@ -1510,6 +1927,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=f"range {compile_range}",
+            size=size,
         )
 
         # Offer this bucket to later traces of the same model, so a graph that
@@ -1528,6 +1946,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         *,
         label: str,
         try_local: bool = False,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
         # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
@@ -1629,6 +2048,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
             handle = (
                 (key, save_path, was_wrapped)
@@ -1729,6 +2149,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
             # The save replaced `path` with a new file, so a store entry that
             # was a link to the stale one would still hand out the stale

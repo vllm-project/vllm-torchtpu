@@ -94,10 +94,25 @@ PATCHES = (
     # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
     # disables the guard check after a fresh aot_compile.
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
+    # Per-window AOT guard-check toggle (VLLM_TPU_L6_AOT_SKIP, off by default).
+    Patch("vllm_torchtpu:_patch_vllm_l6_aotskip", _ACTIVE),
+    Patch("vllm_torchtpu.runner.l6_mk:install_worker_patches", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
+    # API server: reasoning token count without the tool re-parse
+    # (VLLM_TPU_REASONING_COUNT_SKIP_TOOLS, off by default).
+    Patch(
+        "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_skip_tools",
+        _ACTIVE,
+    ),
+    # API server: reasoning token count without building the re-parse's
+    # deltas (VLLM_TPU_REASONING_COUNT_FAST, off by default).
+    Patch(
+        "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_fast",
+        _ACTIVE,
+    ),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
@@ -115,6 +130,9 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
+    # Hash-unit prefix hits for model-internal DCP (VLLM_TPU_QSA_DCP_FINE_PREFIX,
+    # off by default).
+    Patch("vllm_torchtpu:_patch_vllm_qsa_dcp_fine_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
     # Prompt-tail chunk stop (inert unless VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT).
     Patch("vllm_torchtpu.offload.prompt_tail:patch_prompt_tail_split", _ENGINE),
@@ -141,6 +159,31 @@ PATCHES = (
     ),
     Patch("vllm_torchtpu.offload.lookup_log:patch_prefix_lookup_log", _ENGINE),
     Patch("vllm_torchtpu.core.kv_load_pacing:patch_kv_load_pacing", _ENGINE),
+    Patch(
+        "vllm_torchtpu.core.prefix_cache_policy:patch_demote_stale_checkpoints",
+        _ENGINE,
+    ),
+    Patch(
+        "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.preproc_in_wait:patch_preproc_in_wait",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.defer_fin:patch_defer_fin",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.fanin_late:patch_fanin_late",
+        ("engine_core",),
+    ),
+    # After every patch that wraps SpinCondition.wait: inert unless one did.
+    Patch(
+        "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
+        ("engine_core",),
+    ),
     # After every patch of the KV cache manager, its groups and the block
     # pool: it checks the functions it encodes as they are installed.
     Patch("vllm_torchtpu.core.kv_decode_fast_path:patch_kv_decode_fast_path", _ENGINE),
@@ -159,9 +202,28 @@ PATCHES = (
     ),
     # Pin waiting requests' cached prefix (inert unless VLLM_TPU_PIN_WAITING_PREFIX).
     Patch("vllm_torchtpu.core.pin_waiting_prefix:patch_pin_waiting_prefix", _ENGINE),
+    Patch(
+        "vllm_torchtpu.core.kv_twin_groups:patch_kv_cache_manager_for_twins",
+        ("engine_core",),
+    ),
+    # After the twins patch so it wraps their coordinator hooks (inert unless
+    # VLLM_TPU_L6_ENGINE_ALLOC_FAST is set).
+    Patch(
+        "vllm_torchtpu.core.l6_engine_alloc:patch_kv_cache_manager_for_engine_alloc",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.l6_engine_alloc:patch_engine_core_for_engine_alloc",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
+    Patch(
+        "vllm_torchtpu.runner.pp_last_async_output:maybe_install_worker_output_thread",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
         ("pre_register", *_ACTIVE),
@@ -220,6 +282,20 @@ PATCHES = (
     Patch(
         "vllm_torchtpu.models.mamba.config:register_mamba3_config",
         ("plugin_load",),
+    ),
+    # EngineCore / API-server CPU affinity (inert unless VLLM_TPU_CPU_PIN_ENGINE
+    # is set, which requires VLLM_TPU_CPU_PIN=slice).
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_engine_core_cpu_pin",
+        ("engine_core",),
+    ),
+    Patch("vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin", _ACTIVE),
+    # Placement hook (inert unless VLLM_TPU_AFFINITY_MAIN / _API are set):
+    # workers created on their own CPUs, the API server pinned before it starts
+    # the engine core (root process only, so worker_init does nothing).
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_worker_spawn_affinity",
+        ("engine_core",),
     ),
     # Model-specific patches.
     # Append patches for new models here with

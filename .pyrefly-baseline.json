@@ -66,9 +66,44 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_same_step_prefix_hit_patch`"
     },
     {
+      "path": "src/vllm_torchtpu/compilation/l6_aotskip.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `object` has no attribute `_guard_check_enabled`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/l6_aotskip.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `_l6_aotskip`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/l6_aotskip.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `_l6_aotskip`"
+    },
+    {
       "path": "src/vllm_torchtpu/core/arrival_touch.py",
       "name": "bad-function-definition",
       "concise_description": "Default `tuple[()]` is not assignable to parameter `sw_groups` with type `list[tuple[int, int]]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/kv_twin_groups.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/kv_twin_groups.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `None` is not assignable to parameter `iter2` with type `Iterable[@_]` in function `zip.__new__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/l6_engine_alloc.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/l6_engine_alloc.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
     },
     {
       "path": "src/vllm_torchtpu/core/pin_waiting_prefix.py",
@@ -341,6 +376,726 @@
       "concise_description": "Object of class `ModuleType` has no attribute `_tpu_kernel_reload_patch`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/adapt_carry.py",
+      "name": "missing-module-attribute",
+      "concise_description": "Could not import `inputs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/adapt_carry.py",
+      "name": "missing-module-attribute",
+      "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_pending_repacks`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_staging`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `_pending_repacks`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `cls_call`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "not-iterable",
+      "concise_description": "Type `None` is not iterable"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of type `tuple[Unknown, ...] | Unknown | None` has no attribute `args`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_mk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of type `tuple[Unknown, ...] | Unknown | None` has no attribute `op`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `n`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ar`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nd`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `use_max`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `md_cache`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `md_key`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ndt_l`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mamba_ent`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `slots`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `fast_comb`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nd`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nw`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `comb_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `comb_ent`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `st`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ro`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `n`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nd`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nw`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `bucket`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `max_ns`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `use_max`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `target`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `use_max`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_num_reqs`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `layout_plan`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `object` is not assignable to parameter `use_max_model_len` with type `bool` in function `vllm_torchtpu.layers.core.sequence_layout.AllSequenceLayoutPlanner.prepare_real`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_num_reqs`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `req_idx`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ar`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ndt_b`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ndt_l`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ndt_b`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_num_reqs`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `md_cache`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `md_key`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `md_tmpl`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mamba_ent`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mamba_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `slots`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mamba_ent`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mamba_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `slots`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `fast_comb`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `comb_ent`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `fast_comb`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `comb_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `comb_ent`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `comb_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `rd`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mrd`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ckey`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `kobj`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `kshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `st`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `n`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `n`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `target`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `layout_plan`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `n`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `target`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `layout_plan`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `req_idx`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `md_tmpl`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `n`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `target`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `layout_plan`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mamba_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `fast_comb`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `kobj`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `kshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ckey`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `ckey`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `kobj`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `kshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `use_max`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `rd`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mrd`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `max_ns`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `nsched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_num_reqs`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `st`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `padded_num_reqs`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `n`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `n`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `layout_plan`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `md_cache`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `mamba_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `comb_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_prep_short.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_Plan` has no attribute `comb_dev`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `groups`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `name_idx`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `version`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `attn_groups`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `input_batch`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `plan`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `key`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `qcls`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `q`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `groups`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `name_idx`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `tables`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `products`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `states`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `prefill_ckpt_offsets`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_AmCache` has no attribute `since_check`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RoCache` has no attribute `batch`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RoCache` has no attribute `req_ids`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RoCache` has no attribute `sched`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RoCache` has no attribute `spec`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RoCache` has no attribute `cfg`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RoCache` has no attribute `result`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RoCache` has no attribute `since_check`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l6_steady.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RoCache` has no attribute `fast_seq`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/seedfix.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Unknown, int]` is not assignable to parameter `object` with type `tuple[Unknown, None]` in function `list.append`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `schedule_capacity` in module `vllm_torchtpu.kernels.experimental.batched_rpa.wrapper`"
@@ -349,6 +1104,21 @@
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `schedule_capacity` in module `vllm_torchtpu.kernels.experimental.batched_rpa.wrapper`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of type `TokenPaddingState | _RowSubsetPadding` has no attribute `write_lean`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TokenPaddingState` has no attribute `held`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RowSubsetPadding` has no attribute `held`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",

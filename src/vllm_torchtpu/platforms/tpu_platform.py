@@ -1299,11 +1299,18 @@ class TpuPlatform(Platform):
             # Engines built in this process (VLLM_ENABLE_V1_MULTIPROCESSING=0)
             # get the hand-off's engine side here; engine-core processes
             # install it again on their side.
-            from vllm_torchtpu.distributed.pp_engine import (
-                patch_executor_for_pp_buffered,
-            )
+            if envs.TPU_PP_HANDOFF == "buffered":
+                from vllm_torchtpu.distributed.pp_engine import (
+                    patch_executor_for_pp_buffered,
+                )
 
-            patch_executor_for_pp_buffered(vllm_config)
+                patch_executor_for_pp_buffered(vllm_config)
+            else:
+                from vllm_torchtpu.distributed.pp_push import (
+                    patch_executor_for_pp_handoff,
+                )
+
+                patch_executor_for_pp_handoff(vllm_config)
             _configure_pipeline_chunks(vllm_config)
 
         from vllm.config import CompilationMode
@@ -1843,8 +1850,11 @@ class TpuPlatform(Platform):
         del processed_inputs
         if isinstance(params, SamplingParams):
             if params.sampling_type == SamplingType.RANDOM_SEED:
-                raise ValueError("JAX does not support per-request seed.")
-            if params.sampling_type not in (SamplingType.GREEDY, SamplingType.RANDOM):
+                # Seeded sampling (VLLM_TPU_SEEDED_SAMPLING, default off): the
+                # runner samples seeded rows from their per-request generators.
+                if not envs.VLLM_TPU_SEEDED_SAMPLING:
+                    raise ValueError("JAX does not support per-request seed.")
+            elif params.sampling_type not in (SamplingType.GREEDY, SamplingType.RANDOM):
                 raise ValueError(
                     f"Sampling type {params.sampling_type} is not supported on TPU."
                 )
@@ -1947,17 +1957,21 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
 
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     """Install the pipeline chunk scheduler and the engine-core hook that
-    collects its chunk limits from the stages. Off when both
-    TPU_PP_LONE_PROMPT_CHUNKS and TPU_PP_EQUAL_COST_CHUNKS are off, when the
-    DP scheduler or another scheduler is configured, or when chunked prefill
-    is disabled."""
+    collects its chunk limits from the stages. Off when
+    TPU_PP_LONE_PROMPT_CHUNKS, TPU_PP_EQUAL_COST_CHUNKS, and
+    TPU_PP_WARM_FIRST are all off, when the DP scheduler or another scheduler
+    is configured, or when chunked prefill is disabled."""
     from vllm_torchtpu.core.pp_chunk_scheduler import (
         SCHEDULER_CLS,
         patch_engine_core_for_pp_chunks,
     )
 
     scheduler_config = vllm_config.scheduler_config
-    if not (envs.TPU_PP_LONE_PROMPT_CHUNKS or envs.TPU_PP_EQUAL_COST_CHUNKS):
+    if not (
+        envs.TPU_PP_LONE_PROMPT_CHUNKS
+        or envs.TPU_PP_EQUAL_COST_CHUNKS
+        or envs.TPU_PP_WARM_FIRST
+    ):
         return
     if scheduler_config.scheduler_cls not in (None, SCHEDULER_CLS):
         logger.warning(

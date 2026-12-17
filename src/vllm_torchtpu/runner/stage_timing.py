@@ -22,6 +22,13 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from torch_tpu._internal.stream.streams import TpuEvent
+from vllm.distributed.kv_transfer import has_kv_transfer_group
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import hostdiet
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -42,15 +49,54 @@ class RunnerStageTiming:
         self._cpu_samples: list[tuple[str, str, float]] = []
         # Includes active stages; saturation keeps CPU samples only.
         self._pending: deque[_PendingTiming] = deque()
+        # VLLM_TPU_STAGE_TIMING_OFF: no events and no samples; every stage body
+        # runs bare. Read once at startup.
+        self._off = envs.VLLM_TPU_STAGE_TIMING_OFF
+        logger.info(
+            "Runner stage timing: %s (VLLM_TPU_STAGE_TIMING_OFF=%d) rank=%s",
+            "off" if self._off else "on",
+            int(self._off),
+            self._rank,
+        )
+        # Whether a KV connector exists to report samples through.
+        self._sink = False
+
+    def _has_sink(self) -> bool:
+        """Samples only reach the metrics through a KV connector's stats
+        (`TPUModelRunner.get_finished_kv_transfers`); without one they are
+        discarded every step, so skip recording them -- each device timing
+        costs two TpuEvent records on the serving thread."""
+        if self._off:
+            return False
+        if not envs.VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK:
+            return True
+        if not self._sink:
+            # Re-checked until true: warmup can run before the connector exists.
+            self._sink = has_kv_transfer_group()
+        return self._sink
 
     @contextlib.contextmanager
     def host_stage(self, stage: str) -> Iterator[None]:
+        if self._off or not self._has_sink():
+            yield
+            return
         cpu_start = time.perf_counter()
         yield
         self._cpu_samples.append((self._rank, stage, time.perf_counter() - cpu_start))
 
     @contextlib.contextmanager
     def stage(self, stage: str) -> Iterator[None]:
+        if self._off:
+            yield
+            return
+        if hostdiet.stage_cpu_enabled():
+            hostdiet.count("stage_cpu")
+            with self.host_stage(stage):
+                yield
+            return
+        if not self._has_sink():
+            yield
+            return
         if len(self._pending) >= self.MAX_IN_FLIGHT_DEVICE_TIMINGS:
             with self.host_stage(stage):
                 yield
@@ -76,6 +122,8 @@ class RunnerStageTiming:
         self,
     ) -> tuple[list[tuple[str, str, float]], list[tuple[str, str, float]]]:
         cpu, self._cpu_samples = self._cpu_samples, []
+        if self._off:
+            return cpu, []
         device = []
         while self._pending:
             pending = self._pending[0]

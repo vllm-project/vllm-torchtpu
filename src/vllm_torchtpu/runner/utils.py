@@ -103,12 +103,16 @@ def _additional_config(vllm_config: Any) -> dict[str, Any] | None:
 
 
 def peer_replay_scheduler(vllm_config: Any) -> str:
-    """Return the validated `additional_config` peer-replay scheduler."""
+    """Return the validated peer-replay scheduler ('static' or 'claims')."""
     extra = _additional_config(vllm_config)
-    if extra is None or PEER_REPLAY_SCHEDULER_KEY not in extra:
-        return "static"
-    scheduler = extra[PEER_REPLAY_SCHEDULER_KEY]
+    scheduler = None if extra is None else extra.get(PEER_REPLAY_SCHEDULER_KEY)
     if scheduler is None:
+        if (
+            envs.VLLM_TPU_PEER_REPLAY_CLAIMS
+            and envs.TPU_PARALLEL_PRECOMPILE
+            and envs.TPU_PRECOMPILE_PEER_REPLAY
+        ):
+            return "claims"
         return "static"
     if scheduler not in ("static", "claims"):
         raise ValueError(
@@ -577,6 +581,28 @@ def relayout_hash_tables(model: torch.nn.Module):
     if num_changed:
         _install_entry_layout_pin()
     logger.info("Row-major relayouted %d hash tables", num_changed)
+
+
+def relayout_hc_up_weights(model: torch.nn.Module):
+    """Re-materialize every hyper-connection up weight row-major."""
+    num_changed = 0
+    shapes: set[tuple[int, ...]] = set()
+    for module in model.modules():
+        up: Any = getattr(module, "input_mix_weight_up", None)
+        weight: Any = getattr(up, "weight", None)
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+            continue
+        weight.data = _to_row_major(weight.data)
+        shapes.add(tuple(weight.shape))
+        num_changed += 1
+
+    if num_changed:
+        _install_entry_layout_pin()
+    logger.info(
+        "Row-major relayouted %d hyper-connection up weights (shapes %s)",
+        num_changed,
+        sorted(shapes),
+    )
 
 
 def _install_entry_layout_pin() -> None:

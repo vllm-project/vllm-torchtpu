@@ -202,6 +202,7 @@ def _make_batch(
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
         logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
+        generators={},
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
         temperature_cpu_tensor=torch.tensor(
@@ -1006,6 +1007,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     runner = SimpleNamespace(
         model_adapter=None,
         _pp_handoff=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         _thinking_budget=None,
         _trace_replay=None,
@@ -1028,6 +1030,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         phase_based_profiler=None,
         _is_async_drafter=False,
         _greedy_head_owner=None,
+        _shard_head_owner=None,
         _distributed_sampling_owner=owner,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
@@ -1104,6 +1107,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_any_decode",
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
+        "_shard_candidates_this_step",
         "_distributed_sampling_step_eligible",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
@@ -1115,6 +1119,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_sample_tokens_pp_intermediate_stage",
         "sample_tokens",
         "execute_model",
+        "_shard_candidates_this_step",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
 

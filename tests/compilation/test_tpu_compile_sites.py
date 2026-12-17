@@ -123,6 +123,37 @@ NAMED_EXCEPTIONS = {
         "passes backend options (the bucket's name, the compile-debug check, "
         "serializable=False) that tpu_compile does not take"
     ),
+    ("spec_decode/draft_asm.py", ""): (
+        "the submitted draft-assembly programs, wrapped by "
+        "eagle3._static_shape_args; tpu_compile is a TPU A/B follow-up"
+    ),
+    ("spec_decode/eagle3.py", ""): (
+        "the submitted async draft seed / seed inputs / int64 index programs, "
+        "wrapped by _static_shape_args; tpu_compile is a TPU A/B follow-up"
+    ),
+    ("spec_decode/draft_one.py", ""): (
+        "the submitted folded draft seed, wrapped by "
+        "eagle3._static_shape_args; tpu_compile is a TPU A/B follow-up"
+    ),
+    ("runner/adapt_carry.py", "_compiled"): (
+        "the L6 adapt-carry programs, compiled once per kind on first use "
+        "(submitted image); moving them to tpu_compile changes their dispatch "
+        "on the served path and is on the TPU A/B list"
+    ),
+    ("runner/decode_carry.py", "_carry_compiled"): (
+        "the L6 decode-carry program (submitted image); tpu_compile is a TPU "
+        "A/B follow-up"
+    ),
+    ("runner/tpu_runner.py", ""): (
+        "module-level runner programs of the submitted image "
+        "(_postfwd_subst_compiled); tpu_compile is a TPU A/B follow-up"
+    ),
+    ("runner/tpu_runner.py", "TPUModelRunner"): (
+        "the submitted vocab-shard methods (compute_selected_local_logits, "
+        "compute_local_logits_from_hidden_states, "
+        "compute_selected_candidates), decorated in the class body; "
+        "tpu_compile is a TPU A/B follow-up"
+    ),
 }
 
 

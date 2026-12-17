@@ -135,9 +135,12 @@ def test_rejects_kv_transfer_connectors_other_than_raiden():
         validate_pipeline_parallel_config(_config(pp=2, kv_transfer=other))
 
 
-@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+@pytest.mark.parametrize(
+    "name", ["TPURaidenConnector", "TPUConnector", "Qwen4ExpRaidenConnector"]
+)
 def test_accepts_the_raiden_connector(name):
-    """`TPUConnector` is an alias of `TPURaidenConnector` and is accepted
+    """`TPUConnector` is an alias of `TPURaidenConnector`, and
+    `Qwen4ExpRaidenConnector` is its model-owned subclass; all are accepted
     identically."""
     kv_transfer = SimpleNamespace(kv_connector=name, is_kv_producer=True)
     validate_pipeline_parallel_config(_config(pp=2, kv_transfer=kv_transfer))
@@ -147,7 +150,9 @@ def test_accepts_the_raiden_offloading_connector():
     validate_pipeline_parallel_config(_config(pp=2, kv_transfer=OFFLOAD))
 
 
-@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+@pytest.mark.parametrize(
+    "name", ["TPURaidenConnector", "TPUConnector", "Qwen4ExpRaidenConnector"]
+)
 def test_accepts_a_multi_connector_of_raiden_connectors(name):
     validate_pipeline_parallel_config(
         _config(pp=2, kv_transfer=_multi(name, "TPURaidenOffloadingConnector"))
@@ -171,7 +176,9 @@ def test_offloading_rejects_a_stage_of_linear_attention_layers_only(monkeypatch)
         )
 
 
-@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+@pytest.mark.parametrize(
+    "name", ["TPURaidenConnector", "TPUConnector", "Qwen4ExpRaidenConnector"]
+)
 def test_raiden_rejects_a_stage_of_linear_attention_layers_only(monkeypatch, name):
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     kv_transfer = SimpleNamespace(kv_connector=name, is_kv_producer=True)
@@ -268,18 +275,21 @@ def test_raiden_accepts_stages_of_sparse_attention_layers(monkeypatch):
 
 
 def test_the_handoff_accepts_pcp_stages_and_raiden(monkeypatch, stage_meshes):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
     monkeypatch.delenv("TPU_PP_HANDOFF_DEPTH", raising=False)
     validate_pipeline_parallel_config(_config(pp=4, pcp=8, kv_transfer=RAIDEN))
     validate_pipeline_parallel_config(_config(pp=8, kv_transfer=OFFLOAD))
 
 
 def test_the_handoff_needs_a_depth_of_at_least_one(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "0")
     with pytest.raises(ValueError, match="TPU_PP_HANDOFF_DEPTH must be at least 1"):
         validate_pipeline_parallel_config(_config(pp=2))
 
 
 def test_the_handoff_depth_stays_within_the_receive_flags(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "6")
     validate_pipeline_parallel_config(_config(pp=8))
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "7")
@@ -291,6 +301,7 @@ def test_the_handoff_depth_stays_within_the_receive_flags(monkeypatch):
 
 
 def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "3")
     validate_pipeline_parallel_config(_config(pp=4))
     with pytest.raises(ValueError, match="2 per forward"):
@@ -302,8 +313,6 @@ def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward(monkeypatch
 @pytest.mark.parametrize(
     "name,remedy",
     [
-        ("TPU_PP_HANDOFF", "Unset it"),
-        ("TPU_PP_RING_DEPTH", "set TPU_PP_HANDOFF_DEPTH instead"),
         ("TPU_PP_LAZY_PUSH", "Unset it"),
         (
             "TPU_PP_DYNAMIC_CHUNKS",
@@ -320,70 +329,52 @@ def test_a_removed_pipeline_env_var_that_is_still_set_fails(monkeypatch, name, r
 
 
 @pytest.fixture
-def mp_backend(monkeypatch):
-    monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+def ring(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
+    monkeypatch.delenv("TPU_PP_RING_DEPTH", raising=False)
 
 
-def test_accepts_a_pipeline_over_slices(mp_backend):
-    config = _config(pp=4, nnodes=2, slices=2)
-    validate_pipeline_parallel_config(config)
-    # resolved into the stages of each slice
-    assert config.additional_config == {"pp_slices": [2, 2]}
+def test_the_ring_keeps_the_rejections(ring):
+    with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
+        validate_pipeline_parallel_config(_config(pp=2, tp=4))
+    with pytest.raises(NotImplementedError, match="async scheduling"):
+        validate_pipeline_parallel_config(_config(pp=2, async_scheduling=True))
 
 
-@pytest.mark.parametrize(
-    ("pp", "nnodes", "message"),
-    [
-        (3, 2, r"must divide --pipeline-parallel-size \(3\)"),
-        (4, 3, r"must divide --nnodes \(3\)"),
-    ],
-)
-def test_slices_must_split_the_stages_and_hosts_evenly(mp_backend, pp, nnodes, message):
-    with pytest.raises(ValueError, match=message):
-        validate_pipeline_parallel_config(_config(pp=pp, nnodes=nnodes, slices=2))
+def test_the_ring_accepts_context_parallel_stages_and_raiden(ring, stage_meshes):
+    validate_pipeline_parallel_config(_config(pp=4, pcp=8, kv_transfer=RAIDEN))
+    validate_pipeline_parallel_config(_config(pp=8, kv_transfer=OFFLOAD))
 
 
-def test_slices_without_a_pipeline_are_refused(mp_backend):
-    with pytest.raises(ValueError, match=r"must divide --pipeline-parallel-size \(1\)"):
-        validate_pipeline_parallel_config(_config(pp=1, nnodes=2, slices=2))
+def test_the_ring_needs_a_depth_of_at_least_one(monkeypatch, ring):
+    monkeypatch.setenv("TPU_PP_RING_DEPTH", "0")
+    with pytest.raises(ValueError, match="TPU_PP_RING_DEPTH must be at least 1"):
+        validate_pipeline_parallel_config(_config(pp=2))
+    # the wave has no depth to check
+    monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
+    validate_pipeline_parallel_config(_config(pp=2))
 
 
-@pytest.mark.parametrize("nnodes", [1, 2])
-def test_a_pipeline_over_slices_rejects_data_parallelism(mp_backend, nnodes):
-    # Refused before the slices are fitted to --nnodes, which a multi-host
-    # data-parallel launch does not pass.
-    with pytest.raises(
-        NotImplementedError, match="data parallelism yet. Use --data-parallel-size 1"
-    ):
-        validate_pipeline_parallel_config(_config(pp=4, nnodes=nnodes, dp=2, slices=2))
+def test_the_ring_depth_stays_within_the_receive_flags(monkeypatch, ring):
+    monkeypatch.setenv("TPU_PP_RING_DEPTH", "6")
+    validate_pipeline_parallel_config(_config(pp=8))
+    monkeypatch.setenv("TPU_PP_RING_DEPTH", "7")
+    with pytest.raises(ValueError, match="at most 8 receives can be outstanding"):
+        validate_pipeline_parallel_config(_config(pp=8))
+    # four stages keep four steps in flight; the last of two holds one
+    validate_pipeline_parallel_config(_config(pp=4))
+    validate_pipeline_parallel_config(_config(pp=2))
+    # the wave posts no receives
+    monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
+    validate_pipeline_parallel_config(_config(pp=8))
 
 
-@pytest.mark.parametrize("nnodes", [1, 2])
-def test_a_pipeline_over_slices_rejects_the_ray_backend(monkeypatch, nnodes):
-    # A Ray launch passes no --nnodes.
-    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
-    with pytest.raises(NotImplementedError, match="mp backend only"):
-        validate_pipeline_parallel_config(_config(pp=4, nnodes=nnodes, slices=2))
-
-
-@pytest.mark.parametrize(
-    "kv",
-    [{"kv_transfer": RAIDEN}, {"kv_offloading_size": 64.0}],
-    ids=["connector", "offload"],
-)
-def test_a_pipeline_over_slices_rejects_a_kv_connector(mp_backend, kv):
-    # --kv-offloading-size makes vLLM add its connector after this check.
-    with pytest.raises(NotImplementedError, match="KV transfer connectors yet"):
-        validate_pipeline_parallel_config(_config(pp=4, nnodes=2, slices=2, **kv))
-    # The same setting on a pipeline in one slice stays admitted.
-    validate_pipeline_parallel_config(_config(pp=4, nnodes=2, **kv))
-
-
-def test_a_pipeline_over_slices_rejects_speculative_decoding(mp_backend):
-    with pytest.raises(
-        NotImplementedError,
-        match=r"\(pp_slices\) does not support speculative decoding",
-    ):
-        validate_pipeline_parallel_config(
-            _config(pp=4, nnodes=2, slices=2, speculative=MTP_K1)
-        )
+def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward_ring(
+    monkeypatch, ring
+):
+    monkeypatch.setenv("TPU_PP_RING_DEPTH", "3")
+    validate_pipeline_parallel_config(_config(pp=4))
+    with pytest.raises(ValueError, match="2 per forward"):
+        validate_pipeline_parallel_config(_config(pp=4, index_topk=2048))
+    monkeypatch.setenv("TPU_PP_RING_DEPTH", "2")
+    validate_pipeline_parallel_config(_config(pp=4, index_topk=2048))

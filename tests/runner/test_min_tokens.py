@@ -274,6 +274,7 @@ def _runner(input_batch, requests=(), tracked=()):
     """A runner with `requests` (CachedRequestState) of which `tracked` asked
     for min_tokens."""
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner.input_batch = input_batch
     runner.requests = {r.req_id: r for r in requests}
     runner._pre_async_results = None
@@ -419,6 +420,7 @@ def test_settle_uses_the_real_rollback_with_a_moved_request():
 
 def test_update_states_tracks_new_requests_and_forgets_finished_ones():
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner._min_tokens = min_tokens.MinTokensTracker()
     runner._min_tokens.add("old", SamplingParams(min_tokens=3, stop_token_ids=[9]))
     runner._mamba_state_pos, runner._mamba_slot_by_req_id = {}, {}
@@ -427,7 +429,9 @@ def test_update_states_tracks_new_requests_and_forgets_finished_ones():
     runner.requests = {}
     runner._install_spec_token_room_guard = lambda: None
     new_req = SimpleNamespace(
-        req_id="new", sampling_params=SamplingParams(min_tokens=2, stop_token_ids=[9])
+        prompt_token_ids=[],
+        req_id="new",
+        sampling_params=SamplingParams(min_tokens=2, stop_token_ids=[9]),
     )
     scheduler_output = SimpleNamespace(
         finished_req_ids={"old"},
@@ -456,6 +460,7 @@ def test_update_states_tracks_preempted_requests_again_on_resume(monkeypatch):
         gpu_model_runner, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
     )
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner.device = torch.device("cpu")
     runner.speculative_config = None
     runner.scheduler_config = SimpleNamespace(async_scheduling=True)
@@ -538,6 +543,7 @@ def test_update_states_tracks_preempted_requests_again_on_resume(monkeypatch):
 
 def _precompile_runner(speculative_config, mtp_prefill_only):
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner.num_reqs_paddings = [8, 16]
     runner.num_tokens_paddings = [16, 32, 64, 128]
     runner.speculative_config = speculative_config
@@ -619,6 +625,7 @@ def test_precompile_covers_the_mask_calls_serving_makes():
 
 def test_top_tokens_step_needs_the_full_logits_below_min_tokens():
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner._greedy_head_owner = object()
     params = SamplingParams(temperature=0)
     runner.requests = {"r0": SimpleNamespace(sampling_params=params)}
@@ -785,7 +792,7 @@ def test_draft_less_chunk_of_a_spec_step_masks_below_min_tokens(num_output, expe
     runner.speculative_config = SimpleNamespace(
         method="ngram", num_speculative_tokens=1
     )
-    runner._sample_spec_verify_chunk = lambda *_args: torch.tensor([[7, -1]])
+    runner._sample_spec_verify_chunk = lambda *_args, **_kwargs: torch.tensor([[7, -1]])
 
     with (
         patch(

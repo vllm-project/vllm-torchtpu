@@ -57,6 +57,7 @@ def _make_runner(
     num_groups=1,
     split=1,
     window=NUM_SPEC + 1,
+    window_log_gids=(),
     async_scheduling=False,
     prefix_caching=True,
     kv_transfer_config=None,
@@ -76,6 +77,7 @@ def _make_runner(
     req_ids = [f"r{r}" for r in range(num_reqs)]
     ns = SimpleNamespace(
         _mamba_ckpt_window=window,
+        _mamba_window_log_gids=frozenset(window_log_gids),
         mamba_slot_read_offsets=torch.zeros(num_blocks, dtype=torch.int32),
         _mamba_copy_plan=[(g + 1, [raws[g]]) for g in range(num_groups)],
         _mamba_state_block_size=BLOCK,
@@ -298,3 +300,98 @@ def test_async_host_count_ahead_still_finds_the_boundary(ahead):
     start = BLOCK - 2
     _verify_step(runner, raws, [start], [NUM_SPEC], [2], [ahead])
     assert _block_value(runner, raws[0], 0, 0) == BLOCK
+
+
+def test_window_log_groups_are_excluded_from_boundary_copies():
+    """Window-log groups (gid 1, GDN) never write checkpoints 1..K, so
+    boundary copies must skip them while still copying select-mode groups
+    (gid 2, PLE)."""
+    runner, raws = _make_runner(num_groups=2, window_log_gids={1})
+    gdn_raw, ple_raw = raws
+    gdn_bt = runner.input_batch.block_table[1].get_cpu_tensor()
+    ple_bt = runner.input_batch.block_table[2].get_cpu_tensor()
+
+    # Case 1 (seq_lens == T): boundary column equals state_col. Before the fix,
+    # copy_states copied unwritten checkpoint K (here NaN from recycled pool
+    # memory) onto the live state block.
+    start = BLOCK - NUM_SPEC - 1
+    runner.input_batch.num_computed_tokens_cpu[0] = start
+    sched = SimpleNamespace(
+        scheduled_spec_decode_tokens={"r0": [0] * NUM_SPEC},
+        num_scheduled_tokens={"r0": NUM_SPEC + 1},
+    )
+    seq_lens = torch.tensor([BLOCK, 0, 0, 0], dtype=torch.int32)
+    plan = spec_boundary_state.plan_copies(runner, sched, 0, 1, seq_lens)
+    assert plan is not None
+    assert plan.entries.shape[1] == 3 + 1 * (NUM_SPEC + 2)
+
+    gdn_raw[int(gdn_bt[0, 0])] = start + 1
+    for t in range(1, NUM_SPEC + 1):
+        gdn_raw[int(gdn_bt[0, t])] = float("nan")
+    for t in range(NUM_SPEC + 1):
+        ple_raw[int(ple_bt[0, t])] = start + t + 1
+
+    next_tokens = torch.full((4, NUM_SPEC + 1), 7, dtype=torch.int64)
+    read_offsets = runner._update_mamba_slot_read_offsets(
+        [torch.zeros(4, dtype=torch.int32)], next_tokens, 1
+    )
+    spec_boundary_state.copy_states(runner, plan, read_offsets)
+    assert _block_value(runner, gdn_raw, 0, 0, group=0) == start + 1
+    assert _block_value(runner, ple_raw, 0, 0, group=1) == BLOCK
+
+    # Case 2 (seq_lens > T): boundary column is behind state_col.
+    start = 2 * BLOCK - 2
+    runner.input_batch.num_computed_tokens_cpu[0] = start
+    seq_lens = torch.tensor([start + NUM_SPEC + 1, 0, 0, 0], dtype=torch.int32)
+    plan = spec_boundary_state.plan_copies(runner, sched, 0, 1, seq_lens)
+    assert plan is not None
+    gdn_raw[int(gdn_bt[0, 1])] = float(start)
+    gdn_raw[int(gdn_bt[0, 2])] = float(start + 1)
+    for t in range(1, NUM_SPEC + 1):
+        gdn_raw[int(gdn_bt[0, 2 + t])] = float("nan")
+    for t in range(NUM_SPEC + 1):
+        ple_raw[int(ple_bt[0, 2 + t])] = start + t + 1
+
+    next_tokens = torch.full(
+        (4, NUM_SPEC + 1), runner_mod.INVALID_TOKEN_ID, dtype=torch.int64
+    )
+    next_tokens[0, :2] = 7
+    read_offsets = runner._update_mamba_slot_read_offsets(
+        [torch.zeros(4, dtype=torch.int32)], next_tokens, 1
+    )
+    spec_boundary_state.copy_states(runner, plan, read_offsets)
+    assert _block_value(runner, gdn_raw, 0, 1, group=0) == start
+    assert _block_value(runner, gdn_raw, 0, 2, group=0) == start + 1
+    assert _block_value(runner, ple_raw, 0, 1, group=1) == 2 * BLOCK
+
+
+def test_all_window_log_groups_disable_boundary_copies():
+    runner, _ = _make_runner(num_groups=2, window_log_gids={1, 2})
+    assert not spec_boundary_state.enabled(runner)
+    sched = SimpleNamespace(
+        scheduled_spec_decode_tokens={"r0": [0] * NUM_SPEC},
+        num_scheduled_tokens={"r0": NUM_SPEC + 1},
+    )
+    runner.input_batch.num_computed_tokens_cpu[0] = BLOCK - 1
+    seq_lens = torch.tensor([BLOCK + NUM_SPEC], dtype=torch.int32)
+    assert spec_boundary_state.plan_copies(runner, sched, 0, 1, seq_lens) is None
+
+
+def test_warmup_skips_window_log_groups(monkeypatch):
+    runner, raws = _make_runner(
+        num_groups=2, window_log_gids={1}, num_reqs=4, max_num_reqs=4
+    )
+    runner.num_reqs_max_model_len, runner.num_reqs_most_model_len = 8, None
+    runner._precompile_timed = lambda _name: contextlib.nullcontext()
+    copy_states = spec_boundary_state.copy_states
+    warmed, synced = set(), []
+
+    def record(runner, plan, read_offsets):
+        warmed.add(tuple(plan.entries.shape))
+        copy_states(runner, plan, read_offsets)
+
+    monkeypatch.setattr(spec_boundary_state, "copy_states", record)
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", synced.append)
+    TPUModelRunner._precompile_spec_boundary_copies(runner)
+    assert warmed and all(cols == 3 + 1 * (NUM_SPEC + 2) for _, cols in warmed)
+    assert [id(pool) for pools in synced for pool in pools] == [id(raws[1])]

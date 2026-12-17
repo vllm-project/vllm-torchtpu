@@ -32,6 +32,7 @@ from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 def _make_update_states_runner() -> TPUModelRunner:
     """Minimal TPUModelRunner shell for exercising `_update_states` directly."""
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner._min_tokens = min_tokens.MinTokensTracker()
     runner._mamba_state_pos = {}
     runner._mamba_slot_by_req_id = {}
@@ -53,21 +54,25 @@ def test_should_track_and_evict_replay_starts_in_update_states() -> None:
             SimpleNamespace(
                 req_id="new_replayed",
                 replay_start=16,
+                prompt_token_ids=[],
                 sampling_params=None,
             ),
             SimpleNamespace(
                 req_id="new_plain",
                 replay_start=0,
+                prompt_token_ids=[],
                 sampling_params=None,
             ),
             SimpleNamespace(
                 req_id="resumed_req",
                 replay_start=24,
+                prompt_token_ids=[],
                 sampling_params=None,
             ),
             SimpleNamespace(
                 req_id="resumed_zero",
                 replay_start=0,
+                prompt_token_ids=[],
                 sampling_params=None,
             ),
         ],

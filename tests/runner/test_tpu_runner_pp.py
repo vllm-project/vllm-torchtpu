@@ -278,6 +278,7 @@ TEMPLATE = {
 class TestHandOffConstruction:
     def _runner(self):
         runner = SimpleNamespace(
+            _pp_wave=None,
             _add_pipeline_chunk_buckets=lambda: None,
             _megakernel=None,
             parallel_config=SimpleNamespace(pipeline_parallel_size=4),

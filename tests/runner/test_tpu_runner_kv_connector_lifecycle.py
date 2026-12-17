@@ -73,7 +73,9 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
     )
     async_source = ([torch.tensor([7, 8])], {0: 0}, None, {"r0": 1})
     runner = SimpleNamespace(
+        _submit_deferred_kv_loads=lambda: None,
         _pp_handoff=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         num_prompt_logprobs={},
         _thinking_budget=None,
@@ -91,11 +93,13 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
             distributed_sampling_modes=[],
             kv_save_nan_check=None,
             prompt_logprobs_chunks=[],
+            candidate_chunks=[],
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
             num_logprobs={},
             logprob_token_ids={},
+            generators={},
             num_reqs=1,
             req_ids=["r0"],
             req_id_to_index={"r0": 0},
@@ -127,7 +131,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _greedy_sample=lambda _logits: torch.tensor([7]),
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
-        _sample_spec_verify_chunk=lambda *_args: torch.tensor([[7, -1]]),
+        _sample_spec_verify_chunk=lambda *_args, **_kwargs: torch.tensor([[7, -1]]),
         _update_mamba_slot_read_offsets=lambda *_args: None,
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,

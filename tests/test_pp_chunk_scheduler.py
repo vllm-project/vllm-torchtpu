@@ -55,6 +55,7 @@ def _scheduler(
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler._lone_prompt = lone_prompt
     scheduler._equal_cost = equal_cost
+    scheduler._init_warm_first(False, 0.0)
     scheduler._cost = cost
     scheduler._granularity = cost.granularity if cost is not None else granularity
     scheduler._schedule = cost.schedule if cost is not None else schedule

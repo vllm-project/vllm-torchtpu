@@ -682,8 +682,11 @@ def test_propose_delegates_carry_aggregation_after_gather():
 
     def record_gather(hidden, positions, last_hidden, gather_indices):
         events.append("gather")
-        assert gather_indices.cpu().tolist() == [0, 2]
-        return (hidden[:2], positions[:2], last_hidden[gather_indices])
+        # _draft_gather_carries clamps negative (unowned PCP) indices inside
+        # its compiled region rather than expecting an eager pre-clamp.
+        assert gather_indices.cpu().tolist() == [-1, 2]
+        clamped = gather_indices.clamp_min(0)
+        return (hidden[:2], positions[:2], last_hidden[clamped])
 
     proposer._draft_gather_rows = record_gather
 
@@ -3333,3 +3336,318 @@ def test_max_loop_bucket_is_the_padded_max_num_reqs():
     """The loop bucket p for max_num_reqs requests: the token padding that
     holds them, not max_num_reqs itself."""
     assert _loop_inputs_proposer()._max_loop_bucket() == 32
+
+
+def _draft_rows_proposer(monkeypatch, enabled=True, **runner):
+    monkeypatch.setenv("VLLM_TPU_MTP_DRAFT_ROWS", "1" if enabled else "0")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_model = SimpleNamespace(supports_draft_rows=True)
+    proposer.runner = SimpleNamespace(
+        _pcp_enabled=runner.get("pcp", False),
+        _dp_lockstep_enabled=lambda: runner.get("lockstep", False),
+    )
+    proposer._share_mtp_indices = runner.get("share", False)
+    return proposer
+
+
+@pytest.mark.parametrize(
+    "enabled,supported,runner,expected",
+    [
+        (False, True, {}, False),
+        (True, True, {}, True),
+        (True, False, {}, False),
+        (True, True, {"share": True}, False),
+        (True, True, {"pcp": True}, False),
+        (True, True, {"lockstep": True}, False),
+    ],
+)
+def test_resolve_draft_rows(monkeypatch, enabled, supported, runner, expected):
+    proposer = _draft_rows_proposer(monkeypatch, enabled, **runner)
+    proposer.draft_model.supports_draft_rows = supported
+    assert proposer._resolve_draft_rows() is expected
+
+
+def test_propose_with_draft_rows_uses_row_outputs_as_carries():
+    """Step 0 receives last_token_indices as draft_rows and its per-row
+    outputs become the carries; positions are still gathered per token."""
+    import torch._dynamo
+
+    device = torch.device("cpu")
+    torch._dynamo.reset()
+    hidden_size, vocab = 8, 32
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer._draft_rows = True
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=2),
+        max_num_reqs=16,
+        num_reqs_max_model_len=16,
+        num_reqs_most_model_len=16,
+        num_tokens_paddings=[16],
+        device=device,
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 3, 7], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=hidden_size,
+        device=device,
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+        hidden_states=torch.zeros(16, hidden_size, device=device),
+    )
+    proposer.draft_chunks = [chunk]
+
+    class _Draft:
+        def compute_logits(self, hidden):
+            # Token = the row's first hidden value.
+            return torch.nn.functional.one_hot(
+                hidden[:, 0].long() % vocab, vocab
+            ).float()
+
+    proposer.draft_model = _Draft()
+    # The compiled helpers need the TPU backend; run their bodies eagerly.
+    proposer._draft_gather_positions = lambda pos, idx: pos.index_select(0, idx)
+    proposer._draft_propose_token = lambda hidden: (
+        proposer.draft_model.compute_logits(hidden).argmax(-1).to(torch.int32)
+    )
+    last = torch.tensor([2, 6, 6, 6], device=device)
+    positions = torch.arange(100, 116, dtype=torch.int32, device=device)
+
+    def _prepare(chunk, *_args, **_kwargs):
+        return (
+            torch.zeros(16, dtype=torch.int32, device=device),
+            positions,
+            last,
+            np.zeros(2, dtype=np.int32),
+        )
+
+    proposer._prepare_draft_inputs = _prepare
+    calls = []
+
+    def _forward_draft(*, input_ids, positions, step_idx, draft_rows=None, **_):
+        calls.append((step_idx, draft_rows, positions.clone()))
+        n = input_ids.shape[0] if draft_rows is None else len(draft_rows)
+        if step_idx == 0:
+            # Padded with -1 to the chunk's request capacity so the traced
+            # program's shape does not depend on the padded request count.
+            assert n == 16
+            value = torch.zeros(16, device=device)
+            value[:2] = torch.tensor([11.0, 22.0], device=device)
+        else:
+            value = torch.full((n,), 5.0 + step_idx, device=device)
+        hidden = value[:, None].expand(n, hidden_size).contiguous()
+        return hidden, hidden
+
+    proposer._forward_draft = _forward_draft
+    drafts = proposer.propose(
+        sampled_token_ids=[[0], [0]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+    assert drafts == [[11, 6], [22, 6]]
+    assert calls[0][0] == 0 and torch.equal(calls[0][1][:4], last)
+    assert (calls[0][1][4:] == -1).all()
+    # The loop step starts from the gathered step-0 positions, plus one.
+    assert calls[1][1] is None
+    assert calls[1][2][:2].tolist() == [103, 107]
+
+
+@pytest.mark.parametrize(
+    "use_max_model_len, capacity, p", [(True, 16, 4), (False, 8, 16), (True, 4, 4)]
+)
+def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
+    """draft_rows always has the chunk's request capacity as its length
+    (whatever the padded request count p), so every token bucket's compiled
+    draft program sees one static draft_rows shape; outputs go back to p."""
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        max_num_reqs=32,
+        num_reqs_max_model_len=capacity if use_max_model_len else 32,
+        num_reqs_most_model_len=32 if use_max_model_len else capacity,
+    )
+    chunk = SimpleNamespace(
+        attn_ctx=SimpleNamespace(use_max_model_len=use_max_model_len)
+    )
+    num_rows = proposer._draft_rows_len(chunk)
+    assert num_rows == capacity
+    last = torch.arange(p, dtype=torch.int64) * 3
+    rows = proposer._padded_draft_rows(last, num_rows)
+    assert rows.shape == (capacity,)
+    n = min(p, capacity)
+    assert torch.equal(rows[:n], last[:n])
+    assert (rows[n:] == -1).all()
+    out = torch.arange(capacity * 2, dtype=torch.float32).view(capacity, 2)
+    fitted = proposer._fit_draft_rows_output(out, p)
+    assert fitted.shape == (p, 2)
+    assert torch.equal(fitted[:n], out[:n])
+    assert (fitted[n:] == 0).all()
+
+
+def test_async_draft_seed_and_seed_inputs_on_cpu():
+    from vllm_torchtpu.spec_decode import eagle3 as e3
+
+    inv = e3.INVALID_TOKEN_ID
+    # 2 real reqs padded to width=4: req0 accepts 1 of 2 drafts, req1 accepts all 2.
+    next_tokens = torch.tensor(
+        [
+            [11, 22, inv],
+            [33, 44, 55],
+            [inv, inv, inv],
+            [inv, inv, inv],
+        ],
+        dtype=torch.int32,
+    )
+    num_draft = torch.tensor([2, 2, 0, 0], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+    num_reqs = torch.tensor(2, dtype=torch.int64)
+
+    last_idx, next_tok, num_rej = e3._async_draft_seed_impl(
+        next_tokens, num_draft, query_start_loc, num_reqs
+    )
+    assert last_idx.tolist() == [1, 5, 5, 5]
+    assert next_tok.tolist() == [22, 55, 55, 55]
+    assert num_rej.tolist() == [1, 0, 0, 0]
+
+    input_ids = torch.tensor(
+        [100, 101, 102, 103, 104, 105, 106, 107], dtype=torch.int32
+    )
+    draft_ids, gather_idx, rej2 = e3._async_seed_inputs_impl(
+        next_tokens, num_draft, query_start_loc, num_reqs, input_ids, p=4
+    )
+    assert rej2.tolist() == [1, 0, 0, 0]
+    assert gather_idx.tolist() == [1, 5, 5, 5]
+    # Shifted input_ids with next_tok scattered into last_idx positions 1 and 5.
+    assert draft_ids.tolist() == [101, 22, 103, 104, 105, 55, 107, 107]
+
+
+def test_draft_seed_fused_flag_alone_triggers_compiled_seed(monkeypatch):
+    """VLLM_TPU_DRAFT_SEED_FUSED=1 alone (without any separate
+    VLLM_TPU_FUSED_ASYNC_DRAFT_SEED gate) must dispatch _prepare_draft_inputs
+    into _async_seed_inputs_compiled on TPU."""
+    import vllm_torchtpu.envs as envs
+    from vllm_torchtpu.spec_decode import eagle3 as e3
+
+    assert not hasattr(envs, "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED")
+
+    inv = e3.INVALID_TOKEN_ID
+    next_tokens = torch.tensor(
+        [
+            [11, 22, inv],
+            [33, 44, 55],
+            [inv, inv, inv],
+            [inv, inv, inv],
+        ],
+        dtype=torch.int32,
+    )
+
+    class _FakeTpuTensor:
+        def __init__(self, tensor: torch.Tensor):
+            self.tensor = tensor
+            self.shape = tensor.shape
+            self.device = SimpleNamespace(type="tpu")
+
+        def __ne__(self, other):
+            return self.tensor != other
+
+        def gather(self, *args, **kwargs):
+            return self.tensor.gather(*args, **kwargs)
+
+    proposer = object.__new__(e3.Eagle3Proposer)
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+    )
+    proposer._loop_bucket = lambda n: 4
+    proposer._draft_asm = None
+    proposer._seed_overrides = lambda *args, **kwargs: torch.full(
+        (4,), inv, dtype=torch.int32
+    )
+    proposer._draft_seed_input_ids = lambda ids, lti, nti: (
+        torch.cat((ids[1:], ids[-1:]), dim=0).index_put((lti,), nti.to(ids.dtype))
+    )
+
+    chunk = SimpleNamespace(
+        pcp_draft_layout=None,
+        num_reqs=2,
+        start_index=0,
+        query_start_loc_np=np.array([0, 3, 6], dtype=np.int32),
+        draft_lengths=torch.tensor([2, 2, 0, 0], dtype=torch.int32),
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32)
+        ),
+        input_ids=torch.tensor(
+            [100, 101, 102, 103, 104, 105, 106, 107], dtype=torch.int32
+        ),
+        position_ids=torch.arange(8, dtype=torch.int32),
+        sequence_layout_plan=SimpleNamespace(
+            localize_token_tensor_and_gather_indices=lambda ids, g, num_valid_gathers: (
+                ids,
+                g,
+            )
+        ),
+    )
+
+    compiled_calls = 0
+
+    def spy_compiled(nt, num_draft, qsl, n_dev, input_ids, p):
+        nonlocal compiled_calls
+        compiled_calls += 1
+        return e3._async_seed_inputs_impl(
+            nt.tensor, num_draft, qsl, n_dev, input_ids, p
+        )
+
+    monkeypatch.setattr(e3, "_async_seed_inputs_compiled", spy_compiled)
+    fake_nt = _FakeTpuTensor(next_tokens)
+
+    # Flag on alone -> fused compiled path runs.
+    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_FUSED", "1")
+    fused_ids, fused_pos, fused_gather, fused_rej = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=[],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+        next_tokens_device=fake_nt,
+    )
+    assert compiled_calls == 1
+    assert fused_ids.tolist() == [101, 22, 103, 104, 105, 55, 107, 107]
+    assert fused_gather.tolist() == [1, 5, 5, 5]
+    assert fused_rej.tolist() == [1, 0, 0, 0]
+    assert torch.equal(fused_pos, chunk.position_ids)
+
+    # Flag off -> eager path runs, outputs match.
+    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_FUSED", "0")
+    eager_ids, _, eager_gather, eager_rej = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=[],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+        next_tokens_device=fake_nt,
+    )
+    assert compiled_calls == 1
+    assert torch.equal(eager_ids, fused_ids)
+    assert torch.equal(eager_gather, fused_gather)
+    assert torch.equal(eager_rej, fused_rej)
+
+
+def test_draft_gather_rows_clamps_negative_indices_to_row_zero():
+    import inspect
+
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    raw_gather = inspect.unwrap(Eagle3Proposer._draft_gather_rows)
+    x = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    pos = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
+    y = x + 100.0
+    indices = torch.tensor([-1, 2, -1], dtype=torch.int64)
+
+    gx, gpos, gy = raw_gather(None, x, pos, y, indices)
+    assert torch.equal(gx, x[[0, 2, 0]])
+    assert torch.equal(gpos, pos[[0, 2, 0]])
+    assert torch.equal(gy, y[[0, 2, 0]])
