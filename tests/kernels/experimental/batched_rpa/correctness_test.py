@@ -798,24 +798,28 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             configs.KVLayout.SEQ_ALONG_LANE,
         ],
         sliding_window=[None, 5, 128],
+        distribution=[(0, 0, 6), (2, 2, 6)],
     )
     def test_ragged_paged_attention_mm_prefix(
-        self, dtype, block_sizes, kv_layout, sliding_window
+        self, dtype, block_sizes, kv_layout, sliding_window, distribution
     ):
         # The tokens of each range attend to each other in both directions, so
         # a Q tile inside a range visits KV tiles past its diagonal, up to the
         # range's last token. Ranges cross Q block and KV tile boundaries, begin
-        # in already-cached KV (seq 0: kv_cache_len=136, range starts at 120),
+        # in already-cached KV (seq 2: kv_cache_len=136, range starts at 120),
         # sit back to back, and end at the sequence's last token; a sliding
         # window still bounds backward distance.
-        seq_lens = [(192, 328), (1, 129), (64, 64), (7, 300), (130, 515), (1, 18)]
+        # Both q_len=1 sequences come first so distribution=(2, 2, 6) exercises
+        # the DECODE stage (cfgs.mm_ranges == 0) alongside MIXED sequences
+        # reading the flat range table at non-zero s_idx offsets.
+        seq_lens = [(1, 129), (1, 18), (192, 328), (64, 64), (7, 300), (130, 515)]
         mm_prefix_ranges = [
-            [(120, 200), (210, 327)],
             [],
+            [],
+            [(120, 200), (210, 327)],
             [(3, 40), (41, 60)],
             [(294, 298)],
             [(385, 400), (401, 470), (500, 514)],
-            [],
         ]
         bq_sz, bkv_sz, bq_csz = block_sizes
         self._test_ragged_paged_attention(
@@ -831,24 +835,38 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             bq_csz=bq_csz,
             kv_layout=kv_layout,
             sliding_window=sliding_window,
+            distribution=jnp.array(distribution, dtype=jnp.int32),
             mm_prefix_ranges=mm_prefix_ranges,
         )
 
     def test_ragged_paged_attention_mm_prefix_differs_from_causal(self):
-        # Must-fail control: bidirectional ranges actually change kernel output
-        # compared with plain causal attention on the same inputs.
+        # Must-fail control: using the same uniform [0, 1) input distribution
+        # and fp32 tolerance (0.15) as `_test_ragged_paged_attention`, a kernel
+        # that ignores `mm_prefix_ranges` fails the reference check while the
+        # bidirectional kernel passes it.
         if not jtu.is_device_tpu_at_least(version=4):
             self.skipTest("Expect TPUv4+")
-        rng = np.random.default_rng(7)
-        q = jnp.array(rng.standard_normal((64, 32, 128)), jnp.float32)
-        k = jnp.array(rng.standard_normal((64, 8, 128)), jnp.float32)
-        v = jnp.array(rng.standard_normal((64, 8, 128)), jnp.float32)
+        rng = np.random.default_rng(1234)
+        q = jnp.array(rng.random((64, 32, 128), dtype=np.float32))
+        k = jnp.array(rng.random((64, 8, 128), dtype=np.float32))
+        v = jnp.array(rng.random((64, 8, 128), dtype=np.float32))
         kv_cache = jnp.zeros((16, 16, 16, 1, 128), jnp.float32)
         kv_lens = jnp.array([64, 0], jnp.int32)
         page_indices = jnp.arange(16, dtype=jnp.int32)
         cu_q_lens = jnp.array([0, 64, 64], jnp.int32)
         distribution = jnp.array([0, 0, 1], jnp.int32)
         mm_ranges = jnp.array([[[4, 59]], [[-1, -1]]], jnp.int32)
+        ref_out, _ = ref_ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache.copy(),
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            mm_prefix_ranges=mm_ranges,
+        )
         causal_out, _ = wrapper.ragged_paged_attention(
             q,
             k,
@@ -872,7 +890,11 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
             mm_prefix_ranges=mm_ranges,
         )
-        assert float(jnp.max(jnp.abs(bidi_out - causal_out))) > 1e-2
+        tol = 0.15
+        self.assertAllClose(bidi_out, ref_out, atol=tol, rtol=tol)
+        self.assertFalse(
+            np.allclose(np.asarray(causal_out), np.asarray(ref_out), atol=tol, rtol=tol)
+        )
 
     @parameterized.product(
         kv_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
