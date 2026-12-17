@@ -492,13 +492,22 @@ def calculate_block_sizes(
             decode_bkv_stride,
         )
 
-    # A NEW_TOKENS_ONLY decode tile attends only this step's decode_query_size
-    # new tokens; a VMEM-filling tile would compute (and zero-init) thousands of
-    # masked KV columns for them.
+    # NEW_TOKENS_ONLY tiles attend only this step's new tokens, causally: a
+    # VMEM-filling tile computes (and zero-inits) mostly masked KV columns. A
+    # decode tile needs decode_query_size tokens. A prefill tile of B tokens on
+    # a C-token chunk computes about C * (C + B) / 2 scores for C * C / 2 useful
+    # ones, while each grid step costs a fixed overhead; two MXU widths measured
+    # best on 2k-token chunks (1536: 49 us, 512: 25 us, 256: 31 us, Qwen3.8 DCP).
+    min_bkv_sz = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+    prefill_max_bkv_sz: int | None = None
     if serve_cfgs.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
-        decode_max_bkv_sz = utils.align_to(
+        new_tokens_bkv_sz = utils.align_to(
             max(mxu_column_size, decode_query_size), serve_cfgs.page_size
         )
+        decode_max_bkv_sz = min(
+            decode_max_bkv_sz or new_tokens_bkv_sz, new_tokens_bkv_sz
+        )
+        prefill_max_bkv_sz = 2 * min_bkv_sz
 
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
@@ -508,7 +517,19 @@ def calculate_block_sizes(
     decode_block_sizes = dataclasses.replace(
         decode_block_sizes, bq_c_sz=decode_block_sizes.bq_sz
     )
-    prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size, max_bkv_sz=prefill_max_bkv_sz
+    )
+    # The DCP cache pass gathers every rank's q heads, so VMEM may hold only
+    # minimum tiles for prefill_batch_size sequences; one sequence per step with
+    # a larger tile then runs fewer, larger steps. Gated to the measured case.
+    if (
+        serve_cfgs.attention_scope == configs.AttentionScope.CACHE_ONLY
+        and prefill_block_sizes.bkv_sz <= min_bkv_sz
+    ):
+        single = find_best_block_sizes(1, max_bkv_sz=prefill_max_bkv_sz)
+        if single.bkv_sz > prefill_block_sizes.bkv_sz:
+            prefill_block_sizes = single
 
     return decode_block_sizes, prefill_block_sizes
 
