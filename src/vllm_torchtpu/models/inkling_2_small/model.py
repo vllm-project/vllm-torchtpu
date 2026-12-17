@@ -23,6 +23,7 @@ from __future__ import annotations
 from vllm_torchtpu.models.inkling2_mini.model import (
     Inkling2LoopForConditionalGeneration,
 )
+from vllm_torchtpu.models.inkling2_mini.ops.all_reduce import Inkling2AllReduce
 
 from . import variants  # noqa: F401  (the supported variants)
 
@@ -47,3 +48,8 @@ class Inkling2ForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     # copies of its projections, ~9.4 GB a rank taken from the KV pool), and
     # the MoE's all-reduce becomes a reduce-scatter.
     sequence_parallel = True
+
+    def get_model_all_reduce(self) -> Inkling2AllReduce:
+        """`tpu_communicator.SupportsModelAllReduce`: the decode all-reduces
+        on the direct Pallas all-reduce."""
+        return Inkling2AllReduce()

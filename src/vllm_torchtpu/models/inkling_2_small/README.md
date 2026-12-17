@@ -35,6 +35,12 @@ backbone programs per rank to compile and keep in host memory at startup.
 `TPU_TOKEN_BUCKET_LINEAR=0` does not turn them off for this model; pass
 `--compilation-config '{"compile_sizes": [...]}'` to choose the buckets.
 
+The TP all-reduces of decode-sized activations (up to 32 rows: the
+embedding, attention-output and MoE-output all-reduces of a decode step) run a
+Pallas all-reduce (`../inkling2_mini/kernels/direct_all_reduce.py`, installed
+by `../inkling2_mini/ops/all_reduce.py` through the runner's model all-reduce
+hook); prefill chunks keep XLA's.
+
 The checkpoint's `config.json` declares an `fp8` stub; its real precisions are
 in `hf_quant_config.json` (`quant_method: inkling2`), which
 `TPUInkling2Config` loads and serves as `inkling2`. Do not pass
