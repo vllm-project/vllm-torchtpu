@@ -1264,6 +1264,19 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        if (
+            additional_config_flags.additional_config_bool(
+                vllm_config, additional_config_flags.LM_HEAD_HIDDEN_MAJOR_KEY
+            )
+            and vllm_config.weight_transfer_config is not None
+        ):
+            # In-place updates write the LM head in vLLM's [vocab shard, hidden]
+            # layout.
+            raise ValueError(
+                f"additional_config[{additional_config_flags.LM_HEAD_HIDDEN_MAJOR_KEY!r}]"
+                " does not support in-place weight updates "
+                "(weight_transfer_config). Unset one of them."
+            )
         _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)

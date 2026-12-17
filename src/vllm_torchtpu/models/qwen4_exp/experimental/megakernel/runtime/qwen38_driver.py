@@ -2350,7 +2350,7 @@ class Qwen38SegmentDriver:
             greedy_kind = None
             if self.mtp_greedy:
                 lm, lp = draft.lm_head, draft.logits_processor
-                V = int(lm.weight.shape[0])
+                V = int(lm.num_embeddings_per_partition)
                 if V * self.mesh.size != int(getattr(lm, "org_vocab_size", 0) or 0):
                     raise ValueError(
                         f"draft lm_head shards {V} x {self.mesh.size} != vocab "

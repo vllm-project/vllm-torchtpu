@@ -649,6 +649,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         _install_model_all_reduce=lambda: events.append("all_reduce"),
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
         _max_decode_tokens=lambda: 1,
+        _relayout_lm_head=lambda: None,
         _update_num_xla_graphs=lambda case: events.append(case),
     )
     TPUModelRunner.load_model(runner)

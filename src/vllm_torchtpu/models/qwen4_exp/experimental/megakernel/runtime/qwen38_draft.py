@@ -420,7 +420,7 @@ class MkDraft(nn.Module):
         attn = layer.self_attn
         lm = draft.lm_head
         R = mesh.size
-        V = int(lm.weight.shape[0])
+        V = int(lm.num_embeddings_per_partition)
         vocab = int(getattr(lm, "org_vocab_size", V * R) or V * R)
         if vocab != V * R:
             raise ValueError(f"draft lm_head shards {V} x {R} != vocab {vocab}")

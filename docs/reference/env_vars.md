@@ -250,6 +250,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 
 ## 7. Sampling & Logits
 
+### Hidden-major LM head
+
+`--additional-config '{"tpu_lm_head_hidden_major": true}'` (default `false`) stores an untied, unquantized LM head as `[hidden, vocab shard]` with a row-major device layout, so the vocabulary projection is a plain matmul. Logits can differ in the last bit (the hidden dimension is summed in another order), and eval on real weights is pending, so it is off by default. A non-bool value fails at startup, and so does the setting with in-place weight updates (`weight_transfer_config`). Tied or quantized heads, heads behind a LoRA logits processor, heads whose `head_dtype` differs from the weight's, heads whose `[hidden, vocab shard]` shape is not row-major in its default device layout (a vocab shard that is not a multiple of 128), and models whose `compute_logits` does more than call the logits processor keep vLLM's `[vocab shard, hidden]` layout (logged as a warning).
+
 ### Vocab-parallel sampling
 
 `--additional-config '{"tpu_vocab_parallel_sampling": "<mode>"}'` selects
