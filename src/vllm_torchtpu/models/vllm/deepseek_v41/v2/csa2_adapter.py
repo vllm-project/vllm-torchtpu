@@ -64,9 +64,15 @@ def _publish_main_banked(
 
 
 def _publish_swa(
-    raw: jax.Array, records: jax.Array, values: jax.Array, page_size: int
+    raw: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    page_size: int,
+    contiguous: bool,
 ) -> jax.Array:
-    return write_swa_word_pool(raw, records, values, page_size=page_size)
+    return write_swa_word_pool(
+        raw, records, values, page_size=page_size, contiguous=contiguous
+    )
 
 
 def _publish_swa_banked(
@@ -75,8 +81,11 @@ def _publish_swa_banked(
     records: jax.Array,
     values: jax.Array,
     page_size: int,
+    contiguous: bool,
 ) -> tuple[jax.Array, jax.Array]:
-    return write_swa_word_pool((raw, high), records, values, page_size=page_size)
+    return write_swa_word_pool(
+        (raw, high), records, values, page_size=page_size, contiguous=contiguous
+    )
 
 
 def _swa_publish_plan(records: jax.Array) -> tuple[jax.Array, ...]:
@@ -363,7 +372,7 @@ def _prepare_publish_swa(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool(raw, records, values, page_size=64)
+    owner = write_swa_word_pool(raw, records, values, page_size=64, contiguous=True)
     return owner, metadata, bounds, records
 
 
@@ -381,7 +390,9 @@ def _prepare_publish_swa_banked(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool((raw, high), records, values, page_size=64)
+    owner = write_swa_word_pool(
+        (raw, high), records, values, page_size=64, contiguous=True
+    )
     return *owner, metadata, bounds, records
 
 
@@ -486,13 +497,13 @@ def initialize_csa2_ops() -> None:
         (
             "publish_swa",
             _publish_swa,
-            (P(),) * 3 + (None,),
+            (P(),) * 3 + (None,) * 2,
             lambda r, *_: torch.empty_like(r),
         ),
         (
             "publish_swa_banked",
             _publish_swa_banked,
-            (P(),) * 4 + (None,),
+            (P(),) * 4 + (None,) * 2,
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
         ("swa_publish_plan", _swa_publish_plan, (P(),), _fake_swa_publish_plan),
@@ -605,15 +616,21 @@ def publish_main(
 
 
 def publish_swa(
-    cache: "PagedCacheRows", records: torch.Tensor, values: torch.Tensor
+    cache: "PagedCacheRows",
+    records: torch.Tensor,
+    values: torch.Tensor,
+    contiguous: bool = False,
 ) -> None:
+    """``contiguous``: records from `prepare_swa`, see `write_swa_word_pool`."""
     if cache.raw_hi is None:
         cache.raw.copy_(
-            _ops["publish_swa"](cache.raw, records.int(), values, cache.shape[1])
+            _ops["publish_swa"](
+                cache.raw, records.int(), values, cache.shape[1], contiguous
+            )
         )
     else:
         low, high = _ops["publish_swa_banked"](
-            cache.raw, cache.raw_hi, records.int(), values, cache.shape[1]
+            cache.raw, cache.raw_hi, records.int(), values, cache.shape[1], contiguous
         )
         cache.raw.copy_(low)
         cache.raw_hi.copy_(high)

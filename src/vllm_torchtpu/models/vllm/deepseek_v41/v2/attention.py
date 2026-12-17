@@ -1635,7 +1635,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 )
             elif not swa_published:
                 csa2_adapter.publish_swa(
-                    swa_cache, csa2_write_records, kv.reshape(-1, 512)
+                    swa_cache, csa2_write_records, kv.reshape(-1, 512), contiguous=True
                 )
         else:
             _insert(swa_cache, swa_slots, kv, swa_valid)
