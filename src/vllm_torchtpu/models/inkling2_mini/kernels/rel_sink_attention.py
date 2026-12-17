@@ -64,6 +64,24 @@ def _align(x: int, a: int) -> int:
     return _cdiv(x, a) * a
 
 
+def _nn_div(x, m: int):
+    """``x // m`` for a traced ``x >= 0``: no sign fix-ups in the scalar code."""
+    if m & (m - 1) == 0:
+        return lax.shift_right_logical(x, m.bit_length() - 1)
+    return lax.div(x.astype(jnp.uint32), jnp.uint32(m)).astype(jnp.int32)
+
+
+def _nn_rem(x, m: int):
+    """``x % m`` for a traced ``x >= 0``."""
+    if m & (m - 1) == 0:
+        return lax.bitwise_and(x, m - 1)
+    return lax.rem(x.astype(jnp.uint32), jnp.uint32(m)).astype(jnp.int32)
+
+
+def _nn_cdiv(x, m: int):
+    return _nn_div(x + (m - 1), m)
+
+
 @dataclasses.dataclass(frozen=True)
 class BlockSizes:
     """``bq``: query tokens per block (1 with ``decode``); ``bkv``: KV tokens
@@ -716,7 +734,7 @@ def _decode_kernel(
     heads = q_ref.shape[4]
     kv_dtype = kv_cache_hbm_ref.dtype
     start_seq, end_seq = seq_range_ref[0], seq_range_ref[1]
-    num_steps = _cdiv(end_seq - start_seq, n)
+    num_steps = _nn_cdiv(end_seq - start_seq, n)
     top = rel_extent - 1 + table_pad  # distance at table lane 0
 
     def info(seq):
@@ -726,15 +744,19 @@ def _decode_kernel(
         first = 0
         if sliding_window is not None:
             first = jnp.maximum(pos - sliding_window + 1, 0)
-            first = first // page_size * page_size
+            first = first - _nn_rem(first, page_size)
         return seq < end_seq, s, cu_q_lens_ref[s], pos, first
 
     def step_tiles(seq0):
         """Tiles the step of sequences ``[seq0, seq0 + n)`` computes."""
+        if bkv == bkv_c:
+            return 1  # one block, one tile
         n_tiles = 0
         for slot in range(n):
             live, _, _, p, f = info(seq0 + slot)
-            n_tiles = jnp.maximum(n_tiles, jnp.where(live, _cdiv(p + 1 - f, bkv_c), 0))
+            n_tiles = jnp.maximum(
+                n_tiles, jnp.where(live, _nn_cdiv(p + 1 - f, bkv_c), 0)
+            )
         return n_tiles
 
     def q_copy(seq, slot, buf):
@@ -762,7 +784,7 @@ def _decode_kernel(
         def _():
             q_copy(seq, slot, buf).start()
             n_cache = pos - first
-            page0 = s * pages_per_seq + first // page_size
+            page0 = s * pages_per_seq + _nn_div(first, page_size)
 
             def pages(g, carry):
                 for j in range(dma_group):
@@ -779,7 +801,7 @@ def _decode_kernel(
             if dma_group == bkv_p:
                 pages(0, 0)
             else:
-                lax.fori_loop(0, _cdiv(n_cache, dma_group * page_size), pages, 0)
+                lax.fori_loop(0, _nn_cdiv(n_cache, dma_group * page_size), pages, 0)
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(qi, 1)],
                 _as_kv(kv_ref, kv_hbm_ref.dtype).at[buf, slot, pl.ds(n_cache, 1)],
@@ -802,14 +824,15 @@ def _decode_kernel(
         )
         valid, end = valid * num_kv_heads, end * num_kv_heads
         # The vreg holding row ``valid``, inside the block when it is full.
-        r0 = pl.multiple_of(jnp.minimum(valid // 8 * 8, bkv * num_kv_heads - 8), 8)
+        r0 = jnp.minimum(valid - _nn_rem(valid, 8), bkv * num_kv_heads - 8)
+        r0 = pl.multiple_of(r0, 8)
         rows = r0 + lax.broadcasted_iota(jnp.int32, (8, head_dim), 0)
         pltpu.store(
             packed.at[pl.ds(r0, 8)],
             jnp.zeros((8, head_dim), jnp.uint32),
             mask=rows >= valid,
         )
-        n_zero = jnp.maximum((end - r0) // 8 - 1, 0)  # whole vregs after r0's
+        n_zero = jnp.maximum(_nn_div(end - r0, 8) - 1, 0)  # whole vregs after r0's
 
         def zero(i, carry, size):
             packed[pl.ds(pl.multiple_of(r0 + 8 + i * 8, 8), size)] = jnp.zeros(
@@ -817,8 +840,9 @@ def _decode_kernel(
             )
             return carry
 
-        lax.fori_loop(0, n_zero // 8, lambda i, c: zero(8 * i, c, 64), 0)
-        lax.fori_loop(n_zero // 8 * 8, n_zero, lambda i, c: zero(i, c, 8), 0)
+        n_big = _nn_div(n_zero, 8)
+        lax.fori_loop(0, n_big, lambda i, c: zero(8 * i, c, 64), 0)
+        lax.fori_loop(n_big * 8, n_zero, lambda i, c: zero(i, c, 8), 0)
 
     def wait_fetch(seq, slot, buf, n_tiles):
         live, s, qi, pos, first = info(seq)
@@ -829,11 +853,11 @@ def _decode_kernel(
             rows = kv_ref.at[buf, slot, pl.ds(0, pos - first + 1)]
             pltpu.make_async_copy(rows, rows, sems.at[0, buf]).wait()
             # This step's K/V straight to the cache: nothing here reads it there.
-            page = page_indices_ref[s * pages_per_seq + pos // page_size]
+            page = page_indices_ref[s * pages_per_seq + _nn_div(pos, page_size)]
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(qi, 1)],
                 _as_kv(out_cache_hbm_ref, kv_hbm_ref.dtype).at[
-                    page, pl.ds(pos % page_size, 1)
+                    page, pl.ds(_nn_rem(pos, page_size), 1)
                 ],
                 sems.at[3, 0],
             ).start()
@@ -918,7 +942,7 @@ def _decode_kernel(
                 # Lane j of the window is distance pos - k0 - j; windows that
                 # would leave the table lie in its zero padding, so clamp.
                 y0 = jnp.clip(top - (pos[slot] - k0), 0, table_lanes - width)
-                window = pltpu.roll(bias[u], (table_lanes - y0) % table_lanes, 1)
+                window = pltpu.roll(bias[u], _nn_rem(table_lanes - y0, table_lanes), 1)
                 s = s * sm_scale + window[:, :bkv_c]
                 k_pos = k0 + lax.broadcasted_iota(jnp.int32, s.shape, 1)
                 mask = k_pos <= pos[slot]
@@ -946,10 +970,16 @@ def _decode_kernel(
             if bkv == bkv_c:  # n_tiles is 1
                 return body(0, init)
             carry = lax.fori_loop(
-                0, n_tiles // 2, lambda i, c: body(2 * i + 1, body(2 * i, c)), init
+                0,
+                _nn_div(n_tiles, 2),
+                lambda i, c: body(2 * i + 1, body(2 * i, c)),
+                init,
             )
             return lax.cond(
-                n_tiles % 2 == 1, lambda c: body(n_tiles - 1, c), lambda c: c, carry
+                _nn_rem(n_tiles, 2) == 1,
+                lambda c: body(n_tiles - 1, c),
+                lambda c: c,
+                carry,
             )
 
         neg = jnp.full((heads, 128), _NEG, jnp.float32)
@@ -1000,7 +1030,7 @@ def _decode_kernel(
 
         @pl.loop(0, num_steps)
         def _(step):
-            buf = step % 2
+            buf = _nn_rem(step, 2)
             seq0 = start_seq + step * n
 
             @pl.when(step + 1 < num_steps)
