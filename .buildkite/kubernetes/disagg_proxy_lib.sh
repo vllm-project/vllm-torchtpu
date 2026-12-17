@@ -17,24 +17,47 @@
 # pod (disagg_benchmark.sh). start_disagg_proxy sets proxy_pid, which
 # require_proxy reads.
 
-# start_disagg_proxy <repo_dir> <prefill_host> <decode_host> <engine_port> \
-#   <proxy_port>
-# Starts examples/disagg/toy_proxy_server.py in the background.
+# start_disagg_proxy <prefill_host> <decode_host> <engine_port> <proxy_port> \
+#   [ready_timeout_secs]
+# Starts vllm-router in its prefill/decode mode in the background and waits up
+# to ready_timeout_secs (default 120) for its /health to answer. The router
+# checks both engines when it starts, so call this once they are healthy.
+# Returns 1 if the router exits or does not answer in time; its own output is
+# in the pod log above the error.
 start_disagg_proxy() {
-  local repo_dir="$1"
-  local prefill_host="$2"
-  local decode_host="$3"
-  local engine_port="$4"
-  local proxy_port="$5"
+  local prefill_host="$1"
+  local decode_host="$2"
+  local engine_port="$3"
+  local proxy_port="$4"
+  local ready_timeout="${5:-120}"
 
-  python3 "$repo_dir/examples/disagg/toy_proxy_server.py" \
-    --host 0.0.0.0 \
-    --port "$proxy_port" \
-    --prefiller-host "$prefill_host" \
-    --prefiller-port "$engine_port" \
-    --decoder-host "$decode_host" \
-    --decoder-port "$engine_port" &
+  # The request timeout covers a full decode; retries off so a failed hop
+  # fails the request instead of prefilling it twice.
+  vllm-router --host 0.0.0.0 --port "$proxy_port" \
+    --vllm-pd-disaggregation \
+    --prefill "http://${prefill_host}:${engine_port}" \
+    --decode "http://${decode_host}:${engine_port}" \
+    --policy consistent_hash \
+    --request-timeout-secs 5000 \
+    --worker-startup-timeout-secs 300 \
+    --health-check-interval-secs 30 \
+    --disable-retries \
+    --prometheus-host 0.0.0.0 --prometheus-port "$((proxy_port + 1))" &
   proxy_pid=$!
+
+  local deadline=$((SECONDS + ready_timeout))
+  until curl -fsS -m 5 "http://127.0.0.1:${proxy_port}/health" >/dev/null 2>&1; do
+    if ! kill -0 "$proxy_pid" 2>/dev/null; then
+      echo "ERROR: vllm-router (pid $proxy_pid) exited before answering /health."
+      return 1
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "ERROR: vllm-router did not answer /health on port $proxy_port within ${ready_timeout}s."
+      kill "$proxy_pid" 2>/dev/null || true
+      return 1
+    fi
+    sleep 2
+  done
 }
 
 # The proxy is backgrounded, so its death cannot fail the
