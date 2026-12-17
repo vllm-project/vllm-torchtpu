@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     MIXED_Q_SPLIT: int | None = None
     MIXED_NUM_QUERIES_PER_BLOCK: int | None = None
     MIXED_NUM_KV_PAGES_PER_BLOCK: int | None = None
+    TPU_BATCHED_RPA_VERIFY_BLOCK: str | None = None
     TPU_MLA_MASKED_DENSE_ENABLED: bool = False
     TPU_MLA_MASKED_DENSE_ANALYTIC_MAX_KV_LEN: int | None = None
     TPU_MLA_MASKED_DENSE_MAX_KV_LEN: int | None = None
@@ -846,6 +847,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MIXED_Q_SPLIT": env_optional_int("MIXED_Q_SPLIT"),
     "MIXED_NUM_QUERIES_PER_BLOCK": env_optional_int("MIXED_NUM_QUERIES_PER_BLOCK"),
     "MIXED_NUM_KV_PAGES_PER_BLOCK": env_optional_int("MIXED_NUM_KV_PAGES_PER_BLOCK"),
+    # Decode block of the batched RPA kernel for multi-token verify windows
+    # (speculative decoding). "window" keeps the kernel's default KV block and
+    # sequences per block but computes the whole window per KV block in one
+    # pass instead of the kernel's split into query chunks (bit-identical
+    # outputs). Unset keeps the kernel default. Set, it is also the parent
+    # switch of the one-query draft path (decode_switches.PATHS:
+    # draft_one_query). Layers under prefill or decode context parallelism
+    # keep the kernel default and take neither.
+    "TPU_BATCHED_RPA_VERIFY_BLOCK": env_with_choices(
+        "TPU_BATCHED_RPA_VERIFY_BLOCK", None, ["window"]
+    ),
     # Opt in to GLM-5.2's measured masked-dense sparse-MLA prefill routing.
     # Off by default until the model and hardware scope of the cost model is
     # broadened or selected automatically from an explicit model profile.

@@ -526,6 +526,7 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "decode_window",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -571,6 +572,7 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    decode_window: int | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -641,6 +643,14 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        decode_window: If set, the decode block takes the KV tokens and
+            sequences per block of the default decode block for windows of
+            `decode_window` query tokens, and computes each sequence's queries
+            in one chunk per KV block. Query rows are independent and the KV
+            block fixes each row's accumulation order, so the outputs equal,
+            bit for bit, those of the default block with decode_query_size =
+            decode_window. Must be at least decode_query_size; exclusive with
+            decode_block_sizes. Defaults to None.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -793,6 +803,29 @@ def ragged_paged_attention(
         vmem_limit_bytes,
         decode_query_size=decode_query_size,
     )
+    if decode_window is not None:
+        if decode_block_sizes is not None:
+            raise ValueError("decode_window and decode_block_sizes are exclusive.")
+        if decode_window < decode_query_size:
+            raise ValueError(
+                f"Expected {decode_window=} to be at least {decode_query_size=}."
+            )
+        window_block = (
+            default_decode
+            if decode_window == decode_query_size
+            else calculate_block_sizes(
+                model_cfgs,
+                serve_cfgs,
+                vmem_limit_bytes,
+                decode_query_size=decode_window,
+            )[0]
+        )
+        decode_block_sizes = configs.BlockSizes(
+            bq_sz=decode_query_size,
+            bq_c_sz=decode_query_size,
+            bkv_sz=window_block.bkv_sz,
+            batch_size=window_block.batch_size,
+        )
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
     if return_lse:

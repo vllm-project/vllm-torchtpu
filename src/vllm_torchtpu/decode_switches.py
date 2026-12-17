@@ -26,6 +26,7 @@ from collections.abc import Callable, Mapping
 
 from vllm_torchtpu import envs
 
+VERIFY_BLOCK = "TPU_BATCHED_RPA_VERIFY_BLOCK"
 FAST_PATHS = "TPU_DECODE_FAST_PATHS"
 FAST_PATHS_OFF = "TPU_DECODE_FAST_PATHS_OFF"
 
@@ -42,10 +43,17 @@ class Path:
 
 # Each parent switch, and how to read whether it is on.
 PARENTS: Mapping[str, Callable[[], bool]] = {
+    VERIFY_BLOCK: lambda: envs.TPU_BATCHED_RPA_VERIFY_BLOCK is not None,
     FAST_PATHS: lambda: envs.TPU_DECODE_FAST_PATHS,
 }
 
-PATHS: tuple[Path, ...] = ()
+PATHS: tuple[Path, ...] = (
+    Path(
+        "draft_one_query",
+        VERIFY_BLOCK,
+        "draft passes of one query per sequence run the one-query decode kernel",
+    ),
+)
 
 
 @dataclasses.dataclass(frozen=True)
