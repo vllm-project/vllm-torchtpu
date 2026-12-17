@@ -142,4 +142,3 @@ def test_at_copy_wait_plans_while_event_pending(monkeypatch):
     assert kvl_inwait._S.planned["copy"] == 1
     assert kvl_inwait._S.overrun["copy"] == 1
     assert kvl_inwait.take("a", p1) == "plan:1:8"
-
