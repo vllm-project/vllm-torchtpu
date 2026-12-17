@@ -7153,8 +7153,9 @@ class TPUModelRunner(GPUModelRunner):
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce
-        (`tpu_communicator.SupportsModelAllReduce`). Its setup may run
-        collectives, so after the load."""
+        (`tpu_communicator.SupportsModelAllReduce`) or TPU_TP4_HIER_ALL_REDUCE
+        is on. Its setup may run collectives and checks the device order of
+        the EP MoE kernels' meshes, so after the load."""
         from vllm_torchtpu.distributed.tpu_communicator import install_model_all_reduce
 
         install_model_all_reduce(self.model, self.vllm_config, self.device)
