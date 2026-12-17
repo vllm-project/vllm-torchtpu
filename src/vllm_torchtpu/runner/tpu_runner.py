@@ -207,8 +207,7 @@ from vllm_torchtpu.runner import (
     spec_boundary_state,
     spec_seed_rows,
     thinking_budget_tracker,
-    token_id_logprobs,
-    trace_replay,
+    vocab_shard_verify,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -267,8 +266,7 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
     DFLASH2_DRAFT_ARCHITECTURES,
 )
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
-from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
-from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
+from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer, _static_shape_args
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     fit_rows,
@@ -6356,8 +6354,8 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens: bool = False,
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
-        chunk_context: tuple[Any, int, Any] | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        candidates: bool = False,
+    ) -> torch.Tensor:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
         Returns the rejection sampler's [num_reqs, 1 + num_spec_tokens]
@@ -6734,18 +6732,23 @@ class TPUModelRunner(GPUModelRunner):
             )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
-            draft_chunks = (
-                state.draft_chunks
-                if len(state.draft_chunks) == len(state.logits_list)
-                else [None] * len(state.logits_list)
+            candidate_chunks = state.candidate_chunks or [False] * len(
+                state.logits_list
             )
-            for logits, num_reqs, md, mamba_indices, boundary_plan, draft_chunk in zip(
+            for (
+                logits,
+                num_reqs,
+                md,
+                mamba_indices,
+                boundary_plan,
+                candidates,
+            ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
-                draft_chunks,
+                candidate_chunks,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -6769,7 +6772,7 @@ class TPUModelRunner(GPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             spec_processors,
-                            (mamba_indices, num_reqs, draft_chunk),
+                            candidates,
                         )
                     owned_offsets = None
                     if isinstance(next_tokens, tuple):
@@ -10664,8 +10667,8 @@ class TPUModelRunner(GPUModelRunner):
         if top <= sum(group_nblks) + 1:
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
-        block_ids = _spec_warmup_block_ids(group_nblks, 1)
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        block_ids = tuple(block_ids_per_group)
+        sp = _warmup_sampling_params(greedy, self._shard_topk - 1 if candidates else 0)
         try:
             # ---- prefill ----
             new_req = NewRequestData(
@@ -11306,11 +11309,6 @@ class TPUModelRunner(GPUModelRunner):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
-        # `logits` gives the dtype and device, and the row count unless
-        # `padded_num_reqs` is given (spec_verify_inputs.verify_inputs passes
-        # a chunk's full logits).
-        if padded_num_reqs is None:
-            padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
         temps_cpu = torch.ones(padded_num_reqs, dtype=dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
