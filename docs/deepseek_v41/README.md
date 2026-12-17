@@ -38,7 +38,11 @@ FP4 expert layers. It uses row-padded scales, a sharded routing plan and kernel
 height tuning. The old enable flags and deployment token threshold cannot
 silently move it to GMM. Unsupported weight/mesh/hardware contracts stop loading
 with an error; the generic `gmm` choice remains available. Other models retain
-their existing MoE admission behavior.
+their existing MoE admission behavior. Unless `MOE_FUSED_EP_KERNEL_IMPL` is set,
+`fused_ep_w4a8` serves the push dispatch (`MOE_FUSED_EP_KERNEL_IMPL=push` with
+`MOE_FUSED_EP_PUSH_TC_EXCHANGE=1`): each rank sends only its real rows to the
+owners of the experts they visit instead of all-gathering every rank's padded
+rows. `MOE_FUSED_EP_KERNEL_IMPL=v2` keeps the all-gather dispatch.
 
 `expert_layout` selects a static expert layout for the fused EP kernel
 (`src/vllm_torchtpu/expert_placement.py`): a JSON table naming, per MoE

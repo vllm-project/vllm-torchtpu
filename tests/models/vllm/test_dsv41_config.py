@@ -23,6 +23,11 @@ def clean_env(monkeypatch):
     for name in os.environ:
         if name.startswith(("TPU_DEEPSEEK_V41_", "MOE_", "USE_MOE_")):
             monkeypatch.delenv(name)
+    # verify_and_update_config writes the fused EP dispatch defaults into
+    # os.environ; record them as absent so teardown removes what it wrote.
+    for name in ("MOE_FUSED_EP_KERNEL_IMPL", "MOE_FUSED_EP_PUSH_TC_EXCHANGE"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 def config(**policy):
@@ -110,6 +115,32 @@ def test_explicit_backend_cannot_be_reconfigured_by_hidden_env(
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match="remove"):
         verify_and_update_config(config(moe="fused_ep_w4a8"))
+
+
+def test_fused_ep_serves_push_dispatch_by_default():
+    verify_and_update_config(config(moe="gmm"))
+    assert "MOE_FUSED_EP_KERNEL_IMPL" not in os.environ
+    verify_and_update_config(config(moe="fused_ep_w4a8"))
+    assert os.environ["MOE_FUSED_EP_KERNEL_IMPL"] == "push"
+    assert os.environ["MOE_FUSED_EP_PUSH_TC_EXCHANGE"] == "1"
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ({"MOE_FUSED_EP_KERNEL_IMPL": "v2"}, ("v2", None)),
+        ({"MOE_FUSED_EP_KERNEL_IMPL": "push"}, ("push", None)),
+        ({"MOE_FUSED_EP_PUSH_TC_EXCHANGE": "0"}, ("push", "0")),
+    ],
+)
+def test_named_fused_ep_dispatch_is_kept(monkeypatch, env, expected):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    verify_and_update_config(config(moe="fused_ep_w4a8"))
+    assert (
+        os.environ.get("MOE_FUSED_EP_KERNEL_IMPL"),
+        os.environ.get("MOE_FUSED_EP_PUSH_TC_EXCHANGE"),
+    ) == expected
 
 
 def test_explicit_backend_requires_ep_and_fp4():

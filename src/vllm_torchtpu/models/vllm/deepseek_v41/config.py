@@ -231,7 +231,29 @@ def verify_and_update_config(config: "VllmConfig") -> None:
         ):
             raise ValueError("CED with prefix caching requires --swa-bounded-replay")
     validate_environment(policy)
+    if policy.moe == MoEBackend.FUSED_EP_W4A8:
+        select_fused_ep_dispatch()
     policy.publish(config)
+
+
+def select_fused_ep_dispatch() -> None:
+    """Serve the fused EP MoE with push dispatch unless the kernel is named.
+
+    Push sends each rank's real rows to the owners of the experts they visit
+    instead of all-gathering every rank's padded row bucket; routing, expert
+    FFN and combine are v2's. Set here, before the engine and worker processes
+    start, so every rank and the DSpark draft layers build the same op.
+    MOE_FUSED_EP_KERNEL_IMPL=v2 keeps the all-gather dispatch.
+    """
+    if "MOE_FUSED_EP_KERNEL_IMPL" in os.environ:
+        return
+    os.environ["MOE_FUSED_EP_KERNEL_IMPL"] = "push"
+    tc_exchange = os.environ.setdefault("MOE_FUSED_EP_PUSH_TC_EXCHANGE", "1")
+    logger.info(
+        "[DSV41] fused_ep_w4a8 serves push dispatch (MOE_FUSED_EP_KERNEL_IMPL=push, "
+        "MOE_FUSED_EP_PUSH_TC_EXCHANGE=%s)",
+        tc_exchange,
+    )
 
 
 def engram_cpu_offload(config: "VllmConfig") -> bool:
