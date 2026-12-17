@@ -44,6 +44,14 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
+# Store an untied, unquantized LM head as [hidden, vocab shard] row-major, so
+# the vocab projection is a plain matmul. Changes the accumulation order of the
+# logits (last-bit differences). Off by default.
+# TODO: flip the default to true once an eval with real weights on the served
+# configurations matches vLLM's layout; remove this key one release after the
+# default flips to true.
+LM_HEAD_HIDDEN_MAJOR_KEY = "tpu_lm_head_hidden_major"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and

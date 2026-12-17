@@ -19,18 +19,24 @@ import json
 import os
 from collections.abc import Iterator
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.profiler
 from torch_tpu._internal.profiler import TpuProfilerConfig
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    UnquantizedEmbeddingMethod,
+)
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import envs, profiler_trace, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    LM_HEAD_HIDDEN_MAJOR_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
@@ -532,6 +538,15 @@ def _to_row_major(tensor: torch.Tensor) -> torch.Tensor:
     return device_tensor
 
 
+def _row_major_by_default(dtype: torch.dtype, shape: tuple[int, ...]) -> bool:
+    """Whether a TPU buffer of `dtype` and `shape` gets a `{1,0}` layout by
+    default (on upload and as a compiled program's entry)."""
+    from torch_tpu._internal.compile import tpu_torch_compile as ttc
+
+    minor_to_major, _, _ = ttc.get_default_layout(dtype, list(shape))
+    return list(minor_to_major) == [1, 0]
+
+
 def relayout_rope_caches(model: torch.nn.Module):
     """Re-materialize every rope cache with a row-major device layout."""
     # Share one relayouted device tensor across modules that share a buffer.
@@ -597,8 +612,89 @@ def relayout_hash_tables(model: torch.nn.Module):
     logger.info("Row-major relayouted %d hash tables", num_changed)
 
 
+def relayout_lm_head(model: torch.nn.Module) -> bool:
+    """Store an untied, unquantized LM head as [hidden, vocab shard], when that
+    shape is row-major in its default device layout.
+
+    Returns whether the head was changed. The head gets a new Parameter, so a
+    draft model that shares the head module follows it. The transpose runs on
+    a host copy, and the old device buffer is freed before the upload, so HBM
+    never holds two copies of the head.
+    """
+    # Deferred: runner.utils is imported at platform setup, before the model
+    # layers can load.
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        HiddenMajorLMHeadMethod,
+    )
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    owner, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+    if owner is not None:
+        reason = _lm_head_kept_reason(model, owner.lm_head, owner.logits_processor)
+    if reason is not None:
+        logger.warning(
+            "%s: LM head kept in its [vocab, hidden] layout: %s",
+            LM_HEAD_HIDDEN_MAJOR_KEY,
+            reason,
+        )
+        return False
+    assert owner is not None
+    head = cast(ParallelLMHead, owner.lm_head)
+    device = cast(torch.Tensor, head.weight).device
+    host_t = cast(torch.Tensor, head.weight).data.cpu().t().contiguous()
+    head.register_parameter("weight", None)
+    head.weight = torch.nn.Parameter(host_t.to(device), requires_grad=False)
+    head.quant_method = HiddenMajorLMHeadMethod()
+    logger.info(
+        "LM head stored [hidden, vocab shard] %s, row-major", tuple(host_t.shape)
+    )
+    return True
+
+
+def _lm_head_kept_reason(
+    model: torch.nn.Module, head: Any, processor: Any
+) -> str | None:
+    """Why `relayout_lm_head` keeps `head` in vLLM's layout, or None."""
+    if not isinstance(head, ParallelLMHead):
+        return f"lm_head is a {type(head).__name__}, not a ParallelLMHead"
+    if type(head.quant_method) is not UnquantizedEmbeddingMethod:
+        return f"lm_head uses {type(head.quant_method).__name__}"
+    if head.weight.ndim != 2:
+        return f"lm_head weight has {head.weight.ndim} dimensions"
+    # A tied embedding is the same Parameter under another module path.
+    paths = sum(
+        param is head.weight
+        for _, param in model.named_parameters(remove_duplicate=False)
+    )
+    if paths > 1:
+        return "lm_head weight is tied to another module"
+    # vLLM's LogitsProcessor projects through quant_method.apply unless its
+    # head_dtype casts the weight itself; wrappers (LoRA) are not admitted.
+    if not isinstance(processor, LogitsProcessor):
+        return f"logits_processor is a {type(processor).__name__}"
+    if processor.head_dtype not in (None, head.weight.dtype):
+        return (
+            f"head_dtype {processor.head_dtype} differs from the weight's "
+            f"{head.weight.dtype}"
+        )
+    vocab_shard, hidden = head.weight.shape
+    if not _row_major_by_default(head.weight.dtype, (hidden, vocab_shard)):
+        return (
+            f"[hidden, vocab shard] {(hidden, vocab_shard)} is not row-major in "
+            "its default device layout"
+        )
+    return None
+
+
 def _install_entry_layout_pin() -> None:
-    """Make the compiler pin entry layouts for buffers in the registry."""
+    """Make the compiler pin entry layouts for buffers in the registry.
+
+    Inputs match by (dtype, shape), so any input with a registered buffer's
+    dtype and shape gets its layout too, whatever its own device layout.
+    """
+    # TODO: remove once torch_tpu's StaticCompiler gives each entry its device
+    # buffer's layout for AOT autograd's fake example inputs too (it does so
+    # for real, materialized ones).
     global _entry_pin_installed
     if _entry_pin_installed:
         return
