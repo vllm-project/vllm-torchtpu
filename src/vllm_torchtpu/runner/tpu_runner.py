@@ -473,6 +473,7 @@ def _build_kv_connector_output(
 
 # Smallest output size
 MIN_NUM_SEQS = 8
+# Kept identical to rejection_sampler.SAMPLING_EPS.
 SAMPLING_EPS = 1e-5
 
 
@@ -1004,6 +1005,10 @@ class TPUModelRunner(GPUModelRunner):
         # Dedicated RNG for non-greedy sampling, to keep the draws consistent
         # across a replica's TP ranks (else they diverge -> collective hang).
         self._sampling_generator: torch.Generator | None = None
+        # Probabilistic DSpark pre-temperature draft logits from the preceding
+        # propose() step: (req_id_to_slot, flat_table) with fixed shape
+        # [max_num_reqs * num_spec_tokens + 1, vocab_size] and a zero sink row.
+        self._pending_draft_logits: tuple[dict[str, int], torch.Tensor] | None = None
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
         self.mesh = self._create_mesh_for_parallelism()
@@ -2438,6 +2443,13 @@ class TPUModelRunner(GPUModelRunner):
             return
         self._modify_prev_results()
         self._pre_async_results = None
+        if self._pending_draft_logits is not None:
+            slot_map, _ = self._pending_draft_logits
+            for req_id in list(slot_map):
+                if req_id not in self.requests:
+                    slot_map.pop(req_id, None)
+            if not slot_map:
+                self._pending_draft_logits = None
 
     def _install_spec_token_room_guard(self) -> None:
         """Wrap InputBatch.update_req_spec_token_ids to clamp its *write*.
@@ -2576,6 +2588,12 @@ class TPUModelRunner(GPUModelRunner):
             self._mamba_state_pos.pop(req_id, None)
             self._replay_starts.pop(req_id, None)
         self._mamba_offset_seeded.difference_update(invalidated_req_ids)
+        if self._pending_draft_logits is not None and invalidated_req_ids:
+            slot_map, _ = self._pending_draft_logits
+            for req_id in invalidated_req_ids:
+                slot_map.pop(req_id, None)
+            if not slot_map:
+                self._pending_draft_logits = None
         if self._pre_async_results is not None and invalidated_req_ids:
             # These results belong to freed KV state, including a finished ID
             # resubmitted in this step. Other requests retain their source rows.
@@ -4654,6 +4672,12 @@ class TPUModelRunner(GPUModelRunner):
         recover_u = torch.rand_like(
             target_logits, dtype=torch.float32, generator=sampling_generator
         )
+        draft_logits = None
+        has_draft_logits = None
+        if self._uses_probabilistic_draft_logits():
+            draft_logits, has_draft_logits = self._gather_chunk_draft_logits(
+                md, cur_start_idx, cur_end_idx, target_logits
+            )
         return self.rejection_sampler(
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -4668,6 +4692,8 @@ class TPUModelRunner(GPUModelRunner):
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=True,
+            draft_logits=draft_logits,
+            has_draft_logits=has_draft_logits,
         )
 
     def sample_tokens(
@@ -6297,6 +6323,15 @@ class TPUModelRunner(GPUModelRunner):
             min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
         )
         with self._precompile_timed("rejection_sampler"):
+            use_prob_draft = self._uses_probabilistic_draft_logits()
+            dummy_draft_table = (
+                torch.zeros(
+                    (self.max_num_reqs * k + 1, self.vocab_size),
+                    dtype=self._hidden_states_dtype,
+                ).to(self.device)
+                if use_prob_draft
+                else None
+            )
             if self._fused_greedy_head is not None:
                 rows = self._fused_greedy_head.rows
                 hidden = torch.zeros(
@@ -6326,6 +6361,19 @@ class TPUModelRunner(GPUModelRunner):
                 group_indices = torch.zeros(num_tokens, dtype=torch.int32).to(
                     self.device
                 )
+                warm_draft_logits = None
+                warm_has_draft_logits = None
+                if dummy_draft_table is not None:
+                    warm_draft_indices = torch.zeros(num_tokens, dtype=torch.int32).to(
+                        self.device
+                    )
+                    warm_draft_logits = self.spec_gather_draft_logits(
+                        dummy_draft_table, warm_draft_indices
+                    )
+                    warm_has_draft_logits = torch.zeros(
+                        num_tokens, dtype=torch.bool
+                    ).to(self.device)
+                    synchronize_tensors(warm_draft_logits)
                 for num_reqs in self.num_reqs_paddings:
                     if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
                         continue
@@ -6460,6 +6508,8 @@ class TPUModelRunner(GPUModelRunner):
                         accept_u=warm_accept_u,
                         recover_u=warm_recover_u,
                         do_sampling=True,
+                        draft_logits=warm_draft_logits,
+                        has_draft_logits=warm_has_draft_logits,
                     )
                     synchronize_tensors(out)
                     logger.info(
@@ -7284,6 +7334,7 @@ class TPUModelRunner(GPUModelRunner):
                 cleanup_succeeded = False
                 logger.exception("spec-decode warmup async copy wait failed")
             self._pre_async_results = None
+        self._pending_draft_logits = None
         try:
             idx_map = self.input_batch.req_id_to_index
             present = {r for r in rids if r in self.requests or r in idx_map}
@@ -7318,6 +7369,7 @@ class TPUModelRunner(GPUModelRunner):
             cleanup_succeeded = False
             logger.exception("spec-decode warmup chunk cleanup failed")
         self._pre_async_results = None
+        self._pending_draft_logits = None
         self.mm_embed_inputs = None
         if self.input_batch.num_reqs != 0:
             cleanup_succeeded = False
@@ -7825,6 +7877,75 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_logits, target_logits
+
+    def _uses_probabilistic_draft_logits(self) -> bool:
+        spec = self.speculative_config
+        return (
+            spec is not None
+            and spec.method == "dspark"
+            and spec.draft_sample_method == "probabilistic"
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def spec_gather_draft_logits(
+        self, draft_logits_table: torch.Tensor, row_indices: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.index_select(draft_logits_table, 0, row_indices)
+
+    def _gather_chunk_draft_logits(
+        self,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        target_logits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather cached pre-temperature draft logits aligned to `target_logits`.
+
+        Consumes verified request entries so stale logits cannot leak across
+        steps; missing or padded positions route to the trailing zero sink row
+        with `has_draft_logits=False`.
+        """
+        padded_logits_length = int(md.draft_token_ids.shape[0])
+        device = target_logits.device
+        if self._pending_draft_logits is None:
+            return (
+                torch.zeros(
+                    (padded_logits_length, self.vocab_size),
+                    dtype=target_logits.dtype,
+                    device=device,
+                ),
+                torch.zeros(padded_logits_length, dtype=torch.bool, device=device),
+            )
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        slot_map, flat_table = self._pending_draft_logits
+        sink_row = flat_table.shape[0] - 1
+        row_indices = np.full(padded_logits_length, sink_row, dtype=np.int32)
+        has_logits = np.zeros(padded_logits_length, dtype=np.bool_)
+        req_ids = self.input_batch.req_ids
+        num_reqs = cur_end_idx - cur_start_idx
+        draft_lengths = md.draft_lengths_cpu[:num_reqs]
+        cursor = 0
+        for local_idx in range(num_reqs):
+            length = int(draft_lengths[local_idx])
+            if length <= 0:
+                continue
+            req_id = req_ids[cur_start_idx + local_idx]
+            slot = slot_map.pop(req_id, None) if req_id is not None else None
+            if slot is not None:
+                base = slot * k
+                usable = min(length, k)
+                row_indices[cursor : cursor + usable] = np.arange(
+                    base, base + usable, dtype=np.int32
+                )
+                has_logits[cursor : cursor + usable] = True
+            cursor += length
+        row_indices_tpu = torch.from_numpy(row_indices).to(device, non_blocking=True)
+        has_logits_tpu = torch.from_numpy(has_logits).to(device, non_blocking=True)
+        gathered = self.spec_gather_draft_logits(flat_table, row_indices_tpu)
+        if not slot_map:
+            self._pending_draft_logits = None
+        return gathered, has_logits_tpu
 
     def _apply_temperature(
         self, logits: torch.Tensor, temperatures: torch.Tensor

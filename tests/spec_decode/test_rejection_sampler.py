@@ -856,3 +856,198 @@ def test_greedy_token_ids_match_logits_path(device, synthetic, edge):
     assert torch.equal(bonus_ids.cpu(), bonus_reference.cpu())
     assert torch.equal(target_ids.cpu(), torch.argmax(gathered, dim=-1).cpu())
     assert torch.equal(actual.cpu(), expected.cpu())
+
+
+def test_rejection_sampler_draft_logits_argument_validation():
+    sampler = RejectionSampler()
+    zeros_1 = torch.zeros(1, dtype=torch.int32)
+    logits = torch.zeros((1, 4), dtype=torch.float32)
+    mask = torch.ones(1, dtype=torch.bool)
+    common = dict(
+        draft_token_ids=zeros_1,
+        num_draft_tokens=torch.ones(1, dtype=torch.int32),
+        target_logits=logits,
+        bonus_token_ids=zeros_1,
+        segment_ids=torch.zeros(1, dtype=torch.int64),
+        group_indices=zeros_1,
+        max_draft_tokens=1,
+        temperatures=torch.ones((1, 1)),
+        top_k=torch.zeros((1, 1), dtype=torch.int32),
+        top_p=torch.ones((1, 1)),
+        accept_u=torch.tensor([0.5]),
+        recover_u=torch.full((1, 4), 0.5),
+    )
+    with pytest.raises(ValueError, match="provided together"):
+        sampler(**common, do_sampling=True, draft_logits=logits)
+    with pytest.raises(ValueError, match="provided together"):
+        sampler(**common, do_sampling=True, has_draft_logits=mask)
+    with pytest.raises(ValueError, match="require do_sampling=True"):
+        sampler(**common, do_sampling=False, draft_logits=logits, has_draft_logits=mask)
+
+
+def test_rejection_sampler_probabilistic_ratio_and_residual(device):
+    sampler = RejectionSampler()
+    # p = [0.25, 0.25, 0.50], q = [0.50, 0.40, 0.10]
+    # For draft token 0: p(0)=0.25, q(0)=0.50 -> Leviathan ratio = 0.50.
+    # For draft token 1: p(1)=0.25, q(1)=0.40 -> ratio = 0.625.
+    # Residual max(0, p - q) = [0.0, 0.0, 0.40] -> must always recover token 2.
+    p = torch.tensor([0.25, 0.25, 0.50], dtype=torch.float32, device=device)
+    q = torch.tensor([0.50, 0.40, 0.10], dtype=torch.float32, device=device)
+    target_logits = torch.log(p).unsqueeze(0).repeat(2, 1)
+    draft_logits = torch.log(q).unsqueeze(0).repeat(2, 1)
+    common = dict(
+        draft_token_ids=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        num_draft_tokens=torch.tensor([2], dtype=torch.int32, device=device),
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([0], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        max_draft_tokens=2,
+        temperatures=torch.ones((2, 1), dtype=torch.float32, device=device),
+        top_k=torch.zeros((2, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((2, 1), dtype=torch.float32, device=device),
+        recover_u=torch.tensor(
+            [[1e-9, 1e-9, 0.99], [1e-9, 1e-9, 0.99]],
+            dtype=torch.float32,
+            device=device,
+        ),
+        do_sampling=True,
+        draft_logits=draft_logits,
+        has_draft_logits=torch.tensor([True, True], device=device),
+    )
+    # accept_u=0.45 exceeds p(0)=0.25 (one-hot would reject) but is <= p/q=0.50;
+    # accept_u=0.60 exceeds p(1)=0.25 but is <= 0.625 -> both accepted + bonus.
+    out_accept = sampler(**common, accept_u=torch.tensor([0.45, 0.60], device=device))
+    assert out_accept.cpu().tolist() == [[0, 1, 0]]
+
+    # accept_u=0.55 > 0.50 rejects slot 0 and recovers strictly token 2.
+    out_reject = sampler(**common, accept_u=torch.tensor([0.55, 0.10], device=device))
+    assert out_reject.cpu().tolist() == [
+        [2, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID]
+    ]
+
+
+def test_rejection_sampler_probabilistic_mixed_edge_cases(device):
+    sampler = RejectionSampler()
+    # Row 0: T=0.0 greedy, draft matches argmax -> accept even at accept_u=0.99.
+    # Row 1: T=1e-6 (<= SAMPLING_EPS) greedy, draft misses argmax -> reject.
+    # Row 2: T=0.5, p == q at pre-temperature logits -> accept at accept_u=1.0.
+    # Row 3: T=1.0, p(draft)==0 (top_k=1 masks draft) -> reject even at accept_u=0.0.
+    # Row 4: T=1.0, has_draft_logits=False with -inf draft logits -> one-hot fallback.
+    # Row 5: T=1.0, q(draft)==0 (-inf) -> reject cleanly without NaN.
+    target_logits = torch.tensor(
+        [
+            [2.0, 1.9, 0.0, 0.0],
+            [2.0, 1.9, 0.0, 0.0],
+            [1.0, 0.5, -0.5, 0.0],
+            [0.0, 5.0, 0.0, 0.0],
+            torch.log(torch.tensor([0.3, 0.7, 1e-9, 1e-9])).tolist(),
+            [1.0, 3.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    draft_logits = torch.tensor(
+        [
+            [0.0, 5.0, 0.0, 0.0],
+            [0.0, 5.0, 0.0, 0.0],
+            [1.0, 0.5, -0.5, 0.0],
+            [4.0, 0.0, 0.0, 0.0],
+            [float("-inf")] * 4,
+            [float("-inf"), 1.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    out = sampler(
+        draft_token_ids=torch.tensor(
+            [0, 1, 2, 0, 0, 0], dtype=torch.int32, device=device
+        ),
+        num_draft_tokens=torch.ones(6, dtype=torch.int32, device=device),
+        target_logits=target_logits,
+        bonus_token_ids=torch.full((6,), 3, dtype=torch.int32, device=device),
+        segment_ids=torch.arange(6, dtype=torch.int64, device=device),
+        group_indices=torch.zeros(6, dtype=torch.int32, device=device),
+        max_draft_tokens=1,
+        temperatures=torch.tensor(
+            [[0.0], [1e-6], [0.5], [1.0], [1.0], [1.0]], device=device
+        ),
+        top_k=torch.tensor(
+            [[0], [0], [0], [1], [0], [0]], dtype=torch.int32, device=device
+        ),
+        top_p=torch.ones((6, 1), device=device),
+        accept_u=torch.tensor([0.99, 0.01, 0.9999, 0.0, 0.5, 0.01], device=device),
+        recover_u=torch.full((6, 4), 0.5, device=device),
+        do_sampling=True,
+        draft_logits=draft_logits,
+        has_draft_logits=torch.tensor(
+            [True, True, True, True, False, True], device=device
+        ),
+    )
+    assert out.cpu().tolist() == [
+        [0, 3],
+        [0, PLACEHOLDER_TOKEN_ID],
+        [2, 3],
+        [1, PLACEHOLDER_TOKEN_ID],
+        [1, PLACEHOLDER_TOKEN_ID],
+        [1, PLACEHOLDER_TOKEN_ID],
+    ]
+
+
+def test_rejection_sampler_probabilistic_exact_marginal_and_acceptance_rate():
+    """Verify Leviathan rejection reproduces p(x) and E[accept] = sum min(p, q)."""
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        _random_rejection_sample_impl,
+    )
+
+    n = 40000
+    temp = 0.8
+    raw_target = torch.tensor([1.4, 0.9, 0.6, -0.2, -1.0], dtype=torch.float32)
+    raw_draft = torch.tensor([0.7, 1.5, 0.2, 0.5, -0.8], dtype=torch.float32)
+    p = torch.softmax(raw_target / temp, dim=-1)
+    q = torch.softmax(raw_draft / temp, dim=-1)
+    vocab = raw_target.shape[0]
+
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    draft_u = torch.rand((n, vocab), dtype=torch.float32, generator=gen)
+    finfo = torch.finfo(torch.float32)
+    u = draft_u.clamp(min=finfo.tiny, max=1.0 - finfo.eps)
+    gumbel = -torch.log(-torch.log1p(-u).clamp(max=-finfo.tiny))
+    draft_tokens = (raw_draft / temp + gumbel).argmax(dim=-1).to(torch.int32)
+
+    accept_u = torch.rand((n,), dtype=torch.float32, generator=gen)
+    recover_u = torch.rand((n, vocab), dtype=torch.float32, generator=gen)
+    # Chunk to avoid an [n, n] segment mask matrix.
+    chunk = 256
+    counts = torch.zeros(vocab, dtype=torch.float64)
+    accepted_total = 0
+    for start in range(0, n, chunk):
+        end = min(start + chunk, n)
+        m = end - start
+        out = _random_rejection_sample_impl(
+            draft_token_ids=draft_tokens[start:end],
+            target_logits=raw_target.unsqueeze(0).expand(m, vocab),
+            draft_logits=raw_draft.unsqueeze(0).expand(m, vocab),
+            has_draft_logits=torch.ones(m, dtype=torch.bool),
+            num_draft_tokens=torch.ones(m, dtype=torch.int32),
+            bonus_token_ids=torch.full((m,), 99, dtype=torch.int32),
+            segment_ids=torch.arange(m, dtype=torch.int64),
+            group_indices=torch.zeros(m, dtype=torch.int32),
+            max_draft_tokens=1,
+            temperatures=torch.full((m, 1), temp, dtype=torch.float32),
+            top_k=torch.zeros((m, 1), dtype=torch.int32),
+            top_p=torch.ones((m, 1), dtype=torch.float32),
+            accept_u=accept_u[start:end],
+            recover_u=recover_u[start:end],
+            synthetic_conditional_rates=None,
+            synthetic_mode=False,
+        )
+        counts += torch.bincount(out[:, 0].to(torch.int64), minlength=vocab)
+        accepted_total += int((out[:, 1] == 99).sum().item())
+
+    empirical_p = (counts / n).to(torch.float32)
+    expected_accept = float(torch.minimum(p, q).sum().item())
+    empirical_accept = accepted_total / n
+    assert torch.max(torch.abs(empirical_p - p)).item() < 0.01
+    assert abs(empirical_accept - expected_accept) < 0.01
+    assert empirical_accept > float(p[raw_draft.argmax()].item()) + 0.15
