@@ -84,7 +84,8 @@ head_listening() {
 # straight, not one miss: a DNS blip on the headless service looks identical
 # to a closed port from here, and leaving is irreversible. Probing every 2s
 # keeps that window but notices the end within ~20s; three misses 15s apart
-# held the worker's chips ~70s after the head had exited.
+# held the worker's chips ~70s after the head had exited. HEAD_GONE_GRACE_S
+# overrides the 20s window; only tests set it.
 wait_for_head_to_go() {
   local grace="${HEAD_GONE_GRACE_S:-20}"
   local gone_since=""

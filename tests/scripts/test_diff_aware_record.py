@@ -767,28 +767,37 @@ class MultihostRecordingTest(unittest.TestCase):
                 )
                 if record:
                     env["CI_DIFF_AWARE_RECORD"] = "1"
-                proc = subprocess.run(
+                # Recording runs run_worker in a background subshell, so on a
+                # timeout kill the whole process group, not just bash.
+                proc = subprocess.Popen(
                     ["bash", ".buildkite/kubernetes/multihost_entry.sh", "true"],
                     cwd=root,
                     env=env,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=15,
-                    check=False,
+                    start_new_session=True,
                 )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
+                try:
+                    _, stderr = proc.communicate(timeout=15)
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    if proc.poll() is None:
+                        proc.wait()
+                self.assertEqual(proc.returncode, 0, stderr)
                 ray_calls = ray_log.read_text(encoding="utf-8").splitlines()
                 # Same Ray teardown either way; recording only adds the upload.
                 self.assertIn("stop --force", ray_calls)
                 self.assertNotIn("stop", ray_calls)
                 if record:
-                    self.assertTrue(uploads_log.is_file(), proc.stderr)
+                    self.assertTrue(uploads_log.is_file(), stderr)
                     self.assertIn(
                         "artifact upload diff_aware_recordings/**/*",
                         uploads_log.read_text(encoding="utf-8"),
                     )
                 else:
-                    self.assertFalse(uploads_log.exists(), proc.stderr)
+                    self.assertFalse(uploads_log.exists(), stderr)
                     self.assertFalse((root / "diff_aware_recordings").exists())
 
 
