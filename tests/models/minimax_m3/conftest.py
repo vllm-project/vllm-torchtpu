@@ -15,9 +15,20 @@
 parser default), as the tier's tests ran with none of the served flags set;
 a test sets the ones it needs with ``monkeypatch.setitem(settings.ACTIVE,
 ...)``. Cleared at import too, so module-level reads at collection see the
-same."""
+same.
 
+Each test module also drops JAX's compile caches when it finishes: the CPU
+CI shard runs these modules in one pytest process ahead of other model
+tests, and the cached executables of every interpret-mode kernel and fake
+trace would otherwise stay live to the end of the shard."""
+
+import contextlib
+import ctypes
+import gc
+
+import jax
 import pytest
+import torch._dynamo
 
 from vllm_torchtpu.models.minimax_m3.experimental import settings
 
@@ -31,3 +42,14 @@ def _no_tier_settings():
     yield
     settings.ACTIVE.clear()
     settings.ACTIVE.update(saved)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _free_compile_caches():
+    yield
+    jax.clear_caches()
+    torch._dynamo.reset()
+    gc.collect()
+    # Hand freed arenas back to the OS so the shard's RSS falls too.
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
