@@ -81,7 +81,11 @@ def _expected_mask(cfgs, bq_start, rows, causal, sliding_window=None):
     for q_base, k_id, total in _SEQS:
         q_pos = q_base + bq_start + np.arange(rows)[:, None] // heads
         k_pos = k_id + np.arange(BKV_SZ)[None, :]
-        m = (q_pos >= k_pos) if causal else (k_pos < total)
+        # Both masks stop keys at the sequence's KV end; the causal one also
+        # stops them at each query's position.
+        m = k_pos < total
+        if causal:
+            m = m & (q_pos >= k_pos)
         if sliding_window is not None:
             m = m & (q_pos - k_pos < sliding_window)
             if not causal:
