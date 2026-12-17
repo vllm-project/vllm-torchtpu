@@ -97,7 +97,11 @@ def _embed_pooler(pooling_type, *, projector=None, head_dtype=torch.float32):
 
 
 def _model_config(hidden=HIDDEN):
-    return SimpleNamespace(get_hidden_size=lambda: hidden, embedding_size=hidden)
+    return SimpleNamespace(
+        get_hidden_size=lambda: hidden,
+        embedding_size=hidden,
+        hf_text_config=SimpleNamespace(),
+    )
 
 
 def _spec_for(pooler, hidden=HIDDEN):
@@ -1010,3 +1014,38 @@ def test_runner_pool_chunk_stages_the_eager_cursor_upload_on_tpu(
     offsets and the hidden states are on `tpu:0`, and the runner's `device`
     is the index-less `tpu`, as in serving."""
     _pool_eager_chunk(monkeypatch, pooling_type, device)
+
+
+def test_resolve_static_pooler_spec_uses_embedding_dim_when_no_projector():
+    """Models projecting inside forward() (e.g. 512->768) resolve out_dim=768."""
+    pooler = DispatchPooler({"embed": _embed_pooler("MEAN")})
+    model_config = SimpleNamespace(
+        get_hidden_size=lambda: 512,
+        embedding_size=512,
+        hf_text_config=SimpleNamespace(hidden_size=512, embedding_dim=768),
+    )
+    spec, reason = resolve_static_pooler_spec(
+        SimpleNamespace(pooler=pooler), model_config
+    )
+    assert reason == "ok"
+    assert spec == StaticPoolerSpec("MEAN", torch.float32, None, True, 768)
+
+
+def test_precompile_pooler_subgraphs_uses_spec_out_dim_when_no_projector(monkeypatch):
+    """_precompile_pooler_subgraphs allocates dummy_hidden with spec.out_dim."""
+    runner_mod = _import_runner()
+    widths: list[int] = []
+
+    def fake_static_pool(hidden, inputs, spec):
+        widths.append(hidden.shape[1])
+        return hidden
+
+    monkeypatch.setattr(runner_mod, "static_pool", fake_static_pool)
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *a, **k: None)
+    spec = StaticPoolerSpec("MEAN", torch.float32, None, True, 768)
+    runner = _fake_precompile_runner(
+        spec,
+        model_config=SimpleNamespace(get_hidden_size=lambda: 512),
+    )
+    runner_mod.TPUModelRunner._precompile_pooler_subgraphs(runner)
+    assert widths and all(w == 768 for w in widths)

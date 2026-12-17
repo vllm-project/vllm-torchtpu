@@ -8878,7 +8878,11 @@ class TPUModelRunner(GPUModelRunner):
         if spec is None:
             logger.info("Skipping pooler precompile: %s", self._static_pooler_reason)
             return
-        hsize = self.model_config.get_hidden_size()
+        hsize = (
+            spec.out_dim
+            if spec.projector is None
+            else self.model_config.get_hidden_size()
+        )
         with self._precompile_timed("static pooler"):
             dummy_hidden = None
             for num_tokens, num_reqs in iter_pooler_precompile_grid(

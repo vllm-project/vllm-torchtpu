@@ -417,7 +417,10 @@ def resolve_static_pooler_spec(
 
     try:
         if projector is None:
-            out_dim = int(model_config.get_hidden_size())
+            out_dim = int(
+                getattr(model_config.hf_text_config, "embedding_dim", None)
+                or model_config.get_hidden_size()
+            )
         else:
             out_dim = _projector_out_dim(projector) or int(model_config.embedding_size)
     except Exception as exc:  # pragma: no cover - defensive
