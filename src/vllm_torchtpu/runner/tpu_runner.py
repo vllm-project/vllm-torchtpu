@@ -6605,6 +6605,17 @@ class TPUModelRunner(GPUModelRunner):
             local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
                 scheduler_output
             )
+        dp_local_num_tokens = scheduler_output.total_num_scheduled_tokens
+        if self.pcp_manager is not None and self._dp_lockstep_enabled():
+            # Clear the prior step's DP bucket before sizing this step's
+            # rank-local token count against the narrowed PCP compile buckets.
+            self._dp_target_bucket = None
+            dp_local_num_tokens = (
+                self.pcp_manager.step_global_padded_num_tokens(
+                    runner=self, scheduler_output=scheduler_output
+                )
+                // self.pcp_manager.sharding_plan.pcp_size
+            )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             dp_local_num_tokens,
             local_num_chunks,
