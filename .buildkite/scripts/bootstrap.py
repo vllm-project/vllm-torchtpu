@@ -94,9 +94,13 @@ class PipelineProfile:
     # Canonical leg ("torch-tpu" or "tpu-sync") published to Buildkite
     # meta-data (TORCHTPU_NIGHTLY_LEG) for setup_docker_env.sh.
     canary_leg: str | None = None
+    # Tests the branch as it stands, like a nightly: never skipped for a
+    # [skip ci] or docs-only last commit, with or without NIGHTLY=1.
+    tests_whole_tree: bool = False
 
 
-# Single mapping of standard (and legacy) canary Buildkite pipeline slugs to
+# Single mapping of standard (and legacy) canary Buildkite pipeline slugs, and
+# the functional and performance pipelines vllm-torchtpu-nightly triggers, to
 # their default suite, build kind, and canary leg.
 # TODO: Remove `vllm-torchtpu-integration` once Buildkite schedules and
 # triggers migrate to `vllm-torchtpu-canary-vllm`.
@@ -113,7 +117,16 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
     "vllm-torchtpu-canary-tpu-sync": PipelineProfile(
         default_suite="default", build_kind="unclassed-nightly", canary_leg="tpu-sync"
     ),
+    "vllm-torchtpu-functional": PipelineProfile(
+        default_suite="functional", tests_whole_tree=True
+    ),
+    "vllm-torchtpu-performance": PipelineProfile(
+        default_suite="performance", tests_whole_tree=True
+    ),
 }
+# CI_SUITE values that test the branch as it stands and, on main, run at the
+# nightly class, as their pipelines (above) do.
+_WHOLE_TREE_SUITES = frozenset({"functional", "performance"})
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
 _MQ_BRANCH_PR_RE = re.compile(r"^gh-readonly-queue/.+/pr-([0-9]+)-[^/]+$")
 _CI_MERGE_MARKER_RE = re.compile(
@@ -288,6 +301,14 @@ class BuildContext:
         return _PIPELINE_PROFILES.get(self.pipeline_slug)
 
     @property
+    def tests_whole_tree(self) -> bool:
+        """A functional or performance build, by pipeline or by CI_SUITE: it
+        tests the branch as it stands, like a nightly."""
+        return self.resolved_suite_override in _WHOLE_TREE_SUITES or bool(
+            self.pipeline_profile and self.pipeline_profile.tests_whole_tree
+        )
+
+    @property
     def resolved_suite_override(self) -> str:
         return _SUITE_ALIASES.get(self.suite_override, self.suite_override)
 
@@ -450,6 +471,9 @@ class Suite:
     about: str
     stages: tuple[tuple[str, ...], ...]
     nightly: bool = False
+    # Whether the heavy perf/eval steps of pipeline_perf.yml run (HEAVY_PERF);
+    # None follows the build's NIGHTLY.
+    heavy_perf: bool | None = None
 
 
 # Stage 0: the image builds, the CPU checks and the test wheels. cpu steps wait
@@ -481,6 +505,20 @@ SUITES: dict[str, Suite] = {
             "perf",
             "image build and perf/eval only",
             stages=(("build", "perf"),),
+        ),
+        Suite(
+            "functional",
+            "every lane with the nightly tests and the light perf/eval steps,"
+            " no heavy perf",
+            stages=(_ALL_LANES,),
+            nightly=True,
+            heavy_perf=False,
+        ),
+        Suite(
+            "performance",
+            "image build and every perf/eval step, light and heavy",
+            stages=(("build", "perf"),),
+            heavy_perf=True,
         ),
         Suite(
             "vllm-canary",
@@ -658,6 +696,9 @@ def build_kind(ctx: BuildContext) -> str:
         return "oncall-fix"
     if ctx.is_pr or ctx.is_ci_command:
         return "pre-merge"
+    if ctx.tests_whole_tree:
+        # As for NIGHTLY=1 above: only main's get the nightly class.
+        return "nightly" if ctx.branch == "main" else "unclassed-nightly"
     if ctx.pipeline_profile and ctx.pipeline_profile.build_kind:
         return ctx.pipeline_profile.build_kind
     if ctx.is_vllm_canary:
@@ -760,12 +801,24 @@ def parse_merge_queue_comments_page(
     return found, latest_extras, latest_actor
 
 
-def prepare_upload_yaml(raw_yaml: str, *, job_priority: int, nightly: bool) -> str:
-    """Prepend `priority:` and substitute `build.env("NIGHTLY")` when needed."""
+def prepare_upload_yaml(
+    raw_yaml: str,
+    *,
+    job_priority: int,
+    nightly: bool,
+    heavy_perf: bool | None = None,
+) -> str:
+    """Prepend `priority:` and substitute the build.env flags bootstrap sets.
+
+    `heavy_perf` of None follows `nightly`.
+    """
     # build.env("NIGHTLY") is evaluated by Buildkite against the build's initial
     # environment, so a NIGHTLY=1 set by bootstrap (for the run-full-ci label)
     # never reaches it unless substituted before upload.
     body = raw_yaml.replace('build.env("NIGHTLY")', '"1"') if nightly else raw_yaml
+    # Bootstrap decides HEAVY_PERF from the suite, so it is always substituted.
+    heavy = nightly if heavy_perf is None else heavy_perf
+    body = body.replace('build.env("HEAVY_PERF")', '"1"' if heavy else '"0"')
     return f"priority: {job_priority}\n{body}"
 
 
@@ -915,7 +968,10 @@ def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
         return _pr_changed_files(ctx, env=env)
 
     if ctx.source != "schedule" and not (
-        ctx.nightly_env or ctx.is_torchtpu_canary or ctx.is_vllm_canary
+        ctx.nightly_env
+        or ctx.is_torchtpu_canary
+        or ctx.is_vllm_canary
+        or ctx.tests_whole_tree
     ):
         # Any other build is of a commit, which on main is the squash merge of
         # one PR, so its diff against its parent is the whole change. Not a
@@ -1152,6 +1208,7 @@ def upload_with_priority(
     repo_root: pathlib.Path = _REPO_ROOT,
     job_priority: int,
     nightly: bool,
+    heavy_perf: bool | None = None,
     pr_tpu_concurrency_group: str | None,
     pr_tpu_jobs_per_author: int = PR_TPU_JOBS_PER_AUTHOR,
     env: Mapping[str, str],
@@ -1177,7 +1234,9 @@ def upload_with_priority(
         env = {**env, **tpu_generation.upload_env()}
     print(f"--- :pipeline: Uploading {upload} with priority {job_priority}")
     raw_yaml = (repo_root / yaml_file).read_text(encoding="utf-8")
-    payload = prepare_upload_yaml(raw_yaml, job_priority=job_priority, nightly=nightly)
+    payload = prepare_upload_yaml(
+        raw_yaml, job_priority=job_priority, nightly=nightly, heavy_perf=heavy_perf
+    )
     skips = {} if nightly else dict(diff_aware_skips or {})
 
     if (
@@ -1346,6 +1405,9 @@ def upload_stages(
     stage_key = f"upload_stage_{stage_index}"
     job_priority = int(_env_or(child_env, "JOB_PRIORITY", str(PRIORITIES["other"][0])))
     nightly = _env_or(child_env, "NIGHTLY", "0") == "1"
+    # run_bootstrap passes its decision to a later stage's uploader in the
+    # step env; without it (an uploader run by hand), follow NIGHTLY.
+    heavy_perf = _env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1"
     concurrency_group = child_env.get("PR_TPU_CONCURRENCY_GROUP") or None
     # The build's extras as run_bootstrap resolved them, passed on to a later
     # stage's uploader in its step env below. Checked again here, before
@@ -1384,6 +1446,7 @@ def upload_stages(
                 "CI_FLEET",
                 "JOB_PRIORITY",
                 "NIGHTLY",
+                "HEAVY_PERF",
                 "PR_TPU_CONCURRENCY_GROUP",
             )
             if child_env.get(k)
@@ -1440,6 +1503,7 @@ def upload_stages(
                 repo_root=repo_root,
                 job_priority=job_priority,
                 nightly=nightly,
+                heavy_perf=heavy_perf,
                 pr_tpu_concurrency_group=concurrency_group,
                 env=child_env,
                 tpu_generation=generation,
@@ -1496,20 +1560,27 @@ def _diff_aware_selection(
     if raw_mode.strip() and raw_mode.strip().lower() != mode:
         print(
             f"WARNING: CI_DIFF_AWARE_MODE={raw_mode!r} is not a mode "
-            f"(off, shadow, on); using {mode}",
+            f"({', '.join(select_pr_tests.MODES)}); using {mode}",
             file=sys.stderr,
         )
     if mode == "off":
         return None
+    split = mode == "split"
     if ctx.ci_run_tpu:
         changed_files = _pr_changed_files(ctx, env=env)
     if not changed_files:
         return None
     print("--- :mag: Diff-aware test selection")
     try:
+        if split:
+            mode = select_pr_tests.split_half(ctx.pull_request)
+            print(
+                f"Diff-aware 50/50 split: PR {ctx.pull_request or '(none)'} is "
+                f"in the {mode} half"
+            )
         config = select_pr_tests.load_config(repo_root)
         selection = select_pr_tests.select(
-            changed_files, config, mode=mode, repo_root=repo_root
+            changed_files, config, mode=mode, repo_root=repo_root, split=split
         )
     except Exception as exc:  # never fail or narrow a build on a selector bug
         note = f"Diff-aware test selection failed; running every step: {exc}"
@@ -1604,6 +1675,7 @@ def run_bootstrap(
     if (
         not ctx.is_merge_queue
         and not ctx.is_ci_command
+        and not ctx.tests_whole_tree
         and has_skip_ci_marker(ctx.message)
     ):
         print("Commit message contains [skip ci]. Skipping build.")
@@ -1697,7 +1769,13 @@ def run_bootstrap(
 
     suite = choose_suite(ctx)
     nightly = ctx.nightly_env or suite.nightly
+    # The suite decides the heavy perf steps, else they follow NIGHTLY. There
+    # is no build-level input: CI_SUITE=functional/performance are the ways to
+    # ask for one without the other.
+    heavy_perf = nightly if suite.heavy_perf is None else suite.heavy_perf
     nightly_tag = " [NIGHTLY=1]" if nightly else ""
+    if heavy_perf != nightly:
+        nightly_tag += " [heavy perf]" if heavy_perf else " [no heavy perf]"
     suite_note = f"CI suite: {suite.name}{nightly_tag}: {suite.about}"
     print(f"--- :pipeline: Suite {suite.name}{nightly_tag} (priority {job_priority})")
     print(suite_note)
@@ -1737,10 +1815,11 @@ def run_bootstrap(
 
     # 5. Diff-aware test selection (its record, read by every stage's upload,
     # is the build's `diff-aware` meta-data), then env exports (NIGHTLY,
-    # BUILD_RUNS_TPU, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
+    # HEAVY_PERF, BUILD_RUNS_TPU, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
     _diff_aware_selection(ctx, suite, changed_files, env=child_env, repo_root=repo_root)
     if nightly:
         child_env["NIGHTLY"] = "1"
+    child_env["HEAVY_PERF"] = "1" if heavy_perf else "0"
     # Read by the `if` of pipeline_build_wheels.yml's smoke test, the one step
     # of stage 0 that holds a TPU chip. From the suite that goes up, which a
     # CI_SUITE override picks whatever ctx.runs_tpu says.
