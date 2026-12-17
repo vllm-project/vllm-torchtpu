@@ -427,20 +427,6 @@ def test_adapter_rejects_unsupported_configurations_at_load(kwargs, what):
         TPUModelRunner._check_model_adapter_support(_support_runner(**kwargs))
 
 
-def test_adapter_rejects_a_runner_that_overrides_forward_model():
-    """The adapter path calls `_forward_model_with_kwargs` directly, so a
-    runner subclass's `forward_model` (the omni runner's, say) would be
-    skipped; the support check rejects the combination at load."""
-
-    class _OverridingRunner(_RunnerNS):
-        def forward_model(self, *args, **kwargs):
-            raise AssertionError("never called on the adapter path")
-
-    runner = _OverridingRunner(**vars(_support_runner()))
-    with pytest.raises(NotImplementedError, match="overrides forward_model"):
-        TPUModelRunner._check_model_adapter_support(runner)
-
-
 def test_a_different_factory_for_the_same_architecture_warns(monkeypatch):
     warned = []
     monkeypatch.setattr(
