@@ -19,7 +19,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 
+from vllm_torchtpu.layers.adapter import vision_attention
 from vllm_torchtpu.layers.adapter.vision_attention import (
     VISION_ATTN_BACKEND_KEY,
     TpuMMEncoderAttention,
@@ -71,6 +74,38 @@ def test_vision_attn_backend_additional_config():
         vision_attn_backend(
             SimpleNamespace(additional_config={VISION_ATTN_BACKEND_KEY: True})
         )
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    "backend,chip,heads,kv_heads,dim,error",
+    [
+        ("v1", pltpu.ChipVersion.TPU_V6E, 16, 16, 64, None),
+        ("v2", pltpu.ChipVersion.TPU_7X, 2, 2, 256, None),
+        ("invalid", pltpu.ChipVersion.TPU_7X, 16, 16, 64, "must be one of"),
+        ("v2", pltpu.ChipVersion.TPU_V6E, 16, 16, 64, "requires TPU v7x"),
+        ("v2", pltpu.ChipVersion.TPU_7X, 16, 16, 320, "head_size=320"),
+        ("v2", pltpu.ChipVersion.TPU_7X, 15, 4, 64, "num_heads=15"),
+        ("v2", pltpu.ChipVersion.TPU_7X, 16, 0, 64, "num_kv_heads=0"),
+    ],
+)
+def test_vision_attention_init_config(
+    monkeypatch, backend, chip, heads, kv_heads, dim, error
+):
+    monkeypatch.setattr(vision_attention, "get_chip_version", lambda: chip)
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op", object())
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", object())
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={VISION_ATTN_BACKEND_KEY: backend},
+    )
+    with set_current_vllm_config(config):
+        if error:
+            with pytest.raises(ValueError, match=error):
+                TpuMMEncoderAttention(heads, dim, num_kv_heads=kv_heads)
+        else:
+            attn = TpuMMEncoderAttention(heads, dim, num_kv_heads=kv_heads)
+            assert attn._vision_attn_backend == backend
 
 
 def test_vision_flash_attention_pads_and_builds_segments(monkeypatch):
@@ -195,77 +230,61 @@ def test_vision_attention_v2_supports_gqa_and_batched_no_cu_seqlens(monkeypatch)
     assert torch.allclose(calls["q"].float(), torch.full((8, 16, 64), 2.0))
 
 
-@pytest.mark.parametrize("num_heads", [2, 4])
-def test_vision_attention_auto_falls_back_for_low_head_count(monkeypatch, num_heads):
-    used = []
+@pytest.mark.parametrize(
+    "backend,v7x,heads,kv_heads,dtype,batched_cu,expected",
+    [
+        ("auto", True, 2, 2, torch.bfloat16, False, "v1"),
+        ("auto", True, 4, 4, torch.bfloat16, False, "v1"),
+        ("auto", True, 8, 8, torch.bfloat16, False, "v2"),
+        ("auto", False, 16, 16, torch.bfloat16, False, "v1"),
+        ("auto", True, 16, 16, torch.float32, False, "v1"),
+        ("auto", True, 16, 16, torch.bfloat16, True, "v1"),
+        ("auto", False, 16, 4, torch.bfloat16, False, "native"),
+        ("auto", True, 4, 2, torch.bfloat16, False, "native"),
+        ("v1", True, 16, 4, torch.bfloat16, False, "native"),
+        ("v1", True, 16, 16, torch.bfloat16, False, "v1"),
+        ("v2", True, 2, 2, torch.bfloat16, False, "v2"),
+        ("v2", True, 16, 16, torch.bfloat16, False, "v2"),
+    ],
+)
+def test_vision_attention_dispatch(
+    monkeypatch, backend, v7x, heads, kv_heads, dtype, batched_cu, expected
+):
+    calls = []
 
-    def fake_v1_op(q, k, v, q_seg, kv_seg):
-        used.append("v1")
-        return q
+    def record(name):
+        def op(q, *args):
+            calls.append(name)
+            return q
 
-    def fail_v2_op(*args, **kwargs):
-        raise AssertionError("auto should fall back to v1 for low head counts")
+        return op
 
-    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op", fake_v1_op)
-    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", fail_v2_op)
-
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op", record("v1"))
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", record("v2"))
     attn = make_attention(
-        num_heads=num_heads,
+        num_heads=heads,
+        num_kv_heads=kv_heads,
         head_size=64,
         scale=64**-0.5,
-        is_tpu_v7x=True,
-        backend="auto",
+        is_tpu_v7x=v7x,
+        backend=backend,
     )
-    q = torch.ones((1, 5, num_heads, 64), dtype=torch.bfloat16)
-
-    out = attn.forward_oot(q, q, q)
-
+    monkeypatch.setattr(attn, "forward_native", record("native"))
+    batch = 2 if batched_cu else 1
+    cu = torch.tensor([0, 2, 5], dtype=torch.int32) if batched_cu else None
+    q = torch.ones((batch, 5, heads * 64), dtype=dtype)
+    kv = torch.ones((batch, 5, kv_heads * 64), dtype=dtype)
+    out = attn.forward_oot(q, kv, kv, cu_seqlens=cu)
     assert out.shape == q.shape
-    assert used == ["v1"]
+    assert calls == [expected]
 
 
-def test_vision_attention_auto_routes_8_heads_to_v2(monkeypatch):
-    used = []
-
-    def fake_v2_op(q, k, v, cu):
-        used.append("v2")
-        return q
-
-    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", fake_v2_op)
-
-    attn = make_attention(
-        num_heads=8, head_size=64, scale=64**-0.5, is_tpu_v7x=True, backend="auto"
-    )
-    q = torch.ones((1, 5, 8, 64), dtype=torch.bfloat16)
-
-    out = attn.forward_oot(q, q, q)
-
-    assert out.shape == q.shape
-    assert used == ["v2"]
-
-
-def test_vision_attention_backend_v1_overrides_v7x_v2(monkeypatch):
-    used = []
-
-    def fake_v1_op(q, k, v, q_seg, kv_seg):
-        used.append("v1")
-        return q
-
-    def fail_v2_op(*args, **kwargs):
-        raise AssertionError("v2 should be bypassed when backend is 'v1'")
-
-    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op", fake_v1_op)
-    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", fail_v2_op)
-
-    attn = make_attention(
-        num_heads=16, head_size=64, scale=64**-0.5, is_tpu_v7x=True, backend="v1"
-    )
+def test_vision_attention_forced_v2_requires_v7x(monkeypatch):
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", lambda q, *args: q)
+    attn = make_attention(num_heads=16, head_size=64, backend="v2", is_tpu_v7x=False)
     q = torch.ones((1, 5, 16, 64), dtype=torch.bfloat16)
-
-    out = attn.forward_oot(q, q, q)
-
-    assert out.shape == q.shape
-    assert used == ["v1"]
+    with pytest.raises(ValueError, match="requires TPU v7x"):
+        attn.forward_oot(q, q, q)
 
 
 @pytest.mark.parametrize(
@@ -391,7 +410,8 @@ def test_vision_flash_v2_core_normalizes_zero_padded_cu_seqlens(dim):
 
 
 @pytest.mark.tpu_test
-def test_vision_attention_forward_oot_real_v2_op_matches_native():
+@pytest.mark.parametrize("kv_heads", [16, 4])
+def test_vision_attention_forward_oot_real_v2_op_matches_native(monkeypatch, kv_heads):
     """Run forward_oot through the real pallas::vision_flash_attention_v2 op."""
     import torch_tpu  # noqa: F401
 
@@ -402,7 +422,9 @@ def test_vision_attention_forward_oot_real_v2_op_matches_native():
     heads, dim = 16, 64
     lengths = (63, 129)
     total_tokens = sum(lengths)
-    attn = TpuMMEncoderAttention(num_heads=heads, head_size=dim, scale=dim**-0.5)
+    attn = TpuMMEncoderAttention(
+        num_heads=heads, num_kv_heads=kv_heads, head_size=dim, scale=dim**-0.5
+    )
     assert attn._is_tpu_v7x
     assert attn._vision_attn_backend == "auto"
 
@@ -411,10 +433,10 @@ def test_vision_attention_forward_oot_real_v2_op_matches_native():
         (1, total_tokens, heads, dim), generator=gen, dtype=torch.bfloat16
     )
     k_cpu = torch.randn(
-        (1, total_tokens, heads, dim), generator=gen, dtype=torch.bfloat16
+        (1, total_tokens, kv_heads, dim), generator=gen, dtype=torch.bfloat16
     )
     v_cpu = torch.randn(
-        (1, total_tokens, heads, dim), generator=gen, dtype=torch.bfloat16
+        (1, total_tokens, kv_heads, dim), generator=gen, dtype=torch.bfloat16
     )
     cu_cpu = torch.tensor([0, lengths[0], total_tokens], dtype=torch.int32)
 
@@ -427,13 +449,22 @@ def test_vision_attention_forward_oot_real_v2_op_matches_native():
     )
 
     out_native = attn.forward_native(q_cpu, k_cpu, v_cpu, cu_seqlens=cu_cpu)
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("Expected the v2 kernel")
+
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op", fail_fallback)
+    monkeypatch.setattr(attn, "forward_native", fail_fallback)
+    assert attn._can_use_flash_attention_v2(q_tpu, k_tpu, v_tpu, 1, cu_tpu)
     out_oot = attn.forward_oot(q_tpu, k_tpu, v_tpu, cu_seqlens=cu_tpu)
     torch.testing.assert_close(
         out_oot.cpu().float(), out_native.float(), atol=0.02, rtol=0.02
     )
 
     torch._dynamo.reset()
-    compiled_oot = torch.compile(attn.forward_oot, fullgraph=True, dynamic=False)
+    compiled_oot = torch.compile(
+        attn.forward_oot, backend="tpu", fullgraph=True, dynamic=False
+    )
     out_compiled = compiled_oot(q_tpu, k_tpu, v_tpu, cu_seqlens=cu_tpu)
     torch.testing.assert_close(
         out_compiled.cpu().float(), out_native.float(), atol=0.02, rtol=0.02
