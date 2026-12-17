@@ -34,6 +34,7 @@ matmuls (exact: one nonzero product per output).
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 
 import jax
@@ -188,6 +189,16 @@ def _decode_tables(
     )
 
 
+class _Scalars:
+    """One int32 table of the packed SMEM scalars, from ``offset``."""
+
+    def __init__(self, ref, offset: int):
+        self.ref, self.offset = ref, offset
+
+    def __getitem__(self, i):
+        return self.ref[self.offset + i]
+
+
 def _branch(pred: jax.Array, body) -> None:
     """``body()`` under ``pred`` as a real branch: a ``pl.when`` inside a loop
     was measured to cost its body on every iteration."""
@@ -205,14 +216,9 @@ def _lane_tiles(num_tiles: int, static: bool, body) -> None:
 
 
 def _kernel(
-    qsl_ref,
-    read_slot_ref,
-    write_slot_ref,
-    total_ref,
-    first_ref,
-    end_ref,
-    fast_ref,
+    scalars_ref,
     *refs,
+    scalar_offsets: tuple[int, ...],
     kernel_size: int,
     num_slots: int,
     has_halo: bool,
@@ -224,6 +230,11 @@ def _kernel(
     decode_path: bool,
 ):
     history = kernel_size - 1
+    # One SMEM operand, unpacked: each scalar prefetch operand is its own
+    # copy at the call's start.
+    qsl_ref, read_slot_ref, write_slot_ref, total_ref, first_ref, end_ref, fast_ref = (
+        _Scalars(scalars_ref, offset) for offset in scalar_offsets
+    )
     refs = list(refs)
     x_ref = refs.pop(0)
     halo_ref = refs.pop(0) if has_halo else None
@@ -635,6 +646,8 @@ def short_conv(
     else:
         fast = jnp.zeros((1,), jnp.int32)
     scalars += (fast,)
+    scalar_offsets = (0, *itertools.accumulate(a.shape[0] for a in scalars[:-1]))
+    scalars = jnp.concatenate(scalars)
 
     def pad_tokens(a: jax.Array) -> jax.Array:
         return jnp.pad(a, ((0, padded - num_tokens), (0, 0)))
@@ -676,6 +689,12 @@ def short_conv(
     for table in decode_operands:
         in_specs.append(pl.BlockSpec(table.shape, lambda c, t, *_: (0, 0)))
         operands.append(table)
+    y_spec = block
+    if num_token_blocks == 1 and block_channels == channels:
+        # One block: the operands go in whole, in VMEM, so the call copies
+        # nothing in or out besides the slot rows.
+        in_specs = [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(in_specs)
+        y_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
     # [history, num_slots, D]: a bitcast of the pool's TPU layout.
     operands.append(jnp.transpose(pool, (1, 0, 2)))
@@ -692,6 +711,7 @@ def short_conv(
         chan_offset=chan_offset,
         scale=math.sqrt(num_tap_sets * kernel_size + 1),
         decode_path=decode_path,
+        scalar_offsets=scalar_offsets,
     )
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -706,10 +726,10 @@ def short_conv(
     y, pool_t = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=len(scalars),
+            num_scalar_prefetch=1,
             grid=(channels // block_channels, num_token_blocks),
             in_specs=in_specs,
-            out_specs=[block, pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=[y_spec, pl.BlockSpec(memory_space=pl.ANY)],
             scratch_shapes=[
                 pltpu.VMEM((num_tiles, _ROWS + block_tokens, lane), jnp.float32),
                 pltpu.VMEM((history, num_tiles, block_tokens, lane), jnp.float32),
@@ -725,11 +745,11 @@ def short_conv(
             jax.ShapeDtypeStruct((padded, channels), x.dtype),
             jax.ShapeDtypeStruct(operands[-1].shape, pool.dtype),
         ],
-        input_output_aliases={len(scalars) + len(operands) - 1: 1},
+        input_output_aliases={len(operands): 1},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary")
         ),
         interpret=interpret,
         name="inkling2_short_conv",
-    )(*scalars, *operands)
+    )(scalars, *operands)
     return y[:num_tokens], jnp.transpose(pool_t, (1, 0, 2))
