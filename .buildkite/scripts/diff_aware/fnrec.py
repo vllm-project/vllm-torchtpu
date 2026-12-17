@@ -14,7 +14,11 @@
 """Record which vLLM functions were entered, and which libraries.
 
 Adapted from vllm-project/ci-infra (Apache-2.0),
-buildkite/ci_selector/recorders/fnrec/fnrec.py at ec20a876f0b9. Changes:
+buildkite/ci_selector/recorders/fnrec/fnrec.py at ec20a876f0b9.
+TODO(https://github.com/vllm-project/ci-infra/pull/1002): Delete the local
+copies of fnrec.py, fnrec_pytest.py, and install.py once this PR merges, and
+fetch them from a pinned vllm-project/ci-infra commit instead.
+Changes:
   * FNREC_PACKAGE names the package to record (default `vllm`, as upstream);
     vllm-torchtpu sets it to `vllm_torchtpu`.
   * FNREC_TESTS_ROOT: the tests directory, for repos whose tests/ is not an
