@@ -5,26 +5,11 @@ Kept beside it unchanged (both sides kept); the helpers and imports are main's.
 """
 
 import dataclasses
-
-
-import math
-
-
-import re
-
-
 from types import SimpleNamespace
-
-
-from unittest.mock import MagicMock, PropertyMock, patch
-
+from unittest.mock import MagicMock, patch
 
 import pytest
-
-
 import torch
-
-
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -35,87 +20,31 @@ from vllm.config import (
     get_current_vllm_config_or_none,
     set_current_vllm_config,
 )
-
-
-from vllm.model_executor.layers.attention import Attention, MLAAttention
-
-
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-
-
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-
-
-from vllm.v1.attention.backend import AttentionType
-
-
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-
-
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheTensor,
     MambaSpec,
-    MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
-
-
-from vllm.v1.worker.utils import AttentionGroup
-
 
 from tests.runner.runner_input_test_utils import (
     attention_layer_mock as _attention_layer_mock,
 )
-
-
-from vllm_torchtpu import utils
-
-
-from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
-
-
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
-    PallasBatchedRPAAttentionBackend,
     PallasMLAttentionBackend,
-    VllmTPUDeepseekV32IndexerBackend,
 )
-
-
-from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
-    RunLocalStateSpec,
-)
-
-
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
-
-
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
-
-
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
-
-from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
-
-
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
-    check_kv_caches_cover_block_ids,
     copy_kv_blocks,
-    sparse_mla_page_size_bytes,
 )
-
-
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-
-
-from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
 
 class DummyMamba(MambaBase):
