@@ -365,6 +365,11 @@ class DenseKernel:
         return self.pages[slot * self.page_count + i]
 
 
+# SMEM page tables: a step reads those of tiles t to t + 3 while t + 4 loads
+# (5 live); 8 keeps the slot a bit mask.
+PAGE_TABLE_SLOTS = 8
+
+
 class DenseQueryBlock(ABC):
     """Shared page-table and output ring for a group of query rows."""
 
@@ -378,7 +383,7 @@ class DenseQueryBlock(ABC):
         """Return request row and local tile, followed by any prefetch metadata."""
 
     def page_slot(self, tile):
-        return (self.tile_base + tile) & 3
+        return (self.tile_base + tile) & (PAGE_TABLE_SLOTS - 1)
 
     def output_slot(self, tile):
         return 2 * self.q_slot + (tile & 1)
@@ -442,9 +447,9 @@ def _call_dense(
         pltpu.VMEM((config.key_buffers, key_rows, dim), jnp.int32),
         pltpu.VMEM((4, tile, key_tile), jnp.float32),
         pltpu.SMEM((8,), jnp.int32),
-        pltpu.SMEM((4 * table.shape[-1],), jnp.int32),
+        pltpu.SMEM((PAGE_TABLE_SLOTS * table.shape[-1],), jnp.int32),
     )
-    sems = ((config.key_buffers,), write_shape, (2,), (4,))
+    sems = ((config.key_buffers,), write_shape, (2,), (PAGE_TABLE_SLOTS,))
     if pad_tail:
         buffers += (pltpu.VMEM((tile, key_tile), jnp.float32),)
         sems += ((2,),)

@@ -117,6 +117,9 @@ _FINE_WINDOW_SIZES = (_GROUP, 16, 32)
 _COARSE_TAIL_CAP = 16
 # Pages scanned per scalar bitmask check when a tile contains an invalid (-1) hole.
 _INVALID_SCAN_CHUNK = 8
+# Step t loads the page table of tile t + 4, so tile t + 3's is ready when step t
+# issues its pages (waiting for it in the same step cost 0.37 ms at 135K keys).
+_TABLE_AHEAD = 4
 
 
 def _detect_resident(offsets, lengths, begin, end, q_tile):
@@ -192,19 +195,21 @@ class _DenseKernel(common.DenseKernel):
             lax.fori_loop(0, self.counts[6 + pair], lambda i, _: row.wait(), None)
             self.counts[6 + pair] = jnp.int32(0)
 
-    def load_pages(self, first, count, page_slot, slot, limit=None):
-        rows = self.layout.page_rows
+    def load_page(self, index, row, slot, size):
+        record = self.pages[index]
+        mask = 0x7FFFFFFF & -(1 << self.row_shift)
+        address = lax.shift_right_logical(record & mask, jnp.int32(self.row_shift))
+        high = (record < 0).astype(jnp.int32)
+        banks = [bank.at[pl.ds(address, size)] for bank in self.pool]
+        dst = self.keys.at[slot, pl.ds(row, size)]
+        src = banks[0] if len(banks) == 1 else pl.select_ref(high, *banks)
+        pltpu.make_async_copy(src, dst, self.read_sem.at[slot]).start()
+
+    def load_pages(self, first, count, page_slot, slot):
+        rows, base = self.layout.page_rows, page_slot * self.page_count
         for delta in range(count):
             i = first + delta
-            record = self.page_record(i, page_slot)
-            mask = 0x7FFFFFFF & -(1 << self.row_shift)
-            address = lax.shift_right_logical(record & mask, jnp.int32(self.row_shift))
-            high = (record < 0).astype(jnp.int32)
-            size = rows if limit is None else jnp.where(i < limit, rows, 1)
-            banks = [bank.at[pl.ds(address, size)] for bank in self.pool]
-            dst = self.keys.at[slot, pl.ds(i * rows, size)]
-            src = banks[0] if len(banks) == 1 else pl.select_ref(high, *banks)
-            pltpu.make_async_copy(src, dst, self.read_sem.at[slot]).start()
+            self.load_page(base + i, i * rows, slot, rows)
 
     def wait_keys(self, slot, pages, extra_rows=0):
         src = self.keys.at[slot, pl.ds(0, pages * self.layout.page_rows + extra_rows)]
@@ -240,7 +245,7 @@ class _DenseKernel(common.DenseKernel):
                 self.query_bounds[0], self.lengths, self.begin, self.end, self.q_tile
             )
         self.copy_queries(query, 0)
-        state = (*groups, tuple(map(self.limit, groups)), zero, zero, zero)
+        state = (*groups, tuple(map(self.limit, groups)), zero, zero, zero, zero)
         lax.while_loop(
             lambda s: s[0].start < self.end, lambda s: _QueryBlock(self, s).run(), state
         )
@@ -253,7 +258,7 @@ class _QueryBlock(common.DenseQueryBlock):
     """Score each tile with unmasked coarse+fine windows and VMEM fixups."""
 
     def __init__(self, kernel, state):
-        *groups, limits = state[:-3]
+        *groups, limits, self.sent = state[:-3]
         self.groups = (*groups, kernel.next_query(groups[-1]))
         self.limits = (*limits, kernel.limit(self.groups[-1]))
         self.ends = tuple(accumulate(pl.cdiv(n, kernel.key_tile) for n in self.limits))
@@ -504,6 +509,22 @@ class _QueryBlock(common.DenseQueryBlock):
             )
             self._recompute_maxima_group(slot, first_part)
 
+    def issue(self, first, count):
+        """Issue pages [first, first + count) of a coarse window's budget.
+
+        The budget goes to the rest of tile + 2, then tile + 3, then one-row
+        fillers into tile + 3's free buffer, which the step waits for.
+        """
+        rows = self.k.layout.page_rows
+        for j in range(first, first + count):
+            own = j < self.remain
+            self.k.load_page(
+                jnp.where(own, self.own_index, self.next_index) + j,
+                jnp.where(own, self.own_row, self.next_row) + j * rows,
+                jnp.where(own, self.future_slot, self.next_slot),
+                jnp.where(j < self.whole, rows, 1),
+            )
+
     def emit(self, tile, count, start=0, *, prefetch=False):
         k, pending = self.k, {}
         depth = k.config.issue_depth
@@ -542,8 +563,7 @@ class _QueryBlock(common.DenseQueryBlock):
         for stage in range(tasks + depth):
             if prefetch and stage < tasks:
                 first = page(stage)
-                dma = self.future_table, self.prefetch_slot(tile), self.dma_pages
-                k.load_pages(first, page(stage + 1) - first, *dma)
+                self.issue(first, page(stage + 1) - first)
             if stage < tasks:
                 if schedule is not None:
                     g, which, _ = schedule[stage]
@@ -565,7 +585,7 @@ class _QueryBlock(common.DenseQueryBlock):
                 scores = _paired_scores(logits, self.weights, k.heads, k.sublanes)
                 store(done, scores, complete=(done % _GROUP == _GROUP - 1))
 
-    def step_tile(self, tile, _):
+    def step_tile(self, tile, sent):
         k, future, output = self.k, tile + 2, self.output_slot(tile)
         self.live = self.live_keys(tile, self.limits[0])
         count = pl.cdiv(self.live, k.mxu_size)
@@ -574,11 +594,15 @@ class _QueryBlock(common.DenseQueryBlock):
 
             @pl.when(jnp.logical_not(k.resident))
             def wait_streamed():
-                pl.when(tile + 3 < self.table_tiles)(partial(self.load_table, tile + 3))
+                pl.when(tile + _TABLE_AHEAD < self.table_tiles)(
+                    partial(self.load_table, tile + _TABLE_AHEAD)
+                )
                 k.wait_keys(self.key_slot(tile), pages)
 
         else:
-            pl.when(tile + 3 < self.table_tiles)(partial(self.load_table, tile + 3))
+            pl.when(tile + _TABLE_AHEAD < self.table_tiles)(
+                partial(self.load_table, tile + _TABLE_AHEAD)
+            )
             k.wait_keys(self.key_slot(tile), pages)
         k.wait_slot(output, k.counts[output])
 
@@ -642,12 +666,28 @@ class _QueryBlock(common.DenseQueryBlock):
             if k.tiles == 1
             else future < self.total_tiles
         )
+        # A coarse window issues as many pages as it scores: what is left of
+        # tile + 2 (`sent` went out a step earlier), then tile + 3. A one-row
+        # filler costs the DMA engine more than a whole page: a short last tile
+        # left 481 of them per query group (13 us at 135K keys).
+        needed = pl.cdiv(coarse_frags * k.mxu_size, k.layout.page_size)
         future_pages = self.owner(future)[2]
-        self.dma_pages = jnp.where(active, future_pages, 0)
+        self.sent = sent
+        self.remain = jnp.where(active, future_pages - sent, 0)
+        ahead = active & (future + 1 < self.total_tiles) & (needed > self.remain)
+        self.whole = self.remain + jnp.where(ahead, self.owner(future + 1)[2], 0)
         self.future_table = self.page_slot(jnp.where(active, future, tile))
-        pl.when(active)(partial(self.load_table, future, wait=True))
+        self.future_slot = self.prefetch_slot(tile)
+        self.next_table = self.page_slot(jnp.where(ahead, future + 1, tile))
+        self.next_slot = self.key_slot(future + 1)
+        self.own_index = self.future_table * k.page_count + sent
+        self.next_index = self.next_table * k.page_count - self.remain
+        self.own_row = sent * k.layout.page_rows
+        self.next_row = -self.remain * k.layout.page_rows
+        pl.when(active & (sent == 0))(partial(self.load_table, future, wait=True))
+        pl.when(ahead)(partial(self.load_table, future + 1, wait=True))
         fetch = partial(self.prefill, future, future_pages, wait=False)
-        pl.when(active & jnp.logical_not(has_coarse))(fetch)
+        pl.when(active & jnp.logical_not(has_coarse))(partial(fetch, sent))
 
         coarse_branches = tuple(partial(emit, s, prefetch=True) for s in coarse_sizes)
         if k.tiles == 1:
@@ -664,9 +704,10 @@ class _QueryBlock(common.DenseQueryBlock):
         else:
             pl.when(has_coarse)(lambda: lax.switch(coarse_idx, coarse_branches))
 
-        needed = pl.cdiv(coarse_frags * k.mxu_size, k.layout.page_size)
-        spare = needed - self.dma_pages
-        pl.when(active & has_coarse & (spare < 0))(partial(fetch, needed))
+        spare = needed - self.whole
+        pl.when(active & has_coarse & (needed < self.remain))(
+            partial(fetch, sent + needed)
+        )
         wait_spare = (
             jnp.logical_not(k.resident) & has_coarse & (spare > 0)
             if k.tiles == 1
@@ -682,8 +723,10 @@ class _QueryBlock(common.DenseQueryBlock):
 
         self.mask_outputs(tile, pages, count, scored_frags, first_invalid)
         self.publish(tile, fragments=count if k.trim else None)
-        pl.when(wait_spare)(partial(k.wait_keys, self.prefetch_slot(tile), 0, spare))
+        pl.when(wait_spare)(partial(k.wait_keys, self.next_slot, 0, spare))
         k.counts[output] = self.groups[0].count
+        next_sent = jnp.minimum(needed, self.whole) - self.remain
+        return jnp.where(ahead, next_sent, 0)
 
     def run(self):
         k, query, q_slot = self.k, self.groups[0], self.q_slot
@@ -726,7 +769,9 @@ class _QueryBlock(common.DenseQueryBlock):
 
             def _prepare_stream():
                 first = jnp.where(self.step == 0, 0, self.total_tiles)
-                pl.loop(first, jnp.minimum(3, self.table_tiles))(self.load_table)
+                pl.loop(first, jnp.minimum(_TABLE_AHEAD, self.table_tiles))(
+                    self.load_table
+                )
 
                 @pl.loop(self.ready, jnp.minimum(2, self.total_tiles))
                 def prefetch(i):
@@ -738,7 +783,7 @@ class _QueryBlock(common.DenseQueryBlock):
         else:
             # Prefetch only tiles beyond the previous group's lookahead.
             first = jnp.where(self.step == 0, 0, self.total_tiles)
-            pl.loop(first, jnp.minimum(3, self.table_tiles))(self.load_table)
+            pl.loop(first, jnp.minimum(_TABLE_AHEAD, self.table_tiles))(self.load_table)
             ready = jnp.minimum(2, self.total_tiles - self.tile_count)
 
             @pl.loop(self.ready, jnp.minimum(2, self.total_tiles))
@@ -763,9 +808,10 @@ class _QueryBlock(common.DenseQueryBlock):
             )
 
         if k.tiles == 1:
-            pl.when(scored)(partial(self.step_tile, jnp.int32(0), None))
+            step = partial(self.step_tile, jnp.int32(0))
+            sent = lax.cond(scored, step, lambda sent: sent, self.sent)
         else:
-            lax.fori_loop(0, self.tile_count, self.step_tile, None)
+            sent = lax.fori_loop(0, self.tile_count, self.step_tile, self.sent)
 
         if k.pad_tail:
             pad = partial(self.publish, padding=True)
@@ -777,7 +823,7 @@ class _QueryBlock(common.DenseQueryBlock):
             if k.tiles == 1
             else self.tile_base + self.tile_count
         )
-        return *self.groups[1:], self.limits[1:], self.step + 1, base, ready
+        return *self.groups[1:], self.limits[1:], sent, self.step + 1, base, ready
 
 
 @jax.jit(static_argnames=_DENSE_V2_STATIC_ARGS)
@@ -835,6 +881,8 @@ def fp8_paged_mqa_logits(
         if inner:
             plan.append((_INNER, inner, slice(0, inner)))
     direct = packed_shape and aligned and not plan and tile == slots
+    if config.key_buffers < 4:
+        raise ValueError("Tiles t to t + 3 each need their own K buffer")
     if not (plan or direct):
         raise NotImplementedError(
             "fp8_paged_mqa_logits requires TPU v7 with 4-fragment aligned key tiles "
