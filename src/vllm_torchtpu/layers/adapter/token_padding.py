@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import torch
 
+import vllm_torchtpu.envs as envs
+
 _padding_state: "TokenPaddingState | _RowSubsetPadding | None" = None
 
 
@@ -184,7 +186,14 @@ def _local_padding_mask(
     so every TP rank traces the same graph.
     """
     if not is_sequence_parallel:
-        return state.get_local_padding_mask(num_tokens)
+        mask = state.get_local_padding_mask(num_tokens)
+        rank = getattr(state, "sequence_parallel_rank", None)
+        if rank is not None and envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS:
+            # A sequence-parallel model running a bucket with every token on
+            # every rank (TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS): read the rank
+            # as the sharded trace does, so both traces lift the same inputs.
+            mask = mask.unsqueeze(0).index_select(0, rank * 0)[0]
+        return mask
     if isinstance(state, _RowSubsetPadding):
         # This rank's shard is a slice of the step's rows in step order; a
         # selection has no such shard.

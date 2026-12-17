@@ -162,6 +162,58 @@ def test_use_sp_follows_the_token_layout(dp_size, sequence_parallel, use_sp):
     assert seen[0][4] is use_sp
 
 
+@pytest.mark.parametrize("min_tokens", [0, 256], ids=["off", "on"])
+def test_sequence_parallel_builds_a_replicated_token_op(min_tokens):
+    """With TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS, an SP layer also gets an op
+    for replicated tokens (use_sp=False), keeping the scatter mode."""
+    seen = []
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    with patch.object(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", min_tokens):
+        _prebuild(
+            layer,
+            build_op=lambda *args, **kw: seen.append(args) or f"op{len(seen)}",
+            additional_config={"tpu_moe_remote_scatter": True},
+        )
+    replicated = getattr(layer, bridge.ROUTING_MOE_REPLICATED_OP_ATTR)
+    if not min_tokens:
+        assert replicated is None and len(seen) == 1
+        return
+    assert replicated == "op1"
+    assert [(args[3], args[4]) for args in seen] == [(True, False), (True, True)]
+
+
+def test_replicated_tokens_run_the_replicated_op():
+    """Inside replicated_tokens() the layer's replicated op runs, and padding
+    is read from the whole step's mask rather than this rank's shard."""
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    layer.register_buffer(
+        bridge.ROUTING_MOE_EP_SHARD_IDX_ATTR, torch.tensor([0], dtype=torch.int32)
+    )
+    calls = []
+    owner = SimpleNamespace()
+    setattr(owner, bridge.ROUTING_MOE_OP_ATTR, lambda *args: calls.append("sp"))
+    setattr(
+        layer,
+        bridge.ROUTING_MOE_REPLICATED_OP_ATTR,
+        lambda *args: calls.append(args[1].tolist()),
+    )
+    state = token_padding.TokenPaddingState.create(
+        8, "cpu", sequence_parallel_rank=1, sequence_parallel_size=2
+    )
+    state.update(2, 4)
+    token_padding.set_padding_state(state)
+    try:
+        with (
+            patch.object(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True),
+            bridge.replicated_tokens(),
+        ):
+            ids = torch.ones(4, 2, dtype=torch.int64)
+            bridge.routing_moe(owner, layer, torch.ones(4, 8), torch.ones(4, 2), ids)
+    finally:
+        token_padding.set_padding_state(None)
+    assert calls == [[[1.0, 1.0], [1.0, 1.0], [0.0, 0.0], [0.0, 0.0]]]
+
+
 def test_forward_passes_the_layer_and_the_router_output():
     """routing_moe hands the op the router's top-k (ids as int32), the layer's
     experts and scales, and the EP shard index prebuild put on the layer."""

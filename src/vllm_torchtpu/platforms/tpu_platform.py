@@ -2079,6 +2079,11 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
             "parallelism (prefill_context_parallel_size="
             f"{parallel_config.prefill_context_parallel_size})."
         )
+    if envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS and not envs.TPU_USE_ROUTING_MOE:
+        # Only the routing MoE op is built for both token layouts.
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS needs TPU_USE_ROUTING_MOE=1."
+        )
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         logger.warning(
             "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1 "

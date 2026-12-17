@@ -23,6 +23,8 @@ serves every bucket under TPU_MOE_SEQUENCE_PARALLEL=1:
   preserve exact symbolic output dimensions across TorchDynamo traces.
 - The pad before the reduce-scatter is eliminated, removing redundant padding
   computations across layers.
+- Buckets below TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS keep every token on every
+  rank (`shards_tokens`).
 """
 
 from itertools import islice
@@ -32,12 +34,14 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.models import qwen3_next
 from vllm.sequence import IntermediateTensors
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -52,6 +56,23 @@ def _check_tokens_divide_by_tp(num_tokens: int) -> None:
         torch._check(num_tokens % tp_size == 0)
 
 
+def shards_tokens(num_tokens: int | torch.SymInt) -> bool:
+    """Whether a sequence-parallel model shards this bucket's tokens over TP.
+
+    Below TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS every rank keeps every token:
+    a layer then costs one attention all-reduce plus the routing MoE's output
+    all-gather, where sharded tokens cost the input, token and top-k
+    all-gathers plus the attention reduce-scatter. A trace that cannot branch
+    on the token count (`can_branch_on_token_count`) shards every bucket.
+    """
+    min_tokens = envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS
+    return not (
+        min_tokens
+        and shape_variants.can_branch_on_token_count()
+        and num_tokens < min_tokens
+    )
+
+
 def patched_decoder_layer_forward(
     self,
     hidden_states: torch.Tensor,
@@ -60,6 +81,10 @@ def patched_decoder_layer_forward(
     **kwargs: object,
 ):
     full_num_tokens = positions.shape[-1]
+    replicated = self.use_attn_reduce_scatter_for_moe and not shards_tokens(
+        full_num_tokens
+    )
+    sharded = self.use_attn_reduce_scatter_for_moe and not replicated
 
     if residual is None:
         residual = hidden_states
@@ -67,7 +92,7 @@ def patched_decoder_layer_forward(
     else:
         hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-    if self.use_attn_reduce_scatter_for_moe:
+    if sharded:
         hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
         hidden_states = hidden_states.narrow(0, 0, full_num_tokens)
 
@@ -91,17 +116,25 @@ def patched_decoder_layer_forward(
                 self.attn_layer_scale.to(hidden_states.dtype) + 1
             )
 
-    if self.use_attn_reduce_scatter_for_moe:
+    if sharded:
         _check_tokens_divide_by_tp(full_num_tokens)
         hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
+    elif replicated:
+        hidden_states = tensor_model_parallel_all_reduce(hidden_states)
 
     # Fully Connected
     hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-    if self.use_attn_reduce_scatter_for_moe:
+    if sharded:
         hidden_states = self.mlp(
             hidden_states,
             already_sequence_parallel=True,
         )
+    elif replicated:
+        # Deferred like fp8's: routing_moe imports torch.tpu's Pallas bridge.
+        from vllm_torchtpu.layers.adapter import routing_moe
+
+        with routing_moe.replicated_tokens():
+            hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
     else:
         hidden_states = self.mlp(hidden_states)
 
@@ -163,9 +196,15 @@ def patched_model_forward(
 
     assert isinstance(hidden_states, torch.Tensor)
     full_num_tokens = positions.shape[-1]
-    if self.use_sequence_parallel:
+    sharded = self.use_sequence_parallel and shards_tokens(full_num_tokens)
+    if sharded:
         _check_tokens_divide_by_tp(full_num_tokens)
         hidden_states = qwen3_next.sequence_parallel_chunk(hidden_states)
+    elif self.use_sequence_parallel:
+        # Sized by the positions' token count, as the sharded trace's layers
+        # are after their all-gather: both traces then lift the same symbolic
+        # inputs, so shape_variants can hand buckets between them.
+        hidden_states = hidden_states.narrow(0, 0, full_num_tokens)
 
     aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
     for layer_idx, layer in enumerate(
@@ -187,7 +226,7 @@ def patched_model_forward(
             {"hidden_states": hidden_states, "residual": residual}
         )
     hidden_states, _ = self.norm(hidden_states, residual)
-    if self.use_sequence_parallel:
+    if sharded:
         hidden_states, aux_hidden_states = all_gather_sharded_stream(
             hidden_states, aux_hidden_states, full_num_tokens
         )
