@@ -166,6 +166,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
+    VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION: bool = False
     VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S: float = 60.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
@@ -215,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_S3_SUBMARKS: bool = False
 
 
 def env_with_choices(
@@ -1180,6 +1182,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S": env_float(
         "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S", 30.0
     ),
+    # On a pipeline Stage-3 producer, enqueue the finishing-step KV sync in
+    # process_send_load without waiting, record a device event behind it, and
+    # park the step's send registration until the next process_send_load drains
+    # it (distributed/kv_transfer/stage3_send_park.py). Host-only; default off.
+    "VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION": env_bool(
+        "VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION", default=False
+    ),
     # Stage-3 consumer workers under QWEN4_EXP_PD_LOCAL_ADMISSION
     # (distributed/kv_transfer/tpu_connector.py): how long a rank keeps a native
     # receive terminal whose source request ID it has not bound yet (its own
@@ -1395,6 +1404,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Diagnostic sub-marks for Stage-3 KV load submit phases
+    # (distributed/kv_transfer/stage3_async.py; host-only).
+    "VLLM_TPU_S3_SUBMARKS": env_bool("VLLM_TPU_S3_SUBMARKS", default=False),
 }
 
 

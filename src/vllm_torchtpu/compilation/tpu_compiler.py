@@ -214,6 +214,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
+    # Host-only parked Stage-3 send registration on pipeline producers
+    # (distributed/kv_transfer/stage3_send_park.py).
+    "VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION",
     # Run:AI streamer host buffer cap; changes CPU streaming buffers during
     # weight load. Any downstream shift in post-load HBM fragmentation and
     # KV block count is already hashed through cache_config.num_gpu_blocks below.
@@ -230,6 +233,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # compiled graphs see the same bucketed inputs regardless of its value.
     "TPU_RAIDEN_HANDOFF_ALIGN_TOKENS",
     "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S",
+    "VLLM_TPU_S3_SUBMARKS",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank

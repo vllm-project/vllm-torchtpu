@@ -189,6 +189,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Selects `"controller"` or `"host"` KV cache resharding when Prefill and Decode topologies differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
+| `VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION` | `False` | On a pipeline Stage-3 KV producer, enqueues the finishing-step KV materialization without waiting, records a device event behind it, and parks send registration until the next `process_send_load` drains it once the event completes. |
 | `TPU_RAIDEN_HANDOFF_ALIGN_TOKENS` | `0` | Stage-3 producers of state-bearing (Mamba / request-state) models: end the handoff on a multiple of this many tokens instead of one token short of the prompt, so the published running state sits on a block boundary so the decode can cache it and the next turn can hit there. 0 keeps the one-token handoff. Prompts shorter than one alignment unit also keep it. |
 | `VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S` | `60.0` | Stage-3 consumer workers under QWEN4_EXP_PD_LOCAL_ADMISSION (distributed/kv_transfer/tpu_connector.py): how long a rank keeps a native receive terminal whose source request ID it has not bound yet (its own submit pass for that load has not run), replaying it once the binding exists; past that the terminal is dropped. 0 drops such a terminal at once. Host-only. |
 
@@ -257,3 +258,13 @@ Enable the Raiden backend via `weight_transfer_config=WeightTransferConfig(backe
 | `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when `init_info` omits `parallelism`. |
 | `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when `init_info` omits `bind_ip` (falls back to `get_ip()`). |
 | `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `init_weight_transfer_engine` and computes per-worker L1 checksums on `update_weights`. |
+
+---
+
+## 9. Prefill/Decode Serving Options (Qwen3.8 configuration)
+
+Host or kernel options of the prefill/decode configuration validated for Qwen3.8. Each defaults to unset or off, which keeps the stock behaviour; a key that changes a compiled program is keyed into the compile cache only when set.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_TPU_S3_SUBMARKS` | `False` | Diagnostic sub-marks for Stage-3 KV load submit phases (distributed/kv_transfer/stage3_async.py; host-only). |
