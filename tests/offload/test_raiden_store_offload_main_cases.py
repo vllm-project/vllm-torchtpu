@@ -1,16 +1,3 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 """Main's test cases for `test_raiden_store_offload.py` that the submitted version
 of that file does not carry.
 
@@ -18,17 +5,43 @@ Kept beside it unchanged (both sides kept); the helpers and imports are main's.
 """
 
 import contextlib
+
+
 import enum
+
+
 import os
+
+
 import sys
+
+
+import tempfile
+
+
 import types
+
+
 import unittest
+
+
 from dataclasses import dataclass
+
+
 from types import SimpleNamespace
+
+
 from unittest.mock import MagicMock, patch
 
+
 import torch
+
+
 from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    Locality,
+    LookupResult,
+    Medium,
     OffloadKey,
     ReqContext,
     make_offload_key,
@@ -512,6 +525,36 @@ def _full_attention_backend_patches(backend=None, dense_backend=None):
         yield selector
 
 
+class TestRaidenStoreWorkerStub(unittest.TestCase):
+    def test_spec_warns_when_controller_port_in_ephemeral_range(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        with (
+            patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)),
+            patch.object(rs.logger, "warning") as warning,
+        ):
+            default_spec = _build_spec({})
+            self.assertEqual(default_spec.raiden_controller_port, 27800)
+            warning.assert_not_called()
+
+            ephemeral_spec = _build_spec({"raiden_controller_port": 48800})
+            self.assertEqual(ephemeral_spec.raiden_controller_port, 48800)
+            warning.assert_called_once()
+            rendered = warning.call_args.args[0] % warning.call_args.args[1:]
+            self.assertIn("48800", rendered)
+            self.assertIn("32768..60999", rendered)
+            self.assertIn("raiden_controller_port", rendered)
+
+            warning.reset_mock()
+            dp_offset_spec = _build_spec(
+                {"raiden_controller_port": 32766}, dp_rank_local=2
+            )
+            self.assertEqual(dp_offset_spec.raiden_controller_port, 32768)
+            warning.assert_called_once()
+            dp_rendered = warning.call_args.args[0] % warning.call_args.args[1:]
+            self.assertIn("base=32766 + dp_rank_local=2", dp_rendered)
+
+
 def _isolate_storage_env(test: unittest.TestCase) -> None:
     """Run `test` with no storage-tier variables and a seeded hash."""
     prefixes = ("RAIDEN_STORAGE_", "EXPERIMENTAL_RAIDEN_STORAGE_")
@@ -763,6 +806,7 @@ def _replay_store_kwargs(manager_kwargs):
 def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False):
     """Arguments of TPURaidenOffloadingScheduler for a full-attention model,
     with a Mamba group as well if `hybrid`."""
+    import torch
     from vllm.v1.kv_cache_interface import (
         FullAttentionSpec,
         KVCacheConfig,
