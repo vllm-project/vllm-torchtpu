@@ -176,7 +176,9 @@ def libtpu_flags() -> list[str]:
     when the module loads, after env_override's import defaults and JAX's
     launch barrier (Ruling 138 L654: the live process, never a file), without
     the dump flags (``DUMP_FLAG_PREFIXES``)."""
-    flags = os.environ.get("LIBTPU_INIT_ARGS", "").split()
+    from vllm_torchtpu.env_override import experimental_libtpu_init_args
+
+    flags = experimental_libtpu_init_args()
     return effective_flags([f for f in flags if not f.startswith(DUMP_FLAG_PREFIXES)])
 
 
@@ -204,9 +206,11 @@ def process_fields() -> dict[str, Any]:
     compares beyond the flags and versions (Ruling 137 L648, L651): the fori
     patch, and the CMP_TARGET_HARDWARE Compare's builder reads in the
     declared load."""
+    from vllm_torchtpu import envs
+
     return {
         "fori_patch": fori_patch_applied(),
-        "cmp_target_hardware": os.environ.get("CMP_TARGET_HARDWARE"),
+        "cmp_target_hardware": envs.CMP_TARGET_HARDWARE,
     }
 
 
@@ -1948,7 +1952,9 @@ def cap_refusal_of(spec):
 def fake_plugin() -> bool:
     """Whether this process runs on the fake TPU PJRT plugin (servecpu2's
     libfakepjrt.so: resource gate B's CPU compile), never real chips."""
-    return os.environ.get("TPU_LIBRARY_PATH", "").endswith("libfakepjrt.so")
+    from vllm_torchtpu import envs
+
+    return (envs.TPU_LIBRARY_PATH or "").endswith("libfakepjrt.so")
 
 
 def check_real_chip_arm(program, fake: bool) -> None:

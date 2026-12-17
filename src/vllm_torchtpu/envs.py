@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     TPU_ACCELERATOR_TYPE: str | None = None
     TPU_NAME: str | None = None
     TPU_LIBRARY_PATH: str | None = None
+    CMP_TARGET_HARDWARE: str | None = None
     TPU_WORKER_ID: str | None = None
     TPU_VISIBLE_DEVICE_PATHS: str = ""
     LWS_WORKER_INDEX: int | None = None
@@ -771,6 +772,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # other than the pip package's own libtpu.so takes precedence over an
     # installed libtpu package, so it is used to identify the loaded library.
     "TPU_LIBRARY_PATH": lambda: os.getenv("TPU_LIBRARY_PATH", None),
+    # Process setting the W0 program loader records raw (None when unset) in
+    # a stored program's key and compares at load (runner/w0_program.py
+    # process_fields). Not set by this package.
+    "CMP_TARGET_HARDWARE": lambda: os.getenv("CMP_TARGET_HARDWARE"),
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
     # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
