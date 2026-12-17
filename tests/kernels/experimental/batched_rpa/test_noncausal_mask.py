@@ -282,3 +282,35 @@ def test_kernel_name_marks_noncausal():
     )
     assert not kernel.get_kernel_name(causal).endswith("-nc")
     assert kernel.get_kernel_name(noncausal).endswith("-nc")
+
+
+@pytest.mark.parametrize("bq_start", [0, 8])
+def test_cache_only_mask_is_causal_and_cache_end(bq_start):
+    # CACHE_ONLY queries start at the cache length (q_offsets), so the mask,
+    # which keeps only the key bound, equals causal AND key < cache end.
+    cfgs = _make_cfgs(
+        True, cp_group_size=8, attention_scope=configs.AttentionScope.CACHE_ONLY
+    )
+    heads = cfgs.aligned_num_q_heads_per_kv_head
+    rows = (BQ_SZ - bq_start) * heads
+    # (cache length, k_id): a full tile, a tile the cache ends in, one past it.
+    lanes = [(64, 32), (50, 32), (40, 64)]
+    step_meta = kernel.ComputeMetadata(
+        causal_offset=[jnp.int32(k_id - cache) for cache, k_id in lanes],
+        local_k_end=[jnp.int32(cache - k_id) for cache, k_id in lanes],
+    )
+    masks = kernel.generate_mask(
+        (len(lanes), NUM_KV_HEADS, rows, BKV_SZ),
+        bq_start=bq_start,
+        step_meta=step_meta,
+        stitch_meta=_stitch_meta(),
+        cfgs=cfgs,
+    )
+    shape = (NUM_KV_HEADS, rows, BKV_SZ)
+    for (cache, k_id), actual in zip(lanes, masks):
+        q_pos = cache + bq_start + np.arange(rows)[:, None] // heads
+        k_pos = k_id + np.arange(BKV_SZ)[None, :]
+        want = (q_pos >= k_pos) & (k_pos < cache)
+        np.testing.assert_array_equal(
+            np.broadcast_to(np.asarray(actual), shape), np.broadcast_to(want, shape)
+        )

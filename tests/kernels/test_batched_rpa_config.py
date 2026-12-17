@@ -246,3 +246,62 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+@pytest.mark.parametrize(
+    "scope", [configs.AttentionScope.CACHE_ONLY, configs.AttentionScope.NEW_TOKENS_ONLY]
+)
+def test_dcp_pass_tiles(scope):
+    """Qwen3.8 TP32/DCP8 HND passes: the cache pass sees 16 gathered q heads, the
+    new-token pass 2. Decode tiles run as one query chunk; new-token tiles stay
+    small; a cache prefill that fits only minimum tiles for two sequences runs one."""
+    heads = 16 if scope == configs.AttentionScope.CACHE_ONLY else 2
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=heads, num_kv_heads=1, head_dim=256, mask_value=-1e9
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=16,
+        page_size=128,
+        total_q_tokens=2048,
+        num_page_indices=16 * 260,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+        cp_group_size=8,
+        attention_scope=scope,
+        return_lse=True,
+    )
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        decode, prefill = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, 64 * 1024 * 1024, decode_query_size=4
+        )
+    assert decode.bq_sz == decode.bq_c_sz == 4
+    if scope == configs.AttentionScope.NEW_TOKENS_ONLY:
+        assert decode.bkv_sz == 256
+        assert prefill.bkv_sz == prefill.bq_sz == 512
+        assert prefill.batch_size == 2
+    else:
+        assert decode.bkv_sz == 3072
+        assert prefill.bkv_sz == prefill.bq_sz == 512
+        assert prefill.batch_size == 1
+
+        # The one-sequence prefill fallback is for the CACHE_ONLY pass only.
+        full_cfg = dataclasses.replace(
+            serve_cfg, attention_scope=configs.AttentionScope.FULL, cp_group_size=None
+        )
+        with patch(
+            "jax.experimental.pallas.tpu.get_tpu_info",
+            return_value=_create_mock_tpu_info(
+                7, chip_version="v7x", mxu_column_size=256
+            ),
+        ):
+            _, full_prefill = wrapper.calculate_block_sizes(
+                model_cfg, full_cfg, 64 * 1024 * 1024, decode_query_size=4
+            )
+        assert full_prefill.batch_size == 2
+        assert full_prefill.bkv_sz == 256
