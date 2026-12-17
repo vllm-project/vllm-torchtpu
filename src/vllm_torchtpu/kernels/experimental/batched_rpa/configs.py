@@ -187,6 +187,10 @@ class ServingConfigs:
     # and no new tokens copy its pages with static offsets and sizes, behind
     # one branch per step.
     static_full_block_copies: bool = False
+    # Pages per physically contiguous run: logical pages [r * n, (r + 1) * n) of
+    # every sequence occupy consecutive physical pages, as when vLLM expands
+    # each manager block into its kernel pages. None: no such guarantee.
+    kv_run_pages: int | None = None
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -228,6 +232,37 @@ class ServingConfigs:
             kv_bits = jax.dtypes.itemsize_bits(self.dtype_kv)
             return max(1, scale_bits // kv_bits)
         return 0
+
+
+def uses_page_runs(serve: ServingConfigs, model: ModelConfigs, mode: RpaCase) -> bool:
+    """Whether steps of `mode` keep KV page-major in VMEM and fetch each
+    contiguous run of a block's cache pages with one DMA.
+
+    Needs `kv_run_pages`, SEQ_ALONG_LANE pages, and a decode schedule whose
+    valid cache pages per block follow from the cache length alone: the
+    full scope, no KV sharing, sliding window or context parallelism.
+    """
+    return (
+        serve.kv_run_pages is not None
+        and mode == RpaCase.DECODE
+        and serve.kv_layout == KVLayout.SEQ_ALONG_LANE
+        and serve.attention_scope == AttentionScope.FULL
+        and not serve.skip_kv_update
+        and serve.cp_group_size is None
+        and model.sliding_window is None
+    )
+
+
+def kv_window_lanes(
+    bkv_sz: int, num_lanes: int, page_size: int, page_major: bool
+) -> int:
+    """Lane-dim size of a SEQ_ALONG_LANE KV VMEM window: the block, then two
+    lane tiles of stitch padding, in whole pages when the window is page-major
+    (`uses_page_runs`)."""
+    pad = 2 * num_lanes
+    if page_major:
+        pad = pl.cdiv(pad, page_size) * page_size
+    return bkv_sz + pad
 
 
 @dataclasses.dataclass(frozen=True, eq=True)
@@ -352,6 +387,17 @@ class RpaConfigs:
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return self.bkv_p + 1
         return self.bkv_p
+
+    @property
+    def page_runs(self) -> bool:
+        """Whether this kernel's steps keep KV page-major (`uses_page_runs`)."""
+        return uses_page_runs(self.serve, self.model, self.mode)
+
+    @property
+    def kv_vmem_pages(self) -> int:
+        """Pages of the page-major KV VMEM window (`page_runs`): the block's
+        pages, then whole pages covering the two stitch padding tiles."""
+        return self.kv_vmem_lanes // self.serve.page_size
 
     @property
     def bkv_stride(self) -> int:
@@ -489,10 +535,27 @@ class RpaConfigs:
         #   got   [o---][---n][nnnn][nn--]
         #
         # because we fetch at 128-lane boundary, we need 2 extra padding slots
-        return self.block.bkv_sz + 2 * self.kv_token_align
+        # (whole pages when page-major).
+        return kv_window_lanes(
+            self.block.bkv_sz,
+            self.kv_token_align,
+            self.serve.page_size,
+            self.page_runs,
+        )
 
     @property
     def kv_vmem_shape(self):
+        if self.page_runs:
+            # Page-major: one HBM page per [b, page] slot, holding the tokens
+            # the token-major window holds at the same lanes.
+            return (
+                self.block.batch_size,
+                self.kv_vmem_pages,
+                self.model.num_kv_heads * 2,
+                self.aligned_kv_head_dim // self.serve.packing_kv,
+                self.serve.packing_kv,
+                self.serve.page_size,
+            )
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return (
                 self.block.batch_size,
@@ -706,3 +769,13 @@ class RpaConfigs:
             raise NotImplementedError(
                 f"BatchedRPA expects {bkv_sz=} to be aligned to {page_size=}."
             )
+
+        if self.serve.kv_run_pages is not None and self.serve.kv_run_pages < 1:
+            raise ValueError(f"Expected {self.serve.kv_run_pages=} to be positive.")
+        if self.page_runs:
+            num_lanes = pltpu.get_tpu_info().num_lanes
+            if self.block.bq_sz > num_lanes:
+                raise NotImplementedError(
+                    f"Page runs stitch at most {num_lanes} new tokens per block,"
+                    f" got {self.block.bq_sz=}."
+                )
