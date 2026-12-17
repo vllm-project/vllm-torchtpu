@@ -881,6 +881,7 @@ def test_should_leave_non_dsv41_unified_pool_untouched_when_owner_is_absent(
         architecture="LlamaForCausalLM",
         runner_type="generate",
         enforce_eager=True,
+        enable_trace_replay=False,
         quantization=None,
         get_sliding_window=lambda: None,
         get_num_layers_by_block_type=lambda _pc, _bt: 1,
