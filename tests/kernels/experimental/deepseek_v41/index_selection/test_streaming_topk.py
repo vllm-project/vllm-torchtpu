@@ -99,3 +99,28 @@ def test_streaming_topk_contract(
             np.testing.assert_array_equal(np.sort(got_keys), np.sort(keys[order]))
         else:
             np.testing.assert_array_equal(ids, np.sort(eligible[order]))
+
+
+def test_streaming_logical_blocks_with_request_offset():
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    width, k, block = 16384, 512, 128
+    mapping = np.arange(5 * width // block, dtype=np.int32).reshape(5, -1) * 3 + 2
+    lengths = np.array([[0, 129], [513, 8193], [width - 1, width]], np.int32)
+    scores = jnp.broadcast_to(
+        jnp.arange(width, dtype=jnp.float32), (lengths.size, width)
+    )
+    result = streaming_topk(
+        scores,
+        valid_lengths=jnp.asarray(lengths),
+        k=k,
+        logical_blocks=jnp.asarray(mapping),
+        start_request=jnp.int32(1),
+    )
+    expected = np.full((lengths.size, k), -1, np.int32)
+    for row, count in enumerate(lengths.flat):
+        slots = np.arange(max(0, count - k), count)
+        expected[row, : len(slots)] = (
+            mapping[1 + row // 2, slots // block] * block + slots % block
+        )
+    np.testing.assert_array_equal(result, expected)

@@ -108,6 +108,8 @@ def _pipeline_loop(num_tiles, prepare, score, select, write, output):
         tile = 2 * pair
         current, result = state
         following, selected = pair_tiles(tile, prepare(tile + 1), current)
+        # Keep score(tile + 2) behind select(tile) so its buffer can reuse
+        # the current score storage while select(tile + 1) runs.
         prepared, selected = lax.optimization_barrier((prepare(tile + 2), selected))
         replacement = score(prepared, None)
         following_selected = select(tile + 1, following, None)

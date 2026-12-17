@@ -532,8 +532,8 @@ def test_resident_single_tile_key_reuse_matches_reference(query_size):
     )
 
 
-@pytest.mark.tpu_test
 @pytest.mark.parametrize("page_size", [128, 256])
+@pytest.mark.tpu_test
 def test_fp8_writer_matches_native_and_packed_reference(page_size):
     _require_tpu_v7()
     rng = np.random.default_rng(753)
@@ -619,3 +619,50 @@ def test_gathered_pair_logits_across_banks():
         visible = physical[begin : int(lengths[row])]
         expected[row, : len(visible)] = np.asarray(decoded[visible, 0])
     np.testing.assert_array_equal(scores, expected)
+
+
+@pytest.mark.tpu_test
+def test_gathered_logits_signed_heads_and_split_windows():
+    _require_tpu_v7()
+    rng = np.random.default_rng(173)
+    block, capacity = 8, 4096
+    layout = PackedFP8Layout(capacity // 128)
+    keys = jnp.asarray(rng.normal(size=(3, capacity, 128)), jnp.bfloat16)
+    pool, decoded = _pack(keys.reshape(-1, 128), PackedFP8Layout(3 * layout.pages))
+    # Two live pairs and a singleton. Row zero has a gap before its shared
+    # segment: exclusive blocks 20..36 precede shared blocks 0..14.
+    logical = np.full((5, 256), -1, np.int32)
+    logical[0, :32] = [*range(20, 37), *range(15)]
+    logical[1, :18] = [*range(15), 37, 38, 39]
+    logical[2, :19] = np.arange(19)
+    logical[3, :23] = np.arange(8, 31)
+    logical[4, :12] = np.arange(12)
+    spans = np.array([[0, 17], [17, 15], [0, 8], [8, 11], [0, 12]], np.int32)
+    lengths = np.array([285, 315, 150, 246, 91], np.int32)
+    windows = sparse_logits.candidate_windows(
+        jnp.asarray(logical), jnp.asarray(spans), jnp.asarray(lengths), block
+    )
+    np.testing.assert_array_equal(windows[0], [0, 136, 125, 256])
+    q = jnp.asarray(rng.normal(size=(5, 32, 128)), jnp.float8_e4m3fn)
+    weights = rng.uniform(-0.15, 0.15, (5, 32)).astype(np.float32)
+    got = np.asarray(
+        sparse_logits.fp8_gathered_mqa_logits(
+            q,
+            jnp.asarray(pool),
+            jnp.asarray(weights),
+            windows,
+            query_start_loc=jnp.array([0, 2, 4, 5], jnp.int32),
+            output_width=2048,
+        )
+    )
+    expected = np.full((5, 2048), -np.inf, np.float32)
+    dequant = np.asarray(decoded).reshape(3, capacity, 128)
+    for row, group in enumerate((0, 0, 1, 1, 2)):
+        cols = np.arange(2048)
+        ids = logical[row, cols // block]
+        live = (ids >= 0) & (ids * block + cols % block < lengths[row])
+        k = dequant[group, spans[row, 0] * block + cols[live]]
+        dots = np.asarray(q[row], np.float32) @ k.T
+        expected[row, live] = weights[row] @ np.maximum(dots, 0)
+    np.testing.assert_array_equal(np.isneginf(got), np.isneginf(expected))
+    np.testing.assert_allclose(got, expected, atol=0.08, rtol=0.02)

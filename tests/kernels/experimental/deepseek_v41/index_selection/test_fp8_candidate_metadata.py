@@ -221,3 +221,32 @@ def test_candidate_block_scores_partial_and_clipped_lengths():
             [-2.0, 4.0, inf],
         ],
     )
+
+
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.tpu_test
+def test_large_group_offsets_and_skip(skip):
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore candidate metadata requires TPU")
+    tokens = 4097
+    requests = jnp.zeros(tokens, jnp.int32).at[-1].set(-1)
+    ids = jnp.full((tokens, 128), -1, jnp.int32).at[:, 0].set(1)
+    metadata = candidates.prepare_candidate_metadata(
+        jnp.array([[2]], jnp.int32),
+        ids,
+        requests,
+        PackedFP8Layout(3),
+        BLOCK,
+        128,
+        ascending=True,
+        skip=jnp.array([False, skip]),
+    )
+    expected = np.full(tokens + 1, tokens, np.int32)
+    expected[:2049] = np.arange(0, 4097, 2)
+    np.testing.assert_array_equal(metadata.offsets, expected)
+    np.testing.assert_array_equal(metadata.valid_queries, np.arange(tokens) < 4096)
+    # A skipped kernel does not initialize its output buffers.
+    if not skip:
+        np.testing.assert_array_equal(metadata.candidate_block_ids[:-1, 0], 1)
+        np.testing.assert_array_equal(metadata.physical_block_ids[:2048, 0], 33)
+        np.testing.assert_array_equal(metadata.candidate_block_ids[-1], -1)
