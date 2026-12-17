@@ -351,7 +351,7 @@ def test_should_not_gather_when_expanding_per_token_cos_sin() -> None:
 
 def test_should_compute_fused_reverse_rope_wo_a_projection_across_quant_modes() -> None:
     rng = np.random.default_rng(303)
-    num_tokens, num_groups, heads_per_group, head_dim, lora_rank = 4, 1, 8, 256, 128
+    num_tokens, num_groups, heads_per_group, head_dim, lora_rank = 8, 1, 8, 256, 128
     rotary_dim, max_pos = 64, 16
     x = jnp.asarray(
         0.1 * rng.standard_normal((num_tokens, num_groups * heads_per_group, head_dim)),
@@ -401,9 +401,9 @@ def test_should_compute_fused_reverse_rope_wo_a_projection_across_quant_modes() 
         wo_a_scale,
         head_dim=head_dim,
         inverse=False,
-        tile_t=num_tokens // 2,
+        tile_t=4,
         tile_r=lora_rank,
-        sub_t=1,
+        sub_t=2,
         quantize_activations=False,
         interpret=True,
     )
