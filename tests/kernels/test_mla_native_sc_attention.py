@@ -1010,6 +1010,22 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 live_vec, [live_b] * lanes + [-(-live_b // (nc * ns))] * lanes
             )
 
+    def test_fused_window_prep_rejects_cap_not_multiple_of_128(self):
+        """`prepare_capped_window_fused` raises a ValueError for a cap of 64,
+        which the capped path accepts but the 128-lane prep rows cannot hold."""
+        with self.assertRaisesRegex(ValueError, "must be a multiple of 128"):
+            sparse_mla.prepare_capped_window_fused(
+                jnp.zeros((2, 2048), jnp.int32),
+                jnp.zeros((256,), jnp.int32),
+                jnp.array([0, 2], jnp.int32),
+                jnp.int32(2),
+                topk_cap=64,
+                page_size=256,
+                total_num_pages=16,
+                kernel_batch_size=1,
+                gather_atoms=1,
+            )
+
     def test_fused_window_prep_rejects_one_token(self):
         """A 1-token bucket raises a ValueError before Mosaic lowers the
         kernel, which fails for 1 token."""

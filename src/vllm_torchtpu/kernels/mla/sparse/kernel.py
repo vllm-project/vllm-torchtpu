@@ -1611,7 +1611,8 @@ def sparse_ragged_paged_attention(
         raise ValueError("fused_window_prep requires lse_mask_empty")
     if fused_prep:
         assert topk_cap is not None
-        # `window_prep` already requires `page_indices`; the type checker cannot see that.
+        # `window_prep` already requires `page_indices`. The type checker
+        # cannot see that through the boolean.
         assert page_indices is not None
         # Only the attention kernel reads kv_lens here: the fused prep counts
         # live entries itself, so XLA may run this reduce in the gather's shadow.
@@ -1644,7 +1645,8 @@ def sparse_ragged_paged_attention(
         )
     elif window_prep:
         assert topk_cap is not None
-        # `window_prep` already requires `page_indices`; the type checker cannot see that.
+        # `window_prep` already requires `page_indices`. The type checker
+        # cannot see that through the boolean.
         assert page_indices is not None
         chunk_window_rows = topk // topk_cap * uniform_chunk
         kv_lens = jnp.sum(topk_indices != -1, axis=-1)
