@@ -1837,7 +1837,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Output columns per step of the folded kernel's combine epilogue
     # (gmm_decode_stream_fold): 0 = gcd(chunk, 512) (today), else a multiple
     # of 128 dividing the stream chunk (e.g. 1536: 4 steps instead of 12 at
-    # hidden 6144). Fewer, larger output DMAs; same bits.
+    # hidden 6144). Fewer, larger output DMAs; same bits. 1 = per bucket:
+    # a whole (or half) stream chunk up to 256 tokens when the step's output
+    # stage and f32 result fit 3.25 MiB, else gcd(chunk, 512) (the c48 line's
+    # default, 88132dec7b).
     "TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS": env_nonnegative_int(
         "TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS", 0
     ),

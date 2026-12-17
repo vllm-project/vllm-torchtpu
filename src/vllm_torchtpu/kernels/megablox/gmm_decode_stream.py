@@ -949,6 +949,50 @@ def _stream_scale(scale: jax.Array) -> jax.Array:
     return scale.astype(jnp.float32)
 
 
+# TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS=1: per-bucket columns (`_fold_cols_auto`).
+FOLD_COMBINE_COLS_AUTO = 1
+# VMEM the auto combine column step may take: its double-buffered bf16 output
+# stage (2 x [T, cols]) and the f32 [T, cols] matmul result.
+_FOLD_STEP_BYTES = 13 << 18
+# Buckets past this keep the narrow steps in auto mode: their VMEM is tight
+# (T = 384 with a 1024-row cap did not fit next to XLA's buffers).
+_FOLD_WIDE_MAX_TOKENS = 256
+
+
+def _fold_step_bytes(num_tokens: int, cols: int) -> int:
+    return 2 * num_tokens * cols * 2 + num_tokens * cols * 4
+
+
+def _fold_cols_auto(num_tokens: int, chunk: int) -> int:
+    """Auto columns per step of the folded combine: the widest of a whole
+    weight chunk (the routed buffer's column block) or half of one whose step
+    fits _FOLD_STEP_BYTES, else gcd(chunk, _ACT_COLS); buckets past
+    _FOLD_WIDE_MAX_TOKENS keep the narrow step. The combine runs after the
+    last weight chunk with nothing to hide it, and each step costs a fixed
+    ~0.35 us on top of its matmul (tpu7x, T = 32-256: 12 steps of 512 columns
+    4.7-6.3 us, 4 steps of 1536 columns 1.9-3.6 us). Same bits."""
+    narrow = math.gcd(chunk, _ACT_COLS)
+    if num_tokens > _FOLD_WIDE_MAX_TOKENS:
+        return narrow
+    for cols in (chunk, chunk // 2):
+        if cols > narrow and cols % 128 == 0 and (
+            _fold_step_bytes(num_tokens, cols) <= _FOLD_STEP_BYTES
+        ):
+            return cols
+    return narrow
+
+
+def _resolve_combine_cols(num_tokens: int, chunk: int, combine_cols: int) -> tuple[int, int]:
+    """(columns per combine step, extra f32 VMEM bytes of the wider step's
+    matmul result): auto mode (FOLD_COMBINE_COLS_AUTO) counts the f32 result
+    past the narrow step (the narrow one fits in _VMEM_MARGIN); explicit
+    values keep their accounting."""
+    if combine_cols == FOLD_COMBINE_COLS_AUTO:
+        cols = _fold_cols_auto(num_tokens, chunk)
+        return cols, num_tokens * (cols - math.gcd(chunk, _ACT_COLS)) * 4
+    return fold_combine_cols(chunk, combine_cols), 0
+
+
 def fold_combine_cols(chunk: int, combine_cols: int = 0) -> int:
     """Output columns per combine step: ``combine_cols`` when it divides the
     chunk (a step reads one chunk slab of the routed buffer) and is a whole
@@ -960,7 +1004,7 @@ def fold_combine_cols(chunk: int, combine_cols: int = 0) -> int:
 
 def fold_vmem_bytes(
     num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB, scale_cols=None,
-    combine_cols=0,
+    combine_cols=0, wide_bytes=0,
 ) -> int:
     """VMEM of the folded kernel: h only in x, the routed-row buffer and the
     combine matrix instead of the output rows, a 2 x [T, ACT] output stage."""
@@ -971,7 +1015,7 @@ def fold_vmem_bytes(
     ost = 2 * num_tokens * fold_combine_cols(chunk, combine_cols) * 2
     w = slots * chunk * n
     s = slots * _gmm.align_to(chunk // qb, 8) * (scale_cols or n) * 4
-    return x + acc + buf + comb + ost + w + s
+    return x + acc + buf + comb + ost + w + s + wide_bytes
 
 
 def fold_rcap(
@@ -1009,13 +1053,14 @@ def fold_rcap(
         caps.append(cap)
         cap *= 2
     caps.append(size_m)
+    cols, wide = _resolve_combine_cols(num_tokens, chunk, combine_cols)
     fits = [
         c
         for c in caps
         if (not max_rcap or c <= max_rcap)
         and fold_vmem_bytes(
             num_tokens, k1, f, n, chunk, slots, mcap, c,
-            combine_cols=fold_combine_cols(chunk, combine_cols),
+            combine_cols=cols, wide_bytes=wide,
         )
         <= budget
     ]
@@ -1075,12 +1120,12 @@ def gmm_decode_stream_fold(
     )
     max_ent = g + pl.cdiv(size_m, _SUB)
     dtype = hidden.dtype
-    cols = fold_combine_cols(chunk_rows, combine_cols)
+    cols, wide = _resolve_combine_cols(num_tokens, chunk_rows, combine_cols)
     rhs1_scale, rhs2_scale = _stream_scale(rhs1_scale), _stream_scale(rhs2_scale)
     qb = k1 // rhs1_scale.shape[-3]
     s_cols = rhs1_scale.shape[-1]
     need = fold_vmem_bytes(
-        num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb, s_cols, cols
+        num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb, s_cols, cols, wide
     )
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
     vmem_limit = min(int(capacity * 0.9), _gmm.align_to(need + _VMEM_MARGIN, 1 << 20))
