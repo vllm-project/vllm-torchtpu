@@ -33,6 +33,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives.util import chip_mate
 from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
     SHARED_EXPERT_TUNING,
     get_tpu_version,
@@ -641,13 +642,10 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
     half_n = sb.shape[0]
     depth, width = wb.shape[0], wb.shape[2]
     windows = half_n // width
-    # Scalar selects over the static table: a table operand would be one
-    # more scalar prefetch, waited before the body (and the weight stream).
+    # A table operand would be one more scalar prefetch, waited before the
+    # body (and the weight stream).
     me = rank[0]
-    mate, half = (jnp.int32(v) for v in pairs[0])
-    for r, (m, h) in enumerate(pairs[1:], 1):
-        mate = jnp.where(me == r, jnp.int32(m), mate)
-        half = jnp.where(me == r, jnp.int32(h), half)
+    mate, half = chip_mate(me, pairs)
     peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
     mine = pl.multiple_of(half * tokens, _PAIR_ROW_TILE)
     theirs = pl.multiple_of(tokens - mine, _PAIR_ROW_TILE)

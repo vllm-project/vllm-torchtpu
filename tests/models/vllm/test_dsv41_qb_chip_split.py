@@ -6,6 +6,8 @@ The paired kernel runs on the two TensorCores of each tpu7x chip, so the check
 needs a tpu7x host's 8 devices and is skipped elsewhere.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -70,8 +72,15 @@ def test_pairs_match_single_core(rows):
         )(*args)
 
     want = run(preprocess_ops._qb, qr, *weights[:2], weights[2], rope)
+    pairs = tuple((int(mate), int(half)) for mate, half in ids)
+    rank = jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1)
     got = run(
-        preprocess_ops._qb_pairs, qr, *weights[:2], pair_heads, rope, jnp.asarray(ids)
+        functools.partial(preprocess_ops._qb_pairs, pairs=pairs),
+        qr,
+        *weights[:2],
+        pair_heads,
+        rope,
+        rank,
     )
     assert got.shape == (WORLD * rows, 64, 512) and got.dtype == jnp.bfloat16
     assert np.any(np.asarray(want) != 0)

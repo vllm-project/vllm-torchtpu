@@ -238,11 +238,14 @@ def _qb_pairs(
     weight_scale: jax.Array,
     weight_head: jax.Array,
     rope_rows: jax.Array,
-    ids: jax.Array,
+    rank: jax.Array,
+    *,
+    pairs: tuple[tuple[int, int], ...],
 ) -> jax.Array:
     # One EP rank's ``_qb``; in decode-sized steps the work is split with the
-    # chip-mate ``ids`` names. Every rank runs the same token bucket under
-    # DP+EP lockstep, so both cores of a pair take the same branch.
+    # chip-mate ``pairs`` names for ``rank``. Every rank runs the same token
+    # bucket under DP+EP lockstep, so both cores of a pair take the same
+    # branch.
     # ``weight_head`` is this core's half's head (``qb_rope_pair_head``),
     # which the single-core kernel cannot read.
     weight_scale = weight_scale.reshape(-1)
@@ -252,9 +255,10 @@ def _qb_pairs(
             weight,
             weight_scale,
             rope_rows,
-            ids.reshape(-1),
+            rank.reshape(-1),
             head_dim=_HEAD_DIM,
             head=weight_head,
+            chip_pairs=pairs,
         )
     if not qr.shape[0]:
         return jnp.zeros((0, weight.shape[1] // _HEAD_DIM, _HEAD_DIM), jnp.bfloat16)
@@ -271,15 +275,17 @@ def _qb_pairs(
 # would re-register the same op name while serving.
 @functools.cache
 def build_qb_rope_pairs() -> Any:
-    """Torch op ``(qr, w, scale [1, n], w_head, rope_rows, ids [1, 2]) -> q``
+    """Torch op ``(qr, w, scale [1, n], w_head, rope_rows, rank [1, 1]) -> q``
     (``w_head`` is ``qb_rope_pair_head(w, half)``):
     ``qb_rope``, with each chip's two ranks splitting the work in decode steps
-    (TPU_DEEPSEEK_V41_QB_CHIP_SPLIT). ``ids`` is the rank's
-    ``csa2_adapter.chip_pair_ids``. Every EP rank calls it in the same order.
-    Build it outside a trace: it builds the EP mesh."""
+    (TPU_DEEPSEEK_V41_QB_CHIP_SPLIT). ``rank`` is the rank's EP mesh index.
+    Every EP rank calls it in the same order. Build it outside a trace: it
+    builds the EP mesh."""
     from ..common.engram_columns import ep_mesh_and_chip_groups
+    from .csa2_adapter import chip_pair_table
 
     mesh, _ = ep_mesh_and_chip_groups()
+    pairs = chip_pair_table()
     axis = mesh.axis_names[0]
     rows = P(axis, None)
     specs = (rows,) * 6
@@ -292,15 +298,15 @@ def build_qb_rope_pairs() -> Any:
         weight_scale: jax.Array,
         weight_head: jax.Array,
         rope_rows: jax.Array,
-        ids: jax.Array,
+        rank: jax.Array,
     ) -> jax.Array:
         return jax.shard_map(
-            _qb_pairs,
+            functools.partial(_qb_pairs, pairs=pairs),
             mesh=mesh,
             in_specs=specs,
             out_specs=out_spec,
             check_vma=False,
-        )(qr, weight, weight_scale, weight_head, rope_rows, ids)
+        )(qr, weight, weight_scale, weight_head, rope_rows, rank)
 
     op = pallas.jax_op(
         "pallas::dsv41_qb_rope_pairs",
@@ -310,7 +316,7 @@ def build_qb_rope_pairs() -> Any:
         output_partition_specs=out_spec,
     )
     op.register_fake(
-        lambda qr, weight, weight_scale, weight_head, rope_rows, ids: _qb_fake(
+        lambda qr, weight, weight_scale, weight_head, rope_rows, rank: _qb_fake(
             qr, weight, weight_scale, weight_head, rope_rows
         )
     )

@@ -6,6 +6,8 @@ The paired kernel runs on the two TensorCores of each tpu7x chip, so the check
 needs a tpu7x host's 8 devices and is skipped elsewhere.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -76,24 +78,21 @@ def test_pairs_match_replicated(rows, staged):
         )
 
     heads = pair_heads(ids[:, 1])
+    pairs = tuple((int(mate), int(half)) for mate, half in ids)
+    rank = jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1)
+    paired = functools.partial(csa2_adapter._project_out_pairs, pairs=pairs)
     if staged:
-        got = run(csa2_adapter._project_out_pairs, x, *weights, jnp.asarray(ids), heads)
+        got = run(paired, x, *weights, rank, heads)
         # The head is read: the mate's columns in its place show.
-        wrong = run(
-            csa2_adapter._project_out_pairs,
-            x,
-            *weights,
-            jnp.asarray(ids),
-            pair_heads(1 - ids[:, 1]),
-        )
+        wrong = run(paired, x, *weights, rank, pair_heads(1 - ids[:, 1]))
         if rows <= output_projection.PAIR_MAX_ROWS:  # the paired kernel ran
             assert np.any(np.asarray(wrong) != np.asarray(want))
     else:
 
-        def streamed(x, wa, sa, wb, sb, ids):
-            return csa2_adapter._project_out_pairs(x, wa, sa, wb, sb, ids, None)
+        def streamed(x, wa, sa, wb, sb, rank):
+            return paired(x, wa, sa, wb, sb, rank, None)
 
-        got = run(streamed, x, *weights, jnp.asarray(ids))
+        got = run(streamed, x, *weights, rank)
     assert got.shape == (WORLD * rows, 5120) and got.dtype == jnp.bfloat16
     assert np.any(np.asarray(want) != 0)
     np.testing.assert_array_equal(

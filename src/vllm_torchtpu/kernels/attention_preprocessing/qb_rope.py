@@ -37,6 +37,7 @@ from vllm_torchtpu.kernels.attention_preprocessing.tuned_block_sizes import (
     RESIDENT_WEIGHT_MAX_TOKENS,
     QBRopeConfig,
 )
+from vllm_torchtpu.kernels.collectives.util import chip_mate
 
 # The resident FP8 qr encoding has (32, 128) tiles: every dynamic row offset
 # stored into it (token tiles, quantization fragments) must be a multiple of 32.
@@ -612,7 +613,7 @@ def _pair_span(tokens: int) -> int:
 
 
 def _qb_rope_pair_kernel(
-    ids_ref,  # SMEM [2] i32: the chip-mate's mesh index, this core's half
+    rank_ref,  # SMEM [1] i32: this core's mesh index (one word, by value)
     qr_ref,  # VMEM [S, rank] bf16: this core's rows, zero past T
     weight_hbm,  # HBM [rank, heads * head_dim] fp8
     scale_ref,  # VMEM [heads * head_dim] f32
@@ -638,6 +639,7 @@ def _qb_rope_pair_kernel(
     *,
     head_dim,
     quant_fragment,
+    chip_pairs,
 ):
     """``_qb_rope_kernel``'s arithmetic for one token tile of both cores' rows
     and this core's half of the head pairs. Every pair's dots and the previous
@@ -650,7 +652,7 @@ def _qb_rope_pair_kernel(
     staged = pairs - weight_ref.shape[0]
     slots = obuf_ref.shape[0]
     tail_start = head_dim - _LANE
-    mate, half = ids_ref[0], ids_ref[1]
+    mate, half = chip_mate(rank_ref[0], chip_pairs)
     peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
     mine = pl.multiple_of(half * span, _BF16_ROW_TILE)
     theirs = pl.multiple_of(span - mine, _BF16_ROW_TILE)
@@ -819,17 +821,19 @@ def fused_qb_rope_pair(
     weight: jax.Array,
     weight_scale: jax.Array,
     rope_rows: jax.Array,
-    ids: jax.Array,
+    mesh_rank: jax.Array,
     *,
     head: jax.Array,
+    chip_pairs: tuple[tuple[int, int], ...],
     head_dim: int = 512,
 ) -> jax.Array:
     """``fused_qb_rope(qr, ..., exact_rows=True)``, bit for bit, with the
     work split between this core and its chip-mate, which runs the same call
     on its own rows: each projects half of the heads for both cores' rows
-    and sends the mate its rows of them. ``ids`` is [the mate's mesh index,
-    this core's half]. Call inside ``shard_map`` over the mesh axis ``ids``
-    indexes; the two cores of a pair hold the same weights. ``head``, read
+    and sends the mate its rows of them. Call inside ``shard_map`` over the
+    mesh axis ``mesh_rank`` (one i32) indexes; ``chip_pairs[r]`` is (mesh
+    index r's chip-mate, r's half), and the two cores of a pair hold the same
+    weights. ``head``, read
     from VMEM, holds the first head pairs of this core's half
     (``pair_head_columns``)."""
     _check_projection_shapes(qr, weight, weight_scale)
@@ -882,6 +886,7 @@ def fused_qb_rope_pair(
             _qb_rope_pair_kernel,
             head_dim=head_dim,
             quant_fragment=config.quant_fragment,
+            chip_pairs=chip_pairs,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -916,7 +921,7 @@ def fused_qb_rope_pair(
         ),
         name=f"qb_rope_pair_t{rows}_p{pairs}_s{slots}",
     )(
-        ids.astype(jnp.int32).reshape(2),
+        jnp.asarray(mesh_rank, jnp.int32).reshape(1),
         qr,
         weight,
         weight_scale.reshape(-1),

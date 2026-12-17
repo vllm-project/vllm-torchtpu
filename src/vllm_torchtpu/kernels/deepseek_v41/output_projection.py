@@ -24,6 +24,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives.util import chip_mate
 from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import get_tpu_version
 from vllm_torchtpu.layers.core.quantization import FP8_E4M3_MAX
 
@@ -636,14 +637,16 @@ def is_pair_supported(
     return x.shape[0] <= PAIR_MAX_ROWS and is_supported(x, wa, sa, wb, sb)
 
 
-def _pair_kernel(ids, x, *refs, staged):
+def _pair_kernel(rank, x, *refs, staged, pairs):
+    # ``rank``: SMEM [1] i32, this core's mesh index (one word: passed by
+    # value, while a table operand is copied into SMEM before the body).
     # ``staged``: the first wo_a groups come in as a VMEM operand after x.
     wa_head, refs = (refs[0], refs[1:]) if staged else (None, refs)
-    _pair_body(ids, x, wa_head, *refs)
+    _pair_body(chip_mate(rank[0], pairs), x, wa_head, *refs)
 
 
 def _pair_body(
-    ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
+    ids,  # (the chip-mate's mesh index, this core's half (0, 1))
     x,  # HBM [T, 64, 512] bf16, this core's rows
     wa_head,  # VMEM [4096, H * width] fp8: this half's first H wo_a groups, or None
     wa,  # HBM [4096, 8192] fp8
@@ -933,21 +936,24 @@ def _pair_body(
             out_send(i).wait_send()
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("pairs",))
 def fused_output_projection_pair(
     x: jax.Array,  # [T, 64, 512] bf16, this core's rows (is_pair_supported)
     wa: jax.Array,  # [4096, 8192] fp8
     sa: jax.Array,  # [8192] f32
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
-    ids: jax.Array,  # [2] i32: the chip-mate's mesh index, this core's half
+    rank: jax.Array,  # this core's mesh index (one i32)
     wa_head: jax.Array | None = None,  # [4096, H * 1024] fp8 (pair_head_columns)
+    *,
+    pairs: tuple[tuple[int, int], ...],
 ) -> jax.Array:
     """``fused_output_projection(x, ...)``, bit for bit, with the work split
     between this core and its chip-mate, which runs the same call on its own
     rows: each takes half of the wo_a groups and half of wo_b's columns for
-    both cores' rows. Call inside ``shard_map`` over the mesh axis ``ids``
-    indexes; the two cores of a pair hold the same weights. ``wa_head``, if
+    both cores' rows. Call inside ``shard_map`` over the mesh axis ``rank``
+    indexes; ``pairs[r]`` is (mesh index r's chip-mate, r's half), and the two
+    cores of a pair hold the same weights. ``wa_head``, if
     given, is this core's half's first wo_a groups, read from VMEM (XLA copies
     it in ahead of the call) instead of streamed."""
     if not is_pair_supported(x, wa, sa, wb, sb):
@@ -980,7 +986,7 @@ def fused_output_projection_pair(
     group_depth = min(GROUP_DEPTH, groups - head_groups)
     head_args = (wa_head,) if staged else ()
     return pl.pallas_call(
-        functools.partial(_pair_kernel, staged=staged),
+        functools.partial(_pair_kernel, staged=staged, pairs=pairs),
         out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -1024,4 +1030,6 @@ def fused_output_projection_pair(
             - (wa_head.nbytes if staged else 0),
         ),
         name="fused_output_projection_pair",
-    )(ids.astype(jnp.int32).reshape(2), inputs[0], *head_args, *inputs[1:])[:tokens]
+    )(jnp.asarray(rank, jnp.int32).reshape(1), inputs[0], *head_args, *inputs[1:])[
+        :tokens
+    ]
