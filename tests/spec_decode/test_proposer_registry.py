@@ -110,6 +110,9 @@ def _init_speculative_decoding(monkeypatch, cfg):
         vllm_config=cfg,
         device="cpu",
     )
+    # The VPS state hook exists once the runner change lands; bind it when present.
+    if hasattr(TPUModelRunner, "_init_vps_state"):
+        runner._init_vps_state = TPUModelRunner._init_vps_state.__get__(runner)
     TPUModelRunner._init_speculative_decoding(runner)
     return runner
 
