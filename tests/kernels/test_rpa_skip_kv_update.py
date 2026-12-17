@@ -421,3 +421,84 @@ def test_batched_seq_along_lane_matches_head_along_sublane():
     np.testing.assert_allclose(
         seq_along_lane_out, head_along_sublane_out, atol=tol, rtol=0
     )
+
+
+@pytest.mark.parametrize(
+    ("impl", "stage", "causal"),
+    [
+        pytest.param("pallas", stage, causal, marks=pytest.mark.tpu_test)
+        for stage in ("mixed", "prefill")
+        for causal in (True, False)
+    ]
+    # The reference applies the window only to causal attention.
+    + [("ref", "mixed", True)],
+)
+@pytest.mark.parametrize("prefix", [0, 513])
+def test_sliding_window_writes_every_new_kv(impl, stage, causal, prefix):
+    """Request 0 decodes one token after 600; request 1 adds 1025 tokens after
+    `prefix` cached ones, under a 512-token window with 512-token KV blocks.
+    The last query block's KV loop skips the KV blocks before its window, so
+    their new K/V must be written by an earlier query block, and attention must
+    not read the cache rows being written."""
+    if impl == "pallas":
+        _require_tpu()
+    rng = np.random.default_rng(0)
+    dtype = jnp.bfloat16
+    num_kv_heads, num_q_heads, head_dim = 2, 8, 128
+    page_size, pages_per_seq, q_len = 128, 13, 1025
+    kv_lens = np.array([601, prefix + q_len], np.int32)
+    positions = np.concatenate([[600], np.arange(prefix, prefix + q_len)])
+    new_rows = positions + np.repeat([0, pages_per_seq * page_size], [1, q_len])
+
+    def r(*shape):
+        return np.asarray(jnp.asarray(rng.standard_normal(shape) * 0.5, dtype))
+
+    num_tokens = q_len + 1
+    q = r(num_tokens, num_q_heads, head_dim)
+    keys, values = (r(num_tokens, num_kv_heads, head_dim) for _ in range(2))
+    want = np.stack((keys, values), axis=2).reshape(num_tokens, -1).astype(np.float32)
+    cache_shape = K.get_kv_cache_shape(
+        2 * pages_per_seq, page_size, num_kv_heads, head_dim, dtype
+    )
+    kwargs = {}
+    if impl == "pallas":
+        kwargs = {"m_block_sizes": (128, 512, 64, 256)}
+        if stage == "prefill":
+            kwargs |= {
+                "p_block_sizes": (128, 512, 64, 256),
+                "chunk_prefill_size": q_len,
+            }
+
+    def run(new_row_fill, skip_kv_update=False):
+        flat = np.full((2 * pages_per_seq * page_size, want.shape[1]), 3.0, np.float32)
+        flat[new_rows] = new_row_fill
+        new_kv = (-keys, -values) if skip_kv_update else (keys, values)
+        out, cache = V3[impl](
+            jnp.asarray(q),
+            *(jnp.asarray(x) for x in new_kv),
+            jnp.asarray(flat.reshape(cache_shape), dtype),
+            jnp.asarray(kv_lens),
+            jnp.arange(2 * pages_per_seq, dtype=jnp.int32),
+            jnp.array([0, 1, num_tokens], jnp.int32),
+            jnp.array((0, 0, 2) if stage == "mixed" else (1, 2, 2), jnp.int32),
+            sm_scale=head_dim**-0.5,
+            sliding_window=512,
+            use_causal_mask=causal,
+            skip_kv_update=skip_kv_update,
+            **kwargs,
+        )
+        cache = np.asarray(cache.astype(jnp.float32)).reshape(flat.shape)
+        return np.asarray(out.astype(jnp.float32)), cache
+
+    out, cache = run(3.0)
+    unwritten = ~np.all(cache[new_rows] == want, axis=1)
+    assert not unwritten.any(), ("unwritten positions", positions[unwritten])
+    others = np.ones(len(cache), bool)
+    others[new_rows] = False
+    assert np.all(cache[others] == 3.0)
+    garbage_out, _ = run(-7.0)
+    np.testing.assert_array_equal(garbage_out, out)
+    # A KV-sharing layer reading the expected rows from the cache attends alike.
+    shared_out, shared_cache = run(want, skip_kv_update=True)
+    np.testing.assert_allclose(shared_out, out, atol=1e-2, rtol=0)
+    np.testing.assert_array_equal(shared_cache, cache)
