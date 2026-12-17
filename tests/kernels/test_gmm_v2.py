@@ -817,6 +817,7 @@ def test_gmm_v2_nvfp4_global_scale_fused_silu_matches_reference():
         [3, 16, 0, 5, 1, 7, 0, 0],  # mid-slab starts, a group ending on a slab
         [0, 0, 40, 1, 0, 2, 0, 3],  # a group larger than max_group_size
         [16, 16, 16, 16, 0, 0, 0, 0],  # groups exactly one slab each
+        [0] * 8,  # no rows: no weight DMA, no slab copies
     ],
 )
 @pytest.mark.parametrize("weight_dtype", [jnp.float4_e2m1fn, jnp.float8_e4m3fn])
@@ -857,7 +858,7 @@ def test_gmm_v2_mlp_matches_two_gmm_v2_calls(group_sizes, weight_dtype, fuse_act
         actual[:rows].astype(jnp.float32),
         expected,
         rtol=2**-7,
-        atol=1e-6 * float(np.max(np.abs(expected))),
+        atol=1e-6 * float(np.max(np.abs(expected), initial=0.0)),
     )
 
 

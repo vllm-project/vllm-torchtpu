@@ -1735,12 +1735,8 @@ def kernel_mlp(
     sublane = cfgs1.dims.size_lhs_sublane
     hidden = cfgs1.out_size_n
     num_slots = rhs1_ref.weight.shape[0]
-    num_gm = fill_metadata(
-        lhs_group_sizes_ref, group_offset_ref, metadata_ref, cfgs=cfgs1
-    )
 
-    def weight_copies(gm_id, slot):
-        group_id = metadata_ref.gm_id_to_group_id[gm_id]
+    def weight_copies(group_id, slot):
         return [
             pltpu.make_async_copy(
                 src.at[group_id], dst.at[slot], weight_sems.at[i, slot]
@@ -1756,34 +1752,72 @@ def kernel_mlp(
         ]
 
     def start_copies(gm_id, carry):
-        for copy in weight_copies(gm_id, gm_id % num_slots):
+        group_id = metadata_ref.gm_id_to_group_id[gm_id]
+        for copy in weight_copies(group_id, gm_id % num_slots):
             copy.start()
         return carry
 
-    # DMAs start from plain loops: a start under pl.when inside a loop is
-    # predicated straight-line code that does not overlap the compute.
-    lax.fori_loop(0, jnp.minimum(num_gm, 1), start_copies, 0)
-    lhs_copy = pltpu.make_async_copy(lhs_hbm, lhs_ref, io_sems.at[0])
-    lhs_copy.start()
+    # The first gm tile's group is the first group with rows: start its
+    # weights before building the metadata. DMAs start from plain loops: a
+    # start under pl.when inside a loop is predicated straight-line code that
+    # does not overlap the compute.
+    group_offset = group_offset_ref[0]
 
-    # Rows of the slabs the gm tiles touch that no group owns read as zeros.
+    def find_first_group(lhs_group_id, first):
+        has_rows = lhs_group_sizes_ref[lhs_group_id] > 0
+        is_first = jnp.logical_and(first < 0, has_rows)
+        return jnp.where(is_first, lhs_group_id - group_offset, first)
+
+    first_group = lax.fori_loop(
+        group_offset,
+        group_offset + cfgs1.dims.size_group,
+        find_first_group,
+        jnp.int32(-1),
+    )
+
+    def start_first_copies(_, carry):
+        for copy in weight_copies(first_group, 0):
+            copy.start()
+        return carry
+
+    lax.fori_loop(0, jnp.where(first_group >= 0, 1, 0), start_first_copies, 0)
+    num_gm = fill_metadata(
+        lhs_group_sizes_ref, group_offset_ref, metadata_ref, cfgs=cfgs1
+    )
+
+    # Only the slabs the gm tiles touch are copied in and out; their rows that
+    # no group owns read as zeros.
     num_rows = jnp.where(num_gm > 0, metadata_ref.gm_id_to_m_offset[num_gm], 0)
     num_slabs = pl.cdiv(num_rows, sublane)
     lhs_slabs = lhs_ref.reshape(-1, sublane, lhs_ref.shape[-1])
     out_slabs = out_ref.reshape(-1, sublane, out_ref.shape[-1])
 
+    def slab_copy(src, dst, slab, sem):
+        rows = pl.ds(pl.multiple_of(slab * sublane, sublane), sublane)
+        return pltpu.make_async_copy(src.at[rows], dst.at[rows], sem)
+
+    def start_lhs_copy(slab, carry):
+        slab_copy(lhs_hbm, lhs_ref, slab, io_sems.at[0]).start()
+        return carry
+
+    def wait_lhs_copy(slab, carry):
+        slab_copy(lhs_hbm, lhs_ref, slab, io_sems.at[0]).wait()
+        return carry
+
     def zero_slab(slab, carry):
         out_slabs[slab] = jnp.zeros(out_slabs.shape[1:], out_slabs.dtype)
         return carry
 
+    lax.fori_loop(0, num_slabs, start_lhs_copy, 0)
     lax.fori_loop(0, num_slabs, zero_slab, 0)
-    lhs_copy.wait()
+    lax.fori_loop(0, num_slabs, wait_lhs_copy, 0)
 
     def run_gm_tile(gm_id, carry):
         slot = gm_id % num_slots
         # Prefetch the next tile's weights into the slot the previous one freed.
         lax.fori_loop(gm_id + 1, jnp.minimum(gm_id + 2, num_gm), start_copies, 0)
-        w1_copy, s1_copy, w2_copy, s2_copy = weight_copies(gm_id, slot)
+        group_id = metadata_ref.gm_id_to_group_id[gm_id]
+        w1_copy, s1_copy, w2_copy, s2_copy = weight_copies(group_id, slot)
         w1_copy.wait()
         s1_copy.wait()
 
@@ -1838,16 +1872,12 @@ def kernel_mlp(
 
     lax.fori_loop(0, num_gm, run_gm_tile, 0)
 
-    def out_copy(slab):
-        rows = pl.ds(pl.multiple_of(slab * sublane, sublane), sublane)
-        return pltpu.make_async_copy(out_ref.at[rows], out_hbm.at[rows], io_sems.at[1])
-
     def start_out_copy(slab, carry):
-        out_copy(slab).start()
+        slab_copy(out_ref, out_hbm, slab, io_sems.at[1]).start()
         return carry
 
     def wait_out_copy(slab, carry):
-        out_copy(slab).wait()
+        slab_copy(out_ref, out_hbm, slab, io_sems.at[1]).wait()
         return carry
 
     lax.fori_loop(0, num_slabs, start_out_copy, 0)
