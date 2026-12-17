@@ -36,7 +36,9 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     apply_act_fn,
     calculate_tiling,
     gmm_v2,
+    gmm_v2_mlp,
     interleave_lane,
+    mlp_unsupported_reason,
     silu_and_mul_bf16,
     situ_and_mul,
 )
@@ -929,3 +931,509 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+def _num_blocks(size_k, block_size):
+    """Scale blocks along K; block_size None means per-channel (one block)."""
+    return 1 if block_size is None else size_k // block_size
+
+
+def _mlp_inputs(
+    num_groups,
+    size_k,
+    size_inter,
+    size_n,
+    seed=0,
+    block_size=256,
+    weight_dtype=jnp.float4_e2m1fn,
+):
+    keys = jax.random.split(jax.random.key(seed), 4)
+    # Weights span the dtype's range; scales keep the products alike.
+    limit = 127 if weight_dtype == jnp.int8 else 6
+    w1 = jax.random.uniform(
+        keys[0], (num_groups, size_k, 2 * size_inter), jnp.float32, -limit, limit
+    ).astype(weight_dtype)
+    w2 = jax.random.uniform(
+        keys[1], (num_groups, size_inter, size_n), jnp.float32, -limit, limit
+    ).astype(weight_dtype)
+    s1 = jax.random.uniform(
+        keys[2],
+        (num_groups, _num_blocks(size_k, block_size), 1, 2 * size_inter),
+        jnp.float32,
+        0.03 / limit,
+        0.12 / limit,
+    )
+    s2 = jax.random.uniform(
+        keys[3],
+        (num_groups, _num_blocks(size_inter, block_size), 1, size_n),
+        jnp.float32,
+        0.03 / limit,
+        0.12 / limit,
+    )
+    return w1, s1, w2, s2
+
+
+def _two_call_mlp(lhs, w1, s1, w2, s2, group_sizes, group_offset, fuse_act):
+    inter = gmm_v2(
+        lhs,
+        w1,
+        group_sizes,
+        rhs_scale=s1,
+        group_offset=group_offset,
+        fuse_act=fuse_act,
+        maybe_quantize_lhs=False,
+        zero_initialize=False,
+    )
+    return gmm_v2(
+        inter[:, : w2.shape[1]],
+        w2,
+        group_sizes,
+        rhs_scale=s2,
+        group_offset=group_offset,
+        maybe_quantize_lhs=False,
+        zero_initialize=False,
+        preferred_element_type=lhs.dtype,
+    )
+
+
+def _assert_mlp_bitwise(
+    lhs,
+    w1,
+    s1,
+    w2,
+    s2,
+    sizes,
+    group_offset,
+    num_parts,
+    down_parts=1,
+    buckets=None,
+    tile_rows=None,
+    fuse_act="silu",
+):
+    group_sizes = jnp.asarray(sizes, jnp.int32)
+    offset = jnp.asarray([group_offset], jnp.int32)
+    kwargs = dict(
+        num_parts=num_parts,
+        down_parts=down_parts,
+        buckets=buckets,
+        tile_rows=tile_rows,
+    )
+    reason = mlp_unsupported_reason(
+        lhs, w1, s1, w2, s2, group_sizes, fuse_act=fuse_act, **kwargs
+    )
+    assert reason is None, reason
+    expected = _two_call_mlp(lhs, w1, s1, w2, s2, group_sizes, offset, fuse_act)
+    actual = gmm_v2_mlp(
+        lhs,
+        w1,
+        w2,
+        group_sizes,
+        s1,
+        s2,
+        offset,
+        fuse_act=fuse_act,
+        maybe_quantize_lhs=False,
+        **kwargs,
+    )
+    assert actual.shape == expected.shape
+    # Rows past the routed rows are not written by either path.
+    start = sum(sizes[:group_offset])
+    stop = start + sum(sizes[group_offset:])
+    if stop > start:
+        assert np.abs(np.asarray(expected[start:stop], np.float32)).max() > 0
+    expected_bits = jax.lax.bitcast_convert_type(expected[start:stop], jnp.uint16)
+    actual_bits = jax.lax.bitcast_convert_type(actual[start:stop], jnp.uint16)
+    np.testing.assert_array_equal(np.asarray(actual_bits), np.asarray(expected_bits))
+
+
+_MLP_ROW_LAYOUTS = [
+    (128, [9, 0, 21, 3, 0, 14, 1, 30], 0),  # empty and uneven groups
+    (128, [1] * 8, 0),  # one row per group
+    (120, [0, 0, 0, 37, 0, 0, 0, 5], 0),  # empty leading groups, padded rows
+    (128, [0] * 8, 0),  # no rows
+    (640, [15, 1, 300, 17, 0, 129, 31, 2], 0),  # groups spanning tiles
+    (128, [4, 6, 9, 3, 0, 14, 1, 30, 2, 5], 2),  # group offset
+]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "num_parts, down_parts, buckets, tile_rows",
+    [
+        (1, 1, None, None),
+        (2, 1, None, None),
+        (4, 1, None, None),
+        (2, 2, None, None),
+        # Row tiles as large as the gate/up kernel's.
+        (2, 1, (64, 128, 192, 256), 256),
+        (4, 2, (16, 32, 256), 256),
+        (2, 1, (16, 256), 256),
+        (2, 1, (16, 32), 32),
+    ],
+)
+@pytest.mark.parametrize("size_m, sizes, group_offset", _MLP_ROW_LAYOUTS)
+def test_gmm_v2_mlp_matches_two_calls_bitwise(
+    size_m, sizes, group_offset, num_parts, down_parts, buckets, tile_rows
+):
+    _require_tpu()
+
+    w1, s1, w2, s2 = _mlp_inputs(len(sizes) - group_offset, 1024, 512, 1024)
+    lhs = jax.random.uniform(jax.random.key(1), (size_m, 1024), jnp.bfloat16, -1, 1)
+    _assert_mlp_bitwise(
+        lhs,
+        w1,
+        s1,
+        w2,
+        s2,
+        sizes,
+        group_offset,
+        num_parts,
+        down_parts,
+        buckets,
+        tile_rows,
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("size_m, sizes, group_offset", _MLP_ROW_LAYOUTS)
+def test_gmm_v2_mlp_silu_bf16_matches_two_calls_bitwise(size_m, sizes, group_offset):
+    _require_tpu()
+
+    w1, s1, w2, s2 = _mlp_inputs(len(sizes) - group_offset, 1024, 512, 1024)
+    lhs = jax.random.uniform(jax.random.key(3), (size_m, 1024), jnp.bfloat16, -4, 4)
+    _assert_mlp_bitwise(
+        lhs, w1, s1, w2, s2, sizes, group_offset, 2, fuse_act="silu_bf16"
+    )
+
+
+# Groups spanning tiles, and a group offset.
+_MLP_DTYPE_LAYOUTS = [_MLP_ROW_LAYOUTS[4], _MLP_ROW_LAYOUTS[5]]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "weight_dtype, block_size",
+    [
+        (jnp.float4_e2m1fn, 512),
+        (jnp.float4_e2m1fn, None),  # per-channel
+        (jnp.float8_e4m3fn, 256),
+        (jnp.float8_e4m3fn, None),
+        (jnp.int8, 256),
+        (jnp.int8, 512),
+    ],
+)
+@pytest.mark.parametrize("size_m, sizes, group_offset", _MLP_DTYPE_LAYOUTS)
+def test_gmm_v2_mlp_weight_dtypes_match_two_calls_bitwise(
+    size_m, sizes, group_offset, weight_dtype, block_size
+):
+    """Every weight dtype and scale block the kernel admits, with the
+    activations unquantized as on chips without fp8 or int8 MXU support."""
+    _require_tpu()
+
+    w1, s1, w2, s2 = _mlp_inputs(
+        len(sizes) - group_offset,
+        1024,
+        512,
+        1024,
+        block_size=block_size,
+        weight_dtype=weight_dtype,
+    )
+    lhs = jax.random.uniform(jax.random.key(4), (size_m, 1024), jnp.bfloat16, -1, 1)
+    _assert_mlp_bitwise(lhs, w1, s1, w2, s2, sizes, group_offset, 2)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "fuse_act",
+    [
+        "gelu",
+        "gelu_tanh",
+        "swigluoai",
+        "silu_and_mul_with_clamp",
+        "situ:4.0:none",
+        "situ:4.0:25.0",
+        "swiglustep:7.0",
+    ],
+)
+@pytest.mark.parametrize("size_m, sizes, group_offset", _MLP_DTYPE_LAYOUTS)
+def test_gmm_v2_mlp_activations_match_two_calls_bitwise(
+    size_m, sizes, group_offset, fuse_act
+):
+    _require_tpu()
+
+    w1, s1, w2, s2 = _mlp_inputs(len(sizes) - group_offset, 1024, 512, 1024)
+    lhs = jax.random.uniform(jax.random.key(5), (size_m, 1024), jnp.bfloat16, -4, 4)
+    _assert_mlp_bitwise(lhs, w1, s1, w2, s2, sizes, group_offset, 2, fuse_act=fuse_act)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("fuse_act", ["silu", "silu_bf16"])
+@pytest.mark.parametrize(
+    "size_m, sizes, group_offset", [_MLP_ROW_LAYOUTS[0], _MLP_ROW_LAYOUTS[5]]
+)
+def test_gmm_v2_mlp_matches_dequantized_reference(
+    size_m, sizes, group_offset, fuse_act
+):
+    """Against a float32 reference on dequantized weights that shares no code
+    with gmm_v2: gate/up, the activation rounded to bfloat16 as the kernel
+    keeps it, then down."""
+    _require_tpu()
+
+    size_inter = 512
+    w1, s1, w2, s2 = _mlp_inputs(len(sizes) - group_offset, 1024, size_inter, 1024)
+    lhs = jax.random.uniform(jax.random.key(6), (size_m, 1024), jnp.bfloat16, -1, 1)
+    group_sizes = jnp.asarray(sizes, jnp.int32)
+    offset = jnp.asarray([group_offset], jnp.int32)
+
+    up = reference_gmm(
+        lhs.astype(jnp.float32), w1, group_sizes, rhs_scale=s1, group_offset=offset
+    )
+    gate, up = up[:, :size_inter], up[:, size_inter:]
+    if fuse_act == "silu":
+        inter = jax.nn.silu(gate) * up
+    else:
+        inter = silu_and_mul_bf16(gate, up)
+    inter = inter.astype(jnp.bfloat16).astype(jnp.float32)
+    expected = reference_gmm(inter, w2, group_sizes, rhs_scale=s2, group_offset=offset)
+    actual = gmm_v2_mlp(
+        lhs,
+        w1,
+        w2,
+        group_sizes,
+        s1,
+        s2,
+        offset,
+        fuse_act=fuse_act,
+        maybe_quantize_lhs=False,
+    )
+
+    start = sum(sizes[:group_offset])
+    stop = start + sum(sizes[group_offset:])
+    expected = np.asarray(expected[start:stop])
+    assert np.abs(expected).max() > 0
+    np.testing.assert_allclose(
+        np.asarray(actual[start:stop], np.float32), expected, rtol=2**-6, atol=2**-8
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "buckets, tile_rows", [(None, None), (None, 128), (16, 128), (64, 128)]
+)
+@pytest.mark.parametrize(
+    "size_m, num_groups, num_rows",
+    [(256, 16, 120), (960, 64, 120), (240, 64, 30)],
+)
+def test_gmm_v2_mlp_matches_two_calls_bitwise_served_shapes(
+    size_m, num_groups, num_rows, buckets, tile_rows
+):
+    _require_tpu()
+
+    w1, s1, w2, s2 = _mlp_inputs(num_groups, 8192, 2048, 8192)
+    rng = np.random.RandomState(num_groups + num_rows)
+    sizes = [
+        int(v) for v in rng.multinomial(num_rows, np.ones(num_groups) / num_groups)
+    ]
+    # Large activations drive some gate pre-activations below the sigmoid's
+    # underflow, so the activation holds signed zeros.
+    lhs = jax.random.uniform(jax.random.key(2), (size_m, 8192), jnp.bfloat16, -50, 50)
+    buckets = (buckets,) if buckets else None
+    _assert_mlp_bitwise(
+        lhs, w1, s1, w2, s2, sizes, 0, 2, buckets=buckets, tile_rows=tile_rows
+    )
+
+
+def _mlp_shapes(
+    num_groups=8,
+    size_k=1024,
+    size_inter=512,
+    size_n=1024,
+    weight_dtype=jnp.float4_e2m1fn,
+    block_size=256,
+):
+    def struct(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    return (
+        struct((num_groups, size_k, 2 * size_inter), weight_dtype),
+        struct(
+            (num_groups, _num_blocks(size_k, block_size), 1, 2 * size_inter),
+            jnp.float32,
+        ),
+        struct((num_groups, size_inter, size_n), weight_dtype),
+        struct(
+            (num_groups, _num_blocks(size_inter, block_size), 1, size_n), jnp.float32
+        ),
+    )
+
+
+def _mlp_reason(w1, s1, w2, s2, fuse_act="silu", **kwargs):
+    lhs = jax.ShapeDtypeStruct((128, w1.shape[1]), jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((w1.shape[0],), jnp.int32)
+    return mlp_unsupported_reason(
+        lhs, w1, s1, w2, s2, sizes, fuse_act=fuse_act, **kwargs
+    )
+
+
+@pytest.mark.parametrize("fuse_act", ["silu", "silu_bf16"])
+def test_gmm_v2_mlp_admits_block_scaled_fp4(monkeypatch, fuse_act):
+    _validation_tpu_info(monkeypatch)
+    assert _mlp_reason(*_mlp_shapes(), fuse_act=fuse_act) is None
+
+
+@pytest.mark.parametrize(
+    "weight_dtype", [jnp.float4_e2m1fn, jnp.float8_e4m3fn, jnp.int8]
+)
+@pytest.mark.parametrize("block_size", [256, 512, None])
+def test_gmm_v2_mlp_admits_the_tested_weight_dtypes(
+    monkeypatch, weight_dtype, block_size
+):
+    # The TPU bitwise tests cover each of these.
+    _validation_tpu_info(monkeypatch)
+    shapes = _mlp_shapes(weight_dtype=weight_dtype, block_size=block_size)
+    assert _mlp_reason(*shapes) is None
+
+
+def test_gmm_v2_mlp_refusals_name_the_input(monkeypatch):
+    _validation_tpu_info(monkeypatch)
+    w1, s1, w2, s2 = _mlp_shapes()
+    assert _mlp_reason(w1, s1, w2, s2, fuse_act=None) == "no fused activation"
+    assert _mlp_reason(w1, None, w2, s2) == "w1_scale is None"
+    # Compact E4M3 block scales are block-16, applied before the matmul.
+    compact = jax.ShapeDtypeStruct((8, 1024 // 16, 1024), jnp.uint8)
+    assert _mlp_reason(w1, compact, w2, s2) == (
+        "w1_scale holds compact E4M3 block scales"
+    )
+    w1, s1, w2, s2 = _mlp_shapes(block_size=16)
+    assert _mlp_reason(w1, s1, w2, s2) == (
+        "gate/up quant block size 16 is below the MXU column size 256"
+    )
+    w1, s1, w2, s2 = _mlp_shapes()
+    assert _mlp_reason(w1, s1, w2, s2, num_parts=3) == (
+        "intermediate size 512 splits unevenly in 3"
+    )
+    assert _mlp_reason(w1, s1, w2, s2, buckets=(24,)) == (
+        "row bucket 24 is not a positive multiple of 16 rows"
+    )
+    assert _mlp_reason(w1, s1, w2, s2, tile_rows=0) == (
+        "row bucket 0 is not a positive multiple of 16 rows"
+    )
+    three_d = jax.ShapeDtypeStruct((8, 4, 1024), jnp.float32)
+    assert _mlp_reason(w1, three_d, w2, s2) == (
+        "w1_scale has shape (8, 4, 1024), not [size_group, num_blocks, 1, n]"
+    )
+    assert _mlp_reason(w1, s1, w2, s2, down_parts=3) == (
+        "output size 1024 splits unevenly in 3"
+    )
+    assert _mlp_reason(w1, s1, w2, s2, down_parts=8) == (
+        "down part of 128 columns is not a multiple of the MXU column size 256"
+    )
+    assert _mlp_reason(w1, s1, w2, s2, num_parts=8) == (
+        "gate/up part of 64 columns holds partial 256-wide interleaved blocks "
+        "or 128-lane tiles"
+    )
+    # 128 rows of fp4 weights at these sizes give the gate/up kernel 128-row
+    # tiles.
+    assert _mlp_reason(w1, s1, w2, s2, tile_rows=48) == (
+        "row tile 48 does not divide the gate/up row tile 128"
+    )
+    assert _mlp_reason(*_mlp_shapes(weight_dtype=jnp.float8_e5m2)) == (
+        "gate/up weight dtype float8_e5m2 is not one of float4_e2m1fn, "
+        "float8_e4m3fn, int8"
+    )
+
+
+@pytest.mark.parametrize("w2_rows", [256, 768])
+def test_gmm_v2_mlp_refuses_w2_rows_other_than_the_activation_width(
+    monkeypatch, w2_rows
+):
+    # The kernel feeds the whole 512-column gate/up output to the down
+    # projection, so it refuses a w2 with fewer rows (which the two calls take
+    # by slicing that output) or more, and must not fail in gmm_v2's input
+    # checks.
+    _validation_tpu_info(monkeypatch)
+    w1, s1, _, _ = _mlp_shapes()
+    _, _, w2, s2 = _mlp_shapes(size_inter=w2_rows)
+    assert _mlp_reason(w1, s1, w2, s2) == (
+        f"w2 size_k={w2_rows} differs from the gate/up output size 512"
+    )
+
+
+def test_gmm_v2_mlp_refuses_weights_gmm_v2_splits(monkeypatch):
+    """Experts too large for one weight tile in gmm_v2's VMEM limit."""
+    _validation_tpu_info(monkeypatch)
+    # Long K with a narrow intermediate: K splits once N is at its floor.
+    assert _mlp_reason(*_mlp_shapes(size_k=65536, size_inter=256)) == (
+        "gate/up tile_k=32768 splits size_k=65536"
+    )
+    # A wide intermediate: N splits first.
+    assert _mlp_reason(*_mlp_shapes(size_k=8192, size_inter=4096)) == (
+        "gate/up tile_n=2048 splits size_n=8192"
+    )
+
+
+def test_gmm_v2_mlp_refuses_packed_weights(monkeypatch):
+    _validation_tpu_info(monkeypatch)
+    struct = jax.ShapeDtypeStruct
+    reason = mlp_unsupported_reason(
+        struct((128, 1024), jnp.bfloat16),
+        struct((8, 512, 1024), jnp.uint8),
+        struct((8, 4, 1, 1024), jnp.float32),
+        struct((8, 256, 1024), jnp.uint8),
+        struct((8, 2, 1, 1024), jnp.float32),
+        struct((8,), jnp.int32),
+        fuse_act="silu",
+        rhs_quant_dtype=jnp.dtype(jnp.float4_e2m1fn),
+    )
+    assert reason == "gate/up weights pack float4_e2m1fn in uint8"
+
+
+def test_gmm_v2_mlp_argument_refusals_need_no_tpu_info(monkeypatch):
+    # CPU callers of the MoE layer with unscaled weights must get an answer.
+    def no_tpu_info():
+        raise ValueError("Unsupported TPU device kind: cpu")
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info", no_tpu_info
+    )
+    w1, s1, w2, s2 = _mlp_shapes(weight_dtype=jnp.bfloat16)
+    assert _mlp_reason(w1, None, w2, None) == "w1_scale is None"
+    assert _mlp_reason(w1, s1, w2, None) == "w2_scale is None"
+    assert _mlp_reason(w1, s1, w2, s2, fuse_act=None) == "no fused activation"
+
+
+def test_gmm_v2_mlp_refuses_quantized_activations(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
+        lambda: SimpleNamespace(
+            mxu_column_size=256,
+            num_lanes=128,
+            vmem_capacity_bytes=64 * 1024 * 1024,
+            fp8_ops_per_second=1,
+            int8_ops_per_second=0,
+            get_sublane_tiling=lambda dtype: 8
+            * (32 // jax.dtypes.itemsize_bits(dtype)),
+        ),
+    )
+    shapes = _mlp_shapes(weight_dtype=jnp.float8_e4m3fn)
+    assert _mlp_reason(*shapes, maybe_quantize_lhs=True) == (
+        "gate/up activations quantize to float8_e4m3fn"
+    )
+    assert _mlp_reason(*shapes, maybe_quantize_lhs=False) is None
+
+
+def test_gmm_v2_mlp_raises_with_the_reason(monkeypatch):
+    _validation_tpu_info(monkeypatch)
+    w1, _, w2, s2 = (jnp.zeros(s.shape, s.dtype) for s in _mlp_shapes())
+    compact = jnp.zeros((8, 1024 // 16, 1024), jnp.uint8)
+    with pytest.raises(ValueError, match="w1_scale holds compact E4M3 block scales"):
+        gmm_v2_mlp(
+            jnp.zeros((128, 1024), jnp.bfloat16),
+            w1,
+            w2,
+            jnp.zeros((8,), jnp.int32),
+            compact,
+            s2,
+            fuse_act="silu",
+            maybe_quantize_lhs=False,
+        )

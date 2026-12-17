@@ -23,7 +23,12 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
-from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    get_packing_factor,
+    gmm_v2,
+    gmm_v2_mlp,
+    mlp_unsupported_reason,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
@@ -244,6 +249,13 @@ def unpack_packed_fp4_kmajor(w_packed: jax.Array) -> jax.Array:
     )
 
 
+def _is_fp4_weight(rhs: jax.Array) -> bool:
+    return (
+        jnp.issubdtype(rhs.dtype, jnp.floating)
+        and jax.dtypes.itemsize_bits(rhs.dtype) == 4
+    )
+
+
 def gmm_wrapper(
     lhs,
     rhs,
@@ -259,10 +271,7 @@ def gmm_wrapper(
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
     # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
-    is_fp4_weight = (
-        jnp.issubdtype(rhs.dtype, jnp.floating)
-        and jax.dtypes.itemsize_bits(rhs.dtype) == 4
-    )
+    is_fp4_weight = _is_fp4_weight(rhs)
     return gmm_v2(
         lhs=lhs,
         rhs=rhs,
@@ -274,6 +283,96 @@ def gmm_wrapper(
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+
+
+# Fixed at import, like the other MoE algorithm selectors: run gate/up and down
+# as one kernel (gmm_v2_mlp) where it applies.
+_FUSED_EXPERT_MLP = envs.TPU_MOE_FUSED_EXPERT_MLP
+# Largest routed-row count (static GMM rows) that runs gate/up and down as one
+# kernel; the largest step timed had 3840. Under EP the rows are the DP group's
+# gathered tokens times top-k, so larger decode steps and prefill chunks keep
+# the two kernels.
+_MLP_KERNEL_MAX_ROWS = 4096
+
+
+def expert_mlp(
+    x,
+    w1,
+    w1_scale,
+    w1_bias,
+    w2,
+    w2_scale,
+    w2_bias,
+    group_sizes,
+    group_offset,
+    *,
+    activation,
+    rhs_quant_dtype=None,
+):
+    """Gate/up GMM with the fused activation, then the down GMM, per routed row.
+
+    With TPU_MOE_FUSED_EXPERT_MLP, steps of up to _MLP_KERNEL_MAX_ROWS rows run
+    both in one kernel (`gmm_v2_mlp`, same results), which streams every
+    expert's weights once and keeps the activation in VMEM.
+    """
+    maybe_quantize_lhs = not _is_fp4_weight(w1)
+    if _FUSED_EXPERT_MLP:
+        if x.shape[0] > _MLP_KERNEL_MAX_ROWS:
+            reason = f"{x.shape[0]} routed rows exceed {_MLP_KERNEL_MAX_ROWS}"
+        elif w1_bias is not None or w2_bias is not None:
+            reason = "expert biases"
+        elif w1.dtype != w2.dtype:
+            reason = f"w1 dtype {w1.dtype} differs from w2 dtype {w2.dtype}"
+        else:
+            reason = mlp_unsupported_reason(
+                x,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
+                group_sizes,
+                fuse_act=activation,
+                maybe_quantize_lhs=maybe_quantize_lhs,
+                rhs_quant_dtype=rhs_quant_dtype,
+            )
+        if reason is None:
+            return gmm_v2_mlp(
+                x,
+                w1,
+                w2,
+                group_sizes,
+                w1_scale,
+                w2_scale,
+                group_offset[0],
+                fuse_act=activation,
+                maybe_quantize_lhs=maybe_quantize_lhs,
+                rhs_quant_dtype=rhs_quant_dtype,
+            )
+        logger.info_once("MoE expert MLP runs as two gmm_v2 kernels: %s", reason)
+    gmm1_res = gmm_wrapper(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        fuse_act=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+    return gmm_wrapper(
+        gmm1_res,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
     )
 
@@ -583,32 +682,20 @@ def moe_gmm(
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
 
-    gmm1_res = gmm_wrapper(
+    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
+    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
+
+    gmm2_res = expert_mlp(
         x,
         w1,
         w1_scale,
         w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
-    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
-    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
-
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
         w2,
         w2_scale,
         w2_bias,
         group_sizes,
         group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
+        activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
     )
     # The destination-major kernel packs source indices into 20 bits and
