@@ -145,8 +145,6 @@ ONLINE_FP8_KEY = "tpu_online_fp8"
 # `qkv_proj` and `o_proj` are quantized to FP8 at load instead; the indexer's
 # `index_qk_proj` and every GDN projection stay BF16.
 QSA_ONLINE_FP8_TARGETS = ("*.self_attn.qkv_proj", "*.self_attn.o_proj")
-# `pltpu.ChipVersion` values of the chips with a native FP8 MXU.
-_NATIVE_FP8_CHIPS = frozenset({"7", "7x", "8i"})
 # Checkpoints name the text model `model.language_model.`; the model's
 # `hf_to_vllm_mapper` renames it to `model.`, which the quant config then sees.
 _CHECKPOINT_TEXT_PREFIX = "model.language_model."
@@ -160,19 +158,6 @@ def qsa_online_fp8_config() -> dict[str, object]:
         "targets": list(QSA_ONLINE_FP8_TARGETS),
         "weight_scheme": "per_channel",
     }
-
-
-def native_fp8_tpu_type(tpu_type: str | None) -> bool:
-    """Whether an accelerator type names a chip with a native FP8 MXU.
-
-    Accepts the forms `tpu_info.parse_chip_version` does ("tpu7x-8",
-    "v7x-16", "tpu8i-4") and normalizes the same way, but answers False for a
-    type it does not know instead of raising.
-    """
-    if not tpu_type:
-        return False
-    name = tpu_type.strip().lower().split("-")[0].removeprefix("tpu")
-    return {"v7x": "7x"}.get(name, name) in _NATIVE_FP8_CHIPS
 
 
 def _qsa_attention_prefixes(layer_types: list[str] | None) -> list[str]:
@@ -249,7 +234,7 @@ def default_qsa_online_fp8(vllm_config: VllmConfig) -> None:
     ):
         return
     tpu_type = tpu_info.get_tpu_type()
-    if not native_fp8_tpu_type(tpu_type):
+    if not tpu_info.is_matmul_supported(tpu_type, "float8_e4m3fn", "float8_e4m3fn"):
         return
     additional_config[ONLINE_FP8_KEY] = qsa_online_fp8_config()
     logger.info(

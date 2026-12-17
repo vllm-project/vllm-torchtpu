@@ -589,6 +589,22 @@ class SelectPrTestsTest(unittest.TestCase):
                 self.assertTrue((_REPO_ROOT / entry).exists(), entry)
             self.assertNotIn(entry, lane_text, entry)
 
+    def test_pr_and_perf_steps_do_not_set_diff_aware_record(self) -> None:
+        """ci_paths.yaml marks diff_aware/ cpu-only, and perf stays unrecorded."""
+        var = "CI_DIFF_AWARE_RECORD"
+        for lane in ("build", "cpu", "tests", "integration", "verify", "perf"):
+            doc = yaml.safe_load(
+                (_REPO_ROOT / f".buildkite/pipeline_{lane}.yml").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertNotIn(var, doc.get("env") or {}, lane)
+            for step in _pipeline_steps(lane):
+                if lane == "perf" or _runs_on_prs(step):
+                    key = step.get("key") or step.get("label")
+                    self.assertNotIn(var, step.get("env") or {}, (lane, key))
+                    self.assertNotIn(var, _commands(step), (lane, key))
+
     def test_unit_test_rule_matches_the_pipeline(self) -> None:
         steps = {
             s.get("key"): _tests_plugin(s)

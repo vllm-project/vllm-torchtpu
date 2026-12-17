@@ -32,6 +32,7 @@ from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
 )
+from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.frontend_options import SECTION as FRONTEND_OPTIONS_SECTION
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
@@ -80,6 +81,8 @@ TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 # downstream KV block-count shift is hashed through cache_config.num_gpu_blocks),
 # so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
+# The single-host multi-port DP section only sets the launch topology, under
+# which each engine compiles the same programs as under internal-LB DP.
 # The host-only sections, each imported from the module that reads it, never
 # reach a compiled program either.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
@@ -100,6 +103,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        tpu_multiport_dp.SECTION,
         FRONTEND_OPTIONS_SECTION,
     }
 )
