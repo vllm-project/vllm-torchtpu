@@ -9441,6 +9441,8 @@ class TPUModelRunner(GPUModelRunner):
                     next_tokens_per_chunk.append(next_tokens)
                     if owned_offsets is not None:
                         read_offsets = owned_offsets
+                    elif self._fused_read_offsets_applied:
+                        read_offsets = self._fused_read_offsets_row_vals
                     else:
                         read_offsets = (
                             glue_fold.glue_post_verify(

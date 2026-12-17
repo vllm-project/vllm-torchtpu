@@ -393,8 +393,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     # and compiled programs are unchanged).
     "VLLM_TPU_GDN_SEED_COPY_PACKED",
     "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
-    # Array build of a crossing step's GDN seed-copy plan: host only, the same
-    # uploads and programs (models/qwen4_exp/experimental/runner/inbuild_seed.py).
     "VLLM_TPU_INBUILD",
     "VLLM_TPU_INBUILD_CHECK",
     # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).

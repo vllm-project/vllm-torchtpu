@@ -310,6 +310,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         "_precompile_rejection_sampler",
         "_precompile_verify",
         "_precompile_spec_logprobs",
+        "_precompile_glue_subtract",
         "_precompile_async_spec_glue",
     ):
         setattr(runner, name, step(name))
