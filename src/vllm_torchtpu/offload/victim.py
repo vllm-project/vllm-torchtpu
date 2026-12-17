@@ -61,8 +61,8 @@ Mechanism (engine-core process only; the scheduler and the block pool live there
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict, deque
-from collections.abc import Iterable
+from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -233,25 +233,6 @@ def patch_scheduler_outputs() -> None:
     scheduled pass, in pass order, with the pass's own scheduler output, after
     every worker's reply for it. Idempotent; inert unless a tap is active."""
     from vllm.v1.core.sched.scheduler import Scheduler
-
-    if Scheduler.__dict__.get("_tpu_victim_output_patch", False):
-        return
-    orig = Scheduler.update_from_output
-
-    def update_from_output(self, scheduler_output, *args, **kwargs):
-        if _TAP is not None:
-            _TAP.on_output(scheduler_output)
-        return orig(self, scheduler_output, *args, **kwargs)
-
-    Scheduler.update_from_output = update_from_output
-    Scheduler._tpu_victim_output_patch = True
-
-
-def select_victims(
-    victims: list[Victim], step: int, min_age: int, offload_groups: set[int]
-) -> tuple[list[tuple[Any, int]], Counter]:
-    """(offload key, device block id) for each victim worth storing, and counts of the
-    rest.
 
     if Scheduler.__dict__.get("_tpu_victim_output_patch", False):
         return
