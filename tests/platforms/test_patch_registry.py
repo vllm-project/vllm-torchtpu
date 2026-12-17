@@ -280,6 +280,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_mamba_checkpoint_retention",
         "patch_divergent_hybrid_hits",
         "patch_prefix_lookup_log",
+        "patch_kv_load_pacing",
         "patch_kv_decode_fast_path",
         "patch_block_pool_victims",
         "patch_arrival_touch",

@@ -238,6 +238,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler Mamba prefix-cache checkpoint retention (host-only).
     "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    # Scheduler remote KV load pacing (host-only).
+    "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # Scheduler steady-state decode KV bookkeeping fast path (host-only).
     "VLLM_TPU_KV_DECODE_FAST_PATH",
     # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
@@ -313,6 +315,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only decode scheduler, engine-core, runner, GC, and precompile
+    # orchestration knobs; none of these affect the compiled device program.
+    "VLLM_TPU_ADMIT_OFF",
+    "VLLM_TPU_ADMIT_OFF_DEFER",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

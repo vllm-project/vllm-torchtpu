@@ -212,6 +212,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
+    VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
     VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
     VLLM_TPU_ARRIVAL_TOUCH: bool = False
     VLLM_TPU_PIN_WAITING_PREFIX: bool = False
@@ -239,6 +240,8 @@ if TYPE_CHECKING:
     QWEN4_EXP_PD_DRAFT_KV: bool = False
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_ADMIT_OFF_DEFER: int = 0
     VLLM_TPU_S3_SUBMARKS: bool = False
 
 
@@ -1465,6 +1468,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT": env_bool(
         "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", default=False
     ),
+    # Scheduler: at most this many remote KV loads start in one schedule
+    # pass of a KV-consumer engine; the other waiting requests keep their
+    # queue order for the next pass (core/kv_load_pacing.py). 0 = no cap.
+    # Host-only.
+    "VLLM_TPU_KV_LOAD_STARTS_PER_STEP": env_nonnegative_int(
+        "VLLM_TPU_KV_LOAD_STARTS_PER_STEP", 0
+    ),
     # Scheduler: a steady decode step skips the per-group KV cache
     # bookkeeping when no group's state can change; the same blocks are
     # allocated, cached and freed (core/kv_decode_fast_path.py). Host-only.
@@ -1604,6 +1614,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # High-concurrency decode host-cycle, scheduler, and compiler optimizations
+    # (all default-OFF):
+    # Max remote-KV admissions run during the engine core's token wait between
+    # schedule() passes (0 disables).
+    "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # With VLLM_TPU_ADMIT_OFF and the KV load pacing cap on: while a step is in
+    # flight and the waiting head is a fresh async remote-KV load, a schedule
+    # pass starts no remote load, so the wait that follows admits the head;
+    # after this many such passes with no in-wait admission, passes admit as
+    # without it (core/admit_off.py). 0 disables. Host-only.
+    "VLLM_TPU_ADMIT_OFF_DEFER": env_nonnegative_int("VLLM_TPU_ADMIT_OFF_DEFER", 0),
     # Diagnostic sub-marks for Stage-3 KV load submit phases
     # (distributed/kv_transfer/stage3_async.py; host-only).
     "VLLM_TPU_S3_SUBMARKS": env_bool("VLLM_TPU_S3_SUBMARKS", default=False),

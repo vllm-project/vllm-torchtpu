@@ -140,6 +140,7 @@ PATCHES = (
         _ENGINE,
     ),
     Patch("vllm_torchtpu.offload.lookup_log:patch_prefix_lookup_log", _ENGINE),
+    Patch("vllm_torchtpu.core.kv_load_pacing:patch_kv_load_pacing", _ENGINE),
     # After every patch of the KV cache manager, its groups and the block
     # pool: it checks the functions it encodes as they are installed.
     Patch("vllm_torchtpu.core.kv_decode_fast_path:patch_kv_decode_fast_path", _ENGINE),
@@ -262,6 +263,9 @@ PATCHES = (
 )
 
 _applied: set[str] = set()
+# Targets whose callback returned False (declined: inert in this process, may
+# apply at a later call). Bookkeeping only; nothing reads it to decide.
+_declined: set[str] = set()
 _applying: set[str] = set()
 _active_stages: set[Stage] = set()
 _lock = RLock()
@@ -326,7 +330,9 @@ def apply(
                 finally:
                     _applying.discard(patch.target)
                 if result is False:
+                    _declined.add(patch.target)
                     continue
+                _declined.discard(patch.target)
                 _applied.add(patch.target)
                 applied.append(patch.target)
         finally:
