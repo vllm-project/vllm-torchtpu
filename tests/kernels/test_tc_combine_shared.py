@@ -178,6 +178,38 @@ def test_routed_only_column_blocks_are_bitwise_the_whole_call(narrow_x):
     )
 
 
+def test_zero_shared_activation_gives_the_routed_combine():
+    """A zero shared activation (TPU_MINIMAX_M3_SP_LOCAL_SHARED steps that
+    take the fused combine reduce-scatter) leaves the routed combine's
+    values: the shared product adds exactly 0."""
+    y, pos, w, valid, gs, act, ws, scale = _inputs(768, 16, 2048, 384, seed=9)
+    common = dict(topk=TOPK, fallback=False, interpret=True)
+    got = K.tc_combine_shared(
+        y,
+        pos,
+        w,
+        valid,
+        gs,
+        jnp.zeros_like(act),
+        ws,
+        scale,
+        routed_scale=1.0,
+        **common,
+    )
+    want = K.tc_combine(y, pos, w, valid, gs, **common)
+    # Equal values (+0.0 and -0.0 compare equal).
+    np.testing.assert_array_equal(
+        np.asarray(got.astype(jnp.float32)), np.asarray(want.astype(jnp.float32))
+    )
+    # The check can fail: a nonzero activation moves the output.
+    moved = K.tc_combine_shared(
+        y, pos, w, valid, gs, act, ws, scale, routed_scale=1.0, **common
+    )
+    assert not np.array_equal(
+        np.asarray(moved.astype(jnp.float32)), np.asarray(want.astype(jnp.float32))
+    )
+
+
 def test_column_block_rejects_bad_split():
     args = _inputs(512, 16, 1024, 384, seed=6)
     with pytest.raises(ValueError):
