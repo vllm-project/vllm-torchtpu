@@ -11,10 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Interleave two long prefixes to verify cache hits restore recurrent Mamba state.
+"""Does a prefix-cache hit restore the Mamba state, or just the attention KV?
 
-`--reference uncached` compares against round 1; `--reference cached` compares
-against an immediate same-prefix hit when prefill chunks span multiple blocks.
+Two long prefixes are interleaved, so the recurrent slot a resumed request
+picks up was last written by the *other* prefix. Attention KV comes back from
+the cache either way; only a real state restore makes the continuation match
+the uncached one. Comparing token ids rather than an expected answer means a
+wrong state shows up even when it does not change the final answer.
+
+With `--reference cached`, the reference is a hit resumed right after the same
+prefix's uncached run, for servers whose prefill chunks span several KV blocks.
 """
 
 import argparse

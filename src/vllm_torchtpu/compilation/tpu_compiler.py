@@ -104,10 +104,10 @@ _PEER_POLL_S = 0.5
 # artifact stop waiting at once instead of after TPU_PRECOMPILE_PEER_WAIT_S.
 # It holds the graph fingerprint: a marker with the same fingerprint makes a
 # waiter compile at once, and under the static scheduler a marker with another
-# fingerprint sends the waiter to the per-subgroup claim. Markers older than
-# this process are left over from an earlier run and are ignored; one written
-# this run is minutes newer than the process start, so clock skew between the
-# host and a shared cache filesystem does not matter.
+# fingerprint sends the waiter to the per-subgroup claim.
+# Markers older than this process are left over from an earlier run and
+# are ignored; one written this run is minutes newer than the process start,
+# so clock skew between the host and a shared cache filesystem does not matter.
 _FAILED_SUFFIX = ".failed"
 _FP_SUFFIX = ".fp"
 _PROCESS_START = time.time()
@@ -126,10 +126,10 @@ def wait_for_peer_artifact(
     of this host to save the bucket, and replays it, before compiling it.
 
     If `allowed_dirs` is given (e.g. `{"rank_0_1"}`), only artifacts from those
-    rank directories are considered. `run_id` scopes static-scheduler subgroup
-    claims under `<cache_hash>/peer_claims/<run_id>/static/`. Outside this
-    block, `compile` still replays an artifact a peer has already saved, but
-    does not wait for one.
+    rank directories are considered. Outside this block, `compile` still
+    replays an artifact a peer has already saved, but does not wait for one.
+    `run_id` scopes static-scheduler subgroup claims under
+    `<cache_hash>/peer_claims/<run_id>/static/`.
     """
     prev_timeout = getattr(_peer_wait, "timeout_s", 0.0)
     prev_allowed = getattr(_peer_wait, "allowed_dirs", None)
@@ -1267,9 +1267,9 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         The marker holds `fingerprint`: a waiter with the same fingerprint
         compiles at once, and under the static scheduler a marker with another
-        fingerprint sends the waiter to the per-subgroup claim. Writing it (not
-        just opening it) also refreshes the mtime of a marker left by an
-        earlier run.
+        fingerprint sends the waiter to the per-subgroup claim.
+        Writing it (not just opening it) also refreshes the mtime
+        of a marker left by an earlier run.
         """
         assert self.cache_dir is not None
         marker = os.path.join(self.cache_dir, key + _FAILED_SUFFIX)

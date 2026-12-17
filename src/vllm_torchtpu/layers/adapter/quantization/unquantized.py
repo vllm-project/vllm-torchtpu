@@ -141,11 +141,11 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         weight = layer.weight
         if bias is None:
             return torch.matmul(x, weight)
-        # Keep addmm rather than `matmul(...) + bias`: since torch_tpu 0.3.0,
-        # addmm fuses the bias before rounding to the activation dtype (single
-        # rounding, matching compiled graphs and more accurate), whereas stock
-        # F.linear on TPU rounds the product before adding the bias and can
-        # differ by up to one rounding step (see test_unquantized_linear.py).
+        # Keep addmm rather than `matmul(...) + bias`: addmm fuses the bias
+        # before rounding to the activation dtype (single rounding, matching
+        # compiled graphs and more accurate), whereas stock F.linear on TPU
+        # rounds the product before adding the bias and can differ by up to one
+        # rounding step (see test_unquantized_linear.py).
         orig_out_shape = (*x.shape[:-1], weight.shape[-1])
         x_2d = x.reshape(-1, x.shape[-1])
         return torch.addmm(bias, x_2d, weight).reshape(orig_out_shape)

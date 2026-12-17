@@ -1640,7 +1640,7 @@ class TestTpuCompilerCache:
     def test_another_c10d_subgroup_compiles_its_own_artifact(
         self, tmp_path, monkeypatch, group_stand_ins
     ):
-        """torch_tpu >= 0.3.0 compiles a group's collective for the group's own
+        """torch_tpu compiles a group's collective for the group's own
         devices, so a TP subgroup on other ranks must not replay the artifact
         of the first one: it fingerprints differently and compiles."""
         (a, b), compile, compiled, replayed = self._peer_compilers(

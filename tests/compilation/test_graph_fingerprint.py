@@ -182,6 +182,8 @@ def install_group_stand_ins(monkeypatch):
         # A second rank-local handle for the group of "1".
         "17": [0, 1],
         "7": [6, 7],
+        # A second rank-local handle for the group of "7".
+        "19": [6, 7],
         "13": [0, 2, 4, 6],
         "15": [1, 3, 5, 7],
         "99": [0, 4],
@@ -350,6 +352,9 @@ class TestGraphFingerprint:
         assert fp_same == fp_same_alias
         assert fp_distinct == fp_distinct_swapped
         assert fp_same != fp_distinct
+        # Two handles of one group still name one device set.
+        fp_other_subgroup = _graph_fingerprint(_build_two_submodule_graph("7", "19"))
+        assert fp_distinct != fp_other_subgroup
 
     def test_non_symmetric_collective_returns_none_fingerprint(self, group_stand_ins):
         """Rooted, point-to-point, or unlisted custom collectives raise

@@ -23,9 +23,9 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 
 
 def _serves_stages_of_several_devices() -> bool:
-    """Whether pipeline stages of several devices are served. torch_tpu (since
-    0.3.0) builds a Pallas mesh over a stage's process group, but no TPU test
-    serves such a stage yet."""
+    """Whether pipeline stages of several devices are served. torch_tpu builds
+    a Pallas mesh over a stage's process group, but no TPU test serves such a
+    stage yet."""
     return False
 
 
@@ -181,8 +181,7 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         )
     ) and not _serves_stages_of_several_devices():
         # A stage of several devices builds its meshes, and the hand-off its
-        # per-column mesh, over the stage's process group, which torch_tpu
-        # supports since 0.3.0; no TPU test serves such a stage yet.
+        # per-column mesh, over a group smaller than the world.
         # TODO: Admit these stages once a TPU integration test serves
         # PP x PCP prefill (and PP x DP-EP for the expert-parallel case).
         unsupported = (

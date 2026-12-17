@@ -400,10 +400,16 @@ def _resolve_group_metadata(group_name: str) -> _GroupMetadata:
 
 
 def _canonicalize_process_group_name(group_name: str, ordinal: int) -> str:
-    """Map a rank-local process-group handle to a layout-only canonical token.
+    """Map a rank-local process-group handle to a canonical token.
 
-    Encodes `group_ranks` (or size and strides for raw `c10d` groups); single-group
-    graphs get their member ranks added separately in `_graph_fingerprint`.
+    TorchTPU tiles every symmetric subgroup collective's `replica_groups`
+    across all `world_size` partitions via `GatherAllSubgroups`, so ranks in
+    different subgroups compile identical all-device SPMD executables. When a
+    vLLM `GroupCoordinator` is registered for `group_name` (either by
+    `unique_name` or `device_group.group_name`), its full `group_ranks`
+    partition is encoded directly so wrap-around subgroup layouts (such as
+    `tpu7x` topology-aware PCP/TP meshes) match across all subgroups. Raw
+    `c10d` groups fall back to subgroup size and rank-stride geometry.
     """
     meta = _resolve_group_metadata(group_name)
     strides = (

@@ -48,10 +48,10 @@ def _assert_matches_f_linear_with_bias(
     """apply() matches F.linear up to where the bias is rounded in.
 
     On torch_tpu, F.linear rounds x @ w.T to the activation dtype and then adds
-    the bias. torch.addmm, which apply() uses, did the same up to torch_tpu
-    0.2.x; since 0.3.0 it adds the bias first and rounds once, which is more
-    accurate. The two differ by at most one bf16 rounding step of the product,
-    which this allows; a wrong layout or a dropped bias is off by far more.
+    the bias, while torch.addmm, which apply() uses, adds the bias first and
+    rounds once, which is more accurate. The two differ by at most one bf16
+    rounding step of the product, which this allows; a wrong layout or a
+    dropped bias is off by far more.
     """
     ref = F.linear(x, w, bias)
     assert out.dtype == ref.dtype
