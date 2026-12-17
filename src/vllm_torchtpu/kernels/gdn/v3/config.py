@@ -81,6 +81,23 @@ def window_tile_runs(
     )
 
 
+def two_slot_ckpts_fit(
+    num_kq_heads: int,
+    num_v_heads: int,
+    kq_head_dim: int,
+    v_head_dim: int,
+    num_lanes: int = 128,
+) -> bool:
+    """Whether two-slot checkpoints (`GDNConfig.two_slot_ckpts`) support the
+    GDN heads of one core: window_tile computes their verify windows, and
+    each token's b and a fit one lane row each."""
+    dim_size = 2 * num_kq_heads * kq_head_dim + num_v_heads * v_head_dim
+    return (
+        window_tile_fits(dim_size, kq_head_dim, v_head_dim, num_lanes)
+        and num_v_heads <= num_lanes
+    )
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class GDNConfig:
@@ -128,6 +145,41 @@ class GDNConfig:
     # row (lanes padded with zeros), which window_tile reads directly. Only
     # tiles that window_tile computes take it.
     packed_tokens: bool = False
+    # Speculative decoding with two state blocks per sequence instead of
+    # `window_size`: block 0 of `ckpt_indices[s]` or block 1, picked by the
+    # low bit of the read offset, holds the verify window's start state, and
+    # the other receives the state after the window's last real token. The
+    # offset's remaining bits count the tokens of the previous window that
+    # were accepted but not yet folded into the start state; window_tile
+    # recomputes them (outputs and checkpoints skipped) before the window.
+    # The tokens of each window ride in the start block's conv region, past
+    # the conv state (`two_slot_conv_rows`). A window that completes a mamba
+    # block also leaves the state at that boundary in the block it completes
+    # (`ckpt_indices[s, 2:]`). See `window_tile` and
+    # `memory_ref.StateOutBufferedRef`.
+    two_slot_ckpts: bool = False
+
+    @property
+    def two_slot_tiles(self) -> bool:
+        """Whether this tile writes back two-slot checkpoints."""
+        return self.two_slot_ckpts and self.mode == GDNMode.BATCHED
+
+    @property
+    def num_ckpt_tiles(self) -> int:
+        """State tiles per sequence in a tile's checkpoint window; two-slot
+        verify tiles hold the start state, the last state and the state at a
+        block boundary inside the window."""
+        if self.two_slot_tiles:
+            return 3
+        return self.window_size
+
+    @property
+    def two_slot_conv_rows(self) -> int:
+        """Lane rows of a two-slot conv tile: the conv state, then the conv
+        inputs of the window's first `window_size - 1` tokens, then their b
+        and a rows."""
+        rows = self.dim_size // self.num_lanes
+        return self.prev_kernel_size * rows + (self.window_size - 1) * (rows + 2)
 
     @property
     def pair_v_heads(self) -> bool:
@@ -259,6 +311,8 @@ class GDNConfig:
             suffix += "_wt"
         if self.packed_tokens:
             suffix += "_packed"
+        if self.two_slot_tiles:
+            suffix += "_2slot"
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
         if self.is_kda and self.beta_scale != 1.0:
@@ -380,6 +434,24 @@ class GDNConfig:
                 ),
                 pltpu.VMEM((self.kernel_size + 1, rows, self.num_lanes), jnp.float32),
             )
+            if self.two_slot_ckpts:
+                # The previous window's conv inputs after the start state's
+                # taps, and its b / a rows.
+                window_scratches += (
+                    pltpu.VMEM(
+                        (
+                            self.seq_tile_size,
+                            self.prev_kernel_size + self.window_size - 1,
+                            rows,
+                            self.num_lanes,
+                        ),
+                        jnp.float32,
+                    ),
+                    pltpu.VMEM(
+                        (self.seq_tile_size, self.window_size - 1, 2, self.num_lanes),
+                        jnp.float32,
+                    ),
+                )
 
         return dict(
             carry_conv_scratch_ref=carry_conv_scratch,

@@ -43,12 +43,16 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_rank,
     get_pcp_world_size,
 )
-from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+from vllm_torchtpu.gdn_pool_layout import (
+    gdn_two_slot_ckpts,
+    prefill_checkpoint_enabled,
+)
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.kernels.gdn.v3 import config as gdn_v3_config
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -209,6 +213,7 @@ def gdn_attention_pooled_core_tpu(
     window_tile: bool = False,
     packed_tokens: bool = False,
     single_launch: bool = False,
+    two_slot_ckpts: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
         mixed_qkv,
@@ -239,6 +244,7 @@ def gdn_attention_pooled_core_tpu(
         window_tile=window_tile,
         packed_tokens=packed_tokens,
         single_launch=single_launch,
+        two_slot_ckpts=two_slot_ckpts,
     )
 
 
@@ -509,6 +515,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         if spec is None:
             return None
         assert isinstance(spec, MambaSpec)
+        if gdn_two_slot_ckpts(spec.num_speculative_blocks):
+            self._check_two_slot_ckpts_fit()
+            # The window's start state and its last state; see
+            # GDNConfig.two_slot_ckpts.
+            spec = dataclasses.replace(spec, num_speculative_blocks=1)
         spec = _localize_gdn_mamba_spec_for_pcp(
             spec,
             _get_pcp_size(vllm_config),
@@ -528,6 +539,21 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_checkpoint_alignment=1,
             )
         return spec
+
+    def _check_two_slot_ckpts_fit(self) -> None:
+        """Refuse two-slot checkpoints for GDN heads the kernel cannot run
+        them with (`gdn_v3_config.two_slot_ckpts_fit`)."""
+        geometry = self.tp_head_geometry
+        n_kq, n_v = geometry.local_num_kq_heads, geometry.local_num_v_heads
+        d_k, d_v = self.head_k_dim, self.head_v_dim
+        if not gdn_v3_config.two_slot_ckpts_fit(n_kq, n_v, d_k, d_v):
+            raise ValueError(
+                "TPU_GDN_TWO_SLOT_CKPT=1 needs GDN heads of 128 elements, at "
+                "most 128 value heads per rank and a qkv width per rank that "
+                f"is a multiple of 1024; {self.prefix} has {n_kq} key and "
+                f"{n_v} value heads of {d_k} / {d_v} per rank (qkv width "
+                f"{2 * n_kq * d_k + n_v * d_v})."
+            )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()
@@ -750,6 +776,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         window_tile = switches.path("gdn_window_tile")
         packed_tokens = switches.path("gdn_packed")
         single_launch = switches.path("gdn_single_launch")
+        # Two state blocks per request instead of one per window position;
+        # see get_kv_cache_spec and GDNConfig.two_slot_ckpts.
+        two_slot_ckpts = gdn_two_slot_ckpts(num_spec_tokens)
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a
@@ -811,6 +840,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 window_tile=window_tile,
                 packed_tokens=packed_tokens,
                 single_launch=single_launch,
+                two_slot_ckpts=two_slot_ckpts,
             )
             if not block_major:
                 return result
@@ -837,6 +867,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 window_tile,
                 packed_tokens,
                 single_launch,
+                two_slot_ckpts,
             ),
             wrapped_fn,
             (local_num_v_heads, d_v),

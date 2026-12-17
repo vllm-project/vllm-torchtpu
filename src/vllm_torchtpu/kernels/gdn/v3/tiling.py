@@ -60,6 +60,7 @@ class VmemTileSpec:
     attention_mode: config.AttentionMode = config.AttentionMode.GDN
     num_sublanes: int = _DEFAULT_NUM_SUBLANES
     window_tile: bool = False
+    two_slot_ckpts: bool = False
 
     @property
     def per_head_windows(self) -> bool:
@@ -73,6 +74,12 @@ class VmemTileSpec:
             self.d_v,
             self.num_lanes,
         )
+
+    @property
+    def two_slot_tiles(self) -> bool:
+        """Whether the tile writes back two-slot checkpoints
+        (`GDNConfig.two_slot_tiles`)."""
+        return self.two_slot_ckpts and self.is_decode
 
     @classmethod
     def from_config(
@@ -100,6 +107,7 @@ class VmemTileSpec:
             attention_mode=cfg.attention_mode,
             num_sublanes=num_sublanes,
             window_tile=cfg.window_tile,
+            two_slot_ckpts=cfg.two_slot_ckpts,
         )
 
 
@@ -125,14 +133,22 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
 
     # 2. Double-buffered state cache buffers (convolution and recurrent states).
     # Input state windows hold 1 state per sequence; output state windows hold
-    # `window_size` checkpoints per sequence (`1 + window_size` slots/buffer).
+    # `window_size` checkpoints per sequence (`1 + window_size` slots/buffer),
+    # or two-slot verify tiles' 3 (`GDNConfig.num_ckpt_tiles`), whose conv
+    # tiles also hold the window's first `window_size - 1` tokens and their b
+    # and a rows (`GDNConfig.two_slot_conv_rows`).
     state_slots_per_seq = 1 + spec.window_size
+    conv_state_elems = max(0, spec.kernel_size - 1) * spec.conv_state_dim_size
+    if spec.two_slot_tiles:
+        state_slots_per_seq = 1 + 3
+        rows = dim_size // spec.num_lanes
+        conv_rows = (spec.kernel_size - 1) * rows + (spec.window_size - 1) * (rows + 2)
+        conv_state_elems = conv_rows * spec.num_lanes
     conv_state_buffer_bytes = (
         2
         * spec.tile_b
         * state_slots_per_seq
-        * max(0, spec.kernel_size - 1)
-        * spec.conv_state_dim_size
+        * conv_state_elems
         * spec.carry_scratch_bytes
     )
     recurrent_state_buffer_bytes = (
@@ -172,6 +188,13 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
             + spec.tile_b * (spec.chunk_sz + spec.kernel_size - 1) * dim_size
             + (spec.kernel_size + 1) * dim_size
         ) * spec.carry_scratch_bytes
+        if spec.two_slot_ckpts:
+            # The previous window's conv inputs after the start state's taps,
+            # and its b / a rows.
+            scratch_bytes += (
+                spec.tile_b * (spec.kernel_size + spec.window_size - 2) * dim_size
+                + spec.tile_b * (spec.window_size - 1) * 2 * spec.num_lanes
+            ) * spec.carry_scratch_bytes
 
     # 5. Static weight cache references in on-chip memory.
     # Conv weight [K, dim] plus conv bias [dim] in f32; a_log [n_v] (1D
@@ -225,6 +248,7 @@ def get_vmem_estimate_bytes(
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     num_sublanes: int = _DEFAULT_NUM_SUBLANES,
     window_tile: bool = False,
+    two_slot_ckpts: bool = False,
 ) -> int:
     """Estimate total on-chip VMEM footprint in bytes for a GDN or KDA tile."""
     spec = VmemTileSpec(
@@ -245,6 +269,7 @@ def get_vmem_estimate_bytes(
         attention_mode=attention_mode,
         num_sublanes=num_sublanes,
         window_tile=window_tile,
+        two_slot_ckpts=two_slot_ckpts,
     )
     declared_bytes = get_declared_vmem_bytes(spec)
 
@@ -294,6 +319,7 @@ def calculate_decode_tile_size(
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     num_sublanes: int = _DEFAULT_NUM_SUBLANES,
     window_tile: bool = False,
+    two_slot_ckpts: bool = False,
 ) -> int:
     """Largest decode tile whose VMEM estimate fits the limit.
 
@@ -316,6 +342,8 @@ def calculate_decode_tile_size(
       num_sublanes: Number of sublanes for 2D TPU vector layout alignment.
       window_tile: Whether window_tile computes the verify windows where it
         fits (`GDNConfig.window_tile`).
+      two_slot_ckpts: Whether verify tiles write back two-slot checkpoints
+        (`GDNConfig.two_slot_ckpts`).
 
     Returns:
       Derived batch tile size fitting within VMEM capacity limits.
@@ -350,6 +378,7 @@ def calculate_decode_tile_size(
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
             window_tile=window_tile,
+            two_slot_ckpts=two_slot_ckpts,
         )
         if vmem_est <= vmem_capacity_limit_bytes:
             return cand
@@ -470,6 +499,7 @@ def get_tile_sizes(
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     num_sublanes: int = _DEFAULT_NUM_SUBLANES,
     window_tile: bool = False,
+    two_slot_ckpts: bool = False,
 ) -> tuple[int, int]:
     """Derive decode and mixed tile sizes within each kernel's VMEM limit.
 
@@ -501,6 +531,8 @@ def get_tile_sizes(
       num_sublanes: Number of sublanes for 2D TPU vector layout alignment.
       window_tile: Whether window_tile computes the verify windows where it
         fits (`GDNConfig.window_tile`).
+      two_slot_ckpts: Whether verify tiles write back two-slot checkpoints
+        (`GDNConfig.two_slot_ckpts`).
 
     Returns:
       Tuple of (decode_tile_size, mixed_tile_size).
@@ -525,6 +557,7 @@ def get_tile_sizes(
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
             window_tile=window_tile,
+            two_slot_ckpts=two_slot_ckpts,
         )
         decode_tile_size = min(decode_tile_target(active_num_seqs, n_v), vmem_fit)
 

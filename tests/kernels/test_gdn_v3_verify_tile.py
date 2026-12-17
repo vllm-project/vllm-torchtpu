@@ -528,3 +528,181 @@ def test_dense_packed_and_single_launch_match(knobs):
             ref_states, step, weights, marks=dict.fromkeys(marks, False)
         )
         _assert_same((out, states), (ref_out, ref_states), f"{knobs} step {i}")
+
+
+def _state_bytes(pool, block, recurrent_dtype=jnp.bfloat16):
+    """Raw bytes of the recurrent and conv states of state block `block`: the
+    pool rows that two-slot checkpoints keep the window's tokens after."""
+    recurrent = N_V * D * D * jnp.dtype(recurrent_dtype).itemsize // 512
+    rows = recurrent + (KERNEL_SIZE - 1) * DIM * 4 // 512
+    return np.asarray(pool).view(np.uint8)[block, :rows].reshape(-1)
+
+
+TWO_SLOT_SCHEDULES = {
+    # The 4-host operating point: full windows, every acceptance count.
+    "served": dict(seqs=24, lens=lambda t, s: W, live=24),
+    # 1-4 token windows (one-token windows commit), padded tail slots.
+    "mixed": dict(seqs=12, lens=lambda t, s: 1 + (3 * s + t) % W, live=10),
+    # Verify windows followed by prefill chunks of resuming sequences.
+    "prefill": dict(seqs=8, lens=lambda t, s: (37, 70)[s - 6] if s >= 6 else W, live=8),
+}
+
+
+# Options of the two-slot calls; "inner_ref" computes the one-block-per-
+# position reference with wrapper.inner_kernel instead of window_tile.
+TWO_SLOT_KNOBS = {
+    "plain": {},
+    "inner_ref": {},
+    "packed": dict(packed_tokens=True),
+    "single": dict(single_launch=True),
+    "packed_single": dict(packed_tokens=True, single_launch=True),
+}
+
+
+def _check_two_slot_steps(
+    schedule, knobs, boundaries, recurrent_dtype=jnp.bfloat16, conv_bias=False
+):
+    """Two state blocks per sequence plus recomputation of accepted tokens
+    give the same outputs, and the same committed state bytes, as one block
+    per window position, over steps covering every acceptance count; with
+    `knobs` on the two-slot calls only. With `boundaries`, windows also
+    complete mamba blocks at every window position: a block completed
+    strictly inside the window receives the state bytes of the one-block-
+    per-position checkpoint at that position, and a window whose last token
+    completes the pair's block 0 leaves its last state there."""
+    spec = TWO_SLOT_SCHEDULES[schedule]
+    seqs, live = spec["seqs"], spec["live"]
+    windowed = 6 if schedule == "prefill" else live
+    ckpt4 = 1 + np.arange(seqs)[:, None] * W + np.arange(W)[None]
+    # Per sequence: the pair (deliberately not in order), then a block a
+    # boundary inside the window completes.
+    blocks2 = 1 + np.arange(seqs)[:, None] * 3 + np.array([1, 0, 2])[None]
+    block_rows = _block_rows(SERVED, recurrent_dtype, 3)
+    pool4 = _pool(7, 1 + seqs * W + 1, block_rows)
+    raw2 = np.asarray(_pool(8, 1 + seqs * 3 + 1, block_rows)).view(np.uint8).copy()
+    raw4 = np.asarray(pool4).view(np.uint8)
+    for s in range(seqs):
+        raw2[blocks2[s, 0]] = raw4[ckpt4[s, 0]]
+    pool2 = jax.lax.bitcast_convert_type(jnp.asarray(raw2), jnp.float8_e4m3fn)
+    weights = _weights(9, conv_bias=conv_bias)
+
+    def state_bytes(pool, block):
+        return _state_bytes(pool, block, recurrent_dtype)
+
+    offsets = np.zeros(seqs, np.int32)
+    codes = np.zeros(seqs, np.int32)
+    pending = {}  # sequence -> committed one-block state bytes awaiting a replay
+    for t in range(6):
+        lens = np.array([spec["lens"](t, s) for s in range(seqs)])
+        # Window position whose state a mamba block boundary needs: none,
+        # every position strictly inside the window, then the last one.
+        bpos = np.full(seqs, -1)
+        if boundaries:
+            for s in range(windowed):
+                bpos[s] = (s + 2 * t) % (lens[s] + 1) - 1
+        inside = (bpos >= 0) & (bpos < lens - 1)
+        ckpt2 = np.stack(
+            [blocks2[:, 0], blocks2[:, 1], np.where(inside, blocks2[:, 2], 0), bpos],
+            axis=1,
+        )
+        dist = (windowed, live, live)
+        step = _step(40 + t, 3, lens, dist, num_tokens=int(lens.sum()))
+        step4 = dict(step, ckpt_indices=jnp.asarray(ckpt4, jnp.int32))
+        step4["read_offsets"] = jnp.asarray(offsets)
+        step2 = dict(step, ckpt_indices=jnp.asarray(ckpt2, jnp.int32))
+        step2["read_offsets"] = jnp.asarray(codes)
+        # Two-slot windows run window_tile whatever `window_tile` says.
+        step4["window_tile"] = knobs != "inner_ref"
+        marks4 = {"2slot": False, "wt": step4["window_tile"]}
+        pool4, out4 = _pooled_call(
+            pool4, step4, weights, SERVED, recurrent_dtype, marks4
+        )
+        options = TWO_SLOT_KNOBS[knobs]
+        step2 = dict(step2, two_slot_ckpts=True, **options)
+        marks2 = {
+            "2slot": True,
+            "packed": options.get("packed_tokens", False),
+            "and_per_seq": options.get("single_launch", False),
+        }
+        pool2, out2 = _pooled_call(
+            pool2, step2, weights, SERVED, recurrent_dtype, marks2
+        )
+        _assert_same(out2, out4, f"{schedule} step {t} outputs")
+        drafts = np.where(np.arange(seqs) < windowed, lens - 1, 0)
+        # Each window's start block: block 1 when its last token completes
+        # block 0, else the one its code names.
+        ends = (drafts > 0) & (bpos == drafts)
+        start = np.where(ends, 1, codes & 1)
+        for s, want in pending.items():
+            if lens[s] == 1:
+                # A one-token window commits to block 0 (checked below).
+                continue
+            # The start state a replay rebuilt is the committed checkpoint.
+            got = state_bytes(pool2, blocks2[s, start[s]])
+            np.testing.assert_array_equal(got, want, err_msg=f"{schedule} {t} s{s}")
+        pending = {}
+        for s in range(live):
+            accepted = (s + t) % (drafts[s] + 1)
+            if drafts[s] and inside[s]:
+                # The snapshot, whatever the acceptance.
+                np.testing.assert_array_equal(
+                    state_bytes(pool2, blocks2[s, 2]),
+                    state_bytes(pool4, ckpt4[s, bpos[s]]),
+                    err_msg=f"{schedule} step {t} s{s} boundary state",
+                )
+            if ends[s]:
+                np.testing.assert_array_equal(
+                    state_bytes(pool2, blocks2[s, 0]),
+                    state_bytes(pool4, ckpt4[s, drafts[s]]),
+                    err_msg=f"{schedule} step {t} s{s} boundary last state",
+                )
+            if drafts[s] == 0:
+                committed, nxt = ckpt4[s, 0], 0
+                last = blocks2[s, 0]
+            elif accepted == drafts[s]:
+                committed, nxt = ckpt4[s, accepted], 1 - start[s]
+                last = blocks2[s, nxt]
+            else:
+                committed, nxt = ckpt4[s, accepted], start[s] + 2 * (accepted + 1)
+                last = None
+            if last is None:
+                pending[s] = state_bytes(pool4, committed)
+            else:
+                np.testing.assert_array_equal(
+                    state_bytes(pool2, last),
+                    state_bytes(pool4, committed),
+                    err_msg=f"{schedule} step {t} s{s} last state",
+                )
+            offsets[s] = accepted if drafts[s] else 0
+            codes[s] = nxt
+
+
+@pytest.mark.parametrize("boundaries", [False, True])
+@pytest.mark.parametrize("knobs", sorted(TWO_SLOT_KNOBS))
+@pytest.mark.parametrize("schedule", sorted(TWO_SLOT_SCHEDULES))
+def test_two_slot_checkpoints_match_window_checkpoints(schedule, knobs, boundaries):
+    _check_two_slot_steps(schedule, knobs, boundaries)
+
+
+@pytest.mark.parametrize("boundaries", [False, True])
+@pytest.mark.parametrize("schedule", sorted(TWO_SLOT_SCHEDULES))
+def test_two_slot_checkpoints_on_fp32_states_with_a_conv_bias(schedule, boundaries):
+    """The unified pool's default fp32 recurrent state, whose conv state and
+    window tokens sit twice as far into the block, and a conv bias."""
+    _check_two_slot_steps(schedule, "plain", boundaries, jnp.float32, conv_bias=True)
+
+
+def test_two_slot_checkpoints_refuse_a_block_without_room_for_the_tokens():
+    # Blocks of 2240 rows keep the conv state (2168 rows) but not the window's
+    # tokens after it.
+    seqs = 4
+    raw = np.zeros((1 + seqs * 3, 2240, *ROW), np.uint8)
+    pool = jax.lax.bitcast_convert_type(jnp.asarray(raw), jnp.float8_e4m3fn)
+    blocks2 = 1 + np.arange(seqs)[:, None] * 3 + np.array([1, 0, 2])[None]
+    ckpt2 = np.concatenate(
+        [blocks2[:, :2], np.zeros((seqs, 1)), -np.ones((seqs, 1))], 1
+    )
+    step = _step(1, 3, [W] * seqs, (seqs,) * 3)
+    step.update(ckpt_indices=jnp.asarray(ckpt2, jnp.int32), two_slot_ckpts=True)
+    with pytest.raises(ValueError, match="2294 lane rows per state block"):
+        _pooled_call(pool, step, _weights(1))
