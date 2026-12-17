@@ -21,9 +21,10 @@ weights are ``[its own experts; the previous group's replicated experts]``.
 On every call, each rank computes the same placement from the global top-k
 ids, so every route is computed exactly once: the groups' routed work is
 levelled by moving touched replicated experts to their second group, along
-the smallest ring flow that brings the busiest group lowest, taking each
-group's replicated experts in id order. A rank then keeps the routes of the experts
-placed on its group, as local ids into its weights (-1 for the others).
+the ring flow that brings every group to the mean, taking each group's
+replicated experts in id order (as far as its own replicated work allows).
+A rank then keeps the routes of the experts placed on its group, as local
+ids into its weights (-1 for the others).
 
 The expert computation is unchanged; only which group runs an expert moves,
 per step, with the routing of that step.
@@ -31,6 +32,7 @@ per step, with the routing of that step.
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 
 # An expert's work is its routed rows plus this many for loading its weights:
 # a load costs about as much as this many rows of its matmuls (fp8 weights at
@@ -38,31 +40,6 @@ import jax.numpy as jnp
 # balance of MXU to HBM). Decode work is then about the touched-expert count,
 # and a prefill chunk's, where every expert is touched, its rows.
 ROWS_PER_EXPERT_LOAD = 256
-
-
-# Levels tried for the busiest group, evenly from the mean to the busiest load.
-_LEVELS = 64
-
-
-def _ring_flow(load: jax.Array, movable: jax.Array, mean: jax.Array) -> jax.Array:
-    """Work each group hands to the next, ``[groups]``: the smallest flows that
-    bring every group to the lowest level a group's own movable work allows.
-
-    For a level T, group g hands on what it holds above T, received work
-    included: flow_g = max(0, load_g + flow_{g-1} - T), around the ring twice
-    so a wrap-around settles. T is feasible when no group must hand on more
-    than its own movable work (received experts do not move again).
-    """
-    groups = load.shape[0]
-    levels = mean + (load.max() - mean) * jnp.arange(_LEVELS) // (_LEVELS - 1)
-    flows = [jnp.zeros_like(levels)] * groups
-    for step in range(2 * groups):
-        g = step % groups
-        flows[g] = jnp.maximum(0, load[g] + flows[g - 1] - levels)
-    flows = jnp.stack(flows, axis=1)  # [levels, groups]
-    # The busiest load is always feasible (no flow), so a level is found.
-    lowest = jnp.argmax((flows <= movable).all(axis=1))
-    return flows[lowest]
 
 
 def ring_replica_local_ids(
@@ -95,6 +72,7 @@ def ring_replica_local_ids(
         raise ValueError(f"replicas={replicas} outside (0, {experts_per_group}]")
     groups, per_group = num_groups, experts_per_group
     first_replica = per_group - replicas
+    # Non-negative throughout: truncating division and remainder.
     ids = topk_ids.astype(jnp.int32)
 
     # A compare-and-sum: one fused reduction, with no colliding scatter updates.
@@ -102,19 +80,36 @@ def ring_replica_local_ids(
     counts = (ids.reshape(-1, 1) == experts).sum(axis=0, dtype=jnp.int32)
     work = counts + jnp.where(counts > 0, rows_per_expert_load, 0)
     work = work.reshape(groups, per_group)
-    load = work.sum(axis=1) * groups  # scaled by `groups`: the mean is integral
+    # Scaled by `groups` so the mean is integral. flow[g], the work group g
+    # hands to g + 1, levels the ring when load_g - flow_g + flow_{g-1} is the
+    # mean for every g: the running excess over the mean, shifted so the
+    # smallest flow is zero. A group hands on only its own replicated experts.
+    load = work.sum(axis=1) * groups
+    excess = _running_sum(load - load.sum() // groups)
+    flow = excess - excess.min()
     movable = work[:, first_replica:]
-    flow = _ring_flow(load, movable.sum(axis=1) * groups, load.sum() // groups)
-    passed = jnp.cumsum(movable, axis=1) - movable
-    # An expert moves when the flow reaches the middle of its work.
-    moved = (movable > 0) & ((2 * passed + movable) * groups <= 2 * flow[:, None])
+    passed = _running_sum(movable) - movable
+    # Group g moves its first moves[g] replicated experts: those the flow
+    # reaches the middle of (a prefix, as the running work only grows).
+    moves = ((2 * passed + movable) * groups <= 2 * flow[:, None]).sum(axis=1)
 
-    group = experts_start.astype(jnp.int32) // per_group
-    home, offset = ids // per_group, ids % per_group
+    group = lax.div(experts_start.astype(jnp.int32), per_group)
+    home = lax.div(ids, per_group)
+    offset = ids - home * per_group
     replica = offset - first_replica
-    is_moved = (replica >= 0) & moved.reshape(-1)[
-        home * replicas + jnp.maximum(replica, 0)
-    ]
-    placed = jnp.where(is_moved, (home + 1) % groups, home)
+    # moves[home] as a select chain: a gather of it is slow on TPU.
+    home_moves = jnp.zeros_like(ids)
+    for g in range(groups):
+        home_moves = jnp.where(home == g, moves[g], home_moves)
+    is_moved = (replica >= 0) & (replica < home_moves)
+    placed = jnp.where(is_moved, lax.rem(home + 1, groups), home)
     local = jnp.where(is_moved, per_group + replica, offset)
     return jnp.where(placed == group, local, -1)
+
+
+def _running_sum(x: jax.Array) -> jax.Array:
+    """Inclusive running sum over the last axis, as one masked reduction
+    (the axis is short; a cumsum lowers to a separate reduce-window)."""
+    n = x.shape[-1]
+    upto = jnp.arange(n)[:, None] >= jnp.arange(n)[None, :]  # [i, j]: j <= i
+    return jnp.where(upto, x[..., None, :], 0).sum(axis=-1)
