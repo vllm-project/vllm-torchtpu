@@ -102,11 +102,22 @@ def test_get_reads_the_switches_through_envs(monkeypatch, parent, paths):
     assert ds.get().paths == paths
 
 
+_BATCHED_RPA_FAST_PATHS = {"interior_blocks", "full_block_copies"}
+
+
 @pytest.mark.parametrize(
     "env,paths",
     [
         ({}, set()),
         ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, {"draft_one_query"}),
+        ({"TPU_DECODE_FAST_PATHS": "1"}, _BATCHED_RPA_FAST_PATHS),
+        (
+            {
+                "TPU_DECODE_FAST_PATHS": "1",
+                "TPU_DECODE_FAST_PATHS_OFF": "interior_blocks",
+            },
+            _BATCHED_RPA_FAST_PATHS - {"interior_blocks"},
+        ),
     ],
 )
 def test_the_table_paths_follow_their_parent_variables(monkeypatch, env, paths):
