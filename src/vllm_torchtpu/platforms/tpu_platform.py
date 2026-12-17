@@ -43,10 +43,9 @@ from vllm_torchtpu import (
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
-    _register_tpu_kv_connectors,
     RAIDEN_PD_CONNECTOR_NAMES,
+    _register_tpu_kv_connectors,
     extra_supported_tpu_kv_connectors,
-    extra_tpu_kv_connector_specs,
     kv_connector_names,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
