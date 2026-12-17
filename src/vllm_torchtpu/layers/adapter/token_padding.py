@@ -51,15 +51,29 @@ def set_padding_state(state: "TokenPaddingState | None") -> None:
     _padding_state = state
 
 
-def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
-    """Describe the rows of the next forward: [num_valid_tokens,
-    num_padded_tokens) are padding. A no-op when no padding state is set.
+def mark_stage_padding(query_start_loc: torch.Tensor, num_rows: int) -> None:
+    """Give the current forward its own `[num_rows]` padding mask: rows at or
+    past `query_start_loc[-1]` are padding. Call inside its forward context.
 
-    The mask is shared by every forward on this rank, so a forward whose rows
-    differ from the target step's (a drafter) must call this before it runs.
+    For a forward whose rows differ from the target step's (a drafter). Its
+    attention metadata can carry the target step's positions, so the mask
+    cannot be derived from it (`_stage_padding_rows` returns None), and the
+    runner's persistent mask, when there is one, describes the target's rows.
+    Built on device from `query_start_loc`, so no host copy is needed.
     """
-    if _padding_state is not None:
-        _padding_state.update(num_valid_tokens, num_padded_tokens)
+    if not envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        return
+    get_forward_context().additional_kwargs["token_padding_mask"] = _rows_past_end(
+        query_start_loc, num_rows
+    )
+
+
+def _rows_past_end(query_start_loc: torch.Tensor, num_rows: int) -> torch.Tensor:
+    """`[num_rows]` mask of the rows at or past `query_start_loc[-1]`."""
+    rows = torch.arange(
+        num_rows, dtype=query_start_loc.dtype, device=query_start_loc.device
+    )
+    return rows >= query_start_loc[-1]
 
 
 def _current_attn_metadata(context) -> object | None:
@@ -100,10 +114,7 @@ def _stage_padding_rows(stage_metadata, num_rows: int):
         # Sequence-parallel callers shard rows (`num_rows == pos_rows / sp`);
         # their prefix is not the mask of these rows, so do not derive one.
         return None
-    rows = torch.arange(
-        num_rows, dtype=query_start_loc.dtype, device=query_start_loc.device
-    )
-    return rows >= query_start_loc[-1]
+    return _rows_past_end(query_start_loc, num_rows)
 
 
 def local_padding_rows(num_rows: int) -> torch.Tensor | None:
@@ -151,33 +162,42 @@ def zero_routing_weights_for_padding(
         tuple[torch.Tensor, torch.Tensor]: The (topk_ids, topk_weights) tensors
             with routing weights zeroed for padded tokens.
     """
-    # A model may compact a sub-batch after the runner prepared its persistent
-    # mask. Such a stage supplies a mask in its own routing-row layout; do not
-    # reuse the enclosing batch's valid-token prefix for these rows.
+    # A forward whose rows differ from the target step's (a drafter) supplies
+    # its own mask of this rank's rows (`mark_stage_padding`); do not reuse
+    # the runner's mask, which describes the target's rows.
     if not envs.TPU_MOE_SKIP_PADDED_TOKENS:
         return topk_ids, topk_weights
+    stage_mask = None
     if is_forward_context_available():
         stage_mask = get_forward_context().additional_kwargs.get("token_padding_mask")
-        if stage_mask is not None:
-            return topk_ids, topk_weights.masked_fill(stage_mask[:, None], 0)
-    if _padding_state is None:
-        return topk_ids, topk_weights
     num_tokens = topk_ids.shape[0]
-    if is_local_tensor:
+    if stage_mask is not None:
+        is_padding = stage_mask if is_local_tensor else _gather_over_dp(stage_mask)
+        if is_padding.shape[0] != num_tokens:
+            return topk_ids, topk_weights
+    elif _padding_state is None:
+        return topk_ids, topk_weights
+    elif is_local_tensor:
         is_padding = _padding_state.get_local_padding_mask(num_tokens)
     else:
         from vllm.distributed.parallel_state import get_dp_group
 
-        dp_group = get_dp_group()
-        dp_size = dp_group.world_size
-        if dp_size > 1:
-            local_padding = _padding_state.get_local_padding_mask(num_tokens // dp_size)
-            # TPU collectives may not support bool, so encode the mask as int8.
-            gathered_padding = dp_group.all_gather(local_padding.to(torch.int8), dim=0)
-            is_padding = gathered_padding.ne(0)
-        else:
-            is_padding = _padding_state.get_local_padding_mask(num_tokens)
+        dp_size = get_dp_group().world_size
+        is_padding = _gather_over_dp(
+            _padding_state.get_local_padding_mask(num_tokens // dp_size)
+        )
     topk_weights = torch.where(
         is_padding[:, None], torch.zeros_like(topk_weights), topk_weights
     )
     return topk_ids, topk_weights
+
+
+def _gather_over_dp(local_padding: torch.Tensor) -> torch.Tensor:
+    """Every DP rank's padding mask, in rank order, for rows gathered over DP."""
+    from vllm.distributed.parallel_state import get_dp_group
+
+    dp_group = get_dp_group()
+    if dp_group.world_size == 1:
+        return local_padding
+    # TPU collectives may not support bool, so encode the mask as int8.
+    return dp_group.all_gather(local_padding.to(torch.int8), dim=0).ne(0)

@@ -602,16 +602,24 @@ def test_propose_unit(device):
     proposer._dflash_forward_and_sample.assert_called_once()
 
 
-def _padding_mask_at_draft_forward(proposer, run, num_rows: int) -> list[bool]:
-    """Run `run()` with the padding mask left in a target step's state and
-    return the mask the draft forward saw."""
-    state = TokenPaddingState.create(32, torch.device("cpu"))
-    # A target step with 3 real rows of 16: stale for any draft forward.
-    state.update(3, 16)
+def _padding_mask_at_draft_forward(
+    proposer, run, num_rows: int, has_runner_mask: bool
+) -> list[bool]:
+    """Run `run()` and return the padding mask a draft MoE layer reads
+    (`local_padding_rows`) during the draft forward. With `has_runner_mask`, the
+    runner's persistent mask is left in a target step's state (a model with a
+    non-fused MoE layer); without it there is none (every MoE layer fused EP,
+    as in DeepSeek-V4.1)."""
+    state = None
+    if has_runner_mask:
+        state = TokenPaddingState.create(32, torch.device("cpu"))
+        # A target step with 3 real rows of 16: stale for any draft forward.
+        state.update(3, 16)
     seen = []
 
     def _forward(input_ids, positions, block_size):
-        seen.append(state.get_local_padding_mask(num_rows).tolist())
+        mask = token_padding.local_padding_rows(num_rows)
+        seen.append(None if mask is None else mask.tolist())
         num_reqs = input_ids.shape[0] // block_size
         return torch.zeros((num_reqs, block_size - 1), dtype=torch.int64), None
 
@@ -625,7 +633,8 @@ def _padding_mask_at_draft_forward(proposer, run, num_rows: int) -> list[bool]:
     return seen[0]
 
 
-def test_propose_marks_padding_for_draft_rows():
+@pytest.mark.parametrize("has_runner_mask", [True, False])
+def test_propose_marks_padding_for_draft_rows(has_runner_mask):
     proposer = _make_proposer(draft_tp=1)
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
@@ -657,7 +666,16 @@ def test_propose_marks_padding_for_draft_rows():
             torch.tensor([0, 0, 2], dtype=torch.int32),
         )
     )
-    proposer._build_draft_attn_metadata = mock.MagicMock(return_value={})
+    # As in serving, the draft metadata carries the target step's positions
+    # (32 rows), so no mask can be derived from it.
+    proposer._build_draft_attn_metadata = mock.MagicMock(
+        return_value={
+            "draft_layer": SimpleNamespace(
+                query_start_loc=torch.tensor([0, 4, 8, 8, 8], dtype=torch.int32),
+                input_positions=torch.zeros(32, dtype=torch.int32),
+            )
+        }
+    )
 
     mask = _padding_mask_at_draft_forward(
         proposer,
@@ -665,12 +683,14 @@ def test_propose_marks_padding_for_draft_rows():
             [], [], None, None, return_device=True, device_seed=[torch.zeros(2)]
         ),
         num_rows=16,
+        has_runner_mask=has_runner_mask,
     )
 
     assert mask == [False] * 8 + [True] * 8
 
 
-def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
+@pytest.mark.parametrize("has_runner_mask", [True, False])
+def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch, has_runner_mask):
     proposer = _make_proposer(draft_tp=1)
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
@@ -687,6 +707,7 @@ def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
             num_tokens=8, use_max_model_len=True, sync=False
         ),
         num_rows=8,
+        has_runner_mask=has_runner_mask,
     )
 
     assert mask == [True] * 8
