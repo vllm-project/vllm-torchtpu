@@ -704,7 +704,14 @@ def _warmup_worker(
 
 def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     """The dropped graphs must still be collectable when the heap is frozen."""
-    worker = _warmup_worker()
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(capture_model=lambda: None),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config={}),
+        parallel_config=SimpleNamespace(numa_bind=False),
+        rank=0,
+        local_rank=0,
+    )
     calls = []
 
     with (
@@ -1337,7 +1344,14 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
 
 def test_warmup_freezes_heap_and_reports_compilation_time():
     capture_model = MagicMock()
-    worker = _warmup_worker(capture_model=capture_model)
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(capture_model=capture_model),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config={}),
+        parallel_config=SimpleNamespace(numa_bind=False),
+        rank=0,
+        local_rank=0,
+    )
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs") as drop,
@@ -1354,29 +1368,48 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     assert result.encoder == 0.0
 
 
-@pytest.mark.parametrize("with_megakernel", [False, True])
-def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
-    with_megakernel,
+@pytest.mark.parametrize(
+    "pin_env, additional_config, numa_bind, probe_s, expected_mode",
+    [
+        ("slice", {}, True, "0", None),
+        ("slice", {}, True, "5", "off"),
+        ("off", {"pin_cpu_to_tpu_numa": True}, False, "0", "numa"),
+        ("off", {}, False, "5", "off"),
+    ],
+)
+def test_warmup_cpu_pinning_branches(
+    monkeypatch, pin_env, additional_config, numa_bind, probe_s, expected_mode
 ):
-    """The megakernel's post-warmup hook runs once, after capture_model (the
-    stock precompile and the draft warmups)."""
-    events = []
-    worker = _warmup_worker(
-        capture_model=lambda: events.append("capture"),
-        megakernel=(
-            SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
-            if with_megakernel
-            else None
-        ),
+    from vllm_torchtpu.worker import cpu_pinning
+
+    if additional_config:
+        additional_config = {cpu_pinning.KEY: True}
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN", pin_env)
+    monkeypatch.setenv("VLLM_TPU_CPU_PROBE_S", probe_s)
+    monkeypatch.setenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0")
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(capture_model=lambda: None),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config=additional_config),
+        parallel_config=SimpleNamespace(numa_bind=numa_bind),
+        rank=2,
+        local_rank=1,
     )
-    runner = worker.model_runner
+    applied: list[tuple[int, int, str]] = []
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
         patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch(
+            "vllm_torchtpu.worker.cpu_pinning.apply",
+            side_effect=lambda r, lr, mode: applied.append((r, lr, mode)),
+        ),
     ):
         TPUWorker.compile_or_warm_up_model(worker)
-    assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
+    if expected_mode is None:
+        assert applied == []
+    else:
+        assert applied == [(2, 1, expected_mode)]
 
 
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
