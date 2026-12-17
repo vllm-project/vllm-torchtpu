@@ -31,7 +31,6 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.utils import verify_window_len
-from vllm_torchtpu.tpu_info import get_chip_version
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -76,7 +75,9 @@ def stage_len(runner: "TPUModelRunner", layers: Mapping[str, Any]) -> int | None
         for impl in impls
     ):
         return None
-    if get_chip_version() != pltpu.ChipVersion.TPU_7X:
+    # The worker owns the TPU here, so read the chip from it: the host-side
+    # tpu_info.get_chip_version() falls back to v7x when it cannot tell.
+    if pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X:
         return None
     return verify_window_len(spec)
 

@@ -2852,7 +2852,7 @@ class TestVerifyWindowsPrefillStage:
     kernels without one.
 
     The `fixed_length_stage` stub reports the stage the impl was built with;
-    the real method is tested in tests/layers/adapter/test_rpa_prefill_stage.py.
+    the real method is tested in tests/layers/adapter/test_attention_pcp.py.
     """
 
     K = 7
@@ -2921,8 +2921,10 @@ class TestVerifyWindowsPrefillStage:
             ),
             patch("vllm_torchtpu.runner.tpu_runner.set_vllm_model_wrapper_context"),
             patch(
-                "vllm_torchtpu.runner.verify_prefill_stage.get_chip_version",
-                return_value=chip or pltpu.ChipVersion.TPU_7X,
+                "vllm_torchtpu.runner.verify_prefill_stage.pltpu.get_tpu_info",
+                return_value=SimpleNamespace(
+                    chip_version=chip or pltpu.ChipVersion.TPU_7X
+                ),
             ),
         ):
             runner._initialize_attention_kernels(force=force)
@@ -3008,32 +3010,6 @@ class TestVerifyWindowsPrefillStage:
         assert runner._static_verify_q_len is None
         assert layers["t0"].impl.chunk_prefill_size is None
 
-    def test_head_dim_128_keeps_mixed(self):
-        """RPA v3 launches a separate PREFILL kernel per layer; unmeasured."""
-        runner, layers = self._dflash_on_hd64(head_size=128)
-        self._run(runner, layers)
-        assert runner._static_verify_q_len is None
-        assert layers["t0"].impl.chunk_prefill_size is None
-        layers["t0"].impl.initialize_kernel.assert_called_once()
-
-    def test_other_chips_keep_mixed(self):
-        """Measured on TPU v7x only."""
-        from jax.experimental.pallas import tpu as pltpu
-
-        runner, layers = self._dflash_on_hd64()
-        self._run(runner, layers, chip=pltpu.ChipVersion.TPU_V6E)
-        assert runner._static_verify_q_len is None
-        assert layers["t0"].impl.chunk_prefill_size is None
-
-    def test_non_pallas_attention_layer_keeps_mixed(self):
-        runner, layers = self._make_runner(
-            {"t0": (False, 1, None), "gdn": (False, 1, "non-pallas")}
-        )
-        self._run(runner, layers)
-        assert runner._static_verify_q_len is None
-        assert layers["t0"].impl.chunk_prefill_size is None
-        layers["t0"].impl.initialize_kernel.assert_called_once()
-
     def test_length_from_model_ops_is_left_alone(self):
         """DeepSeek-V4 sets the length from its own ops."""
         runner, layers = self._dflash_on_hd64(static_verify_q_len=self.K + 1)
@@ -3043,20 +3019,41 @@ class TestVerifyWindowsPrefillStage:
         assert layers["t0"].impl.chunk_prefill_size is None
 
     @pytest.mark.parametrize(
-        "attrs", [dict(pp=2), dict(pcp_manager=MagicMock())], ids=["pp", "pcp"]
+        "case",
+        [
+            # RPA v3 launches a separate PREFILL kernel per layer; unmeasured.
+            pytest.param(dict(runner=dict(head_size=128)), id="head_dim_128"),
+            # Measured on TPU v7x only.
+            pytest.param(dict(other_chip=True), id="other_chip"),
+            pytest.param(
+                dict(layers={"t0": (False, 1, None), "gdn": (False, 1, "non-pallas")}),
+                id="non_pallas_layer",
+            ),
+            pytest.param(dict(runner=dict(pp=2)), id="pp"),
+            pytest.param(dict(runner=dict(pcp_manager=MagicMock())), id="pcp"),
+            pytest.param(dict(env_off=True), id="env_off"),
+        ],
     )
-    def test_pp_and_pcp_keep_mixed(self, attrs):
-        runner, layers = self._dflash_on_hd64(**attrs)
-        self._run(runner, layers)
-        assert runner._static_verify_q_len is None
-        assert layers["t0"].impl.chunk_prefill_size is None
+    def test_keeps_mixed(self, case):
+        """Each case leaves verify windows in MIXED: the target gets no
+        PREFILL stage and is built once."""
+        from jax.experimental.pallas import tpu as pltpu
 
-    def test_env_off_keeps_mixed(self):
-        runner, layers = self._dflash_on_hd64()
-        with patch.object(tpu_runner.envs, "TPU_SPEC_STATIC_VERIFY", False):
-            self._run(runner, layers)
+        if "layers" in case:
+            runner, layers = self._make_runner(case["layers"])
+        else:
+            runner, layers = self._dflash_on_hd64(**case.get("runner", {}))
+        chip = pltpu.ChipVersion.TPU_V6E if case.get("other_chip") else None
+        env_off = (
+            patch.object(tpu_runner.envs, "TPU_SPEC_STATIC_VERIFY", False)
+            if case.get("env_off")
+            else contextlib.nullcontext()
+        )
+        with env_off:
+            self._run(runner, layers, chip=chip)
         assert runner._static_verify_q_len is None
         assert layers["t0"].impl.chunk_prefill_size is None
+        layers["t0"].impl.initialize_kernel.assert_called_once()
 
 
 class TestMambaSlotReadOffsets:

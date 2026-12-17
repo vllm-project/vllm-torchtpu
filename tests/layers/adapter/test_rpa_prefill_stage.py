@@ -131,6 +131,21 @@ def _prefill_stage_inputs(block, dtype, head_dim, seed=0):
     )
 
 
+def _spy_hd64_chunk_prefill_sizes(monkeypatch):
+    """Record the `chunk_prefill_size` each hd64 RPA call gets, in order."""
+    from vllm_torchtpu.layers.core import attention_interface
+
+    calls = []
+    real_hd64 = attention_interface.ragged_paged_attention_hd64
+
+    def spy_hd64(*args, **kwargs):
+        calls.append(kwargs.get("chunk_prefill_size"))
+        return real_hd64(*args, **kwargs)
+
+    monkeypatch.setattr(attention_interface, "ragged_paged_attention_hd64", spy_hd64)
+    return calls
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
 @pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
@@ -144,18 +159,9 @@ def test_prefill_stage_matches_reference(
     import jax.numpy as jnp
     import numpy as np
 
-    from vllm_torchtpu.layers.core import attention_interface
-
     # hd64 runs the PREFILL segment as MIXED without a chunk_prefill_size, so
     # a right output alone does not show that the stage ran.
-    hd64_calls = []
-    real_hd64 = attention_interface.ragged_paged_attention_hd64
-
-    def spy_hd64(*args, **kwargs):
-        hd64_calls.append(kwargs.get("chunk_prefill_size"))
-        return real_hd64(*args, **kwargs)
-
-    monkeypatch.setattr(attention_interface, "ragged_paged_attention_hd64", spy_hd64)
+    hd64_calls = _spy_hd64_chunk_prefill_sizes(monkeypatch)
 
     dtype = getattr(jnp, dtype_name)
     x = _prefill_stage_inputs(block, dtype, head_dim)
@@ -237,16 +243,7 @@ def test_hd64_prefill_stage_matches_mixed_with_sinks_and_sliding_window(
     import jax.numpy as jnp
     import numpy as np
 
-    from vllm_torchtpu.layers.core import attention_interface
-
-    hd64_calls = []
-    real_hd64 = attention_interface.ragged_paged_attention_hd64
-
-    def spy_hd64(*args, **kwargs):
-        hd64_calls.append(kwargs.get("chunk_prefill_size"))
-        return real_hd64(*args, **kwargs)
-
-    monkeypatch.setattr(attention_interface, "ragged_paged_attention_hd64", spy_hd64)
+    hd64_calls = _spy_hd64_chunk_prefill_sizes(monkeypatch)
 
     block, head_dim = 8, 64
     x = _prefill_stage_inputs(block, jnp.bfloat16, head_dim)
