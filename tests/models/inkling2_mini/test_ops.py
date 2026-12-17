@@ -405,7 +405,7 @@ def test_decode_block_sizes(page_size, pages_per_seq, window, kv_heads, fits) ->
     assert (bs is not None) == fits
     if bs is None:
         return
-    span = pages_per_seq * page_size if window is None else window + page_size - 1
+    span = pages_per_seq * page_size if window is None else window
     assert bs.bkv >= span and bs.bkv % page_size == 0
     assert bs.bkv_c % 128 == 0 and bs.bkv % bs.bkv_c == 0
     block_bytes = 2 * bs.bkv * kv_heads * 2 * _HEAD_DIM * 2

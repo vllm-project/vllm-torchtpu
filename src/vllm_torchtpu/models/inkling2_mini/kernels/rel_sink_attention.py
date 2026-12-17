@@ -28,7 +28,8 @@ What differs:
 * the sink is the softmax's initial state (running max ``sink``, sum 1);
 * scores, the running max and sum and the accumulator are fp32, the
   probabilities bf16 for the PV matmul;
-* sliding-window KV blocks start at the page holding the window's first key;
+* sliding-window KV blocks start at the page holding the window's first key
+  (decode blocks: at that key);
 * decode sequences (one token) run in their own kernel, ``_decode_kernel``;
 * queries and outputs move as fp32: a bf16 HBM array cannot be sliced at an
   odd token on its tiled token dimension.
@@ -126,7 +127,8 @@ def default_block_sizes(
             bkv_c = _align(8 * page_size, lanes)
             bkv = _align(max_kv, bkv_c)
         else:
-            bkv = bkv_c = _align(sliding_window + page_size - 1, lanes)
+            # From the window's first key (``_decode_kernel``).
+            bkv = bkv_c = _align(sliding_window, lanes)
         block_bytes = 2 * bkv * num_kv_heads * 2 * head_dim * 2
         seqs = min(8, _DECODE_KV_BUDGET_BYTES // block_bytes)
         return BlockSizes(1, bkv, bkv_c, decode=True, seqs=seqs) if seqs else None
@@ -745,7 +747,6 @@ def _decode_kernel(
         first = 0
         if sliding_window is not None:
             first = jnp.maximum(pos - sliding_window + 1, 0)
-            first = first - _nn_rem(first, page_size)
         return seq < end_seq, s, cu_q_lens_ref[s], pos, first
 
     def step_tiles(seq0):
@@ -773,9 +774,12 @@ def _decode_kernel(
 
     num_page_indices = page_indices_ref.shape[0]
     bkv_p = bkv // page_size
-    # Page DMAs per loop step, straight-line so their scalar work overlaps: a
-    # whole block when short (a sliding window's 9 pages), else 8 pages (one
-    # full-attention tile at 128-token pages).
+    # A window block starts at the window's first key, mid-page: its keys
+    # span one page more than the block.
+    window_pages = _cdiv(bkv + page_size - 1, page_size)
+    # Page DMAs per loop step of a full-attention block, straight-line so their
+    # scalar work overlaps: the whole block when short, else 8 pages (one tile
+    # at 128-token pages). Window blocks have their own (``window_pages``).
     dma_group = bkv_p if bkv_p <= 16 else max(g for g in range(1, 9) if bkv_p % g == 0)
 
     def fetch(seq, slot, buf):
@@ -787,7 +791,27 @@ def _decode_kernel(
             n_cache = pos - first
             page0 = s * pages_per_seq + _nn_div(first, page_size)
 
-            # Window blocks and short full blocks: one group, sizes per page.
+            def window_pages_copy():
+                # Block row r is key ``first + r``: page j's rows land at
+                # ``j * page_size - off``, the first page's from row ``off``.
+                off = _nn_rem(first, page_size)
+                for j in range(window_pages):
+                    idx = page0 + j
+                    if j == window_pages - 1 or window_pages > pages_per_seq:
+                        idx = jnp.minimum(idx, num_page_indices - 1)
+                    if j == 0:
+                        src_row, dst_row = off, 0
+                        sz = jnp.minimum(n_cache, page_size - off)
+                    else:
+                        src_row, dst_row = 0, j * page_size - off
+                        sz = jnp.clip(n_cache - dst_row, 0, page_size)
+                    pltpu.make_async_copy(
+                        kv_cache_hbm_ref.at[page_indices_ref[idx], pl.ds(src_row, sz)],
+                        kv_ref.at[buf, slot, pl.ds(dst_row, sz)],
+                        sems.at[0, buf],
+                    ).start()
+
+            # Short full blocks: one group, sizes per page.
             def pages(g, carry):
                 for j in range(dma_group):
                     i = g * dma_group + j
@@ -800,7 +824,9 @@ def _decode_kernel(
                     ).start()
                 return carry
 
-            if dma_group == bkv_p:
+            if sliding_window is not None:
+                window_pages_copy()
+            elif dma_group == bkv_p:
                 pages(0, 0)
             else:
                 # Whole pages need no per-page size: groups of them, then the
