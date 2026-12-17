@@ -56,6 +56,7 @@ from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
 )
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
+from vllm_torchtpu.platforms.build_app_patch import wrap_build_app
 from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
     effective_step_token_budget,
@@ -68,6 +69,9 @@ from vllm_torchtpu.platforms.pp_validation import validate_pipeline_parallel_con
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
+)
+from vllm_torchtpu.spec_decode.dflash2_architectures import (
+    CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
 from vllm_torchtpu.worker import cpu_pinning, worker_options
 
@@ -244,15 +248,16 @@ _dynamic_compile_unwrapped = False
 
 # Draft architectures TPUModelRunner does not implement: their feature name and
 # the speculative method under which they are rejected (None: any method).
-# XPress refiners and DFlash candidate heads exist only in vLLM's GPU
-# speculator, so TPU's DFlashProposer would serve them as plain DFlash.
+# XPress refiners exist only in vLLM's GPU speculator; DFlash candidate-head
+# drafts remain rejected until a supported TPU drafter is registered (Ricursive
+# and LiLiCorr stay rejected).
 _UNSUPPORTED_DRAFT_ARCHITECTURES: dict[str, tuple[str, str | None]] = {
     "Qwen3XPressModel": ("xpress speculative decoding", "dflash"),
     "DFlashQwen3XPressModel": ("xpress speculative decoding", "dflash"),
-    "DFlash2DraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "DFlash2BeamDraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "DFlash2RicursiveDraftModel": ("DFlash candidate-head drafts", "dflash"),
-    "LiLiCorrDraftModel": ("DFlash candidate-head drafts", "dflash"),
+    **dict.fromkeys(
+        CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+        ("DFlash candidate-head drafts", "dflash"),
+    ),
     "ParseAuxMTPModel": ("Parse 3.5 MTP", None),
 }
 _UNSUPPORTED_ARCHITECTURES = {
@@ -325,6 +330,9 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
         # V2: https://github.com/vllm-project/vllm-torchtpu/issues/3723
         if model_config.logits_processors:
             unsupported.append("custom logits processors")
+        # TraceReplayTracker forces plain chunks only, not verify chunks.
+        if model_config.enable_trace_replay and spec is not None:
+            unsupported.append("trace replay with speculative decoding")
     if vllm_config.parallel_config.enable_batch_sharded_sampling:
         unsupported.append("batch-sharded sampling")
     if unsupported:
@@ -387,24 +395,8 @@ def _unwrap_dynamic_compile_fns() -> None:
             )
 
 
-def _patch_api_server_kernel_reload_endpoint() -> None:
-    """Add ``POST /reload_kernel`` to the OpenAI API server.
-
-    Kernel-iteration mode only. Wraps ``api_server.build_app`` so the route
-    is present on the served app; the request body may carry an optional
-    ``{"modules": [...]}`` override of the reloadable module list. Only takes
-    effect in the API-server process (the module is already imported there
-    when the platform activates); worker processes never import it.
-    """
-    if not envs.TPU_KERNEL_ITER_MODE:
-        return
-    import sys
-
-    api_server = sys.modules.get("vllm.entrypoints.openai.api_server")
-    if api_server is None or getattr(api_server, "_tpu_kernel_reload_patch", False):
-        return
-
-    orig_build_app = api_server.build_app
+def _build_app_with_reload_endpoint(orig_build_app):
+    """Adds ``POST /reload_kernel``; its body may override the modules to reload."""
 
     def build_app_with_reload(*args, **kwargs):
         app = orig_build_app(*args, **kwargs)
@@ -433,11 +425,19 @@ def _patch_api_server_kernel_reload_endpoint() -> None:
 
         return app
 
-    api_server.build_app = build_app_with_reload
-    api_server._tpu_kernel_reload_patch = True
+    return build_app_with_reload
+
+
+def _patch_api_server_kernel_reload_endpoint() -> bool | None:
+    """Kernel-iteration mode only; ``False`` until a launcher module is loaded."""
+    if not envs.TPU_KERNEL_ITER_MODE:
+        return None
+    if not wrap_build_app("_tpu_kernel_reload_patch", _build_app_with_reload_endpoint):
+        return False
     logger.info(
         "Applied TPU patch: /reload_kernel dev endpoint (TPU_KERNEL_ITER_MODE)."
     )
+    return None
 
 
 def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> None:
@@ -1231,6 +1231,7 @@ class TpuPlatform(Platform):
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
+            additional_config_flags.EMIT_PLACEMENT_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
@@ -2168,8 +2169,16 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         )
 
 
+# Text model types of Qwen4Exp, whose layers read `tpu_moe_remote_scatter` and
+# `tpu_attn_batched_rpa`.
+_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+
+
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
-    """Warns when `tpu_moe_remote_scatter` is set without `TPU_USE_ROUTING_MOE`."""
+    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it.
+
+    Routing MoE layers (TPU_USE_ROUTING_MOE) read it for any model.
+    """
     if not additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
     ):
@@ -2177,15 +2186,12 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
     if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
-    logger.warning_once(
-        "tpu_moe_remote_scatter has no effect on model_type=%s "
-        "without TPU_USE_ROUTING_MOE=1.",
-        model_type,
-    )
-
-
-# Text model types whose Qwen4Exp attention layer reads `tpu_attn_batched_rpa`.
-_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+    if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "tpu_moe_remote_scatter has no effect on model_type=%s "
+            "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
+            model_type,
+        )
 
 
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:

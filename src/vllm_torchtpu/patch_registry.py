@@ -184,6 +184,16 @@ PATCHES = (
         "vllm_torchtpu.models.mamba.config:register_mamba3_config",
         ("plugin_load",),
     ),
+    # With `tpu_emit_placement` set, logs the engine's parallel config from the
+    # API server's lifespan startup.
+    # TODO(https://github.com/vllm-project/vllm/issues/74698): Replace
+    # with vLLM's startup hook once the pinned vLLM gives a platform one that
+    # needs no `VLLM_PLUGINS` entry.
+    Patch(
+        "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     # API-server patches, each installed only when its
     # additional_config["tpu_frontend"] option is on (frontend_options).
     # TODO(vllm-project/vllm#74719): Remove this patch once the pinned vLLM
