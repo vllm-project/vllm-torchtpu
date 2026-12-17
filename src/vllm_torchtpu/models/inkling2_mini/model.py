@@ -87,6 +87,7 @@ from vllm_torchtpu.layers.adapter.moe_hierarchical import expert_tp_parallel_con
 
 from . import variants  # noqa: F401  (the supported variants)
 from .conv_state import (
+    ConvChain,
     ConvStream,
     Inkling2ConvState,
     conv_state_shape,
@@ -501,18 +502,28 @@ class Inkling2Attention(nn.Module):
         v: torch.Tensor,
         dyn_taps: torch.Tensor | None,
         caches: Inkling2VisitCaches,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        chained: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, ConvChain | None]:
         """This rank's KV heads ``[T, kv_heads * head_dim]`` of the k / v
-        projections -> the attention's k and v ``[T, kv_heads, head_dim]``."""
+        projections -> the attention's k and v ``[T, kv_heads, head_dim]``,
+        and with ``chained`` the conv chain the attention-output conv
+        continues."""
         num_tokens, dtype = k.shape[0], k.dtype
         # The key and value streams are adjacent in the conv-state pool and
         # their convs are per channel: one call convolves both.
-        kv = caches.conv_state.conv(
-            torch.cat([k, v], dim=1),
-            torch.cat([self.k_taps, self.v_taps], dim=1),
-            ConvStream.KEY,
-            dyn_taps,
-        )
+        kv_in = torch.cat([k, v], dim=1)
+        taps = torch.cat([self.k_taps, self.v_taps], dim=1)
+        chain = None
+        if chained:
+            kv, chain = caches.conv_state.conv_chained(
+                kv_in,
+                taps,
+                ConvStream.KEY,
+                next_stream=ConvStream.ATTN_OUT,
+                dyn_taps=dyn_taps,
+            )
+        else:
+            kv = caches.conv_state.conv(kv_in, taps, ConvStream.KEY, dyn_taps)
         k, v = kv.split(k.shape[1], dim=1)
         k = l2_clip(k.reshape(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(
             dtype
@@ -520,7 +531,7 @@ class Inkling2Attention(nn.Module):
         v = rms_norm(
             v.reshape(num_tokens, self.num_kv_heads, -1), None, self.eps, dtype
         )
-        return k, v
+        return k, v, chain
 
     def forward(
         self,
@@ -529,8 +540,9 @@ class Inkling2Attention(nn.Module):
         xv: torch.Tensor,
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
-    ) -> torch.Tensor:
-        """The attention output of a replicated step."""
+    ) -> tuple[torch.Tensor, ConvChain | None]:
+        """The attention output of a replicated step, and the conv chain its
+        output conv continues."""
         num_tokens, dtype = xq.shape[0], xq.dtype
         q, _ = self.wq_du(xq)
         q = l2_clip(q.view(num_tokens, self.num_heads, -1), self.qk_clip, self.q_scale)
@@ -554,7 +566,7 @@ class Inkling2Attention(nn.Module):
                 ],
                 dim=1,
             )
-        k, v = self._conv_kv(k, v, dyn_taps, caches)
+        k, v, chain = self._conv_kv(k, v, dyn_taps, caches, chained=True)
         sink, _ = self.attn_sink_proj(xq)
 
         out = self._attend(q, k, v, rel, sink.float(), caches)
@@ -563,7 +575,7 @@ class Inkling2Attention(nn.Module):
             dtype
         )
         out, _ = self.wo_ud(out)
-        return out
+        return out, chain
 
     def forward_token_shard(
         self,
@@ -628,7 +640,7 @@ class Inkling2Attention(nn.Module):
                 ],
                 dim=1,
             )
-        k, v = self._conv_kv(k, v, dyn_taps, caches)
+        k, v, _ = self._conv_kv(k, v, dyn_taps, caches)
         out = self._attend(q, k, v, rel, sink.float(), caches)
         # [size, rows, heads * head_dim] back to the rows' owners, who stack
         # the ranks' heads in head order (a concatenation: the TPU export
@@ -882,9 +894,16 @@ class Inkling2DecoderLayer(nn.Module):
         xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
         if self.is_local:
             tau = None
+        chain = None
         if shard is None:
-            a = self.attn(xq, xk, xv, tau, caches)
-            a = caches.conv_state.conv(a, self.attn_taps, ConvStream.ATTN_OUT)
+            a, chain = self.attn(xq, xk, xv, tau, caches)
+            a, chain = caches.conv_state.conv_chained(
+                a,
+                self.attn_taps,
+                ConvStream.ATTN_OUT,
+                chain=chain,
+                next_stream=ConvStream.MLP_OUT,
+            )
         else:
             a = self.attn.forward_token_shard(xq, xk, xv, tau, caches, shard)
             a = caches.conv_state.conv_rows(
@@ -903,7 +922,9 @@ class Inkling2DecoderLayer(nn.Module):
         mlp_in = self.mlp_norm(mlp_in, dtype)
         if shard is None:
             out = tensor_model_parallel_all_reduce(self.mlp(mlp_in))
-            out = caches.conv_state.conv(out, self.mlp_taps, ConvStream.MLP_OUT)
+            out, _ = caches.conv_state.conv_chained(
+                out, self.mlp_taps, ConvStream.MLP_OUT, chain=chain
+            )
         else:
             # The conv of the ranks' summed partials, on this rank's rows.
             out = caches.conv_state.conv_token_shard(

@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 from torch import nn
 from vllm.config import VllmConfig
@@ -41,6 +43,16 @@ class ConvStream:
     VALUE = 1
     ATTN_OUT = 2
     MLP_OUT = 3
+
+
+class ConvChain(NamedTuple):
+    """Slot rows one conv of a decode layer hands the next
+    (``sconv.inkling2_short_conv_chain``): the next stream's rows, read while
+    the previous call ran, and the previous stream's new rows, to write."""
+
+    rows: torch.Tensor
+    flush: torch.Tensor
+    flush_stream: int
 
 
 def conv_state_shape(
@@ -89,8 +101,12 @@ class Inkling2ConvState(nn.Module, MambaBase):
             kv_channels=kv_channels, hidden_size=hidden_size, kernel_size=kernel_size
         )
         self.state_dtype = vllm_config.model_config.dtype
-        widths = (kv_channels, kv_channels, hidden_size, hidden_size)
-        self.channel_offsets = tuple(sum(widths[:i]) for i in range(len(widths)))
+        self.widths = (kv_channels, kv_channels, hidden_size, hidden_size)
+        # The widest call of conv_chained: k|v runs as one call.
+        self.chain_width = max(2 * kv_channels, hidden_size)
+        self.channel_offsets = tuple(
+            sum(self.widths[:i]) for i in range(len(self.widths))
+        )
         self.kv_cache: tuple[torch.Tensor, ...] = ()
         context = vllm_config.compilation_config.static_forward_context
         if prefix in context:
@@ -133,6 +149,53 @@ class Inkling2ConvState(nn.Module, MambaBase):
             seq_lens=metadata.seq_lens,
             chan_offset=self.channel_offsets[stream],
         )
+
+    def conv_chained(
+        self,
+        x: torch.Tensor,
+        taps: torch.Tensor,
+        stream: int,
+        *,
+        chain: ConvChain | None = None,
+        next_stream: int | None = None,
+        dyn_taps: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ConvChain | None]:
+        """``conv`` as one call of a chain over this layer's streams: the
+        first call passes ``next_stream`` alone, the middle ones ``chain`` and
+        ``next_stream``, the last ``chain`` alone (and gets None back). A
+        chain waits for the pool once to read and once to write, where
+        separate calls wait twice each."""
+        metadata = runtime_metadata(self.prefix)
+        if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
+            # Profile run: no state pool yet.
+            return x, None
+        assert metadata.mamba_state_indices is not None
+        pool = self.kv_cache[0]
+        flush = rows = prefetch = None
+        if chain is not None:
+            rows = chain.rows
+            flush = (chain.flush, self.channel_offsets[chain.flush_stream])
+        if next_stream is not None:
+            prefetch = (self.channel_offsets[next_stream], self.widths[next_stream])
+        y, new_rows, prefetched = sconv.inkling2_short_conv_chain(
+            x,
+            pool,
+            taps,
+            dyn_taps=dyn_taps,
+            rows=rows,
+            flush=flush,
+            prefetch=prefetch,
+            state_indices=metadata.mamba_state_indices,
+            query_start_loc=metadata.query_start_loc,
+            request_distribution=metadata.request_distribution,
+            seq_lens=metadata.seq_lens,
+            chan_offset=self.channel_offsets[stream],
+            widest=self.chain_width,
+        )
+        if next_stream is None:
+            return y, None
+        assert new_rows is not None and prefetched is not None
+        return y, ConvChain(prefetched, new_rows, stream)
 
     def conv_token_shard(
         self,

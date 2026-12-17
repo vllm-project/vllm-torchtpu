@@ -30,10 +30,16 @@ per-request work: it convolves in slot order, where a slot's carried rows are
 its own, and moves the tokens' rows to their slots and back by one-hot
 matmuls: one nonzero product per output, so values are exact for finite
 inputs (a zero may lose its sign; a non-finite value reaches every row).
+
+``short_conv_chained`` runs consecutive convs of one pool as a chain: a call
+can take its slot rows from the previous call (which read them while its own
+were in flight) and leave its new rows for the next call to write back, so a
+chain of calls waits for one slot-row read and one write in all.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import itertools
 import math
@@ -89,14 +95,16 @@ def _takes_decode_path(
     num_slots: int,
     kernel_size: int,
     dyn_width: int,
+    chain_bytes: int = 0,
 ) -> bool:
     """Whether a call can run ``decode``: a one-block step of a decode bucket
-    whose decode rows fit beside the scratch of its channel block."""
+    whose decode rows (and ``chain_bytes`` of chained slot rows) fit beside
+    the scratch of its channel block."""
     if num_token_blocks > 1 or block_tokens > _SINGLE_BLOCK_TOKENS:
         return False
     vmem = _vmem_bytes(block_tokens, block_channels, num_slots, kernel_size)
     vmem += _decode_vmem_bytes(block_tokens, block_channels, num_slots, dyn_width)
-    return vmem <= _VMEM_BUDGET_BYTES
+    return vmem + chain_bytes <= _VMEM_BUDGET_BYTES
 
 
 def _decode_vmem_bytes(
@@ -201,6 +209,26 @@ class _Scalars:
         return self.ref[self.offset + i]
 
 
+@dataclasses.dataclass(frozen=True)
+class _Chain:
+    """What a decode-step call of a chain does besides its own conv: take its
+    slot rows from an operand (``rows``), write another stream's rows back
+    (``flush_offset``, ``flush_channels``), read the next stream's rows
+    (``prefetch_offset``, ``prefetch_channels``), and leave its own new rows
+    to the next call (``defer``)."""
+
+    rows: bool = False
+    flush_offset: int = 0
+    flush_channels: int = 0
+    prefetch_offset: int = 0
+    prefetch_channels: int = 0
+    defer: bool = False
+
+    @property
+    def returns_rows(self) -> bool:
+        return self.rows or self.defer
+
+
 def _branch(pred: jax.Array, body) -> None:
     """``body()`` under ``pred`` as a real branch: a ``pl.when`` inside a loop
     was measured to cost its body on every iteration."""
@@ -230,6 +258,7 @@ def _kernel(
     chan_offset: int,
     scale: float,
     decode_path: bool,
+    chain: _Chain,
 ):
     history = kernel_size - 1
     # One SMEM operand, unpacked: each scalar prefetch operand is its own
@@ -245,10 +274,22 @@ def _kernel(
     if decode_path:
         to_slots_ref, to_tokens_ref, kind_ref = refs[:3]
         refs = refs[3:]
-    _, y_ref, pool_ref, x_ext, override, offsets, shift, staged, slots, sems = refs[:10]
+    if chain.rows:
+        # This stream's slot rows: never read, the decode path updates them
+        # through ``new_rows_ref``, which input_output_aliases makes the same
+        # buffer.
+        refs.pop(0)
+    flush_ref = refs.pop(0) if chain.flush_channels else None
+    _, y_ref, pool_ref = refs.pop(0), refs.pop(0), refs.pop(0)
+    new_rows_ref = refs.pop(0) if chain.returns_rows else None
+    prefetch_ref = refs.pop(0) if chain.prefetch_channels else None
+    x_ext, override, offsets, shift, staged, slots, sems, chain_sems = refs[:8]
+    if new_rows_ref is not None:
+        # Aliased to ``rows_ref`` when given: the rows are updated in place.
+        staged = new_rows_ref
     if decode_path:
-        xs, ys = refs[10:12]
-        dyn_s = refs[12] if dyn_ref is not None else None
+        xs, ys = refs[8:10]
+        dyn_s = refs[10] if dyn_ref is not None else None
     block_tokens, block_channels = y_ref.shape
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -285,10 +326,38 @@ def _kernel(
             copies.append(pltpu.make_async_copy(src, dst, sems.at[i]))
         return copies
 
-    @pl.when(ti == 0)
-    def _():
+    def chain_copies() -> list:
+        copies = []
+        if prefetch_ref is not None:
+            src = pool_ref.at[
+                :, :, pl.ds(chain.prefetch_offset, chain.prefetch_channels)
+            ]
+            copies.append(pltpu.make_async_copy(src, prefetch_ref, chain_sems.at[0]))
+        if flush_ref is not None:
+            dst = pool_ref.at[:, :, pl.ds(chain.flush_offset, chain.flush_channels)]
+            copies.append(pltpu.make_async_copy(flush_ref, dst, chain_sems.at[1]))
+        return copies
+
+    def start_reads() -> None:
         for copy in slot_copies(to_pool=False):
             copy.start()
+
+    # Only a decode step chains: the other paths read and write their own rows.
+    fast = fast_ref[0] == 1
+
+    @pl.when(ti == 0)
+    def _():
+        if chain.rows:
+            _branch(jnp.logical_not(fast), start_reads)
+        else:
+            start_reads()
+        if decode_path:
+
+            def start_chain() -> None:
+                for copy in chain_copies():
+                    copy.start()
+
+            _branch(fast, start_chain)
 
     def tap_rows(lag: int, c, dyn: jax.Array | None, rows: int = _ROWS) -> jax.Array:
         """f32 weights of lag ``lag`` on lane tile c for ``rows`` rows."""
@@ -358,16 +427,17 @@ def _kernel(
 
         # Lane chunk by lane chunk, so the slot-row DMAs in and out overlap
         # the convolution of the other chunks.
-        copies_in, copies_out = slot_copies(to_pool=False), slot_copies(to_pool=True)
-        for (lo, width), copy_in, copy_out in zip(
-            _dma_chunks(block_channels), copies_in, copies_out, strict=True
-        ):
-            copy_in.wait()
+        copies_out = [] if chain.defer else slot_copies(to_pool=True)
+        copies_in = [] if chain.rows else slot_copies(to_pool=False)
+        for i, (lo, width) in enumerate(_dma_chunks(block_channels)):
+            if copies_in:
+                copies_in[i].wait()
             for c in range(lo // lane, (lo + width) // lane):
                 convolve(c)
-            copy_out.start()
+            if copies_out:
+                copies_out[i].start()
         y_ref[...] = permute(to_tokens_ref, ys[...]).astype(y_ref.dtype)
-        for copy in copies_out:
+        for copy in copies_out + chain_copies():
             copy.wait()
 
     def general() -> None:
@@ -560,11 +630,45 @@ def _kernel(
                 copy.wait()
 
     if decode_path:
-        fast = fast_ref[0] == 1
         _branch(fast, decode)
         _branch(jnp.logical_not(fast), general)
     else:
         general()
+
+
+def _blocks(
+    num_tokens: int, channels: int, num_slots: int, kernel_size: int
+) -> tuple[int, int, int]:
+    """``(block_tokens, number of token blocks, block_channels)`` of a call."""
+    block_tokens = min(pl.cdiv(num_tokens, _ROWS) * _ROWS, _MAX_TOKEN_BLOCK)
+    num_token_blocks = pl.cdiv(num_tokens, block_tokens)
+    block_channels = _channel_block(block_tokens, channels, num_slots, kernel_size)
+    return block_tokens, num_token_blocks, block_channels
+
+
+def _chains(
+    num_tokens: int, widest: int, num_slots: int, kernel_size: int, itemsize: int
+) -> bool:
+    """Whether the calls of a chain whose widest stream has ``widest``
+    channels take the one-block decode path at ``num_tokens`` tokens, with
+    room for the most slot rows a chained call holds (its own, the flushed
+    and the prefetched rows, each at most ``widest`` wide, ``itemsize``
+    bytes). Every call of a chain asks this of the same widest stream, so
+    they agree; a narrower stream needs less VMEM."""
+    block_tokens, num_token_blocks, block_channels = _blocks(
+        num_tokens, widest, num_slots, kernel_size
+    )
+    rows = (kernel_size - 1) * pl.cdiv(num_slots, _ROWS) * _ROWS
+    rows_bytes = rows * widest * itemsize
+    return block_channels == widest and _takes_decode_path(
+        block_tokens,
+        num_token_blocks,
+        block_channels,
+        num_slots,
+        kernel_size,
+        dyn_width=0,
+        chain_bytes=3 * rows_bytes,
+    )
 
 
 def short_conv(
@@ -582,6 +686,124 @@ def short_conv(
 ) -> tuple[jax.Array, jax.Array]:
     """``ragged_short_conv`` (same arguments, results and bits) as one Pallas
     call; ``pool`` is updated in place when the caller donates it."""
+    y, pool, _ = _short_conv(
+        x,
+        pool,
+        taps,
+        dyn_taps,
+        (state_indices, query_start_loc, request_distribution, seq_lens),
+        chan_offset=chan_offset,
+        chain=_Chain(),
+        interpret=interpret,
+    )
+    return y, pool
+
+
+def short_conv_chained(
+    x: jax.Array,
+    pool: jax.Array,
+    taps: jax.Array,
+    dyn_taps: jax.Array | None,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    *,
+    chan_offset: int,
+    widest: int,
+    rows: jax.Array | None = None,
+    flush: tuple[jax.Array, int] | None = None,
+    prefetch: tuple[int, int] | None = None,
+    defer: bool = False,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]:
+    """``short_conv`` as one call of a chain over one pool; returns ``(y,
+    pool, new rows or None, prefetched rows or None)``. Slot rows travel as
+    ``[K - 1, num_slots, C]`` arrays.
+
+    Args:
+      widest: the channels of the chain's widest stream, the same in every
+        call of the chain: whether the calls chain is decided from it.
+      rows: this stream's slot rows, the previous call's ``prefetch``.
+      flush: ``(rows, chan_offset)`` of the previous stream, the previous
+        call's new rows, to write to the pool.
+      prefetch: ``(chan_offset, channels)`` of the next stream's slot rows to
+        read for the next call.
+      defer: return this stream's new rows for the next call to ``flush``
+        instead of writing them.
+
+    On a step that is not a decode step the calls write their own rows (and
+    ignore ``rows`` and ``flush``); at a token count without the decode path
+    they are plain ``short_conv`` calls with zero rows returned.
+    """
+    num_tokens, channels = x.shape
+    history, num_slots = taps.shape[0] - 1, pool.shape[0]
+    handled = [channels]
+    handled += [] if flush is None else [flush[0].shape[2]]
+    handled += [] if prefetch is None else [prefetch[1]]
+    if max(handled) > widest:
+        raise ValueError(f"Streams of {handled} channels in a chain of {widest}.")
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    itemsize = jnp.dtype(pool.dtype).itemsize
+    if not _chains(num_tokens, widest, num_slots, taps.shape[0], itemsize):
+        y, pool, _ = _short_conv(
+            x,
+            pool,
+            taps,
+            dyn_taps,
+            metadata,
+            chan_offset=chan_offset,
+            chain=_Chain(),
+            interpret=interpret,
+        )
+        zeros = functools.partial(jnp.zeros, dtype=pool.dtype)
+        new_rows = (
+            zeros((history, num_slots, channels)) if rows is not None or defer else None
+        )
+        prefetched = (
+            None if prefetch is None else zeros((history, num_slots, prefetch[1]))
+        )
+        return y, pool, new_rows, prefetched
+    chain = _Chain(
+        rows=rows is not None,
+        flush_offset=0 if flush is None else flush[1],
+        flush_channels=0 if flush is None else flush[0].shape[2],
+        prefetch_offset=0 if prefetch is None else prefetch[0],
+        prefetch_channels=0 if prefetch is None else prefetch[1],
+        defer=defer,
+    )
+    operands = tuple(
+        a for a in (rows, None if flush is None else flush[0]) if a is not None
+    )
+    y, pool, extra = _short_conv(
+        x,
+        pool,
+        taps,
+        dyn_taps,
+        metadata,
+        chan_offset=chan_offset,
+        chain=chain,
+        chain_operands=operands,
+        interpret=interpret,
+    )
+    new_rows = extra.pop(0) if chain.returns_rows else None
+    prefetched = extra.pop(0) if chain.prefetch_channels else None
+    return y, pool, new_rows, prefetched
+
+
+def _short_conv(
+    x: jax.Array,
+    pool: jax.Array,
+    taps: jax.Array,
+    dyn_taps: jax.Array | None,
+    metadata: tuple[jax.Array, ...],
+    *,
+    chan_offset: int,
+    chain: _Chain,
+    chain_operands: tuple[jax.Array, ...] = (),
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array, list[jax.Array]]:
+    state_indices, query_start_loc, request_distribution, seq_lens = metadata
     num_tokens, channels = x.shape
     kernel_size = taps.shape[0]
     history = kernel_size - 1
@@ -615,8 +837,10 @@ def short_conv(
         total_tokens.astype(jnp.int32)[None],
     )
 
-    block_tokens = min(pl.cdiv(num_tokens, _ROWS) * _ROWS, _MAX_TOKEN_BLOCK)
-    padded = pl.cdiv(num_tokens, block_tokens) * block_tokens
+    block_tokens, num_token_blocks, block_channels = _blocks(
+        num_tokens, channels, num_slots, kernel_size
+    )
+    padded = num_token_blocks * block_tokens
     # Requests are in token order: those with a token in block b are
     # [first[b], end[b]).
     block_start = jnp.arange(0, padded, block_tokens, dtype=jnp.int32)[:, None]
@@ -624,8 +848,6 @@ def short_conv(
     end = jnp.sum(qsl[None, :-1] < block_start + block_tokens, axis=1, dtype=jnp.int32)
     end = jnp.minimum(end, num_valid).astype(jnp.int32)
     scalars += (first, end)
-    block_channels = _channel_block(block_tokens, channels, num_slots, kernel_size)
-    num_token_blocks = padded // block_tokens
     has_halo = num_token_blocks > 1
     dyn_width = 0 if dyn_taps is None else dyn_taps.shape[1] * kernel_size
     decode_path = _takes_decode_path(
@@ -701,9 +923,23 @@ def short_conv(
         # nothing in or out besides the slot rows.
         in_specs = [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(in_specs)
         y_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+    if chain != _Chain() and not (decode_path and y_spec is not block):
+        raise ValueError(f"A call of {num_tokens} tokens cannot chain.")
+    # The chain's slot rows (this stream's, the previous stream's) in VMEM.
+    in_specs += [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(chain_operands)
+    operands += chain_operands
     in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
     # [history, num_slots, D]: a bitcast of the pool's TPU layout.
     operands.append(jnp.transpose(pool, (1, 0, 2)))
+    aliases = {len(operands): 1}
+    chain_specs, chain_shapes = [], []
+    if chain.returns_rows:
+        if chain.rows:
+            aliases[len(operands) - len(chain_operands)] = 2
+        chain_shapes.append((history, num_slots, channels))
+    if chain.prefetch_channels:
+        chain_shapes.append((history, num_slots, chain.prefetch_channels))
+    chain_specs = [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(chain_shapes)
 
     num_tap_sets = 1 if dyn_taps is None else 2
     kernel = functools.partial(
@@ -718,6 +954,7 @@ def short_conv(
         scale=math.sqrt(num_tap_sets * kernel_size + 1),
         decode_path=decode_path,
         scalar_offsets=scalar_offsets,
+        chain=chain,
     )
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -729,33 +966,44 @@ def short_conv(
         ]
         if dyn_width:
             decode_scratch.append(pltpu.VMEM((num_slots, dyn_width), jnp.float32))
-    y, pool_t = pl.pallas_call(
+    y, pool_t, *extra = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(channels // block_channels, num_token_blocks),
             in_specs=in_specs,
-            out_specs=[y_spec, pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=[y_spec, pl.BlockSpec(memory_space=pl.ANY), *chain_specs],
             scratch_shapes=[
                 pltpu.VMEM((num_tiles, _ROWS + block_tokens, lane), jnp.float32),
                 pltpu.VMEM((history, num_tiles, block_tokens, lane), jnp.float32),
                 pltpu.VMEM((block_tokens, _table_lanes(block_channels)), jnp.int32),
                 pltpu.VMEM((num_slots, _table_lanes(block_channels)), jnp.int32),
-                pltpu.VMEM((history, num_slots, block_channels), pool.dtype),
+                # Unused when the call's new rows are an output: they stage
+                # the slot rows instead.
+                pltpu.VMEM(
+                    (
+                        history,
+                        num_slots,
+                        _LANES if chain.returns_rows else block_channels,
+                    ),
+                    pool.dtype,
+                ),
                 pltpu.VMEM((history * num_tiles, num_slots, lane), jnp.float32),
                 pltpu.SemaphoreType.DMA((len(_dma_chunks(block_channels)),)),
+                pltpu.SemaphoreType.DMA((2,)),
                 *decode_scratch,
             ],
         ),
         out_shape=[
             jax.ShapeDtypeStruct((padded, channels), x.dtype),
             jax.ShapeDtypeStruct(operands[-1].shape, pool.dtype),
+            *(jax.ShapeDtypeStruct(shape, pool.dtype) for shape in chain_shapes),
         ],
-        input_output_aliases={len(operands): 1},
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary")
         ),
         interpret=interpret,
         name="inkling2_short_conv",
     )(scalars, *operands)
-    return y[:num_tokens], jnp.transpose(pool_t, (1, 0, 2))
+    return y[:num_tokens], jnp.transpose(pool_t, (1, 0, 2)), extra

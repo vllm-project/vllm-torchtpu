@@ -689,6 +689,75 @@ def test_short_conv_kernel_decode_step(
         assert not np.any(_f64(y[len(reqs) :])), "padded tokens must return zeros"
 
 
+@pytest.mark.parametrize(
+    "reqs,num_tokens",
+    [
+        ([Req(9, 1)] * 6 + [Req(0, 1), Req(2, 1)], 16),  # decode: the chain
+        ([Req(9, 1)] * 6 + [Req(0, 3)], 16),  # a prefill row: calls write
+        ([Req(9, 1)] * 6 + [Req(0, 1)], 128),  # no decode path: plain calls
+    ],
+    ids=["decode", "mixed", "unchained"],
+)
+@pytest.mark.parametrize("heads", [None, 2], ids=["static", "dynamic"])
+def test_short_conv_chain_matches_separate_calls(
+    reqs: list[Req], num_tokens: int, heads: int | None
+) -> None:
+    """Three streams of one pool as a chain (the first prefetches the
+    second's rows and defers its own, the second continues, the last writes)
+    give the outputs and pool of three separate calls."""
+    rng = np.random.default_rng(6)
+    widths, num_slots, max_num_seqs = (256, 512, 512), 12, 10
+    offsets = (0, 256, 768)
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    state_indices = np.zeros(max_num_seqs, np.int32)
+    state_indices[: len(reqs)] = rng.permutation(num_slots)[: len(reqs)]
+    xs = [_bf16(rng, (num_tokens, c)) for c in widths]
+    taps = [jnp.asarray(rng.standard_normal((_KERNEL, c)), jnp.float32) for c in widths]
+    dyn = None if heads is None else _bf16(rng, (num_tokens, heads, _KERNEL))
+    pool = _bf16(rng, (num_slots, _KERNEL - 1, sum(widths)))
+    meta = tuple(jnp.asarray(a) for a in (state_indices, qsl, dist, seq_lens))
+
+    @jax.jit
+    def separate(pool):
+        ys = []
+        for i, (x, t, offset) in enumerate(zip(xs, taps, offsets, strict=True)):
+            y, pool = short_conv.short_conv(
+                x, pool, t, dyn if i == 0 else None, *meta,
+                chan_offset=offset, interpret=True,
+            )  # fmt: skip
+            ys.append(y)
+        return ys, pool
+
+    @jax.jit
+    def chained(pool):
+        conv = functools.partial(
+            short_conv.short_conv_chained, state_indices=meta[0],
+            query_start_loc=meta[1], request_distribution=meta[2],
+            seq_lens=meta[3], widest=max(widths), interpret=True,
+        )  # fmt: skip
+        y0, pool, new0, rows1 = conv(
+            xs[0], pool, taps[0], dyn, chan_offset=offsets[0],
+            prefetch=(offsets[1], widths[1]), defer=True,
+        )  # fmt: skip
+        y1, pool, new1, rows2 = conv(
+            xs[1], pool, taps[1], None, chan_offset=offsets[1], rows=rows1,
+            flush=(new0, offsets[0]), prefetch=(offsets[2], widths[2]), defer=True,
+        )  # fmt: skip
+        y2, pool, _, _ = conv(
+            xs[2], pool, taps[2], None, chan_offset=offsets[2], rows=rows2,
+            flush=(new1, offsets[1]),
+        )  # fmt: skip
+        return [y0, y1, y2], pool
+
+    want_ys, want_pool = separate(pool)
+    ys, got_pool = chained(pool)
+    np.testing.assert_array_equal(
+        np.asarray(got_pool).view(np.uint16), np.asarray(want_pool).view(np.uint16)
+    )
+    for y, want in zip(ys, want_ys, strict=True):
+        np.testing.assert_array_equal(_f64(y), _f64(want))
+
+
 @pytest.mark.parametrize("impl", list(_CONV_IMPLS))
 @pytest.mark.parametrize("heads", [None, 1], ids=["static", "dynamic"])
 def test_short_conv_adjacent_streams_in_one_call(heads: int | None, impl: str) -> None:
@@ -876,6 +945,28 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             )  # fmt: skip
             assert y.shape == x.shape
             assert y.dtype == x.dtype
+
+        conv = functools.partial(
+            sconv.inkling2_short_conv_chain, pool=pool,
+            state_indices=torch.empty(seqs, dtype=torch.int32), widest=32, **meta,
+        )  # fmt: skip
+        taps = torch.empty(_KERNEL, 16)
+        for dyn in (None, torch.empty(t, 2, _KERNEL)):
+            y, new_rows, rows = conv(
+                x[:, :16], taps=taps, dyn_taps=dyn, prefetch=(16, 16),
+                chan_offset=0,
+            )  # fmt: skip
+            assert y.shape == (t, 16) and new_rows.shape == (_KERNEL - 1, 5, 16)
+            y, new_rows, rows = conv(
+                x[:, :16], taps=taps, rows=rows, flush=(new_rows, 0),
+                prefetch=(32, 32), chan_offset=16,
+            )  # fmt: skip
+            assert rows.shape == (_KERNEL - 1, 5, 32)
+            y, *rest = conv(
+                x, taps=torch.empty(_KERNEL, 32), rows=rows, flush=(new_rows, 16),
+                chan_offset=32,
+            )  # fmt: skip
+            assert y.shape == x.shape and rest == [None, None]
 
         tp_size, rank = 4, torch.empty(1, dtype=torch.int32)
         shard = torch.empty(t // tp_size, 32, dtype=torch.bfloat16)

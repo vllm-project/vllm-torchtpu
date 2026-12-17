@@ -852,6 +852,21 @@ def _host_short_conv(x, pool, taps, *, dyn_taps=None, chan_offset, **meta):
     return _to_torch(y, x.dtype)
 
 
+def _host_short_conv_chain(
+    x, pool, taps, *, dyn_taps=None, rows=None, flush=None, prefetch=None, **kw
+):
+    """A chain whose calls each write their own rows: what the kernel's calls
+    do at a token count without its decode path (the rows passed are unused)."""
+    del rows, flush
+    y = _host_short_conv(x, pool, taps, dyn_taps=dyn_taps, **kw)
+    if prefetch is None:
+        return y, None, None
+    slot_rows = lambda channels: pool.new_zeros(  # noqa: E731
+        pool.shape[1], pool.shape[0], channels
+    )
+    return y, slot_rows(x.shape[1]), slot_rows(prefetch[1])
+
+
 def _step_metadata(context: int, num_tokens: int) -> SimpleNamespace:
     """One request of ``num_tokens`` new tokens after ``context`` cached ones,
     as the TPU runner pads it; pages 1.. of every visit's cache are its own."""
@@ -961,6 +976,7 @@ def _build_tiny(build_model, monkeypatch, text_config):
             module.quant_method.process_weights_after_loading(module)
     monkeypatch.setattr(attention, "inkling2_attention", _host_attention)
     monkeypatch.setattr(sconv, "inkling2_short_conv", _host_short_conv)
+    monkeypatch.setattr(sconv, "inkling2_short_conv_chain", _host_short_conv_chain)
     routes: list[torch.Tensor] = []
     picked: list[torch.Tensor] = []
     monkeypatch.setattr(

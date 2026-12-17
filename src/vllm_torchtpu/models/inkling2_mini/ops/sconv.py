@@ -39,7 +39,10 @@ import torch
 from torch.tpu import pallas
 
 from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
-from vllm_torchtpu.models.inkling2_mini.kernels.short_conv import short_conv
+from vllm_torchtpu.models.inkling2_mini.kernels.short_conv import (
+    short_conv,
+    short_conv_chained,
+)
 from vllm_torchtpu.models.inkling2_mini.ops.ragged import token_sequence_ids
 
 
@@ -439,6 +442,221 @@ def _fake_conv(
 
 _static_conv_op.register_fake(_fake_conv)
 _dynamic_conv_op.register_fake(_fake_conv)
+
+
+def inkling2_short_conv_chain(
+    x: torch.Tensor,
+    pool: torch.Tensor,
+    taps: torch.Tensor,
+    *,
+    dyn_taps: torch.Tensor | None = None,
+    rows: torch.Tensor | None = None,
+    flush: tuple[torch.Tensor, int] | None = None,
+    prefetch: tuple[int, int] | None = None,
+    state_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    seq_lens: torch.Tensor,
+    chan_offset: int,
+    widest: int,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Torch entry of ``short_conv_chained`` for the calls of one pool in
+    stream order: the first passes ``prefetch`` (and ``dyn_taps``), the middle
+    ones ``rows``, ``flush`` and ``prefetch``, the last ``rows`` and
+    ``flush``, and all the channels of the chain's widest stream as
+    ``widest``. Every call but the last leaves its new rows to the next one.
+    Returns ``(y, new rows, prefetched rows)`` (None where the call has none);
+    updates ``pool`` in place."""
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    new_rows = prefetched = None
+    if rows is None:
+        assert flush is None and prefetch is not None
+        if dyn_taps is None:
+            new_pool, y, new_rows, prefetched = _chain_first_op(
+                pool, x, taps, *metadata, chan_offset, widest, *prefetch
+            )
+        else:
+            new_pool, y, new_rows, prefetched = _dynamic_chain_first_op(
+                pool, x, taps, dyn_taps, *metadata, chan_offset, widest, *prefetch
+            )
+    else:
+        assert flush is not None and dyn_taps is None
+        if prefetch is None:
+            new_pool, y = _chain_last_op(
+                pool, x, taps, rows, flush[0], *metadata, chan_offset, widest, flush[1]
+            )
+        else:
+            new_pool, y, new_rows, prefetched = _chain_middle_op(
+                pool,
+                x,
+                taps,
+                rows,
+                flush[0],
+                *metadata,
+                chan_offset,
+                widest,
+                flush[1],
+                *prefetch,
+            )
+    pool.copy_(new_pool)
+    return y, new_rows, prefetched
+
+
+@pallas.jax_op("pallas::inkling2_mini_short_conv_chain_first", donate_argnums=(0,))
+def _chain_first_op(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    widest: int,
+    prefetch_offset: int,
+    prefetch_channels: int,
+) -> tuple[jax.Array, ...]:
+    y, pool, new_rows, prefetched = short_conv_chained(
+        x,
+        pool,
+        taps,
+        None,
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        chan_offset=chan_offset,
+        widest=widest,
+        prefetch=(prefetch_offset, prefetch_channels),
+        defer=True,
+    )
+    return pool, y, new_rows, prefetched
+
+
+@pallas.jax_op(
+    "pallas::inkling2_mini_dynamic_short_conv_chain_first", donate_argnums=(0,)
+)
+def _dynamic_chain_first_op(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    dyn_taps: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    widest: int,
+    prefetch_offset: int,
+    prefetch_channels: int,
+) -> tuple[jax.Array, ...]:
+    y, pool, new_rows, prefetched = short_conv_chained(
+        x,
+        pool,
+        taps,
+        dyn_taps,
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        chan_offset=chan_offset,
+        widest=widest,
+        prefetch=(prefetch_offset, prefetch_channels),
+        defer=True,
+    )
+    return pool, y, new_rows, prefetched
+
+
+@pallas.jax_op("pallas::inkling2_mini_short_conv_chain_middle", donate_argnums=(0,))
+def _chain_middle_op(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    rows: jax.Array,
+    flush: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    widest: int,
+    flush_offset: int,
+    prefetch_offset: int,
+    prefetch_channels: int,
+) -> tuple[jax.Array, ...]:
+    y, pool, new_rows, prefetched = short_conv_chained(
+        x,
+        pool,
+        taps,
+        None,
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        chan_offset=chan_offset,
+        widest=widest,
+        rows=rows,
+        flush=(flush, flush_offset),
+        prefetch=(prefetch_offset, prefetch_channels),
+        defer=True,
+    )
+    return pool, y, new_rows, prefetched
+
+
+@pallas.jax_op("pallas::inkling2_mini_short_conv_chain_last", donate_argnums=(0,))
+def _chain_last_op(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    rows: jax.Array,
+    flush: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    widest: int,
+    flush_offset: int,
+) -> tuple[jax.Array, jax.Array]:
+    y, pool, _, _ = short_conv_chained(
+        x,
+        pool,
+        taps,
+        None,
+        state_indices,
+        query_start_loc,
+        request_distribution,
+        seq_lens,
+        chan_offset=chan_offset,
+        widest=widest,
+        rows=rows,
+        flush=(flush, flush_offset),
+    )
+    return pool, y
+
+
+def _slot_rows(pool: torch.Tensor, channels: int) -> torch.Tensor:
+    """An empty ``[K - 1, num_slots, channels]`` slot-row array of ``pool``."""
+    return pool.new_empty((pool.shape[1], pool.shape[0], channels))
+
+
+def _fake_chain(
+    pool: torch.Tensor, x: torch.Tensor, *args: object
+) -> tuple[torch.Tensor, ...]:
+    prefetch_channels = args[-1]
+    assert isinstance(prefetch_channels, int)
+    return (
+        torch.empty_like(pool),
+        torch.empty_like(x),
+        _slot_rows(pool, x.shape[1]),
+        _slot_rows(pool, prefetch_channels),
+    )
+
+
+_chain_first_op.register_fake(_fake_chain)
+_dynamic_chain_first_op.register_fake(_fake_chain)
+_chain_middle_op.register_fake(_fake_chain)
+_chain_last_op.register_fake(_fake_conv)
 
 
 def inkling2_exchange_rows(

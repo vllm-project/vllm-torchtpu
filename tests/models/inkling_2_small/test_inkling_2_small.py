@@ -405,6 +405,7 @@ def tiny_model(build_model, monkeypatch):
             module.quant_method.process_weights_after_loading(module)
     monkeypatch.setattr(attention, "inkling2_attention", mini._host_attention)
     monkeypatch.setattr(sconv, "inkling2_short_conv", mini._host_short_conv)
+    monkeypatch.setattr(sconv, "inkling2_short_conv_chain", mini._host_short_conv_chain)
     routes: list[torch.Tensor] = []
     picked: list[torch.Tensor] = []
     monkeypatch.setattr(
