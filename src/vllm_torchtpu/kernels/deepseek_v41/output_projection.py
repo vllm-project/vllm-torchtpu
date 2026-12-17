@@ -105,6 +105,7 @@ def _kernel(
     *refs,
     tokens: int,
     start: int | None,
+    x_base: int,
 ):
     # start None: grid step i covers rows i * tokens, found at run time, so
     # the full tiles share one body for any token count. A static start > 0
@@ -114,7 +115,7 @@ def _kernel(
         start = pl.multiple_of(pl.program_id(0) * tokens, QUANT_ROWS)
     elif start:
         refs = refs[1:]
-    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens)
+    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens, x_base=x_base)
 
 
 def _aligned(start, size):
@@ -242,6 +243,7 @@ def _tile(
     *,
     start: int | jax.Array,
     tokens: int,
+    x_base: int,
 ):
     rows_p = y.shape[0]
     groups = x.shape[1] // HEADS_PER_GROUP
@@ -259,7 +261,10 @@ def _tile(
 
     def x_copy(g, slot):
         return pltpu.make_async_copy(
-            x.at[pl.ds(start, tokens), pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)],
+            x.at[
+                pl.ds(x_base + start, tokens),
+                pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP),
+            ],
             xb.at[slot, pl.ds(0, tokens)],
             xsem.at[slot],
         )
@@ -516,10 +521,24 @@ def _vmem_bytes(scratch) -> int:
     return total
 
 
-def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None):
+def _call(
+    x,
+    wa,
+    sa,
+    wb,
+    sb,
+    out,
+    *,
+    tokens: int,
+    count: int,
+    start: int | None,
+    total: int,
+    x_base: int,
+):
     """``count`` tiles of ``tokens`` rows as grid steps (start None), or one
-    tile at a static ``start``, written into ``out`` (fresh when None)."""
-    total, heads, head_dim = x.shape
+    tile at a static ``start``, written into ``out`` (fresh when None) of
+    ``total`` rows; output row r is input row ``x_base + r``."""
+    _, heads, head_dim = x.shape
     reduction, features = wa.shape
     width = features // (heads // HEADS_PER_GROUP)
     k, n = wb.shape
@@ -561,7 +580,7 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
         # reserving only what the kernel allocates keeps them resident.
         vmem_limit = min(VMEM_LIMIT_BYTES, _vmem_bytes(scratch) + VMEM_FIT_MARGIN)
     return pl.pallas_call(
-        functools.partial(_kernel, tokens=tokens, start=start),
+        functools.partial(_kernel, tokens=tokens, start=start, x_base=x_base),
         out_shape=jax.ShapeDtypeStruct((padded, n), x.dtype),
         grid=(count,),
         in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
@@ -576,18 +595,26 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
     )(*inputs)
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("row_start", "rows"))
 def fused_output_projection(
     x: jax.Array,  # [T, 64, 512] bf16
     wa: jax.Array,  # [4096, 8192] fp8
     sa: jax.Array,  # [8192] f32
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
+    row_start: int = 0,
+    rows: int | None = None,
 ) -> jax.Array:
-    """``wo_b(wo_a(x))`` for any token count, see ``is_supported``."""
+    """``wo_b(wo_a(x))`` for any token count, see ``is_supported``.
+
+    ``rows`` projects only x[row_start : row_start + rows] (both static),
+    reading them in place, into a [rows, 5120] result: each row's bits are
+    the whole projection's, since rows are independent."""
     if not is_supported(x, wa, sa, wb, sb):
         raise ValueError("Fused output projection requires qualified v7 inputs")
-    total = x.shape[0]
+    total = x.shape[0] - row_start if rows is None else rows
+    if row_start < 0 or total <= 0 or row_start + total > x.shape[0]:
+        raise ValueError(f"rows [{row_start}, +{total}) outside {x.shape[0]} tokens")
     groups = x.shape[1] // HEADS_PER_GROUP
     assert len(B_ISSUE) == WINDOW_DEPTH and all(0 <= at < groups for at in B_ISSUE)
     assert groups > GROUP_DEPTH
@@ -599,10 +626,34 @@ def fused_output_projection(
     # of one, a shorter remainder tile as a second, static call.
     out = None
     if count:
-        out = _call(x, wa, sa, wb, sb, None, tokens=tokens, count=count, start=None)
+        out = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            None,
+            tokens=tokens,
+            count=count,
+            start=None,
+            total=total,
+            x_base=row_start,
+        )
     if rest:
         start = count * tokens
-        out = _call(x, wa, sa, wb, sb, out, tokens=rest, count=1, start=start)
+        out = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            out,
+            tokens=rest,
+            count=1,
+            start=start,
+            total=total,
+            x_base=row_start,
+        )
     assert out is not None
     # A no-op on the serving buckets, which are STORE_ROWS multiples.
     return out[:total] if out.shape[0] != total else out

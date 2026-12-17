@@ -86,6 +86,8 @@ def shifted_post_pre_rms(
     unpadded_gates: bool = False,
     early_prep: bool = False,
     fused_gates: bool = False,
+    row_start: int | None = None,
+    residual_out: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Update residuals and collapse with incoming pre; predict gates separately.
 
@@ -111,8 +113,22 @@ def shifted_post_pre_rms(
         ``unpinned_seam_inputs`` leaves ``x`` and the HBM-mode gates unconstrained,
         so XLA can hand over a producer's VMEM output instead of evicting it
         to HBM right before the call (an exposed copy at decode sizes).
+
+    ``row_start`` (static) runs the rows [row_start, row_start + T) of a
+    longer batch: ``x`` and the gates are those rows, ``flat`` is the whole
+    batch's residual, read in place, and the new residual is written into
+    the same rows of a whole-batch buffer -- ``residual_out`` (donated), or
+    a fresh one whose other rows are left unwritten. The other results are
+    the T rows'. Rows are independent, so each row's bits are the whole
+    call's.
     """
     t, d = x.shape
+    total = t if row_start is None else flat.shape[0]
+    row0 = 0 if row_start is None else row_start
+    if row_start is None and residual_out is not None:
+        raise ValueError("residual_out is written only by a row_start call")
+    if not 0 <= row0 <= total - t:
+        raise ValueError(f"rows [{row0}, +{t}) outside a {total}-token residual")
     token_tile = _token_tile(t)
     num_tiles = t // token_tile
     input_buffers = min(3, num_tiles)
@@ -142,7 +158,10 @@ def shifted_post_pre_rms(
         tuning.mix_group,
         tuning.collapse_columns,
     )
-    assert flat.shape == (t, width) and pre.shape == (t, m)
+    assert flat.shape == (total, width) and pre.shape == (t, m)
+    assert residual_out is None or (
+        residual_out.shape == flat.shape and residual_out.dtype == flat.dtype
+    )
     assert post.shape in ((t, m), (t, m, 1)) and comb.shape == (t, m, m)
     assert x.dtype == flat.dtype == jnp.bfloat16
     assert post.dtype == comb.dtype == pre.dtype == jnp.float32
@@ -322,13 +341,15 @@ def shifted_post_pre_rms(
                     xh.at[rows, :], input_x.at[slot], input_sems.at[slot, 0]
                 ),
                 pltpu.make_async_copy(
-                    rh.at[rows, :], input_residual.at[slot], input_sems.at[slot, 1]
+                    rh.at[pl.ds(row0 + tile_index * tile, tile), :],
+                    input_residual.at[slot],
+                    input_sems.at[slot, 1],
                 ),
             )
 
         def output_copy(tile_index, component):
             slot = tile_index % output_buffers
-            rows = pl.ds(tile_index * tile, tile)
+            rows = pl.ds((row0, 0)[component] + tile_index * tile, tile)
             source = (output_y, output_v)[component]
             target = (yh, vh)[component]
             return pltpu.make_async_copy(
@@ -576,9 +597,12 @@ def shifted_post_pre_rms(
         gate_out_specs, gate_out_shapes = [], []
         gate_extra_scratch = [(), (), ()]
 
+    alias_args = () if residual_out is None else (residual_out,)
+
     def wrapped(*refs):
         # Logits leave as outputs for the separate gate kernel, else stay in scratch.
-        inputs, rest = refs[:8], refs[8:]
+        # A donated residual_out is the residual output's own buffer.
+        inputs, rest = refs[:8], refs[8 + len(alias_args) :]
         if fused_gates:
             yh, vh, *gate_outputs = rest[:5]
             *scratch, mh, sh = rest[5:]
@@ -591,9 +615,13 @@ def shifted_post_pre_rms(
         wrapped,
         in_specs=[seam, hbm, gate_spec, gate_spec, gate_spec, hbm]
         + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
-        + [tuple(hbm for _ in param_args)],
+        + [tuple(hbm for _ in param_args)]
+        + [hbm] * len(alias_args),
         out_specs=[hbm, hbm] + [vmem] * len(logit_outputs) + gate_out_specs,
-        out_shape=[jax.ShapeDtypeStruct((t, k), flat.dtype) for k in (width, d)]
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, k), flat.dtype)
+            for rows, k in ((total, width), (t, d))
+        ]
         + logit_outputs
         + gate_out_shapes,
         scratch_shapes=[
@@ -627,7 +655,11 @@ def shifted_post_pre_rms(
             vmem_limit_bytes=tuning.vmem_limit_bytes,
             allow_input_fusion=(False, False, False, False, False, False)
             + (False,) * len(norm_args)
-            + (False,) * len(param_args),
+            + (False,) * len(param_args)
+            + (False,) * len(alias_args),
+        ),
+        input_output_aliases=(
+            {6 + len(norm_args) + len(param_args): 0} if alias_args else {}
         ),
     )(
         pltpu.with_memory_space_constraint(x, pltpu.HBM)
@@ -640,6 +672,7 @@ def shifted_post_pre_rms(
         pltpu.with_memory_space_constraint(weight, pltpu.HBM),
         tuple(pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in norm_args),
         param_args,
+        *(pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in alias_args),
     )
     residual, value = outputs[:2]
     if fused_gates:
