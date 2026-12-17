@@ -199,13 +199,14 @@ def _kernel(
     q_buf,  # [max(2, decode_sets), max(block_q, decode_group), 1, Hq * D] f32
     aux_buf,  # [max(2, decode_sets), max(block_q, decode_group), 1, Hq * R + Hq] f32
     out_buf,  # [2, max(block_q, decode_group), 1, Hq * D] f32
+    kv_row_buf,  # [max(2, decode_sets), decode_group, kv_rows, packing, D]
     m_ref,  # [Hkv, rows_max, 128] f32
     l_ref,  # [Hkv, rows_max, 128] f32
     acc_ref,  # [Hkv, rows_max, D] f32
     lists_ref,  # SMEM [3, n]: decode requests; prefill (request, q block)
     counters_ref,  # SMEM [_KV_ROWS + kv_buffers]
     kv_sems,  # DMA [kv_buffers]
-    in_sems,  # DMA [max(2, decode_sets), 2]
+    in_sems,  # DMA [max(2, decode_sets), 3]
     out_sems,  # DMA [2]
     write_sem,  # DMA
     *,
@@ -230,6 +231,10 @@ def _kernel(
 
         def kv_words_of(slot):
             return kv_words.at[slot]
+
+        kv_row_words = kv_row_buf.bitcast(jnp.uint32).reshape(
+            kv_row_buf.shape[0], kv_row_buf.shape[1] * g.kv_rows, D
+        )
 
     heads = [range(kh * group, (kh + 1) * group) for kh in range(g.num_kv_heads)]
 
@@ -314,10 +319,16 @@ def _kernel(
 
     lax.fori_loop(0, cdiv(num_pad, chunk), zero_chunk, 0)
 
-    @pl.when(written > 0)
-    def _():
-        rows = kv_new_hbm.at[pl.ds(0, written)]
-        pltpu.make_async_copy(rows, rows, write_sem).wait()
+    def wait_writes():
+        @pl.when(written > 0)
+        def _():
+            rows = kv_new_hbm.at[pl.ds(0, written)]
+            pltpu.make_async_copy(rows, rows, write_sem).wait()
+
+    # Window decodes take this step's K/V row from kv_new_hbm (run_group), so
+    # their page copies need not wait for the writes.
+    if not g.decode_groups:
+        wait_writes()
 
     @pl.when(num_pad > 0)
     def _():
@@ -668,7 +679,8 @@ def _kernel(
             copies = []
             for p, i in enumerate(group_items(j)):
                 token = decode_item(i)[1]
-                for c, (src, dst) in enumerate(((q_hbm, q_buf), (aux_hbm, aux_buf))):
+                rows = ((q_hbm, q_buf), (aux_hbm, aux_buf), (kv_new_hbm, kv_row_buf))
+                for c, (src, dst) in enumerate(rows):
                     copies.append(
                         pltpu.make_async_copy(
                             src.at[pl.ds(token, 1)],
@@ -692,6 +704,17 @@ def _kernel(
                         kv_buf.at[gslot * size + p, pl.ds(page * ps, ps)],
                         kv_sems.at[gslot * size + p],
                     ).start()
+
+        def put_new_row(gslot, p, slot, last_key):
+            """This step's K/V row into its slot row: the page copy may have
+            read the page before the row's write landed."""
+            if interpret:
+                kv_buf[slot, pl.ds(last_key, 1)] = kv_row_buf[gslot, pl.ds(p, 1)]
+                return
+            n = g.kv_rows
+            kv_words[slot, pl.ds(last_key * n, n)] = kv_row_words[
+                gslot, pl.ds(p * n, n)
+            ]
 
         def wait_group(j, gslot):
             for c in row_copies(j, gslot):
@@ -780,6 +803,9 @@ def _kernel(
                         zero_keys_before_tail, gslot * size + p, last_key, block_kv
                     )
                 )
+            for p, i in enumerate(items):
+                pos0 = decode_item(i)[3]
+                put_new_row(gslot, p, gslot * size + p, pos0 - first_key(pos0))
             pending = counters_ref[_OUT_PEND + oslot]
             pl.when(pending > 0)(functools.partial(wait_out, oslot, pending))
             for p, outs in enumerate(attend_group(items, gslot)):
@@ -823,6 +849,7 @@ def _kernel(
 
     if g.decode_groups:
         run_decode_groups(counters_ref[_N_DEC], g.block_kv_decode)
+        wait_writes()
         phases = [(counters_ref[_N_PRE], prefill_item, g.block_q, g.block_kv_prefill)]
     else:
         phases = [
@@ -1017,13 +1044,14 @@ def rel_sink_paged_attention(
             pltpu.VMEM((in_slots, rows_buf, 1, num_q_heads * head_dim), f32),
             pltpu.VMEM((in_slots, rows_buf, 1, num_q_heads * (rank + 1)), f32),
             pltpu.VMEM((2, rows_buf, 1, num_q_heads * head_dim), f32),
+            pltpu.VMEM((in_slots, decode_group, *kv_cache.shape[2:]), kv_cache.dtype),
             pltpu.VMEM((num_kv_heads, rows_max, _LANES), f32),
             pltpu.VMEM((num_kv_heads, rows_max, _LANES), f32),
             pltpu.VMEM((num_kv_heads, rows_max, head_dim), f32),
             pltpu.SMEM((3, cdiv(num_tokens, block_q) + max_num_seqs), jnp.int32),
             pltpu.SMEM((_KV_ROWS + kv_buffers,), jnp.int32),
             pltpu.SemaphoreType.DMA((kv_buffers,)),
-            pltpu.SemaphoreType.DMA((in_slots, 2)),
+            pltpu.SemaphoreType.DMA((in_slots, 3)),
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA,
         ],
