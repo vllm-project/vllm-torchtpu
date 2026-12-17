@@ -37,6 +37,8 @@ class _FakeAttn(torch.nn.Module):
         self.compressed_cache_name = f"{prefix}.compressed_k"
         self.tp_rank = tp_rank
         self.main_kv_dcp = 1
+        self.token_topk = 2048
+        self.compress_ratio = 4
         self.register_buffer("rope_cache", torch.zeros((4, 128), dtype=torch.bfloat16))
 
 
@@ -742,3 +744,73 @@ def test_mtp_draft_megakernel_slices_loop_steps_to_active_requests(
         assert c["ring_len"] == 1
         assert c["main_len"] == 8  # 1 req * 4 logical blocks * 2 subpages
         assert c["comp_len"] == 8  # 1 req * 4 logical blocks * 2 subpages
+
+
+def test_attach_megakernel_passes_group_budget_and_aligned_max_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whole-step and MK-draft budgets are compressed groups (token_topk // ratio)."""
+    from torch_tpu._internal import pallas as tpu_pallas
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+        qwen38_driver,
+        qwen38_wholestep,
+    )
+
+    captured_whole: dict[str, object] = {}
+
+    class _FakeSegments(torch.nn.Module):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__()
+
+    class _FakeWholeStep(torch.nn.Module):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__()
+            captured_whole.update(kwargs)
+
+    monkeypatch.setattr(
+        tpu_pallas,
+        "get_pallas_mesh",
+        lambda axis_names=("tp",): SimpleNamespace(devices=SimpleNamespace(size=8)),
+    )
+    monkeypatch.setattr(qwen38_driver, "Qwen38Segments", _FakeSegments)
+    monkeypatch.setattr(qwen38_wholestep, "Qwen38WholeStep", _FakeWholeStep)
+
+    model = _FakeQwen4ExpModel(tp_rank=0)
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="qwen4-exp-dcp2",
+        num_partitions=8,
+        hidden_size=8,
+        vocab_size=16,
+        num_layers=48,
+        block_size=512,
+        num_blocks=64,
+        max_num_seqs=4,
+        max_model_len=10000,
+        token_buckets=(4, 16),
+        req_buckets=(4,),
+        speculative_config=None,
+    )
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                indexer_budget=2048,
+                indexer_compress_ratio=4,
+            )
+        )
+    )
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model,
+        cfg,
+        vllm_cfg,
+        enable_megakernel=False,
+        unified_hybrid_pool=True,
+    )
+    monkeypatch.setattr(adapter, "_bind_pools_for_layers", lambda *a, **kw: None)
+    adapter._maybe_attach_megakernel()
+
+    # 2048 tokens / 4 compress_ratio == 512 compressed groups (not 2048).
+    assert captured_whole["budget"] == 512
+    # max_groups rounds up to 1024-group blocks matching qwen38_driver:
+    # -(-10000 // 4 // 1024) * 1024 == 3072.
+    assert captured_whole["max_groups"] == 3072
