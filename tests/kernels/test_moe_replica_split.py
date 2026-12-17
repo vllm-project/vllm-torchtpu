@@ -92,3 +92,35 @@ def test_split_without_lighter_copy_keeps_native():
     kw = dict(num_experts=E, ep=EP, local=LOCAL, slots=SLOTS)
     got = np.asarray(ra.replica_split(jnp.asarray(ids), jnp.asarray(moves), **kw))
     np.testing.assert_array_equal(got, ids // LOCAL * SLOTS + ids % LOCAL)
+
+
+@pytest.mark.parametrize("shift,moves_any", [(64, False), (250, False), (260, True)])
+def test_split_take_rounds_to_nearest_round(shift, moves_any):
+    """Half the home-vs-copy gap rounds to the nearest SPLIT_ROUND routes:
+    under half a round moves nothing, just over it moves a whole round."""
+    rng = np.random.default_rng(4)
+    moves = _moves(rng)
+    e0, r0 = int(moves[0]), int(moves[1]) // SLOTS
+    third = next(r for r in range(EP) if r not in (e0 // LOCAL, r0))
+    tokens = 4 * 1024
+    ids = np.tile(np.arange(E, dtype=np.int32).reshape(-1, TOPK), (tokens // 32, 1))
+    # Move `shift` routes from experts of a third rank to e0: home - copy =
+    # shift (the copy's rank keeps its load), so half the gap is shift / 2.
+    pool = [
+        e for e in range(third * LOCAL, (third + 1) * LOCAL) if e // TOPK != e0 // TOPK
+    ]
+    left = shift
+    for x in pool:
+        rows = np.nonzero((ids == x).any(1))[0][:left]
+        ids[rows] = np.where(ids[rows] == x, e0, ids[rows])
+        left -= len(rows)
+        if not left:
+            break
+    native = ids // LOCAL * SLOTS + ids % LOCAL
+    kw = dict(num_experts=E, ep=EP, local=LOCAL, slots=SLOTS)
+    got = np.asarray(ra.replica_split(jnp.asarray(ids), jnp.asarray(moves), **kw))
+    moved = int((got[ids == e0] != native[ids == e0]).sum())
+    if moves_any:  # e0's copy takes a round (in whole blocks); others may follow
+        assert 0 < moved <= ra.SPLIT_ROUND
+    else:
+        assert (got == native).all()
