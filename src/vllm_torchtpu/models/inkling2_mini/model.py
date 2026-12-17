@@ -308,13 +308,10 @@ class Inkling2VisitCaches(nn.Module):
 
 
 class _RowProjections(nn.Module):
-    """Full (unsharded) copies of a layer's attention projections, for
+    """Full (unsharded) copies of a layer's attention weights, for
     ``Inkling2Attention.forward_token_shard``: each rank projects its own
     rows onto every head, beside the TP shards the replicated steps use.
-
-    The projections sharing an input are one matmul (a local layer's q, k and
-    v inputs are one). ``sources`` maps each attention parameter a copy loads
-    from to ``(parameter of this module, first row)``.
+    ``sources`` maps each attention parameter a copy loads from to the copy.
     """
 
     def __init__(
@@ -334,24 +331,14 @@ class _RowProjections(nn.Module):
         self.total_kv_heads = total_kv_heads
         widths = {
             "wq_du": total_heads * head_dim,
-            "wk_dv": total_kv_heads * head_dim,
-            "wv_dv": total_kv_heads * head_dim,
             "wr_du": total_heads * config.d_rel,
             "attn_sink_proj": total_heads,
-            "k_dyn_proj": total_kv_heads * kernel,
-            "v_dyn_proj": total_kv_heads * kernel,
+            "gate_attn": total_heads * head_dim,
+            "wk_dv": total_kv_heads * head_dim,
+            "wv_dv": total_kv_heads * head_dim,
         }
-        # Input -> its projections, in output column order.
-        self.inputs: dict[str, tuple[str, ...]] = (
-            {"q": ("wq_du", "wk_dv", "wv_dv", "wr_du", "attn_sink_proj")}
-            if is_local
-            else {
-                "q": ("wq_du", "wr_du", "attn_sink_proj"),
-                "k": ("wk_dv", "k_dyn_proj"),
-                "v": ("wv_dv", "v_dyn_proj"),
-            }
-        )
-        self.widths = widths
+        if not is_local:
+            widths["k_dyn_proj"] = widths["v_dyn_proj"] = total_kv_heads * kernel
         quant_config = vllm_config.quant_config
 
         def linear(input_size: int, output_size: int, name: str) -> ReplicatedLinear:
@@ -363,42 +350,29 @@ class _RowProjections(nn.Module):
                 prefix=f"{prefix}.rows.{name}",
             )
 
+        # One matmul each, so every output is contiguous: a view of a slice of
+        # a fused output lowers to a copy of all of it.
         self.proj = nn.ModuleDict(
             {
-                x: linear(hidden, sum(widths[n] for n in names), f"proj.{x}")
-                for x, names in self.inputs.items()
+                name: linear(hidden, width, f"proj.{name}")
+                for name, width in widths.items()
             }
         )
-        self.gate = linear(hidden, total_heads * head_dim, "gate")
         self.out = linear(total_heads * head_dim, hidden, "out")
         dtype = vllm_config.model_config.dtype
         self.q_scale = _parameter((total_heads, head_dim), dtype)
         self.r_scale = _parameter((total_heads, config.d_rel), dtype)
-        self.sources: dict[str, tuple[str, int]] = {
-            "gate_attn.weight": ("gate.weight", 0),
-            "wo_ud.weight": ("out.weight", 0),
-            "q_scale": ("q_scale", 0),
-            "r_scale": ("r_scale", 0),
+        self.sources = {f"{name}.weight": f"proj.{name}.weight" for name in widths}
+        self.sources |= {
+            "wo_ud.weight": "out.weight",
+            "q_scale": "q_scale",
+            "r_scale": "r_scale",
         }
-        for x, names in self.inputs.items():
-            start = 0
-            for n in names:
-                self.sources[f"{n}.weight"] = (f"proj.{x}.weight", start)
-                start += widths[n]
 
-    def forward(
-        self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor
-    ) -> dict[str, torch.Tensor]:
-        """Each projection's output ``[rows, width]``, by parameter name."""
-        out: dict[str, torch.Tensor] = {}
-        for x, names in self.inputs.items():
-            y, _ = self.proj[x]({"q": xq, "k": xk, "v": xv}[x])
-            out.update(
-                zip(
-                    names, y.split([self.widths[n] for n in names], dim=-1), strict=True
-                )
-            )
-        return out
+    def forward(self, name: str, x: torch.Tensor) -> torch.Tensor:
+        """``x`` ``[rows, hidden]`` projected by the full copy of ``name``."""
+        y, _ = self.proj[name](x)
+        return y
 
     def per_rank_kv(self, x: torch.Tensor) -> torch.Tensor:
         """``[rows, kv_heads * w]`` -> ``[rows, size, w']``: block ``d`` the
@@ -611,25 +585,28 @@ class Inkling2Attention(nn.Module):
         rows_proj = self.rows
         assert rows_proj is not None
         rows, dtype, size = xq.shape[0], xq.dtype, shard.size
-        proj = rows_proj(xq, xk, xv)
-        q = l2_clip(
-            proj["wq_du"].view(rows, -1, self.head_dim), self.qk_clip, rows_proj.q_scale
-        )
-        rel = l2_clip(
-            proj["wr_du"].view(rows, q.shape[1], -1), self.rel_clip, rows_proj.r_scale
-        )
-        q, rel = q.to(dtype), rel.to(dtype)
-        # [rows, size, width]: rank d's heads, then the inputs of its KV heads.
-        kv_inputs = ("wk_dv", "wv_dv", "k_dyn_proj", "v_dyn_proj")
-        pieces = [x.reshape(rows, size, -1) for x in (q, rel, proj["attn_sink_proj"])]
-        pieces += [rows_proj.per_rank_kv(proj[n]) for n in kv_inputs if n in proj]
+        q = rows_proj("wq_du", xq).view(rows, -1, self.head_dim)
+        q = l2_clip(q, self.qk_clip, rows_proj.q_scale).to(dtype)
+        rel = rows_proj("wr_du", xq).view(rows, q.shape[1], -1)
+        rel = l2_clip(rel, self.rel_clip, rows_proj.r_scale).to(dtype)
+        kv_inputs = [rows_proj("wk_dv", xk), rows_proj("wv_dv", xv)]
+        if not self.is_local:
+            kv_inputs += [rows_proj("k_dyn_proj", xk), rows_proj("v_dyn_proj", xv)]
+        # Block d of [size, rows, width]: rank d's heads, then the inputs of
+        # its KV heads.
+        pieces = [x.reshape(rows, size, -1) for x in (q, rel)]
+        pieces.append(rows_proj("attn_sink_proj", xq).reshape(rows, size, -1))
+        pieces += [rows_proj.per_rank_kv(x) for x in kv_inputs]
         widths = [x.shape[-1] for x in pieces]
-        send = torch.cat(pieces, dim=-1).transpose(0, 1)
+        send = torch.cat([x.transpose(0, 1) for x in pieces], dim=-1)
+        # All rows, cut to the token count as ``TokenShard.gather`` cuts them.
         num_tokens = shard.num_tokens
         received = shard.exchange(send).flatten(0, 1).narrow(0, 0, num_tokens)
         q, rel, sink, k, v, *dyn = received.split(widths, dim=-1)
-        q = q.reshape(num_tokens, self.num_heads, -1)
-        rel = rel.reshape(num_tokens, self.num_heads, -1)
+        # Copies of the slices first: a view of a slice lowers to a copy of all
+        # of ``received``.
+        q = q.contiguous().view(num_tokens, self.num_heads, -1)
+        rel = rel.contiguous().view(num_tokens, self.num_heads, -1)
         if tau is not None:
             # On all rows, as in ``forward``. ``tau``'s rows come from the
             # positions, not the token count: multiplying ties the two for the
@@ -652,7 +629,7 @@ class Inkling2Attention(nn.Module):
         # refuses the reshape of a transpose at a symbolic row count).
         out = out.reshape(size, rows, self.num_heads * self.head_dim)
         out = torch.cat(shard.exchange(out).unbind(0), dim=-1)
-        gate, _ = rows_proj.gate(xq)
+        gate = rows_proj("gate_attn", xq)
         out = (out.float() * torch.sigmoid(gate.float())).to(dtype)
         out, _ = rows_proj.out(out)
         return out
@@ -1296,17 +1273,16 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             return None
         return name
 
-    def _row_copies(self, name: str) -> list[tuple[str, int]]:
-        """The full-weight copies (``_RowProjections``) parameter ``name``
-        also loads into: ``(parameter, first row)``."""
+    def _row_copy(self, name: str) -> str | None:
+        """The full-weight copy (``_RowProjections``) parameter ``name`` also
+        loads into, if any."""
         match = self._attention_param.match(name)
         if match is None:
-            return []
+            return None
         rows = getattr(self.get_submodule(match.group(1)), "rows", None)
         if rows is None or match.group(2) not in rows.sources:
-            return []
-        copy, start = rows.sources[match.group(2)]
-        return [(f"{match.group(1)}.rows.{copy}", start)]
+            return None
+        return f"{match.group(1)}.rows.{rows.sources[match.group(2)]}"
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
@@ -1332,21 +1308,14 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             else:
                 getattr(param, "weight_loader", default_weight_loader)(param, weight)
             sources.setdefault(name, set()).add(checkpoint_name)
-            for copy, start in self._row_copies(name):
-                _rows_loader(start)(params[copy], weight)
+            if (copy := self._row_copy(name)) is not None:
+                default_weight_loader(params[copy], weight)
                 sources.setdefault(copy, set()).add(checkpoint_name)
-        expected = dict.fromkeys(params, 1)
-        for name in params:
-            if name.endswith((".message_queries", ".forget_gain")):
-                expected[name] = 2
-        for module_name, module in self.named_modules():
-            if isinstance(module, _RowProjections):
-                for copy, _ in module.sources.values():
-                    expected[f"{module_name}.{copy}"] = sum(
-                        c == copy for c, _ in module.sources.values()
-                    )
         incomplete = [
-            name for name in params if len(sources.get(name, ())) < expected[name]
+            name
+            for name in params
+            if len(sources.get(name, ()))
+            < (2 if name.endswith((".message_queries", ".forget_gain")) else 1)
         ]
         if incomplete:
             raise ValueError(f"Missing Inkling2 checkpoint tensors for {incomplete}")
