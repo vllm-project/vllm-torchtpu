@@ -256,6 +256,7 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
     worker.is_driver_worker = True
     # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
     worker.model_runner_cls = MagicMock()
+    worker.model_config = SimpleNamespace(architecture=None)
 
     with _init_device_patches():
         worker.init_device()
@@ -297,6 +298,7 @@ def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
     worker.devices = [torch.device("cpu")]
     worker.is_driver_worker = False
     worker.model_runner_cls = MagicMock()
+    worker.model_config = SimpleNamespace(architecture=None)
 
     with (
         _init_device_patches() as init_distributed_environment,
