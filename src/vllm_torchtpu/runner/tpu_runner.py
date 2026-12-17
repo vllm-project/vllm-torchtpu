@@ -208,7 +208,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
-    spec_seed_rows,
+    step_buckets,
     thinking_budget_tracker,
     vocab_shard_verify,
 )
