@@ -5,43 +5,17 @@ Kept beside it unchanged (both sides kept); the helpers and imports are main's.
 """
 
 import contextlib
-
-
 import enum
-
-
 import os
-
-
 import sys
-
-
-import tempfile
-
-
 import types
-
-
 import unittest
-
-
 from dataclasses import dataclass
-
-
 from types import SimpleNamespace
-
-
 from unittest.mock import MagicMock, patch
 
-
 import torch
-
-
 from vllm.v1.kv_offload.base import (
-    GPULoadStoreSpec,
-    Locality,
-    LookupResult,
-    Medium,
     OffloadKey,
     ReqContext,
     make_offload_key,
@@ -806,7 +780,6 @@ def _replay_store_kwargs(manager_kwargs):
 def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False):
     """Arguments of TPURaidenOffloadingScheduler for a full-attention model,
     with a Mamba group as well if `hybrid`."""
-    import torch
     from vllm.v1.kv_cache_interface import (
         FullAttentionSpec,
         KVCacheConfig,
