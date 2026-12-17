@@ -668,7 +668,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 s_idx_to_ckpt_indices=None,
             )
             cases = [
-                (mode, n_kq, n_v, tile_size, window_size)
+                (mode, n_kq, n_v, tile_size, window_size, {})
                 for mode in (config.GDNMode.BATCHED, config.GDNMode.PER_SEQ)
                 for n_kq, n_v, tile_size, window_size in (
                     (2, 8, 8, 1),
@@ -678,7 +678,12 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 )
                 if not (mode == config.GDNMode.PER_SEQ and window_size > 1)
             ]
-            for mode, n_kq, n_v, tile_size, window_size in cases:
+            # Verify tiles that window_tile computes, with its scratches.
+            cases += [
+                (config.GDNMode.BATCHED, 4, 32, 4, 4, dict(window_tile=True)),
+                (config.GDNMode.BATCHED, 8, 24, 4, 3, dict(window_tile=True)),
+            ]
+            for mode, n_kq, n_v, tile_size, window_size, options in cases:
                 dim_size = 2 * n_kq * d_k + n_v * d_v
                 cfg = config.GDNConfig(
                     mode=mode,
@@ -699,7 +704,9 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     v_head_dim=d_v,
                     attention_mode=config.AttentionMode.GDN,
                     window_size=window_size,
+                    **options,
                 )
+                self.assertEqual(cfg.per_head_windows, bool(options))
                 allocs = memory_ref.create_allocs(
                     metadata_ref=dummy_meta,
                     qkv_ref=f32,
@@ -718,8 +725,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 )
                 scratch_bytes = sum(
                     int(np.prod(s.shape)) * jnp.dtype(s.dtype).itemsize
-                    for s in cfg.get_scratch_shape_dict().values()
-                    if s is not None
+                    for s in jax.tree.leaves(cfg.get_scratch_shape_dict())
                 )
                 weights_bytes = weight_refs_vmem_bytes(cfg, num_lanes, num_sublanes)
                 declared = get_vmem_declared_bytes(
