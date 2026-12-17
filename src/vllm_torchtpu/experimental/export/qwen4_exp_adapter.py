@@ -79,7 +79,7 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MEGAKERNEL": (
         "whole=1,wholeshard=1,wholeunion=1,wholeloop=1,wholerows=64,"
         "wholecap=262144,wholekeylanes=128,wholekeyslots=auto,wholephys=1,"
-        "mtp=1,mtpgreedy=1"
+        "mtp=1,mtpgreedy=1,mkdraft=1"
     ),
     "VLLM_TPU_MK_WHOLE_L45": "1",
     "VLLM_TPU_MK_WHOLE_L47": "1",
@@ -868,7 +868,9 @@ class Qwen4ExpExportableLLM:
                 pool_shape=tuple(int(d) for d in dummy_pool.shape),
                 pool_dtype="float8_e4m3fn",
             )
-            use_mk_draft = bool(mk_options.VLLM_TPU_MK_DRAFT) or "mkdraft=1" in mk_parts
+            use_mk_draft = (
+                bool(mk_options.VLLM_TPU_MK_DRAFT) or "mkdraft=1" in mk_parts
+            ) and "mkdraft=0" not in mk_parts
             if use_mk_draft:
                 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (  # noqa: E501
                     qwen38_draft,
