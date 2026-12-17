@@ -16,7 +16,7 @@ from __future__ import annotations
 import bisect
 import contextlib
 import copy
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -747,9 +747,24 @@ class DFlashProposer:
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config
         ):
-            self._tpu_precompute_and_update_kv_cache(
-                target_hidden, positions, draft_md_tuple
+            self._compiled_call(
+                "_tpu_precompute_and_update_kv_cache",
+                target_hidden,
+                positions,
+                draft_md_tuple,
             )
+
+    def _compiled_call(self, name: str, *args: Any) -> Any:
+        """``self.<name>(*args)`` (a torch.compile'd method); under
+        TPU_HOST_DYNAMO_DIRECT through runner/dynamo_direct.DirectCall."""
+        direct = self.__dict__.get("_dynamo_direct_on")
+        if direct is None:
+            direct = self._dynamo_direct_on = envs.TPU_HOST_DYNAMO_DIRECT
+        if direct:
+            from vllm_torchtpu.runner.dynamo_direct import direct_method
+
+            return direct_method(self, name)(self, *args)
+        return getattr(self, name)(*args)
 
     def _update_context_kv(self, chunks: list[DraftChunkInputs]) -> int:
         """Update all context chunks before any draft forward (DP lockstep)."""
@@ -1760,7 +1775,8 @@ class DFlashProposer:
         )
         ctx = chunk.attn_ctx
         with self.fold_contexts(draft_attn_metadata, padded_len):
-            return self._dflash_folded_forward_and_sample(
+            return self._compiled_call(
+                "_dflash_folded_forward_and_sample",
                 next_tokens_device,
                 ctx.query_start_loc,
                 ctx.seq_lens,

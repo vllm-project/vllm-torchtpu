@@ -275,6 +275,7 @@ if TYPE_CHECKING:
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
     TPU_HOST_AOT_LEAN_EPILOGUE: int = 0
     TPU_HOST_SPLIT_DIRECT_CALL: bool = False
+    TPU_HOST_DYNAMO_DIRECT: bool = False
     TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
     TPU_HOST_FWD_DIRECT: int = 0
     TPU_HOST_FWD_DIRECT_RECHECK: int = 32
@@ -2394,6 +2395,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Call a one-partition torch_tpu split executable without its FX forward
     # (runner/aot_fast_path.py).
     "TPU_HOST_SPLIT_DIRECT_CALL": env_bool("TPU_HOST_SPLIT_DIRECT_CALL", default=False),
+    # Call the DFlash draft programs (context-KV write, folded draft step)
+    # through the Dynamo cache entry selected for the call's shapes: its guards
+    # are checked, then its transformed code runs directly, skipping Dynamo's
+    # cache scan and compile_wrapper (runner/dynamo_direct.py). Guard failure
+    # takes Dynamo's path. Same programs on the same tensors.
+    "TPU_HOST_DYNAMO_DIRECT": env_bool("TPU_HOST_DYNAMO_DIRECT", default=False),
     # Dynamo installs module parameters and buffers as graph attributes, lifted
     # once by AOTAutograd, instead of re-reading them as graph inputs on every
     # call (runner/aot_fast_path.py). Reorders graph inputs; changes the
