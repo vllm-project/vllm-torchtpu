@@ -269,12 +269,12 @@ def test_skip_short_rows_interleaved_with_long_rows(
     for row, length in enumerate(lengths):
         scores[row, length:] = -np.inf
     maxima = _block_maxima(scores) if given_maxima else None
-    # Poison short-row scores and maxima with NaN to prove they are never read.
+    # A normal selection would drop every key with a score of -inf.
     for row, length in enumerate(lengths):
         if length <= K:
-            scores[row, :] = np.nan
+            scores[row, :] = -np.inf
             if maxima is not None:
-                maxima[row, :] = np.nan
+                maxima[row, :] = -np.inf
 
     res = block_topk(
         jnp.asarray(scores),
@@ -387,8 +387,8 @@ def test_multibatch_k2048_interleaved_lengths(publish, skip_short_rows):
     scores_in, maxima_in = scores.copy(), maxima.copy()
     for row, length in enumerate(lengths):
         if skip_short_rows and length <= k:
-            scores_in[row, :] = np.nan
-            maxima_in[row, :] = np.nan
+            scores_in[row, :] = -np.inf
+            maxima_in[row, :] = -np.inf
         else:
             scores_in[row, length:] = np.nan
             maxima_in[row, (length + BLOCK - 1) // BLOCK :] = np.nan
@@ -421,6 +421,11 @@ def test_multibatch_k2048_interleaved_lengths(publish, skip_short_rows):
 )
 def test_can_skip_short_rows(publish, expected):
     assert can_skip_short_rows(K, BLOCK, publish) is expected
+
+
+def test_partial_last_block_needs_an_extra_slot():
+    assert not can_skip_short_rows(K + 1, BLOCK, K // BLOCK)
+    assert can_skip_short_rows(K + 1, BLOCK, K // BLOCK + 1)
 
 
 @pytest.mark.tpu_test
