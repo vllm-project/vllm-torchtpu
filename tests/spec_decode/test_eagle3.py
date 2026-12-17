@@ -3563,6 +3563,7 @@ def test_draft_seed_fused_flag_alone_triggers_compiled_seed(monkeypatch):
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
     )
     proposer._loop_bucket = lambda n: 4
+    proposer._draft_asm = None
     proposer._seed_overrides = lambda *args, **kwargs: torch.full(
         (4,), inv, dtype=torch.int32
     )
@@ -3571,6 +3572,7 @@ def test_draft_seed_fused_flag_alone_triggers_compiled_seed(monkeypatch):
     )
 
     chunk = SimpleNamespace(
+        pcp_draft_layout=None,
         num_reqs=2,
         start_index=0,
         query_start_loc_np=np.array([0, 3, 6], dtype=np.int32),

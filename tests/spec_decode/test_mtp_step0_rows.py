@@ -101,6 +101,7 @@ def test_step0_wrappers(monkeypatch):
 
 def _proposer(capacity=128, decode=True):
     proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    proposer._seed_extras = {}
     proposer.runner = types.SimpleNamespace(
         num_reqs_max_model_len=capacity, num_reqs_most_model_len=None
     )
