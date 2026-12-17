@@ -2056,6 +2056,11 @@
       "concise_description": "`float` is not assignable to dict key `max` with type `int`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/w0_interface.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `StepServeProgram` is not assignable to declared return type `Program`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/w0_program.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `str | None` is not assignable to parameter `sidecar` with type `str` in function `FillExport.read`"
@@ -2087,6 +2092,66 @@
     },
     {
       "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 5 positional arguments, got 8 in function `vllm_torchtpu.runner.w0_tables.token_rows`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `token_form`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `fill`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `other_roles`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `entry_role`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Any | None` is not assignable to parameter `fin` with type `Tensor` in function `entry_flags`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `fin_entry`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `watch`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `k`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `fin_entry`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `entry_role`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `forward_tables`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
       "name": "missing-import",
       "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.kernels.closure_op_name`"
     },
@@ -2094,6 +2159,206 @@
       "path": "src/vllm_torchtpu/runner/w0_step.py",
       "name": "missing-import",
       "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.kernels.closure_op_name`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Literal['other_rank'] | Any | None` is not assignable to parameter `cls` with type `str` in function `W0._load_failed`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "not-iterable",
+      "concise_description": "Type `None` is not iterable"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.pd_staging`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `str | None` is not assignable to parameter `key` with type `str` in function `W0.check_markers`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.models.qwen4_exp.experimental.kernels.closure_op_name`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Module[jax] | Unknown` is not assignable to parameter `fn` with type `(...) -> object` in function `vllm_torchtpu.megakernel.adapter.jax_bridge.sharded_jax_callable`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `rpt`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `period`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `buf`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `cls`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `save`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `swap`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `compare`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `parts`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadata` has no attribute `mamba_state_indices`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadata` has no attribute `mamba_slot_read_offsets`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `rpt`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `period`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]]` is not assignable to parameter `md` with type `dict[Unknown, Unknown]` in function `W0.ple_state`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]]` is not assignable to parameter `md` with type `dict[Unknown, Unknown]` in function `W0.forward_tables`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `str | None` is not assignable to parameter `why` with type `str` in function `W0._refuse`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]]` is not assignable to parameter `md` with type `dict[Unknown, Unknown]` in function `vllm_torchtpu.runner.w0_tables.OwnerTables.read`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `pack`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `cls`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Literal['ple'], Unknown, ndarray[tuple[int]], ndarray[tuple[Any, ...], dtype[signedinteger[_NBitIntP]]], tuple[Unknown, ...], Unknown, ndarray[tuple[int]]]` is not assignable to parameter `object` with type `tuple[str, Unknown, Unknown, Unknown, tuple[Unknown, ...], Unknown, None]` in function `list.append`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `ndarray | None` is not assignable to parameter `judged` with type `Sequence[int] | None` in function `vllm_torchtpu.runner.w0_check.shadow_verdict`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]]` is not assignable to parameter `md` with type `dict[Unknown, Unknown]` in function `vllm_torchtpu.runner.w0_tables.OwnerTables.read`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadata` has no attribute `mamba_state_indices`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadata` has no attribute `mamba_slot_read_offsets`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, ndarray] | None` is not assignable to parameter `host` with type `dict[str, ndarray]` in function `vllm_torchtpu.runner.w0_tables.KvSource.spans`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, ndarray] | None` is not assignable to parameter `host` with type `dict[str, ndarray]` in function `vllm_torchtpu.runner.w0_tables.KeySource.spans`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadata` has no attribute `mamba_ckpt_indices`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]]` is not assignable to parameter `md` with type `dict[Unknown, Unknown]` in function `vllm_torchtpu.runner.w0_tables.OwnerTables.read`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Program` has no attribute `oracle_step`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-index",
+      "concise_description": "Cannot index into `list[dict[str, AttentionMetadata]]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadata` has no attribute `block_tables`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-index",
+      "concise_description": "Cannot index into `list[dict[str, AttentionMetadata]]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadata` has no attribute `seq_lens`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[int, Unknown, str | None]` is not assignable to parameter `object` with type `tuple[int, bool, bool]` in function `list.append`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_step.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadata` has no attribute `block_tables`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/dflash.py",
