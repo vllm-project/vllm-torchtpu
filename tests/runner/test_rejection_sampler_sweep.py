@@ -211,10 +211,13 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
     )
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
     stock_calls = len(sampler.calls)
+    stock_inputs = len(sampler.inputs)
     TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
     assert sampler.calls[stock_calls:] == PAIRS
-    stock_dtypes = {d for top, d in sampler.inputs if not top}
-    top_dtypes = [d for top, d in sampler.inputs if top]
+    stock_dtypes = {d for _, d in sampler.inputs[:stock_inputs]}
+    top_inputs = sampler.inputs[stock_inputs:]
+    assert all(uses_argmax for uses_argmax, _ in top_inputs)
+    top_dtypes = [d for _, d in top_inputs]
     assert len(stock_dtypes) == 1 and len(top_dtypes) == len(PAIRS)
     assert set(top_dtypes) == stock_dtypes
     assert heads == [
