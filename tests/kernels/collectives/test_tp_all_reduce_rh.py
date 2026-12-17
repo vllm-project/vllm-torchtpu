@@ -1073,7 +1073,9 @@ def test_rh_pad64_flag_default_off(monkeypatch):
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS == 0
 
 
-@pytest.mark.parametrize("mode", rh.Q_MODES)
+# RH_PAD64_MIN_ROWS pads for modes i8 / i8rs (the host q-tree model covers
+# those; e2m1 / i4 and the 1hop i8q1 have their own routes and references).
+@pytest.mark.parametrize("mode", ("i8", "i8rs"))
 @pytest.mark.parametrize("rows,pad_min", [(160, 160), (288, 160), (144, 136), (168, 136)])
 def test_rh_pad64_bits(interpret, mode, rows, pad_min):
     """The padded route returns, on every core, the bits of the int8 kernel on
