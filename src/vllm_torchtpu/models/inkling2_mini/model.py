@@ -78,6 +78,8 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backend import AttentionType
 
+from vllm_torchtpu.compilation import shape_variants
+
 from . import variants  # noqa: F401  (the supported variants)
 from .conv_state import (
     ConvStream,
@@ -104,6 +106,22 @@ def _config(vllm_config: VllmConfig) -> Inkling2LoopTextConfig:
             f"{type(config).__qualname__} (see register_inkling2_loop_hf_config)."
         )
     return config
+
+
+# Steps of at least this many (padded) tokens run the MoE in two row halves.
+# A half's expert all-reduce, bf16 [4096, 2304] (18.9 MB), stays above the
+# served SparseCore all-reduce offload threshold (16 MiB), so it runs on the
+# SparseCore beside the TensorCore; the plan's
+# --xla_tpu_sparse_core_all_reduce_offload_max_num_operands=1 keeps XLA from
+# merging the two halves' all-reduces back into one.
+MOE_ROW_CHUNK_MIN_TOKENS = 8192
+
+
+def _chunk_moe_rows(num_tokens: int | torch.SymInt) -> bool:
+    return (
+        shape_variants.can_branch_on_token_count()
+        and num_tokens >= MOE_ROW_CHUNK_MIN_TOKENS
+    )
 
 
 def _local_kv_heads(config: Inkling2LoopTextConfig) -> int:
@@ -507,7 +525,18 @@ class Inkling2MoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Given a gate, the runner computes the router logits from x itself.
-        return self.experts(hidden_states=x, router_logits=x)
+        if not _chunk_moe_rows(x.shape[0]):
+            return self.experts(hidden_states=x, router_logits=x)
+        # Each half's all-reduce is its own collective, so the first runs
+        # while the second half's experts compute. Rows are independent:
+        # every token's output is what the unsplit call computes.
+        half = x.shape[0] // 2
+        return torch.cat(
+            [
+                self.experts(hidden_states=part, router_logits=part)
+                for part in (x[:half], x[half:])
+            ]
+        )
 
 
 class Inkling2MessageGate(nn.Module):
