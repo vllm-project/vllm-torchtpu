@@ -168,7 +168,8 @@ class Inkling2ConvState(nn.Module, MambaBase):
         per block in order, so a block's output does not wait for the inputs
         of later blocks. A request cut by a block boundary continues from the
         state rows the previous block's call wrote, which hold the same inputs
-        the unsplit call reads."""
+        the unsplit call reads. Assumes active requests own distinct slots, as
+        the runner gives them."""
         if len(parts) == 1:
             return [self.conv(parts[0], taps, stream)]
         starts = itertools.accumulate((x.shape[0] for x in parts[:-1]), initial=0)

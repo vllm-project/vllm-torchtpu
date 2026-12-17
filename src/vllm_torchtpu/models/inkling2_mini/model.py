@@ -44,6 +44,7 @@ weights are skipped.
 from __future__ import annotations
 
 import functools
+import os
 import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import cast
@@ -108,23 +109,41 @@ def _config(vllm_config: VllmConfig) -> Inkling2LoopTextConfig:
     return config
 
 
-# Steps of at least this many (padded) tokens run the ops that end in a TP
-# all-reduce in two row halves, each half with its own all-reduce, so the
-# first half's all-reduce runs while the second half computes. A half's
-# all-reduce, bf16 [4096, 2304] (18.9 MB), stays above the 16 MiB SparseCore
-# all-reduce offload threshold of the TP8 + EP8 plan's serve flags, which runs
-# it on the SparseCore beside the TensorCore. XLA merges independent offloaded
-# all-reduces into one that waits for both halves unless
-# --xla_tpu_sparse_core_all_reduce_offload_max_num_operands=1 is set.
+# Steps of at least this many (padded) tokens run the MoE, and the MoE-out
+# conv after it, in two row halves, each half with its own all-reduce, so the
+# first half's all-reduce runs while the second half's experts compute. That
+# needs the libtpu flags to offload a half's all-reduce, bf16 [4096, 2304]
+# (18.9 MB), to the SparseCore and to keep the halves' all-reduces apart (XLA
+# otherwise merges them into one that waits for both halves), so without
+# those flags the step runs whole.
 ROW_HALVES_MIN_TOKENS = 8192
 
 
+def row_halves_allowed(hidden_size: int, dtype: torch.dtype) -> bool:
+    """Whether big steps run in row halves: a TP step whose
+    ``LIBTPU_INIT_ARGS`` offload a half's all-reduce to the SparseCore and
+    keep independent offloaded all-reduces apart (one operand each)."""
+    flags = dict(
+        arg.split("=", 1)
+        for arg in os.environ.get("LIBTPU_INIT_ARGS", "").split()
+        if "=" in arg
+    )
+    threshold = flags.get("--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes")
+    half_bytes = ROW_HALVES_MIN_TOKENS // 2 * hidden_size * dtype.itemsize
+    return (
+        get_tensor_model_parallel_world_size() > 1
+        and threshold is not None
+        and int(threshold) <= half_bytes
+        and flags.get("--xla_tpu_sparse_core_all_reduce_offload_max_num_operands")
+        == "1"
+    )
+
+
 def _row_halves(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """``x``'s two row halves when its step runs in halves, else None."""
+    """``x``'s two row halves when its step is big enough, else None."""
     if not (
         shape_variants.can_branch_on_token_count()
         and x.shape[0] >= ROW_HALVES_MIN_TOKENS
-        and get_tensor_model_parallel_world_size() > 1
     ):
         return None
     half = x.shape[0] // 2
@@ -529,6 +548,9 @@ class Inkling2MoE(nn.Module):
             router_logits_dtype=self.gate.out_dtype,
             prefix=f"{prefix}.experts",
         )
+        self.row_halves = row_halves_allowed(
+            config.hidden_size, vllm_config.model_config.dtype
+        )
 
     def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
         """The output as consecutive row blocks (``_row_halves``). Rows are
@@ -536,7 +558,7 @@ class Inkling2MoE(nn.Module):
         the all-reduce's summation order over the ranks moves with a row's
         position in its block (outputs within a bf16 ulp or two)."""
         # Given a gate, the runner computes the router logits from x itself.
-        parts = _row_halves(x) or (x,)
+        parts = (_row_halves(x) if self.row_halves else None) or (x,)
         return [self.experts(hidden_states=p, router_logits=p) for p in parts]
 
 

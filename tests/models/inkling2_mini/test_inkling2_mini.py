@@ -1062,17 +1062,34 @@ class _RowwiseExperts(nn.Module):
 _BIG = model_mod.ROW_HALVES_MIN_TOKENS
 
 
-@pytest.mark.parametrize(
-    ("num_tokens", "tp", "calls"),
-    [(_BIG, 8, [_BIG // 2] * 2), (_BIG // 2, 8, [_BIG // 2]), (_BIG, 1, [_BIG])],
+_SC_APART = (
+    "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=16777216 "
+    "--xla_tpu_sparse_core_all_reduce_offload_max_num_operands=1"
 )
-def test_moe_row_halves_match_one_call(monkeypatch, num_tokens, tp, calls):
-    """Big TP steps run the MoE in two row halves (each with its own
-    all-reduce); a row-wise expert gives every row the single call's output."""
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "tp", "libtpu_args", "calls"),
+    [
+        (_BIG, 8, _SC_APART, [_BIG // 2] * 2),
+        (_BIG // 2, 8, _SC_APART, [_BIG // 2]),
+        (_BIG, 1, _SC_APART, [_BIG]),
+        (_BIG, 8, _SC_APART.split()[0], [_BIG]),
+        (_BIG, 8, _SC_APART.replace("16777216", "67108864"), [_BIG]),
+        (_BIG, 8, "", [_BIG]),
+    ],
+)
+def test_moe_row_halves_match_one_call(monkeypatch, num_tokens, tp, libtpu_args, calls):
+    """Big TP steps whose libtpu flags put each half's all-reduce on the
+    SparseCore on its own run the MoE in two row halves; a row-wise expert
+    gives every row the single call's output."""
     monkeypatch.setattr(model_mod, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", libtpu_args)
     moe = model_mod.Inkling2MoE.__new__(model_mod.Inkling2MoE)
     nn.Module.__init__(moe)
     moe.experts = _RowwiseExperts()
+    # The served layer's halves: bf16 [4096, 2304], 18.9 MB.
+    moe.row_halves = model_mod.row_halves_allowed(2304, torch.bfloat16)
     x = torch.randn(num_tokens, 16)
     expected = moe.experts(hidden_states=x, router_logits=x)
     moe.experts.calls.clear()
