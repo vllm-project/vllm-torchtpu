@@ -159,3 +159,60 @@ def direct_method(owner: Any, name: str, verify_every: int = 1) -> DirectCall:
     if dc is None:
         dc = cache[name] = DirectCall(getattr(type(owner), name), verify_every)
     return dc
+
+
+class _FunctionDirectCall(DirectCall):
+    """`DirectCall` of a module-level ``@torch.compile`` function: every
+    argument is part of the key, and a call that cannot run directly goes
+    through ``fallback`` (default: the compiled function itself)."""
+
+    def __init__(self, compiled: Callable[..., Any], fallback: Callable[..., Any] | None):
+        super().__init__(compiled)
+        self.fallback = fallback if fallback is not None else compiled
+
+    def __call__(self, *args: Any) -> Any:
+        missing = len(self.names) - len(args)
+        if missing > 0 and self.orig.__defaults__ and missing <= len(self.orig.__defaults__):
+            # Omitted trailing arguments take their defaults (the values
+            # Dynamo bound when it traced the call).
+            args = args + self.orig.__defaults__[len(self.orig.__defaults__) - missing :]
+        key = arg_key((None, *args))
+        hit = self.entries.get(key)
+        if hit is not None:
+            fn, guards = hit
+            self.n += 1
+            if self.n % self.verify_every == 0 and not guards.check(self._locals(args)):
+                del self.entries[key]
+                COUNTS["guard_fail"] += 1
+                return self._dynamo(key, args)
+            COUNTS["direct"] += 1
+            return fn(*args)
+        return self._dynamo(key, args)
+
+    def _dynamo(self, key: tuple, args: tuple) -> Any:
+        COUNTS["dynamo"] += 1
+        if self.tries.get(key, 0) >= _MAX_RESOLVE_TRIES:
+            return self.fallback(*args)
+        f_locals = self._locals(args)
+        if self._resolve(key, f_locals):
+            return self.entries[key][0](*args)
+        out = self.fallback(*args)
+        self._resolve(key, f_locals)
+        return out
+
+
+_FUNCTION_CALLS: dict[int, _FunctionDirectCall] = {}
+
+
+def direct_function(
+    compiled: Callable[..., Any], fallback: Callable[..., Any] | None = None
+) -> Callable[..., Any]:
+    """The cached `DirectCall` of a module-level ``@torch.compile`` function
+    (all arguments positional). ``fallback(*args)`` runs a call that cannot
+    run directly (default: ``compiled``)."""
+    dc = _FUNCTION_CALLS.get(id(compiled))
+    if dc is None or dc.compiled is not compiled:
+        dc = _FUNCTION_CALLS[id(compiled)] = _FunctionDirectCall(compiled, fallback)
+    else:
+        dc.fallback = fallback if fallback is not None else compiled
+    return dc

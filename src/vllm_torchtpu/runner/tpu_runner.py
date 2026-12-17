@@ -3437,7 +3437,12 @@ class TPUModelRunner(GPUModelRunner):
         src_len = self.max_num_reqs * (
             1 + self.speculative_config.num_speculative_tokens
         )
-        src, spec_num_rejected = spec_substitution_glue(
+        glue = spec_substitution_glue
+        if envs.TPU_HOST_DYNAMO_DIRECT:
+            from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+            glue = direct_function(spec_substitution_glue)
+        src, spec_num_rejected = glue(
             nt_chunk,
             drafts_chunk,
             md.draft_lengths,
@@ -6096,9 +6101,16 @@ class TPUModelRunner(GPUModelRunner):
                 logits, md.bonus_logits_indices, md.target_logits_indices
             )
         else:
-            bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
-                logits, md.bonus_logits_indices, md.target_logits_indices
-            )
+            if envs.TPU_HOST_DYNAMO_DIRECT:
+                from vllm_torchtpu.runner.dynamo_direct import direct_method
+
+                bonus_logits, target_logits = direct_method(
+                    self, "spec_gather_bonus_and_target_logits"
+                )(self, logits, md.bonus_logits_indices, md.target_logits_indices)
+            else:
+                bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
+                    logits, md.bonus_logits_indices, md.target_logits_indices
+                )
             if grammar_output is not None:
                 target_logits, bonus_logits = (
                     self.structured_decoding_manager.mask_spec_logits(
@@ -6384,7 +6396,7 @@ class TPUModelRunner(GPUModelRunner):
             self._log_full_verify_kernel_once(
                 target_logits, topk_candidates, md.draft_token_ids.shape[0], "keyed"
             )
-        out, self._synthetic_rng_counter = self._compiled_call(
+        out, self._synthetic_rng_counter = self._sample_compiled_call(
             "random_rejection_sample_keyed",
             random_rejection_sample_keyed,
             md.draft_token_ids,
@@ -6406,6 +6418,18 @@ class TPUModelRunner(GPUModelRunner):
             *self._keyed_row_split_args(target_logits, md.draft_token_ids.shape[0]),
         )
         return out
+
+    def _sample_compiled_call(self, name: str, fn, *args):
+        """`_compiled_call` for a module-level torch.compile'd function of the
+        sample path; under TPU_HOST_DYNAMO_DIRECT through the cached Dynamo
+        entry (runner/dynamo_direct.py), `_compiled_call` on a miss."""
+        if not envs.TPU_HOST_DYNAMO_DIRECT:
+            return self._compiled_call(name, fn, *args)
+        from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+        return direct_function(
+            fn, lambda *a: TPUModelRunner._compiled_call(self, name, fn, *a)
+        )(*args)
 
     def _compiled_call(self, name: str, fn, *args):
         """``fn(*args)``; a cache miss under the armed
