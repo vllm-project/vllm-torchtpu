@@ -802,10 +802,10 @@ def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch
     assert seen == [50]
 
 
-def _init_with(monkeypatch, kv_transfer_config, calls=None):
+def _init_with(monkeypatch, kv_transfer_config, calls=None, additional_config=None):
     def fake_init(self, *args, **kwargs):
         self.vllm_config = SimpleNamespace(
-            kv_transfer_config=kv_transfer_config, additional_config=None
+            kv_transfer_config=kv_transfer_config, additional_config=additional_config
         )
         self.connector = None if kv_transfer_config is None else object()
         self.kv_cache_manager = MagicMock()
@@ -824,20 +824,25 @@ def _kv_transfer_config(role):
     return KVTransferConfig(kv_connector="TPURaidenConnector", kv_role=role)
 
 
+@pytest.mark.parametrize("promote", [True, False])
 @pytest.mark.parametrize(
     ("role", "consumer"),
     [(None, False), ("kv_producer", False), ("kv_both", False), ("kv_consumer", True)],
 )
-def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer):
+def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer, promote):
+    """The lookup memo only serves the promotion: promote_warmest=false
+    leaves it off on a KV consumer too."""
+
     def fail():
         raise AssertionError("the scheduler must not install patches")
 
     monkeypatch.setattr(prefix_change_log, "install_epoch", fail)
     monkeypatch.setattr(prefix_change_log, "install", fail)
     calls = []
-    s = _init_with(monkeypatch, _kv_transfer_config(role), calls)
+    section = {"tpu_scheduler": {"promote_warmest": promote}}
+    s = _init_with(monkeypatch, _kv_transfer_config(role), calls, section)
     assert s._is_kv_consumer is consumer
-    assert calls == (["memo"] if consumer else [])
+    assert calls == (["memo"] if consumer and promote else [])
 
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both"])

@@ -33,7 +33,7 @@ prompts to the workers as packed int32 and logs per-minute admission
 telemetry. Every other engine (no KV transfer, a KV
 producer, or ``kv_both``) keeps the warmest-first admission alone.
 ``tpu_scheduler.promote_warmest: false`` turns the promotion off on every
-engine, for admission in FCFS order. With the
+engine, for admission in FCFS order, and with it the memo. With the
 ``tpu_scheduler`` options (core/scheduler_options.py) a KV consumer also
 prefetches remote KV for waiting requests past a full running set
 (``kv_prefetch``, which lifts ``max_num_active_reqs`` for vLLM's waiting loop
@@ -162,7 +162,9 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._kv_prefetch_switch = options.kv_prefetch
         self._decode_throttle_switch = options.decode_inflight_throttle
         self._memo_xstep = False
-        if self._is_kv_consumer:
+        # Only the promotion fills the memo (_prefix_warmth); without it the
+        # epoch and change log would be kept for no reader.
+        if self._is_kv_consumer and self._promote_warmest_switch:
             self._enable_memo_xstep()
         self._init_kv_prefetch()
 

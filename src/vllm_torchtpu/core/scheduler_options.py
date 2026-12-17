@@ -33,7 +33,8 @@ SECTION = "tpu_scheduler"
 class SchedulerOptions:
     promote_warmest: bool = True
     """Promote the warmest request of each waiting queue to its head once per
-    step (``PrefixAwareScheduler``). False admits in FCFS order. The TP8
+    step (``PrefixAwareScheduler``). False admits in FCFS order, and a KV
+    consumer then keeps no lookup memo (only the promotion reads it). The TP8
     decode legs of the validation entries run false; p01's runs the
     default."""
 

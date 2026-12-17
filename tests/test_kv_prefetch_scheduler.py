@@ -56,6 +56,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 
 BLOCK = 16
@@ -501,6 +502,21 @@ def test_the_option_is_refused_on_a_kv_producer(tmp_path):
     with pytest.raises(ValueError, match="kv_prefetch"):
         _make_sched(tmp_path, prefetch=4, role="kv_producer")
     assert _make_sched(tmp_path, role="kv_producer")._kv_prefetch_n == 0
+
+
+@pytest.mark.parametrize("promote", [True, False])
+def test_the_lookup_memo_runs_only_with_the_promotion(tmp_path, promote):
+    """The TP8 decode legs run kv_prefetch with promote_warmest off. Only the
+    promotion reads the lookup memo, so without it the block pool keeps no
+    prefix-cache epoch and no change log."""
+    vllm_config, kv_cache_config = _make_configs(tmp_path, prefetch=2)
+    vllm_config.additional_config["tpu_scheduler"]["promote_warmest"] = promote
+    eng = _Engine(_build_sched(vllm_config, kv_cache_config, prefetch=2))
+    assert eng.s._memo_xstep is promote
+    eng.fill_running()
+    pool = eng.s.kv_cache_manager.block_pool.__dict__
+    assert (prefix_change_log.EPOCH in pool) is promote
+    assert bool(pool.get(prefix_change_log.LOG)) is promote
 
 
 @pytest.mark.parametrize("prefetch", [0, 1, 4])
