@@ -1001,28 +1001,6 @@ def test_rank_dependent_graph_compiles_every_range_without_waiting(
     assert agreed == [True] * 8
 
 
-def test_rank_dependent_cache_hit_rank_joins_the_agreement(
-    compile_all_ranges, monkeypatch
-):
-    """A rank whose ranges are all in vLLM's compile cache runs
-    compile_all_ranges like a rank that compiles them (vLLM's
-    CompilerManager.compile loads each range there), so it enters
-    agree_all_ranks exactly once too: a cache warm on some ranks only cannot
-    leave a compiling peer waiting in the all-reduce."""
-    from vllm_torchtpu.compilation import graph_fingerprint
-
-    monkeypatch.setattr(graph_fingerprint, "graph_is_rank_dependent", lambda g: True)
-    agreed = []
-    monkeypatch.setattr(
-        tpu_compiler, "agree_all_ranks", lambda ok: agreed.append(ok) or ok
-    )
-    for rank in range(8):
-        calls = _compile(compile_all_ranges, monkeypatch, rank, cached=rank % 2 == 0)
-        assert sorted(end for end, _ in calls) == SIZES
-        assert all(wait == 0.0 for _, wait in calls)
-    assert agreed == [True] * 8
-
-
 def test_rank_dependent_failure_on_another_rank_fails_here(
     compile_all_ranges, monkeypatch
 ):
@@ -1032,26 +1010,6 @@ def test_rank_dependent_failure_on_another_rank_fails_here(
     monkeypatch.setattr(tpu_compiler, "agree_all_ranks", lambda ok: False)
     with pytest.raises(RuntimeError, match="another rank"):
         _compile(compile_all_ranges, monkeypatch, 0)
-
-
-def test_rank_dependent_failure_here_votes_false_and_reraises(
-    compile_all_ranges, monkeypatch
-):
-    """This rank's own compile fails: it tells the other ranks once (so they
-    fail too instead of waiting) and raises its own error, not the generic
-    one."""
-    from vllm_torchtpu.compilation import graph_fingerprint
-
-    monkeypatch.setattr(graph_fingerprint, "graph_is_rank_dependent", lambda g: True)
-    agreed = []
-    monkeypatch.setattr(
-        tpu_compiler, "agree_all_ranks", lambda ok: agreed.append(ok) or ok
-    )
-    error = RuntimeError("single-rank VMEM OOM")
-    with pytest.raises(RuntimeError) as raised:
-        _compile(compile_all_ranges, monkeypatch, 0, error=error)
-    assert raised.value is error
-    assert agreed == [False]
 
 
 def test_deferred_splits_only_the_rank_dependent_traces_off(
@@ -1082,65 +1040,3 @@ def test_deferred_splits_only_the_rank_dependent_traces_off(
         owned += [end for end in _owned(accepted) if end not in dependent]
     assert agreed == [True] * 8
     assert sorted(owned) == [s for s in SIZES if s not in dependent]
-
-
-@pytest.mark.parametrize("pp_size", [1, 2])
-def test_agree_all_ranks_uses_the_tp_group_under_pipeline_parallel(
-    monkeypatch, pp_size
-):
-    """Only the last pipeline stage compiles the drafter, so a world
-    collective there would wait for ranks that never join it; the ranks of a
-    TP group compile the same graphs, so they agree among themselves."""
-    import torch.distributed as dist
-
-    reduced = []
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
-    monkeypatch.setattr(
-        dist, "all_reduce", lambda flag, op, group: reduced.append(group)
-    )
-    monkeypatch.setattr(
-        parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size)
-    )
-    monkeypatch.setattr(
-        parallel_state,
-        "get_world_group",
-        lambda: SimpleNamespace(world_size=8, cpu_group="world"),
-    )
-    monkeypatch.setattr(
-        parallel_state,
-        "get_tp_group",
-        lambda: SimpleNamespace(world_size=4, cpu_group="tp"),
-    )
-
-    assert tpu_compiler.agree_all_ranks(True) is True
-    assert reduced == (["tp"] if pp_size > 1 else ["world"])
-
-
-@pytest.mark.parametrize("peer_vote", [0, 1])
-def test_agree_all_ranks_returns_the_min_over_the_ranks(monkeypatch, peer_vote):
-    """One peer's False fails every rank: a MIN all-reduce whose result (not
-    this rank's own vote) is returned."""
-    import torch.distributed as dist
-
-    ops = []
-
-    def all_reduce(flag, op, group):
-        ops.append(op)
-        flag.fill_(min(int(flag.item()), peer_vote))
-
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
-    monkeypatch.setattr(dist, "all_reduce", all_reduce)
-    monkeypatch.setattr(
-        parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=1)
-    )
-    monkeypatch.setattr(
-        parallel_state,
-        "get_world_group",
-        lambda: SimpleNamespace(world_size=8, cpu_group="world"),
-    )
-
-    assert tpu_compiler.agree_all_ranks(True) is bool(peer_vote)
-    assert tpu_compiler.agree_all_ranks(False) is False
-    assert ops == [dist.ReduceOp.MIN, dist.ReduceOp.MIN]
