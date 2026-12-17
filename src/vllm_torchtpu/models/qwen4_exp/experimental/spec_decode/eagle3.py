@@ -312,7 +312,9 @@ def _mk_program(fn, what: str):
     """`fn` with its failures (compile or run) raised as `MegakernelSetupError`:
     an MK draft program that fails must stop the server, not be swallowed by the
     spec-decode warmup and served as dead (seen on TPU: a partitionId compile
-    error in qwen38_mk_draft_t1, warmup "continuing", every request failed)."""
+    error in qwen38_mk_draft_t1, warmup "continuing", every request failed).
+    Always wraps: VLLM_TPU_MK_ALLOW_FALLBACK=1 is read only by
+    `RunnerSteps.warmup_failure_is_fatal`, which then continues the warmup."""
 
     def call(*args, **kwargs):
         try:

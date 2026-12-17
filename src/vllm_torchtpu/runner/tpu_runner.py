@@ -5556,7 +5556,7 @@ class TPUModelRunner(GPUModelRunner):
                 num_scheduled_tokens_np,
                 num_tokens_padded,
                 padded_num_reqs,
-                self.device,
+                self,
                 last_token_idx=logits_indices,
             )
             if static_inputs is not None:
@@ -5585,11 +5585,27 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.num_computed_tokens_cpu_tensor[start_index:end_index]
             + num_scheduled_tokens_cpu
         )
+        # vLLM's build_pooling_cursor uploads the chunk's token offsets from a
+        # host tensor it frees on return unless it is handed them on the
+        # device, so build them here and stage the upload; the next recorded
+        # fence covers it, as for the static pooler's inputs. vLLM raises
+        # unless the offsets are on `device`, so pass the hidden states'
+        # device (`tpu:0`): the runner's index-less `tpu` is not equal to it.
+        query_start_loc = torch.zeros(
+            len(num_scheduled_tokens_np) + 1, dtype=torch.int64
+        )
+        torch.cumsum(num_scheduled_tokens_cpu, dim=0, out=query_start_loc[1:])
+        query_start_loc_dev = stage_h2d_upload(self, query_start_loc)
         pooling_metadata.build_pooling_cursor(
             num_scheduled_tokens_np=num_scheduled_tokens_np,
             seq_lens_cpu=seq_lens_cpu,
-            device=self.device,
+            device=unpadded_hidden_states.device,
+            query_start_loc_gpu=query_start_loc_dev,
         )
+        # TODO(https://github.com/vllm-project/vllm/issues/73578): for STEP
+        # pooling, vLLM's StepPool.forward uploads its step-tag indices with a
+        # non-blocking copy from a host tensor it frees on return, which the
+        # runner cannot stage.
         pooler_output = cast(VllmModelForPooling, self.model).pooler(
             hidden_states=unpadded_hidden_states,
             pooling_metadata=pooling_metadata,
@@ -10622,10 +10638,15 @@ class TPUModelRunner(GPUModelRunner):
         logits: torch.Tensor,
         *,
         temp_dtype: torch.dtype | None = None,
+        padded_num_reqs: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
-        padded_num_reqs = logits.shape[0]
+        # `logits` gives the dtype and device, and the row count unless
+        # `padded_num_reqs` is given (spec_verify_inputs.verify_inputs passes
+        # a chunk's full logits).
+        if padded_num_reqs is None:
+            padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
         temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
