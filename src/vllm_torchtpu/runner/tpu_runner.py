@@ -9956,10 +9956,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
                     self._init_adaptive_verification()
-            if not model_precompiled:
-                with self._precompile_timed("model hooks"):
-                    model_hooks(self).precompile(self)
-        model_hooks(self).after_warmup(self)
+        self.warmup_done = True
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.
