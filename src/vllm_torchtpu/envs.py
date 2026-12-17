@@ -192,6 +192,7 @@ if TYPE_CHECKING:
     EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK: bool = False
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
+    VLLM_TPU_OFFLOAD_TELEMETRY_S: float = 60.0
     VLLM_TPU_OFFLOAD_TIER_CLASSES: bool = False
     VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO: float = 4.7
     VLLM_TPU_OFFLOAD_TIER_KEY_ROWS: bool = False
@@ -1279,6 +1280,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # How many times an offload save whose transfer failed is retried.
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES": env_int("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
+    # Offload connector: period in seconds for cumulative host-tier telemetry
+    # logs (<= 0 disables). Host-only.
+    "VLLM_TPU_OFFLOAD_TELEMETRY_S": env_float("VLLM_TPU_OFFLOAD_TELEMETRY_S", 60.0),
     # Host tier in size classes: one Raiden store for each set of pool regions
     # a group of offloaded caches uses, so an entry moves only the rows its
     # group occupies (offload/tier_classes.py). Local host DRAM tier only.

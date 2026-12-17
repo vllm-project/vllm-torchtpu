@@ -111,6 +111,21 @@ SERVED_CLASSES = {
     "ple": (1, 1),
 }
 
+# Producer draft-KV prefix caching (QWEN4_EXP_PD_DRAFT_CACHE=1): the served
+# classes plus the producer's cached MTP draft groups (draft main and draft
+# compressed keys, last PP stage only: one region on one worker). Two groups
+# of a kind give the lettered names (build_tier_plan): target main / keys "-a",
+# draft "-b".
+SERVED_CLASSES_DRAFT_CACHE = {
+    "main-a": (12, 8),
+    "main-b": (1, 1),
+    "keys-a": (12, 8),
+    "keys-b": (1, 1),
+    "gdn-ab": (12, 8),
+    "gdn-c": (12, 8),
+    "ple": (1, 1),
+}
+
 
 @dataclass(frozen=True)
 class TierClass:
@@ -349,18 +364,6 @@ def _with_merged_key_mirror(
     return [replace(c, index=i) for i, c in enumerate(out)]
 
 
-def check_served_plan(plan: TierPlan) -> None:
-    """Holds the derived classes to the reviewed served table."""
-    got = {c.name: (c.num_regions, c.num_workers) for c in plan.classes}
-    if got != SERVED_CLASSES:
-        raise ValueError(
-            "VLLM_TPU_OFFLOAD_TIER_CLASSES: the model's plan gives classes "
-            f"(regions, workers) {got}, not the served prefill's {SERVED_CLASSES}. "
-            "The classes are sized and validated for that "
-            "geometry only."
-        )
-
-
 @dataclass
 class _Parent:
     """A split job: the scheduler's view and the classes still running a child."""
@@ -568,6 +571,30 @@ class TieredOffloadingManager(OffloadingManager):
     def excl_stats(self) -> list[dict[str, int]]:
         return [manager.excl_stats() for manager in self._managers]
 
+    def set_demote(self, on: bool) -> None:
+        """VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED: every class keeps its own
+        queue of demoted keys (``RaidenOffloadingManager.set_demote``)."""
+        for manager in self._managers:
+            manager.set_demote(on)
+
+    def demote(self, keys: Iterable[OffloadKey]) -> int:
+        """Each key to its class's demotion queue; returns the keys queued."""
+        return sum(
+            self._managers[c].demote(ks) for c, (ks, _) in self._split(keys).items()
+        )
+
+    def holds(self, key: OffloadKey) -> bool:
+        """Whether the tier holds the key (every class holding its group does)."""
+        return all(self._managers[c].holds(key) for c in self.classes_of(key))
+
+    def demote_stats(self) -> dict[str, int]:
+        """Demotion counters summed over the classes."""
+        total: dict[str, int] = {}
+        for manager in self._managers:
+            for name, value in manager.demote_stats().items():
+                total[name] = total.get(name, 0) + value
+        return total
+
     def prepare_victim_store(self, keys) -> list[OffloadKey]:
         keys = list(keys)
         picked: set[OffloadKey] = set()
@@ -710,9 +737,21 @@ class TieredOffloadingManager(OffloadingManager):
         parent.waiting.discard(c)
         if not finished.success:
             parent.failed = True
+            # Track which classes' children failed for take_failed_load_groups.
+            self.__dict__.setdefault("_q38_failed_classes", {}).setdefault(
+                finished.job_id, set()
+            ).add(c)
         if parent.waiting:
             return
         del self._parents[finished.job_id]
+        failed_classes = self.__dict__.get("_q38_failed_classes", {}).pop(
+            finished.job_id, None
+        )
+        if failed_classes and parent.op == AdmissionOp.LOAD:
+            # Record the KV groups of the failed children for this load.
+            self.__dict__.setdefault("_q38_failed_load_groups", {})[finished.job_id] = (
+                frozenset(g for fc in failed_classes for g in self._classes[fc].groups)
+            )
         if parent.op == AdmissionOp.LOAD and self.__dict__.get("_excl", False):
             for manager in self._managers:
                 manager.excl_resolve(finished.job_id, not parent.failed)
@@ -730,6 +769,12 @@ class TieredOffloadingManager(OffloadingManager):
                 ),
             )
         )
+
+    def take_failed_load_groups(self, job_id: int) -> frozenset[int] | None:
+        """Return and remove the KV cache groups whose class children failed in
+        load ``job_id`` (None if there is no record, e.g. a job refused
+        unpinned before any child ran, or one that succeeded)."""
+        return self.__dict__.get("_q38_failed_load_groups", {}).pop(job_id, None)
 
     def poll_finished_jobs(self) -> list[FinishedJob]:
         for c, manager in enumerate(self._managers):

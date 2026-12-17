@@ -250,6 +250,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_TELEMETRY_S",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
+    # Host-tier offload eviction, victim, and hybrid-hit knobs are graph-neutral.
     # Host-tier offload classes, eviction, victim, and hybrid-hit knobs are
     # graph-neutral.
     "VLLM_TPU_OFFLOAD_TIER_CLASSES",
