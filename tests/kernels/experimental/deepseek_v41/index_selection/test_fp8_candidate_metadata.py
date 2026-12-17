@@ -148,6 +148,34 @@ def test_metadata_matches_reference(case, width, page_size, ascending):
         np.testing.assert_array_equal(np.asarray(value), expected, err_msg=name)
 
 
+@pytest.mark.parametrize("block", [0, 3, 256])
+def test_metadata_rejects_invalid_block(block):
+    with pytest.raises(NotImplementedError, match="block dividing"):
+        candidates.prepare_candidate_metadata(
+            jnp.zeros((1, 1), jnp.int32),
+            jnp.zeros((2, PER_QUERY), jnp.int32),
+            jnp.zeros((2,), jnp.int32),
+            PackedFP8Layout(1, page_size=256),
+            block,
+            width=256,
+            ascending=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "block,width,error", [(256, 16, "block dividing"), (8, 15, "width 15")]
+)
+def test_gather_rejects_invalid_geometry(block, width, error):
+    with pytest.raises(ValueError, match=error):
+        candidates.gather_candidate_keys(
+            (),
+            jnp.zeros((1, width), jnp.int32),
+            jnp.array([0, 1], jnp.int32),
+            block=block,
+            layout=PackedFP8Layout(1, page_size=256),
+        )
+
+
 def test_visible_block_scores_match_masked_reduction():
     width, rows = 65536, 8
     rng = np.random.default_rng(11)
