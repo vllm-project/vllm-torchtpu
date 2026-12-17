@@ -53,6 +53,18 @@ PATHS: tuple[Path, ...] = (
         VERIFY_BLOCK,
         "draft passes of one query per sequence run the one-query decode kernel",
     ),
+    Path(
+        "interior_blocks",
+        FAST_PATHS,
+        "batched RPA decode steps whose lanes all read a full KV block skip the "
+        "masks and the new-token stitch",
+    ),
+    Path(
+        "full_block_copies",
+        FAST_PATHS,
+        "batched RPA decode steps whose lanes all read a full KV block copy its "
+        "pages with static offsets and sizes",
+    ),
 )
 
 

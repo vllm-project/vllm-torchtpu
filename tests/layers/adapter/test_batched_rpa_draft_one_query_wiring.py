@@ -60,6 +60,10 @@ def test_one_query_steps_wrap_only_verify_window_kernels(monkeypatch):
     # Layers without verify windows keep the one-query decode path.
     run(verify_window=True, one_query_steps=True)
     assert entries[-1] is adapter.ragged_paged_attention_batched
+    # Kernel flags reach both kernels of the switch.
+    run(decode_query_size=4, one_query_steps=True, unmasked_interior_blocks=True)
+    assert entries[-1].func.__qualname__.startswith("_with_one_query_steps")
+    assert entries[-1].keywords == {"unmasked_interior_blocks": True}
 
 
 @pytest.mark.cpu_test
@@ -209,6 +213,17 @@ _OPTION_ENV = (
     [
         ({}, ()),
         ({"TPU_BATCHED_RPA_VERIFY_BLOCK": "window"}, ("verify_window",)),
+        (
+            {"TPU_DECODE_FAST_PATHS": "1"},
+            ("unmasked_interior_blocks", "static_full_block_copies"),
+        ),
+        (
+            {
+                "TPU_DECODE_FAST_PATHS": "1",
+                "TPU_DECODE_FAST_PATHS_OFF": "interior_blocks",
+            },
+            ("static_full_block_copies",),
+        ),
     ],
 )
 def test_batched_rpa_options_follow_the_environment(monkeypatch, env, options):

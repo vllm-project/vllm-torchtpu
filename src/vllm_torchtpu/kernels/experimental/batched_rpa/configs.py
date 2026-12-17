@@ -179,6 +179,13 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    # DECODE steps whose every lane reads a full KV block from the cache skip
+    # the masks and the new-token stitch, behind one branch per step.
+    unmasked_interior_blocks: bool = False
+    # SEQ_ALONG_LANE DECODE steps whose every lane fetches a full cache block
+    # and no new tokens copy its pages with static offsets and sizes, behind
+    # one branch per step.
+    static_full_block_copies: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:

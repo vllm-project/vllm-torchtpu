@@ -527,6 +527,8 @@ def calculate_block_sizes(
         "mask_invalid_v",
         "return_raw_output",
         "decode_window",
+        "unmasked_interior_blocks",
+        "static_full_block_copies",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -573,6 +575,8 @@ def ragged_paged_attention(
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
     decode_window: int | None = None,
+    unmasked_interior_blocks: bool = False,
+    static_full_block_copies: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -651,6 +655,14 @@ def ragged_paged_attention(
             bit for bit, those of the default block with decode_query_size =
             decode_window. Must be at least decode_query_size; exclusive with
             decode_block_sizes. Defaults to None.
+        unmasked_interior_blocks: Decode steps whose every lane reads a full
+            KV block from the cache skip the masks and the new-token stitch,
+            behind one branch per step, where the config makes those masks
+            all-true. Defaults to False.
+        static_full_block_copies: SEQ_ALONG_LANE decode steps whose every
+            lane fetches a full cache block and no new tokens copy its pages
+            with static offsets and sizes, behind one branch per step.
+            Defaults to False.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -747,6 +759,8 @@ def ragged_paged_attention(
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        unmasked_interior_blocks=unmasked_interior_blocks,
+        static_full_block_copies=static_full_block_copies,
     )
 
     if prepared_inputs is None:
