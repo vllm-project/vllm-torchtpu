@@ -28,7 +28,12 @@ import pytest
 
 from tests.models.qwen4_exp.experimental.megakernel.cpu_memory import (
     _reclaim_cpu_jax_memory,
+    _tune_cpu_malloc,
 )
+
+
+def pytest_configure() -> None:
+    _tune_cpu_malloc()
 
 
 @pytest.fixture(autouse=True)
