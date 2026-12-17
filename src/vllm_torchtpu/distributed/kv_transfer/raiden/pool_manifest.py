@@ -74,6 +74,7 @@ from .tags import (
     TAG_FA,
     TAG_GDN_CONV,
     TAG_GDN_SSM,
+    TAG_MLA_KV,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
     class_tag,
@@ -1257,6 +1258,7 @@ def verify_storage_binding(
 _GLM_REGION_NAMES = {
     TAG_MLA_NOPE: "mla_nope_rows",
     TAG_MLA_ROPE: "mla_rope_rows",
+    TAG_MLA_KV: "mla_kv_rows",
     TAG_DSA_IDX: "dsa_rows",
 }
 
@@ -1302,9 +1304,13 @@ def build_glm_mla_pool_manifest(
     for layer_name in sorted(named_kv_caches):
         cache = named_kv_caches[layer_name]
         if isinstance(cache, (list, tuple)):
+            if len(cache) == 1:
+                (unified,) = cache
+                flat.append((TAG_MLA_KV, layer_name, _dtype_tag(unified), unified))
+                continue
             if len(cache) != 2:
                 raise ManifestError(
-                    f"GLM MLA admission expects (nope, rope) cache pairs; "
+                    f"GLM MLA admission expects a unified cache or (nope, rope) pair; "
                     f"layer {layer_name} has a {len(cache)}-tuple"
                 )
             nope, rope = cache
@@ -1313,8 +1319,10 @@ def build_glm_mla_pool_manifest(
             continue
         dtype_tag = _dtype_tag(cache)
         flat.append((TAG_DSA_IDX, layer_name, dtype_tag, cache))
-    if not any(tag == TAG_MLA_NOPE for tag, _, _, _ in flat):
-        raise ManifestError("GLM MLA admission found no latent (mla.nope) caches")
+    if not any(tag in (TAG_MLA_NOPE, TAG_MLA_KV) for tag, _, _, _ in flat):
+        raise ManifestError(
+            "GLM MLA admission found no latent (mla.nope or mla.kv) caches"
+        )
     if per_layer_tags:
         tagged = []
         for tag, layer_name, dtype_tag, tensor in flat:
@@ -1347,7 +1355,7 @@ def build_glm_mla_pool_manifest(
         elif (
             len(shape) == 3
             and itemsize == 4
-            and class_tag(tag) in (TAG_MLA_NOPE, TAG_MLA_ROPE)
+            and class_tag(tag) in (TAG_MLA_NOPE, TAG_MLA_ROPE, TAG_MLA_KV)
         ):
             num_blocks, rows, width = shape
             packing = 1
@@ -1364,7 +1372,24 @@ def build_glm_mla_pool_manifest(
                 f"num_blocks {num_blocks}"
             )
         live_stride = nbytes // num_blocks
-        if class_tag(tag) == TAG_MLA_NOPE:
+        region_row_bytes: int | None = None
+        region_num_rows: int | None = None
+        if class_tag(tag) == TAG_MLA_KV:
+            # Unified 576B SparseCore cache: uint32[blocks, block_size*9//8, 128].
+            # Eight tokens occupy nine 512-byte rows (4,608 bytes), keeping every
+            # Raiden span aligned to whole 512B HBM rows and 8-token DCP chunks.
+            if (
+                rows <= 0
+                or block_size_tokens % 8 != 0
+                or (rows * width * itemsize) != block_size_tokens * 576
+            ):
+                raise ManifestError(
+                    f"cache {layer_name} unified geometry {shape} does not match "
+                    f"{block_size_tokens} tokens of 576 bytes"
+                )
+            region_row_bytes = 8 * 576
+            region_num_rows = block_size_tokens // 8
+        elif class_tag(tag) == TAG_MLA_NOPE:
             # One packed row per token in the nope layout.
             if rows != block_size_tokens:
                 raise ManifestError(
@@ -1400,7 +1425,9 @@ def build_glm_mla_pool_manifest(
                 block_stride_bytes=live_stride,
                 num_blocks=num_blocks,
                 regions=_glm_row_region(
-                    class_tag(tag), row_bytes=row_bytes, num_rows=rows
+                    class_tag(tag),
+                    row_bytes=region_row_bytes or row_bytes,
+                    num_rows=region_num_rows or rows,
                 ),
                 dtype_tag=dtype_tag,
             )

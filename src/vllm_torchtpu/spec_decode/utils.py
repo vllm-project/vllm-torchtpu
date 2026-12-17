@@ -469,6 +469,72 @@ def maybe_share_lm_head(
         lp._gather_logits = lambda logits: logits
 
 
+def maybe_shard_mtp_eh_proj(
+    draft_model: torch.nn.Module,
+    *,
+    draft_replicated: bool,
+) -> int:
+    """Replace replicated ``nn.Linear`` MTP ``eh_proj`` layers with
+    ``ColumnParallelLinear(gather_output=True, return_bias=False)`` across TP.
+
+    Upstream ``DeepSeekMultiTokenPredictorLayer`` builds ``eh_proj`` as a plain
+    replicated ``nn.Linear(2 * H, H, bias=False)`` in BF16 (151 MB on GLM-5.2),
+    causing every TP rank to read the full weight 5x per MTP5 decode step.
+    Sharding along the output dimension halves per-rank weight reads while
+    staying bit-exact to the unsharded BF16 matmul (TP all-gather of ``H / TP``
+    columns) and preserving the checkpoint parameter name ``*.eh_proj.weight``.
+    """
+    if draft_replicated:
+        return 0
+    from vllm.distributed import (
+        get_tensor_model_parallel_world_size,
+        model_parallel_is_initialized,
+    )
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    if not model_parallel_is_initialized():
+        return 0
+    tp_size = get_tensor_model_parallel_world_size()
+    if tp_size <= 1:
+        return 0
+    inner = getattr(draft_model, "model", None)
+    layers = getattr(inner, "layers", None)
+    if layers is None:
+        return 0
+    items = layers.values() if isinstance(layers, torch.nn.ModuleDict) else layers
+    sharded = 0
+    for layer in items:
+        old = getattr(layer, "eh_proj", None)
+        if (
+            old is None
+            or type(old) is not torch.nn.Linear
+            or old.bias is not None
+            or old.out_features % tp_size != 0
+        ):
+            continue
+        with torch.device(old.weight.device):
+            new = ColumnParallelLinear(
+                input_size=old.in_features,
+                output_size=old.out_features,
+                bias=False,
+                gather_output=True,
+                params_dtype=old.weight.dtype,
+                quant_config=None,
+                return_bias=False,
+            )
+        del layer.eh_proj
+        layer.eh_proj = new
+        sharded += 1
+    if sharded:
+        logger.info(
+            "Sharded %d MTP eh_proj layer(s) across TP=%d via "
+            "ColumnParallelLinear(gather_output=True).",
+            sharded,
+            tp_size,
+        )
+    return sharded
+
+
 # Noise-token id resolution order, mirroring upstream
 # vllm/v1/worker/gpu/spec_decode/utils.py.
 _NOISE_TOKEN_KEYS = (

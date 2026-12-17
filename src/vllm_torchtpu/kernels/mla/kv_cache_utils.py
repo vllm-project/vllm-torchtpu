@@ -57,6 +57,7 @@ class KVCacheType(enum.Enum):
 
     NOPE = "nope"
     ROPE = "rope"
+    UNIFIED = "unified"
 
 
 _LAYOUT_DTYPES = {
@@ -111,6 +112,7 @@ class SparseMLAKVCacheSpec:
     page_size: int
     head_dim: int
     kv_packing: int
+    rope_dim: int = 0
 
     @classmethod
     def create(
@@ -121,6 +123,7 @@ class SparseMLAKVCacheSpec:
         page_size: int,
         head_dim: int,
         kv_packing: int = 4,
+        rope_dim: int = 0,
     ) -> "SparseMLAKVCacheSpec":
         """Builds a spec with the kernel's page/head-dim padding applied."""
         unpadded_head_dim = head_dim
@@ -128,6 +131,53 @@ class SparseMLAKVCacheSpec:
             num_pages, page_size, head_dim, None, kv_packing
         )
         page_size = packed_page_size * kv_packing
+
+        if cache_type is KVCacheType.UNIFIED:
+            if layout is not KVCacheLayout.SPARSECORE:
+                raise ValueError(
+                    "Unified sparse-MLA KV cache requires KVCacheLayout.SPARSECORE, "
+                    f"got {layout}"
+                )
+            head_dim = unpadded_head_dim
+            if head_dim <= 0 or head_dim % WORD_BYTES != 0:
+                raise ValueError(
+                    f"Unified head_dim {head_dim} must be a positive multiple of "
+                    f"{WORD_BYTES}"
+                )
+            if (
+                rope_dim <= 0
+                or rope_dim % SC_ROPE_ALIGN_BYTES != 0
+                or rope_dim >= head_dim
+            ):
+                raise ValueError(
+                    f"Unified rope_dim ({rope_dim}) must be a positive multiple of "
+                    f"{SC_ROPE_ALIGN_BYTES} strictly less than head_dim ({head_dim})"
+                )
+            nope_dim = head_dim - rope_dim
+            if nope_dim != WORD_BYTES * TILE_LANE_BYTES:
+                raise ValueError(
+                    f"Unified nope_dim ({nope_dim}) must equal "
+                    f"{WORD_BYTES * TILE_LANE_BYTES}"
+                )
+            token_words = head_dim // WORD_BYTES
+            page_words = page_size * token_words
+            if page_words % TILE_LANE_BYTES != 0 or not _xla_unpadded_word_rows(
+                page_words // TILE_LANE_BYTES
+            ):
+                raise ValueError(
+                    f"Unified cache page_size={page_size}, head_dim={head_dim} "
+                    f"({page_words} words) does not pack into unpadded "
+                    f"(8, {TILE_LANE_BYTES}) XLA word rows"
+                )
+            return cls(
+                cache_type=cache_type,
+                layout=layout,
+                num_pages=num_pages,
+                page_size=page_size,
+                head_dim=head_dim,
+                kv_packing=kv_packing,
+                rope_dim=rope_dim,
+            )
 
         if cache_type is KVCacheType.ROPE and layout is KVCacheLayout.SPARSECORE:
             # Native SparseCore ROPE packs whole tokens into 128-word (512B)
@@ -160,13 +210,12 @@ class SparseMLAKVCacheSpec:
                         f"{TILE_LANE_BYTES} or fail to divide {row_bytes}, and "
                         f"page_size {page_size} must hold whole {row_bytes}-byte rows"
                     )
-        elif layout is KVCacheLayout.TENSORCORE:
-            if cache_type is KVCacheType.NOPE:
-                assert head_dim == WORD_BYTES * TILE_LANE_BYTES, (
-                    f"NOPE TC head_dim {head_dim} must equal"
-                    f" {WORD_BYTES * TILE_LANE_BYTES}"
-                    f" ({WORD_BYTES * TILE_LANE_BYTES}B per token)"
-                )
+        elif layout is KVCacheLayout.TENSORCORE and cache_type is KVCacheType.NOPE:
+            assert head_dim == WORD_BYTES * TILE_LANE_BYTES, (
+                f"NOPE TC head_dim {head_dim} must equal"
+                f" {WORD_BYTES * TILE_LANE_BYTES}"
+                f" ({WORD_BYTES * TILE_LANE_BYTES}B per token)"
+            )
 
         return cls(
             cache_type=cache_type,
@@ -222,6 +271,13 @@ class SparseMLAKVCacheSpec:
                 self.page_size // self.tokens_per_row,
                 TILE_LANE_BYTES,
             )
+        if self.cache_type is KVCacheType.UNIFIED:
+            token_words = self.head_dim // WORD_BYTES
+            return (
+                self.num_pages,
+                self.page_size * token_words // TILE_LANE_BYTES,
+                TILE_LANE_BYTES,
+            )
         raise ValueError(f"unsupported cache type {self.cache_type}")
 
 
@@ -249,6 +305,19 @@ def pack_tokens(values: jax.Array, token_bytes: int) -> jax.Array:
         jnp.uint32
     )
     return bands[:, 0] | (bands[:, 1] << 8) | (bands[:, 2] << 16) | (bands[:, 3] << 24)
+
+
+def pack_unified_tokens(
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    nope_bytes: int,
+    rope_bytes: int,
+) -> jax.Array:
+    """Pack NOPE + ROPE latents into `[num_tokens, (nope + rope) // 4]` uint32."""
+    return jnp.concatenate(
+        [pack_tokens(kv_c_normed, nope_bytes), pack_tokens(k_pe, rope_bytes)],
+        axis=-1,
+    )
 
 
 def _row_positions(
@@ -609,6 +678,139 @@ def update_sparse_mla_kv_cache_dcp_jax(
         _scatter_rows(kv_cache_nope, nope_spec, kv_c_normed, page, slot),
         _scatter_rows(kv_cache_rope, rope_spec, k_pe, page, slot),
     )
+
+
+def _check_unified_inputs(
+    kv_cache: jax.Array,
+    kv_c_normed: jax.Array,
+    spec: SparseMLAKVCacheSpec,
+) -> None:
+    """Assert a unified sparse-MLA cache matches its spec."""
+    assert spec.cache_type is KVCacheType.UNIFIED, (
+        f"expected KVCacheType.UNIFIED, got {spec.cache_type}"
+    )
+    assert kv_c_normed.dtype == jnp.float8_e4m3fn, (
+        f"sparse MLA kernel requires --kv-cache-dtype fp8 (got {kv_c_normed.dtype})"
+    )
+    assert kv_cache.dtype == spec.jax_dtype, (
+        f"unified cache {kv_cache.dtype} does not match its spec {spec.jax_dtype}"
+    )
+    assert kv_cache.shape == spec.shape, (
+        f"unified cache {kv_cache.shape} does not match its spec {spec.shape}"
+    )
+
+
+def _scatter_unified_rows(
+    cache: jax.Array,
+    spec: SparseMLAKVCacheSpec,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    page: jax.Array,
+    slot: jax.Array,
+) -> jax.Array:
+    """Pure-XLA unified scatter golden (runs on CPU and TPU)."""
+    words = pack_unified_tokens(
+        kv_c_normed, k_pe, spec.head_dim - spec.rope_dim, spec.rope_dim
+    )
+    rows = cache.reshape(spec.num_pages, spec.page_size, -1)
+    return rows.at[page, slot].set(words).reshape(cache.shape)
+
+
+def update_sparse_mla_unified_kv_cache(
+    kv_cache: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    *,
+    spec: SparseMLAKVCacheSpec,
+) -> jax.Array:
+    """Scatter NOPE+ROPE latents into a unified SparseCore cache in one kernel."""
+    from vllm_torchtpu.kernels.mla import scatter
+
+    _check_unified_inputs(kv_cache, kv_c_normed, spec)
+    dst_rows = get_dst_rows(
+        kv_c_normed.shape[0], seq_lens, block_tables, query_start_loc, spec.page_size
+    )
+    return scatter.scatter_unified(kv_cache, kv_c_normed, k_pe, spec, dst_rows=dst_rows)
+
+
+def update_sparse_mla_unified_kv_cache_jax(
+    kv_cache: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    *,
+    spec: SparseMLAKVCacheSpec,
+) -> jax.Array:
+    """Pure-XLA golden for `update_sparse_mla_unified_kv_cache`."""
+    _check_unified_inputs(kv_cache, kv_c_normed, spec)
+    page, slot = get_page_and_slot(
+        kv_c_normed.shape[0], seq_lens, block_tables, query_start_loc, spec.page_size
+    )
+    return _scatter_unified_rows(kv_cache, spec, kv_c_normed, k_pe, page, slot)
+
+
+def update_sparse_mla_unified_kv_cache_dcp(
+    kv_cache: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    dcp_rank: jax.Array,
+    *,
+    spec: SparseMLAKVCacheSpec,
+    dcp_size: int,
+    interleave_size: int,
+) -> jax.Array:
+    """DCP single-kernel scatter into a unified SparseCore KV cache shard."""
+    from vllm_torchtpu.kernels.mla import scatter
+
+    _check_unified_inputs(kv_cache, kv_c_normed, spec)
+    page, slot = _get_dcp_page_and_slot(
+        kv_c_normed.shape[0],
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        dcp_rank,
+        nope_spec=spec,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+    )
+    dst_rows = _dst_rows(page, slot, spec.page_size)
+    return scatter.scatter_unified(kv_cache, kv_c_normed, k_pe, spec, dst_rows=dst_rows)
+
+
+def update_sparse_mla_unified_kv_cache_dcp_jax(
+    kv_cache: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    dcp_rank: jax.Array,
+    *,
+    spec: SparseMLAKVCacheSpec,
+    dcp_size: int,
+    interleave_size: int,
+) -> jax.Array:
+    """Pure-XLA golden for `update_sparse_mla_unified_kv_cache_dcp`."""
+    _check_unified_inputs(kv_cache, kv_c_normed, spec)
+    page, slot = _get_dcp_page_and_slot(
+        kv_c_normed.shape[0],
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        dcp_rank,
+        nope_spec=spec,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+    )
+    return _scatter_unified_rows(kv_cache, spec, kv_c_normed, k_pe, page, slot)
 
 
 def _get_dcp_page_and_slot(

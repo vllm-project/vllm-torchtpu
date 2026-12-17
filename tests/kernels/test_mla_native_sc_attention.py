@@ -694,6 +694,53 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 np.asarray(lse).view(np.uint32), np.asarray(ref_lse).view(np.uint32)
             )
 
+    def test_dcp_prefix_and_overflow_match_full_width(self):
+        """Short, full and mixed programs reuse the same double buffers."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("SparseCore cache-layout attention requires a TPU")
+        problem = _build_problem(
+            np.random.default_rng(20261212),
+            k_scale=0.75,
+            query_tokens=48,
+            topk=2048,
+            num_heads=64,
+        )
+        rope = np.asarray(problem["tensorcore_rope"]).reshape(-1, 256, 128)
+        packed = jnp.asarray(native_sc_cache_layout.pack_rope_packed(rope[..., :64]))
+        counts = np.resize([1, 63, 64, 65, 511, 512, 513, 1024, 1151, 1152], 48)
+        counts[16:32] = 2048
+        counts[[32, 39, 47]] = [1153, 1536, 2048]
+        live = np.arange(2048) < counts[:, None]
+        indices = jnp.where(jnp.asarray(live), problem["topk"], -1)
+
+        def run(slots, use_live_rows=True):
+            return sparse_mla.sparse_ragged_paged_attention(
+                problem["q"],
+                problem["sparsecore_nope"],
+                packed,
+                indices,
+                problem["page_table"],
+                problem["cu_q_lens"],
+                problem["distribution"],
+                sm_scale=0.0625,
+                k_scale=0.75,
+                return_lse=True,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                attention_kernel_batch_size=8,
+                use_live_rows=use_live_rows,
+                sparsecore_gather_ring_slots=slots,
+                live_gather_all_chunks=True,
+            )
+
+        self.assertNotIn("dual1152", str(jax.make_jaxpr(lambda: run(4, False))()))
+        # Disabling the ring also disables its prefix specialization.
+        self.assertIn("dual1152", str(jax.make_jaxpr(lambda: run(4))()))
+        self.assertNotIn("dual1152", str(jax.make_jaxpr(lambda: run(0))()))
+        (reference, ref_lse), (out, lse) = jax.block_until_ready((run(0), run(4)))
+        np.testing.assert_array_equal(out, reference)
+        np.testing.assert_array_equal(lse, ref_lse)
+        self.assertTrue(np.isfinite(np.asarray(lse)).all())
+
     def test_topk_cap_validation(self):
         q = jnp.zeros((16, 8, HEAD_DIM), jnp.bfloat16)
         nope = jnp.zeros((16, 256, 128), jnp.uint32)

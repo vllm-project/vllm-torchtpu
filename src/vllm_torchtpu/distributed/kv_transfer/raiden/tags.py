@@ -27,6 +27,7 @@ TAG_GDN_SSM = "gdn.ssm"
 TAG_DSA_IDX = "dsa.idx"
 TAG_MLA_NOPE = "mla.nope"
 TAG_MLA_ROPE = "mla.rope"
+TAG_MLA_KV = "mla.kv"
 
 # DeepSeek-V4. Its logical caches alias one array at the same byte offset and
 # are told apart only by block ID, so every tag carries a ``.g{index}`` suffix

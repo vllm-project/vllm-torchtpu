@@ -544,6 +544,114 @@ def eval_spec_cos_sin(
     return rows
 
 
+def _gptj_perm_matrix(
+    head_size: int,
+    rotary_dim: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build `[head_size, head_size]` sparse `{0, +1, -1}` permutation matrix
+    `P` so `(x @ P)[..., 2i] = -x[..., 2i+1]`, `(x @ P)[..., 2i+1] = x[..., 2i]`
+    for `2i < rotary_dim` and `0` for trailing channels.
+
+    Every column has at most one non-zero entry (`+-1`), so `x @ P` is bit-exact
+    on the TPU MXU while avoiding strided `::2 / 1::2` slices and `stack(-1)`
+    that force XLA to insert `{2,1,0} <-> {0,1,2}` HBM layout copies.
+    """
+    idx = torch.arange(head_size, device=device)
+    row_eq = (idx[:, None] == (idx ^ 1)[None, :]) & (idx < rotary_dim)[:, None]
+    sign = torch.where(
+        (idx & 1) == 0,
+        torch.ones((), dtype=dtype, device=device),
+        torch.full((), -1.0, dtype=dtype, device=device),
+    )
+    return torch.where(
+        row_eq, sign[:, None], torch.zeros((), dtype=dtype, device=device)
+    )
+
+
+def _rotate_gptj_fp32_mxu(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    num_tokens: int,
+    head_size: int,
+    rotary_dim: int,
+) -> torch.Tensor:
+    """TPU MXU-friendly GPT-J FP32 RoPE keeping `{2,1,0}` minor-dim layout
+    (and avoiding `split`/`cat` when `rotary_dim < head_size`)."""
+    orig_dtype = x.dtype
+    cos_f32 = cos.to(torch.float32)
+    sin_f32 = sin.to(torch.float32)
+    cos_rot = torch.stack((cos_f32, cos_f32), dim=-1).reshape(num_tokens, rotary_dim)
+    sin_rot = torch.stack((sin_f32, sin_f32), dim=-1).reshape(num_tokens, rotary_dim)
+    if head_size > rotary_dim:
+        pad = head_size - rotary_dim
+        cos_full = torch.cat(
+            (
+                cos_rot,
+                torch.ones((num_tokens, pad), dtype=torch.float32, device=x.device),
+            ),
+            dim=-1,
+        )
+        sin_full = torch.cat(
+            (
+                sin_rot,
+                torch.zeros((num_tokens, pad), dtype=torch.float32, device=x.device),
+            ),
+            dim=-1,
+        )
+    else:
+        cos_full = cos_rot
+        sin_full = sin_rot
+
+    perm = _gptj_perm_matrix(head_size, rotary_dim, dtype=orig_dtype, device=x.device)
+    x_swap = torch.matmul(x, perm).to(torch.float32)
+    out = x.to(torch.float32) * cos_full.unsqueeze(-2) + x_swap * sin_full.unsqueeze(-2)
+    return out.to(orig_dtype)
+
+
+def extract_rotary_cos_sin(
+    rotary_emb: Any,
+    positions: torch.Tensor,
+    ref_tensor: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+    """Extract `(cos, sin, is_neox_style)` from a standard or in-graph RoPE
+    module, or return None if unsupported."""
+    if rotary_emb is None or positions.ndim > 1:
+        return None
+    rotary_dim = getattr(rotary_emb, "rotary_dim", None)
+    is_neox = getattr(rotary_emb, "is_neox_style", None)
+    if not isinstance(rotary_dim, int) or rotary_dim <= 0 or rotary_dim % 2 != 0:
+        return None
+    if not isinstance(is_neox, bool):
+        return None
+
+    pos_1d = positions.flatten()
+    spec = getattr(rotary_emb, "_in_graph_spec", None)
+    if spec is not None:
+        if spec.is_mrope or spec.rotary_dim != rotary_dim:
+            return None
+        target_dtype = ref_tensor.dtype if spec.match_query_dtype else spec.cache_dtype
+        cos_sin = eval_spec_cos_sin(spec, pos_1d, target_dtype)
+    else:
+        cache: Any = getattr(rotary_emb, "cos_sin_cache", None)
+        if cache is None or not isinstance(cache, torch.Tensor) or cache.ndim != 2:
+            return None
+        if hasattr(rotary_emb, "_match_cos_sin_cache_dtype"):
+            cache = rotary_emb._match_cos_sin_cache_dtype(ref_tensor)
+            if cache is None:
+                return None
+        cos_sin = cache.index_select(0, pos_1d)
+
+    if cos_sin.shape[-1] != rotary_dim:
+        return None
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    return cos, sin, is_neox
+
+
 def rotate_fp32(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -561,9 +669,25 @@ def rotate_fp32(
     """
     shape = x.shape
     x = x.view(num_tokens, -1, head_size)
+    if (
+        not is_neox_style
+        and x.device.type == "tpu"
+        and rotary_dim % 2 == 0
+        and head_size <= 256
+    ):
+        return _rotate_gptj_fp32_mxu(
+            x,
+            cos,
+            sin,
+            num_tokens=num_tokens,
+            head_size=head_size,
+            rotary_dim=rotary_dim,
+        ).reshape(shape)
     x_rot = ApplyRotaryEmb.forward_static(
         x[..., :rotary_dim], cos, sin, is_neox_style, enable_fp32_compute=True
     )
+    if rotary_dim == head_size:
+        return x_rot.reshape(shape)
     return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1).reshape(shape)
 
 

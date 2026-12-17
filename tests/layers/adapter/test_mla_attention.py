@@ -706,6 +706,25 @@ def test_sparse_mla_op_passes_the_gather_ring_setting(additional_config, expecte
     assert core.call_args.kwargs["sparsecore_gather_ring"] is expected
 
 
+@pytest.mark.parametrize(
+    "model_type,dense_v2,split_q,expected",
+    [
+        ("glm_moe_dsa", True, None, True),
+        ("glm_moe_dsa", True, True, True),
+        ("glm_moe_dsa", True, False, False),
+        ("glm_moe_dsa", False, None, False),
+        ("deepseek_v3", True, None, False),
+    ],
+)
+def test_glm52_sparse_mla_policy(monkeypatch, model_type, dense_v2, split_q, expected):
+    config = MagicMock()
+    config.model_config.hf_config.model_type = model_type
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_V2", dense_v2)
+    monkeypatch.setattr(envs, "TPU_MLA_SPARSE_SPLIT_Q", split_q)
+    assert attention_adapter._use_glm52_sparse_mla(config) is expected
+    assert not attention_adapter._use_glm52_sparse_mla(None)
+
+
 def test_gather_ring_setting_defaults_on_and_rejects_non_bool():
     assert attention_adapter.sparse_mla_sc_gather_ring(None) is True
     with pytest.raises(ValueError, match="tpu_sparse_mla_sc_gather_ring"):
@@ -2067,6 +2086,21 @@ def test_sparse_page_size_packs_rope_by_default_on_sparsecore(monkeypatch):
     )
     assert padded == 640 * block_size
 
+    (unified,) = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        3, block_size, 576, fp8
+    )
+    assert unified.shape == (3, block_size * 9 // 8, 128)
+    assert unified.token_bytes == 576
+    assert unified.rope_dim == 64
+    assert (
+        PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+            block_size, 576, fp8
+        )
+        == 576 * block_size
+        == padded - 64 * block_size
+    )
+
+    monkeypatch.setenv("TPU_SPARSE_MLA_UNIFIED_CACHE", "0")
     nope, rope = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
         3, block_size, 576, fp8
     )
@@ -2081,6 +2115,7 @@ def test_sparse_page_size_packs_rope_by_default_on_sparsecore(monkeypatch):
         == 576 * block_size
         == padded - 64 * block_size
     )
+    monkeypatch.delenv("TPU_SPARSE_MLA_UNIFIED_CACHE", raising=False)
 
     monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
     monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
