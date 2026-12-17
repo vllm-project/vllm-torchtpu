@@ -7126,6 +7126,11 @@ class TPUModelRunner(GPUModelRunner):
                         device=self.device,
                     )
 
+        # After the drafter: a draft that copies the target's LM head instead
+        # of sharing it gathers the [vocab, hidden] layout.
+        if envs.TPU_LM_HEAD_HIDDEN_MAJOR:
+            runner_utils.relayout_lm_head(self.model)
+
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.
             self._patch_rope_in_graph(
