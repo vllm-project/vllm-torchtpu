@@ -313,6 +313,8 @@ def step_runner(
         _shard_head_owner=None,
         _shard_candidates_this_step=lambda: False,
         _distributed_sampling_step_eligible=lambda: False,
+        _vps_step_eligible=lambda: False,
+        _submit_deferred_kv_loads=lambda: None,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
         vllm_config=SimpleNamespace(),

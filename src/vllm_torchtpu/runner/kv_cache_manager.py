@@ -1933,17 +1933,13 @@ class KVCacheManager:
                     "the block-major unified pool"
                 )
 
-    def _check_adapter_runner_state(self) -> None:
-        """Fail at init if a model adapter skipped runner state the step reads.
-
-        The adapter may store its own (e.g. deep-copied) config, so this only
-        checks that one is set, not that it is the scheduler's object.
-        """
+    def _check_adapter_runner_state(self, kv_cache_config: KVCacheConfig) -> None:
+        """Fail at init if a model adapter skipped runner state the step reads."""
         runner = self.runner
         missing = [
             name
             for name, ok in (
-                ("kv_cache_config", runner.kv_cache_config is not None),
+                ("kv_cache_config", runner.kv_cache_config is kv_cache_config),
                 ("attn_groups", bool(runner.attn_groups)),
                 ("kv_caches", bool(runner.kv_caches)),
             )
@@ -1977,14 +1973,6 @@ class KVCacheManager:
         if hasattr(kv_connector, "register_runner"):
             kv_connector.register_runner(self.runner)
 
-    def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
-        """Dummy slot mapping, not used anywhere in the TPU code flow. But
-        needed for upstream `_build_attention_metadata` call."""
-        self.runner.empty_slot_mappings = {
-            gid: torch.empty(0, device=self.runner.device)
-            for gid in range(len(kv_cache_config.kv_cache_groups))
-        }
-
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -1993,14 +1981,9 @@ class KVCacheManager:
             cache size of each layer
         """
         if self.model_adapter is not None:
-            # The manager keeps the bookkeeping that needs only the config and
-            # the runner paddings; the adapter owns the cache itself.
-            self._set_empty_slot_mappings(kv_cache_config)
             caches = self.model_adapter.initialize_kv_cache(kv_cache_config)
-            self._check_adapter_runner_state()
+            self._check_adapter_runner_state(kv_cache_config)
             self._register_kv_connector(caches)
-            if not self.runner.enforce_eager:
-                self.runner._precompile_substitute_placeholder_token()
             return
         assert kv_cache_config.num_blocks is not None, (
             "KVCacheConfig.num_blocks must be resolved by the scheduler"

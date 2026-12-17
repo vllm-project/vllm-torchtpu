@@ -80,8 +80,6 @@ def _verify_passthrough_compute_logits(
 ) -> bool:
     """True when ``model.compute_logits`` is absent or passes straight through
     ``owner.logits_processor(owner.lm_head, hidden_states, lm_head.bias)``."""
-    if getattr(type(model), "plain_compute_logits", False):
-        return True
     compute_logits = getattr(model, "compute_logits", None)
     if not callable(compute_logits):
         return True

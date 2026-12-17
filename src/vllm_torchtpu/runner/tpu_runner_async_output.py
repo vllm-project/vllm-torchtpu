@@ -26,9 +26,9 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import kvl_inwait
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -174,6 +174,37 @@ def logprobs_lists(
     return LogprobsTensors.cat(parts).tolists(cu_num_generated_tokens)
 
 
+# VLLM_TPU_PINNED_TOKEN_COPY: per (shape, dtype) a ring of preallocated pinned
+# host buffers the sampled tokens are copied into, instead of a fresh pageable
+# tensor whose pages the driver would have to pin and map on every step. A
+# buffer is reused after _PINNED_RING steps; `sampled_token_ids_cpu` copies out
+# of it at wait time, well within that window.
+_PINNED_RING = 8
+
+
+@dataclass
+class _PinnedRing:
+    buffers: list[torch.Tensor]
+    turn: int = 0
+
+
+_pinned: dict[tuple, _PinnedRing] = {}
+
+
+def _pinned_buffer(like: torch.Tensor) -> torch.Tensor:
+    key = (tuple(like.shape), like.dtype)
+    ring = _pinned.get(key)
+    if ring is None:
+        ring = _pinned[key] = _PinnedRing([])
+    if len(ring.buffers) < _PINNED_RING:
+        ring.buffers.append(torch.empty(like.shape, dtype=like.dtype, pin_memory=True))
+        out = ring.buffers[-1]
+    else:
+        out = ring.buffers[ring.turn % _PINNED_RING]
+    ring.turn += 1
+    return out
+
+
 @dataclass
 class AsyncTPUCopyState:
     """Async D2H copy state for sampled tokens.
@@ -200,12 +231,16 @@ class AsyncTPUCopyState:
     logprobs_max_cols: int | None = None
     # Device sources of `logprobs`, kept alive until the copy lands.
     _logprobs_tpu: list[LogprobsTensors] | None = None
+    # The chunks live in reused pinned buffers (VLLM_TPU_PINNED_TOKEN_COPY).
+    pinned: bool = False
     # VLLM_TPU_SERIALIZE_COPY_WAIT: the worker's async-output thread
     # (get_output) and its main thread (the deferred previous-results wait)
     # can wait on the same state at once; the lock lets only one synchronize.
     _wait_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )
+    # W0 serve mode: rank 0's report on the step (runner/w0_step.py).
+    w0_report: Any = None
     # q38 L6-H2 TOKEN-LISTS-ONCE (lever toklists): the issuing step's lever
     # state, fixed on the main thread when the copy is issued, so both consumers
     # of this copy take the same path.
@@ -219,9 +254,19 @@ class AsyncTPUCopyState:
         chunk_real_lens: list[int],
         logprobs: list[LogprobsChunk] | None = None,
         logprobs_max_cols: int | None = None,
+        w0_report: Any = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
-        chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
+        if w0_report is not None:
+            # Issued before the ready event below, which then covers it.
+            w0_report.start_copy()
+        pinned = envs.VLLM_TPU_PINNED_TOKEN_COPY
+        if pinned:
+            chunks_cpu = [
+                _pinned_buffer(t).copy_(t, non_blocking=True) for t in chunks_tpu
+            ]
+        else:
+            chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
         logprobs_tpu = None
         if logprobs:
             # get_output takes request i's logprobs rows from the chunk that
@@ -241,9 +286,11 @@ class AsyncTPUCopyState:
             chunk_real_lens=chunk_real_lens,
             copy_ready_event=copy_ready_event,
             chunks_tpu=chunks_tpu,
+            pinned=pinned,
             logprobs=logprobs or None,
             logprobs_max_cols=logprobs_max_cols if logprobs else None,
             _logprobs_tpu=logprobs_tpu,
+            w0_report=w0_report,
             l6_lists=_l6_ab.ACTIVE and _l6_ab.on("toklists"),
         )
 
@@ -259,18 +306,6 @@ class AsyncTPUCopyState:
     def wait(self) -> None:
         if self.completed:
             return
-        from vllm_torchtpu import envs
-
-        if not envs.VLLM_TPU_SERIALIZE_COPY_WAIT:
-            self._wait()
-            return
-        with self._wait_lock:
-            if not self.completed:
-                self._wait()
-
-    def _wait(self) -> None:
-        if kvl_inwait.ACTIVE:
-            kvl_inwait.at_copy_wait(self.copy_ready_event)
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._logprobs_tpu = None
@@ -476,6 +511,31 @@ def subtract_num_rejected_tokens(
     return seq_lens, positions
 
 
+def subtract_num_rejected_rows(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    next_tokens: torch.Tensor,
+    num_draft: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Subtracts the rejected counts of the previous verify's padded rows.
+
+    ``subtract_num_rejected_tokens`` on ``compute_num_rejected`` of the rows.
+    ``next_tokens`` ``[rows, K+1]`` and ``num_draft`` ``[rows]`` keep the
+    verify's padded row count, so a compiled form of this function is keyed on
+    request and token buckets only. Rows past the live requests carry counts
+    that no index selects.
+    """
+    return subtract_num_rejected_tokens(
+        seq_lens,
+        positions,
+        compute_num_rejected(next_tokens, num_draft),
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
 def extract_draft_token_ids(
     input_ids: torch.Tensor,
     logits_indices: torch.Tensor,
@@ -485,6 +545,98 @@ def extract_draft_token_ids(
     substitution) device ``input_ids``.
     """
     return input_ids[logits_indices[target_logits_indices + 1]]
+
+
+# The async-spec glue around the verify forward, compiled on TPU so each is one
+# program keyed on its input shapes alone (as eager ops, torch-tpu fuses them
+# with whatever the step dispatches around them). Both read the step's token
+# axis, so the runner's `_precompile_async_spec_glue` warms every token bucket
+# against every request-side shape they can see: the real spec-decode warmup
+# pairs large token buckets with only one request count, and a mid-serving
+# compile allocates HBM scratch. Other devices run the eager functions.
+_subtract_num_rejected_tokens_tpu = tpu_compile(subtract_num_rejected_tokens)
+_extract_draft_token_ids_tpu = tpu_compile(extract_draft_token_ids)
+
+
+def compiled_subtract_num_rejected_tokens(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`subtract_num_rejected_tokens`, as one compiled program on TPU."""
+    fn = (
+        _subtract_num_rejected_tokens_tpu
+        if positions.device.type == "tpu"
+        else subtract_num_rejected_tokens
+    )
+    return fn(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
+def _subtract_rejected_packed(
+    seq_lens_positions: torch.Tensor,
+    num_seq: int,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`subtract_num_rejected_tokens` on seq_lens and (1-D) positions
+    uploaded as one tensor, ``[seq_lens (num_seq), positions]``."""
+    return subtract_num_rejected_tokens(
+        seq_lens_positions[:num_seq],
+        seq_lens_positions[num_seq:],
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
+_subtract_rejected_packed_tpu = tpu_compile(_subtract_rejected_packed)
+
+
+def compiled_subtract_rejected_packed(
+    seq_lens_positions: torch.Tensor,
+    num_seq: int,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`compiled_subtract_num_rejected_tokens` for 1-D positions packed
+    behind seq_lens (one host-to-device transfer instead of two); same
+    values, as one compiled program on TPU."""
+    fn = (
+        _subtract_rejected_packed_tpu
+        if seq_lens_positions.device.type == "tpu"
+        else _subtract_rejected_packed
+    )
+    return fn(
+        seq_lens_positions,
+        num_seq,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
+def compiled_extract_draft_token_ids(
+    input_ids: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> torch.Tensor:
+    """`extract_draft_token_ids`, as one compiled program on TPU."""
+    fn = (
+        _extract_draft_token_ids_tpu
+        if input_ids.device.type == "tpu"
+        else extract_draft_token_ids
+    )
+    return fn(input_ids, logits_indices, target_logits_indices)
 
 
 def subtract_substitute_extract(
