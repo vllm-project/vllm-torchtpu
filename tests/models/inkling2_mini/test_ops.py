@@ -697,10 +697,11 @@ _SHARDED_CONV_REQS = [
 @pytest.mark.parametrize("tp_size", [2, 4, 16])
 @pytest.mark.parametrize("num_reqs", [8, 4], ids=["full", "padded"])
 def test_sharded_short_conv_matches_full(tp_size: int, num_reqs: int) -> None:
-    """Each rank's shard convolved with the summed exchange rows equals its
-    rows of the unsharded conv (the reference, and so the kernel), and every
-    rank writes the unsharded pool. At tp 16 a shard (2 rows) is shorter
-    than the history, so a lag reads two shards back."""
+    """Each rank's shard convolved with the summed exchange rows of the
+    ranks' partial sums equals its rows of the unsharded conv (the
+    reference, and so the kernel), and every rank writes the unsharded pool.
+    At tp 16 a shard (2 rows) is shorter than the history, so a lag reads two
+    shards back."""
     rng = np.random.default_rng(4)
     channels, chan_offset, width, num_slots = 16, 8, 40, 12
     max_num_seqs, num_tokens = 10, 32
@@ -719,10 +720,14 @@ def test_sharded_short_conv_matches_full(tp_size: int, num_reqs: int) -> None:
 
     shards = jnp.split(x, tp_size)
     ranks = [jnp.asarray([r], jnp.int32) for r in range(tp_size)]
+    # Partial sums that add up to x exactly: half of every row on each of two
+    # ranks (halving is exact in bf16 here), zero on the others.
+    half = x * jnp.asarray(0.5, x.dtype)
+    partials = [half, half] + [jnp.zeros_like(x)] * (tp_size - 2)
     exchange = jax.jit(sconv.exchange_rows, static_argnames=("tp_size", "history"))
     exchanged = sum(
-        exchange(s, meta[1], meta[2], r, tp_size=tp_size, history=_KERNEL - 1)
-        for s, r in zip(shards, ranks, strict=True)
+        exchange(p, meta[1], meta[2], tp_size=tp_size, history=_KERNEL - 1)
+        for p in partials
     )
     sharded = jax.jit(
         sconv.sharded_short_conv, static_argnames=("tp_size", "chan_offset")
@@ -812,8 +817,8 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
         tp_size, rank = 4, torch.empty(1, dtype=torch.int32)
         shard = torch.empty(t // tp_size, 32, dtype=torch.bfloat16)
         exchanged = sconv.inkling2_exchange_rows(
-            shard, query_start_loc=meta["query_start_loc"],
-            request_distribution=meta["request_distribution"], rank=rank,
+            x, query_start_loc=meta["query_start_loc"],
+            request_distribution=meta["request_distribution"],
             tp_size=tp_size, history=_KERNEL - 1,
         )  # fmt: skip
         assert exchanged.shape == ((tp_size - 1 + seqs) * (_KERNEL - 1), 32)

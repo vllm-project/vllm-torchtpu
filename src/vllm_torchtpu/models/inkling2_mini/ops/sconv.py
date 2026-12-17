@@ -157,9 +157,9 @@ def ragged_short_conv(
 
 def _pick_rows(index: jax.Array, rows: jax.Array) -> jax.Array:
     """``rows[index]`` for ``index`` ``[N]`` and ``rows`` ``[M, D]``, zero
-    where ``index`` is out of range: a one-hot matmul, exact for float
-    ``rows`` (one nonzero product per output), and far cheaper on TPU than
-    XLA's row gather."""
+    where ``index`` is out of range: a one-hot matmul, exact for finite bf16
+    ``rows`` (one nonzero product per output, f32 accumulation), and far
+    cheaper on TPU than XLA's row gather."""
     one_hot = index[:, None] == jnp.arange(rows.shape[0], dtype=index.dtype)
     picked = jnp.dot(
         one_hot.astype(rows.dtype), rows, preferred_element_type=jnp.float32
@@ -176,35 +176,40 @@ def _select(index: jax.Array, options: list[jax.Array]) -> jax.Array:
 
 
 def exchange_rows(
-    x_shard: jax.Array,
+    partial: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
-    rank: jax.Array,
     *,
     tp_size: int,
     history: int,
 ) -> jax.Array:
-    """The rows of a token-sharded conv input that other ranks need, zero
-    where another rank owns them, so that their sum over the ranks holds
-    every one of them.
+    """The rows of a token-sharded conv input that a rank needs beyond its
+    own shard, picked from this rank's partial sum ``[T, C]`` of the input:
+    their sum over the ranks is the input's rows.
 
     Rank ``r`` owns rows ``[r * S, (r + 1) * S)`` of the ``T = tp_size * S``
     tokens. Returns ``[(tp_size - 1 + max_num_seqs) * history, C]``: first the
-    last ``history`` rows of ranks ``0 .. tp_size - 2`` (the rows the lags of
-    the next rank's first tokens read), then the last ``history`` rows of each
-    request (its next carried state), oldest first.
+    last ``history`` rows of shards ``0 .. tp_size - 2`` (the rows the lags of
+    the next shard's first tokens read), then the last ``history`` rows of
+    each request (its next carried state), oldest first.
     """
-    shard_rows = x_shard.shape[0]
+    num_tokens, channels = partial.shape
+    shard_rows = num_tokens // tp_size
     _, qsl, _ = clip_query_start_loc(query_start_loc, request_distribution)
-    lag_rows = jnp.arange(history, dtype=jnp.int32) - history
-    shard_ends = jnp.arange(1, tp_size, dtype=jnp.int32) * shard_rows
-    rows = jnp.concatenate(
-        [
-            (shard_ends[:, None] + lag_rows).reshape(-1),
-            (qsl[1:, None] + lag_rows).reshape(-1),
-        ]
+    halos = [
+        partial[max(end - history, 0) : end]
+        for end in range(shard_rows, num_tokens, shard_rows)
+    ]
+    # A shard shorter than the history: its halo starts before row 0.
+    halos = [jnp.pad(h, ((history - h.shape[0], 0), (0, 0))) for h in halos]
+    # Few rows: a plain gather is cheap here, and reads only those rows.
+    tails = (qsl[1:, None] + jnp.arange(history, dtype=jnp.int32) - history).reshape(-1)
+    picked = jnp.where(
+        ((tails >= 0) & (tails < num_tokens))[:, None],
+        partial[jnp.clip(tails, 0, num_tokens - 1)],
+        0,
     )
-    return _pick_rows(rows - rank[0] * shard_rows, x_shard)
+    return jnp.concatenate([*halos, picked]).astype(partial.dtype)
 
 
 def sharded_short_conv(
@@ -225,7 +230,7 @@ def sharded_short_conv(
     ``[S, C]`` of a ``tp_size * S``-token step, same results.
 
     ``exchanged`` is the sum over the ranks of ``exchange_rows``: the rows the
-    shard's first lags read from the previous rank, and each request's last
+    shard's first lags read from the previous shard, and each request's last
     inputs, which every rank writes to the (replicated) pool. Slots and
     state rows are picked by one-hot matmuls rather than gathers.
     """
@@ -253,7 +258,7 @@ def sharded_short_conv(
     first = rank[0] * shard_rows
     token = first + jnp.arange(shard_rows, dtype=jnp.int32)
     sequence_ids = token_sequence_ids(qsl, shard_rows, first)
-    starts = jnp.arange(max_num_seqs, dtype=jnp.int32) == sequence_ids[:, None]
+    starts = jnp.arange(qsl.shape[0] - 1, dtype=jnp.int32) == sequence_ids[:, None]
     offset = token - jnp.sum(jnp.where(starts, qsl[:-1], 0), axis=1)
 
     seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
@@ -409,17 +414,16 @@ _dynamic_conv_op.register_fake(_fake_conv)
 
 
 def inkling2_exchange_rows(
-    x_shard: torch.Tensor,
+    partial: torch.Tensor,
     *,
     query_start_loc: torch.Tensor,
     request_distribution: torch.Tensor,
-    rank: torch.Tensor,
     tp_size: int,
     history: int,
 ) -> torch.Tensor:
-    """Torch entry of ``exchange_rows``; ``rank`` is a 1-element int32 tensor."""
+    """Torch entry of ``exchange_rows``."""
     return _exchange_rows_op(
-        x_shard, query_start_loc, request_distribution, rank, tp_size, history
+        partial, query_start_loc, request_distribution, tp_size, history
     )
 
 
@@ -457,18 +461,16 @@ def inkling2_sharded_short_conv(
 
 @pallas.jax_op("pallas::inkling2_mini_exchange_rows")
 def _exchange_rows_op(
-    x_shard: jax.Array,
+    partial: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
-    rank: jax.Array,
     tp_size: int,
     history: int,
 ) -> jax.Array:
     return exchange_rows(
-        x_shard,
+        partial,
         query_start_loc,
         request_distribution,
-        rank,
         tp_size=tp_size,
         history=history,
     )
@@ -476,16 +478,15 @@ def _exchange_rows_op(
 
 @_exchange_rows_op.register_fake
 def _(
-    x_shard: torch.Tensor,
+    partial: torch.Tensor,
     query_start_loc: torch.Tensor,
     request_distribution: torch.Tensor,
-    rank: torch.Tensor,
     tp_size: int,
     history: int,
 ) -> torch.Tensor:
-    del request_distribution, rank
+    del request_distribution
     rows = (tp_size - 1 + query_start_loc.shape[0] - 1) * history
-    return x_shard.new_empty((rows, x_shard.shape[1]))
+    return partial.new_empty((rows, partial.shape[1]))
 
 
 @pallas.jax_op("pallas::inkling2_mini_sharded_short_conv", donate_argnums=(0,))

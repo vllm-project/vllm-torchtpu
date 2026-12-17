@@ -18,7 +18,10 @@ from __future__ import annotations
 import torch
 from torch import nn
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import (
+    tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -133,27 +136,32 @@ class Inkling2ConvState(nn.Module, MambaBase):
 
     def conv_token_shard(
         self,
-        x_shard: torch.Tensor,
+        partial: torch.Tensor,
         taps: torch.Tensor,
         stream: int,
         tp_rank: torch.Tensor,
         tp_size: int,
     ) -> torch.Tensor:
-        """``conv`` of a static-tap stream on this TP rank's token shard
-        ``[T / tp_size, C]`` of a sequence-parallel step (``tp_rank`` a
-        1-element int32 tensor). One all-reduce of a few rows per request
-        brings each shard the rows its first lags read from the previous
-        shard and every rank the requests' next states."""
+        """``conv`` of a static-tap stream whose input is the sum over the TP
+        ranks of ``partial`` ``[T, C]``, on this rank's token shard ``[T /
+        tp_size, C]`` of a sequence-parallel step (``tp_rank`` a 1-element
+        int32 tensor). Beside the reduce-scatter of the shard, a small
+        all-reduce of a few partial rows per request brings each shard the
+        rows its first lags read from the previous shard and every rank the
+        requests' next states; it depends only on ``partial``, so it can run
+        while the reduce-scatter is in flight."""
+        x_shard = tensor_model_parallel_reduce_scatter(partial, 0)
         metadata = runtime_metadata(self.prefix)
         if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
             return x_shard
         assert metadata.mamba_state_indices is not None
+        # Its own sum of the partials: the halo and state rows may round
+        # differently from the same rows of the reduce-scattered shard.
         exchanged = tensor_model_parallel_all_reduce(
             sconv.inkling2_exchange_rows(
-                x_shard,
+                partial,
                 query_start_loc=metadata.query_start_loc,
                 request_distribution=metadata.request_distribution,
-                rank=tp_rank,
                 tp_size=tp_size,
                 history=taps.shape[0] - 1,
             )

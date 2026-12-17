@@ -56,7 +56,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
-    tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
@@ -136,10 +135,6 @@ class TokenShard:
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         return dense_sequence_parallel.all_gather_tokens(x, self.num_tokens)
-
-    def reduce(self, partial: torch.Tensor) -> torch.Tensor:
-        """This rank's rows of the sum of the ranks' ``partial``."""
-        return tensor_model_parallel_reduce_scatter(partial, 0)
 
 
 def rms_norm(
@@ -722,12 +717,12 @@ class Inkling2DecoderLayer(nn.Module):
         caches: Inkling2VisitCaches,
         shard: TokenShard | None,
     ) -> torch.Tensor:
-        """A sublayer output's short conv; a partial sum under ``shard``,
-        reduce-scattered first."""
+        """A sublayer output's short conv; under ``shard``, of the sum over
+        the ranks of the partial sum ``x``, on this rank's rows."""
         if shard is None:
             return caches.conv_state.conv(x, taps, stream)
         return caches.conv_state.conv_token_shard(
-            shard.reduce(x), taps, stream, shard.rank, shard.size
+            x, taps, stream, shard.rank, shard.size
         )
 
 
