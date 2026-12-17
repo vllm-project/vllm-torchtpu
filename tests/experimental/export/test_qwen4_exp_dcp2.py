@@ -1608,3 +1608,138 @@ def test_forward_megakernel_reads_whole_last_selection_before_bind_restore(
     assert torch.equal(out[3], expected_sel)
     # _bind_all_weights restores the module attribute so traced tensors do not leak.
     assert whole.last_selection is None
+
+
+def test_qsa_attend_skips_unused_indexer_weights_under_shared_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Qwen4ExpQSA.attend runs a shared-selection op, it must not read
+    indexer weights that the kernel dead-code-eliminates (q_layernorm for any
+    shared op; index_qk_proj and k_layernorm too for main-KV-only shared ops).
+    Otherwise export's _draft_params prunes those weights and later lowering
+    captures live unbound device tensors."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.attention import (
+        QSAMetadata,
+        Qwen4ExpQSA,
+    )
+
+    captured_args: list[tuple[object, ...]] = []
+
+    def _make_op() -> object:
+        def _fake_op(
+            *args: object, **kwargs: object
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            captured_args.append(args)
+            q = args[0]
+            assert isinstance(q, torch.Tensor)
+            return (
+                torch.zeros((q.shape[0], 16), dtype=q.dtype),
+                torch.full((q.shape[0], 512), -1, dtype=torch.int32),
+            )
+
+        return _fake_op
+
+    q_ln_w = torch.ones((128,), dtype=torch.bfloat16)
+    k_ln_w = torch.full((128,), 2.0, dtype=torch.bfloat16)
+    idx_calls: list[int] = []
+
+    def _index_qk_proj(x: torch.Tensor) -> torch.Tensor:
+        idx_calls.append(int(x.shape[0]))
+        return torch.full((x.shape[0], 640), 3.0, dtype=x.dtype)
+
+    bt_md = SimpleNamespace(block_tables=torch.zeros((1, 1), dtype=torch.int32))
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.experimental.attention.get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={
+                "mtp.attn.raw_ring": bt_md,
+                "mtp.attn": bt_md,
+                "mtp.attn.compressed_k": bt_md,
+            }
+        ),
+    )
+
+    fake_self = SimpleNamespace(
+        pooled=True,
+        prefix="mtp.attn",
+        main_cache_name="mtp.attn",
+        compressed_cache_name="mtp.attn.compressed_k",
+        cache_owners=(torch.zeros((1,)),),
+        _op=_make_op(),
+        _rows_op=_make_op(),
+        _shared_ops=(_make_op(), _make_op()),
+        _shared_main_kv_op=_make_op(),
+        _shared_rows_main_kv_op=_make_op(),
+        _selection_source=torch.zeros((4, 512), dtype=torch.int32),
+        _functional_selection=True,
+        _functional_selection_rows=None,
+        _main_kv_only_all=True,
+        fp8_kv=False,
+        index_n_heads=4,
+        index_head_dim=128,
+        q_proj=lambda x: torch.zeros((x.shape[0], 16), dtype=x.dtype),
+        k_proj=lambda x: torch.zeros((x.shape[0], 16), dtype=x.dtype),
+        v_proj=lambda x: torch.zeros((x.shape[0], 16), dtype=x.dtype),
+        q_norm=SimpleNamespace(weight=torch.ones((128,), dtype=torch.bfloat16)),
+        k_norm=SimpleNamespace(weight=torch.ones((128,), dtype=torch.bfloat16)),
+        indexer=SimpleNamespace(
+            index_qk_proj=_index_qk_proj,
+            q_layernorm=SimpleNamespace(weight=q_ln_w),
+            k_layernorm=SimpleNamespace(weight=k_ln_w),
+        ),
+        rope_cache=torch.zeros((1,)),
+        write_selection_sink=lambda _sel: None,
+    )
+    hidden = torch.zeros((4, 2560), dtype=torch.bfloat16)
+    positions = torch.zeros((4,), dtype=torch.int32)
+    md = QSAMetadata(
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+        context_lens=torch.tensor([4], dtype=torch.int32),
+        state_slots=torch.zeros((1,), dtype=torch.int32),
+        main_block_table=torch.zeros((1, 1), dtype=torch.int32),
+        compressed_block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+
+    # 1. Main-KV-only step 0 (rows!=None): must skip index_qk_proj, q_ln, k_ln.
+    Qwen4ExpQSA.attend_with_indices(
+        fake_self,  # type: ignore[arg-type]
+        hidden,
+        positions,
+        md,
+        rows=torch.tensor([3], dtype=torch.int32),
+    )
+    assert idx_calls == [], (
+        f"index_qk_proj must not run under main_kv_only: {idx_calls}"
+    )
+    args0 = captured_args[-1]
+    assert isinstance(args0[3], torch.Tensor) and args0[3].shape == (4, 640)
+    assert args0[6] is not q_ln_w and args0[6].shape == (128,)
+    assert args0[7] is not k_ln_w and args0[7].shape == (128,)
+
+    # 2. Main-KV-only loop step (rows=None, main_kv_only=True): must also skip all 3.
+    Qwen4ExpQSA.attend_with_indices(
+        fake_self,  # type: ignore[arg-type]
+        hidden[:1],
+        positions[:1],
+        md,
+        main_kv_only=True,
+    )
+    assert idx_calls == []
+    args1 = captured_args[-1]
+    assert isinstance(args1[3], torch.Tensor) and args1[3].shape == (1, 640)
+    assert args1[6] is not q_ln_w
+    assert args1[7] is not k_ln_w
+
+    # 3. Non-main-KV-only shared step: still needs index_qk_proj & k_ln, skips q_ln.
+    fake_self._main_kv_only_all = False
+    Qwen4ExpQSA.attend_with_indices(
+        fake_self,  # type: ignore[arg-type]
+        hidden,
+        positions,
+        md,
+        rows=torch.tensor([3], dtype=torch.int32),
+    )
+    assert idx_calls == [4]
+    args2 = captured_args[-1]
+    assert args2[6] is not q_ln_w
+    assert args2[7] is k_ln_w
