@@ -561,6 +561,13 @@ def patch_load_model_deps(
         dp_vocab_parallel, "check_layers_sharded_over_dp", lambda m: False
     )
     monkeypatch.setattr(
+        dp_vocab_parallel,
+        "prebuild_embed_rows",
+        lambda model, max_tokens, vllm_config: events.append(
+            ("embed_rows", max_tokens)
+        ),
+    )
+    monkeypatch.setattr(
         distributed_sampling, "get_vocab_parallel_sampling_config", lambda c: None
     )
     monkeypatch.setattr(rope_in_graph_flag, "in_graph_enabled", lambda c: False)
@@ -641,6 +648,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         _initialize_pallas_kernels=lambda: events.append("kernels"),
         _install_model_all_reduce=lambda: events.append("all_reduce"),
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
+        _max_decode_tokens=lambda: 1,
         _update_num_xla_graphs=lambda case: events.append(case),
     )
     TPUModelRunner.load_model(runner)
@@ -654,6 +662,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         ("routing_counts", counting),
         "all_reduce",
         "hier_rs",
+        ("embed_rows", 1),
         "load_model",
         "on_load",
     ]

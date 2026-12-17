@@ -314,6 +314,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/pcp_kv_gather.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
+    # The owned-row embedding lookup (`pallas::dp_vocab_embed_rows`), whose
+    # mesh and body this module builds with `jax_op`.
+    "vllm_torchtpu/layers/adapter/dp_vocab_parallel.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
     # torch custom-op boundary Dynamo cannot see through, and the kernel they
     # export is chosen from their source, so an edit here has to invalidate

@@ -70,6 +70,14 @@ EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 # so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 
+# With TPU_DP_VOCAB_PARALLEL, each rank sends only the embedding rows it owns
+# to their engines with one ragged all-to-all over DP in decode token buckets,
+# instead of reduce-scattering every engine's lookup partial. Off by default.
+# TODO: flip the default to true once a same-rig decode A/B of Qwen3.5 with
+# TPU_DP_VOCAB_PARALLEL under DP x TP on v7x and v6e shows no step slower with
+# it on; remove this key one release after the default flips to true.
+DP_VOCAB_EMBED_ROWS_KEY = "tpu_dp_vocab_embed_rows"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",
