@@ -7097,7 +7097,7 @@ class TPUModelRunner(GPUModelRunner):
             self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
         self._dp_vocab_logits = dp_vocab_parallel.check_layers_sharded_over_dp(
             self.model
-        )
+        ) and dp_vocab_parallel.shards_lm_head(self.vllm_config)
         # Only compute_selected_logits is padded to the DP-wide row count; a
         # layout that selects the logits rows itself (context parallelism,
         # which TPU_DP_VOCAB_PARALLEL turns off) would bypass the padding.
@@ -7266,11 +7266,26 @@ class TPUModelRunner(GPUModelRunner):
             moe_routing_counts.setup(self.model, self.device, counts_dir)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
+        # After every EP mesh is built: it checks their device order.
+        dp_vocab_parallel.prebuild_embed_rows(
+            self.model, self._max_decode_tokens(), self.vllm_config
+        )
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
         self._update_num_xla_graphs("load_model")
         model_hooks(self).on_load(self)
+
+    def _max_decode_tokens(self) -> int:
+        """The token bucket of a decode step at max_num_reqs requests, each
+        with its speculative tokens. Those can exceed max_num_batched_tokens
+        (the largest bucket); a step's tokens never do, hence the min."""
+        spec = self.speculative_config
+        spec_tokens = int(spec.num_speculative_tokens or 0) if spec is not None else 0
+        return _get_padded_token_len(
+            self.num_tokens_paddings,
+            min(self.max_num_reqs * (1 + spec_tokens), self.num_tokens_paddings[-1]),
+        )
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce
@@ -8205,16 +8220,11 @@ class TPUModelRunner(GPUModelRunner):
     def _max_spec_verify_len(self) -> int:
         """The longest verify chunk's padded_logits_length.
 
-        A verify chunk samples at most num_reqs * (K + 1) positions, which can
-        exceed max_num_batched_tokens (the largest bucket); logits rows never
-        do, hence the min.
+        A verify chunk samples at most num_reqs * (K + 1) positions, one per
+        token of a decode step (`_max_decode_tokens`).
         """
         assert self.speculative_config is not None
-        k = self.speculative_config.num_speculative_tokens
-        return _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
+        return self._max_decode_tokens()
 
     @contextlib.contextmanager
     def _precompile_timed(self, name: str):

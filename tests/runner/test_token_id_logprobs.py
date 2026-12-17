@@ -479,6 +479,7 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
     runner._spec_verify_bucket_reachable = (
         TPUModelRunner._spec_verify_bucket_reachable.__get__(runner)
     )
+    runner._max_decode_tokens = TPUModelRunner._max_decode_tokens.__get__(runner)
     runner._max_spec_verify_len = TPUModelRunner._max_spec_verify_len.__get__(runner)
 
     TPUModelRunner._precompile_gather_logprobs(runner)

@@ -79,6 +79,14 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# With TPU_DP_VOCAB_PARALLEL, each rank sends only the embedding rows it owns
+# to their engines with one ragged all-to-all over DP in decode token buckets,
+# instead of reduce-scattering every engine's lookup partial. Off by default.
+# TODO: flip the default to true once a same-rig decode A/B of Qwen3.5 with
+# TPU_DP_VOCAB_PARALLEL under DP x TP on v7x and v6e shows no step slower with
+# it on; remove this key one release after the default flips to true.
+DP_VOCAB_EMBED_ROWS_KEY = "tpu_dp_vocab_embed_rows"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
