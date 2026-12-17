@@ -227,16 +227,10 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_SEED_FUSED: bool = False
     VLLM_TPU_SPEC_TAIL_COMPILED: bool = False
     VLLM_TPU_SPEC_TAIL_REJ_PAD: bool = False
-    VLLM_TPU_DRAFT_ASM_FOLD: bool = False
-    VLLM_TPU_DRAFT_ASM_CHECK_STEPS: int = 0
-    VLLM_TPU_DRAFT_ASM_AB: str = ""
-    VLLM_TPU_DRAFT_ASM_CARRY_LOOP: bool = False
-    VLLM_TPU_DRAFT_ASM_ONE: bool = False
-    VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB: str = ""
-    VLLM_TPU_DRAFT_ASM_ONE_AB: str = ""
-    VLLM_TPU_DRAFT_ASM_CAP: bool = False
-    VLLM_TPU_DRAFT_SEED_DEVICE_INDICES: bool = False
-    VLLM_TPU_PROPOSE_DEVICE_CONSTANTS: bool = False
+    VLLM_TPU_PD_PROMPT_TAIL: int = 0
+    VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT: bool = False
+    # q38 L4 SEEDFIX: seeded requests sample from their per-request generators.
+    VLLM_TPU_SEEDED_SAMPLING: bool = False
 
 
 def env_with_choices(
