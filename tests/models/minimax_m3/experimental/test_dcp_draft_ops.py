@@ -70,8 +70,41 @@ def _to_torch(a) -> torch.Tensor:
     return torch.from_numpy(np.asarray(a).copy())
 
 
+# Barrier timeout of the TPU case, where ranks wait for each other's device
+# work (including first-call compiles) one rank at a time.
+_DEVICE_BARRIER_TIMEOUT = 300.0
+
+
 class _Group(TPCollectiveMock):
-    """A DCP group of `world_size` thread-ranks meeting at a barrier."""
+    """A DCP group of `world_size` thread-ranks meeting at a barrier.
+
+    With ``device_lock`` (the TPU case) one rank thread at a time drives the
+    device: a rank holds the lock while it runs and drops it only while it
+    waits at the barrier. Exchanged tensors cross through host memory, so a
+    rank's device work is finished (and any device error raised in that rank)
+    before another rank uses its result.
+    """
+
+    def __init__(self, tp_size: int, device_lock=None):
+        super().__init__(tp_size)
+        self.device_lock = device_lock
+
+    def exchange(
+        self, tensor: torch.Tensor, name: str | None = None
+    ) -> list[torch.Tensor]:
+        if self.device_lock is None:
+            return super().exchange(tensor, name)
+        device = tensor.device
+        host = tensor.cpu()
+        self.device_lock.release()
+        try:
+            self.storage[self.rank.value] = host
+            self.barrier.wait(timeout=_DEVICE_BARRIER_TIMEOUT)
+            parts = list(self.storage)
+            self.barrier.wait(timeout=_DEVICE_BARRIER_TIMEOUT)
+        finally:
+            self.device_lock.acquire()
+        return [part.to(device) for part in parts]
 
     @property
     def world_size(self) -> int:
@@ -118,18 +151,26 @@ def _ops(dcp, kv_heads, k_scale, v_scale, causal):
     return dict(write=write, attend=attend, block=block)
 
 
-def _run_ranks(dcp, fn):
-    group = _Group(dcp)
+def _run_ranks(dcp, fn, serial=False):
+    """``fn(rank)`` on `dcp` thread-ranks; ``serial`` runs one rank's device
+    work at a time (see `_Group`)."""
+    lock = threading.Lock() if serial else None
+    group = _Group(dcp, lock)
     results: list = [None] * dcp
     errors: list = []
 
     def run(rank):
         group.rank.value = rank
+        if lock is not None:
+            lock.acquire()
         try:
             results[rank] = fn(rank)
         except BaseException as e:  # surface in the main thread
             errors.append(e)
             group.barrier.abort()
+        finally:
+            if lock is not None:
+                lock.release()
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(ops_mod, "get_dcp_group", lambda: group)
@@ -240,7 +281,7 @@ def _check_match_dense(dcp, replicas, cache_dtype, causal, out_of_range, real):
         )
         return out.cpu()
 
-    outputs = _run_ranks(dcp, rank_step)
+    outputs = _run_ranks(dcp, rank_step, serial=real)
 
     def stored(x):  # the bytes the cache holds, read back
         x = x.to(torch.bfloat16).float()

@@ -315,7 +315,10 @@ def test_permuted_router_emits_physical_ids(monkeypatch, seed):
     w2 = torch.randn(num_logical, inter, hidden, dtype=torch.float64) * 0.2
 
     def route(weight, bias):
-        scores = torch.sigmoid(x @ weight.T)
+        # Per-expert dot products, so each score does not depend on the row's
+        # position in the gate weight: a BLAS matmul may sum a permuted row in
+        # another order (thread count, tail tiles) and differ by one ulp.
+        scores = torch.sigmoid((x[:, None, :] * weight[None, :, :]).sum(-1))
         _, ids = torch.topk(scores + bias, topk, dim=-1)
         w = scores.gather(1, ids)
         return ids, w / w.sum(-1, keepdim=True)
