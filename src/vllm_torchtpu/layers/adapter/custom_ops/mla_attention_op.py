@@ -1126,22 +1126,58 @@ class VllmTPUIndexer(Indexer):
     ) -> torch.Tensor:
         q, _ = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
-        q_pe, q_nope = torch.split(
-            q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
-        )
         k_pe, k_nope, weights = self._project_k(hidden_states)
 
-        q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
-        # Note: RoPE (NeoX) can introduce extra leading dimensions during
-        # compilation so we need to reshape back to token-flattened shapes
-        q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
-        k_pe = k_pe.reshape(-1, 1, self.rope_dim)
+        extracted = (
+            rope_in_graph.extract_rotary_cos_sin(rotary_emb, positions, q)
+            if q.device.type == "tpu"
+            and self.rope_dim < self.head_dim
+            and self.head_dim <= 256
+            else None
+        )
+        if (
+            extracted is not None
+            and not extracted[2]
+            and extracted[0].shape[-1] * 2 == self.rope_dim
+        ):
+            # Rotate `[T, n_head, head_dim]` in place via MXU permutation without
+            # splitting `q_pe`/`q_nope` or concatenating them back.
+            cos, sin, is_neox = extracted
+            num_tokens = q.shape[0]
+            q = rope_in_graph.rotate_fp32(
+                q,
+                cos,
+                sin,
+                num_tokens=num_tokens,
+                head_size=self.head_dim,
+                rotary_dim=self.rope_dim,
+                is_neox_style=is_neox,
+            )
+            k_pe = rope_in_graph.rotate_fp32(
+                k_pe.unsqueeze(1),
+                cos,
+                sin,
+                num_tokens=num_tokens,
+                head_size=self.rope_dim,
+                rotary_dim=self.rope_dim,
+                is_neox_style=is_neox,
+            ).reshape(-1, 1, self.rope_dim)
+            k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
+        else:
+            q_pe, q_nope = torch.split(
+                q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+            )
+            q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
+            # Note: RoPE (NeoX) can introduce extra leading dimensions during
+            # compilation so we need to reshape back to token-flattened shapes
+            q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
+            k_pe = k_pe.reshape(-1, 1, self.rope_dim)
 
-        # `rotary_emb` is shape-preserving; `q_pe` is already
-        # [num_tokens, n_head, rope_dim].
-        q = torch.cat([q_pe, q_nope], dim=-1)
-        # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
-        k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
+            # `rotary_emb` is shape-preserving; `q_pe` is already
+            # [num_tokens, n_head, rope_dim].
+            q = torch.cat([q_pe, q_nope], dim=-1)
+            # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
+            k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
 
         # we only quant q here since k quant is fused with cache insertion
         q = q.view(-1, self.head_dim)
