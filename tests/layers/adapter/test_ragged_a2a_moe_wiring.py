@@ -24,6 +24,7 @@ from vllm.distributed import parallel_state
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu import decode_switches
 from vllm_torchtpu.distributed import ep_mesh
+from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter import ragged_a2a_moe as ragged_a2a
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.ragged_a2a_moe import CAPACITY_ROW_TILE
@@ -40,6 +41,18 @@ def _fake_vllm_config(max_num_seqs, compile_sizes, dp, draft_tokens=0):
         compilation_config=SimpleNamespace(compile_sizes=compile_sizes),
         parallel_config=SimpleNamespace(data_parallel_size=dp),
     )
+
+
+def _set_env(monkeypatch, **values):
+    """Set (a str) or unset (None) env vars, dropping any value an earlier
+    ``monkeypatch.setattr(envs, ...)`` left on the module, so ``envs`` reads
+    the environment again."""
+    for name, value in values.items():
+        monkeypatch.delitem(vars(envs), name, raising=False)
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
 
 
 def _capture_op_keywords(monkeypatch, mesh_shape, owner_combine=False):
@@ -66,7 +79,11 @@ def _capture_op_keywords(monkeypatch, mesh_shape, owner_combine=False):
 
     monkeypatch.setattr(ragged_a2a.pallas, "jax_op", _jax_op)
     ragged_a2a._get_op(
-        topk=10, activation="silu", rhs_quant_dtype=None, owner_combine=owner_combine
+        topk=10,
+        activation="silu",
+        rhs_quant_dtype=None,
+        local_num_experts=16,
+        owner_combine=owner_combine,
     )
     return seen
 
@@ -123,9 +140,12 @@ def test_routed_rows_per_decode_step_zero_without_config(monkeypatch):
 def test_ragged_a2a_op_threshold_covers_the_ep_decode_step(
     monkeypatch, max_num_seqs, compile_sizes, draft_tokens, expected
 ):
-    monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", None, raising=False)
-    monkeypatch.setattr(envs, "TPU_MOE_A2A_CAPACITY", 2.0, raising=False)
-    monkeypatch.setattr(envs, "TPU_MOE_A2A_ROUTE_CAPACITY", 3.0, raising=False)
+    _set_env(
+        monkeypatch,
+        ONEHOT_MOE_PERMUTE_THRESHOLD=None,
+        TPU_MOE_A2A_CAPACITY="2",
+        TPU_MOE_A2A_ROUTE_CAPACITY="3",
+    )
     sc_info = SimpleNamespace(num_lanes=16, num_cores=2, num_subcores=16)
     monkeypatch.setattr(
         fused_moe_gmm.pltpu,
@@ -141,6 +161,114 @@ def test_ragged_a2a_op_threshold_covers_the_ep_decode_step(
     assert seen["capacity_factor"] == 2.0
     assert seen["route_factor"] == 3.0
     assert seen["capacity_row_tile"] == CAPACITY_ROW_TILE
+
+
+@pytest.mark.parametrize(
+    "local,placed,rows,routes,expected",
+    [
+        # 16 or more experts per rank (512 at DP 8 x TP 4, or at DP 32 x
+        # TP 1): x2.5 / x3, or x2 / x2 for a placed layer.
+        (16, False, None, None, (2.5, 3.0)),
+        (16, True, None, None, (2.0, 2.0)),
+        (64, True, None, None, (2.0, 2.0)),
+        # Fewer experts per rank follow their count and the placement: 512
+        # at DP 16 x TP 4 hold 8 per rank; 128 at DP 8 x TP 4, or 512 at
+        # DP 32 x TP 4, hold 4.
+        (8, True, None, None, (4.0, 4.0)),
+        (15, False, None, None, (4.0, 5.0)),
+        (8, False, None, None, (4.0, 5.0)),
+        (4, True, None, None, (7.0, 7.0)),
+        (7, False, None, None, (7.0, 8.5)),
+        # Explicit factors win, each on its own, 0 included.
+        (8, True, "2.5", "3", (2.5, 3.0)),
+        (4, False, "3.5", None, (3.5, 8.5)),
+        (16, True, None, "2.5", (2.0, 2.5)),
+        (16, False, "0", "", (0.0, 3.0)),
+        (8, True, "1.5", "0", (1.5, 0.0)),
+        # A placed layer's unset routes follow its rows, explicit ones too.
+        (16, True, "3", None, (3.0, 3.0)),
+        (8, True, "2.5", "", (2.5, 2.5)),
+    ],
+)
+def test_capacity_defaults_follow_the_experts_per_rank_and_placement(
+    monkeypatch, local, placed, rows, routes, expected
+):
+    _set_env(monkeypatch, TPU_MOE_A2A_CAPACITY=rows, TPU_MOE_A2A_ROUTE_CAPACITY=routes)
+    assert ragged_a2a.capacity_factors(local, placed=placed) == expected
+
+
+def test_placed_and_linear_layers_get_their_own_ops_and_factors(monkeypatch):
+    """At 16 members (DP16 x TP4, 28 requests x 4 tokens per engine), a layer
+    TPU_EXPERT_PLACEMENT places and a layer it leaves in linear placement get
+    separate ops, each built and logged with its own factors."""
+    _set_env(
+        monkeypatch,
+        TPU_MOE_A2A_CAPACITY=None,
+        TPU_MOE_A2A_ROUTE_CAPACITY=None,
+        USE_MOE_SPARSE_CORE="1",
+        ONEHOT_MOE_PERMUTE_THRESHOLD=None,
+    )
+    sc_info = SimpleNamespace(num_lanes=16, num_cores=2, num_subcores=16)
+    monkeypatch.setattr(
+        fused_moe_gmm.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(
+            chip_version=pltpu.ChipVersion.TPU_7X, sparse_core=sc_info
+        ),
+    )
+    cfg = _fake_vllm_config(28, [112, 1024], 16, draft_tokens=3)
+    cfg.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(num_experts=512))
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(
+        ragged_a2a, "get_dp_tp_mesh", lambda: SimpleNamespace(shape={"dp": 16, "tp": 4})
+    )
+    monkeypatch.setattr(ragged_a2a, "_OPS", {})
+    factors, lines = [], []
+
+    def _ragged_a2a_moe(*args, **kwargs):
+        factors.append((kwargs["capacity_factor"], kwargs["route_factor"]))
+
+    monkeypatch.setattr(ragged_a2a, "ragged_a2a_moe", _ragged_a2a_moe)
+    monkeypatch.setattr(
+        ragged_a2a,
+        "logger",
+        SimpleNamespace(
+            info=lambda msg, *args: lines.append(msg % args),
+            info_once=lambda *args: None,
+        ),
+    )
+
+    class _Op:
+        def register_fake(self, fn):
+            pass
+
+    def _jax_op(name, fn, **kwargs):
+        fn(*range(len(kwargs["input_partition_specs"])))
+        return _Op()
+
+    monkeypatch.setattr(ragged_a2a.pallas, "jax_op", _jax_op)
+    get_op, placements = ragged_a2a._get_op, []
+
+    def _get_op(**kwargs):
+        placements.append(kwargs["placed"])
+        return get_op(**kwargs)
+
+    monkeypatch.setattr(ragged_a2a, "_get_op", _get_op)
+    # 512 experts over 64 ranks: 8 per rank.
+    placed = _layer(local_experts=8, experts_per_token=10)
+    linear = _layer(local_experts=8, experts_per_token=10)
+    setattr(placed, expert_placement.EXPERT_ORDER_ATTR, tuple(range(512))[::-1])
+    ragged_a2a.prebuild_ragged_a2a_moe(placed, SimpleNamespace(), activation="silu")
+    ragged_a2a.prebuild_ragged_a2a_moe(linear, SimpleNamespace(), activation="silu")
+    # The placement alone tells the two ops apart.
+    assert placements == [True, False] and len(ragged_a2a._OPS) == 2
+    assert factors == [(4.0, 4.0), (4.0, 5.0)]
+    assert lines == [
+        "Ragged A2A MoE capacity x4 (routes x4) | decode step: 1056 of 1792 rows, "
+        "1152 of 17920 routes per rank",
+        "Ragged A2A MoE capacity x4 (routes x5) | decode step: 1056 of 1792 rows, "
+        "1408 of 17920 routes per rank",
+    ]
 
 
 @pytest.mark.parametrize("skip", ["0", "1"])
@@ -223,7 +351,7 @@ def test_send_index_layout_needs_the_row_scatter(monkeypatch):
 WORLD, RANK = 8, 3
 
 
-def _layer(**overrides):
+def _layer(local_experts=8, **overrides):
     par = dict(use_ep=True, tp_size=1, ep_size=WORLD, ep_rank=RANK)
     cfg = dict(
         is_sequence_parallel=False, pcp_size=1, experts_per_token=2, num_experts=64
@@ -231,7 +359,8 @@ def _layer(**overrides):
     for key, value in overrides.items():
         (par if key in par else cfg)[key] = value
     return SimpleNamespace(
-        moe_config=SimpleNamespace(moe_parallel_config=SimpleNamespace(**par), **cfg)
+        moe_config=SimpleNamespace(moe_parallel_config=SimpleNamespace(**par), **cfg),
+        w13_weight=torch.empty(local_experts, 1, 1),
     )
 
 
@@ -276,11 +405,14 @@ def test_admission_names_what_the_exchange_cannot_serve(
 
 
 @pytest.mark.parametrize("scaled", [True, False])
-def test_prebuild_arms_the_method_and_builds_its_ops(monkeypatch, scaled):
+@pytest.mark.parametrize("placed", [False, True])
+def test_prebuild_arms_the_method_and_builds_its_ops(monkeypatch, scaled, placed):
     built = []
     monkeypatch.setattr(ragged_a2a, "_get_op", lambda **kw: built.append(kw))
     method = SimpleNamespace()
     layer = _layer()
+    if placed:
+        setattr(layer, expert_placement.EXPERT_ORDER_ATTR, (1, 0, 3, 2))
     assert not ragged_a2a.ragged_a2a_supported(method)
     ragged_a2a.prebuild_ragged_a2a_moe(layer, method, activation="silu", scaled=scaled)
     assert ragged_a2a.ragged_a2a_supported(method)
@@ -289,6 +421,55 @@ def test_prebuild_arms_the_method_and_builds_its_ops(monkeypatch, scaled):
     assert getattr(layer, decode_switches.OWNER_COMBINE_ATTR) is False
     assert [kw["shared"] for kw in built] == [False]
     assert all(kw["scaled"] is scaled and kw["topk"] == 2 for kw in built)
+    # The layer's placement and experts per rank pick its capacity factors,
+    # also in the forwards.
+    assert all(kw["placed"] is placed for kw in built)
+    assert all(kw["local_num_experts"] == 8 for kw in built)
+    assert getattr(layer, ragged_a2a.PLACED_ATTR) is placed
+
+
+@pytest.mark.parametrize("placed", [False, True])
+def test_forward_takes_the_op_prebuild_built(monkeypatch, placed):
+    """The forward hands its layer's recorded placement and its experts per
+    rank to the op lookup, so it finds the op prebuild built at weight load
+    instead of building another while it is traced."""
+    monkeypatch.setattr(
+        ragged_a2a, "get_dp_tp_mesh", lambda: SimpleNamespace(shape={"dp": 2, "tp": 4})
+    )
+    monkeypatch.setattr(ragged_a2a, "_OPS", {})
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(ragged_a2a, "ragged_a2a_moe", lambda *args, **kwargs: None)
+    called = []
+
+    class _Op:
+        def register_fake(self, fn):
+            pass
+
+        def __call__(self, *args):
+            called.append(self)
+            return args[0]
+
+    monkeypatch.setattr(ragged_a2a.pallas, "jax_op", lambda name, fn, **kw: _Op())
+    layer = _layer(local_experts=4)
+    if placed:
+        setattr(layer, expert_placement.EXPERT_ORDER_ATTR, tuple(range(32))[::-1])
+    ragged_a2a.prebuild_ragged_a2a_moe(layer, SimpleNamespace(), activation="silu")
+    (op,) = ragged_a2a._OPS.values()
+    tokens, hidden = 4, 8
+    ragged_a2a.ragged_a2a_fused_moe_gmm(
+        torch.zeros(tokens, hidden),
+        layer.w13_weight,
+        torch.zeros(4, 1, hidden),
+        torch.zeros(4, 1, 1),
+        torch.zeros(4, 1, hidden),
+        torch.zeros(tokens, 2),
+        torch.zeros(tokens, 2, dtype=torch.int32),
+        torch.zeros((), dtype=torch.int32),
+        topk=2,
+        activation="silu",
+        placed=getattr(layer, ragged_a2a.PLACED_ATTR),
+    )
+    assert called == [op] and len(ragged_a2a._OPS) == 1
 
 
 def _dp2_tp4_layout(monkeypatch, **changes):

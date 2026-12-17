@@ -156,8 +156,8 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_RAGGED_A2A: bool = False
-    TPU_MOE_A2A_CAPACITY: float = 2.5
-    TPU_MOE_A2A_ROUTE_CAPACITY: float = 3.0
+    TPU_MOE_A2A_CAPACITY: float | None = None
+    TPU_MOE_A2A_ROUTE_CAPACITY: float | None = None
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
@@ -386,6 +386,20 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
         return value
 
     return _get_nonnegative_float_env
+
+
+def env_optional_nonnegative_float(env_name: str) -> Callable[[], float | None]:
+    """Optional float knob (finite and >= 0 when set; unset or empty reads as
+    ``None``)."""
+    parse_float = env_nonnegative_float(env_name, 0.0)
+
+    def _get_optional_nonnegative_float_env() -> float | None:
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
+            return None
+        return parse_float()
+
+    return _get_optional_nonnegative_float_env
 
 
 def env_str(env_name: str, default: str) -> Callable[[], str]:
@@ -1167,13 +1181,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
     # Ragged all-to-all exchange: size the per-rank token rows and local routes
     # at this many times their uniform-routing mean (exact: a step that does
-    # not fit runs the full-size exchange). 0 = always full size.
-    "TPU_MOE_A2A_CAPACITY": env_nonnegative_float("TPU_MOE_A2A_CAPACITY", 2.5),
+    # not fit runs the full-size exchange). 0 = always full size. Unset = by the
+    # experts per rank: 2.5 from 16 (2 for a layer TPU_EXPERT_PLACEMENT places),
+    # 4 from 8, 7 below (layers.adapter.ragged_a2a_moe.capacity_factors).
+    "TPU_MOE_A2A_CAPACITY": env_optional_nonnegative_float("TPU_MOE_A2A_CAPACITY"),
     # The local routes' factor (0 = TPU_MOE_A2A_CAPACITY): real routing skews
     # routes more than rows. Both factors are capped at 2 where the full-size
-    # exchange stays on the one-hot path (its rerun is cheap there).
-    "TPU_MOE_A2A_ROUTE_CAPACITY": env_nonnegative_float(
-        "TPU_MOE_A2A_ROUTE_CAPACITY", 3.0
+    # exchange stays on the one-hot path (its rerun is cheap there). Unset = by
+    # the experts per rank and the layer's placement (see capacity_factors).
+    "TPU_MOE_A2A_ROUTE_CAPACITY": env_optional_nonnegative_float(
+        "TPU_MOE_A2A_ROUTE_CAPACITY"
     ),
     # Row-quantize MoE activations to fp8 before the DP/PCP all-gather and
     # restore them on arrival, so the gather moves one byte per element

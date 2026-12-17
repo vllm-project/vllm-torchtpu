@@ -81,6 +81,7 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import (
 )
 from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
     OWNER_SHARED_OUTPUT_ATTR,
+    PLACED_ATTR,
     admit_ragged_a2a,
     prebuild_ragged_a2a_moe,
     ragged_a2a_enabled,
@@ -470,6 +471,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 # expert's partial into the routed op.
                 shared_output=getattr(layer, OWNER_SHARED_OUTPUT_ATTR),
                 owner_combine=getattr(layer, decode_switches.OWNER_COMBINE_ATTR),
+                placed=getattr(layer, PLACED_ATTR),
             )
 
         use_pipelined = enable_pipelined_collective_and_compute()
