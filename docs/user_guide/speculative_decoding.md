@@ -112,6 +112,7 @@ With `--decode-context-parallel-size` (DCP) above 1, each draft attention layer 
 - Requires `--disable-hybrid-kv-cache-manager`. The draft layer must share the target's single KV cache group, so the server rejects at startup: the hybrid KV cache manager (on by default), models with Mamba or linear-attention layers (for example GDN hybrids such as `Qwen3.5`, which cannot turn the hybrid manager off), and the unified KV block pool.
 - The draft layer's KV page must match the target's at `--block-size` (same KV heads per rank and head size). Otherwise the attention layers' page sizes differ and the server rejects at startup, for example a `draft_tensor_parallel_size` 1 draft that holds more KV heads on each rank than the target.
 - The draft KV takes more HBM: a draft page holds a whole DCP block (`--block-size` × DCP tokens) on every rank, so the draft KV bytes per rank grow by the DCP factor, and fewer KV blocks fit in the same memory.
+- A draft model may instead keep a layer's KV DCP-sharded like the target's and supply the attention of that layer itself (`DraftDcpAttentionProvider` in `vllm_torchtpu/layers/adapter/draft_dcp_attention.py`). Its page is then `--block-size` tokens of every KV head of the DCP group (`max(1, DCP / kv_head_replicas)` KV heads, where `kv_head_replicas` is the tensor-parallel ranks per draft KV head) on each rank, instead of a whole DCP block (`--block-size` × DCP tokens) of the rank's own KV heads.
 
 ---
 

@@ -678,14 +678,34 @@ def test_drop_traced_module_refs_skips_heap_scan_without_aot_compiles(monkeypatc
     get_objects.assert_not_called()
 
 
+def _warmup_worker(
+    *,
+    capture_model=None,
+    megakernel=None,
+    register_kv_connector_caches=None,
+    additional_config=None,
+    **worker_attrs,
+):
+    """Build a stand-in worker for compile_or_warm_up_model tests (CPU pinning off)."""
+    runner = SimpleNamespace(
+        capture_model=(lambda: None) if capture_model is None else capture_model,
+        _megakernel=megakernel,
+    )
+    if register_kv_connector_caches is not None:
+        runner.register_kv_connector_caches = register_kv_connector_caches
+    return SimpleNamespace(
+        model_runner=runner,
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(
+            additional_config={} if additional_config is None else additional_config
+        ),
+        **worker_attrs,
+    )
+
+
 def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     """The dropped graphs must still be collectable when the heap is frozen."""
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=lambda: None, _megakernel=None),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        # CPU pinning is off (the default), so no pinning runs.
-        vllm_config=SimpleNamespace(additional_config={}),
-    )
+    worker = _warmup_worker()
     calls = []
 
     with (
@@ -1262,11 +1282,9 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
 
     def worker(pin, numa_bind=False):
-        return SimpleNamespace(
-            model_runner=SimpleNamespace(capture_model=lambda: None, _megakernel=None),
-            compilation_config=SimpleNamespace(compilation_time=0.0),
+        return _warmup_worker(
+            additional_config={cpu_pinning.KEY: pin},
             speculative_config=None,
-            vllm_config=SimpleNamespace(additional_config={cpu_pinning.KEY: pin}),
             parallel_config=SimpleNamespace(numa_bind=numa_bind),
             rank=3,
             local_rank=1,
@@ -1331,12 +1349,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
 
 def test_warmup_freezes_heap_and_reports_compilation_time():
     capture_model = MagicMock()
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=capture_model, _megakernel=None),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        # CPU pinning is off (the default).
-        vllm_config=SimpleNamespace(additional_config={}),
-    )
+    worker = _warmup_worker(capture_model=capture_model)
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs") as drop,
@@ -1360,18 +1373,15 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     """The megakernel's post-warmup hook runs once, after capture_model (the
     stock precompile and the draft warmups)."""
     events = []
-    runner = SimpleNamespace(capture_model=lambda: events.append("capture"))
-    runner._megakernel = (
-        SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
-        if with_megakernel
-        else None
+    worker = _warmup_worker(
+        capture_model=lambda: events.append("capture"),
+        megakernel=(
+            SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
+            if with_megakernel
+            else None
+        ),
     )
-    worker = SimpleNamespace(
-        model_runner=runner,
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        # CPU pinning is off (the default).
-        vllm_config=SimpleNamespace(additional_config={}),
-    )
+    runner = worker.model_runner
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
@@ -1542,15 +1552,11 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
     events: list[str] = []
     cpu_group = object()
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            capture_model=lambda: events.append("capture_model"),
-            register_kv_connector_caches=lambda: events.append(
-                "register_kv_connector_caches"
-            ),
+    worker = _warmup_worker(
+        capture_model=lambda: events.append("capture_model"),
+        register_kv_connector_caches=lambda: events.append(
+            "register_kv_connector_caches"
         ),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        vllm_config=SimpleNamespace(additional_config={}),
     )
 
     with (
@@ -1719,13 +1725,9 @@ def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
     deferred KV connector initialization does not apply."""
     monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", elastic_ep)
     register_kv_connector_caches = MagicMock()
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            capture_model=MagicMock(),
-            register_kv_connector_caches=register_kv_connector_caches,
-        ),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        vllm_config=SimpleNamespace(additional_config=additional_config),
+    worker = _warmup_worker(
+        register_kv_connector_caches=register_kv_connector_caches,
+        additional_config=additional_config,
     )
 
     with (
@@ -2351,6 +2353,86 @@ class TestRaidenRLWeightSync:
         worker.update_weights({"uuid": 2})
         worker.finish_weight_update()
         assert not worker.has_incomplete_weight_update()
+
+    def test_delta_layers_forwarded_and_metrics_separate_from_checksums(self):
+        _, worker = self._make_raiden_worker(tp_size=1)
+        fake_sync = MagicMock()
+        fake_sync.auto_h2d = False
+        fake_sync.delta_enabled = False
+        fake_sync.matches_binding.return_value = True
+        fake_sync.checksums.return_value = {"__grand_total__": 1.0}
+        fake_sync.metrics.return_value = {
+            "last_h2d_time_ms": 2.5,
+            "h2d_tail_ms": 2.5,
+        }
+        fake_sync.resolve_delta_layers.side_effect = ValueError("bad delta_layers")
+        delta = {"model.norm.weight": {"capacity": 8, "trainer_shards": [1]}}
+        with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
+                return_value=1,
+            ),
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
+                return_value=0,
+            ),
+            patch(
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
+                return_value=fake_sync,
+            ) as mock_cls,
+        ):
+            # Delta OFF: delta_layers is omitted from RaidenWorkerSync.
+            worker.init_weight_transfer_engine({"job_name": "rollout"})
+            assert "delta_layers" not in mock_cls.call_args.kwargs
+            # Delta ON: delta_layers is forwarded to RaidenWorkerSync.
+            worker.weight_transfer_engine._sync = None
+            worker.init_weight_transfer_engine(
+                {"job_name": "rollout", "delta_layers": delta}
+            )
+            assert mock_cls.call_args.kwargs["delta_layers"] == delta
+            # Invalid re-init spec fails before tearing down the live binding.
+            bad = {"x": {"capacity": 1}}
+            with pytest.raises(ValueError, match="delta_layers"):
+                worker.init_weight_transfer_engine(
+                    {"job_name": "rollout", "delta_layers": bad}
+                )
+            fake_sync.resolve_delta_layers.assert_called_once_with(bad)
+            fake_sync.shutdown.assert_not_called()
+
+        # Checksums stay empty when verify_weights=False; metrics live on
+        # get_weight_transfer_metrics().
+        worker.start_weight_update()
+        worker.update_weights({"uuid": 1})
+        assert worker.get_weight_transfer_checksums() == {}
+        assert worker.get_weight_transfer_metrics()["h2d_tail_ms"] == 2.5
+        worker.update_weights({"uuid": 2, "verify_weights": True})
+        assert worker.get_weight_transfer_checksums() == {"__grand_total__": 1.0}
+        worker.finish_weight_update()
+
+    def test_get_weight_mesh_shapes_is_read_only(self):
+        from tests.weight_sync._fakes import Qwen2ForCausalLM
+        from vllm_torchtpu.weight_sync import raiden_worker_sync
+
+        cfg, worker = self._make_raiden_worker(tp_size=2, with_engine=False)
+        model = Qwen2ForCausalLM(tp_size=2)
+        worker.model_runner.get_model.return_value = model
+        with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
+                return_value=2,
+            ),
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
+                return_value=1,
+            ),
+            patch.object(raiden_worker_sync, "_get_ws_lib") as mock_ws_lib,
+        ):
+            shapes = worker.get_weight_mesh_shapes()
+        # Works without a configured engine and never touches tpu_sync.
+        mock_ws_lib.assert_not_called()
+        assert shapes["model.embed_tokens.weight"] == [2, 1]
+        assert shapes["model.layers.0.self_attn.qkv_proj.weight"] == [1, 2]
+        assert shapes["model.layers.0.input_layernorm.weight"] == [1]
 
 
 def _run_spawn_probes():

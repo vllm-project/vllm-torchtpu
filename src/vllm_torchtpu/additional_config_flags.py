@@ -26,8 +26,9 @@ if TYPE_CHECKING:
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 
-# Opt-in remote token-owner scatter in tokamax routing MoE
-# (`TPU_USE_ROUTING_MOE=1` with per-device tokens). Off by default.
+# Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
+# with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
+# by default.
 # TODO: Which choice is faster depends on the TPU generation. Once each
 # generation has numbers, pick the default per generation and keep this key as
 # an override.
@@ -44,6 +45,11 @@ ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 # VLLM_ELASTIC_EP_SCALE_UP_LAUNCH forces eager registration. Host-side startup
 # sequencing only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
+
+# Opt-in startup log line with the engine's parallel configuration. Off by
+# default. It changes no compiled graph, so it is listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
 
 def additional_config_bool(
