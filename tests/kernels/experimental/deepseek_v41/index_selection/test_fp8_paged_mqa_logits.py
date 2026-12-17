@@ -621,8 +621,9 @@ def test_gathered_pair_logits_across_banks():
     np.testing.assert_array_equal(scores, expected)
 
 
+@pytest.mark.parametrize("resident", [True, False])
 @pytest.mark.tpu_test
-def test_gathered_logits_signed_heads_and_split_windows():
+def test_gathered_logits_signed_heads_and_split_windows(monkeypatch, resident):
     _require_tpu_v7()
     rng = np.random.default_rng(173)
     block, capacity = 8, 4096
@@ -633,28 +634,39 @@ def test_gathered_logits_signed_heads_and_split_windows():
     # segment: exclusive blocks 20..36 precede shared blocks 0..14.
     logical = np.full((5, 256), -1, np.int32)
     logical[0, :32] = [*range(20, 37), *range(15)]
-    logical[1, :18] = [*range(15), 37, 38, 39]
-    logical[2, :19] = np.arange(19)
-    logical[3, :23] = np.arange(8, 31)
+    # Both pairs extend beyond token 1280, so the later MXU fragments
+    # and the weighted head reduction contribute to visible scores.
+    logical[1, :215] = [*range(15), *range(37, 237)]
+    logical[2, :204] = np.arange(204)
+    logical[3, :212] = np.arange(8, 220)
     logical[4, :12] = np.arange(12)
-    spans = np.array([[0, 17], [17, 15], [0, 8], [8, 11], [0, 12]], np.int32)
-    lengths = np.array([285, 315, 150, 246, 91], np.int32)
+    spans = np.array([[0, 17], [17, 15], [0, 8], [8, 196], [0, 12]], np.int32)
+    lengths = np.array([285, 1891, 1629, 1757, 91], np.int32)
     windows = sparse_logits.candidate_windows(
         jnp.asarray(logical), jnp.asarray(spans), jnp.asarray(lengths), block
     )
     np.testing.assert_array_equal(windows[0], [0, 136, 125, 256])
     q = jnp.asarray(rng.normal(size=(5, 32, 128)), jnp.float8_e4m3fn)
     weights = rng.uniform(-0.15, 0.15, (5, 32)).astype(np.float32)
-    got = np.asarray(
-        sparse_logits.fp8_gathered_mqa_logits(
-            q,
-            jnp.asarray(pool),
-            jnp.asarray(weights),
-            windows,
-            query_start_loc=jnp.array([0, 2, 4, 5], jnp.int32),
-            output_width=2048,
+    # The query residency decision is made at trace time.
+    if not resident:
+        monkeypatch.setattr(sparse_logits, "_RESIDENT_QUERY_BYTES", 0)
+    assert (q.nbytes <= sparse_logits._RESIDENT_QUERY_BYTES) == resident
+    scorer = sparse_logits.fp8_gathered_mqa_logits
+    scorer.clear_cache()
+    try:
+        got = np.asarray(
+            scorer(
+                q,
+                jnp.asarray(pool),
+                jnp.asarray(weights),
+                windows,
+                query_start_loc=jnp.array([0, 2, 4, 5], jnp.int32),
+                output_width=2048,
+            )
         )
-    )
+    finally:
+        scorer.clear_cache()
     expected = np.full((5, 2048), -np.inf, np.float32)
     dequant = np.asarray(decoded).reshape(3, capacity, 128)
     for row, group in enumerate((0, 0, 1, 1, 2)):
