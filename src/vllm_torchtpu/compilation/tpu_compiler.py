@@ -102,10 +102,12 @@ _PEER_POLL_S = 0.5
 # Suffix of the marker a rank leaves next to an artifact it compiled but could
 # not save (save failed, nothing serializable), so the ranks waiting for that
 # artifact stop waiting at once instead of after TPU_PRECOMPILE_PEER_WAIT_S.
-# It holds the graph fingerprint, so only a waiter tracing the same graph
-# stops. Markers older than this process are left over from an earlier run and
-# are ignored; one written this run is minutes newer than the process start,
-# so clock skew between the host and a shared cache filesystem does not matter.
+# It holds the graph fingerprint: a marker with the same fingerprint makes a
+# waiter compile at once, and under the static scheduler a marker with another
+# fingerprint sends the waiter to the per-subgroup claim. Markers older than
+# this process are left over from an earlier run and are ignored; one written
+# this run is minutes newer than the process start, so clock skew between the
+# host and a shared cache filesystem does not matter.
 _FAILED_SUFFIX = ".failed"
 _FP_SUFFIX = ".fp"
 _PROCESS_START = time.time()
@@ -1263,9 +1265,11 @@ class TpuCompilerAdaptor(CompilerInterface):
     def _mark_failed(self, key: str, fingerprint: str) -> None:
         """Tell this host's waiting ranks that this rank will not save `key`.
 
-        The marker holds `fingerprint`, so only ranks tracing the same graph
-        stop waiting. Writing it (not just opening it) also refreshes the mtime
-        of a marker left by an earlier run.
+        The marker holds `fingerprint`: a waiter with the same fingerprint
+        compiles at once, and under the static scheduler a marker with another
+        fingerprint sends the waiter to the per-subgroup claim. Writing it (not
+        just opening it) also refreshes the mtime of a marker left by an
+        earlier run.
         """
         assert self.cache_dir is not None
         marker = os.path.join(self.cache_dir, key + _FAILED_SUFFIX)

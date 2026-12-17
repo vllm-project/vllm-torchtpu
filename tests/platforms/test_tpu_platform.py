@@ -1519,7 +1519,9 @@ class TestTpuPlatform:
             "TORCH_TPU_DP_MASTER_ADDR",
             "TORCH_TPU_DP_MASTER_PORT",
         ):
-            monkeypatch.delenv(var, raising=False)
+            # Set before deleting so monkeypatch also removes vars that started unset.
+            monkeypatch.setenv(var, "")
+            monkeypatch.delenv(var)
         vllm_config.cache_config.block_size = 16
         vllm_config.scheduler_config.async_scheduling = False
         vllm_config.parallel_config.data_parallel_size = 2

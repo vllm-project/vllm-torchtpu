@@ -907,4 +907,5 @@ def test_batched_videos_chunking_matches_reference(
         )
         assert ref.num_video_patches > budget, label
         _assert_describes_video(ref.text, f"Unchunked {label}")
+        _assert_describes_video(out.text, label)
         _assert_matches_reference(ref, out, label)
