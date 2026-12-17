@@ -593,19 +593,25 @@ class Inkling2Attention(nn.Module):
         if not self.is_local:
             kv_inputs += [rows_proj("k_dyn_proj", xk), rows_proj("v_dyn_proj", xv)]
         # Block d of [size, rows, width]: rank d's heads, then the inputs of
-        # its KV heads.
-        pieces = [x.reshape(rows, size, -1) for x in (q, rel)]
+        # its KV heads. q travels alone, so it reaches the attention kernel
+        # contiguous: a view of it out of a wider buffer is a slow relayout.
+        pieces = [rel.reshape(rows, size, -1)]
         pieces.append(rows_proj("attn_sink_proj", xq).reshape(rows, size, -1))
         pieces += [rows_proj.per_rank_kv(x) for x in kv_inputs]
         widths = [x.shape[-1] for x in pieces]
         send = torch.cat([x.transpose(0, 1) for x in pieces], dim=-1)
         # All rows, cut to the token count as ``TokenShard.gather`` cuts them.
         num_tokens = shard.num_tokens
+        q = shard.exchange(q.reshape(rows, size, -1).transpose(0, 1))
+        q = (
+            q.flatten(0, 1)
+            .narrow(0, 0, num_tokens)
+            .view(num_tokens, self.num_heads, -1)
+        )
         received = shard.exchange(send).flatten(0, 1).narrow(0, 0, num_tokens)
-        q, rel, sink, k, v, *dyn = received.split(widths, dim=-1)
-        # Copies of the slices first: a view of a slice lowers to a copy of all
+        rel, sink, k, v, *dyn = received.split(widths, dim=-1)
+        # A copy of the slice first: a view of a slice lowers to a copy of all
         # of ``received``.
-        q = q.contiguous().view(num_tokens, self.num_heads, -1)
         rel = rel.contiguous().view(num_tokens, self.num_heads, -1)
         if tau is not None:
             # On all rows, as in ``forward``. ``tau``'s rows come from the
