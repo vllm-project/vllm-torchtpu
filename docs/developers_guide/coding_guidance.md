@@ -125,9 +125,14 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
 - **R-2.4** Name kernels and modules by **functionality, not by model**
   (`ragged_paged_attention/`, `quantized_matmul/`, `kernel_hd64.py`). A
   functional name states what it does, when it is useful, and what can be
-  deleted without collateral damage. A model-named kernel directory is only
-  acceptable for a genuinely model-specific architecture component, and it
-  must not become the home for reusable pieces — factor those out.
+  deleted without collateral damage. Under `kernels/` and other shared
+  directories, a model-named directory is only acceptable for a genuinely
+  model-specific architecture component, and it must not become the home for
+  reusable pieces — factor those out. A model directory (`models/<model>/`) may
+  hold that model's own code and its copies (R-3.2), even when another model
+  could use it later. When a second model needs it, the model's own code moves
+  to a shared home; a copy does not move, its changes merge into the shared
+  original it came from and the copy is deleted.
 - **R-2.5** **Write against the pinned versions.** The JAX / libtpu /
   torch-tpu / vLLM pins in `pyproject.toml` are load-bearing (startup patches
   in `env_override.py` and `__init__.py` depend on them). No `hasattr`/
@@ -191,10 +196,27 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
     Moving `TPUModelRunner` onto Model Runner V2 retires the package
     ([tracking issue](https://github.com/vllm-project/vllm-torchtpu/issues/3723)).
 
-- **R-3.2** **No per-model forks of shared layers.** New models extend or
-  subclass the common attention/MoE/RoPE implementation — never carry private
-  copies. If the common path can't express what a model needs, extend the
-  common path.
+- **R-3.2** **Shared code is extended, not forked; model directories copy on
+  write.** In shared code, extend the common attention/MoE/RoPE layer or kernel
+  when it can't express what a model needs; do not add a near-copy next to it.
+  A model that needs to specialize a shared layer, op or kernel for itself may
+  copy it into its model directory (`models/<model>/`, or
+  `models/<model>/experimental/` while it is still being measured) and change
+  the copy there. A model directory is defined in [Model
+  directories](model_directories.md); the legacy `models/vllm/` package is not
+  one and takes no copies. Each copy that runs behind a `jax_op` (a kernel, op
+  or layer copy) goes under a `kernels/`, `ops/` or `adapter/` folder there
+  (for example `models/<model>/experimental/kernels/`), or the model directory
+  registers its path with `register_compile_cache_key`, because the compile
+  cache key hashes model-directory files only under those three folders and the
+  registered paths. The copy's header records the source path and commit. The
+  model owners own the copy from then on, including keeping it working when the
+  pinned vLLM changes, and the shared original stays unchanged for other
+  models. A change that helps other models goes into the shared original, and
+  when a second model needs a copy's changes they merge into the shared
+  original instead of the copy moving next to it (a near-copy); a bug fix in a
+  shared original or in one copy is checked against every copy made from the
+  same source.
 - **R-3.3** Shared logic has a designated home (`layers/core/quantization.py`,
   `layers/core/utils.py`, `utils.py`). When flagging duplication, name the
   exact target file, not just "dedupe".
