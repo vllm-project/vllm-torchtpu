@@ -210,6 +210,9 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
     VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
+    VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
+    VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
     VLLM_TPU_ARRIVAL_TOUCH: bool = False
     VLLM_TPU_PIN_WAITING_PREFIX: bool = False
     VLLM_TPU_PIN_WAITING_MAX_FRAC: float = 0.35
@@ -1448,6 +1451,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
+    ),
+    # Scheduler: pin Mamba "align" prefix-cache checkpoints until their
+    # request is freed and free them after its KV
+    # (core/mamba_checkpoint_retention.py). Default off. Host-only.
+    "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION": env_bool(
+        "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", default=False
+    ),
+    # Scheduler: the Mamba checkpoint a request resumed from stays pinned with
+    # its own checkpoints until the request is freed, then leaves after its KV;
+    # also enables checkpoint retention on its own
+    # (core/mamba_checkpoint_retention.py). Default off. Host-only.
+    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT": env_bool(
+        "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", default=False
+    ),
+    # Scheduler: a steady decode step skips the per-group KV cache
+    # bookkeeping when no group's state can change; the same blocks are
+    # allocated, cached and freed (core/kv_decode_fast_path.py). Host-only.
+    "VLLM_TPU_KV_DECODE_FAST_PATH": env_bool(
+        "VLLM_TPU_KV_DECODE_FAST_PATH", default=False
     ),
     # Scheduler: on request arrival (Scheduler.add_request), rotate any
     # already-cached unreferenced HBM prefix blocks and resident host-tier

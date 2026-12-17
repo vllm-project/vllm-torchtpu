@@ -101,6 +101,10 @@ PATCHES = (
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
+        "vllm_torchtpu.distributed.kv_transfer.connector_names:_register_tpu_kv_connectors",
+        _ENGINE,
+    ),
+    Patch(
         "vllm_torchtpu:_patch_vllm_hybrid_pcp_block_sizes",
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_hybrid_pcp_block_sizes",
@@ -126,7 +130,19 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    Patch(
+        "vllm_torchtpu.core.mamba_checkpoint_retention:"
+        "patch_mamba_checkpoint_retention",
+        _ENGINE,
+    ),
+    Patch(
+        "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu.offload.lookup_log:patch_prefix_lookup_log", _ENGINE),
+    # After every patch of the KV cache manager, its groups and the block
+    # pool: it checks the functions it encodes as they are installed.
+    Patch("vllm_torchtpu.core.kv_decode_fast_path:patch_kv_decode_fast_path", _ENGINE),
     Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
     # Refresh cached prefix LRU on arrival (inert unless VLLM_TPU_ARRIVAL_TOUCH).
     Patch("vllm_torchtpu.core.arrival_touch:patch_arrival_touch", _ENGINE),

@@ -235,6 +235,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Producer handoff prompt alignment runs in the scheduler before forward;
     # compiled graphs see the same bucketed inputs regardless of its value.
     "TPU_RAIDEN_HANDOFF_ALIGN_TOKENS",
+    # Scheduler Mamba prefix-cache checkpoint retention (host-only).
+    "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
+    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    # Scheduler steady-state decode KV bookkeeping fast path (host-only).
+    "VLLM_TPU_KV_DECODE_FAST_PATH",
     # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
     "VLLM_TPU_ARRIVAL_TOUCH",
     "VLLM_TPU_PIN_WAITING_PREFIX",
