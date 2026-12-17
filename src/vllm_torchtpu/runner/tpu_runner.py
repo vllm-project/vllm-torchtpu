@@ -14803,11 +14803,15 @@ class TPUModelRunner(GPUModelRunner):
         logits: torch.Tensor,
         *,
         temp_dtype: torch.dtype | None = None,
+        padded_num_reqs: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # `logits` gives the dtype and device, and the row count unless
+        # `padded_num_reqs` is given (spec_verify_inputs.verify_inputs passes
+        # a chunk's full logits).
         return self._padded_sampling_params(
             cur_start_idx,
             cur_end_idx,
-            logits.shape[0],
+            logits.shape[0] if padded_num_reqs is None else padded_num_reqs,
             temp_dtype or logits.dtype,
             logits.device,
         )
