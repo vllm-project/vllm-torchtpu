@@ -6293,7 +6293,14 @@ def test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count(monkeypatch,
     [rows, 1] source through the real `_pad_substitute_source`, at a row
     count the substitution precompile warmed: 64 rows is no num_reqs bucket,
     so it pads to the multi-chunk count. Off (the default), it parks the 64
-    rows as before."""
+    rows as before.
+
+    The recompile check: `_substitute_placeholder_token` is counted with a
+    Dynamo CompileCounter. After the real precompile, the next step's real
+    `_apply_async_token_substitution` from the parked source compiles no new
+    program with the field on; off, it compiles one (so the count can fail)."""
+    from torch._dynamo.testing import CompileCounter
+
     if on:
         turn_on(monkeypatch, warm_parked_substitution_sources=True)
     monkeypatch.setattr(
@@ -6303,8 +6310,27 @@ def test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count(monkeypatch,
     monkeypatch.setattr(
         tpu_runner, "has_kv_transfer_group", lambda: False, raising=False
     )
-    glue = _glue_runner(chunk_reqs=20, async_drafter=False)
-    warmed = _warmed_substitute_sources(glue, monkeypatch)
+    # Earlier tests' traces of the same function count toward its recompile
+    # limit.
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    monkeypatch.setattr(
+        tpu_runner,
+        "_substitute_placeholder_token",
+        torch.compile(
+            tpu_runner._substitute_placeholder_token._torchdynamo_orig_callable,
+            backend=counter,
+            fullgraph=True,
+            dynamic=False,
+        ),
+    )
+    num_tokens = 64
+    glue = _glue_runner(
+        chunk_reqs=20, async_drafter=False, num_tokens_paddings=[num_tokens]
+    )
+    TPUModelRunner._precompile_substitute_placeholder_token(glue)
+    warmed_rows = glue._substitute_source_rows()
+    assert counter.frame_count == len(warmed_rows)
     g = torch.Generator().manual_seed(0)
     logits_list = [torch.randn(32, 64, generator=g) for _ in range(2)]
     runner = _sample_tokens_runner(
@@ -6334,13 +6360,27 @@ def test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count(monkeypatch,
     TPUModelRunner.sample_tokens(runner, None)
     parked = runner._pre_async_results.next_tokens_tpu
     expected = torch.cat([lg.argmax(dim=-1) for lg in logits_list])
-    if not on:
+    if on:
+        assert parked.shape == (glue._async_spec_source_rows(), 1)
+        assert parked.shape[0] in warmed_rows
+        assert torch.equal(parked[:64, 0], expected) and not parked[64:].any()
+    else:
         assert parked.shape == (64, 1)
         assert torch.equal(parked[:, 0], expected)
-        return
-    assert parked.shape == (glue._async_spec_source_rows(), 1)
-    assert (tuple(parked.shape), parked.dtype) in warmed
-    assert torch.equal(parked[:64, 0], expected) and not parked[64:].any()
+
+    # The next step: one placeholder per request (40 real requests), each
+    # read from its row of the parked source (rows 0-19 and 32-51).
+    runner.device = torch.device("cpu")
+    runner._fast_token_substitution = False
+    rows = np.concatenate([np.arange(20), np.arange(32, 52)]).astype(np.int32)
+    out = TPUModelRunner._apply_async_token_substitution(
+        runner,
+        torch.zeros(num_tokens, dtype=torch.int32),
+        np.arange(40, dtype=np.int32),
+        rows,
+    )
+    assert torch.equal(out[:40].to(torch.int64), expected[torch.from_numpy(rows)])
+    assert counter.frame_count == len(warmed_rows) + (0 if on else 1)
 
 
 def test_pcp_multi_chunk_stride_one_source_pads_to_a_warmed_row_count(monkeypatch):
@@ -6366,3 +6406,87 @@ def test_pcp_multi_chunk_stride_one_source_pads_to_a_warmed_row_count(monkeypatc
     mid = no_pcp[-1] + 1
     out = runner._pad_substitute_source(torch.zeros((mid, 1), dtype=torch.int64))
     assert out.shape == (pcp_rows, 1)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("on", [False, True])
+def test_parked_multi_chunk_source_substitution_compiles_nothing_after_warmup(
+    device, monkeypatch, on
+):
+    """The recompile check of the multi-chunk path on the TPU compile cache.
+
+    An async step of two plain chunks (20 requests each, 32 + 32 padded rows)
+    parks a 64-row source, a row count no num_reqs bucket has. The step parks
+    it as `sample_tokens` does (eager `torch.cat`, then `_pad_substitute_source`
+    with warm_parked_substitution_sources); the next step's real
+    `_apply_async_token_substitution` must then compile no program after
+    `_precompile_substitute_placeholder_token`. Off (the default), the same call
+    compiles one, which shows the count can fail. The eager cat and pad compile
+    once per concatenated row count: a second step of the same split compiles
+    nothing at all."""
+    if device.type != "tpu":
+        pytest.skip("needs the TPU compile cache")
+    if on:
+        turn_on(monkeypatch, warm_parked_substitution_sources=True)
+    num_tokens = 64
+    runner = _glue_runner(
+        chunk_reqs=20, async_drafter=False, num_tokens_paddings=[num_tokens]
+    )
+    runner.device = device
+    runner._fast_token_substitution = False
+    runner._update_num_xla_graphs = lambda _name: None
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
+    runner._apply_async_token_substitution = (
+        TPUModelRunner._apply_async_token_substitution.__get__(runner)
+    )
+
+    def programs() -> int:
+        tpu_runner.synchronize_tensors(None)
+        return len(torch.tpu._get_cache_stats().per_entry_stats)
+
+    def park() -> torch.Tensor:
+        chunks = [
+            torch.arange(32, dtype=torch.int64).view(32, 1).to(device) for _ in range(2)
+        ]
+        parked = torch.cat(chunks, dim=0)
+        if on:
+            parked = runner._pad_substitute_source(parked)
+        tpu_runner.synchronize_tensors(parked)
+        return parked
+
+    def substitute(parked: torch.Tensor) -> torch.Tensor:
+        runner._pre_async_results = SimpleNamespace(next_tokens_tpu=parked)
+        # 40 real requests (rows 0-19 and 32-51 of the parked source), one
+        # placeholder each.
+        cur = np.arange(40, dtype=np.int32)
+        pre = np.concatenate([np.arange(20), np.arange(32, 52)]).astype(np.int32)
+        input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(device)
+        out = runner._apply_async_token_substitution(input_ids, cur, pre)
+        tpu_runner.synchronize_tensors(out)
+        return out
+
+    # Earlier tests' traces of `_substitute_placeholder_token` count toward
+    # Dynamo's recompile limit (8), and this test traces several more: start
+    # from a reset with a raised limit, and leave no traces behind.
+    raised_limit = torch._dynamo.config.patch(recompile_limit=64)
+    raised_limit.__enter__()
+    torch._dynamo.reset()
+    try:
+        TPUModelRunner._precompile_substitute_placeholder_token(runner)
+        parked = park()
+        assert parked.shape == (
+            (runner._async_spec_source_rows(), 1) if on else (64, 1)
+        )
+        before = programs()
+        out = substitute(parked).cpu()
+        assert out[:40].tolist() == [*range(20), *range(20)]
+        if not on:
+            assert programs() > before, "an unwarmed source must compile a program"
+            return
+        assert programs() == before, "the served substitution compiled after warm-up"
+        substitute(park())
+        assert programs() == before, "a repeated split compiled a program"
+    finally:
+        torch._dynamo.reset()
+        raised_limit.__exit__(None, None, None)
