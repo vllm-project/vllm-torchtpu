@@ -39,6 +39,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -52,6 +53,12 @@ MIN_WINDOW = 16
 class _Stats:
     trimmed = 0
     tokens = 0
+
+
+def _prompt_tail_cls():
+    from vllm_torchtpu.runner.prompt_tail import PromptTail
+
+    return PromptTail
 
 
 def eligible(nrd: Any) -> bool:
@@ -81,3 +88,86 @@ def eligible(nrd: Any) -> bool:
         or getattr(sp, "logits_processors", None)
         or getattr(sp, "thinking_token_budget", None) is not None
     )
+
+
+def tail_new_request_data(nrd: Any, window: int, prompt_tail_cls: Any = None) -> Any:
+    """Replace an eligible ``NewRequestData``'s prompt with its ``PromptTail``."""
+    if window <= 0 or not eligible(nrd):
+        return nrd
+    prompt = nrd.prompt_token_ids
+    start = min(int(nrd.num_computed_tokens) - window, len(prompt))
+    if start <= 0:
+        return nrd
+    cls = prompt_tail_cls or _prompt_tail_cls()
+    tail = cls(len(prompt), start, list(prompt[start:]))
+    nrd.prompt_token_ids = tail
+    if hasattr(nrd, "prefill_token_ids"):
+        # Fresh admission: prefill_token_ids equals prompt_token_ids; sharing
+        # the same PromptTail object avoids pickling the full prompt list there.
+        nrd.prefill_token_ids = tail
+    _Stats.trimmed += 1
+    _Stats.tokens += start
+    if _Stats.trimmed % _LOG_EVERY == 0:
+        logger.info(
+            "PD prompt tail: trimmed %d requests, %d prompt tokens not shipped",
+            _Stats.trimmed,
+            _Stats.tokens,
+        )
+    return nrd
+
+
+def _refusal(vllm_config: Any) -> str | None:
+    kv = getattr(vllm_config, "kv_transfer_config", None)
+    if kv is None or getattr(kv, "kv_role", None) != "kv_consumer":
+        return "not a kv_consumer engine"
+    mc = getattr(vllm_config, "model_config", None)
+    if mc is not None and getattr(mc, "logits_processors", None):
+        return "custom logits processors are configured"
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is not None and getattr(spec, "method", None) == "ngram":
+        return "the ngram speculator reads the prompt"
+    try:
+        _prompt_tail_cls()
+    except ImportError:
+        return "vllm_torchtpu.runner.prompt_tail (the worker half) is missing"
+    return None
+
+
+def patch_new_request_data_for_prompt_tail(vllm_config: Any) -> bool:
+    """Wrap ``NewRequestData.from_request`` on an eligible KV-consumer engine core.
+
+    Called from the engine-core entry point; idempotent. Returns whether the
+    wrapper is installed.
+    """
+    window = envs.VLLM_TPU_PD_PROMPT_TAIL
+    if window <= 0:
+        return False
+    if window < MIN_WINDOW:
+        raise ValueError(
+            f"VLLM_TPU_PD_PROMPT_TAIL must be 0 or >= {MIN_WINDOW}, got {window}."
+        )
+    why = _refusal(vllm_config)
+    if why is not None:
+        logger.info("PD prompt tail: off (%s)", why)
+        return False
+    from vllm.v1.core.sched import output as sched_output
+
+    cls = sched_output.NewRequestData
+    if getattr(cls, "_tpu_prompt_tail_patch", False):
+        return True
+    orig = cls.from_request.__func__
+    tail_cls = _prompt_tail_cls()
+
+    def from_request(klass, *args: Any, **kwargs: Any) -> Any:
+        return tail_new_request_data(orig(klass, *args, **kwargs), window, tail_cls)
+
+    cls.from_request = classmethod(from_request)
+    cls._tpu_prompt_tail_patch = True
+    logger.info(
+        "PD prompt tail: on (VLLM_TPU_PD_PROMPT_TAIL=%d, kv_consumer): "
+        "eligible new requests ship prompt tokens from "
+        "num_computed_tokens - %d",
+        window,
+        window,
+    )
+    return True

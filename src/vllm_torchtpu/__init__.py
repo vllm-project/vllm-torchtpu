@@ -874,6 +874,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     # served model directory turns on (model_features).
     model_features.configure(kwargs.get("vllm_config"))
     patch_registry.apply("engine_core")
+    from vllm_torchtpu.core.pd_prompt_tail import (
+        patch_new_request_data_for_prompt_tail,
+    )
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
 
     # TPU_PP_HANDOFF=buffered (default) runs the buffered point-to-point
@@ -891,6 +894,7 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
 
         patch_executor_for_pp_handoff(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
+    patch_new_request_data_for_prompt_tail(kwargs.get("vllm_config"))
 
     from vllm.v1.engine.core import EngineCoreProc
 
