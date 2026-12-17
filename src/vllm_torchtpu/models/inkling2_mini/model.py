@@ -89,6 +89,7 @@ from .conv_state import (
     runtime_metadata,
 )
 from .hf_config import Inkling2LoopTextConfig
+from .kernels import attn_res_mix
 from .ops import attention, attn_res
 from .ops.all_reduce import Inkling2AllReduce
 from .ops.lm_head import Inkling2LMHeadMethod, fp32_accumulate_matmul_nt
@@ -109,8 +110,8 @@ def _config(vllm_config: VllmConfig) -> Inkling2LoopTextConfig:
     return config
 
 
-# Steps of at least this many (padded) tokens run the MoE, and the MoE-out
-# conv after it, in two row halves, each half with its own all-reduce, so the
+# Steps of at least this many (padded) tokens run the MoE input, the MoE and
+# the MoE-out conv in two row halves, each half with its own all-reduce, so the
 # first half's all-reduce runs while the second half's experts compute. That
 # needs the libtpu flags to offload a half's all-reduce, bf16 [4096, 2304]
 # (18.9 MB), to the SparseCore and to keep the halves' all-reduces apart (XLA
@@ -139,15 +140,14 @@ def row_halves_allowed(hidden_size: int, dtype: torch.dtype) -> bool:
     )
 
 
-def _row_halves(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """``x``'s two row halves when its step is big enough, else None."""
-    if not (
+def _big_step(num_tokens: int | torch.SymInt) -> bool:
+    """Whether a step of ``num_tokens`` (padded) runs in row halves when the
+    flags allow it: big enough, and halves the layer-input kernel takes."""
+    return (
         shape_variants.can_branch_on_token_count()
-        and x.shape[0] >= ROW_HALVES_MIN_TOKENS
-    ):
-        return None
-    half = x.shape[0] // 2
-    return x[:half], x[half:]
+        and num_tokens >= ROW_HALVES_MIN_TOKENS
+        and attn_res_mix.row_parts_fit(num_tokens, 2)
+    )
 
 
 def _local_kv_heads(config: Inkling2LoopTextConfig) -> int:
@@ -552,14 +552,14 @@ class Inkling2MoE(nn.Module):
             config.hidden_size, vllm_config.model_config.dtype
         )
 
-    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
-        """The output as consecutive row blocks (``_row_halves``). Rows are
-        independent through routing, the expert GEMMs and the combine; only
-        the all-reduce's summation order over the ranks moves with a row's
-        position in its block (outputs within a bf16 ulp or two)."""
+    def forward(self, parts: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        """The output of each consecutive row block of the input, each block
+        with its own all-reduce. Rows are independent through routing, the
+        expert GEMMs and the combine; only the all-reduce's summation order
+        over the ranks moves with a row's position in its block (outputs
+        within a bf16 ulp or two)."""
         # Given a gate, the runner computes the router logits from x itself.
-        parts = (_row_halves(x) if self.row_halves else None) or (x,)
-        return [self.experts(hidden_states=p, router_logits=p) for p in parts]
+        return [self.experts(hidden_states=x, router_logits=x) for x in parts]
 
 
 class Inkling2MessageGate(nn.Module):
@@ -716,17 +716,23 @@ class Inkling2DecoderLayer(nn.Module):
         else:
             partial_terms = [h, a]
         partial = functools.reduce(torch.add, (t.float() for t in partial_terms))
+        # The MoE input in row halves on big steps (ROW_HALVES_MIN_TOKENS).
+        num_parts = 2 if self.mlp.row_halves and _big_step(h.shape[0]) else 1
         if fused:
-            (mlp_in,) = self._fused_inputs(
-                blocks=blocks,
-                partial=partial_terms,
-                queries=self.mlp_query,
-                norms=[self.mlp_norm],
-                num_tokens=num_tokens,
-                message_source=message_source,
-                message_queries=message_queries,
-                kinds=MESSAGE_KINDS[3:],
-            )
+            mlp_parts = [
+                self._fused_inputs(
+                    blocks=blocks,
+                    partial=partial_terms,
+                    queries=self.mlp_query,
+                    norms=[self.mlp_norm],
+                    num_tokens=num_tokens,
+                    message_source=message_source,
+                    message_queries=message_queries,
+                    kinds=MESSAGE_KINDS[3:],
+                    row_part=(part, num_parts),
+                )[0]
+                for part in range(num_parts)
+            ]
         else:
             (mlp_x,) = attn_res.block_attn_res(
                 blocks, partial, self.mlp_query, self.eps
@@ -734,10 +740,10 @@ class Inkling2DecoderLayer(nn.Module):
             if messages is not None:
                 assert gates is not None
                 mlp_x = gates["mlp"](mlp_x, messages[3])
-            mlp_in = self.mlp_norm(mlp_x, dtype)
+            mlp_parts = list(self.mlp_norm(mlp_x, dtype).chunk(num_parts))
         # Row blocks stay apart through the conv, so the first block's conv
         # runs while the second block's all-reduce is still in flight.
-        parts = self.mlp(mlp_in)
+        parts = self.mlp(mlp_parts)
         parts = caches.conv_state.conv_rows(parts, self.mlp_taps, ConvStream.MLP_OUT)
         out = parts[0] if len(parts) == 1 else torch.cat(parts)
         return (partial + out.float()).to(dtype)
@@ -752,9 +758,11 @@ class Inkling2DecoderLayer(nn.Module):
         message_source: tuple[Sequence[torch.Tensor], torch.Tensor] | None,
         message_queries: torch.Tensor | None,
         kinds: Sequence[str],
+        row_part: tuple[int, int] = (0, 1),
     ) -> list[torch.Tensor]:
         """The kernel path of a layer input: one output per message kind
-        (local layers norm their one mix three times)."""
+        (local layers norm their one mix three times), of the rows of
+        ``row_part`` (``attn_res.fused_layer_input``)."""
         weights = [norm.weight for norm in norms]
         if len(weights) < len(kinds):
             weights = weights * len(kinds)
@@ -774,7 +782,7 @@ class Inkling2DecoderLayer(nn.Module):
             # Ungated local layers: q, k and v read the same normed mix.
             weights = weights[:1]
         outs = attn_res.fused_layer_input(
-            blocks, partial, queries, weights, num_tokens, self.eps, gates
+            blocks, partial, queries, weights, num_tokens, self.eps, gates, row_part
         )
         return outs * (len(kinds) // len(outs))
 

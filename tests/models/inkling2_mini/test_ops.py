@@ -919,6 +919,50 @@ def test_real_tokens() -> None:
     assert traced(torch.empty(8, 4)).tolist() == [8]
 
 
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("real", [64, 40, 20])
+def test_fused_layer_input_row_parts(
+    monkeypatch: pytest.MonkeyPatch, gated: bool, real: int
+) -> None:
+    """The two row halves of a one-output layer input, each read from the full
+    sources, are the whole input's rows bit for bit."""
+    _host_layer_input_ops(monkeypatch, block_tokens=16)
+    gen = torch.Generator().manual_seed(1)
+    tokens, hidden, rank = 64, 256, 64
+
+    def randn(*shape, scale=1.0, dtype=torch.bfloat16):
+        return (torch.randn(*shape, generator=gen) * scale).to(dtype)
+
+    blocks = [randn(tokens, hidden, scale=i + 1) for i in range(3)]
+    partial = [randn(tokens, hidden, scale=1.5), randn(tokens, hidden)]
+    queries = randn(1, hidden, scale=0.05, dtype=torch.float32)
+    weights = [1 + randn(hidden, scale=0.1)]
+    gates = None
+    if gated:
+        gates = attn_res.MessageGates(
+            blocks=[randn(tokens, hidden, scale=2.0)],
+            last=randn(tokens, hidden, scale=0.7),
+            queries=randn(4, hidden, scale=0.05, dtype=torch.float32),
+            query_offset=3,
+            down=[randn(rank, 2 * hidden, scale=0.05)],
+            forget_gain=[randn(2 * hidden, 128, scale=0.05)],
+        )
+    total = torch.tensor([real], dtype=torch.int32)
+
+    def layer_input(row_part):
+        (out,) = attn_res.fused_layer_input(
+            blocks, partial, queries, weights, total, 1e-6, gates, row_part
+        )
+        return out
+
+    halves = [layer_input((part, 2)) for part in range(2)]
+    assert all(h.shape == (tokens // 2, hidden) for h in halves)
+    np.testing.assert_array_equal(
+        torch.cat(halves).view(torch.int16).numpy(),
+        layer_input((0, 1)).view(torch.int16).numpy(),
+    )
+
+
 # --- torch entry points under Dynamo's fake tensors ----------------------------
 
 

@@ -905,7 +905,7 @@ def _build_tiny(build_model, monkeypatch, text_config):
     monkeypatch.setattr(
         model_mod.Inkling2MoE,
         "forward",
-        lambda self, x: [_dense_moe(self, x, routes, picked)],
+        lambda self, parts: [_dense_moe(self, x, routes, picked) for x in parts],
     )
     num_visits = len(model.config.visit_layer_ids)
     visit_outputs: list[torch.Tensor] = []
@@ -1047,21 +1047,6 @@ def test_head_logits_match_transformers(tiny_model):
     torch.testing.assert_close(head_logits, reference["logits"], rtol=2**-8, atol=1e-3)
 
 
-class _RowwiseExperts(nn.Module):
-    """Stands in for the FusedMoE layer: a per-row function, call sizes kept."""
-
-    def __init__(self):
-        super().__init__()
-        self.calls: list[int] = []
-
-    def forward(self, hidden_states, router_logits):
-        self.calls.append(hidden_states.shape[0])
-        return hidden_states * 3 + hidden_states.square().sum(-1, keepdim=True)
-
-
-_BIG = model_mod.ROW_HALVES_MIN_TOKENS
-
-
 _SC_APART = (
     "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=16777216 "
     "--xla_tpu_sparse_core_all_reduce_offload_max_num_operands=1"
@@ -1069,29 +1054,27 @@ _SC_APART = (
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "tp", "libtpu_args", "calls"),
+    ("tp", "libtpu_args", "allowed"),
     [
-        (_BIG, 8, _SC_APART, [_BIG // 2] * 2),
-        (_BIG // 2, 8, _SC_APART, [_BIG // 2]),
-        (_BIG, 1, _SC_APART, [_BIG]),
-        (_BIG, 8, _SC_APART.split()[0], [_BIG]),
-        (_BIG, 8, _SC_APART.replace("16777216", "67108864"), [_BIG]),
-        (_BIG, 8, "", [_BIG]),
+        (8, _SC_APART, True),
+        (1, _SC_APART, False),
+        (8, _SC_APART.split()[0], False),
+        (8, _SC_APART.replace("16777216", "67108864"), False),
+        (8, "", False),
     ],
 )
-def test_moe_row_halves_match_one_call(monkeypatch, num_tokens, tp, libtpu_args, calls):
-    """Big TP steps whose libtpu flags put each half's all-reduce on the
-    SparseCore on its own run the MoE in two row halves; a row-wise expert
-    gives every row the single call's output."""
+def test_row_halves_allowed(monkeypatch, tp, libtpu_args, allowed):
+    """Big steps run in row halves only on TP with flags that put each half's
+    all-reduce (bf16 [4096, 2304], 18.9 MB) on the SparseCore on its own."""
     monkeypatch.setattr(model_mod, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setenv("LIBTPU_INIT_ARGS", libtpu_args)
-    moe = model_mod.Inkling2MoE.__new__(model_mod.Inkling2MoE)
-    nn.Module.__init__(moe)
-    moe.experts = _RowwiseExperts()
-    # The served layer's halves: bf16 [4096, 2304], 18.9 MB.
-    moe.row_halves = model_mod.row_halves_allowed(2304, torch.bfloat16)
-    x = torch.randn(num_tokens, 16)
-    expected = moe.experts(hidden_states=x, router_logits=x)
-    moe.experts.calls.clear()
-    torch.testing.assert_close(torch.cat(moe(x)), expected, rtol=0, atol=0)
-    assert moe.experts.calls == calls
+    assert model_mod.row_halves_allowed(2304, torch.bfloat16) is allowed
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "big"), [(8192, True), (16384, True), (4096, False), (8448, False)]
+)
+def test_big_steps_take_row_halves(num_tokens, big):
+    """Steps of at least ROW_HALVES_MIN_TOKENS whose halves start on a
+    layer-input tile run in halves (when the flags allow); others run whole."""
+    assert model_mod._big_step(num_tokens) is big

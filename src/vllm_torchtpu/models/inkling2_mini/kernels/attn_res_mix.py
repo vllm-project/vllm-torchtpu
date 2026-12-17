@@ -71,6 +71,13 @@ def supports(hidden: int) -> bool:
     return hidden % 128 == 0
 
 
+def row_parts_fit(num_tokens: int, num_parts: int) -> bool:
+    """Whether ``row_part`` of ``attn_res_mix`` takes ``num_parts`` parts of
+    ``num_tokens``: equal parts that start on a token tile."""
+    rows = num_tokens // num_parts
+    return rows * num_parts == num_tokens and rows % min(_BLOCK_TOKENS, rows) == 0
+
+
 def _row_chunk(block_tokens: int) -> int:
     # A decode-sized tile runs as one chunk (one loop step, no loop overhead).
     if block_tokens <= 2 * _ROW_CHUNK:
@@ -298,6 +305,7 @@ def attn_res_mix(
     eps: float,
     gates: MessageGates | None = None,
     block_tokens: int = _BLOCK_TOKENS,
+    row_part: tuple[int, int] = (0, 1),
     interpret: bool = False,
 ) -> list[jax.Array]:
     """The normed (and gated) layer inputs, one bf16 ``[T, H]`` per norm weight.
@@ -311,8 +319,15 @@ def attn_res_mix(
       total: int32 count of real tokens; later rows of every output are 0.
       gates: the message gates of a core layer's pass >= 1, or None.
       block_tokens: token rows per grid step (at most the token count).
+      row_part: ``(p, n)``: only the rows of part ``p`` of ``n`` equal row
+        parts of the step, read from the full sources: outputs are
+        ``[T / n, H]``.
     """
-    num_tokens, hidden = partial[0].shape
+    step_tokens, hidden = partial[0].shape
+    part, num_parts = row_part
+    num_tokens = step_tokens // num_parts
+    if num_tokens * num_parts != step_tokens or not 0 <= part < num_parts:
+        raise ValueError(f"Row part {row_part} of {step_tokens} tokens.")
     num_queries = queries.shape[0]
     num_outputs = len(norm_weights)
     if num_queries not in (1, num_outputs):
@@ -321,11 +336,15 @@ def attn_res_mix(
     # A last tile past the tokens computes padding rows, whose writes are dropped.
     block_tokens = min(block_tokens, num_tokens)
     grid = (pl.cdiv(num_tokens, block_tokens),)
+    first_row = part * num_tokens
+    if first_row % block_tokens:
+        raise ValueError(f"Row part {row_part} does not start on a tile.")
+    first_tile = first_row // block_tokens
 
     def token_map(i, total_ref):
         # Tiles past the real tokens re-read the last real tile: no DMA.
         last = jnp.maximum(total_ref[0] - 1, 0) // block_tokens
-        return (jnp.minimum(i, last), 0)
+        return (first_tile + jnp.minimum(i, last), 0)
 
     def whole(shape, buffers=2):
         return pl.BlockSpec(
@@ -361,6 +380,10 @@ def attn_res_mix(
             + [low] * num_outputs
             + [f32]
         )
+    # The kernel counts rows from the part's first row.
+    part_total = jnp.clip(
+        jnp.reshape(total, (1,)).astype(jnp.int32) - first_row, 0, num_tokens
+    )
     kernel = functools.partial(
         _kernel,
         num_blocks=len(blocks),
@@ -389,5 +412,5 @@ def attn_res_mix(
             ),
         ),
         interpret=interpret,
-    )(jnp.reshape(total, (1,)).astype(jnp.int32), *inputs)
+    )(part_total, *inputs)
     return list(outs)

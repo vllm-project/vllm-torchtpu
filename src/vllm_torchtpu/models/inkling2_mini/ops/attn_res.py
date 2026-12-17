@@ -124,10 +124,12 @@ def fused_layer_input(
     total: torch.Tensor,
     eps: float,
     gates: MessageGates | None = None,
+    row_part: tuple[int, int] = (0, 1),
 ) -> list[torch.Tensor]:
     """``rms_norm(gate(block_attn_res(blocks, sum(partial), queries)), w)``,
     one ``[T, H]`` per norm weight, in ``partial``'s dtype; rows past
-    ``total`` are 0.
+    ``total`` are 0. With one norm weight, ``row_part`` ``(p, n)`` gives only
+    the rows of part ``p`` of ``n`` equal row parts, ``[T / n, H]``.
 
     ``partial`` (one or two tensors, summed in fp32) is the last source;
     output ``o`` takes mix ``o``, or mix 0 with one query. ``gates`` holds
@@ -138,13 +140,17 @@ def fused_layer_input(
     num_outputs = len(norm_weights)
     if num_outputs not in (1, 3):
         raise ValueError(f"{num_outputs} outputs")
+    if num_outputs == 3 and row_part != (0, 1):
+        raise ValueError(f"Row part {row_part} of a three-output input")
     pad = partial[0]
     sources = [*blocks, *[pad] * (_MAX_BLOCKS - len(blocks))]
     sources += [partial[0], partial[-1]]
     static = (len(blocks), len(partial), eps)
     if gates is None:
         if num_outputs == 1:
-            return [_norm1_op(*sources, queries, *norm_weights, total, *static)]
+            return [
+                _norm1_op(*sources, queries, *norm_weights, total, *static, *row_part)
+            ]
         return list(_norm3_op(*sources, queries, *norm_weights, total, *static))
     if len(gates.blocks) > _MAX_MESSAGE_BLOCKS:
         raise ValueError(f"{len(gates.blocks)} message blocks")
@@ -157,7 +163,7 @@ def fused_layer_input(
     static += (len(gates.blocks), gates.query_offset)
     args = (*sources, queries, *norm_weights, total, *messages, gates.queries)
     if num_outputs == 1:
-        return [_gated1_op(*args, *weights, *static)]
+        return [_gated1_op(*args, *weights, *static, *row_part)]
     return list(_gated3_op(*args, *weights, *static))
 
 
@@ -174,6 +180,7 @@ def _mix(
     gate_weights: Sequence[jax.Array] = (),
     num_message_blocks: int = 0,
     query_offset: int = 0,
+    row_part: tuple[int, int] = (0, 1),
 ) -> list[jax.Array]:
     gates = None
     if message_queries is not None:
@@ -195,6 +202,7 @@ def _mix(
         total,
         eps=eps,
         gates=gates,
+        row_part=row_part,
     )
 
 
@@ -211,9 +219,18 @@ def _norm1(
     num_blocks: int,
     num_partial: int,
     eps: float,
+    part: int,
+    num_parts: int,
 ) -> jax.Array:
     (out,) = _mix(
-        (b0, b1, b2, b3, p0, p1), queries, (w0,), total, num_blocks, num_partial, eps
+        (b0, b1, b2, b3, p0, p1),
+        queries,
+        (w0,),
+        total,
+        num_blocks,
+        num_partial,
+        eps,
+        row_part=(part, num_parts),
     )
     return out
 
@@ -268,6 +285,8 @@ def _gated1(
     eps: float,
     num_message_blocks: int,
     query_offset: int,
+    part: int,
+    num_parts: int,
 ) -> jax.Array:
     (out,) = _mix(
         (b0, b1, b2, b3, p0, p1),
@@ -282,6 +301,7 @@ def _gated1(
         (down0, forget_gain0),
         num_message_blocks,
         query_offset,
+        row_part=(part, num_parts),
     )
     return out
 
@@ -339,11 +359,13 @@ _gated1_op = pallas.jax_op("pallas::inkling2_mini_attn_res_gated1", _gated1)
 _gated3_op = pallas.jax_op("pallas::inkling2_mini_attn_res_gated3", _gated3)
 
 
-def _fake_out(p0: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(p0)
+def _fake_out(p0: torch.Tensor, num_parts: int = 1) -> torch.Tensor:
+    assert isinstance(num_parts, int) and num_parts >= 1, num_parts
+    return p0.new_empty((p0.shape[0] // num_parts, p0.shape[1]))
 
 
-_norm1_op.register_fake(lambda *a: _fake_out(a[4]))
+# The one-output ops end in the row part (part, num_parts).
+_norm1_op.register_fake(lambda *a: _fake_out(a[4], a[-1]))
 _norm3_op.register_fake(lambda *a: tuple(_fake_out(a[4]) for _ in range(3)))
-_gated1_op.register_fake(lambda *a: _fake_out(a[4]))
+_gated1_op.register_fake(lambda *a: _fake_out(a[4], a[-1]))
 _gated3_op.register_fake(lambda *a: tuple(_fake_out(a[4]) for _ in range(3)))
