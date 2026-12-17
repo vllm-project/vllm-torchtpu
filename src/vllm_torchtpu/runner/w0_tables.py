@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """q38 W0: the table-fill piece of the step model (design 4.1 item 2), the
 non-QSA tables.
 
@@ -31,6 +43,11 @@ Tables (names as Compare's laid list where it has them, cmp-w0iface 2.5):
                               window
     live_rows_d int32[1]      the live rows at a draft pass's shape (one row
                               a request): live
+    ple_read    int32[R]      a program from the token ids: the PLE group's
+                              checkpoint page each request resumes from
+                              (``ple_speculative_state``'s read ids)
+    ple_ckpt    int32[R, W]   its checkpoint page of each verify position
+                              (the group's ``mamba_ckpt_indices``)
 
 ``live_rows`` and ``live_rows_d`` are Compare's ``decode.LIVE_ROWS`` /
 ``LIVE_ROWS_D`` under ``live_reqs``, which the program's pad-row zeroing
@@ -66,7 +83,7 @@ def live_count(valid_tokens: torch.Tensor, window: int) -> torch.Tensor:
     # Divided as a one-element tensor: torch_tpu lowers integer arithmetic
     # between a 0-d tensor and a Python number to i64 while torch types it
     # int32, and a table derived from it then fails the program call's operand
-    # type check (the traversal's inliner, resource gate B j-13aef01c).
+    # type check (the traversal's inliner, resource gate B a TPU run).
     return valid_tokens.to(torch.int32).sum(dtype=torch.int32).reshape(1) // window
 
 
@@ -81,6 +98,7 @@ def fill_tables(
     requests: int,
     rpt: int = 1,
     period: int = 1,
+    ple_state: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
     """The engine-filled tables above.
 
@@ -88,7 +106,9 @@ def fill_tables(
     order) its ``mamba_state_indices`` [>= requests]; ``read_offsets``: the
     runner's slot-indexed ``mamba_slot_read_offsets``. A layer's read offset
     of request ``s`` is ``read_offsets[page]`` at its page, as the stock GDN
-    kernel reads it."""
+    kernel reads it. ``ple_state``: the PLE group's (read ids [>= requests],
+    checkpoint pages [>= requests, >= window]) (``model.ple_speculative_state``)
+    for a program from the token ids, else None."""
     out = live_tables(context_lens, valid_tokens, window, requests)
     live = out["live"]
     req = torch.arange(requests, dtype=torch.int32, device=live.device)
@@ -109,6 +129,12 @@ def fill_tables(
             "gdn_ntiles": (tiles + period - 1) // period * period,
         }
     )
+    if ple_state is not None:
+        read_ids, ckpt = ple_state
+        read_ids = read_ids[:requests].to(torch.int32)
+        ckpt = ckpt[:requests, :window].to(torch.int32)
+        out["ple_read"] = torch.where(keep, read_ids, 0)
+        out["ple_ckpt"] = torch.where(keep[:, None], ckpt, 0)
     return out
 
 
@@ -134,6 +160,9 @@ PLANT_NONE = 0
 PLANT_OPERAND = 1  # in.streams: the request's first row negated
 PLANT_TABLE = 2  # the request's read offset one off (gdn_unf and gdn_read)
 PLANT_ADDRESS = 3  # gdn_page[layer, request] = gdn_page[layer, other]
+PLANT_MISSING = 4  # gdn_page[layer, request] = 0: the page left out
+# A program from the token ids carries the operand plant on its n-gram row
+# ids: the request's first row's first id one row on (a wrong PLE lookup).
 
 
 def entry_rows(
@@ -148,11 +177,37 @@ def entry_rows(
     return torch.where(hit, -x, x)
 
 
+def token_rows(
+    input_ids: torch.Tensor,
+    ple_ids: torch.Tensor,
+    live: torch.Tensor,
+    window: int,
+    plant: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``emb_tokens`` and ``ple_ids`` of a program from the token ids: ids past
+    the live rows 0 and their n-gram rows -1 (read and written nowhere);
+    under the operand plant the planted request's first row's first n-gram
+    row id one row on."""
+    rows = torch.arange(input_ids.shape[0], dtype=torch.int32, device=input_ids.device)
+    keep = rows < live * window
+    tokens = torch.where(keep, input_ids.to(torch.int32), 0)
+    ids = torch.where(keep[:, None], ple_ids.to(torch.int32), -1)
+    col = torch.arange(ids.shape[1], dtype=torch.int32, device=ids.device)[None, :]
+    hit = (
+        (plant[0] == PLANT_OPERAND)
+        & (rows[:, None] == plant[1:2] * window)
+        & (col == 0)
+        & (ids >= 0)
+    )
+    return tokens, torch.where(hit, ids + 1, ids)
+
+
 def plant_tables(
     tables: dict[str, torch.Tensor], plant: torch.Tensor, window: int
 ) -> dict[str, torch.Tensor]:
-    """The tables with the table or address plant applied (unchanged for any
-    other kind): small elementwise selects, the same graph for every kind."""
+    """The tables with the table, address or missing-page plant applied
+    (unchanged for any other kind): small elementwise selects, the same graph
+    for every kind."""
     page, read = tables["gdn_page"], tables["gdn_read"]
     lg, reqs = page.shape
     layer = torch.arange(lg, dtype=torch.int32, device=page.device)[:, None]
@@ -163,10 +218,11 @@ def plant_tables(
     # on the host, which the step model's fullgraph capture refuses.
     other = page.index_select(1, plant[3:4].long().clamp(0, reqs - 1))
     hit = (plant[0] == PLANT_ADDRESS) & at_req & (layer == plant[2])
+    missing = (plant[0] == PLANT_MISSING) & at_req & (layer == plant[2])
     out = dict(tables)
     out["gdn_read"] = off
     out["gdn_unf"] = off[0]
-    out["gdn_page"] = torch.where(hit, other, page)
+    out["gdn_page"] = torch.where(missing, 0, torch.where(hit, other, page))
     return out
 
 

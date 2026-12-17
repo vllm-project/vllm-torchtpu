@@ -116,7 +116,7 @@ PATCHES = (
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
-        "vllm_torchtpu.distributed.kv_transfer.connector_names:_register_tpu_kv_connectors",
+        "vllm_torchtpu.platforms.tpu_platform:_register_tpu_kv_connectors",
         _ENGINE,
     ),
     Patch(
@@ -178,13 +178,12 @@ PATCHES = (
         "vllm_torchtpu.core.defer_fin:patch_defer_fin",
         ("engine_core",),
     ),
-    # W0 serve mode's engine-core side (inert unless VLLM_TPU_W0 names serve).
     Patch(
-        "vllm_torchtpu.core.w0_core:patch_w0_core",
+        "vllm_torchtpu.core.fanin_late:patch_fanin_late",
         ("engine_core",),
     ),
     Patch(
-        "vllm_torchtpu.core.fanin_late:patch_fanin_late",
+        "vllm_torchtpu.core.admit_off:patch_admit_off",
         ("engine_core",),
     ),
     # After every patch that wraps SpinCondition.wait: inert unless one did.

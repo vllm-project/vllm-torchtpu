@@ -446,3 +446,12 @@ Host or kernel options of the prefill/decode configuration validated for Qwen3.8
 | `VLLM_TPU_WARMED_SUBSTITUTE_SOURCE` | `False` | Async substitution: pad next_tokens to a precompiled source length. |
 | `VLLM_TPU_WARMUP_HOST_RELEASE` | `False` | Emit per-rank HOSTRELEASE memory diagnostics around load and warm-up, collect garbage before releasing post-load host heap, and enable VLLM_TPU_WARMUP_DROP_FILES cleanup (worker/host_release.py). Host-only. |
 | `VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS` | `True` | Precompile compute_selected_logits under no_grad and at spec-verify logits lengths (num_tokens_paddings up to max_num_reqs * (K + 1)). |
+| `TPU_MK_PROGRAM_ROOT` | `""` | q38 W0: root directory used to resolve relative paths in VLLM_TPU_W0_PROGRAM. |
+| `VLLM_TPU_W0` | `""` | q38 W0 (runner/w0_step.py): whole-step decode megakernel ("shadow" or "serve", optional comma-separated key=value pairs). Unset, empty, or 0: off. |
+| `VLLM_TPU_W0_DRY_BOUND_MS` | `1000.0` | q38 W0: wall-time bound in ms for a serving shadow step's dry run. |
+| `VLLM_TPU_W0_MARKER_DIR` | `"/tmp/vllm_tpu_w0_markers"` | q38 W0 serve mode: directory holding per-rank persistent failure markers. |
+| `VLLM_TPU_W0_MIN_LIVE` | `33` | q38 W0: minimum live request count routed to W0 (1..64; default 33). |
+| `VLLM_TPU_W0_PLANT_COMPILE_FAILURE` | `-1` | q38 W0 test switch: TP rank whose compile raises a planted failure (-1: off). |
+| `VLLM_TPU_W0_PLANT_FAULT` | `""` | q38 W0 serve-mode test switch: "<rank>:<class>:<served step>". |
+| `VLLM_TPU_W0_PROGRAM` | `""` | q38 W0: JSON manifest describing the external StepServe artifact to bind; unset binds TestDoubleProgram. |
+| `VLLM_TPU_W0_SERVE_UNWALKED` | `False` | q38 W0: allow serving a program whose snapshot has not passed the walk. |
