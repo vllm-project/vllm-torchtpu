@@ -44,7 +44,6 @@ weights are skipped.
 from __future__ import annotations
 
 import functools
-import os
 import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import cast
@@ -80,6 +79,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.env_override import libtpu_flag_value
 
 from . import variants  # noqa: F401  (the supported variants)
 from .conv_state import (
@@ -124,18 +124,17 @@ def row_halves_allowed(hidden_size: int, dtype: torch.dtype) -> bool:
     """Whether big steps run in row halves: a TP step whose
     ``LIBTPU_INIT_ARGS`` offload a half's all-reduce to the SparseCore and
     keep independent offloaded all-reduces apart (one operand each)."""
-    flags = dict(
-        arg.split("=", 1)
-        for arg in os.environ.get("LIBTPU_INIT_ARGS", "").split()
-        if "=" in arg
+    threshold = libtpu_flag_value(
+        "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes"
     )
-    threshold = flags.get("--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes")
     half_bytes = ROW_HALVES_MIN_TOKENS // 2 * hidden_size * dtype.itemsize
     return (
         get_tensor_model_parallel_world_size() > 1
         and threshold is not None
         and int(threshold) <= half_bytes
-        and flags.get("--xla_tpu_sparse_core_all_reduce_offload_max_num_operands")
+        and libtpu_flag_value(
+            "--xla_tpu_sparse_core_all_reduce_offload_max_num_operands"
+        )
         == "1"
     )
 
