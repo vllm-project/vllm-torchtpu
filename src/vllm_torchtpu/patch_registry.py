@@ -133,6 +133,12 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    # Pre-warm XgrammarBackend during StructuredOutputManager.__init__ when
+    # backend == "xgrammar" to avoid compiling TokenizerInfo on the first request.
+    Patch(
+        "vllm_torchtpu.structured_decoding.engine_core_patches:patch_xgrammar_prewarm",
+        _ENGINE,
+    ),
     # TODO(vllm-project/vllm#75084): Remove this patch once the pinned vLLM
     # includes NewRequestData.packed_block_ids.
     Patch(

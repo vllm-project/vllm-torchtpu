@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -29,6 +29,10 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput
 
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+# Number of host ring slots used for non-blocking sharded bitmask H2D copies
+# in sample_tokens(), fenced with per-slot torch.tpu.Event() synchronization.
+_SHARDED_RING_SLOTS = 4
 
 
 class StructuredDecodingManager:
@@ -63,6 +67,18 @@ class StructuredDecodingManager:
         self.device_dummy_bitmask = torch.zeros(
             (runner.max_num_reqs, num_words), dtype=torch.int32, device=self.device
         )
+        # TP-sharded structured decoding ring state, initialized by
+        # configure_sharded_vocab() once the model's lm_head is loaded.
+        self._sharded_word_start: int = 0
+        self._sharded_num_words: int = 0
+        self._sharded_avail_words: int = 0
+        self._sharded_ring_slot: int = 0
+        self._sharded_bitmask_ring_cpu: list[torch.Tensor] = []
+        self._sharded_bitmask_ring_np: list[np.ndarray] = []
+        self._sharded_require_ring_cpu: list[torch.Tensor] = []
+        self._sharded_require_ring_np: list[np.ndarray] = []
+        self._sharded_ring_events: list[Any] = []
+        self.device_dummy_sharded_bitmask: torch.Tensor | None = None
         self.max_num_spec_tokens = (
             runner.speculative_config.num_speculative_tokens
             if runner.speculative_config is not None
@@ -167,6 +183,177 @@ class StructuredDecodingManager:
             self.grammar_bitmask_cpu[:padded_num_reqs].to(logits.device),
             self.structured_decode_arange,
         )
+
+    def configure_sharded_vocab(self, owner: torch.nn.Module) -> None:
+        """Configure TP-local bitmask slicing and 4-slot CPU ring buffers."""
+        head = owner.lm_head
+        shard_vocab = int(head.num_embeddings_per_partition)
+        if shard_vocab <= 0 or shard_vocab % 32 != 0:
+            raise ValueError(
+                f"Sharded structured decoding requires shard_vocab % 32 == 0, "
+                f"got {shard_vocab}"
+            )
+        padded_start = int(
+            getattr(
+                head.shard_indices,
+                "padded_org_vocab_start_index",
+                head.shard_indices.org_vocab_start_index,
+            )
+        )
+        if padded_start % 32 != 0:
+            raise ValueError(
+                f"Sharded structured decoding requires 32-aligned shard start, "
+                f"got {padded_start}"
+            )
+        shard_words = shard_vocab // 32
+        word_start = padded_start // 32
+        total_words = cdiv(self.vocab_size, 32)
+        avail_words = max(0, min(shard_words, total_words - word_start))
+
+        self._sharded_word_start = word_start
+        self._sharded_num_words = shard_words
+        self._sharded_avail_words = avail_words
+        self._sharded_ring_slot = 0
+        self._sharded_bitmask_ring_cpu = [
+            torch.zeros(
+                (self.runner.max_num_reqs, shard_words),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=PIN_MEMORY,
+            )
+            for _ in range(_SHARDED_RING_SLOTS)
+        ]
+        self._sharded_bitmask_ring_np = [
+            buf.numpy() for buf in self._sharded_bitmask_ring_cpu
+        ]
+        self._sharded_require_ring_cpu = [
+            torch.zeros(
+                (self.runner.max_num_reqs, 1),
+                dtype=torch.bool,
+                device="cpu",
+                pin_memory=PIN_MEMORY,
+            )
+            for _ in range(_SHARDED_RING_SLOTS)
+        ]
+        self._sharded_require_ring_np = [
+            buf.numpy() for buf in self._sharded_require_ring_cpu
+        ]
+        self._sharded_ring_events = [None] * _SHARDED_RING_SLOTS
+        self.device_dummy_sharded_bitmask = torch.zeros(
+            (self.runner.max_num_reqs, shard_words),
+            dtype=torch.int32,
+            device=self.device,
+        )
+
+    def _record_h2d_event(self, device: torch.device) -> Any:
+        if device.type == "tpu" and hasattr(torch, "tpu"):
+            event = torch.tpu.Event()
+            event.record()
+            return event
+        return None
+
+    def prepare_sharded_structured_decoding_input(
+        self,
+        padded_num_reqs: int,
+        device: torch.device,
+        grammar_output: GrammarOutput | None,
+        cur_start_idx: int,
+        cur_end_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build TP-local ``(require_sd, local_bitmask, arange)`` for one chunk.
+
+        Slices only this rank's ``[word_start, word_start + avail_words)``
+        bitmask columns into a 4-slot host ring buffer without zeroing unused
+        bitmask rows (unconstrained / padded rows are gated by ``~require_sd``)
+        and issues ``non_blocking=True`` H2D copies fenced by per-slot TPU
+        events so DMA never races with subsequent host overwrites.
+        """
+        assert self.device_dummy_sharded_bitmask is not None, (
+            "configure_sharded_vocab() must be called before sharded decoding"
+        )
+        if grammar_output is None or self._sharded_avail_words == 0:
+            return (
+                self.device_all_false_require[:padded_num_reqs],
+                self.device_dummy_sharded_bitmask[:padded_num_reqs],
+                self.structured_decode_arange,
+            )
+
+        req_id_to_index = self.runner.input_batch.req_id_to_index
+        bitmask = grammar_output.grammar_bitmask
+        req_ids = grammar_output.structured_output_request_ids
+        mask_stride = self._mask_stride(bitmask, req_ids)
+
+        local_indices: list[int] = []
+        mask_rows: list[int] = []
+        is_identity = True
+        first_mask_row = -1
+        for grammar_idx, req_id in enumerate(req_ids):
+            batch_index = req_id_to_index.get(req_id)
+            if batch_index is not None and cur_start_idx <= batch_index < cur_end_idx:
+                local_idx = batch_index - cur_start_idx
+                mask_row = grammar_idx * mask_stride
+                if is_identity:
+                    if first_mask_row == -1:
+                        if local_idx != 0:
+                            is_identity = False
+                        else:
+                            first_mask_row = mask_row
+                    elif local_idx != len(
+                        local_indices
+                    ) or mask_row != first_mask_row + len(local_indices):
+                        is_identity = False
+                local_indices.append(local_idx)
+                mask_rows.append(mask_row)
+
+        if not local_indices:
+            return (
+                self.device_all_false_require[:padded_num_reqs],
+                self.device_dummy_sharded_bitmask[:padded_num_reqs],
+                self.structured_decode_arange,
+            )
+
+        slot = self._sharded_ring_slot
+        prev_event = self._sharded_ring_events[slot]
+        if prev_event is not None:
+            prev_event.synchronize()
+            self._sharded_ring_events[slot] = None
+
+        req_buf_cpu = self._sharded_require_ring_cpu[slot]
+        req_buf_np = self._sharded_require_ring_np[slot]
+        bm_buf_cpu = self._sharded_bitmask_ring_cpu[slot]
+        bm_buf_np = self._sharded_bitmask_ring_np[slot]
+
+        word_start = self._sharded_word_start
+        avail = self._sharded_avail_words
+        src = bitmask[:, word_start : word_start + avail]
+        num_local = len(local_indices)
+
+        if is_identity:
+            req_buf_np[:num_local, 0] = True
+            if num_local < padded_num_reqs:
+                req_buf_np[num_local:padded_num_reqs, 0] = False
+            np.copyto(
+                bm_buf_np[:num_local, :avail],
+                src[first_mask_row : first_mask_row + num_local],
+            )
+        else:
+            req_buf_np[:padded_num_reqs, 0] = False
+            req_buf_np[local_indices, 0] = True
+            if num_local == 1:
+                np.copyto(bm_buf_np[local_indices[0], :avail], src[mask_rows[0]])
+            elif avail == self._sharded_num_words:
+                bm_buf_np[local_indices] = src[mask_rows]
+            else:
+                bm_buf_np[local_indices, :avail] = src[mask_rows]
+
+        non_blocking = device.type == "tpu"
+        require_dev = req_buf_cpu[:padded_num_reqs].to(
+            device, non_blocking=non_blocking
+        )
+        bitmask_dev = bm_buf_cpu[:padded_num_reqs].to(device, non_blocking=non_blocking)
+        self._sharded_ring_events[slot] = self._record_h2d_event(device)
+        self._sharded_ring_slot = (slot + 1) % _SHARDED_RING_SLOTS
+        return require_dev, bitmask_dev, self.structured_decode_arange
 
     def prepare_spec_structured_decoding_input(
         self,
