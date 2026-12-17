@@ -38,6 +38,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 
+from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -47,6 +48,25 @@ BUFFER = "tpu_replicated_weight"
 # allocate: room for the compiled programs' temporaries, which no API reports
 # at load time. A margin, not a measurement: an OOM past it fails loudly.
 HEADROOM_BYTES = 6 << 30
+
+
+def lookup(full: torch.Tensor, input_: torch.Tensor) -> torch.Tensor:
+    """Rows of the whole table `full` for token ids `input_`. Ids outside the
+    table (padding sentinels) give a zero row, as in the masked vocab-parallel
+    lookup."""
+    vocab = full.shape[0]
+    outside = (input_ < 0) | (input_ >= vocab)
+    ids = input_.clamp(0, vocab - 1)
+    rank = pallas_all_reduce.armed_rank(get_tp_group().ranks)
+    if rank is not None:
+        # The vocab-parallel lookup's all-reduce is the armed rank's first
+        # reader in every warmup trace. Without it the first reader moves with
+        # the token count (graph inputs follow first use), and shape_variants
+        # refuses to hand buckets between traces whose inputs differ. Read it
+        # here instead; `* 0` folds away in the compiled program.
+        ids = ids + rank.view(()) * 0
+    rows = torch.nn.functional.embedding(ids, full)
+    return rows.masked_fill_(outside.unsqueeze(-1), 0)
 
 
 def _embeddings(models) -> list[VocabParallelEmbedding]:
