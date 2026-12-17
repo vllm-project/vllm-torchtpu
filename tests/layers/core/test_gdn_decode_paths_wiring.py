@@ -33,8 +33,9 @@ N_KQ, N_V, D, KERNEL_SIZE = 4, 32, 128, 4
 DIM = N_KQ * D * 2 + N_V * D
 BLOCK_ROWS = 256
 
-# The kernel keywords of the pooled GDN op's decode paths.
-POOLED_KEYWORDS = ("window_tile", "packed_tokens", "single_launch")
+# The kernel keywords of the pooled GDN op's decode paths and two-slot
+# checkpoints.
+POOLED_KEYWORDS = ("window_tile", "packed_tokens", "single_launch", "two_slot_ckpts")
 
 
 @pytest.fixture
@@ -183,7 +184,11 @@ def _kernel_names(jaxpr: str) -> set[str]:
 # (keywords, the tile-size keywords the wrapper passes for them)
 @pytest.mark.parametrize(
     ("keywords", "sized_for"),
-    [(dict(window_tile=True), dict(window_tile=True))],
+    [
+        (dict(window_tile=True), dict(window_tile=True, two_slot_ckpts=False)),
+        # Two-slot windows run window_tile.
+        (dict(two_slot_ckpts=True), dict(window_tile=True, two_slot_ckpts=True)),
+    ],
 )
 def test_dynamic_tiling_sizes_the_verify_kernel_it_builds(
     monkeypatch, keywords, sized_for
@@ -264,6 +269,8 @@ def test_single_launch_runs_both_segments_up_to_256_rows(tokens):
 WINDOW_KERNELS = [
     ("pool", "_wt", dict(window_tile=True)),
     ("dense", "_wt", dict(window_tile=True)),
+    # Two-slot checkpoints need the unified pool.
+    ("pool", "_wt_2slot", dict(two_slot_ckpts=True)),
 ]
 
 

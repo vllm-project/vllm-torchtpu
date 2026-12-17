@@ -104,7 +104,11 @@ class MetadataRef:
     # the group need not fit inside one manager block, which is what keeps
     # the pool's block size independent of `window_size`. None without
     # speculative decoding, where the only checkpoint is the slot's own
-    # state block (`s_idx_to_state_indices`).
+    # state block (`s_idx_to_state_indices`). Two-slot checkpoints use
+    # `[max_seqs, 4]`: the pair's two blocks, then the block a mamba block
+    # boundary strictly inside the window completes (0 if none) and the
+    # window position whose state that boundary needs (-1 if the window
+    # completes no block); see `two_slot_boundary`.
     s_idx_to_ckpt_indices: Any = None
     # Internal prefill checkpoint (PER_SEQ only): the state after batch row
     # s_idx_to_prefill_ckpt_row[s] - 1 (-1 if none) is also written to state
@@ -158,6 +162,44 @@ class MetadataRef:
 
     def __len__(self) -> int:
         return len(jax.tree_util.tree_leaves(self))
+
+
+def two_slot_read(metadata_ref: MetadataRef, s_idx, r_size):
+    """(start block, tokens to recompute) of a sequence under two-slot
+    checkpoints (`GDNConfig.two_slot_ckpts`).
+
+    The read offset packs both: its low bit names the block of the
+    sequence's pair holding the start state, the rest counts the leading
+    tokens of the previous window that were accepted but are not in that
+    state yet. Sequences that read no state recompute nothing.
+    """
+    code = metadata_ref.s_idx_to_read_offset[s_idx]
+    reads = jnp.logical_and(metadata_ref.s_idx_has_initial_state[s_idx], r_size > 0)
+    return code & 1, jnp.where(reads, code >> 1, 0)
+
+
+def two_slot_boundary(metadata_ref: MetadataRef, s_idx, r_size):
+    """(snapshot position, ends on boundary) of a verify window under
+    two-slot checkpoints.
+
+    A window whose tokens complete a mamba block leaves the exact state at
+    that boundary in the block it completes, for prefix-cache hits and KV
+    connectors. When the boundary falls strictly inside the window, that
+    block lies before the pair: the window stores the state after the
+    snapshot position into it (-1 when there is nothing to store). When
+    the window's last token completes the block, it is the pair's block 0,
+    which then receives the last state. One-token windows commit to block 0
+    anyway.
+    """
+    ckpt_indices = metadata_ref.s_idx_to_ckpt_indices
+    pos = ckpt_indices[s_idx, 3]
+    verify = r_size >= 2
+    inside = jnp.logical_and(
+        jnp.logical_and(verify, pos >= 0),
+        jnp.logical_and(pos < r_size - 1, ckpt_indices[s_idx, 2] != 0),
+    )
+    ends = jnp.logical_and(verify, pos == r_size - 1)
+    return jnp.where(inside, pos, -1), ends
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -368,6 +410,13 @@ class StateInBufferedRef(_GranuleStateRef):
 
             # Resume from the checkpoint of the last accepted token.
             read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
+            if self.cfg.two_slot_ckpts:
+                # The start block (`two_slot_read`); window_tile replays its
+                # pending tokens. Per-sequence (prefill) rows have none: a
+                # request's code is 0 when it gets new state blocks and after
+                # each prefill chunk, and a window that leaves tokens pending
+                # is followed by a decode or another verify window.
+                read_ckpt = read_ckpt & 1
             state_idx = self._ckpt_state_idx(s_idx, read_ckpt)
 
             pltpu.make_async_copy(
@@ -417,7 +466,48 @@ class StateOutBufferedRef(_GranuleStateRef):
     `inner_kernel` leaves every tile's final state in the window, so the
     copy is the same DMA as a last tile's, and `wait_out` counts it with
     the others.
+
+    Two-slot verify tiles (`cfg.two_slot_tiles`) hold three states per
+    sequence instead; see `_two_slot_writes`.
     """
+
+    # Two-slot checkpoints: whether this region's start-state tile is written
+    # back on every verify window (the conv region, which also carries the
+    # window's tokens) or only when it changed.
+    start_always: bool = dataclasses.field(default=False, metadata=dict(static=True))
+
+    def _two_slot_writes(self, p_id, idx):
+        """Two-slot write-back of one sequence: ((tile, block, write), ...).
+
+        A verify window writes the state after its last real token to the
+        pair's other block and, when the start tile changed, the start
+        state back to the start block. A window whose last token completes
+        the pair's block 0 swaps them: the last state goes to block 0, the
+        block a prefix hit resumes from, and the start state to block 1
+        (`two_slot_boundary`). A boundary strictly inside the window gets
+        its snapshot tile. A one-token window commits: its state goes to
+        block 0 and the start block is not written.
+        """
+        is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
+        s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
+        r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
+        slot, replay = two_slot_read(self.metadata_ref, s_idx, r_size)
+        snap_pos, ends = two_slot_boundary(self.metadata_ref, s_idx, r_size)
+        verify = r_size >= 2
+        live = jnp.logical_and(is_last_tile, r_size >= 1)
+        start = jnp.where(ends, 1, slot)
+        last_ckpt = jnp.where(verify, 1 - start, 0)
+        write_start = jnp.logical_and(
+            jnp.logical_and(live, verify),
+            jnp.logical_or(
+                jnp.logical_or(self.start_always, replay > 0), start != slot
+            ),
+        )
+        return (
+            (1, self._ckpt_state_idx(s_idx, last_ckpt), live),
+            (0, self._ckpt_state_idx(s_idx, start), write_start),
+            (2, self._ckpt_state_idx(s_idx, 2), jnp.logical_and(live, snap_pos >= 0)),
+        )
 
     def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_sends is not None
@@ -431,6 +521,19 @@ class StateOutBufferedRef(_GranuleStateRef):
         vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
         dst_ref = granule_view(dst_ref, dst_ref.shape[:1], width)
         num_granules = vmem_ref.shape[2]
+
+        if self.cfg.two_slot_tiles:
+            for idx in range(self.cfg.seq_tile_size):
+                for tile, state_idx, write in self._two_slot_writes(p_id, idx):
+                    dma_size = jnp.where(write, 1, 0)
+                    pltpu.make_async_copy(
+                        vmem_ref.at[pl.ds(idx, dma_size), tile],
+                        dst_ref.at[
+                            pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
+                        ],
+                        sem,
+                    ).start()
+            return
 
         for idx in range(self.cfg.seq_tile_size):
             is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
@@ -482,6 +585,10 @@ class StateOutBufferedRef(_GranuleStateRef):
 
         dma_size = 0
         for idx in range(self.cfg.seq_tile_size):
+            if self.cfg.two_slot_tiles:
+                for _, _, write in self._two_slot_writes(p_id, idx):
+                    dma_size += jnp.where(write, 1, 0)
+                continue
             is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
             r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
             num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
@@ -580,8 +687,12 @@ def create_allocs(
     )
 
     # Initial state needs only 1 slot per sequence; output holds one
-    # checkpoint per window position (1 without speculative decoding).
+    # checkpoint per window position (1 without speculative decoding), or
+    # the two-slot tiles (`cfg.num_ckpt_tiles`).
     conv_shape = (cfg.prev_kernel_size, 1, cfg.dim_size)
+    if cfg.two_slot_tiles:
+        # The conv state, then the window's tokens (`two_slot_conv_rows`).
+        conv_shape = (cfg.two_slot_conv_rows, 1, cfg.num_lanes)
     # The window stores the recurrent state as uint32 words; `packing`
     # state values share one word, so it has kq_head_dim // packing rows.
     packing = 4 // jnp.dtype(cfg.dtypes.recurrent_state).itemsize
@@ -626,14 +737,15 @@ def create_allocs(
     )
     conv_out_alloc = state_out_partial(
         spec=block_spec_partial(
-            block_shape=(cfg.seq_tile_size, cfg.window_size, *conv_shape)
+            block_shape=(cfg.seq_tile_size, cfg.num_ckpt_tiles, *conv_shape)
         ),
         dtype_or_type=cfg.dtypes.conv_state,
         offset=cfg.conv_hbm_offset,
+        start_always=cfg.two_slot_tiles,
     )
     recurrent_out_alloc = state_out_partial(
         spec=block_spec_partial(
-            block_shape=(cfg.seq_tile_size, cfg.window_size, *recurrent_shape)
+            block_shape=(cfg.seq_tile_size, cfg.num_ckpt_tiles, *recurrent_shape)
         ),
         dtype_or_type=jnp.uint32,
         offset=cfg.recurrent_hbm_offset,
