@@ -260,6 +260,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["plugin_load"] == [
         "_patch_vllm_gqa_dcp_limit",
         "register_mamba3_config",
+        "backport_vl_config_mrope_section",
     ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [

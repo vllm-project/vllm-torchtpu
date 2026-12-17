@@ -184,6 +184,10 @@ PATCHES = (
         "vllm_torchtpu.models.mamba.config:register_mamba3_config",
         ("plugin_load",),
     ),
+    Patch(
+        "vllm_torchtpu.models.bailing_moe_v3.patch:backport_vl_config_mrope_section",
+        ("plugin_load",),
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
