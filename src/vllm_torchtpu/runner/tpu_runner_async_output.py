@@ -25,7 +25,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.runner import kvl_inwait
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
