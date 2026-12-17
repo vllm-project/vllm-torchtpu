@@ -238,3 +238,20 @@ def test_folded_site_passes_every_argument_positionally():
     ctx = SimpleNamespace(query_start_loc=1, seq_lens=2, request_distribution=3)
     DFlashProposer._folded_draft_step(p, SimpleNamespace(attn_ctx=ctx), 0, 0, 8)
     assert seen == [("_dflash_folded_forward_and_sample", code.co_argcount - 1)]
+
+
+def test_uncompiled_method_falls_back_to_a_plain_call(monkeypatch):
+    monkeypatch.setenv("TPU_HOST_DYNAMO_DIRECT", "1")
+    calls = []
+
+    class _Plain(DFlashProposer):
+        def _tpu_precompute_and_update_kv_cache(self, h, pos, md):
+            calls.append(h)
+            return h
+
+    p = object.__new__(_Plain)
+    for _ in range(2):
+        assert p._compiled_call("_tpu_precompute_and_update_kv_cache", 1, 2, ()) == 1
+    assert calls == [1, 1]
+    assert p._dynamo_direct_skip == {"_tpu_precompute_and_update_kv_cache"}
+    assert sum(D.COUNTS.values()) == 0

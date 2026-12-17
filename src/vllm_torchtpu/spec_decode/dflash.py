@@ -760,10 +760,16 @@ class DFlashProposer:
         direct = self.__dict__.get("_dynamo_direct_on")
         if direct is None:
             direct = self._dynamo_direct_on = envs.TPU_HOST_DYNAMO_DIRECT
-        if direct:
+        if direct and name not in self.__dict__.get("_dynamo_direct_skip", ()):
             from vllm_torchtpu.runner.dynamo_direct import direct_method
 
-            return direct_method(self, name)(self, *args)
+            try:
+                dc = direct_method(self, name)
+            except TypeError:
+                # Not a torch.compile'd method (a stand-in / override): call it.
+                self.__dict__.setdefault("_dynamo_direct_skip", set()).add(name)
+            else:
+                return dc(self, *args)
         return getattr(self, name)(*args)
 
     def _update_context_kv(self, chunks: list[DraftChunkInputs]) -> int:
