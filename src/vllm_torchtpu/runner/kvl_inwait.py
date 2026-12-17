@@ -32,6 +32,11 @@ the pool in the step the scheduler names it in. ``VLLM_TPU_KVL_INWAIT=1``
   that collective is in flight. Released staging pages stay quarantined
   (``QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS >= 1``, required), so the pass sees
   the same free map in either order.
+
+``VLLM_TPU_KVL_OFFTHREAD=1`` (``kvl_offthread``; needs this key) plans each
+load in a planner process from its reservation on: a load with a planner job
+is not queued for the in-wait units, and the named step takes the planner's
+plan first. With the planner down the units run as above.
 """
 
 import os
@@ -41,10 +46,12 @@ from collections import deque
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import kvl_offthread
 
 logger = init_logger(__name__)
 
 ENABLED = envs.VLLM_TPU_KVL_INWAIT
+OFFTHREAD = kvl_offthread.ENABLED
 # Set by ``engage`` in the engaged worker process only.
 ACTIVE = False
 STATS_EVERY = 2000
@@ -79,94 +86,13 @@ class _State:
         self.inline = 0
         self.stale = 0
         self.submit_first = 0
+        # VLLM_TPU_KVL_OFFTHREAD: the planner process and the poll defer, None
+        # when not engaged.
+        self.off: kvl_offthread.Planner | None = None
+        self.defer: kvl_offthread.PollDefer | None = None
 
 
 _S = _State()
-
-
-def _quarantine_steps(worker) -> int:
-    staging = getattr(worker, "_staging", None)
-    fn = getattr(staging, "quarantine_steps", None)
-    if callable(fn):
-        return int(fn())
-    if staging is not None and hasattr(staging, "_quarantine_steps"):
-        return int(staging._quarantine_steps)
-    for mod_name in (
-        "vllm_torchtpu.models.qwen4_exp.experimental.pd_staging",
-        "vllm_torchtpu.models.vllm.qwen4_exp.pd_staging",
-    ):
-        try:
-            mod = __import__(mod_name, fromlist=["quarantine_steps"])
-            return int(mod.quarantine_steps())
-        except (ImportError, AttributeError):
-            continue
-    return 0
-
-
-def refusals(worker) -> list[str]:
-    """Why a staged consumer cannot run the key (empty: it can)."""
-    why = []
-    staging = getattr(worker, "_staging", None)
-    if getattr(staging, "shared", None) is not None:
-        why.append("QWEN4_EXP_PD_SHARED_COMPRESSED lands loads with TP collectives")
-    if not getattr(worker, "_sync_repack", False):
-        why.append("needs QWEN4_EXP_PD_SYNC_REPACK (repack in the named step)")
-    if _quarantine_steps(worker) <= 0:
-        why.append(
-            "needs QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS >= 1 (the submit pass "
-            "must see the same free map before and after the step's repacks)"
-        )
-    return why
-
-
-def _qwen_pd_env_flag(name: str) -> int:
-    for mod_name in (
-        "vllm_torchtpu.models.qwen4_exp.experimental.envs",
-        "vllm_torchtpu.envs",
-    ):
-        try:
-            mod = __import__(mod_name, fromlist=[name])
-            if hasattr(mod, name):
-                return int(bool(getattr(mod, name)))
-        except ImportError:
-            continue
-    return 0
-
-
-def engage(worker) -> str | None:
-    """Engine start, every rank (the end of the PD worker's native
-    registration). Same decision on every rank: the key and the configuration
-    are. Returns the engagement line, or None when the key is off."""
-    global ACTIVE
-    if not ENABLED:
-        return None
-    rank = _global_rank()
-    tp_rank = int(getattr(worker, "tp_rank", -1))
-    if getattr(worker, "_staging", None) is None:
-        line = (
-            f"q38 KVL_INWAIT engaged=0 rank={rank} tp_rank={tp_rank} "
-            f"pid={os.getpid()} reason=not a staged consumer"
-        )
-        logger.info("%s", line)
-        return line
-    why = refusals(worker)
-    if why:
-        raise ValueError("VLLM_TPU_KVL_INWAIT is refused: " + "; ".join(why))
-
-    _S.worker, _S.rank, _S.tp_rank = worker, rank, tp_rank
-    install_mq_hook()
-    ACTIVE = True
-    batched_adm = _qwen_pd_env_flag("QWEN4_EXP_PD_BATCHED_ADMISSION")
-    landx = _qwen_pd_env_flag("QWEN4_EXP_PD_LANDX_DEFER_REPACK")
-    defer_submit = _qwen_pd_env_flag("QWEN4_EXP_PD_DEFER_LOAD_SUBMIT")
-    line = (
-        f"q38 KVL_INWAIT engaged=1 rank={rank} tp_rank={tp_rank} pid={os.getpid()} "
-        f"windows={','.join(WINDOWS)} submit_first=1 "
-        f"quarantine={_quarantine_steps(worker)} "
-        f"batched_admission={batched_adm} landx={landx} defer_submit={defer_submit}"
-    )
-    logger.info("%s", line)
-    return line
 
 
 def _global_rank() -> int:
@@ -182,15 +108,34 @@ def _global_rank() -> int:
 
 
 def enqueue(req_id) -> None:
-    """A load landed on this rank and waits for its named step."""
+    """A load landed on this rank and waits for its named step. A load the
+    planner process is planning is not queued for the in-wait units."""
     _S.landed += 1
+    if _planner_holds(req_id):
+        return
     _S.queue.append(req_id)
+
+
+def _planner_holds(req_id) -> bool:
+    """Whether the planner process has a job for this landed load's reservation."""
+    off, w = _S.off, _S.worker
+    if off is None or w is None or not off.live():
+        return False
+    pending = w._pending_repacks.get(req_id)
+    return pending is not None and off.has_job(pending[0])
+
+
+def reserved(req_meta) -> None:
+    """``reserve`` gave this load staging pages (VLLM_TPU_KVL_OFFTHREAD)."""
+    if _S.off is not None:
+        _S.off.reserved(req_meta)
 
 
 def prioritize(names) -> None:
     """This step's deferred names (start_load_kv) go to the front of the queue,
-    so the admission collective's wait plans them before their repack."""
-    front = [n for n in names if n not in _S.plans]
+    so the admission collective's wait plans them before their repack. A load
+    the planner process is planning is left out, as ``enqueue`` leaves it."""
+    front = [n for n in names if n not in _S.plans and not _planner_holds(n)]
     if not front:
         return
     rest = [n for n in _S.queue if n not in front]
@@ -236,8 +181,16 @@ def run_units(more, window: str, limit: int | None = None) -> int:
 
 
 def take(req_id, pending):
-    """The named step's repack (``repack_landed``): the stored plan of this very
-    ``_pending_repacks`` entry, or None (the caller plans inline, as today)."""
+    """The named step's repack (``repack_landed``): the planner process's plan
+    for this load's reservation (VLLM_TPU_KVL_OFFTHREAD), else the stored plan
+    of this very ``_pending_repacks`` entry, or None (the caller plans inline,
+    as today)."""
+    off = _S.off
+    if off is not None:
+        planned = off.take(pending)
+        if planned is not None:
+            _S.plans.pop(req_id, None)
+            return planned
     held = _S.plans.pop(req_id, None)
     if held is None:
         _S.inline += 1
@@ -297,12 +250,35 @@ def note_submit_first() -> None:
 def step() -> None:
     """Once per connector step (start_load_kv), every rank."""
     _S.steps += 1
+    if _S.defer is not None:
+        _S.defer.skip = False
     if _S.steps % 64 == 0 and _S.plans:
         pending = _S.worker._pending_repacks
         for req_id in [r for r, (p, _) in _S.plans.items() if pending.get(r) is not p]:
             del _S.plans[req_id]
+    if _S.steps % 64 == 0 and _S.off is not None:
+        _S.off.sweep()
     if _S.steps % STATS_EVERY == 0:
         log_stats()
+
+
+# --- VLLM_TPU_KVL_OFFTHREAD poll defer ---------------------------------------
+
+
+def poll_point(copy_landed: bool) -> None:
+    """The runner's early poll (QWEN4_EXP_PD_EARLY_POLL), before it runs:
+    whether this rank's previous-results copy had already landed."""
+    if _S.defer is not None:
+        _S.defer.point(copy_landed)
+
+
+def poll_skipped() -> bool:
+    """``_poll_finished``: True when this step's Raiden poll is deferred."""
+    return _S.defer is not None and _S.defer.consume()
+
+
+def poll_defer_on() -> bool:
+    return _S.defer is not None
 
 
 def log_stats() -> str:
@@ -319,4 +295,7 @@ def log_stats() -> str:
         f"submit_first={_S.submit_first} queue={len(_S.queue)} plans={len(_S.plans)}"
     )
     logger.info("%s", line)
+    if _S.off is not None:
+        defer = _S.defer.c if _S.defer is not None else dict(deferred=0, cap_hits=0)
+        logger.info("%s", _S.off.stats_line(defer))
     return line

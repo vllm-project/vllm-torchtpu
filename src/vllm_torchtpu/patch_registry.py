@@ -96,6 +96,7 @@ PATCHES = (
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
     # Per-window AOT guard-check toggle (VLLM_TPU_L6_AOT_SKIP, off by default).
     Patch("vllm_torchtpu:_patch_vllm_l6_aotskip", _ACTIVE),
+    Patch("vllm_torchtpu.runner.l6_mk:install_worker_patches", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
@@ -181,6 +182,11 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
+    Patch(
+        "vllm_torchtpu.runner.pp_last_async_output:maybe_install_worker_output_thread",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
         ("pre_register", *_ACTIVE),
