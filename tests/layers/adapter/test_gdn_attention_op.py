@@ -109,6 +109,7 @@ _POOLED_GDN_PATHS = {
     "gdn_window_tile": "window_tile",
     "gdn_packed": "packed_tokens",
     "gdn_single_launch": "single_launch",
+    "gdn_paired_heads": "paired_heads",
 }
 
 

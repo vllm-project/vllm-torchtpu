@@ -149,6 +149,18 @@ PATHS: tuple[Path, ...] = (
             "MTP, on v7x and v6e shows no step slower with the path on"
         ),
     ),
+    Path(
+        "gdn_paired_heads",
+        FAST_PATHS,
+        "pooled GDN window_tile multiplies two value heads per MXU dot and "
+        "selects no whole states",
+        owner="yinlin09",
+        default_when=(
+            "a same-rig decode A/B of Qwen3.5 with MTP and gdn_window_tile or "
+            "two-slot checkpoints on, on v7x and v6e, shows no step slower with "
+            "the path on"
+        ),
+    ),
 )
 
 
