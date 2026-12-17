@@ -1015,6 +1015,9 @@ def fused_output_projection_pair(
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
+            # Every semaphore wait is matched; Mosaic's exit checks of the
+            # ~34 semaphores cost 0.3 us a call (v7 T16).
+            disable_semaphore_checks=True,
             # The head's VMEM comes out of the call's own limit, so XLA keeps
             # the room it has for the layer's live values.
             vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
