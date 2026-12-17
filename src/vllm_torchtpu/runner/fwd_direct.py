@@ -57,6 +57,7 @@ logger = init_logger(__name__)
 
 ACTIVE: FwdDirect | None = None
 MAX_KEYS = 32
+STATS_EVERY = int(__import__("os").environ.get("TPU_HOST_FWD_DIRECT_STATS_EVERY", "2000"))  # periodic stats proof line (0 = off)
 _MISS = object()
 _GUARD_MISS = object()
 
@@ -748,8 +749,12 @@ class FwdDirect:
             "off": 0,
         }
         self._proofs = 0
+        self._n = 0
 
     def __call__(self, model: Callable[..., Any], **kwargs: Any) -> Any:
+        self._n += 1
+        if STATS_EVERY and self._n % STATS_EVERY == 0:
+            self.log_stats()
         md = self.md_fn()
         try:
             key = fingerprint(kwargs, md)
@@ -821,6 +826,17 @@ class FwdDirect:
             e.compiled = _Compiled(e.plan)
             e.state = _DIRECT
         return out
+
+    def log_stats(self) -> None:
+        """Periodic proof line: direct hit rate and fallback counts since start."""
+        st = self.stats
+        logger.info(
+            "TPU_HOST_FWD_DIRECT stats after %d forwards: direct %d (%.1f%%) capture %d torch %d miss %d "
+            "guard_miss %d off %d keys %d direct_keys %d.",
+            self._n, st["direct"], 100.0 * st["direct"] / max(self._n, 1), st["capture"], st["torch"],
+            st["miss"], st["guard_miss"], st["off"], len(self.entries),
+            sum(1 for e in self.entries.values() if e.state == _DIRECT),
+        )
 
     def _off(self, key: tuple, e: _Entry, why: str) -> None:
         was_direct = e.state == _DIRECT
