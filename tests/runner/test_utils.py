@@ -159,6 +159,7 @@ def test_phased_profiler_finish_stops_a_phase_mid_capture(profiler_fixture, tmp_
 
 
 def test_phased_profiler_keeps_stats_on_start_failure(profiler_fixture, tmp_path):
+    """Tests that the profiler saves batch stats even if it fails to start."""
     profiler = profiler_fixture["profiler"]
     profiler_fixture["mock_determine_phase"].return_value = InferencePhase.DECODE_ONLY
     profiler_fixture["mock_context"].__enter__.side_effect = RuntimeError(
@@ -174,6 +175,7 @@ def test_phased_profiler_keeps_stats_on_start_failure(profiler_fixture, tmp_path
 
 
 def test_phased_profiler_continues_after_failed_stats_write(profiler_fixture):
+    """Tests that the profiler continues writing stats after a write failure."""
     profiler = profiler_fixture["profiler"]
     profiler_fixture["mock_determine_phase"].return_value = InferencePhase.DECODE_ONLY
     profiler.step({"total_num_scheduled_tokens": 1})
