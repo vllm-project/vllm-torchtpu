@@ -131,11 +131,22 @@ def test_metadata_matches_reference(case, width, page_size, ascending):
         width,
         ascending=ascending,
     )
+    # Only valid even-sized requests are paired. Every unused group ends at T.
+    groups = []
+    for size in sizes:
+        groups.extend([2] * (size // 2) if size % 2 == 0 else [1] * size)
+    groups.extend([1] * invalid)
+    offsets = np.cumsum([0, *groups], dtype=np.int32)
+    offsets = np.pad(offsets, (0, len(requests) - len(groups)), mode="edge")
+    np.testing.assert_array_equal(got.offsets, offsets)
+    np.testing.assert_array_equal(
+        got.valid_queries, np.arange(len(requests)) < sum(sizes)
+    )
     want = _reference(
         rows,
         table,
         requests,
-        np.asarray(got.offsets),
+        offsets,
         width // BLOCK,
         page_size // BLOCK,
         layout.pages,
@@ -148,14 +159,14 @@ def test_metadata_matches_reference(case, width, page_size, ascending):
         np.testing.assert_array_equal(np.asarray(value), expected, err_msg=name)
 
 
-@pytest.mark.parametrize("block", [0, 3, 256])
-def test_metadata_rejects_invalid_block(block):
+@pytest.mark.parametrize("block,page_size", [(0, 256), (3, 256), (256, 256), (16, 8)])
+def test_metadata_rejects_invalid_block(block, page_size):
     with pytest.raises(NotImplementedError, match="block dividing"):
         candidates.prepare_candidate_metadata(
             jnp.zeros((1, 1), jnp.int32),
             jnp.zeros((2, PER_QUERY), jnp.int32),
             jnp.zeros((2,), jnp.int32),
-            PackedFP8Layout(1, page_size=256),
+            PackedFP8Layout(1, page_size=page_size),
             block,
             width=256,
             ascending=True,
@@ -192,3 +203,21 @@ def test_visible_block_scores_match_masked_reduction():
         jnp.asarray(maxima), jnp.asarray(lengths), block_size=BLOCK
     )
     np.testing.assert_array_equal(np.asarray(actual), expected)
+
+
+def test_candidate_block_scores_partial_and_clipped_lengths():
+    scores = jnp.tile(jnp.array([-3.0, -2.0, 4.0, 1.0, -6.0]), (5, 1))
+    reduced = publication.candidate_block_scores(
+        scores, jnp.array([-1, 0, 1, 3, 99]), block_size=2
+    )
+    inf = np.inf
+    np.testing.assert_array_equal(
+        reduced,
+        [
+            [-inf, -inf, -inf],
+            [-inf, -inf, -inf],
+            [inf, -inf, -inf],
+            [-2.0, inf, -inf],
+            [-2.0, 4.0, inf],
+        ],
+    )

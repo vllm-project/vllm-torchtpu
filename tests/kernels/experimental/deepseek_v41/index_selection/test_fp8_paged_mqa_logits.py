@@ -22,7 +22,10 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8 import (
+    cache,
+    candidates,
     dense_logits_v2,
+    sparse_logits,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
     PAGE_ROWS,
@@ -38,8 +41,6 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.selection i
 
 _detect_resident = dense_logits_v2._detect_resident
 fp8_paged_mqa_logits = dense_logits_v2.fp8_paged_mqa_logits
-
-pytestmark = pytest.mark.tpu_test
 
 
 def _pack(keys, layout):
@@ -109,6 +110,13 @@ def test_detect_resident(qsl, lengths, q_tile, expected):
     assert bool(got) is expected
 
 
+def test_resident_detection_uses_only_the_requested_range():
+    offsets = jnp.array([0, 12, 24], jnp.int32)
+    lengths = jnp.ones(24, jnp.int32)
+    assert not bool(_detect_resident(offsets, lengths, 6, 18, 6))
+    assert bool(_detect_resident(offsets, lengths, 5, 18, 6))
+
+
 def test_tiling_helpers(monkeypatch):
     for args, expected in (
         ((3072, 2675, 32), 1536),
@@ -139,6 +147,7 @@ def test_tiling_helpers(monkeypatch):
     "page_size,max_model_len,query_size",
     [(128, 98816, 6), (256, 98816, 8)],
 )
+@pytest.mark.tpu_test
 def test_paged_mqa_logits_matches_reference(page_size, max_model_len, query_size):
     _require_tpu_v7()
     rng = np.random.default_rng(7)
@@ -159,21 +168,28 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len, query_size
     q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
 
-    result = fp8_paged_mqa_logits(
-        q,
-        (jnp.asarray(pool[:split]), jnp.asarray(pool[split:])),
-        weights,
-        jnp.asarray(lengths, jnp.int32),
-        jnp.asarray(table, jnp.int32),
-        query_start_loc=jnp.asarray(
-            np.concatenate(([0], np.cumsum(counts))), jnp.int32
-        ),
-        max_model_len=max_model_len,
-        q_scale=jnp.ones_like(weights),
-        query_size=query_size,
-        cache_layout=layout,
-    )
-    scores = np.asarray(result)
+    def score(start, count):
+        return fp8_paged_mqa_logits(
+            q,
+            (jnp.asarray(pool[:split]), jnp.asarray(pool[split:])),
+            weights,
+            jnp.asarray(lengths, jnp.int32),
+            jnp.asarray(table, jnp.int32),
+            query_start_loc=jnp.asarray(
+                np.concatenate(([0], np.cumsum(counts))), jnp.int32
+            ),
+            max_model_len=max_model_len,
+            q_scale=jnp.ones_like(weights),
+            query_size=query_size,
+            cache_layout=layout,
+            query_start=start,
+            query_count=count,
+        )
+
+    scores = np.asarray(score(0, tokens))
+    # Both ends are inside requests, with a full ragged request between.
+    sub = np.asarray(score(jnp.int32(2), tokens - 4))
+    np.testing.assert_allclose(sub, scores[2:-2], atol=2e-2, rtol=2e-2)
 
     position = np.arange(max_model_len)
     for request in range(len(counts)):
@@ -207,6 +223,7 @@ def _calc_diff(x, y):
 # `test_deepgemm_fp8_fp4_paged_mqa_logits`: BF16 references (unquantized q and
 # K, signed weights), causal speculative rows and calc_diff < 1e-3.
 @pytest.mark.parametrize("batch_size,next_n,page_size", [(4, 1, 128), (2, 4, 256)])
+@pytest.mark.tpu_test
 def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
     _require_tpu_v7()
     rng = np.random.default_rng(0)
@@ -260,6 +277,7 @@ def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
     "weight_sign,page_size,max_model_len,block",
     [(-1, 128, 262144, 8), (1, 256, 262144, 4), (1, 256, 262144, 16)],
 )
+@pytest.mark.tpu_test
 def test_block_maxima_match_scores(weight_sign, page_size, max_model_len, block):
     _require_tpu_v7()
     rng = np.random.default_rng(7)
@@ -408,6 +426,7 @@ def _assert_scores_and_maxima(
 
 
 @pytest.mark.parametrize("page_size,query_size", [(128, 6), (256, 8)])
+@pytest.mark.tpu_test
 def test_snap_tail_masked_windows_match_reference(page_size, query_size):
     """Exercise snapped and coarse+fine windows with holes, skew, and NaN tails."""
     _require_tpu_v7()
@@ -472,6 +491,7 @@ def test_snap_tail_masked_windows_match_reference(page_size, query_size):
 
 
 @pytest.mark.parametrize("query_size", [6, 8])
+@pytest.mark.tpu_test
 def test_resident_single_tile_key_reuse_matches_reference(query_size):
     """Auto-detected resident 1-tile key reuse handles causal & non-monotonic groups."""
     _require_tpu_v7()
@@ -510,3 +530,92 @@ def test_resident_single_tile_key_reuse_matches_reference(query_size):
         query_size,
         padded_reqs=16,
     )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("page_size", [128, 256])
+def test_fp8_writer_matches_native_and_packed_reference(page_size):
+    _require_tpu_v7()
+    rng = np.random.default_rng(753)
+    layout = PackedFP8Layout(8, page_size=page_size)
+    size = layout.pages * page_size
+    # Shuffled, unique slots in both banks, two rejected records and a padded tile.
+    slots = rng.choice(size, 288, replace=False).astype(np.int32)
+    slots[:2] = [-1, size]
+    records = jnp.asarray(slots)
+    keys = jnp.asarray(rng.standard_normal((288, 128)), jnp.bfloat16)
+    original = jnp.asarray(rng.standard_normal((size, 128)), jnp.bfloat16)
+    pool, _ = _pack(original, layout)
+    banks = tuple(jnp.split(jnp.asarray(pool), 2))
+    assert cache.supports_sorted_fp8(banks, records, keys, page_size)
+    actual = cache.write_fp8_records(banks, records, keys, layout)
+    native = cache._write_fp8_records_native(banks, records, keys, layout)
+    updated = original.at[records[2:]].set(keys[2:])
+    expected, dequantized = _pack(updated, layout)
+    np.testing.assert_array_equal(jnp.concatenate(actual), jnp.concatenate(native))
+    np.testing.assert_array_equal(jnp.concatenate(actual), expected)
+    read = cache.read_fp8_records(actual, records, layout)
+    np.testing.assert_array_equal(read[:2], 0)
+    np.testing.assert_array_equal(
+        read[2:], dequantized[records[2:]].astype(jnp.bfloat16)
+    )
+
+
+@pytest.mark.tpu_test
+def test_gathered_pair_logits_across_banks():
+    _require_tpu_v7()
+    # A-only, shared, B-only. The second window starts 8 tokens off a page
+    # boundary. Its wide output reaches past the end of the packed union.
+    block, per_query = 8, 2048
+    width = 2 * per_query * block
+    layout = PackedFP8Layout(width // 128, page_size=128)
+    rng = np.random.default_rng(88)
+    table = rng.permutation(layout.pages).astype(np.int32)
+    values = jnp.asarray(rng.uniform(0.25, 2, (width, 128)), jnp.bfloat16)
+    pool, decoded = _pack(values, layout)
+    banks = tuple(jnp.split(jnp.asarray(pool), 2))
+    start = per_query - 15
+    ids = jnp.arange(per_query, dtype=jnp.int32)
+    keys, logical, offsets, valid, spans = candidates.prepare_candidate_keys(
+        banks,
+        jnp.asarray(table[None]),
+        jnp.stack((ids, ids + start)),
+        jnp.zeros(2, jnp.int32),
+        (layout.pages, layout.page_stride, 0, 128),
+        block,
+        width,
+    )
+    np.testing.assert_array_equal(valid, [True, True])
+    np.testing.assert_array_equal(offsets, [0, 2, 2])
+    np.testing.assert_array_equal(spans, [[0, start], [start, 15]])
+    np.testing.assert_array_equal(logical, jnp.stack((ids, ids + start)))
+    end = (start + per_query) * block
+    physical = table[np.arange(end) // 128] * 128 + np.arange(end) % 128
+    packed = keys[: width // 128 * PAGE_ROWS].reshape(-1, PAGE_ROWS, 128)
+    fields = packed.transpose(0, 2, 1).reshape(width, PAGE_ROWS)
+    src = pool.reshape(-1, PAGE_ROWS, 128).transpose(0, 2, 1).reshape(width, PAGE_ROWS)
+    np.testing.assert_array_equal(fields[:end], src[physical])
+    lengths = jnp.array([per_query * block - 3, end - 5], jnp.int32)
+    windows = sparse_logits.candidate_windows(logical, spans, lengths, block)
+    np.testing.assert_array_equal(
+        windows,
+        [
+            [0, start * block, start * block, per_query * block - 3],
+            [start * block, per_query * block, per_query * block, end - 5],
+        ],
+    )
+    # A single active feature and head make each score the decoded K value.
+    q = jnp.zeros((2, 32, 128), jnp.float8_e4m3fn).at[:, 0, 0].set(1)
+    scores = sparse_logits.fp8_gathered_mqa_logits(
+        q,
+        keys,
+        jnp.ones((2, 32), jnp.float32),
+        windows,
+        query_start_loc=offsets,
+        output_width=width,
+    )
+    expected = np.full((2, width), -np.inf, np.float32)
+    for row, begin in enumerate([0, start * block]):
+        visible = physical[begin : int(lengths[row])]
+        expected[row, : len(visible)] = np.asarray(decoded[visible, 0])
+    np.testing.assert_array_equal(scores, expected)
