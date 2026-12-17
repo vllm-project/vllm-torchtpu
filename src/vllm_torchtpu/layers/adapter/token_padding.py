@@ -284,3 +284,24 @@ def mask_router_logits_for_padding(
         _padding_state, router_logits.shape[0], is_sequence_parallel
     )
     return torch.where(is_padding[:, None], float("nan"), router_logits)
+
+
+def drop_padded_routes(
+    topk_ids: torch.Tensor, topk_weights: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Leave this rank's padded tokens unrouted: expert id -1 and weight 0.
+
+    ``topk_ids`` and ``topk_weights`` are the routing of this rank's own
+    tokens (not gathered across ranks). Padded rows of a partly filled step
+    carry identical hidden states, so with their selected experts kept they
+    all land on the same few experts. Id -1 is what the ragged EP exchange,
+    its capacity check and the expert kernels read as no route: nothing is
+    sent, counted or computed for the row, and its routed output is 0.
+    """
+    is_padding = get_padding_mask_for_tokens(topk_ids.shape[0], is_local_tensor=True)
+    if is_padding is None:
+        return topk_ids, topk_weights
+    rows = is_padding[:, None]
+    topk_ids = torch.where(rows, torch.full_like(topk_ids, -1), topk_ids)
+    topk_weights = torch.where(rows, torch.zeros_like(topk_weights), topk_weights)
+    return topk_ids, topk_weights
