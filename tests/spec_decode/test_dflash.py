@@ -238,6 +238,7 @@ def _make_precompile_proposer(
         most_model_len=None,
         max_num_blocks_per_req=4,
         num_tokens_paddings=num_tokens_paddings,
+        uses_mrope=False,
         _precompile_timed=mock.MagicMock(
             return_value=mock.MagicMock(
                 __enter__=mock.MagicMock(return_value=None),
@@ -247,6 +248,7 @@ def _make_precompile_proposer(
     )
     proposer._dummy_precompute_and_update_kv_cache = mock.MagicMock()
     proposer._dummy_draft_forward = mock.MagicMock()
+    proposer._dummy_sequential_token_positions = mock.MagicMock()
     return proposer
 
 
@@ -309,6 +311,51 @@ def test_precompile_warms_draft_only_buckets():
     # runs at the draft-only bucket past it.
     assert kv_sizes == [16, 32, 64]
     assert draft_sizes == [16, 32, 64, 128]
+
+
+@pytest.mark.parametrize("uses_mrope", [False, True])
+def test_precompile_warms_sequential_token_positions_for_mrope(uses_mrope):
+    """M-RoPE targets warm the sequence-position program at every target
+    bucket and both request buckets; 1-D targets never run it."""
+    proposer = _make_precompile_proposer([16, 32], num_reqs_max_model_len=4)
+    runner = proposer.runner
+    runner.uses_mrope = uses_mrope
+    runner.most_model_len = 1024
+    runner.num_reqs_most_model_len = 8
+    runner.num_blocks_per_most_len_req = 2
+
+    proposer.precompile()
+
+    warmed = sorted(
+        (call.kwargs["num_tokens"], call.kwargs["num_reqs"], call.kwargs["sync"])
+        for call in proposer._dummy_sequential_token_positions.call_args_list
+    )
+    expected = [(16, 4, True), (16, 8, True), (32, 4, True), (32, 8, True)]
+    assert warmed == (expected if uses_mrope else [])
+
+
+def test_dummy_sequential_token_positions_matches_the_real_shapes():
+    """The dummy pass feeds the runner's query_start_loc / seq_lens dtypes at
+    the request bucket's lengths, as a real M-RoPE chunk does."""
+    proposer = _make_proposer(draft_tp=1)
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        query_start_loc_cpu=torch.zeros(9, dtype=torch.int32),
+        seq_lens_cpu=torch.zeros(8, dtype=torch.int32),
+    )
+    out = torch.zeros(16, dtype=torch.int32)
+    proposer._tpu_sequential_token_positions = mock.MagicMock(return_value=out)
+
+    with mock.patch.object(dflash_module, "synchronize_tensors") as sync:
+        proposer._dummy_sequential_token_positions(num_tokens=16, num_reqs=4, sync=True)
+
+    query_start_loc, seq_lens, num_tokens = (
+        proposer._tpu_sequential_token_positions.call_args.args
+    )
+    assert (query_start_loc.shape, query_start_loc.dtype) == ((5,), torch.int32)
+    assert (seq_lens.shape, seq_lens.dtype) == ((4,), torch.int32)
+    assert num_tokens == 16
+    sync.assert_called_once_with(out, wait=True)
 
 
 @pytest.mark.parametrize(
@@ -1324,6 +1371,56 @@ def test_compiled_input_builders_compile_no_program_per_request_count(device, bu
         run(num_reqs)
     assert programs() == before, (
         f"{builder} builder compiled a program per request count"
+    )
+
+
+@pytest.mark.tpu_test
+def test_sequential_token_positions_reuses_the_precompiled_program(device):
+    """Real M-RoPE chunks at a warmed (token, request) bucket compile nothing.
+
+    precompile warms `_tpu_sequential_token_positions` through
+    `_dummy_sequential_token_positions`; serving then calls it with the live
+    request count, scheduled lengths and seq_lens of each step at the same
+    bucket, which must reuse that program.
+    """
+    num_tokens, num_reqs = 32, 8
+    proposer = _make_proposer(draft_tp=1)
+    proposer.runner = SimpleNamespace(
+        device=device,
+        query_start_loc_cpu=torch.zeros(num_reqs + 1, dtype=torch.int32),
+        seq_lens_cpu=torch.zeros(num_reqs, dtype=torch.int32),
+    )
+
+    def programs() -> int:
+        return len(torch.tpu._get_cache_stats().per_entry_stats)
+
+    proposer._dummy_sequential_token_positions(
+        num_tokens=num_tokens, num_reqs=num_reqs, sync=True
+    )
+    before = programs()
+    # (scheduled tokens per live request, computed tokens before this step):
+    # one prefill, a mixed prefill + decode step, and a full decode batch.
+    steps = [([20], [0]), ([1, 1, 12], [40, 7, 0]), ([2] * num_reqs, [9] * num_reqs)]
+    for scheduled, computed in steps:
+        live = len(scheduled)
+        qsl = np.zeros(num_reqs + 1, dtype=np.int32)
+        qsl[1 : live + 1] = np.cumsum(scheduled)
+        qsl[live + 1 :] = qsl[live]  # padded requests repeat the last end
+        seq_lens = np.zeros(num_reqs, dtype=np.int32)
+        seq_lens[:live] = np.array(computed) + np.array(scheduled)
+
+        positions = proposer._tpu_sequential_token_positions(
+            torch.from_numpy(qsl).to(device),
+            torch.from_numpy(seq_lens).to(device),
+            num_tokens,
+        )
+
+        expected = np.concatenate(
+            [np.arange(c, c + s) for s, c in zip(scheduled, computed)]
+        )
+        assert positions.cpu().numpy()[: qsl[live]].tolist() == expected.tolist()
+    assert programs() == before, (
+        "_tpu_sequential_token_positions compiled a program after precompile"
     )
 
 

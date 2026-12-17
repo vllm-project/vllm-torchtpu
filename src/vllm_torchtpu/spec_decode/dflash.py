@@ -957,6 +957,14 @@ class DFlashProposer:
                         num_blocks=runner.max_num_blocks_per_req,
                         sync=True,
                     )
+                    if runner.uses_mrope:
+                        # M-RoPE targets rebuild 1-D draft positions at the
+                        # target bucket, keyed on its request bucket too.
+                        self._dummy_sequential_token_positions(
+                            num_tokens=num_tokens,
+                            num_reqs=runner.num_reqs_max_model_len,
+                            sync=True,
+                        )
                     if runner.most_model_len is not None:
                         assert runner.num_reqs_most_model_len is not None
                         assert runner.num_blocks_per_most_len_req is not None
@@ -966,6 +974,12 @@ class DFlashProposer:
                             num_blocks=runner.num_blocks_per_most_len_req,
                             sync=True,
                         )
+                        if runner.uses_mrope:
+                            self._dummy_sequential_token_positions(
+                                num_tokens=num_tokens,
+                                num_reqs=runner.num_reqs_most_model_len,
+                                sync=True,
+                            )
 
                 # Context-KV updates allow short chunks;
                 # draft forward needs a full block.
@@ -979,6 +993,27 @@ class DFlashProposer:
                     self._dummy_draft_forward(
                         num_tokens=num_tokens, use_max_model_len=False, sync=True
                     )
+
+    def _dummy_sequential_token_positions(
+        self,
+        num_tokens: int,
+        num_reqs: int,
+        sync: bool,
+    ) -> None:
+        """One `_tpu_sequential_token_positions` pass on constant dummies;
+        `num_reqs` is the chunk's request bucket and `sync` is as in
+        `_dummy_precompute_and_update_kv_cache`."""
+        runner = self.runner
+        query_start_loc = torch.zeros(
+            num_reqs + 1, dtype=runner.query_start_loc_cpu.dtype
+        ).to(runner.device)
+        seq_lens = torch.zeros(num_reqs, dtype=runner.seq_lens_cpu.dtype).to(
+            runner.device
+        )
+        out = self._tpu_sequential_token_positions(
+            query_start_loc, seq_lens, num_tokens
+        )
+        synchronize_tensors(out, wait=sync)
 
     def _dummy_kv_update_inputs(
         self,
