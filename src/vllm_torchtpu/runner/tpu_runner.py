@@ -9089,6 +9089,8 @@ class TPUModelRunner(GPUModelRunner):
         ):
             for P in prompt_lens:
                 if pipeline:
+                    if envs.TPU_PP_MTP_WARMUP_BARRIER:
+                        self._pp_warmup_barrier(f"MTP prefill warmup P={P}")
                     if not self._warmup_one_mtp_prefill(P):
                         raise RuntimeError(
                             f"MTP prefill warmup failed at P={P}; refusing to "
@@ -9307,6 +9309,8 @@ class TPUModelRunner(GPUModelRunner):
         own.
         """
         assert self._pp_handoff is not None
+        if envs.TPU_PP_WARMUP_BARRIER:
+            self._pp_warmup_barrier()
         started = time.perf_counter()
         for num_tokens in self.num_tokens_paddings:
             self._dummy_run(
