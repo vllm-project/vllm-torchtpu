@@ -178,22 +178,33 @@ def bias_operands(
         masked = dist < 0
         if sliding_window is not None:
             masked |= dist >= sliding_window
-        mask_row = np.where(masked, _MASKED, 0.0).astype(np.float32)[None]
-        table = jnp.concatenate([table, jnp.asarray(mask_row)], 0)
+        row = np.where(masked, _MASKED, 0.0).astype(np.float32)[None]
+        table = jnp.concatenate([table, jnp.asarray(row)], 0)
     return lanes, table
 
 
 def masks_in_table(
-    num_tokens: int, rel_extent: int, sliding_window: int | None
+    bs: BlockSizes,
+    num_tokens: int,
+    page_size: int,
+    rel_extent: int,
+    sliding_window: int | None,
 ) -> bool:
-    """Whether the mixed kernel masks through the bias table's mask row: when
-    every distance its near tiles hold lies in the table (the window ends
-    inside the bias extent), on the buckets that run wide blocks. Decode
-    buckets keep the explicit mask: their mixed call is nearly always empty,
-    and the extra row only changed their programs (the decode step's other
-    ops moved by +0.2 ms in the A/B)."""
+    """Whether the mixed kernel masks through the bias table's mask row, which
+    needs all of:
+
+    * a bucket that runs wide blocks (``WIDE_MIXED_MIN_TOKENS``). Decode
+      buckets keep the explicit mask: their mixed call is nearly always empty,
+      and the extra row only changed their programs (the decode step's other
+      ops moved by +0.2 ms in the A/B);
+    * every distance of a near tile inside the table: no window, or one that
+      ends inside the bias extent;
+    * no far tile holding a masked key: with a window, tiles of at least a
+      page (its KV blocks start within a page of the window).
+    """
     return num_tokens >= WIDE_MIXED_MIN_TOKENS and (
-        sliding_window is None or sliding_window <= rel_extent
+        sliding_window is None
+        or (sliding_window <= rel_extent and bs.bkv_c >= page_size)
     )
 
 
@@ -1207,7 +1218,9 @@ def rel_sink_ragged_paged_attention(
             (mixed_bs, jnp.stack([num_decode, num_seqs])),
         )
     table_pad = max(_bias_width(bs) for bs, _ in calls)
-    masks = masks_in_table(num_tokens, rel_proj.shape[1], sliding_window)
+    masks = masks_in_table(
+        mixed_bs, num_tokens, page_size, rel_proj.shape[1], sliding_window
+    )
     lanes, table = bias_operands(
         rel_states, rel_proj, table_pad, mask_row=masks, sliding_window=sliding_window
     )

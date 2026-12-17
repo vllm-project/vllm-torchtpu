@@ -315,10 +315,13 @@ def _kernel_case(
         (3, 1, 128, None, 1024, 32),
         (4, 2, 16, 40, 48, 256),
         (4, 2, 16, None, 24, 256),
+        (4, 2, 16, 40, 48, 1024),  # masks in the table, window < bias extent
+        (4, 2, 16, None, 24, 1024),
     ],
     ids=[
         "model-sliding", "model-global", "model-sliding-wide", "model-global-wide",
         "model-sliding-bucket", "model-global-bucket", "small-sliding", "small-global",
+        "small-sliding-wide", "small-global-wide",
     ],
 )  # fmt: skip
 def test_kernel_matches_reference(
@@ -433,6 +436,23 @@ def test_mixed_block_sizes(page_size, pages_per_seq, window, num_tokens, expecte
     )
     assert (bs.bq, bs.bkv, bs.bkv_c) == expected
     assert bs.bkv % page_size == 0 and bs.bkv % bs.bkv_c == 0
+
+
+@pytest.mark.parametrize(
+    "num_tokens, window, bkv_c, expected",
+    [
+        (8192, 1024, 1408, True),  # the served wide sliding blocks
+        (8192, None, 1024, True),
+        (512, 1024, 256, False),  # not a wide bucket
+        (8192, 2048, 1408, False),  # the window ends past the bias extent
+        (8192, 1024, 64, False),  # tiles under a page: far tiles possible
+    ],
+)
+def test_masks_in_table(num_tokens, window, bkv_c, expected) -> None:
+    """The mixed kernel masks through the bias table only where that is exact."""
+    bs = rel_sink_attention.BlockSizes(256, 1408, bkv_c)
+    got = rel_sink_attention.masks_in_table(bs, num_tokens, 128, 1024, window)
+    assert got == expected
 
 
 def test_segment_table() -> None:
