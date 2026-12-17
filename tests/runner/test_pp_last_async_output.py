@@ -428,6 +428,7 @@ def test_runner_update_states_applies_scheduled_tokens_when_flag_on():
     batch = _batch(reqs, ["r0", "r1"])
     runner = object.__new__(TPUModelRunner)
     runner._pp_last_async_output = True
+    runner.speculative_config = None
     runner.requests = reqs
     runner.input_batch = batch
     runner._mamba_state_pos = {}
