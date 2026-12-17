@@ -33,8 +33,9 @@ N_KQ, N_V, D, KERNEL_SIZE = 4, 32, 128, 4
 DIM = N_KQ * D * 2 + N_V * D
 BLOCK_ROWS = 256
 
-# The kernel keywords of the pooled GDN op's decode paths.
-POOLED_KEYWORDS = ("window_tile", "packed_tokens", "single_launch")
+# The kernel keywords of the pooled GDN op's decode paths and two-slot
+# checkpoints.
+POOLED_KEYWORDS = ("window_tile", "packed_tokens", "single_launch", "two_slot_ckpts")
 
 
 @pytest.fixture
@@ -198,6 +199,8 @@ def test_window_tile_names_its_verify_kernel(monkeypatch, n_kq, n_v, fits):
 WINDOW_KERNELS = [
     ("pool", "_wt", dict(window_tile=True)),
     ("dense", "_wt", dict(window_tile=True)),
+    # Two-slot checkpoints need the unified pool.
+    ("pool", "_wt_2slot", dict(two_slot_ckpts=True)),
 ]
 
 
