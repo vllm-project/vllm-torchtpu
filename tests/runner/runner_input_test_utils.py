@@ -90,6 +90,9 @@ def _make_runner(
     runner._pcp_enabled = pcp_size > 1
     runner._mtp_enabled = mtp_enabled
     runner._mtp_prefill_only = mtp_enabled and pcp_size > 1
+    runner._strip_prefill_only_padding = (
+        TPUModelRunner._strip_prefill_only_padding.__get__(runner)
+    )
     runner._pp_is_first = True
     runner._pp_is_last = True
     runner._pp_handoff = None
