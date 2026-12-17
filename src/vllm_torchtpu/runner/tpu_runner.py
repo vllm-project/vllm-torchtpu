@@ -221,13 +221,8 @@ from vllm_torchtpu.runner.mm_encoder_manager import (
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
 from vllm_torchtpu.runner.model_adapters import (
-    ForwardInputs,
     ModelAdapter,
-    ModelHooks,
     ModelInputSnapshot,
-    VerifyChunk,
-    model_hooks,
-    run_model_setup,
     select_model_adapter,
 )
 from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
@@ -854,12 +849,6 @@ def _dflash_proposer_cls(
 #      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
-def _pp_forward_handoff(runner: Any) -> PPBuffered | PPWave | PPRing | None:
-    """Resolve the active pipeline hand-off on ``runner`` (works on both
-    ``TPUModelRunner`` instances and ``SimpleNamespace`` test stand-ins that
-    only set ``_pp_handoff``)."""
-    handoff = getattr(runner, "_pp_handoff", None)
-    return handoff if handoff is not None else getattr(runner, "_pp_wave", None)
 
 
 class TPUModelRunner(GPUModelRunner):
@@ -1089,9 +1078,6 @@ class TPUModelRunner(GPUModelRunner):
         # Optional model-owned inputs and cache (runner/model_adapters.py),
         # selected in load_model; None keeps the ordinary path.
         self.model_adapter: ModelAdapter | None = None
-        # The model's runner hook points (no-ops unless a model registers
-        # hooks; runner/model_adapters.py), set again in load_model.
-        self.model_hooks: ModelHooks = ModelHooks()
         # req_id -> physical mamba slot id, plus the free-slot pool. Slots are
         # allocated when a request first appears and retained until its KV
         # ownership ends. Keying on req_id (rather than persistent-batch
@@ -7230,11 +7216,7 @@ class TPUModelRunner(GPUModelRunner):
             )
 
     def load_model(self) -> None:
-        # The registered hooks (no-ops without a registration) and, when they
-        # own the inputs and cache, the adapter.
-        hooks = select_model_adapter(self)
-        self.model_hooks = hooks if hooks is not None else ModelHooks()
-        self.model_adapter = hooks if isinstance(hooks, ModelAdapter) else None
+        self.model_adapter = select_model_adapter(self)
         if self.model_adapter is not None:
             self._check_model_adapter_support()
         self.kv_cache_manager.model_adapter = self.model_adapter
@@ -10869,6 +10851,27 @@ class TPUModelRunner(GPUModelRunner):
     ):
         return TPUModelRunner._forward_model_with_kwargs(
             self, input_ids, positions, inputs_embeds, intermediate_tensors, None
+        )
+
+    def _forward_model_with_kwargs(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds,
+        intermediate_tensors,
+        model_kwargs: dict[str, Any] | None,
+    ):
+        """forward_model plus the kwargs a model adapter prepared."""
+        # @support_torch_compile annotations will be put on the vLLM model if it
+        # supports torch.compile
+        kwargs = {} if model_kwargs is None else dict(model_kwargs)
+        if intermediate_tensors is not None:
+            kwargs["intermediate_tensors"] = intermediate_tensors
+        out = self.model(
+            input_ids=input_ids,
+            positions=positions,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
         )
 
     def _forward_model_with_kwargs(
