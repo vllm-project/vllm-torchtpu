@@ -190,7 +190,8 @@ def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
         assert true_prims.count("dma_wait") == true_prims.count("dma_start")
 
         # Non-empty flushes use a dynamic slice size (filled steps, not static
-        # max_steps_ub); exact step counts are checked by the TPU test below.
+        # max_steps_ub); partial-chunk numeric parity is covered by the TPU
+        # correctness tests (e.g. test_seq_along_lane_parity.py).
         non_scalar_dmas = [
             e
             for e in true_branch.jaxpr.eqns
