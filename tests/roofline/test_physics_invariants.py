@@ -1072,7 +1072,12 @@ def test_physics_invariants_hold_for_every_candidate(
         )
         assert any(record.pool.pcp > 1 for record in disagg_plan.prefill_pools)
 
-    par_ref = Parallel(tp=topology.num_cores, ep=topology.num_cores, moe="ep")
+    par_ref = Parallel(
+        tp=min(8, topology.num_cores),
+        dp=max(1, topology.num_cores // min(8, topology.num_cores)),
+        ep=topology.num_cores,
+        moe="ep",
+    )
     sf_b1 = step_floor(
         geometry,
         chip,

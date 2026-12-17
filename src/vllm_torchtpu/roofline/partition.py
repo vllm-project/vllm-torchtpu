@@ -23,10 +23,15 @@ from typing import TYPE_CHECKING, Final, Literal, TypedDict, Unpack
 
 from .collectives import CollectiveConfig, LinkCutLoad, make
 from .constants import ACTIVATION_BYTES_BF16, CAUSAL_MIDPOINT_HALF
-from .geometry import layer_ffn_kinds
+from .geometry import (
+    balanced_pp_stage_ranges,
+    layer_ffn_kinds,
+    slice_geometry_layers,
+)
 from .memory import (
     HbmBreakdown,
     SeqKvLayout,
+    _compute_w_hc_mixer,
     _compute_w_head,
     hbm_breakdown_per_core_bytes,
     kv_bytes_per_core_parts,
@@ -261,7 +266,10 @@ class _DpTables:
     prev: list[list[int]]
 
 
-type _LayerAttrKey = tuple[str, str, tuple[bool, float], tuple[bool, str], bool]
+type _LayerExtraKey = tuple[bool, bool, bool, bool]
+type _LayerAttrKey = tuple[
+    str, str, tuple[bool, float], tuple[bool, str], bool, _LayerExtraKey
+]
 
 
 @lru_cache(maxsize=8192)
@@ -271,44 +279,7 @@ def stage_slice_geometry(
     end: int,
 ) -> ModelGeometry:
     """Build a contiguous stage sub-geometry covering layers ``[start, end)``."""
-    layer_count = max(0, end - start)
-    layer_types = geometry.layer_types[start:end] if geometry.layer_types else ()
-    cr_slice = (
-        geometry.compress_ratios[start:end]
-        if len(geometry.compress_ratios) >= end
-        else ()
-    )
-    ffn_all = layer_ffn_kinds(geometry)
-    ffn_slice = ffn_all[start:end] if len(ffn_all) >= end else ("dense",) * layer_count
-    n_moe = sum(1 for kind in ffn_slice if kind == "moe")
-    n_dense = sum(1 for kind in ffn_slice if kind == "dense")
-    idx_slice = (
-        geometry.indexer_types[start:end] if len(geometry.indexer_types) >= end else ()
-    )
-    if geometry.ple_layer_ids:
-        rebased_ple = tuple(
-            layer_id - start
-            for layer_id in geometry.ple_layer_ids
-            if start <= layer_id < end
-        )
-        stage_ple_dim = geometry.ple_dim if (rebased_ple or "ple" in layer_types) else 0
-    else:
-        rebased_ple = ()
-        stage_ple_dim = geometry.ple_dim
-    return replace(
-        geometry,
-        num_layers=layer_count,
-        layer_types=layer_types,
-        compress_ratios=cr_slice,
-        indexer_types=idx_slice,
-        ffn_kinds=ffn_slice,
-        n_moe_layers=n_moe,
-        n_dense_layers=n_dense,
-        first_k_dense_replace=0 if n_moe > 0 else n_dense,
-        mtp_layers=0,
-        ple_layer_ids=rebased_ple,
-        ple_dim=stage_ple_dim,
-    )
+    return slice_geometry_layers(geometry, start, end)
 
 
 def _layer_has_ple(
@@ -324,13 +295,29 @@ def _layer_has_ple(
     return layer_idx in ple_set
 
 
+def _layer_extra_key(
+    geometry: ModelGeometry,
+    layer_idx: int,
+) -> _LayerExtraKey:
+    """Return per-layer sparse, CED, and draft membership signature."""
+    sparse = geometry.sparse_attn
+    if sparse is not None:
+        is_kv_source = layer_idx in sparse.kv_source_layer_ids
+        is_index_source = layer_idx in sparse.index_source_layer_ids
+        is_ced_post = sparse.ced_post_only or (0 < sparse.ced_boundary <= layer_idx)
+    else:
+        is_kv_source, is_index_source, is_ced_post = False, False, False
+    is_last_draft = geometry.mtp_layers > 0 and layer_idx == geometry.num_layers - 1
+    return (is_kv_source, is_index_source, is_ced_post, is_last_draft)
+
+
 def _layer_attr_key(
     geometry: ModelGeometry,
     ffn_all: tuple[str, ...],
     ple_set: frozenset[int],
     layer_idx: int,
 ) -> _LayerAttrKey:
-    """Extract orderable 5-field structural key for one model layer index."""
+    """Extract orderable 6-field structural key for one model layer index."""
     layer_type = (
         geometry.layer_types[layer_idx]
         if layer_idx < len(geometry.layer_types)
@@ -357,6 +344,7 @@ def _layer_attr_key(
         ),
         (indexer_type is not None, indexer_type if indexer_type is not None else ""),
         has_ple,
+        _layer_extra_key(geometry, layer_idx),
     )
 
 
@@ -373,22 +361,13 @@ def _pp_layer_prefixes(
     num_layers = geometry.num_layers
     tp = max(1, par1.tp)
     emb_single, lm_single = _compute_w_head(geometry, dtypes, tp)
-    w_head_single = emb_single + lm_single
+    w_hc_mixer = _compute_w_hc_mixer(geometry, dtypes, tp)
+    w_head_single = emb_single + lm_single + w_hc_mixer
     last_stage_lm = emb_single if geometry.tie_word_embeddings else lm_single
-    if geometry.mtp_layers > 0:
-        bd_with_mtp = hbm_breakdown_per_core_bytes(
-            geometry, dtypes, par1, layout, chip=chip
-        )
-        bd_no_mtp = hbm_breakdown_per_core_bytes(
-            replace(geometry, mtp_layers=0), dtypes, par1, layout, chip=chip
-        )
-        w_mtp_total = max(0.0, bd_with_mtp.weights - bd_no_mtp.weights)
-        kv_mtp_total = max(0.0, bd_with_mtp.kv - bd_no_mtp.kv)
-        st_mtp_total = max(0.0, bd_with_mtp.state - bd_no_mtp.state)
-    else:
-        w_mtp_total = 0.0
-        kv_mtp_total = 0.0
-        st_mtp_total = 0.0
+    # Final-layer slice_geometry_layers carries mtp_layers directly.
+    w_mtp_total = 0.0
+    kv_mtp_total = 0.0
+    st_mtp_total = 0.0
 
     ffn_all = layer_ffn_kinds(geometry)
     ple_set = frozenset(geometry.ple_layer_ids)
@@ -418,7 +397,7 @@ def _pp_layer_prefixes(
         kv=pref_kv,
         state=pref_st,
         embed_b=emb_single,
-        lm_b=last_stage_lm + w_mtp_total,
+        lm_b=last_stage_lm + w_mtp_total + w_hc_mixer,
         mtp_kv_b=kv_mtp_total,
         mtp_state_b=st_mtp_total,
     )
@@ -695,14 +674,11 @@ def _stage_slice_kv_parts(
 ) -> list[tuple[float, float]]:
     """Compute per-stage (linear_kv_per_token_bytes, fixed_window_kv_bytes)."""
     ctx_tokens, include_mtp_kv, chip = stage_ctx
-    n_stages = len(pp_part)
     rows: list[tuple[float, float]] = []
     pos = 0
-    for stage_idx, layer_count in enumerate(pp_part):
+    for layer_count in pp_part:
         end_idx = pos + layer_count
         stage_geom = stage_slice_geometry(geometry, pos, end_idx)
-        if include_mtp_kv and stage_idx == n_stages - 1 and geometry.mtp_layers > 0:
-            stage_geom = replace(stage_geom, mtp_layers=geometry.mtp_layers)
         rows.append(
             kv_bytes_per_core_parts(
                 stage_geom,
@@ -788,7 +764,7 @@ def pp_stage_memory_parts(
 
 @lru_cache(maxsize=256)
 def _geom_layer_attr_keys(geometry: ModelGeometry) -> tuple[_LayerAttrKey, ...]:
-    """Precompute structural per-layer 5-tuple keys once per ModelGeometry."""
+    """Precompute structural per-layer 6-tuple keys once per ModelGeometry."""
     ffn_all = layer_ffn_kinds(geometry)
     ple_set = frozenset(geometry.ple_layer_ids)
     return tuple(
@@ -802,7 +778,7 @@ def _stage_layer_signature(
     pos: int,
     end_idx: int,
 ) -> tuple[object, ...]:
-    """Build order-independent per-layer 5-tuple multiset key for stage caching."""
+    """Build order-independent per-layer 6-tuple multiset key for stage caching."""
     layer_count = end_idx - pos
     per_layer = _geom_layer_attr_keys(geometry)[pos:end_idx]
     return (layer_count, tuple(sorted(Counter(per_layer).items())))
@@ -911,25 +887,6 @@ def _merge_stage_floors(
     )
 
 
-def balanced_pp_stage_ranges(
-    num_layers: int,
-    pp: int,
-) -> tuple[tuple[int, int], ...]:
-    """Return balanced contiguous ``[start, end)`` layer ranges across stages."""
-    if num_layers <= 0:
-        return ()
-    # Clamp eff_pp safely for direct callers; solver validation rejects pp > num_layers.
-    eff_pp = max(1, min(pp, num_layers))
-    base, rem = divmod(num_layers, eff_pp)
-    ranges: list[tuple[int, int]] = []
-    pos = 0
-    for stage_idx in range(eff_pp):
-        end = pos + base + (1 if stage_idx < rem else 0)
-        ranges.append((pos, end))
-        pos = end
-    return tuple(ranges)
-
-
 def balanced_pp_partition(num_layers: int, pp: int) -> tuple[int, ...]:
     """Return balanced layer counts across ``min(pp, num_layers)`` pipeline stages."""
     return tuple(end - start for start, end in balanced_pp_stage_ranges(num_layers, pp))
@@ -1016,6 +973,8 @@ def _cached_single_stage(
         mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
         activation_model=options.activation_model,
         fp8_to_bf16_ratio=fp8_ratio,
+        include_embed=is_first,
+        include_lm_head=is_last,
         chip=chip,
     )
     filtered = [
