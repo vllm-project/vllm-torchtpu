@@ -10172,7 +10172,6 @@ class TPUModelRunner(GPUModelRunner):
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
         self._update_num_xla_graphs("load_model")
-        model_hooks(self).on_load(self)
 
     def _create_token_padding_state(self) -> None:
         """Creates and installs the MoE padded-row state when the target's MoE
