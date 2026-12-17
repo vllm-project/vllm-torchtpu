@@ -275,9 +275,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
-    # Structured-output host IPC transport only; never affects compiled XLA
-    # programs.
+    # Structured-output host IPC and EngineCore CPU bitmask generation only;
+    # never affect compiled XLA programs.
     "VLLM_TPU_SD_SHM_BITMASK",
+    "VLLM_TPU_SD_BATCH_MATCHER",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
