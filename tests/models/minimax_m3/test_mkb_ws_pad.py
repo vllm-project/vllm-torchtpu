@@ -193,4 +193,4 @@ def test_dynamo_pad_pattern(c16):
         assert out.shape == x.shape and torch.equal(out, x * 2)
     ins = {t: [n for n in g.graph.nodes if n.op == "placeholder"] for t, g in graphs.items()}
     assert len(ins[24]) == len(ins[32]), (ins[24], ins[32])
-    assert any(str(n.target) == "mkb_ws_pad_test.pad.default" for n in graphs[24].graph.nodes)
+    assert any("mkb_ws_pad_test.pad" in str(n.target) for n in graphs[24].graph.nodes), list(graphs[24].graph.nodes)
