@@ -1104,6 +1104,9 @@ class TPUModelRunner(GPUModelRunner):
         # block-table blocks in one attention-shaped pool per cache tensor.
         self._unified_kv_layout: bool = unified_kv_layout_enabled(self.vllm_config)
         self.kv_cache_raw_tensors: list[torch.Tensor] = []
+        # Model-owned caches of the unified pool (`TpuOwnedKVCache` with its
+        # own shape): tensors next to the pool, one row per manager block ID.
+        self.kv_cache_owned_tensors: list[torch.Tensor] = []
         # Populated by `_initialize_unified_kv_cache` when `VLLM_TPU_BLOCK_MAJOR_KV`
         # merges unified pools into a single block-major pool; `None` when each
         # layer region uses a separate pool (see `vllm_torchtpu.block_major_pool`).
@@ -2905,6 +2908,31 @@ class TPUModelRunner(GPUModelRunner):
             self, torch.tensor([dst for _, dst in pairs], dtype=torch.int32)
         )
         self._copy_mamba_state_blocks(self.kv_cache_raw_tensors, src_t, dst_t)
+        self._copy_owned_kv_cache_blocks(copies)
+
+    def _copy_owned_kv_cache_blocks(self, copies) -> None:
+        """Copy the CoW blocks' rows in the model-owned caches of the pool.
+
+        Such a cache has one row per manager block. A pair may name blocks of
+        any KV cache group; the rows of the other groups' blocks hold nothing.
+        """
+        owned_tensors = getattr(self, "kv_cache_owned_tensors", None)
+        if not owned_tensors:
+            return
+        pairs = self._pad_to_bucket(
+            [
+                (block_copy.src_block_id, block_copy.dst_block_id)
+                for block_copy in copies
+            ],
+            pad=(0, 0),
+        )
+        src_t = stage_h2d_upload(
+            self, torch.tensor([src for src, _ in pairs], dtype=torch.int32)
+        )
+        dst_t = stage_h2d_upload(
+            self, torch.tensor([dst for _, dst in pairs], dtype=torch.int32)
+        )
+        copy_pool_blocks(owned_tensors, src_t, dst_t)
 
     def _dense_kv_copy_supported(self) -> bool:
         """Whether CoW copies run on the per-layer KV cache tensors.
@@ -9450,6 +9478,8 @@ class TPUModelRunner(GPUModelRunner):
                 tuple(id(r) for r in self.kv_cache_raw_tensors),
                 self.kv_cache_raw_tensors,
             )
+        # A KV block copy also copies the model-owned caches of the pool.
+        owned_tensors = getattr(self, "kv_cache_owned_tensors", None) or []
         with self._precompile_timed("mamba state seed copies"):
             num_groups = max(
                 1,
@@ -9467,9 +9497,13 @@ class TPUModelRunner(GPUModelRunner):
                 dst = torch.zeros(n, dtype=torch.int32).to(self.device)
                 for raws in raw_sets.values():
                     self._copy_mamba_state_blocks(raws, src, dst)
+                if owned_tensors:
+                    copy_pool_blocks(owned_tensors, src, dst)
                 n *= 4
             for raws in raw_sets.values():
                 synchronize_tensors(raws)
+            if owned_tensors:
+                synchronize_tensors(owned_tensors)
 
     def _precompile_mamba_rollback_helpers(self) -> None:
         """Warm the compiled rollback scatters at every bucket length.

@@ -38,15 +38,23 @@ from vllm.config import (
 from vllm.model_executor.layers import rotary_embedding as rope_lib
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.worker.utils import select_common_block_size
 
 import vllm_torchtpu.layers.adapter.rotary_embedding  # noqa: F401
 from vllm_torchtpu import rope_in_graph, rope_in_graph_flag
+from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.models.qwen4_exp.adapter import qsa as qsa_adapter
 from vllm_torchtpu.models.qwen4_exp.adapter.qsa import qsa_attention
 from vllm_torchtpu.models.qwen4_exp.kernels.qsa import (
     qsa_attention as qsa_attention_kernel,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
+from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
+    QsaIndexCache,
+    QsaIndexCacheBackend,
+    Qwen4ExpQSA,
+)
 from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCacheOwner
 
 if TYPE_CHECKING:
@@ -808,6 +816,11 @@ def _sparse_attention_layer(
 _LAYER_NUM_TOKENS = 8
 
 
+# Block tables of the layer's index cache: its own KV cache group, with other
+# block IDs than the main attention's.
+_INDEX_BLOCK_TABLES = torch.tensor([[1]], dtype=torch.int32)
+
+
 def _run_qsa(
     layer: Qwen4ExpAttention,
     dense_out: torch.Tensor,
@@ -838,6 +851,7 @@ def _run_qsa(
             if bound
             else None
         ),
+        index_block_tables=_INDEX_BLOCK_TABLES if bound else None,
         kv_scales=torch.ones(2) if bound else None,
         cos_sin_cache=layer.rotary_emb.cos_sin_cache,
         dense_attn=lambda _q, _k, _v: dense_out,
@@ -880,19 +894,17 @@ def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
         layer.num_heads * layer.head_dim,
         generator=torch.Generator().manual_seed(0),
     )
-    index_pool = torch.zeros(2, 2, 2, qsa.index_head_dim, dtype=torch.bfloat16)
-    raw_ring = torch.zeros(1, qsa.compress_ratio, qsa.index_head_dim).bfloat16()
+    index_pool = _bind_indexer_cache(qsa)
     raw_ring_indices = torch.zeros(1, dtype=torch.int32)
-    qsa.bind_side_caches(index_pool=index_pool, raw_ring=raw_ring)
     out = _run_qsa(layer, dense_out, torch.zeros(2, 16, 2, 1, 16), raw_ring_indices)
 
     assert torch.equal(out, dense_out.view(-1, layer.num_heads, layer.head_dim))
     # The bound caches and the step's ring slots reach the op unchanged, and
-    # the index pool shares the main block tables.
+    # the index pool is addressed through its own block tables.
     assert captured["index_pool"] is index_pool
-    assert captured["raw_ring"] is raw_ring
+    assert captured["raw_ring"] is qsa.raw_ring
     assert captured["raw_ring_indices"] is raw_ring_indices
-    assert captured.get("index_block_tables") is None
+    assert captured["index_block_tables"] is _INDEX_BLOCK_TABLES
     rows_shape = (num_tokens, layer.rotary_emb.rotary_dim)
     positions = torch.arange(num_tokens, dtype=torch.int64)
     for name, row_positions in (
@@ -906,36 +918,42 @@ def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
         assert torch.equal(rows, cos_sin_cache[row_positions])
 
 
+def _bind_indexer_cache(qsa: Qwen4ExpQSA) -> torch.Tensor:
+    """Binds a two-block index pool and a one-slot ring, as the runner does."""
+    index_pool = torch.zeros(qsa.index_cache.kv_cache_shape(2), dtype=torch.bfloat16)
+    qsa.index_cache.kv_cache = index_pool
+    qsa.bind_side_caches(
+        raw_ring=torch.zeros(1, qsa.compress_ratio, qsa.index_head_dim).bfloat16()
+    )
+    return index_pool
+
+
 def test_qwen4_exp_qsa_keeps_its_indexer_cache_out_of_the_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
     cpu_model_tests: object,  # noqa: ARG001
 ) -> None:
-    """The indexer cache is plain tensors the runner binds, not a KV layer."""
+    """The index pool is a KV cache of its own; the ring is a plain tensor."""
     layer = _sparse_attention_layer(monkeypatch, request, in_graph=False)
     qsa = layer.indexer
     assert qsa is not None
-    # The main attention is the layer's only vLLM KV cache layer.
+    # vLLM sees two KV cache layers: the main attention and the index pool.
     kv_layers = [n for n, m in layer.named_modules() if isinstance(m, Attention)]
     assert kv_layers == ["attn"]
+    assert isinstance(qsa.index_cache, TpuOwnedKVCache)
+    assert qsa.index_cache.layer_name == "model.layers.0.self_attn.index_cache"
     # The runner finds the layer through this structural protocol.
     assert isinstance(qsa, QsaSideCacheOwner)
-    assert qsa.index_pool.numel() == 0
+    assert qsa.index_cache.kv_cache.numel() == 0
     assert qsa.raw_ring.numel() == 0
 
-    index_pool = torch.zeros(2, 2, 2, qsa.index_head_dim, dtype=torch.bfloat16)
-    raw_ring = torch.zeros(1, qsa.compress_ratio, qsa.index_head_dim).bfloat16()
-    qsa.bind_side_caches(raw_ring=raw_ring)
-    assert qsa.raw_ring is raw_ring
-    assert qsa.index_pool.numel() == 0
-    qsa.bind_side_caches(index_pool=index_pool)
-    assert qsa.index_pool is index_pool
-    assert qsa.raw_ring is raw_ring
-
-    assert not any("index_pool" in k or "raw_ring" in k for k in layer.state_dict())
+    index_pool = _bind_indexer_cache(qsa)
+    raw_ring = qsa.raw_ring
+    assert not any("index" in k and "cache" in k for k in layer.state_dict())
+    assert not any("raw_ring" in k for k in layer.state_dict())
     assert all(b is not index_pool and b is not raw_ring for b in layer.buffers())
-    with pytest.raises(ValueError, match="index_pool must be bfloat16"):
-        qsa.bind_side_caches(index_pool=index_pool.float())
+    with pytest.raises(ValueError, match="raw_ring must be bfloat16"):
+        qsa.bind_side_caches(raw_ring=raw_ring.float())
     with pytest.raises(ValueError, match="raw_ring must be bfloat16"):
         qsa.bind_side_caches(raw_ring=raw_ring[..., 1:])
 
@@ -951,14 +969,66 @@ def test_qwen4_exp_qsa_needs_its_indexer_cache_only_with_a_bound_main_pool(
     out = _run_qsa(layer, dense_out, torch.empty(0), None)
     assert torch.equal(out, dense_out.view(-1, layer.num_heads, layer.head_dim))
     main_pool = torch.zeros(2, 16, 2, 1, 16)
-    with pytest.raises(AssertionError, match="bind_side_caches"):
+    with pytest.raises(AssertionError, match="index pool and raw_ring bound"):
         _run_qsa(layer, dense_out, main_pool, torch.zeros(1, dtype=torch.int32))
     # Bound caches still need the runner's per-request ring slots.
     qsa = layer.indexer
     assert qsa is not None
-    qsa.bind_side_caches(
-        index_pool=torch.zeros(2, 2, 2, qsa.index_head_dim, dtype=torch.bfloat16),
-        raw_ring=torch.zeros(1, qsa.compress_ratio, qsa.index_head_dim).bfloat16(),
-    )
+    _bind_indexer_cache(qsa)
     with pytest.raises(AssertionError):
         _run_qsa(layer, dense_out, main_pool, None)
+
+
+def test_qsa_index_cache_declares_its_pool_as_an_owned_kv_cache(
+    cpu_model_tests: object,  # noqa: ARG001
+) -> None:
+    """vLLM plans the index pool like any KV cache: one bf16 key per
+    ``compress_ratio`` tokens of a block, in the op's paired layout."""
+    block_size, ratio, dim = 16, 4, 8
+    prefix = "model.layers.0.self_attn.index_cache"
+    vllm_cfg = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=block_size),
+    )
+    with set_current_vllm_config(vllm_cfg):
+        cache = QsaIndexCache(prefix=prefix, index_head_dim=dim, compress_ratio=ratio)
+        with pytest.raises(ValueError, match="Duplicate layer name"):
+            QsaIndexCache(prefix=prefix, index_head_dim=dim, compress_ratio=ratio)
+    assert vllm_cfg.compilation_config.static_forward_context[prefix] is cache
+    assert isinstance(cache, TpuOwnedKVCache)
+    assert cache.kv_cache.numel() == 0
+
+    spec = cache.get_kv_cache_spec(vllm_cfg)
+    assert spec == MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=dim,
+        dtype=torch.bfloat16,
+        tokens_per_state=ratio,
+    )
+    num_blocks = 5
+    keys_per_block = block_size // ratio
+    assert cache.kv_cache_shape(num_blocks) == (num_blocks, keys_per_block // 2, 2, dim)
+    # The page vLLM plans holds exactly one block of the shape.
+    block_bytes = math.prod(cache.kv_cache_shape(1)) * torch.bfloat16.itemsize
+    assert spec.page_size_bytes == block_bytes
+
+    # The platform may raise the block size after the model is built.
+    vllm_cfg.cache_config.block_size = 2 * block_size
+    assert cache.get_kv_cache_spec(vllm_cfg).block_size == 2 * block_size
+    assert cache.kv_cache_shape(num_blocks) == (num_blocks, keys_per_block, 2, dim)
+    # A block must hold whole pairs of compressed keys.
+    vllm_cfg.cache_config.block_size = block_size + ratio
+    with pytest.raises(ValueError, match="multiple of 8 tokens"):
+        cache.get_kv_cache_spec(vllm_cfg)
+    with pytest.raises(ValueError, match="multiple of 8 tokens"):
+        cache.kv_cache_shape(num_blocks)
+
+
+def test_qsa_index_cache_group_has_one_page_per_block() -> None:
+    """The runner takes the index group's kernel block size and SMEM use from
+    its backend: any block size is one page, and no RPA page table."""
+    backend = QsaIndexCacheBackend
+    assert backend.uses_rpa_smem_page_table is False
+    for block_size in (16, 400, 1600):
+        assert select_common_block_size(block_size, [backend]) == block_size

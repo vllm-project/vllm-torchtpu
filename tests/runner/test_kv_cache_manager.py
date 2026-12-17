@@ -3670,21 +3670,107 @@ def test_owned_integer_mla_spec_needs_a_shape(mock_get_layers, owned_runner):
         owned_runner.get_kv_cache_spec()
 
 
+@pytest.mark.parametrize(
+    ("unified", "shape"),
+    [(False, (1, 16, 128)), (False, None), (True, None)],
+    ids=["per_layer_with_shape", "per_layer_without_shape", "unified_without_shape"],
+)
 @patch(_GET_LAYERS)
-def test_owned_cache_rejects_mamba_layers(mock_get_layers, owned_runner):
-    """Mamba page padding and the attention budget check count only vLLM
-    attention pages, so an owned cache next to Mamba layers is rejected."""
+def test_owned_cache_rejects_mamba_layers(
+    mock_get_layers, owned_runner, unified, shape
+):
+    """Next to Mamba layers an owned cache needs the unified pool and its own
+    shape. Per layer, Mamba page padding and the attention budget check count
+    only vLLM attention pages. In the unified pool, a cache without a shape
+    would get the first attention group's geometry."""
     spec = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     mamba = MagicMock(spec=DummyMamba)
     mock_get_layers.return_value = {
-        "layer.0.index_cache": _owned_cache(spec, (1, 16, 128)),
+        "layer.0.index_cache": _owned_cache(spec, shape),
         "layer.1.mamba": mamba,
     }
+    owned_runner._unified_kv_layout = unified
 
-    with pytest.raises(NotImplementedError, match="Mamba layers"):
+    with pytest.raises(NotImplementedError, match="Mamba layers needs the unified"):
         owned_runner.get_kv_cache_spec()
+
+
+class _HashableGdn(DummyGdn):
+    """`DummyGdn` with a hashable spec, which vLLM's grouping needs."""
+
+    def get_kv_cache_spec(self, vllm_config):
+        spec = super().get_kv_cache_spec(vllm_config)
+        return dataclasses.replace(
+            spec, shapes=tuple(spec.shapes), dtypes=tuple(spec.dtypes)
+        )
+
+
+def _hybrid_pool_layers(owned_block_size, owned_head_size=16):
+    """An attention layer, a GDN layer and an owned cache with its own shape."""
+    owned_spec = MLAAttentionSpec(
+        block_size=owned_block_size,
+        num_kv_heads=1,
+        head_size=owned_head_size,
+        dtype=torch.bfloat16,
+    )
+    return {
+        "layer.0.gdn": _HashableGdn(),
+        "layer.1.attn": _attention_layer_mock(num_kv_heads=2, head_size=128),
+        "layer.1.index_cache": _owned_cache(
+            owned_spec, (1, owned_block_size, owned_head_size)
+        ),
+    }
+
+
+@patch(_GET_LAYERS)
+def test_owned_cache_in_the_hybrid_pool_keeps_its_block_and_pads_its_page(
+    mock_get_layers,
+):
+    """In the unified attention+Mamba pool an owned cache is a tensor of its
+    own. vLLM needs one page size across the groups of a hybrid model and
+    would rescale the owned block size to reach it, so the runner pads the
+    owned page to the pool page instead."""
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+    block_size = 128
+    with patch.object(
+        TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+    ):
+        runner = _build_mock_cpu_runner(block_size=block_size)
+        runner._unified_kv_layout = True
+        mock_get_layers.return_value = _hybrid_pool_layers(block_size)
+        specs = runner.get_kv_cache_spec()
+
+    owned = specs["layer.1.index_cache"]
+    pool_page = specs["layer.1.attn"].page_size_bytes
+    assert specs["layer.0.gdn"].page_size_bytes == pool_page
+    assert isinstance(owned, MLAAttentionSpec)
+    assert owned.block_size == block_size
+    assert owned.unpadded_page_size_bytes < pool_page
+    assert owned.page_size_bytes == pool_page
+    # vLLM keeps the owned block size and gives the cache its own group.
+    groups = get_kv_cache_groups(runner.vllm_config, dict(specs))
+    (owned_group,) = [g for g in groups if "layer.1.index_cache" in g.layer_names]
+    assert owned_group.layer_names == ["layer.1.index_cache"]
+    assert owned_group.kv_cache_spec.block_size == block_size
+
+
+@patch(_GET_LAYERS)
+def test_owned_cache_in_the_hybrid_pool_must_fit_the_pool_page(mock_get_layers):
+    block_size = 128
+    with patch.object(
+        TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+    ):
+        runner = _build_mock_cpu_runner(block_size=block_size)
+        runner._unified_kv_layout = True
+        # One owned block is wider than a pool page of the attention layer.
+        mock_get_layers.return_value = _hybrid_pool_layers(
+            block_size, owned_head_size=1024
+        )
+        with pytest.raises(ValueError, match="more than the unified KV pool page"):
+            runner.get_kv_cache_spec()
 
 
 @patch(_GET_LAYERS)
@@ -3839,14 +3925,24 @@ def test_owned_cache_shapes_must_be_uniform_per_group(owned_block_shapes):
         )
 
 
-def test_owned_cache_shape_rejects_the_unified_pool():
+def test_owned_cache_shape_needs_mamba_layers_in_the_unified_pool():
+    """Without Mamba layers the unified pool allocates every region from the
+    attention backend's shape. Next to them the owned shape is a tensor of
+    its own."""
     manager = object.__new__(KVCacheManager)
     manager.runner = SimpleNamespace(_unified_kv_layout=True)
     spec = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    with pytest.raises(ValueError, match="unified KV block pool"):
-        manager._checked_owned_shape("layer.0.index_cache", spec, (1, 16, 128))
+    shape = (1, 16, 128)
+    with pytest.raises(ValueError, match="unified KV block pool of a model without"):
+        manager._checked_owned_shape("layer.0.index_cache", spec, shape)
+    assert (
+        manager._checked_owned_shape(
+            "layer.0.index_cache", spec, shape, in_hybrid_pool=True
+        )
+        == shape
+    )
 
 
 @pytest.mark.parametrize(

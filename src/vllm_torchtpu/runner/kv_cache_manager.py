@@ -21,7 +21,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Set
 from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
@@ -475,6 +475,9 @@ class KVCacheManager:
         # Attention layers kept whole on every DCP rank, with exact specs
         # (`dcp_replicated_page_tokens`).
         dcp_replicated_layers: set[str] = set()
+        # The unified attention+Mamba pool, where a model-owned cache is a
+        # tensor of its own next to the pool.
+        in_hybrid_pool = has_mamba and self.runner._unified_kv_layout
         for layer_name, attn_module in layers.items():
             # Linear Attention path
             if isinstance(attn_module, MambaBase):
@@ -715,21 +718,29 @@ class KVCacheManager:
                     self.runner.vllm_config
                 )
             elif isinstance(attn_module, TpuOwnedKVCache):
-                if has_mamba:
-                    # Mamba page padding and the attention budget check count
-                    # only vLLM attention pages, and the unified pool would
-                    # give this cache the first attention group's geometry.
-                    raise NotImplementedError(
-                        f"{layer_name}: a TpuOwnedKVCache is not supported in a "
-                        "model with Mamba layers"
-                    )
                 spec = attn_module.get_kv_cache_spec(self.runner.vllm_config)
+                owned_block_shape = (
+                    None if spec is None else attn_module.kv_cache_shape(1)
+                )
+                if has_mamba and not (in_hybrid_pool and owned_block_shape is not None):
+                    # Mamba page padding and the attention budget check count
+                    # only vLLM attention pages. The unified pool gives every
+                    # region the first attention group's geometry, so there a
+                    # cache must own its shape: it becomes a tensor next to
+                    # the pool (`_pad_owned_pages_to_pool_page`).
+                    raise NotImplementedError(
+                        f"{layer_name}: a TpuOwnedKVCache in a model with Mamba "
+                        "layers needs the unified KV block pool and its own "
+                        "kv_cache_shape()"
+                    )
                 if spec is not None:
                     kv_cache_spec[layer_name] = spec
-                    owned_block_shape = attn_module.kv_cache_shape(1)
                     if owned_block_shape is not None:
                         owned_block_shapes[layer_name] = self._checked_owned_shape(
-                            layer_name, spec, tuple(owned_block_shape)
+                            layer_name,
+                            spec,
+                            tuple(owned_block_shape),
+                            in_hybrid_pool=in_hybrid_pool,
                         )
                     elif _is_deepseek_v32_indexer_spec(spec):
                         # The normalizer would budget this page with the DSA
@@ -802,6 +813,10 @@ class KVCacheManager:
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
             pin_page_size=not subpage_packing,
         )
+        if owned_block_shapes and in_hybrid_pool:
+            kv_cache_spec = self._pad_owned_pages_to_pool_page(
+                kv_cache_spec, owned_block_shapes.keys()
+            )
         # After normalization: vLLM groups layers by their normalized specs.
         self._check_owned_groups(kv_cache_spec, owned_block_shapes)
         if (
@@ -821,14 +836,21 @@ class KVCacheManager:
         return kv_cache_spec
 
     def _checked_owned_shape(
-        self, layer_name: str, spec: KVCacheSpec, shape: tuple[int, ...]
+        self,
+        layer_name: str,
+        spec: KVCacheSpec,
+        shape: tuple[int, ...],
+        *,
+        in_hybrid_pool: bool = False,
     ) -> tuple[int, ...]:
         """Validate a `TpuOwnedKVCache.kv_cache_shape` against its spec.
 
-        Only MLA-family specs honor an owned shape at allocation, the unified
-        pool does not honor it, the leading dimension is the block axis (so
-        `kv_cache_shape(1)` starts with 1), and the spec's page must hold
-        exactly one block of the shape (vLLM budgets HBM from the page size).
+        Only MLA-family specs honor an owned shape at allocation, the leading
+        dimension is the block axis (so `kv_cache_shape(1)` starts with 1),
+        and the spec's page must hold exactly one block of the shape. The
+        unified pool honors the shape only next to Mamba layers
+        (`in_hybrid_pool`), as a tensor of its own; without them it allocates
+        every region from the attention backend's shape.
         """
         if len(shape) < 2 or shape[0] != 1:
             raise ValueError(
@@ -840,10 +862,10 @@ class KVCacheManager:
                 f"{layer_name}: kv_cache_shape() is supported only with an "
                 f"MLAAttentionSpec, got {type(spec).__name__}"
             )
-        if self.runner._unified_kv_layout:
+        if self.runner._unified_kv_layout and not in_hybrid_pool:
             raise ValueError(
                 f"{layer_name}: kv_cache_shape() is not supported with the "
-                "unified KV block pool"
+                "unified KV block pool of a model without Mamba layers"
             )
         shape_bytes = math.prod(shape) * spec.dtype.itemsize
         if shape_bytes != spec.page_size_bytes:
@@ -852,6 +874,73 @@ class KVCacheManager:
                 f"bytes but its spec's page holds {spec.page_size_bytes}"
             )
         return shape
+
+    @staticmethod
+    def _owned_kv_cache_shape(
+        attn_module: object, layer_name: str, num_blocks: int
+    ) -> tuple[int, ...] | None:
+        """The tensor shape a model-owned cache declares for `num_blocks`
+        blocks (`TpuOwnedKVCache.kv_cache_shape`), or None if the layer
+        declares none."""
+        if not isinstance(attn_module, TpuOwnedKVCache):
+            return None
+        owned_shape = attn_module.kv_cache_shape(num_blocks)
+        if owned_shape is None:
+            return None
+        one_block = attn_module.kv_cache_shape(1)
+        block_shape = None if one_block is None else tuple(one_block)
+        if block_shape is None or tuple(owned_shape) != (num_blocks, *block_shape[1:]):
+            raise ValueError(
+                f"{layer_name}: kv_cache_shape({num_blocks})="
+                f"{tuple(owned_shape)}, expected leading dim "
+                f"{num_blocks} and block shape {block_shape}"
+            )
+        return tuple(owned_shape)
+
+    def _owned_kv_cache_shapes(
+        self, kv_cache_config: KVCacheConfig
+    ) -> dict[str, tuple[int, ...]]:
+        """Tensor shapes of the model-owned caches that declare one, by layer."""
+        layers = self.runner.vllm_config.compilation_config.static_forward_context
+        shapes = {}
+        for group in kv_cache_config.kv_cache_groups:
+            for layer_name in group.layer_names:
+                shape = self._owned_kv_cache_shape(
+                    layers.get(layer_name), layer_name, kv_cache_config.num_blocks
+                )
+                if shape is not None:
+                    shapes[layer_name] = shape
+        return shapes
+
+    @staticmethod
+    def _pad_owned_pages_to_pool_page(
+        kv_cache_spec: dict[str, KVCacheSpec], owned_layers: Set[str]
+    ) -> dict[str, KVCacheSpec]:
+        """Give model-owned caches of the unified pool the pool's page size.
+
+        vLLM needs one page size across the KV cache groups of a hybrid model
+        and would otherwise rescale an owned spec's block size until its page
+        matched. Padding the page keeps the block size the cache declared.
+        Only the page vLLM plans with grows: the cache keeps its own, smaller
+        tensor with one row per block ID, which vLLM's bytes per block do not
+        count.
+        """
+        pool_page = max(
+            spec.page_size_bytes
+            for name, spec in kv_cache_spec.items()
+            if name not in owned_layers
+        )
+        padded = dict(kv_cache_spec)
+        for name in owned_layers:
+            spec = cast(AttentionSpec, kv_cache_spec[name])
+            if spec.page_size_bytes > pool_page:
+                raise ValueError(
+                    f"{name}: one block of its cache takes {spec.page_size_bytes} "
+                    f"bytes, more than the unified KV pool page ({pool_page} "
+                    "bytes) that vLLM plans every KV cache group with"
+                )
+            padded[name] = dataclasses.replace(spec, page_size_padded=pool_page)
+        return padded
 
     @staticmethod
     def _check_owned_groups(
@@ -1730,13 +1819,20 @@ class KVCacheManager:
             cw.spec.prewarm_shape(p)
 
     def _initialize_unified_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+        # Model-owned caches: tensors of their own next to the pool, which no
+        # attention kernel reads.
+        owned_shapes = self._owned_kv_cache_shapes(kv_cache_config)
         self.runner.attn_groups = []
         for gid, group in enumerate(kv_cache_config.kv_cache_groups):
             layer_names = list(group.layer_names)
             backend = self.runner._resolve_tpu_group_backend(
                 layer_names, group.kv_cache_spec
             )
-            if isinstance(group.kv_cache_spec, AttentionSpec) and self.runner.use_spmd:
+            if (
+                isinstance(group.kv_cache_spec, AttentionSpec)
+                and self.runner.use_spmd
+                and owned_shapes.keys().isdisjoint(layer_names)
+            ):
                 num_kv_heads = group.kv_cache_spec.num_kv_heads
                 parallel_config = self.runner.parallel_config
                 tp_size = parallel_config.tensor_parallel_size
@@ -1782,7 +1878,9 @@ class KVCacheManager:
                     kv_cache_spec = kv_cache_spec.copy_with_new_block_size(
                         kernel_block_size
                     )
-                    if isinstance(kv_cache_spec, FullAttentionSpec):
+                    if isinstance(
+                        kv_cache_spec, FullAttentionSpec
+                    ) and owned_shapes.keys().isdisjoint(group.layer_names):
                         # The schedule check sizes the batched kernel's
                         # table from this group's page size and block
                         # table width.
@@ -1809,6 +1907,14 @@ class KVCacheManager:
         block_major = unified_block_major_enabled(self.runner.vllm_config)
         if block_major:
             self._check_block_major_pool_supported()
+            if owned_shapes:
+                # The merged pool takes its layout from the first attention
+                # group, which may be a model-owned cache's.
+                raise NotImplementedError(
+                    "VLLM_TPU_BLOCK_MAJOR_KV=1: model-owned KV caches "
+                    f"({sorted(owned_shapes)}) are not supported on the "
+                    "block-major unified pool"
+                )
         materialized = materialize_kv_cache_tensors(
             kv_cache_config=kv_cache_config,
             attn_groups=self.runner.attn_groups,
@@ -1816,9 +1922,11 @@ class KVCacheManager:
             device=self.runner.device,
             cache_dtype=self.runner.kv_cache_dtype,
             block_major=block_major,
+            owned_shapes=owned_shapes,
         )
         kv_caches = materialized.kv_caches
         self.runner.kv_cache_raw_tensors = materialized.raw_tensors
+        self.runner.kv_cache_owned_tensors = materialized.owned_tensors
         self.runner.bm_pool_layout = materialized.bm_pool_layout
         if materialized.bm_pool_layout is not None:
             logger.info(
@@ -1848,6 +1956,8 @@ class KVCacheManager:
             # gpu_memory_utilization).
             if self.runner.kv_cache_raw_tensors:
                 synchronize_tensors(self.runner.kv_cache_raw_tensors)
+            if materialized.owned_tensors:
+                synchronize_tensors(materialized.owned_tensors)
             # Same rule for the seed-copy program: compile it while the pools
             # are quiescent, before any dummy forward leaves writes pending.
             self.runner._precompile_mamba_state_seed_copies()
@@ -2490,24 +2600,9 @@ class KVCacheManager:
                         if isinstance(attn_module, DeepseekV32IndexerCache)
                         else PallasMLAttentionBackend
                     )
-                    owned_shape = (
-                        attn_module.kv_cache_shape(num_blocks)
-                        if isinstance(attn_module, TpuOwnedKVCache)
-                        else None
+                    owned_shape = self._owned_kv_cache_shape(
+                        attn_module, layer_name, num_blocks
                     )
-                    if owned_shape is not None:
-                        assert isinstance(attn_module, TpuOwnedKVCache)
-                        one_block = attn_module.kv_cache_shape(1)
-                        block_shape = None if one_block is None else tuple(one_block)
-                        if block_shape is None or tuple(owned_shape) != (
-                            num_blocks,
-                            *block_shape[1:],
-                        ):
-                            raise ValueError(
-                                f"{layer_name}: kv_cache_shape({num_blocks})="
-                                f"{tuple(owned_shape)}, expected leading dim "
-                                f"{num_blocks} and block shape {block_shape}"
-                            )
                     kv_cache_shape = (
                         owned_shape
                         if owned_shape is not None

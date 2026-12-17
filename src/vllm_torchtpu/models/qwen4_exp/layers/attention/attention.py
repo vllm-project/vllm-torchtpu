@@ -260,6 +260,9 @@ class Qwen4ExpAttention(nn.Module):
                     attn_metadata = get_forward_context().attn_metadata
                     assert isinstance(attn_metadata, dict)
                     metadata = attn_metadata[self.attn.layer_name]
+                    index_block_tables = attn_metadata[
+                        self.indexer.index_cache.layer_name
+                    ].block_tables
                     kv_scales = torch.stack(
                         [
                             # Upstream vLLM stores KV scales on private buffers.
@@ -269,6 +272,7 @@ class Qwen4ExpAttention(nn.Module):
                     ).float()
                 else:
                     metadata = None
+                    index_block_tables = None
                     kv_scales = None
                 return self.indexer(
                     q=q,
@@ -277,6 +281,7 @@ class Qwen4ExpAttention(nn.Module):
                     hidden_states=hidden_states,
                     main_pool=main_pool,
                     metadata=metadata,
+                    index_block_tables=index_block_tables,
                     kv_scales=kv_scales,
                     cos_sin_cache=self.rotary_emb.cos_sin_cache,
                     dense_attn=self.attn,

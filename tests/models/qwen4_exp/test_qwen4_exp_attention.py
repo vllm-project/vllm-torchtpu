@@ -503,6 +503,7 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
                         ),
                         main_pool=torch.empty((0,), dtype=torch.bfloat16),
                         metadata=None,
+                        index_block_tables=None,
                         kv_scales=None,
                         cos_sin_cache=layer.rotary_emb.cos_sin_cache,
                         dense_attn=layer.attn,

@@ -15,24 +15,31 @@
 
 A sparse QSA layer selects the KV blocks a query attends to from one
 compressed key per ``compress_ratio`` tokens. Its indexer cache lives outside
-the KV block pool, in bfloat16 tensors the runner allocates and binds:
+the KV block pool, in bfloat16 tensors:
 
+* ``index_pool``, ``[num_blocks, blocks_per_index_page // 2, 2,
+  index_head_dim]``: the compressed keys. The layer registers it as a KV cache
+  of its own, so vLLM gives it a KV cache group and block tables and the KV
+  cache manager allocates it with one row per block ID.
 * ``raw_ring``, ``[num_ring_slots, ring_size, index_head_dim]``: the raw keys
   of each request's still-open block. A request owns one ring slot for as long
   as it holds KV and keeps the raw key of position ``p`` at ``p % ring_size``.
 
-``QsaSideCaches`` owns these tensors and the request-to-slot mapping. It finds
-the layers through the structural ``QsaSideCacheOwner`` protocol, so the
-runner needs no model import.
+``QsaSideCaches`` owns the rings and the request-to-slot mapping. It finds the
+layers through the structural ``QsaSideCacheOwner`` protocol, so the runner
+needs no model import. ``reserve_qsa_side_cache_hbm`` takes both tensors out
+of the KV cache budget: vLLM plans a block from the KV pool's bytes alone.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Container, Iterable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 import torch
 from vllm.utils.math_utils import round_up
+from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.request_slot_table import RequestSlotAllocator
@@ -47,22 +54,27 @@ NO_RING_SLOT = -1
 _SIDE_CACHE_DTYPE = torch.bfloat16
 
 
+class QsaIndexPool(Protocol):
+    """The index pool of a sparse QSA layer, registered as a KV cache."""
+
+    def kv_cache_shape(self, num_blocks: int) -> tuple[int, ...]:
+        """Shape of the pool for ``num_blocks`` blocks, block axis first."""
+        ...
+
+
 @runtime_checkable
 class QsaSideCacheOwner(Protocol):
-    """A sparse QSA layer whose indexer cache the runner allocates and binds."""
+    """A sparse QSA layer whose raw-key ring the runner allocates and binds."""
 
     # Width of one indexer key.
     index_head_dim: int
     # Tokens pooled into one compressed key.
     compress_ratio: int
+    # The layer's index pool. The KV cache manager allocates and binds it.
+    index_cache: QsaIndexPool
 
-    def bind_side_caches(
-        self,
-        *,
-        index_pool: torch.Tensor | None = None,
-        raw_ring: torch.Tensor | None = None,
-    ) -> None:
-        """Binds the given cache tensors; ``None`` keeps the current one."""
+    def bind_side_caches(self, *, raw_ring: torch.Tensor) -> None:
+        """Binds the raw-key ring."""
         ...
 
 
@@ -81,6 +93,105 @@ def qsa_ring_size(compress_ratio: int, num_speculative_tokens: int) -> int:
     overwrite the open block's and are rewritten before they are read.
     """
     return round_up(compress_ratio + num_speculative_tokens, compress_ratio)
+
+
+def kv_pool_budget(
+    available: int,
+    *,
+    raw_ring_bytes: int,
+    main_block_bytes: int,
+    index_block_bytes: int,
+) -> int:
+    """The share of ``available`` bytes the KV block pool may take.
+
+    vLLM allocates ``num_blocks = budget // main_block_bytes`` block IDs from
+    the returned budget. Every block ID also has a row in each index pool,
+    ``index_block_bytes`` in total, and the raw-key rings take
+    ``raw_ring_bytes``. The budget
+
+        (available - raw_ring_bytes) * main_block_bytes
+            // (main_block_bytes + index_block_bytes)
+
+    gives the largest ``num_blocks`` for which
+
+        num_blocks * (main_block_bytes + index_block_bytes) + raw_ring_bytes
+            <= available
+    """
+    if available <= raw_ring_bytes:
+        raise ValueError(
+            f"The QSA raw-key rings take {raw_ring_bytes} bytes, which leaves "
+            f"nothing of the {available} bytes available for the KV cache. "
+            "Lower --max-num-seqs or raise --gpu-memory-utilization."
+        )
+    return (
+        (available - raw_ring_bytes)
+        * main_block_bytes
+        // (main_block_bytes + index_block_bytes)
+    )
+
+
+def reserve_qsa_side_cache_hbm(runner: Any, available: int) -> int:
+    """Takes the QSA indexer caches out of the ``available`` KV cache bytes.
+
+    Returns the bytes left for the KV block pool, which the worker hands to
+    vLLM to size the pool (see `kv_pool_budget`). ``available`` is returned
+    unchanged for a model without sparse QSA layers, and when
+    ``num_gpu_blocks_override`` pins the block count: vLLM then ignores the
+    budget, so the indexer caches come on top of the pinned pool.
+    """
+    side_caches = qsa_side_caches(runner)
+    if side_caches is None:
+        return available
+    raw_ring_bytes = side_caches.raw_ring_bytes()
+    index_block_bytes = side_caches.index_block_bytes()
+    pinned_blocks = runner.cache_config.num_gpu_blocks_override
+    if pinned_blocks is not None:
+        logger.warning(
+            "num_gpu_blocks_override=%d pins the KV block pool, so the QSA "
+            "indexer caches are allocated on top of it and are not taken from "
+            "the KV cache budget: %d bytes of index pools and %d bytes of "
+            "raw-key rings.",
+            pinned_blocks,
+            pinned_blocks * index_block_bytes,
+            raw_ring_bytes,
+        )
+        return available
+    main_block_bytes = _pool_block_bytes(runner)
+    budget = kv_pool_budget(
+        available,
+        raw_ring_bytes=raw_ring_bytes,
+        main_block_bytes=main_block_bytes,
+        index_block_bytes=index_block_bytes,
+    )
+    logger.info(
+        "QSA indexer caches: %d of the %d KV cache bytes are left for the "
+        "block pool (%d bytes per block ID); the index pools take %d bytes "
+        "per block ID and the raw-key rings %d bytes.",
+        budget,
+        available,
+        main_block_bytes,
+        index_block_bytes,
+        raw_ring_bytes,
+    )
+    return budget
+
+
+def _pool_block_bytes(runner: Any) -> int:
+    """Bytes vLLM's KV cache planner charges for one block ID on this worker.
+
+    This is the divisor vLLM turns a KV cache budget into a block count with.
+    It covers the KV block pool only: the planner overlays the index pools'
+    group on the pool's bytes, although the pools are tensors of their own.
+    """
+    vllm_config = runner.vllm_config
+    builder = get_kv_cache_config_builder(vllm_config)
+    groups = builder.get_kv_cache_groups(vllm_config, runner.get_kv_cache_spec())
+    # As vLLM does, read the divisor off a one-block placement. Dividing by
+    # the placed block count keeps it right when num_gpu_blocks_override
+    # replaces the count.
+    probe = builder.get_kv_cache_config_from_groups(vllm_config, groups, 1)
+    (backing_bytes,) = {tensor.size for tensor in probe.kv_cache_tensors}
+    return backing_bytes // probe.num_blocks
 
 
 class QsaSideCaches:
@@ -152,6 +263,22 @@ class QsaSideCaches:
             len(self.raw_rings),
             tuple(self.raw_rings[0].shape),
             sum(ring.nbytes for ring in self.raw_rings),
+        )
+
+    def raw_ring_bytes(self) -> int:
+        """Bytes of all raw-key rings. They do not grow with the KV pool."""
+        return _SIDE_CACHE_DTYPE.itemsize * sum(
+            math.prod(self.raw_ring_shape(owner)) for owner in self.owners
+        )
+
+    def index_block_bytes(self) -> int:
+        """Bytes one block ID takes in the index pools, summed over the layers.
+
+        Each pool has a row for every block ID, whichever KV cache group the
+        ID is allocated to.
+        """
+        return _SIDE_CACHE_DTYPE.itemsize * sum(
+            math.prod(owner.index_cache.kv_cache_shape(1)) for owner in self.owners
         )
 
     def check_cache_hit_alignment(self, cache_hit_alignment_tokens: int | None) -> None:

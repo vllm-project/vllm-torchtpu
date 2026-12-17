@@ -137,6 +137,9 @@ def _page_local_runner(raw_tensors, *, split, read_offsets=None):
     fake._copy_mamba_state_blocks = TPUModelRunner._copy_mamba_state_blocks.__get__(
         fake
     )
+    fake._copy_owned_kv_cache_blocks = (
+        TPUModelRunner._copy_owned_kv_cache_blocks.__get__(fake)
+    )
     return fake
 
 
@@ -178,6 +181,55 @@ def test_page_local_copy_expands_split_and_updates_every_pool(monkeypatch):
     for raw, old in zip(raw_tensors, before):
         torch.testing.assert_close(raw[21:24], old[18:21])
         torch.testing.assert_close(raw[24], old[24])
+
+
+def _cpu_block_copy(pools, src, dst):
+    for pool in pools:
+        pool[dst.long()] = pool[src.long()]
+
+
+def test_page_local_copy_moves_the_rows_of_model_owned_caches(monkeypatch):
+    """A copied block also copies its row in the model-owned caches.
+
+    A model-owned cache of the unified pool (a sparse QSA index pool) is a
+    tensor next to the pool with one row per manager block. vLLM copies a
+    block of any KV cache group, so the row follows the manager block IDs,
+    without the kernel-block fan-out of the pool's own rows.
+    """
+    num_blocks, split = 16, 2
+    raw = torch.arange(num_blocks * split * 4, dtype=torch.float32).reshape(-1, 4)
+    # Every element of an owned row holds the row's block ID, offset per cache.
+    block_ids = torch.arange(num_blocks).view(num_blocks, 1, 1, 1)
+    owned = [
+        (block_ids + offset).expand(num_blocks, 3, 2, 4).to(torch.bfloat16).contiguous()
+        for offset in (0, 100)
+    ]
+    before = [cache.clone() for cache in owned]
+    raw_before = raw.clone()
+    fake = _page_local_runner([raw], split=split)
+    fake.kv_cache_owned_tensors = owned
+    monkeypatch.setattr(runner_mod, "copy_mamba_state_blocks", _cpu_block_copy)
+    owned_copies = []
+
+    def copy_owned_rows(caches, src, dst):
+        owned_copies.append((caches, src.tolist(), dst.tolist()))
+        _cpu_block_copy(caches, src, dst)
+
+    monkeypatch.setattr(runner_mod, "copy_pool_blocks", copy_owned_rows)
+
+    TPUModelRunner._apply_kv_cache_block_copies(
+        fake, [KVCacheBlockCopy(src_block_id=6, dst_block_id=7)]
+    )
+
+    # The pool copies kernel rows 12, 13 -> 14, 15; the owned caches row 6 -> 7.
+    torch.testing.assert_close(raw[[14, 15]], raw_before[[12, 13]])
+    assert owned_copies == [(owned, [6] + [0] * 7, [7] + [0] * 7)]
+    untouched = [block for block in range(num_blocks) if block != 7]
+    for cache, old in zip(owned, before, strict=True):
+        assert torch.equal(cache[7], old[6])
+        assert torch.equal(cache[untouched], old[untouched])
+    # The owned index uploads are staged like the pool's.
+    assert len(_staged_hosts(fake)) == 4
 
 
 def test_tpu_bind_kv_cache_unpacks_lists():
@@ -348,6 +400,53 @@ def test_precompile_mamba_state_seed_copies_covers_all_groups_and_raw_tensors(
     # Old single-group formula gave _bucket_len(1 * 3 * 2 = 6) = 8.
     # New multi-group formula gives _bucket_len(2 * 3 * 2 = 12) = 32.
     assert max(compiled_lens) == 32
+
+
+def test_precompile_mamba_state_seed_copies_covers_model_owned_caches(monkeypatch):
+    """A KV block copy also copies the model-owned caches, so their copy
+    program is warmed at the same bucket lengths and left quiescent."""
+    kv_raw = [torch.zeros(16, 4)]
+    owned = [torch.zeros(8, 2, 2, 4), torch.zeros(8, 2, 2, 4)]
+
+    @contextmanager
+    def mock_timed(_name):
+        yield
+
+    fake = SimpleNamespace(
+        _mamba_copy_plan=[],
+        kv_cache_raw_tensors=kv_raw,
+        kv_cache_owned_tensors=owned,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[object()]),
+        max_num_reqs=3,
+        _pool_block_split=2,
+        _bucket_len=TPUModelRunner._bucket_len,
+        _precompile_timed=mock_timed,
+        device="cpu",
+        bm_pool_layout=None,
+    )
+    fake._copy_mamba_state_blocks = TPUModelRunner._copy_mamba_state_blocks.__get__(
+        fake
+    )
+    compiled = []
+    synchronized = []
+    monkeypatch.setattr(
+        runner_mod,
+        "copy_mamba_state_blocks",
+        lambda raws, src, _dst: compiled.append((id(raws), len(src))),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "copy_pool_blocks",
+        lambda caches, src, _dst: compiled.append((id(caches), len(src))),
+    )
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", synchronized.append)
+
+    TPUModelRunner._precompile_mamba_state_seed_copies(fake)
+
+    raw_lens = [n for tensors, n in compiled if tensors == id(kv_raw)]
+    owned_lens = [n for tensors, n in compiled if tensors == id(owned)]
+    assert raw_lens == owned_lens == [8]
+    assert synchronized == [kv_raw, owned]
 
 
 def test_is_unified_pool_used():

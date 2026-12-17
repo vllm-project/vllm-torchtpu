@@ -27,12 +27,18 @@ class TpuOwnedKVCache(AttentionLayerBase):
       integer-typed `MLAAttentionSpec` needs `kv_cache_shape`.
     - With `kv_cache_shape`, the spec reaches vLLM as is (no normalization)
       and the cache tensor has that shape. Then the spec must be an
-      `MLAAttentionSpec`, the unified KV block pool must be off, the leading
-      dimension must be `num_blocks`, and the spec's page must hold exactly
-      the bytes of `kv_cache_shape(1)`.
+      `MLAAttentionSpec`, the leading dimension must be `num_blocks`, and the
+      spec's page must hold exactly the bytes of `kv_cache_shape(1)`.
     - Layers with equal (normalized) specs share a KV cache group, so they
       must all return the same shape.
-    - Models with Mamba layers are not supported.
+    - The unified KV block pool supports a cache only in a model with Mamba
+      layers, and only with `kv_cache_shape`. The cache is then a tensor next
+      to the pool with a row for every block ID. vLLM plans its group with the
+      pool's page size (the runner pads the spec's page, which must fit), so
+      the tensor's bytes are not in vLLM's bytes per block: the model has to
+      take them out of the KV cache budget. A block copy copies the row. The
+      block-major pool is not supported.
+    - Without the unified pool, models with Mamba layers are not supported.
     """
 
     def kv_cache_shape(self, num_blocks: int) -> tuple[int, ...] | None:
