@@ -371,16 +371,6 @@
       "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
     },
     {
-      "path": "src/vllm_torchtpu/runner/adapt_carry.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `_postfwd_subst_fused` in module `vllm_torchtpu.runner.tpu_runner`"
-    },
-    {
-      "path": "src/vllm_torchtpu/runner/decode_carry.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `_postfwd_subst_fused` in module `vllm_torchtpu.runner.tpu_runner`"
-    },
-    {
       "path": "src/vllm_torchtpu/runner/kvl_inwait.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `NoneType` has no attribute `_pending_repacks`"
