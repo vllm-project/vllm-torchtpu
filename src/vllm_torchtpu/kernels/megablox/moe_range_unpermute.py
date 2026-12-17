@@ -15,10 +15,12 @@
 
 The GMM output holds the routed rows grouped by local expert and, within an
 expert, in token order (the counting sort is stable). So the rows that one
-block of tokens needs are, for each expert, one contiguous range. Per token
-block the kernel copies those ranges into VMEM -- as whole 16-row tiles, in
-power-of-two pieces -- while the previous block computes, then weights and
-sums them into the block's tokens with a one-hot matmul.
+block of tokens needs are, for each expert, one contiguous range. Widened to
+whole 16-row tiles, a block's ranges are a list of tiles; the kernel copies
+them into VMEM in chunks (the next chunk's copies overlapping this one's
+matmul; most blocks fit one chunk) and weights and sums each chunk into the
+block's tokens with one one-hot matmul, which keeps the partial sum in the
+MXU.
 """
 
 import functools
@@ -34,24 +36,29 @@ from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 # VMEM holds 16 bf16 rows per tile: ranges are copied from and to tile rows.
 _ALIGN = 16
 _BLOCK_TOKENS = 256
-_CHUNK_ROWS = 256
-_LOW_BIT = _ALIGN.bit_length() - 1
-_MAX_EXPERTS = 64
-_MAX_TABLE = 8192  # SMEM entries per (block, expert) scalar-prefetch table
+# Tiles per chunk, the copies in flight: most blocks take one chunk.
+_CHUNK_TILES = 64
+# Tiles a chunk's matmul contracts: the smallest of these that holds its
+# copies, else the whole chunk. A uniformly routed block of 256 top-8 tokens
+# over 16 local experts copies ~31 tiles.
+_CONTRACT_TILES = (16, 24, 32, 40, 48)
+_VMEM_FRACTION = 0.75
+# The tile table sits in SMEM, one int32 per tile of every block.
+_MAX_TILES = 16384
 
 
-def _buffer_rows(topk: int, num_experts: int) -> int:
+def _max_block_tiles(topk: int, num_experts: int) -> int:
     # Every route of the block local, plus each range's tile padding.
-    rows = _BLOCK_TOKENS * topk + 2 * (_ALIGN - 1) * num_experts
-    return pl.cdiv(rows, _CHUNK_ROWS) * _CHUNK_ROWS
+    return (_BLOCK_TOKENS * topk + 2 * (_ALIGN - 1) * num_experts) // _ALIGN + 1
 
 
-def _vmem_bytes(hidden: int, topk: int, num_experts: int) -> int:
-    rows = 2 * _buffer_rows(topk, num_experts) * hidden * 2  # double-buffered
+def _vmem_bytes(hidden: int, topk: int, chunk_tiles: int = _CHUNK_TILES) -> int:
+    rows = 2 * chunk_tiles * _ALIGN * hidden * 2  # double-buffered chunk
     acc = _BLOCK_TOKENS * hidden * 4
     out = 2 * _BLOCK_TOKENS * hidden * 2
-    meta = 2 * 2 * _BLOCK_TOKENS * 128 * 4
-    return rows + acc + out + meta
+    routes = 2 * 2 * topk * _BLOCK_TOKENS * 4  # double-buffered rows, weights
+    sel = chunk_tiles * _ALIGN * _BLOCK_TOKENS * (4 + 2)
+    return rows + acc + out + routes + sel
 
 
 def can_use_range_onehot_unpermute(
@@ -66,164 +73,164 @@ def can_use_range_onehot_unpermute(
     # (tpu_moe_topk_weights_float32) keep the f32 gather-reduce.
     if topk_weights.dtype != route_output.dtype:
         return False
-    # Four of the scalar-prefetch tables hold one entry per (block, expert).
-    if pl.cdiv(rows // topk, _BLOCK_TOKENS) * num_experts > _MAX_TABLE:
+    blocks = pl.cdiv(rows // topk, _BLOCK_TOKENS)
+    if blocks * _max_block_tiles(topk, num_experts) > _MAX_TILES:
         return False
     # Below one block of tokens the SparseCore wrapper's own small-input path
     # is faster (10.3 vs 14.3 us at 128 tokens, top-8, hidden 2304).
-    if num_experts > _MAX_EXPERTS or rows < _BLOCK_TOKENS * topk:
+    if rows < _BLOCK_TOKENS * topk:
+        return False
+    # Each (block, expert) range pads up to two partial tiles, which the
+    # matmul contracts too: past twice a block's routes it is unmeasured.
+    if (_ALIGN - 1) * num_experts > _BLOCK_TOKENS * topk:
         return False
     # Off TPU (CPU tests) the caller's SparseCore wrapper takes its XLA path.
     if get_sparse_core_info() is None:
         return False
     capacity = pltpu.get_tpu_info().vmem_capacity_bytes
-    return _vmem_bytes(hidden, topk, num_experts) <= int(capacity * 0.75)
+    return _vmem_bytes(hidden, topk) <= int(capacity * _VMEM_FRACTION)
 
 
 def _zero_non_finite(rows: jax.Array) -> jax.Array:
-    """Zeroes the non-finite bf16 values of ``rows``.
+    """Zeroes the non-finite values of ``rows``.
 
     In the matmul every token of the block multiplies each row, by a zero
     weight unless the row is its own, and 0 * NaN is NaN: a non-finite value
-    would reach the whole block. Zeroed, it drops out of its own token's sum
-    too, as the one-hot path's input guard does. Tested on the exponent bits
-    of the packed pairs (Mosaic has no bf16 isfinite).
+    would reach the whole block. So a routed row's non-finite value is
+    dropped from its own token's sum too, and no other token sees it. The
+    same guard covers the stale rows of a chunk past the block's tiles and
+    the rows a range's last tile copied past the GMM's computed rows: finite,
+    they meet zero weights only.
     """
-    words = pltpu.bitcast(rows, jnp.uint32)
-    u32 = functools.partial(jnp.asarray, dtype=jnp.uint32)
-    low = (words & u32(0x7F80)) == u32(0x7F80)
-    high = (words & u32(0x7F800000)) == u32(0x7F800000)
-    words = jnp.where(low, words & u32(0xFFFF0000), words)
-    words = jnp.where(high, words & u32(0x0000FFFF), words)
-    return pltpu.bitcast(words, rows.dtype)
-
-
-def _issue(
-    blk, buf_idx, lo_ref, span_ref, slot_ref, x_hbm, buf, sems, *, num_experts, bits
-):
-    def issue(e, carry):
-        i = blk * num_experts + e
-        src0 = lo_ref[i]
-        span = span_ref[i]
-        dst0 = slot_ref[i]
-        for bit in range(bits - 1, _LOW_BIT - 1, -1):
-            size = 1 << bit
-            off = span & ~((size << 1) - 1)
-
-            @pl.when((span & size) != 0)
-            def _(off=off, size=size, bit=bit):
-                pltpu.make_async_copy(
-                    x_hbm.at[pl.ds(pl.multiple_of(src0 + off, _ALIGN), size)],
-                    buf.at[buf_idx, pl.ds(pl.multiple_of(dst0 + off, _ALIGN), size)],
-                    sems.at[buf_idx, bit],
-                ).start()
-
-        return carry
-
-    lax.fori_loop(0, num_experts, issue, 0)
-
-
-def _wait(blk, buf_idx, span_ref, x_hbm, buf, sems, *, num_experts, bits):
-    for bit in range(_LOW_BIT, bits):
-        size = 1 << bit
-
-        def count(e, n, bit=bit):
-            return n + ((span_ref[blk * num_experts + e] >> bit) & 1)
-
-        def wait(i, carry, size=size, bit=bit):
-            pltpu.make_async_copy(
-                x_hbm.at[pl.ds(0, size)],
-                buf.at[buf_idx, pl.ds(0, size)],
-                sems.at[buf_idx, bit],
-            ).wait()
-            return carry
-
-        lax.fori_loop(0, lax.fori_loop(0, num_experts, count, 0), wait, 0)
+    finite = jnp.abs(rows) <= jnp.finfo(rows.dtype).max
+    return jnp.where(finite, rows, jnp.zeros_like(rows))
 
 
 def _kernel(
-    lo_ref,
-    span_ref,
-    slot_ref,
-    total_ref,
-    over_ref,
+    tiles_ref,
+    ntiles_ref,
     q_ref,
     w_ref,
     x_hbm,
     o_ref,
     buf,
     sems,
+    slot_ref,
     acc,
     *,
-    num_experts: int,
-    bits: int,
+    max_tiles: int,
+    chunk_tiles: int,
 ):
     b = pl.program_id(0)
-    cur = b % 2
-    kw = dict(num_experts=num_experts, bits=bits)
-    refs = (lo_ref, span_ref, slot_ref, x_hbm, buf, sems)
+    num_blocks = pl.num_programs(0)
 
-    # Block b's ranges were requested during block b - 1; request block
-    # b + 1's now, so their copies overlap this block's matmuls.
+    def chunks(blk):
+        # Chunk 0 runs even for a block with no local route (its rows are zeroed).
+        return jnp.maximum(pl.cdiv(ntiles_ref[blk], chunk_tiles), 1)
+
+    def copies(blk, j):
+        return jnp.clip(ntiles_ref[blk] - j * chunk_tiles, 0, chunk_tiles)
+
+    def issue(blk, j, slot):
+        base = blk * max_tiles + j * chunk_tiles
+
+        def one(i, carry):
+            src = pl.multiple_of(tiles_ref[base + i] * _ALIGN, _ALIGN)
+            pltpu.make_async_copy(
+                x_hbm.at[pl.ds(src, _ALIGN)],
+                buf.at[slot, pl.ds(pl.multiple_of(i * _ALIGN, _ALIGN), _ALIGN)],
+                sems.at[slot],
+            ).start()
+            return carry
+
+        lax.fori_loop(0, copies(blk, j), one, 0)
+
+    def wait(blk, j, slot):
+        def one(i, carry):
+            pltpu.make_async_copy(
+                x_hbm.at[pl.ds(0, _ALIGN)],
+                buf.at[slot, pl.ds(0, _ALIGN)],
+                sems.at[slot],
+            ).wait()
+            return carry
+
+        lax.fori_loop(0, copies(blk, j), one, 0)
+
+    # The chunks of all blocks run as one sequence: each requests the next
+    # one's copies, across the block boundary too.
     @pl.when(b == 0)
     def _():
-        _issue(b, cur, *refs, **kw)
+        slot_ref[0] = 0
+        issue(0, 0, 0)
 
-    @pl.when(b + 1 < pl.num_programs(0))
-    def _():
-        _issue(b + 1, 1 - cur, *refs, **kw)
-
-    _wait(b, cur, span_ref, x_hbm, buf, sems, **kw)
-
-    # A range ending in the last tile of computed rows also copied rows past
-    # them, which the GMM never wrote. Zero them: a zero weight does not
-    # cancel a NaN in the matmul. They sit in the range's last tile.
-    tile_rows = lax.broadcasted_iota(jnp.int32, (_ALIGN, 1), 0)
-
-    def zero_tail(e, carry):
-        i = b * num_experts + e
-        over = over_ref[i]
-
-        @pl.when(over > 0)
-        def _():
-            start = pl.multiple_of(slot_ref[i] + span_ref[i] - _ALIGN, _ALIGN)
-            tile = buf[cur, pl.ds(start, _ALIGN), :]
-            buf[cur, pl.ds(start, _ALIGN), :] = jnp.where(
-                tile_rows < _ALIGN - over, tile, jnp.zeros_like(tile)
-            )
-
-        return carry
-
-    lax.fori_loop(0, num_experts, zero_tail, 0)
-
-    total = total_ref[b]
+    # The block's routes with its tokens on lanes ([topk, tokens]): the
+    # one-hot is built as [rows, tokens], each route's buffer row and weight
+    # a sublane broadcast.
     q = q_ref[...]
     w = w_ref[...].astype(jnp.float32)
-    lanes = lax.broadcasted_iota(jnp.int32, (_BLOCK_TOKENS, _CHUNK_ROWS), 1)
-    rows_iota = lax.broadcasted_iota(jnp.int32, (_CHUNK_ROWS, 1), 0)
+    topk = q.shape[0]
+    num_chunks = chunks(b)
 
-    def part(j):
-        start = pl.multiple_of(j * _CHUNK_ROWS, _CHUNK_ROWS)
-        rows = buf[cur, pl.ds(start, _CHUNK_ROWS), :]
-        # Rows past the block's ranges are stale.
-        rows = jnp.where(rows_iota < total - start, rows, jnp.zeros_like(rows))
-        rows = _zero_non_finite(rows)
-        sel = jnp.zeros((_BLOCK_TOKENS, _CHUNK_ROWS), jnp.float32)
-        for k in range(q.shape[1]):
-            sel = jnp.where(lanes == q[:, k : k + 1] - start, w[:, k : k + 1], sel)
-        return jnp.dot(sel.astype(rows.dtype), rows, preferred_element_type=jnp.float32)
+    def combine(rows, start):
+        """The block's tokens' weighted sum of ``rows`` (buffer rows from ``start``)."""
+        row = lax.broadcasted_iota(jnp.int32, (rows.shape[0], _BLOCK_TOKENS), 0)
+        here = row + start
+        sel = jnp.zeros((rows.shape[0], _BLOCK_TOKENS), jnp.float32)
+        for k in range(topk):
+            sel = jnp.where(here == q[k : k + 1, :], w[k : k + 1, :], sel)
+        return lax.dot_general(
+            sel.astype(rows.dtype),
+            rows,
+            (((0,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
 
-    acc[...] = part(0)
+    sizes = [t for t in _CONTRACT_TILES if t < chunk_tiles] + [chunk_tiles]
 
-    def accumulate(j, carry):
-        acc[...] += part(j)
+    def chunk(j, carry):
+        slot = slot_ref[0]
+        last = j + 1 == num_chunks
+
+        @pl.when(jnp.logical_not(last))
+        def _():
+            issue(b, j + 1, 1 - slot)
+
+        @pl.when(last & (b + 1 < num_blocks))
+        def _():
+            issue(b + 1, 0, 1 - slot)
+
+        wait(b, j, slot)
+        have = copies(b, j)
+        for smaller, size in zip([-1] + sizes[:-1], sizes):
+
+            @pl.when((have > smaller) & (have <= size))
+            def _(size=size):
+                rows = _zero_non_finite(buf[slot, : size * _ALIGN])
+                part = combine(rows, j * chunk_tiles * _ALIGN)
+
+                @pl.when((j == 0) & last)
+                def _():
+                    o_ref[...] = part.astype(o_ref.dtype)
+
+                @pl.when((j == 0) & jnp.logical_not(last))
+                def _():
+                    acc[...] = part
+
+                @pl.when(j > 0)
+                def _():
+                    acc[...] += part
+
+        slot_ref[0] = 1 - slot
         return carry
 
-    lax.fori_loop(1, pl.cdiv(total, _CHUNK_ROWS), accumulate, 0)
-    o_ref[...] = acc[...].astype(o_ref.dtype)
+    lax.fori_loop(0, num_chunks, chunk, 0)
+
+    @pl.when(num_chunks > 1)
+    def _():
+        o_ref[...] = acc[...].astype(o_ref.dtype)
 
 
-@functools.partial(jax.jit, static_argnames=("topk", "interpret"))
+@functools.partial(jax.jit, static_argnames=("topk", "chunk_tiles", "interpret"))
 def range_onehot_unpermute(
     route_output: jax.Array,
     argsort_revert_indices: jax.Array,
@@ -232,6 +239,7 @@ def range_onehot_unpermute(
     group_sizes: jax.Array,
     *,
     topk: int,
+    chunk_tiles: int = _CHUNK_TILES,
     interpret: bool = False,
 ) -> jax.Array:
     """``out[t] = sum_k valid[t, k] * weights[t, k] * route_output[revert[t, k]]``.
@@ -245,6 +253,7 @@ def range_onehot_unpermute(
     num_experts = group_sizes.shape[0]
     blocks = pl.cdiv(tokens, _BLOCK_TOKENS)
     pad = blocks * _BLOCK_TOKENS - tokens
+    max_tiles = _max_block_tiles(topk, num_experts)
 
     revert = argsort_revert_indices.reshape(tokens, topk)
     valid = valid_mask.reshape(tokens, topk)
@@ -265,34 +274,41 @@ def range_onehot_unpermute(
         counts > 0, ((first + counts + _ALIGN - 1) & ~(_ALIGN - 1)) - lo, 0
     )
     slot = jnp.cumsum(span, axis=1) - span
-    # Buffer row of each route, relative to its block.
+    # Buffer row of each route, relative to its block's tile list.
     shift = jnp.repeat(slot - lo, _BLOCK_TOKENS, axis=0)[:tokens]
     q = revert + jnp.sum(jnp.where(in_expert, shift[:, None, :], 0), axis=-1)
     q = jnp.pad(jnp.where(valid, q, -1), ((0, pad), (0, 0)), constant_values=-1)
     w = jnp.pad(
         jnp.where(valid, topk_weights.reshape(tokens, topk), 0), ((0, pad), (0, 0))
     )
-    # Rows each range copies from past the last computed row (< one tile).
-    over = jnp.clip(lo + span - ends[-1], 0, span)
+    # Source tile of each of a block's tiles: tile j lies in the range whose
+    # tiles start at or before it, at its offset into that range.
+    tile = jnp.arange(max_tiles, dtype=jnp.int32) * _ALIGN
+    range_end = slot + span
+    owner = jnp.sum(tile[None, :, None] >= range_end[:, None, :], axis=-1)
+    # A select over the experts, not a gather: XLA's gather here costs more
+    # than the kernel's own copies.
+    is_owner = owner[..., None] == jnp.arange(num_experts, dtype=owner.dtype)
+    tiles = jnp.sum(jnp.where(is_owner, (lo - slot)[:, None, :], 0), axis=-1)
+    tiles = (tiles + tile[None, :]) // _ALIGN
+    ntiles = span.sum(axis=1, dtype=jnp.int32) // _ALIGN
 
-    # A range holds at most one row per token of the block, plus its padding.
-    bits = (_BLOCK_TOKENS + 2 * _ALIGN).bit_length()
-    buffer_rows = _buffer_rows(topk, num_experts)
-    vmem_limit = _vmem_bytes(hidden, topk, num_experts) + 8 * 1024 * 1024
+    vmem_limit = _vmem_bytes(hidden, topk, chunk_tiles) + 8 * 1024 * 1024
     out = pl.pallas_call(
-        functools.partial(_kernel, num_experts=num_experts, bits=bits),
+        functools.partial(_kernel, max_tiles=max_tiles, chunk_tiles=chunk_tiles),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=5,
+            num_scalar_prefetch=2,
             grid=(blocks,),
             in_specs=[
-                pl.BlockSpec((_BLOCK_TOKENS, topk), lambda i, *_: (i, 0)),
-                pl.BlockSpec((_BLOCK_TOKENS, topk), lambda i, *_: (i, 0)),
+                pl.BlockSpec((topk, _BLOCK_TOKENS), lambda i, *_: (0, i)),
+                pl.BlockSpec((topk, _BLOCK_TOKENS), lambda i, *_: (0, i)),
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
             out_specs=pl.BlockSpec((_BLOCK_TOKENS, hidden), lambda i, *_: (i, 0)),
             scratch_shapes=[
-                pltpu.VMEM((2, buffer_rows, hidden), route_output.dtype),
-                pltpu.SemaphoreType.DMA((2, bits)),
+                pltpu.VMEM((2, chunk_tiles * _ALIGN, hidden), route_output.dtype),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SMEM((1,), jnp.int32),
                 pltpu.VMEM((_BLOCK_TOKENS, hidden), jnp.float32),
             ],
         ),
@@ -304,13 +320,10 @@ def range_onehot_unpermute(
         ),
         interpret=interpret,
     )(
-        lo.reshape(-1).astype(jnp.int32),
-        span.reshape(-1).astype(jnp.int32),
-        slot.reshape(-1).astype(jnp.int32),
-        span.sum(axis=1, dtype=jnp.int32),
-        over.reshape(-1).astype(jnp.int32),
-        q.astype(jnp.int32),
-        w,
+        tiles.reshape(-1).astype(jnp.int32),
+        ntiles,
+        q.astype(jnp.int32).T,
+        w.T,
         route_output,
     )
     return out[:tokens]
