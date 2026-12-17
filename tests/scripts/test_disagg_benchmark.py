@@ -283,6 +283,8 @@ def _run_pod(
     vllm: str = _WRITE_RESULT,
     flow_rc: int | None = 0,
     artifacts_dir: str = "artifacts",
+    *,
+    fail_first_health: bool = False,
 ) -> tuple[subprocess.CompletedProcess, int]:
     """Runs the script as the manifest's pod does, from tmp_path/pod, with its
     paths, hosts and ports pointed at the stubs. flow_rc=None runs the real
@@ -316,11 +318,19 @@ def _run_pod(
     for noop in ("pip", "sleep"):
         _write_exe(bin_dir / noop, "#!/bin/sh\n")
     # Real curl, with each call logged in order with the router's start.
-    _write_exe(
-        bin_dir / "curl",
-        '#!/bin/sh\necho "curl $*" >> "$STUB_LOG_DIR/events.log"\n'
-        'exec /usr/bin/curl "$@"\n',
-    )
+    # When fail_first_health is True, fail the first probe once so the engine
+    # wait loop executes its retry body before succeeding.
+    curl_body = '#!/bin/sh\necho "curl $*" >> "$STUB_LOG_DIR/events.log"\n'
+    if fail_first_health:
+        curl_body += (
+            'marker="$STUB_LOG_DIR/health.failed_once"\n'
+            'if [ ! -e "$marker" ]; then\n'
+            '  : > "$marker"\n'
+            "  exit 7\n"
+            "fi\n"
+        )
+    curl_body += 'exec /usr/bin/curl "$@"\n'
+    _write_exe(bin_dir / "curl", curl_body)
     proxy_port = _free_port()
     pod_dir = tmp_path / "pod"
     pod_dir.mkdir()
@@ -355,9 +365,12 @@ def _run_pod(
 
 def test_every_cell_runs_through_vllm_router_and_is_published(tmp_path, make_gateway):
     engine = make_gateway()
-    proc, proxy_port = _run_pod(tmp_path, engine.port, _ROUTER_UP)
+    proc, proxy_port = _run_pod(
+        tmp_path, engine.port, _ROUTER_UP, fail_first_health=True
+    )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Waiting for prefill and decode health checks..." in proc.stdout
     assert (tmp_path / "vllm-router.args").read_text().splitlines() == [
         "--host",
         "0.0.0.0",
@@ -386,7 +399,7 @@ def test_every_cell_runs_through_vllm_router_and_is_published(tmp_path, make_gat
     # --worker-startup-timeout-secs, so it starts once both answer.
     events = (tmp_path / "events.log").read_text().splitlines()
     engine_checks = [i for i, e in enumerate(events) if f":{engine.port}/health" in e]
-    assert len(engine_checks) == 2, events
+    assert len(engine_checks) == 3, events
     assert max(engine_checks) < events.index("vllm-router"), events
 
     results = tmp_path / "results"
