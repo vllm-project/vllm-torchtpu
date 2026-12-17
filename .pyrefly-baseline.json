@@ -66,6 +66,21 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_same_step_prefix_hit_patch`"
     },
     {
+      "path": "src/vllm_torchtpu/compilation/l6_aotskip.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `object` has no attribute `_guard_check_enabled`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/l6_aotskip.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `_l6_aotskip`"
+    },
+    {
+      "path": "src/vllm_torchtpu/compilation/l6_aotskip.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `_l6_aotskip`"
+    },
+    {
       "path": "src/vllm_torchtpu/distributed/kv_transfer/tpu_connector.py",
       "name": "unbound-name",
       "concise_description": "`payload` may be uninitialized"
