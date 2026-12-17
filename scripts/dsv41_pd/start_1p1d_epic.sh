@@ -109,6 +109,10 @@ if [[ "${ASYNC_SCHED:-1}" == "1" ]]; then ASYNC_FLAG="--async-scheduling"; else 
 if [[ "${KV_BYTES:-auto}" == "auto" ]]; then KV_ARGS=(--gpu-memory-utilization 0.85); else KV_ARGS=(--kv-cache-memory-bytes "${KV_BYTES}"); fi
 echo "role=${ROLE} host=$(hostname) ip=${POD_IP} code=${CODE_DIR} commit=$(git rev-parse --short HEAD) dirty=$(git status --porcelain | wc -l) tp=${TP_SIZE:-1} dp=${DP_SIZE:-8} compile_sizes=${COMPILE_SIZES} async=${ASYNC_FLAG} kv=${KV_BYTES:-auto} max_model_len=${MAX_MODEL_LEN:-default} extra_args=${EXTRA_ARGS:-}"
 MML_ARGS=(); [[ -n "${MAX_MODEL_LEN:-}" ]] && MML_ARGS=(--max-model-len "${MAX_MODEL_LEN}")
+# InferenceX AgentX scores DSpark K5 at its golden acceptance length 3.51 with sampled drafts
+# (the GB200 job's config, recipe_c256_v7x8.env); real acceptance (4.29 tokens per step on the fixed bench) would
+# overstate x by ~22%. GSM8K needs real rejection: SPECULATIVE_CONFIG='{"method":"dspark",...}'.
+SPECULATIVE_CONFIG="${SPECULATIVE_CONFIG:-{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"model\":\"${MODEL_URI}\",\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"synthetic\",\"enable_adaptive_verification\":false,\"synthetic_acceptance_length\":3.51}}"
 # BLOCK_SIZE: epic's dense FP8 indexer (#3903) needs pages of whole 128-key parts, so 16 no
 # longer starts; 256 is what epic's own serving harness uses.
 # NO_KV_TRANSFER=1：不挂 KV connector，作为独立服务启动（用来单独测 P 的 prefill，比如 TP8：
@@ -134,6 +138,6 @@ exec vllm serve "${MODEL_URI}" \
   --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-2048}" --max-num-seqs "${MAX_NUM_SEQS:-16}" \
   "${KV_ARGS[@]}" "${MML_ARGS[@]}" \
   --compilation-config "{\"compile_sizes\":${COMPILE_SIZES}}" \
-  --speculative-config "{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"model\":\"${MODEL_URI}\"}" \
+  --speculative-config "${SPECULATIVE_CONFIG}" \
   "${KV_ARGS_PD[@]}" \
   ${EXTRA_ARGS:-}

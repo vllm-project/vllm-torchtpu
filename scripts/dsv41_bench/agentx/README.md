@@ -3,7 +3,9 @@
 Replays the InferenceX AgentX trace (agentx-harness 1.0.14) at 256 users for
 3600 s against a server started by `run.py`. The server runs with the GB200
 speculative config verbatim (DSpark K=5, probabilistic drafting, synthetic
-acceptance 3.51) and the settings in `recipe_c256_v7x8.env`.
+acceptance 3.51) and the settings in `recipe_c256_v7x8.env`. The client sends
+the InferenceX B300 recipe's request inputs (temperature 1, thinking on at
+reasoning effort high); the Expected rows below predate them (12-17).
 
 ## Run
 

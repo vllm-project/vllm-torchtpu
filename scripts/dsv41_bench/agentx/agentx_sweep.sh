@@ -31,6 +31,9 @@
 # The client and flags are InferenceX's own (GB200 c256 job, 2026-11-19): agentx-harness
 # 1.0.14, `agentx profile` with no --scenario, so its 'agentx' scenario sets the rest
 # (trajectory start 25-75%, seed 42, 10 warmup requests per lane, idle-gap caps, ignore_eos).
+# The request inputs are the InferenceX B300 disaggregated recipe's (AIPERF_EXTRA_INPUTS, 12-05):
+# temperature 1 and thinking on at reasoning effort high. The failed-request threshold stays at
+# the harness default (10%), the limit past which InferenceX rejects a run.
 # Writes <out>/agentx/c<N>/{aiperf.log,artifacts/,metrics/} and <out>/agentx/summary.tsv.
 # Exits 0 when at least one level completed, so a late failure keeps earlier results.
 set -uo pipefail
@@ -131,6 +134,7 @@ for conc in $levels; do
     --benchmark-duration "$seconds" \
     --tokenizer-trust-remote-code \
     --public-dataset semianalysis_cc_traces_weka_062126 \
+    --extra-inputs '{"chat_template_kwargs":{"reasoning_effort":"high","thinking":true},"temperature":1}' \
     --ui simple \
     --output-artifact-dir "$dir/artifacts" ${AGENTX_EXTRA:-} > "$dir/aiperf.log" 2>&1
   rc=$?

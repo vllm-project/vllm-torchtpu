@@ -80,7 +80,10 @@ def phase_1a(args: argparse.Namespace) -> int:
     (t0, first), (t1, last) = series[0], series[-1]
     start, end = agentx_summary.prom(first), agentx_summary.prom(last)
     delta = {k: end.get(k, 0.0) - start.get(k, 0.0) for k in end}
-    r_p = delta.get("vllm:request_success_total", 0.0) / (t1 - t0)
+    # InferenceX counts only the requests the client saw succeed, over its own window: P's
+    # success counter also counts prefills whose request then failed or was cancelled.
+    client = json.loads((args.level / "artifacts/profile_export_aiperf.json").read_text())
+    r_p = client["request_count"]["avg"] / client["benchmark_duration"]["avg"]
     p = 8 / r_p if r_p else float("inf")
     queries = delta.get("vllm:prefix_cache_queries_total", 0.0)
     hit = 100 * (delta.get("vllm:prefix_cache_hits_total", 0.0)
@@ -92,7 +95,7 @@ def phase_1a(args: argparse.Namespace) -> int:
     min_avail = min((m[1] for m in mem), default=float("nan"))
     max_cg = max((m[2] for m in mem), default=float("nan"))
     h2d_min = min(h2d.values(), default=float("nan"))
-    print(f"1a window {t1 - t0:.0f} s  R_P {r_p:.2f} req/s  p = 8/R_P {p:.3f} rank-s  "
+    print(f"1a window {t1 - t0:.0f} s  R_P {r_p:.2f} successful req/s  p = 8/R_P {p:.3f} rank-s  "
           f"P waiting (mean) {waiting:.1f}  hit {hit:.2f}%  h2d min {h2d_min:.2f} GB/s over {len(h2d)} engines  "
           f"MemAvailable min {min_avail:.0f} GiB  pod cgroup max {max_cg:.0f} GiB (limit 900)")
     print("1a h2d per engine:", " ".join(f"{k}:{v:.2f}" for k, v in sorted(h2d.items())))

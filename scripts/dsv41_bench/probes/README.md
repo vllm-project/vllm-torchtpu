@@ -3,7 +3,13 @@
 Prefill (P) on one v7x-8 (EP8, DP8) with a host-DRAM prefix KV tier, decode (D) on a second
 v7x-8 (EP8), Raiden carrying the KV from P to D over DCN, and the proxy on the P host. Phase 1a
 saturates P with the AgentX trace at 800 users and caps D's output at 64 tokens, so it measures
-what P costs per request: p = 8 / (P requests per second), in rank-seconds.
+what P costs per request: p = 8 / (successful requests per second), in rank-seconds, with the
+requests and the window as the client counts them (InferenceX scores only those).
+
+Every server starts with InferenceX's speculative config (DSpark K5, sampled drafts, synthetic
+acceptance 3.51; `SPECULATIVE_CONFIG` in `start_1p1d_epic.sh`, the `--speculative-config` in
+`d16.env`), and the client sends its request inputs (temperature 1, thinking on) under the
+harness's 10% failed-request limit.
 
 ## Run
 
@@ -20,6 +26,23 @@ PHASES='smoke 1a' D_ADDR_GLOB='<gs glob of D OUT>/pd/d_addr' bash scripts/dsv41_
 `smoke` compares the first token's top-5 logprobs of decode computing a fresh 3K and 20K-token
 text from scratch against decode pulling it from P. `1a` writes its verdict (p, hit, host-to-device
 rate, host memory) to `$OUT/verdict`.
+
+`pd_score.py <P OUT>...` turns phase 1a into tokens per dollar the way InferenceX counts them:
+the client's input and output tokens of successful requests over the window, divided by every
+chip, with prefill bought in whole v7x-8 hosts and decode from the v7x-16 step sweep below. It
+also prints the prefill rate per chip that would tie B300 at each decode point.
+
+| Run (12-16/17, 900 s at 800 users) | successful req/s | mean prompt | P prompt tok/s per chip | p | M tok/$ at x 150 (B300 1,134) | at x 210 (B300 881) | old formula at x 150 |
+|---|---|---|---|---|---|---|---|
+| bc-p22a | 9.33 | 100.6K | 234.7K | 0.858 | 544 (0.48x, 7 P hosts) | 428 (0.49x) | 772 |
+| bc-p24a (final e9a216b267) | 10.00 | 102.4K | 256.0K | 0.800 | 577 (0.51x, 6 P hosts) | 461 (0.52x) | 815 |
+| bc-p25a | 9.31 | 102.7K | 239.0K | 0.859 | 555 (0.49x, 7 P hosts) | 437 (0.50x) | 771 |
+
+The old formula (426.6 R / (8 + R p / 2)) credited 143.4K tokens per request, the 3600 s colocated
+mean, while these windows held 101-103K, and it bought fractional prefill chips. Tying B300 at
+x 150 takes about 830K prompt tokens per second per prefill chip at these prompt lengths, 3.2x
+bc-p24a; at x 210 no prefill speed is enough, because the decode v7x-16 at 12 per rank carries
+too few tokens per chip at a 103K mean prompt.
 
 ## What P needs, measured (12-16, phase 1a, steady minutes 29-36)
 
