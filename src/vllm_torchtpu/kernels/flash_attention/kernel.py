@@ -149,8 +149,8 @@ def calculate_vmem_usage_bytes(
 )
 def flash_attention(
     q,  # [batch_size, num_heads, q_seq_len, d_model]
-    k,  # [batch_size, num_heads, kv_seq_len, d_model]
-    v,  # [batch_size, num_heads, kv_seq_len, d_model]
+    k,  # [batch_size, num_kv_heads, kv_seq_len, d_model]
+    v,  # [batch_size, num_kv_heads, kv_seq_len, d_model]
     ab=None,  # [batch_size, num_heads, q_seq_len, kv_seq_len]
     segment_ids=None,  # q of [batch_size, q_seq_len] and kv of [batch_size, kv_seq_len]
     *,
@@ -168,10 +168,14 @@ def flash_attention(
             f"Batch size mismatch: got {batch_size}, {batch_size_k} and"
             f" {batch_size_v} (for q, k, v respectively)"
         )
-    if num_heads != num_heads_k or num_heads != num_heads_v:
+    if num_heads_k != num_heads_v:
         raise ValueError(
-            f"Head count mismatch: got {num_heads}, {num_heads_k},"
-            f" {num_heads_v} (for q, k, v respectively)"
+            f"KV head count mismatch: got {num_heads_k} and {num_heads_v}"
+            " (for k and v respectively)"
+        )
+    if num_heads % num_heads_k != 0:
+        raise ValueError(
+            f"num_heads ({num_heads}) must be divisible by num_kv_heads ({num_heads_k})"
         )
     if d_model != d_model_k:
         raise ValueError(
@@ -204,16 +208,18 @@ def flash_attention(
                 f" {kv_seq_len=},), got {segment_ids.kv.shape}"
             )
     if block_sizes is None:
-        tuning_key = make_tuning_key(
-            q,
-            k,
-            v,
-            causal=causal,
-            has_segment_ids=segment_ids is not None,
-            has_attention_bias=ab is not None,
-            vmem_limit_bytes=vmem_limit_bytes,
-        )
-        tuned_params = get_tuned_params(tuning_key)
+        tuned_params = None
+        if num_heads == num_heads_k:
+            tuning_key = make_tuning_key(
+                q,
+                k,
+                v,
+                causal=causal,
+                has_segment_ids=segment_ids is not None,
+                has_attention_bias=ab is not None,
+                vmem_limit_bytes=vmem_limit_bytes,
+            )
+            tuned_params = get_tuned_params(tuning_key)
         if tuned_params is None:
             block_sizes = BlockSizes.get_default(
                 batch_size, num_heads, q_seq_len, kv_seq_len, d_model
@@ -567,7 +573,8 @@ def _flash_attention_impl(
     debug,
 ):
     batch_size, num_heads, q_seq_len, head_dim = q.shape
-    _, _, kv_seq_len, _ = k.shape
+    _, num_kv_heads, kv_seq_len, _ = k.shape
+    num_q_heads_per_kv_head = num_heads // num_kv_heads
     _verify_block("block_q", "q_seq_len", block_q, q_seq_len, should_divide=False)
     _verify_block("block_k_major", "kv_seq_len", block_k_major, kv_seq_len)
     _verify_block("block_k", "kv_seq_len", block_k, kv_seq_len)
@@ -585,6 +592,7 @@ def _flash_attention_impl(
         return (batch_index, head_index, q_seq_index, 0)
 
     def kv_index_map(batch_index, head_index, q_seq_index, kv_seq_index):
+        kv_head_index = head_index // num_q_heads_per_kv_head
         if causal:
             # If the kv block is skipped, prefetch the next valid kv block, i.e. the
             # 0th one to be used for the next block_q rows.
@@ -595,7 +603,7 @@ def _flash_attention_impl(
             )
         else:
             next_kv_index = kv_seq_index
-        return (batch_index, head_index, next_kv_index, 0)
+        return (batch_index, kv_head_index, next_kv_index, 0)
 
     def ab_index_map(batch_index, head_index, q_seq_index, kv_seq_index):
         if causal:
@@ -774,6 +782,9 @@ def mha_reference_no_custom_vjp(
     sm_scale: float = 1.0,
     save_residuals: bool = False,
 ):
+    repeats = q.shape[1] // k.shape[1]
+    k = jnp.repeat(k, repeats, axis=1)
+    v = jnp.repeat(v, repeats, axis=1)
     logits = jnp.einsum("bhqc,bhkc->bhqk", q, k)
     if ab is not None:
         logits += ab
