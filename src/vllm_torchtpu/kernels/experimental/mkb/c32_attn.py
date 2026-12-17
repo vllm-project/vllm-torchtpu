@@ -283,7 +283,10 @@ def served_c32_stk(t, cfg):
 
     def fn(o):
         meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
-        stk = dict(layer=jnp.int32(STK_AT), scale_share=4)
+        layer = jnp.int32(STK_AT)
+        if os.environ.get("MKB_STK_TRACED"):  # a layer XLA cannot fold (the served fori index)
+            layer = lax.optimization_barrier(layer)
+        stk = dict(layer=layer, scale_share=4)
         qr, cand, kv, idx, sc = served_c32_front(o["qkv"], o["cos_sin"], o["qkt_00"], o["kv_00_stk"], o["idx_00_stk"],
                                                  o[sn + "_stk"], _row0(cfg), meta, cfg, stk=stk)
         att = served_c32_fused(C._dcp_rank(), qr, kv, cand, sc, _row0(cfg), meta, o["hadamard"], cfg, stk=stk)
@@ -882,3 +885,81 @@ c32ns_cf_oproj = _condfix_variant("c32ns_cf_oproj", oproj_out=True)
 c32ns_cf_co = _condfix_variant("c32ns_cf_co", consts=True, oproj_out=True)
 c32ns_mixed_cf_base = _condfix_variant("c32ns_mixed_cf_base", mixed=True)
 c32ns_mixed_cf_co = _condfix_variant("c32ns_mixed_cf_co", mixed=True, consts=True, oproj_out=True)
+
+
+# ---- KV_STACK experiment: per-layer buffers + lax.switch on the layer (MKB_SW_L buffers) ---------------------------
+# Each branch runs the per-layer (unstacked) op on its own layer's caches, so every custom call sees a per-layer-sized
+# operand; the layer is traced (optimization_barrier), as the served fori index.
+
+SW_L = int(os.environ.get("MKB_SW_L", "60"))
+
+
+def served_c32_sw(t, cfg):
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4, qk_norm_rope
+    ops, pages = _operands(t, cfg)
+    sn = C._scale_name(cfg, 0)
+    nsc = -(-SW_L // 4)
+    names = {"kv_00": SW_L, "idx_00": SW_L, sn: nsc}
+    out_ops = []
+    for o in ops:
+        if o.name in names:
+            # each buffer = the per-layer operand (so xa pairs bitwise with served_c32)
+            out_ops += [dataclasses.replace(o, name=f"{o.name}_r{i}", init=None, derive=(lambda x: x, (o,)))
+                        for i in range(names[o.name])]
+        else:
+            out_ops.append(o)
+    row0 = _row0(cfg)
+
+    def fn(o):
+        sl, bt, cu, dist = meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+        layer = lax.optimization_barrier(jnp.int32(STK_AT))
+        kvs = tuple(o[f"kv_00_r{i}"] for i in range(SW_L))
+        idxs = tuple(o[f"idx_00_r{i}"] for i in range(SW_L))
+        scs = tuple(o[f"{sn}_r{i}"] for i in range(nsc))
+        q, k, v, iq, ik = qk_norm_rope.qk_norm_rope(o["qkv"], o["cos_sin"], o["qkt_00"], num_heads=HQ, num_kv_heads=1,
+                                                    head_dim=D, eps=1e-6, q_head_major=True, interpret=cfg.interpret)
+        dr = C._dcp_rank()
+        lane = (lax.axis_index("x") // DCP).astype(I32).reshape(1)
+        heads = group_gather(iq[:, None], cfg)
+        index_q = jnp.transpose(heads[:, :, 0], (1, 0, 2))
+
+        def write(l):
+            def br(kvs, idxs, scs):
+                kv, idx, sc = msa_dcp.msa_write_dcp(k[:, None], v[:, None], ik, kvs[l], idxs[l], sl, bt, cu, rank=dr,
+                                                    dcp=DCP, scale_cache=msa_fp4.with_row0(scs[l // 4], row0),
+                                                    interpret=cfg.interpret)
+                kvs, idxs, scs = list(kvs), list(idxs), list(scs)
+                kvs[l], idxs[l], scs[l // 4] = kv, idx, msa_fp4.pages_of(sc)
+                return tuple(kvs), tuple(idxs), tuple(scs)
+            return br
+        kvs, idxs, scs = lax.switch(layer, [write(l) for l in range(SW_L)], kvs, idxs, scs)
+
+        def cand(l):
+            def br(idxs, scs):
+                return msa_dcp.split_candidates(index_q, idxs[l], sl, bt, cu, dist, topk=TOPK,
+                                                init_blocks=C.FROM["init_blocks"], local_blocks=C.FROM["local_blocks"],
+                                                rank=dr, part=lane, parts=index_q.shape[1], dcp=DCP, cache_heads=1,
+                                                scale_cache=msa_fp4.with_row0(scs[l // 4], row0),
+                                                interpret=cfg.interpret)
+            return br
+        parts = lax.switch(layer, [cand(l) for l in range(SW_L)], idxs, scs)
+        g = parts.shape[0]
+        cnd = group_all_to_all(parts.reshape(g, 1, t, -1), cfg)[:, 0]
+        qr = msa_fp4.rotate_queries(q)
+
+        def fused(l):
+            def br(kvs, scs):
+                return served_c32_fused(dr, qr, kvs[l], cnd, scs[l // 4], row0, meta, o["hadamard"], cfg)
+            return br
+        att = lax.switch(layer, [fused(l) for l in range(SW_L)], kvs, scs)
+        xa = served_c32_oproj(att, o["wo_00"], o["so_00"], cfg)
+        r = {"xa": xa, "residual": o["residual"]}
+        r.update({f"kv_00_r{i}": x for i, x in enumerate(kvs)})
+        r.update({f"idx_00_r{i}": x for i, x in enumerate(idxs)})
+        r.update({f"{sn}_r{i}": x for i, x in enumerate(scs)})
+        return r
+    cache_names = [o.name for o in out_ops if o.name.rsplit("_r", 1)[0] in names and "_r" in o.name]
+    outs = ("xa", "residual", *cache_names)
+    carry = {"xa": "residual", **{n: n for n in cache_names}}
+    return C.Case("served_c32_sw", t, cfg, out_ops, fn, outs, carry, compare=("xa",), family="c32attn",
+                  meta=dict(pages=pages, layers=1))

@@ -112,3 +112,22 @@ def check_dtype(dtype, *arrays) -> None:
     for a in arrays:
         if a is not None and a.dtype != dtype:
             raise ValueError(f"stacked operand must be {jnp.dtype(dtype)}, got {a.dtype}")
+
+
+def window(x, layer, div: int = 1):
+    """Row ``layer // div`` of a stacked ``[L, ...]`` array as a ``[1, ...]``
+    window (a dynamic slice: XLA may copy it). None stays None."""
+    if x is None:
+        return None
+    row = jnp.asarray(layer, jnp.int32).reshape(()) // div
+    return jax.lax.dynamic_slice_in_dim(x, row, 1, axis=0)
+
+
+def put_window(x, w, layer, div: int = 1):
+    """The inverse of `window`: ``w [1, ...]`` written back at row ``layer //
+    div`` of ``x`` (a dynamic update slice, in place on a donated / carried
+    stack). None stays None."""
+    if x is None:
+        return None
+    row = jnp.asarray(layer, jnp.int32).reshape(()) // div
+    return jax.lax.dynamic_update_slice_in_dim(x, w, row, axis=0)

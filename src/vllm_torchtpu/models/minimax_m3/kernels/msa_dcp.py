@@ -41,6 +41,7 @@ and runs both steps per head; the caller all-gathers the new K/V and index
 queries of the group's heads along with the query heads.
 """
 
+import contextlib
 import functools
 import typing
 
@@ -118,6 +119,40 @@ def _lay(layer) -> dict:
     """The `layer` kwarg alone (index-cache readers: msa_indexer / msa block
     scores read the index pages' folded scales, no scale stack)."""
     return {} if layer is None else dict(layer=layer)
+
+
+def kv_view() -> bool:
+    """TPU_MINIMAX_M3_MSA_KV_VIEW=1 (KV_STACK experiment): the stacked MSA ops
+    pass their kernels a ``[1, ...]`` window of each stack (`stacked.window`,
+    layer 0) instead of the whole ``[L, ...]`` stack, and the writes put the
+    window back (`stacked.put_window`). Same values; changes only what XLA
+    sees as the custom calls' operands."""
+    import os
+    return not _IN_VIEW and os.environ.get("TPU_MINIMAX_M3_MSA_KV_VIEW", "0") not in ("", "0")
+
+
+_IN_VIEW = []  # non-empty while an op runs on its windows (the inner call takes the plain stacked path)
+
+
+@contextlib.contextmanager
+def _in_view():
+    _IN_VIEW.append(1)
+    try:
+        yield
+    finally:
+        _IN_VIEW.pop()
+
+
+def _windows(layer, scale_share, kv_cache=None, index_cache=None, scale_cache=None):
+    """`kv_view` windows: (kv, idx, scale view) at row `layer` (the scale pages
+    at ``layer // scale_share``, its SharedScales row0 kept), and layer 0."""
+    from vllm_torchtpu.kernels import stacked as stacked_lib
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
+    sc = None
+    if scale_cache is not None:
+        sc = msa_fp4.like(scale_cache, stacked_lib.window(msa_fp4.pages_of(scale_cache), layer, scale_share))
+    return (stacked_lib.window(kv_cache, layer), stacked_lib.window(index_cache, layer), sc,
+            jnp.zeros((), jnp.int32))
 
 
 def _view(cache, layer):
@@ -1683,6 +1718,18 @@ def msa_write_dcp(
     int32), the caches are ``[L, ...]`` layer stacks written at row `layer`
     and the scale pages ``[L / scale_share, ...]`` at ``layer //
     scale_share`` (its `msa_fp4.SharedScales` row0 static)."""
+    if layer is not None and kv_view():
+        from vllm_torchtpu.kernels import stacked as stacked_lib
+        from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
+        kw, iw, sw, l0 = _windows(layer, scale_share, kv_cache, index_cache, scale_cache)
+        with _in_view():
+            out = msa_write_dcp(k, v, index_k, kw, iw, seq_lens, block_tables, cu_q_lens, rank=rank, dcp=dcp,
+                                scale_cache=sw, interpret=interpret, layer=l0, scale_share=scale_share)
+        res = [stacked_lib.put_window(kv_cache, out[0], layer), stacked_lib.put_window(index_cache, out[1], layer)]
+        if scale_cache is not None:
+            res.append(msa_fp4.like(out[2], stacked_lib.put_window(
+                msa_fp4.pages_of(scale_cache), msa_fp4.pages_of(out[2]), layer, scale_share)))
+        return tuple(res)
     num_tokens = k.shape[0]
     rank = rank_array(rank)[0]
     block_size = msa.page_size(_view(kv_cache, layer))
@@ -2033,6 +2080,13 @@ def split_candidates(
     indexer's small class with the gridless body (`mkb.indexer_loop`, the
     same bits; `split_indexer_plan` gives its operands). With `layer`, stacked caches
     as `msa_write_dcp`."""
+    if layer is not None and kv_view():
+        _, iw, sw, l0 = _windows(layer, scale_share, index_cache=index_cache, scale_cache=scale_cache)
+        with _in_view():
+            return split_candidates(index_q, iw, seq_lens, block_tables, cu_q_lens, distribution, topk=topk,
+                                    init_blocks=init_blocks, local_blocks=local_blocks, rank=rank, part=part,
+                                    parts=parts, dcp=dcp, cache_heads=cache_heads, scale_cache=sw,
+                                    interpret=interpret, loop=loop, layer=l0, scale_share=scale_share)
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     part = rank_array(part)[0]

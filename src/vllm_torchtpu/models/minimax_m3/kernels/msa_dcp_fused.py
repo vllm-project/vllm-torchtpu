@@ -1226,6 +1226,14 @@ def fused_attend_and_merge(
     merges them in XLA first) -> its heads' merged (unrotated) output ``[T, Hl * D]``,
     bitwise equal to the unfused program's (`fused_opt` "pv1" / "g32": f32
     rounding apart)."""
+    if layer is not None and not parts and msa_dcp.kv_view():
+        share = msa_fp4.layers_per_scale_page(1) if scale_share is None else scale_share
+        kw, _, sw, l0 = msa_dcp._windows(layer, share, kv_cache=kv_cache, scale_cache=scale_cache)
+        with msa_dcp._in_view():
+            return fused_attend_and_merge(rank, q, kw, candidates, seq_lens, block_tables, cu_q_lens, sw, hadamard,
+                                          axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
+                                          interpret=interpret, selection=selection, from_scores=from_scores,
+                                          parts=parts, layer=l0, scale_share=share)
     if dcp != 2:
         raise ValueError(f"the fused DCP attention pairs two ranks, got dcp={dcp}")
     if selection not in msa_dcp.SELECTIONS:
