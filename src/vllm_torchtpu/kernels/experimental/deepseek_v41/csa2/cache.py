@@ -668,6 +668,7 @@ def prepare_main_records(
                     f"{prep.MAIN_RECORD_MAX_COLUMNS} columns"
                 ),
             ),
+            ((version := prep.tpu_version_problem()) is None, version or ""),
         ),
         tokens=(selected.shape[0], physical_pages.shape[0]),
         buckets=prep.MAIN_RECORD_BATCHES,

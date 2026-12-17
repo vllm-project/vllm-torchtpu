@@ -13,13 +13,15 @@
 # limitations under the License.
 """CPU guards, interpret-mode parity, and TPU tests for decode preparation."""
 
+from unittest.mock import Mock
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation as prep
-from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2 import paged_swa
+from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2 import cache, paged_swa
 
 
 def _compact_numpy(
@@ -97,7 +99,13 @@ def _reference_compressor_state(
 def fresh_policy(monkeypatch):
     monkeypatch.setattr(prep, "_mode", prep.FusionMode.AUTO)
     monkeypatch.setattr(prep, "_mode_used", False)
-    monkeypatch.setattr(prep, "_reported", set())
+
+
+@pytest.fixture
+def policy_logger(monkeypatch):
+    logger = Mock(spec=["warning_once"])
+    monkeypatch.setattr(prep, "logger", logger)
+    return logger
 
 
 @pytest.fixture
@@ -109,17 +117,41 @@ def tpu(monkeypatch):
 BUCKETS = frozenset({96, 288})
 
 
-def test_admit_auto_logs_once(tpu, caplog):
+def test_admit_auto_logs_once(tpu, policy_logger):
     assert prep.admit("r", tokens=288, buckets=BUCKETS)
-    with caplog.at_level("WARNING"):
-        assert not prep.admit("r", tokens=128, buckets=BUCKETS)
-        assert not prep.admit("r", tokens=128, buckets=BUCKETS)
-    assert len([r for r in caplog.records if "falls back" in r.message]) == 1
+    policy_logger.warning_once.assert_not_called()
+    assert not prep.admit("r", tokens=128, buckets=BUCKETS)
+    policy_logger.warning_once.assert_called_once()
+    assert policy_logger.warning_once.call_args.args[1:] == (
+        "r",
+        "128 is not a measured bucket [96, 288]",
+    )
 
 
-def test_admit_prefill_sized_is_silent_even_under_require(tpu):
+@pytest.mark.parametrize("mode", ["auto", "require"])
+@pytest.mark.parametrize("problem", [None, "page size 32"])
+def test_admit_prefill_sized_is_silent(tpu, policy_logger, mode, problem):
+    prep.configure(mode)
+    assert not prep.admit("r", problem, tokens=4096, buckets=BUCKETS)
+    assert not prep.admit(
+        "r", problem, tokens=(4096, 16), buckets=prep.MAIN_RECORD_BATCHES
+    )
+    policy_logger.warning_once.assert_not_called()
+
+
+def test_main_records_require_rejects_unmeasured_tpu(tpu, monkeypatch):
+    monkeypatch.setattr(prep, "get_tpu_version", lambda: 6)
     prep.configure("require")
-    assert not prep.admit("r", tokens=4096, buckets=BUCKETS)
+    with (
+        jax.disable_jit(),
+        pytest.raises(NotImplementedError, match="main_records.*v6"),
+    ):
+        cache.prepare_main_records(
+            jnp.zeros((96, 512), jnp.int32),
+            jnp.zeros((16, 1), jnp.int32),
+            jnp.arange(17, dtype=jnp.int32) * 6,
+            page_size=128,
+        )
 
 
 def test_admit_require_raises_with_reason(tpu):
@@ -143,7 +175,7 @@ def test_admit_off_and_cpu_take_native(tpu, monkeypatch):
     assert not prep.admit("r", tokens=128, buckets=BUCKETS)
 
 
-def test_admit_tuple_buckets(tpu):
+def test_admit_tuple_buckets(tpu, policy_logger):
     buckets = prep.MAIN_RECORD_BATCHES
     assert prep.admit("swa", tokens=(288, 48), buckets=buckets)
     assert not prep.admit("swa", tokens=(288, 16), buckets=buckets)
