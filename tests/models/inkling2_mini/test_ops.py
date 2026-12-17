@@ -389,6 +389,25 @@ def test_pallas_attention_decodes_skip_unwritten_rows(
     )  # fmt: skip
 
 
+@pytest.mark.parametrize("decode_width_step,dma_pages", [(None, 8), (256, 3)])
+def test_pallas_attention_global_decodes_skip_unwritten_rows(
+    decode_width_step, dma_pages
+) -> None:
+    """Global decodes whose last page holds cache rows no request wrote (NaN
+    here) past the context, and whose widths start before the context."""
+    contexts = (0, 1, 127, 128, 255, 256, 500, 1023, 1024, 1151, 1900)
+    _run_attention(
+        _AttentionCase(
+            [Req(c, 1) for c in contexts], 3, 1, page_size=128, window=None,
+            rel_extent=96, num_tokens=16, max_num_seqs=16,
+            kv_dtype=jnp.float8_e4m3fn, unwritten=float("nan"),
+        ),
+        attend=_PALLAS,
+        decode_width_step=decode_width_step,
+        dma_pages=dma_pages,
+    )  # fmt: skip
+
+
 @pytest.mark.parametrize("dma_pages", [1, 3, 8])
 def test_pallas_attention_decode_widths(dma_pages: int) -> None:
     """Global decodes at and around multiples of the decode width step, beside
