@@ -7973,7 +7973,8 @@ class TPUModelRunner(GPUModelRunner):
         candidates: bool = False,
         vps: bool = False,
         vps_fallback: int = 0,
-    ) -> torch.Tensor:
+        chunk_context: tuple[Any, int, Any] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
         Returns the rejection sampler's [num_reqs, 1 + num_spec_tokens]
@@ -9299,6 +9300,13 @@ class TPUModelRunner(GPUModelRunner):
             vps_fbs = getattr(state, "vps_fallback", None) or [0] * len(
                 state.logits_list
             )
+            # Main's verify loop hands each chunk's draft inputs to a model's
+            # ModelHooks.sample_verify_chunk (chunk_context below).
+            draft_chunks = (
+                state.draft_chunks
+                if len(state.draft_chunks) == len(state.logits_list)
+                else [None] * len(state.logits_list)
+            )
             for (
                 logits,
                 num_reqs,
@@ -9308,6 +9316,7 @@ class TPUModelRunner(GPUModelRunner):
                 candidates,
                 vps_chunk,
                 vps_fb,
+                draft_chunk,
             ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
@@ -9317,6 +9326,7 @@ class TPUModelRunner(GPUModelRunner):
                 candidate_chunks,
                 vps_chunks,
                 vps_fbs,
+                draft_chunks,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -9346,6 +9356,7 @@ class TPUModelRunner(GPUModelRunner):
                             candidates,
                             vps=vps_chunk,
                             vps_fallback=vps_fb,
+                            chunk_context=(mamba_indices, num_reqs, draft_chunk),
                         )
                     owned_offsets = None
                     if isinstance(next_tokens, tuple):
