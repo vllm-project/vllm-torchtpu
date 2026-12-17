@@ -39,8 +39,6 @@ from kernels.gdn.v3.gdn_pool_state_utils import (
 )
 from kernels.gdn.v3.kernel_package import V3
 
-from vllm_torchtpu.kernels.gdn.v3 import config
-
 # 35B-like slice: manager block = 3 kernel blocks; ssm = 2 whole kernel
 # blocks (one contiguous 512 KB DMA per slot); the fp32 conv state starts
 # the third kernel block.
@@ -1288,7 +1286,7 @@ _WIDE_STATE_SHAPES = dict(
 )
 
 
-def _wide_inputs(seed, num_tokens):
+def _wide_inputs(seed, num_tokens, *, kernel):
     rngs = iter(jax.random.split(jax.random.key(seed), 8))
     return dict(
         qkv=jax.random.normal(next(rngs), (num_tokens, _WIDE_DIM)),
@@ -1303,7 +1301,7 @@ def _wide_inputs(seed, num_tokens):
         d_k=_WIDE_D_K,
         d_v=_WIDE_D_V,
         kernel_size=KERNEL_SIZE,
-        attention_mode=config.AttentionMode.KDA,
+        attention_mode=kernel.config.AttentionMode.KDA,
         gate_lower_bound=-5.0,
     )
 
@@ -1318,7 +1316,7 @@ def test_wide_value_head_prefill_checkpoint_matches_two_call_split():
         rng.standard_normal((_WIDE_NUM_MGR * _WIDE_SPLIT, _WIDE_KBS, 1, 2, 128)),
         dtype=jnp.bfloat16,
     )
-    inputs = _wide_inputs(71, length)
+    inputs = _wide_inputs(71, length, kernel=TestPooledPrefillCheckpoint.kernel)
 
     def run(rows, block, ckpt=None):
         return TestPooledPrefillCheckpoint._run(
@@ -1384,7 +1382,7 @@ def test_wide_value_head_bf16_state_matches_fp32_on_bf16_values():
     conv = jax.random.normal(
         next(keys), (idx.shape[0], *_WIDE_STATE_SHAPES["conv_shape"])
     )
-    inputs = _wide_inputs(82, qsl[-1])
+    inputs = _wide_inputs(82, qsl[-1], kernel=TestPooledPrefillCheckpoint.kernel)
 
     def run(ssm_dtype):
         pool = write_states(

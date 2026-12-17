@@ -30,6 +30,7 @@ from tests.compilation.test_graph_fingerprint import (
     install_group_stand_ins,
 )
 from vllm_torchtpu.compilation import tpu_compiler as tpu_compiler_module
+from vllm_torchtpu.compilation.tpu_compiler import _iter_runtime_cache_key_files
 from vllm_torchtpu.env_override import _TPU_VMEM_BYTES_PER_TENSOR_CORE
 
 
