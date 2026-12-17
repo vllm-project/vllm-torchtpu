@@ -39,11 +39,12 @@ def _pack(keys, layout):
     return pool.reshape(-1, 128), dequantized
 
 
+@pytest.mark.parametrize("query_size", [6, 8])
 @pytest.mark.parametrize(
     "page_size,max_model_len",
     [(128, 8192), (128, 50000), (128, 98816), (256, 8192), (256, 98816)],
 )
-def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
+def test_paged_mqa_logits_matches_reference(page_size, max_model_len, query_size):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 scoring requires TPU")
     rng = np.random.default_rng(7)
@@ -74,7 +75,7 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
         ),
         max_model_len=max_model_len,
         q_scale=jnp.ones_like(weights),
-        query_size=6,
+        query_size=query_size,
         cache_layout=layout,
     )
     scores = np.asarray(result)
@@ -219,9 +220,12 @@ _RESIDENT_REQUESTS = {
 }
 
 
+@pytest.mark.parametrize("query_size", [6, 8])
 @pytest.mark.parametrize("requests", ["tiles", "steps"])
 @pytest.mark.parametrize("live_fill", [False, True])
-def test_resident_tiles_match_streamed_scores(live_fill, requests, monkeypatch):
+def test_resident_tiles_match_streamed_scores(
+    live_fill, requests, query_size, monkeypatch
+):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 scoring requires TPU")
     # Resident tiles load whole tiles, or only the pages each group reaches.
@@ -255,7 +259,7 @@ def test_resident_tiles_match_streamed_scores(live_fill, requests, monkeypatch):
                 ),
                 max_model_len=max_model_len,
                 q_scale=jnp.ones_like(weights),
-                query_size=6,
+                query_size=query_size,
                 cache_layout=layout,
                 reuse_keys=reuse_keys,
             )

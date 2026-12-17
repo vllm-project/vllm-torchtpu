@@ -25,7 +25,12 @@ from .common import (
     _reduce_on_mxu,
     _weighted_selector,
 )
-from .tuned import PACKED_FP8_MQA_CONFIG, paged_mqa_key_tile, paged_mqa_query_tile
+from .tuned import (
+    PACKED_FP8_MQA_CONFIG,
+    PACKED_FP8_MXU_HEAD_SUM_EVERY,
+    paged_mqa_key_tile,
+    paged_mqa_query_tile,
+)
 
 # Resident K tiles load only the pages the query group's longest row reaches,
 # topping up for later groups, instead of whole tiles whose dead pages all read
@@ -482,6 +487,7 @@ class _QueryBlock:
         base = tile * k.key_tile + jnp.arange(PAGE_RECORDS)
         remaining = jnp.maximum(self.lengths_vector, 0)[:, None] - base[None, :]
         pending, depth = {}, k.config.issue_depth
+        every = PACKED_FP8_MXU_HEAD_SUM_EVERY.get(k.q_tile, 4)
         # Half tiles interleave only the first half of the next tile's
         # pages and drop the issue-only stages; the rest follow in a loop.
         split = count < k.fragments
@@ -501,7 +507,7 @@ class _QueryBlock:
                 # Keyed to the tuned depth, so another issue depth keeps each
                 # fragment's head-sum arithmetic.
                 tuned = fragment + PACKED_FP8_MQA_CONFIG.issue_depth
-                mxu = _reduce_on_mxu(fragment, tuned, covering, every=4, drain=4)
+                mxu = _reduce_on_mxu(fragment, tuned, covering, every=every, drain=4)
                 products = pending.pop(fragment)
                 values = _reduce_heads(
                     products, *self.reduction, sublanes=k.sublanes, use_mxu=mxu

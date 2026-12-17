@@ -34,6 +34,10 @@ PACKED_FP8_MQA_CONFIG = PagedMQAConfig(6, 65536, 10, 4)
 # Query tile of the dense scorer on chunked prefill: 8 queries x 32 heads fill
 # the MXU's 256 rows where the decode tile of 6 fills 192.
 PACKED_FP8_PREFILL_QUERY_TILE = 8
+# Fragments per MXU head sum (the others sum heads on the VPU), by query tile.
+# At 8 queries the product rows fill the MXU, and every 8th fragment beat every
+# 4th (the decode tile's) by 1-2.5% of the resident prefill source block.
+PACKED_FP8_MXU_HEAD_SUM_EVERY = {PACKED_FP8_PREFILL_QUERY_TILE: 8}
 PACKED_FP8_PREPARED_MQA_CONFIG = PagedMQAConfig(2, 32768, 12, 6)
 # Query pairs per gathered-scorer iteration; they share one MXU issue window.
 PACKED_FP8_PREPARED_PAIRS = 2
