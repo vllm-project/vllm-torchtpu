@@ -47,7 +47,11 @@ def build_app(args, supported_tasks=None, model_config=None):
 
 def startup_publishes(app):
     seen = []
-    with patch.object(hook, "publish_placement", seen.append), TestClient(app):
+
+    def publish(engine_client, vllm_config):
+        seen.append((engine_client, vllm_config))
+
+    with patch.object(hook, "publish_placement", publish), TestClient(app):
         pass
     return seen
 
@@ -92,15 +96,15 @@ def test_lifespan_runs_emitter_before_vllm_lifespan():
         yield
         events.append("vllm-shutdown")
 
-    def publish(vllm_config):
-        events.append(("publish", vllm_config))
+    def publish(engine_client, vllm_config):
+        events.append(("publish", engine_client, vllm_config))
 
     wrapped = hook.with_placement(lambda *a, **k: FastAPI(lifespan=vllm_lifespan))
     app = wrapped(ARGS, ("generate",), MODEL_CONFIG)
-    app.state.vllm_config = "config"
+    app.state.engine_client, app.state.vllm_config = "client", "config"
     with patch.object(hook, "publish_placement", publish), TestClient(app):
         pass
-    assert events == [("publish", "config"), "vllm-startup", "vllm-shutdown"]
+    assert events == [("publish", "client", "config"), "vllm-startup", "vllm-shutdown"]
 
 
 def test_lifespan_passes_on_the_state_of_vllm_lifespan():
@@ -111,13 +115,13 @@ def test_lifespan_passes_on_the_state_of_vllm_lifespan():
     app = hook.with_placement(lambda *a, **k: FastAPI(lifespan=vllm_lifespan))(
         ARGS, ("generate",), MODEL_CONFIG
     )
-    app.state.vllm_config = "config"
+    app.state.engine_client, app.state.vllm_config = "client", "config"
 
     async def started_state():
         async with app.router.lifespan_context(app) as state:
             return state
 
-    with patch.object(hook, "publish_placement", lambda vllm_config: None):
+    with patch.object(hook, "publish_placement", lambda *_: None):
         assert asyncio.run(started_state()) == {"from_vllm": 1}
 
 
@@ -128,8 +132,8 @@ def test_api_server_shapes_are_hooked():
         wrapped(ARGS, ("generate",), model_config=MODEL_CONFIG),
         wrapped(args=ARGS, supported_tasks=("generate",), model_config=MODEL_CONFIG),
     ):
-        app.state.vllm_config = "config"
-        assert startup_publishes(app) == ["config"]
+        app.state.engine_client, app.state.vllm_config = "client", "config"
+        assert startup_publishes(app) == [("client", "config")]
 
 
 def test_render_only_shape_is_not_hooked():
@@ -145,19 +149,22 @@ def test_callback_waits_for_a_launcher_module(monkeypatch):
 
 
 def test_pinned_api_server_launcher_publishes_the_engine_config(
-    monkeypatch, launcher_modules
+    monkeypatch, launcher_modules, published_series
 ):
     isolate_registry_entry(monkeypatch)
     engine = stub_engine(**{EMIT_PLACEMENT_KEY: True})
     apply_registry_entry(engine.vllm_config)
 
-    summary = emitter.parallel_summary(engine.vllm_config.parallel_config)
-    assert published_by_api_server(engine) == [{"parallel": summary.to_dict()}]
+    summary = emitter.parallel_summary(engine.vllm_config.parallel_config).to_dict()
+    assert published_by_api_server(engine) == [{"parallel": summary}]
+    assert published_series("vllm:parallel_config_info") == [
+        ({"engine": "0", **{name: str(v) for name, v in summary.items()}}, 1.0)
+    ]
 
 
 @pytest.mark.parametrize("additional_config", [{}, {EMIT_PLACEMENT_KEY: False}])
 def test_pinned_api_server_launcher_is_untouched_when_off(
-    monkeypatch, launcher_modules, additional_config
+    monkeypatch, launcher_modules, additional_config, published_series
 ):
     originals = [module.build_app for module in launcher_modules]
     isolate_registry_entry(monkeypatch)
@@ -166,9 +173,12 @@ def test_pinned_api_server_launcher_is_untouched_when_off(
 
     assert [module.build_app for module in launcher_modules] == originals
     assert published_by_api_server(engine) == []
+    assert published_series("vllm:parallel_config_info") == []
 
 
-def test_pinned_render_launcher_publishes_nothing(monkeypatch, launcher_modules):
+def test_pinned_render_launcher_publishes_nothing(
+    monkeypatch, launcher_modules, published_series
+):
     isolate_registry_entry(monkeypatch)
     engine = stub_engine(**{EMIT_PLACEMENT_KEY: True})
     apply_registry_entry(engine.vllm_config)
@@ -192,3 +202,4 @@ def test_pinned_render_launcher_publishes_nothing(monkeypatch, launcher_modules)
             ),
         )
     assert records == []
+    assert published_series("vllm:parallel_config_info") == []

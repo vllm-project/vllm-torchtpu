@@ -55,7 +55,7 @@ def publish_at_startup(app: FastAPI) -> None:
 
     @contextlib.asynccontextmanager
     async def lifespan_with_placement(app_: FastAPI) -> AsyncIterator[Any]:
-        publish_placement(app_.state.vllm_config)
+        publish_placement(app_.state.engine_client, app_.state.vllm_config)
         async with inner(app_) as state:
             yield state
 
