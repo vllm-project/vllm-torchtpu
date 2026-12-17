@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
+from vllm_torchtpu.layers.core import ragged_a2a_moe as ram
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     quantize_to_native_fp4_kmajor,
     resolve_onehot_permute_threshold,
@@ -90,6 +91,18 @@ CASES += [
     for option in ("send_index_rows_minor", "send_index_rows_minor_plan_copies")
     for combine in ("owner", "streamed")
 ]
+# The plan kernel computes the capacity exchange's plan, with the sorted plan
+# alone and with the served options (the owner tail only with the owner combine).
+OPTIONS["plan_kernel"] = dict(sorted_plan=True, plan_kernel=True)
+OPTIONS["plan_kernel_served"] = dict(
+    OPTIONS["send_index_rows_minor_plan_copies"], plan_kernel=True
+)
+OPTIONS["plan_kernel_owner_tail"] = dict(OPTIONS["plan_kernel_served"], owner_tail=True)
+CASES += [
+    (option, combine)
+    for option in ("plan_kernel", "plan_kernel_served")
+    for combine in ("owner", "streamed")
+] + [("plan_kernel_owner_tail", "owner")]
 
 
 def _routing(rng, dp_size, num_tokens, num_experts, topk, skew):
@@ -314,6 +327,7 @@ def _inputs(num_ranks, tp_size, num_tokens, num_experts, *, topk, skew, seed=0):
     ],
 )
 def test_option_keeps_every_output_bit(
+    monkeypatch,
     option,
     combine,
     dp_size,
@@ -364,12 +378,37 @@ def test_option_keeps_every_output_bit(
         run = jax.jit(functools.partial(ragged_a2a_moe, **common))
         _BASE[key] = np.asarray(run(*stacked, **kwargs))
     base = _BASE[key]
+    # The plan kernel's calls, made while the exchange is traced.
+    planned = []
+    real_exchange_plan = ram.exchange_plan
+
+    def exchange_plan(*args, **plan_kwargs):
+        planned.append(plan_kwargs["rows"])
+        return real_exchange_plan(*args, **plan_kwargs)
+
+    monkeypatch.setattr(ram, "exchange_plan", exchange_plan)
     got = jax.jit(functools.partial(ragged_a2a_moe, **common, **OPTIONS[option]))(
         *stacked, **kwargs
     )
     got = np.asarray(got)
     assert np.abs(base.astype(np.float32)).max() > 0
     np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
+    # A layout whose capacity rows undercut the group's tokens runs the
+    # capacity exchange, overflowing or not, whose plan the kernel computes
+    # with the option on.
+    rows, _ = exchange_capacity(
+        dp_size=dp_size,
+        tp_size=tp_size,
+        num_tokens=num_tokens,
+        topk=topk,
+        local_num_experts=64 // 8,
+        factor=factor,
+        onehot_moe_permute_threshold=common["onehot_moe_permute_threshold"],
+        use_sparse_core=True,
+        route_factor=route_factor or None,
+    )
+    capacity = rows < dp_size * num_tokens
+    assert bool(planned) == (OPTIONS[option].get("plan_kernel", False) and capacity)
 
 
 # Zeros, subnormals, infinities, NaNs and the smallest normals. The largest
