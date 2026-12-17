@@ -29,6 +29,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
+from vllm_torchtpu.models.inkling2_mini import conv_state as conv_state_mod
 from vllm_torchtpu.models.inkling2_mini import model as model_mod
 from vllm_torchtpu.models.inkling2_mini.kernels import (
     attn_res_mix,
@@ -627,6 +628,64 @@ def test_short_conv_two_steps_equal_one(heads: int | None) -> None:
         )
     np.testing.assert_array_equal(
         np.asarray(pool_b).view(np.uint16), np.asarray(pool_one).view(np.uint16)
+    )
+
+
+_ROW_BLOCK_LAYOUTS = {
+    # 512-token steps cut at row 256.
+    "straddling_prefill": [Req(37, 1)] * 5 + [Req(0, 300), Req(12, 100)],
+    "straddling_with_context": [Req(300, 1)] * 3 + [Req(900, 320)],
+    "cut_in_first_rows": [Req(5, 1)] * 2 + [Req(0, 253), Req(40, 150)],
+    "short_request_across": [Req(5, 1)] * 2 + [Req(0, 253), Req(7, 2), Req(0, 50)],
+    "all_in_first_block": [Req(5, 1)] * 4 + [Req(0, 200)],
+}
+
+
+@pytest.mark.parametrize("channels", [256, 16], ids=["tiled", "xla"])
+@pytest.mark.parametrize("layout", list(_ROW_BLOCK_LAYOUTS))
+def test_short_conv_row_blocks_equal_one_step(channels: int, layout: str) -> None:
+    """A step's conv run as two row blocks, each a step of its own rows
+    (conv_state._row_block_metadata), reproduces the one step bit for bit."""
+    rng = np.random.default_rng(2)
+    reqs, num_tokens, split, max_num_seqs, num_slots = (
+        _ROW_BLOCK_LAYOUTS[layout], 512, 256, 8, 12,
+    )  # fmt: skip
+    assert channels % 128 or sconv.rows_fit(
+        split, channels, max_num_seqs, _KERNEL - 1, jnp.bfloat16
+    )
+    qsl, seq_lens, dist = _metadata(reqs, max_num_seqs)
+    slots = np.full(max_num_seqs, -1, np.int32)
+    slots[: len(reqs)] = rng.permutation(num_slots)[: len(reqs)]
+    x = _bf16(rng, (num_tokens, channels))
+    pool = _bf16(rng, (num_slots, _KERNEL - 1, 2 * channels))
+    taps = jnp.asarray(rng.standard_normal((_KERNEL, channels)) * 0.3, jnp.float32)
+    conv = jax.jit(
+        functools.partial(sconv.ragged_short_conv, chan_offset=channels, interpret=True)
+    )
+
+    def step(x, pool, qsl, seq_lens):
+        return conv(
+            x, pool, taps, None, jnp.asarray(slots), jnp.asarray(qsl),
+            jnp.asarray(dist), jnp.asarray(seq_lens),
+        )  # fmt: skip
+
+    y_one, pool_one = step(x, pool, qsl, seq_lens)
+    ys, block_pool = [], pool
+    for start, rows in ((0, split), (split, num_tokens - split)):
+        block_qsl, block_seq_lens = conv_state_mod._row_block_metadata(
+            torch.from_numpy(qsl), torch.from_numpy(seq_lens), start, rows
+        )
+        y, block_pool = step(
+            x[start : start + rows], block_pool, block_qsl.numpy(),
+            block_seq_lens.numpy(),
+        )  # fmt: skip
+        ys.append(y)
+    np.testing.assert_array_equal(
+        np.asarray(jnp.concatenate(ys)).view(np.uint16),
+        np.asarray(y_one).view(np.uint16),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(block_pool).view(np.uint16), np.asarray(pool_one).view(np.uint16)
     )
 
 

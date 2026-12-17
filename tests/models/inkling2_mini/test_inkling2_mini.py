@@ -905,7 +905,7 @@ def _build_tiny(build_model, monkeypatch, text_config):
     monkeypatch.setattr(
         model_mod.Inkling2MoE,
         "forward",
-        lambda self, x: _dense_moe(self, x, routes, picked),
+        lambda self, x: [_dense_moe(self, x, routes, picked)],
     )
     num_visits = len(model.config.visit_layer_ids)
     visit_outputs: list[torch.Tensor] = []
@@ -1068,7 +1068,7 @@ _BIG = model_mod.ROW_HALVES_MIN_TOKENS
 )
 def test_moe_row_halves_match_one_call(monkeypatch, num_tokens, tp, calls):
     """Big TP steps run the MoE in two row halves (each with its own
-    all-reduce); every row's output is the single call's."""
+    all-reduce); a row-wise expert gives every row the single call's output."""
     monkeypatch.setattr(model_mod, "get_tensor_model_parallel_world_size", lambda: tp)
     moe = model_mod.Inkling2MoE.__new__(model_mod.Inkling2MoE)
     nn.Module.__init__(moe)
@@ -1076,5 +1076,5 @@ def test_moe_row_halves_match_one_call(monkeypatch, num_tokens, tp, calls):
     x = torch.randn(num_tokens, 16)
     expected = moe.experts(hidden_states=x, router_logits=x)
     moe.experts.calls.clear()
-    torch.testing.assert_close(moe(x), expected, rtol=0, atol=0)
+    torch.testing.assert_close(torch.cat(moe(x)), expected, rtol=0, atol=0)
     assert moe.experts.calls == calls

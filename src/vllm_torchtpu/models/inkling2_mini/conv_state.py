@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import itertools
+from collections.abc import Sequence
+
 import torch
 from torch import nn
 from vllm.config import VllmConfig
@@ -68,6 +71,18 @@ def runtime_metadata(layer_name: str) -> AttentionMetadata | None:
     return layer_metadata
 
 
+def _row_block_metadata(
+    query_start_loc: torch.Tensor, seq_lens: torch.Tensor, start: int, rows: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(query_start_loc, seq_lens)`` of the step's token rows
+    ``[start, start + rows)`` as a step of its own: each request keeps the
+    rows it has in the block, its earlier rows become context and its later
+    rows are dropped."""
+    block_start_loc = (query_start_loc - start).clamp(0, rows)
+    rows_after = (query_start_loc - (start + rows)).clamp(min=0).diff()
+    return block_start_loc, seq_lens - rows_after
+
+
 class Inkling2ConvState(nn.Module, MambaBase):
     """Holds a layer's conv states in a runner-slot pool and runs its convs.
 
@@ -116,26 +131,51 @@ class Inkling2ConvState(nn.Module, MambaBase):
         taps: torch.Tensor,
         stream: int,
         dyn_taps: torch.Tensor | None = None,
+        *,
+        row_start: int | None = None,
     ) -> torch.Tensor:
         """``stream``'s causal short conv of ``x`` ``[T, C]`` (taps ``[K, C]``
         by lag, plus per-token ``dyn_taps`` ``[T, heads, K]``), carrying the
-        state across steps."""
+        state across steps. With ``row_start``, ``x`` holds the step's token
+        rows from ``row_start`` on, run as a step of their own
+        (``_row_block_metadata``)."""
         metadata = runtime_metadata(self.prefix)
         if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
             # Profile run: no state pool yet.
             return x
         assert metadata.mamba_state_indices is not None
+        query_start_loc, seq_lens = metadata.query_start_loc, metadata.seq_lens
+        if row_start is not None:
+            query_start_loc, seq_lens = _row_block_metadata(
+                query_start_loc, seq_lens, row_start, x.shape[0]
+            )
         return sconv.inkling2_short_conv(
             x,
             self.kv_cache[0],
             taps,
             dyn_taps=dyn_taps,
             state_indices=metadata.mamba_state_indices,
-            query_start_loc=metadata.query_start_loc,
+            query_start_loc=query_start_loc,
             request_distribution=metadata.request_distribution,
-            seq_lens=metadata.seq_lens,
+            seq_lens=seq_lens,
             chan_offset=self.channel_offsets[stream],
         )
+
+    def conv_rows(
+        self, parts: Sequence[torch.Tensor], taps: torch.Tensor, stream: int
+    ) -> list[torch.Tensor]:
+        """``conv`` of a step's ``x`` given as consecutive row blocks, one call
+        per block in order, so a block's output does not wait for the inputs
+        of later blocks. A request cut by a block boundary continues from the
+        state rows the previous block's call wrote, which hold the same inputs
+        the unsplit call reads."""
+        if len(parts) == 1:
+            return [self.conv(parts[0], taps, stream)]
+        starts = itertools.accumulate((x.shape[0] for x in parts[:-1]), initial=0)
+        return [
+            self.conv(x, taps, stream, row_start=start)
+            for x, start in zip(parts, starts, strict=True)
+        ]
 
     def conv_pair(
         self,

@@ -530,16 +530,14 @@ class Inkling2MoE(nn.Module):
             prefix=f"{prefix}.experts",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """The output as consecutive row blocks (``_row_halves``). Rows are
+        independent through routing, the expert GEMMs and the combine; only
+        the all-reduce's summation order over the ranks moves with a row's
+        position in its block (outputs within a bf16 ulp or two)."""
         # Given a gate, the runner computes the router logits from x itself.
-        # Rows are independent through routing, the expert GEMMs and the
-        # combine: every token's output is what the unsplit call computes.
-        halves = _row_halves(x)
-        if halves is None:
-            return self.experts(hidden_states=x, router_logits=x)
-        return torch.cat(
-            [self.experts(hidden_states=h, router_logits=h) for h in halves]
-        )
+        parts = _row_halves(x) or (x,)
+        return [self.experts(hidden_states=p, router_logits=p) for p in parts]
 
 
 class Inkling2MessageGate(nn.Module):
@@ -715,8 +713,11 @@ class Inkling2DecoderLayer(nn.Module):
                 assert gates is not None
                 mlp_x = gates["mlp"](mlp_x, messages[3])
             mlp_in = self.mlp_norm(mlp_x, dtype)
-        out = self.mlp(mlp_in)
-        out = caches.conv_state.conv(out, self.mlp_taps, ConvStream.MLP_OUT)
+        # Row blocks stay apart through the conv, so the first block's conv
+        # runs while the second block's all-reduce is still in flight.
+        parts = self.mlp(mlp_in)
+        parts = caches.conv_state.conv_rows(parts, self.mlp_taps, ConvStream.MLP_OUT)
+        out = parts[0] if len(parts) == 1 else torch.cat(parts)
         return (partial + out.float()).to(dtype)
 
     def _fused_inputs(
