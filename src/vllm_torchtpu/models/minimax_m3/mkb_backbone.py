@@ -1156,6 +1156,12 @@ def arm(model: Any, vllm_config: Any = None) -> int:
                 raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: Raiden offload of the layer-major stacks needs "
                                    "staging rows (kv_connector_extra_config staging_blocks or TPU_RAIDEN_STAGING_BLOCKS > 0); "
                                    "raw transfer refuses a stack row view")
+            if not envs.TPU_RAIDEN_STAGING_DMA:
+                # The XLA staging pack / unpack take each whole stack as an operand: its program reserved 10.86 GiB
+                # per rank at the first offload under c16 dual-layout perf load (RuntimeProgramAllocationFailure).
+                # The DMA programs stage the rows in place (c32 KV_STACK perf ran on them).
+                raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: Raiden staging of the layer-major stacks needs "
+                                   "TPU_RAIDEN_STAGING_DMA=1 (the XLA staging programs copy whole stacks)")
     inner = next((m for m in model.modules() if isinstance(m, MiniMaxM3Model)), None)
     if inner is None:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMaxM3Model")
