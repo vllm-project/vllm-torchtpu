@@ -676,17 +676,7 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         return
     parallel_config = vllm_config.parallel_config
     unsupported = {
-        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
-        # FP8 all-gather, `route()` would also see only this rank's tokens.
-        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
-            parallel_config.use_sequence_parallel_moe
-        ),
-        # Experts are picked on this rank's share of the tokens.
-        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
-        # The kernel picks experts itself, without `route()`.
-        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
-            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
-        ),
+        **_route_misses_engine_tokens(parallel_config),
         # Placed layers pick expert slots, not checkpoint expert ids.
         "TPU_EXPERT_PLACEMENT": bool(envs.TPU_EXPERT_PLACEMENT),
         # Under async scheduling the next step starts after every scheduled
@@ -709,6 +699,51 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         raise NotImplementedError(
             "--enable-return-routed-experts on TPU does not support "
             f"{'; '.join(rejected)} yet. Change these settings or disable it."
+        )
+
+
+def _route_misses_engine_tokens(parallel_config) -> dict[str, bool]:
+    """Each setting under which `route()` misses some of this engine's tokens
+    (it routes only this rank's share, or a kernel picks the experts itself),
+    and whether it is on. Routed-experts capture and routing counts read the
+    experts `route()` picks."""
+    return {
+        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
+        # FP8 all-gather, `route()` would also see only this rank's tokens.
+        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
+            parallel_config.use_sequence_parallel_moe
+        ),
+        # Experts are picked on this rank's share of the tokens.
+        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
+        # The kernel picks experts itself, without `route()`.
+        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        ),
+    }
+
+
+def _validate_routing_counts_config(vllm_config: "VllmConfig") -> None:
+    """Rejects TPU_MOE_ROUTING_COUNTS_DIR with the settings and models under
+    which the first TP rank's `route()` does not see exactly its engine's
+    tokens, and a URI for it, which reading the variable refuses
+    (`envs.env_local_path`). `moe_routing_counts.setup` rejects MoE layers
+    armed with a fused kernel or kept without a MoE runner once they load."""
+    if not envs.TPU_MOE_ROUTING_COUNTS_DIR:
+        return
+    parallel_config = vllm_config.parallel_config
+    model_config = vllm_config.model_config
+    unsupported = {
+        # vLLM gathers the PCP ranks' rows too.
+        "PCP": parallel_config.prefill_context_parallel_size > 1,
+        **_route_misses_engine_tokens(parallel_config),
+        # Its MoE block picks the experts itself, without `route()`.
+        "Qwen4Exp": model_config is not None
+        and model_config.hf_text_config.model_type in _QWEN4_EXP_TEXT_MODEL_TYPES,
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    if rejected:
+        raise NotImplementedError(
+            f"TPU_MOE_ROUTING_COUNTS_DIR does not support {'; '.join(rejected)}."
         )
 
 
@@ -826,6 +861,8 @@ class TpuPlatform(Platform):
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
+        # Every rank must count or not: it changes the compiled MoE graphs.
+        "TPU_MOE_ROUTING_COUNTS_DIR",
         "VLLM_TPU_INDEXER_KV_CACHE_MODE",
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
@@ -1490,6 +1527,7 @@ class TpuPlatform(Platform):
         # dtype the model runs in.
         _validate_lora_config(vllm_config)
         _validate_routed_experts_config(vllm_config)
+        _validate_routing_counts_config(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config

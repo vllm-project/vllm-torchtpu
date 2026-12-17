@@ -31,6 +31,7 @@ from vllm_torchtpu.envs import (
     env_bool,
     env_float,
     env_int,
+    env_local_path,
     env_nonnegative_float,
     env_nonnegative_int,
     env_nonnegative_int_or_auto,
@@ -214,6 +215,21 @@ def test_str_strips_surrounding_whitespace(monkeypatch):
 def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
     monkeypatch.setenv(VAR, "")
     assert env_str(VAR, "fallback")() == ""
+
+
+def test_local_path_reads_like_str(monkeypatch):
+    assert env_local_path(VAR, "")() == ""
+    monkeypatch.setenv(VAR, "  /data/counts  ")
+    assert env_local_path(VAR, "")() == "/data/counts"
+
+
+@pytest.mark.parametrize(
+    "value", ["gs://bucket/counts", "s3://bucket/counts", "file:///tmp/counts"]
+)
+def test_local_path_rejects_uris(monkeypatch, value):
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=f"{VAR}: must be a local path"):
+        env_local_path(VAR, "")()
 
 
 # ---------------------------------------------------------------------------

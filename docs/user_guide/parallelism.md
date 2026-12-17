@@ -84,7 +84,7 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
 
-To build a `TPU_EXPERT_PLACEMENT` table from routing counts files (`routing-counts-*.npz`: per MoE layer, its table index and its routes per checkpoint expert), put them in one directory per model version and serving role (prefill, decode: each routes its own traffic and may serve its own EP size), then balance them for the EP size that will serve the table:
+To build a `TPU_EXPERT_PLACEMENT` table from your own traffic, serve representative requests for a while with `TPU_MOE_ROUTING_COUNTS_DIR=<dir>` on local disk: each DP engine and pipeline stage writes its routes per expert to `<dir>/routing-counts-*.npz`. Copy every host's files into one directory per model version and serving role (prefill, decode: each routes its own traffic and may serve its own EP size), then balance them for the EP size that will serve the table:
 
 ```bash
 python -m vllm_torchtpu.tools.build_expert_placement <dir> -o placement.json --ep-size 32

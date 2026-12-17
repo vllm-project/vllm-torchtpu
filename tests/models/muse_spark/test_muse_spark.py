@@ -1149,6 +1149,20 @@ def test_causal_lm_rejects_quantize_on_load_of_router_and_experts(
         text_stack.MuseSparkForCausalLM(vllm_config=vllm_config)
 
 
+@torch.inference_mode()
+def test_routing_counts_refuse_the_experts_muse_routes_itself(
+    text_stack, monkeypatch, tmp_path
+):
+    """MuseMoE keeps its routed experts without vLLM's MoE runner and picks
+    them with `select_experts`, so `moe_routing.route` never counts them."""
+    from vllm_torchtpu.layers.adapter import moe_routing_counts
+
+    monkeypatch.setenv("TPU_MOE_ROUTING_COUNTS_DIR", str(tmp_path))
+    lm = text_stack.MuseSparkForCausalLM(vllm_config=text_vllm_config(text_config()))
+    with pytest.raises(NotImplementedError, match="without a MoE runner"):
+        moe_routing_counts.setup(lm, torch.device("cpu"))
+
+
 class _StubAttention(nn.Module):
     """The same linear map for both decoder layers; carries upstream's norm name."""
 

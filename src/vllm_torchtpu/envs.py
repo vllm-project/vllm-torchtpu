@@ -124,6 +124,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
+    TPU_MOE_ROUTING_COUNTS_DIR: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -394,6 +395,24 @@ def env_str(env_name: str, default: str) -> Callable[[], str]:
         return value.strip()
 
     return _get_str_env
+
+
+def env_local_path(env_name: str, default: str) -> Callable[[], str]:
+    """Local path knob, read like ``env_str``. A URI (a value holding
+    ``://``, such as ``gs://...``) raises, so the startup checks that read
+    the knob refuse it before any model loads."""
+    parse_str = env_str(env_name, default)
+
+    def _get_local_path_env() -> str:
+        value = parse_str()
+        if "://" in value:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be a local path, "
+                "not a URI."
+            )
+        return value
+
+    return _get_local_path_env
 
 
 def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
@@ -957,6 +976,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts and the router alike, so every MoE kernel serves it unchanged. A
     # local path or a gs:// URI. Empty: the checkpoint's contiguous blocks.
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
+    # Count, on device, the routes of each engine's real tokens to every expert
+    # of the target model's MoE layers that a TPU_EXPERT_PLACEMENT table can
+    # place, and rewrite <dir>/routing-counts-*.npz, one file per DP engine and
+    # pipeline stage, at most once a minute and at a clean shutdown: per layer,
+    # its table index and its routes to each checkpoint expert, nothing else.
+    # The input of `python -m vllm_torchtpu.tools.build_expert_placement`.
+    # Counting only reads the routing. A local path; a URI (gs://...) fails
+    # startup. Empty: no counting.
+    "TPU_MOE_ROUTING_COUNTS_DIR": env_local_path("TPU_MOE_ROUTING_COUNTS_DIR", ""),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its
     # live rows, so one is the ladder off. Zero leaves the choice to the
