@@ -2147,6 +2147,14 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
                     self.shard_indices.added_vocab_end_index,
                 ),
             )
+            # Out-of-shard ids would all look up local row 0, and a gather that
+            # repeats one row runs several times slower than one over distinct
+            # rows. Point each at its own position's row instead: the rows are
+            # zeroed below either way.
+            spread = torch.arange(
+                input_.numel(), dtype=masked_input.dtype, device=input_.device
+            ).view_as(input_) % self.num_embeddings_per_partition
+            masked_input = torch.where(input_mask, spread, masked_input)
         else:
             masked_input = input_
         output_parallel = self.quant_method.embedding(self, masked_input)
