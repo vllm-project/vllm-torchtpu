@@ -256,3 +256,13 @@ Enable the Raiden backend via `weight_transfer_config=WeightTransferConfig(backe
 | `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when `init_info` omits `parallelism`. |
 | `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when `init_info` omits `bind_ip` (falls back to `get_ip()`). |
 | `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `init_weight_transfer_engine` and computes per-worker L1 checksums on `update_weights`. |
+
+---
+
+## 9. Prefill/Decode Serving Options (Qwen3.8 configuration)
+
+Host or kernel options of the prefill/decode configuration validated for Qwen3.8. Each defaults to unset or off, which keeps the stock behaviour; a key that changes a compiled program is keyed into the compile cache only when set.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_TPU_S3_SUBMARKS` | `False` | Diagnostic sub-marks for Stage-3 KV load submit phases (distributed/kv_transfer/stage3_async.py; host-only). |
