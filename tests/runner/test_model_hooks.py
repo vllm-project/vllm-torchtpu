@@ -973,6 +973,9 @@ def test_warm_verify_inputs_match_the_live_inputs(live_q):
         if isinstance(a, torch.Tensor):
             assert (b.shape, b.dtype) == (a.shape, a.dtype), field.name
     assert (live.draft_probs is not None) == (warm.draft_probs is not None) == live_q
+    # A sampling drafter's chunk can also verify without q, which the
+    # default warms.
+    assert warm_verify_inputs(runner, 4, 2).draft_probs is None
     assert warm.temperatures.view(-1).tolist() == [1.0] * 2
     assert warm.top_p.view(-1).tolist() == [1.0] * 2
     assert (warm.topk_candidates, warm.apply_topk_topp, warm.any_top_k) == (

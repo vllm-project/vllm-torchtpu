@@ -6244,8 +6244,9 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor | None:
         """The distribution each of this chunk's draft tokens was sampled
         from, `[padded_logits_length, vocab]`, when the drafter sampled
-        probabilistically (DSparkProposer.gather_draft_probs); None for
-        greedy drafting, which the sampler verifies as one-hot."""
+        probabilistically (DSparkProposer.gather_draft_probs). None, which
+        the sampler verifies as one-hot, for greedy drafting and for a
+        sampling drafter's chunk with a request that has no q row."""
         drafter = sampling_drafter(self.drafter)
         if drafter is None:
             return None
