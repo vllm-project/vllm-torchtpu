@@ -861,6 +861,8 @@ def test_deepseek_v4_fope_complex_and_dflash_alias_handling() -> None:
 
     assert vision_rope.cos_sin_cache.dtype == torch.complex64
 
+    ref_dsv4_table = dsv4_rope.cos_sin_cache.clone()
+
     draft_wrapper = nn.Module()
     draft_wrapper.dsv4 = dsv4_rope
     draft_wrapper.fope = fope
@@ -872,12 +874,19 @@ def test_deepseek_v4_fope_complex_and_dflash_alias_handling() -> None:
         rope_patch.patch_in_graph_rotary_embedding(
             draft_wrapper, allow_table_recovery=True
         )
-        == 1
+        == 2
     )
     assert "_rope_cos_sin_cache" not in draft_wrapper.__dict__
-    assert isinstance(dsv4_rope.cos_sin_cache, torch.Tensor)
+    assert isinstance(dsv4_rope.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
     assert isinstance(fope.cos_sin_cache, torch.Tensor)
     assert isinstance(vision_rope.cos_sin_cache, torch.Tensor)
+
+    idx = torch.tensor([0, 3, 17, 255], dtype=torch.int32)
+    assert dsv4_rope.cos_sin_cache.shape[-1] == _HEAD_SIZE
+    assert torch.equal(
+        dsv4_rope.cos_sin_cache.index_select(0, idx),
+        ref_dsv4_table.index_select(0, idx),
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -1144,18 +1153,6 @@ def test_rotary_base_never_uses_content_recovery_and_warns(
     assert any("_UnknownFutureRotaryEmbedding" in w for w in warnings_seen)
 
 
-def test_require_cos_sin_table_exempts_module_from_sweep() -> None:
-    """A module marked with `require_cos_sin_table` keeps its table in a sweep."""
-    synth = _SyntheticRotaryEmbedding(dtype=torch.float32)
-    table = synth.cos_sin_cache
-    rope_in_graph.require_cos_sin_table(synth)
-    assert (
-        rope_patch.patch_in_graph_rotary_embedding(synth, allow_table_recovery=True)
-        == 0
-    )
-    assert synth.cos_sin_cache is table
-
-
 @pytest.mark.parametrize(
     ("additional_config", "expected"),
     [
@@ -1180,67 +1177,6 @@ def test_in_graph_enabled_rejects_non_bool(value: object) -> None:
     config = SimpleNamespace(additional_config={"tpu_rope_in_graph": value})
     with pytest.raises(ValueError, match="tpu_rope_in_graph"):
         rope_in_graph_flag.in_graph_enabled(config)
-
-
-@pytest.mark.parametrize(
-    "additional_config,has_spec,expected,warned",
-    [
-        ({"tpu_rope_in_graph": True}, False, {"tpu_rope_in_graph": False}, True),
-        ({"tpu_rope_in_graph": True}, True, {"tpu_rope_in_graph": True}, False),
-        ({}, False, {}, False),
-    ],
-)
-def test_dsv4_config_hook_turns_the_flag_off_without_a_rotary_spec(
-    monkeypatch: pytest.MonkeyPatch,
-    additional_config: dict,
-    has_spec: bool,
-    expected: dict,
-    warned: bool,
-) -> None:
-    """The Raiden layout fingerprint and offload namespace record the setting
-    that the hook leaves in the config."""
-    import vllm.model_executor.models.config as models_config_mod
-    from vllm.config import AttentionConfig, VllmConfig
-    from vllm.model_executor.layers import rotary_embedding as rope_lib
-
-    import vllm_torchtpu.models.vllm as tpu_models
-
-    monkeypatch.setattr(
-        models_config_mod,
-        "MODELS_CONFIG_MAP",
-        dict(models_config_mod.MODELS_CONFIG_MAP),
-    )
-    tpu_models.register_models()
-    if has_spec:
-        registry = {
-            **rope_in_graph.rope_class_registry(),
-            rope_lib.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry(
-                build_spec=lambda module: None
-            ),
-        }
-        monkeypatch.setattr(rope_in_graph, "rope_class_registry", lambda: registry)
-    warning_once = MagicMock()
-    monkeypatch.setattr(tpu_models.logger, "warning_once", warning_once)
-    attention_config = AttentionConfig()
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architecture="DeepseekV4ForCausalLM",
-            config_updated=False,
-            is_hybrid=False,
-            convert_type="none",
-            hf_text_config=SimpleNamespace(),
-        ),
-        attention_config=attention_config,
-        parallel_config=SimpleNamespace(),
-        additional_config=dict(additional_config),
-    )
-
-    VllmConfig.try_verify_and_update_config(vllm_config)
-
-    assert vllm_config.additional_config == expected
-    assert warning_once.called is warned
-    # The upstream DeepSeek-V4 hook still ran.
-    assert attention_config.indexer_sparse_logits is False
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1419,3 +1355,49 @@ def test_vllm_deepseek_scaling_forward_uses_spec_without_indexing_cache(
         torch.testing.assert_close(uut_sin, ref_sin, rtol=0, atol=0)
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_vllm_deepseek_v4_scaling_forward_inverse_offsets_and_compile() -> None:
+    """Verify DSv4 scaling wrapper handles inverse, offsets, key=None, and compile."""
+    from vllm.config import set_current_vllm_config
+
+    kwargs = {
+        "head_size": _HEAD_SIZE,
+        "rotary_dim": _HEAD_SIZE // 2,
+        "max_position_embeddings": 256,
+        "base": 10000.0,
+        "is_neox_style": False,
+        "scaling_factor": 4.0,
+        "dtype": torch.bfloat16,
+        "beta_fast": 32,
+        "beta_slow": 1,
+        "mscale": 1.0,
+        "mscale_all_dim": 0.0,
+    }
+    cfg = _vllm_config(1024, in_graph=False)
+    with set_current_vllm_config(cfg):
+        ref = tpu_rope_mod.TpuDeepseekV4ScalingRotaryEmbedding(**kwargs)
+        cfg.additional_config[rope_in_graph_flag.KEY] = True
+        uut = tpu_rope_mod.TpuDeepseekV4ScalingRotaryEmbedding(**kwargs)
+
+    assert sum(b.numel() for b in uut.buffers()) == 0
+    assert isinstance(uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+    assert uut.cos_sin_cache.dtype == torch.float32
+
+    positions = torch.tensor([0, 3, 17, 127], dtype=torch.int32)
+    offsets = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    g = torch.Generator().manual_seed(0)
+    q = torch.randn(positions.numel(), 4, _HEAD_SIZE, generator=g, dtype=torch.bfloat16)
+    ref_q, ref_k = ref.forward_native(
+        positions, q.clone(), None, offsets=offsets, inverse=True
+    )
+    out_q, out_k = uut.forward_native(
+        positions, q.clone(), None, offsets=offsets, inverse=True
+    )
+    assert ref_k is None and out_k is None and torch.equal(out_q, ref_q)
+
+    torch._dynamo.reset()
+    compiled_q, compiled_k = torch.compile(
+        uut.forward_native, backend="aot_eager", fullgraph=True
+    )(positions, q.clone(), None, offsets=offsets, inverse=True)
+    assert compiled_k is None and torch.equal(compiled_q, out_q)
