@@ -29,16 +29,6 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-# TODO: drop this guard once #2608 is on main. Until then the shared code this
-# module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608 (not on main yet)",
-        allow_module_level=True,
-    )
-
 # set_features patches the HC constants (VLLM_TPU_HC_UP_PRETRANSPOSE,
 # TPU_QWEN4_HC_DECODE_FUSED) only on imported modules: hyperconnection is imported
 # here, before the first test, or the result depends on which test ran first.
