@@ -205,7 +205,7 @@ def test_topp_singleton_nucleus_and_padded_vocab(dtype):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_topp_max_logit_clamp_keeps_argmax_at_zero_p(dtype):
-    """When p == 0.0, bisection returns +FLT_MAX; clamping to max_logit keeps argmax."""
+    """When p == 0.0, bisection returns +inf; clamping to max_logit keeps argmax."""
     logits = torch.tensor([[-2.0, 5.0, 1.0, float("-inf")]], dtype=dtype)
     result = sampling.topp_mask(logits, torch.tensor([[0.0]], dtype=torch.float32))
     kept = result > sampling.MASKED_LOGIT_VALUE
@@ -226,7 +226,13 @@ def test_topp_singleton_nucleus_compiled_tpu():
     top_k = torch.zeros((8, 1), dtype=torch.int32)
     top_p = torch.full((8, 1), 0.70, dtype=torch.float32)
 
-    compiled_fn = torch.compile(sampling.apply_top_k_top_p)
+    torch._dynamo.reset()
+    compiled_fn = torch.compile(
+        sampling.apply_top_k_top_p,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
     result = compiled_fn(logits.to(dev), top_k.to(dev), top_p.to(dev)).cpu()
     kept = result > sampling.MASKED_LOGIT_VALUE
     assert kept[:, 42].all()
