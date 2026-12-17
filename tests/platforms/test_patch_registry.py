@@ -274,6 +274,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_scheduler",
         "patch_demote_stale_checkpoints",
         "patch_newreq_blkarr",
         "patch_preproc_in_wait",
