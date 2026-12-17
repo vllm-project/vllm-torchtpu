@@ -31,6 +31,7 @@ from vllm_torchtpu.utils import tpu_bind_kv_cache
 
 def _runner_with_raw_tensors(raw_tensors):
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner.requests = {}
     runner._mamba_state_pos = {}
     runner._mamba_offset_seeded = set()
@@ -354,6 +355,7 @@ def test_is_unified_pool_used():
     """Verify is_unified_pool_used checks whether kv_cache_raw_tensors
     is present and non-empty."""
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     # Attribute missing
     assert not runner.is_unified_pool_used()
 

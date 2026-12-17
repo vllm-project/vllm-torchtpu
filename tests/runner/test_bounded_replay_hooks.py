@@ -32,6 +32,7 @@ from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 def _make_update_states_runner() -> TPUModelRunner:
     """Minimal TPUModelRunner shell for exercising `_update_states` directly."""
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner._min_tokens = min_tokens.MinTokensTracker()
     runner._mamba_state_pos = {}
     runner._mamba_slot_by_req_id = {}

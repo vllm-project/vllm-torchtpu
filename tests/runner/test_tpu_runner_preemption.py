@@ -32,6 +32,7 @@ from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 @pytest.mark.parametrize("num_drafts", [0, 3])
 def test_async_results_do_not_overwrite_recomputed_request(transition, num_drafts):
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner._min_tokens = MinTokensTracker()
     stride = 1 + num_drafts
     invalid = transition != "continue"
@@ -51,7 +52,9 @@ def test_async_results_do_not_overwrite_recomputed_request(transition, num_draft
     runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner.speculative_config = (
-        SimpleNamespace(num_speculative_tokens=num_drafts) if num_drafts else None
+        SimpleNamespace(method=None, num_speculative_tokens=num_drafts)
+        if num_drafts
+        else None
     )
     copied = torch.tensor(
         [[71] + [-1] * num_drafts, [81] + [-1] * num_drafts], dtype=torch.int32
@@ -195,6 +198,7 @@ def test_request_skipped_by_zero_token_step_rejoins_with_settled_drafts():
             pass
 
     runner = object.__new__(TPUModelRunner)
+    runner.speculative_config = None
     runner.requests = {"req-a": req_state}
     runner.input_batch = _RejoiningBatch()
     runner.input_batch.add_request(req_state)
