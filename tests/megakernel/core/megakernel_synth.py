@@ -106,6 +106,7 @@ EXACT_FLIPS: list[tuple[str, str, Any, tuple[int, int], dict[str, Any]]] = [
         {"moe.pipe_ep": True, "ebank": 64 << 10, "nbe": 6, "geom_kw": {"I": 512}},
     ),
     ("gdn_bufs-wide", "gdn.gdn_bufs", 2, (4, 24), {}),
+    ("gdn_kern_rec_skip", "gdn.kern_rec_skip", True, (2, 4), {}),
     ("pair_kv-wide", "gqa.pair_kv", True, (4, 24), {}),
     ("kv_ering-wide", "gqa.kv_ering", True, (4, 24), {}),
     ("gqa_qv-wide", "gqa.gqa_qv", True, (4, 24), {}),
