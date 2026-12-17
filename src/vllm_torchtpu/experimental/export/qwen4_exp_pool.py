@@ -58,6 +58,8 @@ class Qwen4ExpPoolLayout:
     comp_pack: int = 8
     ple_rows: int = PLE_CONV_ROWS
     main_kv_dcp: int = 1
+    compressed_dcp: bool = False
+    mtp_kv_dcp: bool = False
 
     def __post_init__(self) -> None:
         if self.block_tokens % KB != 0:
@@ -66,6 +68,25 @@ class Qwen4ExpPoolLayout:
             )
         if self.main_kv_dcp not in (1, 2):
             raise ValueError(f"main_kv_dcp must be 1 or 2, got {self.main_kv_dcp}")
+        if self.main_kv_dcp == 1 and (self.compressed_dcp or self.mtp_kv_dcp):
+            raise ValueError("compressed_dcp and mtp_kv_dcp require main_kv_dcp > 1")
+        if self.compressed_dcp and not self.mtp_kv_dcp:
+            raise ValueError("compressed_dcp requires mtp_kv_dcp")
+
+    @property
+    def comp_subpages(self) -> int:
+        """Physical ``block_tokens`` sub-pages per logical page for compressed K."""
+        return 1 if (self.main_kv_dcp == 1 or self.compressed_dcp) else self.main_kv_dcp
+
+    @property
+    def mtp_main_subpages(self) -> int:
+        """Physical ``block_tokens`` sub-pages per logical page for MTP main KV."""
+        return 1 if (self.main_kv_dcp == 1 or self.mtp_kv_dcp) else self.main_kv_dcp
+
+    @property
+    def mtp_mb_per_page(self) -> int:
+        """Manager blocks per logical page in ``mtp_pool`` (main + comp + ring)."""
+        return self.mtp_main_subpages + self.comp_subpages + 1
 
     @property
     def logical_block_tokens(self) -> int:
@@ -87,7 +108,7 @@ class Qwen4ExpPoolLayout:
     @property
     def kpb(self) -> int:
         """Kernel blocks per paged block in ``qsa_pool``."""
-        return self.nb * (self.pairs + self.comp_groups)
+        return self.nb * (self.pairs + self.comp_groups * self.comp_subpages)
 
     def qsa_shape(self, num_blocks: int) -> tuple[int, ...]:
         return (num_blocks, self.kpb, KB, *ROW_SHAPE)
@@ -99,7 +120,7 @@ class Qwen4ExpPoolLayout:
         return qsa_idx % 2
 
     def comp_region(self, qsa_idx: int) -> int:
-        return self.pairs + qsa_idx // self.comp_pack
+        return self.pairs + (qsa_idx // self.comp_pack) * self.comp_subpages
 
     def comp_slot(self, qsa_idx: int) -> int:
         return qsa_idx % self.comp_pack
@@ -165,7 +186,7 @@ class Qwen4ExpPoolLayout:
 
     def mtp_shape(self, num_blocks: int) -> tuple[int, ...]:
         """Paged pool for the single MTP QSA layer: main KV, comp K, ring."""
-        return (num_blocks, self.nb * 3, KB, *ROW_SHAPE)
+        return (num_blocks, self.nb * self.mtp_mb_per_page, KB, *ROW_SHAPE)
 
     @staticmethod
     def kernel_view(pool: torch.Tensor) -> torch.Tensor:
@@ -224,9 +245,13 @@ class Qwen4ExpPoolLayout:
     def unified_comp_table(
         self, block_tables: torch.Tensor, qsa_idx: int
     ) -> torch.Tensor:
-        """``[S, P]`` 512-row manager-block ids in ``unified_pool`` for QSA compressed K."""
+        """``[S, P * comp_subpages]`` 512-row manager-block ids for QSA compressed K."""
         bt = block_tables.to(torch.int32)
-        return bt * self.mb_per_page + self.comp_region(qsa_idx)
+        base = bt * self.mb_per_page + self.comp_region(qsa_idx)
+        if self.comp_subpages == 1:
+            return base
+        offs = torch.arange(self.comp_subpages, dtype=torch.int32, device=bt.device)
+        return (base.unsqueeze(-1) + offs).reshape(bt.shape[0], -1)
 
     def unified_gdn_state_blocks(
         self, slot_blocks: torch.Tensor, gdn_idx: int
@@ -287,9 +312,9 @@ class Qwen4ExpPoolLayout:
         """``(ring_ids, main_table, comp_table)`` of 512-row manager blocks for MTP.
 
         When ``nb == MANAGER_BLOCKS`` (512 physical rows per rank per page),
-        ``mtp_pool`` has shape ``(num_blocks, 12, 128, 1, 4, 256)`` whose
-        ``manager_view`` is ``(num_blocks * 3, 512, 1, 4, 256)``: manager block
-        0 is main KV, 1 is compressed K, and 2 is the raw-key ring.
+        ``mtp_pool`` has ``mtp_mb_per_page`` 512-row manager blocks per logical
+        page: ``mtp_main_subpages`` for main KV, ``comp_subpages`` for
+        compressed K, and 1 for the raw-key ring.
         """
         if self.nb != MANAGER_BLOCKS:
             raise ValueError(
@@ -297,12 +322,27 @@ class Qwen4ExpPoolLayout:
                 f"(512 physical rows per page), got nb={self.nb}"
             )
         bt = block_tables.to(torch.int32)
-        main = bt * 3
-        comp = bt * 3 + 1
+        stride = self.mtp_mb_per_page
+        if self.mtp_main_subpages == 1:
+            main = bt * stride
+        else:
+            main_offs = torch.arange(
+                self.mtp_main_subpages, dtype=torch.int32, device=bt.device
+            )
+            main = ((bt * stride).unsqueeze(-1) + main_offs).reshape(bt.shape[0], -1)
+        comp_base = bt * stride + self.mtp_main_subpages
+        if self.comp_subpages == 1:
+            comp = comp_base
+        else:
+            comp_offs = torch.arange(
+                self.comp_subpages, dtype=torch.int32, device=bt.device
+            )
+            comp = (comp_base.unsqueeze(-1) + comp_offs).reshape(bt.shape[0], -1)
         ring_blocks = (
             state_indices.to(torch.int32) if state_indices is not None else bt[:, 0]
         )
-        ring = (ring_blocks * 3 + 2).unsqueeze(1)
+        ring_off = self.mtp_main_subpages + self.comp_subpages
+        ring = (ring_blocks * stride + ring_off).unsqueeze(1)
         return ring, main, comp
 
 

@@ -78,8 +78,8 @@ QWEN4_EXP_LIBTPU_INIT_ARGS: tuple[str, ...] = (
 _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MEGAKERNEL": (
         "whole=1,wholeshard=1,wholeunion=1,wholeloop=1,wholerows=64,"
-        "wholecap=262144,wholekeylanes=128,wholekeyslots=2,wholephys=1,"
-        "mtp=1,mtpgreedy=1"
+        "wholecap=262144,wholekeylanes=128,wholekeyslots=auto,wholephys=1,"
+        "mtp=1,mtpgreedy=1,mkdraft=1"
     ),
     "VLLM_TPU_MK_WHOLE_L45": "1",
     "VLLM_TPU_MK_WHOLE_L47": "1",
@@ -94,8 +94,8 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MK_QSA_THR_FAST": "t",
     "VLLM_TPU_MK_QSA_XREQ_PREFETCH": "2",
     "VLLM_TPU_QSA_MAIN_KV_DCP": "2",
-    "VLLM_TPU_QSA_COMPRESSED_DCP": "1",
-    "VLLM_TPU_QSA_MTP_KV_DCP": "1",
+    "VLLM_TPU_QSA_COMPRESSED_DCP": "0",
+    "VLLM_TPU_QSA_MTP_KV_DCP": "0",
     "VLLM_TPU_MK_QSEL_ASYNC": "1",
     "VLLM_TPU_MK_SCATTER_DEEP": "1",
     "VLLM_TPU_MK_AR_HIER_SMALL": "1",
@@ -199,7 +199,6 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_QSA_VISIBLE_BYPASS": "1",
     "VLLM_TPU_QSA_RING_SELECT": "1",
     "VLLM_TPU_QSA_RING_DMA_BATCH": "32",
-    "VLLM_TPU_QSA_PREFILL_VPU": "2",
     "VLLM_TPU_MAMBA_TAIL_FOLD": "1",
     "TPU_ENABLE_GDN_DYNAMIC_TILING": "1",
     "TPU_GDN_CHUNK_PAIR": "1",
@@ -299,14 +298,12 @@ def _resolve_dcp_config(
     if dcp == 1:
         return 1, False, False, 0
 
-    compressed_dcp = bool(int(os.environ.get("VLLM_TPU_QSA_COMPRESSED_DCP", "1")))
-    mtp_kv_dcp = bool(int(os.environ.get("VLLM_TPU_QSA_MTP_KV_DCP", "1")))
-    if not compressed_dcp or not mtp_kv_dcp:
+    compressed_dcp = bool(int(os.environ.get("VLLM_TPU_QSA_COMPRESSED_DCP", "0")))
+    mtp_kv_dcp = bool(int(os.environ.get("VLLM_TPU_QSA_MTP_KV_DCP", "0")))
+    if compressed_dcp and not mtp_kv_dcp:
         raise ValueError(
-            "Unified-pool DCP-2 export shares one block_tables tensor across "
-            "main KV, compressed K, and MTP KV, so VLLM_TPU_QSA_COMPRESSED_DCP=1 "
-            "and VLLM_TPU_QSA_MTP_KV_DCP=1 are required when "
-            "VLLM_TPU_QSA_MAIN_KV_DCP=2"
+            "VLLM_TPU_QSA_COMPRESSED_DCP=1 requires VLLM_TPU_QSA_MTP_KV_DCP=1 "
+            "when VLLM_TPU_QSA_MAIN_KV_DCP=2"
         )
     xreq_prefetch = int(os.environ.get("VLLM_TPU_MK_QSA_XREQ_PREFETCH", "2"))
     return dcp, compressed_dcp, mtp_kv_dcp, xreq_prefetch
@@ -329,6 +326,40 @@ def _configure_attn_dcp(attn: Any, dcp: int) -> None:
             attn.register_buffer("dcp_rank", rank_buf, persistent=False)
         else:
             attn.dcp_rank = rank_buf
+
+
+def _wholestep_qsa_budget_and_max_groups(
+    cfg: Any,
+    *,
+    max_model_len: int,
+    qsa_attn: Any = None,
+) -> tuple[int, int]:
+    """Computes whole-step QSA ``(budget, max_groups)`` in compressed groups.
+
+    Matches ``qwen38_driver.py``: ``budget`` is ``token_topk // compress_ratio``
+    (e.g. 2048 // 4 = 512 groups, not raw tokens) and ``max_groups`` rounds up
+    to 1024-group blocks.
+    """
+    raw_topk = getattr(qsa_attn, "token_topk", None)
+    if raw_topk is None:
+        raw_topk = getattr(cfg, "indexer_budget", getattr(cfg, "index_topk", 2048))
+    raw_ratio = getattr(qsa_attn, "compress_ratio", None)
+    if raw_ratio is None:
+        raw_ratio = getattr(
+            cfg, "indexer_compress_ratio", qwen4_exp_pool.COMPRESS_RATIO
+        )
+    token_topk = int(raw_topk)
+    compress_ratio = int(raw_ratio)
+    if compress_ratio <= 0:
+        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
+    budget = token_topk // compress_ratio
+    if budget <= 0:
+        raise ValueError(
+            f"QSA group budget must be positive: token_topk={token_topk}, "
+            f"compress_ratio={compress_ratio}"
+        )
+    max_groups = -(-int(max_model_len) // compress_ratio // 1024) * 1024
+    return budget, max_groups
 
 
 def _valid_tokens(
@@ -547,6 +578,8 @@ class Qwen4ExpExportableLLM:
             n_qsa=len(self._qsa_layer_ids),
             n_gdn=len(self._gdn_layer_ids),
             main_kv_dcp=self._main_kv_dcp,
+            compressed_dcp=self._compressed_dcp,
+            mtp_kv_dcp=self._mtp_kv_dcp,
         )
         self._use_unified_mtp_pool = (
             self._unified_hybrid_pool
@@ -580,6 +613,7 @@ class Qwen4ExpExportableLLM:
         self._segments: nn.Module | None = None
         self._whole: nn.Module | None = None
         self._mk_draft: Any = None
+        self._mtp_tail: nn.Module | None = None
         self._mesh: Any = None
         self._weight_aliases: dict[str, str] = {}
         # Configure DCP-2 (or DCP-1 fallback) consistently on both the model
@@ -617,10 +651,11 @@ class Qwen4ExpExportableLLM:
                     _configure_attn_dcp(attn, self._main_kv_dcp)
             if self._mtp_draft is not None:
                 mtp_backbone = getattr(self._mtp_draft, "model", None)
+                mtp_dcp = self._main_kv_dcp if self._mtp_kv_dcp else 1
                 for ly in getattr(mtp_backbone, "layers", ()):
                     attn = getattr(ly, "self_attn", None)
                     if attn is not None:
-                        _configure_attn_dcp(attn, self._main_kv_dcp)
+                        _configure_attn_dcp(attn, mtp_dcp)
         if enable_megakernel and len(layers) == 48:
             self._maybe_attach_megakernel()
         _register_module_rank_buffers(self._model)
@@ -722,16 +757,39 @@ class Qwen4ExpExportableLLM:
         if not mk_buckets:
             return
 
-        max_groups = self._export_config.max_model_len // qwen4_exp_pool.COMPRESS_RATIO
-        budget = int(getattr(cfg, "index_topk", 2048))
+        backbone = getattr(self._model, "model", self._model)
+        layers = getattr(backbone, "layers", ())
+        first_qsa_attn = (
+            getattr(layers[self._qsa_layer_ids[0]], "self_attn", None)
+            if self._qsa_layer_ids and self._qsa_layer_ids[0] < len(layers)
+            else None
+        )
+        budget, max_groups = _wholestep_qsa_budget_and_max_groups(
+            cfg,
+            max_model_len=self._export_config.max_model_len,
+            qsa_attn=first_qsa_attn,
+        )
 
         from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen4_plan
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import (
+            options as mk_options,
+        )
         from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
             qwen38_wholestep_call,
         )
 
-        # Push plan features into megakernel.options now that it is imported.
+        # Push plan features into megakernel.options now that it is imported,
+        # including options present in variants/options.py but omitted from
+        # plan.KERNEL_OPTIONS.
         qwen4_plan.configure_kernels(import_all=False)
+        mk_options.configure(
+            VLLM_TPU_MK_BUCKET_TUNE_WIDE=bool(
+                qwen4_plan._features.get("VLLM_TPU_MK_BUCKET_TUNE_WIDE", False)
+            ),
+            VLLM_TPU_MK_QSA_THR_FAST=str(
+                qwen4_plan._features.get("VLLM_TPU_MK_QSA_THR_FAST", "0")
+            ),
+        )
 
         raw_mk = os.environ.get("VLLM_TPU_MEGAKERNEL", "")
         mk_parts = set(raw_mk.split(","))
@@ -745,8 +803,10 @@ class Qwen4ExpExportableLLM:
             qwen38_wholestep_call.LOOP_REQUESTS = True
         if "wholekeylanes=128" in mk_parts:
             qwen38_wholestep_call.KEY_LANES = 128
-        if "wholekeyslots=auto" in mk_parts:
+        if "wholekeyslots=auto" in mk_parts and not self._compressed_dcp:
             qwen38_wholestep_call.KEY_SLOTS = qwen38_wholestep_call.KEY_SLOTS_AUTO
+        else:
+            qwen38_wholestep_call.KEY_SLOTS = 2
 
         # Bind a tiny dummy pool before constructing Qwen38WholeStep so every
         # QSA layer populates `_select_keywords` (norm_eps, rotary_dim, etc.).
@@ -787,11 +847,8 @@ class Qwen4ExpExportableLLM:
         self._model._export_mk_whole = self._whole
 
         if self._has_mtp and self._mtp_draft is not None:
-            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_draft import (
-                MkDraft,
-            )
-            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (
-                Qwen38GdnPoolLayout,
+            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+                qwen38_gdn_state,
             )
 
             mtp_attn = self._mtp_draft.model.layers[0].self_attn
@@ -807,23 +864,85 @@ class Qwen4ExpExportableLLM:
                 dtype=torch.float8_e4m3fn,
                 device=mtp_attn.k_norm.weight.device,
             )
-            norm_eps = float(mtp_attn.q_norm.variance_epsilon)
-            rotary_dim = int(getattr(mtp_attn, "rotary_dim", 64))
-            self._mk_draft = MkDraft(
-                self._mtp_draft,
-                g,
-                self._mesh,
-                Qwen38GdnPoolLayout(
-                    pool_shape=tuple(int(d) for d in dummy_pool.shape),
-                    pool_dtype="float8_e4m3fn",
-                ),
-                dummy_pool,
-                budget=budget,
-                max_groups=max_groups,
-                norm_eps=norm_eps,
-                rotary_dim=rotary_dim,
+            mtp_pool_layout = qwen38_gdn_state.Qwen38GdnPoolLayout(
+                pool_shape=tuple(int(d) for d in dummy_pool.shape),
+                pool_dtype="float8_e4m3fn",
             )
-            self._mtp_draft.model.mk_draft = self._mk_draft
+            use_mk_draft = (
+                bool(mk_options.VLLM_TPU_MK_DRAFT) or "mkdraft=1" in mk_parts
+            ) and "mkdraft=0" not in mk_parts
+            if use_mk_draft:
+                from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (  # noqa: E501
+                    qwen38_draft,
+                )
+
+                norm_eps = float(mtp_attn.q_norm.variance_epsilon)
+                rotary_dim = int(getattr(mtp_attn, "rotary_dim", 64))
+                self._mk_draft = qwen38_draft.MkDraft(
+                    self._mtp_draft,
+                    g,
+                    self._mesh,
+                    mtp_pool_layout,
+                    dummy_pool,
+                    budget=budget,
+                    max_groups=max_groups,
+                    norm_eps=norm_eps,
+                    rotary_dim=rotary_dim,
+                )
+                self._mtp_draft.model.mk_draft = self._mk_draft
+            elif "mtp=1" in mk_parts and not self._mtp_kv_dcp:
+                from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (  # noqa: E501
+                    qwen38_driver,
+                    qwen38_mtp_tail,
+                )
+
+                # Exported draft subgraph has no cross-subgraph _selection_sink
+                # from target forward, so disable main-KV-only loop mode.
+                if getattr(mtp_attn, "_selection_source", None) is None:
+                    qwen4_plan._features["VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"] = False
+                    qwen4_plan.configure_kernels(import_all=False)
+                chunk = min(max(mk_buckets), _WHOLESTEP_MAX_ROWS)
+                tail_kind = qwen38_mtp_tail.MtpTailKind(
+                    self._mesh,
+                    g,
+                    mtp_pool_layout,
+                    True,
+                    chunk,
+                )
+                greedy_kind = None
+                if "mtpgreedy=1" in mk_parts:
+                    lm = self._mtp_draft.lm_head
+                    lp = self._mtp_draft.logits_processor
+                    vocab_shard = int(lm.weight.shape[0])
+                    org_vocab = int(
+                        getattr(lm, "org_vocab_size", vocab_shard * tp)
+                        or vocab_shard * tp
+                    )
+                    if (
+                        vocab_shard * tp == org_vocab
+                        and getattr(lp, "soft_cap", None) is None
+                        and getattr(lp, "scale", 1.0) == 1.0
+                    ):
+                        greedy_kind = qwen38_mtp_tail.MtpTailKind(
+                            self._mesh,
+                            g,
+                            mtp_pool_layout,
+                            True,
+                            chunk,
+                            tail=dict(
+                                vocab_shard=vocab_shard,
+                                fp8=mk_options.VLLM_TPU_DRAFT_LM_HEAD_FP8,
+                            ),
+                        )
+                self._mtp_tail = qwen38_driver.MtpTail(
+                    self._mtp_draft,
+                    g,
+                    self._mesh,
+                    tail_kind,
+                    mk_buckets,
+                    greedy_kind,
+                )
+                self._mtp_draft.model.mk_tail = self._mtp_tail
 
     # ------------------------------------------------------------------ contract metadata
     def compile_env(self) -> dict[str, bool]:
@@ -1021,12 +1140,12 @@ class Qwen4ExpExportableLLM:
     def draft_case_variants(
         self, bucket_size: int
     ) -> tuple[Callable[..., torch.Tensor], list[Any]] | None:
-        """Composes ``[layer_fallback, mk_draft]`` for small verify draft buckets."""
+        """Composes ``[layer_fallback, verify_fast_path]`` for small verify buckets."""
         mk_max_rows = min(
             _WHOLESTEP_MAX_ROWS, self._export_config.max_num_seqs * _T_VERIFY
         )
         if (
-            self._mk_draft is None
+            (self._mk_draft is None and self._mtp_tail is None)
             or bucket_size > mk_max_rows
             or bucket_size % _T_VERIFY != 0
         ):
@@ -1679,19 +1798,51 @@ class Qwen4ExpExportableLLM:
         }
         bucket_size = int(input_ids.shape[0])
         mk_max_rows = min(_WHOLESTEP_MAX_ROWS, cfg.max_num_seqs * _T_VERIFY)
-        use_mk_draft = (
-            use_mk
-            and self._mk_draft is not None
-            and bucket_size <= mk_max_rows
-            and bucket_size % STEP0_T == 0
+        uniform_verify_slice = (
+            use_mk and bucket_size <= mk_max_rows and bucket_size % STEP0_T == 0
         )
+        use_mk_draft = uniform_verify_slice and self._mk_draft is not None
         if use_mk_draft:
             object.__setattr__(self._mk_draft, "pool", mtp_view)
 
         tokens: list[torch.Tensor] = []
         idx = last_token_indices.to(torch.int64).clamp(0, bucket_size - 1)
         live, loop_starts, cur_pos, cur_seq = _mtp_loop_controls(q_lens, positions, idx)
-        zeros = torch.zeros_like(cur_pos)
+        # On the wholestep_eligible branch (use_mk=True), live requests are
+        # packed contiguously in [0, active_reqs), where active_reqs =
+        # min(max_num_seqs, bucket_size // 4). Slicing loop steps 1..k-1 (and
+        # step-0 draft_rows) avoids executing 16-32x idle padding rows.
+        active_reqs = (
+            min(cfg.max_num_seqs, bucket_size // STEP0_T)
+            if uniform_verify_slice
+            else cfg.max_num_seqs
+        )
+        loop_idx = idx[:active_reqs]
+        loop_live = live[:active_reqs]
+        loop_starts_a = loop_starts[: active_reqs + 1]
+        cur_pos_a = cur_pos[:active_reqs]
+        cur_seq_a = cur_seq[:active_reqs]
+        loop_ring = ring[:active_reqs].reshape(-1)
+        loop_main = main[:active_reqs].reshape(-1)
+        loop_comp = comp[:active_reqs].reshape(-1)
+        zeros = torch.zeros_like(cur_pos_a)
+
+        def _set_loop_metadata(pos_t: torch.Tensor, seq_t: torch.Tensor) -> None:
+            attn_md[mtp_attn.prefix] = AttentionMetadata(
+                input_positions=pos_t,
+                query_start_loc=loop_starts_a,
+                seq_lens=seq_t,
+                block_tables=loop_main,
+            )
+            attn_md[mtp_attn.prefix + ".raw_ring"] = AttentionMetadata(
+                input_positions=pos_t,
+                block_tables=loop_ring,
+            )
+            attn_md[mtp_attn.compressed_cache_name] = AttentionMetadata(
+                input_positions=pos_t,
+                block_tables=loop_comp,
+            )
+
         with (
             _bind_all_weights(self._model, target_weights),
             _bind_all_weights(mtp, mtp_weights),
@@ -1706,41 +1857,77 @@ class Qwen4ExpExportableLLM:
                     starts=qsl,
                     seq_lens=step0_seq_lens,
                 )
-                tok = tok0[idx].to(torch.int32)
+                tok = torch.where(loop_live, tok0[loop_idx].to(torch.int32), zeros)
                 tokens.append(tok)
-                cur_h = carry0[idx]
+                cur_h = carry0[loop_idx]
                 for _ in range(1, k):
-                    cur_pos = torch.where(live, cur_pos + 1, zeros)
-                    cur_seq = torch.where(live, cur_seq + 1, zeros)
+                    cur_pos_a = torch.where(loop_live, cur_pos_a + 1, zeros)
+                    cur_seq_a = torch.where(loop_live, cur_seq_a + 1, zeros)
+                    _set_loop_metadata(cur_pos_a, cur_seq_a)
                     cur_h, tok = mtp.mk_draft_step(
                         tok,
-                        cur_pos,
+                        cur_pos_a,
                         cur_h,
                         LOOP_T,
-                        starts=loop_starts,
-                        seq_lens=cur_seq,
+                        starts=loop_starts_a,
+                        seq_lens=cur_seq_a,
                     )
-                    tok = tok.to(torch.int32)
+                    tok = torch.where(loop_live, tok.to(torch.int32), zeros)
                     tokens.append(tok)
             else:
-                out0 = mtp(input_ids, positions, aux_hidden_states)
-                last_h, carry_h = out0 if isinstance(out0, tuple) else (out0, out0)
-                tok = greedy_draft_token(mtp, last_h[idx]).to(torch.int32)
-                tokens.append(tok)
-                cur_h = carry_h[idx]
-                for step_i in range(1, k):
-                    cur_pos = torch.where(live, cur_pos + 1, zeros)
-                    cur_seq = torch.where(live, cur_seq + 1, zeros)
-                    attn_md[mtp_attn.prefix] = AttentionMetadata(
-                        input_positions=cur_pos,
-                        query_start_loc=loop_starts,
-                        seq_lens=cur_seq,
-                        block_tables=main.reshape(-1),
+                use_draft_rows = bool(getattr(mtp, "supports_draft_rows", False))
+                if use_draft_rows:
+                    step0_rows = torch.where(
+                        loop_live, loop_idx, torch.full_like(loop_idx, -1)
                     )
-                    out_i = mtp(tok, cur_pos, cur_h, spec_step_idx=step_i)
-                    lh, cur_h = out_i if isinstance(out_i, tuple) else (out_i, out_i)
-                    tok = greedy_draft_token(mtp, lh).to(torch.int32)
+                    out0 = mtp(
+                        input_ids,
+                        positions,
+                        aux_hidden_states,
+                        draft_rows=step0_rows,
+                    )
+                    last_h, carry_h = out0 if isinstance(out0, tuple) else (out0, out0)
+                    tok = greedy_draft_token(mtp, last_h).to(torch.int32)
+                    cur_h = carry_h
+                else:
+                    out0 = mtp(input_ids, positions, aux_hidden_states)
+                    last_h, carry_h = out0 if isinstance(out0, tuple) else (out0, out0)
+                    tok = greedy_draft_token(mtp, last_h[loop_idx]).to(torch.int32)
+                    cur_h = carry_h[loop_idx]
+                tok = torch.where(loop_live, tok, zeros)
+                tokens.append(tok)
+                has_greedy_fn = getattr(mtp, "has_mk_tail_greedy", None)
+                use_tail_greedy = bool(callable(has_greedy_fn) and has_greedy_fn())
+                for step_i in range(1, k):
+                    cur_pos_a = torch.where(loop_live, cur_pos_a + 1, zeros)
+                    cur_seq_a = torch.where(loop_live, cur_seq_a + 1, zeros)
+                    _set_loop_metadata(cur_pos_a, cur_seq_a)
+                    if use_tail_greedy:
+                        cur_h, tok = mtp.mk_tail_greedy_step(
+                            tok, cur_pos_a, cur_h, step_i
+                        )
+                        tok = tok.to(torch.int32)
+                    else:
+                        out_i = mtp(tok, cur_pos_a, cur_h, spec_step_idx=step_i)
+                        lh, cur_h = (
+                            out_i if isinstance(out_i, tuple) else (out_i, out_i)
+                        )
+                        tok = greedy_draft_token(mtp, lh).to(torch.int32)
+                    tok = torch.where(loop_live, tok, zeros)
                     tokens.append(tok)
 
         draft_tokens = torch.stack(tokens, dim=1)
+        if active_reqs < cfg.max_num_seqs:
+            pad_rows = cfg.max_num_seqs - active_reqs
+            draft_tokens = torch.cat(
+                [
+                    draft_tokens,
+                    torch.zeros(
+                        (pad_rows, k),
+                        dtype=draft_tokens.dtype,
+                        device=draft_tokens.device,
+                    ),
+                ],
+                dim=0,
+            )
         return [mtp_view.reshape(mtp_pool.shape)], draft_tokens
