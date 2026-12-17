@@ -989,6 +989,9 @@ def stage_block_table_uploads(
 
     n_tables = len(entries)
     n_mamba = len(mamba_geom)
+    ctx.staged_block_tables = {
+        gid: products[i] for i, (gid, _, _) in enumerate(entries)
+    }
     if n_mamba:
         states = products[n_tables : n_tables + n_mamba]
         rest = products[n_tables + n_mamba :]
