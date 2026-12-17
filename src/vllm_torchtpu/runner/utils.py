@@ -31,6 +31,12 @@ from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.additional_config_flags import DEFER_KV_CONNECTOR_INIT_KEY
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
+from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+    RAIDEN_RL_AUTO_H2D_KEY,
+    RAIDEN_RL_BIND_IP_KEY,
+    RAIDEN_RL_PARALLELISM_KEY,
+    RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+)
 from vllm_torchtpu.worker import cpu_pinning, kv_budget_pin
 
 logger = init_logger(__name__)
@@ -84,6 +90,10 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         DEFER_KV_CONNECTOR_INIT_KEY,
         cpu_pinning.KEY,
         kv_budget_pin.KEY,
+        RAIDEN_RL_AUTO_H2D_KEY,
+        RAIDEN_RL_PARALLELISM_KEY,
+        RAIDEN_RL_BIND_IP_KEY,
+        RAIDEN_RL_VERIFY_WEIGHTS_KEY,
     }
 )
 
