@@ -55,12 +55,17 @@ def cpu_vllm_config_context():
 
 @pytest.mark.parametrize("rotary_dim", [32, 64, 128, 192])
 def test_flat_rope_rows_preserve_logical_cos_sin_and_padding(rotary_dim):
+    from vllm.config import get_current_vllm_config
     from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+
+    from vllm_torchtpu import rope_in_graph_flag
 
     positions = 33
     cache = make_rope_cache(positions, rotary_dim=rotary_dim, theta=10000000.0)
     assert cache.shape == (positions, (rotary_dim + 127) // 128 * 128)
     assert cache.dtype == torch.bfloat16
+    # The reference is the precomputed table, which in-graph RoPE does not build.
+    get_current_vllm_config().additional_config[rope_in_graph_flag.KEY] = False
     with torch.device("cpu"):
         expected = RotaryEmbedding(
             head_size=rotary_dim,
