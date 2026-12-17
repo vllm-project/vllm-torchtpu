@@ -38,18 +38,18 @@ the flash padding) gets a distinct, equality-masked segment.
 
 import jax
 import torch
-import torch.nn.functional as F
 from torch.tpu import pallas
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 
 from vllm_torchtpu.kernels.flash_attention.kernel import SegmentIds, flash_attention
+from vllm_torchtpu.layers.adapter.flash_attention_utils import (
+    run_padded_flash_attention,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Flash kernel q-block size; the packed sequence is padded up to a multiple.
-_BLOCK_SIZE = 128
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
 
@@ -120,36 +120,10 @@ class TpuMMEncoderAttention(MMEncoderAttention):
         cu_seqlens: torch.Tensor | None,
     ) -> torch.Tensor:
         """q,k,v: ``[batch, seq, num_heads, head_dim]``; cu_seqlens packs images."""
-        bsz, seq_len, num_heads, head_dim = q.shape
-        pad = (-seq_len) % _BLOCK_SIZE  # flash kernel needs seq % 128 == 0
-        padded = seq_len + pad
-
-        # segment ids (compile-safe): seg[t] = number of cu_seqlens boundaries
-        # <= t. Real image i -> id i+1; flash-padding positions (>=
-        # cu_seqlens[-1]) -> the highest id. The kernel mask is pure equality, so
-        # real tokens attend only within their image and never to padding.
-        positions = torch.arange(padded, device=q.device)
-        if cu_seqlens is not None:
-            cu = cu_seqlens.to(positions.dtype)
-            seg = (positions[None, :] >= cu[:, None]).sum(dim=0).to(torch.int32)
-            seg = seg.unsqueeze(0).expand(bsz, padded).contiguous()
-        else:
-            seg = torch.zeros((bsz, padded), dtype=torch.int32, device=q.device)
-            seg[:, :seq_len] = 1
-
-        def _prep(x: torch.Tensor) -> torch.Tensor:
-            # [b, s, h, d] -> pad seq -> [b, h, s_pad, d]
-            if pad:
-                x = F.pad(x, (0, 0, 0, 0, 0, pad))
-            return x.permute(0, 2, 1, 3).contiguous()
-
         op = TpuMMEncoderAttention._vision_op
         # __init__ builds the shared op before any forward runs.
         assert op is not None
-        # Fold sm_scale into q so the op stays scale-agnostic.
-        out = op(_prep(q * self.scale), _prep(k), _prep(v), seg, seg)
-        out = out.permute(0, 2, 1, 3)  # [b, s_pad, h, d]
-        return out[:, :seq_len].contiguous()
+        return run_padded_flash_attention(op, q, k, v, cu_seqlens, self.scale)
 
     # vllm-torchtpu registers TpuPlatform as an out-of-tree plugin, so vLLM's
     # CustomOp.dispatch_forward routes to forward_oot. Alias forward_tpu to the
