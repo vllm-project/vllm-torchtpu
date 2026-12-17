@@ -16,6 +16,7 @@ the value is stripped; unset, "" and "0" are off; "1" is on; anything else
 raises."""
 
 import pytest
+
 from vllm_torchtpu import envs
 
 KEY = "QWEN4_EXP_PD_DRAFT_CACHE"
