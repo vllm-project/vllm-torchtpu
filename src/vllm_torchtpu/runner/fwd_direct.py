@@ -58,17 +58,19 @@ logger = init_logger(__name__)
 ACTIVE: FwdDirect | None = None
 MAX_KEYS = 32
 _MISS = object()
+_GUARD_MISS = object()
 
 # --- recorders --------------------------------------------------------------
 
 
 class _Recording:
-    __slots__ = ("thread", "exe_calls", "rw_calls")
+    __slots__ = ("thread", "exe_calls", "rw_calls", "aot_calls")
 
     def __init__(self) -> None:
         self.thread = threading.get_ident()
         self.exe_calls: list[tuple[Any, tuple, dict, Any]] = []
         self.rw_calls: list[tuple[Any, list, list]] = []
+        self.aot_calls: list[tuple[Any, tuple, dict]] = []
 
 
 _REC: _Recording | None = None
@@ -89,6 +91,22 @@ def register_executable_class(cls: type) -> None:
         if rec is not None and rec.thread == threading.get_ident():
             rec.exe_calls.append((self, args, kwargs, out))
         return out
+
+    _EXE_CLASSES[cls] = (orig, __call__)
+
+
+def register_aot_class(cls: type) -> None:
+    """Record calls of Dynamo's AOTCompiledFunction (vLLM's aot_compiled_fn)
+    during captures: the guard set and the frame arguments it is checked on."""
+    if cls in _EXE_CLASSES:
+        return
+    orig = cls.__dict__.get("__call__", cls.__call__)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        rec = _REC
+        if rec is not None and rec.thread == threading.get_ident():
+            rec.aot_calls.append((self, args, kwargs))
+        return orig(self, *args, **kwargs)
 
     _EXE_CLASSES[cls] = (orig, __call__)
 
@@ -331,6 +349,175 @@ def _build_ret(m: tuple, res: Any) -> Any:
     return items if m[1] is list else tuple(items)
 
 
+# --- Dynamo guards -------------------------------------------------------------
+
+# Leaf guards on tensors (shape / stride / dtype / device / aliasing: the key and
+# the source-slot checks cover the varying tensors, identity the invariant ones)
+# and TYPE_MATCH (kept on the path to any kept guard, dropped on dead ends).
+_DROPPED_GUARDS = frozenset(
+    {
+        "TENSOR_MATCH",
+        "DIMENSION_DYNAMIC_MARKING_GUARD",
+        "NO_TENSOR_ALIASING",
+        "TENSOR_ALIASING",
+        "TYPE_MATCH",
+    }
+)
+_REDUCED: dict[int, tuple[Any, Any, int, int]] = {}
+
+
+def reduce_guards(gmw: Any) -> tuple[Any, int, int]:
+    """(root, kept leaf guards, all leaf guards): a clone of a Dynamo guard
+    manager with every node that holds a guard on Python state (EQUALS_MATCH,
+    ID_MATCH, DICT_CONTAINS, LENGTH_CHECK, global state, ...) and the nodes on
+    the path to it; tensor-only nodes are left out."""
+    hit = _REDUCED.get(id(gmw))
+    if hit is not None and hit[0] is gmw:
+        return hit[1], hit[2], hit[3]
+    from torch._C._dynamo.guards import DictGuardManager
+
+    chosen: set[str] = set()
+    counts = [0, 0]
+
+    def kids(n: Any) -> list[Any]:
+        if isinstance(n, DictGuardManager):
+            out = []
+            for _, (k, v) in sorted(n.get_key_value_managers().items()):
+                out += [c for c in (k, v) if c is not None]
+            return out
+        return list(n.get_child_managers())
+
+    def visit(n: Any) -> tuple[bool, int]:
+        leaves = n.get_leaf_guards()
+        own = sum(1 for g in leaves if type(g).__name__ not in _DROPPED_GUARDS)
+        keep, below = own > 0, 0
+        for c in kids(n):
+            k, b = visit(c)
+            keep |= k
+            below += b
+        counts[1] += len(leaves)
+        if keep:
+            chosen.add(n.get_source())
+            return True, below + len(leaves)
+        return False, below
+
+    root = gmw.root
+    _, _ = visit(root)
+    chosen.add(root.get_source())
+    reduced = gmw.clone_with_chosen_sources(chosen)
+
+    def count(n: Any) -> int:
+        return len(n.get_leaf_guards()) + sum(count(c) for c in kids(n))
+
+    counts[0] = count(reduced)
+    _REDUCED[id(gmw)] = (gmw, reduced, counts[0], counts[1])
+    return reduced, counts[0], counts[1]
+
+
+@dataclasses.dataclass
+class _Guards:
+    owner: Any  # the AOTCompiledFunction / Dynamo cache entry checked
+    root: Any  # reduce_guards()
+    kept: int
+    total: int
+    args: list[tuple]  # frame argument slots (_classify)
+    kwargs: dict[str, tuple]
+    make_locals: Callable[[list, dict], dict]
+
+    def frame_args(self, kwargs: dict[str, Any], md: Any) -> tuple[list, dict]:
+        a = [_resolve(kwargs, md, v) if k == 1 else v for k, v in self.args]
+        kw = {
+            n: (_resolve(kwargs, md, v) if k == 1 else v)
+            for n, (k, v) in self.kwargs.items()
+        }
+        return a, kw
+
+    def check(self, kwargs: dict[str, Any], md: Any) -> bool:
+        a, kw = self.frame_args(kwargs, md)
+        return bool(self.root.check(self.make_locals(a, kw)))
+
+
+def _guard_plan(
+    rec: _Recording, model: Any, kwargs: dict[str, Any], srcs: dict[int, tuple]
+) -> _Guards:
+    """The guard set of the frame that ran: vLLM's aot_compiled_fn (served:
+    Dynamo's aot_compile keeps no global guards) or, for a torch.compile'd
+    module, its single Dynamo cache entry."""
+    if len(rec.aot_calls) > 1:
+        raise _Ineligible(f"{len(rec.aot_calls)} aot_compiled_fn calls in the forward")
+    if rec.aot_calls:
+        fn, a, kw = rec.aot_calls[0]
+        gmw = fn._artifacts.guard_manager
+        owner = fn
+
+        def make_locals(a: list, kw: dict, _fn: Any = fn) -> dict:
+            return _fn.prepare_f_locals(*a, **kw)
+
+    else:
+        orig = getattr(model, "_orig_mod", None)
+        if orig is None:
+            raise _Ineligible("no Dynamo guard set found for the forward")
+        import inspect
+
+        from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+
+        fwd = type(orig).forward
+        sig = inspect.signature(fwd)
+        a, kw = (orig,), dict(kwargs)
+
+        def make_locals(a: list, kw: dict, _sig: Any = sig) -> dict:
+            b = _sig.bind(*a, **kw)
+            b.apply_defaults()
+            return dict(b.arguments)
+
+        # The entry Dynamo ran: the only one whose full guards pass on this
+        # frame (others are other shapes / flag values and fail on it).
+        here = make_locals(list(a), dict(kw))
+        entries = [
+            e
+            for e in _debug_get_cache_entry_list(fwd.__code__)
+            if e.guard_manager.check(here)
+        ]
+        if len(entries) != 1:
+            raise _Ineligible(
+                f"{len(entries)} Dynamo cache entries pass on the forward's frame"
+            )
+        gmw, owner = entries[0].guard_manager, entries[0]
+
+    if gmw is None:
+        raise _Ineligible("the forward's guard manager is not loaded")
+    try:
+        root, kept, total = reduce_guards(gmw)
+    except Exception as ex:  # noqa: BLE001 - an unknown guard tree: never direct
+        raise _Ineligible(f"guard set not readable ({type(ex).__name__})") from ex
+    g = _Guards(
+        owner,
+        root,
+        kept,
+        total,
+        [_classify(x, srcs) for x in a],
+        {n: _classify(v, srcs) for n, v in kw.items()},
+        make_locals,
+    )
+    if not root.check(make_locals(list(a), dict(kw))):
+        raise _Ineligible("the reduced guard set fails on the capture's own frame")
+    return g
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Tensors (and the module) by identity, other constants by value."""
+    if a is b:
+        return True
+    if isinstance(a, (torch.Tensor, torch.nn.Module)) or isinstance(
+        b, (torch.Tensor, torch.nn.Module)
+    ):
+        return False
+    try:
+        return bool(a == b)
+    except Exception:  # noqa: BLE001 - e.g. an array constant
+        return False
+
+
 @dataclasses.dataclass
 class _Plan:
     exe: Any
@@ -342,6 +529,7 @@ class _Plan:
     ret: tuple
     disable_amp: bool
     shapes: list[tuple]  # (shape, dtype) per source slot of args, in order
+    guards: _Guards
 
     @property
     def n_varying(self) -> int:
@@ -360,6 +548,18 @@ class _Plan:
             return "other write-backs"
         if len(other.args) != len(self.args):
             return "another argument count"
+        if other.guards.owner is not self.guards.owner:
+            return "another Dynamo guard set"
+        for mine, theirs in zip(
+            self.guards.frame_args(kwargs, md), other.guards.frame_args(kwargs, md)
+        ):
+            pairs = (
+                zip(mine, theirs)
+                if isinstance(mine, list)
+                else ((mine.get(n, _MISS), theirs[n]) for n in theirs)
+            )
+            if len(mine) != len(theirs) or not all(_same(a, b) for a, b in pairs):
+                return "other guarded frame arguments"
         for what, mine, theirs in (
             ("argument", self.args, other.args),
             ("write-back destination", self.dsts, other.dsts),
@@ -367,20 +567,14 @@ class _Plan:
             want = self.resolve(kwargs, md, mine)
             got = other.resolve(kwargs, md, theirs)
             for i, (a, b) in enumerate(zip(want, got)):
-                if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
-                    if a is not b:
-                        return f"{what} {i} is another tensor"
-                elif a is not b:
-                    try:
-                        same = bool(a == b)
-                    except Exception:  # noqa: BLE001 - e.g. an array constant
-                        same = False
-                    if not same:
-                        return f"{what} {i} changed"
+                if not _same(a, b):
+                    return f"{what} {i} is another object or value"
         return None
 
 
-def build_plan(rec: _Recording, kwargs: dict[str, Any], md: Any, out: Any) -> _Plan:
+def build_plan(
+    rec: _Recording, kwargs: dict[str, Any], md: Any, out: Any, model: Any = None
+) -> _Plan:
     if len(rec.exe_calls) != 1:
         raise _Ineligible(f"{len(rec.exe_calls)} executable calls in the forward")
     if len(rec.rw_calls) != 1:
@@ -424,7 +618,10 @@ def build_plan(rec: _Recording, kwargs: dict[str, Any], md: Any, out: Any) -> _P
             raise _Ineligible(f"unregistered executable class {type(exe).__name__}")
         runner = lambda a, _o=orig, _e=exe: _o(_e, *a)  # noqa: E731
     shapes = [(a.shape, a.dtype) for (k, _), a in zip(args, flat) if k == 1]
-    return _Plan(exe, runner, boxed, args, dsts, src_idx, ret, disable_amp, shapes)
+    guards = _guard_plan(rec, model, kwargs, srcs)
+    return _Plan(
+        exe, runner, boxed, args, dsts, src_idx, ret, disable_amp, shapes, guards
+    )
 
 
 class _Compiled:
@@ -441,6 +638,7 @@ class _Compiled:
         "ret",
         "amp",
         "ret_i",
+        "guards",
     )
 
     def __init__(self, p: _Plan):
@@ -457,8 +655,11 @@ class _Compiled:
         self.ret = p.ret
         self.ret_i = p.ret[1] if p.ret[0] == "t" else None
         self.amp = p.disable_amp
+        self.guards = p.guards
 
     def run(self, kwargs: dict[str, Any], md: Any) -> Any:
+        if not self.guards.check(kwargs, md):
+            return _GUARD_MISS
         args = self.base[:]
         for i, root, steps, shape, dtype in self.var:
             t = _resolve(kwargs, md, (root, steps))
@@ -530,7 +731,7 @@ class FwdDirect:
     def __init__(
         self,
         mode: int = 1,
-        recheck: int = 256,
+        recheck: int = 32,
         attn_metadata_fn: Callable[[], Any] | None = None,
     ) -> None:
         self.mode = int(mode)
@@ -538,7 +739,14 @@ class FwdDirect:
         self.recheck = int(recheck)
         self.md_fn = attn_metadata_fn or _default_attn_metadata
         self.entries: dict[tuple, _Entry] = {}
-        self.stats = {"direct": 0, "capture": 0, "torch": 0, "miss": 0, "off": 0}
+        self.stats = {
+            "direct": 0,
+            "capture": 0,
+            "torch": 0,
+            "miss": 0,
+            "guard_miss": 0,
+            "off": 0,
+        }
         self._proofs = 0
 
     def __call__(self, model: Callable[..., Any], **kwargs: Any) -> Any:
@@ -558,6 +766,11 @@ class FwdDirect:
             e.calls += 1
             if not (self.recheck and e.calls % self.recheck == 0):
                 out = e.compiled.run(kwargs, md)
+                if out is _GUARD_MISS:
+                    # Python state Dynamo guards on changed: the normal path
+                    # (which raises for an aot_compiled_fn whose guards fail).
+                    self.stats["guard_miss"] += 1
+                    return model(**kwargs)
                 if out is not _MISS:
                     self.stats["direct"] += 1
                     if not e.proved:
@@ -592,7 +805,7 @@ class FwdDirect:
                 else:
                     cls.__call__ = saved
         try:
-            plan = build_plan(rec, kwargs, md, out)
+            plan = build_plan(rec, kwargs, md, out, model)
         except _Ineligible as ex:
             self._off(key, e, str(ex))
             return out
@@ -625,7 +838,7 @@ class FwdDirect:
         p = e.plan
         logger.info(
             "TPU_HOST_FWD_DIRECT=%d: first direct call #%d key=%s n_args=%d "
-            "n_varying=%d n_mutated=%d md_objs=%s (recheck every %d).",
+            "n_varying=%d n_mutated=%d md_objs=%s guards=%d/%d (recheck every %d).",
             self.mode,
             self._proofs,
             _short_key(key),
@@ -633,6 +846,8 @@ class FwdDirect:
             p.n_varying,
             len(p.dsts),
             len(_desc_md(md)[2]) if type(md) is dict else type(md).__name__,
+            p.guards.kept,
+            p.guards.total,
             self.recheck,
         )
 
@@ -660,6 +875,9 @@ def install_fwd_direct(mode: int | None = None, recheck: int | None = None) -> N
         pass
     else:
         register_executable_class(TorchTpuCompiledExecutable)
+    from torch._dynamo.aot_compile import AOTCompiledFunction
+
+    register_aot_class(AOTCompiledFunction)
     ACTIVE = FwdDirect(mode, recheck)
     logger.warning(
         "TPU_HOST_FWD_DIRECT=%d on: warm backbone forwards call the compiled "

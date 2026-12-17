@@ -277,7 +277,7 @@ if TYPE_CHECKING:
     TPU_HOST_SPLIT_DIRECT_CALL: bool = False
     TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
     TPU_HOST_FWD_DIRECT: int = 0
-    TPU_HOST_FWD_DIRECT_RECHECK: int = 256
+    TPU_HOST_FWD_DIRECT_RECHECK: int = 32
     TPU_HOST_PREP_REUSE_VERSION: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
@@ -2406,9 +2406,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # predicts, 2 = after nine. 0 = off.
     "TPU_HOST_FWD_DIRECT": env_nonnegative_int("TPU_HOST_FWD_DIRECT", 0),
     # Every Nth direct call of a key runs the normal path and checks that the
-    # recorded tuple still predicts it (0 = never).
+    # recorded tuple still predicts it (0 = never). 32 for served mode 2.
     "TPU_HOST_FWD_DIRECT_RECHECK": env_nonnegative_int(
-        "TPU_HOST_FWD_DIRECT_RECHECK", 256
+        "TPU_HOST_FWD_DIRECT_RECHECK", 32
     ),
     # Pin each worker's host threads near its chip after warmup: "numa" (the
     # CPUs of the chip's NUMA node) or "core" (the step thread alone on one
