@@ -199,7 +199,8 @@ def test_the_table_paths_follow_their_parent_switches(monkeypatch, env, section,
     monkeypatch.delenv("TPU_BATCHED_RPA_VERIFY_BLOCK", raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    assert ds.get(_config(section)).paths == paths
+    batched_rpa = _BATCHED_RPA_FAST_PATHS | {"draft_one_query"}
+    assert ds.get(_config(section)).paths & batched_rpa == paths
 
 
 def test_the_off_list_leaves_draft_one_query_off(monkeypatch):
@@ -213,3 +214,20 @@ def test_an_invalid_verify_block_refuses_when_the_switches_resolve(monkeypatch, 
     monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", value)
     with pytest.raises(ValueError, match="TPU_BATCHED_RPA_VERIFY_BLOCK"):
         ds.get(_config())
+
+
+@pytest.mark.parametrize(
+    "env,section,on",
+    [
+        ({}, {"enabled": True}, True),
+        ({}, {"enabled": True, "off": ["embed_rows"]}, False),
+        # TPU_DP_VOCAB_PARALLEL alone keeps its reduce-scatter lookup.
+        ({"TPU_DP_VOCAB_PARALLEL": "1"}, None, False),
+        ({}, None, False),
+    ],
+)
+def test_fast_paths_turn_on_embed_rows(monkeypatch, env, section, on):
+    monkeypatch.delenv("TPU_DP_VOCAB_PARALLEL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert ds.get(_config(section)).path("embed_rows") is on

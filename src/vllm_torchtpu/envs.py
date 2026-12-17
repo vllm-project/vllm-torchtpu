@@ -847,9 +847,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # argmax (runner/greedy_top_tokens.py) instead of gathering the logits.
     "TPU_GREEDY_TOP_TOKENS": env_bool("TPU_GREEDY_TOP_TOKENS"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
-    # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
-    # ignored with PP, context parallelism, speculative decoding, LoRA, pooling
-    # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
+    # group) instead of the TP group. Needs DP with EP (lockstep DP engines).
+    # Under speculative decoding only the embedding, with an EAGLE or MTP draft
+    # sharded over the TP group (TP > 1) and untied embeddings; ignored with
+    # PP, context parallelism, other speculative decoding, LoRA, pooling or
+    # multimodal models, or TPU_GREEDY_TOP_TOKENS. tpu_decode_fast_paths adds
+    # the owned-row lookup (decode path embed_rows, decode_switches.PATHS). See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
     # Enable TpuDpScheduler.
