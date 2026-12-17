@@ -34,7 +34,6 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
-from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -893,23 +892,6 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
     assert worker.determine_available_memory() == 6 * utils.GBYTES
 
 
-def test_determine_available_memory_reserves_the_megakernel(monkeypatch):
-    """The megakernel's compiled steps and bind buffers are allocated at
-    capture_model, after profile_run, so the KV cache leaves room for them."""
-    worker = _ep_dp_worker(
-        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
-    )
-    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0,
-        lora_slot_write=0,
-        pp_handoff=0,
-        routed_experts=0,
-        megakernel=utils.GBYTES,
-    )
-
-    assert worker.determine_available_memory() == 6 * utils.GBYTES
-
-
 @pytest.mark.parametrize(
     "sized, expected",
     [
@@ -929,10 +911,7 @@ def test_determine_available_memory_takes_the_model_adapter_budget(
         monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=utils.GBYTES,
-        lora_slot_write=0,
-        pp_handoff=0,
-        routed_experts=0,
+        kv_connector=utils.GBYTES, lora_slot_write=0, pp_handoff=0, routed_experts=0
     )
 
     class Adapter(ModelAdapter):
