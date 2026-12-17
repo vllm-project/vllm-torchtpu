@@ -1268,6 +1268,7 @@ class TpuPlatform(Platform):
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
+            additional_config_flags.DP_VOCAB_EMBED_ROWS_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.

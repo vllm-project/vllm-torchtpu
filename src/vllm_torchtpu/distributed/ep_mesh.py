@@ -369,6 +369,15 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     return mesh
 
 
+def built_ep_mesh_orders() -> tuple[tuple[int, ...], ...]:
+    """The device ids, in mesh order, of every mesh `build_ep_mesh` has built.
+
+    A JAX op over another mesh can join a compiled program holding ops over
+    these only if its mesh orders the same devices the same way.
+    """
+    return tuple(device_ids for _, device_ids in _MESH_CACHE)
+
+
 def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     """A cached 1-device mesh over the local TPU at world_size 1, or None.
 
