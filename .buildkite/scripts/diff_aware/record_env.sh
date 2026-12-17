@@ -13,23 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Arms the function recorder (fnrec.py) for diff-aware test selection, so a
-# CI step records which vllm_torchtpu and tests/ functions it ran, and which
-# of their lines.
-#
-# Sourced, never executed, by the pod program in .buildkite/kubernetes/run.sh,
-# from the repo root and before the step's command. Sourcing adds no process:
-# the integration scripts kill -9 every process whose command line names
-# python or vllm, except themselves and their parent, so a wrapper process
-# around the step would be killed and take its recordings with it.
-#
-# Does nothing unless CI_DIFF_AWARE_RECORD=1. Recordings go under
-# diff_aware_recordings/fnrec/<step key>/<parallel job>/, and on success this
-# sets diff_aware_upload to that top directory, which the pod program uploads
-# after the step. ARTIFACTS_DIR is left alone: some steps read it, and one
-# sets it empty on purpose. A pod without buildkite-agent (the prod image)
-# could not upload, so it is not recorded. Nothing here may fail the step: a
-# failed install warns and the step runs unrecorded.
+# Sourced (never executed) from the repo root by .buildkite/kubernetes/run.sh so
+# it adds no process; integration scripts kill -9 processes naming python/vllm.
+# Nothing here may fail the step, and ARTIFACTS_DIR stays untouched.
+# See .buildkite/README.md ("Recording which code each step runs").
 
 if [ "${CI_DIFF_AWARE_RECORD:-}" = "1" ]; then
   if ! command -v buildkite-agent >/dev/null 2>&1; then

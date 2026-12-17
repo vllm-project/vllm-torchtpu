@@ -301,14 +301,15 @@ class _GranuleStateRef(BaseBufferedRef):
         its last (lane) axis stays intact. That gives three cases:
 
           * Unified pool: 128 words (one lane row). Region offsets are in lane
-            rows, and `ref` is the KV pool, not the state. The wrapper requires
-            d_v == 128 for the unified pool.
+            rows, and `ref` is the KV pool, not the state. Recurrent states
+            always use a compact VMEM window (see `create_allocs`),
+            whose last axis is already 128 words.
           * Dense, last axis of exactly 128 words: one row per granule.
           * Dense, last axis > 128 words: the whole row, since one row already
             spans several tiles. This covers an fp32 recurrent state with
             d_v > 128 (e.g. OLMo 3.5's 512) and the fp32 conv state of every
             dense model, whose last axis is the conv width (q + k + v channels).
-            The wrapper rejects a bf16 recurrent state with d_v > 128.
+            The wrapper rejects a dense bf16 recurrent state with d_v > 128.
         """
         num_lanes = pltpu.get_tpu_info().num_lanes
         if self.cfg.is_shared:
@@ -578,6 +579,16 @@ def create_allocs(
         cfg.kq_head_dim // packing,
         cfg.v_head_dim,
     )
+    if cfg.is_shared:
+        # Split each row into 128-lane chunks (one for d_v == 128) so the
+        # window's bytes are row-major and match the pool (see
+        # `vmem_ldst.load_compact_rows`).
+        recurrent_shape = (
+            *recurrent_shape[:-1],
+            cfg.v_head_dim // cfg.num_lanes,
+            1,
+            cfg.num_lanes,
+        )
     state_in_partial = functools.partial(
         StateInBufferedRef.input,
         buffer_count=pipeline_mode.buffer_count,

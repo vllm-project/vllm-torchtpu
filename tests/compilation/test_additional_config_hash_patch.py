@@ -31,6 +31,7 @@ from vllm_torchtpu.additional_config_flags import (
     EMIT_PLACEMENT_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
+from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.runner.utils import (
     FRONTEND_OPTIONS_SECTION,
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
@@ -234,6 +235,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        tpu_multiport_dp.SECTION,
         FRONTEND_OPTIONS_SECTION,
         WORKER_OPTIONS_SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS

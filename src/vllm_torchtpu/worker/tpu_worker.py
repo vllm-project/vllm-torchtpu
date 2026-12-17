@@ -1423,6 +1423,22 @@ class TPUWorker(WorkerBase):
         """Return post-H2D verification checksums from the transfer engine."""
         return self._require_weight_transfer_engine().last_checksums
 
+    def get_weight_mesh_shapes(self) -> dict[str, list[int]]:
+        """Return {parameter_name: mesh_shape} for all bindable weights.
+
+        Read-only: reads layouts from the weight manifest without binding
+        Raiden, so the orchestrator can align trainer sharding before Round 0.
+        """
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import weight_mesh_shapes
+
+        return weight_mesh_shapes(
+            self.get_model(),
+            coords=_resolve_sharding_coords(self),
+            parallel_config=self.vllm_config.parallel_config,
+            model_config=self.vllm_config.model_config,
+            vllm_config=self.vllm_config,
+        )
+
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():
             return None
