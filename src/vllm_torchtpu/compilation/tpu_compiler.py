@@ -325,6 +325,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
     "vllm_torchtpu/gdn_pool_layout.py",
+    # `PATHS` decides which kernel variant a decode path's env setting
+    # traces (the GDN ops resolve it when they are built).
+    "vllm_torchtpu/decode_switches.py",
     # `resolve_subpage_packing_block_size` decides whether the RPA op is built
     # with a `subpage_split`, which scales its block tables. The packed and
     # padded layouts can share pool and block-table shapes.

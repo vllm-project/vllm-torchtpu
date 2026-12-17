@@ -48,6 +48,19 @@ class Dtypes:
     conv_state: jnp.dtype
 
 
+def window_tile_fits(
+    dim_size: int, kq_head_dim: int, v_head_dim: int, num_lanes: int
+) -> bool:
+    """Whether window_tile can compute the GDN verify windows of a geometry:
+    heads one lane row wide, and qkv rows (`dim_size / num_lanes`) that fill
+    whole vector registers of 8 rows."""
+    return (
+        kq_head_dim == num_lanes
+        and v_head_dim == num_lanes
+        and dim_size % (8 * num_lanes) == 0
+    )
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class GDNConfig:
@@ -86,6 +99,10 @@ class GDNConfig:
     num_lanes: int = 128
     # Column width of the target TPU matrix unit (MXU).
     mxu_column_size: int = 256
+    # GDN verify-window tiles run window_tile (`per_head_windows`): one
+    # window position and one value head at a time, with dense activations.
+    # False computes them in wrapper.inner_kernel like every other tile.
+    window_tile: bool = False
 
     @property
     def pair_v_heads(self) -> bool:
@@ -213,6 +230,8 @@ class GDNConfig:
         # Windows of different sizes compile to different kernels; keep them
         # distinguishable in profiles.
         suffix = f"_w{self.window_size}" if self.window_size > 1 else ""
+        if self.per_head_windows:
+            suffix += "_wt"
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
         if self.is_kda and self.beta_scale != 1.0:
@@ -259,6 +278,20 @@ class GDNConfig:
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
+    @property
+    def per_head_windows(self) -> bool:
+        """Whether window_tile computes this tile: GDN verify windows with
+        `window_tile` set, whose geometry `window_tile_fits`."""
+        return (
+            self.window_tile
+            and self.mode == GDNMode.BATCHED
+            and self.window_size > 1
+            and not self.is_kda
+            and window_tile_fits(
+                self.dim_size, self.kq_head_dim, self.v_head_dim, self.num_lanes
+            )
+        )
+
     @classmethod
     def get_vmem_limit_bytes(
         cls,
@@ -302,7 +335,28 @@ class GDNConfig:
             carry_conv_scratch = pltpu.VMEM(conv_shape, jnp.float32)
             carry_recurrent_scratch = pltpu.VMEM(recurrent_shape, jnp.float32)
 
+        # window_tile: the state of each head as the window advances, each
+        # sequence's conv inputs (previous taps, then the window's tokens)
+        # and the conv weights and bias, dense.
+        window_scratches = None
+        if self.per_head_windows:
+            rows = self.dim_size // self.num_lanes
+            window_scratches = (
+                pltpu.VMEM(recurrent_shape, jnp.float32),
+                pltpu.VMEM(
+                    (
+                        self.seq_tile_size,
+                        self.chunk_size + self.prev_kernel_size,
+                        rows,
+                        self.num_lanes,
+                    ),
+                    jnp.float32,
+                ),
+                pltpu.VMEM((self.kernel_size + 1, rows, self.num_lanes), jnp.float32),
+            )
+
         return dict(
             carry_conv_scratch_ref=carry_conv_scratch,
             carry_recurrent_scratch_ref=carry_recurrent_scratch,
+            window_scratch_refs=window_scratches,
         )
