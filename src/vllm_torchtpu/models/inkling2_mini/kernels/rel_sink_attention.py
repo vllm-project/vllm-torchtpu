@@ -75,6 +75,11 @@ class BlockSizes:
 
 # Double-buffered KV blocks of the decode kernel's sequences.
 _DECODE_KV_BUDGET_BYTES = 32 << 20
+# Mixed calls of at least this many (padded) tokens get wide blocks: 256-token
+# query blocks and, with a window, one compute tile per query block. Their
+# code is several times larger, which costs every attention call of the
+# program; smaller buckets are decode steps whose mixed call is mostly empty.
+WIDE_MIXED_MIN_TOKENS = 1024
 
 
 def default_block_sizes(
@@ -85,9 +90,11 @@ def default_block_sizes(
     decode: bool,
     num_kv_heads: int = 1,
     head_dim: int = 128,
+    num_tokens: int = 0,
 ) -> BlockSizes | None:
     """None for decode when one sequence's keys do not fit the decode kernel's
-    budget as one block; its decodes then run in the mixed kernel."""
+    budget as one block; its decodes then run in the mixed kernel. Mixed blocks
+    depend on the call's padded ``num_tokens`` (``WIDE_MIXED_MIN_TOKENS``)."""
     max_kv = pages_per_seq * page_size
     if decode:
         # One block per sequence, in whole lane groups (``_decode_kernel``).
@@ -100,12 +107,13 @@ def default_block_sizes(
         block_bytes = 2 * bkv * num_kv_heads * 2 * head_dim * 2
         seqs = min(8, _DECODE_KV_BUDGET_BYTES // block_bytes)
         return BlockSizes(1, bkv, bkv_c, decode=True, seqs=seqs) if seqs else None
-    bq = 128
+    wide = num_tokens >= WIDE_MIXED_MIN_TOKENS
+    bq = 256 if wide else 128
     if sliding_window is not None:
         # Pages spanned by the keys of one query block.
         pages = _cdiv(sliding_window + bq - 1 + page_size - 1, page_size)
         bkv = min(pages * page_size, max_kv)
-        bkv_c = min(2 * page_size, bkv)
+        bkv_c = bkv if wide else min(2 * page_size, bkv)
     else:
         # Capped in tokens (not below a page) for large pages and many KV heads.
         bkv = min(32 * page_size, max(4096, page_size), max_kv)
@@ -1022,7 +1030,7 @@ def _call(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
-            vmem_limit_bytes=None if interpret else _vmem_limit(scratch),
+            vmem_limit_bytes=None if interpret else _vmem_limit(scratch, bs),
         ),
         out_shape=[
             jax.ShapeDtypeStruct((num_kv_heads, group, num_tokens, head_dim), q.dtype),
@@ -1039,7 +1047,7 @@ def _call(
 _VMEM_TEMP_BYTES = 8 << 20
 
 
-def _vmem_limit(scratch) -> int:
+def _vmem_limit(scratch, bs: BlockSizes) -> int:
     """The scoped VMEM a call reserves: its scratch plus temporaries. Not the
     whole VMEM: that would also evict what XLA keeps resident across the call
     (the short-conv states, which then ran from HBM ~45% slower per access)."""
@@ -1048,7 +1056,13 @@ def _vmem_limit(scratch) -> int:
         for buf in scratch
         if buf.memory_space == pltpu.VMEM
     )
-    limit = _align(used + _VMEM_TEMP_BYTES, 1 << 20)
+    temps = _VMEM_TEMP_BYTES
+    if not bs.decode:
+        # A few fp32 tiles of query rows x bias width (scores, bias, weights);
+        # 3 heads (the TP8 shard) at the wide blocks need ~14 MiB.
+        heads = scratch[1].shape[3]
+        temps = max(temps, 3 * heads * bs.bq * _bias_width(bs) * 4)
+    limit = _align(used + temps, 1 << 20)
     return min(limit, pltpu.get_tpu_info().vmem_capacity_bytes)
 
 
@@ -1112,7 +1126,7 @@ def rel_sink_ragged_paged_attention(
         head_dim=head_dim,
     )
     mixed_bs = mixed_block_sizes or default_block_sizes(
-        page_size, pages_per_seq, sliding_window, decode=False
+        page_size, pages_per_seq, sliding_window, decode=False, num_tokens=num_tokens
     )
     if decode_bs is None:
         num_decode = jnp.int32(0)

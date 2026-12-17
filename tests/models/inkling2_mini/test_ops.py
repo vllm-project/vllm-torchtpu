@@ -309,11 +309,16 @@ def _kernel_case(
     [
         (3, 1, 128, 1024, 1024, 512),  # the TP8 shard of the real model
         (3, 1, 128, None, 1024, 512),
+        (3, 1, 128, 1024, 1024, 1024),  # wide mixed blocks
+        (3, 1, 128, None, 1024, 1024),
         (4, 2, 16, 40, 48, 256),
         (4, 2, 16, None, 24, 256),
     ],
-    ids=["model-sliding", "model-global", "small-sliding", "small-global"],
-)
+    ids=[
+        "model-sliding", "model-global", "model-sliding-wide", "model-global-wide",
+        "small-sliding", "small-global",
+    ],
+)  # fmt: skip
 def test_kernel_matches_reference(
     heads, kv_heads, page_size, window, rel_extent, num_tokens, split, rel_dtype
 ) -> None:
@@ -342,7 +347,7 @@ def test_kernel_matches_reference(
 
     tables = np.asarray(args[7]).reshape(len(reqs) + 2, -1)
     bq = rel_sink_attention.default_block_sizes(
-        page_size, tables.shape[1], window, decode=False
+        page_size, tables.shape[1], window, decode=False, num_tokens=num_tokens
     ).bq
     for i, req in enumerate(reqs):
         first = req.context
@@ -402,18 +407,22 @@ def test_decode_block_sizes(page_size, pages_per_seq, window, kv_heads, fits) ->
 
 
 @pytest.mark.parametrize(
-    "page_size, pages_per_seq, window, expected",
+    "page_size, pages_per_seq, window, num_tokens, expected",
     [
-        (128, 64, 1024, (128, 1280, 256)),  # the served TP8 shard
-        (128, 64, None, (128, 4096, 1024)),
-        (256, 64, None, (128, 4096, 1024)),
-        (16, 24, 40, (128, 192, 32)),
+        (128, 64, 1024, 32, (128, 1280, 256)),  # the served TP8 shard
+        (128, 64, None, 32, (128, 4096, 1024)),
+        (128, 64, 1024, 8192, (256, 1408, 1408)),  # wide: one tile per block
+        (128, 64, None, 8192, (256, 4096, 1024)),
+        (256, 64, None, 128, (128, 4096, 1024)),
+        (16, 24, 40, 512, (128, 192, 32)),
+        (16, 24, 40, 1024, (256, 320, 320)),
     ],
 )
-def test_mixed_block_sizes(page_size, pages_per_seq, window, expected) -> None:
-    """The mixed kernel's blocks: whole pages, whole tiles, capped in tokens."""
+def test_mixed_block_sizes(page_size, pages_per_seq, window, num_tokens, expected):
+    """The mixed kernel's blocks: whole pages, whole tiles, capped in tokens;
+    wide blocks from ``WIDE_MIXED_MIN_TOKENS`` padded tokens."""
     bs = rel_sink_attention.default_block_sizes(
-        page_size, pages_per_seq, window, decode=False
+        page_size, pages_per_seq, window, decode=False, num_tokens=num_tokens
     )
     assert (bs.bq, bs.bkv, bs.bkv_c) == expected
     assert bs.bkv % page_size == 0 and bs.bkv % bs.bkv_c == 0
