@@ -37,8 +37,12 @@ from vllm_torchtpu.layers.core.ragged_a2a_moe import (
     DP_AXIS,
     TP_AXIS,
     _capacity_overflow,
+    _member_index,
     exchange_capacity,
+    owner_dests,
     ragged_a2a_moe,
+    route_plan,
+    streamed_dests,
 )
 
 HIDDEN = 2048
@@ -165,6 +169,97 @@ def test_dropped_padded_rows_keep_the_capacity_exchange(num_real):
         assert not overflow[False]
 
 
+@pytest.mark.parametrize("combine", ["streamed", "owner"])
+@pytest.mark.parametrize("dp_size,tp_size,local", [(8, 4, 16), (2, 4, 64), (4, 2, 8)])
+def test_dropped_rows_reach_no_member_and_plan_no_route(
+    combine, dp_size, tp_size, local
+):
+    """Id -1 rows need no member of any TP rank's group, and the sorted plan of
+    every rank computes none of their routes; the real rows' plan is that of
+    the same step without the padded rows."""
+    num_tokens, num_padded, topk = 24, 9, 10
+    num_experts = dp_size * tp_size * local
+    hot, hot_w = _hot_routing(
+        np.random.default_rng(5),
+        dp_size,
+        num_tokens,
+        num_padded,
+        num_experts,
+        topk,
+        drop=False,
+    )
+    ids, _ = _hot_routing(
+        np.random.default_rng(5),
+        dp_size,
+        num_tokens,
+        num_padded,
+        num_experts,
+        topk,
+        drop=True,
+    )
+    assert (
+        ids[:, : num_tokens - num_padded] == hot[:, : num_tokens - num_padded]
+    ).all()
+    gathered = jnp.asarray(ids)
+    mesh = dict(dp_size=dp_size, tp_size=tp_size, local_num_experts=local)
+    for ep_rank in range(dp_size * tp_size):
+        member_index = functools.partial(
+            _member_index,
+            ep_rank=jnp.int32(ep_rank),
+            dp_size=dp_size,
+            tp_size=tp_size,
+            local_num_experts=local,
+        )
+        # The padded tokens reach no member of the group.
+        member = np.asarray(member_index(gathered))
+        assert (member[:, num_tokens - num_padded :] == dp_size).all()
+        if combine == "owner":
+            dests = functools.partial(owner_dests, **mesh)
+        else:
+            dests = functools.partial(
+                streamed_dests, member_index=member_index, dp_size=dp_size
+            )
+        slots = dp_size * num_tokens
+        in_row = jnp.arange(slots, dtype=jnp.int32).reshape(dp_size, num_tokens)
+        es = jnp.asarray([ep_rank * local], jnp.int32)
+        # As the op plans it: no weights, so the id -1 alone drops the rows.
+        plan = route_plan(
+            gathered,
+            in_row,
+            jnp.bool_(True),
+            es,
+            dests,
+            local_num_experts=local,
+            routes=slots * topk,
+            rows=slots,
+            gathered_weights=None,
+        )
+        token_sorted, group_sizes, _, _ = (np.asarray(a) for a in plan)
+        n = int(group_sizes.sum())
+        computed = token_sorted[:n]
+        assert ((computed % num_tokens) < num_tokens - num_padded).all()
+        # The same routes as the step whose padded rows route but are skipped
+        # as zero-weight rows.
+        hot_w[:, num_tokens - num_padded :] = 0
+        ref = route_plan(
+            jnp.asarray(hot),
+            in_row,
+            jnp.bool_(True),
+            es,
+            dests,
+            local_num_experts=local,
+            routes=slots * topk,
+            rows=slots,
+            gathered_weights=jnp.asarray(hot_w, jnp.bfloat16),
+        )
+        # The routes per local expert in full, then the computed routes.
+        np.testing.assert_array_equal(group_sizes, np.asarray(ref[1]))
+        for i in (0, 2, 3):
+            np.testing.assert_array_equal(
+                np.asarray(plan[i])[:n], np.asarray(ref[i])[:n]
+            )
+
+
 def _tp_sum_f32(a):
     """[dp, tp, S, H] bf16 -> [dp, S, H]: f32 sum in rank order, one rounding."""
     acc = a[:, 0].astype(np.float32)
@@ -175,13 +270,17 @@ def _tp_sum_f32(a):
 
 @pytest.mark.multichip
 @pytest.mark.parametrize(
-    "combine,topk",
+    "combine,topk,sorted_plan,row_copy",
     [
-        ("partials", 2),
-        ("partials", 10),
-        ("streamed", 10),
-        ("owner", 2),
-        ("owner", 10),
+        ("partials", 2, False, False),
+        ("partials", 10, False, False),
+        ("streamed", 10, False, False),
+        ("streamed", 10, True, False),
+        ("streamed", 10, True, True),
+        ("owner", 2, False, False),
+        ("owner", 10, False, False),
+        ("owner", 10, True, False),
+        ("owner", 10, True, True),
     ],
 )
 @pytest.mark.parametrize(
@@ -196,6 +295,8 @@ def _tp_sum_f32(a):
 def test_dropped_padded_rows_keep_real_rows(
     combine,
     topk,
+    sorted_plan,
+    row_copy,
     dp_size,
     tp_size,
     num_tokens,
@@ -253,6 +354,9 @@ def test_dropped_padded_rows_keep_real_rows(
         route_factor=route_factor,
         streamed_combine=combine == "streamed",
         owner_combine=combine == "owner",
+        sorted_plan=sorted_plan,
+        row_gather=row_copy,
+        row_scatter=row_copy,
     )
     kwargs = {}
     if combine == "owner":

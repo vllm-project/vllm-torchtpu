@@ -17,9 +17,13 @@ A path is a change whose only effect is how fast a decode step runs. Each
 belongs to one parent switch, which turns it on; ``TPU_DECODE_FAST_PATHS_OFF``
 (a comma list of path names) turns single paths off again. ``PATHS`` is the one
 list of names, and ``PARENTS`` reads each parent switch from ``envs``.
-The ragged exchange's streamed and owner combines are the exception: they
-also change the order, and the owner combine the precision, of the additions
-that sum a token's outputs.
+Some of the ragged exchange's paths are the exception: its streamed and owner
+combines also change the order, and the owner combine the precision, of the
+additions that sum a token's outputs; the unquantized layers it takes return
+partials that can round differently.
+A path that needs another path (``Path.needs``) is refused without it; a path
+that acts only with a layer's own decision (the owner tail) follows that
+decision in ``exchange_keywords``.
 
 Imports only ``envs``, so the resolution runs without a device.
 """
@@ -42,11 +46,12 @@ OWNER_COMBINE_ATTR = "_tpu_owner_combine"
 @dataclasses.dataclass(frozen=True)
 class Path:
     """A path: its name in the off list, the switch that turns it on, and
-    what it does."""
+    what it does; ``needs`` names a path it cannot run without."""
 
     name: str
     parent: str
     what: str
+    needs: str = ""
 
 
 # Each parent switch, and how to read whether it is on.
@@ -61,6 +66,40 @@ PATHS: tuple[Path, ...] = (
         RAGGED_A2A,
         "the fused expert kernel sends each output row to the rank that sent "
         "its token, which sums them (unused where the owner combine is on)",
+    ),
+    Path(
+        "a2a_sorted_plan",
+        RAGGED_A2A,
+        "the expert side orders its routes with one sort over the group's "
+        "gathered routing",
+    ),
+    Path(
+        "a2a_row_gather",
+        RAGGED_A2A,
+        "a row-DMA kernel copies the routes' token rows out of the receive buffer",
+        needs="a2a_sorted_plan",
+    ),
+    Path(
+        "a2a_row_scatter",
+        RAGGED_A2A,
+        "one kernel writes the send buffer",
+        needs="a2a_sorted_plan",
+    ),
+    Path(
+        "a2a_send_rows_minor",
+        RAGGED_A2A,
+        "the row scatter builds its send index with the send rows on the minor axis",
+        needs="a2a_row_scatter",
+    ),
+    Path(
+        "a2a_routing_dma",
+        RAGGED_A2A,
+        "one kernel of remote DMAs all-gathers the packed routing",
+    ),
+    Path(
+        "a2a_unquantized",
+        RAGGED_A2A,
+        "unquantized layers without expert biases take the exchange",
     ),
     Path(
         "a2a_owner_combine",
@@ -106,12 +145,18 @@ def _off_list(off: str, paths: tuple[Path, ...]) -> frozenset[str]:
 
 def resolve(parents: Mapping[str, bool], off: str, paths: tuple[Path, ...]) -> Switches:
     """The switches that ``parents`` (each parent switch's value) and ``off``
-    (the off list) set. Refuses an unknown name in the off list."""
+    (the off list) set. Refuses an unknown name in the off list and a path
+    that is on without the path it needs."""
     names = tuple(p.name for p in paths)
     off_names = _off_list(off, paths)
     on = frozenset(
         p.name for p in paths if p.name not in off_names and parents[p.parent]
     )
+    for p in paths:
+        if p.name in on and p.needs and p.needs not in on:
+            raise ValueError(
+                f"{p.name} needs {p.needs}: remove {p.needs} from {FAST_PATHS_OFF}."
+            )
     return Switches(names=names, paths=on)
 
 
@@ -125,9 +170,14 @@ def exchange_keywords(sw: Switches, *, owner_combine: bool) -> dict[str, object]
     """The keywords ``ragged_a2a_moe`` takes from the switches, for a layer
     whose owner combine is ``owner_combine`` (see ``owner_combine_layer``)."""
     return dict(
+        row_gather=sw.path("a2a_row_gather"),
+        row_scatter=sw.path("a2a_row_scatter"),
         streamed_combine=sw.path("a2a_streamed_combine"),
         owner_combine=owner_combine,
+        sorted_plan=sw.path("a2a_sorted_plan"),
         owner_tail=owner_combine and sw.path("a2a_owner_tail"),
+        routing_dma=sw.path("a2a_routing_dma"),
+        send_index_rows_minor=sw.path("a2a_send_rows_minor"),
     )
 
 

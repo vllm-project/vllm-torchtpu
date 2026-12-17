@@ -85,28 +85,29 @@ def _shared(dp_size, tp_size, num_tokens, seed=3):
 
 
 # (dp, tp, tokens per engine, topk, rows x, routes x, padded tokens, experts,
-# shared expert). Factor 0: the full-size
+# shared expert, sorted plan with the row copies). Factor 0: the full-size
 # kernel only; the capacity layouts leave the busiest rank's rows and routes
 # well inside the buffers (a few standard deviations) unless marked.
 LAYOUTS = [
-    (2, 4, 24, 10, 0.0, 0.0, "", 64, True),  # TP4: chip-pair forward
-    (2, 4, 4, 10, 0.0, 0.0, "", 64, True),  # one owned token per core
-    (2, 4, 12, 10, 0.0, 0.0, "", 64, True),
-    (2, 4, 13, 10, 0.0, 0.0, "", 64, True),  # padded owner block
-    (2, 4, 22, 10, 0.0, 0.0, "unrouted", 64, True),
-    (2, 4, 92, 10, 1.2, 2.0, "", 64, True),  # capacity: 6 chunks per core
-    (2, 4, 24, 10, 0.0, 0.0, "", 64, False),  # no shared expert
-    (4, 2, 48, 10, 1.15, 1.5, "", 64, True),  # capacity, TP2
-    (4, 2, 24, 2, 2.0, 0.0, "", 64, True),  # capacity, top-2
-    (4, 2, 24, 10, 0.5, 2.0, "skip", 64, True),  # overflows: full size
-    (4, 2, 24, 10, 0.0, 0.0, "", 72, True),  # 9 experts per rank
-    (8, 1, 24, 10, 1.15, 1.5, "", 64, True),  # capacity, TP1
-    (8, 1, 24, 10, 0.0, 0.0, "", 64, False),
+    (2, 4, 24, 10, 0.0, 0.0, "", 64, True, True),  # TP4: chip-pair forward
+    (2, 4, 4, 10, 0.0, 0.0, "", 64, True, True),  # one owned token per core
+    (2, 4, 12, 10, 0.0, 0.0, "", 64, True, True),
+    (2, 4, 13, 10, 0.0, 0.0, "", 64, True, True),  # padded owner block
+    (2, 4, 22, 10, 0.0, 0.0, "unrouted", 64, True, True),
+    (2, 4, 92, 10, 1.2, 2.0, "", 64, True, True),  # capacity: 6 chunks per core
+    (2, 4, 24, 10, 0.0, 0.0, "", 64, False, True),  # no shared expert
+    (4, 2, 48, 10, 1.15, 1.5, "", 64, True, True),  # capacity, TP2
+    (4, 2, 24, 2, 2.0, 0.0, "", 64, True, True),  # capacity, top-2
+    (4, 2, 24, 10, 0.5, 2.0, "skip", 64, True, True),  # overflows: full size
+    (4, 2, 24, 10, 0.0, 0.0, "", 72, True, True),  # 9 experts per rank
+    (4, 2, 24, 10, 0.0, 0.0, "", 64, True, False),  # no sorted plan, row copies
+    (8, 1, 24, 10, 1.15, 1.5, "", 64, True, True),  # capacity, TP1
+    (8, 1, 24, 10, 0.0, 0.0, "", 64, False, True),
 ]
 
 
 def _setup(layout):
-    dp_size, tp_size, num_tokens, topk, factor, route_factor, padded, ne, shared = (
+    dp_size, tp_size, num_tokens, topk, factor, route_factor, padded, ne, shared, sp = (
         LAYOUTS[layout]
     )
     devices = _require_eight_tpu_devices()
@@ -134,7 +135,10 @@ def _setup(layout):
         skip_padded_tokens=padded == "skip",
         capacity_factor=factor,
         route_factor=route_factor,
+        row_gather=sp,
+        row_scatter=sp,
         owner_combine=True,
+        sorted_plan=sp,
     )
     kwargs = {"shared": _shared(dp_size, tp_size, num_tokens)} if shared else {}
     return common, stacked, kwargs
@@ -160,7 +164,8 @@ def test_owner_tail_keeps_every_output_bit(layout):
     """Every TP rank's result bitwise the owner combine without the tail: TP 1
     / 2 / 4, 1 to 24 owned tokens per core (padded owner blocks), with and
     without the shared expert, padded tokens skipped or unrouted, capacity
-    and full-size kernels, a step that overflows, 9 experts per rank."""
+    and full-size kernels, a step that overflows, 9 experts per rank, with
+    and without the sorted plan and the row copies."""
     _check_tail(*_setup(layout))
 
 
@@ -188,7 +193,10 @@ def test_owner_tail_with_all_routes_on_one_core(dp_size, tp_size):
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(
             dp_size * num_tokens * topk
         ),
+        row_gather=True,
+        row_scatter=True,
         owner_combine=True,
+        sorted_plan=True,
     )
     _check_tail(common, stacked, {"shared": _shared(dp_size, tp_size, num_tokens)})
 
@@ -240,7 +248,10 @@ def test_owner_tail_leaves_unscaled_experts_alone():
         ),
         capacity_factor=2.0,
         route_factor=2.0,
+        row_gather=True,
+        row_scatter=True,
         owner_combine=True,
+        sorted_plan=True,
     )
     shared = _shared(dp_size, tp_size, num_tokens, seed=8)
 
@@ -321,7 +332,10 @@ def test_owner_tail_survives_late_members(
         ),
         capacity_factor=factor,
         route_factor=route_factor,
+        row_gather=True,
+        row_scatter=True,
         owner_combine=True,
+        sorted_plan=True,
     )
     shared = _shared(dp_size, tp_size, num_tokens, seed=5)
 
