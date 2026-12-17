@@ -10279,7 +10279,6 @@ class TPUModelRunner(GPUModelRunner):
             self._token_padding_state = token_padding.TokenPaddingState.create(
                 max_padded_tokens,
                 self.device,
-                track_valid_tokens=self._bf16_moe_skip_policy.enabled,
                 **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
