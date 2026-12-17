@@ -1141,6 +1141,36 @@
       "concise_description": "`float` is not assignable to dict key `max` with type `int`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/w0_program.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `ml_dtypes`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_program.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `str | None` is not assignable to parameter `sidecar` with type `str` in function `FillExport.read`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_program.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[int, ...] | None` is not assignable to parameter `iterable` with type `Iterable[int]` in function `list.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_program.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[int, ...] | None` is not assignable to parameter `iterable` with type `Iterable[int]` in function `list.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_program.py",
+      "name": "no-matching-overload",
+      "concise_description": "No matching overload found for function `dict.get` called with arguments: (Any | None, str)"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/w0_program.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `laid`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/w0_step.py",
       "name": "missing-module-attribute",
       "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
