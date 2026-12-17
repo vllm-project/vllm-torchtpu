@@ -29,8 +29,8 @@ from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.compilation.decorators import tpu_compile
-from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.compilation import bucket_filter
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -1359,8 +1359,19 @@ class Eagle3Proposer:
         ).argmax(dim=-1)
         return (draft_id + d2t[draft_id]).to(torch.int32)
 
-    @static_shape_args_owned
-    @tpu_compile
+    def _mark_draft_padding(self, num_valid: int, num_rows: int) -> None:
+        """VLLM_TPU_MTP_DRAFT_PADDING_MASK: the MoE padding mask for a draft
+        forward over ``num_rows`` rows of which the first ``num_valid`` are
+        real. The next target forward writes its own (_token_padding_update)."""
+        state = token_padding._padding_state
+        if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
+            return
+        host = torch.zeros(state.local_padding_mask.shape[0], dtype=torch.bool)
+        host[num_valid:num_rows] = True
+        state.local_padding_mask.copy_(host)
+
+    @_static_shape_args
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_gather_rows(
         self,
         x: torch.Tensor,
@@ -1385,8 +1396,18 @@ class Eagle3Proposer:
             torch.index_select(y, 0, indices),
         )
 
-    @static_shape_args_owned
-    @tpu_compile
+    @_static_shape_args
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _draft_gather_positions(
+        self, positions: torch.Tensor, indices: torch.Tensor
+    ) -> torch.Tensor:
+        # The position carry of _draft_gather_carries, for a row-selected
+        # step 0 whose hidden outputs are already per request.
+        indices = indices.clamp_min(0)
+        return torch.index_select(positions, positions.ndim - 1, indices)
+
+    @_static_shape_args
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_combine_hidden_states(
         self, aux0: torch.Tensor, aux1: torch.Tensor, aux2: torch.Tensor
     ) -> torch.Tensor:
@@ -1556,14 +1577,21 @@ class Eagle3Proposer:
                 saved_topk_per_chunk.append(
                     self._mtp_compact_and_save(safe_gather_indices)
                 )
-            hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
-                hidden, positions, last_hidden, safe_gather_indices
-            )
-            if chunk.pcp_draft_layout is not None:
-                last_hidden_carry = (
-                    chunk.pcp_draft_layout.aggregate_request_aligned_tensor(
-                        last_hidden_carry, owner_mask
+            if self._draft_rows:
+                # The draft already returned one row per last token.
+                hidden_carry, last_hidden_carry = hidden, last_hidden
+                positions_carry = self._draft_gather_positions(
+                    positions, last_token_indices
+                )
+            else:
+                hidden_carry, positions_carry, last_hidden_carry = (
+                    self._draft_gather_rows(
+                        hidden, positions, last_hidden, safe_gather_indices
                     )
+                )
+            last_hidden_carry = (
+                chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
+                    last_hidden_carry, owner_mask
                 )
             hidden_carry_per_chunk.append(hidden_carry)
             positions_carry_per_chunk.append(positions_carry)
