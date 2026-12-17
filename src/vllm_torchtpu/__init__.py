@@ -2096,6 +2096,7 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
                     arg["num_embeddings"],
                     arg["org_num_embeddings"],
                     arg["padding_size"],
+                    lm_head=type(self) is vpe.ParallelLMHead,
                 )
             if dp_vocab_group is not None:
                 kwargs["parallel_group"] = dp_vocab_group
