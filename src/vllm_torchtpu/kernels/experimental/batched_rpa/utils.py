@@ -90,6 +90,29 @@ def strided_load(ref, start_row, num_rows, step, *, dtype=None):
     return pltpu.bitcast(vec, dtype) if dtype is not None else vec
 
 
+def strided_load_cols(ref, start_row, num_rows, col_start, col_size, *, dtype=None):
+    """Loads a lane-aligned column slice `[col_start, col_start + col_size)` from `ref`.
+
+    Uses the same strided 128-lane VMEM addressing as `strided_load` and
+    `stitch_utils._stitch_decode_lane`, allowing dynamic lane-aligned `col_start`
+    while keeping the materialized VREG width bounded to `col_size`.
+    """
+    _, row_width = ref.shape
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    num_sub_lanes = row_width // num_lanes
+    ref_flat = ref.reshape(-1, num_lanes)
+
+    v_start = start_row * num_sub_lanes
+    base_sub = col_start // num_lanes
+    num_col_sub = col_size // num_lanes
+    chunks = [
+        ref_flat[pl.ds(v_start + base_sub + i, num_rows, num_sub_lanes)]
+        for i in range(num_col_sub)
+    ]
+    vec = jnp.concat(chunks, axis=1)
+    return pltpu.bitcast(vec, dtype) if dtype is not None else vec
+
+
 def strided_store(ref, start, sz, step, val):
     """Stores data to HBM with strided access, handling 128-lane alignment."""
     assert get_dtype_packing(ref.dtype) == 1

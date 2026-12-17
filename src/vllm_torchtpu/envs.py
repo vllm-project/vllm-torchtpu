@@ -256,6 +256,21 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_A2A_FP8_DP: bool = False
     VLLM_TPU_ERGO_SP_FP8_AG: bool = False
     VLLM_TPU_ERGO_FP8_WIRE_PALLAS: bool = False
+    TPU_BATCHED_RPA_SKIP_EMPTY_PASS: bool = False
+    TPU_BATCHED_RPA_UNMASKED_INTERIOR: bool = False
+    TPU_BATCHED_RPA_SKIP_KV_ZERO_INIT: bool = False
+    TPU_BATCHED_RPA_SWA_PREFILL_BKV_CAP: bool = False
+    TPU_BATCHED_RPA_SWA_DECODE_HALF_WINDOW_CAP: bool = False
+    TPU_BATCHED_RPA_PREFILL_BQ_C_SZ_AUTO: bool = False
+    TPU_BATCHED_RPA_ZERO_SPILL_STREAM: str = "0"
+    TPU_BATCHED_RPA_DECODE_BKV_C_SZ: int = 0
+    TPU_BATCHED_RPA_LONG_SWA_DECODE_BKV_SZ: int = 0
+    TPU_BATCHED_RPA_LONG_SWA_DECODE_BATCH_SIZE: int = 0
+    TPU_BATCHED_RPA_LONG_SWA_DECODE_BKV_C_SZ: int = 0
+    TPU_BATCHED_RPA_SWA_PREFILL_BATCH_SIZE: int = 0
+    TPU_BATCHED_RPA_GLOBAL_PREFILL_BATCH_SIZE: int = 0
+    TPU_BATCHED_RPA_SWA_PREFILL_BQ_C_SZ: int = 0
+    TPU_BATCHED_RPA_GLOBAL_PREFILL_BQ_C_SZ: int = 0
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
     VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE: bool = False
@@ -1724,6 +1739,67 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_BATCHED_RPA_DECODE_BATCH_SIZE": env_nonnegative_int(
         "TPU_BATCHED_RPA_DECODE_BATCH_SIZE", default=0
+    ),
+    # batched_rpa: skip the kernel call for an empty decode or mixed pass.
+    "TPU_BATCHED_RPA_SKIP_EMPTY_PASS": env_bool(
+        "TPU_BATCHED_RPA_SKIP_EMPTY_PASS", default=False
+    ),
+    # batched_rpa: skip causal masking on fully-interior prefill steps.
+    "TPU_BATCHED_RPA_UNMASKED_INTERIOR": env_bool(
+        "TPU_BATCHED_RPA_UNMASKED_INTERIOR", default=False
+    ),
+    # batched_rpa: skip the KV VMEM zero-fill when invalid V rows are masked.
+    "TPU_BATCHED_RPA_SKIP_KV_ZERO_INIT": env_bool(
+        "TPU_BATCHED_RPA_SKIP_KV_ZERO_INIT", default=False
+    ),
+    # batched_rpa: cap SWA prefill bq/bkv at the window size.
+    "TPU_BATCHED_RPA_SWA_PREFILL_BKV_CAP": env_bool(
+        "TPU_BATCHED_RPA_SWA_PREFILL_BKV_CAP", default=False
+    ),
+    # batched_rpa: cap v7x SWA decode bkv at window // 2 for any window <= 4096,
+    # applied after the VLLM_TPU_ERGO_BATCHED_RPA_TUNED override.
+    "TPU_BATCHED_RPA_SWA_DECODE_HALF_WINDOW_CAP": env_bool(
+        "TPU_BATCHED_RPA_SWA_DECODE_HALF_WINDOW_CAP", default=False
+    ),
+    # batched_rpa: raise prefill bq_c to 128 on bq=512 tiles.
+    "TPU_BATCHED_RPA_PREFILL_BQ_C_SZ_AUTO": env_bool(
+        "TPU_BATCHED_RPA_PREFILL_BQ_C_SZ_AUTO", default=False
+    ),
+    # batched_rpa: zero-spill streaming kernel variant: 0/off, 1/both, decode, prefill.
+    "TPU_BATCHED_RPA_ZERO_SPILL_STREAM": env_str(
+        "TPU_BATCHED_RPA_ZERO_SPILL_STREAM", "0"
+    ),
+    # batched_rpa: decode bkv compute sub-tile (0 = kernel default).
+    "TPU_BATCHED_RPA_DECODE_BKV_C_SZ": env_nonnegative_int(
+        "TPU_BATCHED_RPA_DECODE_BKV_C_SZ", default=0
+    ),
+    # batched_rpa: decode bkv for SWA windows > 4096 (0 = default).
+    "TPU_BATCHED_RPA_LONG_SWA_DECODE_BKV_SZ": env_nonnegative_int(
+        "TPU_BATCHED_RPA_LONG_SWA_DECODE_BKV_SZ", default=0
+    ),
+    # batched_rpa: decode batch size for SWA windows > 4096 (0 = default).
+    "TPU_BATCHED_RPA_LONG_SWA_DECODE_BATCH_SIZE": env_nonnegative_int(
+        "TPU_BATCHED_RPA_LONG_SWA_DECODE_BATCH_SIZE", default=0
+    ),
+    # batched_rpa: decode bkv sub-tile for SWA windows > 4096 (0 = default).
+    "TPU_BATCHED_RPA_LONG_SWA_DECODE_BKV_C_SZ": env_nonnegative_int(
+        "TPU_BATCHED_RPA_LONG_SWA_DECODE_BKV_C_SZ", default=0
+    ),
+    # batched_rpa: SWA prefill batch size (0 = default).
+    "TPU_BATCHED_RPA_SWA_PREFILL_BATCH_SIZE": env_nonnegative_int(
+        "TPU_BATCHED_RPA_SWA_PREFILL_BATCH_SIZE", default=0
+    ),
+    # batched_rpa: global-attention prefill batch size (0 = default).
+    "TPU_BATCHED_RPA_GLOBAL_PREFILL_BATCH_SIZE": env_nonnegative_int(
+        "TPU_BATCHED_RPA_GLOBAL_PREFILL_BATCH_SIZE", default=0
+    ),
+    # batched_rpa: SWA prefill bq compute sub-tile (0 = default).
+    "TPU_BATCHED_RPA_SWA_PREFILL_BQ_C_SZ": env_nonnegative_int(
+        "TPU_BATCHED_RPA_SWA_PREFILL_BQ_C_SZ", default=0
+    ),
+    # batched_rpa: global-attention prefill bq sub-tile (0 = default).
+    "TPU_BATCHED_RPA_GLOBAL_PREFILL_BQ_C_SZ": env_nonnegative_int(
+        "TPU_BATCHED_RPA_GLOBAL_PREFILL_BQ_C_SZ", default=0
     ),
     # Opt-in: lower Ergo's sequence-parallel token threshold from
     # dense_sequence_parallel.MIN_TOKENS_PER_RANK (128) to 16 rows/TP-rank

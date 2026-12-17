@@ -28,10 +28,11 @@ def flash_attention_qk_softmax(
     l_prev: jax.Array,  # [KV, TQ, 128]
     is_last_k: SmemWrapper,  # [steps, B]
     *,
-    custom_mask: jax.Array,
+    custom_mask: list[jax.Array] | jax.Array | None,
     cfgs: configs.RpaConfigs,
     bq_start: int,
     k_scale: jax.Array | float | None = None,  # [B, KV, S]
+    reset_on_last_k: bool = True,
 ):
     """Flash attention kernel."""
     b, k_heads, tq, h_size = q.shape
@@ -76,11 +77,12 @@ def flash_attention_qk_softmax(
     if cfgs.model.soft_cap is not None:
         qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
 
-    qk_masked = []
-    for b_idx in range(cfgs.block.batch_size):
-        mask_b = custom_mask[b_idx]
-        qk_masked.append(jnp.where(mask_b, qk[b_idx], cfgs.model.mask_value))
-    qk = jnp.stack(qk_masked, axis=0)
+    if custom_mask is not None:
+        qk_masked = []
+        for b_idx in range(cfgs.block.batch_size):
+            mask_b = custom_mask[b_idx]
+            qk_masked.append(jnp.where(mask_b, qk[b_idx], cfgs.model.mask_value))
+        qk = jnp.stack(qk_masked, axis=0)
 
     m_curr = jnp.max(qk, axis=-1, keepdims=True)
 
@@ -93,7 +95,10 @@ def flash_attention_qk_softmax(
         alpha_b = jnp.exp(m_prev - m_next_b)
         alpha_list.append(alpha_b)
         m_next_list.append(m_next_b)
-        m_prev = jnp.where(is_last_k[step, b_idx], -jnp.inf, m_next_b)
+        if reset_on_last_k:
+            m_prev = jnp.where(is_last_k[step, b_idx], -jnp.inf, m_next_b)
+        else:
+            m_prev = m_next_b
 
     m_next = jnp.stack(m_next_list, axis=0)
     p = jnp.exp(qk - utils.broadcast_minor(m_next, qk.shape))
@@ -103,7 +108,7 @@ def flash_attention_qk_softmax(
     for b_idx in range(cfgs.block.batch_size):
         l_next_b = alpha_list[b_idx] * l_prev + p_rowsum[b_idx]
         l_next_list.append(l_next_b)
-        if cfgs.fuse_accum:
+        if reset_on_last_k and cfgs.fuse_accum:
             # Reset with a select rather than relying on alpha == 0 (since
             # 0 * NaN == NaN). Note: these NaNs are not produced by this kernel
             # itself; they are observed mid-batch during decode when a corrupted
@@ -130,6 +135,7 @@ def flash_attention_pv(
     is_last_k: SmemWrapper,  # [steps, B]
     cfgs: configs.RpaConfigs,
     v_scale: jax.Array | None = None,  # [B, KV, S]
+    reset_on_last_k: bool = True,
 ):
     """Flash attention kernel."""
     b, k_heads, tq, s = p.shape
@@ -170,7 +176,7 @@ def flash_attention_pv(
         alpha_b = utils.broadcast_minor(alpha_list[b_idx], o_prev.shape)
         o_next_b = alpha_b * o_prev + pv[b_idx]
         o_next_list.append(o_next_b)
-        if cfgs.fuse_accum:
+        if reset_on_last_k and cfgs.fuse_accum:
             # Same select reset as l_prev in flash_attention_qk_softmax.
             o_prev = jnp.where(is_last_k[step, b_idx], 0.0, o_next_b)
         else:
