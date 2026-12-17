@@ -54,7 +54,7 @@ def with_placement(build_app: Callable[..., FastAPI]) -> Callable[..., FastAPI]:
 def publish_at_startup(app: FastAPI) -> None:
     """Publishes before vLLM's own lifespan, once ``init_app_state`` has run."""
     prepend_lifespan_startup(
-        app, lambda app_: publish_placement(app_.state.vllm_config)
+        app, lambda app_: publish_placement(app_.state.engine_client)
     )
 
 
