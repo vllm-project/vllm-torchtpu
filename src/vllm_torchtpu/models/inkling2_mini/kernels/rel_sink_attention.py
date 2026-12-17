@@ -92,6 +92,9 @@ class _Geometry:
     dma_pages: int
     sm_scale: float
     compute_dtype: jnp.dtype
+    # K/V as the matmuls take them: an fp8 cache feeds the MXU fp8 weights
+    # (half the pushes of bf16), the other operand staying in compute_dtype.
+    kv_dtype: jnp.dtype
     bias_dtype: jnp.dtype
 
     @property
@@ -429,7 +432,7 @@ def _kernel(
         v = k >> bits
         k = pltpu.bitcast(k.astype(word_ty), cache_hbm.dtype)
         v = pltpu.bitcast(v.astype(word_ty), cache_hbm.dtype)
-        return k.astype(g.compute_dtype), v.astype(g.compute_dtype)
+        return k.astype(g.kv_dtype), v.astype(g.kv_dtype)
 
     def decode_tail(block_kv):
         """First slot row of the last two pages: a decode whose window spans
@@ -632,7 +635,9 @@ def _kernel(
                         )
                         m_ref[kh, :rows] = m_cur
                         pv = jnp.dot(
-                            p.astype(v.dtype), v, preferred_element_type=jnp.float32
+                            p.astype(g.compute_dtype),
+                            v,
+                            preferred_element_type=jnp.float32,
                         )
                         acc_ref[kh, :rows] = alpha[:, :1] * acc_ref[kh, :rows] + pv
 
@@ -790,7 +795,7 @@ def _kernel(
             outs = [[None] * len(heads) for _ in items]
             for w in work:
                 pv = jnp.dot(
-                    w["prob"].astype(w["v"].dtype),
+                    w["prob"].astype(g.compute_dtype),
                     w["v"],
                     preferred_element_type=jnp.float32,
                 )
@@ -1026,6 +1031,7 @@ def rel_sink_paged_attention(
         dma_pages=dma_pages,
         sm_scale=sm_scale,
         compute_dtype=k.dtype,
+        kv_dtype=jnp.float8_e4m3fn if kv_cache.dtype == jnp.float8_e4m3fn else k.dtype,
         bias_dtype=jnp.bfloat16 if rel_states.dtype == jnp.bfloat16 else jnp.float32,
     )
     rows_max = align_to(geo.group * block_q, 8)
