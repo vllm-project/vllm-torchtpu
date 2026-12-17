@@ -91,7 +91,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import l6_aotskip as _l6_aot
 from vllm_torchtpu.compilation import shape_variants
@@ -217,7 +217,6 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
-    spec_seed_rows,
     step_buckets,
     thinking_budget_tracker,
     token_id_logprobs,
@@ -13465,7 +13464,7 @@ class TPUModelRunner(GPUModelRunner):
         offsets = self.mamba_slot_read_offsets
         if offsets is None:
             return
-        with self._precompile_timed("mamba rollback helpers"):
+        with self._precompile_timed("mamba rollback helpers"), torch.no_grad():
             num_groups = max(
                 1,
                 len(self._mamba_copy_plan),
@@ -13473,28 +13472,23 @@ class TPUModelRunner(GPUModelRunner):
                 if self.kv_cache_config is not None
                 else 0,
             )
-            limit = self._bucket_len(num_groups * self.max_num_reqs)
+            limit = max(128, self._bucket_len(num_groups * self.max_num_reqs))
             n = 8
             while n <= limit:
                 src = torch.zeros(n, dtype=torch.long).to(offsets.device)
                 dst = torch.zeros(n, dtype=torch.long).to(offsets.device)
                 _rollback_offsets_seed_compiled(offsets, dst)
                 _rollback_offsets_migrate_compiled(offsets, src, dst)
+                if self._mamba_ckpt_window > 1:
+                    packed = torch.zeros(
+                        (n, 4 + self._mamba_ckpt_window), dtype=torch.long
+                    ).to(offsets.device)
+                    seed_src, seed_dst = _spec_seed_rows_compiled(
+                        offsets, packed, self._pool_block_split
+                    )
+                    synchronize_tensors([seed_src, seed_dst])
                 n *= 4
-            window = self._mamba_ckpt_window
-            if (
-                window > 1
-                and self._mamba_copy_plan
-                and model_features.current().spec_seed_rows_compiled
-            ):
-                split = self._pool_block_split
-                spec_limit = self._bucket_len(num_groups * self.max_num_reqs * split)
-                out_len = 8
-                while out_len <= spec_limit:
-                    shape = spec_seed_rows.packed_shape(out_len, split, window)
-                    packed = torch.zeros(shape, dtype=torch.long).to(offsets.device)
-                    _spec_seed_rows_compiled(offsets, packed, split, out_len)
-                    out_len *= 4
+            synchronize_tensors(offsets)
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape
