@@ -2171,20 +2171,26 @@ def tpu_compilation_cache_subdir(
 
 
 def agree_all_ranks(ok: bool) -> bool:
-    """True only if every rank passes `ok` (a MIN all-reduce on the world CPU
-    group). Lets the ranks fail a rank-dependent compile together."""
+    """True only if every rank that compiles the same graphs passes `ok` (a
+    MIN all-reduce on a CPU group). Lets the ranks fail a rank-dependent
+    compile together.
+
+    That is the world group, or under pipeline parallelism this stage's TP
+    group: the stages compile different graphs (the drafter lives on the last
+    stage only), but every rank of a TP group compiles the same ones."""
     import torch.distributed as dist
+    from vllm.distributed.parallel_state import (
+        get_pp_group,
+        get_tp_group,
+        get_world_group,
+    )
 
     if (
         not (dist.is_available() and dist.is_initialized())
         or dist.get_world_size() == 1
     ):
         return ok
-    group = None
-    with contextlib.suppress(Exception):
-        from vllm.distributed.parallel_state import get_world_group
-
-        group = get_world_group().cpu_group
-    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
-    return bool(flag.item())
+    group = get_tp_group() if get_pp_group().world_size > 1 else get_world_group()
+    if group.world_size == 1:
+        return ok
+    return bool(utils.min_over_group(int(ok), group.cpu_group))
