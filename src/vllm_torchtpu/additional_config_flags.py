@@ -89,6 +89,11 @@ ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 # clean, or remove this key once FP8 MLP fusion paths are consolidated.
 FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
 
+# Store an untied, unquantized LM head as [hidden, vocab shard] row-major, so
+# the vocab projection is a plain matmul. Changes the accumulation order of the
+# logits (last-bit differences). Off by default.
+LM_HEAD_HIDDEN_MAJOR_KEY = "tpu_lm_head_hidden_major"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and
