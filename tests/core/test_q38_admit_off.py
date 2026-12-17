@@ -36,8 +36,9 @@ input queue.
   against a control that breaks the part it covers."""
 
 import collections
-import os
+import contextlib
 import queue
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -211,14 +212,67 @@ def _vllm_config(max_num_seqs=16):
     )
 
 
-# Building a VllmConfig runs the TPU platform's check_and_update_config, which applies
-# the platform_activation patches (the same-step prefix-hit patch among them: it wraps
-# Scheduler.schedule). Do it once at import, so every fixture's snapshot of
-# Scheduler.schedule already includes them; a fixture that restored the pre-activation
-# attribute would leave the same-step patch half installed (its BlockPool wrappers
-# without the per-pass reset).
-os.environ.setdefault("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
-_vllm_config()
+_SNAPSHOT_PREFIXES = ("vllm", "jax")
+_MISSING = object()
+
+
+def _namespaces():
+    """(owner, copy of its namespace) for every loaded vllm / jax module and for each
+    class it defines: everything the platform_activation patches rebind."""
+    out = []
+    seen = set()
+    for name, mod in list(sys.modules.items()):
+        if mod is None or not name.startswith(_SNAPSHOT_PREFIXES):
+            continue
+        out.append((mod, dict(vars(mod))))
+        for value in list(vars(mod).values()):
+            if (
+                isinstance(value, type)
+                and id(value) not in seen
+                and getattr(value, "__module__", None) == name
+            ):
+                seen.add(id(value))
+                out.append((value, dict(vars(value))))
+    return out
+
+
+def _restore(snapshot):
+    """Put every snapshotted attribute back; drop the ones added since (patch markers
+    included), except submodules a package gained by an import."""
+    for owner, saved in snapshot:
+        current = dict(vars(owner))
+        for key, value in current.items():
+            if key not in saved and not isinstance(value, type(sys)):
+                with contextlib.suppress(AttributeError, TypeError):
+                    delattr(owner, key)
+        for key, value in saved.items():
+            if current.get(key, _MISSING) is not value:
+                with contextlib.suppress(AttributeError, TypeError):
+                    setattr(owner, key, value)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _platform_activated():
+    """Building a VllmConfig runs the TPU platform's check_and_update_config, which
+    applies the platform_activation patches (the same-step prefix-hit patch among them:
+    it wraps Scheduler.schedule). Do it once before this module's tests, so every
+    fixture's snapshot of Scheduler.schedule already includes them (a fixture that
+    restored the pre-activation attribute would leave the same-step patch half
+    installed), and undo it afterwards: the patches would otherwise stay for every
+    later module in the process."""
+    from vllm_torchtpu import patch_registry
+
+    snapshot = _namespaces()
+    applied, declined = set(patch_registry._applied), set(patch_registry._declined)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+        _vllm_config()
+        yield
+    _restore(snapshot)
+    patch_registry._applied.clear()
+    patch_registry._applied.update(applied)
+    patch_registry._declined.clear()
+    patch_registry._declined.update(declined)
 
 
 def _scheduler(
