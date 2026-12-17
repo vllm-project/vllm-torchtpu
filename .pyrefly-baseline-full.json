@@ -141,6 +141,11 @@
       "concise_description": "Default `tuple[()]` is not assignable to parameter `sw_groups` with type `list[tuple[int, int]]`"
     },
     {
+      "path": "src/vllm_torchtpu/core/kv_coord_replay.py",
+      "name": "bad-assignment",
+      "concise_description": "`(cls: Unknown, blocks: Unknown) -> int | Any` is not assignable to attribute `_get_num_evictable_blocks` with type `(blocks: Sequence[KVCacheBlock]) -> int`"
+    },
+    {
       "path": "src/vllm_torchtpu/core/kv_twin_groups.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
@@ -179,6 +184,16 @@
       "path": "src/vllm_torchtpu/core/producer_draft_cache.py",
       "name": "bad-assignment",
       "concise_description": "`(self: Unknown, request: Unknown) -> tuple[KVCacheBlocks, int, int] | tuple[Unknown, int, *tuple[int, ...]]` is not assignable to attribute `get_computed_blocks` with type `(self: KVCacheManager, request: Request, max_cache_hit_length: int | None = None) -> tuple[KVCacheBlocks, int, int]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/prompt_token_array.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/prompt_token_array.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
     },
     {
       "path": "src/vllm_torchtpu/distributed/kv_transfer/stage3_async.py",

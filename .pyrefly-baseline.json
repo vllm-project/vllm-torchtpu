@@ -121,6 +121,16 @@
       "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
     },
     {
+      "path": "src/vllm_torchtpu/core/prompt_token_array.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/core/prompt_token_array.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `FunctionType` has no attribute `__wrapped__`"
+    },
+    {
       "path": "src/vllm_torchtpu/distributed/kv_transfer/stage3_async.py",
       "name": "missing-module-attribute",
       "concise_description": "Could not import `host_phases` from `vllm_torchtpu.runner`"
