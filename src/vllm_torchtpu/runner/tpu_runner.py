@@ -119,6 +119,7 @@ from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter import (
     dp_vocab_parallel,
     expert_placement,
+    moe_routing_counts,
     moe_skip_policy,
     token_padding,
 )
@@ -4810,6 +4811,8 @@ class TPUModelRunner(GPUModelRunner):
             # safe to do for a zero-token step since no collectives are
             # triggered.
             return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+        # TPU_MOE_ROUTING_COUNTS_DIR: at most one device read a minute.
+        moe_routing_counts.write()
         if self._mtp_prefill_only:
             # Validate the actual scheduled span before any forward/collective.
             # Ending exactly at the prompt boundary produces the first output;
@@ -7163,7 +7166,13 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+        # Routing counts (TPU_MOE_ROUTING_COUNTS_DIR) leave padded rows out by
+        # the same mask.
+        if (
+            envs.TPU_MOE_SKIP_PADDED_TOKENS
+            or uses_mxfp4_moe
+            or envs.TPU_MOE_ROUTING_COUNTS_DIR
+        ):
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
@@ -7195,6 +7204,11 @@ class TPUModelRunner(GPUModelRunner):
 
             draft = self._async_drafter.draft_model if self._is_async_drafter else None
             arm(self.model, draft)
+        # After arming: a layer counts its routes only where route() picks its
+        # experts. Before the first trace, which keeps the counting it saw.
+        # Under the vLLM config, which expert_placement.layer_index reads.
+        with set_current_vllm_config(self.vllm_config):
+            moe_routing_counts.setup(self.model, self.device)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
         # Loading builds programs of its own, and which ones differs from run

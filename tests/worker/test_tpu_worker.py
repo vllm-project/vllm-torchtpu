@@ -1105,6 +1105,31 @@ def test_shutdown_stops_the_routed_experts_connector():
     capture.close.assert_called_once_with()
 
 
+def test_shutdown_writes_the_routing_counts_even_when_that_fails(monkeypatch):
+    """Shutdown rewrites the counts file (TPU_MOE_ROUTING_COUNTS_DIR) with
+    the routes since its last rewrite, after closing routed-experts capture;
+    the base shutdown still runs when that write raises."""
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    events = []
+
+    def write(final=False):
+        events.append(("write", final))
+        raise RuntimeError("device lost")
+
+    monkeypatch.setattr(tpu_worker.moe_routing_counts, "write", write)
+    runner = SimpleNamespace(close_routed_experts=lambda: events.append("close"))
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, runner)
+    with (
+        patch.object(WorkerBase, "shutdown", side_effect=lambda: events.append("base")),
+        pytest.raises(RuntimeError, match="device lost"),
+    ):
+        worker.shutdown()
+
+    assert events == ["close", ("write", True), "base"]
+
+
 def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=utils.GBYTES, peer=0
@@ -1389,6 +1414,25 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     ):
         TPUWorker.compile_or_warm_up_model(worker)
     assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
+
+
+def test_warmup_starts_the_routing_counts_file_after_capture_model(monkeypatch):
+    """The counts file (TPU_MOE_ROUTING_COUNTS_DIR) starts after warm-up, so
+    it leaves out the routes of the warm-up forwards."""
+    events = []
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts,
+        "start_writing",
+        lambda: events.append("start counts"),
+    )
+    worker = _warmup_worker(capture_model=lambda: events.append("capture"))
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert events == ["capture", "start counts"]
 
 
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
