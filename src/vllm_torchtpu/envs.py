@@ -566,6 +566,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_WORKER_ID order, set by the TPU runtime or orchestrator. Declared for
     # the registry and compile-cache checks; it is read raw (not via envs) by
     # the stdlib-only probe in distributed/slicebuilder_hosts.py.
+    # TODO(https://github.com/google-pytorch/torch_tpu/issues/7040): remove with
+    # the IPv6 slicebuilder-host probe, along with its entries in
+    # _TPU_COMPILE_ENV_IGNORED and tools/check_env_reads.py.
     "TPU_WORKER_HOSTNAMES": env_str("TPU_WORKER_HOSTNAMES", ""),
     # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
     "TPU_VISIBLE_DEVICE_PATHS": env_str("TPU_VISIBLE_DEVICE_PATHS", ""),
