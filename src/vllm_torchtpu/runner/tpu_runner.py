@@ -6247,8 +6247,12 @@ class TPUModelRunner(GPUModelRunner):
         rep_pen = self._repetition_penalty.begin_step(self.input_batch)
         min_toks = self._min_tokens_batch_state()
 
-        # Used to keep rand draws consistent across TP ranks.
-        sampling_generator = self._get_sampling_generator()
+        # Used to keep rand draws consistent across TP ranks; pooling models
+        # never sample tokens, and lazily creating a TPU Generator while async
+        # pooling work is in flight deadlocks TorchTPU.
+        sampling_generator = (
+            None if self.is_pooling_model else self._get_sampling_generator()
+        )
 
         # Hand the per-chunk draft inputs to the drafter.
         if self._is_async_drafter:

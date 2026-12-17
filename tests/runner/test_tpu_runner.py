@@ -5538,3 +5538,26 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+def test_sample_tokens_skips_sampling_generator_for_pooling_models(monkeypatch):
+    """Pooling models must not lazily create a TPU Generator in sample_tokens."""
+    monkeypatch.setattr(
+        tpu_runner, "has_kv_transfer_group", lambda: False, raising=False
+    )
+    gen_mock = MagicMock(
+        side_effect=AssertionError("must not be called for pooling models")
+    )
+    runner = _sample_tokens_runner(
+        [],
+        [1],
+        is_pooling_model=True,
+        _get_sampling_generator=gen_mock,
+    )
+    pooled = [torch.ones(4)]
+    runner.execute_model_state.pooler_output_list = [pooled]
+
+    out = TPUModelRunner.sample_tokens(runner, grammar_output=None)
+    gen_mock.assert_not_called()
+    assert len(out.pooler_output) == 1
+    assert torch.equal(out.pooler_output[0], pooled[0])
