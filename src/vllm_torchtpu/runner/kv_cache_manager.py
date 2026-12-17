@@ -141,8 +141,10 @@ def dcp_replicated_page_tokens(
 ) -> int:
     """Tokens per physical page of an attention layer.
 
-    Under DCP every attention spec in a group is DCP-sharded, so the manager
-    block is ``block_size * dcp`` tokens. A layer that keeps its KV whole on
+    Under DCP, full-attention specs in a group are DCP-sharded (sliding-window
+    specs stay unsharded with ``dcp_sharded=False`` in their own HMA group), so
+    a sharded manager block is ``block_size * dcp`` tokens. A layer that keeps
+    its KV whole on
     every rank (`PallasAttentionBackendImpl.kv_replicated_over_dcp`, e.g. a
     drafter next to a DCP-sharded target) stores that whole logical block in
     one page: its spec keeps ``block_size`` (so it groups with the sharded
@@ -573,8 +575,8 @@ class KVCacheManager:
                         # (`enable_sharded_draft_dcp`): block_size-token pages
                         # holding every KV head of the DCP group, sized by
                         # `normalize_kv_cache_specs_for_tpu` like any other
-                        # layer. Full attention, as vLLM's sliding-window
-                        # manager rejects DCP (the window is applied on read).
+                        # layer. Full attention so the drafter stays in the
+                        # target's single group (the window is applied on read).
                         kv_cache_spec[layer_name] = FullAttentionSpec(
                             block_size=block_size,
                             num_kv_heads=impl.sharded_draft_dcp_kv_heads,
@@ -601,8 +603,8 @@ class KVCacheManager:
                             )
                         # Exact page bytes of a block_size * dcp-token page; a
                         # full-attention spec (the sliding window, if any, is
-                        # applied by the kernel), as vLLM's sliding-window
-                        # manager rejects DCP. Normalization would size the
+                        # applied by the kernel) so the drafter stays in the
+                        # target's single group. Normalization would size the
                         # page for block_size tokens, so it skips the layer.
                         kv_cache_spec[layer_name] = FullAttentionSpec(
                             block_size=block_size,
@@ -637,6 +639,15 @@ class KVCacheManager:
                             self.runner.kv_cache_dtype,
                         )
                     if attn_module.sliding_window is not None:
+                        parallel_config = self.runner.vllm_config.parallel_config
+                        dcp_size = parallel_config.decode_context_parallel_size
+                        if dcp_size > 1 and not hma_enabled:
+                            raise NotImplementedError(
+                                f"Layer {layer_name} uses sliding-window attention "
+                                f"under decode_context_parallel_size={dcp_size}, "
+                                "which requires the hybrid KV cache manager "
+                                "(remove --disable-hybrid-kv-cache-manager)."
+                            )
                         kv_cache_spec[layer_name] = SlidingWindowSpec(
                             block_size=attn_block_size,
                             num_kv_heads=attn_module.num_kv_heads,
@@ -644,6 +655,7 @@ class KVCacheManager:
                             dtype=self.runner.kv_cache_dtype,
                             page_size_padded=page_size_padded,
                             sliding_window=attn_module.sliding_window,
+                            dcp_sharded=dcp_size == 1,
                         )
                     else:
                         kv_cache_spec[layer_name] = FullAttentionSpec(
@@ -816,6 +828,10 @@ class KVCacheManager:
                 kv_cache_spec,
                 cast("type[_TpuKVCacheBackend]", backend_cls),
                 owned_block_shapes,
+                allow_shared_pool=(
+                    self.runner.vllm_config.parallel_config.decode_context_parallel_size
+                    <= 1
+                ),
             )
         return kv_cache_spec
 
@@ -877,12 +893,16 @@ class KVCacheManager:
         kv_cache_specs: dict[str, KVCacheSpec],
         backend_cls: type[_TpuKVCacheBackend],
         owned_block_shapes: dict[str, tuple[int, ...]] | None = None,
+        *,
+        allow_shared_pool: bool = True,
     ) -> dict[str, KVCacheSpec]:
         """`owned_block_shapes`: per-block shapes of model-owned caches
         (`TpuOwnedKVCache.kv_cache_shape`), budgeted as allocated rather than
         through the backend's shape for their spec."""
         owned_block_shapes = owned_block_shapes or {}
-        if can_share_attention_cache(list(kv_cache_specs.values()), backend_cls):
+        if allow_shared_pool and can_share_attention_cache(
+            list(kv_cache_specs.values()), backend_cls
+        ):
             return kv_cache_specs
         # Layouts that cannot share a packed pool need separate native arrays;
         # identical geometries can still share an array across
@@ -2344,7 +2364,17 @@ class KVCacheManager:
             return caches
 
         shared_attention_caches: dict[tuple[int, int], torch.Tensor] = {}
-        if share_attention_regions and not use_block_major and not _is_ds_v4:
+        # DCP attention kernels expect native 5D caches and cannot unpack 4D
+        # shared pools; keep shared_attention_caches off so identical shapes
+        # still deduplicate via allocate_attention_region while mixed shapes
+        # keep separate 5D tensors.
+        dcp_size = self.runner.vllm_config.parallel_config.decode_context_parallel_size
+        if (
+            share_attention_regions
+            and not use_block_major
+            and not _is_ds_v4
+            and dcp_size <= 1
+        ):
             region_specs: dict[tuple[int, int], list[tuple[str, KVCacheSpec]]] = {}
             for tensor in kv_cache_config.kv_cache_tensors:
                 for index, name in enumerate(tensor.layers):
