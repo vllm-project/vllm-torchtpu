@@ -248,9 +248,11 @@ def _out_structs(
         if dt == jnp.float4_e2m1fn:
             # torch.float4_e2m1fn_x2 packs two e2m1 values per byte along the last dim.
             shape = shape[:-1] + (2 * int(shape[-1]),)
+        sharding = None
         if mesh is not None:
             shape = get_global_shape(shape, mesh, in_specs[i])
-        structs.append(jax.ShapeDtypeStruct(shape, dt))
+            sharding = NamedSharding(mesh, in_specs[i])
+        structs.append(jax.ShapeDtypeStruct(shape, dt, sharding=sharding))
     outs = jax.tree.leaves(jax.eval_shape(fn, *structs))
     if len(outs) != n_out:
         raise ValueError(f"step returned {len(outs)} outputs, out_specs has {n_out}")
