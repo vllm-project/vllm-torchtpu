@@ -463,6 +463,74 @@ def generate_block_specs(
 # Define kernels.
 
 
+def _dequantize_tile(
+    tiled_rhs: jax.Array, tiled_rhs_ref: RhsRef, cfgs: GmmConfigs
+) -> jax.Array:
+    """Dequantizes a [tile_k, tile_n] weight tile in VMEM to the lhs dtype.
+
+    Taken when the quant block is below the MXU column size, so the scales
+    cannot be applied to the matmul's output without small contractions.
+    """
+    rhs_qbs = cfgs.rhs_cfgs.quant_block_size
+    rhs_tile_n = tiled_rhs.shape[1]
+    tiled_rhs_scale = tiled_rhs_ref.get_scale(replicate_size=rhs_qbs).astype(
+        cfgs.lhs_cfgs.dtype
+    )
+    num_blocks = cfgs.num_quant_blocks_per_tile_k
+    tiled_rhs_dequant = tiled_rhs.astype(cfgs.lhs_cfgs.dtype).reshape(
+        num_blocks, rhs_qbs, rhs_tile_n
+    )
+    tiled_rhs_dequant = tiled_rhs_dequant * tiled_rhs_scale
+    return tiled_rhs_dequant.reshape(cfgs.tiles.tile_k, rhs_tile_n)
+
+
+def _write_group_rows(
+    acc: jax.Array,
+    tiled_out_ref: jax.Array,
+    partial_out_ref: jax.Array,
+    *,
+    gm_id: jax.Array,
+    m_start_local: jax.Array,
+    m_end_local: jax.Array,
+    size_lhs_sublane: int,
+):
+    """Writes a gm tile's rows of one group, merging the sublane slabs it
+    shares with the groups before and after it through partial_out_ref."""
+    # Mask out rows that does not belong to the current group.
+    iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
+    mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
+    acc_masked = jnp.where(mask, acc, 0)
+
+    # Write the final output to the output ref.
+    tiled_out_2d_ref = tiled_out_ref.reshape(-1, tiled_out_ref.shape[-1])
+    tiled_out_2d_ref[: acc.shape[0]] = acc_masked.astype(tiled_out_ref.dtype)
+
+    # If this is the first tile for grid[n_id, :, :], we initialize the
+    # partial out to zeros. Otherwise, partial out from last tile of
+    # grid[n_id-1, :, :] can be used and cause numeric issues.
+    partial_out_zeros = jnp.zeros_like(partial_out_ref)
+
+    # Accumulate the partial output from the previous step.
+    tiled_out_ref[0] += jnp.where(gm_id == 0, partial_out_zeros, partial_out_ref[...])
+
+    # Consider following case where size_lhs_sublane = 4, number denotes group
+    # id and | denotes boundaries between sublanes:
+    # | 0 0 1 2 | 2 2 2 2 | 3 3 4 4 |
+    #
+    # Assuming group id of current step is 1, current step will not completely
+    # fill size_lhs_sublane rows and will be revisited at the next step. By
+    # storing the partial rows into the partial_out_ref, the next step can
+    # read them and accumulate to them.  Additionally, for group id of 2,
+    # since it completely fills the size_lhs_sublane rows, we need to zero out
+    # partial_out_ref to avoid numeric error for group 3.
+    last_row = m_end_local // size_lhs_sublane
+    partial_out_ref[...] = jnp.where(
+        m_end_local % size_lhs_sublane == 0,
+        partial_out_zeros,
+        tiled_out_ref[last_row],
+    )
+
+
 def inner_kernel(
     # In
     tiled_lhs_ref: jax.Array,
@@ -520,15 +588,7 @@ def inner_kernel(
         rhs_tile_n = tiled_rhs.shape[1]
         rhs_qbs = cfgs.rhs_cfgs.quant_block_size
         if cfgs.rhs_cfgs.should_dequantize_before_matmul:
-            tiled_rhs_scale = tiled_rhs_ref.get_scale(replicate_size=rhs_qbs).astype(
-                cfgs.lhs_cfgs.dtype
-            )
-            num_blocks = cfgs.num_quant_blocks_per_tile_k
-            tiled_rhs_dequant = tiled_rhs.astype(cfgs.lhs_cfgs.dtype).reshape(
-                num_blocks, rhs_qbs, rhs_tile_n
-            )
-            tiled_rhs_dequant = tiled_rhs_dequant * tiled_rhs_scale
-            tiled_rhs = tiled_rhs_dequant.reshape(cfgs.tiles.tile_k, rhs_tile_n)
+            tiled_rhs = _dequantize_tile(tiled_rhs, tiled_rhs_ref, cfgs)
             rhs_qbs = cfgs.tiles.tile_k
 
         valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
@@ -645,41 +705,14 @@ def inner_kernel(
                 acc += tiled_rhs_bias.astype(acc.dtype)
 
             acc = apply_act_fn(acc, cfgs.fuse_act)
-
-            # Mask out rows that does not belong to the current group.
-            iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
-            mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
-            acc_masked = jnp.where(mask, acc, 0)
-
-            # Write the final output to the output ref.
-            tiled_out_2d_ref = tiled_out_ref.reshape(-1, cfgs.tiles.tile_n)
-            tiled_out_2d_ref[:acc_m] = acc_masked.astype(tiled_out_ref.dtype)
-
-            # If this is the first tile for grid[n_id, :, :], we initialize the
-            # partial out to zeros. Otherwise, partial out from last tile of
-            # grid[n_id-1, :, :] can be used and cause numeric issues.
-            partial_out_zeros = jnp.zeros_like(partial_out_ref)
-
-            # Accumulate the partial output from the previous step.
-            tiled_out_ref[0] += jnp.where(
-                gm_id == 0, partial_out_zeros, partial_out_ref[...]
-            )
-
-            # Consider following case where size_lhs_sublane = 4, number denotes group
-            # id and | denotes boundaries between sublanes:
-            # | 0 0 1 2 | 2 2 2 2 | 3 3 4 4 |
-            #
-            # Assuming group id of current step is 1, current step will not completely
-            # fill size_lhs_sublane rows and will be revisited at the next step. By
-            # storing the partial rows into the partial_out_ref, the next step can
-            # read them and accumulate to them.  Additionally, for group id of 2,
-            # since it completely fills the size_lhs_sublane rows, we need to zero out
-            # partial_out_ref to avoid numeric error for group 3.
-            last_row = m_end_local // cfgs.dims.size_lhs_sublane
-            partial_out_ref[...] = jnp.where(
-                m_end_local % cfgs.dims.size_lhs_sublane == 0,
-                partial_out_zeros,
-                tiled_out_ref[last_row],
+            _write_group_rows(
+                acc,
+                tiled_out_ref,
+                partial_out_ref,
+                gm_id=gm_id,
+                m_start_local=m_start_local,
+                m_end_local=m_end_local,
+                size_lhs_sublane=cfgs.dims.size_lhs_sublane,
             )
         else:
             acc_ref[:acc_m] = acc
