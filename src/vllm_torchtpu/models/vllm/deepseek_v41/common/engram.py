@@ -1332,7 +1332,12 @@ class Engram(upstream.Engram):
             return self._hbm_table
         from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
 
-        from .engram_hbm import build_lookup_op, gather_shard_meta, upload_table
+        from .engram_hbm import (
+            build_lookup_op,
+            gather_shard_meta,
+            pack_scale_lines,
+            upload_table,
+        )
 
         emb = self.embed_tokens
         shard = emb.node_head_shard()
@@ -1349,6 +1354,7 @@ class Engram(upstream.Engram):
         rows = max(m[3] for m in meta)
         device = cast(torch.Tensor, self._staged_raw).device
         table, table_scales = upload_table(weight, scales, device, rows)
+        table_scales = pack_scale_lines(table_scales)
         self._hbm_table = (table, table_scales, meta, rows)
         # Buffers, so the compiled stage that calls the lookup takes them as
         # module state; non-persistent, so they never enter the state dict.

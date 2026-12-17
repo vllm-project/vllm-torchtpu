@@ -47,6 +47,8 @@ _ENV = "TPU_DEEPSEEK_V41_ENGRAM_HBM"
 AUTO_MIN_EP_SIZE = 16
 # Token buckets up to this size exchange rows and scales in one all-to-all.
 MERGED_EXCHANGE_MAX_TOKENS = 64
+# Bytes per line of the HBM scale table (``pack_scale_lines``): one lane row.
+SCALE_LINE_BYTES = 128
 
 
 def _tp_size() -> int:
@@ -149,6 +151,26 @@ def upload_table(
     return table, table_scales
 
 
+def pack_scale_lines(scales: torch.Tensor) -> torch.Tensor:
+    """``[rows, B]`` scale bytes -> ``[ceil(rows / k), SCALE_LINE_BYTES]`` with
+    ``k = SCALE_LINE_BYTES // B`` rows per line; padded rows are invalid.
+
+    A [rows, 8] table is held dim-0-minor on device and the row gather needs
+    it row-major, so every step relaid out the whole table; 128-byte lines
+    are row-major as stored. ``make_lookup`` picks the row out of its line.
+    """
+    rows, blocks = scales.shape
+    if SCALE_LINE_BYTES % blocks:
+        raise ValueError(f"{blocks} scale bytes per row do not tile a line")
+    per_line = SCALE_LINE_BYTES // blocks
+    padded = -(-rows // per_line) * per_line
+    lines = torch.full((padded, blocks), _INVALID_SCALE, dtype=torch.uint8)
+    lines[:rows].copy_(scales.cpu())
+    # Packed on the host, so the device buffer is allocated at its own shape
+    # rather than as a view of a [rows, B] one.
+    return lines.reshape(-1, SCALE_LINE_BYTES).to(scales.device)
+
+
 def dequant(raw: jax.Array, scale: jax.Array, block_size: int) -> jax.Array:
     """JAX twin of ``engram.dequant_fp8_rows``, bit for bit."""
     values = jax.lax.bitcast_convert_type(raw, jnp.float8_e4m3fn).astype(jnp.float32)
@@ -169,8 +191,9 @@ def make_lookup(
     meta: tuple[tuple[int, int, int, int], ...],
 ):
     """The SPMD lookup over ``mesh``: (hashes [W*T, C] i32, tables
-    [W*rows, dim] u8, scales [W*rows, B] u8, ranks [W, 1] i32), all sharded on
-    axis 0, -> bf16 rows [W*T, part_cols * node_size, dim].
+    [W*rows, dim] u8, scales [W*lines, k*B] u8 holding k rows per line (k = 1,
+    or ``pack_scale_lines``), ranks [W, 1] i32), all sharded on axis 0, -> bf16
+    rows [W*T, part_cols * node_size, dim].
 
     The token count ``T`` comes from the hashes' shape, so one lookup serves
     every token bucket and can be traced into each bucket's compiled graph."""
@@ -222,7 +245,10 @@ def make_lookup(
         raw = jnp.take(table, row, axis=0).reshape(
             node_size, num_tokens, part_cols, dim
         )
-        scale = jnp.take(scales, row, axis=0).reshape(
+        per_line = scales.shape[1] // blocks
+        lines = jnp.take(scales, row // per_line, axis=0).reshape(-1, per_line, blocks)
+        slot = (row % per_line)[:, None, None] == jnp.arange(per_line)[None, :, None]
+        scale = jnp.max(jnp.where(slot, lines, jnp.uint8(0)), axis=1).reshape(
             node_size, num_tokens, part_cols, blocks
         )
         scale = jnp.where(valid[..., None], scale, jnp.uint8(_INVALID_SCALE))
