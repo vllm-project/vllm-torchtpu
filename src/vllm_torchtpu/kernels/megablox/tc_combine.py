@@ -65,7 +65,11 @@ def max_tiles(token_block: int, topk: int, num_experts: int) -> int:
     return -(-tiles // _TILES_PER_CHUNK) * _TILES_PER_CHUNK
 
 
-def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) -> bool:
+def shapes_supported(
+    num_tokens: int, hidden: int, topk: int, num_experts: int, dtype
+) -> bool:
+    """`supported` without its VMEM budget (kernels that hold other blocks
+    of the same tiles price their own)."""
     if dtype != jnp.bfloat16 or hidden % 128 or num_tokens % TOKEN_BLOCK:
         return False
     # Lane-dense route blocks of >= 8 tokens per 128 lanes (top-1..16 dividing
@@ -73,8 +77,13 @@ def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) 
     if topk > 16 or 128 % topk or TOKEN_BLOCK * topk % 128:
         return False
     tiles = max_tiles(TOKEN_BLOCK, topk, num_experts)
-    if tiles * TILE_ROWS >= 2**14:  # buffer rows pass the MXU as 2 x 7 bits
+    return tiles * TILE_ROWS < 2**14  # buffer rows pass the MXU as 2 x 7 bits
+
+
+def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) -> bool:
+    if not shapes_supported(num_tokens, hidden, topk, num_experts, dtype):
         return False
+    tiles = max_tiles(TOKEN_BLOCK, topk, num_experts)
     vmem = (
         2 * tiles * TILE_ROWS * hidden * 2  # double-buffered tiles
         + TOKEN_BLOCK * hidden * 4  # f32 accumulator

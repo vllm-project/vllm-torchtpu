@@ -199,6 +199,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: int = 0
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
+    TPU_MOE_REPLICA_SPLIT_MIN_TOKENS: int = 0
     TPU_MOE_ROUTE_SELECT_MAX_TOKENS: int = 512
     TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS: int = 512
     TPU_MOE_ROUTE_SELECT_FOLD: bool = True
@@ -1974,6 +1975,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # has at least two experts fewer (kernels/moe_replica_assign.py
     # replica_moves). Per-step cost scales with the experts, not the routes.
     "TPU_MOE_REPLICA_ASSIGN_MOVES": env_bool("TPU_MOE_REPLICA_ASSIGN_MOVES"),
+    # With TPU_MOE_REPLICA_ASSIGN_MOVES: batches of at least this many tokens
+    # (and above the moves kernel's route cap, which takes native copies)
+    # split each replicated expert's routes between its copies to even the
+    # ranks' routed rows (kernels/moe_replica_assign.py replica_split); the
+    # combine then reads the replica slots too. 0 = off (native copies).
+    "TPU_MOE_REPLICA_SPLIT_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_REPLICA_SPLIT_MIN_TOKENS", 0
+    ),
     # NVFP4 MoE steps of at most this many tokens run the top-k, renorm,
     # padding mask and replica moves as one kernel (kernels/moe_route_select.py,
     # same output) when routing is exactly that chain: a sigmoid router with a
