@@ -28,6 +28,7 @@ that record how they were called.
 
 import json
 import pathlib
+import re
 import shutil
 import socket
 import stat
@@ -210,7 +211,11 @@ def _calls(tmp_path: pathlib.Path, name: str) -> list[list[str]]:
 
 
 def _run_pod(
-    tmp_path: pathlib.Path, engine_port: int, toy_proxy: str
+    tmp_path: pathlib.Path,
+    engine_port: int,
+    toy_proxy: str,
+    *,
+    fail_first_health: bool = False,
 ) -> tuple[subprocess.CompletedProcess, int]:
     """Runs the script as the manifest's pod does, with its paths, hosts and
     ports pointed at the stubs. Returns the run and the proxy port."""
@@ -226,6 +231,17 @@ def _run_pod(
     _write_exe(bin_dir / "buildkite-agent", python + _RECORD.format(name="buildkite"))
     for noop in ("pip", "sleep"):
         _write_exe(bin_dir / noop, "#!/bin/sh\n")
+    if fail_first_health:
+        _write_exe(
+            bin_dir / "curl",
+            "#!/bin/sh\n"
+            'marker="$STUB_LOG_DIR/health.failed_once"\n'
+            'if [ ! -e "$marker" ]; then\n'
+            '  : > "$marker"\n'
+            "  exit 7\n"
+            "fi\n"
+            'exec /usr/bin/curl "$@"\n',
+        )
     proxy_port = _free_port()
     proc = subprocess.run(
         [
@@ -254,9 +270,12 @@ def _run_pod(
 
 def test_every_cell_runs_through_the_toy_proxy_and_is_published(tmp_path, make_gateway):
     engine = make_gateway()
-    proc, proxy_port = _run_pod(tmp_path, engine.port, _TOY_PROXY_UP)
+    proc, proxy_port = _run_pod(
+        tmp_path, engine.port, _TOY_PROXY_UP, fail_first_health=True
+    )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Waiting for prefill and decode health checks..." in proc.stdout
     assert (tmp_path / "toy_proxy.args").read_text().splitlines() == [
         "--host",
         "0.0.0.0",
@@ -307,6 +326,9 @@ def test_a_proxy_that_exits_fails_the_run_before_any_cell(tmp_path):
     proc, _ = _run_pod(tmp_path, _free_port(), _TOY_PROXY_DIES)
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "exited; nothing can reach the engines." in proc.stdout
+    assert re.search(
+        r"ERROR: the proxy \(pid [1-9][0-9]*\) exited; nothing can reach the engines\.",
+        proc.stdout,
+    ), proc.stdout
     assert (tmp_path / "toy_proxy.args").exists()
     assert _calls(tmp_path, "vllm") == []
