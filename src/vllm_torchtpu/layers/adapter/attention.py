@@ -99,6 +99,7 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     merge_lse_partials_scatter_heads,
 )
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
+from vllm_torchtpu.layers.core import kv_fp4_fake_quant
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
     attention_bundled,
@@ -1014,6 +1015,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.kv_cache_quantized_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[
                 kv_cache_dtype.lower().strip()
             ]
+        # Fake per-tensor FP4 KV (TPU_KV_FP4_FAKE_QUANT) or its calibration
+        # run (TPU_KV_FP4_CALIBRATE); None when off.
+        self._kv_fp4_mode = kv_fp4_fake_quant.resolve_mode()
+        self._kv_fp4_state: kv_fp4_fake_quant.KvFp4State | None = None
+        if self._kv_fp4_mode is not None and self.kv_cache_quantized_dtype:
+            raise ValueError(
+                "TPU_KV_FP4_FAKE_QUANT / TPU_KV_FP4_CALIBRATE keep K/V in the "
+                f"cache dtype; use --kv-cache-dtype auto, not {kv_cache_dtype}."
+            )
 
         # Store sinks for attention sink optimization
         self.sinks = sinks
@@ -1548,6 +1558,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
         and after the mesh is available via the model wrapper context, but
         before forward().
         """
+        if self._kv_fp4_mode is not None and self.kv_sharing_target_layer_name is None:
+            self._kv_fp4_state = kv_fp4_fake_quant.prepare(self._kv_fp4_mode, layer)
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
@@ -1730,6 +1742,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         key = key.view(k_len, self.num_kv_heads, self.head_size)
         value = value.view(k_len, self.num_kv_heads, self.head_size)
         assert key.shape == value.shape
+        kv_fp4_mode = getattr(self, "_kv_fp4_mode", None)
+        if kv_fp4_mode is not None and self.kv_sharing_target_layer_name is None:
+            if self._kv_fp4_state is None:  # initialize_kernel() not run
+                self._kv_fp4_state = kv_fp4_fake_quant.prepare(kv_fp4_mode, layer)
+            key, value = kv_fp4_fake_quant.apply(self._kv_fp4_state, key, value)
 
         # A layer whose head_size is narrower than the page it writes into —
         # a DFlash draft layer sharing the target's unified pool, whose page

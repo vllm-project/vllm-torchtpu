@@ -441,11 +441,21 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         quantize_fn: Any = quantize_kv_per_token,
         pack_inputs_to_uint8: bool = False,
         pack_cache_to_uint8: bool = False,
+        fp4_source_amax: float | None = None,
+        sm_scale: float = 1.0,
     ):
         rng = np.random.default_rng(1234)
 
         def gen_random(shape, dtype):
             return jnp.array(rng.random(size=shape, dtype=np.float32)).astype(dtype)
+
+        def gen_kv(shape):
+            if fp4_source_amax is None:
+                return gen_random(shape, kv_dtype)
+            # Signed values in [-amax, amax] stored as e2m1(x / s) with the
+            # per-tensor scale s = amax / 6 (passed as k_scale / v_scale).
+            x = (rng.random(size=shape, dtype=np.float32) * 2 - 1) * fp4_source_amax
+            return jnp.array(x / (fp4_source_amax / 6.0)).astype(kv_dtype)
 
         if use_per_token_scale:
             kv_layout = configs.KVLayout.SEQ_ALONG_LANE
@@ -469,8 +479,8 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         num_q_heads, num_kv_heads = num_heads
 
         q = gen_random((max_num_batched_tokens, num_q_heads, head_dim), q_dtype)
-        k = gen_random((max_num_batched_tokens, num_kv_heads, head_dim), kv_dtype)
-        v = gen_random((max_num_batched_tokens, num_kv_heads, head_dim), kv_dtype)
+        k = gen_kv((max_num_batched_tokens, num_kv_heads, head_dim))
+        v = gen_kv((max_num_batched_tokens, num_kv_heads, head_dim))
 
         if inject_outliers:
             k = k.at[::64, :, :4].set(50.0)
@@ -498,8 +508,8 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         num_kv_heads_x2 = align_to(num_kv_heads * 2, kv_packing)
 
         for kv_len in kv_lens:
-            k_cache_i = gen_random((kv_len, num_kv_heads, head_dim), kv_dtype)
-            v_cache_i = gen_random((kv_len, num_kv_heads, head_dim), kv_dtype)
+            k_cache_i = gen_kv((kv_len, num_kv_heads, head_dim))
+            v_cache_i = gen_kv((kv_len, num_kv_heads, head_dim))
             if inject_outliers:
                 k_cache_i = k_cache_i.at[::64, :, :4].set(50.0)
                 v_cache_i = v_cache_i.at[::64, :, :4].set(50.0)
@@ -658,6 +668,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         kwargs = {
             "sliding_window": sliding_window,
             "soft_cap": soft_cap,
+            "sm_scale": sm_scale,
             "q_scale": q_scale,
             "use_per_token_scale": use_per_token_scale,
             "per_token_scale_dtype": per_token_scale_dtype,
@@ -1343,6 +1354,33 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             per_token_scale_dtype=jnp.float32,
             kv_layout=kv_layout,
             quantize_fn=quantize_kv_fp8_per_token,
+        )
+
+    @parameterized.product(amax=[1.0, 4.0], scales=[(1.0, 1.0), (1.0, 0.25)])
+    def test_ragged_paged_attention_fp4_packed_per_tensor_scale(self, amax, scales):
+        """Packed FP4 (uint8) KV with static per-tensor k/v scales.
+
+        The fp8 per-tensor path with a uint8 pool: no per-token scale
+        channels, the kernel dequantizes with the static k_scale / v_scale.
+        """
+        k_mult, v_mult = scales
+        self._test_ragged_paged_attention(
+            [(192, 328), (128, 180), (64, 255)],
+            (32, 8),
+            128,
+            16,
+            jnp.bfloat16,
+            jnp.float4_e2m1fn,
+            1000,
+            k_scale=k_mult * amax / 6.0,
+            v_scale=v_mult * amax / 6.0,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            fp4_source_amax=amax,
+            # Signed K with sm_scale 1 makes the softmax nearly one-hot, where
+            # the bf16 reference's logit rounding alone exceeds the tolerance.
+            sm_scale=128**-0.5,
+            pack_inputs_to_uint8=True,
+            pack_cache_to_uint8=True,
         )
 
     def test_ragged_paged_attention_fp4_packed_per_token_scale(self):

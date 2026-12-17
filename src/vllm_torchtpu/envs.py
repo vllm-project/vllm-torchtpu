@@ -155,6 +155,9 @@ if TYPE_CHECKING:
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
+    TPU_KV_FP4_FAKE_QUANT: str = ""
+    TPU_KV_FP4_SCALES: str = ""
+    TPU_KV_FP4_CALIBRATE: str = ""
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
@@ -1130,6 +1133,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-block transfers from F independent DMAs into a single hardware DMA.
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
+    # Fake (quantize-dequantize) per-tensor FP4 KV cache for accuracy studies:
+    # "per_tensor" or "hadamard" (Hadamard-rotated). K/V are rounded to e2m1
+    # with one scale per layer before the attention kernel; the cache keeps its
+    # dtype. See `vllm_torchtpu.layers.core.kv_fp4_fake_quant`.
+    "TPU_KV_FP4_FAKE_QUANT": env_with_choices(
+        "TPU_KV_FP4_FAKE_QUANT",
+        "",
+        ["", "0", "off", "none", "per_tensor", "hadamard"],
+        case_sensitive=False,
+    ),
+    # Merged calibration JSON (per-layer K/V amax, or k_scale / v_scale from
+    # `merge --clip-sigmas`) for TPU_KV_FP4_FAKE_QUANT, or "weights":
+    # calibration-free scales from the checkpoint's norm and K/V projection
+    # weights (4-sigma rule).
+    # Unset: the layer's fp8 k_scale / v_scale re-scaled by 448 / 6.
+    "TPU_KV_FP4_SCALES": env_str("TPU_KV_FP4_SCALES", ""),
+    # Calibration run: every attention layer accumulates its K/V amax (raw and
+    # Hadamard-rotated) on device; KvFp4CalibrationWorkerExtension dumps them
+    # to <prefix>.<pid>.json per process.
+    "TPU_KV_FP4_CALIBRATE": env_str("TPU_KV_FP4_CALIBRATE", ""),
     # With DefaultModelLoader (dense and MoE models), evict the host page cache
     # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner
     # has loaded every model (target and draft). The ranks of this engine's
