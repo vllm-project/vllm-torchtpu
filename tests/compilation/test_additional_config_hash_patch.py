@@ -223,6 +223,10 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         DEFER_KV_CONNECTOR_INIT_KEY,
         cpu_pinning.KEY,
         kv_budget_pin.KEY,
+        RAIDEN_RL_AUTO_H2D_KEY,
+        RAIDEN_RL_PARALLELISM_KEY,
+        RAIDEN_RL_BIND_IP_KEY,
+        RAIDEN_RL_VERIFY_WEIGHTS_KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})

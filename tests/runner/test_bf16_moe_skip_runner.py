@@ -70,10 +70,11 @@ def _supported_runner(monkeypatch):
 
 def test_every_step_updates_padding_state_including_full_buckets():
     """Single graph: every step, full buckets included, writes the padding
-    mask before forward."""
+    mask and local_valid_tokens before forward."""
     runner = _runner()
-    state = token_padding.TokenPaddingState.create(256, "cpu")
+    state = token_padding.TokenPaddingState.create(256, "cpu", track_valid_tokens=True)
     runner._token_padding_state = state
+    assert state.local_valid_tokens is not None
     for valid, padded in [(15, 16), (16, 16), (255, 256), (256, 256), (3, 32)]:
         _step(runner, valid, padded)
         assert state.local_valid_tokens.tolist() == [valid]
