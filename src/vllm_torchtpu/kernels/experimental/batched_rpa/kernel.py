@@ -404,6 +404,16 @@ def generate_mask(
         # instead. Attention scopes are rejected in `RpaConfigs.validate_inputs`.
         return [kv_iota < _tile_kv_len(stitch_meta, b_idx) for b_idx in range(b)]
 
+    if (
+        cfgs.serve.attention_scope == configs.AttentionScope.CACHE_ONLY
+        and cfgs.model.causal
+        and sliding_window is None
+    ):
+        # Every cached key precedes every query of the step, so the causal term
+        # is always true and the mask depends on the key position only.
+        kv_row = lax.broadcasted_iota(jnp.int32, (k_heads, 1, s), 2)
+        return [kv_row < step_meta.local_k_end[b_idx] for b_idx in range(b)]
+
     q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
     q_iota //= cfgs.aligned_num_q_heads_per_kv_head
     q_kv_diff = q_iota - kv_iota
