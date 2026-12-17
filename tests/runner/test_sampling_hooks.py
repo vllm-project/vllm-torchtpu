@@ -56,7 +56,11 @@ def _runner(hooks, greedy_head_owner=None):
     stock = []
     runner = NS(
         model_hooks=hooks,
-        _precompile_rejection_sampler=lambda: stock.append("sweep"),
+        # The submitted stock sweep also warms the top-tokens verify when
+        # `_greedy_head_owner` is set.
+        _precompile_rejection_sampler=lambda: stock.extend(
+            ["sweep"] + (["top_tokens"] if greedy_head_owner is not None else [])
+        ),
         _precompile_top_token_verify_sweep=lambda: stock.append("top_tokens"),
         _greedy_head_owner=greedy_head_owner,
     )
