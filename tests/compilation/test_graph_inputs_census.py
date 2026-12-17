@@ -66,6 +66,29 @@ def test_census_counts_kinds_and_groups():
     kv = [g for g in per_layer if "kv_cache" in g[0]]
     assert kv and kv[0][1] == "module_attr" and kv[0][3] == "float32[4, 8]"
     assert sum(g[2] for g in groups.values()) == c["total"]
+    assert c["kinds"]["anchor_only"] == 0 and all(g[4] == 0 for g in c["groups"])
+
+
+def test_anchor_only_inputs_are_counted():
+    gm, ex = _graph()
+    # Rewire one layer's scale `s` so its only user is an op named like the MKB anchor.
+    node = next(n for n in gm.graph.nodes if n.op == "placeholder" and "modules_2_" in n.name
+                and n.name.endswith("parameters_s_"))
+
+    def minimax_m3_mkb_anchor_0(t):
+        return t
+
+    with gm.graph.inserting_after(node):
+        fake = gm.graph.call_function(minimax_m3_mkb_anchor_0, (node,))
+    for u in list(node.users):
+        if u is not fake:
+            u.replace_input_with(node, fake)
+    c = C.census(gm, ex)
+    # The anchor's output is used (positions + 0 * z in the model), but the
+    # input itself feeds nothing else: anchor-only.
+    assert c["kinds"]["anchor_only"] == 1
+    g = [g for g in c["groups"] if g[0].endswith("parameters_s_")][0]
+    assert g[2] == 5 and g[4] == 1
 
 
 def test_log_census_threshold_and_once(caplog):
@@ -96,3 +119,22 @@ def test_env_off_by_default_and_out_of_cache_key(monkeypatch):
     monkeypatch.setenv("TPU_HOST_LOG_GRAPH_INPUTS", "100")
     tpu_compiler._census("g", "e", "x")
     assert called == [("g", "e", 100, "x")]
+
+
+def test_host_only_envs_leave_the_compile_cache_key(monkeypatch):
+    """The census flag and the host-only DYNAMO_DIRECT / DFLASH_DEFER_KV_WRITEBACK
+    switches (they change how the host calls compiled programs, never what Dynamo
+    traces) do not enter the compile env factors; a graph-affecting env does."""
+    from vllm_torchtpu.compilation.tpu_compiler import _tpu_compile_env_factors
+
+    names = ("TPU_HOST_LOG_GRAPH_INPUTS", "TPU_HOST_DYNAMO_DIRECT", "TPU_HOST_DFLASH_DEFER_KV_WRITEBACK")
+    for k in names:
+        monkeypatch.delenv(k, raising=False)
+    base = _tpu_compile_env_factors()
+    for k in names:
+        monkeypatch.setenv(k, "1")
+    assert _tpu_compile_env_factors() == base
+    assert not set(names) & set(base)
+    # Control: a graph-affecting flag does change the factors.
+    monkeypatch.setenv("TPU_MINIMAX_M3_NORM_STACK", "0" if base.get("TPU_MINIMAX_M3_NORM_STACK") else "1")
+    assert _tpu_compile_env_factors() != base

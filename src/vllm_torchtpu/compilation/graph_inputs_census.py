@@ -48,7 +48,8 @@ def _desc(v: Any) -> str:
 
 
 def census(graph: torch.fx.GraphModule, example_inputs: list[Any] | None = None) -> dict:
-    """{"total", "kinds": Counter, "groups": [(group, kind, count, example)]}
+    """{"total", "kinds": Counter, "groups": [(group, kind, count, example,
+    anchor_only)]}
     over the graph's placeholders (example values from the node meta, else
     from `example_inputs` in placeholder order)."""
     nodes = [n for n in graph.graph.nodes if n.op == "placeholder"]
@@ -64,10 +65,20 @@ def census(graph: torch.fx.GraphModule, example_inputs: list[Any] | None = None)
         if not isinstance(value, torch.Tensor):
             kinds["non_tensor"] += 1
         group = _LAYER_INDEX.sub("N", name)
-        g = groups.setdefault(group, [group, kind, 0, _desc(value)])
+        g = groups.setdefault(group, [group, kind, 0, _desc(value), 0])
         g[2] += 1
+        if _anchor_only(node):
+            g[4] += 1
+            kinds["anchor_only"] += 1
     ordered = sorted(groups.values(), key=lambda g: (-g[2], g[0]))
     return {"total": len(nodes), "kinds": kinds, "groups": [tuple(g) for g in ordered]}
+
+
+def _anchor_only(node: Any) -> bool:
+    """Whether every use of the placeholder is an MKB anchor op (an input no
+    computation of this graph reads)."""
+    users = list(node.users)
+    return bool(users) and all("mkb_anchor" in str(u.target) for u in users)
 
 
 def log_census(
@@ -94,12 +105,13 @@ def log_census(
         dict(c["kinds"]),
         len(c["groups"]),
     )
-    for group, kind, count, example in c["groups"][:top]:
+    for group, kind, count, example, anchor_only in c["groups"][:top]:
         logger.info(
-            "TPU_HOST_LOG_GRAPH_INPUTS %s group %4d x %-10s %s %s",
+            "TPU_HOST_LOG_GRAPH_INPUTS %s group %4d x %-10s anchor-only %4d %s %s",
             tag,
             count,
             kind,
+            anchor_only,
             example,
             group[:200],
         )
