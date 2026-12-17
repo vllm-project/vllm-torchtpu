@@ -502,8 +502,6 @@ def _random_rejection_sample_with_segment(
     as one-hot at x: accept iff u < p(x), recover from p with x removed.
     Both are exact for the target distribution p.
     """
-    total_tokens = draft_token_ids.shape[0]
-    batch_size = num_draft_tokens.shape[0]
     device = draft_token_ids.device
     vocab_size = target_logits.shape[-1]
 
@@ -600,6 +598,35 @@ def _random_rejection_sample_with_segment(
         recovered_token_ids,
     )
 
+    return _assemble_random_rejection(
+        accepted,
+        recovered_token_ids,
+        draft_token_ids,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+
+
+def _assemble_random_rejection(
+    accepted: torch.Tensor,
+    recovered_token_ids: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+) -> torch.Tensor:
+    """[batch_size, max_draft_tokens + 1] tokens of the non-greedy verify from
+    each draft slot's accept decision and recovered token: drafts up to the
+    first rejection, then its recovered token, or the bonus token when every
+    draft is accepted."""
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = draft_token_ids.device
     batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
     match_mask = segment_ids.unsqueeze(0) == batch_indices
     # Only declared draft slots may participate in rejection sampling.
