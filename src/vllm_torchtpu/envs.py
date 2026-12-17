@@ -192,6 +192,7 @@ if TYPE_CHECKING:
     EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK: bool = False
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
+    VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
@@ -1271,6 +1272,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # How many times an offload save whose transfer failed is retried.
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES": env_int("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
+    # With VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 and
+    # VLLM_TPU_OFFLOAD_TIER_POLICY=victim: a state checkpoint a request resumed
+    # from and passed with a newer checkpoint of its own is skipped by the
+    # victim host tier when HBM evicts it (marked at request free in
+    # core/mamba_checkpoint_retention.py; peeked in async victim top-up and
+    # consumed in offload/victim.py select_victims as victim_superseded). A
+    # checkpoint published by a request strictly below its own newest (a
+    # shared-prefix junction) is never marked, and a resumed checkpoint not
+    # passed by a newer one is unmarked. Default off. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", default=False
+    ),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
