@@ -24,7 +24,6 @@ string. `configure` selects the policy once, before the model is traced.
 
 import dataclasses
 import enum
-import logging
 
 import jax
 import jax.numpy as jnp
@@ -33,10 +32,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import get_tpu_version
+from vllm_torchtpu.logger import init_logger
 
-# Stdlib logging under vLLM's namespace: kernels/ must not import vLLM
-# (R-2.1), yet vLLM's handlers still format these records when present.
-logger = logging.getLogger("vllm." + __name__)
+logger = init_logger(__name__)
 
 
 class FusionMode(enum.Enum):
@@ -86,7 +84,6 @@ DEFAULT_COMPRESSOR_LAYOUT = CompressorLayout()
 
 _mode = FusionMode.AUTO
 _mode_used = False
-_reported: set[tuple[str, str]] = set()
 
 
 def configure(mode: str | FusionMode) -> None:
@@ -125,12 +122,13 @@ def admit(
         return False
     if backend and jax.default_backend() != "tpu":
         return False  # interpret/CPU runs always take the native path
-    if problem is None and buckets is not None and tokens not in buckets:
+    if buckets is not None and tokens not in buckets:
         count = tokens[0] if isinstance(tokens, tuple) else tokens
         largest = max(b[0] if isinstance(b, tuple) else b for b in buckets)
         if count is not None and count > largest:
             return False
-        problem = f"{tokens} is not a measured bucket {sorted(buckets)}"
+        if problem is None:
+            problem = f"{tokens} is not a measured bucket {sorted(buckets)}"
     if problem is None:
         return True
     if not report:
@@ -141,9 +139,7 @@ def admit(
             f"{problem}. Add a measured bucket or call "
             "decode_preparation.configure('auto') to allow the native path."
         )
-    if (region, problem) not in _reported:
-        _reported.add((region, problem))
-        logger.warning("DSv4.1 decode fusion '%s' falls back: %s", region, problem)
+    logger.warning_once("DSv4.1 decode fusion '%s' falls back: %s", region, problem)
     return False
 
 
