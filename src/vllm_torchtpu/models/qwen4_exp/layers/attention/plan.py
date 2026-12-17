@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.dtype_utils import to_torch_dtype
 from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
+    _TPU_LANE_SIZE,
     QKVLayout,
     TensorLayout,
     unfused_o,
@@ -49,6 +50,32 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig
 
+_BATCHED_RPA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
+
+
+def _batched_rpa_supported(desc: AttentionDesc) -> bool:
+    """Whether opt-in tokamax Batched RPA matches vLLM's allocated 5D NHD KV pool.
+
+    Tokamax folds 8-bit KV caches with head_dim > 128 across sublanes, whereas
+    vLLM allocates an unfolded 5D pool; exclude folded FP8 KV here so planning
+    falls back until the pool allocator matches. Restrict to the tested bf16 /
+    float8_e4m3fn KV dtypes with head_dim % 128 == 0. Physical KV page size is
+    validated against the bound KV cache in ``adapter/dense_attn.py`` because
+    unified-pool block size adjustment runs after model construction.
+    """
+    is_folded_fp8_kv = (
+        desc.kv_cache_dtype.itemsize == 1 and desc.head_dim > _TPU_LANE_SIZE
+    )
+    return (
+        desc.batched_rpa
+        and not desc.sparse
+        and desc.kv_layout is KVCacheLayout.LBNHC
+        and desc.kv_cache_dtype in _BATCHED_RPA_KV_DTYPES
+        and desc.head_dim > 0
+        and desc.head_dim % _TPU_LANE_SIZE == 0
+        and not is_folded_fp8_kv
+    )
+
 
 @dataclass(frozen=True)
 class AttentionDesc:
@@ -61,6 +88,7 @@ class AttentionDesc:
     kv_cache_dtype: torch.dtype
     kv_layout: KVCacheLayout
     sparse: bool
+    batched_rpa: bool = False
 
     @classmethod
     def from_configs(
@@ -72,6 +100,7 @@ class AttentionDesc:
         sparse: bool,
         model_config: ModelConfig,
         cache_config: CacheConfig | None,
+        batched_rpa: bool = False,
     ) -> AttentionDesc:
         dtype = model_config.dtype
         assert isinstance(dtype, torch.dtype)
@@ -94,6 +123,7 @@ class AttentionDesc:
             kv_cache_dtype=kv_dtype,
             kv_layout=kv_layout,
             sparse=sparse,
+            batched_rpa=batched_rpa,
         )
 
 
@@ -124,8 +154,9 @@ class CoreAttn(enum.StrEnum):
             case CoreAttn.RPA_V3:
                 return () if desc.sparse else (unfused_qkv(desc.dtype),)
             case CoreAttn.BATCHED_RPA:
-                # Wired in a follow-up PR alongside ops/dense_attn.py.
-                return ()
+                return (
+                    (unfused_qkv(desc.dtype),) if _batched_rpa_supported(desc) else ()
+                )
             case CoreAttn.QSA:
                 return (
                     qsa_input_layouts(desc.dtype, desc.kv_layout) if desc.sparse else ()
@@ -136,7 +167,7 @@ class CoreAttn(enum.StrEnum):
             case CoreAttn.RPA_V3:
                 return () if desc.sparse else (unfused_o(desc.dtype),)
             case CoreAttn.BATCHED_RPA:
-                return ()
+                return (unfused_o(desc.dtype),) if _batched_rpa_supported(desc) else ()
             case CoreAttn.QSA:
                 return (
                     qsa_output_layouts(desc.dtype, desc.kv_layout)

@@ -24,7 +24,7 @@ from typing import Any, ClassVar
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
-from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, rmsnorm
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, rmsnorm, round_bf16
 from vllm_torchtpu.megakernel.core.spec import (
     LayerType,
     ModelSpec,
@@ -78,6 +78,63 @@ class FakeGeometry:
 
     def check(self, ex: ExecSpec) -> None:
         del ex
+
+
+class SingleARLinearModule(Module):
+    """1-AR-per-layer module exercised through `kernel.make_step`."""
+
+    name = "single_ar_linear"
+    reduction = "allreduce"
+    input_norm = "in_norm"
+
+    def weights(self, g: FakeGeometry, ex: ExecSpec) -> list[WeightDecl]:
+        return [
+            WeightDecl("w1", K=g.H, N=128, dtype=BF16, stream_ring="static"),
+            WeightDecl("w2", K=128, N=g.H, dtype=BF16, stream_ring="static"),
+        ]
+
+    def smalls(self, g: FakeGeometry, ex: ExecSpec) -> list[SmallField]:
+        return [SmallField("in_norm", g.H)]
+
+    def shared_widths(self, g: FakeGeometry, ex: ExecSpec) -> dict[str, int]:
+        return {"acc": g.H, "xb2": 128}
+
+    def emit(self, ctx: Any, lyr: Any, slot: Any) -> Any:
+        del lyr, slot
+        with ctx.stream.segment(lazy=True):
+            h = ctx.stream.dmatmul("w1", ctx.scr["xb"], 128)
+            ctx.scr["xb2"][:, :128] = h.astype(BF16)
+            return ctx.stream.dmatmul("w2", ctx.scr["xb2"], ctx.g.H)
+
+
+def single_ar_linear_reference(
+    g: FakeGeometry,
+    hid_0: Any,
+    w1_raw: Any,
+    w2_raw: Any,
+    sm_0: Any,
+    fn_0: Any,
+    *,
+    B: int,
+    R: int,
+) -> Any:
+    """Reference forward pass for `SingleARLinearModule` over `g.L` layers."""
+    res = hid_0[:B].astype(F32)
+    for lyr in range(g.L):
+        nx = rmsnorm(
+            res, sm_0[lyr, 0, : g.H], g.eps, zero_centered=bool(g.zero_centered_norm)
+        ).astype(BF16)
+        parts = []
+        for r in range(R):
+            h = (nx.astype(F32) @ w1_raw[r, lyr].astype(F32)).astype(BF16).astype(F32)
+            parts.append((h @ w2_raw[r, lyr].astype(F32)).astype(BF16).astype(F32))
+        acc = parts[0]
+        for p in parts[1:]:
+            acc = acc + p
+        res = round_bf16(res + round_bf16(acc))
+    return rmsnorm(
+        res, fn_0[0], g.eps, zero_centered=bool(g.zero_centered_norm)
+    ).astype(BF16)
 
 
 @dataclass(frozen=True)

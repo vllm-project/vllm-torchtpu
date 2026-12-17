@@ -101,6 +101,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _fence_spec_kv_under_token_copy=False,
         _adaptive_verification=None,
         _thinking_budget=None,
+        _trace_replay=None,
         _routed_experts=None,
         is_pooling_model=False,
         drafter=SimpleNamespace(),
@@ -121,6 +122,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
     for name in (
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "_plain_chunk_processors",
         "gather_logprobs_for_token_ids",
         "gather_logprobs_with_token_ids",
         "maybe_wait_for_kv_save",
@@ -278,6 +280,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _dp_local_prompt_logprob_rows=lambda _so: 0,
         _dp_step_prompt_logprob_rows=0,
         _thinking_budget=None,
+        _trace_replay=None,
         _dp_num_tokens_across_dp=lambda _n: None,
         supports_mm_inputs=False,
         phase_based_profiler=None,
@@ -347,6 +350,18 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _update_num_xla_graphs=lambda *_args: None,
         _prepare_inputs=prepare_inputs,
         forward_model=forward_model,
+        # The adapter path forwards through _forward_model_with_kwargs; route it
+        # to the same stand-in so tests see the adapter's kwargs.
+        _forward_model_with_kwargs=lambda ids, pos, embeds, inter, kw: (
+            forward_model(
+                input_ids=ids,
+                positions=pos,
+                inputs_embeds=embeds,
+                intermediate_tensors=inter,
+                model_kwargs=kw,
+            )
+        ),
+        model_adapter=None,
     )
     attributes.update(overrides)
     runner = SimpleNamespace(**attributes)
@@ -357,6 +372,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         "_readmit_trimmed_drafts",
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "_plain_chunk_processors",
         "gather_logprobs_for_token_ids",
         "gather_logprobs_with_token_ids",
         "maybe_wait_for_kv_save",
