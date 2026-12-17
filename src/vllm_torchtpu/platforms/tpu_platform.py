@@ -55,6 +55,7 @@ from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
 )
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
+from vllm_torchtpu.platforms.build_app_patch import wrap_build_app
 from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
     effective_step_token_budget,
@@ -328,6 +329,9 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
         # V2: https://github.com/vllm-project/vllm-torchtpu/issues/3723
         if model_config.logits_processors:
             unsupported.append("custom logits processors")
+        # TraceReplayTracker forces plain chunks only, not verify chunks.
+        if model_config.enable_trace_replay and spec is not None:
+            unsupported.append("trace replay with speculative decoding")
     if vllm_config.parallel_config.enable_batch_sharded_sampling:
         unsupported.append("batch-sharded sampling")
     if unsupported:
@@ -390,24 +394,8 @@ def _unwrap_dynamic_compile_fns() -> None:
             )
 
 
-def _patch_api_server_kernel_reload_endpoint() -> None:
-    """Add ``POST /reload_kernel`` to the OpenAI API server.
-
-    Kernel-iteration mode only. Wraps ``api_server.build_app`` so the route
-    is present on the served app; the request body may carry an optional
-    ``{"modules": [...]}`` override of the reloadable module list. Only takes
-    effect in the API-server process (the module is already imported there
-    when the platform activates); worker processes never import it.
-    """
-    if not envs.TPU_KERNEL_ITER_MODE:
-        return
-    import sys
-
-    api_server = sys.modules.get("vllm.entrypoints.openai.api_server")
-    if api_server is None or getattr(api_server, "_tpu_kernel_reload_patch", False):
-        return
-
-    orig_build_app = api_server.build_app
+def _build_app_with_reload_endpoint(orig_build_app):
+    """Adds ``POST /reload_kernel``; its body may override the modules to reload."""
 
     def build_app_with_reload(*args, **kwargs):
         app = orig_build_app(*args, **kwargs)
@@ -436,11 +424,19 @@ def _patch_api_server_kernel_reload_endpoint() -> None:
 
         return app
 
-    api_server.build_app = build_app_with_reload
-    api_server._tpu_kernel_reload_patch = True
+    return build_app_with_reload
+
+
+def _patch_api_server_kernel_reload_endpoint() -> bool | None:
+    """Kernel-iteration mode only; ``False`` until a launcher module is loaded."""
+    if not envs.TPU_KERNEL_ITER_MODE:
+        return None
+    if not wrap_build_app("_tpu_kernel_reload_patch", _build_app_with_reload_endpoint):
+        return False
     logger.info(
         "Applied TPU patch: /reload_kernel dev endpoint (TPU_KERNEL_ITER_MODE)."
     )
+    return None
 
 
 def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> None:
@@ -1229,6 +1225,7 @@ class TpuPlatform(Platform):
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
+            additional_config_flags.EMIT_PLACEMENT_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.

@@ -406,10 +406,10 @@ def _make_sample_runner(
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,
         _thinking_budget=tracker,
+        _trace_replay=None,
         _repetition_penalty=repetition_penalty.RepetitionPenaltyTracker(
             vocab_size,
             max_num_reqs,
-            async_scheduling=async_scheduling,
             speculative_decoding=spec_k is not None,
         ),
         _routed_experts=None,
@@ -463,6 +463,7 @@ def _make_sample_runner(
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,
+        TPUModelRunner._settle_prev_async_results,
         TPUModelRunner._update_placeholder,
         TPUModelRunner._sync_replicated_drafts_across_tp,
         TPUModelRunner._sync_one_replicated_draft,
@@ -472,6 +473,7 @@ def _make_sample_runner(
         TPUModelRunner._park_async_spec_source,
         TPUModelRunner._sample_chunk_logits,
         TPUModelRunner._sample_plain_chunk,
+        TPUModelRunner._plain_chunk_processors,
         TPUModelRunner._sample_spec_verify_chunk,
         TPUModelRunner._gather_spec_draft_probs,
         TPUModelRunner.spec_bonus_and_target_logits,
@@ -506,8 +508,9 @@ def attention_layer_mock(backend=PallasAttentionBackend, **attrs):
     """
     layer = MagicMock(spec=Attention)
     layer.get_attn_backend.return_value = backend
-    # A real layer always has an impl; a plain one keeps its KV DCP-sharded.
-    layer.impl = None
+    # `impl` is set in Attention.__init__, so the spec omits it. An ordinary
+    # layer: KV not sharded over DCP by a drafter hook.
+    layer.impl = SimpleNamespace(sharded_draft_dcp=None)
     if attrs:
         defaults = {
             "attn_type": AttentionType.DECODER,
