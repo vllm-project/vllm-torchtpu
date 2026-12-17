@@ -321,6 +321,11 @@ if TYPE_CHECKING:
     VLLM_TPU_CPU_PIN_SKIP_CPUS: str = ""
     VLLM_TPU_CPU_IRQ_DUMP_S: float = 0.0
     VLLM_TPU_CPU_PROBE_S: float = 0.0
+    VLLM_TPU_AFFINITY_MAIN: str = ""
+    VLLM_TPU_AFFINITY_STEP: str = ""
+    VLLM_TPU_AFFINITY_RAIDEN: str = ""
+    VLLM_TPU_AFFINITY_ENGINE: str = ""
+    VLLM_TPU_AFFINITY_API: str = ""
     VLLM_TPU_AFFINITY_TOPOLOGY: str = ""
     VLLM_TPU_AFFINITY_POOL_WIDTH: str = ""
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
@@ -1983,6 +1988,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (0 = off). Read-only, log-only.
     "VLLM_TPU_CPU_IRQ_DUMP_S": env_nonnegative_float("VLLM_TPU_CPU_IRQ_DUMP_S", 0.0),
     "VLLM_TPU_CPU_PROBE_S": env_nonnegative_float("VLLM_TPU_CPU_PROBE_S", 0.0),
+    # Placement hook (worker/cpu_pinning.py affinity_config; all unset by
+    # default). A CPU set is a cpulist with "+" between ranges
+    # ("24-31+136-143"); a per-rank key holds one set per local rank joined by
+    # ";", or one set for every rank. MAIN: every worker thread except raiden's
+    # socket threads, applied when the worker process is created and at the
+    # end of warmup in place of VLLM_TPU_CPU_PIN's plan. STEP: the step thread
+    # alone. RAIDEN: raiden's socket threads, found as they appear. ENGINE /
+    # API: the EngineCore (at its start) and the API server (at platform
+    # activation); both need MAIN. Host affinity only.
+    "VLLM_TPU_AFFINITY_MAIN": env_str("VLLM_TPU_AFFINITY_MAIN", ""),
+    "VLLM_TPU_AFFINITY_STEP": env_str("VLLM_TPU_AFFINITY_STEP", ""),
+    "VLLM_TPU_AFFINITY_RAIDEN": env_str("VLLM_TPU_AFFINITY_RAIDEN", ""),
+    "VLLM_TPU_AFFINITY_ENGINE": env_str("VLLM_TPU_AFFINITY_ENGINE", ""),
+    "VLLM_TPU_AFFINITY_API": env_str("VLLM_TPU_AFFINITY_API", ""),
     # TOPOLOGY: the host node CPU lists the sets were written for (";" between
     # nodes); required with any set, and on a host that differs the hook stays
     # off with a log line. POOL_WIDTH: the CPUs each worker is created on (its

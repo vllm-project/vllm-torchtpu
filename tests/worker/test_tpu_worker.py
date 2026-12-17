@@ -34,6 +34,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -704,14 +705,7 @@ def _warmup_worker(
 
 def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     """The dropped graphs must still be collectable when the heap is frozen."""
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=lambda: None),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        vllm_config=SimpleNamespace(additional_config={}),
-        parallel_config=SimpleNamespace(numa_bind=False),
-        rank=0,
-        local_rank=0,
-    )
+    worker = _warmup_worker()
     calls = []
 
     with (
@@ -899,34 +893,45 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
     assert worker.determine_available_memory() == 6 * utils.GBYTES
 
 
+def test_determine_available_memory_reserves_the_megakernel(monkeypatch):
+    """The megakernel's compiled steps and bind buffers are allocated at
+    capture_model, after profile_run, so the KV cache leaves room for them."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        megakernel=utils.GBYTES,
+    )
+
+    assert worker.determine_available_memory() == 6 * utils.GBYTES
+
+
 @pytest.mark.parametrize(
-    "sized, pp_handoff, expected",
+    "sized, expected",
     [
         # None keeps the measured budget (7 GiB minus the 1 GiB reserve).
-        (None, 0, 6),
-        # With no PP hand-off reserve, the adapter's number is the budget as is.
-        (5, 0, 5),
-        (20, 0, 20),
-        # With a nonzero PP hand-off reserve (2 GiB; total reserves 3 GiB,
-        # leaving 4 GiB of the 7 GiB available), a larger adapter budget is
-        # capped while a smaller one keeps its own value.
-        (20, 2, 4),
-        (3, 2, 3),
+        (None, 6),
+        # The adapter's number is the budget as is.
+        (5, 5),
+        (20, 20),
     ],
 )
 def test_determine_available_memory_takes_the_model_adapter_budget(
-    monkeypatch, sized, pp_handoff, expected
+    monkeypatch, sized, expected
 ):
     """A model adapter that owns its cache may size it itself; its number
-    replaces the measured budget, capped by remaining HBM when a PP hand-off
-    reserve is present."""
+    replaces the measured budget."""
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
         kv_connector=utils.GBYTES,
         lora_slot_write=0,
-        pp_handoff=pp_handoff * utils.GBYTES,
+        pp_handoff=0,
         routed_experts=0,
     )
 
@@ -1344,14 +1349,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
 
 def test_warmup_freezes_heap_and_reports_compilation_time():
     capture_model = MagicMock()
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=capture_model),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        vllm_config=SimpleNamespace(additional_config={}),
-        parallel_config=SimpleNamespace(numa_bind=False),
-        rank=0,
-        local_rank=0,
-    )
+    worker = _warmup_worker(capture_model=capture_model)
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs") as drop,
@@ -1368,48 +1366,29 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     assert result.encoder == 0.0
 
 
-@pytest.mark.parametrize(
-    "pin_env, additional_config, numa_bind, probe_s, expected_mode",
-    [
-        ("slice", {}, True, "0", None),
-        ("slice", {}, True, "5", "off"),
-        ("off", {"pin_cpu_to_tpu_numa": True}, False, "0", "numa"),
-        ("off", {}, False, "5", "off"),
-    ],
-)
-def test_warmup_cpu_pinning_branches(
-    monkeypatch, pin_env, additional_config, numa_bind, probe_s, expected_mode
+@pytest.mark.parametrize("with_megakernel", [False, True])
+def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
+    with_megakernel,
 ):
-    from vllm_torchtpu.worker import cpu_pinning
-
-    if additional_config:
-        additional_config = {cpu_pinning.KEY: True}
-    monkeypatch.setenv("VLLM_TPU_CPU_PIN", pin_env)
-    monkeypatch.setenv("VLLM_TPU_CPU_PROBE_S", probe_s)
-    monkeypatch.setenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0")
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=lambda: None),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
-        vllm_config=SimpleNamespace(additional_config=additional_config),
-        parallel_config=SimpleNamespace(numa_bind=numa_bind),
-        rank=2,
-        local_rank=1,
+    """The megakernel's post-warmup hook runs once, after capture_model (the
+    stock precompile and the draft warmups)."""
+    events = []
+    worker = _warmup_worker(
+        capture_model=lambda: events.append("capture"),
+        megakernel=(
+            SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
+            if with_megakernel
+            else None
+        ),
     )
-    applied: list[tuple[int, int, str]] = []
+    runner = worker.model_runner
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
         patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
-        patch(
-            "vllm_torchtpu.worker.cpu_pinning.apply",
-            side_effect=lambda r, lr, mode: applied.append((r, lr, mode)),
-        ),
     ):
         TPUWorker.compile_or_warm_up_model(worker)
-    if expected_mode is None:
-        assert applied == []
-    else:
-        assert applied == [(2, 1, expected_mode)]
+    assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
 
 
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():

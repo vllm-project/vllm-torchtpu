@@ -240,6 +240,20 @@ PATCHES = (
         "vllm_torchtpu.models.mamba.config:register_mamba3_config",
         ("plugin_load",),
     ),
+    # EngineCore / API-server CPU affinity (inert unless VLLM_TPU_CPU_PIN_ENGINE
+    # is set, which requires VLLM_TPU_CPU_PIN=slice).
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_engine_core_cpu_pin",
+        ("engine_core",),
+    ),
+    Patch("vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin", _ACTIVE),
+    # Placement hook (inert unless VLLM_TPU_AFFINITY_MAIN / _API are set):
+    # workers created on their own CPUs, the API server pinned before it starts
+    # the engine core (root process only, so worker_init does nothing).
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_worker_spawn_affinity",
+        ("engine_core",),
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

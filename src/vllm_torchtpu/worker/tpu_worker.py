@@ -265,7 +265,9 @@ class TPUWorker(WorkerBase):
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
 
-        patch_registry.apply("worker_init")
+        from vllm_torchtpu import patch_registry
+
+        patch_registry.apply("worker_init", vllm_config=vllm_config)
         # This process creates the worker's reply ring to the engine.
         if envs.TPU_PP_HANDOFF == "buffered":
             from vllm_torchtpu.distributed.pp_engine import widen_message_rings
@@ -772,11 +774,10 @@ class TPUWorker(WorkerBase):
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
         # holds HBM only while it runs, and the pipeline hand-off (buffered or
-        # ring) allocates its buffers after profile_run too. vLLM's normal
-        # accounting misses those bytes, so subtract them from the KV-cache
-        # budget.
+        # ring), the megakernel, and DFlash2 draft-step transients allocate HBM
+        # after profile_run too. vLLM's normal accounting misses those bytes, so
+        # subtract them from the KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
-        pp_handoff_hbm_reserve = reserves.pp_handoff
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
         # takes (e.g. sized by profiling on a scratch pool). That number is
@@ -791,12 +792,6 @@ class TPUWorker(WorkerBase):
                 local_available / utils.GBYTES,
             )
             local_available = sized
-            if pp_handoff_hbm_reserve:
-                # The adapter sized its pool from HBM before the hand-off's
-                # buffers exist. The pool may take at most what is left once
-                # they are reserved; a pool already capped below that (e.g. by
-                # QWEN4_EXP_MAX_POOL_BYTES) keeps its size.
-                local_available = min(sized, budget.available - sum(reserves))
         available = utils.min_across_ep_dp(self.parallel_config, local_available)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
@@ -1145,12 +1140,14 @@ class TPUWorker(WorkerBase):
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
-        from vllm_torchtpu.runner import gc_worker
-
-        gc_worker.start(self)
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
-        self.model_runner.warmup_done = True
+        if cpu_pinning.enabled(self.vllm_config):
+            if self.parallel_config.numa_bind:
+                # The user bound the worker with --numa-bind; keep that.
+                logger.info("CPU pin skipped: --numa-bind is set")
+            else:
+                cpu_pinning.apply(self.rank, self.local_rank)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
