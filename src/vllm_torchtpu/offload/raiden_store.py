@@ -352,6 +352,10 @@ def has_multi_shapes_kv_caches() -> bool:
     return len(geometries) > 1
 
 
+def _ignore_evictions(evicted_hashes: list[bytes]) -> None:
+    """Eviction callback left registered after the manager shuts down."""
+
+
 class RaidenLoadStoreSpec(LoadStoreSpec):
     """Offload-side specification describing the ordered keys for a job.
 
@@ -1501,9 +1505,12 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
-        # must not fire into a half-torn-down manager while jobs drain.
+        # must not fire into a half-torn-down manager while jobs drain. The
+        # binding takes a callable only (`set_eviction_callback(self,
+        # callback: object)` rejects None with a TypeError, which aborted the
+        # connector's shutdown before the drain), so swap in a no-op.
         if self._supports_eviction_callback:
-            self._store.set_eviction_callback(None)
+            self._store.set_eviction_callback(_ignore_evictions)
         if self._admissions:
             self.drain_jobs(set(self._admissions.keys()))
 
@@ -3315,8 +3322,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Verify CP scaling invariant: scheduler chunks at the logical all-CP-rank
         # block span, whereas KV cache specs are rank-local. Ensure tokens_per_block
         # scales by pcp_size * dcp_size so OffloadKey spans match scheduler blocks.
-        # config.groups holds only the offloaded groups (vLLM leaves out groups
-        # that are not prefix-cacheable), so pair them by group id.
+        # `config.groups` lists only the offloaded (prefix-cacheable) groups, so
+        # each is matched to its KV cache group by id, not by position: a
+        # non-cacheable group (e.g. a per-request circular buffer) ahead of an
+        # offloaded one would otherwise pair specs of different groups.
         for group_config in config.groups:
             group = kv_cache_config.kv_cache_groups[group_config.group_id]
             if isinstance(group.kv_cache_spec, AttentionSpec):

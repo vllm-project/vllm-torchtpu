@@ -301,6 +301,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    "VLLM_TPU_OFFLOAD_TELEMETRY_S",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
