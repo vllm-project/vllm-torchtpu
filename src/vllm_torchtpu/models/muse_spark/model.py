@@ -141,6 +141,10 @@ class MuseRoutedExperts(RoutedExperts):
             # _expert_rows runs gmm_v2 rows mode, never a fused EP op, so keep
             # the experts' block-16 scales instead of requantizing for one.
             self.quant_method.allow_fused_ep = False
+        else:
+            # Nor the ragged all-to-all exchange.
+            method = cast("VllmUnquantizedFusedMoEMethod", self.quant_method)
+            method.allow_ragged_a2a = False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded: set[str] = set()
