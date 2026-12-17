@@ -56,6 +56,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
 )
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.rotary_embedding import (
@@ -70,7 +71,7 @@ from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
-from vllm.v1.attention.backend import AttentionLayer
+from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -1255,6 +1256,7 @@ class TPUModelRunner(GPUModelRunner):
         # Caches for decode-fast-path: avoid re-creating identical device
         # tensors across consecutive decode steps.
         self._attn_layer_names: list[str] | None = None
+        self._encoder_only_attn_layer_names: list[str] | None = None
         self._request_distribution_cpu = torch.zeros(3, dtype=torch.int32)
         # GDN windowed distribution staging for spec decode with mamba
         # layers; see AttentionMetadata.mamba_request_distribution. Staged
@@ -2065,6 +2067,34 @@ class TPUModelRunner(GPUModelRunner):
         )
         return num_decode, num_windowed
 
+    def _get_encoder_only_attn_layer_names(self) -> list[str]:
+        """Return names of Attention layers with AttentionType.ENCODER_ONLY."""
+        if self._encoder_only_attn_layer_names is None:
+            layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
+            self._encoder_only_attn_layer_names = [
+                name
+                for name, module in layers.items()
+                if isinstance(module, Attention)
+                and module.attn_type == AttentionType.ENCODER_ONLY
+            ]
+        return self._encoder_only_attn_layer_names
+
+    def _build_encoder_only_attn_metadata(
+        self, ctx: AttentionMetadataBuilderContext
+    ) -> AttentionMetadata:
+        """Build KV-cache-less AttentionMetadata for ENCODER_ONLY layers."""
+        desc = ctx.sequence_layout_descriptor
+        return AttentionMetadata(
+            input_positions=ctx.position_ids_override,
+            block_tables=None,
+            seq_lens=ctx.seq_lens,
+            query_start_loc=ctx.query_start_loc,
+            request_distribution=ctx.request_distribution,
+            sequence_layout_kind=desc.kind.value,
+            sequence_layout_protocol=desc.protocol,
+            sequence_layout_version=desc.version,
+        )
+
     def _build_attention_metadata(
         self,
         num_tokens: int = 0,
@@ -2105,6 +2135,11 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 for layer_name in group.layer_names:
                     per_layer_attn_metadata[layer_name] = built
+        encoder_only_layers = self._get_encoder_only_attn_layer_names()
+        if encoder_only_layers:
+            encoder_meta = self._build_encoder_only_attn_metadata(ctx)
+            for layer_name in encoder_only_layers:
+                per_layer_attn_metadata[layer_name] = encoder_meta
         return per_layer_attn_metadata, None
 
     def build_attention_metadata_for_layers(
@@ -10438,7 +10473,7 @@ class TPUModelRunner(GPUModelRunner):
             raise ValueError("kernel_block_sizes is required on TPU")
         super().may_reinitialize_input_batch(kv_cache_config)
         install_kernel_block_tables(self.input_batch.block_table, kernel_block_sizes)
-        if self.input_batch.block_table:
+        if kv_cache_config.kv_cache_groups:
             self.max_num_blocks_per_req = self.input_batch.block_table[
                 0
             ].max_num_blocks_per_req

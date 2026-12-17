@@ -47,9 +47,9 @@ def run_padded_flash_attention(
         seg[:, :seq_len] = 1
 
     def _prep(x: torch.Tensor) -> torch.Tensor:
-        # [b, s, h, d] -> pad seq -> [b, h, s_pad, d]
-        if pad:
-            x = F.pad(x, (0, 0, 0, 0, 0, pad))
+        # Unconditional pad avoids a second Dynamo trace across token buckets
+        # caused by guarding on `(-seq_len) % 128 == 0`.
+        x = F.pad(x, (0, 0, 0, 0, 0, pad))
         return x.permute(0, 2, 1, 3).contiguous()
 
     # Fold sm_scale into q so the op stays scale-agnostic.

@@ -79,6 +79,10 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     make_pcp_streaming_rpa_kernel,
     pcp_streaming_jax_op,
 )
+from vllm_torchtpu.kernels.flash_attention.kernel import (
+    SegmentIds,
+    flash_attention,
+)
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     KVCacheLayout,
@@ -98,6 +102,9 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_q_nope_pe_heads,
     merge_lse_partials_scatter_heads,
 )
+from vllm_torchtpu.layers.adapter.flash_attention_utils import (
+    run_padded_flash_attention,
+)
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
@@ -107,7 +114,10 @@ from vllm_torchtpu.layers.core.attention_interface import (
     ragged_paged_attention_batched,
     uses_seq_along_lane_kv_page,
 )
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.layers.core.attention_metadata import (
+    AttentionMetadata,
+    AttentionMetadataBuilder,
+)
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.layers.core.quantization import quantize_kv
 from vllm_torchtpu.logger import init_logger
@@ -656,6 +666,15 @@ class PallasAttentionBackend(AttentionBackend):
         return PallasAttentionBackendImpl
 
     @staticmethod
+    def get_builder_cls() -> type[AttentionMetadataBuilder]:
+        # Required by vLLM's create_encoder_only_attention_backend.
+        return AttentionMetadataBuilder
+
+    @classmethod
+    def supports_attn_type(cls, attn_type: str) -> bool:
+        return attn_type in (AttentionType.DECODER, AttentionType.ENCODER_ONLY)
+
+    @staticmethod
     def get_kv_cache_shape(
         num_blocks: int,
         block_size: int,
@@ -972,6 +991,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
     # configurations reuse a single custom op, emitting one shared OpOverload node
     # across the FX graph rather than duplicating JAX tracing and MLIR compilation.
     _bundled_kernel_registry: ClassVar[dict] = {}
+    # Shared Pallas flash_attention ops for ENCODER_ONLY layers, keyed by
+    # sliding_window (sm_scale is folded into q so one op serves all layers).
+    _encoder_flash_ops: ClassVar[dict[int | None, Any]] = {}
 
     def __init__(
         self,
@@ -994,19 +1016,33 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.num_kv_heads = num_kv_heads
         self.sliding_window = sliding_window
         self.logits_soft_cap = logits_soft_cap
+        self.attn_type = attn_type
+        self._encoder_flash_op: Any = None
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.use_causal_mask = kwargs.get("use_causal_mask", True)
 
         if alibi_slopes is not None:
             raise NotImplementedError("Alibi slopes is not supported.")
 
-        if attn_type != AttentionType.DECODER:
+        if attn_type not in (AttentionType.DECODER, AttentionType.ENCODER_ONLY):
             raise NotImplementedError(
-                "Encoder self-attention and "
-                "encoder/decoder cross-attention "
-                "are not implemented for "
+                f"Attention type {attn_type} is not implemented for "
                 "PallasAttentionBackendImpl"
             )
+        if attn_type == AttentionType.ENCODER_ONLY:
+            if sinks is not None:
+                raise NotImplementedError(
+                    "Attention sinks are not supported for ENCODER_ONLY attention."
+                )
+            if logits_soft_cap is not None:
+                raise NotImplementedError(
+                    "Logit soft cap is not supported for ENCODER_ONLY attention."
+                )
+            if head_size > 128 and head_size % 128 != 0:
+                raise NotImplementedError(
+                    f"head_size={head_size} is not supported for ENCODER_ONLY "
+                    "attention (must be <= 128 or a multiple of 128)."
+                )
 
         self.kv_cache_quantized_dtype = None
         # Only set kv_cache_quantized_dtype for fp8 KV cache
@@ -1548,6 +1584,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         and after the mesh is available via the model wrapper context, but
         before forward().
         """
+        if self.attn_type == AttentionType.ENCODER_ONLY:
+            self._encoder_flash_op = self._get_encoder_flash_op(self.sliding_window)
+            return
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
@@ -1653,6 +1692,68 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 self.sinks.to(torch.float32), requires_grad=False
             )
 
+    @classmethod
+    def _get_encoder_flash_op(cls, sliding_window: int | None) -> Any:
+        op = cls._encoder_flash_ops.get(sliding_window)
+        if op is not None:
+            return op
+
+        def _core(
+            q: jax.Array,
+            k: jax.Array,
+            v: jax.Array,
+            q_seg: jax.Array,
+            kv_seg: jax.Array,
+        ) -> jax.Array:
+            vmem_cap = pltpu.get_tpu_info().vmem_capacity_bytes
+            return flash_attention(
+                q,
+                k,
+                v,
+                segment_ids=SegmentIds(q=q_seg, kv=kv_seg),
+                causal=False,
+                sliding_window=sliding_window,
+                sm_scale=1.0,
+                block_sizes=None,
+                # None would leave the compiler's 32 MiB default scoped limit;
+                # pass the chip's VMEM capacity with 15% headroom.
+                vmem_limit_bytes=int(vmem_cap * 0.85),
+            )
+
+        suffix = f"sw{sliding_window}" if sliding_window is not None else "full"
+        op = pallas.jax_op(f"pallas::encoder_flash_attention_{suffix}", _core)
+        op.register_fake(lambda q, k, v, q_seg, kv_seg: torch.empty_like(q))
+        cls._encoder_flash_ops[sliding_window] = op
+        return op
+
+    def _forward_encoder_only(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+        output: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Bidirectional encoder-only self-attention without KV cache."""
+        # vLLM's determine_available_memory dummy run passes attn_metadata=None.
+        if attn_metadata is None:
+            return torch.ones_like(query) if output is None else output
+        assert self._encoder_flash_op is not None
+        query_dim = query.dim()
+        seq_len = query.shape[0]
+        q = query.reshape(1, seq_len, self.num_heads, self.head_size)
+        k = key.reshape(1, seq_len, self.num_kv_heads, self.head_size)
+        v = value.reshape(1, seq_len, self.num_kv_heads, self.head_size)
+        out = run_padded_flash_attention(
+            self._encoder_flash_op, q, k, v, attn_metadata.query_start_loc, self.scale
+        ).squeeze(0)
+        if query_dim == 2:
+            out = out.reshape(seq_len, self.num_heads * self.head_size)
+        if output is not None:
+            output.copy_(out)
+            return output
+        return out
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -1695,6 +1796,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 "fused output quantization is not yet supported"
                 " for PallasAttentionBackendImpl"
             )
+
+        if self.attn_type == AttentionType.ENCODER_ONLY:
+            return self._forward_encoder_only(query, key, value, attn_metadata, output)
 
         # For determine_available_memory case.
         if kv_cache.numel() == 0:

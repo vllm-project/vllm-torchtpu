@@ -1062,6 +1062,8 @@ class KVCacheManager:
         )
         for m in layers.values():
             if isinstance(m, Attention):
+                if m.attn_type != AttentionType.DECODER:
+                    continue
                 assert backend_cls is not None
                 pages.append(
                     backend_cls.get_kv_cache_page_size_bytes(
@@ -2023,6 +2025,18 @@ class KVCacheManager:
         self._maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
 
         self._set_empty_slot_mappings(kv_cache_config)
+        if not kv_cache_config.kv_cache_groups:
+            # 0-KV-cache models (e.g. all-ENCODER_ONLY embedding encoders):
+            # no KV cache buffers or groups to allocate.
+            self.runner.attn_groups = []
+            self.runner.may_reinitialize_input_batch(kv_cache_config, [])
+            self.runner.kv_caches = []
+            self.runner._kv_cache_bundle = None
+            self.runner._kv_cache_bundle_layer_index = {}
+            self.runner._initialize_attention_kernels(force=True)
+            if not self.runner.enforce_eager:
+                self.runner._precompile_substitute_placeholder_token()
+            return
         if self.runner._unified_kv_layout:
             # The unified pool stores GDN/KDA state in the scheduler's blocks.
             check_runner_slot_groups(kv_cache_config, runner_owns_slots=False)
