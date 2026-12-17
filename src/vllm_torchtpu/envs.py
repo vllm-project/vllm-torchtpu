@@ -260,6 +260,12 @@ if TYPE_CHECKING:
     ERGO_FUSED_RESIDUAL_RMSNORM_V2: bool = False
     ERGO_FRN_V2_FAST: bool = False
     ERGO_FUSED_QKV_POSTPROC: bool = False
+    TPU_DFLASH_FC_FP8: bool = False
+    TPU_DSPARK_LM_HEAD_FP8: bool = False
+    TPU_DSPARK_MARKOV_BF16_W2: bool = False
+    TPU_DSPARK_FUSED_MARKOV_STEP: bool = False
+    TPU_DSPARK_FUSED_MARKOV_V2: bool = False
+    TPU_DSPARK_MARKOV_SMALL_AG_8: bool = False
     TPU_BATCHED_RPA_SKIP_EMPTY_PASS: bool = False
     TPU_BATCHED_RPA_UNMASKED_INTERIOR: bool = False
     TPU_BATCHED_RPA_SKIP_KV_ZERO_INIT: bool = False
@@ -1699,6 +1705,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ERGO_FRN_V2_FAST": env_bool("ERGO_FRN_V2_FAST", default=False),
     # Ergo: fused QKV split + norm + RoPE + KV-cache write Pallas kernel.
     "ERGO_FUSED_QKV_POSTPROC": env_bool("ERGO_FUSED_QKV_POSTPROC", default=False),
+    # FP8 weights and activations for the DFlash row-parallel sharded fc
+    # (needs TPU_DFLASH_SHARDED_FC).
+    "TPU_DFLASH_FC_FP8": env_bool("TPU_DFLASH_FC_FP8", default=False),
+    # Keep an FP8 copy of the DSpark draft lm_head for the sharded Markov logits.
+    "TPU_DSPARK_LM_HEAD_FP8": env_bool("TPU_DSPARK_LM_HEAD_FP8", default=False),
+    # Cast the local DSpark Markov w2 shard to bfloat16.
+    "TPU_DSPARK_MARKOV_BF16_W2": env_bool("TPU_DSPARK_MARKOV_BF16_W2", default=False),
+    # Fused Pallas kernel for the greedy DSpark Markov draft step.
+    "TPU_DSPARK_FUSED_MARKOV_STEP": env_bool(
+        "TPU_DSPARK_FUSED_MARKOV_STEP", default=False
+    ),
+    # Same greedy fused Markov kernel as TPU_DSPARK_FUSED_MARKOV_STEP (v2 tiling).
+    # Only the greedy draft step is fused; the Gumbel step stays in PyTorch.
+    "TPU_DSPARK_FUSED_MARKOV_V2": env_bool("TPU_DSPARK_FUSED_MARKOV_V2", default=False),
+    # All-gather DSpark Markov stats with an 8-core VMEM RDMA kernel on a
+    # (dp, tp=8) EP mesh instead of an XLA all-gather.
+    "TPU_DSPARK_MARKOV_SMALL_AG_8": env_bool(
+        "TPU_DSPARK_MARKOV_SMALL_AG_8", default=False
+    ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).
     "VLLM_TPU_ERGO_EP_PLACEMENT_PATH": env_str("VLLM_TPU_ERGO_EP_PLACEMENT_PATH", ""),

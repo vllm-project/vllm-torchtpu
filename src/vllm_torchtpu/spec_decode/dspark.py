@@ -54,10 +54,12 @@ from vllm.forward_context import set_forward_context
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.spec_decode import dspark_fused_markov
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
 from vllm_torchtpu.utils import synchronize_tensors
@@ -238,12 +240,19 @@ class DSparkProposer(DFlashProposer):
         self._markov_global_tok_ids: torch.Tensor | None = None
         self._markov_logit_scale = 1.0
         self._markov_head_dtype: torch.dtype | None = None
+        self._markov_bf16_w2 = False
         self._local_markov_w2_weight_t: torch.Tensor | None = None
         self._markov_collective = "all_gather"
+        self._use_fused_markov_greedy_step = False
+        self._use_markov_small_ag_8 = False
         self._markov_rank_mask: torch.Tensor | None = None
         self._markov_rank_mask_f32: torch.Tensor | None = None
         self._markov_vocab_start_t: torch.Tensor | None = None
+        self._markov_vocab_start_i32: torch.Tensor | None = None
         self._markov_tp_rank_t: torch.Tensor | None = None
+        self._draft_lm_head_w_fp8_t: torch.Tensor | None = None
+        self._draft_lm_head_w_scale: torch.Tensor | None = None
+        self._use_draft_lm_head_fp8 = False
         trained_block = hf_dict.get("dspark_block_size") or hf_dict.get("block_size")
         if trained_block is not None and int(trained_block) != self.block_size:
             logger.warning(
@@ -335,9 +344,16 @@ class DSparkProposer(DFlashProposer):
         self._use_sharded_markov_argmax = False
         self._use_sharded_markov_prob = False
         self._use_sharded_markov_prob_gumbel = False
+        self._use_fused_markov_greedy_step = False
+        self._markov_bf16_w2 = False
+        self._use_markov_small_ag_8 = False
+        self._markov_vocab_start_i32 = None
         self._keep_draft_probs_sharded = False
         self._markov_global_tok_ids = None
         self._local_markov_w2_weight_t = None
+        self._draft_lm_head_w_fp8_t = None
+        self._draft_lm_head_w_scale = None
+        self._use_draft_lm_head_fp8 = False
         if not envs.TPU_DSPARK_SHARDED_MARKOV:
             return
         if self._draft_replicated or self.draft_model is None:
@@ -442,6 +458,9 @@ class DSparkProposer(DFlashProposer):
         self._markov_vocab_start_t = torch.tensor(
             start, dtype=torch.int64, device=w2_weight.device
         )
+        self._markov_vocab_start_i32 = torch.tensor(
+            [start], dtype=torch.int32, device=w2_weight.device
+        )
         self._markov_tp_rank_t = torch.tensor(
             self._markov_tp_rank, dtype=torch.int64, device=w2_weight.device
         )
@@ -469,20 +488,93 @@ class DSparkProposer(DFlashProposer):
         )
         self._markov_logit_scale = float(getattr(lp, "scale", 1.0))
         self._markov_head_dtype = getattr(lp, "head_dtype", None)
+        want_bf16_w2 = bool(envs.TPU_DSPARK_MARKOV_BF16_W2)
         # Transpose once to canonical (k, n) = [markov_rank, local_vocab] so
         # the K-step sequential Markov loop runs plain (m, k) @ (k, n) matmuls
         # with zero per-step transpose or weight dtype cast.
         w2_local_t = w2_weight[start:eff_end].transpose(0, 1).contiguous()
-        if (
+        if want_bf16_w2:
+            w2_local_t = w2_local_t.to(torch.bfloat16)
+            self._markov_head_dtype = torch.bfloat16
+            self._markov_bf16_w2 = True
+        elif (
             self._markov_head_dtype is not None
             and self._markov_head_dtype != w2_local_t.dtype
         ):
             w2_local_t = w2_local_t.to(self._markov_head_dtype)
         self._local_markov_w2_weight_t = w2_local_t
+        # TPU_DSPARK_FUSED_MARKOV_V2 (or _STEP) only fuses the greedy draft
+        # step below; the probabilistic / Gumbel step stays in the PyTorch
+        # loop.
+        if (
+            dspark_fused_markov.fused_markov_step_enabled()
+            and w2_local_t.device.type == "tpu"
+            and w2_local_t.ndim == 2
+            and w2_local_t.shape[0] >= 128
+            and w2_local_t.shape[0] % 128 == 0
+            and w2_local_t.shape[1] >= 512
+            and w2_local_t.shape[1] % 512 == 0
+        ):
+            self._use_fused_markov_greedy_step = (
+                dspark_fused_markov.register_fused_markov_greedy_step_op(
+                    self._markov_logit_scale
+                )
+            )
+        if (
+            self._markov_tp_size == 8
+            and dspark_fused_markov.markov_small_ag_8_enabled()
+            and w2_local_t.device.type == "tpu"
+        ):
+            self._use_markov_small_ag_8 = (
+                dspark_fused_markov.prebuild_markov_small_ag_8(w2_weight.device)
+            )
+        want_lm_head_fp8 = bool(envs.TPU_DSPARK_LM_HEAD_FP8)
+        lm_weight = getattr(lm_head, "weight", None)
+        lm_qm = getattr(lm_head, "quant_method", None)
+        if (
+            want_lm_head_fp8
+            and lm_weight is not None
+            and isinstance(lm_weight, torch.Tensor)
+            and lm_weight.ndim == 2
+            and lm_weight.dtype == torch.bfloat16
+            and lm_weight.shape[0] >= self._markov_vocab_valid_len
+            and lm_weight.shape[1] >= 128
+            and lm_weight.shape[1] % 128 == 0
+            and self._markov_vocab_valid_len >= 128
+            and self._markov_vocab_valid_len % 128 == 0
+            and not getattr(lm_head, "weight_flipped", False)
+            and getattr(lm_head, "bias", None) is None
+            and getattr(lp, "soft_cap", None) is None
+            and (
+                lm_qm is None
+                or type(lm_qm).__name__
+                in ("UnquantizedEmbeddingMethod", "UnquantizedLinearMethod")
+            )
+            and lm_weight.device.type == "tpu"
+        ):
+            fp8_linear_op.register_fp8_linear_ops()
+            with torch.no_grad():
+                w_lm_f32 = lm_weight.detach()[: self._markov_vocab_valid_len].to(
+                    torch.float32
+                )
+                amax = w_lm_f32.abs().amax(dim=-1)
+                w_scale = torch.where(
+                    amax > 0.0, amax * (1.0 / 448.0), torch.ones_like(amax)
+                )
+                w_inv = torch.where(amax > 0.0, 448.0 / amax, torch.zeros_like(amax))
+                w_q = torch.clamp(w_lm_f32 * w_inv.unsqueeze(-1), -448.0, 448.0).to(
+                    torch.float8_e4m3fn
+                )
+                self._draft_lm_head_w_fp8_t = w_q.t().contiguous()
+                self._draft_lm_head_w_scale = (
+                    w_scale * self._markov_logit_scale
+                ).contiguous()
+                self._use_draft_lm_head_fp8 = True
         logger.info(
             "DSpark: enabled vocab-parallel sharded Markov sampling "
             "(tp=%d, local_vocab=[%d, %d), canonical_kn=%s, scale=%g, "
-            "collective=%s, sharded_prob=%s, sharded_prob_gumbel=%s, "
+            "collective=%s, small_ag_8=%s, fused_greedy=%s, bf16_w2=%s, "
+            "lm_head_fp8=%s, sharded_prob=%s, sharded_prob_gumbel=%s, "
             "keep_draft_probs_sharded=%s).",
             self._markov_tp_size,
             start,
@@ -490,9 +582,60 @@ class DSparkProposer(DFlashProposer):
             list(self._local_markov_w2_weight_t.shape),
             self._markov_logit_scale,
             self._markov_collective,
+            self._use_markov_small_ag_8,
+            self._use_fused_markov_greedy_step,
+            self._markov_bf16_w2,
+            self._use_draft_lm_head_fp8,
             self._use_sharded_markov_prob,
             self._use_sharded_markov_prob_gumbel,
             self._keep_draft_probs_sharded,
+        )
+
+    def _compute_draft_logits_local_sharded(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Local-vocab draft logits ``f32[N, V_shard]``.
+
+        Uses the opt-in FP8 lm_head (``TPU_DSPARK_LM_HEAD_FP8``) when armed,
+        else the draft model's BF16 ``compute_draft_logits_local``.
+        """
+        assert self.draft_model is not None
+        if (
+            getattr(self, "_use_draft_lm_head_fp8", False)
+            and self._draft_lm_head_w_fp8_t is not None
+            and self._draft_lm_head_w_scale is not None
+        ):
+            x_bf16 = (
+                hidden if hidden.dtype == torch.bfloat16 else hidden.to(torch.bfloat16)
+            )
+            x_q, x_scale = fp8_linear_op.quantize_fp8_activations(x_bf16.contiguous())
+            return fp8_linear_op.prequantized_fp8_matmul_f32(
+                x_q,
+                x_scale,
+                self._draft_lm_head_w_fp8_t,
+                self._draft_lm_head_w_scale,
+            )
+        logits_local = self.draft_model.compute_draft_logits_local(hidden)
+        if logits_local.shape[-1] > self._markov_vocab_valid_len:
+            logits_local = logits_local[..., : self._markov_vocab_valid_len]
+        return logits_local
+
+    def _gather_markov_stats(
+        self,
+        local_stats: torch.Tensor,
+        rank_mask_dev: torch.Tensor | None,
+        tp_size: int,
+    ) -> torch.Tensor:
+        if getattr(
+            self, "_use_markov_small_ag_8", False
+        ) and dspark_fused_markov.can_use_markov_small_ag_8(local_stats):
+            return dspark_fused_markov.run_markov_small_ag_8(local_stats)
+        if (
+            getattr(self, "_markov_collective", "all_gather") == "all_reduce_sum"
+            and rank_mask_dev is not None
+        ):
+            local_buf = torch.where(rank_mask_dev, local_stats.unsqueeze(1), 0.0)
+            return tensor_model_parallel_all_reduce(local_buf)
+        return tensor_model_parallel_all_gather(local_stats, dim=-1).view(
+            local_stats.shape[0], tp_size, local_stats.shape[1]
         )
 
     def _gather_tp_argmax(
@@ -511,20 +654,17 @@ class DSparkProposer(DFlashProposer):
           ``tensor_model_parallel_all_reduce``.
         """
         mode = getattr(self, "_markov_collective", "all_gather")
-        if mode == "all_reduce_max":
+        if mode == "all_reduce_max" and not getattr(
+            self, "_use_markov_small_ag_8", False
+        ):
             packed = _pack_f32_idx_i64(local_max_vals, global_indices)
             return _unpack_idx_i64(_tp_all_reduce_max_i64(packed))
         local_pair = torch.stack(
             [local_max_vals.float(), global_indices.float()], dim=-1
         )
-        if mode == "all_reduce_sum":
-            mask = self._markov_rank_mask
-            assert mask is not None, "_markov_rank_mask unset for all_reduce_sum"
-            local_buf = torch.where(mask, local_pair.unsqueeze(1), 0.0)
-            gathered = tensor_model_parallel_all_reduce(local_buf)
-        else:
-            gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
-            gathered = gathered.view(local_max_vals.shape[0], self._markov_tp_size, 2)
+        gathered = self._gather_markov_stats(
+            local_pair, self._markov_rank_mask, self._markov_tp_size
+        )
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
         top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
         return top_tokens.squeeze(-1).to(torch.int64)
@@ -605,14 +745,6 @@ class DSparkProposer(DFlashProposer):
 
         if self._use_sharded_markov_argmax:
             assert self._local_markov_w2_weight_t is not None
-            # Keep logits vocab-sharded across TP; add this rank's slice of
-            # markov_w2 and gather only (max_val, global_idx) per step.
-            logits_local = self.draft_model.compute_draft_logits_local(valid_hidden)
-            if logits_local.shape[-1] > self._markov_vocab_valid_len:
-                logits_local = logits_local[..., : self._markov_vocab_valid_len]
-            logits_3d = logits_local.view(
-                padded_num_reqs, block_size, self._markov_vocab_valid_len
-            )
             w2_local_t = self._local_markov_w2_weight_t
             head_dtype = self._markov_head_dtype
             start_dev = getattr(self, "_markov_vocab_start_t", None)
@@ -622,6 +754,29 @@ class DSparkProposer(DFlashProposer):
                     dtype=torch.int64,
                     device=valid_hidden.device,
                 )
+            use_fused_greedy = bool(
+                getattr(self, "_use_fused_markov_greedy_step", False)
+                and self._markov_vocab_start_i32 is not None
+            )
+            if use_fused_greedy:
+                hidden_kbh = (
+                    valid_hidden.view(padded_num_reqs, block_size, -1)
+                    .transpose(0, 1)
+                    .contiguous()
+                )
+                logits_local = self._compute_draft_logits_local_sharded(
+                    hidden_kbh.flatten(0, 1)
+                )
+                logits_kbv = logits_local.view(
+                    block_size, padded_num_reqs, self._markov_vocab_valid_len
+                )
+                logits_3d = None
+            else:
+                logits_local = self._compute_draft_logits_local_sharded(valid_hidden)
+                logits_3d = logits_local.view(
+                    padded_num_reqs, block_size, self._markov_vocab_valid_len
+                )
+                logits_kbv = None
             for i in range(sample_start, sample_end):
                 markov_embed = self.draft_model.markov_embed(prev)
                 me = (
@@ -629,12 +784,43 @@ class DSparkProposer(DFlashProposer):
                     if head_dtype is not None and head_dtype != markov_embed.dtype
                     else markov_embed
                 )
-                local_bias = torch.matmul(me, w2_local_t)
-                if self._markov_logit_scale != 1.0:
-                    local_bias = local_bias * self._markov_logit_scale
-                local_vals, local_idx = (logits_3d[:, i] + local_bias).max(dim=-1)
-                global_idx = local_idx.to(torch.int64) + start_dev
-                draft_id = self._gather_tp_argmax(local_vals, global_idx)
+                if (
+                    use_fused_greedy
+                    and logits_kbv is not None
+                    and self._markov_vocab_start_i32 is not None
+                    and dspark_fused_markov.can_use_fused_markov_greedy_step(
+                        logits_kbv[i], me, w2_local_t, self._markov_logit_scale
+                    )
+                ):
+                    local_pair = dspark_fused_markov.run_fused_markov_greedy_step(
+                        logits_kbv[i],
+                        me,
+                        w2_local_t,
+                        self._markov_vocab_start_i32,
+                        logit_scale=self._markov_logit_scale,
+                    )
+                    gathered = self._gather_markov_stats(
+                        local_pair, self._markov_rank_mask, self._markov_tp_size
+                    )
+                    max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+                    draft_id = (
+                        gathered[:, :, 1]
+                        .gather(dim=-1, index=max_rank_idx)
+                        .squeeze(-1)
+                        .to(torch.int64)
+                    )
+                else:
+                    if logits_kbv is not None:
+                        logits_step = logits_kbv[i]
+                    else:
+                        assert logits_3d is not None
+                        logits_step = logits_3d[:, i]
+                    local_bias = torch.matmul(me, w2_local_t)
+                    if self._markov_logit_scale != 1.0:
+                        local_bias = local_bias * self._markov_logit_scale
+                    local_vals, local_idx = (logits_step + local_bias).max(dim=-1)
+                    global_idx = local_idx.to(torch.int64) + start_dev
+                    draft_id = self._gather_tp_argmax(local_vals, global_idx)
                 step = self.draft_model.map_draft_to_target(draft_id)
                 draft_tokens.append(step)
                 markov_embeds.append(markov_embed)
@@ -754,16 +940,7 @@ class DSparkProposer(DFlashProposer):
                 ],
                 dim=-1,
             )
-            if (
-                getattr(self, "_markov_collective", "all_gather") == "all_reduce_sum"
-                and rank_mask_dev is not None
-            ):
-                local_buf = torch.where(rank_mask_dev, local_stats.unsqueeze(1), 0.0)
-                gathered = tensor_model_parallel_all_reduce(local_buf)
-            else:
-                gathered = tensor_model_parallel_all_gather(local_stats, dim=-1).view(
-                    padded_num_reqs, tp_size, 5
-                )
+            gathered = self._gather_markov_stats(local_stats, rank_mask_dev, tp_size)
 
             max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
             global_max_raw = gathered[:, :, 0].gather(dim=-1, index=max_rank_idx)
@@ -932,9 +1109,7 @@ class DSparkProposer(DFlashProposer):
                 global_tok_ids = torch.arange(
                     start, start + v_local, dtype=torch.int32, device=dev
                 ).unsqueeze(0)
-            logits_local = self.draft_model.compute_draft_logits_local(valid_hidden)
-            if logits_local.shape[-1] > v_local:
-                logits_local = logits_local[..., :v_local]
+            logits_local = self._compute_draft_logits_local_sharded(valid_hidden)
             logits_3d = logits_local.view(padded_num_reqs, block_size, v_local)
 
             for step_idx, i in enumerate(range(sample_start, sample_end)):

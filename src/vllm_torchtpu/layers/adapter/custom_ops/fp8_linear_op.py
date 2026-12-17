@@ -55,6 +55,15 @@ def _prequantized_fp8_matmul_jax(
     )
 
 
+def _prequantized_fp8_matmul_f32_jax(
+    x_q: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> jax.Array:
+    x_q_fp8 = jax.lax.bitcast_convert_type(x_q, jnp.float8_e4m3fn)
+    return xla_prequantized_matmul(
+        x_q_fp8, x_scale, w_q, w_scale, out_dtype=jnp.float32
+    )
+
+
 # The ops, built once by `register_fp8_linear_ops` outside torch.compile tracing.
 _ops: dict[str, Any] = {}
 
@@ -94,7 +103,22 @@ def register_fp8_linear_ops() -> None:
         return x_q.new_empty((x_q.shape[0], w_q.shape[-1]), dtype=torch.bfloat16)
 
     matmul_op.register_fake(_fake_matmul)
-    _ops.update(quantize=quantize_op, matmul=matmul_op)
+
+    matmul_f32_op = pallas.jax_op(
+        "pallas::fp8_prequantized_matmul_f32", _prequantized_fp8_matmul_f32_jax
+    )
+
+    def _fake_matmul_f32(
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_q: torch.Tensor,
+        w_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        del x_scale, w_scale
+        return x_q.new_empty((x_q.shape[0], w_q.shape[-1]), dtype=torch.float32)
+
+    matmul_f32_op.register_fake(_fake_matmul_f32)
+    _ops.update(quantize=quantize_op, matmul=matmul_op, matmul_f32=matmul_f32_op)
 
 
 def quantize_fp8_activations(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -135,3 +159,33 @@ def prequantized_fp8_matmul(
             f"x_q.shape[1] ({x_q.shape[1]}), got {tuple(weight.shape)}"
         )
     return _ops["matmul"](x_q, x_scale, weight, weight_scale)
+
+
+def prequantized_fp8_matmul_f32(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Contracts pre-quantized `uint8[m, k]` rows with `(k, n)` FP8 weights -> f32."""
+    if x_q.ndim != 2 or x_q.dtype != torch.uint8:
+        raise ValueError(
+            f"prequantized_fp8_matmul_f32 expects 2-D uint8 x_q, got "
+            f"{x_q.dtype} {tuple(x_q.shape)}"
+        )
+    if (
+        x_scale.ndim != 2
+        or x_scale.dtype != torch.float32
+        or x_scale.shape[0] != x_q.shape[0]
+        or x_scale.shape[1] != 1
+    ):
+        raise ValueError(
+            f"prequantized_fp8_matmul_f32 expects float32 x_scale of shape "
+            f"({x_q.shape[0]}, 1), got {x_scale.dtype} {tuple(x_scale.shape)}"
+        )
+    if weight.ndim != 2 or x_q.shape[1] != weight.shape[0]:
+        raise ValueError(
+            f"prequantized_fp8_matmul_f32 expects 2-D weight with shape[0] == "
+            f"x_q.shape[1] ({x_q.shape[1]}), got {tuple(weight.shape)}"
+        )
+    return _ops["matmul_f32"](x_q, x_scale, weight, weight_scale)

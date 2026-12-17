@@ -38,6 +38,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
     PallasBatchedRPAAttentionBackendImpl,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -378,6 +379,9 @@ class DFlashProposer:
         self._fc_col_end = 0
         self._fc_rank_t = None
         self._local_fc_weight = None
+        self._use_sharded_fc_fp8 = False
+        self._local_fc_weight_fp8 = None
+        self._local_fc_weight_scale = None
         if not envs.TPU_DFLASH_SHARDED_FC:
             return
         if self._draft_replicated or self.draft_model is None:
@@ -430,14 +434,36 @@ class DFlashProposer:
             else weight[:, col_start:col_end].transpose(0, 1).contiguous()
         )
         self._local_fc_weight = local_fc
+        if (
+            envs.TPU_DFLASH_FC_FP8
+            and local_fc.dtype == torch.bfloat16
+            and local_fc.device.type == "tpu"
+            and local_fc.shape[0] % 128 == 0
+            and local_fc.shape[1] % 128 == 0
+        ):
+            fp8_linear_op.register_fp8_linear_ops()
+            with torch.no_grad():
+                w_f32 = local_fc.detach().to(torch.float32)
+                amax = w_f32.abs().amax(dim=0)
+                w_scale = torch.where(
+                    amax > 0.0, amax * (1.0 / 448.0), torch.ones_like(amax)
+                )
+                w_inv = torch.where(amax > 0.0, 448.0 / amax, torch.zeros_like(amax))
+                w_q = torch.clamp(w_f32 * w_inv.unsqueeze(0), -448.0, 448.0).to(
+                    torch.float8_e4m3fn
+                )
+                self._local_fc_weight_fp8 = w_q.contiguous()
+                self._local_fc_weight_scale = w_scale.contiguous()
+                self._use_sharded_fc_fp8 = True
         logger.info(
             "DFlash/DSpark: enabled row-parallel sharded fc "
-            "(tp=%d, cols=[%d, %d)/%d, canonical_kn=%s, %.1f MB/rank).",
+            "(tp=%d, cols=[%d, %d)/%d, canonical_kn=%s, fp8=%s, %.1f MB/rank).",
             tp_size,
             col_start,
             col_end,
             in_dim,
             list(local_fc.shape),
+            self._use_sharded_fc_fp8,
             local_fc.numel() * local_fc.element_size() / 1e6,
         )
 
@@ -1918,9 +1944,20 @@ class DFlashProposer:
                 local_in = target_hidden[:, self._fc_col_start : self._fc_col_end].to(
                     self._local_fc_weight.dtype
                 )
-            target_hidden = tensor_model_parallel_all_reduce(
-                torch.matmul(local_in, self._local_fc_weight)
-            )
+            if (
+                getattr(self, "_use_sharded_fc_fp8", False)
+                and self._local_fc_weight_fp8 is not None
+                and self._local_fc_weight_scale is not None
+            ):
+                x_q, x_sc = fp8_linear_op.quantize_fp8_activations(
+                    local_in.to(torch.bfloat16).contiguous()
+                )
+                fc_partial = fp8_linear_op.prequantized_fp8_matmul(
+                    x_q, x_sc, self._local_fc_weight_fp8, self._local_fc_weight_scale
+                )
+            else:
+                fc_partial = torch.matmul(local_in, self._local_fc_weight)
+            target_hidden = tensor_model_parallel_all_reduce(fc_partial)
         elif hasattr(self.draft_model, "combine_hidden_states"):
             target_hidden = self.draft_model.combine_hidden_states(target_hidden)
         elif (fc_layer := getattr(self_model, "fc", None)) is not None:

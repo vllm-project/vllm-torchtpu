@@ -10747,10 +10747,17 @@ class TPUModelRunner(GPUModelRunner):
 
         from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 
-        if self._dp_lockstep_enabled():
+        # Under EP-DP lockstep, sharded verify is only valid when the lm_head is
+        # vocab-parallel over TP alone: its collectives then stay inside one DP
+        # replica's TP group, whose ranks share a batch and always verify
+        # together. A DP-vocab-parallel lm_head also shards over DP, where
+        # replicas may not all verify in the same step, so refuse that case.
+        if self._dp_lockstep_enabled() and getattr(
+            getattr(self.model, "lm_head", None), dp_vocab_parallel.DP_VOCAB_ATTR, False
+        ):
             logger.warning_once(
                 "TPU_SHARDED_SPEC_VERIFY disabled: "
-                "expert-parallel DP lockstep is enabled."
+                "expert-parallel DP lockstep with DP-vocab-parallel lm_head."
             )
             return None
         owner, reason = distributed_sampling._find_passthrough_head_owner(self.model)

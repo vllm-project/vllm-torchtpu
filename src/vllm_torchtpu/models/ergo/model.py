@@ -708,6 +708,16 @@ class ErgoForCausalLM(nn.Module):
         logits = self.logits_processor(self.lm_head, hidden_states)
         return None if logits is None else logits.float()
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Return this TP rank's vocab shard of the logits, without the gather.
+
+        Unlike ``compute_logits`` the result is ``(tokens, vocab // tp)`` for the
+        local shard only. The sharded-verify runner uses the presence of this
+        method only to discover the model; it does not call it for logits.
+        """
+        logits = self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+        return logits.float()
+
     @staticmethod
     def is_stacked_expert_weight(name: str) -> bool:
         """Whether checkpoint tensor ``name`` stacks one row per routed expert,
