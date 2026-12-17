@@ -439,12 +439,17 @@ def sharded_ragged_paged_attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    mm_prefix_ranges: jax.Array | None = None,
 ):
     """Shards along KV heads.
 
     `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
     requests in [distribution[0], distribution[1]); each must hold exactly that
     many query tokens. RPA v3 skips those requests when it is None.
+
+    `mm_prefix_ranges` lets the tokens of each image/video span attend to each
+    other in both directions (see `batched_rpa.wrapper.ragged_paged_attention`).
+    Only the batched RPA kernel accepts it.
     """
 
     qkv_spec = P(None, "model", None)
@@ -499,6 +504,21 @@ def sharded_ragged_paged_attention(
     if attention_sink is not None:
         in_specs += (P("model"),)
         args += (attention_sink,)
+    if mm_prefix_ranges is not None:
+        if use_hd64:
+            raise NotImplementedError(
+                "mm_prefix_ranges is not supported by the head_dim==64 RPA kernel."
+            )
+        base_rpa_func = (
+            rpa_func.func if isinstance(rpa_func, functools.partial) else rpa_func
+        )
+        if base_rpa_func is ragged_paged_attention:
+            raise NotImplementedError(
+                "mm_prefix_ranges is only supported by the batched RPA kernel, "
+                "not RPA v3."
+            )
+        in_specs += (P(None, None, None),)
+        args += (mm_prefix_ranges,)
 
     # Speculative decoding draft-only VMEM relief: cap the KV-fetch block on the
     # local path.
@@ -535,6 +555,10 @@ def sharded_ragged_paged_attention(
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
 
     def _ragged_paged_attention(*args):
+        mm_kwargs: dict[str, Any] = {}
+        if mm_prefix_ranges is not None:
+            mm_kwargs["mm_prefix_ranges"] = args[-1]
+            args = args[:-1]
         return func(
             *args,
             sm_scale=sm_scale,
@@ -547,6 +571,7 @@ def sharded_ragged_paged_attention(
             use_causal_mask=use_causal_mask,
             **layout_kwargs,
             **block_kwargs,
+            **mm_kwargs,
         )
 
     if not shard:

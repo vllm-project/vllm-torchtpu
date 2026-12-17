@@ -481,17 +481,22 @@ def get_end_k_idx(
     q_sz_task: jax.Array | int,
     num_k: jax.Array | int,
     cfgs: configs.RpaConfigs,
+    mm_reach: jax.Array | int | None = None,
 ) -> jax.Array:
     """Returns one past the last KV block a Q block attends to.
 
     Causal attention stops at the block holding the Q block's last query
-    position. Non-causal attention reads all of the sequence's KV blocks.
+    position, or the block holding `mm_reach` (see
+    `BaseMetadataComputer.mm_reach`) if that is later. Non-causal attention
+    reads all of the sequence's KV blocks.
     """
     if not cfgs.model.causal:
         return jnp.asarray(num_k)
     end_k_idx_causal = (
         q_offset + q_idx * cfgs.bq_sz + q_sz_task - 1
     ) // cfgs.bkv_sz + 1
+    if mm_reach is not None:
+        end_k_idx_causal = jnp.maximum(end_k_idx_causal, mm_reach // cfgs.bkv_sz + 1)
     return jnp.minimum(num_k, end_k_idx_causal)
 
 
@@ -614,6 +619,20 @@ class BaseMetadataComputer:
             offset += (win_idx * cfgs.page_window_entries) & (num_lanes - 1)
         return offset + (s_idx & (cfgs.page_window_seqs - 1)) * cfgs.serve.pages_per_seq
 
+    def mm_reach(self, s_idx, q_first, q_last):
+        """Last KV position that queries [q_first, q_last] of sequence `s_idx`
+        attend to through its mm ranges, which are `extra_refs[0]`; 0 if none."""
+        ranges_ref = self.extra_refs[0]
+        reach = 0
+        for i in range(self.cfgs.mm_ranges):
+            slot = (s_idx * self.cfgs.mm_ranges + i) * 2
+            start, end = ranges_ref[slot], ranges_ref[slot + 1]
+            # An empty slot (start >= end) that passes this test ends before
+            # q_last, so it adds nothing to the causal bound.
+            overlaps = (start <= q_last) & (q_first <= end)
+            reach = jnp.where(overlaps, jnp.maximum(reach, end), reach)
+        return reach
+
     @jax.named_scope("k_loop")
     def k_loop(
         self,
@@ -672,8 +691,9 @@ class BaseMetadataComputer:
         new_sz = jnp.minimum(cfgs.bkv_sz - bkv_sz_cache, kv_left_frm_new)
 
         # Writeback logic: each new k block is written back by the q block that
-        # holds its first new token. With causal attention that is the first q
-        # block that attends to it; non-causal q blocks all attend to it.
+        # holds its first new token. With plain causal attention that is the
+        # first q block that attends to it; non-causal and mm-range q blocks
+        # may reach it earlier, still reading new tokens from new_kv_hbm.
         q_wb = jnp.maximum(0, (kv_len_start - kv_cache_len)) // cfgs.bq_sz
         do_writeback = jnp.where((new_sz > 0) & (q_idx == q_wb), 1, 0)
         schedule.do_writeback[step, target_lane] = do_writeback
@@ -791,12 +811,17 @@ class BaseMetadataComputer:
             sw_start_idx = q_offset + q_idx * cfgs.bq_sz - sliding_window + 1
             start_k_idx = jnp.maximum(0, sw_start_idx) // cfgs.bkv_sz
 
+        mm_reach = None
+        if cfgs.mm_ranges:
+            q_first = q_offset + q_idx * cfgs.bq_sz
+            mm_reach = self.mm_reach(s_idx, q_first, q_first + q_sz_task - 1)
         end_k_idx = get_end_k_idx(
             q_offset=q_offset,
             q_idx=q_idx,
             q_sz_task=q_sz_task,
             num_k=num_k,
             cfgs=cfgs,
+            mm_reach=mm_reach,
         )
         if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
             start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // cfgs.bkv_sz)
