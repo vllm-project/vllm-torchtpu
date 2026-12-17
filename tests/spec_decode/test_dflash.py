@@ -896,6 +896,90 @@ def test_update_draft_kv_cache_from_target_unit():
     proposer._tpu_precompute_and_update_kv_cache.assert_not_called()
 
 
+def _mrope_positions(first_axis: list[int], device) -> torch.Tensor:
+    """[3, N] M-RoPE positions whose axes all differ from the sequence index."""
+    t = torch.tensor(first_axis, dtype=torch.int32, device=device)
+    return torch.stack([t, t + 100, t + 200], dim=0)
+
+
+@pytest.mark.tpu_test
+def test_sequential_token_positions(device):
+    """Per-token sequence indices from seq_lens / query_start_loc."""
+    proposer = _make_proposer(draft_tp=1)
+    # Two live requests (3 and 2 tokens) and two padded request rows.
+    query_start_loc = torch.tensor([0, 3, 5, 5, 5], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([13, 42, 0, 0], dtype=torch.int32, device=device)
+
+    positions = proposer._tpu_sequential_token_positions(query_start_loc, seq_lens, 8)
+
+    assert positions.shape == (8,)
+    assert positions.dtype == torch.int32
+    assert positions.cpu()[:5].tolist() == [10, 11, 12, 40, 41]
+    assert int(positions.cpu().min()) >= 0
+
+
+@pytest.mark.tpu_test
+def test_update_draft_kv_cache_from_target_mrope_uses_sequence_index(device):
+    """An M-RoPE target's context KV is written at sequence indices, not at
+    its (image-compressed) first M-RoPE axis."""
+    proposer = _make_proposer(draft_tp=1)
+    proposer._tpu_precompute_and_update_kv_cache = mock.MagicMock()
+    proposer._build_draft_layer_metadata = mock.MagicMock(return_value=())
+    proposer.runner = SimpleNamespace(device=device, mesh=None)
+    # Prefill of 6 tokens; tokens 2..4 are one image sharing temporal pos 2.
+    chunk = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=device,
+        query_start_loc_np=np.array([0, 6], dtype=np.int32),
+        position_ids=_mrope_positions([0, 1, 2, 2, 2, 3], device),
+        aux_hidden_states=[torch.zeros((6, 32), dtype=torch.float32, device=device)],
+        seq_lens=torch.tensor([6], dtype=torch.int32, device=device),
+    )
+
+    proposer._update_draft_kv_cache_from_target(chunk)
+
+    positions = proposer._tpu_precompute_and_update_kv_cache.call_args.args[1]
+    assert positions.cpu().tolist() == [0, 1, 2, 3, 4, 5]
+
+
+@pytest.mark.tpu_test
+def test_prepare_dflash_inputs_mrope_uses_sequence_index(device):
+    """The query block of an M-RoPE target starts after the request's last
+    sequence index, whatever its M-RoPE axes say."""
+    proposer = _make_proposer(draft_tp=1)
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer.runner = SimpleNamespace(
+        device=device,
+        num_tokens_paddings=[8, 16, 32],
+        max_num_reqs=8,
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    # Sequence indices [10, 11, 12] and [40, 41]; the first M-RoPE axis lags
+    # them, as it does after an image.
+    chunk = _make_chunk(
+        num_reqs=2,
+        start_index=0,
+        device=device,
+        query_start_loc_np=np.array([0, 3, 5], dtype=np.int32),
+        position_ids=_mrope_positions([4, 5, 6, 20, 21, 0, 0, 0], device),
+        seq_lens=torch.tensor([13, 42], dtype=torch.int32, device=device),
+    )
+    next_tokens_device = torch.tensor(
+        [[101, 102, 103, -1], [201, 202, -1, -1]], dtype=torch.int32, device=device
+    )
+
+    input_ids, position_ids, seq_lens = proposer._prepare_dflash_inputs(
+        chunk, next_tokens_device=next_tokens_device
+    )
+
+    assert input_ids.cpu().tolist() == [103, 0, 0, 0, 202, 0, 0, 0]
+    assert position_ids.cpu().tolist() == [13, 14, 15, 16, 42, 43, 44, 45]
+    assert seq_lens.cpu()[:2].tolist() == [17, 46]
+
+
 @pytest.mark.tpu_test
 def test_propose_unit(device):
     proposer = _make_proposer(draft_tp=1)
