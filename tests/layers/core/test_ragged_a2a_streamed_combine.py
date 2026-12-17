@@ -1,0 +1,705 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Ragged all-to-all EP exchange whose expert kernel sends the output rows back."""
+
+import functools
+import re
+
+import jax
+import jax.numpy as jnp
+import ml_dtypes
+import numpy as np
+import pytest
+from jax.sharding import Mesh
+
+from vllm_torchtpu.layers.core import fused_moe_gmm
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    quantize_to_native_fp4_kmajor,
+    resolve_onehot_permute_threshold,
+)
+from vllm_torchtpu.layers.core.ragged_a2a_moe import (
+    CAPACITY_EXCHANGE_COLLECTIVE_ID,
+    DP_AXIS,
+    FULL_EXCHANGE_COLLECTIVE_ID,
+    TP_AXIS,
+    _member_index,
+    _sender_routes,
+    exchange_capacity,
+    owner_order,
+    owner_sum_kernel,
+    ragged_a2a_moe,
+    route_order,
+    sender_sum_kernel,
+)
+
+HIDDEN = 2048
+INTER = 512
+BF16 = ml_dtypes.bfloat16
+# The collective ids of the fused expert kernels in a lowered program.
+SCATTER_KERNEL_ID = re.compile(r"gmm_v2_mlp_scatter-[A-Za-z0-9_\-]*?-c(\d+)\b")
+
+
+def _kernels_in(run, *args, **kwargs):
+    """The text of the jitted ``run``'s lowered program and the collective
+    ids of its fused expert kernels."""
+    text = run.lower(*args, **kwargs).as_text()
+    return text, set(SCATTER_KERNEL_ID.findall(text))
+
+
+def test_route_order_groups_routes_by_member():
+    """A permutation per token: in-group routes first by expert id (members in
+    DP order, each member's experts ascending), then the others in k order."""
+    rng = np.random.default_rng(0)
+    ids = np.stack([rng.choice(64, 10, replace=False) for _ in range(32)])
+    ids[3, 4] = -1
+    in_group = (ids >= 0) & ((ids // 8) % 2 == 0)
+    got = np.asarray(route_order(jnp.asarray(ids, jnp.int32), jnp.asarray(in_group)))
+    for t in range(ids.shape[0]):
+        assert sorted(got[t]) == list(range(10))
+        inside = [k for k in range(10) if in_group[t, k]]
+        outside = [k for k in range(10) if not in_group[t, k]]
+        want = sorted(inside, key=lambda k: ids[t, k]) + outside
+        assert [int(np.argwhere(got[t] == j)[0, 0]) for j in range(10)] == want
+
+
+def test_owner_order_is_a_permutation_with_repeated_ids():
+    """Repeated expert ids (a routing simulator may draw them) keep their k
+    order, so no two routes of a token share a receive row."""
+    ids = np.asarray([[5, 3, 5, -1, 3, 9], [0, 1, 2, 3, 4, 5]], np.int32)
+    mesh = dict(dp_size=2, tp_size=2, local_num_experts=2)
+    got = np.asarray(owner_order(jnp.asarray(ids), **mesh))
+    for t, order in enumerate(_owner_order_np(ids, 2, 2, 2)):
+        assert sorted(got[t]) == list(range(ids.shape[1]))
+        assert [int(np.argwhere(got[t] == j)[0, 0]) for j in range(6)] == order
+
+
+@pytest.mark.parametrize("fused_expert_mlp", [False, True])
+def test_scatter_admission_does_not_read_the_fused_expert_mlp_switch(
+    monkeypatch, fused_expert_mlp
+):
+    """The combines call the fused expert kernel themselves, so they take it
+    with or without TPU_MOE_FUSED_EXPERT_MLP (expert_mlp's switch)."""
+    monkeypatch.setattr(fused_moe_gmm, "_FUSED_EXPERT_MLP", fused_expert_mlp)
+    checked = []
+
+    def mlp_unsupported_reason(rows, *args, **kwargs):
+        checked.append(rows.shape)
+
+    monkeypatch.setattr(fused_moe_gmm, "mlp_unsupported_reason", mlp_unsupported_reason)
+    experts, fp4 = 4, jnp.float4_e2m1fn
+    w1 = jax.ShapeDtypeStruct((experts, HIDDEN, 2 * INTER), fp4)
+    w2 = jax.ShapeDtypeStruct((experts, INTER, HIDDEN), fp4)
+    s1 = jax.ShapeDtypeStruct((experts, HIDDEN // 256, 2 * INTER), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((experts, INTER // 256, HIDDEN), jnp.float32)
+    assert fused_moe_gmm.scatter_moe_supported(
+        jax.ShapeDtypeStruct((96, HIDDEN), jnp.bfloat16),
+        w1,
+        w2,
+        s1,
+        s2,
+        num_routes=960,
+        max_local_routes=480,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=960,
+    )
+    assert checked == [(480, HIDDEN)]
+
+
+def _sender_sum(
+    recv,
+    topk_ids,
+    topk_weights,
+    *,
+    member_index,
+    dp_size,
+    skip_padded_tokens,
+    dtype,
+):
+    """The jnp formulation of `sender_sum_kernel`: this rank's [S, H] sum of
+    the expert outputs its tokens' routes got back.
+
+    ``recv`` [K * S, 16, H / 16] holds route ``j`` of token ``t`` (in
+    ``route_order``) at row ``j * S + t``, unweighted. As the combine of the
+    returned partials: per member, its routes weighted and summed in f32 in its
+    expert order and rounded once to the activation dtype; then the members'
+    partials summed in f32 in DP order and rounded once.
+    """
+    num_tokens, topk = topk_ids.shape
+    member_s, valid_s, weight_s = _sender_routes(
+        topk_ids,
+        topk_weights,
+        member_index=member_index,
+        dp_size=dp_size,
+        skip_padded_tokens=skip_padded_tokens,
+        dtype=dtype,
+    )
+    rows = recv.reshape(topk, num_tokens, *recv.shape[1:])
+    shape = (num_tokens,) + recv.shape[1:]
+    info = jnp.finfo(dtype)
+
+    def round_to(a):
+        # The rounding a returned partial gets in memory. A convert pair to
+        # ``dtype`` and back may be folded away by XLA; reduce_precision is not.
+        return jax.lax.reduce_precision(
+            a, exponent_bits=info.nexp, mantissa_bits=info.nmant
+        )
+
+    bcast = (slice(None),) + (None,) * (len(shape) - 1)
+    acc = jnp.zeros(shape, jnp.float32)
+    out = jnp.zeros(shape, jnp.float32)
+    for j in range(topk):
+        prod = jnp.where(
+            valid_s[j][bcast],
+            weight_s[j][bcast] * rows[j].astype(jnp.float32),
+            0.0,
+        )
+        if j:
+            acc = jnp.where((member_s[j] == member_s[j - 1])[bcast], acc, 0.0)
+        acc = acc + prod
+        end = member_s[j] < dp_size
+        if j + 1 < topk:
+            end = end & (member_s[j + 1] != member_s[j])
+        out = out + jnp.where(end[bcast], round_to(acc), 0.0)
+    return out.astype(dtype).reshape(num_tokens, -1)
+
+
+def _sender_sum_reference(rows, ids, weights, member, dp_size, skip_padded):
+    """Per member: its routes in expert order, products and sums in f32, one
+    bf16 rounding; then the members' partials summed in f32 in DP order."""
+    num_tokens, topk = ids.shape
+    w = weights.astype(BF16).astype(np.float32)
+    w = np.where(np.isfinite(w), w, 0)
+    out = np.zeros((num_tokens, rows.shape[-1]), np.float32)
+    for t in range(num_tokens):
+        order = route_order_np(ids[t], member[t] < dp_size)
+        for d in range(dp_size):
+            acc = np.zeros(rows.shape[-1], np.float32)
+            hit = False
+            for j in range(topk):
+                k = order.index(j)
+                if member[t, k] != d:
+                    continue
+                hit = True
+                if skip_padded and w[t, k] == 0:
+                    continue
+                acc = acc + np.float32(w[t, k]) * rows[t, j].astype(np.float32)
+            if hit:
+                out[t] = out[t] + acc.astype(BF16).astype(np.float32)
+    return out.astype(BF16)
+
+
+def route_order_np(ids, in_group):
+    keys = [(0, int(ids[k]), k) if in_group[k] else (1, k, k) for k in range(len(ids))]
+    ranked = sorted(range(len(ids)), key=lambda k: keys[k])
+    order = [0] * len(ids)
+    for j, k in enumerate(ranked):
+        order[k] = j
+    return order
+
+
+@pytest.mark.parametrize("skip_padded", [False, True])
+def test_sender_sum_matches_reference(skip_padded):
+    dp_size, tp_size, local, num_tokens, topk = 4, 2, 4, 6, 10
+    rng = np.random.default_rng(1)
+    ids = np.stack(
+        [
+            rng.choice(dp_size * tp_size * local, topk, replace=False)
+            for _ in range(num_tokens)
+        ]
+    ).astype(np.int32)
+    weights = rng.uniform(0.01, 1.0, size=ids.shape).astype(np.float32)
+    weights[0, :3] = 0
+    weights[1, 2] = np.nan
+    ep_rank = 2  # DP position 1, TP rank 0
+    member_index = functools.partial(
+        _member_index,
+        ep_rank=jnp.int32(ep_rank),
+        dp_size=dp_size,
+        tp_size=tp_size,
+        local_num_experts=local,
+    )
+    member = np.asarray(member_index(jnp.asarray(ids)))
+    rows = (
+        rng.standard_normal((num_tokens, topk, HIDDEN))
+        * np.exp2(rng.integers(-6, 6, size=(num_tokens, topk, 1)))
+    ).astype(BF16)
+    # Slots of routes no member of this group serves are never written.
+    for t in range(num_tokens):
+        order = route_order_np(ids[t], member[t] < dp_size)
+        for k in range(topk):
+            if member[t, k] >= dp_size:
+                rows[t, order[k]] = np.nan
+    got = _sender_sum(
+        jnp.asarray(rows.transpose(1, 0, 2)).reshape(
+            topk * num_tokens, 16, HIDDEN // 16
+        ),
+        jnp.asarray(ids),
+        jnp.asarray(weights, jnp.bfloat16),
+        member_index=member_index,
+        dp_size=dp_size,
+        skip_padded_tokens=skip_padded,
+        dtype=jnp.bfloat16,
+    )
+    want = _sender_sum_reference(rows, ids, weights, member, dp_size, skip_padded)
+    np.testing.assert_array_equal(np.asarray(got).view(np.uint16), want.view(np.uint16))
+
+
+def _require_eight_tpu_devices():
+    devices = jax.devices()
+    if devices[0].platform != "tpu" or len(devices) < 8:
+        pytest.skip("needs 8 TPU devices")
+    return devices[:8]
+
+
+def _require_tpu():
+    if jax.default_backend() != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()}.")
+
+
+def _inputs(num_ranks, tp_size, num_tokens, num_experts, *, topk, skew, seed=0):
+    key = jax.random.key(seed * 1000 + num_ranks * 100 + num_tokens + skew)
+    kx, kl, k1, k2 = jax.random.split(key, 4)
+    engines = num_ranks // tp_size
+    x = (jax.random.normal(kx, (engines, 1, num_tokens, HIDDEN)) / 4).astype(
+        jnp.bfloat16
+    )
+    x = jnp.broadcast_to(x, (engines, tp_size, num_tokens, HIDDEN)).reshape(-1, HIDDEN)
+    logits = jax.random.normal(kl, (engines, 1, num_tokens, num_experts))
+    if skew:
+        local = num_experts // num_ranks
+        owner_dp = (jnp.arange(num_experts) // local) // tp_size
+        logits = logits + jnp.where(owner_dp == 0, 4.0, 0.0)
+    logits = jnp.broadcast_to(logits, (engines, tp_size, num_tokens, num_experts))
+    weights, ids = jax.lax.top_k(jax.nn.softmax(logits.reshape(-1, num_experts)), topk)
+    w1 = jax.random.normal(k1, (num_experts, HIDDEN, 2 * INTER)) / 8
+    w2 = jax.random.normal(k2, (num_experts, INTER, HIDDEN)) / 8
+    w1, s1 = quantize_to_native_fp4_kmajor(w1, 256, pack=False)
+    w2, s2 = quantize_to_native_fp4_kmajor(w2, 256, pack=False)
+    es = jnp.arange(num_ranks, dtype=jnp.int32) * (num_experts // num_ranks)
+    return x, w1, w2, s1, s2, weights.astype(jnp.bfloat16), ids.astype(jnp.int32), es
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("factor", [0.0, 0.5, 2.0])
+@pytest.mark.parametrize(
+    "dp_size,tp_size,num_tokens,topk,skew,padded",
+    [
+        (8, 1, 12, 2, False, False),
+        (8, 1, 12, 2, True, False),
+        (8, 1, 24, 10, False, False),
+        (8, 1, 24, 10, False, True),
+        (4, 2, 24, 10, False, False),
+        (4, 2, 24, 2, True, False),
+        (2, 4, 48, 10, False, False),  # dp2 x tp4: full-size exchange
+    ],
+)
+def test_streamed_combine_matches_returned_partials(
+    dp_size, tp_size, num_tokens, topk, skew, padded, factor
+):
+    """Bitwise the returned-partials exchange where no member serves three or
+    more routes of one token (top-2); otherwise the members' f32 sums may round
+    differently in the last place."""
+    devices = _require_eight_tpu_devices()
+    mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
+    x, w1, w2, s1, s2, weights, ids, es = _inputs(
+        8, tp_size, num_tokens, 64, topk=topk, skew=skew
+    )
+    if padded:
+        weights = weights.reshape(8, num_tokens, topk).at[:, -5:].set(0)
+        weights = weights.reshape(-1, topk)
+    stacked = tuple(
+        a.reshape(dp_size, tp_size, -1, *a.shape[1:])
+        for a in (x, w1, w2, s1, s2, weights, ids, es)
+    )
+    common = dict(
+        mesh=mesh,
+        topk=topk,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(
+            dp_size * num_tokens * topk
+        ),
+        skip_padded_tokens=padded,
+        capacity_factor=factor,
+    )
+    base = np.asarray(jax.jit(functools.partial(ragged_a2a_moe, **common))(*stacked))
+    run = jax.jit(functools.partial(ragged_a2a_moe, streamed_combine=True, **common))
+    # The fused kernel and the sum kernel ran (no fallback to the partials).
+    text, ids_seen = _kernels_in(run, *stacked)
+    assert ids_seen and "ragged_a2a_sender_sum" in text
+    got = np.asarray(run(*stacked))
+    assert np.abs(base.astype(np.float32)).max() > 0
+    assert np.isfinite(got.astype(np.float32)).all()
+    if topk <= 2:
+        np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
+    else:
+        b, g = base.astype(np.float32), got.astype(np.float32)
+        differ = (got.view(np.uint16) != base.view(np.uint16)).mean()
+        assert differ < 1e-3, differ
+        np.testing.assert_allclose(g, b, rtol=2**-7, atol=1e-6)
+
+
+@pytest.mark.multichip
+def test_streamed_combine_runs_both_capacity_branches():
+    """One step that fits the capacity buffers, one that overflows them, through
+    the same jitted program (the overflowing step's capacity kernel sends
+    nothing and expects nothing)."""
+    devices = _require_eight_tpu_devices()
+    mesh = Mesh(np.asarray(devices).reshape(4, 2), (DP_AXIS, TP_AXIS))
+    common = dict(
+        mesh=mesh,
+        topk=2,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(4 * 24 * 2),
+        capacity_factor=2.0,
+    )
+    rows, _ = exchange_capacity(
+        dp_size=4,
+        tp_size=2,
+        num_tokens=24,
+        topk=2,
+        local_num_experts=8,
+        factor=2.0,
+        onehot_moe_permute_threshold=common["onehot_moe_permute_threshold"],
+        use_sparse_core=True,
+    )
+    assert rows < 4 * 24
+    base_run = jax.jit(functools.partial(ragged_a2a_moe, **common))
+    streamed_run = jax.jit(
+        functools.partial(ragged_a2a_moe, streamed_combine=True, **common)
+    )
+    args = _inputs(8, 2, 24, 64, topk=2, skew=False)
+    # Both branches run the fused kernel, each on its own collective id.
+    stacked = tuple(a.reshape(4, 2, -1, *a.shape[1:]) for a in args)
+    text, ids_seen = _kernels_in(streamed_run, *stacked)
+    assert ids_seen == {
+        str(FULL_EXCHANGE_COLLECTIVE_ID),
+        str(CAPACITY_EXCHANGE_COLLECTIVE_ID),
+    }
+    assert "ragged_a2a_sender_sum" in text
+    for forced in (False, True):
+        if forced:
+            ids = jnp.broadcast_to(jnp.asarray([0, 1], jnp.int32), args[6].shape)
+            args = args[:6] + (ids, args[7])
+        stacked = tuple(a.reshape(4, 2, -1, *a.shape[1:]) for a in args)
+        base = np.asarray(base_run(*stacked)).view(np.uint16)
+        got = np.asarray(streamed_run(*stacked)).view(np.uint16)
+        np.testing.assert_array_equal(got, base)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [92, 48, 12, 7])
+@pytest.mark.parametrize("skip_padded", [False, True])
+def test_sender_sum_kernel_matches_reference(num_tokens, skip_padded):
+    """The sending-side sum kernel is bitwise the jnp formulation, with
+    stale NaN rows where no output comes back."""
+    _require_tpu()
+    dp_size, tp_size, local, topk = 8, 4, 16, 10
+    rng = np.random.default_rng(num_tokens)
+    ids = np.stack(
+        [
+            rng.choice(dp_size * tp_size * local, topk, replace=False)
+            for _ in range(num_tokens)
+        ]
+    ).astype(np.int32)
+    weights = rng.uniform(0.01, 1.0, size=ids.shape).astype(np.float32)
+    weights[0, :3] = 0
+    member_index = functools.partial(
+        _member_index,
+        ep_rank=jnp.int32(5),
+        dp_size=dp_size,
+        tp_size=tp_size,
+        local_num_experts=local,
+    )
+    member = np.asarray(member_index(jnp.asarray(ids)))
+    # A zero-weight route a member of this group serves.
+    weights[tuple(np.argwhere(member < dp_size)[0])] = 0
+    rows = (
+        rng.standard_normal((topk * num_tokens, HIDDEN))
+        * np.exp2(rng.integers(-8, 8, size=(topk * num_tokens, 1)))
+    ).astype(BF16)
+    # Rows no output comes back for hold stale NaN.
+    for t in range(num_tokens):
+        order = route_order_np(ids[t], member[t] < dp_size)
+        for k in range(topk):
+            if member[t, k] >= dp_size or (skip_padded and weights[t, k] == 0):
+                rows[order[k] * num_tokens + t] = np.nan
+    recv = jnp.asarray(rows).reshape(topk * num_tokens, 16, HIDDEN // 16)
+    common = dict(
+        member_index=member_index,
+        dp_size=dp_size,
+        skip_padded_tokens=skip_padded,
+        dtype=jnp.bfloat16,
+    )
+    args = (recv, jnp.asarray(ids), jnp.asarray(weights, jnp.bfloat16))
+    want = jax.jit(functools.partial(_sender_sum, **common))(*args)
+    got = jax.jit(functools.partial(sender_sum_kernel, **common))(*args)
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("num_tokens", [4, 12, 13, 22, 24, 92])
+@pytest.mark.parametrize("with_shared", [False, True])
+@pytest.mark.parametrize("skip_padded", [False, True])
+def test_owner_sum_kernel_matches_reference(
+    tp_size, num_tokens, with_shared, skip_padded
+):
+    """The owner-side sum kernel is bitwise a reference over routing built in
+    NumPy, on the last owner's block of an engine (padded tokens where tp
+    does not divide the tokens), with zero, negative and NaN weights, and
+    stale NaN rows where no output comes."""
+    _require_tpu()
+    dp_size, local, topk = 8 // tp_size, 8, 10
+    mesh = dict(dp_size=dp_size, tp_size=tp_size, local_num_experts=local)
+    blk = -(-num_tokens // tp_size)
+    real = num_tokens - (tp_size - 1) * blk
+    rng = np.random.default_rng(10 * num_tokens + tp_size)
+    ids = np.stack(
+        [rng.choice(dp_size * tp_size * local, topk, replace=False) for _ in range(blk)]
+    ).astype(np.int32)
+    weights = rng.uniform(0.01, 1.0, size=ids.shape).astype(np.float32)
+    weights[0, 3] = np.nan
+    weights[1 % blk] = 0
+    weights[2 % blk, 5] *= -1
+    ids[real:] = -1
+    weights[real:] = 0
+    weights = weights.astype(BF16)
+    tp_s, dp_s, sent_s, weight_s = _owner_routes_np(
+        ids, weights, dp_size, tp_size, local, skip_padded
+    )
+    rows = (
+        rng.standard_normal((topk, blk, HIDDEN))
+        * np.exp2(rng.integers(-8, 8, size=(topk, blk, 1)))
+    ).astype(BF16)
+    # Rows no output comes for hold stale NaN.
+    rows[~sent_s] = np.nan
+    recv = jnp.asarray(rows.reshape(topk * blk, 16, HIDDEN // 16))
+    shared = None
+    if with_shared:
+        shared = jnp.asarray(
+            rng.standard_normal((tp_size * blk, 16, HIDDEN // 16)) / 4, jnp.bfloat16
+        )
+    want = jax.jit(functools.partial(_owner_sum_reference, tp_size=tp_size))(
+        recv, tp_s, dp_s, sent_s, weight_s, shared=shared
+    )
+    common = dict(skip_padded_tokens=skip_padded, dtype=jnp.bfloat16, **mesh)
+    got = jax.jit(functools.partial(owner_sum_kernel, **common))(
+        recv, jnp.asarray(ids), jnp.asarray(weights), shared=shared
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+
+
+def _owner_order_np(ids, dp_size, tp_size, local):
+    """Per token, its route indices in owner order: by the TP rank of the
+    expert, then its DP position, then the local expert; routes naming no
+    expert of the mesh last, by k."""
+    num_ranks = dp_size * tp_size
+
+    def key(row, k):
+        e = int(row[k])
+        rank = e // local
+        if e < 0 or rank >= num_ranks:
+            return (1, k)
+        return (0, ((rank % tp_size) * dp_size + rank // tp_size) * local + e % local)
+
+    return [sorted(range(len(row)), key=lambda k: key(row, k)) for row in ids]
+
+
+def _owner_routes_np(ids, weights, dp_size, tp_size, local, skip_padded):
+    """Per owner-order position and token ([K, N] each): the TP rank of the
+    route's expert (``tp_size``: none), its DP position, whether an output
+    comes for it, and its weight in f32 (non-finite weights read as 0)."""
+    num_tokens, topk = ids.shape
+    tp = np.full((topk, num_tokens), tp_size, np.int32)
+    dp = np.zeros((topk, num_tokens), np.int32)
+    sent = np.zeros((topk, num_tokens), bool)
+    w = weights.astype(np.float32)
+    w = np.where(np.isfinite(w), w, np.float32(0))
+    weight = np.zeros((topk, num_tokens), np.float32)
+    for i, order in enumerate(_owner_order_np(ids, dp_size, tp_size, local)):
+        for j, k in enumerate(order):
+            e = int(ids[i, k])
+            rank = e // local
+            weight[j, i] = w[i, k]
+            if e < 0 or rank >= dp_size * tp_size:
+                continue
+            tp[j, i], dp[j, i] = rank % tp_size, rank // tp_size
+            sent[j, i] = not (skip_padded and w[i, k] == 0)
+    return tp, dp, sent, weight
+
+
+def _owner_sum_reference(recv, tp_s, dp_s, sent_s, weight_s, *, tp_size, shared):
+    """The owned tokens' sums from ``recv`` [K * N, 16, H / 16] in owner
+    order. Per TP rank of the experts: per DP member, its routes' products
+    summed in f32 in expert order and rounded once; the members summed in
+    f32 and rounded once; with ``shared`` [tp * N, 16, H / 16] each rank's
+    partial plus its shared partial rounded once; the ranks summed in f32 in
+    rank order and rounded once."""
+    topk, num_tokens = tp_s.shape
+    rows = recv.reshape(topk, num_tokens, -1).astype(jnp.float32)
+
+    def rnd(a):
+        return jax.lax.reduce_precision(a, exponent_bits=8, mantissa_bits=7)
+
+    def col(a):
+        return a[:, None]
+
+    acc_m = acc_r = out = jnp.zeros(rows.shape[1:], jnp.float32)
+    parts = [jnp.zeros(rows.shape[1:], jnp.float32) for _ in range(tp_size)]
+    for j in range(topk):
+        prod = jnp.where(col(sent_s[j]), col(weight_s[j]) * rows[j], 0.0)
+        if j:
+            new_r = tp_s[j] != tp_s[j - 1]
+            new_m = new_r | (dp_s[j] != dp_s[j - 1])
+            acc_r = jnp.where(col(new_r), 0.0, acc_r)
+            acc_m = jnp.where(col(new_m), 0.0, acc_m)
+        acc_m = acc_m + prod
+        group = tp_s[j] < tp_size
+        if j + 1 < topk:
+            end_r = tp_s[j + 1] != tp_s[j]
+            end_m = end_r | (dp_s[j + 1] != dp_s[j])
+        else:
+            end_r = end_m = jnp.ones_like(group)
+        acc_r = acc_r + jnp.where(col(group & end_m), rnd(acc_m), 0.0)
+        if shared is None:
+            out = out + jnp.where(col(group & end_r), rnd(acc_r), 0.0)
+        else:
+            parts = [
+                jnp.where(col(group & end_r & (tp_s[j] == r)), rnd(acc_r), parts[r])
+                for r in range(tp_size)
+            ]
+    if shared is not None:
+        sh = shared.reshape(tp_size, num_tokens, -1).astype(jnp.float32)
+        for r in range(tp_size):
+            out = out + rnd(sh[r] + parts[r])
+    return out.astype(jnp.bfloat16)
+
+
+def _tp_sum_f32(partials):
+    """Sum over the TP axis (axis 1) in f32 in rank order, one rounding."""
+    acc = partials[:, 0].astype(np.float32)
+    for r in range(1, partials.shape[1]):
+        acc = acc + partials[:, r].astype(np.float32)
+    return acc.astype(BF16)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("with_shared", [False, True])
+@pytest.mark.parametrize(
+    "dp_size,tp_size,num_tokens,topk,factor",
+    [
+        (2, 4, 24, 10, 0.0),  # dp2 x tp4: full-size exchange
+        (4, 2, 24, 10, 2.0),
+        (4, 2, 24, 2, 0.5),  # overflows into the full-size exchange
+        (2, 4, 22, 10, 0.0),  # tokens not a multiple of tp: padded owner blocks
+        (2, 4, 12, 10, 0.0),  # three owned tokens per core
+        (2, 4, 4, 10, 0.0),  # one owned token per core
+        (2, 4, 13, 10, 0.0),
+        (2, 4, 92, 10, 0.0),  # 92 tokens per engine
+    ],
+)
+def test_owner_combine_matches_tp_sum(
+    dp_size, tp_size, num_tokens, topk, factor, with_shared
+):
+    """Owner mode returns every TP rank the engine's tokens summed over TP,
+    bitwise the returned-partials path plus (the shared partial, rounded per
+    rank, and) an f32 rank-order TP sum."""
+    devices = _require_eight_tpu_devices()
+    mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
+    x, w1, w2, s1, s2, weights, ids, es = _inputs(
+        8, tp_size, num_tokens, 64, topk=topk, skew=False
+    )
+    stacked = tuple(
+        a.reshape(dp_size, tp_size, -1, *a.shape[1:])
+        for a in (x, w1, w2, s1, s2, weights, ids, es)
+    )
+    common = dict(
+        mesh=mesh,
+        topk=topk,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(
+            dp_size * num_tokens * topk
+        ),
+        capacity_factor=factor,
+    )
+    shared = None
+    if with_shared:
+        rng = np.random.default_rng(3)
+        shared = jnp.asarray(
+            rng.standard_normal((dp_size, tp_size, num_tokens, HIDDEN)) / 8,
+            jnp.bfloat16,
+        )
+    base = np.asarray(jax.jit(functools.partial(ragged_a2a_moe, **common))(*stacked))
+    if shared is not None:
+        base = (base.astype(np.float32) + np.asarray(shared).astype(np.float32)).astype(
+            BF16
+        )
+    want = _tp_sum_f32(base)
+    run = jax.jit(functools.partial(ragged_a2a_moe, owner_combine=True, **common))
+    # The fused kernel and the owner sum kernel ran (no fallback TP sum).
+    text, ids_seen = _kernels_in(run, *stacked, shared=shared)
+    assert ids_seen and "ragged_a2a_owner_sum" in text
+    got = np.asarray(run(*stacked, shared=shared))
+    for r in range(tp_size):
+        np.testing.assert_array_equal(got[:, r].view(np.uint16), want.view(np.uint16))
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("num_tokens", [24, 22, 96])
+def test_owner_combine_without_fused_kernel_adds_shared_and_tp_sum(num_tokens):
+    """Paths that do not take the fused kernel (prefill-size steps) return the
+    returned-partials result plus the shared partial, summed over TP with the
+    owner ranks' arithmetic (f32, rank order, one rounding)."""
+    devices = _require_eight_tpu_devices()
+    dp_size, tp_size, topk = 2, 4, 10
+    mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
+    x, w1, w2, s1, s2, weights, ids, es = _inputs(
+        8, tp_size, num_tokens, 64, topk=topk, skew=False
+    )
+    stacked = tuple(
+        a.reshape(dp_size, tp_size, -1, *a.shape[1:])
+        for a in (x, w1, w2, s1, s2, weights, ids, es)
+    )
+    # Threshold 0: every step takes the SparseCore path, never the fused kernel.
+    common = dict(
+        mesh=mesh,
+        topk=topk,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=0,
+    )
+    rng = np.random.default_rng(4)
+    shared = jnp.asarray(
+        rng.standard_normal((dp_size, tp_size, num_tokens, HIDDEN)) / 8, jnp.bfloat16
+    )
+    base = np.asarray(jax.jit(functools.partial(ragged_a2a_moe, **common))(*stacked))
+    base = (base.astype(np.float32) + np.asarray(shared).astype(np.float32)).astype(
+        BF16
+    )
+    want = _tp_sum_f32(base)
+    got = np.asarray(
+        jax.jit(functools.partial(ragged_a2a_moe, owner_combine=True, **common))(
+            *stacked, shared=shared
+        )
+    )
+    for r in range(tp_size):
+        np.testing.assert_array_equal(got[:, r].view(np.uint16), want.view(np.uint16))
