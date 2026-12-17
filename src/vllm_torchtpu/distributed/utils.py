@@ -402,9 +402,12 @@ def _resolve_group_metadata(group_name: str) -> _GroupMetadata:
 def _canonicalize_process_group_name(group_name: str, ordinal: int) -> str:
     """Map a rank-local process-group handle to a canonical token.
 
-    TorchTPU tiles every symmetric subgroup collective's `replica_groups`
-    across all `world_size` partitions via `GatherAllSubgroups`, so ranks in
-    different subgroups compile identical all-device SPMD executables. When a
+    In a multi-group graph, TorchTPU tiles each symmetric subgroup collective's
+    `replica_groups` across all `world_size` partitions via
+    `GatherAllSubgroups`, so ranks in different subgroups compile identical
+    all-device SPMD executables. This token is layout-only; a graph whose
+    collectives all use one device set gets its member ranks added separately
+    in `_graph_fingerprint`. When a
     vLLM `GroupCoordinator` is registered for `group_name` (either by
     `unique_name` or `device_group.group_name`), its full `group_ranks`
     partition is encoded directly so wrap-around subgroup layouts (such as

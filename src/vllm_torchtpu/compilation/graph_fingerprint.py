@@ -215,8 +215,8 @@ def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
     a call to a rank-dependent op (`_RANK_DEPENDENT_SCHEMAS`, or a prefix passed to
     `mark_rank_dependent`) salts it with the rank.
     Rank-local `c10d` `group_name` identifiers on symmetric subgroup collectives
-    are canonicalized via `_normalized_module_code` because TorchTPU lowers
-    symmetric subgroup collectives into global SPMD HLO covering all partitions.
+    are canonicalized via `_normalized_module_code` because, in a multi-group
+    graph, TorchTPU lowers them into global SPMD HLO covering all partitions.
     A graph whose collectives all run on one device set is compiled for those
     devices only, so its hash also includes their ranks.
     None if the graph cannot be hashed (including when a group cannot be
