@@ -1191,6 +1191,16 @@
       "concise_description": "Unexpected keyword argument `model_config`"
     },
     {
+      "path": "src/vllm_torchtpu/spec_decode/draft_asm.py",
+      "name": "missing-module-attribute",
+      "concise_description": "Could not import `l4_agree` from `vllm_torchtpu.runner`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `bool` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
+    },
+    {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "unexpected-keyword",
       "concise_description": "Unexpected keyword argument `vllm_config`"
@@ -1209,6 +1219,51 @@
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "unexpected-keyword",
       "concise_description": "Unexpected keyword argument `model_config`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of type `TokenPaddingState | _RowSubsetPadding` has no attribute `write_lean`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TokenPaddingState` has no attribute `held`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `_RowSubsetPadding` has no attribute `held`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TPUModelRunner` has no attribute `_vfy`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `object` has no attribute `note`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TPUModelRunner` has no attribute `_vfy`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `object` has no attribute `note`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `TPUModelRunner` has no attribute `_vfy`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `object` has no attribute `note`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
@@ -1219,6 +1274,16 @@
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "unbound-name",
       "concise_description": "`last_token_indices` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `Tensor | None` is not assignable to declared return type `Tensor`"
+    },
+    {
+      "path": "src/vllm_torchtpu/spec_decode/mtp_fused_loop.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `top_token_ids` in module `vllm_torchtpu.runner.greedy_top_tokens`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/utils.py",
