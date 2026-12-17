@@ -4,46 +4,23 @@ of that file does not carry.
 Kept beside it unchanged (both sides kept); the helpers and imports are main's.
 """
 
-import copy
-
-
 from types import SimpleNamespace as NS
-
-
 from unittest.mock import MagicMock
 
-
 import pytest
-
-
 import torch
-
-
 from vllm.v1.kv_cache_interface import FullAttentionSpec
-
 
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
     stage_block_table_uploads,
 )
-
-
-from vllm_torchtpu.runner import kv_cache_manager, model_adapters, tpu_runner
-
-
-from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
-
-
+from vllm_torchtpu.runner import model_adapters, tpu_runner
 from vllm_torchtpu.runner.model_adapters import (
     ModelAdapter,
-    register_model_adapter,
-    select_model_adapter,
 )
-
-
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-
 
 ARCH = "ToyAdapterForCausalLM"
 
