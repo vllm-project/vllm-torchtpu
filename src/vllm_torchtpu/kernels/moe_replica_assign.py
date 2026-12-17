@@ -721,6 +721,18 @@ def replica_moves(
 
 # Tokens per block of the split's cut points.
 SPLIT_BLOCK = 128
+# Routes a copy takes, rounded to a multiple of this: a move of a few rows
+# costs the copy's grouped matmuls a group's fixed grid steps for little.
+SPLIT_ROUND = 256
+
+
+def _split_take(home_load, copy_load):
+    """Routes a copy takes: half its rank's deficit to the home rank, to the
+    nearest multiple of SPLIT_ROUND (ties up). It overshoots the half by at
+    most SPLIT_ROUND / 2 and only when the deficit is at least SPLIT_ROUND, so
+    the copy's rank never ends above the home rank's load before the move."""
+    half = jnp.maximum(home_load - copy_load, 0) // 2
+    return (half + SPLIT_ROUND // 2) // SPLIT_ROUND * SPLIT_ROUND
 
 
 def splits(num_tokens: int, topk: int, min_tokens: int) -> bool:
@@ -748,7 +760,7 @@ def _split_kernel(
         done_ref[i] = 1
         h = mv_ref[2 * i] // local
         r = mv_ref[2 * i + 1] // slots
-        take = jnp.maximum(ld_ref[h] - ld_ref[r], 0) // 2
+        take = _split_take(ld_ref[h], ld_ref[r])
 
         # The first cut whose tail of routes is at most `take`.
         def bisect(_, lohi):
@@ -777,7 +789,7 @@ def _split_cuts_reference(load, suf, moves, *, local, slots):
     for j in range(pairs.shape[0]):
         i = order[j]
         h, r = pairs[i, 0] // local, pairs[i, 1] // slots
-        take = jnp.maximum(load[h] - load[r], 0) // 2
+        take = _split_take(load[h], load[r])
         c = jnp.argmax(suf[:, i] <= take).astype(jnp.int32)
         moved = suf[c, i]
         load = load.at[h].add(-moved).at[r].add(moved)
@@ -806,10 +818,10 @@ def replica_split(
     Every route starts on its expert's native copy. The copies of
     ``moves`` (`moves_table`, at most one per expert) are then taken in
     order of their expert's routes, most first: a copy takes the expert's
-    routes of the tokens from a cut on, as many as halve the routes its
-    rank has fewer than the expert's home rank (none when it has no fewer).
-    Cuts fall on SPLIT_BLOCK-token boundaries, the last one whose tail does
-    not take more than that. The result is a function of the routed ids
+    routes of the tokens from a cut on, about as many as halve the routes
+    its rank has fewer than the expert's home rank (`_split_take`; none when
+    it has no fewer). Cuts fall on SPLIT_BLOCK-token boundaries, the earliest
+    whose tail is at most that. The result is a function of the routed ids
     alone, identical on every rank; each (token, expert) pair is computed
     once, on one of the expert's copies. Negative ids come back as ``-1``.
     """
