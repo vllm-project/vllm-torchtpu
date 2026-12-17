@@ -86,13 +86,14 @@ head_listening() {
 # keeps that window but notices the end within ~20s; three misses 15s apart
 # held the worker's chips ~70s after the head had exited.
 wait_for_head_to_go() {
+  local grace="${HEAD_GONE_GRACE_S:-20}"
   local gone_since=""
   while true; do
     if head_listening "$1" "$2"; then
       gone_since=""
     elif [ -z "$gone_since" ]; then
       gone_since=$SECONDS
-    elif [ $((SECONDS - gone_since)) -ge 20 ]; then
+    elif [ $((SECONDS - gone_since)) -ge "$grace" ]; then
       return 0
     fi
     sleep 2

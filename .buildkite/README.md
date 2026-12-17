@@ -423,11 +423,12 @@ the recorder cannot be installed, runs the step unrecorded. For multi-pod
 JobSet steps launched through `kubernetes/run_multihost.sh`, the two-replica
 GPC, P/D disagg, and Ray manifests record in `kubernetes/single_host_engine.sh`
 and `kubernetes/multihost_entry.sh`: each pod writes under
-`diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role name
-or `host-<index>`) so peers do not collide on artifact paths, and traps
-`SIGTERM` so peer pods torn down once the head succeeds still stop cleanly and
-upload their recordings. Benchmark-only multi-pod manifests (`--backend mp` /
-`mp_multihost_entry.sh`, `k3_1p1d.sh`, `disagg_engine.sh`) do not record.
+`diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role
+name, else its short hostname, or `host-<index>` on a Ray slice) so peers do
+not collide on artifact paths, and traps `SIGTERM` so peer pods torn down once
+the head succeeds still stop cleanly and upload their recordings. The other
+multi-pod manifests (`--backend mp` / `mp_multihost_entry.sh`, `k3_1p1d.sh`,
+`disagg_engine.sh`) do not record.
 Nothing sets the variable yet.
 
 The recorder only sees code Python actually runs. Code inside a

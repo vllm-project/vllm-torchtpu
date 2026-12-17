@@ -344,9 +344,9 @@ class MultihostRecordingTest(unittest.TestCase):
             _, stderr = proc.communicate(timeout=10)
             return proc.returncode, stderr
         finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
             if proc.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
             if proc.stdout is not None:
                 proc.stdout.close()
@@ -744,6 +744,73 @@ class MultihostRecordingTest(unittest.TestCase):
             "artifact upload diff_aware_recordings/**/*",
             uploads_log.read_text(encoding="utf-8"),
         )
+
+    def test_multihost_entry_worker_normal_exit_stops_ray_gracefully(self) -> None:
+        for record in (True, False):
+            with self.subTest(record=record):
+                tag = "on" if record else "off"
+                ray_log = self.tmp / f"mh_worker_exit_{tag}_ray.log"
+                uploads_log = self.tmp / f"mh_worker_exit_{tag}_uploads.log"
+                joined = self.tmp / f"mh_worker_exit_{tag}_joined"
+                root, env = self._make_env(
+                    f"mh_worker_exit_{tag}",
+                    {
+                        "python3": (
+                            "echo /fake/vllm_torchtpu"
+                            if record
+                            else "echo should-not-run >&2; exit 1"
+                        ),
+                        # First head_listening probe succeeds so run_worker
+                        # joins; subsequent probes fail so wait_for_head_to_go
+                        # returns once the grace window elapses.
+                        "timeout": (
+                            f'if [ ! -f "{joined}" ]; then\n'
+                            f'  : > "{joined}"\n'
+                            "  exit 0\n"
+                            "fi\n"
+                            "exit 1"
+                        ),
+                        "ray": f'echo "$*" >> "{ray_log}"\nexit 0',
+                        "buildkite-agent": (f'echo "$@" >> "{uploads_log}"\nexit 0'),
+                    },
+                )
+                env.update(
+                    {
+                        "REPO_DIR": str(root),
+                        "HEAD_HOST": "127.0.0.1",
+                        "NUM_HOSTS": "2",
+                        "JOB_COMPLETION_INDEX": "1",
+                        "BUILDKITE_STEP_KEY": "vllm_torchtpu_multihost_presubmit",
+                        "HEAD_GONE_GRACE_S": "0",
+                        "DIFF_AWARE_TERM_WAIT": "1",
+                    }
+                )
+                if record:
+                    env["CI_DIFF_AWARE_RECORD"] = "1"
+                proc = subprocess.run(
+                    ["bash", ".buildkite/kubernetes/multihost_entry.sh", "true"],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                ray_calls = ray_log.read_text(encoding="utf-8").splitlines()
+                if record:
+                    self.assertIn("stop", ray_calls)
+                    self.assertNotIn("stop --force", ray_calls)
+                    self.assertTrue(uploads_log.is_file(), proc.stderr)
+                    self.assertIn(
+                        "artifact upload diff_aware_recordings/**/*",
+                        uploads_log.read_text(encoding="utf-8"),
+                    )
+                else:
+                    self.assertIn("stop --force", ray_calls)
+                    self.assertNotIn("stop", ray_calls)
+                    self.assertFalse(uploads_log.exists(), proc.stderr)
+                    self.assertFalse((root / "diff_aware_recordings").exists())
 
 
 @unittest.skipIf(sys.version_info < (3, 12), "fnrec needs sys.monitoring")
