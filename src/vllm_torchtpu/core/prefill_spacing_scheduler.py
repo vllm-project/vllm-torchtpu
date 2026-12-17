@@ -273,6 +273,26 @@ _TAIL_PREFILL_PER_1K_S = 0.02
 _TAIL_GUARD_PREFILL_S = 0.1
 
 
+def parse_tpot_band(spec: str) -> tuple[int, int, float] | None:
+    """``"<lo>-<hi>:<ms>"`` -> (lo, hi, seconds); empty -> None."""
+    spec = spec.strip()
+    if not spec:
+        return None
+    try:
+        rng, ms = spec.split(":")
+        lo, hi = (int(x) for x in rng.split("-"))
+        target_s = float(ms) / 1e3
+    except ValueError as e:
+        raise ValueError(
+            f"VLLM_TPU_PREFILL_TPOT_BAND={spec!r}: expected '<lo>-<hi>:<ms>'"
+        ) from e
+    if lo < 1 or hi < lo or target_s <= 0:
+        raise ValueError(
+            f"VLLM_TPU_PREFILL_TPOT_BAND={spec!r}: need 1 <= lo <= hi and ms > 0"
+        )
+    return lo, hi, target_s
+
+
 class PrefillSpacingScheduler(PrefixAwareScheduler):
     """Shortest remaining prefill first; decode-only steps after long chunks."""
 
@@ -282,6 +302,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.long_prompt_tokens = envs.VLLM_TPU_PREFILL_SPACING_MIN_TOKENS
         self.max_starved_steps = envs.VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS
         self.tpot_target_s = envs.VLLM_TPU_PREFILL_TPOT_TARGET_MS / 1e3
+        self.tpot_band = parse_tpot_band(envs.VLLM_TPU_PREFILL_TPOT_BAND)
         self.max_hold_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S
         self.priced = envs.VLLM_TPU_PREFILL_TPOT_PRICED
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
@@ -819,12 +840,20 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 del self._seen_out[req_id]
                 self._decode_t0.pop(req_id, None)
 
+    def _tpot_target_for(self, num_decoders: int) -> float:
+        """TPOT target in seconds while ``num_decoders`` requests decode."""
+        band = getattr(self, "tpot_band", None)
+        if band is not None and band[0] <= num_decoders <= band[1]:
+            return band[2]
+        return self.tpot_target_s
+
     def _short_of_slack(self, decoders: list[Request], now: float) -> bool:
         decode_s = self._step_s.get(_DECODE)
         long_s = self._step_s.get(_LONG)
         self._slack_s = float("inf")
         if decode_s is None or long_s is None:
             return False
+        target_s = self._tpot_target_for(len(decoders))
         for r in decoders:
             t0 = self._decode_t0.get(r.request_id)
             if t0 is None or r.max_tokens <= 1:
@@ -833,7 +862,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 self._tokens_per_step, 1.0
             )
             projected_s = now - t0 + steps_left * decode_s
-            slack_s = self.tpot_target_s * (r.max_tokens - 1) - projected_s
+            slack_s = target_s * (r.max_tokens - 1) - projected_s
             # A request already past the target is not protected: holding
             # prefill for it cannot bring it back under.
             if slack_s > 0:

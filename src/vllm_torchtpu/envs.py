@@ -416,6 +416,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EVICT_PROTECTED_FRAC: float = 0.3
     VLLM_TPU_PREFILL_SPACING_MIN_TOKENS: int = 8192
     VLLM_TPU_PREFILL_TPOT_TARGET_MS: float = 0.0
+    VLLM_TPU_PREFILL_TPOT_BAND: str = ""
     VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S: float = 10.0
     VLLM_TPU_PREFILL_TPOT_PRICED: bool = False
     TPU_FP8_LM_HEAD: bool = False
@@ -3049,6 +3050,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PREFILL_TPOT_TARGET_MS": env_nonnegative_float(
         "VLLM_TPU_PREFILL_TPOT_TARGET_MS", 0.0
     ),
+    # PrefillSpacingScheduler: "<lo>-<hi>:<ms>" uses a TPOT target of <ms>
+    # instead of VLLM_TPU_PREFILL_TPOT_TARGET_MS while lo..hi (inclusive)
+    # requests decode; empty keeps one target. Needs the target set.
+    "VLLM_TPU_PREFILL_TPOT_BAND": env_str("VLLM_TPU_PREFILL_TPOT_BAND", ""),
     # PrefillSpacingScheduler: longest run of steps, in seconds, that the TPOT
     # target alone may defer prefill for; the next step then runs prefill.
     "VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S": env_nonnegative_float(
