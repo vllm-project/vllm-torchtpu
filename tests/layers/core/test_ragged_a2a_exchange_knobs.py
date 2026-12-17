@@ -92,6 +92,18 @@ CASES += [
     for option in ("send_index_rows_minor", "send_index_rows_minor_plan_copies")
     for combine in ("owner", "streamed")
 ]
+# The plan kernel computes the capacity exchange's plan, with the sorted plan
+# alone and with the served options (the owner tail only with the owner combine).
+OPTIONS["plan_kernel"] = dict(sorted_plan=True, plan_kernel=True)
+OPTIONS["plan_kernel_served"] = dict(
+    OPTIONS["send_index_rows_minor_plan_copies"], plan_kernel=True
+)
+OPTIONS["plan_kernel_owner_tail"] = dict(OPTIONS["plan_kernel_served"], owner_tail=True)
+CASES += [
+    (option, combine)
+    for option in ("plan_kernel", "plan_kernel_served")
+    for combine in ("owner", "streamed")
+] + [("plan_kernel_owner_tail", "owner")]
 # The kernel each option adds to the lowered program.
 KERNELS = {
     "row_gather": "row_copy_gather",
@@ -328,6 +340,7 @@ def _inputs(num_ranks, tp_size, num_tokens, num_experts, *, topk, skew, seed=0):
     ],
 )
 def test_option_keeps_every_output_bit(
+    monkeypatch,
     option,
     combine,
     dp_size,
@@ -378,12 +391,117 @@ def test_option_keeps_every_output_bit(
         run = jax.jit(functools.partial(ragged_a2a_moe, **common))
         _BASE[key] = np.asarray(run(*stacked, **kwargs))
     base = _BASE[key]
+    # The plan kernel's calls, made while the exchange is traced.
+    planned = []
+    real_exchange_plan = ram.exchange_plan
+
+    def exchange_plan(*args, **plan_kwargs):
+        planned.append(plan_kwargs["rows"])
+        return real_exchange_plan(*args, **plan_kwargs)
+
+    monkeypatch.setattr(ram, "exchange_plan", exchange_plan)
     run = jax.jit(functools.partial(ragged_a2a_moe, **common, **OPTIONS[option]))
     # The gated kernels are in the program exactly when their option is on.
     text = run.lower(*stacked, **kwargs).as_text()
     for flag, kernel in KERNELS.items():
         assert (kernel in text) == OPTIONS[option].get(flag, False), kernel
     got = np.asarray(run(*stacked, **kwargs))
+    assert np.abs(base.astype(np.float32)).max() > 0
+    np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
+    # A layout whose capacity rows undercut the group's tokens runs the
+    # capacity exchange, overflowing or not, whose plan the kernel computes
+    # with the option on.
+    rows, _ = exchange_capacity(
+        dp_size=dp_size,
+        tp_size=tp_size,
+        num_tokens=num_tokens,
+        topk=topk,
+        local_num_experts=64 // 8,
+        factor=factor,
+        onehot_moe_permute_threshold=common["onehot_moe_permute_threshold"],
+        use_sparse_core=True,
+        route_factor=route_factor or None,
+    )
+    capacity = rows < dp_size * num_tokens
+    assert bool(planned) == (OPTIONS[option].get("plan_kernel", False) and capacity)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("combine", ["owner", "streamed"])
+@pytest.mark.parametrize(
+    "num_tokens,topk,factor",
+    [
+        (24, 16, 1.0),  # top-16: past the kernel's 4-bit route counters
+        (136, 10, 1.15),  # a prefill bucket: past 128 tokens per member
+    ],
+)
+def test_plan_kernel_leaves_shapes_it_does_not_take_to_xla(
+    monkeypatch, combine, num_tokens, topk, factor
+):
+    """A capacity exchange whose shape the plan kernel does not take is
+    planned by XLA's ops with plan_kernel on (the kernel would refuse it):
+    every output bit of the same options without plan_kernel."""
+    devices = _require_eight_tpu_devices()
+    dp_size, tp_size, route_factor = 8, 1, 1.5
+    mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
+    threshold = resolve_onehot_permute_threshold(dp_size * num_tokens * topk)
+    rows, _ = exchange_capacity(
+        dp_size=dp_size,
+        tp_size=tp_size,
+        num_tokens=num_tokens,
+        topk=topk,
+        local_num_experts=64 // 8,
+        factor=factor,
+        onehot_moe_permute_threshold=threshold,
+        use_sparse_core=True,
+        route_factor=route_factor,
+    )
+    assert rows < dp_size * num_tokens
+    real_supported = ram.exchange_plan_supported
+    shape = dict(
+        num_members=dp_size,
+        tp_size=tp_size,
+        num_tokens=num_tokens,
+        topk=topk,
+        slots_per_rank=64 // 8,
+    )
+    assert not real_supported(**shape)
+    # The kernel's admission, asked where the capacity exchange is planned.
+    asked = []
+
+    def supported(**kwargs):
+        asked.append((kwargs, real_supported(**kwargs)))
+        return asked[-1][1]
+
+    monkeypatch.setattr(ram, "exchange_plan_supported", supported)
+    args = _inputs(8, tp_size, num_tokens, 64, topk=topk, skew=False)
+    stacked = tuple(a.reshape(dp_size, tp_size, -1, *a.shape[1:]) for a in args)
+    common = dict(
+        OPTIONS["send_index_rows_minor_plan_copies"],
+        mesh=mesh,
+        topk=topk,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=threshold,
+        capacity_factor=factor,
+        route_factor=route_factor,
+        streamed_combine=combine == "streamed",
+        owner_combine=combine == "owner",
+    )
+    kwargs = {}
+    if combine == "owner":
+        rng = np.random.default_rng(3)
+        kwargs["shared"] = jnp.asarray(
+            rng.standard_normal((dp_size, tp_size, num_tokens, HIDDEN)) / 8,
+            jnp.bfloat16,
+        )
+    base = jax.jit(functools.partial(ragged_a2a_moe, **common))(*stacked, **kwargs)
+    assert asked == []
+    got = jax.jit(functools.partial(ragged_a2a_moe, **common, plan_kernel=True))(
+        *stacked, **kwargs
+    )
+    assert asked == [(shape, False)]
+    base, got = np.asarray(base), np.asarray(got)
     assert np.abs(base.astype(np.float32)).max() > 0
     np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
 
