@@ -4216,7 +4216,6 @@ class TPURaidenConnectorWorker:
             raise RuntimeError("Stage-3 producer work unit is not registered")
         parallelism = self._raiden_transfer_parallelism()
         transfer_rank = self._local_raiden_transfer_rank()
-        pipeline = _engine_is_pipeline(self.vllm_config)
 
         now = time.time()
         for req_id in [
