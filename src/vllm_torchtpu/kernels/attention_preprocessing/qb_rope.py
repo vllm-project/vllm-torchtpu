@@ -479,10 +479,12 @@ def _segment_call(
         in_specs.append(pl.BlockSpec(head.shape, lambda h, t, *_: (0, 0), once))
         operands.append(head)
         # XLA stages the head into VMEM ahead of the call only if it fits
-        # beside the call's scoped VMEM, so ask for what the call needs.
+        # beside the call's scoped VMEM, so ask for what the call needs: a
+        # one-tile call has no multi-tile pipeline to spill.
         vmem_limit = min(
             vmem_limit - head.size * head.dtype.itemsize,
             vmem_bytes(config, segment, rank, heads, head_dim, real_rows is not None)
+            - _SPILL_BYTES
             + _VMEM_MARGIN,
         )
     aliases = {}
