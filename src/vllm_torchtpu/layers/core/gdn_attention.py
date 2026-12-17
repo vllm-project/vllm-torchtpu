@@ -853,6 +853,8 @@ def run_jax_gdn_attention_pooled_local(
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
     window_tile: bool = False,
+    packed_tokens: bool = False,
+    single_launch: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -892,6 +894,8 @@ def run_jax_gdn_attention_pooled_local(
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
         window_tile=window_tile,
+        packed_tokens=packed_tokens,
+        single_launch=single_launch,
     )
     return pool.reshape(pool_shape), output
 
@@ -924,6 +928,8 @@ def run_jax_gdn_attention_pooled(
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
     window_tile: bool = False,
+    packed_tokens: bool = False,
+    single_launch: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -962,6 +968,10 @@ def run_jax_gdn_attention_pooled(
           for prefill checkpoints (-1 for none).
         window_tile: Compute verify windows one window position and one
           value head at a time (`fused_conv1d_gdn`).
+        packed_tokens: Hand window_tile qkv, b and a as one array
+          (`fused_conv1d_gdn`).
+        single_launch: Run the batched and per-sequence segments in one
+          kernel (`fused_conv1d_gdn`).
 
     Returns:
         A tuple containing:
@@ -1036,6 +1046,8 @@ def run_jax_gdn_attention_pooled(
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
         window_tile=window_tile,
+        packed_tokens=packed_tokens,
+        single_launch=single_launch,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,

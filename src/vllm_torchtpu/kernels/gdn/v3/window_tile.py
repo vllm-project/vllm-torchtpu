@@ -93,9 +93,9 @@ def _store_conv_ckpt(
 
 
 def run(
-    qkv_slot_ref: jax.Ref,  # [seq, chunk, 1, dim_size]
-    b_slot_ref: jax.Ref,  # [seq, chunk, 1, aligned_num_v_heads]
-    a_slot_ref: jax.Ref,  # [seq, chunk, 1, aligned_num_v_heads]
+    qkv_slot_ref: jax.Ref,  # [seq, chunk, 1, dim_size] FP32 or packed tokens
+    b_slot_ref: jax.Ref | None,  # [seq, chunk, 1, aligned_num_v_heads] or None
+    a_slot_ref: jax.Ref | None,  # [seq, chunk, 1, aligned_num_v_heads] or None
     conv_in_ref: jax.Ref,  # [seq, 1, prev_kernel_size, 1, dim_size]
     rec_in_ref: jax.Ref,  # [seq, 1, num_v_heads, kq_head_dim // packing, v]
     # (unified pool, compact: [..., kq_head_dim // packing, v // 128, 1, 128])
@@ -136,9 +136,12 @@ def run(
         )
         for tap in range(prev):
             lhs_ref[idx, tap] = prev_taps[tap * rows : (tap + 1) * rows]
-        tokens = _dense(qkv_slot_ref.at[idx], cfg)
         for t in range(cfg.chunk_size):
-            lhs_ref[idx, prev + t] = tokens[pl.ds(t * rows, rows)].astype(jnp.float32)
+            if cfg.packed_tokens:
+                token = qkv_slot_ref[idx, t, pl.ds(0, rows)]
+            else:
+                token = _dense(qkv_slot_ref.at[idx], cfg)[pl.ds(t * rows, rows)]
+            lhs_ref[idx, prev + t] = token.astype(jnp.float32)
     for k in range(ks):
         weight = _dense(weights_ref.conv.weight.at[k], cfg)[...]
         conv_w_ref[k] = weight.astype(jnp.float32)
@@ -156,6 +159,16 @@ def run(
     dt_bias = jnp.pad(weights_ref.gdn.dt_bias[...], (0, padding_size)).reshape(1, -1)
     dt_bias = dt_bias.astype(compute)
     batched_dims = (((2,), (1,)), ((0,), (0,)))
+
+    def gate_rows(idx, t):
+        # Token t's b and a rows, [1, aligned_num_v_heads] each.
+        if cfg.packed_tokens:
+            return (
+                qkv_slot_ref[idx, t, pl.ds(rows, 1)],
+                qkv_slot_ref[idx, t, pl.ds(rows + 1, 1)],
+            )
+        assert b_slot_ref is not None and a_slot_ref is not None
+        return b_slot_ref[idx, t], a_slot_ref[idx, t]
 
     def head_scalar(row, head):
         # One head lane of a gate row as [1, 1], picked like
@@ -201,7 +214,7 @@ def run(
                 [lhs_ref[idx, start + j] for j in range(prev)],
             )
 
-            b_row, a_row = b_slot_ref[idx, pos], a_slot_ref[idx, pos]
+            b_row, a_row = gate_rows(idx, pos)
             beta = jnp.where(valid, jax.nn.sigmoid(b_row.astype(compute)), 0)
             gating = neg_a * jax.nn.softplus(a_row.astype(compute) + dt_bias)
             gating = jnp.exp(jnp.where(valid, gating, 0))

@@ -208,6 +208,8 @@ def gdn_attention_pooled_core_tpu(
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
     window_tile: bool = False,
+    packed_tokens: bool = False,
+    single_launch: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
         mixed_qkv,
@@ -236,6 +238,8 @@ def gdn_attention_pooled_core_tpu(
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
         window_tile=window_tile,
+        packed_tokens=packed_tokens,
+        single_launch=single_launch,
     )
 
 
@@ -748,6 +752,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # its key.
         switches = decode_switches.get(get_current_vllm_config_or_none())
         window_tile = switches.path("gdn_window_tile")
+        packed_tokens = switches.path("gdn_packed")
+        single_launch = switches.path("gdn_single_launch")
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a
@@ -807,6 +813,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
                 window_tile=window_tile,
+                packed_tokens=packed_tokens,
+                single_launch=single_launch,
             )
             if not block_major:
                 return result
@@ -831,6 +839,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 recurrent_state_dtype,
                 num_spec_tokens,
                 window_tile,
+                packed_tokens,
+                single_launch,
             ),
             wrapped_fn,
             (local_num_v_heads, d_v),

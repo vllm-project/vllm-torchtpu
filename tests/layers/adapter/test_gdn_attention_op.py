@@ -105,7 +105,11 @@ def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
 
 
 # Decode path name -> kernel keyword of the pooled GDN op.
-_POOLED_GDN_PATHS = {"gdn_window_tile": "window_tile"}
+_POOLED_GDN_PATHS = {
+    "gdn_window_tile": "window_tile",
+    "gdn_packed": "packed_tokens",
+    "gdn_single_launch": "single_launch",
+}
 
 
 def _decode_fast_paths(enabled=None, off=""):
@@ -664,8 +668,15 @@ class TestVllmGatedDeltaNetAttention:
 
     def test_pooled_op_keys_on_the_decode_paths(self, cpu_vllm_config_context):
         """Layers built under other decode paths get another op: each bakes in
-        its own kernel variant."""
+        its own kernel variant. All paths off, all on, then each one off alone
+        get an op each; all on again reuses its op."""
         attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        settings = [
+            (False, ""),
+            (True, ""),
+            *((True, path) for path in _POOLED_GDN_PATHS),
+            (True, ""),
+        ]
         with (
             set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
             patch(
@@ -674,11 +685,13 @@ class TestVllmGatedDeltaNetAttention:
                 side_effect=lambda *args, **kwargs: MagicMock(),
             ) as mock_jax_op,
         ):
-            for fast in (False, True, True):
-                cpu_vllm_config_context.additional_config = _decode_fast_paths(fast)
+            for fast, off in settings:
+                cpu_vllm_config_context.additional_config = _decode_fast_paths(
+                    fast, off
+                )
                 attn._build_pooled_gdn_op()
 
-        assert mock_jax_op.call_count == 2
+        assert mock_jax_op.call_count == len(settings) - 1
 
     @pytest.mark.parametrize("fast", [False, True])
     def test_dense_op_bakes_in_the_window_tile_path(

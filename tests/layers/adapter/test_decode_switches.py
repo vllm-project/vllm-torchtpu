@@ -233,7 +233,7 @@ def test_fast_paths_turn_on_embed_rows(monkeypatch, env, section, on):
     assert ds.get(_config(section)).path("embed_rows") is on
 
 
-GDN_PATHS = {"gdn_window_tile"}
+GDN_PATHS = {"gdn_window_tile", "gdn_packed", "gdn_single_launch"}
 
 
 def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():

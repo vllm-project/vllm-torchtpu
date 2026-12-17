@@ -129,6 +129,26 @@ PATHS: tuple[Path, ...] = (
             "step slower with the path on"
         ),
     ),
+    Path(
+        "gdn_packed",
+        FAST_PATHS,
+        "pooled GDN verify windows hand qkv, b and a to window_tile as one array",
+        owner="yinlin09",
+        default_when=(
+            "a same-rig decode A/B of Qwen3.5 with MTP and gdn_window_tile on, on "
+            "v7x and v6e, shows no step slower with the path on"
+        ),
+    ),
+    Path(
+        "gdn_single_launch",
+        FAST_PATHS,
+        "pooled GDN runs its batched and per-sequence segments in one kernel",
+        owner="yinlin09",
+        default_when=(
+            "a same-rig decode A/B of Qwen3.5 on the unified pool, with and without "
+            "MTP, on v7x and v6e shows no step slower with the path on"
+        ),
+    ),
 )
 
 
