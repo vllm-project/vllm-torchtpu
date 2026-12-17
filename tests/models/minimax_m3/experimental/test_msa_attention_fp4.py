@@ -35,7 +35,9 @@ from vllm_torchtpu.models.minimax_m3.experimental.kernels.msa_attention_lse impo
 HEADS = 16
 HEAD_DIM = 128
 PAGE = 128
-PAGES = 10
+# At least pages_per_step (16): the LSE kernel sizes its ring waits with a
+# 16-page source slice, which jax>=0.12 bounds-checks against the cache.
+PAGES = 16
 TOPK = 4
 
 

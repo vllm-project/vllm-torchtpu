@@ -231,7 +231,9 @@ def test_attention_lse_matches_kernel_v2():
     """The LSE kernel's output equals msa_attention's; its LSE equals a
     dense log-sum-exp, -inf for rows with no page."""
     rng = np.random.default_rng(3)
-    num_tokens, pages, topk = 40, 6, 3
+    # pages >= the kernel's pages_per_step (16): its ring waits are sized by
+    # source slices of up to that many pages, bounds-checked by jax>=0.12.
+    num_tokens, pages, topk = 40, 16, 3
     dtype = jnp.bfloat16
     q = jnp.asarray(rng.standard_normal((num_tokens, HEADS, HEAD_DIM))).astype(dtype)
     kv_rows = rounded(rng.standard_normal((pages, PAGE, 2 * HEAD_DIM)), dtype)
