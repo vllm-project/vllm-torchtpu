@@ -873,6 +873,13 @@ _SYNTHETIC_ROW_SPLIT_MIN_ROWS = 4
 _PAD_TOP_P = 2.0
 
 
+def _fused_post_over_cap(num_reqs: int, k: int) -> bool:
+    """Whether a decode step of `num_reqs` requests at `k` drafts is past
+    TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS (0: no cap)."""
+    cap = envs.TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS
+    return cap > 0 and num_reqs * (1 + k) > cap
+
+
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
 #   2. Forward is split into 4 `@torch.compile(backend="tpu")` subgraphs
@@ -6495,6 +6502,8 @@ class TPUModelRunner(GPUModelRunner):
             return False
         if num_chunks != 1 or md is None or num_reqs <= 0:
             return False
+        if _fused_post_over_cap(num_reqs, spec.num_speculative_tokens):
+            return False
         if top_tokens or synthetic_verify or split_head:
             return False
         if (
@@ -9697,6 +9706,8 @@ class TPUModelRunner(GPUModelRunner):
             n = num_reqs * (1 + k)
             if n > self.num_tokens_paddings[-1] or n > verify_pads[-1]:
                 break
+            if _fused_post_over_cap(num_reqs, k):
+                break  # TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS: never fused
             tokens = _get_padded_token_len(self.num_tokens_paddings, n)
             rows = (
                 _get_padded_token_len(verify_pads, n)

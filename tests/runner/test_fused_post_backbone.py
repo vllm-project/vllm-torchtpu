@@ -1182,3 +1182,57 @@ def test_warm_geometry_covers_c16_served_geometry(env):
     assert set(served) <= set(warm)
     # Fault control: a 4-request step (not fused, not warmed here) is caught.
     assert not set(served_sizes([4])) <= set(warm)
+
+
+# --- TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS ------------------------------------
+
+
+def test_max_tokens_declared_and_off_by_default(monkeypatch):
+    monkeypatch.delenv("TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", raising=False)
+    assert "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS" in envs.environment_variables
+    assert envs.TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS == 0
+    # 0: no cap at any step size.
+    assert not T._fused_post_over_cap(10_000, C16_K)
+
+
+@pytest.mark.parametrize(
+    "cap,num_reqs,over",
+    [(16, 1, False), (16, 2, False), (16, 3, True), (24, 3, False), (24, 4, True)],
+)
+def test_max_tokens_cap_at_c16_k(monkeypatch, cap, num_reqs, over):
+    # K = 7: T = 8 x requests; cap 16 keeps T8 / T16 fused, T24+ unfused.
+    monkeypatch.setenv("TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", str(cap))
+    assert T._fused_post_over_cap(num_reqs, C16_K) is over
+
+
+@pytest.mark.parametrize("cap,want", [(0, True), (NUM_REQS * BLOCK, True),
+                                      (NUM_REQS * BLOCK - 1, False)])
+def test_max_tokens_gates_eligibility(env, cap, want):
+    env.setenv("TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", str(cap))
+    _, _, md, chunk = _step_inputs()
+    assert _eligible(_eligible_runner(), _base_kw(md, chunk)) is want
+
+
+def test_max_tokens_trims_warm_keys(env):
+    calls = []
+    r = _runner(calls)
+    r.num_tokens_paddings = [16, 32, 64, 128]
+    r.num_reqs_paddings = [1, 2, 4, 8, 16]
+    r.max_num_reqs = 16
+    r._spec_verify_coarse_pad = False
+    r._verify_rows_split = lambda rows: False
+    r.drafter._max_chunk_reqs = lambda: 16
+    r.drafter._get_padded_len = lambda n: max(16, 1 << (n - 1).bit_length())
+    full = TPUModelRunner._fused_post_warm_keys(r)
+    env.setenv("TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", str(4 * BLOCK))
+    capped = TPUModelRunner._fused_post_warm_keys(r)
+    want = []
+    for n in range(1, 5):
+        tokens = T._get_padded_token_len(r.num_tokens_paddings, n * BLOCK)
+        rp = T._get_padded_num_reqs_with_upper_limit(n, r.max_num_reqs)
+        key = (tokens, tokens, rp, r.drafter._get_padded_len(n * BLOCK))
+        if key not in want:
+            want.append(key)
+    assert capped == want
+    # Fault control: the cap removed keys that the uncapped warm-up has.
+    assert len(capped) < len(full) and set(capped) < set(full)

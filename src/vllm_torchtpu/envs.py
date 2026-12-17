@@ -290,6 +290,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
     TPU_DSPARK_CTX_WAIT_MIN_TOKENS: int = 0
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
+    TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS: int = 0
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     # The DSpark draft layer stack + draft lm_head as one Pallas kernel per rank at these draft buckets (rows, comma
@@ -2479,6 +2480,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same ops and the same RNG counter advance: same tokens.
     "TPU_SPEC_FUSED_POST_BACKBONE": env_bool(
         "TPU_SPEC_FUSED_POST_BACKBONE", default=False
+    ),
+    # TPU_SPEC_FUSED_POST_BACKBONE only at decode steps of at most this many
+    # tokens (requests x (K + 1)); larger steps keep the unfused programs and
+    # their fused program is not warmed. The fused program saves host launch
+    # time but costs device time, so it wins only at small, host-bound steps.
+    # 0: no cap.
+    "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS": env_int(
+        "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", 0
     ),
     # Barrier-semaphore collective id of the draft pair LSE-merge kernels
     # (kernels/collectives/pair_lse_merge.py). 0 shares the id of the TP
