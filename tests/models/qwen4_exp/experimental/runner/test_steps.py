@@ -807,6 +807,8 @@ def test_shared_features_map_plan_features():
     """Every mapped SharedFeatures field reads a feature the plan defines."""
     for name in plan.SHARED_FEATURES.values():
         assert name in plan.features(), name
+    # Every profile turns on the fused draft seed rows.
+    assert plan.ALWAYS_SHARED_FEATURES.get("spec_seed_rows_compiled") is True
 
 
 # --- #2651: token padding mask upload skip -----------------------------------
