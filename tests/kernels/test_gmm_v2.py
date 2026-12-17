@@ -41,6 +41,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     gmm_v2_mlp_routed,
     interleave_lane,
     make_mlp_configs,
+    make_mlp_routed_configs,
     silu_and_mul_bf16,
     situ_and_mul,
 )
@@ -880,8 +881,9 @@ def _stable_group_rows(local_ids: np.ndarray, num_groups: int) -> np.ndarray:
 def test_gmm_v2_mlp_routed_matches_onehot_dispatch_and_combine(
     num_tokens, routing, weight_dtype
 ):
-    """gmm_v2_mlp_routed is the EP one-hot path (one-hot dispatch, gmm_v2_mlp,
-    one-hot combine of the owned rows) bit for bit at these sizes (in general
+    """gmm_v2_mlp_routed is the EP one-hot path (stable sort of the routes by
+    group, one-hot dispatch, gmm_v2_mlp, one-hot combine of the owned rows)
+    bit for bit at these sizes (in general
     up to the f32 summation order of the combine), and a non-finite token
     value reads as zero."""
     _require_tpu()
@@ -946,7 +948,7 @@ def test_gmm_v2_mlp_routed_matches_onehot_dispatch_and_combine(
     expected = combine @ out_rows
 
     actual = gmm_v2_mlp_routed(
-        tokens, jnp.asarray(rows), weights, w1, w2, sizes, s1, s2, **kwargs
+        tokens, jnp.asarray(local_ids, jnp.int32), weights, w1, w2, s1, s2, **kwargs
     )
 
     assert actual.shape == (num_tokens, size_k)
@@ -966,6 +968,31 @@ def _validation_tpu_info(monkeypatch, mxu_column_size: int = 256) -> None:
             * (32 // jax.dtypes.itemsize_bits(dtype)),
         ),
     )
+
+
+@pytest.mark.parametrize("num_tokens,admitted", [(16, True), (256, True), (257, False)])
+def test_gmm_v2_mlp_routed_admits_tokens_its_row_counts_hold(
+    monkeypatch, num_tokens, admitted
+):
+    """The routed kernel sums per-group token counts in bf16, exact to 256:
+    past that it is refused whatever make_mlp_configs says."""
+    _validation_tpu_info(monkeypatch)
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.make_mlp_configs",
+        lambda *args, **kwargs: "configs",
+    )
+    S = jax.ShapeDtypeStruct
+    configs = make_mlp_routed_configs(
+        S((num_tokens, 512), jnp.bfloat16),
+        2,
+        S((8, 512, 512), jnp.float8_e4m3fn),
+        S((8, 256, 512), jnp.float8_e4m3fn),
+        None,
+        None,
+        fuse_act="situ:4.0:25.0",
+        max_group_size=num_tokens,
+    )
+    assert (configs is not None) == admitted
 
 
 def _nvfp4_validation_call(rhs_scale, rhs_global_scale, size_k=512, tile_k=512):

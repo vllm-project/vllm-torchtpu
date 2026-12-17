@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     gmm_v2_mlp,
     gmm_v2_mlp_routed,
     make_mlp_configs,
+    make_mlp_routed_configs,
 )
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
@@ -388,6 +389,26 @@ def _single_sort_permutation(
     return sorted_indices, revert, sorted_indices // topk
 
 
+def _valid_routes(
+    topk_indices_local: jax.Array,
+    topk_weights_local: jax.Array,
+    *,
+    skip_padded_tokens: bool,
+    row_info: jax.Array | None,
+) -> jax.Array:
+    """[num_tokens, topk]: the routes that run (see prepare_routed_gmm_inputs)."""
+    valid = topk_indices_local >= 0
+    if skip_padded_tokens and row_info is not None:
+        rows = jnp.arange(topk_indices_local.shape[0], dtype=jnp.int32)[:, None]
+        return valid & (rows < row_info.reshape(-1)[0])
+    if skip_padded_tokens:
+        # Padded tokens keep their selected expert ids, but carry zero
+        # expert routing weights. Treat them as invalid to remove them
+        # from GMM work.
+        return valid & (topk_weights_local != 0)
+    return valid
+
+
 def prepare_routed_gmm_inputs(
     hidden_states_local: jax.Array,
     topk_indices_local: jax.Array,
@@ -400,12 +421,8 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     row_info: jax.Array | None = None,
-    dispatch: bool = True,
-) -> tuple[jax.Array | None, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Prepare the local-only routing layout using already-local expert ids.
-
-    With ``dispatch=False`` the routed rows themselves (the first result) are
-    not built: the caller gathers them from the tokens.
 
     With ``skip_padded_tokens=True`` the valid mask also drops the padded rows'
     routes. With ``row_info`` (BF16 MoE: a 1-element int32 array holding the
@@ -426,18 +443,12 @@ def prepare_routed_gmm_inputs(
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
     token_indices_flat = jnp.arange(num_tokens_local, dtype=jnp.int32).repeat(topk)
-
-    if skip_padded_tokens and row_info is not None:
-        valid_mask = (topk_indices_flat >= 0) & (
-            token_indices_flat < row_info.reshape(-1)[0]
-        )
-    elif skip_padded_tokens:
-        # Padded tokens keep their selected expert ids, but carry zero
-        # expert routing weights. Treat them as invalid to remove them
-        # from GMM work.
-        valid_mask = (topk_indices_flat >= 0) & (topk_weights_flat != 0)
-    else:
-        valid_mask = topk_indices_flat >= 0
+    valid_mask = _valid_routes(
+        topk_indices_local,
+        topk_weights_local,
+        skip_padded_tokens=skip_padded_tokens,
+        row_info=row_info,
+    ).flatten()
     sort_keys = jnp.where(valid_mask, topk_indices_flat, local_num_experts)
     # The keys take only `local_num_experts + 1` values, so a counting sort
     # gives the positions and `group_sizes` without a second comparison sort:
@@ -518,9 +529,7 @@ def prepare_routed_gmm_inputs(
         else:
             token_indices_sorted = token_indices_flat[sorted_indices]
 
-    if not dispatch:
-        x = None
-    elif use_ep and use_sparse_core:
+    if use_ep and use_sparse_core:
         if token_indices_sorted.shape[0] <= onehot_moe_permute_threshold:
             # Use one-hot matmul for permutation, which can be faster for small
             # batch size. When `argsort_revert_indices` came from the counting
@@ -856,25 +865,19 @@ def _can_route_mlp(
         and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
     ):
         return False
-    lhs = jax.ShapeDtypeStruct(
-        (num_tokens * topk, padded_hidden_size), hidden_states.dtype
+    tokens = jax.ShapeDtypeStruct((num_tokens, padded_hidden_size), hidden_states.dtype)
+    configs = make_mlp_routed_configs(
+        tokens,
+        topk,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        fuse_act=activation,
+        max_group_size=num_tokens,
+        rhs_quant_dtype=rhs_quant_dtype,
     )
-    sublane = pltpu.get_tpu_info().get_sublane_tiling(hidden_states.dtype)
-    return (
-        make_mlp_configs(
-            lhs,
-            w1,
-            w2,
-            jax.ShapeDtypeStruct((w1.shape[0],), jnp.int32),
-            w1_scale,
-            w2_scale,
-            fuse_act=activation,
-            max_group_size=num_tokens,
-            rhs_quant_dtype=rhs_quant_dtype,
-            num_tokens=-(-num_tokens // sublane) * sublane,
-        )
-        is not None
-    )
+    return configs is not None
 
 
 @functools.partial(
@@ -1024,6 +1027,32 @@ def fused_moe_func(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
         )
 
+    if routed_mlp:
+        logger.info_once(
+            "MoE expert GMMs run fused with their one-hot dispatch and combine "
+            "(gmm_v2_mlp_routed)"
+        )
+        valid = _valid_routes(
+            topk_ids,
+            topk_weights,
+            skip_padded_tokens=skip_padded_tokens,
+            row_info=row_info,
+        )
+        x = gmm_v2_mlp_routed(
+            jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size))),
+            jnp.where(valid, topk_ids, -1),
+            # The one-hot combine's weights: a dropped route adds nothing.
+            topk_weights * valid,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            fuse_act=activation,
+            max_group_size=num_tokens,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        return x[:, :hidden_size]
+
     (
         x,
         group_sizes,
@@ -1042,29 +1071,7 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
-        dispatch=not routed_mlp,
     )
-    if routed_mlp:
-        logger.info_once(
-            "MoE expert GMMs run fused with their one-hot dispatch and combine "
-            "(gmm_v2_mlp_routed)"
-        )
-        # The one-hot combine's weights: a dropped route adds nothing.
-        route_weights = (topk_weights_flat * valid_mask).reshape(num_tokens, topk)
-        x = gmm_v2_mlp_routed(
-            jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size))),
-            argsort_revert_indices.reshape(num_tokens, topk),
-            route_weights,
-            w1,
-            w2,
-            group_sizes,
-            w1_scale,
-            w2_scale,
-            fuse_act=activation,
-            max_group_size=num_tokens,
-            rhs_quant_dtype=rhs_quant_dtype,
-        )
-        return x[:, :hidden_size]
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:
         rows = moe_gmm_rows(
