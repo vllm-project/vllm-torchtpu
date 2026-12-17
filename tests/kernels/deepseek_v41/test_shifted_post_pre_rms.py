@@ -224,6 +224,34 @@ def test_multi_tile_rows_match_single_tiles(tokens):
 
 
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
+@pytest.mark.parametrize("tokens", [48, 256])
+@pytest.mark.parametrize("poisoned", [0, 1, 2, 3])  # x, residual, post, comb
+def test_nonfinite_token_stays_in_its_own_row(tokens, poisoned):
+    # The mix contracts over a group of tokens on the MXU. One token's NaN
+    # must stay its own and leave every other row bitwise unchanged.
+    args = _inputs(tokens)
+    layout = {
+        "unpadded_gates": True,
+        "gate_input_mode": mhc.GateInputMode.HBM,
+        "early_prep": True,
+        "fused_gates": True,
+    }
+    run = jax.jit(lambda *a: _layers(layout, *a))
+    clean = run(*args)
+    row = tokens // 2 + 3
+    args = list(args)
+    args[poisoned] = args[poisoned].at[row].set(jnp.nan)
+    got = run(*args)
+    others = np.arange(tokens) != row
+    for c, g in zip(clean, got, strict=True):
+        assert not np.isfinite(np.asarray(g[row], np.float32)).all()
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(np.asarray(c)[others]).view(np.uint8),
+            np.ascontiguousarray(np.asarray(g)[others]).view(np.uint8),
+        )
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
 def test_chunked_weight_projection_is_bitwise_one_dot(monkeypatch):
     # The 16-token seam projects per MXU K step as its weight chunks land;
     # summed in order, the steps must give exactly the one-dot projection.

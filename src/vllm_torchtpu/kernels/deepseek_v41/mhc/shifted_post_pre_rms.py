@@ -249,15 +249,22 @@ def shifted_post_pre_rms(
             post_tile = load_gate(por, tile_index)
             comb_tile = load_gate(cr, tile_index)
             for ri in range(tile // group):
-                diagonal = jnp.eye(group, dtype=jnp.float32)
+                # Select, not multiply: a nonfinite gate times an off-diagonal
+                # zero would be NaN in every token's row of the mix.
+                diagonal = jax.lax.broadcasted_iota(
+                    jnp.int32, (group, group), 0
+                ) == jax.lax.broadcasted_iota(jnp.int32, (group, group), 1)
+
+                def place(gate, *, diagonal=diagonal):
+                    return jnp.where(diagonal, gate, 0.0)
 
                 p = post_tile[:, ri * group : (ri + 1) * group]
                 c = comb_tile[:, :, ri * group : (ri + 1) * group]
                 cf = jnp.concatenate(
                     [
                         jnp.concatenate(
-                            [p[j : j + 1, :] * diagonal]
-                            + [c[i, j : j + 1, :] * diagonal for i in range(m)],
+                            [place(p[j : j + 1, :])]
+                            + [place(c[i, j : j + 1, :]) for i in range(m)],
                             axis=1,
                         )
                         for j in range(m)
@@ -358,20 +365,31 @@ def shifted_post_pre_rms(
                 for ec in range(d // columns):
                     cs = pl.ds(ec * columns, columns)
                     a = acts[:, cs]
+                    # The dot contracts over every token of the group, so a
+                    # nonfinite input would reach the other tokens' rows
+                    # through their zero coefficients (0 * NaN). Feed it zeros
+                    # and keep the element nonfinite in its own token's rows.
+                    finite = jnp.abs(a) <= jnp.asarray(jnp.finfo(a.dtype).max, a.dtype)
+                    own = functools.reduce(
+                        jnp.logical_and,
+                        [finite[s * group : (s + 1) * group] for s in range(m + 1)],
+                    )
                     rhs = jnp.pad(
-                        jnp.concatenate([a] * parts, axis=0),
+                        jnp.concatenate([jnp.where(finite, a, 0)] * parts, axis=0),
                         ((0, -parts * (m + 1) * group % 256), (0, 0)),
                     )
                     result = jax.lax.dot(
                         c, rhs, preferred_element_type=jnp.float32
                     ).astype(jnp.bfloat16)
+                    mixed = [
+                        jnp.where(own, result[j * group : (j + 1) * group, :], jnp.nan)
+                        for j in range(m)
+                    ]
                     for j in range(m):
-                        yr[r, pl.ds(j * d + ec * columns, columns)] = result[
-                            j * group : (j + 1) * group, :
-                        ]
+                        yr[r, pl.ds(j * d + ec * columns, columns)] = mixed[j]
                     terms = []
                     for j in range(m):
-                        bf = result[j * group : (j + 1) * group, :]
+                        bf = mixed[j]
                         for k in range(columns // 128):
                             q = bf[:, k * 128 : (k + 1) * 128].astype(jnp.float32)
                             residual_squares = residual_squares + q * q
