@@ -46,9 +46,7 @@ def test_deferred_init_stashes_until_the_worker_registers(
 
 
 def test_eager_init_registers_at_the_cache_init_site(monkeypatch):
-    manager, registered = _manager(
-        monkeypatch, {"tpu_defer_kv_connector_init": False}
-    )
+    manager, registered = _manager(monkeypatch, {"tpu_defer_kv_connector_init": False})
     caches = {"layer.0": torch.zeros(1)}
     manager._stash_pending_kv_caches(caches)
     assert registered == [("caches", caches), ("runner", manager.runner)]
@@ -60,9 +58,7 @@ def test_eager_init_registers_at_the_cache_init_site(monkeypatch):
 
 @pytest.mark.parametrize("defer", [True, False])
 def test_missing_named_caches_raise_either_way(monkeypatch, defer):
-    manager, registered = _manager(
-        monkeypatch, {"tpu_defer_kv_connector_init": defer}
-    )
+    manager, registered = _manager(monkeypatch, {"tpu_defer_kv_connector_init": defer})
     with pytest.raises(NotImplementedError):
         manager._stash_pending_kv_caches(None)
     assert registered == []
