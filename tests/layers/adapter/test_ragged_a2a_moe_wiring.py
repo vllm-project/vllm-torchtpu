@@ -347,6 +347,22 @@ def test_send_index_layout_needs_the_row_scatter(monkeypatch):
     assert seen["send_index_rows_minor"] is False
 
 
+@pytest.mark.parametrize("plan_kernel", [False, True])
+def test_plan_kernel_path_reaches_the_exchange(monkeypatch, plan_kernel):
+    seen = _exchange_keywords(monkeypatch, "" if plan_kernel else "a2a_plan_kernel")
+    assert seen["sorted_plan"] is True
+    assert seen["plan_kernel"] is plan_kernel
+
+
+def test_plan_kernel_needs_the_sorted_plan(monkeypatch):
+    off = "a2a_sorted_plan,a2a_row_gather,a2a_row_scatter,a2a_send_rows_minor"
+    with pytest.raises(ValueError, match="a2a_plan_kernel needs a2a_sorted_plan"):
+        _exchange_keywords(monkeypatch, off)
+    seen = _exchange_keywords(monkeypatch, f"{off},a2a_plan_kernel")
+    assert seen["sorted_plan"] is False
+    assert seen["plan_kernel"] is False
+
+
 # EP rank 3 of the 8 ranks the admission tests run on.
 WORLD, RANK = 8, 3
 

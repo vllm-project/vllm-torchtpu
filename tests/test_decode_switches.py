@@ -111,6 +111,7 @@ EXCHANGE_PATHS = {
     "a2a_row_scatter",
     "a2a_send_rows_minor",
     "a2a_routing_dma",
+    "a2a_plan_kernel",
     "a2a_unquantized",
     "a2a_owner_combine",
     "a2a_owner_tail",
@@ -125,6 +126,7 @@ EXCHANGE_OF_THE_SWITCH = {
     "owner_tail": True,
     "routing_dma": True,
     "send_index_rows_minor": True,
+    "plan_kernel": True,
 }
 
 
@@ -167,9 +169,12 @@ def test_row_copies_refuse_without_the_sorted_plan(path):
     other = {"a2a_row_gather": "a2a_row_scatter", "a2a_row_scatter": "a2a_row_gather"}
     with pytest.raises(ValueError, match=f"{path} needs a2a_sorted_plan"):
         _exchange(f"a2a_sorted_plan,{other[path]}")
-    # Leaving the copies (and the send index layout of the row scatter) off
-    # too is fine.
-    sw = _exchange("a2a_sorted_plan,a2a_row_gather,a2a_row_scatter,a2a_send_rows_minor")
+    # Leaving the copies (and the send index layout of the row scatter and the
+    # plan kernel) off too is fine.
+    sw = _exchange(
+        "a2a_sorted_plan,a2a_row_gather,a2a_row_scatter,a2a_send_rows_minor,"
+        "a2a_plan_kernel"
+    )
     assert not sw.path("a2a_sorted_plan")
 
 
@@ -192,6 +197,17 @@ def test_the_send_index_layout_needs_the_row_scatter():
     assert kw["row_scatter"] is False and kw["send_index_rows_minor"] is False
     kw = ds.exchange_keywords(_exchange("a2a_send_rows_minor"), owner_combine=True)
     assert kw["row_scatter"] is True and kw["send_index_rows_minor"] is False
+
+
+def test_the_plan_kernel_needs_the_sorted_plan():
+    assert ds.exchange_keywords(_exchange(), owner_combine=True)["plan_kernel"]
+    kw = ds.exchange_keywords(_exchange("a2a_plan_kernel"), owner_combine=True)
+    assert kw["sorted_plan"] is True and kw["plan_kernel"] is False
+    off = "a2a_sorted_plan,a2a_row_gather,a2a_row_scatter,a2a_send_rows_minor"
+    with pytest.raises(ValueError, match="a2a_plan_kernel needs a2a_sorted_plan"):
+        _exchange(off)
+    kw = ds.exchange_keywords(_exchange(f"{off},a2a_plan_kernel"), owner_combine=True)
+    assert kw["sorted_plan"] is False and kw["plan_kernel"] is False
 
 
 def test_the_exchange_keywords_follow_the_layer_not_the_switch():
