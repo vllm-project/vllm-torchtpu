@@ -26,7 +26,7 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _LAYER_INDEX = re.compile(r"(?<=_)\d+(?=_)")
-_SEEN: set[tuple[int, str]] = set()
+_SEEN: set[tuple[int, str, int]] = set()
 
 
 def _kind(name: str) -> str:
@@ -88,16 +88,18 @@ def log_census(
     tag: str,
     top: int = 60,
 ) -> dict | None:
-    """Log `census` once per (input count, first placeholder) when the graph
+    """Log `census` once per (input count, first placeholder, anchor-only
+    count) when the graph
     has at least `min_inputs` placeholders."""
     nodes = [n for n in graph.graph.nodes if n.op == "placeholder"]
     if min_inputs <= 0 or len(nodes) < min_inputs:
         return None
-    sig = (len(nodes), nodes[0].name if nodes else "")
+    c = census(graph, example_inputs)
+    # Two traces with the same inputs can differ in which ones only the anchor reads.
+    sig = (len(nodes), nodes[0].name if nodes else "", c["kinds"]["anchor_only"])
     if sig in _SEEN:
         return None
     _SEEN.add(sig)
-    c = census(graph, example_inputs)
     logger.info(
         "TPU_HOST_LOG_GRAPH_INPUTS %s: %d inputs, kinds %s, %d groups",
         tag,
