@@ -49,6 +49,7 @@ Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
 """
 
+import gc
 import time
 from itertools import chain, islice
 from typing import Any, cast
@@ -111,6 +112,12 @@ class PrefixAwareScheduler(AsyncScheduler):
     _sib_local: dict[str, int] | None = None
     _sib_holds: int = 0
     _sib_expired: int = 0
+    # VLLM_TPU_PAW_LOCAL_REFRESH_STEPS: request id -> (local, num hashes, step).
+    _paw_local_refresh: int = 0
+    _paw_local_cache: dict[str, tuple[int, int, int]] | None = None
+    # VLLM_TPU_ENGINE_GC_FREEZE_S: period and monotonic time of the last freeze.
+    _gc_freeze_s: float = 0.0
+    _gc_frozen_at: float = 0.0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -131,6 +138,15 @@ class PrefixAwareScheduler(AsyncScheduler):
         if isinstance(connector, EvictionAwareConnector):
             connector.attach_block_pool(self.kv_cache_manager.block_pool)
         self._paw_external_cache = {}
+        self._paw_local_refresh = envs.VLLM_TPU_PAW_LOCAL_REFRESH_STEPS
+        self._paw_local_cache = {}
+        self._gc_freeze_s = envs.VLLM_TPU_ENGINE_GC_FREEZE_S
+        self._gc_frozen_at = time.monotonic()
+        if self._gc_freeze_s > 0:
+            logger.info(
+                "PrefixAwareScheduler: EngineCore gc.freeze() every %.0fs",
+                self._gc_freeze_s,
+            )
         self._sib_hold = envs.VLLM_TPU_SIBLING_HOLD
         self._sib_max_s = envs.VLLM_TPU_SIBLING_HOLD_MAX_S
         # Request id -> wall time it was first held; request id -> local
@@ -158,10 +174,18 @@ class PrefixAwareScheduler(AsyncScheduler):
         if request.num_computed_tokens > 0:
             return request.num_computed_tokens
         try:
-            result = kvm.coordinator.find_longest_cache_hit(
-                request.block_hashes, max(request.num_tokens - 1, 0)
-            )
-            local = int(result[1])
+            local = self._cached_local_warmth(request)
+            if local is None:
+                result = kvm.coordinator.find_longest_cache_hit(
+                    request.block_hashes, max(request.num_tokens - 1, 0)
+                )
+                local = int(result[1])
+                if self._paw_local_refresh > 0 and self._paw_local_cache is not None:
+                    self._paw_local_cache[request.request_id] = (
+                        local,
+                        len(request.block_hashes),
+                        self._paw_step,
+                    )
             if self._sib_hold and self._sib_local is not None:
                 self._sib_local[request.request_id] = local
         except Exception:
@@ -172,6 +196,21 @@ class PrefixAwareScheduler(AsyncScheduler):
                 )
             return 0
         return local + self._external_warmth(request, local)
+
+    def _cached_local_warmth(self, request: Request) -> int | None:
+        """Local prefix hit scored within the last VLLM_TPU_PAW_LOCAL_REFRESH_STEPS
+        steps for the same block hashes, else None (rescore)."""
+        cache = self._paw_local_cache
+        if self._paw_local_refresh <= 0 or cache is None:
+            return None
+        cached = cache.get(request.request_id)
+        if (
+            cached is not None
+            and cached[1] == len(request.block_hashes)
+            and self._paw_step - cached[2] < self._paw_local_refresh
+        ):
+            return cached[0]
+        return None
 
     def _external_warmth(self, request: Request, local: int) -> int:
         """Prompt tokens past `local` the KV connector could load (0 if none)."""
@@ -366,12 +405,27 @@ class PrefixAwareScheduler(AsyncScheduler):
         return queue
 
     def schedule(self, throttle_prefills: bool = False):
+        self._maybe_freeze_gc()
         queue = getattr(self, "kv_holding_waiting", None) or getattr(
             self, "waiting", None
         )
         if queue is not None:
             self._promote_warmest(queue)
         return super().schedule(throttle_prefills)
+
+    def _maybe_freeze_gc(self) -> None:
+        """Every VLLM_TPU_ENGINE_GC_FREEZE_S seconds, move the objects that
+        survived so far to the permanent generation: a full collection then
+        walks only what was allocated since (long prompts leave large
+        long-lived token / block-hash lists that made one take ~0.4 s)."""
+        if self._gc_freeze_s <= 0:
+            return
+        now = time.monotonic()
+        if now - self._gc_frozen_at >= self._gc_freeze_s:
+            self._gc_frozen_at = now
+            # Young garbage first (cheap), so it is not frozen with the rest.
+            gc.collect(1)
+            gc.freeze()
 
     def _make_cached_request_data(
         self,
@@ -431,6 +485,11 @@ class PrefixAwareScheduler(AsyncScheduler):
             live = {r.request_id for r in window}
             for req_id in [k for k in cache if k not in live]:
                 del cache[req_id]
+        lcache = self._paw_local_cache
+        if lcache and len(lcache) > 4 * self.WINDOW:
+            live = {r.request_id for r in window}
+            for req_id in [k for k in lcache if k not in live]:
+                del lcache[req_id]
 
         if best is not head and best_rank < scored[0][0][0]:
             # Only FCFS reaches here (see the early return above).
