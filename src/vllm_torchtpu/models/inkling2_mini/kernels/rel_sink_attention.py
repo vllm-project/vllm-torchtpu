@@ -793,10 +793,11 @@ def _decode_kernel(
             acc = op(acc, x[:, c * 128 : (c + 1) * 128])
         return acc
 
-    def compute(seq0, buf, n_tiles):
-        units = [(slot, h) for slot in range(n) for h in range(num_kv_heads)]
+    def compute(seq0, buf, n_tiles, n_live):
+        """Outputs of the step's first ``n_live`` slots."""
+        units = [(slot, h) for slot in range(n_live) for h in range(num_kv_heads)]
         pos, first = [], []
-        for slot in range(n):
+        for slot in range(n_live):
             _, _, _, p, f = info(seq0 + slot)
             pos.append(p)
             first.append(f)
@@ -883,6 +884,27 @@ def _decode_kernel(
             for u, m, (denom, acc) in zip(units, ms, carry)
         }
 
+    # Slot counts with a compute body of their own: one (a lone decode, the
+    # commonest partial step) and n. Each extra body grows the kernel's code,
+    # which costs every call of it in the served program.
+    widths = sorted({0, 1, n})
+
+    def compute_width(step, seq0, buf, n_tiles, live, lo, hi):
+        """Writes the step's outputs to ``o_ref`` from the ``hi``-slot body when
+        ``lo < live <= hi``."""
+
+        @pl.when(jnp.logical_and(lo < live, live <= hi))
+        def _():
+            out = compute(seq0, buf, n_tiles, hi)
+
+            # Only the stores wait for the previous step's output copies.
+            @pl.when(step > 0)
+            def _():
+                wait_out(seq0 - n)
+
+            for (slot, h), o in out.items():
+                o_ref[slot, h] = o[:group]
+
     @pl.when(start_seq < end_seq)
     def _():
         for slot in range(n):
@@ -901,14 +923,13 @@ def _decode_kernel(
             n_tiles = step_tiles(seq0)
             for slot in range(n):
                 wait_fetch(seq0 + slot, slot, buf, n_tiles)
-            out = compute(seq0, buf, n_tiles)
 
-            @pl.when(step > 0)
-            def _():
-                wait_out(seq0 - n)
+            # Only the last step can have dead slots: its live ones run in the
+            # smallest straight-line body that holds them.
+            live = jnp.minimum(end_seq - seq0, n)
+            for lo, hi in zip(widths[:-1], widths[1:]):
+                compute_width(step, seq0, buf, n_tiles, live, lo, hi)
 
-            for (slot, h), o in out.items():
-                o_ref[slot, h] = o[:group]
             for slot in range(n):
                 out_dma(seq0 + slot, slot, wait=False)
 
