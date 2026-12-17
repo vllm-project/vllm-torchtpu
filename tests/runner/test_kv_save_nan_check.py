@@ -192,11 +192,11 @@ class _StubModelAdapter(ModelAdapter):
         raise AssertionError("not called by execute_model")
 
 
-@pytest.mark.parametrize("with_adapter", [False, True])
+@pytest.mark.parametrize("use_pcp_manager", [False, True])
 @pytest.mark.parametrize("pp_is_last", [True, False])
 @pytest.mark.parametrize("with_adapter", [False, True])
 def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
-    events, pp_is_last, with_adapter
+    events, pp_is_last, use_pcp_manager, with_adapter
 ):
     class OptInConnector:
         needs_kv_save_nan_check = True
@@ -253,6 +253,15 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
         torch.tensor([11, 12], dtype=torch.int32),
         torch.tensor([21, 0], dtype=torch.int32),
     ]
+    pcp_manager = (
+        SimpleNamespace(
+            local_to_request_major_token_indices=None,
+            maybe_select_logits_hidden_states=lambda hs: hs[:1],
+            finalize_hidden_states=lambda hs: hs,
+        )
+        if use_pcp_manager
+        else None
+    )
     runner = step_runner(
         [[("r0", 2)], [("r1", 1)]],
         2,
@@ -268,6 +277,7 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
         _dp_lockstep_enabled=lambda: False,
         _dp_coordinated_step=lambda *_args, **_kwargs: (2, 3),
         _run_dp_dummy_chunk=MagicMock(),
+        pcp_manager=pcp_manager,
         model_adapter=_StubModelAdapter() if with_adapter else None,
     )
     orig_prepare_inputs = runner._prepare_inputs
