@@ -684,7 +684,6 @@ class TPUWorker(WorkerBase):
         is_first_rank = pp_group.is_first_rank
         is_last_rank = pp_group.is_last_rank
 
-        # TODO: Fix device assignment
         # WorkerBase declares `nn.Module | None`; this worker always holds a
         # TPUModelRunner from here on.
         # pyrefly: ignore[bad-override-mutable-attribute]
@@ -1147,19 +1146,7 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
-        from vllm_torchtpu.runner.compile_watch import (
-            install_post_warmup_compile_log,
-        )
-
-        install_post_warmup_compile_log()
-        pin_mode = envs.VLLM_TPU_CPU_PIN
-        pin_requested = pin_mode != "off" or cpu_pinning.enabled(self.vllm_config)
-        diag_requested = (
-            envs.VLLM_TPU_CPU_PROBE_S > 0
-            or envs.VLLM_TPU_CPU_IRQ_DUMP_S > 0
-            or cpu_pinning.affinity_requested()
-        )
-        if pin_requested:
+        if cpu_pinning.enabled(self.vllm_config):
             if self.parallel_config.numa_bind:
                 # The user bound the worker with --numa-bind; keep that.
                 logger.info("CPU pin skipped: --numa-bind is set")

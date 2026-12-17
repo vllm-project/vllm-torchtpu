@@ -346,7 +346,6 @@ if TYPE_CHECKING:
     VLLM_TPU_SEEDED_SAMPLING: bool = False
     VLLM_TPU_STAGE_ENTRIES_CACHE: bool = False
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
-    VLLM_TPU_PD_CONSUMER_DEFER: bool = False
     VLLM_TPU_DRAFT_SEED_WARM_ALL: bool = False
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
     VLLM_TPU_GLUE_FOLD: bool = False
@@ -2266,13 +2265,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launching this step's draft rather than before it (sample_tokens).
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(
         "VLLM_TPU_DEFER_PREV_RESULTS_WAIT", default=False
-    ),
-    # Qwen3.8 MTP warm-up (experimental spec_decode/eagle3.py
-    # _precompile_draft_seed): a prefill-only drafter also warms the draft seed
-    # program at every request count 1..max_num_reqs, the index lengths its
-    # device_seed bootstrap can take. Warm-up only: the same programs.
-    "VLLM_TPU_DRAFT_SEED_WARM_ALL": env_bool(
-        "VLLM_TPU_DRAFT_SEED_WARM_ALL", default=False
     ),
     # Qwen3.8 MTP warm-up (experimental spec_decode/eagle3.py
     # _precompile_draft_seed): a prefill-only drafter also warms the draft seed
