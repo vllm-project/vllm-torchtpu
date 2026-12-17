@@ -73,7 +73,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
-from vllm_torchtpu.worker import cpu_pinning
+from vllm_torchtpu.worker import cpu_pinning, worker_options
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -1201,10 +1201,11 @@ class TpuPlatform(Platform):
         # A malformed tpu_compile section fails here, where the config is first
         # known, not in each worker that arms the options.
         compile_options.get(vllm_config)
-        # Reject a bad tpu_frontend section here, where the config is first
-        # known, rather than at a patch's install. Its patches install from
-        # patch_registry below.
+        # Reject a bad host-only section here, where the config is first
+        # known, rather than in every worker or at a patch's install. The
+        # tpu_frontend patches install from patch_registry below.
         frontend_options.get(vllm_config)
+        worker_options.check(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
