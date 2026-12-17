@@ -14,9 +14,10 @@
 """One static-tap short-conv stream of a large step, in row tiles, carried
 state included.
 
-Every row is computed from static shifts of ``x``; then, in the tile that
-holds them, each request's first ``K - 1`` rows are recomputed with its state
-rows (read from the pool by DMA once, before the first tile) and each kept
+Every row is computed from shifts of ``x`` and written to ``y``; then, in the
+tile that holds them, each request's first ``K - 1`` rows are recomputed with
+its state rows (read from the pool by DMA once, before the first tile) and
+patched into ``y``, and each kept
 request's new state rows are written to the pool by DMA (the output aliases
 the pool). Tiles past the last real token neither read ``x`` nor compute; they
 only write the zeros of the padding rows.
@@ -35,10 +36,11 @@ from jax.experimental.pallas import tpu as pltpu
 # Rows above each tile in the fp32 staging buffer: one fp32 sublane tile, more
 # than the K - 1 rows a shift reads.
 _HALO = 8
-# One piece of a tile's shift math: a bf16 sublane tile of rows by two lane
-# tiles (one for a 128-channel stream), small enough to stay in registers (a
-# whole-tile expression spills).
-_PIECE_ROWS = 16
+# One piece of a tile's shift math: rows by two lane tiles (one for a
+# 128-channel stream), small enough to stay in registers (a whole-tile
+# expression spills). 32 rows ran a 2304-channel 8192-row call in 45 us on
+# tpu7x against 51 us with 16 (the per-piece loop cost).
+_PIECE_ROWS = 32
 _LANES = 128
 
 
@@ -57,12 +59,12 @@ def _vmem_bytes(
     block_rows: int, channels: int, num_seqs: int, history: int, state_dtype
 ) -> int:
     """VMEM of one call: double-buffered x, halo, taps and y, the fp32
-    staging and accumulator, and every request's read and new state rows,
-    each padded to a sublane tile."""
+    staging, and every request's read and new state rows, each padded to a
+    sublane tile."""
     itemsize = jnp.dtype(state_dtype).itemsize
     tile_rows = 8 * 4 // itemsize
     io = 2 * ((2 * block_rows + _HALO) * channels * 2 + (history + 1) * channels * 4)
-    staging = (2 * block_rows + _HALO) * channels * 4
+    staging = (block_rows + _HALO) * channels * 4
     state = 2 * num_seqs * tile_rows * channels * itemsize
     return io + staging + state
 
@@ -98,7 +100,6 @@ def _kernel(
     y_ref,
     pool_out_ref,
     ext_ref,
-    acc_ref,
     old_ref,
     new_ref,
     read_sems,
@@ -150,7 +151,9 @@ def _kernel(
     @pl.when(first < total)
     def _():
         halo = halo_ref[...].astype(jnp.float32)
-        ext_ref[:_HALO] = jnp.where(step > 0, halo, 0.0)
+        halo = jnp.where(step > 0, halo, 0.0)
+        for tile in range(channels // _LANES):
+            ext_ref[tile, :_HALO] = halo[:, tile * _LANES : (tile + 1) * _LANES]
         piece_lanes = _piece_lanes(channels)
         lane_groups = [
             pl.ds(lane, piece_lanes) for lane in range(0, channels, piece_lanes)
@@ -160,22 +163,41 @@ def _kernel(
             row = pl.multiple_of(i * _PIECE_ROWS, _PIECE_ROWS)
             for lanes in lane_groups:
                 xf = x_ref[pl.ds(row, _PIECE_ROWS), lanes].astype(jnp.float32)
-                ext_ref[pl.ds(_HALO + row, _PIECE_ROWS), lanes] = xf
-                # Aligned load of the piece and the rows above it; the shifts
-                # are static slices of it.
-                rows_above = ext_ref[pl.ds(row, _HALO + _PIECE_ROWS), lanes]
+                tiles = range(
+                    lanes.start // _LANES, (lanes.start + piece_lanes) // _LANES
+                )
+                for j, tile in enumerate(tiles):
+                    ext_ref[tile, pl.ds(_HALO + row, _PIECE_ROWS)] = xf[
+                        :, j * _LANES : (j + 1) * _LANES
+                    ]
                 acc = xf
                 for lag in range(kernel_size):
-                    shifted = rows_above[_HALO - lag : _HALO - lag + _PIECE_ROWS]
+                    # A shift is a load at a row offset of the lane-tile-major
+                    # staging, not a relayout of loaded rows.
+                    shifted = xf
+                    if lag:
+                        shifted = jnp.concatenate(
+                            [
+                                ext_ref[tile, pl.ds(_HALO + row - lag, _PIECE_ROWS)]
+                                for tile in tiles
+                            ],
+                            axis=-1,
+                        )
                     acc = acc + weight(lag, lanes) * shifted
-                acc_ref[pl.ds(row, _PIECE_ROWS), lanes] = acc
+                token = first + row + jax.lax.broadcasted_iota(jnp.int32, acc.shape, 0)
+                y_ref[pl.ds(row, _PIECE_ROWS), lanes] = jnp.where(
+                    token < total, acc / norm, 0.0
+                ).astype(y_ref.dtype)
             return carry
 
         jax.lax.fori_loop(0, block_rows // _PIECE_ROWS, rows, 0)
 
         def x_row(t):
             """fp32 x row t, for t >= first - _HALO."""
-            return ext_ref[pl.ds(_HALO + t - first, 1)]
+            row = pl.ds(_HALO + t - first, 1)
+            return jnp.concatenate(
+                [ext_ref[tile, row] for tile in range(channels // _LANES)], axis=-1
+            )
 
         def in_tile(t):
             return (first <= t) & (t < first + block_rows) & (t < total)
@@ -198,16 +220,23 @@ def _kernel(
                             k = history - lag + offset
                             src = old[k : k + 1]
                         out = out + weight(lag) * src
-                    acc_ref[pl.ds(t - first, 1)] = out
+                    # The head's row of y, patched within its row piece.
+                    local = t - first
+                    piece = pl.multiple_of(
+                        local // _PIECE_ROWS * _PIECE_ROWS, _PIECE_ROWS
+                    )
+                    ys = y_ref[pl.ds(piece, _PIECE_ROWS)]
+                    head = (out / norm).astype(y_ref.dtype)  # t < total (in_tile)
+                    in_row = jax.lax.broadcasted_iota(jnp.int32, ys.shape, 0) == (
+                        local - piece
+                    )
+                    y_ref[pl.ds(piece, _PIECE_ROWS)] = jnp.where(
+                        in_row, jnp.broadcast_to(head, ys.shape), ys
+                    )
 
             return carry
 
         jax.lax.fori_loop(ranges_ref[0, step], ranges_ref[1, step], heads, 0)
-
-        token = first + jax.lax.broadcasted_iota(jnp.int32, acc_ref.shape, 0)
-        y_ref[...] = jnp.where(token < total, acc_ref[...] / norm, 0.0).astype(
-            y_ref.dtype
-        )
 
         # A kept request's new state rows, in the tile of its last token;
         # ranges_ref[2:4, step] bound the requests that end in the tile.
@@ -340,8 +369,10 @@ def tiled_short_conv(
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
             scratch_shapes=[
-                pltpu.VMEM((_HALO + block_rows, channels), jnp.float32),
-                pltpu.VMEM((block_rows, channels), jnp.float32),
+                # fp32 x, lane-tile major, under the halo rows of the tile.
+                pltpu.VMEM(
+                    (channels // _LANES, _HALO + block_rows, _LANES), jnp.float32
+                ),
                 pltpu.VMEM((num_seqs, pool.shape[1], channels), pool.dtype),
                 pltpu.VMEM((num_seqs, pool.shape[1], channels), pool.dtype),
                 pltpu.SemaphoreType.DMA((num_seqs,)),
