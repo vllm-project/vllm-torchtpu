@@ -13,17 +13,24 @@ from .csa2 import csa2
 # 48 x 6 queries takes 257 us in 96-row chunks against 285 us in one chunk,
 # with bitwise-equal results. 144-, 72- and 48-row chunks were all slower
 # than one chunk, so other small buckets keep a single chunk until measured.
-_SMALL_CHUNKS = {288: 96}
+# The 4096-query prefill bucket (bq 16) takes 1871 us as one gather and one
+# attention against 2272 us in 128-row chunks (one request at a 21.7K-token
+# prefix; 1665 vs 1981 us for three): the chunks' SparseCore gathers and
+# TensorCore attention contend for HBM and pay per-call costs, which
+# outweighs their overlap. One gather also returns the reusable KV directly.
+_MEASURED_CHUNKS = {288: 96, 4096: 4096}
 
 
 def csa2_gather_chunk_size(num_tokens: int) -> int:
     # On v7x TP1 with 64 heads, 128-row chunks overlap SC gather with TC
     # attention while retaining full gathered KV for subsequent layers.
     # Up to 512 queries, one gather and one attention is the default; see
-    # `_SMALL_CHUNKS` for the measured exceptions.
+    # `_MEASURED_CHUNKS` for the measured exceptions.
+    if num_tokens in _MEASURED_CHUNKS:
+        return _MEASURED_CHUNKS[num_tokens]
     if num_tokens > 512:
         return 128
-    return _SMALL_CHUNKS.get(num_tokens, num_tokens)
+    return num_tokens
 
 
 @functools.partial(
