@@ -292,6 +292,8 @@ class Dimensions:
     size_group: int
     size_lhs_group: int
     size_lhs_sublane: int
+    # Most lhs rows any one group holds, when the caller knows it.
+    max_group_size: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -720,7 +722,7 @@ def inner_kernel(
     branches = []
     for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
         branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-    bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    bucket_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
     lax.switch(bucket_idx, branches)
 
 
@@ -1149,6 +1151,16 @@ def calculate_tiling(
             break
         tile_m = new_tile_m
 
+    if max_num_buckets > 1 and dims.max_group_size is not None:
+        # A group starts anywhere in a sublane slab, so a tile of
+        # max_group_size + sublane - 1 rows takes any group in one step, and
+        # slab-sized buckets run only the slabs it fills. Decode groups hold a
+        # few rows, and one-slab matmuls run them faster than 64-row buckets.
+        sublane = dims.size_lhs_sublane
+        group_tile_m = align_to(dims.max_group_size + sublane - 1, sublane)
+        if group_tile_m <= min(tile_m, max_num_buckets * sublane):
+            tile_m, bucket_base = group_tile_m, sublane
+
     return TileSizes(
         tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=bucket_base
     )
@@ -1269,6 +1281,7 @@ def make_gmm_configs(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    max_group_size: int | None = None,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -1284,6 +1297,7 @@ def make_gmm_configs(
         fuse_act,
         packing_factor,
     )
+    dims = dataclasses.replace(dims, max_group_size=max_group_size)
 
     if rhs_scale is not None:
         has_scale = True
@@ -1387,6 +1401,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "max_group_size",
     ]
 )
 def gmm_v2(
@@ -1407,6 +1422,7 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    max_group_size: int | None = None,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1438,6 +1454,8 @@ def gmm_v2(
         rhs_global_scale: Optional FP32 [size_group, 1, out_size]
             per-output-channel multiplier, applied to the FP32 accumulator once
             per output tile.
+        max_group_size: Optional bound on any group's size; small bounds
+            (decode) get tiles that fit one group and one-sublane buckets.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -1479,6 +1497,7 @@ def gmm_v2(
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
+        max_group_size=max_group_size,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles

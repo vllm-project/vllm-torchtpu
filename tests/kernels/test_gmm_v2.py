@@ -924,6 +924,41 @@ def test_gmm_v2_rejects_partial_m_buckets_with_split_k(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    ("size_m", "max_group_size", "tile_m", "bucket_base"),
+    [
+        (256, 32, 48, 16),  # decode: one tile per group, one-slab buckets
+        (128, 16, 32, 16),
+        (256, None, 256, 64),  # bound unknown
+        (1024, 128, 256, 64),  # groups too large for 4 one-slab buckets
+    ],
+)
+def test_calculate_tiling_fits_tiles_to_small_groups(
+    monkeypatch, size_m, max_group_size, tile_m, bucket_base
+):
+    """A known small max group size gets a tile that holds any group (its rows
+    may start anywhere in a 16-row slab) with 16-row buckets."""
+    _validation_tpu_info(monkeypatch)
+    dims = Dimensions(
+        size_m=size_m,
+        size_k=2304,
+        size_n=2304,
+        size_group=16,
+        size_lhs_group=16,
+        size_lhs_sublane=16,
+        max_group_size=max_group_size,
+    )
+    rhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float4_e2m1fn,
+        quant_block_size=16,
+        dtype=jnp.float4_e2m1fn,
+        has_scale=True,
+    )
+    lhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
+    tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, 58 * 1024 * 1024, "silu")
+    assert (tiles.tile_m, tiles.bucket_base) == (tile_m, bucket_base), tiles
+
+
 def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     """Partial-M buckets finalize after the first K step, so a K that compact
     scale tiles split (2880 rows) keeps one bucket."""
