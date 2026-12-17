@@ -421,7 +421,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SERIALIZE_COPY_WAIT",
     "VLLM_TPU_KVL_INWAIT",
     "VLLM_TPU_KVL_OFFTHREAD",
-    "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S",
+    "QWEN4_EXP_PD_LOCAL_ADMISSION",
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC",
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK",
     "VLLM_TPU_KV_TWIN_GROUPS",
@@ -516,6 +516,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # conditionally in _tpu_compile_env_factors() only when set, so unset
     # leaves compile-cache keys unchanged.
     "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
+    "VLLM_TPU_MOE_DECODE_AR_REDUCE",
     # Keyed only when on, through _TPU_COMPILE_ENV_KEYED_WHEN_ON.
     "VLLM_TPU_PADDING_STATE_BEFORE_ARM",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
@@ -594,6 +595,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PINNED_TOKEN_COPY",
     "VLLM_TPU_SAMPLING_PARAMS_REUSE",
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT",
+    "VLLM_TPU_PD_CONSUMER_DEFER",
+    # Warm-up only: more request counts of the same draft seed program.
+    "VLLM_TPU_DRAFT_SEED_WARM_ALL",
     "VLLM_TPU_STAGE_ENTRIES_CACHE",
     "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER",
@@ -863,11 +867,6 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
 # arming time by the qwen4_exp experimental code; a registered one is also in
 # _TPU_COMPILE_ENV_IGNORED, so the registry loop never keys its default.
 _TPU_COMPILE_ENV_KEYED_WHEN_ON: dict[str, tuple[str, ...]] = {
-    # megakernel/core/dma/pool_alias.py (fp4_decode_experts): any non-empty
-    # value keys the compile cache.
-    "VLLM_TPU_FP4_DECODE_EXPERTS": ("",),
-    # Fused MoE decode kernel prime-early: any non-empty value keys it.
-    "FUSED_MOE_DECODE_KERNEL_PRIME_EARLY": ("",),
     # models/qwen4_exp/experimental/kernels/batched_rpa/flash_attention.py
     "VLLM_TPU_DECODE_ROW_ISOLATION": ("", "0"),
     # models/qwen4_exp/experimental/kernels/qsa_fused_union_keys.py
@@ -878,8 +877,6 @@ _TPU_COMPILE_ENV_KEYED_WHEN_ON: dict[str, tuple[str, ...]] = {
     "VLLM_TPU_GDN_NORM_WEIGHT_F32": ("", "0"),
     # models/qwen4_exp/experimental/moe_decode.py
     "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK": ("", "0"),
-    # models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py
-    "VLLM_TPU_DECODE_ROWS_GLUE": ("", "0"),
     # Registered. runner/tpu_runner.py load_model: the padding state exists
     # when the fused MoE decode kernel arms, so its padding mask can arm.
     "VLLM_TPU_PADDING_STATE_BEFORE_ARM": ("", "0", "false", "no", "off"),
@@ -898,6 +895,14 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    # FP4MK (megakernel/core/dma/pool_alias.py:fp4_decode_experts): unregistered
+    # so it keys the compile cache only when set; unset leaves factors unchanged.
+    fp4_decode = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
+    if fp4_decode:
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4_decode
+    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
+    if pe:
+        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
     for name, off in _TPU_COMPILE_ENV_KEYED_WHEN_ON.items():
         val = os.environ.get(name, "").strip()
         if val.lower() not in off:

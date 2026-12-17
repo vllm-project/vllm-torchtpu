@@ -309,6 +309,7 @@ PATCHES = (
         "vllm_torchtpu.worker.cpu_pinning:patch_worker_spawn_affinity",
         ("engine_core",),
     ),
+    Patch("vllm_torchtpu.worker.cpu_pinning:patch_api_server_affinity", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
