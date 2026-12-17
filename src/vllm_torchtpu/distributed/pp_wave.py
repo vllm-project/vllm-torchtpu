@@ -497,8 +497,13 @@ class PPWave:
                 f"PP wave rank {self.rank}: the forward produced no "
                 f"{missing} to hand on"
             )
-        # Summed in the model dtype; see the module docstring.
-        total = tensors[HIDDEN_STATES] + tensors[RESIDUAL]
+        # Summed in the model dtype; see the module docstring. A model that
+        # returns no residual (VLLM_TPU_QWEN4_PP_NO_RESIDUAL) hands on its
+        # hidden states as they are.
+        if RESIDUAL in tensors:
+            total = tensors[HIDDEN_STATES] + tensors[RESIDUAL]
+        else:
+            total = tensors[HIDDEN_STATES]
         outgoing = (total, *(tensors[key] for key in self.carried[1:]))
         padded = self._pad(outgoing, rows)
         if self.rank != 0:

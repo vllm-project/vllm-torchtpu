@@ -570,8 +570,13 @@ class PPRing:
                 f"PP ring rank {self.rank}: the forward produced no "
                 f"{missing} to hand on"
             )
-        # Summed in the model dtype; see pp_wave's module docstring.
-        total = tensors[HIDDEN_STATES] + tensors[RESIDUAL]
+        # Summed in the model dtype; see pp_wave's module docstring. A model
+        # that returns no residual (VLLM_TPU_QWEN4_PP_NO_RESIDUAL) hands on its
+        # hidden states as they are.
+        if RESIDUAL in tensors:
+            total = tensors[HIDDEN_STATES] + tensors[RESIDUAL]
+        else:
+            total = tensors[HIDDEN_STATES]
         outgoing = (total, *(tensors[key] for key in self.carried[1:]))
         # Sending a view would build its copy on the send thread; the copy is
         # made here, on the thread that traces the step.
