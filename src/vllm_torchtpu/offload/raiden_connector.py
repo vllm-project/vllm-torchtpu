@@ -111,6 +111,7 @@ from vllm_torchtpu.offload.raiden_store import (
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
 )
+from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -254,8 +255,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 "TPURaidenOffloadingConnector does not support "
                 "sync_load_budget_bytes: its loads always complete asynchronously."
             )
-        assert isinstance(self.manager, RaidenOffloadingManager)
-        self._raiden_manager: RaidenOffloadingManager = self.manager
+        assert isinstance(
+            self.manager, (RaidenOffloadingManager, TieredOffloadingManager)
+        )
+        self._raiden_manager: RaidenOffloadingManager | TieredOffloadingManager = (
+            self.manager
+        )
         self._fence_pending: dict[int, _ParkedStore] = {}
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
@@ -382,7 +387,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             else:
                 assert finished_job.req_id is not None
                 finished_loads[finished_job.job_id] = finished_job.req_id
-                if not finished_job.success:
+                if self._q38_is_failed_load(finished_job):
                     failed_load_req_ids.add(finished_job.req_id)
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
@@ -396,6 +401,42 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_load_jobs=finished_loads,
             failed_load_req_ids=failed_load_req_ids,
         )
+
+    # Log the first 20 failed host-tier loads, then every 100th, with cumulative counts.
+    _Q38_FAIL_LOG_FIRST = 20
+    _Q38_FAIL_LOG_EVERY = 100
+
+    def _q38_is_failed_load(self, finished_job) -> bool:
+        """Return True if ``finished_job`` should be reported as a failed load
+        on its request (``failed_recving``).
+
+        Runs the draft-failure hook (``_q38_draft_failure_hook``) on every
+        finished load and drains ``take_failed_load_groups``; a failure confined
+        to the draft window is diverted so the target load still succeeds.
+        """
+        hook = self.__dict__.get("_q38_draft_failure_hook")
+        diverted = bool(hook(self, finished_job)) if hook is not None else False
+        manager = self.__dict__.get("_raiden_manager")
+        if isinstance(manager, TieredOffloadingManager):
+            manager.take_failed_load_groups(finished_job.job_id)
+        if finished_job.success:
+            return False
+        tel = self.__dict__.setdefault("_q38_fixh_tel", {"failed_load_jobs": 0})
+        if diverted:
+            tel["draft_only_failures"] = tel.get("draft_only_failures", 0) + 1
+            return False
+        tel["failed_load_jobs"] += 1
+        n = tel["failed_load_jobs"]
+        if n <= self._Q38_FAIL_LOG_FIRST or n % self._Q38_FAIL_LOG_EVERY == 0:
+            logger.warning(
+                "Offload-tier load job %d (req %s) failed: %d device "
+                "blocks, reported per request (failed_recving) | cumulative %s",
+                finished_job.job_id,
+                finished_job.req_id,
+                len(getattr(finished_job, "failed_device_block_ids", ())),
+                tel,
+            )
+        return True
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
@@ -621,7 +662,9 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 )
                 for idx, pool_tensor in enumerate(pool_tensors)
             ]
-            for _ in offloading_config_module.get_offloading_group_ids(kv_cache_config)
+            for group_id in offloading_config_module.get_offloading_group_ids(
+                kv_cache_config
+            )
         ]
 
         self.connector_worker._init_worker(

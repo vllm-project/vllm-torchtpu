@@ -186,6 +186,11 @@
       "concise_description": "Argument `Self@TpuPipelineChunkScheduler` is not assignable to parameter `self` with type `PrefixAwareScheduler` in function `vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler._prefix_warmth`"
     },
     {
+      "path": "src/vllm_torchtpu/core/producer_draft_cache.py",
+      "name": "bad-assignment",
+      "concise_description": "`(self: Unknown, request: Unknown) -> tuple[KVCacheBlocks, int, int] | tuple[Unknown, int, *tuple[int, ...]]` is not assignable to attribute `get_computed_blocks` with type `(self: KVCacheManager, request: Request, max_cache_hit_length: int | None = None) -> tuple[KVCacheBlocks, int, int]`"
+    },
+    {
       "path": "src/vllm_torchtpu/distributed/kv_transfer/stage3_async.py",
       "name": "missing-module-attribute",
       "concise_description": "Could not import `host_phases` from `vllm_torchtpu.runner`"
@@ -1023,16 +1028,6 @@
     {
       "path": "src/vllm_torchtpu/offload/raiden_connector.py",
       "name": "missing-attribute",
-      "concise_description": "Object of class `GPULoadStoreSpec` has no attribute `keys`"
-    },
-    {
-      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `GPULoadStoreSpec` has no attribute `pinned`"
-    },
-    {
-      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
-      "name": "missing-attribute",
       "concise_description": "Object of class `TPURaidenOffloadingScheduler` has no attribute `host_resident_tokens`"
     },
     {
@@ -1044,6 +1039,16 @@
       "path": "src/vllm_torchtpu/offload/raiden_store.py",
       "name": "missing-attribute",
       "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/offload/tier_classes.py",
+      "name": "bad-override-param-name",
+      "concise_description": "Class member `TieredStoreOffloadingWorker.submit_store` overrides parent class `OffloadingWorker` in an inconsistent manner"
+    },
+    {
+      "path": "src/vllm_torchtpu/offload/tier_classes.py",
+      "name": "bad-override",
+      "concise_description": "Class member `TieredStoreOffloadingWorker.submit_load` overrides parent class `OffloadingWorker` in an inconsistent manner"
     },
     {
       "path": "src/vllm_torchtpu/platforms/tpu_platform.py",

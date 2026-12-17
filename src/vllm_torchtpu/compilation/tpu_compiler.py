@@ -188,6 +188,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_RESHARD_PORT_BASE",
     "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     "TPU_WORKER_ID",
+    # P/D producer draft-KV caching: host-side scheduling and transfer only.
+    "QWEN4_EXP_PD_DRAFT_CACHE",
+    "QWEN4_EXP_PD_DRAFT_KV",
     # Host VFIO device node selection; does not change the compiled XLA program.
     "TPU_VISIBLE_DEVICE_PATHS",
     # Pod/host orchestration identity under Kubernetes LeaderWorkerSet; varies
@@ -276,6 +279,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
     "VLLM_TPU_OFFLOAD_TIER_POLICY",
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
+    "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
