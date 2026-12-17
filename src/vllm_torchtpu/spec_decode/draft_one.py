@@ -822,11 +822,12 @@ class DraftOne(DraftAsm):
             return None
         draft_input_ids, gather_indices, num_rejected_out = out[:3]
         p._seed_extras[id(chunk)] = (out[3], out[4])
-        draft_input_ids, gather_indices = (
-            chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                draft_input_ids, gather_indices, num_valid_gathers=num_reqs
+        if chunk.pcp_draft_layout is not None:
+            draft_input_ids, gather_indices = (
+                chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                    draft_input_ids, gather_indices, num_valid_gathers=num_reqs
+                )
             )
-        )
         return draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out
 
     def _vfy_seed_args_cl(
@@ -843,10 +844,7 @@ class DraftOne(DraftAsm):
 
         if self._static() or chunk.draft_lengths is None:
             return None
-        if (
-            chunk.sequence_layout_plan.descriptor
-            != draft_asm.DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-        ):
+        if chunk.pcp_draft_layout is not None:
             return None
         args, base = self._vfy_seed_args_cl(
             chunk.draft_lengths,
