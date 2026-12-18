@@ -128,10 +128,10 @@ def fused_layer_input(
 ) -> list[torch.Tensor]:
     """``rms_norm(gate(block_attn_res(blocks, sum(partial), queries)), w)``,
     one ``[T, H]`` per norm weight, in ``partial``'s dtype; rows past
-    ``total`` are 0. With one norm weight, ``row_part`` ``(p, n)`` gives only
-    the rows of part ``p`` of ``n`` equal row parts, ``[T / n, H]``; a
-    ``partial`` term may then hold just those rows, as long as the first
-    block (or, with no blocks, the first ``partial`` term) holds all ``T``.
+    ``total`` are 0. ``row_part`` ``(p, n)`` gives only the rows of part
+    ``p`` of ``n`` equal row parts, ``[T / n, H]``; a ``partial`` term may
+    then hold just those rows, as long as the first block (or, with no
+    blocks, the first ``partial`` term) holds all ``T``.
 
     ``partial`` (one or two tensors, summed in fp32) is the last source;
     output ``o`` takes mix ``o``, or mix 0 with one query. ``gates`` holds
@@ -142,8 +142,6 @@ def fused_layer_input(
     num_outputs = len(norm_weights)
     if num_outputs not in (1, 3):
         raise ValueError(f"{num_outputs} outputs")
-    if num_outputs == 3 and row_part != (0, 1):
-        raise ValueError(f"Row part {row_part} of a three-output input")
     pad = partial[0]
     sources = [*blocks, *[pad] * (_MAX_BLOCKS - len(blocks))]
     sources += [partial[0], partial[-1]]
@@ -153,7 +151,9 @@ def fused_layer_input(
             return [
                 _norm1_op(*sources, queries, *norm_weights, total, *static, *row_part)
             ]
-        return list(_norm3_op(*sources, queries, *norm_weights, total, *static))
+        return list(
+            _norm3_op(*sources, queries, *norm_weights, total, *static, *row_part)
+        )
     if len(gates.blocks) > _MAX_MESSAGE_BLOCKS:
         raise ValueError(f"{len(gates.blocks)} message blocks")
     messages = [
@@ -166,7 +166,7 @@ def fused_layer_input(
     args = (*sources, queries, *norm_weights, total, *messages, gates.queries)
     if num_outputs == 1:
         return [_gated1_op(*args, *weights, *static, *row_part)]
-    return list(_gated3_op(*args, *weights, *static))
+    return list(_gated3_op(*args, *weights, *static, *row_part))
 
 
 def _mix(
@@ -252,6 +252,8 @@ def _norm3(
     num_blocks: int,
     num_partial: int,
     eps: float,
+    part: int,
+    num_parts: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     return tuple(
         _mix(
@@ -262,6 +264,7 @@ def _norm3(
             num_blocks,
             num_partial,
             eps,
+            row_part=(part, num_parts),
         )
     )
 
@@ -335,6 +338,8 @@ def _gated3(
     eps: float,
     num_message_blocks: int,
     query_offset: int,
+    part: int,
+    num_parts: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     return tuple(
         _mix(
@@ -350,6 +355,7 @@ def _gated3(
             (down0, down1, down2, forget_gain0, forget_gain1, forget_gain2),
             num_message_blocks,
             query_offset,
+            row_part=(part, num_parts),
         )
     )
 
@@ -361,14 +367,17 @@ _gated1_op = pallas.jax_op("pallas::inkling2_mini_attn_res_gated1", _gated1)
 _gated3_op = pallas.jax_op("pallas::inkling2_mini_attn_res_gated3", _gated3)
 
 
-def _fake_out(b0: torch.Tensor, num_parts: int = 1) -> torch.Tensor:
-    assert isinstance(num_parts, int) and num_parts >= 1, num_parts
-    return b0.new_empty((b0.shape[0] // num_parts, b0.shape[1]))
+def _fake_out(b0: torch.Tensor, part: int, num_parts: int) -> torch.Tensor:
+    assert isinstance(num_parts, int) and 0 <= part < num_parts, (part, num_parts)
+    # Sized as torch.chunk sizes the part (equal on the steps the kernel
+    # takes), so traced row parts of a step add up to its token count.
+    rows = b0.chunk(num_parts)[part]
+    return rows.new_empty(rows.shape)
 
 
 # The first source holds the step's every row (``fused_layer_input``); the
-# one-output ops end in the row part (part, num_parts).
-_norm1_op.register_fake(lambda *a: _fake_out(a[0], a[-1]))
-_norm3_op.register_fake(lambda *a: tuple(_fake_out(a[0]) for _ in range(3)))
-_gated1_op.register_fake(lambda *a: _fake_out(a[0], a[-1]))
-_gated3_op.register_fake(lambda *a: tuple(_fake_out(a[0]) for _ in range(3)))
+# ops end in the row part (part, num_parts).
+_norm1_op.register_fake(lambda *a: _fake_out(a[0], *a[-2:]))
+_norm3_op.register_fake(lambda *a: tuple(_fake_out(a[0], *a[-2:]) for _ in range(3)))
+_gated1_op.register_fake(lambda *a: _fake_out(a[0], *a[-2:]))
+_gated3_op.register_fake(lambda *a: tuple(_fake_out(a[0], *a[-2:]) for _ in range(3)))

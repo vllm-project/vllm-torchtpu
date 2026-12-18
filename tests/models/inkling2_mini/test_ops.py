@@ -27,6 +27,12 @@ import pytest
 import torch
 from jax.experimental.pallas import tpu as pltpu
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import (
+    DimDynamic,
+    ShapeEnv,
+    StatelessSymbolicContext,
+    statically_known_true,
+)
 
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
@@ -1039,13 +1045,16 @@ def test_real_tokens() -> None:
     assert traced(torch.empty(8, 4)).tolist() == [8]
 
 
+@pytest.mark.parametrize("num_outputs", [1, 3])
 @pytest.mark.parametrize("gated", [False, True])
 @pytest.mark.parametrize("real", [64, 40, 20])
 def test_fused_layer_input_row_parts(
-    monkeypatch: pytest.MonkeyPatch, gated: bool, real: int
+    monkeypatch: pytest.MonkeyPatch, gated: bool, real: int, num_outputs: int
 ) -> None:
-    """The two row halves of a one-output layer input, each read from the full
-    sources, are the whole input's rows bit for bit."""
+    """The two row halves of a layer input, each read from the full sources
+    or with the last partial term holding just the half's rows (as a row-half
+    step passes the attention output and the hidden state), are the whole
+    input's rows bit for bit."""
     _host_layer_input_ops(monkeypatch, block_tokens=16)
     gen = torch.Generator().manual_seed(1)
     tokens, hidden, rank = 64, 256, 64
@@ -1055,43 +1064,41 @@ def test_fused_layer_input_row_parts(
 
     blocks = [randn(tokens, hidden, scale=i + 1) for i in range(3)]
     partial = [randn(tokens, hidden, scale=1.5), randn(tokens, hidden)]
-    queries = randn(1, hidden, scale=0.05, dtype=torch.float32)
-    weights = [1 + randn(hidden, scale=0.1)]
+    queries = randn(num_outputs, hidden, scale=0.05, dtype=torch.float32)
+    weights = [1 + randn(hidden, scale=0.1) for _ in range(num_outputs)]
     gates = None
     if gated:
         gates = attn_res.MessageGates(
             blocks=[randn(tokens, hidden, scale=2.0)],
             last=randn(tokens, hidden, scale=0.7),
             queries=randn(4, hidden, scale=0.05, dtype=torch.float32),
-            query_offset=3,
-            down=[randn(rank, 2 * hidden, scale=0.05)],
-            forget_gain=[randn(2 * hidden, 128, scale=0.05)],
+            query_offset=4 - num_outputs,
+            down=[randn(rank, 2 * hidden, scale=0.05) for _ in range(num_outputs)],
+            forget_gain=[
+                randn(2 * hidden, 128, scale=0.05) for _ in range(num_outputs)
+            ],
         )
     total = torch.tensor([real], dtype=torch.int32)
 
-    def layer_input(row_part):
-        (out,) = attn_res.fused_layer_input(
-            blocks, partial, queries, weights, total, 1e-6, gates, row_part
+    def layer_input(partial, row_part):
+        return torch.stack(
+            attn_res.fused_layer_input(
+                blocks, partial, queries, weights, total, 1e-6, gates, row_part
+            )
         )
-        return out
 
-    halves = [layer_input((part, 2)) for part in range(2)]
-    assert all(h.shape == (tokens // 2, hidden) for h in halves)
-    whole = layer_input((0, 1))
-    np.testing.assert_array_equal(
-        torch.cat(halves).view(torch.int16).numpy(), whole.view(torch.int16).numpy()
-    )
-    # The last partial term given as just the part's rows (the attention
-    # output of a row-half step) reads the same rows.
-    last_halves = partial[-1].chunk(2)
-    local_halves = []
-    for part in range(2):
-        partial[-1] = last_halves[part]
-        local_halves.append(layer_input((part, 2)))
-    np.testing.assert_array_equal(
-        torch.cat(local_halves).view(torch.int16).numpy(),
-        whole.view(torch.int16).numpy(),
-    )
+    whole = layer_input(partial, (0, 1))
+    halves = [layer_input(partial, (part, 2)) for part in range(2)]
+    assert all(h.shape == (num_outputs, tokens // 2, hidden) for h in halves)
+    local = [
+        layer_input([partial[0], last], (part, 2))
+        for part, last in enumerate(partial[-1].chunk(2))
+    ]
+    for parts in (halves, local):
+        np.testing.assert_array_equal(
+            torch.cat(parts, dim=1).view(torch.int16).numpy(),
+            whole.view(torch.int16).numpy(),
+        )
 
 
 # --- torch entry points under Dynamo's fake tensors ----------------------------
@@ -1172,9 +1179,36 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
                 )  # fmt: skip
                 assert [o.shape for o in outs] == [h.shape] * num_outputs
                 assert all(o.dtype == h.dtype for o in outs)
-        # A row part whose last partial term holds only the part's rows.
-        for partial in ([h[: t // 2]], [h, h[: t // 2]]):
-            (out,) = attn_res.fused_layer_input(
-                [h], partial, torch.empty(1, 256), [w], total, 1e-6, None, (1, 2)
-            )
-            assert out.shape == (t // 2, 256)
+                # A row part whose partial terms may hold only the part's rows.
+                for partial in ([h[: t // 2]], [h, h[: t // 2]], [h[: t // 2]] * 2):
+                    outs = attn_res.fused_layer_input(
+                        [h], partial, torch.empty(num_outputs, 256),
+                        [w] * num_outputs, total, 1e-6, g, (1, 2),
+                    )  # fmt: skip
+                    assert [o.shape for o in outs] == [(t // 2, 256)] * num_outputs
+
+
+def test_traced_row_parts_add_up_to_the_step() -> None:
+    """Under a symbolic token count the row parts' traced sizes add up to the
+    step's, so tensors joined from the parts keep the step's token count (and
+    do not leave a second size symbol for the positions in the trace)."""
+    mode = FakeTensorMode(shape_env=ShapeEnv())
+    dims = StatelessSymbolicContext(
+        dynamic_sizes=[DimDynamic.DYNAMIC, DimDynamic.STATIC]
+    )
+    h = mode.from_tensor(
+        torch.empty(64, 256, dtype=torch.bfloat16), symbolic_context=dims
+    )
+    with mode:
+        total = torch.empty(1, dtype=torch.int32)
+        w = torch.empty(256, dtype=torch.bfloat16)
+        for num_outputs in (1, 3):
+            parts = [
+                attn_res.fused_layer_input(
+                    [h], [h_part], torch.empty(num_outputs, 256),
+                    [w] * num_outputs, total, 1e-6, None, (part, 2),
+                )[0]
+                for part, h_part in enumerate(h.chunk(2))
+            ]  # fmt: skip
+            rows = sum(p.shape[0] for p in parts)
+            assert statically_known_true(rows == h.shape[0])

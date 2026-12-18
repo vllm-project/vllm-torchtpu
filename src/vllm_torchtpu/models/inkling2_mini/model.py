@@ -111,13 +111,14 @@ def _config(vllm_config: VllmConfig) -> Inkling2LoopTextConfig:
     return config
 
 
-# Steps of at least this many (padded) tokens run in two row halves from the
-# attention output projection through the MoE-out conv, each half's attention
-# output and MoE output with its own all-reduce, so one half's all-reduce runs
-# while the other half computes. That needs the libtpu flags to offload a
-# half's all-reduce, bf16 [4096, 2304] (18.9 MB), to the SparseCore and to
-# keep the halves' all-reduces apart (XLA otherwise merges them into one that
-# waits for both halves), so without those flags the step runs whole.
+# Steps of at least this many (padded) tokens carry the hidden state in two row
+# halves; every layer runs everything but its attention core per half, each
+# half's attention output and MoE output with its own all-reduce, so one
+# half's all-reduce runs while the other half computes. That needs the libtpu
+# flags to offload a half's all-reduce, bf16 [4096, 2304] (18.9 MB), to the
+# SparseCore and to keep the halves' all-reduces apart (XLA otherwise merges
+# them into one that waits for both halves), so without those flags the step
+# runs whole.
 ROW_HALVES_MIN_TOKENS = 8192
 
 
@@ -256,6 +257,17 @@ def _kv_head_linear(
     # pyrefly: ignore[missing-attribute]
     layer.weight.weight_loader = head_shard_loader(total_heads)
     return layer
+
+
+def _whole(parts: Sequence[torch.Tensor]) -> torch.Tensor:
+    """The tensor whose consecutive row parts are ``parts``."""
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
+def _project(layer: nn.Module, parts: Sequence[torch.Tensor]) -> torch.Tensor:
+    """``layer``'s output of the rows given as consecutive row parts, one
+    call per part."""
+    return _whole([layer(x)[0] for x in parts])
 
 
 def _fused_inputs_supported(config: Inkling2LoopTextConfig) -> bool:
@@ -419,30 +431,32 @@ class Inkling2Attention(nn.Module):
             )
 
     def _dynamic_taps(
-        self, proj: ReplicatedLinear | None, x: torch.Tensor
+        self, proj: ReplicatedLinear | None, xs: Sequence[torch.Tensor]
     ) -> torch.Tensor | None:
         if proj is None:
             return None
-        taps, _ = proj(x)
-        return taps.float().view(x.shape[0], self.num_kv_heads, self.kernel_size)
+        taps = _project(proj, xs)
+        return taps.float().view(-1, self.num_kv_heads, self.kernel_size)
 
     def forward(
         self,
-        xq: torch.Tensor,
-        xk: torch.Tensor,
-        xv: torch.Tensor,
+        xq: Sequence[torch.Tensor],
+        xk: Sequence[torch.Tensor],
+        xv: Sequence[torch.Tensor],
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
-        num_parts: int = 1,
     ) -> tuple[list[torch.Tensor], ConvPlanes | None]:
-        """The attention output, projected per consecutive row part (each part
-        with its own all-reduce), and the visit's conv-state planes
-        (``Inkling2ConvState.conv_pair``)."""
-        num_tokens, dtype = xq.shape[0], xq.dtype
+        """The attention output of inputs given as consecutive row parts,
+        projected per part (each part with its own all-reduce), and the
+        visit's conv-state planes (``Inkling2ConvState.conv_pair``). The input
+        projections run per part too, so a part's projections need not wait
+        for the other parts."""
+        num_parts, dtype = len(xq), xq[0].dtype
+        num_tokens = sum(x.shape[0] for x in xq)
         conv_state = caches.conv_state
-        q, _ = self.wq_du(xq)
+        q = _project(self.wq_du, xq)
         q = l2_clip(q.view(num_tokens, self.num_heads, -1), self.qk_clip, self.q_scale)
-        rel, _ = self.wr_du(xq)
+        rel = _project(self.wr_du, xq)
         rel = l2_clip(
             rel.view(num_tokens, self.num_heads, -1), self.rel_clip, self.r_scale
         )
@@ -451,8 +465,8 @@ class Inkling2Attention(nn.Module):
             q = (q.float() * tau[:, None, None]).to(dtype)
             rel = (rel.float() * tau[:, None, None]).to(dtype)
 
-        k, _ = self.wk_dv(xk)
-        v, _ = self.wv_dv(xv)
+        k = _project(self.wk_dv, xk)
+        v = _project(self.wv_dv, xv)
         dyn_taps = None
         if not self.is_local:
             dyn_taps = (
@@ -464,14 +478,19 @@ class Inkling2Attention(nn.Module):
         )
         k = l2_clip(k.view(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(dtype)
         v = rms_norm(v.view(num_tokens, self.num_kv_heads, -1), None, self.eps, dtype)
-        sink, _ = self.attn_sink_proj(xq)
+        sink = _project(self.attn_sink_proj, xq)
 
         out = self._attend(q, k, v, rel, sink.float(), caches)
-        gate, _ = self.gate_attn(xq)
-        out = (out.reshape(num_tokens, -1).float() * torch.sigmoid(gate.float())).to(
-            dtype
+        # Gated per part, so each part's gate stays fused into its projection.
+        parts = zip(
+            out.reshape(num_tokens, -1).chunk(num_parts),
+            (self.gate_attn(x)[0] for x in xq),
+            strict=True,
         )
-        return [self.wo_ud(part)[0] for part in out.chunk(num_parts)], planes
+        return [
+            self.wo_ud((o.float() * torch.sigmoid(g.float())).to(dtype))[0]
+            for o, g in parts
+        ], planes
 
     def _attend(
         self,
@@ -550,9 +569,6 @@ class Inkling2MoE(nn.Module):
             activation_situ_linear_beta=config.mlp_up_softcap,
             router_logits_dtype=self.gate.out_dtype,
             prefix=f"{prefix}.experts",
-        )
-        self.row_halves = row_halves_allowed(
-            config.hidden_size, vllm_config.model_config.dtype
         )
 
     def forward(self, parts: Sequence[torch.Tensor]) -> list[torch.Tensor]:
@@ -658,18 +674,27 @@ class Inkling2DecoderLayer(nn.Module):
 
     def forward(
         self,
-        h: torch.Tensor,
+        h_parts: Sequence[torch.Tensor],
         blocks: Sequence[torch.Tensor],
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
         num_tokens: torch.Tensor,
         message_source: tuple[Sequence[torch.Tensor], torch.Tensor] | None = None,
         message_queries: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """``h`` the layer input, ``blocks`` the completed blocks so far,
-        ``num_tokens`` the step's real tokens (int32 ``[1]``); a core layer's
-        pass >= 1 reads its (q, k, v, mlp) messages from ``message_source``
-        (the previous pass's blocks and output) with ``message_queries``."""
+    ) -> list[torch.Tensor]:
+        """``h_parts`` the layer input as consecutive row parts (one, or a big
+        step's halves: ``Inkling2LoopModel.forward``), ``blocks`` the
+        completed blocks so far, ``num_tokens`` the step's real tokens (int32
+        ``[1]``); a core layer's pass >= 1 reads its (q, k, v, mlp) messages
+        from ``message_source`` (the previous pass's blocks and output) with
+        ``message_queries``. Returns the layer output in the same row parts.
+
+        Each part runs its own layer inputs, attention output projection (and
+        all-reduce), convs and MoE (and all-reduce); only the attention core
+        takes all rows. So one part's work runs while the other part's
+        all-reduces are in flight."""
+        num_parts = len(h_parts)
+        h = _whole(h_parts)
         dtype = h.dtype
         gates = self.message_gates
         if message_source is not None:
@@ -684,16 +709,21 @@ class Inkling2DecoderLayer(nn.Module):
                 *message_source, message_queries, self.eps
             )
         if fused and self.attn_query is not None:
-            xq, xk, xv = self._fused_inputs(
-                blocks=blocks,
-                partial=[h],
-                queries=self.attn_query,
-                norms=norms,
-                num_tokens=num_tokens,
-                message_source=message_source,
-                message_queries=message_queries,
-                kinds=MESSAGE_KINDS[:3],
-            )
+            part_inputs = [
+                self._fused_inputs(
+                    blocks=blocks,
+                    partial=[h_part],
+                    queries=self.attn_query,
+                    norms=norms,
+                    num_tokens=num_tokens,
+                    message_source=message_source,
+                    message_queries=message_queries,
+                    kinds=MESSAGE_KINDS[:3],
+                    row_part=(part, num_parts),
+                )
+                for part, h_part in enumerate(h_parts)
+            ]
+            xq, xk, xv = (list(x) for x in zip(*part_inputs, strict=True))
         else:
             if self.attn_query is None:
                 inputs = [h] * len(norms)
@@ -709,26 +739,25 @@ class Inkling2DecoderLayer(nn.Module):
                     gates[kind](x, m)
                     for kind, x, m in zip(MESSAGE_KINDS, inputs, messages, strict=False)
                 ]
-            xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
-        # Big steps (ROW_HALVES_MIN_TOKENS) run in row halves from the
-        # attention output projection through the MoE-out conv: a half's
-        # all-reduce runs while the other half computes.
-        num_parts = 2 if self.mlp.row_halves and _big_step(h.shape[0]) else 1
+            xq, xk, xv = (
+                list(norm(x, dtype).chunk(num_parts))
+                for norm, x in zip(norms, inputs, strict=True)
+            )
         # planes: the visit's conv states, read once by the key/value convs.
-        a_parts, planes = self.attn(
-            xq, xk, xv, None if self.is_local else tau, caches, num_parts
-        )
+        a_parts, planes = self.attn(xq, xk, xv, None if self.is_local else tau, caches)
         a_parts = caches.conv_state.conv_rows(
             a_parts, self.attn_taps, ConvStream.ATTN_OUT, planes
         )
-        a = a_parts[0] if num_parts == 1 else torch.cat(a_parts)
 
         if self.is_block_boundary:
             blocks = [*blocks, h]
-            residual = []
+            residuals = [[] for _ in h_parts]
         else:
-            residual = [h]
-        partial = functools.reduce(torch.add, (t.float() for t in [*residual, a]))
+            residuals = [[h_part] for h_part in h_parts]
+        partials = [
+            functools.reduce(torch.add, (t.float() for t in [*residual, a_part]))
+            for residual, a_part in zip(residuals, a_parts, strict=True)
+        ]
         if fused:
             mlp_parts = [
                 self._fused_inputs(
@@ -742,24 +771,26 @@ class Inkling2DecoderLayer(nn.Module):
                     kinds=MESSAGE_KINDS[3:],
                     row_part=(part, num_parts),
                 )[0]
-                for part, a_part in enumerate(a_parts)
+                for part, (residual, a_part) in enumerate(
+                    zip(residuals, a_parts, strict=True)
+                )
             ]
         else:
             (mlp_x,) = attn_res.block_attn_res(
-                blocks, partial, self.mlp_query, self.eps
+                blocks, _whole(partials), self.mlp_query, self.eps
             )
             if messages is not None:
                 assert gates is not None
                 mlp_x = gates["mlp"](mlp_x, messages[3])
             mlp_parts = list(self.mlp_norm(mlp_x, dtype).chunk(num_parts))
-        # Row blocks stay apart through the conv, so the first block's conv
-        # runs while the second block's all-reduce is still in flight.
         parts = self.mlp(mlp_parts)
         parts = caches.conv_state.conv_rows(
             parts, self.mlp_taps, ConvStream.MLP_OUT, planes
         )
-        out = parts[0] if len(parts) == 1 else torch.cat(parts)
-        return (partial + out.float()).to(dtype)
+        return [
+            (partial + out.float()).to(dtype)
+            for partial, out in zip(partials, parts, strict=True)
+        ]
 
     def _fused_inputs(
         self,
@@ -839,6 +870,7 @@ class Inkling2LoopModel(nn.Module):
         self.norm = Inkling2RMSNorm(hidden, self.eps)
         self.output_query = _parameter((1, hidden), torch.float32, _load_query)
         self.fusable = _fused_inputs_supported(config)
+        self.row_halves = row_halves_allowed(hidden, vllm_config.model_config.dtype)
         # The (q, k, v, mlp) message queries of each core layer.
         self.message_queries = (
             _parameter(
@@ -872,32 +904,36 @@ class Inkling2LoopModel(nn.Module):
         layers = cast(Sequence[Inkling2DecoderLayer], self.layers)
         visits = cast(Sequence[Inkling2VisitCaches], self.visits)
         core = self.config.loop_core_layers
-        h, blocks = inputs_embeds, []
+        step_tokens = inputs_embeds.shape[0]
+        # Big steps (ROW_HALVES_MIN_TOKENS) carry the hidden state in row
+        # halves between the layers.
+        num_parts = 2 if self.row_halves and _big_step(step_tokens) else 1
+        h_parts, blocks = list(inputs_embeds.chunk(num_parts)), []
         metadata = runtime_metadata(visits[0].attn.layer_name)
         num_tokens = attn_res.real_tokens(
             None if metadata is None else metadata.query_start_loc,
             None if metadata is None else metadata.request_distribution,
-            h.shape[0],
-            h.device,
+            step_tokens,
+            inputs_embeds.device,
         )
-        pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
+        pre_loop: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None
         message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None
         for visit, i in enumerate(self.visit_layer_ids):
             if i == core.start and core:
                 if pre_loop is None:
-                    pre_loop = h, blocks
+                    pre_loop = h_parts, blocks
                 else:
                     # Pass >= 1 restarts from the prelude's output and reads
                     # the previous pass: its blocks past its first core block
                     # (whose input, the prelude's output, every pass shares)
                     # and its output.
-                    message_source = blocks[len(pre_loop[1]) + 1 :], h
-                    h, blocks = pre_loop
+                    message_source = blocks[len(pre_loop[1]) + 1 :], _whole(h_parts)
+                    h_parts, blocks = pre_loop
             gated = message_source is not None and i in core
             if gated:
                 assert self.message_queries is not None
             out = layers[i](
-                h,
+                h_parts,
                 blocks,
                 tau,
                 visits[visit],
@@ -906,8 +942,9 @@ class Inkling2LoopModel(nn.Module):
                 self.message_queries[i - core.start] if gated else None,
             )
             if layers[i].is_block_boundary:
-                blocks = [*blocks, h]
-            h = out
+                blocks = [*blocks, _whole(h_parts)]
+            h_parts = out
+        h = _whole(h_parts)
         if self.fusable and attn_res.use_fused(h.shape[0]):
             (final,) = attn_res.fused_layer_input(
                 blocks, [h], self.output_query, [self.norm.weight], num_tokens, self.eps
