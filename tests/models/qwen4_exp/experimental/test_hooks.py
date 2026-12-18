@@ -17,6 +17,7 @@ from unittest import mock
 
 import pytest
 
+import vllm_torchtpu.models.qwen4_exp.experimental as pkg
 from vllm_torchtpu.models.qwen4_exp.experimental import hooks
 
 
@@ -78,14 +79,14 @@ def test_setup_runs_first_in_the_runner_init():
         raise _Stop
 
     cfg = mock.MagicMock()
-    cfg.model_config.architecture = hooks.QWEN4_EXP_ARCHITECTURES[0]
+    cfg.model_config.architecture = pkg.ARCHITECTURES[0]
     with (
         mock.patch.dict(model_adapters._FACTORIES),
         mock.patch.dict(model_adapters._SETUPS),
         pytest.raises(_Stop),
     ):
         model_adapters.register_model_adapter(
-            hooks.QWEN4_EXP_ARCHITECTURES, hooks.make_adapter, setup=setup
+            pkg.ARCHITECTURES, hooks.make_adapter, setup=setup
         )
         TPUModelRunner(cfg, None, profiler_rank=0, profiler_world_size=1)
     assert order == ["setup"]

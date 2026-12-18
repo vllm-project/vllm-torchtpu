@@ -14,8 +14,8 @@
 # pyrefly: ignore-errors
 """Shared-core interface implementations for experimental Qwen3.8-Flash.
 
-This package's `register()` (`experimental/__init__.py`) registers the
-architectures and the MTP draft by path, and the runner hooks
+This package's `register()` (`experimental/__init__.py`) registers the tier's
+architecture by path, and the runner hooks
 (`make_adapter`, `setup_runner`) through functions that import this package
 on first use (the model directory contract). `setup_runner` calls
 `register_runtime()` before the stock runner builds anything, in every
@@ -23,11 +23,6 @@ process that serves the model.
 """
 
 from . import plan
-
-QWEN4_EXP_ARCHITECTURES = (
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
-)
 
 
 def make_adapter(runner):
