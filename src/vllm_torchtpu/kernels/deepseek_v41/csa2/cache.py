@@ -259,6 +259,13 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
     Four streams with either bank count: two streams on a split pool took
     41.3 us against 33.5 us for 128 prefill rows (65,536 ids) on v7x; eight
     streams with four slots hung.
+
+    Neighbouring prefill rows select mostly the same records, and concurrent
+    reads of one record queue behind each other. So each subcore gathers a
+    contiguous run of units (rows), which keeps the rows gathered at once far
+    apart, and starts each unit at its own step, so that subcores holding
+    alike rows read different records at a time. Neither changes what is
+    written where.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -275,6 +282,7 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
     padding = -count % block
     if into is not None and padding:
         raise ValueError("In-place CSA2 gathers need whole SparseCore blocks")
+    units = (count + padding) // block  # per subcore
     first = row * records.shape[1]
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     zero_rows = 2 * cores * streams * lanes
@@ -305,12 +313,19 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
         steps = subchunks // streams
 
         def outer(ids):
-            base = (pl.program_id(0) * cores + core) * subchunks * lanes
+            base = (core * units + pl.program_id(0)) * subchunks * lanes
+
+            def place(step):
+                # Id group of the unit this step gathers and writes; slots follow
+                # the step.
+                return (step + core) % steps
 
             def gather(step, wait=False):
                 slot = step % slots
                 for stream in range(streams):
-                    selected = ids[pl.ds((step * streams + stream) * lanes, lanes)]
+                    selected = ids[
+                        pl.ds((place(step) * streams + stream) * lanes, lanes)
+                    ]
                     targets = []
                     for bank in range(len(words)):
                         own = (selected >= 0) & (
@@ -353,7 +368,7 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
             def write(step, wait=False):
                 slot = step % slots
                 for stream in range(streams):
-                    offset = first + base + (step * streams + stream) * lanes
+                    offset = first + base + (place(step) * streams + stream) * lanes
                     for kind, (src, dst) in enumerate(
                         ((word_buf, word_out), (scale_buf, scale_out))
                     ):
@@ -386,9 +401,9 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
 
         pltpu.emit_pipeline(
             outer,
-            grid=((count + padding) // block,),
+            grid=(units,),
             in_specs=(
-                pl.BlockSpec((lanes * subchunks,), lambda b: (b * cores + core,)),
+                pl.BlockSpec((lanes * subchunks,), lambda b: (core * units + b,)),
             ),
         )(ids_ref)
 
