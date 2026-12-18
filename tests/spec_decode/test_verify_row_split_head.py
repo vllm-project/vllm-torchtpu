@@ -82,7 +82,7 @@ def test_rows_reach_their_rank(vocab):
             )
             runner = SimpleNamespace(
                 model=model,
-                _fused_logit_rows_all_to_all=lambda x, pad_lanes, tile_rows: None,
+                _fused_logit_rows_fit=lambda rows, x, tile_rows: False,
             )
             with (
                 mock.patch.object(tpu_runner, "_tp_all_to_all", a2a),
@@ -164,3 +164,30 @@ def test_wrong_bonus_block_is_caught(monkeypatch):
             not torch.equal(o, expected) for o, _ in _rows_run(batch, fault="bonus")
         )
     assert caught
+
+
+@pytest.mark.parametrize(
+    "synthetic,full_verify,rows,applies",
+    [
+        (True, True, 32, True),
+        (False, False, 32, True),
+        (True, False, 32, False),  # the synthetic one-row recovery: no split
+        (True, True, 16, False),  # below TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
+        (True, True, 36, False),  # rows that do not divide over the ranks
+    ],
+)
+def test_split_head_gate_is_the_samplers(
+    monkeypatch, synthetic, full_verify, rows, applies
+):
+    """The split head takes a verify exactly when the rejection sampler would
+    split its rows (`RejectionSampler.row_split_applies`)."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", str(int(full_verify)))
+    monkeypatch.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", "32")
+    sampler = rs.RejectionSampler()
+    sampler.synthetic_mode = synthetic
+    sampler.verify_row_split = (torch.tensor([0], dtype=torch.int32), TP)
+    runner = SimpleNamespace(_verify_head_split=True, rejection_sampler=sampler)
+    fits = tpu_runner.TPUModelRunner._verify_head_split_fits
+    assert sampler.row_split_applies(rows) == applies
+    assert fits(runner, rows, 64) == applies
+    assert not fits(runner, 32, 12)  # bonus rows that do not divide

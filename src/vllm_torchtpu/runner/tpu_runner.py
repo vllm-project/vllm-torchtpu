@@ -136,6 +136,7 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     _synthetic_sample_rows_and_assemble_keyed_impl,
     _synthetic_verify_rows_rng_impl,
     initial_rng_counter,
+    log_row_split,
     random_rejection_sample_keyed,
     random_rejection_sample_keyed_rows,
     synthetic_sample_and_assemble,
@@ -5482,14 +5483,14 @@ class TPUModelRunner(GPUModelRunner):
     def _verify_head_split_fits(self, target_rows: int, bonus_rows: int) -> bool:
         """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD is armed and a verify of these row
         counts splits its target rows as the rejection sampler does
-        (`RejectionSampler._row_split_args`) and its bonus rows evenly."""
-        from vllm.distributed import get_tensor_model_parallel_world_size
-
-        tp = get_tensor_model_parallel_world_size()
+        (`RejectionSampler.row_split_applies`) and its bonus rows evenly."""
+        if not self._verify_head_split:
+            return False
+        assert self.rejection_sampler is not None
+        assert self.rejection_sampler.verify_row_split is not None
+        tp = self.rejection_sampler.verify_row_split[1]
         return (
-            self._verify_head_split
-            and target_rows % tp == 0
-            and target_rows >= envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
+            self.rejection_sampler.row_split_applies(target_rows)
             and bonus_rows % tp == 0
         )
 
@@ -6095,6 +6096,10 @@ class TPUModelRunner(GPUModelRunner):
         assert self.rejection_sampler.verify_row_split is not None
         assert md.draft_token_ids is not None and md.split_bonus_logits is not None
         self._log_spec_glue_once("TPU_SPEC_VERIFY_ROW_SPLIT_HEAD")
+        tp = self.rejection_sampler.verify_row_split[1]
+        log_row_split(
+            int(md.target_logits_indices.shape[0]), int(target_rows.shape[-1]), tp
+        )
         req_temperatures, req_top_k, req_top_p = self._padded_sampling_params(
             cur_start_idx,
             cur_end_idx,
@@ -10907,24 +10912,46 @@ class TPUModelRunner(GPUModelRunner):
             [target_logits_indices.view(tp, -1), bonus_logits_indices.view(tp, -1)],
             dim=1,
         ).view(-1)
-        recv = self._fused_logit_rows_all_to_all(
-            selected.index_select(0, both), False, num_rows
-        )
-        if recv is None:
+        if self._fused_logit_rows_fit(both.shape[0], selected, num_rows):
+            recv = self._fused_logit_rows_all_to_all(
+                selected.index_select(0, both), False, num_rows
+            )
+        elif self._fused_logit_rows_fit(
+            target_logits_indices.shape[0], selected, num_rows
+        ) and self._fused_logit_rows_fit(
+            bonus_logits_indices.shape[0], selected, num_rows
+        ):
             target = self._fused_logit_rows_all_to_all(
                 selected.index_select(0, target_logits_indices), False, num_rows
             )
             bonus = self._fused_logit_rows_all_to_all(
                 selected.index_select(0, bonus_logits_indices), False, num_rows
             )
-            if target is not None and bonus is not None:
-                return _rank_logit_rows(bonus, vocab), _rank_logit_rows(target, vocab)
+            assert target is not None and bonus is not None
+            return _rank_logit_rows(bonus, vocab), _rank_logit_rows(target, vocab)
+        else:
             shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
             recv = _tp_all_to_all(
                 shard.index_select(0, both).view(tp, -1, shard.shape[1])
             )
+        assert recv is not None
         rows = _rank_logit_rows(recv, vocab)
         return rows[target_per_rank:], rows[:target_per_rank]
+
+    def _fused_logit_rows_fit(
+        self, rows: int, selected: torch.Tensor, tile_rows: int | None = None
+    ) -> bool:
+        """Whether `_fused_logit_rows_all_to_all` takes ``rows`` rows like
+        ``selected`` (a static shape test)."""
+        head = self.model._modules.get("lm_head")
+        method = None if head is None else head.__dict__.get("quant_method")
+        if method is None or method.__dict__.get("a2a") is None:
+            return False
+        from vllm_torchtpu.layers.adapter import lm_head_stream
+
+        return (
+            lm_head_stream.all_to_all_tile(head, rows, selected, tile_rows) is not None
+        )
 
     def _fused_logit_rows_all_to_all(
         self,

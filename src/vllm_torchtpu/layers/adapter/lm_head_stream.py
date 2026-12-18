@@ -118,25 +118,35 @@ def logit_rows_all_to_all(
     bit (a logit's rounding depends on the tile, not on the other rows).
     None when it is not armed or the call does not fit it (a static shape
     test: the caller takes that path)."""
-    method = head.__dict__.get("quant_method")
-    if not isinstance(method, StreamLMHeadMethod):
-        return None
-    a2a = method.a2a
-    rows = x.shape[0]
-    if a2a is None or rows % a2a.n:
-        return None
-    out_rows = kernel.a2a_out_rows(rows)
-    if tile_rows is None:
-        bv = method.block(rows, x, head.weight, out_rows)
-    else:
-        bv = method.block(tile_rows, x, head.weight)
-        if bv is not None and not method.fits(rows, x, head.weight, bv, out_rows):
-            bv = None
+    bv = all_to_all_tile(head, x.shape[0], x, tile_rows)
     if bv is None:
         return None
+    a2a = head.quant_method.a2a
     out = a2a.ops[bv](x.contiguous(), head.weight, a2a.rank)
     vocab = head.weight.shape[0]
     return out[..., : -(-vocab // 128) * 128 if pad_lanes else vocab]
+
+
+def all_to_all_tile(
+    head: torch.nn.Module,
+    rows: int,
+    x: torch.Tensor,
+    tile_rows: int | None = None,
+) -> int | None:
+    """The weight tile `logit_rows_all_to_all` runs ``rows`` rows of ``x``'s
+    dtype at, or None when it does not take them."""
+    method = head.__dict__.get("quant_method")
+    if not isinstance(method, StreamLMHeadMethod):
+        return None
+    if method.a2a is None or rows % method.a2a.n:
+        return None
+    out_rows = kernel.a2a_out_rows(rows)
+    if tile_rows is None:
+        return method.block(rows, x, head.weight, out_rows)
+    bv = method.block(tile_rows, x, head.weight)
+    if bv is None or not method.fits(rows, x, head.weight, bv, out_rows):
+        return None
+    return bv
 
 
 @dataclasses.dataclass(frozen=True)

@@ -35,6 +35,23 @@ PLACEHOLDER_TOKEN_ID = -1
 TEMPERATURE_EPS = 1e-9
 
 
+def log_row_split(rows: int, vocab: int, tp: int) -> None:
+    """Compliance proof of TPU_SPEC_VERIFY_ROW_SPLIT, once per shape: every
+    verify row (requests x (K + 1), the full vocabulary each) is computed;
+    only the rows are divided."""
+    if (rows, tp) not in _ROW_SPLIT_LOGGED:
+        _ROW_SPLIT_LOGGED.add((rows, tp))
+        logger.warning(
+            "TPU_SPEC_VERIFY_ROW_SPLIT=1: %d verify rows x vocab %d "
+            "split over %d TP ranks (%d rows each, total computed rows %d)",
+            rows,
+            vocab,
+            tp,
+            rows // tp,
+            rows,
+        )
+
+
 class RejectionSampler:
     """Torch-based rejection sampler for speculative decoding on TPU."""
 
@@ -256,45 +273,42 @@ class RejectionSampler:
             self.synthetic_mode,
         )
 
-    def _row_split_args(
-        self, target_logits: torch.Tensor, draft_probs: torch.Tensor | None
-    ) -> tuple[torch.Tensor, int] | tuple[()]:
-        """``(rank, tp)`` for `_random_rejection_sample_with_segment` when
-        TPU_SPEC_VERIFY_ROW_SPLIT splits this verify's rows over the TP
-        ranks: the rows divide evenly, no draft distribution (its rows would
-        need the same split), and the full verify work runs (not the
-        synthetic one-row recovery). Else no extra arguments."""
+    def row_split_applies(self, rows: int, draft_probs: bool = False) -> bool:
+        """Whether TPU_SPEC_VERIFY_ROW_SPLIT splits a verify of ``rows`` rows
+        over the TP ranks: the rows divide evenly, no draft distribution (its
+        rows would need the same split), and the full verify work runs (not
+        the synthetic one-row recovery)."""
         from vllm_torchtpu import envs
 
         split = self.verify_row_split
-        if (
+        return not (
             split is None
-            or draft_probs is not None
-            or target_logits.shape[0] % split[1] != 0
+            or draft_probs
+            or rows % split[1] != 0
             or (self.synthetic_mode and not envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER)
             # TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: small buckets stay unsplit
             # (one row per rank is slower than the whole program). The row
             # count is the bucket's static shape, so every rank and the
             # precompile decide alike.
-            or target_logits.shape[0] < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
+            or rows < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
+        )
+
+    def _row_split_args(
+        self, target_logits: torch.Tensor, draft_probs: torch.Tensor | None
+    ) -> tuple[torch.Tensor, int] | tuple[()]:
+        """``(rank, tp)`` for `_random_rejection_sample_with_segment` when
+        TPU_SPEC_VERIFY_ROW_SPLIT splits this verify's rows over the TP ranks
+        (`row_split_applies`). Else no extra arguments."""
+        split = self.verify_row_split
+        if split is None or not self.row_split_applies(
+            target_logits.shape[0], draft_probs is not None
         ):
             return ()
         if not torch.compiler.is_compiling():
-            # Compliance proof: every verify row (requests x (K + 1), the full
-            # vocabulary each) is computed; only the rows are divided. Eager
-            # only: int() of a traced size would specialize it.
-            rows, tp = int(target_logits.shape[0]), int(split[1])
-            if (rows, tp) not in _ROW_SPLIT_LOGGED:
-                _ROW_SPLIT_LOGGED.add((rows, tp))
-                logger.warning(
-                    "TPU_SPEC_VERIFY_ROW_SPLIT=1: %d verify rows x vocab %d "
-                    "split over %d TP ranks (%d rows each, total computed rows %d)",
-                    rows,
-                    int(target_logits.shape[-1]),
-                    tp,
-                    rows // tp,
-                    rows,
-                )
+            # Eager only: int() of a traced size would specialize it.
+            log_row_split(
+                int(target_logits.shape[0]), int(target_logits.shape[-1]), split[1]
+            )
         return split
 
 
