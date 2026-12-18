@@ -21,6 +21,7 @@ Default off: zero timing calls in ``TPURaidenConnectorWorker``. When
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable
 
 from vllm.logger import init_logger
@@ -42,7 +43,7 @@ def charge(name: str, ns: int) -> None:
     if not _CHARGE_RESOLVED:
         _CHARGE_RESOLVED = True
         try:
-            from vllm_torchtpu.runner import host_phases as _hp
+            _hp = importlib.import_module("vllm_torchtpu.runner.host_phases")
 
             _CHARGE_FN = _hp.charge
         except ImportError:

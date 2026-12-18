@@ -3483,8 +3483,7 @@ class TPURaidenConnectorWorker:
             self._stage3_arm_parked_finish,
         )
         if self.vllm_config.speculative_config is not None and any(
-            not req_meta.registered_ahead
-            for req_meta in metadata.reqs_to_send.values()
+            not req_meta.registered_ahead for req_meta in metadata.reqs_to_send.values()
         ):
             # Enqueue the blocking path's materialization set without waiting;
             # the event behind it covers every write enqueued so far.
