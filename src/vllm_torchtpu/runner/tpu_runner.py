@@ -108,7 +108,10 @@ from vllm_torchtpu.layers.adapter.sample.fused_greedy_head import (
     FusedGreedyHead,
     GreedyTokenIds,
 )
-from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    SAMPLING_EPS,
+    RejectionSampler,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -152,6 +155,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     SpecLogprobsChunk,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.draft_logits_cache import DraftLogitsCache
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
@@ -472,9 +476,8 @@ def _build_kv_connector_output(
     return KVConnectorOutput(**kwargs)
 
 
-# Smallest output size
-MIN_NUM_SEQS = 8
-SAMPLING_EPS = 1e-5
+# Smallest output size (single definition in utils so HBM reserve sizing matches).
+MIN_NUM_SEQS = utils.MIN_NUM_SEQS
 
 
 def _get_sequence_layout_planner_for_runner(runner: Any):
@@ -859,7 +862,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         # InputBatch needs to work with sampling tensors greater than padding
         # to avoid dynamic shapes. Also, avoid suboptimal alignment.
-        self.max_num_reqs = max(self.max_num_reqs, MIN_NUM_SEQS)
+        self.max_num_reqs = utils.effective_max_num_reqs(self.max_num_reqs)
         # TPUPlatform sets compile_sizes to the token padding buckets, so they
         # are ints here; the config field's own type also admits str and None.
         compile_sizes = vllm_config.compilation_config.compile_sizes
@@ -1005,6 +1008,12 @@ class TPUModelRunner(GPUModelRunner):
         # Dedicated RNG for non-greedy sampling, to keep the draws consistent
         # across a replica's TP ranks (else they diverge -> collective hang).
         self._sampling_generator: torch.Generator | None = None
+        spec = self.speculative_config
+        self._draft_logits_cache: DraftLogitsCache | None = (
+            DraftLogitsCache(self, spec.num_speculative_tokens)
+            if DraftLogitsCache.is_enabled(spec)
+            else None
+        )
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
         self.mesh = self._create_mesh_for_parallelism()
@@ -2439,6 +2448,8 @@ class TPUModelRunner(GPUModelRunner):
             return
         self._modify_prev_results()
         self._pre_async_results = None
+        if self._draft_logits_cache is not None:
+            self._draft_logits_cache.prune_missing(self.requests)
 
     def _install_spec_token_room_guard(self) -> None:
         """Wrap InputBatch.update_req_spec_token_ids to clamp its *write*.
@@ -2577,6 +2588,8 @@ class TPUModelRunner(GPUModelRunner):
             self._mamba_state_pos.pop(req_id, None)
             self._replay_starts.pop(req_id, None)
         self._mamba_offset_seeded.difference_update(invalidated_req_ids)
+        if self._draft_logits_cache is not None and invalidated_req_ids:
+            self._draft_logits_cache.drop(invalidated_req_ids)
         if self._pre_async_results is not None and invalidated_req_ids:
             # These results belong to freed KV state, including a finished ID
             # resubmitted in this step. Other requests retain their source rows.
@@ -4674,6 +4687,12 @@ class TPUModelRunner(GPUModelRunner):
         recover_u = torch.rand_like(
             target_logits, dtype=torch.float32, generator=sampling_generator
         )
+        draft_logits = None
+        has_draft_logits = None
+        if self._draft_logits_cache is not None:
+            draft_logits, has_draft_logits = self._draft_logits_cache.gather_chunk(
+                md, cur_start_idx, cur_end_idx, int(md.draft_token_ids.shape[0])
+            )
         return self.rejection_sampler(
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -4688,6 +4707,8 @@ class TPUModelRunner(GPUModelRunner):
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=True,
+            draft_logits=draft_logits,
+            has_draft_logits=has_draft_logits,
         )
 
     def sample_tokens(
@@ -6296,7 +6317,9 @@ class TPUModelRunner(GPUModelRunner):
         each: greedy (``do_sampling=False`` ->
         ``_greedy_rejection_sample_from_token_ids``, prelude
         ``spec_bonus_and_target_token_ids``) and non-greedy (``do_sampling=True``
-        -> ``_random_rejection_sample_with_segment``, prelude
+        -> ``_random_rejection_sample_with_segment`` or, when probabilistic
+        DSpark draft logits are enabled,
+        ``_random_rejection_sample_with_draft_logits``, prelude
         ``spec_gather_bonus_and_target_logits``). Which one runs is decided per
         step by ``input_batch.all_greedy`` and ``grammar_output``, so both are
         reachable and must be pre-compiled here; the greedy + structured-output
@@ -6346,6 +6369,12 @@ class TPUModelRunner(GPUModelRunner):
                 group_indices = torch.zeros(num_tokens, dtype=torch.int32).to(
                     self.device
                 )
+                warm_draft_logits = None
+                warm_has_draft_logits = None
+                if self._draft_logits_cache is not None:
+                    warm_draft_logits, warm_has_draft_logits = (
+                        self._draft_logits_cache.precompile_gather(num_tokens)
+                    )
                 for num_reqs in self.num_reqs_paddings:
                     if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
                         continue
@@ -6480,6 +6509,8 @@ class TPUModelRunner(GPUModelRunner):
                         accept_u=warm_accept_u,
                         recover_u=warm_recover_u,
                         do_sampling=True,
+                        draft_logits=warm_draft_logits,
+                        has_draft_logits=warm_has_draft_logits,
                     )
                     synchronize_tensors(out)
                     logger.info(
@@ -7304,6 +7335,8 @@ class TPUModelRunner(GPUModelRunner):
                 cleanup_succeeded = False
                 logger.exception("spec-decode warmup async copy wait failed")
             self._pre_async_results = None
+        if self._draft_logits_cache is not None:
+            self._draft_logits_cache.clear()
         try:
             idx_map = self.input_batch.req_id_to_index
             present = {r for r in rids if r in self.requests or r in idx_map}
@@ -7338,6 +7371,8 @@ class TPUModelRunner(GPUModelRunner):
             cleanup_succeeded = False
             logger.exception("spec-decode warmup chunk cleanup failed")
         self._pre_async_results = None
+        if self._draft_logits_cache is not None:
+            self._draft_logits_cache.clear()
         self.mm_embed_inputs = None
         if self.input_batch.num_reqs != 0:
             cleanup_succeeded = False

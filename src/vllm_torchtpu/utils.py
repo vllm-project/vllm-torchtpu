@@ -233,6 +233,21 @@ def estimate_kv_connector_hbm_reserve(vllm_config: Any) -> int:
     return int(estimator(vllm_config))
 
 
+MIN_NUM_SEQS = 8
+
+
+def effective_max_num_reqs(max_num_seqs: int) -> int:
+    """Return the floored request-row capacity used by `TPUModelRunner`."""
+    return max(int(max_num_seqs), MIN_NUM_SEQS)
+
+
+def estimate_spec_decode_hbm_reserve(vllm_config: Any) -> int:
+    """Return HBM allocated after profiling by probabilistic speculative decode."""
+    from vllm_torchtpu.spec_decode.draft_logits_cache import DraftLogitsCache
+
+    return DraftLogitsCache.estimate_hbm_reserve_bytes(vllm_config)
+
+
 def get_padded_head_dim(head_dim: int) -> int:
     """Pads head_dim up to the nearest multiple of 128 for kernel performance."""
     # When head_dim == 64, we use kernel specificly optimized for it which does

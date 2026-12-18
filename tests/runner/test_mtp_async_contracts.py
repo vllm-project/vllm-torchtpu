@@ -68,6 +68,7 @@ def make_runner(device, monkeypatch, k):
     runner.requests = {}
     runner.num_prompt_logprobs = {}
     runner._pre_async_results = None
+    runner._draft_logits_cache = None
     runner._mamba_state_pos = {}
     runner._mamba_offset_seeded = set()
     runner._read_offset_scratch = {}

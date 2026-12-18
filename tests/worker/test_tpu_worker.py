@@ -319,6 +319,7 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     # determine_available_memory applies last returns the budget unchanged.
     worker.vllm_config = SimpleNamespace(
         kv_transfer_config=None,
+        speculative_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[])),
     )
     worker.devices = []
@@ -349,6 +350,32 @@ def test_determine_available_memory_fails_on_every_ep_dp_engine(monkeypatch):
 
     with pytest.raises(ValueError, match="gpu-memory-utilization"):
         worker.determine_available_memory()
+
+
+def test_determine_available_memory_subtracts_dspark_probabilistic_reserve(monkeypatch):
+    """Probabilistic DSpark reserves HBM for its persistent draft-logits table
+    and per-step Gumbel noise before returning the KV cache budget."""
+    base = 7 * utils.GBYTES
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=base, peer=base
+    )
+    worker.vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            draft_sample_method="probabilistic",
+            num_speculative_tokens=5,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=48),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[]),
+            get_vocab_size=lambda: 129280,
+            dtype=torch.bfloat16,
+        ),
+    )
+    expected_reserve = utils.estimate_spec_decode_hbm_reserve(worker.vllm_config)
+    assert expected_reserve > 0
+    assert worker.determine_available_memory() == base - expected_reserve
 
 
 @patch("vllm_torchtpu.worker.tpu_worker.get_pp_group")
