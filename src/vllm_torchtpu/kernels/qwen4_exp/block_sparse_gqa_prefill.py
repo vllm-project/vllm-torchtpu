@@ -2099,7 +2099,9 @@ def _block_sparse_gqa_prefill(
         ),
         out_shape=(
             [
-                jax.ShapeDtypeStruct(query.shape, jnp.float32),
+                jax.ShapeDtypeStruct(
+                    query.shape, jnp.bfloat16 if bf16_io else jnp.float32
+                ),
                 jax.ShapeDtypeStruct(lse_shape, jnp.float32),
             ]
             if return_lse
