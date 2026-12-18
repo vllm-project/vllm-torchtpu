@@ -579,10 +579,10 @@ def test_the_kernel_threshold_is_checked_for_armed_layers_only(armed, monkeypatc
         v3, "check_kernel_threshold", lambda ep, tp: checked.append((ep, tp))
     )
     monkeypatch.setattr(v3, "_max_node_tokens", lambda ep: 512)
-    assert not _prebuild(_layer(slots=4))
-    assert not _prebuild(_layer(slots=4), renormalize=False)
-    assert checked == []
+    assert not _prebuild(_layer(slots=4))  # refused by the batch floor
     monkeypatch.setattr(v3, "_max_node_tokens", lambda ep: 4096)
+    assert not _prebuild(_layer(slots=4), renormalize=False)  # by routing
+    assert checked == []
     assert _prebuild(_layer(slots=4))
     assert checked == [(EP, 1)]
 
@@ -602,6 +602,22 @@ def test_a_draft_load_checks_the_threshold_for_the_configs_layout(groups, monkey
     monkeypatch.setattr("vllm.config.vllm._current_vllm_config", None)
     groups(1, 8)
     v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+
+
+def test_a_draft_load_checks_the_cap_against_the_configs_step_gate(groups, monkeypatch):
+    """The gate half of the same read. The config in context says DP4xTP2
+    (gate 32) while the draft's TP group is collapsed to (4, 1) (gate 64).
+    Both layouts get a 64-row threshold, so the first sliced bucket is 32 rows
+    per rank either way and only the gate differs: it meets the config's gate
+    and is below the collapsed group's."""
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", 64)
+    groups(4, 1)
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", _config(4, 2))
+    v3.check_kernel_threshold(ep=8, tp=2, lowtok_cap=64)
+    # Without a config in context the groups decide, and their gate refuses.
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", None)
+    with pytest.raises(ValueError, match="leave steps between the two kernels"):
+        v3.check_kernel_threshold(ep=8, tp=2, lowtok_cap=64)
 
 
 def test_a_draft_load_logs_the_configs_step_gate(armed, groups, monkeypatch):
