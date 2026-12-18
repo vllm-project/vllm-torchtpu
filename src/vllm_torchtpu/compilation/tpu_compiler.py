@@ -232,6 +232,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # weight load. Any downstream shift in post-load HBM fragmentation and
     # KV block count is already hashed through cache_config.num_gpu_blocks below.
     "RUNAI_STREAMER_MEMORY_LIMIT",
+    # Multimodal encoder cache sizing (ignored by SchedulerConfig.compile_factors).
+    "VLLM_TPU_MIN_ENCODER_CACHE_MULTIPLIER",
     # Pipeline chunk sizing: scheduling and the extra token buckets, which
     # are keyed by shape inside the same cache.
     "TPU_PP_LONE_PROMPT_CHUNKS",

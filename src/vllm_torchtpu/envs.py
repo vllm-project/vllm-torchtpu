@@ -206,6 +206,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
+    VLLM_TPU_MIN_ENCODER_CACHE_MULTIPLIER: int = 1
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
@@ -1342,6 +1343,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-chunk outputs. 0 disables (encode the whole video in one batch).
     "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE": env_nonnegative_int(
         "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE", 0
+    ),
+    # Opt-in (default 1, disabled). When set >= 2 under --async-scheduling,
+    # floors multimodal encoder_cache_size at this multiple of
+    # max(max_num_batched_tokens, max_tokens_per_mm_item) so two concurrent
+    # batches (e.g. long videos) can overlap without encoder-cache starvation.
+    "VLLM_TPU_MIN_ENCODER_CACHE_MULTIPLIER": env_nonnegative_int(
+        "VLLM_TPU_MIN_ENCODER_CACHE_MULTIPLIER", 1
     ),
     # Pooling models: run LAST/CLS/MEAN embed pooling through the AOT-compiled
     # static pooler over the (token, request) bucket grid. 0 falls back to the
