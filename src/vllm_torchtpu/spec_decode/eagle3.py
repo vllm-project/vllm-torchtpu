@@ -227,6 +227,8 @@ def _device_int64_indices(indices_i32: torch.Tensor) -> torch.Tensor:
         else _device_int64_indices_impl
     )
     return fn(indices_i32)
+
+
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -824,10 +826,14 @@ class Eagle3Proposer:
             padded_nr = np.zeros(knr, dtype=np.int32)
             padded_nr[: chunk.num_reqs] = num_rejected.astype(np.int32, copy=False)
             rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
-        qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
-        query_start_loc = torch.from_numpy(qsl_np).to(runner.device)
-        request_distribution = torch.tensor(
-            [chunk.num_reqs] * 3, dtype=torch.int32, device=runner.device
+        n = chunk.num_reqs
+        query_start_loc = self._device_constant(
+            ("loop_qsl", knr, n),
+            lambda: torch.from_numpy(np.minimum(np.arange(knr + 1, dtype=np.int32), n)),
+        )
+        request_distribution = self._device_constant(
+            ("loop_reqdist", n),
+            lambda: torch.tensor([n] * 3, dtype=torch.int32),
         )
         return _ChunkLoopInputs(rejected_dev, query_start_loc, request_distribution)
 
@@ -1783,53 +1789,6 @@ class Eagle3Proposer:
                     + scheduler_output.num_scheduled_tokens[req_id]
                 )
         return torch.from_numpy(overrides[rows]).to(runner.device)
-
-    def _loop_inputs(
-        self,
-        chunk: DraftChunkInputs,
-        nr: np.ndarray | torch.Tensor | None,
-        is_async: bool,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
-        """A chunk's loop-step device inputs: the rejected counts, the
-        query_start_loc and the request distribution.
-
-        The rejected count is padded to kernel_num_reqs so the loop's seq_lens
-        subtraction is full-length (constant) -- no per-num_reqs recompile.
-        Sync pads on the host (free, reused across the K-1 loop steps); async
-        pads the device tensor. query_start_loc and request_distribution
-        depend only on num_reqs (not the step), so they are built once per
-        chunk instead of rebuilt (with an H2D) on every one of the K-1 steps.
-        """
-        runner = self.runner
-        knr = (
-            runner.num_reqs_max_model_len
-            if chunk.attn_ctx.use_max_model_len
-            else runner.num_reqs_most_model_len
-        )
-        assert knr is not None
-        rejected_dev: torch.Tensor | None = None
-        if is_async:
-            # nr is at the sampler's request-padding width, which can
-            # sit above a chunk's kernel_num_reqs; the rows past the
-            # chunk's requests are zeros either way.
-            if nr is not None:
-                rejected_dev = _maybe_pad_dim0(cast(torch.Tensor, nr)[:knr], knr)
-        elif nr is not None and np.any(nr):
-            padded_nr = np.zeros(knr, dtype=np.int32)
-            padded_nr[: chunk.num_reqs] = cast(np.ndarray, nr).astype(
-                np.int32, copy=False
-            )
-            rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
-        n = chunk.num_reqs
-        qsl = self._device_constant(
-            ("loop_qsl", knr, n),
-            lambda: torch.from_numpy(np.minimum(np.arange(knr + 1, dtype=np.int32), n)),
-        )
-        reqdist = self._device_constant(
-            ("loop_reqdist", n),
-            lambda: torch.tensor([n] * 3, dtype=torch.int32),
-        )
-        return rejected_dev, qsl, reqdist
 
     def _prepare_draft_inputs(
         self,
