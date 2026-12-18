@@ -186,8 +186,7 @@ def _indexer_jax(
 class VllmDeepseekV4IndexerCache(DeepseekV4IndexerCache):
     """Indexer K cache as a packed uint8 record on TPU."""
 
-    def _build_indexer_entry(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
-        del vllm_config
+    def _build_indexer_entry(self) -> KVCacheLayerEntry:
         block_size = self.cache_config.block_size
         _, sublane_groups, packing, _ = get_kv_cache_shape(
             1,
@@ -205,10 +204,12 @@ class VllmDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         )
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return unwrap_layer_spec(self._build_indexer_entry(vllm_config))
+        del vllm_config
+        return unwrap_layer_spec(self._build_indexer_entry())
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
-        return self._build_indexer_entry(vllm_config)
+        del vllm_config
+        return self._build_indexer_entry()
 
 
 class VllmDeepseekV4Indexer(DeepseekV4Indexer):
