@@ -11174,7 +11174,11 @@ class TPUModelRunner(GPUModelRunner):
         rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
         mix_rid = f"__spec_warmup_b{R}_mix"
         mix_ids: list[str] = []
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        sp = (
+            SamplingParams(temperature=0.0)
+            if greedy
+            else SamplingParams(temperature=1.0, top_k=self._spec_warmup_top_k())
+        )
         logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
         try:
             # Match the low-block working set that vLLM's LIFO reuse of freed
@@ -11356,7 +11360,11 @@ class TPUModelRunner(GPUModelRunner):
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
         block_ids = _spec_warmup_block_ids(group_nblks, 1)
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        sp = (
+            SamplingParams(temperature=0.0)
+            if greedy
+            else SamplingParams(temperature=1.0, top_k=self._spec_warmup_top_k())
+        )
         try:
             # ---- prefill ----
             new_req = NewRequestData(
@@ -11431,6 +11439,22 @@ class TPUModelRunner(GPUModelRunner):
         finally:
             self._warmup_spec_decode_cleanup(rid)
         return True
+
+    def _spec_warmup_top_k(self) -> int:
+        """top_k of the sampled spec-decode warm-up requests.
+
+        Where eligible sampled steps take the packed top-k candidates, the
+        warm-up requests set top_k = LOCAL_TOPK_CANDIDATES, which
+        topk_candidates_step_eligible admits, so the warm-up runs the packed
+        programs serving runs. Elsewhere they keep vLLM's default 0 (no
+        top-k), so the warm-up runs the sampler a request without top-k runs.
+        """
+        if (
+            _packed_candidates_owner(self._greedy_head_owner) is not None
+            and self._distributed_sampling_owner is None
+        ):
+            return greedy_top_tokens.LOCAL_TOPK_CANDIDATES
+        return 0
 
     def _warmup_spec_decode_cleanup(self, rids) -> bool:
         """Tear down the synthetic warmup request(s) so serving starts clean."""

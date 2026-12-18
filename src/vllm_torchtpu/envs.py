@@ -830,6 +830,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_KERNEL_RELOAD_MODULES": lambda: os.getenv("TPU_KERNEL_RELOAD_MODULES", ""),
     # Greedy steps without logprobs or grammar take the vocabulary-parallel
     # argmax (runner/greedy_top_tokens.py) instead of gathering the logits.
+    # With TPU_SAMPLER_TOPK_CANDIDATES above 0 as well, a sampled step whose
+    # requests all have 1 <= top_k <= 32 and no logprobs, grammar, penalties,
+    # min_p or bad words samples from each TP rank's exact top-32 logits
+    # (the packed candidates) instead of the candidate blocks; the full gate
+    # is TPUModelRunner._topk_candidates_this_step. That top_k bound does not
+    # depend on the value of TPU_SAMPLER_TOPK_CANDIDATES.
     "TPU_GREEDY_TOP_TOKENS": env_bool("TPU_GREEDY_TOP_TOKENS"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
@@ -1325,7 +1331,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Non-greedy sampling filters the vocab to this many 128-logit blocks,
     # ranked by block max, before running top-k (and any subsequent top-p).
     # 0 searches the full vocab. Used only when every active request has
-    # 1 <= top_k <= value // 2 and no grammar mask applies.
+    # 1 <= top_k <= value // 2 and no grammar mask applies. Any value above 0
+    # also:
+    #   - with TPU_GREEDY_TOP_TOKENS, sends eligible sampled steps to the
+    #     packed top-32 candidates, whose rule is 1 <= top_k <= 32 (see
+    #     TPU_GREEDY_TOP_TOKENS); they take precedence over the blocks;
+    #   - on TPU, makes the packed sampler and the fused candidate
+    #     verify-and-sample draw their uniforms inside their compiled graphs,
+    #     from the device's default generator (seeded like the sampling
+    #     generator) instead of from the sampling generator, so their random
+    #     stream is not the sampling generator's. Other draws are unchanged.
     "TPU_SAMPLER_TOPK_CANDIDATES": env_nonnegative_int(
         "TPU_SAMPLER_TOPK_CANDIDATES", 0
     ),
