@@ -56,15 +56,18 @@ class Level(NamedTuple):
 # Calibrated on one configuration only: DeepSeek-V4.1-Flash AgentX (idle gaps
 # capped at 300 s), DP8 lockstep on one 2x2x1 host with a base budget of 1024
 # tokens. There the smoothed load stays below 8 at client concurrency 4-16,
-# spans 2-14 at 32, 6-29 at 64 (mean 13.5, p90 20) and sits mostly at 22-90
-# at 128; saturated concurrencies (256+) queue well above 128. Smaller chunks
-# raise decode speed but cut prefill throughput, and every chunk-carrying
-# lockstep step pays a fixed cost, so up to 64 the base budget holds except at
-# the top of c64's load (the 256 chunk starts above its p90), the smallest
-# level covers the 128-class load only, and a growing queue gets the 256 chunk
-# back rather than a larger one.
+# spans 2-14 at 32, 6-29 at 64 (mean 13.5, p90 20), sits mostly at 22-90 at
+# 128 and at 100-180 at 256 (p95 177); at 320 the queue holds it at 200-270.
+# Smaller chunks raise decode speed but cut prefill throughput, and every
+# chunk-carrying lockstep step pays a fixed cost, so up to 64 the base budget
+# holds except at the top of c64's load (the 256 chunk starts above its p90),
+# the smallest level covers the 128-class load only, and a growing queue gets
+# the 256 chunk back. Only a queue past what 256 concurrent requests build
+# (prefill-bound: every step's budget filled by prompt chunks; c256 reaches it
+# rarely, at the top of its load) takes the 512 chunk, which drains it with
+# fewer fixed step costs per prompt token.
 BASE_TOKENS = 1024
-LEVELS = (Level(24.0, 256), Level(32.0, 128), Level(128.0, 256))
+LEVELS = (Level(24.0, 256), Level(32.0, 128), Level(128.0, 256), Level(192.0, 512))
 TAU_S = 20.0
 HYSTERESIS = 0.75
 
