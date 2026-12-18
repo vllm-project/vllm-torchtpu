@@ -1365,6 +1365,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
     def _make_sched(self, manager):
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
             GroupOffloadConfig,
+            OnComputeStoreHandler,
             SchedulerOffloadConfig,
         )
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -1401,13 +1402,19 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         sched._raiden_manager = manager
         sched._fence_pending = {}
         sched._req_status = {}
-        sched._jobs = {}
+        sched._job_statuses = {}
+        sched._stale_job_threshold = 0
         sched._job_counter = 0
         sched._block_id_to_pending_jobs = {}
         sched._current_batch_allocated_block_ids = set()
         sched._current_batch_jobs_to_flush = set()
         sched._connector_stats = MagicMock()
         sched._events_tracker = MagicMock()
+        sched._store_handlers = {
+            OnComputeStoreHandler.trigger: OnComputeStoreHandler(
+                sched.config, sched._events_tracker
+            )
+        }
         return sched
 
     def _track(self, sched, req, keys, block_ids):
@@ -1433,9 +1440,21 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
 
         req_status.transfer_jobs.add(job_id)
-        sched._jobs[job_id] = TransferJobStatus(
-            req_id=req_status.req.request_id, pending_count=2, keys=set(), is_store=True
+        sched._job_statuses[job_id] = TransferJobStatus(
+            req_id=req_status.req.request_id, pending_count=2, keys=(), is_store=True
         )
+
+    def _build_store_jobs(self, sched, scheduler_output):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+            _StoreJobSink,
+        )
+
+        jobs = {}
+        for handler in sched._store_handlers.values():
+            sink = _StoreJobSink(sched, handler.trigger)
+            handler.build_store_jobs(scheduler_output, sched._req_status, sink)
+            jobs |= sink.jobs
+        return jobs
 
     def _sched_output(self, req_id):
         from vllm.v1.core.sched.output import SchedulerOutput
@@ -1460,7 +1479,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
     def test_aborted_request_stores_only_allocated_computed_chunks(self):
         # 8 chunks of hashes, 3 blocks allocated, 12 tokens computed: store chunks 0-2.
         sched, keys = self._aborted_setup()
-        jobs = sched._build_store_jobs(self._sched_output("r1"))
+        jobs = self._build_store_jobs(sched, self._sched_output("r1"))
         (job,) = jobs.values()
         self.assertEqual(job.dst_spec.keys, keys[:3])
         self.assertEqual(job.src_spec.block_ids.tolist(), [1, 2, 3])
@@ -1469,7 +1488,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         # 3 blocks allocated but only 10 tokens computed:
         # unwritten third block is omitted.
         sched, keys = self._aborted_setup(num_computed_tokens=10)
-        jobs = sched._build_store_jobs(self._sched_output("r1"))
+        jobs = self._build_store_jobs(sched, self._sched_output("r1"))
         (job,) = jobs.values()
         self.assertEqual(job.dst_spec.keys, keys[:2])
         self.assertEqual(job.src_spec.block_ids.tolist(), [1, 2])
@@ -1482,9 +1501,9 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         sched = self._make_sched(make_manager(store))
         req = _FakeFinishedRequest("r1", 32, 0, RequestStatus.FINISHED_ABORTED)
         self._track(sched, req, [_key(i) for i in range(8)], [])
-        jobs = sched._build_store_jobs(self._sched_output("r1"))
+        jobs = self._build_store_jobs(sched, self._sched_output("r1"))
         self.assertEqual(jobs, {})
-        # _build_store_jobs no longer cleans up request state; that is
+        # build_store_jobs does not clean up request state; that is
         # deferred to build_connector_meta, which drops finished requests
         # with no outstanding transfer jobs.
         self.assertIn("r1", sched._req_status)
@@ -1502,7 +1521,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
         keys = [_key(0), _key(1)]
         self._track(sched, req, keys, [1, 2])
-        jobs = sched._build_store_jobs(self._sched_output("r1"))
+        jobs = self._build_store_jobs(sched, self._sched_output("r1"))
         (job,) = jobs.values()
         self.assertEqual(job.dst_spec.keys, keys)
         self.assertEqual(job.src_spec.block_ids.tolist(), [1, 2])
@@ -4956,7 +4975,7 @@ class TestDivergedHybridHitLookup(unittest.TestCase):
         )
         (job,) = self.scheduler._current_batch_load_jobs.values()
         self.assertEqual(list(job.dst_spec.block_ids), [11, 12, 13, 23])
-        (status,) = self.scheduler._jobs.values()
+        (status,) = self.scheduler._job_statuses.values()
         loaded = {self._key(self.ATTN, chunk) for chunk in (1, 2, 3)}
         self.assertEqual(set(status.keys), loaded | {self._key(self.MAMBA, 3)})
         # prepare_load pinned the Mamba state's host blocks for the transfer.
@@ -5071,6 +5090,7 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
         MambaSpec,
     )
     from vllm.v1.kv_offload.base import OffloadingKVEventsConfig
+    from vllm.v1.kv_offload.config import OffloadAccessMode
 
     attn = FullAttentionManager.layer_config(
         AttentionSpec(
@@ -5112,6 +5132,8 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
         tokens_per_block=tokens_per_block,
         tokens_per_hash=block_size,
         offload_prompt_only=False,
+        async_init=False,
+        access_mode=OffloadAccessMode.READWRITE,
         extra_config={},
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False, self_describing_kv_events=False

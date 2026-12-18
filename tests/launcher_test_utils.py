@@ -20,6 +20,7 @@ import contextlib
 import gc
 import importlib
 import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec, patch
 
 from vllm.config import DeviceConfig, VllmConfig
@@ -56,6 +57,9 @@ def stub_engine(**additional_config):
         setattr(engine, name, MagicMock(name=name))
     engine.vllm_config = VllmConfig(
         device_config=DeviceConfig(device="cpu"), additional_config=additional_config
+    )
+    engine.vllm_config.model_config = SimpleNamespace(
+        served_model_name="stub", tokenizer_mode="auto"
     )
     engine.get_supported_tasks.return_value = ("generate",)
     return engine

@@ -221,6 +221,7 @@ def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False):
             enable_chunked_prefill=True,
             is_encoder_decoder=False,
             watermark=0.0,
+            async_scheduling=False,
         ),
         model_config=model_config,
         cache_config=CacheConfig(

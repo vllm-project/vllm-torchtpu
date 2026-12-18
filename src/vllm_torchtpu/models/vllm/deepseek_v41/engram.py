@@ -515,6 +515,7 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         cpu_offload: bool = False,
         dp_shared_memory: bool = False,
         use_thp: bool = False,
+        packed_fp4: bool = False,
     ) -> None:
         # Call nn.Module.__init__ directly: upstream's __init__ queries CUDA
         # (is_uva_available, device properties), which fails on TPU. The
@@ -522,6 +523,9 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         nn.Module.__init__(self)
         assert head_sizes and all(size > 0 for size in head_sizes)
         assert sum(head_sizes) <= num_embeddings
+        assert not packed_fp4 or dim % 2 == 0
+        self.packed_fp4 = packed_fp4
+        self.row_bytes = dim // 2 if packed_fp4 else dim
         # TODO: we could add a new flag for TPU to keep only the first
         # layer of Engram on HBM.
         self.cpu_offload = bool(cpu_offload)

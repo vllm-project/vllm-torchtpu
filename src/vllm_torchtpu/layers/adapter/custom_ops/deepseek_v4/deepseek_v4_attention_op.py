@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -302,6 +302,7 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
         prefix: str,
         cache_config,
         backend_cls: type[AttentionBackend] | None = None,
+        **kwargs: Any,
     ) -> None:
         super().__init__(
             head_dim,
@@ -310,6 +311,7 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             prefix,
             cache_config,
             backend_cls=backend_cls or VllmDeepseekSparseSWABackend,
+            **kwargs,
         )
         # Initialize with default block size at construction time;
         # get_kv_cache_spec recomputes self.block_size from finalized runtime config.
