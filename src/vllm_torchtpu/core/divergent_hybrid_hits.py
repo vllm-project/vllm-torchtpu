@@ -53,7 +53,9 @@ _PATCH_FLAG = "_tpu_divergent_hybrid_hits_patch"
 def _draft_group_ids(kv_cache_config) -> set[int]:
     try:
         mod = importlib.import_module("vllm_torchtpu.core.producer_draft_cache")
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "vllm_torchtpu.core.producer_draft_cache":
+            raise
         return set()
     return set(mod.draft_group_ids(kv_cache_config))
 
@@ -61,7 +63,9 @@ def _draft_group_ids(kv_cache_config) -> set[int]:
 def _fill_draft_blocks(manager, request, blocks, max_length):
     try:
         mod = importlib.import_module("vllm_torchtpu.core.producer_draft_cache")
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "vllm_torchtpu.core.producer_draft_cache":
+            raise
         return blocks
     return mod.fill_draft_blocks(manager, request, blocks, max_length)
 
@@ -69,8 +73,8 @@ def _fill_draft_blocks(manager, request, blocks, max_length):
 def _token_groups(kv_cache_config) -> list[int]:
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    # q38 DKV-E: the producer's cached draft groups never set the target hit
-    # (empty unless QWEN4_EXP_PD_DRAFT_CACHE made them cacheable).
+    # Cached producer draft KV groups never constrain the target token hit
+    # (empty unless optional producer draft-KV caching is enabled).
     draft = _draft_group_ids(kv_cache_config)
     return [
         gid
@@ -115,7 +119,7 @@ def divergent_local_hit(manager, request, max_cache_hit_length: int | None = Non
     token_groups = _token_groups(config)
     hit = min(per_group[gid] for gid in token_groups)
     if hit <= 0:
-        # q38 DKV-E stage 2: fill the draft's own run on a target miss too.
+        # Also populate any cached draft KV blocks on a target token miss.
         return (
             _fill_draft_blocks(
                 manager, request, manager.empty_kv_cache_blocks, max_length
