@@ -24,7 +24,7 @@ import os
 import queue
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -395,6 +395,19 @@ def _stage3_transfer_groups(
     return groups
 
 
+def _stage3_dsv4_chunk_groups(
+    kv_cache_groups: Sequence[Any], max_model_len: int
+) -> dict[int, int]:
+    """The most pages a request holds in each paged DSv4 group (no window, no
+    ring state): the groups whose slabs TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES
+    splits (pool_manifest._dsv41_chunk_slabs)."""
+    return {
+        group.cache_group_index: -(-int(max_model_len) // group.page_tokens)
+        for group in _stage3_transfer_groups(kv_cache_groups, multi_group=True)
+        if not group.slot and not group.window_tokens
+    }
+
+
 @dataclass(frozen=True)
 class _Stage3Dsv4Pool:
     """One tag in the DSv4 transfer plan, and the geometry to move it."""
@@ -411,6 +424,11 @@ class _Stage3Dsv4Pool:
     # Rows per page is `live_bytes_per_block // row_bytes`, not `page_tokens`:
     # CSA NoPE packs four tokens into a row and RoPE sixteen.
     row_bytes: int
+    # A page-range chunk of a slab (pool_manifest._dsv41_chunk_slabs) carries
+    # the group's pages [chunk_index * chunk_pages, ...) only; 0 pages = all.
+    chunk_index: int = 0
+    chunk_pages: int = 0
+    chunk_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -423,6 +441,27 @@ class _Stage3Dsv4GroupPages:
 
     pages: list[int]
     num_tokens: int
+
+    def chunk(self, pool: Any) -> "_Stage3Dsv4GroupPages":
+        """The pages and tokens `pool` carries: all of them, or its chunk's."""
+        index, pages = _stage3_dsv4_chunk(pool)
+        if not pages:
+            return self
+        first = index * pages
+        tokens = self.num_tokens - first * pool.page_tokens
+        return _Stage3Dsv4GroupPages(
+            pages=self.pages[first : first + pages],
+            num_tokens=max(0, min(tokens, pages * pool.page_tokens)),
+        )
+
+
+def _stage3_dsv4_chunk(pool: Any) -> tuple[int, int]:
+    """(chunk index, pages per chunk) of a plan pool; (0, 0) for a whole group.
+
+    Read leniently: plan pools may be any object with the `_Stage3Dsv4Pool`
+    geometry fields, and only chunked ones carry the chunk fields.
+    """
+    return int(getattr(pool, "chunk_index", 0)), int(getattr(pool, "chunk_pages", 0))
 
 
 @dataclass
@@ -797,6 +836,17 @@ def _use_raiden_glm_admission() -> bool:
 
 # Stage-3 metadata key the producer sets when it registers DSv4.1 slab pools.
 _SLAB_POOLS_PARAM = "raiden_dsv41_slab_pools"
+# ... and, when it splits them (TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES), what sets
+# its chunk tags: [chunk bytes, max model length].
+_SLAB_CHUNK_PARAM = "raiden_dsv41_slab_chunks"
+
+
+def _stage3_slab_chunk_param(vllm_config: VllmConfig) -> list[int] | None:
+    """This side's `_SLAB_CHUNK_PARAM` value; None when slabs stay whole."""
+    chunk_bytes = int(tpu_envs.TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES)
+    if not chunk_bytes:
+        return None
+    return [chunk_bytes, int(vllm_config.model_config.max_model_len)]
 
 
 def _use_raiden_dsv4_admission() -> bool:
@@ -1752,6 +1802,16 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     f"TPU_RAIDEN_DSV41_SLAB_POOLS (producer {producer_slabs}, "
                     f"consumer {not producer_slabs}); set it alike on both"
                 )
+            # Chunk tags follow the chunk size and the max model length.
+            producer_chunks = _as_int_list(params.get(_SLAB_CHUNK_PARAM))
+            consumer_chunks = _stage3_slab_chunk_param(self.vllm_config)
+            if producer_chunks != consumer_chunks:
+                return (
+                    "Stage-3 producer and consumer disagree on DSv4.1 slab "
+                    "chunks [TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES, max_model_len] "
+                    f"(producer {producer_chunks}, consumer {consumer_chunks}); "
+                    "set them alike on both"
+                )
             # DSv4 admission transfers whole requests rank-for-rank: the
             # producer registers one transfer rank per TP rank
             # (src_parallelism == its TP size) and never stripes pages, so
@@ -2597,6 +2657,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         }
         if _use_raiden_dsv4_admission() and tpu_envs.TPU_RAIDEN_DSV41_SLAB_POOLS:
             params[_SLAB_POOLS_PARAM] = True
+            chunks = _stage3_slab_chunk_param(self.vllm_config)
+            if chunks is not None:
+                params[_SLAB_CHUNK_PARAM] = chunks
         self._stage3_finished_sends[request.request_id] = (
             uuid,
             normalized_ids,
@@ -3340,6 +3403,9 @@ class TPURaidenConnectorWorker:
             kv_cache_groups=kv_cache_groups,
             raw_tensors=raw_tensors,
             dsv41_materialized_kv=dsv41_materialized_kv,
+            chunk_groups=_stage3_dsv4_chunk_groups(
+                kv_cache_groups, self.vllm_config.model_config.max_model_len
+            ),
         )
         rpm.verify_storage_binding(
             manifest=manifest,
@@ -3406,6 +3472,8 @@ class TPURaidenConnectorWorker:
         so it recomputes one here. The two must agree: `plan_position`
         indexes the block tables the scheduler sends.
         """
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
         transfer_groups = _stage3_transfer_groups(kv_cache_groups, multi_group=True)
         plan_position_by_group = {
             group.cache_group_index: position
@@ -3414,6 +3482,7 @@ class TPURaidenConnectorWorker:
         geometry = manifest.geometry_by_tag()
         pools: list[_Stage3Dsv4Pool] = []
         seen: set[str] = set()
+        slab_of: dict[str, str] = {}
         for pool in manifest.pools:
             tag = str(pool.tag)
             if tag in seen:
@@ -3428,6 +3497,8 @@ class TPURaidenConnectorWorker:
                     f"{[g.cache_group_index for g in transfer_groups]}"
                 )
             (region,) = pool.regions
+            slab, chunk_index, chunk_pages = rpm.dsv41_slab_chunk(tag) or (tag, 0, 0)
+            slab_of[tag] = slab
             pools.append(
                 _Stage3Dsv4Pool(
                     tag=tag,
@@ -3437,12 +3508,20 @@ class TPURaidenConnectorWorker:
                     ),
                     live_bytes_per_block=int(geometry[tag]["live_bytes_per_block"]),
                     row_bytes=int(region.unit_bytes),
+                    chunk_index=chunk_index,
+                    chunk_pages=chunk_pages,
                 )
             )
         if not pools:
             raise RuntimeError("DSv4 admission produced no transfer pools")
+        chunk_counts = Counter(slab_of[pool.tag] for pool in pools if pool.chunk_pages)
         self._stage3_dsv4_transfer_groups = transfer_groups
-        return tuple(pools)
+        return tuple(
+            dataclasses.replace(pool, chunk_count=chunk_counts[slab_of[pool.tag]])
+            if pool.chunk_pages
+            else pool
+            for pool in pools
+        )
 
     def _raiden_dsv4_admission_topology(self) -> str:
         """Supports DP attention (tp1/dp{N}) and TP-replicated KV (tp{N}/dp1)."""
@@ -4669,13 +4748,33 @@ class TPURaidenConnectorWorker:
         transfer_tags: list[str] = []
         dst_blocks: list[int] = []
         dst_counts: list[int] = []
-        for pool in self._stage3_dsv4_plan:
-            pages = group_blocks[pool.plan_position].pages
-            pages = pages[self._stage3_dsv4_skipped_pages(req_meta, pool) :]
+        for pool, pages, _ in self._stage3_dsv4_receive_slices(req_meta, group_blocks):
             transfer_tags.append(pool.tag)
             dst_blocks.extend(pages)
             dst_counts.append(len(pages))
         return transfer_tags, dst_blocks, dst_counts
+
+    def _stage3_dsv4_receive_slices(
+        self, req_meta: Any, group_blocks: Sequence[_Stage3Dsv4GroupPages]
+    ) -> list[tuple[_Stage3Dsv4Pool, list[int], int]]:
+        """(pool, destination pages, leading pages skipped) of each requested
+        tag, in plan order.
+
+        A whole-group tag is always requested; a chunk tag only when some of
+        its pages are left past the decode-local prefix hit, since the
+        controller refuses a tag that moves nothing.
+        """
+        slices = []
+        for pool in self._stage3_dsv4_plan:
+            skipped = self._stage3_dsv4_skipped_pages(req_meta, pool)
+            pages = group_blocks[pool.plan_position].chunk(pool).pages
+            index, chunk_pages = _stage3_dsv4_chunk(pool)
+            if chunk_pages:
+                skipped = min(max(0, skipped - index * chunk_pages), len(pages))
+                if skipped == len(pages):
+                    continue
+            slices.append((pool, pages[skipped:], skipped))
+        return slices
 
     def _stage3_dsv4_skipped_pages(self, req_meta: Any, pool: Any) -> int:
         """Leading pages of `pool` the decode-local prefix hit already holds.
@@ -4691,12 +4790,28 @@ class TPURaidenConnectorWorker:
             return 0
         return skip_tokens // int(pool.page_tokens)
 
-    def _stage3_dsv4_skip_bytes(self, req_meta: Any) -> list[int]:
-        """Per-tag dst_skip_bytes of a DSv4 load, in receive-plan order."""
+    def _stage3_dsv4_skip_bytes(
+        self, req_meta: Any, num_tokens: int | None = None
+    ) -> list[int]:
+        """Per-tag dst_skip_bytes of a DSv4 load, in receive-plan order.
+
+        Which chunk tags a load requests depends on its pages, so a plan with
+        chunks needs `num_tokens`.
+        """
+        if num_tokens is None:
+            if any(_stage3_dsv4_chunk(pool)[1] for pool in self._stage3_dsv4_plan):
+                raise ValueError("chunked DSv4 skip bytes need the load's num_tokens")
+            return [
+                self._stage3_dsv4_skipped_pages(req_meta, pool)
+                * int(pool.live_bytes_per_block)
+                for pool in self._stage3_dsv4_plan
+            ]
+        group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
         return [
-            self._stage3_dsv4_skipped_pages(req_meta, pool)
-            * int(pool.live_bytes_per_block)
-            for pool in self._stage3_dsv4_plan
+            skipped * int(pool.live_bytes_per_block)
+            for pool, _, skipped in self._stage3_dsv4_receive_slices(
+                req_meta, group_blocks
+            )
         ]
 
     def _stage3_dsv4_group_blocks(
@@ -4750,6 +4865,16 @@ class TPURaidenConnectorWorker:
                     num_tokens=int(num_tokens) - dropped * int(group.page_tokens),
                 )
             )
+        # Chunk tags carry only the pages they were planned for: a page past
+        # the last chunk would silently never move.
+        for pool in self._stage3_dsv4_plan:
+            pages = trimmed[pool.plan_position].pages
+            covered = getattr(pool, "chunk_count", 0) * _stage3_dsv4_chunk(pool)[1]
+            if covered and len(pages) > covered:
+                raise ValueError(
+                    f"Stage-3 DSv4 group of {pool.tag} has {len(pages)} pages; "
+                    f"its slab chunks cover {covered}"
+                )
         return trimmed
 
     @staticmethod
@@ -4834,7 +4959,7 @@ class TPURaidenConnectorWorker:
         by_pool: dict[str, Any] = {}
         pools_by_tag = {str(pool.tag): pool for pool in self._raiden_manifest.pools}
         for plan_pool in self._stage3_dsv4_plan:
-            group = group_blocks[plan_pool.plan_position]
+            group = group_blocks[plan_pool.plan_position].chunk(plan_pool)
             if not group.pages:
                 continue
             registration = lower_dsv4_row_spans(
@@ -4943,7 +5068,10 @@ class TPURaidenConnectorWorker:
                 )
             pool_spans = []
             for pool in self._stage3_dsv4_plan:
-                group = group_blocks[pool.plan_position]
+                group = group_blocks[pool.plan_position].chunk(pool)
+                if not group.pages:
+                    # A chunk past this request's last page: nothing to move.
+                    continue
                 pool_spans.append(
                     lower_dsv4_row_spans(
                         tag=pool.tag,
@@ -5884,7 +6012,9 @@ class TPURaidenConnectorWorker:
             fa_skip_bytes = 0
             clip_kwargs: dict[str, Any] = {}
             if skip_tokens > 0 and _use_raiden_dsv4_admission():
-                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(req_meta)
+                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(
+                    req_meta, pending.num_tokens
+                )
             elif skip_tokens > 0:
                 token_bytes = self._stage3_fa_token_bytes(
                     int(self.vllm_config.cache_config.block_size)
@@ -6412,7 +6542,9 @@ class TPURaidenConnectorWorker:
             fa_skip_bytes = 0
             clip_kwargs: dict[str, Any] = {}
             if skip_tokens > 0 and _use_raiden_dsv4_admission():
-                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(req_meta)
+                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(
+                    req_meta, num_tokens
+                )
             elif skip_tokens > 0:
                 if _raiden_seq_on_lane_layout():
                     from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -1384,6 +1385,9 @@ DSV41_SWA_PAIR_BYTES = 4 * 512
 # One DSv4.1 pool per (cache group, storage family, half block)
 # (see `_dsv41_slab_pools`).
 TAG_DSV41_SLAB = "dsv4.slab"
+# `<slab>.k<chunk>x<pages per chunk>.g<group>`: one page-range chunk of a slab
+# (see `_dsv41_chunk_slabs`).
+_DSV41_SLAB_CHUNK = re.compile(r"\.k(\d+)x(\d+)\.g\d+$")
 DSV4_CSA_COMPRESS_RATIO = 4
 # Halfplane Index-K: records per int32[128] owner row (see
 # vllm_torchtpu.kernels.deepseek_v41.index_key_layout.SLOTS).
@@ -1715,6 +1719,7 @@ def _build_dsv41_pool_manifest(
     kv_cache_groups: Sequence[Any],
     raw_tensors: Sequence[Any],
     materialized: Any,
+    chunk_groups: Mapping[int, int] | None = None,
 ) -> PoolManifest:
     """Builds the Pool Manifest for DeepSeek-V4.1 shared word-row KV pools."""
     layer_pools, storages = _dsv41_layer_pools(
@@ -1723,15 +1728,25 @@ def _build_dsv41_pool_manifest(
         raw_tensors=raw_tensors,
         materialized=materialized,
     )
-    manifest = PoolManifest(
-        binding=BINDING_ALIASED_RAW,
-        storages=storages,
-        pools=(
-            _dsv41_slab_pools(layer_pools, _dsv41_storage_banks(materialized, storages))
-            if tpu_envs.TPU_RAIDEN_DSV41_SLAB_POOLS
-            else layer_pools
-        ),
-    )
+    chunk_bytes = int(tpu_envs.TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES)
+    if chunk_bytes and not tpu_envs.TPU_RAIDEN_DSV41_SLAB_POOLS:
+        raise ManifestError(
+            "TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES splits slab pools; it needs "
+            "TPU_RAIDEN_DSV41_SLAB_POOLS=1"
+        )
+    pools = layer_pools
+    if tpu_envs.TPU_RAIDEN_DSV41_SLAB_POOLS:
+        pools = _dsv41_slab_pools(
+            layer_pools, _dsv41_storage_banks(materialized, storages)
+        )
+        if chunk_bytes:
+            if chunk_groups is None:
+                raise ManifestError(
+                    "TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES needs the most pages a "
+                    "request can hold in each paged cache group (chunk_groups)"
+                )
+            pools = _dsv41_chunk_slabs(pools, chunk_groups, chunk_bytes)
+    manifest = PoolManifest(binding=BINDING_ALIASED_RAW, storages=storages, pools=pools)
     _check_dsv4_group_block_counts(manifest)
     manifest.geometry_by_tag()
     return manifest
@@ -1877,6 +1892,60 @@ def _dsv41_slab_pools(
                 "another group's block"
             )
     return slabs
+
+
+def _dsv41_chunk_slabs(
+    slabs: Sequence[PoolEntry], chunk_groups: Mapping[int, int], chunk_bytes: int
+) -> list[PoolEntry]:
+    """Splits each slab of a paged group into page-range chunks.
+
+    The receiver uploads a pool's pages in one burst as soon as they land, and
+    a host<->device copy the decode step issues meanwhile waits behind the
+    whole burst: one slab of a long request is hundreds of MB. A chunk is the
+    same slab (same storage, offset, stride and unit) under its own tag,
+    carrying request pages [k * pages, (k + 1) * pages) of the group, with
+    `pages = chunk_bytes // unit`; the connector registers and requests each
+    chunk's pages separately, so no single upload exceeds ~chunk_bytes.
+
+    Args:
+        slabs: The slab pools of `_dsv41_slab_pools`.
+        chunk_groups: For each paged cache group (no window, no ring state),
+            the most pages one request can hold; slabs of other groups, and
+            slabs whose chunk would hold every page, stay whole. Producer and
+            consumer must derive it alike (max model length / page tokens):
+            the chunk count is part of the tag set.
+        chunk_bytes: Largest upload of one chunk.
+
+    Returns:
+        The slabs in order, a split slab replaced by its chunks in page order,
+        tagged `<slab>.k<chunk>x<pages per chunk>.g<group>`.
+    """
+    pools: list[PoolEntry] = []
+    for slab in slabs:
+        base, group = slab.tag.rsplit(".g", 1)
+        max_pages = chunk_groups.get(int(group))
+        (region,) = slab.regions
+        pages = max(1, chunk_bytes // int(region.unit_bytes))
+        if max_pages is None or pages >= max_pages:
+            pools.append(slab)
+            continue
+        pools.extend(
+            dataclasses.replace(
+                slab, tag=dsv4_group_tag(f"{base}.k{chunk}x{pages}", int(group))
+            )
+            for chunk in range(-(-max_pages // pages))
+        )
+    return pools
+
+
+def dsv41_slab_chunk(tag: str) -> tuple[str, int, int] | None:
+    """(slab tag, chunk index, pages per chunk) of a `_dsv41_chunk_slabs` tag,
+    else None."""
+    match = _DSV41_SLAB_CHUNK.search(tag)
+    if match is None:
+        return None
+    slab = tag[: match.start()] + tag[match.end(2) :]
+    return slab, int(match.group(1)), int(match.group(2))
 
 
 def _dsv41_layer_pools(
@@ -2205,6 +2274,7 @@ def build_dsv4_pool_manifest(
     kv_cache_groups: Sequence[Any],
     raw_tensors: Sequence[Any],
     dsv41_materialized_kv: Any | None = None,
+    chunk_groups: Mapping[int, int] | None = None,
 ) -> PoolManifest:
     """Builds the Pool Manifest for DeepSeek-V4, one pool per (layer, array).
 
@@ -2215,7 +2285,9 @@ def build_dsv4_pool_manifest(
     registration always addresses the pages of one block table. DeepSeek-V4.1
     (`dsv41_materialized_kv`) with TPU_RAIDEN_DSV41_SLAB_POOLS folds them into
     one pool per (cache group, storage family, half block) instead, see
-    `_dsv41_slab_pools`.
+    `_dsv41_slab_pools`, and TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES splits the
+    slabs of the groups in `chunk_groups` by page range, see
+    `_dsv41_chunk_slabs`.
 
     DESIGN_DSV4_PD.md defines layer, array, cache group, pool and tag.
     """
@@ -2229,6 +2301,7 @@ def build_dsv4_pool_manifest(
             kv_cache_groups=kv_cache_groups,
             raw_tensors=raw_tensors,
             materialized=dsv41_materialized_kv,
+            chunk_groups=chunk_groups,
         )
 
     entries = _dsv4_classify(kv_cache_groups, named_kv_caches)

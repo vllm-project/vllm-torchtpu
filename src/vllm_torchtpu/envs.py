@@ -194,6 +194,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
     TPU_RAIDEN_INLINE_LOAD: bool = False
     TPU_RAIDEN_DSV41_SLAB_POOLS: bool = False
+    TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES: int = 0
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
     KDA_MANUAL_STATE_DMA: bool | None = None
     KDA_MANUAL_H0_DMA: bool | None = None
@@ -1397,6 +1398,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # whose producer disagrees.
     "TPU_RAIDEN_DSV41_SLAB_POOLS": env_bool(
         "TPU_RAIDEN_DSV41_SLAB_POOLS", default=False
+    ),
+    # DeepSeek-V4.1 Stage-3 with slab pools: split each slab of a paged cache
+    # group into page-range chunks of at most this many bytes, each its own
+    # pool tag, so the receiver uploads a long request in bounded pieces
+    # instead of one burst per slab (pool_manifest._dsv41_chunk_slabs). 0 (the
+    # default) keeps whole slabs. Set it alike on producer and consumer: the
+    # consumer refuses a request whose producer disagrees.
+    "TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES": env_nonnegative_int(
+        "TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES", 0
     ),
     # Comma-separated dot-bounded module prefix names to quantize to FP8 on load.
     # Examples: QUANTIZE_ON_LOAD_PREFIXES="self_attn,shared_experts,layers.0.mlp"
