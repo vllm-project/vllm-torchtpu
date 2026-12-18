@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Seeded sampling overlay (VLLM_TPU_SEEDED_SAMPLING, default off; host-only).
 
 Requests with their own ``SamplingParams.seed`` draw their sampling uniforms
@@ -358,7 +370,7 @@ def overlay_fb(
         if p[0].shape[0] != fb_u.shape[-1]:
             _counts["width_skip"] += 1
             continue
-        targets = []
+        targets: list[tuple[int, int | None]] = []
         if b in slot_b:
             targets.append((slot_b[b], None))
         d = min(int(dl[b]), plan.k) if b < len(dl) else 0
