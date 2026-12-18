@@ -121,18 +121,19 @@ def hbm_reserve_bytes(
 
 
 def _reject_uncapturable_layers(model: torch.nn.Module) -> None:
-    """Rejects the MoE layers whose experts a fused kernel picks without
-    `route()`, as capture would return zeros for them."""
+    """Rejects the MoE layers whose kernel does not pass the experts it picks
+    to the capture hook. Without this check they would fail later, when the
+    capturer finds that a forward wrote no expert ids for them."""
     layer_ids = [
         module.layer_id
         for module in model.modules()
-        if isinstance(module, VllmMoERunner) and not module.picks_experts_in_route
+        if isinstance(module, VllmMoERunner) and not module.captures_routed_experts
     ]
     if layer_ids:
         raise NotImplementedError(
             f"--enable-return-routed-experts cannot capture MoE layers "
-            f"{layer_ids}: a fused kernel picks their experts. Unset "
-            "USE_MOE_FUSED_EP_KERNEL, MOE_FUSED_EP_KERNEL_IMPL and "
+            f"{layer_ids}: their kernel does not return the experts it picks. "
+            "Do not set MOE_FUSED_EP_KERNEL_IMPL=adaptive or "
             "USE_MOE_TP_DECODE_KERNEL."
         )
 
@@ -159,13 +160,13 @@ def _gathered_dp_rows(model: torch.nn.Module) -> tuple[int, int]:
     which of them are this rank's.
 
     With DP and EP, vLLM gathers every DP rank's rows before it calls the MoE
-    method, unless the method gathers them itself after `route()`. The
+    method, unless the method exchanges them itself. The
     capturer keeps one count for all layers, so a model whose layers differ is
     rejected: under TPU_MOE_FP8_ALL_GATHER the FP8 method gathers the rows
-    itself, but the unquantized method of an FP8 checkpoint's ignored MoE
-    layers does not. The gather follows the DP group, so this rank's rows sit
-    at its position in the group, the `dp_rank` vLLM gives every MoE layer
-    from that group.
+    itself, and the fused EP kernel exchanges them inside its program. The
+    unquantized method of an FP8 checkpoint's ignored MoE layers does neither.
+    The gather follows the DP group, so this rank's rows sit at its position
+    in the group, the `dp_rank` vLLM gives every MoE layer from that group.
     """
     runners = [module for module in model.modules() if isinstance(module, MoERunner)]
     gathered_by_vllm = [
@@ -176,8 +177,9 @@ def _gathered_dp_rows(model: torch.nn.Module) -> tuple[int, int]:
             "--enable-return-routed-experts cannot capture a model whose MoE "
             "layers differ in who gathers the DP ranks' rows: vLLM gathers "
             f"them before MoE layers {gathered_by_vllm}, and the other "
-            "layers' MoE methods gather them after picking the experts. Unset "
-            "TPU_MOE_FP8_ALL_GATHER."
+            "layers' MoE methods exchange them themselves. Unset "
+            "TPU_MOE_FP8_ALL_GATHER, USE_MOE_FUSED_EP_KERNEL and "
+            "MOE_FUSED_EP_KERNEL_IMPL."
         )
     if not gathered_by_vllm:
         return 1, 0

@@ -22,6 +22,7 @@ import torch
 import torch._dynamo
 from vllm import SamplingParams
 from vllm.config import (
+    AuxOutputConfig,
     CacheConfig,
     DeviceConfig,
     ModelConfig,
@@ -74,6 +75,7 @@ def _make_proposer(
     vllm_config = SimpleNamespace(
         speculative_config=speculative_config,
         model_config=SimpleNamespace(max_model_len=2048),
+        aux_output_config=AuxOutputConfig(),
         compilation_config=SimpleNamespace(
             static_forward_context={
                 "model.layers.0.self_attn": mock.MagicMock(),
@@ -168,6 +170,9 @@ def test_replicated_draft_load_disables_ep_weight_filter(
     proposer = _make_proposer(draft_tp=draft_tp, target_tp=target_tp)
     proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
     proposer.vllm_config.load_config = object()
+    proposer.vllm_config.aux_output_config = AuxOutputConfig(
+        enable_return_routed_experts=True
+    )
     active_config = [None]
     observed = {}
 
@@ -212,6 +217,9 @@ def test_replicated_draft_load_disables_ep_weight_filter(
         is draft_filter
     )
     assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
+    # Only the target returns routed experts.
+    assert not observed["current_vllm_config"].aux_output_config.enabled
+    assert proposer.vllm_config.aux_output_config.enabled
 
 
 def test_propose_empty_batch():

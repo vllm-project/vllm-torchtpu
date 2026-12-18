@@ -249,3 +249,20 @@ def test_disable_ep_weight_filter_for_replicated_draft_copies_parallel_config():
     assert draft_cfg.parallel_config is not target_pc
     assert draft_cfg.parallel_config.enable_ep_weight_filter is False
     assert target_cfg.parallel_config.enable_ep_weight_filter is True
+
+
+def test_disable_routed_experts_for_draft_leaves_the_target_on():
+    import copy
+
+    from vllm.config import AuxOutputConfig
+
+    target_aux = AuxOutputConfig(enable_return_routed_experts=True, max_bytes=4096)
+    target_cfg = SimpleNamespace(aux_output_config=target_aux)
+    draft_cfg = copy.copy(target_cfg)
+
+    utils.disable_routed_experts_for_draft(draft_cfg)
+
+    assert not draft_cfg.aux_output_config.enabled
+    assert draft_cfg.aux_output_config.max_bytes == 4096
+    assert target_cfg.aux_output_config is target_aux
+    assert target_aux.enabled

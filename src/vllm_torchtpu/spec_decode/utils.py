@@ -23,6 +23,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch.nn import Parameter
+from vllm.config import replace
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -149,6 +150,18 @@ def disable_ep_weight_filter_for_replicated_draft(
     draft_parallel_config = copy.copy(draft_vllm_config.parallel_config)
     draft_parallel_config.enable_ep_weight_filter = False
     draft_vllm_config.parallel_config = draft_parallel_config
+
+
+def disable_routed_experts_for_draft(draft_vllm_config: VllmConfig) -> None:
+    """Turns off routed-experts capture on a draft's VllmConfig copy.
+
+    Routed experts are returned for the target's tokens only. The copy shares
+    the target's `aux_output_config`, so we replace it instead of setting the
+    flag in place.
+    """
+    draft_vllm_config.aux_output_config = replace(
+        draft_vllm_config.aux_output_config, enable_return_routed_experts=False
+    )
 
 
 def handoff_seed_tokens(

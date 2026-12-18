@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from vllm.config import AuxOutputConfig
 
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
@@ -86,7 +87,9 @@ def make_proposer(
         tensor_parallel_size=target_tp, pipeline_parallel_size=1
     )
     vllm_config = SimpleNamespace(
-        speculative_config=speculative_config, parallel_config=parallel_config
+        speculative_config=speculative_config,
+        parallel_config=parallel_config,
+        aux_output_config=AuxOutputConfig(),
     )
     return Eagle3Proposer(
         runner=mock.MagicMock(

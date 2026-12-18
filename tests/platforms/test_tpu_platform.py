@@ -1896,12 +1896,10 @@ class TestRoutedExpertsConfigValidation:
         """Each DP rank returns its own rows."""
         _validate_routed_experts_config(self._config(data_parallel_size=2))
 
-    def test_fused_ep_v2_is_left_to_the_loaded_layers(self, monkeypatch):
-        """Setting MOE_FUSED_EP_KERNEL_IMPL=v2 alone does not fail startup: it
-        only allows the fused EP kernel, and each MoE layer decides when its
-        weights load whether to use it. A layer that does not use the kernel
-        still picks its experts in `route()`. Layers that use it are rejected
-        after the model loads."""
+    def test_fused_ep_v2_passes(self, monkeypatch):
+        """A layer that uses the fused EP v2 kernel gets its expert ids from
+        the kernel. A layer that does not use it picks its experts in
+        `route()`."""
         monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v2")
 
         _validate_routed_experts_config(self._config())

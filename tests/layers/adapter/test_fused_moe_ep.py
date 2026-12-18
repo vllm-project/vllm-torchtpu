@@ -19,9 +19,11 @@ it still refuses. None of this needs a TPU: the refusals are decided before any
 op is built, and the one path that does build stops at `_build_op`.
 """
 
+import inspect
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -82,6 +84,7 @@ def _prebuild(
     ep_order=None,
     replica_groups=((0,), (1,)),
     build_op=None,
+    return_routed_experts=False,
     **kwargs,
 ):
     """Call prebuild with the distributed lookups stubbed out.
@@ -89,11 +92,16 @@ def _prebuild(
     `build_ep_mesh` does an `all_gather_object` over the EP group, so it is
     replaced by a two-way mesh stub. Everything under test decides before the
     op would be built, and `_build_op` is stubbed so the one accepting case
-    does not need a device.
+    does not need a device. `return_routed_experts` is the engine's
+    `--enable-return-routed-experts`.
     """
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP}) if has_mesh else None
     build_op = build_op or (lambda *_args, **_kwargs: "op")
+    vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(enabled=return_routed_experts)
+    )
     with (
+        patch.object(bridge, "get_current_vllm_config", return_value=vllm_config),
         patch.object(bridge, "build_ep_mesh", return_value=mesh),
         patch.object(bridge, "ep_mesh_index", return_value=0),
         patch.object(bridge, "ep_rank_order", return_value=ep_order),
@@ -219,8 +227,6 @@ def test_staged_scale_layout_mismatch_warns(
 def test_replica_groups_are_part_of_op_cache_and_kernel_call(
     monkeypatch, sharded_plan, scoring_fn, has_bias, scale
 ):
-    from unittest.mock import Mock
-
     from vllm_torchtpu.kernels.fused_moe import v2
 
     monkeypatch.setattr(bridge, "_OPS", {})
@@ -283,6 +289,88 @@ def test_replica_groups_are_part_of_op_cache_and_kernel_call(
         assert forwarded["score_bias"].dtype == jnp.float32
     else:
         assert "score_bias" not in forwarded
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_return_routed_experts_reaches_the_built_op(enabled):
+    """The op returns expert ids exactly when the engine captures them."""
+    seen = []
+
+    def build_op(*_args, **kwargs):
+        seen.append(kwargs["return_expert_ids"])
+        return "op"
+
+    prebuilt = _prebuild(_layer(), build_op=build_op, return_routed_experts=enabled)
+    assert prebuilt == "op"
+    assert seen == [enabled]
+
+
+@pytest.mark.parametrize("extra", [None, "score_bias", "hash_ids"])
+@pytest.mark.parametrize("sorted_gather", [False, True], ids=["fused", "sorted_gather"])
+def test_an_op_built_to_return_expert_ids_declares_both_outputs(
+    monkeypatch, sorted_gather, extra
+):
+    """The function of an op built with `return_expert_ids` is annotated to
+    return two arrays, because jax_op reads the number of outputs from the
+    return annotation. The op's fake returns two tensors with those outputs'
+    shapes and dtypes. Under MOE_FUSED_EP_SORTED_GATHER the compute op
+    returns the layer's outputs, so the test checks the compute op. A layer
+    with a score-correction bias or hash ids gets a function that takes that
+    operand too, so each of those is checked as well."""
+    from vllm_torchtpu.kernels.fused_moe import v2
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    built = []
+
+    def build(name, fn, **kwargs):
+        built.append((name, fn, kwargs))
+        return Mock()
+
+    monkeypatch.setattr(bridge, "jax_op", build)
+    kernel = Mock(side_effect=lambda x, *args, **kwargs: x)
+    monkeypatch.setattr(v2, "fused_ep_moe_v2", kernel)
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    args = (mesh, 2, True, "silu", None, True)
+    split = {"sorted_gather": ("group", (0, 1))} if sorted_gather else {}
+    options = dict(
+        has_score_bias=extra == "score_bias", has_hash_ids=extra == "hash_ids", **split
+    )
+    op = bridge._build_op(*args, return_expert_ids=True, **options)
+    assert bridge._build_op(*args, **options) is not op
+    if sorted_gather:
+        # _build_op also builds the fused op and the route op here.
+        built = [entry for entry in built if entry[0].endswith("_compute")]
+        op = op.compute
+    (_, with_ids, with_ids_kwargs), (_, plain, plain_kwargs) = built
+
+    def return_annotation(fn):
+        return inspect.signature(fn, eval_str=True).return_annotation
+
+    assert return_annotation(with_ids) == tuple[jax.Array, jax.Array]
+    assert return_annotation(plain) is jax.Array
+    spec = plain_kwargs["output_partition_specs"]
+    assert with_ids_kwargs["output_partition_specs"] == (spec, spec)
+    rank = jnp.zeros((1, 1), dtype=jnp.int32)
+    operands = (jnp.ones((8, 8)), None, None, None, None, jnp.zeros((8, 4)), rank)
+    extra_operands = {
+        None: (),
+        "score_bias": (jnp.zeros((4,)),),
+        "hash_ids": (jnp.zeros((8, 2), dtype=jnp.int32),),
+    }[extra]
+    # The compute op also takes the route op's three outputs.
+    routed = (None, None, None) if sorted_gather else ()
+    with_ids(*operands, *extra_operands, *routed)
+    forwarded = kernel.call_args.kwargs
+    assert forwarded["return_expert_ids"] is True
+    # The function under test is the one that takes the extra operand.
+    if extra == "score_bias":
+        assert "score_bias" in forwarded
+    elif extra == "hash_ids":
+        assert "hash_topk_ids" in forwarded
+    fake = op.register_fake.call_args.args[0]
+    out, expert_ids = fake(torch.empty(8, 16, dtype=torch.bfloat16))
+    assert out.shape == (8, 16) and out.dtype == torch.bfloat16
+    assert expert_ids.shape == (8, 2) and expert_ids.dtype == torch.int32
 
 
 def test_sharded_plan_flag_reaches_the_built_op():
@@ -585,6 +673,30 @@ def test_selected_expert_ids_move_each_rank_block_to_its_mesh_index():
     np.testing.assert_array_equal(got, want)
 
 
+def test_ep_rank_order_relabel_undoes_the_mesh_order_relabel():
+    """`_relabel_expert_ids_to_ep_rank_order` undoes
+    `_relabel_expert_ids_to_mesh_order`."""
+    from vllm_torchtpu.kernels.fused_moe.v2.layer import (
+        _relabel_expert_ids_to_ep_rank_order,
+        _relabel_expert_ids_to_mesh_order,
+    )
+
+    ep, per_shard = 4, 2
+    selected = jnp.arange(ep * per_shard, dtype=jnp.int32).reshape(2, 4)
+    # Under (0, 2, 3, 1) the mesh-order relabel is not its own inverse, so
+    # applying it twice instead of undoing it would fail this test.
+    for order in (None, (0, 2, 3, 1), (3, 2, 1, 0)):
+        in_mesh_order = _relabel_expert_ids_to_mesh_order(
+            selected, g_local=per_shard, mesh_ep_ranks=order
+        )
+        np.testing.assert_array_equal(
+            _relabel_expert_ids_to_ep_rank_order(
+                in_mesh_order, g_local=per_shard, mesh_ep_ranks=order
+            ),
+            selected,
+        )
+
+
 def test_forward_passes_router_logits_without_a_full_expert_gather():
     """The Torch graph must hand the original logits straight to the op."""
     seen = []
@@ -604,6 +716,95 @@ def test_forward_passes_router_logits_without_a_full_expert_gather():
         is hidden
     )
     assert seen[0][5] is logits
+
+
+def test_forward_passes_expert_ids_to_the_capture_hook():
+    """The forward passes the op's expert ids to the capture hook and returns
+    the op's first output."""
+    out = torch.zeros(2, 8)
+    expert_ids = torch.tensor([[1, 0], [3, 2]], dtype=torch.int32)
+    owner = SimpleNamespace()
+    setattr(owner, bridge.FUSED_MOE_EP_OP_ATTR, lambda *args: (out, expert_ids))
+    hidden = torch.zeros(2, 8)
+    weights = torch.empty(0)
+    scales = torch.ones(1, 1)
+    logits = torch.zeros(2, 4)
+    captured = []
+
+    got = bridge.fused_moe_ep(
+        owner,
+        hidden,
+        weights,
+        weights,
+        scales,
+        scales,
+        logits,
+        capture_fn=captured.append,
+    )
+    assert got is out
+    assert len(captured) == 1 and captured[0] is expert_ids
+    # The memory-profiling forward runs before the hook is bound.
+    assert (
+        bridge.fused_moe_ep(owner, hidden, weights, weights, scales, scales, logits)
+        is out
+    )
+
+
+def _fp8_forward(*args):
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+
+    return VllmFp8MoEMethodTPU.apply_monolithic(*args)
+
+
+def _nvfp4_forward(*args):
+    from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
+
+    return VllmNvfp4MoEMethod.apply_monolithic(*args)
+
+
+def _deepseek_v4_mxfp4_forward(*args):
+    from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+        VllmDeepseekV4Mxfp4MoEMethod,
+    )
+
+    return VllmDeepseekV4Mxfp4MoEMethod._forward_monolithic_tpu(*args)
+
+
+@pytest.mark.parametrize(
+    "forward",
+    [_fp8_forward, _nvfp4_forward, _deepseek_v4_mxfp4_forward],
+    ids=["fp8", "nvfp4", "deepseek_v4_mxfp4"],
+)
+def test_moe_methods_pass_the_layers_capture_hook(monkeypatch, forward):
+    """Every MoE method that calls `fused_moe_ep` passes its layer's capture
+    hook to it. Startup does not check this. Without this test, a
+    method that does not pass the hook would fail only at the first forward
+    on TPU, where the capturer raises because the layer wrote no expert
+    ids."""
+    calls = []
+
+    def fused_moe_ep(owner, hidden_states, *operands, **kwargs):
+        calls.append(kwargs)
+        return hidden_states
+
+    monkeypatch.setattr(bridge, "fused_moe_ep", fused_moe_ep)
+    monkeypatch.setattr(bridge, "fused_moe_ep_supported", lambda method: True)
+    method = SimpleNamespace(_tpu_activation_str="silu", _use_adaptive_fused_moe=False)
+    weights = torch.empty(0)
+    layer = SimpleNamespace(
+        w13_weight=weights,
+        w2_weight=weights,
+        w13_weight_scale_inv=weights,
+        w2_weight_scale_inv=weights,
+        _tpu_fused_w13_scale=weights,
+        _tpu_fused_w2_scale=weights,
+        moe_config=SimpleNamespace(is_sequence_parallel=False),
+        capture_fn=lambda expert_ids: None,
+    )
+    hidden = torch.zeros(2, 8)
+
+    assert forward(method, layer, hidden, torch.zeros(2, 4)) is hidden
+    assert len(calls) == 1 and calls[0]["capture_fn"] is layer.capture_fn
 
 
 def test_forward_masks_padded_router_logits_when_enabled(monkeypatch):
@@ -963,6 +1164,9 @@ def _nvfp4_checkpoint_layer(hidden=512, inter=512, use_ep=True):
             use_ep=use_ep, pcp_size=1, is_sequence_parallel=False
         ),
     )
+    # VllmMoERunner sets this on its `routed_experts`, which the MoE method
+    # receives as `layer`.
+    layer.capture_fn = None
     return layer
 
 
@@ -1360,8 +1564,6 @@ def test_fused_scale_buffers_are_fresh_bases_aliased_by_the_parameters():
 def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
     """The adapter hands the kernel capacity=None: the tile height is the
     kernel's per-step choice (host.step_tile_rows), not the adapter's."""
-    from unittest.mock import Mock
-
     from vllm_torchtpu.kernels.fused_moe import v2
 
     monkeypatch.setattr(bridge, "_OPS", {})

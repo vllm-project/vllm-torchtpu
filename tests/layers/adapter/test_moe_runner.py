@@ -173,14 +173,17 @@ def test_fused_output_is_reduced_under_torch_compile(
     ("armed_attr", "expected"),
     [
         (None, True),
-        (FUSED_MOE_EP_OP_ATTR, False),
+        # The fused EP kernel returns the experts it picked.
+        (FUSED_MOE_EP_OP_ATTR, True),
         (adaptive_moe.FUSED_MOE_EP_OP_ATTR, False),
         (moe_tp_decode._OP_ATTR, False),
         # Routing MoE takes the shared router's top-k.
         (ROUTING_MOE_OP_ATTR, True),
     ],
 )
-def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expected):
+def test_captures_routed_experts_when_route_or_the_kernel_returns_them(
+    armed_attr, expected
+):
     quant_method = SimpleNamespace()
     if armed_attr is not None:
         setattr(quant_method, armed_attr, "op")
@@ -188,7 +191,7 @@ def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expec
     torch.nn.Module.__init__(runner)
     runner.routed_experts = SimpleNamespace(quant_method=quant_method)
 
-    assert runner.picks_experts_in_route is expected
+    assert runner.captures_routed_experts is expected
 
 
 def test_routing_simulation_keeps_real_logits_for_tpu_methods(monkeypatch):

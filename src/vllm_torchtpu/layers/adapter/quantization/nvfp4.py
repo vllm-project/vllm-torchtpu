@@ -565,6 +565,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 router_logits,
                 score_bias_operand(layer),
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+                capture_fn=layer.capture_fn,
             )
 
         # Quantization-independent routing decision (simulation override ->
