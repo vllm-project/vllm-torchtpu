@@ -414,6 +414,18 @@ class Eagle3Proposer:
             self._padded_loop_bucket(1)
         )
 
+    def _loop_program_rows_sliced(self, program: Any, num_tokens: int) -> bool:
+        """The row form a loop program runs `num_tokens` rows in.
+
+        A compiled loop program has its one trace's form (`_loop_rows_sliced`).
+        One that runs uncompiled (`do_not_compile`, as under `enforce_eager`)
+        is not traced, so the model's row gating slices by the row count
+        itself, as a draft forward does (`_draft_rows_sliced`).
+        """
+        if getattr(program, "do_not_compile", False):
+            return self._draft_rows_sliced(num_tokens)
+        return self._loop_rows_sliced()
+
     def _trace_loop_program(
         self, program: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> None:
@@ -421,6 +433,7 @@ class Eagle3Proposer:
         so no loop bucket waits for a retrace that never comes."""
         if (
             self._draft_sequence_parallel
+            and not getattr(program, "do_not_compile", False)
             and not self._loop_rows_sliced()
             and self._draft_rows_sliced(self._max_loop_bucket())
         ):
@@ -997,9 +1010,9 @@ class Eagle3Proposer:
         max_p = self._mtp_fused_loop_max_p
         if max_p > 0 and hidden_states.shape[0] < max_p:
             hidden_states = _maybe_pad_dim0(hidden_states, max_p)
-        # The loop program has one row form for every loop bucket; record it
-        # for the MoE dispatch / combine and the padding mask.
-        rows_sliced = self._loop_rows_sliced()
+        # A compiled loop program has one row form for every loop bucket;
+        # record it for the MoE dispatch / combine and the padding mask.
+        rows_sliced = self._loop_program_rows_sliced(self._mtp_fused_loop, num_tokens)
         sequence_parallel.set_active(rows_sliced)
         loop_padding_state = self._get_loop_token_padding_state()
         if loop_padding_state is not None:
@@ -3126,12 +3139,12 @@ class Eagle3Proposer:
         # Record this step's row form before the compiled forward: the draft
         # runs under sequence-parallel MoE like the target (main #1562), so
         # its rows are sliced at or above min_rows and replicated below it or
-        # under the step-0 post-attention gather; a loop-step program keeps
-        # its one form (_loop_rows_sliced). The MoE dispatch / combine read
-        # this; a mismatch with the model's own chunking all-reduces sliced
-        # rows (silently wrong output).
+        # under the step-0 post-attention gather; a compiled loop-step program
+        # keeps its one form (_loop_program_rows_sliced). The MoE dispatch /
+        # combine read this; a mismatch with the model's own chunking
+        # all-reduces sliced rows (silently wrong output).
         rows_sliced = (
-            self._loop_rows_sliced()
+            self._loop_program_rows_sliced(model, num_tokens)
             if model is self._mtp_loop_model
             else self._draft_rows_sliced(num_tokens, step0_gather_indices)
         )
