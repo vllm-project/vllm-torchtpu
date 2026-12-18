@@ -62,6 +62,8 @@ _GLOBAL_RING_BYTES = 16 << 20
 # spare page per buffer.
 _DECODE_BUFFER_BYTES = 16 << 20
 _DECODE_SETS = 3
+# Requests the prologue handles per loop trip, so their scalar chains overlap.
+_PROLOGUE_UNROLL = 4
 # Counter slots in SMEM: work-list lengths, the input / KV-consumed / output
 # slots in use, rows pending per output slot, the KV prefetch cursor (item,
 # block, slot) and the rows in flight per KV slot.
@@ -244,6 +246,7 @@ def _kernel(
     l_ref,  # [Hkv, rows_max, 128] f32
     acc_ref,  # [Hkv, rows_max, D] f32
     lists_ref,  # SMEM [3, n]: decode requests; prefill (request, q block)
+    prefills_ref,  # SMEM [max_num_seqs]: prefill requests
     counters_ref,  # SMEM [_KV_ROWS + kv_slots]
     kv_sems,  # DMA [kv_slots]
     dec_sems,  # DMA [decode_sets * decode_group]
@@ -313,41 +316,80 @@ def _kernel(
         return jnp.clip(page, 0, g.num_pages - 1)
 
     # --- 1. K/V write and the work lists ------------------------------------
-    def per_request(r, written):
-        q_start = qsl_ref[r]
-        q_len = jnp.maximum(qsl_ref[r + 1] - q_start, 0)
-        context = seq_lens_ref[r] - q_len
+    def write_page(r, lp, q_start, q_len, context):
+        """Request ``r``'s rows of this step in its logical page ``lp``."""
+        start = jnp.maximum(context, lp * ps)
+        size = jnp.minimum(context + q_len, (lp + 1) * ps) - start
+        pltpu.make_async_copy(
+            kv_new_hbm.at[pl.ds(q_start + start - context, size)],
+            as_new(cache_hbm).at[phys_page(r, lp), pl.ds(start - lp * ps, size)],
+            write_sem,
+        ).start()
 
-        def write_page(lp, carry):
-            start = jnp.maximum(context, lp * ps)
-            size = jnp.minimum(context + q_len, (lp + 1) * ps) - start
+    def per_request(r, carry):
+        """The write of request ``r``'s first page and its list entries, branch
+        free so that consecutive requests' scalar chains overlap; a prefill's
+        later pages and q blocks are ``per_prefill``'s."""
+        written, n_dec, n_pre = carry
+        in_batch = r < num_seqs
+        r = jnp.minimum(r, g.max_num_seqs - 1)
+        q_start = qsl_ref[r]
+        q_len = jnp.where(in_batch, jnp.maximum(qsl_ref[r + 1] - q_start, 0), 0)
+        context = seq_lens_ref[r] - q_len
+        lp = _div(context, ps)
+        row = context - lp * ps
+        page = phys_page(r, lp)
+
+        @pl.when(q_len > 0)
+        def _():
+            size = jnp.minimum(q_len, ps - row)
             pltpu.make_async_copy(
-                kv_new_hbm.at[pl.ds(q_start + start - context, size)],
-                as_new(cache_hbm).at[phys_page(r, lp), pl.ds(start - lp * ps, size)],
+                kv_new_hbm.at[pl.ds(q_start, size)],
+                as_new(cache_hbm).at[page, pl.ds(row, size)],
                 write_sem,
             ).start()
-            return carry
 
-        first_page = _div(context, ps)
-        last_page = jnp.where(q_len > 0, _div(context + q_len - 1, ps), first_page - 1)
-        lax.fori_loop(first_page, last_page + 1, write_page, 0)
-
-        n_dec = counters_ref[_N_DEC]
         lists_ref[0, n_dec] = r
-        counters_ref[_N_DEC] = n_dec + (q_len == 1).astype(jnp.int32)
+        prefills_ref[n_pre] = r
+        return (
+            written + q_len,
+            n_dec + (q_len == 1).astype(jnp.int32),
+            n_pre + (q_len > 1).astype(jnp.int32),
+        )
 
-        def add_q_block(qb, carry):
-            n_pre = counters_ref[_N_PRE]
-            lists_ref[1, n_pre] = r
-            lists_ref[2, n_pre] = qb
-            counters_ref[_N_PRE] = n_pre + 1
+    def per_requests(i, carry):
+        for u in range(_PROLOGUE_UNROLL):
+            carry = per_request(i * _PROLOGUE_UNROLL + u, carry)
+        return carry
+
+    written, n_dec, n_prefills = lax.fori_loop(
+        0, _cdiv(num_seqs, _PROLOGUE_UNROLL), per_requests, (jnp.int32(0),) * 3
+    )
+    counters_ref[_N_DEC] = n_dec
+
+    def per_prefill(i, n_pre):
+        """A prefill's later pages, and its q blocks in the prefill list."""
+        r = prefills_ref[i]
+        q_start = qsl_ref[r]
+        q_len = qsl_ref[r + 1] - q_start
+        context = seq_lens_ref[r] - q_len
+
+        def later_page(lp, carry):
+            write_page(r, lp, q_start, q_len, context)
             return carry
 
-        num_q_blocks = jnp.where(q_len > 1, _cdiv(q_len, g.block_q), 0)
-        lax.fori_loop(0, num_q_blocks, add_q_block, 0)
-        return written + q_len
+        lax.fori_loop(
+            _div(context, ps) + 1, _div(context + q_len - 1, ps) + 1, later_page, 0
+        )
 
-    written = lax.fori_loop(0, num_seqs, per_request, jnp.int32(0))
+        def add_q_block(qb, n):
+            lists_ref[1, n] = r
+            lists_ref[2, n] = qb
+            return n + 1
+
+        return lax.fori_loop(0, _cdiv(q_len, g.block_q), add_q_block, n_pre)
+
+    counters_ref[_N_PRE] = lax.fori_loop(0, n_prefills, per_prefill, jnp.int32(0))
 
     # Padded tokens return zeros.
     num_pad = T - total
@@ -1262,6 +1304,7 @@ def rel_sink_paged_attention(
             pltpu.VMEM((num_kv_heads, rows_max, _LANES), f32),
             pltpu.VMEM((num_kv_heads, rows_max, head_dim), f32),
             pltpu.SMEM((3, cdiv(num_tokens, block_q) + max_num_seqs), jnp.int32),
+            pltpu.SMEM((max_num_seqs + 1,), jnp.int32),
             pltpu.SMEM((_KV_ROWS + kv_slots,), jnp.int32),
             pltpu.SemaphoreType.DMA((kv_slots,)),
             pltpu.SemaphoreType.DMA((dec_slots,)),
