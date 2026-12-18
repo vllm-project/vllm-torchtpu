@@ -960,7 +960,7 @@ def moe_gmm(
         use_ep=use_ep and use_sparse_core,
         onehot=argsort_revert_indices.size <= onehot_moe_permute_threshold,
         # The routed-only combine (shared None) takes column blocks only on
-        # the TensorCore combine path below.
+        # the TensorCore combine path below, one block-wide call per block.
         tc_combine=reduce_scatter is None
         and (
             shared is not None
@@ -968,7 +968,7 @@ def moe_gmm(
                 envs.TPU_MOE_TC_COMBINE
                 and tc_combine_mod.supported(
                     num_tokens,
-                    w2.shape[-1],
+                    w2.shape[-1] // combine_col_blocks(num_tokens, w2.shape[-1]),
                     topk,
                     group_sizes[:combine_experts].shape[0],
                     jnp.bfloat16,
