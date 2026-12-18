@@ -382,3 +382,28 @@ def test_deep_gather_into_owner_rows(sparsecore_device, banked):
             np.testing.assert_array_equal(value[row : row + 128], want)
     for value, before in zip(got, owner, strict=True):
         np.testing.assert_array_equal(value[128:256], before[128:256])
+
+
+@pytest.mark.parametrize("banked", [False, True])
+@pytest.mark.parametrize("rows", [16, 144, 1024])
+def test_deep_gather_rows_alike_match_take(sparsecore_device, banked, rows):
+    # Each subcore gathers a contiguous run of rows, each row from its own
+    # starting step: rows that share records (as neighbouring prefill rows
+    # do), repeated ids and invalid ids must still land at their own slots.
+    rng = np.random.default_rng(17)
+    words, scales = encode_csa2_kv(
+        jnp.asarray(rng.standard_normal((4096, 512)) * 0.2, jnp.bfloat16)
+    )
+    word_banks = (words[:3072], words[3072:]) if banked else words
+    scale_banks = (scales[:3072], scales[3072:]) if banked else scales
+    shared = rng.integers(0, 4096, 512)
+    own = rng.integers(-1, 4096, (rows, 512))
+    records = np.where(rng.random((rows, 512)) < 0.8, shared, own)
+    records[rows // 2] = shared
+    records = jnp.asarray(records, jnp.int32)
+    got = gather_csa2_kv_sc(word_banks, scale_banks, records, deep=True)
+    safe = jnp.maximum(records, 0)
+    np.testing.assert_array_equal(
+        got[0], jnp.where(records[..., None] >= 0, words[safe], 0)
+    )
+    np.testing.assert_array_equal(got[1], jnp.where(records >= 0, scales[safe], 0))
