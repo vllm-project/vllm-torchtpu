@@ -826,6 +826,10 @@ def test_io_chunk_non_divisible_warns_and_falls_back(caplog: pytest.LogCaptureFi
         for r in caplog.records
     )
 
+    ex_neg = dataclasses.replace(ex, tiles=dataclasses.replace(TINY_TILES, io_chunk=-1))
+    with pytest.raises(MegakernelConfigError, match="io_chunk must be non-negative"):
+        kernel.build(ms, ex_neg)
+
 
 def test_kernel_make_step_partial_cycle_matches_spec_reference_step():
     """Full megakernel step matches `spec_reference_step` for `L % period != 0`."""

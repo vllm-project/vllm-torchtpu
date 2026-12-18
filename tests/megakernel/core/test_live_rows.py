@@ -92,6 +92,7 @@ def test_live_row_helpers_and_moe_log_dedup(
     assert [bool(req_live(ctx, s)) for s in range(3)] == [True, False, True]
 
     monkeypatch.setattr(live_rows, "_MOE_LOGGED", set())
+    monkeypatch.setattr(logging.getLogger("vllm"), "propagate", True)
     with caplog.at_level(logging.INFO, logger=live_rows.logger.name):
         log_moe_live(ex_on)
         log_moe_live(ex_on)

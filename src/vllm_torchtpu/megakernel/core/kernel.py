@@ -147,6 +147,10 @@ def build(
         raise MegakernelConfigError(
             f"Tiles.hbm_io=True requires MB == M, got MB={ex.MB}, M={ex.M}"
         )
+    if tiles.io_chunk < 0:
+        raise MegakernelConfigError(
+            f"Tiles.io_chunk must be non-negative, got {tiles.io_chunk}"
+        )
     if tiles.io_chunk and ex.MB % tiles.io_chunk != 0:
         logger.warning(
             "Tiles.io_chunk=%d does not divide MB=%d; falling back to io_chunk=%d",
