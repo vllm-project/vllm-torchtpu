@@ -224,6 +224,8 @@ def checkpoint(tmp_path):
             "moe_intermediate_size": 32,
             "shared_expert_intermediate_size": 32,
             "mtp_num_hidden_layers": 1,
+            "ple_layer_ids": [2],
+            "eos_token_id": 1,
         },
         architectures=["Qwen4ExpForConditionalGeneration"],
     ).save_pretrained(tmp_path)
@@ -263,6 +265,37 @@ def test_get_model_cls_gives_each_architecture_its_class_in_one_process(checkpoi
     with mock.patch.dict(loader_utils._MODEL_ARCH_BY_HASH, clear=True):
         for tier, want in ((False, Core), (True, Tier), (False, Core)):
             assert loader_utils.get_model_cls(_model_config(checkpoint, tier)) is want
+
+
+@pytest.mark.usefixtures("_registries")
+def test_the_tier_gets_cores_engram_config(checkpoint):
+    """vLLM resolves engram_config by architecture name after the config
+    hooks; the tier's name gets the same config as core's."""
+    from vllm.config import CacheConfig, DeviceConfig, VllmConfig
+    from vllm.config import engram as vllm_engram
+
+    def engram_config(tier: bool, additional: dict):
+        return VllmConfig(
+            model_config=_model_config(checkpoint, tier),
+            device_config=DeviceConfig(device="cpu"),
+            # Off: the platform's prefix caching check reads the GDN pool
+            # layout by architecture name; only engram_config is compared.
+            cache_config=CacheConfig(enable_prefix_caching=False),
+            additional_config=additional,
+        ).engram_config
+
+    with (
+        mock.patch.dict(vllm_engram._NGRAM_LAYER_FIELDS),
+        mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"),
+        mock.patch(
+            "vllm_torchtpu.models.qwen4_exp.config.TPUQwen4ExpConfig."
+            "verify_and_update_config"
+        ),
+    ):
+        core = engram_config(False, {})
+        tier = engram_config(True, _WITH_PLAN)
+    assert core is not None
+    assert tier == core
 
 
 def test_shared_features_is_empty_for_other_models():

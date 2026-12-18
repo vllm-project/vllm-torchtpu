@@ -64,11 +64,27 @@ def _verify_and_update_config(vllm_config) -> None:
             "yet: its MTP draft needs this model directory's draft proposer. "
             "Drop the speculative config or the model plan."
         )
+    _share_cores_engram_entry()
     from vllm_torchtpu.models.qwen4_exp.experimental.config import (
         TPUQwen4ExpConfig,
     )
 
     TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def _share_cores_engram_entry() -> None:
+    """vLLM keys its n-gram (PLE) layer table on the architecture name and
+    resolves ``vllm_config.engram_config`` from it right after the config
+    hooks. Giving the tier's name core's entry gets the same EngramConfig
+    default and checks as core's name; an EngramConfig the hook set itself
+    would fail vLLM's check, which reads the same table."""
+    # TODO: drop once vLLM keys the table on the model type.
+    from vllm.config import engram
+
+    for arch in ARCHITECTURES:
+        engram._NGRAM_LAYER_FIELDS[arch] = engram._NGRAM_LAYER_FIELDS[
+            CORE_ARCHITECTURES[0]
+        ]
 
 
 def _make_adapter(runner):
