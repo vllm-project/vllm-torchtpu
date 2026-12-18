@@ -122,6 +122,14 @@ def _ineligible_reason(
         return None, "logits_as_input=True requires full logits"
     if processor.soft_cap is not None and processor.soft_cap <= 0.0:
         return None, f"non-positive soft_cap={processor.soft_cap}"
+    # The shard pairs mask only the padding that ends a shard, not head rows
+    # the full logits cut. Global sizes, so every rank gives the same answer.
+    vocab = processor.org_vocab_size
+    if head.num_embeddings != head.org_vocab_size or vocab != head.org_vocab_size:
+        return None, (
+            f"lm_head has {head.num_embeddings} rows over a {head.org_vocab_size}-"
+            f"token vocabulary, and the logits keep {vocab} tokens"
+        )
     vocab_start_buf = getattr(head, "org_vocab_start_index", None)
     if vocab_start_buf is None or not isinstance(vocab_start_buf, torch.Tensor):
         return None, "lm_head shard bounds are not registered as buffers"
@@ -177,6 +185,15 @@ def resolve_greedy_head_owner(
         )
         return None
     return owner
+
+
+def draft_greedy_head_owner(
+    draft_model: torch.nn.Module,
+) -> tuple[torch.nn.Module | None, str | None]:
+    """``(owner, None)`` when a draft's greedy tokens can come from the shard pairs
+    (``greedy_tokens``), else ``(None, reason)``. EP-DP does not refuse it: idle
+    engines run each draft step's LM head through the same call."""
+    return _ineligible_reason(draft_model, dp_lockstep=False, speculative=False)
 
 
 def head_tp_and_shard_vocab(owner: torch.nn.Module) -> tuple[int, int]:
