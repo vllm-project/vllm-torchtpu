@@ -1122,9 +1122,9 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                 cls, config, block_size, dcp_sharded, vllm_config
             )
 
-        cast(Any, FullAttentionManager).max_allocated_blocks_per_request = (
-            _tpu_max_allocated_blocks_per_request
-        )
+        cast(
+            Any, FullAttentionManager
+        ).max_allocated_blocks_per_request = _tpu_max_allocated_blocks_per_request
         FullAttentionManager._tpu_pcp_max_alloc_patched = True
 
     already_patched = getattr(

@@ -514,9 +514,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             d_v=self.head_v_dim,
         )
 
-    def get_kv_cache_config(
-        self, vllm_config: VllmConfig
-    ) -> KVCacheLayerConfig | None:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         config = super().get_kv_cache_config(vllm_config)
         if config is None:
             return None

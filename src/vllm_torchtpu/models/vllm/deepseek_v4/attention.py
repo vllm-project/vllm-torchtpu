@@ -184,11 +184,11 @@ class VllmDeepseekV4MLAAttention(
                 if (
                     module is not self
                     and module.__class__.__name__ == "DeepseekV4Attention"
+                    and hasattr(module, "get_kv_cache_config")
                 ):
-                    if hasattr(module, "get_kv_cache_config"):
-                        object.__setattr__(
-                            module, "get_kv_cache_config", self.get_kv_cache_config
-                        )
+                    object.__setattr__(
+                        module, "get_kv_cache_config", self.get_kv_cache_config
+                    )
         finally:
             dsv4_attention.DeepseekV4Indexer = orig_indexer
             dsv4_attention.DeepseekCompressor = orig_compressor
@@ -276,9 +276,7 @@ class VllmDeepseekV4MLAAttention(
             alignment=None,
         )
 
-    def get_kv_cache_config(
-        self, vllm_config: VllmConfig
-    ) -> KVCacheLayerConfig | None:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         """Derive the main compressed-KV layer config, or None for SWA-only layers."""
         spec = self.get_kv_cache_spec(vllm_config)
         if spec is None:
