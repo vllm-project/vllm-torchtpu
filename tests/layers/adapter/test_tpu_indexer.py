@@ -36,7 +36,7 @@ import torch
 
 from tests.layers.adapter.indexer_test_utils import build_indexer, make_rope
 from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
-from vllm_torchtpu.layers.adapter.quantization.configs import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedLinearMethod,
 )
