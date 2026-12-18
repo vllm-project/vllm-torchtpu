@@ -1367,12 +1367,12 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     if not getattr(original_promote, "_tpu_hybrid_promote_patch", False):
 
         def patched_promote(
-            kv_cache_spec: dict[str, KVCacheLayerConfig],
+            layer_configs: dict[str, KVCacheLayerConfig],
         ) -> dict[str, KVCacheLayerConfig]:
             try:
-                return original_promote(kv_cache_spec)
+                return original_promote(layer_configs)
             except ValueError:
-                return kv_cache_spec
+                return layer_configs
 
         patched_promote._tpu_hybrid_promote_patch = True
         kv_cache_planning._promote_local_kv_cache_specs = patched_promote
