@@ -305,7 +305,10 @@ def test_warmup_checks_every_backbone_forward(most_model_len, enabled):
     runs, before the next forward replaces its table."""
     events = []
 
-    def dummy_run(num_tokens, num_reqs, num_blocks, use_max_model_len):
+    def dummy_run(
+        num_tokens, num_reqs, num_blocks, use_max_model_len, *, rpa_decode_only=False
+    ):
+        assert rpa_decode_only is False
         events.append(("forward", num_tokens, num_reqs, num_blocks, use_max_model_len))
 
     capture = SimpleNamespace(

@@ -129,6 +129,24 @@ class FlatModel(nn.Module):
         return WAVE(x)
 
 
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class DecodeOnlyModel(nn.Module):
+    """Emits 1 WAVE when rpa_decode_only is active, 2 WAVEs otherwise."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+            is_rpa_decode_only_active,
+        )
+
+        out = WAVE(x)
+        if not is_rpa_decode_only_active():
+            out = WAVE(out)
+        return out
+
+
 @dataclasses.dataclass
 class FakeExecutable:
     """Picklable stand-in for torch_tpu's compiled executable.
@@ -589,7 +607,7 @@ def test_missing_guard_field_cannot_accept_a_bucket(field):
         unsupported_reason(env, 2048)
 
 
-def _trace_first_compiles_after_every_trace(cache_root):
+def _trace_first_compiles_after_every_trace(cache_root, expect_warm=False):
     os.environ.update(
         TPU_PARALLEL_PRECOMPILE="1",
         TPU_PRECOMPILE_BIGGEST_FIRST="1",
@@ -607,7 +625,7 @@ def _trace_first_compiles_after_every_trace(cache_root):
         with shape_variants.trace_only() as deferred:
             for num_tokens in buckets:
                 if tracked.needs_retrace(num_tokens):
-                    shape_variants.retrace(model, config)
+                    shape_variants.retrace(model, config, num_tokens)
                     retraces += 1
                 # The warmup forward runs the placeholder: right shape, zeros.
                 out = run(model, config, num_tokens)
@@ -618,8 +636,12 @@ def _trace_first_compiles_after_every_trace(cache_root):
         assert backend.compiled == []
         deferred.compile()
 
-    # One compile per bucket, biggest first, each with its own trace's structure.
-    assert backend.compiled == [(8192, 4), (4096, 2), (2048, 1), (16, 1)]
+    if expect_warm:
+        # Cross-trace cache merge persisted every trace's compiled buckets.
+        assert backend.compiled == []
+    else:
+        # One compile per bucket, biggest first, each with its own trace's structure.
+        assert backend.compiled == [(8192, 4), (4096, 2), (2048, 1), (16, 1)]
     CALLS.clear()
     for num_tokens in buckets:
         assert run(model, config, num_tokens).shape[0] == num_tokens
@@ -628,8 +650,10 @@ def _trace_first_compiles_after_every_trace(cache_root):
 
 def test_trace_first_compiles_every_bucket_once_after_all_traces(tmp_path):
     """TPU_PRECOMPILE_TRACE_FIRST: the same executables as the serial ladder,
-    built in one pass once every bucket group has been traced."""
-    in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path)))
+    built in one pass once every bucket group has been traced, and reloaded on
+    a warm start without recompiling."""
+    in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path), False))
+    in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path), True))
 
 
 def _trace_first_compiles_every_subgraph_across_traces(cache_root):
@@ -674,12 +698,16 @@ def _trace_first_compiles_every_subgraph_across_traces(cache_root):
     assert CALLS == [(16, 0), (16, 1), (2048, 0), (2048, 1), (4096, 0), (4096, 2)]
 
     # Repeat session on a fresh model: no stale accepted/refused state carries over.
+    # Use a fresh cache root and config so SplitWaveModel's persisted subgraph_0
+    # cache (same input signature as FlatModel) is not replayed.
     backend.compiled.clear()
-    flat = build(FlatModel, config)
-    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+    os.environ["VLLM_CACHE_ROOT"] = os.path.join(cache_root, "flat")
+    flat_config = make_config(splitting_ops=["tpu_shape_variants_test::split"])
+    flat = build(FlatModel, flat_config)
+    with set_current_vllm_config(flat_config), shape_variants.warmup() as tracked:
         with shape_variants.trace_only() as deferred:
             for num_tokens in BUCKETS[:2]:
-                run(flat, config, num_tokens)
+                run(flat, flat_config, num_tokens)
             assert not tracked.refused
         deferred.compile()
     assert backend.compiled == [(4096, 1), (2048, 1), (16, 1)]
@@ -718,7 +746,8 @@ def test_precompile_backbone_trace_first_env_guards(
         vllm_config=None,
         _pp_handoff=None,
         pcp_manager=None,
-        _backbone_dummy_runs=dummy_runs.append,
+        _backbone_dummy_runs=lambda n, **_kw: dummy_runs.append(n),
+        _rpa_decode_only_buckets=lambda: [],
     )
     runner._backbone_token_paddings = TPUModelRunner._backbone_token_paddings.__get__(
         runner
@@ -735,3 +764,80 @@ def test_precompile_backbone_trace_first_env_guards(
         else:
             assert dummy_runs == [16, 32]
             assert compiled_batches == []
+
+
+def _decode_only_two_pass(cache_root, expect_warm: bool, trace_first: bool):
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        set_vllm_model_wrapper_context,
+    )
+    from vllm_torchtpu.runner import rpa_decode_only_graph
+
+    if trace_first:
+        os.environ.update(
+            TPU_PARALLEL_PRECOMPILE="1",
+            TPU_PRECOMPILE_BIGGEST_FIRST="0",
+            TPU_PRECOMPILE_PEER_REPLAY="0",
+            LOCAL_RANK="0",
+        )
+    config, backend = prepare(cache_root)
+    vllm_torchtpu._patch_vllm_piecewise_backend()
+    if trace_first:
+        vllm_torchtpu._patch_vllm_compile_all_ranges()
+    model = build(DecodeOnlyModel, config)
+    decode_buckets = [BUCKETS[0]]
+
+    def run_variant(num_tokens: int, *, rpa_decode_only: bool) -> None:
+        with set_vllm_model_wrapper_context(
+            mesh=None,  # type: ignore[arg-type]
+            vllm_config=config,
+            rpa_decode_only=rpa_decode_only,
+        ):
+            run(model, config, num_tokens)
+
+    with set_current_vllm_config(config):
+        decode_runnables = rpa_decode_only_graph.precompile_decode_only_overlay(
+            model=model,
+            vllm_config=config,
+            decode_buckets=decode_buckets,
+            trace_first=trace_first,
+            run_bucket=partial(run_variant, rpa_decode_only=True),
+        )
+        mixed_session = shape_variants.warmup_pass(
+            model,
+            config,
+            BUCKETS,
+            partial(run_variant, rpa_decode_only=False),
+            trace_first=trace_first,
+        )
+
+    attached = shape_variants.attach_decode_only_runnables(
+        mixed_session, decode_runnables
+    )
+    assert attached == len(decode_buckets)
+
+    if expect_warm:
+        assert backend.compiled == []
+    else:
+        assert backend.compiled == [
+            (BUCKETS[0], 1),
+            *((bucket, 2) for bucket in BUCKETS),
+        ]
+
+    CALLS.clear()
+    run_variant(BUCKETS[0], rpa_decode_only=True)
+    run_variant(BUCKETS[0], rpa_decode_only=False)
+    run_variant(BUCKETS[1], rpa_decode_only=True)
+    run_variant(BUCKETS[2], rpa_decode_only=False)
+    assert [
+        (BUCKETS[0], 1),
+        (BUCKETS[0], 2),
+        (BUCKETS[1], 2),
+        (BUCKETS[2], 2),
+    ] == CALLS
+
+
+@pytest.mark.parametrize("trace_first", [False, True])
+def test_decode_only_graph_two_pass_cold_and_warm(tmp_path, trace_first):
+    """Real vLLM pipeline compiles, caches, reloads, and dispatches decode-only."""
+    in_child(partial(_decode_only_two_pass, str(tmp_path), False, trace_first))
+    in_child(partial(_decode_only_two_pass, str(tmp_path), True, trace_first))
