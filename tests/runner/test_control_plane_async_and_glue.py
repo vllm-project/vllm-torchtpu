@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU unit tests for qwen38_control_plane_async_and_glue."""
 
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import torch
 
+from vllm_torchtpu.compilation.direct_dispatch import DirectDispatch
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -28,7 +30,7 @@ def _make_block_table(arr: np.ndarray, *, numpy_only: bool = True):
 
 def test_collect_mamba_state_seed_copies_uses_numpy_and_matches_tensor_fallback():
     """_collect_mamba_state_seed_copies reads block_table via get_numpy_array()
-    and produces identical copy plans to the get_cpu_tensor() fallback."""
+    and produces identical vectorized copy plans to the get_cpu_tensor() fallback."""
     bt0 = np.array([[10, 11, 12, 13, 14], [20, 21, 22, 23, 24]], dtype=np.int32)
     bt1 = np.array([[30, 31, 32, 33, 34], [40, 41, 42, 43, 44]], dtype=np.int32)
     raw0 = torch.zeros((1,), dtype=torch.int32)
@@ -61,20 +63,23 @@ def test_collect_mamba_state_seed_copies_uses_numpy_and_matches_tensor_fallback(
         )
         runner._mamba_column_stride = lambda: 128
         captured_rows = []
-        runner._spec_seed_copies = lambda rows, window: (
-            captured_rows.append((rows, window))
-            or (
-                torch.zeros((8,), dtype=torch.int32),
-                torch.zeros((8,), dtype=torch.int32),
-            )
-        )
+        real_spec_seed = runner._spec_seed_copies
+
+        def _capture_spec_seed(rows, window):
+            rows_list = rows.tolist() if isinstance(rows, np.ndarray) else rows
+            captured_rows.append((rows_list, window))
+            return real_spec_seed(rows, window)
+
+        runner._spec_seed_copies = _capture_spec_seed
         with patch("vllm_torchtpu.runner.tpu_runner._rollback_offsets_seed"):
             scheduler_output = SimpleNamespace(num_scheduled_tokens={"r0": 4, "r1": 4})
             runner._collect_mamba_state_seed_copies(scheduler_output, 0, 2)
-        return captured_rows
+        return captured_rows, runner._pending_mamba_state_copies
 
-    np_rows = _run(numpy_only=True)
-    fb_rows = _run(numpy_only=False)
+    (np_rows, np_pending), (fb_rows, fb_pending) = (
+        _run(numpy_only=True),
+        _run(numpy_only=False),
+    )
     assert np_rows == fb_rows
     assert len(np_rows) == 2
     assert np_rows[0][0] == [
@@ -85,6 +90,47 @@ def test_collect_mamba_state_seed_copies_uses_numpy_and_matches_tensor_fallback(
         [30, 0, 1, 31, 30, 31, 32],
         [41, 1, 1, 42, 41, 42, 43],
     ]
+    assert len(np_pending) == len(fb_pending) == 2
+    for (_, np_src, np_dst), (_, fb_src, fb_dst) in zip(np_pending, fb_pending):
+        assert torch.equal(np_src, fb_src)
+        assert torch.equal(np_dst, fb_dst)
+
+
+def test_apply_kv_cache_block_copies_vectorized_split_and_offsets():
+    """_apply_kv_cache_block_copies packs manager offset migrations and
+    pool-split block copies via NumPy without Python pair-list allocations."""
+    runner = object.__new__(TPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+    runner._pool_block_split = 2
+    runner._mamba_copy_plan = [(1, [torch.zeros((16, 4), dtype=torch.float32)])]
+    runner.bm_pool_layout = None
+    runner.mamba_slot_read_offsets = torch.zeros((16,), dtype=torch.int32)
+    runner.mamba_slot_read_offsets[3] = 2
+    runner.mamba_slot_read_offsets[5] = 1
+    pool0 = torch.zeros((16, 4), dtype=torch.float32)
+    runner.kv_caches = [pool0]
+
+    captured_copy = []
+    copies = [
+        SimpleNamespace(src_block_id=3, dst_block_id=4),
+        SimpleNamespace(src_block_id=5, dst_block_id=6),
+    ]
+    with patch(
+        "vllm_torchtpu.runner.tpu_runner.copy_mamba_state_blocks",
+        side_effect=lambda pools, src, dst: captured_copy.append(
+            (pools, src.tolist(), dst.tolist())
+        ),
+    ):
+        runner._apply_kv_cache_block_copies(copies)
+
+    assert int(runner.mamba_slot_read_offsets[4]) == 2
+    assert int(runner.mamba_slot_read_offsets[6]) == 1
+    assert len(captured_copy) == 1
+    _, src_ids, dst_ids = captured_copy[0]
+    assert src_ids == [6, 7, 10, 11, 0, 0, 0, 0]
+    assert dst_ids == [8, 9, 12, 13, 0, 0, 0, 0]
 
 
 def test_plan_spec_boundary_copies_uses_numpy_and_matches_tensor_fallback():
@@ -153,16 +199,20 @@ def test_dp_coordinated_step_avoids_per_element_item_calls():
     assert runner._dp_step_has_encoder_inputs is True
 
 
-def test_qwen38_driver_routes_b96_b128_to_segment_and_prunes_sizes(monkeypatch):
-    """Default wholeabove='seg' routes b4..b64 to whole_program and b96/b128
-    to segment program while pruning segment compile_sizes to [96, 128]."""
-    import contextlib
-
+def test_qwen38_driver_defaults_whole_above_to_stock_for_v7x_vmem_safety(monkeypatch):
+    """Regression guard: whole=1 defaults wholeabove to 'stock' so b96/b128
+    route to stock backbone instead of compiling 96/128-row segment kernels
+    that exceed TPU v7x's 63 MiB Scoped VMEM limit (67.9 MiB at 96 rows)."""
     from vllm_torchtpu import envs
     from vllm_torchtpu.megakernel_runtime import qwen38_driver as qdrv
 
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_MEGAKERNEL", "qwen38,whole=1,wholemax=64", raising=False
+    )
     monkeypatch.setattr(envs, "VLLM_TPU_MK_ALLOW_FALLBACK", False, raising=False)
     monkeypatch.setattr(envs, "VLLM_TPU_MK_TRYFWD_LEAN", True, raising=False)
+
+    assert qdrv._parse_str(envs.VLLM_TPU_MEGAKERNEL, "wholeabove", "stock") == "stock"
 
     calls = []
     drv = object.__new__(qdrv.Qwen38SegmentDriver)
@@ -170,11 +220,17 @@ def test_qwen38_driver_routes_b96_b128_to_segment_and_prunes_sizes(monkeypatch):
         buckets=qdrv.DEFAULT_BUCKETS,
         whole=True,
         whole_max_rows=64,
-        whole_above="seg",
+        whole_above=qdrv._parse_str(envs.VLLM_TPU_MEGAKERNEL, "wholeabove", "stock"),
         whole_cap=262144,
         whole_dry=False,
-        whole_program=lambda **kw: (calls.append(("whole", kw["input_ids"].shape[0])) or torch.zeros((kw["input_ids"].shape[0], 2))),
-        program=lambda **kw: (calls.append(("seg", kw["input_ids"].shape[0])) or torch.zeros((kw["input_ids"].shape[0], 2))),
+        whole_program=lambda **kw: (
+            calls.append(("whole", kw["input_ids"].shape[0]))
+            or torch.zeros((kw["input_ids"].shape[0], 2))
+        ),
+        program=lambda **kw: (
+            calls.append(("seg", kw["input_ids"].shape[0]))
+            or torch.zeros((kw["input_ids"].shape[0], 2))
+        ),
         check_left=0,
         wholecheck_left=0,
         segx_left=0,
@@ -191,12 +247,10 @@ def test_qwen38_driver_routes_b96_b128_to_segment_and_prunes_sizes(monkeypatch):
     drv._whole_contexts = lambda r: contextlib.nullcontext()
     drv._serve_contexts = lambda r: contextlib.nullcontext()
 
-    paddings = [4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 8192]
     runner = SimpleNamespace(
         vllm_config=SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=32),
             model_config=SimpleNamespace(max_model_len=262144),
-            compilation_config=SimpleNamespace(compile_sizes=list(paddings)),
         ),
         _attn_metadata_builder_ctx=SimpleNamespace(num_reqs=16),
         mamba_slot_read_offsets=torch.zeros(4),
@@ -208,28 +262,169 @@ def test_qwen38_driver_routes_b96_b128_to_segment_and_prunes_sizes(monkeypatch):
         warmup_done=True,
     )
 
-    seg_cfg = drv._segment_config(runner)
-    assert seg_cfg.compilation_config.compile_sizes == [96, 128]
-
-    for n_req, rows, expected_tag in ((16, 64, "whole"), (24, 96, "seg"), (32, 128, "seg")):
-        runner._attn_metadata_builder_ctx.num_reqs = n_req
-        runner._cached_comb_key = (n_req, n_req, n_req)
-        ids = torch.zeros(rows, dtype=torch.int32)
-        hit, _ = drv.try_forward(runner, ids, ids, None, None, model_kwargs={})
-        assert hit is True
-        assert calls[-1] == (expected_tag, rows)
+    ids64 = torch.zeros(64, dtype=torch.int32)
+    hit64, _ = drv.try_forward(runner, ids64, ids64, None, None, model_kwargs={})
+    assert hit64 is True
+    assert calls == [("whole", 64)]
     assert drv.stats["whole_b64"] == 1
-    assert drv.stats["seg_b96"] == 1
-    assert drv.stats["seg_b128"] == 1
 
-    # Explicit wholeabove=stock falls back to stock for rows > 64.
-    drv.whole_above = "stock"
     runner._attn_metadata_builder_ctx.num_reqs = 24
     runner._cached_comb_key = (24, 24, 24)
     ids96 = torch.zeros(96, dtype=torch.int32)
-    hit, _ = drv.try_forward(runner, ids96, ids96, None, None, model_kwargs={})
-    assert hit is False
+    hit96, _ = drv.try_forward(runner, ids96, ids96, None, None, model_kwargs={})
+    assert hit96 is False
+    assert calls == [("whole", 64)]
     assert drv.stats["stock_above_whole_b96"] == 1
+
+
+def test_step_glue_and_draft_helpers_use_direct_dispatch_without_dynamo_reentry(
+    monkeypatch,
+):
+    """Step-path sampling, rejection, mamba-copy, and Eagle3 draft helpers
+    decorated with @tpu_compile learn DirectDispatch entries and execute
+    repeated shapes without re-entering Dynamo, including tensors carrying
+    dynamic-dim marks."""
+    import inspect
+
+    import torch._dynamo
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import direct_dispatch
+    from vllm_torchtpu.layers.adapter.sample import rejection_sampler
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer, _static_shape_args
+
+    real_lookup = torch._dynamo.lookup_backend
+    monkeypatch.setattr(
+        torch._dynamo,
+        "lookup_backend",
+        lambda name: real_lookup("aot_eager" if name == "tpu" else name),
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_DIRECT_DISPATCH", True, raising=False)
+    torch._dynamo.reset()
+    direct_dispatch.reset()
+
+    def _unwrap_raw_fn(obj):
+        cur = obj
+        while hasattr(cur, "__wrapped__"):
+            cur = cur.__wrapped__
+        return cur
+
+    def _region_and_callable(obj, *, bind=None, static_shape: bool = False):
+        # Verify the definition in source uses @tpu_compile / tpu_compile(...).
+        raw_fn = _unwrap_raw_fn(obj)
+        src = inspect.getsource(raw_fn)
+        assert "@tpu_compile" in src or "tpu_compile(" in inspect.getsource(
+            inspect.getmodule(raw_fn)
+        )
+        cur = obj
+        while not isinstance(cur, DirectDispatch) and hasattr(cur, "__wrapped__"):
+            cur = cur.__wrapped__
+        if isinstance(cur, DirectDispatch):
+            cur._backend.tpu = torch._dynamo.lookup_backend("tpu")
+            region = cur
+            fn_to_call = obj.__get__(bind, type(bind)) if bind is not None else obj
+        else:
+            # Module was imported while VLLM_TPU_DIRECT_DISPATCH was False:
+            # instantiate DirectDispatch directly on the unwrapped function.
+            region = DirectDispatch(raw_fn)
+            wrapped = _static_shape_args(region) if static_shape else region
+            fn_to_call = (
+                wrapped.__get__(bind, type(bind)) if bind is not None else wrapped
+            )
+        return region, fn_to_call
+
+    def _assert_direct_only(region: DirectDispatch, call_fn):
+        saved_compiled = region._compiled
+        try:
+            first = call_fn()
+            assert any(e is not None for e in region._entries.values())
+
+            def _forbid_dynamo(*a, **k):
+                raise AssertionError(f"{region.__qualname__} re-entered Dynamo")
+
+            region._compiled = _forbid_dynamo
+            second = call_fn()
+            return first, second
+        finally:
+            region._compiled = saved_compiled
+            region._entries.clear()
+
+    # 1. TPUModelRunner step helpers
+    runner = object.__new__(TPUModelRunner)
+    logits = torch.randn(8, 16)
+    bonus_idx = torch.tensor([3, 7], dtype=torch.int64)
+    target_idx = torch.tensor([0, 1, 2, 4, 5, 6], dtype=torch.int64)
+    r_bonus, fn_bonus = _region_and_callable(
+        TPUModelRunner.spec_bonus_and_target_logits, bind=runner
+    )
+    (b1, t1), (b2, t2) = _assert_direct_only(
+        r_bonus,
+        lambda: fn_bonus(logits, bonus_idx, target_idx),
+    )
+    assert torch.equal(b1, b2) and torch.equal(t1, t2)
+
+    tokens = torch.arange(8, dtype=torch.int32)
+    r_toks, fn_toks = _region_and_callable(
+        TPUModelRunner.spec_bonus_and_target_tokens, bind=runner
+    )
+    (bt1, tt1), (bt2, tt2) = _assert_direct_only(
+        r_toks,
+        lambda: fn_toks(tokens, bonus_idx, target_idx),
+    )
+    assert torch.equal(bt1, bt2) and torch.equal(tt1, tt2)
+
+    next_tokens = torch.tensor([[10, 11, -1, -1], [20, -1, -1, -1]], dtype=torch.int32)
+    draft_tokens = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
+    r_lp, fn_lp = _region_and_callable(
+        TPUModelRunner.spec_logprob_row_tokens, bind=runner
+    )
+    (lp1, cnt1), (lp2, cnt2) = _assert_direct_only(
+        r_lp,
+        lambda: fn_lp(next_tokens, draft_tokens, 2, 8),
+    )
+    assert torch.equal(lp1, lp2) and torch.equal(cnt1, cnt2)
+
+    # 2. Rejection sampler helpers
+    accepted = torch.tensor([[True, False, True], [True, True, True]])
+    recovered = torch.tensor([[101, 102, 103], [201, 202, 203]], dtype=torch.int32)
+    draft_2d = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
+    bonus_1d = torch.tensor([99, 88], dtype=torch.int32)
+    num_draft = torch.tensor([3, 3], dtype=torch.int32)
+    r_cand, fn_cand = _region_and_callable(rejection_sampler.candidate_rejection_output)
+    out1, out2 = _assert_direct_only(
+        r_cand,
+        lambda: fn_cand(accepted, recovered, draft_2d, bonus_1d, num_draft, 3),
+    )
+    assert torch.equal(out1, out2)
+
+    # 3. Eagle3Proposer @_static_shape_args + @tpu_compile methods (with mark_dynamic!)
+    proposer = object.__new__(Eagle3Proposer)
+    positions = torch.arange(16, dtype=torch.int32)
+    torch._dynamo.mark_dynamic(positions, 0)
+    indices = torch.tensor([2, 5, 9, 14], dtype=torch.int64)
+    r_pos, fn_pos = _region_and_callable(
+        Eagle3Proposer._draft_gather_positions, bind=proposer, static_shape=True
+    )
+    p1, p2 = _assert_direct_only(
+        r_pos,
+        lambda: fn_pos(positions, indices),
+    )
+    assert torch.equal(p1, p2)
+    assert p2.tolist() == [2, 5, 9, 14]
+
+    input_ids = torch.arange(100, 108, dtype=torch.int32)
+    torch._dynamo.mark_dynamic(input_ids, 0)
+    last_idx = torch.tensor([3, 7], dtype=torch.int64)
+    seed_toks = torch.tensor([555, 777], dtype=torch.int32)
+    r_seed, fn_seed = _region_and_callable(
+        Eagle3Proposer._draft_seed_input_ids, bind=proposer, static_shape=True
+    )
+    s1, s2 = _assert_direct_only(
+        r_seed,
+        lambda: fn_seed(input_ids, last_idx, seed_toks),
+    )
+    assert torch.equal(s1, s2)
+    assert s2.tolist() == [101, 102, 103, 555, 105, 106, 107, 777]
 
 
 def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monkeypatch):
@@ -258,7 +453,9 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
     runner.requests["r2"] = object()
     runner.input_batch.req_ids = ["r0", "r2"]
     runner._read_offset_scratch = {}
-    runner._mamba_state_index_groups = lambda: [torch.tensor([1, 2, 0, 0], dtype=torch.int32)]
+    runner._mamba_state_index_groups = lambda: [
+        torch.tensor([1, 2, 0, 0], dtype=torch.int32)
+    ]
     with patch(
         "vllm_torchtpu.runner.tpu_runner._reset_read_offsets",
         side_effect=lambda *a: reset_calls.append(a[1].clone()),
@@ -306,7 +503,9 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
     # 3. Qwen4ExpAdapter steady_prep_memo & _block_tables memoization
     monkeypatch.setattr(envs, "VLLM_TPU_QWEN4_NGRAM_WINDOW", "1", raising=False)
     monkeypatch.setattr(envs, "VLLM_TPU_QWEN4_FUSED_PREP_CHECK", "", raising=False)
-    monkeypatch.setattr(envs, "VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL", True, raising=False)
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL", True, raising=False
+    )
 
     fake_runner = SimpleNamespace(
         device=torch.device("cpu"),
@@ -347,14 +546,16 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
     adapter._current_rows = {}
     adapter._window_prev = None
     seen_scalars = []
-    adapter._fused = lambda starts, seq_lens, state_indices, store, scalars, prev, curr, ids, **kw: (
-        seen_scalars.append(scalars)
-        or (
-            torch.zeros((4,), dtype=torch.int32),
-            torch.zeros((4, 2), dtype=torch.int32),
-            torch.zeros((4,), dtype=torch.int32),
-            torch.ones((8,), dtype=torch.bool),
-            curr,
+    adapter._fused = (
+        lambda starts, seq_lens, state_indices, store, scalars, prev, curr, ids, **kw: (
+            seen_scalars.append(scalars)
+            or (
+                torch.zeros((4,), dtype=torch.int32),
+                torch.zeros((4, 2), dtype=torch.int32),
+                torch.zeros((4,), dtype=torch.int32),
+                torch.ones((8,), dtype=torch.bool),
+                curr,
+            )
         )
     )
     bt_main = torch.arange(16, dtype=torch.int32).reshape(4, 4)
@@ -366,7 +567,9 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
     ids = torch.ones((8,), dtype=torch.int32)
 
     # Step 1 (non-steady): populates _current_rows
-    snap1 = ModelInputSnapshot(fake_runner.input_batch.token_ids_cpu_tensor, 0, 2, 8, attn_meta, ids, None)
+    snap1 = ModelInputSnapshot(
+        fake_runner.input_batch.token_ids_cpu_tensor, 0, 2, 8, attn_meta, ids, None
+    )
     out1 = adapter._prepare_inputs_fused(snap1)
     # Step 2 (first steady_hit): populates _steady_prep_memo
     adapter.begin_step()
@@ -377,5 +580,7 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
     out3 = adapter._prepare_inputs_fused(snap1)
     assert seen_scalars[-1] is seen_scalars[-2]
     assert seen_scalars[-1].tolist() == [0, 2, 0, 1, -1, -1]
-    assert out3["main_block_table"] is out2["main_block_table"] is out1["main_block_table"]
+    assert (
+        out3["main_block_table"] is out2["main_block_table"] is out1["main_block_table"]
+    )
     assert out3["compressed_block_table"] is out2["compressed_block_table"]
