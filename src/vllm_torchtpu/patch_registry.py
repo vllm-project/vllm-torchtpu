@@ -159,6 +159,14 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
+    Patch(
+        "vllm_torchtpu.multimodal.encoder_cache_patch:patch_encoder_cache_async_floor",
+        _ENGINE,
+        refresh=(
+            "vllm_torchtpu.multimodal.encoder_cache_patch:"
+            "patch_encoder_cache_async_floor"
+        ),
+    ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
