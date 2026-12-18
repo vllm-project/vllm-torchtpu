@@ -415,6 +415,20 @@ def _live_rows(
     )
 
 
+def _cap_kv_block(bs: dict[str, int], cap_tokens: int) -> tuple[int, int, int, int]:
+    """(bq_sz, bkv_sz, bq_csz, bkv_csz) with the KV fetch block capped at
+    ``cap_tokens`` (a page multiple).
+
+    The kernel needs ``bkv_sz % bkv_csz == 0``. The default compute chunk can be
+    smaller than the fetch block (v6 decode), so the cap can leave a partial
+    chunk: the fetch block is rounded down to whole chunks. Both stay
+    page-aligned, since the cap and the chunk are.
+    """
+    bkv = min(bs["bkv_sz"], cap_tokens)
+    bkv_csz = min(bs["bkv_csz"], bkv)
+    return (bs["bq_sz"], bkv // bkv_csz * bkv_csz, bs["bq_csz"], bkv_csz)
+
+
 def sharded_ragged_paged_attention(
     mesh: Mesh,
     q: jax.Array,
@@ -522,9 +536,7 @@ def sharded_ragged_paged_attention(
                 pages_per_seq,
                 case=case,
             )
-            bkv = min(bs["bkv_sz"], cap_tokens)
-            bkv_csz = min(bs["bkv_csz"], bkv)
-            return (bs["bq_sz"], bkv, bs["bq_csz"], bkv_csz)
+            return _cap_kv_block(bs, cap_tokens)
 
         block_kwargs["d_block_sizes"] = _capped(rpa_default.RpaCase.DECODE)
         block_kwargs["m_block_sizes"] = _capped(rpa_default.RpaCase.MIXED)
