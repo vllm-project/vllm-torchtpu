@@ -883,8 +883,8 @@ class Inkling2DecoderLayer(nn.Module):
             {name: Inkling2RMSNorm(hidden, self.eps) for name in input_norms}
         )
         self.mlp_norm = Inkling2RMSNorm(hidden, self.eps)
-        # fp32, as the conv kernel reads them: cast per step, the attention-out
-        # taps cost a ~0.9 us convert from HBM in every decode layer.
+        # Held in fp32, the dtype the short-conv kernel uses; as bf16 they were
+        # cast on every step (~0.9 us per decode layer for the attention-out taps).
         taps_shape = (config.sconv_kernel_size, hidden)
         self.attn_taps = _parameter(taps_shape, torch.float32, _load_conv_taps)
         self.mlp_taps = _parameter(taps_shape, torch.float32, _load_conv_taps)
@@ -977,6 +977,8 @@ class Inkling2DecoderLayer(nn.Module):
         else:
             last, partial = [h, a], h.float() + a.float()
         if fused:
+            # The kernel returns last[0]'s dtype, the torch path h's.
+            assert a.dtype == dtype
             (mlp_in,) = attn_res.attn_res_norm_kernel(
                 blocks, last, self.mlp_query, [self.mlp_norm.weight], self.eps
             )
