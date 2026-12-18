@@ -23,6 +23,19 @@ from .hooks import StepContext, is_suppressed, suppressed
 _DRIVER_EXPORTS = frozenset({"ProgramDriver"})
 _JAX_BRIDGE_EXPORTS = frozenset({"build_jax_step_op", "sharded_jax_callable"})
 
+_WEIGHT_SOURCE_EXPORTS = frozenset(
+    {"TorchArrayOps", "VLLMWeightSource", "WEIGHT_FLIPPED_ATTR", "load_vllm_weights"}
+)
+_COLLECTOR_EXPORTS = frozenset(
+    {
+        "apply_tp_moe_flags",
+        "extract_ecopy_layer",
+        "get_routed_experts",
+        "reshard_experts_ep_to_tp_local",
+        "reshard_layer_experts_ep_to_tp",
+    }
+)
+
 
 def _is_megakernel_requested(runner: Any = None) -> bool:
     import vllm_torchtpu.envs as envs
@@ -63,6 +76,14 @@ def __getattr__(name: str) -> Any:
         from . import jax_bridge
 
         return getattr(jax_bridge, name)
+    if name in _WEIGHT_SOURCE_EXPORTS:
+        from . import weight_source
+
+        return getattr(weight_source, name)
+    if name in _COLLECTOR_EXPORTS:
+        from . import weight_collector
+
+        return getattr(weight_collector, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -71,11 +92,20 @@ __all__ = [
     "MegakernelUnsupported",
     "ProgramDriver",
     "StepContext",
+    "TorchArrayOps",
+    "VLLMWeightSource",
+    "WEIGHT_FLIPPED_ATTR",
+    "apply_tp_moe_flags",
     "build_jax_step_op",
+    "extract_ecopy_layer",
     "find_backbone",
+    "get_routed_experts",
     "guard_weight_update",
     "is_suppressed",
+    "load_vllm_weights",
     "maybe_create",
+    "reshard_experts_ep_to_tp_local",
+    "reshard_layer_experts_ep_to_tp",
     "sharded_jax_callable",
     "suppressed",
 ]
