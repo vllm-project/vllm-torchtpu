@@ -451,8 +451,25 @@ _norm_quantize_rows_no_res_ops: dict[float, Callable] = {}
 _norm_fp8_gate_and_se_ops: dict[float, Callable] = {}
 
 
+# The op-name tag of each epsilon an op was built for (`_eps_op_tag`).
+_eps_op_tags: dict[float, str] = {}
+
+
 def _eps_op_tag(eps: float) -> str:
-    return f"{eps:.0e}".replace("-", "m").replace("+", "p").replace(".", "_")
+    """A Torch op-name suffix for `eps`, unique per exact value.
+
+    The short form (`1em06`) rounds to one significant digit, so distinct
+    epsilons can share it (1e-6, 1.2e-6 and 9.6e-7 all give `1em06`); a later
+    one gets `_<n>` appended, n counting the epsilons tagged before it. The
+    first epsilon with a short form keeps it unchanged."""
+    key = float(eps)
+    tag = _eps_op_tags.get(key)
+    if tag is None:
+        tag = f"{key:.0e}".replace("-", "m").replace("+", "p").replace(".", "_")
+        if tag in _eps_op_tags.values():
+            tag = f"{tag}_{len(_eps_op_tags)}"
+        _eps_op_tags[key] = tag
+    return tag
 
 
 def _gemma_rms_norm_jax(

@@ -1783,6 +1783,48 @@ def test_patched_sparse_moe_forward_reduces_routed_and_shared_when_nothing_owns(
     torch.testing.assert_close(out, (routed_partial + shared_partial) * tp)
 
 
+def test_norm_ops_of_nearby_epsilons_get_distinct_op_names(monkeypatch):
+    """Epsilons that round to the same one-digit form (1e-6, 1.2e-6, 9.6e-7)
+    each get their own fused norm ops under their own Torch op names; 1e-6,
+    built first, keeps its plain name."""
+    names: list[str] = []
+
+    class _Op:
+        def register_fake(self, fn):
+            return fn
+
+    def jax_op(name, fn):
+        # torch.library refuses a second definition of the same op name.
+        assert name not in names, f"op {name} defined twice"
+        names.append(name)
+        return _Op()
+
+    monkeypatch.setattr(patch_mod, "pallas", SimpleNamespace(jax_op=jax_op))
+    monkeypatch.setattr(patch_mod, "_eps_op_tags", {}, raising=False)
+    monkeypatch.setattr(patch_mod, "_norm_quantize_rows_with_res_ops", {})
+    monkeypatch.setattr(patch_mod, "_norm_quantize_rows_no_res_ops", {})
+    monkeypatch.setattr(patch_mod, "_norm_fp8_gate_and_se_ops", {})
+
+    epsilons = (1e-6, 1.2e-6, 9.6e-7)
+    for eps in epsilons:
+        patch_mod._prebuild_norm_ops(eps)
+    # Built once per epsilon: asking again reuses the ops.
+    patch_mod._prebuild_norm_ops(1.2e-6)
+    assert len(names) == 3 * len(epsilons)
+    assert names[:3] == [
+        "pallas::qwen3_next_norm_quant_rows_res_1em06",
+        "pallas::qwen3_next_norm_quant_rows_nores_1em06",
+        "pallas::qwen3_next_norm_fp8_gate_se_bf16_1em06",
+    ]
+    for cache in (
+        patch_mod._norm_quantize_rows_with_res_ops,
+        patch_mod._norm_quantize_rows_no_res_ops,
+        patch_mod._norm_fp8_gate_and_se_ops,
+    ):
+        assert sorted(cache) == sorted(epsilons)
+        assert len({id(op) for op in cache.values()}) == len(epsilons)
+
+
 def test_sp_row_decision_inside_and_outside_shape_variant_warmup(monkeypatch):
     """A trace outside shape_variants.warmup() takes the caller's
     sequence-parallel decision; inside it, the trace compares its own token
