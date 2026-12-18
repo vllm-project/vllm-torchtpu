@@ -111,6 +111,27 @@ SERVED_CLASSES = {
     "ple": (1, 1),
 }
 
+# Producer draft-KV prefix caching (QWEN4_EXP_PD_DRAFT_CACHE=1): the served
+# classes plus the producer's cached MTP draft groups (draft main and draft
+# compressed keys, last PP stage only: one region on one worker). Two groups
+# of a kind give the lettered names (build_tier_plan): target main / keys "-a",
+# draft "-b".
+SERVED_CLASSES_DRAFT_CACHE = {
+    "main-a": (12, 8),
+    "main-b": (1, 1),
+    "keys-a": (12, 8),
+    "keys-b": (1, 1),
+    "gdn-ab": (12, 8),
+    "gdn-c": (12, 8),
+    "ple": (1, 1),
+}
+
+
+def _draft_cache_on() -> bool:
+    from vllm_torchtpu.core.producer_draft_cache import _enabled
+
+    return _enabled()
+
 
 @dataclass(frozen=True)
 class TierClass:
@@ -352,10 +373,11 @@ def _with_merged_key_mirror(
 def check_served_plan(plan: TierPlan) -> None:
     """Holds the derived classes to the reviewed served table."""
     got = {c.name: (c.num_regions, c.num_workers) for c in plan.classes}
-    if got != SERVED_CLASSES:
+    want = SERVED_CLASSES_DRAFT_CACHE if _draft_cache_on() else SERVED_CLASSES
+    if got != want:
         raise ValueError(
             "VLLM_TPU_OFFLOAD_TIER_CLASSES: the model's plan gives classes "
-            f"(regions, workers) {got}, not the served prefill's {SERVED_CLASSES}. "
+            f"(regions, workers) {got}, not the served prefill's {want}. "
             "The classes are sized and validated for that "
             "geometry only."
         )
@@ -710,9 +732,21 @@ class TieredOffloadingManager(OffloadingManager):
         parent.waiting.discard(c)
         if not finished.success:
             parent.failed = True
+            # Track which classes' children failed for take_failed_load_groups.
+            self.__dict__.setdefault("_q38_failed_classes", {}).setdefault(
+                finished.job_id, set()
+            ).add(c)
         if parent.waiting:
             return
         del self._parents[finished.job_id]
+        failed_classes = self.__dict__.get("_q38_failed_classes", {}).pop(
+            finished.job_id, None
+        )
+        if failed_classes and parent.op == AdmissionOp.LOAD:
+            # Record the KV groups of the failed children for this load.
+            self.__dict__.setdefault("_q38_failed_load_groups", {})[finished.job_id] = (
+                frozenset(g for fc in failed_classes for g in self._classes[fc].groups)
+            )
         if parent.op == AdmissionOp.LOAD and self.__dict__.get("_excl", False):
             for manager in self._managers:
                 manager.excl_resolve(finished.job_id, not parent.failed)
@@ -730,6 +764,12 @@ class TieredOffloadingManager(OffloadingManager):
                 ),
             )
         )
+
+    def take_failed_load_groups(self, job_id: int) -> frozenset[int] | None:
+        """Return and remove the KV cache groups whose class children failed in
+        load ``job_id`` (None if there is no record, e.g. a job refused
+        unpinned before any child ran, or one that succeeded)."""
+        return self.__dict__.get("_q38_failed_load_groups", {}).pop(job_id, None)
 
     def poll_finished_jobs(self) -> list[FinishedJob]:
         for c, manager in enumerate(self._managers):
