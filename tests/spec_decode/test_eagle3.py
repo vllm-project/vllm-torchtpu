@@ -19,12 +19,19 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.model_executor.layers import logits_processor as lp_module
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter.sample import (
+    distributed_sampling as distributed_sampling_ops,
+)
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
+from vllm_torchtpu.spec_decode import mtp_fused_loop
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
@@ -50,6 +57,8 @@ def _make_vocab_models():
         logits_processor=SimpleNamespace(_gather_logits=lambda logits: logits.clone()),
         has_own_embed_tokens=False,
         has_own_lm_head=False,
+        # load_model looks for a vocab-parallel LM head among these.
+        modules=lambda: iter(()),
     )
     return draft, target
 
@@ -152,6 +161,264 @@ def test_load_model_vocab_weights_follow_tp_layout(draft_tp, target_tp, monkeypa
         assert draft.logits_processor._gather_logits(logits) is logits
     else:
         assert draft.logits_processor._gather_logits is original_gather_logits
+
+
+class _ShardHead(torch.nn.Module):
+    """TP rank `rank` of a vocab-parallel LM head over `weight`'s rows, whose
+    last shard ends in padding rows of 1e4, with the shard bounds the TPU
+    VocabParallelEmbedding patch registers as buffers."""
+
+    def __init__(self, weight: torch.Tensor, rank: int, tp_size: int) -> None:
+        super().__init__()
+        vocab, hidden = weight.shape
+        per_rank = -(-vocab // tp_size)
+        pad = torch.full((per_rank * tp_size - vocab, hidden), 1e4)
+        start = rank * per_rank
+        self.weight = torch.cat([weight, pad])[start : start + per_rank]
+        self.tp_size = tp_size
+        self.num_embeddings = self.org_vocab_size = vocab
+        self.shard_indices = SimpleNamespace(num_added_elements=0)
+        self.register_buffer(
+            "org_vocab_start_index", torch.tensor(start), persistent=False
+        )
+        self.register_buffer(
+            "num_org_vocab_padding",
+            torch.tensor(max(0, start + per_rank - vocab)),
+            persistent=False,
+        )
+        self.quant_method = SimpleNamespace(
+            apply=lambda layer, x, bias=None: x @ layer.weight.T
+        )
+
+
+class _PassthroughDraft(torch.nn.Module):
+    """A draft whose compute_logits is its logits processor over its head,
+    sharing the target's head and keeping its own embedding."""
+
+    has_own_embed_tokens = True
+    has_own_lm_head = False
+
+    def __init__(self, head: torch.nn.Module, vocab: int) -> None:
+        super().__init__()
+        self.lm_head = head
+        with mock.patch.object(
+            lp_module,
+            "get_current_vllm_config",
+            return_value=SimpleNamespace(model_config=None),
+        ):
+            self.logits_processor = LogitsProcessor(vocab)
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states)
+
+
+def _forbid_logits_gathers(monkeypatch):
+    def gather(*_args, **_kwargs):
+        raise AssertionError("the draft gathered its logits")
+
+    for name in ("tensor_model_parallel_all_gather", "tensor_model_parallel_gather"):
+        monkeypatch.setattr(lp_module, name, gather)
+
+
+@pytest.mark.parametrize("case", ["pairs", "replicated", "draft_vocab_map"])
+def test_load_model_resolves_the_draft_greedy_head(case):
+    """load_model hands _draft_propose_token the draft's head owner when the
+    per-shard pairs can replace the logits gather: a passthrough head sharded
+    over the TP group. A replicated draft, whose head lives on every rank
+    whole, and a draft mapping its ids to the target's keep the logits."""
+    draft_tp = 1 if case == "replicated" else 2
+    proposer = make_proposer(draft_tp=draft_tp, target_tp=2, method="mtp")
+    target = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=None),
+        lm_head=_ShardHead(torch.zeros(37, 8), 0, 2),
+    )
+    draft = _PassthroughDraft(_ShardHead(torch.zeros(37, 8), 0, draft_tp), 37)
+    if case == "draft_vocab_map":
+        draft.register_buffer("draft_id_to_target_id", torch.zeros(37))
+
+    def load_draft_model(_target):
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.eagle3.get_layers_from_vllm_config", return_value={}
+    ):
+        proposer.load_model(target)
+
+    if case == "pairs":
+        assert draft.lm_head is target.lm_head
+        assert proposer._draft_greedy_owner is draft
+    else:
+        assert proposer._draft_greedy_owner is None
+
+
+def test_draft_propose_token_gathers_shard_pairs_not_logits(monkeypatch):
+    """With a greedy head, the draft LM head all-gathers one int32 (max, id)
+    pair per row and rank over TP, never the logits, and returns the int32
+    argmax over the vocabulary, skipping the padding that ends the last
+    shard. Eager and compiled alike."""
+    torch.manual_seed(0)
+    vocab, tp_size, rank, rows = 37, 2, 1, 5
+    weight = torch.randn(vocab, 8)
+    proposer = make_proposer(draft_tp=tp_size, target_tp=tp_size, method="mtp")
+    proposer.draft_model = _PassthroughDraft(_ShardHead(weight, rank, tp_size), vocab)
+    proposer._draft_greedy_owner = proposer.draft_model
+    gathers = []
+
+    def gather(t, dim=-1):
+        gathers.append((tuple(t.shape), t.dtype))
+        # Every rank holds this rank's pair, so the first one, this rank's, wins.
+        return torch.cat([t] * tp_size, dim=dim)
+
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+    )
+    _forbid_logits_gathers(monkeypatch)
+    # Positive rows give the 1e4 padding row of this shard the largest logit.
+    hidden = torch.rand(rows, 8)
+    start = rank * 19
+    expected = ((hidden @ weight[start:].T).argmax(dim=-1) + start).to(torch.int32)
+
+    raw = type(proposer)._draft_propose_token.__wrapped__.__wrapped__
+    compiled = torch.compile(raw, backend="eager", fullgraph=True, dynamic=False)
+    for propose_token in (raw, compiled):
+        gathers.clear()
+        tokens = propose_token(proposer, hidden)
+        assert tokens.dtype == torch.int32
+        assert torch.equal(tokens, expected)
+        assert gathers == [((rows, 2), torch.int32)]
+
+
+class _MtpPassthroughDraft(_PassthroughDraft):
+    """An MTP draft over a passthrough head whose step `i` adds `i` to its
+    hidden input, so each step picks other tokens."""
+
+    _dynamic_arg_dims = {"input_ids": 0}
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        spec_step_idx=0,
+    ):
+        return hidden_states + spec_step_idx
+
+
+def test_fused_mtp_loop_gathers_shard_pairs_not_logits(monkeypatch):
+    """With a greedy head, the fused MTP loop load_model builds takes each of
+    steps 1..K-1 from the per-shard pairs, as _draft_propose_token does: one
+    [p, 2] int32 gather over TP per step, never the logits, and the argmax
+    over the vocabulary. Eager, and compiled with a dynamic batch dim as
+    support_torch_compile compiles it, where one trace serves two batch sizes."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    torch.manual_seed(0)
+    vocab, tp_size, rank, rows, K = 37, 2, 1, 5, 3
+    weight = torch.randn(vocab, 8)
+    draft = _MtpPassthroughDraft(_ShardHead(weight, rank, tp_size), vocab)
+    proposer = make_proposer(draft_tp=tp_size, target_tp=tp_size, method="mtp")
+    proposer.draft_model = draft
+    proposer._draft_greedy_owner = draft
+    proposer.speculative_config.num_speculative_tokens = K
+    proposer.draft_vllm_config = None
+    monkeypatch.setattr(e3.envs, "VLLM_TPU_FUSED_DRAFT_LOOP", True)
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_current_vllm_config", lambda _cfg: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+    # The loop module without support_torch_compile; compiled below.
+    monkeypatch.setattr(
+        mtp_fused_loop,
+        "build_mtp_fused_loop",
+        lambda *, dynamic_arg_dims, **kwargs: mtp_fused_loop._MtpFusedLoop(**kwargs),
+    )
+    gathers = []
+
+    def gather(t, dim=-1):
+        gathers.append((tuple(t.shape), t.dtype))
+        # Every rank holds this rank's pair, so the first one, this rank's, wins.
+        return torch.cat([t] * tp_size, dim=dim)
+
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+    )
+    _forbid_logits_gathers(monkeypatch)
+
+    proposer._build_mtp_fused_loop()
+    assert proposer._mtp_fused_loop is not None
+    start = rank * 19
+
+    def check(loop, num_rows):
+        gathers.clear()
+        hidden = torch.rand(num_rows, 8)
+        tokens = loop(
+            torch.zeros(num_rows, dtype=torch.int32),
+            torch.zeros(num_rows, dtype=torch.int64),
+            hidden,
+            torch.ones(num_rows, dtype=torch.int32),
+        )
+        expected = []
+        for step in range(1, K):
+            hidden = hidden + step
+            expected.append(((hidden @ weight[start:].T).argmax(dim=-1) + start).int())
+        assert len(tokens) == K - 1
+        for got, want in zip(tokens, expected, strict=True):
+            assert got.dtype == torch.int32
+            assert torch.equal(got, want)
+        assert gathers == [((num_rows, 2), torch.int32)] * (K - 1)
+
+    check(proposer._mtp_fused_loop, rows)
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(
+        proposer._mtp_fused_loop, backend=counter, fullgraph=True, dynamic=True
+    )
+    for num_rows in (rows, rows + 2):
+        check(compiled, num_rows)
+    assert counter.frame_count == 1
+
+
+def test_fused_mtp_loop_registers_the_greedy_owner_once(monkeypatch):
+    """The greedy owner is the MTP draft or one of its modules: the loop
+    registers it only as `mtp`, so its parameters and state appear once,
+    while every step still takes its token from the owner."""
+    draft = _MtpPassthroughDraft(_ShardHead(torch.randn(37, 8), 0, 2), 37)
+    # A parameter, so the loop's parameters and state show the head.
+    draft.lm_head.weight = torch.nn.Parameter(draft.lm_head.weight, requires_grad=False)
+    loop = mtp_fused_loop._MtpFusedLoop(
+        vllm_config=None, mtp=draft, num_steps=2, greedy_owner=draft
+    )
+    params = [name for name, _ in loop.named_parameters(remove_duplicate=False)]
+    assert params == [
+        f"mtp.{name}" for name, _ in draft.named_parameters(remove_duplicate=False)
+    ]
+    assert "mtp.lm_head.weight" in params
+    assert list(loop.state_dict()) == [f"mtp.{name}" for name in draft.state_dict()]
+    modules = loop.named_modules(remove_duplicate=False)
+    assert {name.split(".")[0] for name, _ in modules} == {"", "mtp"}
+
+    owners = []
+
+    def greedy(owner, hidden):
+        owners.append(owner)
+        return torch.zeros(hidden.shape[0], 1, dtype=torch.int64)
+
+    monkeypatch.setattr(mtp_fused_loop, "greedy_tokens", greedy)
+    rows = 3
+    tokens = loop(
+        torch.zeros(rows, dtype=torch.int32),
+        torch.zeros(rows, dtype=torch.int64),
+        torch.rand(rows, 8),
+        torch.ones(rows, dtype=torch.int32),
+    )
+    assert len(tokens) == len(owners) == 2
+    assert all(owner is draft for owner in owners)
 
 
 @pytest.mark.parametrize("draft_tp", [2, 4])
@@ -1338,10 +1605,14 @@ def test_propose_empty_batch():
     )
 
 
-def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
+def _lockstep_draft_trace(
+    monkeypatch, method, K, num_chunks, num_real, greedy_owner=None
+):
     """The draft programs one EP-DP lockstep rank emits in a step whose
     coordinated chunk bound is `num_chunks`: propose() with `num_real` real
-    chunks, or the idle-rank replay when it has none."""
+    chunks, or the idle-rank replay when it has none. With `greedy_owner`, the
+    LM head runs the real `_draft_propose_token` with that owner, and the
+    trace records its TP gathers."""
     import vllm_torchtpu.spec_decode.eagle3 as e3
 
     monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
@@ -1383,9 +1654,25 @@ def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
         hidden = torch.zeros((num_tokens_padded, 8))
         return hidden, hidden
 
+    raw_propose_token = type(proposer)._draft_propose_token.__wrapped__.__wrapped__
+
     def propose_token(hidden):
         trace.append(("lm_head", tuple(hidden.shape)))
+        if greedy_owner is not None:
+            return raw_propose_token(proposer, hidden)
         return torch.zeros(hidden.shape[0], dtype=torch.int32)
+
+    if greedy_owner is not None:
+        proposer._draft_greedy_owner = greedy_owner
+        tp_size = greedy_owner.lm_head.tp_size
+
+        def gather(t, dim=-1):
+            trace.append(("gather", tuple(t.shape), t.dtype))
+            return torch.cat([t] * tp_size, dim=dim)
+
+        monkeypatch.setattr(
+            distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+        )
 
     proposer._draft_combine_hidden_states = combine
     proposer._forward_draft = forward
@@ -1444,6 +1731,32 @@ def test_dp_lockstep_draft_trace_independent_of_real_chunk_count(
     full = _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_chunks)
     for num_real in range(num_chunks):
         padded = _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real)
+        assert padded == full, f"{num_real} of {num_chunks} chunks real"
+
+
+@pytest.mark.parametrize("method", ["eagle3", "mtp"])
+@pytest.mark.parametrize("K", [1, 3])
+@pytest.mark.parametrize("num_chunks", [1, 2])
+def test_dp_lockstep_draft_pair_gathers_match_on_padding_and_idle_ranks(
+    monkeypatch, method, K, num_chunks
+):
+    """With the draft tokens taken from per-shard pairs, every LM-head call of
+    a step, on real chunks, padding chunks and an idle rank's replay alike,
+    gathers [p, 2] int32 pairs over TP and never the logits, so each rank's
+    gathers pair with every other rank's."""
+    _forbid_logits_gathers(monkeypatch)
+    owner = _PassthroughDraft(_ShardHead(torch.randn(37, 8), 0, 2), 37)
+    full = _lockstep_draft_trace(
+        monkeypatch, method, K, num_chunks, num_chunks, greedy_owner=owner
+    )
+    lm_heads = [e for e in full if e[0] == "lm_head"]
+    gathers = [e for e in full if e[0] == "gather"]
+    assert len(lm_heads) == K * num_chunks
+    assert gathers == [("gather", (16, 2), torch.int32)] * len(lm_heads)
+    for num_real in range(num_chunks):
+        padded = _lockstep_draft_trace(
+            monkeypatch, method, K, num_chunks, num_real, greedy_owner=owner
+        )
         assert padded == full, f"{num_real} of {num_chunks} chunks real"
 
 
