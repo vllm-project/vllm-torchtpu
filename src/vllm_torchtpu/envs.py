@@ -766,8 +766,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 0
     ),
     # On the 32 TensorCores of a 2x2x4 tpu7x slice, run the replicated-token
-    # routing MoE's output all-gather on the staged Pallas kernel
-    # (kernels/collectives/staged_tp32.py); 0 keeps XLA's all-gather.
+    # routing MoE's output all-gather and the TP group's decode-sized
+    # all-reduces on the staged Pallas kernels
+    # (kernels/collectives/staged_tp32.py); 0 keeps XLA's collectives.
     "TPU_STAGED_TP32_COLLECTIVES": env_bool("TPU_STAGED_TP32_COLLECTIVES", True),
     # Select the blockwise owner-output kernel after the outer one-hot MoE
     # threshold has selected the TensorCore path. "off" keeps the dense

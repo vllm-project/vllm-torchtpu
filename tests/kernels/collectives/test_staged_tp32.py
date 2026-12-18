@@ -122,6 +122,18 @@ def test_all_gather_interpret():
     _spawn("all_gather")
 
 
+def test_all_reduce_interpret():
+    _spawn("all_reduce")
+
+
+def test_all_reduce_fits_bf16_decode_partials():
+    bf16 = np.dtype("bfloat16")
+    assert staged_tp32.all_reduce_fits((64, 8192), bf16)
+    assert not staged_tp32.all_reduce_fits((64, 8192), np.dtype("float32"))
+    assert not staged_tp32.all_reduce_fits((64, 7168), bf16)
+    assert not staged_tp32.all_reduce_fits((2048, 8192), bf16)
+
+
 def _gather(devices, stages, x, *, table=None):
     import jax
     import jax.numpy as jnp
@@ -183,6 +195,65 @@ def _check_all_gather_in_process() -> None:
     print("STAGED_OK")
 
 
+def _reduce(devices, stages, x, *, table=None):
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    mesh = Mesh(np.array(jax.devices()), ("x",))
+    layout_table, _ = staged_tp32.layout(staged_tp32.device_coords(devices), stages)
+    table = layout_table if table is None else table
+
+    def local(t, idx, v):
+        return staged_tp32.all_reduce(v, t[idx[0]], stages=stages)
+
+    f = jax.jit(
+        jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=(P(), P("x"), P("x")),
+            out_specs=P("x"),
+            check_vma=False,
+        )
+    )
+    with pltpu.force_tpu_interpret_mode():
+        out = f(jnp.asarray(table), jnp.arange(32, dtype=jnp.int32), x)
+    return np.asarray(out, np.float32).reshape(32, -1, x.shape[1])
+
+
+def _check_all_reduce_in_process() -> None:
+    import jax.numpy as jnp
+
+    rng = np.random.default_rng(5)
+    # Integer partials: every partial and full sum is exact in bf16, so any
+    # summation order gives the same bits.
+    parts = rng.integers(-4, 5, size=(32, 16, 4096)).astype(np.float32)
+    x = jnp.asarray(parts.reshape(32 * 16, 4096), jnp.bfloat16)
+    want = parts.sum(0)
+    for order in _orders().values():
+        devices = _slice_devices(order)
+        for stages in _STAGES.values():
+            out = _reduce(devices, stages, x)
+            for m in range(32):
+                np.testing.assert_array_equal(out[m], want, err_msg=f"{stages} {m}")
+    # Fault: peers' q swapped in the table sends each rank the wrong columns.
+    devices = _slice_devices(list(range(32)))
+    stages = staged_tp32.DEFAULT_STAGES
+    table, _ = staged_tp32.layout(staged_tp32.device_coords(devices), stages)
+    npeer = sum(staged_tp32._size(s) - 1 for s in stages)
+    bad = table.copy()
+    bad[:, 1 + npeer : 1 + 2 * npeer] = np.roll(
+        table[:, 1 + npeer : 1 + 2 * npeer], 1, axis=1
+    )
+    out = _reduce(devices, stages, x, table=bad)
+    assert not np.array_equal(out[0], want), "the fault was not caught"
+    print("STAGED_OK")
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["all_gather"]:
         _check_all_gather_in_process()
+    elif sys.argv[1:] == ["all_reduce"]:
+        _check_all_reduce_in_process()

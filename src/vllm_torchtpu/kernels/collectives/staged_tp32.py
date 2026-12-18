@@ -29,6 +29,14 @@ EP mesh gets a table row (`layout`): its q, the mesh index of each peer of
 each stage (offset d = 1 .. g-1 in the stage's mixed-radix index) and those
 peers' q. The output is copied to mesh order when it differs from q order.
 
+all_reduce sums an [r, h] partial: its h columns are 32 blocks, block q owned
+by the rank whose q it is. A reduce-scatter runs the stages in reverse (each
+stage halves or quarters the columns a rank holds; the rank sums, in f32, the
+peers' copies of its own columns and rounds to bf16), then the all-gather
+stages spread the reduced blocks. Each block is summed by its owner only, so
+every rank ends with the same values; the order differs from XLA's ring, so
+the sums are not bit-identical to it.
+
 Protocol: at entry every rank signals the barrier semaphore once on each peer
 and waits for as many signals before its first remote copy, so every peer is
 inside the kernel and its buffers are live; the default all-device entry
@@ -41,6 +49,7 @@ import functools
 from collections.abc import Sequence
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -52,6 +61,7 @@ AXIS_SIZES = {"core": 2, "x": 2, "y": 2, "z": 4}
 # z,x,y | core 20.4-22.6, core | x | y | z 36.5-37.1, XLA's ring 42.5.
 DEFAULT_STAGES = (("z",), ("x", "y"), ("core",))
 ALL_GATHER_COLLECTIVE_ID = 7
+ALL_REDUCE_COLLECTIVE_ID = 8
 _MESH = pl.DeviceIdType.MESH
 _ROW_WIDTH = 64
 _VMEM_LIMIT_BYTES = 48 << 20
@@ -247,4 +257,104 @@ def all_gather(
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
         ),
         name=f"staged_all_gather-r_{x.shape[0]}-h_{x.shape[1]}",
+    )(row, x)
+
+
+def _scatter_slots(stages, width):
+    """Reduce-scatter receive slots: {(stage, peer): column offset}, the slot
+    width of each stage and the total width. Stages run in reverse."""
+    offsets, widths, total, held = {}, {}, 0, NUM_DEVICES
+    for s, stage in enumerate(reversed(stages)):
+        g = _size(stage)
+        held //= g
+        for k in range(g - 1):
+            offsets[(s, k)] = total
+            total += held * width
+        widths[s] = held * width
+    return offsets, widths, total
+
+
+def _all_reduce_kernel(
+    row, x_ref, o_ref, rcv, rs_send, rs_recv, ag_send, ag_recv, *, width, stages
+):
+    q = row[0]
+    lay, npeer = _stage_layout(stages)
+    offsets, widths, _ = _scatter_slots(stages, width)
+    barrier = _signal_peers(row, npeer)
+    o_ref[...] = x_ref[...]
+    pl.semaphore_wait(barrier, npeer)
+
+    def cols(lo, n):
+        return o_ref.at[:, pl.ds(pl.multiple_of(lo * width, width), n * width)]
+
+    sends = []
+    held = NUM_DEVICES
+    for s, (g, col) in enumerate(reversed(lay)):
+        held //= g
+        for k in range(g - 1):
+            peer_q = row[npeer + col + k]
+            copy = pltpu.make_async_remote_copy(
+                cols((peer_q // held) * held, held),
+                rcv.at[:, pl.ds(offsets[(s, k)], widths[s])],
+                rs_send.at[s, k],
+                rs_recv.at[s, k],
+                device_id=(row[col + k],),
+                device_id_type=_MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        mine = cols((q // held) * held, held)
+        for k in range(g - 1):
+            slot = rcv.at[:, pl.ds(offsets[(s, k)], widths[s])]
+            pltpu.make_async_copy(slot, slot, rs_recv.at[s, k]).wait()
+        acc = mine[...].astype(jnp.float32)
+        for k in range(g - 1):
+            acc += rcv[:, pl.ds(offsets[(s, k)], widths[s])].astype(jnp.float32)
+        mine[...] = acc.astype(o_ref.dtype)
+    _gather_stages(row, cols, stages, ag_send, ag_recv, sends)
+    for copy in sends:
+        copy.wait_send()
+
+
+def all_reduce_fits(shape: Sequence[int], dtype) -> bool:
+    """Whether `all_reduce` takes an [r, h] partial of `dtype`: bf16, h in 32
+    lane-aligned column blocks, and the partial, the result and the receive
+    slots within the VMEM limit."""
+    r, h = shape
+    if np.dtype(dtype) != jnp.bfloat16 or h % (NUM_DEVICES * 128):
+        return False
+    _, _, slots = _scatter_slots(DEFAULT_STAGES, h // NUM_DEVICES)
+    need = _padded_block_bytes((r, 2 * h + slots), dtype)
+    return need <= _VMEM_LIMIT_BYTES - _VMEM_SLACK_BYTES
+
+
+def all_reduce(
+    x: jax.Array,
+    row: jax.Array,
+    *,
+    stages=DEFAULT_STAGES,
+    collective_id: int = ALL_REDUCE_COLLECTIVE_ID,
+) -> jax.Array:
+    """The sum of this rank's x ([r, h]) over the 32 ranks of the mesh axis,
+    on every rank. Call inside shard_map over that axis; row: this rank's
+    int32 row of `layout(coords, stages)`. x must pass `all_reduce_fits`."""
+    width = x.shape[1] // NUM_DEVICES
+    _, _, slots = _scatter_slots(stages, width)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        functools.partial(_all_reduce_kernel, width=width, stages=tuple(stages)),
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=[pltpu.VMEM((x.shape[0], slots), x.dtype)]
+            + [_semaphores(stages)] * 4,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            skip_device_barrier=True,
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        ),
+        name=f"staged_all_reduce-r_{x.shape[0]}-h_{x.shape[1]}",
     )(row, x)

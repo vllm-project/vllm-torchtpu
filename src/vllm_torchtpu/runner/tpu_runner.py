@@ -7003,6 +7003,7 @@ class TPUModelRunner(GPUModelRunner):
             arm(self.model, draft)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
+        self._arm_staged_all_reduce()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
@@ -7027,6 +7028,15 @@ class TPUModelRunner(GPUModelRunner):
         prebuild_hier_reduce_scatter(
             draft_model=spec is not None and spec.method != "ngram"
         )
+
+    def _arm_staged_all_reduce(self) -> None:
+        """Arms TPU_STAGED_TP32_COLLECTIVES' all-reduce once, outside Dynamo:
+        its self-test runs collectives."""
+        from vllm_torchtpu.distributed.staged_all_reduce import (
+            prebuild_staged_all_reduce,
+        )
+
+        prebuild_staged_all_reduce(self.device, self.model_config.get_hidden_size())
 
     def load_lora_model(
         self,
