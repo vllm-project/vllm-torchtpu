@@ -91,11 +91,11 @@ class C32Geom:
 
 # VMEM limit headroom over the declared scratch (Mosaic's internal scratch).
 VMEM_MARGIN = 6 << 20
-# The fused stage pairs its 8-row tiles ("pair") from this many rows (every step below it runs unpaired). A 16-row step
-# is one pair, which runs no faster paired (bench: same fused stage time at T16), while the paired bodies are ~7k of
-# the call's ~26k bundles, code the program loads at every call (xprof overlay-wait at the call's start, ~0.37 ns per
-# bundle in the 60-layer program).
-FUSED_PAIR_MIN_TOKENS = 32
+# The fused stage pairs its 8-row tiles ("pair") from this many rows (every step below it runs unpaired). The paired
+# bodies are ~7k of the call's 26-33k bundles, code the program loads at every call (xprof overlay-wait at the call's
+# start, ~0.37 ns per bundle in the 60-layer program): ~2.6 us per call, more than pairing saves in the fused stage
+# (bench: 0 at T16, +0.5..2.9 us at T96).
+FUSED_PAIR_MIN_TOKENS = 128
 
 # The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
 LARGE_CLASS_ROWS = 128
