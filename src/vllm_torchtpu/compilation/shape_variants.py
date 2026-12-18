@@ -507,7 +507,7 @@ def defer(backend: Any) -> None:
     assert _deferred is not None and _session is not None
     shape_env = trace_shape_env(backend.graph)
     placeholder = _placeholder_runnable(backend.graph, backend.sym_shape_indices)
-    # RangeEntry uses slots=True in vLLM, so store per-range modes on backend.
+    # RangeEntry uses slots=True in vLLM v0.35+, so store per-range modes on backend.
     deferred_modes: dict[Any, str] = {}
     for entry in backend.range_entries.values():
         if entry.compiled:

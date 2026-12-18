@@ -1008,7 +1008,10 @@ class VllmTPUIndexer(Indexer):
         # `wk_weights_proj.weight` (a plain tensor, not a Parameter) and
         # `fuse_indexer_wk_weights_proj` copies them in vLLM's `[n_out, n_in]`
         # layout during `process_weights_after_loading`.
-        for proj_name in ("wk", "weights_proj", "wk_weights_proj"):
+        setattr(indexer.wk_weights_proj, KEEP_VLLM_LAYOUT_ATTR, True)
+        # TODO(vllm-v0.35): Read `indexer.wk` and `indexer.weights_proj`
+        # directly (without a getattr default) once the vLLM pin moves to v0.35.
+        for proj_name in ("wk", "weights_proj"):
             proj = getattr(indexer, proj_name, None)
             if proj is not None:
                 setattr(proj, KEEP_VLLM_LAYOUT_ATTR, True)

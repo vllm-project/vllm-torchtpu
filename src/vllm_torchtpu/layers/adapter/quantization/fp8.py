@@ -1471,11 +1471,29 @@ def _wrap_block_scale_weight_loader(weight_loader: Callable) -> Callable:
 
 class _NullInputQuantKernel:
     """Placeholder kernel so upstream create_weights' expose_input_quant_key
-    is a no-op; TPU FP8 quantizes activations inside its own matmul bridge."""
+    is a no-op; TPU FP8/NVFP4 quantize or handle activations on their own
+    kernels rather than advertising an upstream input_quant_key."""
 
     @staticmethod
-    def input_quant_key() -> None:
+    def input_quant_key() -> str | None:
         return None
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        return True, None
+
+    @classmethod
+    def can_implement(cls, *args: Any, **kwargs: Any) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return None
+
+
+def _null_fp8_kernel(*args: Any, **kwargs: Any) -> Any:
+    return _NullInputQuantKernel()
 
 
 @register_weight_loader_v2_supported_method
@@ -1523,9 +1541,6 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         self.weight_quant_key = None
         self.input_dtype = torch.get_default_dtype()
         self.out_dtype = torch.get_default_dtype()
-
-        def _null_fp8_kernel(*args: Any, **kwargs: Any) -> Any:
-            return _NullInputQuantKernel()
 
         cast(Any, vllm_fp8).init_fp8_linear_kernel = _null_fp8_kernel
         self.linear_config = linear_config

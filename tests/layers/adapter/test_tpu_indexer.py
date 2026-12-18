@@ -36,6 +36,10 @@ import torch
 
 from tests.layers.adapter.indexer_test_utils import build_indexer, make_rope
 from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+from vllm_torchtpu.layers.adapter.quantization.configs import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+    VllmUnquantizedLinearMethod,
+)
 
 # Small stand-in for the DeepSeek-V3.2 indexer config. `head_dim` is kept at
 # the real 128 because the streamindex_topk kernel requires
@@ -449,6 +453,32 @@ def test_no_nans_when_a_query_head_is_all_zero():
     assert not torch.isnan(weights.float()).any()
     assert (q_fp8.float()[1] == 0).all()
     assert (weights[1] == 0).all()
+
+
+def test_rebind_marks_wk_weights_proj_keep_vllm_layout():
+    """`rebind` marks `wk_weights_proj` so TPU linear weight processing keeps
+    vLLM's `[n_out, n_in]` layout and leaves forward outputs unchanged."""
+    layer = _randomize(_build_indexer())
+    assert getattr(layer.wk_weights_proj, KEEP_VLLM_LAYOUT_ATTR, False) is True
+
+    rope = _make_rope()
+    hidden_states, qr, positions = _inputs(num_tokens=4)
+    with torch.no_grad():
+        layer(hidden_states, qr, positions, rope)
+    _, q_before, k_before, weights_before = layer.indexer_op.last_call
+
+    tpu_method = VllmUnquantizedLinearMethod()
+    layer.wk_weights_proj.quant_method = tpu_method
+    tpu_method.process_weights_after_loading(layer.wk_weights_proj)
+    assert layer.wk_weights_proj.weight.shape == (HEAD_DIM + N_HEAD, HIDDEN_SIZE)
+
+    with torch.no_grad():
+        layer(hidden_states, qr, positions, rope)
+    _, q_after, k_after, weights_after = layer.indexer_op.last_call
+
+    assert torch.equal(q_after.view(torch.uint8), q_before.view(torch.uint8))
+    torch.testing.assert_close(k_after, k_before)
+    torch.testing.assert_close(weights_after, weights_before)
 
 
 def main(argv):
