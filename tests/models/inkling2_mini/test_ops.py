@@ -431,6 +431,20 @@ def test_pallas_attention_decodes_at_block_table_end(window: int | None) -> None
     )  # fmt: skip
 
 
+def test_pallas_attention_window_decodes_past_short_block_table() -> None:
+    """Window decodes whose block-table rows (4 pages) are shorter than their
+    decode block (9 pages): the pages past a row are not read from it."""
+    contexts = (0, 100, 300, 510)
+    _run_attention(
+        _AttentionCase(
+            [Req(c, 1) for c in contexts], 3, 1, page_size=128, window=1024,
+            rel_extent=1024, num_tokens=16, max_num_seqs=4,
+            kv_dtype=jnp.float8_e4m3fn, unwritten=float("nan"), pages_per_seq=4,
+        ),
+        attend=_PALLAS,
+    )  # fmt: skip
+
+
 @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
 @pytest.mark.parametrize("kv_heads", [1, 2, 3])
 def test_packed_kv_matches_merge_kv(kv_dtype, kv_heads: int) -> None:

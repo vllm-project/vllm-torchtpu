@@ -791,16 +791,19 @@ def _kernel(
             # the decode's key (short contexts) lands on the spare page past
             # the block, which nothing reads.
             num_pages = block_kv // ps
+            # A decode's first page is at most pps - cdiv(window, ps): the
+            # pages before that many past it are in the sequence's row of
+            # the block table.
+            in_row = min(cdiv(g.window, ps), pps)
             for p, i in enumerate(group_items(j)):
                 seq, _, _, pos0 = decode_item(i)
                 shift = shift_of(pos0)
                 table = seq * pps + _div(first_key(pos0), ps)
                 for page in range(num_pages):
-                    # Only the last page can lie past the sequence's pages (a
-                    # context near pps pages), and only a page after the
-                    # first can land past the block (a short context).
+                    # Only a page after the first can land past the block (a
+                    # short context).
                     index = table + page
-                    if page == num_pages - 1:
+                    if page >= in_row:
                         index = jnp.minimum(index, (seq + 1) * pps - 1)
                     row = shift + page * ps
                     if page:
