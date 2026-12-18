@@ -845,6 +845,9 @@ def test_step_eligible_and_mixed_chunk_routing():
         SamplingParams(temperature=1.0, top_k=-1, top_p=1.0),
     )
     assert distributed_sampling.select_chunk_mode(ib_t, 0, 2, 100000) is Mode.PURE_TEMP
+    # The batch-level no_top_k / no_top_p sets decide before the per-row tensors.
+    ib_t.top_k_cpu_tensor = None
+    assert distributed_sampling.select_chunk_mode(ib_t, 0, 2, 100000) is Mode.PURE_TEMP
 
     # Mixed TOPK_TOPP + PURE_TEMP (+ greedy) chunk -> Mode.MIXED (eligible!).
     ib_mixed, _ = _make_batch(
