@@ -31,11 +31,11 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
+from vllm_torchtpu.distributed import staged_all_reduce as staged
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
     moe_combine_reduce_scatter,
 )
-from vllm_torchtpu.distributed.staged_all_reduce import staged_all_reduce
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -57,7 +57,9 @@ class ModelAllReduce(Protocol):
 
     Off by default: a model opts in through `SupportsModelAllReduce`. Every
     other all-reduce, and every model that does not opt in, keeps vLLM's
-    all-reduce.
+    all-reduce, except on the 32 TensorCores of a 2x2x4 tpu7x slice, where
+    `staged_all_reduce` (TPU_STAGED_TP32_COLLECTIVES) takes the TP group's
+    decode-sized bf16 all-reduces for every model.
     """
 
     def setup(
@@ -156,13 +158,14 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         if installed is not None and tuple(self.ranks) == installed.ranks:
             out = installed.impl.all_reduce(self.ranks, input_)
         if out is None:
-            out = staged_all_reduce(self.ranks, input_)
+            out = staged.staged_all_reduce(self.ranks, input_)
         return super().all_reduce(input_) if out is None else out
 
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
         global _model_all_reduce
         _model_all_reduce = None
+        staged.reset()
         super().destroy()
 
     def dispatch_router_logits(

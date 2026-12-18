@@ -109,7 +109,8 @@ def _build_op(mesh: Any, axis: str, table: np.ndarray) -> Any:
 
 def _selftest(op: Any, rank: torch.Tensor, n: int, index: int, hidden: int) -> bool:
     """All-reduces of integer partials whose sums are exact in bf16 and differ
-    by rank, row and column block; whether this rank got every exact sum."""
+    by rank, row and column block; whether this rank got every exact sum. Its
+    hang watchdog replaces any faulthandler timer the process had set."""
     ok = True
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
@@ -186,6 +187,12 @@ def prebuild_staged_all_reduce(device: torch.device, hidden_size: int) -> bool:
         index,
     )
     return True
+
+
+def reset() -> None:
+    """Forget the armed op: the next engine arms its own (its mesh may differ)."""
+    global _ARMED, _DONE
+    _ARMED, _DONE = None, False
 
 
 def staged_all_reduce(ranks: Any, x: torch.Tensor) -> torch.Tensor | None:

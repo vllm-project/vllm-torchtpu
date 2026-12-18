@@ -64,6 +64,8 @@ ALL_GATHER_COLLECTIVE_ID = 7
 ALL_REDUCE_COLLECTIVE_ID = 8
 _MESH = pl.DeviceIdType.MESH
 _ROW_WIDTH = 64
+# Of tpu7x's 64 MiB of VMEM per TensorCore (the only chip admitted: 2x2x4
+# slices of two-core chips).
 _VMEM_LIMIT_BYTES = 48 << 20
 # Headroom under the limit for Mosaic's own scratch.
 _VMEM_SLACK_BYTES = 8 << 20
