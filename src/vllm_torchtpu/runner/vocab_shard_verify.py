@@ -62,6 +62,7 @@ if TYPE_CHECKING:
         InputBatch,
     )
 
+
 def shard_candidates(
     owner: torch.nn.Module, hidden_states: torch.Tensor, k: int
 ) -> torch.Tensor:
@@ -158,9 +159,10 @@ def _bonus_tokens(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     u: torch.Tensor,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """TPUModelRunner.sample_from_logits on candidates: temperature in the
-    logits dtype, top-k/top-p, then the Gumbel-max draw. int32 [rows]."""
+    logits dtype, top-k/top-p, then the Gumbel-max draw. Returns (int32 [rows],
+    scaled logits passed to keep_mask)."""
     logits = values.to(temperatures.dtype)
     is_greedy = (temperatures <= SAMPLING_EPS).squeeze(-1)
     safe = torch.where(temperatures == 0.0, torch.ones_like(temperatures), temperatures)
@@ -172,9 +174,10 @@ def _bonus_tokens(
     )
     noisy = masked + gumbel_noise_from_uniform(u)
     sampled = torch.gather(ids, 1, noisy.argmax(dim=-1, keepdim=True)).squeeze(-1)
-    return torch.where(is_greedy, candidate_argmax(values, ids).long(), sampled).to(
+    tokens = torch.where(is_greedy, candidate_argmax(values, ids).long(), sampled).to(
         torch.int32
     )
+    return tokens, scaled
 
 
 def verify_candidates_impl(
@@ -211,7 +214,7 @@ def verify_candidates_impl(
     bonus_ids = torch.index_select(all_ids, 0, bonus_logits_indices)
     values = torch.index_select(all_values, 0, target_logits_indices)
     ids = torch.index_select(all_ids, 0, target_logits_indices)
-    bonus_token_ids = _bonus_tokens(
+    bonus_token_ids, bonus_scaled = _bonus_tokens(
         bonus_values, bonus_ids, temperatures, top_k, top_p, bonus_u
     )
 
@@ -266,8 +269,8 @@ def verify_candidates_impl(
     bonus_active = (top_k > 0).squeeze(-1) & (temperatures > SAMPLING_EPS).squeeze(-1)
     target_active = valid_slot_mask & (row_top_k > 0).squeeze(-1) & ~is_greedy
     flagged = (
-        tie_flags(bonus_values, top_k, bonus_active).sum()
-        + tie_flags(values, row_top_k, target_active).sum()
+        tie_flags(bonus_scaled, top_k, bonus_active).sum()
+        + tie_flags(scaled, row_top_k, target_active).sum()
     )
     active = bonus_active.sum() + target_active.sum()
     counts = tie_counts + torch.stack([flagged, active]).to(tie_counts.dtype)

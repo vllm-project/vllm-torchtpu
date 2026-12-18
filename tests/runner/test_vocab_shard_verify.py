@@ -563,3 +563,35 @@ def test_sample_spec_verify_chunk_candidates_matches_impl_and_counts_ties(monkey
     assert torch.equal(got, want)
     assert torch.equal(runner._shard_tie_counts, want_counts)
     assert runner._shard_tie_counts[1].item() == 1 + K
+
+
+def test_verify_candidates_flags_bf16_scaled_bonus_tie():
+    """tie_flags must use the BF16 temperature-scaled bonus logits."""
+    # Raw values [12.875, 12.8125] are distinct, but dividing by 0.75 in BF16 maps
+    # both to 17.125, creating a tie at top_k=1 across width=2.
+    vals = torch.tensor([[12.875, 12.8125], [12.875, 12.8125]], dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    packed = torch.cat([vals.float(), ids.float()], dim=-1)
+    _, counts = vocab_shard_verify.verify_candidates_impl(
+        packed,
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([1], dtype=torch.int32),
+        torch.tensor([[0.75]], dtype=torch.bfloat16),
+        torch.tensor([[1]], dtype=torch.int32),
+        torch.tensor([[1.0]], dtype=torch.float32),
+        torch.tensor([[0.5, 0.5]], dtype=torch.float32),
+        torch.tensor([0.5], dtype=torch.float32),
+        torch.tensor([[0.5, 0.5]], dtype=torch.float32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        None,
+        torch.zeros(2, dtype=torch.int32),
+        1,
+        False,
+        2,
+    )
+    # Bonus row scales to [17.125, 17.125] in BF16 -> flagged; target scales in F32.
+    assert counts[0].item() >= 1
+    assert counts[1].item() == 2
