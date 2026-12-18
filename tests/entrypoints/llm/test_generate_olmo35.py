@@ -11,14 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""OLMo 3.5 end to end on a tiny config with dummy weights, in both the
-`olmo35` and Ai2's `olmo3moe` config formats: default flags, and a prefix-cache
-hit on the unified pool. The prompts are token ids, so no tokenizer is needed."""
+"""OLMo 3.5 end to end on a tiny config: generation on each KV layout with
+dummy weights in both the `olmo35` and Ai2's `olmo3moe` config formats, and a
+prefix-cache hit on the unified pool with random weights in Ai2's format. The
+prompts are token ids, so no tokenizer is needed."""
 
 import json
 import math
 
 import pytest
+import torch
+from safetensors.torch import save_file
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
@@ -78,6 +81,125 @@ _AI2_CONFIG = {
 }
 
 
+def _random_ai2_checkpoint(seed: int = 0) -> dict[str, torch.Tensor]:
+    """Random weights for `_AI2_CONFIG` under Ai2's tensor names.
+
+    Unlike the dummy loader's near-zero weights, which make the KDA state
+    halve at every token, the projections are fan-in scaled and A_log is -5,
+    so the state keeps most of itself over a few hundred tokens. The
+    attention output projection is zero: the tokens depend on earlier tokens
+    only through the KDA layers' state.
+    """
+    c = _AI2_CONFIG
+    gen = torch.Generator().manual_seed(seed)
+    hidden, vocab = c["hidden_size"], c["vocab_size"]
+    heads, dk, dv = (
+        c["linear_num_key_heads"],
+        c["linear_key_head_dim"],
+        c["linear_value_head_dim"],
+    )
+    q_heads, kv_heads, head_dim = (
+        c["num_attention_heads"],
+        c["num_key_value_heads"],
+        c["head_dim"],
+    )
+    latent, experts = c["latent_moe_dim"], c["n_routed_experts"]
+
+    def linear(out_features: int, in_features: int) -> torch.Tensor:
+        w = torch.randn(out_features, in_features, generator=gen)
+        return (w / math.sqrt(in_features)).to(torch.bfloat16)
+
+    def ones(*shape: int) -> torch.Tensor:
+        return torch.ones(*shape, dtype=torch.bfloat16)
+
+    def mlp(prefix: str, inner: int, outer: int) -> dict[str, torch.Tensor]:
+        return {
+            f"{prefix}.gate_proj.weight": linear(inner, outer),
+            f"{prefix}.up_proj.weight": linear(inner, outer),
+            f"{prefix}.down_proj.weight": linear(outer, inner),
+        }
+
+    weights = {
+        "model.embed_tokens.weight": torch.randn(vocab, hidden, generator=gen).to(
+            torch.bfloat16
+        ),
+        "model.embed_norm.weight": ones(hidden),
+        "model.norm.weight": ones(hidden),
+        "lm_head.weight": linear(vocab, hidden),
+    }
+    for i, layer_type in enumerate(c["layer_types"]):
+        p = f"model.layers.{i}"
+        for norm in (
+            "pre_attention",
+            "post_attention",
+            "pre_feedforward",
+            "post_feedforward",
+        ):
+            weights[f"{p}.{norm}_layernorm.weight"] = ones(hidden)
+        a = f"{p}.self_attn"
+        if layer_type == "linear_attention":
+            weights |= {
+                f"{a}.q_proj.weight": linear(heads * dk, hidden),
+                f"{a}.k_proj.weight": linear(heads * dk, hidden),
+                f"{a}.v_proj.weight": linear(heads * dv, hidden),
+                f"{a}.beta_proj.weight": linear(heads, hidden),
+                f"{a}.f_proj_1.weight": linear(dv, hidden),
+                f"{a}.f_proj_2.weight": linear(heads * dk, dv),
+                f"{a}.g_proj_1.weight": linear(dv, hidden),
+                f"{a}.g_proj_2.weight": linear(heads * dv, dv),
+                f"{a}.g_proj_2.bias": torch.zeros(heads * dv, dtype=torch.bfloat16),
+                f"{a}.A_log": torch.full((heads,), -5.0),
+                f"{a}.dt_bias": torch.zeros(heads * dk),
+                f"{a}.o_norm.weight": ones(dv),
+                f"{a}.o_proj.weight": linear(hidden, heads * dv),
+            }
+            for name, channels in (
+                ("q", heads * dk),
+                ("k", heads * dk),
+                ("v", heads * dv),
+            ):
+                weights[f"{a}.{name}_conv1d.weight"] = linear(channels, 4).reshape(
+                    channels, 1, 4
+                )
+        else:
+            weights |= {
+                f"{a}.q_proj.weight": linear(q_heads * head_dim, hidden),
+                f"{a}.k_proj.weight": linear(kv_heads * head_dim, hidden),
+                f"{a}.v_proj.weight": linear(kv_heads * head_dim, hidden),
+                f"{a}.g_proj.weight": linear(q_heads * head_dim, hidden),
+                f"{a}.o_proj.weight": torch.zeros(
+                    hidden, q_heads * head_dim, dtype=torch.bfloat16
+                ),
+                f"{a}.q_norm.weight": ones(q_heads, head_dim),
+                f"{a}.k_norm.weight": ones(kv_heads, head_dim),
+                f"{a}.ssmax_scale": torch.ones(q_heads),
+            }
+        if i in c["dense_layers_indices"]:
+            weights |= mlp(f"{p}.mlp", c["dense_mlp_intermediate_size"], hidden)
+            continue
+        m = f"{p}.mlp"
+        weights |= {
+            f"{m}.router.gate.weight": linear(experts, hidden),
+            f"{m}.latent_down_proj.weight": linear(latent, hidden),
+            f"{m}.latent_up_proj.weight": linear(hidden, latent),
+        }
+        weights |= mlp(
+            f"{m}.shared_expert", c["shared_expert_intermediate_size"], hidden
+        )
+        for e in range(experts):
+            weights |= mlp(f"{m}.experts.{e}", c["moe_intermediate_size"], latent)
+    return weights
+
+
+@pytest.fixture(scope="module")
+def random_olmo3moe(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """The tiny model in Ai2's format with random weights on disk."""
+    model_dir = tmp_path_factory.mktemp("random-olmo3moe")
+    (model_dir / "config.json").write_text(json.dumps(_AI2_CONFIG))
+    save_file(_random_ai2_checkpoint(), str(model_dir / "model.safetensors"))
+    return str(model_dir)
+
+
 @pytest.fixture(scope="module", params=["olmo35", "olmo3moe"])
 def tiny_olmo35(request, tmp_path_factory: pytest.TempPathFactory) -> str:
     model_dir = tmp_path_factory.mktemp(f"tiny-{request.param}")
@@ -115,9 +237,7 @@ def tiny_olmo35(request, tmp_path_factory: pytest.TempPathFactory) -> str:
 # Default flags: the unified pool, prefix caching on (vLLM's default). With
 # the compact layout the config hook turns prefix caching off.
 @pytest.mark.parametrize("compact", [False, True], ids=["default", "compact"])
-def test_olmo35_generates_with_default_flags(
-    monkeypatch, tiny_olmo35: str, compact: bool
-):
+def test_olmo35_generates_on_each_layout(monkeypatch, tiny_olmo35: str, compact: bool):
     if compact:
         monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
     else:
@@ -171,15 +291,16 @@ def _shutdown(llm: LLM) -> None:
     "tensor_parallel_size", [1, pytest.param(2, marks=pytest.mark.multichip)]
 )
 def test_olmo35_prefix_cache_hit_matches_miss(
-    monkeypatch, tiny_olmo35: str, tensor_parallel_size: int
+    monkeypatch, random_olmo3moe: str, tensor_parallel_size: int
 ):
     """On the default unified pool, a request that shares a prefix of a few
     state blocks with an earlier one resumes from the cached KDA state and
-    must generate the same tokens as when it runs cold."""
+    must generate the same tokens as when it runs cold. Random weights keep
+    the KDA state alive across the resume point, so a lost or wrong state
+    changes the tokens; the last check proves that it does."""
     monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
     llm = LLM(
-        model=tiny_olmo35,
-        load_format="dummy",
+        model=random_olmo3moe,
         skip_tokenizer_init=True,
         max_model_len=APC_MAX_MODEL_LEN,
         max_num_seqs=NUM_PROMPTS,
@@ -208,12 +329,21 @@ def test_olmo35_prefix_cache_hit_matches_miss(
 
         assert generate(shared + tail_a).num_cached_tokens == 0
         hit = generate(shared + tail_b)
+        resume = hit.num_cached_tokens
+        assert 8 < resume <= len(shared)
         assert llm.reset_prefix_cache()
         miss = generate(shared + tail_b)
+        # Another prefix that matches only in the last 8 tokens before the
+        # resume point (more than the 3-token conv window) and after it. The
+        # attention output is zero, so it can change the tokens only through
+        # the KDA state carried across the resume point.
+        other = [(19 * j + 5) % 1000 + 10 for j in range(resume - 8)]
+        assert llm.reset_prefix_cache()
+        other_miss = generate(other + shared[resume - 8 :] + tail_b)
     finally:
         _shutdown(llm)
 
-    assert hit.num_cached_tokens > 0
     assert miss.num_cached_tokens == 0
     assert len(hit.outputs[0].token_ids) == MAX_TOKENS
     assert list(hit.outputs[0].token_ids) == list(miss.outputs[0].token_ids)
+    assert list(other_miss.outputs[0].token_ids) != list(miss.outputs[0].token_ids)
