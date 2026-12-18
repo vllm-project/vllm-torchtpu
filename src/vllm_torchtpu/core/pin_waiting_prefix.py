@@ -65,9 +65,11 @@ class _Pins:
                 "released_reqs",
                 "zero_hit",
                 "over_budget",
+                "stall_released",
             ),
             0,
         )
+        self.skip_pin_until_progress = False
         self.last_log = time.monotonic()
 
     def maybe_log(self) -> None:
@@ -186,9 +188,37 @@ def _run_pin_step(scheduler: Any, max_frac: float, reserve_frac: float) -> None:
     # before probing the cache (idempotent with orig_schedule's call).
     manager.new_step_starts()
     release_done(pins, scheduler.requests, manager.block_pool)
+    if pins.skip_pin_until_progress:
+        if getattr(scheduler, "running", None):
+            pins.skip_pin_until_progress = False
+        else:
+            pins.maybe_log()
+            return
     keep_reserve(pins, scheduler.waiting, manager.block_pool, reserve_frac)
     pin_new(pins, scheduler.waiting, manager, reserve_frac)
     pins.maybe_log()
+
+
+def _release_on_idle_stall(scheduler: Any, output: Any) -> None:
+    pins = scheduler.__dict__.get("_tpu_pin_waiting")
+    if pins is None or not hasattr(output, "num_scheduled_tokens"):
+        return
+    if output.num_scheduled_tokens:
+        pins.skip_pin_until_progress = False
+        return
+    running = getattr(scheduler, "running", None)
+    if running is None or running or not scheduler.waiting or not pins.by_req:
+        return
+    pool = scheduler.kv_cache_manager.block_pool
+    for blocks in pins.by_req.values():
+        pool.free_blocks(blocks)
+    pins.counts["stall_released"] = pins.counts.get("stall_released", 0) + len(
+        pins.by_req
+    )
+    pins.by_req.clear()
+    pins.blocks = 0
+    pins.tried.clear()
+    pins.skip_pin_until_progress = True
 
 
 def maybe_run_before_schedule(scheduler: Any) -> None:
@@ -219,7 +249,9 @@ def patch_pin_waiting_prefix() -> None:
     def schedule(self, *args, **kwargs):
         if not self.__dict__.pop("_tpu_pin_waiting_ran", False):
             _run_pin_step(self, max_frac, reserve_frac)
-        return orig_schedule(self, *args, **kwargs)
+        out = orig_schedule(self, *args, **kwargs)
+        _release_on_idle_stall(self, out)
+        return out
 
     schedule_fn: Any = cast(Any, schedule)
     schedule_fn.__wrapped__ = orig_schedule
