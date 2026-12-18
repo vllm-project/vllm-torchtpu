@@ -29,14 +29,27 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.kernels.fused_moe.v2 import AXIS, WeightFormat, fused_ep_moe_v2
+from tests.kernels.fused_moe.expert_ids_test_utils import (
+    REORDERED_MESH,
+    ROUTING_EXCHANGES,
+    assert_program_runs,
+    pin_routing_exchange,
+)
+from vllm_torchtpu.kernels.fused_moe.v2 import (
+    AXIS,
+    WeightFormat,
+    fused_ep_moe_v2,
+    layer,
+)
 from vllm_torchtpu.kernels.fused_moe.v2.host import U32_SUBLANE_TILE
 from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import replica_wire_rows
 
-pytestmark = [pytest.mark.multichip, pytest.mark.nightly]
+pytestmark = pytest.mark.multichip
 
 _TP2_PERMUTED = ((6, 1), (4, 3), (0, 7), (2, 5))
 _TP4_PERMUTED = ((7, 1, 4, 2), (6, 0, 5, 3))
+# The number of experts `_run_layer` routes each row to.
+_TOPK = 4
 
 
 @pytest.fixture(scope="module")
@@ -103,6 +116,9 @@ def _run_layer(
     score_bias=None,
     routed_scaling_factor=1.0,
     renormalize=True,
+    return_expert_ids=False,
+    program_check=None,
+    **kernel_kwargs,
 ):
     input_rows = inputs[0].shape[0] // mesh.shape[AXIS]
     # The original router accepts aligned blocks or a whole power-of-two
@@ -133,7 +149,7 @@ def _run_layer(
     def run(rank_arg, bias_arg, *args):
         return fused_ep_moe_v2(
             *args,
-            topk=4,
+            topk=_TOPK,
             renormalize=renormalize,
             mesh=mesh,
             capacity=128,
@@ -145,12 +161,16 @@ def _run_layer(
             scoring_fn=scoring_fn,
             score_bias=bias_arg,
             routed_scaling_factor=routed_scaling_factor,
+            return_expert_ids=return_expert_ids,
+            **kernel_kwargs,
         )
 
+    if program_check is not None:
+        program_check(jax.jit(run).lower(rank, score_bias, *inputs).as_text())
     result = jax.jit(run)(rank, score_bias, *inputs)
     if reference_padding:
         result = jax.shard_map(
-            lambda rows: rows[:input_rows],
+            lambda outputs: jax.tree.map(lambda rows: rows[:input_rows], outputs),
             mesh=mesh,
             in_specs=P(AXIS),
             out_specs=P(AXIS),
@@ -197,6 +217,7 @@ def _assert_outputs_match(actual, reference, rows, groups):
     return stats
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "weight_format", [WeightFormat.FP8, WeightFormat.FP4], ids=["fp8", "fp4"]
 )
@@ -221,6 +242,59 @@ def test_single_host_replicas_match_original_layer(
     _assert_outputs_match(actual, reference, rows, groups)
 
 
+# This test runs per PR, unlike the rest of this file. Without it, no per-PR
+# test reads a group's expert ids from the routing exchange.
+@pytest.mark.parametrize("routing_exchange", ROUTING_EXCHANGES)
+@pytest.mark.parametrize(
+    "groups,rows",
+    [
+        pytest.param(((0, 1), (2, 3), (4, 5), (6, 7)), 256, id="tp2-aligned"),
+        pytest.param(_TP2_PERMUTED, 24, id="tp2-permuted-padding"),
+        pytest.param(_TP4_PERMUTED, 7, id="tp4-permuted-tail"),
+        pytest.param(_TP4_PERMUTED, 1, id="tp4-empty-members"),
+    ],
+)
+def test_single_host_replicas_return_every_rows_expert_ids(
+    monkeypatch,
+    single_host_mesh,
+    groups,
+    rows,
+    routing_exchange,
+):
+    """Each TP member routes only its share of the group's rows and returns
+    the experts of every row it was given, in input order. The layer's output
+    does not change. This holds for the default payload, the route-plan kernel
+    and the run-copy payload."""
+    pin_routing_exchange(monkeypatch, routing_exchange)
+    mesh = single_host_mesh
+    rank, inputs = _make_inputs(mesh, groups, rows, WeightFormat.FP8)
+
+    def run(**kwargs):
+        return _run_layer(
+            mesh,
+            rank,
+            inputs,
+            groups,
+            WeightFormat.FP8,
+            sharded_plan=True,
+            # The EP ranks are not in mesh order, so the test fails if the
+            # returned ids are in mesh order.
+            mesh_ep_ranks=REORDERED_MESH,
+            use_route_kernel=routing_exchange == "route_kernel",
+            **kwargs,
+        )
+
+    out, expert_ids = run(
+        return_expert_ids=True,
+        program_check=lambda program: assert_program_runs(program, routing_exchange),
+    )
+    scores = layer._apply_scoring_fn(inputs[-1], "softmax")
+    want = jax.lax.top_k(scores, _TOPK)[1]
+    np.testing.assert_array_equal(np.asarray(expert_ids), np.asarray(want))
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(run()))
+
+
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "weight_format", [WeightFormat.FP8, WeightFormat.FP4], ids=["fp8", "fp4"]
 )
@@ -311,6 +385,7 @@ def test_single_host_replica_routing_options(
         )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "case,rows",
     [
@@ -350,6 +425,7 @@ def test_fp4_replicas_match_original_layer(case, rows):
         )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "groups,rows",
     [

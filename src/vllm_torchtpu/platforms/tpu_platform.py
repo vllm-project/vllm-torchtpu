@@ -670,8 +670,9 @@ def _validate_lora_config(vllm_config: "VllmConfig") -> None:
 def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
     """Rejects `--enable-return-routed-experts` with the settings TPU capture
     does not handle yet; vLLM rejects others itself
-    (`VllmConfig._verify_aux_output_compatibility`). `RoutedExpertsCapture`
-    rejects MoE layers armed with a fused kernel once they load."""
+    (`VllmConfig._verify_aux_output_compatibility`). Once the MoE layers
+    load, `RoutedExpertsCapture` rejects those whose kernel does not return
+    the experts it picks."""
     if not vllm_config.aux_output_config.enabled:
         return
     parallel_config = vllm_config.parallel_config

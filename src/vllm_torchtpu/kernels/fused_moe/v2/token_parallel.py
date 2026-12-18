@@ -112,3 +112,22 @@ class TokenReplicaLayout:
             rows, axis, axis=0, tiled=True, axis_index_groups=self.groups
         )
         return gathered[: self.input_rows]
+
+    def restore_from_gathered(self, gathered: jax.Array, rank: jax.Array) -> jax.Array:
+        """Returns the same rows as `restore` without running a collective.
+
+        `gathered` must already hold every rank's `local_rows` rows, one rank
+        after another in mesh order.
+        """
+        ep = len(self.slots)
+        group_by_rank = {r: group for group in self.groups for r in group}
+        # All ranks run the same compiled program, so each rank looks up its
+        # own group with `rank` at run time.
+        own_replica_group = jnp.asarray(
+            [group_by_rank[r] for r in range(ep)], jnp.int32
+        )[rank]
+        row_shape = gathered.shape[1:]
+        group_rows = gathered.reshape(ep, self.local_rows, *row_shape)[
+            own_replica_group
+        ]
+        return group_rows.reshape(-1, *row_shape)[: self.input_rows]

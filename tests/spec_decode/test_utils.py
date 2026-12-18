@@ -301,3 +301,20 @@ def test_sample_draft_tokens_mixed_rows_and_temperature_shape():
     # Greedy rows are scaled by 1 (not 0): finite, normalized probabilities.
     assert torch.isfinite(probs).all()
     torch.testing.assert_close(probs[2], torch.tensor([0.5, 0.5]))
+
+
+def test_disable_routed_experts_for_draft_leaves_the_target_on():
+    import copy
+
+    from vllm.config import AuxOutputConfig
+
+    target_aux = AuxOutputConfig(enable_return_routed_experts=True, max_bytes=4096)
+    target_cfg = SimpleNamespace(aux_output_config=target_aux)
+    draft_cfg = copy.copy(target_cfg)
+
+    utils.disable_routed_experts_for_draft(draft_cfg)
+
+    assert not draft_cfg.aux_output_config.enabled
+    assert draft_cfg.aux_output_config.max_bytes == 4096
+    assert target_cfg.aux_output_config is target_aux
+    assert target_aux.enabled

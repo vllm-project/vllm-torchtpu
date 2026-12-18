@@ -35,6 +35,8 @@ from vllm_torchtpu.models.vllm.qwen3_5_patch import _overlap_min_tokens
 pytestmark = pytest.mark.multichip
 
 MOE_MODEL_NAME = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+# The fused EP kernel serves quantized MoE layers only.
+MOE_FP8_MODEL_NAME = "Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8"
 
 QWEN35_MOE_MODEL_NAME = "Qwen/Qwen3.5-35B-A3B-FP8"
 # The FP8 all-gather threshold grows with TP, so TP2 keeps the bucket above it
@@ -77,10 +79,25 @@ def _print_generation_outputs(test_name: str, outputs) -> None:
         print(f"Generated: {output.outputs[0].text!r}")
 
 
+def _fused_ep_serves_each_moe_layer(model) -> list[bool]:
+    """Returns one bool for each MoE layer. It is True if the fused EP kernel
+    serves that layer."""
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+
+    return [
+        fused_moe_ep_supported(module.routed_experts.quant_method)
+        for module in model.modules()
+        if isinstance(module, VllmMoERunner)
+    ]
+
+
 def _run_moe_generation(
     async_scheduling: bool,
     enable_expert_parallel: bool = False,
     enable_return_routed_experts: bool = False,
+    model_name: str = MOE_MODEL_NAME,
+    expect_fused_ep: bool = False,
 ):
     tp_size = _get_local_tpu_chip_count()
     if tp_size < 8:
@@ -92,7 +109,7 @@ def _run_moe_generation(
     # Four ~6-token prompts and 4 output tokens: 8 sequences is the only
     # request bucket a step uses; the default compiles them up to 64.
     llm = LLM(
-        model=MOE_MODEL_NAME,
+        model=model_name,
         max_num_batched_tokens=64,
         max_num_seqs=8,
         max_model_len=64,
@@ -113,6 +130,12 @@ def _run_moe_generation(
     model_config = llm.llm_engine.model_config
 
     try:
+        if expect_fused_ep:
+            # Every MoE layer must use the fused EP kernel. Any other layer
+            # picks its experts in route(), so the test would pass without
+            # the kernel returning any ids.
+            for served in llm.apply_model(_fused_ep_serves_each_moe_layer):
+                assert served and all(served), served
         outputs = llm.generate(
             MOE_PROMPTS,
             sampling_params=SamplingParams(
@@ -179,21 +202,37 @@ def test_moe_generate_with_ep_equal_local_tpu_count(async_scheduling: bool):
 
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize(
-    "async_scheduling",
+    "async_scheduling,fused_ep",
     [
-        pytest.param(False, marks=pytest.mark.nightly, id="sync"),
-        pytest.param(True, marks=pytest.mark.nightly, id="async"),
+        pytest.param(False, False, marks=pytest.mark.nightly, id="sync"),
+        pytest.param(True, False, marks=pytest.mark.nightly, id="async"),
+        pytest.param(True, True, marks=pytest.mark.nightly, id="async-fused_ep"),
     ],
 )
-def test_moe_generate_returns_routed_experts(async_scheduling: bool):
+def test_moe_generate_returns_routed_experts(
+    monkeypatch, async_scheduling: bool, fused_ep: bool
+):
     """Every request gets one row of expert ids for each token it ran: its
     prompt and each output token but the last. A row holds k distinct experts
     in every MoE layer, so a layer whose ids the forward did not capture,
-    which come back as zeros, fails the check."""
+    which come back as zeros, fails the check.
+
+    With fused_ep the fused EP kernel picks the experts instead of route()."""
+    if fused_ep:
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+        # The kernel is used only if the node can batch at least
+        # MOE_FUSED_EP_KERNEL_MIN_TOKENS tokens a step, 1024 by default.
+        # This test batches fewer, so the threshold is lowered.
+        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1")
+        # apply_model pickles its function to send it to the workers, which
+        # vLLM refuses without this flag.
+        monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     _, outputs, model_config = _run_moe_generation(
         async_scheduling=async_scheduling,
         enable_expert_parallel=True,
         enable_return_routed_experts=True,
+        model_name=MOE_FP8_MODEL_NAME if fused_ep else MOE_MODEL_NAME,
+        expect_fused_ep=fused_ep,
     )
     num_layers = model_config.get_total_num_hidden_layers()
     k = model_config.get_num_experts_per_tok()
@@ -208,6 +247,11 @@ def test_moe_generate_returns_routed_experts(async_scheduling: bool):
         assert int(rows.max()) < model_config.get_num_experts(), output.prompt
         ids = np.sort(rows, axis=-1)
         assert np.all(ids[..., 1:] != ids[..., :-1]), output.prompt
+    # The expert ids can be right while the layer's output is wrong, so the
+    # text is checked as well.
+    assert "paris" in outputs[0].outputs[0].text.lower(), (
+        f"incoherent MoE output: {outputs[0].outputs[0].text!r}"
+    )
 
 
 def _sharded_residual_min_tokens(worker) -> list[int]:

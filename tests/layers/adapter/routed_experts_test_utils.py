@@ -132,7 +132,7 @@ class MoELayer(torch.nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.capture_fn = None
-        self.picks_experts_in_route = True
+        self.captures_routed_experts = True
         self.routed_experts = SimpleNamespace(quant_method=SimpleNamespace())
         self.moe_config = SimpleNamespace(dp_size=dp_size, dp_rank=dp_rank)
         self.do_naive_dispatch_combine = vllm_gathers_dp_rows
