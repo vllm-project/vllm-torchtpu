@@ -774,10 +774,10 @@ class TPUWorker(WorkerBase):
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
         # holds HBM only while it runs, and the buffered pipeline hand-off,
-        # the megakernel, DFlash2 draft-step transients and encoder outputs
-        # held as row handles allocate HBM after profile_run too. vLLM's
-        # normal accounting misses those bytes, so subtract them from the
-        # KV-cache budget.
+        # the megakernel, DFlash2 draft-step transients, encoder outputs held
+        # as row handles, and interleaved PCP streaming scratch allocate HBM
+        # after profile_run too. vLLM's normal accounting misses those bytes,
+        # so subtract them from the KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
@@ -866,7 +866,7 @@ class TPUWorker(WorkerBase):
                     ", or lowering --max-num-batched-tokens (the encoder "
                     "cache size), or turning cudagraph_mm_encoder off"
                 )
-            if reserves.pcp_streaming > 0:
+            if reserves.pcp_streaming > 0 and reserves.routed_experts == 0:
                 fix += ", or lowering --max-num-batched-tokens or --max-num-seqs"
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "

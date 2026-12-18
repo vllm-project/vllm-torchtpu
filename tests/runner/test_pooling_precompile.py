@@ -931,7 +931,7 @@ def test_runner_pool_chunk_stages_static_pool_uploads():
     )
 
     out = runner_mod.TPUModelRunner._pool_chunk(
-        runner, sched, _padded_hidden([6, 4], 16), 0, 2, 16, 8, None, None
+        runner, sched, _padded_hidden([6, 4], 16), 0, 2, 16, 8, None
     )
 
     assert isinstance(out, StaticPoolerChunkOutput)
@@ -965,7 +965,7 @@ def _pool_eager_chunk(monkeypatch, pooling_type, device):
     hidden_on_device = hidden.to(device)
 
     rows = runner_mod.TPUModelRunner._pool_chunk(
-        runner, sched, hidden_on_device, 0, 2, 16, 8, None, None
+        runner, sched, hidden_on_device, 0, 2, 16, 8, None
     )
 
     staged = [host for host, _ in runner._unfenced_h2d_sources]
