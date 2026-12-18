@@ -17,7 +17,6 @@ target and bonus rows, and the keyed verify on those blocks
 (`random_rejection_sample_keyed_rows`) gives the unsplit keyed tokens bit for
 bit."""
 
-from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -46,8 +45,8 @@ def _verify_indices(counts, padded_rows, padded_reqs):
 
 @pytest.mark.parametrize("vocab", [TP * 48, TP * 48 - 5])
 def test_rows_reach_their_rank(vocab):
-    """`compute_verify_logit_rows` on 8 simulated ranks (the head's unfused
-    all-to-all, emulated in two passes) gives each rank its blocks of the
+    """`compute_verify_logit_rows` on 8 simulated ranks (an unfused head, its
+    all-to-all emulated in two passes) gives each rank its blocks of the
     gathered bonus and target rows of the full logits."""
     counts = [7, 7, 3, 7, 0, 7, 7, 1, 7]
     final, target_idx, bonus_idx = _verify_indices(counts, 64, 16)
@@ -83,10 +82,7 @@ def test_rows_reach_their_rank(vocab):
             )
             runner = SimpleNamespace(
                 model=model,
-                _fused_logit_rows_all_to_all=lambda x, pad_lanes: None,
-            )
-            runner._selected_logit_rows = partial(
-                tpu_runner.TPUModelRunner._selected_logit_rows, runner
+                _fused_logit_rows_all_to_all=lambda x, pad_lanes, tile_rows: None,
             )
             with (
                 mock.patch.object(tpu_runner, "_tp_all_to_all", a2a),

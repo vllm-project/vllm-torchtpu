@@ -91,3 +91,8 @@ def test_block_fits_budget():
     for rows, hidden in ((1, 6144), (512, 6144), (512, 8192)):
         bv = kernel.block_v(rows, hidden, budget)
         assert kernel._vmem_bytes(rows, hidden, bv, rows) <= budget
+    # A call held to another call's tile (the split verify head's
+    # `tile_rows`): 320 rows take 1792, which 384 rows do not fit.
+    assert kernel.block_v(320, 6144, budget) == 1792
+    assert not kernel.tile_fits(384, 6144, 1792, budget)
+    assert kernel.tile_fits(512, 6144, 896, budget)

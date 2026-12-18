@@ -62,11 +62,19 @@ def vmem_budget() -> int:
     return pltpu.get_tpu_info().vmem_capacity_bytes - VMEM_HEADROOM
 
 
+def tile_fits(
+    rows: int, hidden: int, bv: int, budget: int, out_rows: int | None = None
+) -> bool:
+    """Whether weight tile ``bv``'s buffers for a ``rows``-row call fit
+    ``budget`` bytes."""
+    return _vmem_bytes(rows, hidden, bv, out_rows or rows) <= budget
+
+
 def block_v(rows: int, hidden: int, budget: int, out_rows: int | None = None):
     """The largest `BLOCKS_V` tile whose buffers fit ``budget`` bytes, or None
     when none does (the call cannot stream)."""
     for bv in BLOCKS_V:
-        if _vmem_bytes(rows, hidden, bv, out_rows or rows) <= budget:
+        if tile_fits(rows, hidden, bv, budget, out_rows):
             return bv
     return None
 

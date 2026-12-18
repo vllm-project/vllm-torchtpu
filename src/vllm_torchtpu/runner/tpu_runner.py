@@ -396,6 +396,12 @@ def _pad_lanes_128(x: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(x, (0, pad)) if pad else x
 
 
+def _rank_logit_rows(recv: torch.Tensor, vocab: int) -> torch.Tensor:
+    """``[rows, vocab]`` logits of a ``[tp, rows, shard]`` all-to-all
+    result whose block ``s`` is TP rank ``s``'s vocab shard."""
+    return recv.permute(1, 0, 2).reshape(recv.shape[1], -1)[:, :vocab]
+
+
 def _tp_all_to_all(x: torch.Tensor) -> torch.Tensor:
     """``all_to_all_single`` of ``x [tp, ...]`` over the TP group: the armed
     Pallas all-to-all (`pallas_all_reduce.tp_all_to_all`) when it takes x,
@@ -10880,27 +10886,56 @@ class TPUModelRunner(GPUModelRunner):
         """This rank's blocks of a verify chunk's bonus and target logits
         rows (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD), full vocabulary: the
         ``compute_selected_logits`` rows that `spec_gather_bonus_and_target_
-        logits` would gather and the row-split sampler would slice, each set
-        from `_selected_logit_rows` (the LM head with its row-block
-        all-to-all fused in), 1/tp of the full logits' all-gather."""
-        bonus = self._selected_logit_rows(
-            hidden_states,
-            final_logits_indices.index_select(0, bonus_logits_indices),
-            row_shards,
+        logits` would gather and the row-split sampler would slice, as an
+        all-to-all hands them over, 1/tp of the full logits' all-gather.
+
+        The fused head (`_fused_logit_rows_all_to_all`) runs at the weight
+        tile of ``compute_selected_logits``' call, so its logits are that
+        call's: one call for both row sets when it fits, else one per set.
+        A head it does not take runs that call itself and moves its rows."""
+        from vllm.distributed import get_tp_group
+
+        tp = get_tp_group().world_size
+        vocab = self.model.logits_processor.org_vocab_size
+        selected = row_sharded_hidden.select_rows(
+            hidden_states, final_logits_indices, row_shards
         )
-        target = self._selected_logit_rows(
-            hidden_states,
-            final_logits_indices.index_select(0, target_logits_indices),
-            row_shards,
+        num_rows = selected.shape[0]
+        target_per_rank = target_logits_indices.shape[0] // tp
+        # Each rank's block of the target rows, then of the bonus rows.
+        both = torch.cat(
+            [target_logits_indices.view(tp, -1), bonus_logits_indices.view(tp, -1)],
+            dim=1,
+        ).view(-1)
+        recv = self._fused_logit_rows_all_to_all(
+            selected.index_select(0, both), False, num_rows
         )
-        return bonus, target
+        if recv is None:
+            target = self._fused_logit_rows_all_to_all(
+                selected.index_select(0, target_logits_indices), False, num_rows
+            )
+            bonus = self._fused_logit_rows_all_to_all(
+                selected.index_select(0, bonus_logits_indices), False, num_rows
+            )
+            if target is not None and bonus is not None:
+                return _rank_logit_rows(bonus, vocab), _rank_logit_rows(target, vocab)
+            shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
+            recv = _tp_all_to_all(
+                shard.index_select(0, both).view(tp, -1, shard.shape[1])
+            )
+        rows = _rank_logit_rows(recv, vocab)
+        return rows[target_per_rank:], rows[:target_per_rank]
 
     def _fused_logit_rows_all_to_all(
-        self, selected: torch.Tensor, pad_lanes: bool
+        self,
+        selected: torch.Tensor,
+        pad_lanes: bool,
+        tile_rows: int | None = None,
     ) -> torch.Tensor | None:
         """The LM head shard of ``selected`` and the all-to-all of its row
         blocks as one kernel (TPU_LM_HEAD_STREAM_A2A,
-        `lm_head_stream.logit_rows_all_to_all`), or None when it does not
+        `lm_head_stream.logit_rows_all_to_all`, at the weight tile of a
+        ``tile_rows``-row call when given), or None when it does not
         apply."""
         head = self.model._modules.get("lm_head")
         # Checked first: an armed head means the module is already imported
@@ -10910,7 +10945,9 @@ class TPUModelRunner(GPUModelRunner):
             return None
         from vllm_torchtpu.layers.adapter import lm_head_stream
 
-        return lm_head_stream.logit_rows_all_to_all(head, selected, pad_lanes)
+        return lm_head_stream.logit_rows_all_to_all(
+            head, selected, pad_lanes, tile_rows
+        )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_logits_shards(

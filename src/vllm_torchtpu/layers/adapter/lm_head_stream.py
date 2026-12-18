@@ -104,14 +104,20 @@ def _make_a2a_op(mesh, bv: int):
 
 
 def logit_rows_all_to_all(
-    head: torch.nn.Module, x: torch.Tensor, pad_lanes: bool = False
+    head: torch.nn.Module,
+    x: torch.Tensor,
+    pad_lanes: bool = False,
+    tile_rows: int | None = None,
 ) -> torch.Tensor | None:
     """``[n, rows / n, shard]``: block ``s`` is TP rank ``s``'s LM head shard
     logits of this rank's row block of ``x [rows, hidden]``, as the head and
     then an all-to-all of its ``[n, rows / n, shard]`` output give them, from
     the fused kernel (`arm_all_to_all`); `pad_lanes`: the shard padded to a
-    multiple of 128 columns with 0. None when it is not armed or the call
-    does not fit it (a static shape test: the caller takes that path)."""
+    multiple of 128 columns with 0. `tile_rows`: at the weight tile a
+    ``tile_rows``-row head call takes, whose logits these then are bit for
+    bit (a logit's rounding depends on the tile, not on the other rows).
+    None when it is not armed or the call does not fit it (a static shape
+    test: the caller takes that path)."""
     method = head.__dict__.get("quant_method")
     if not isinstance(method, StreamLMHeadMethod):
         return None
@@ -119,7 +125,13 @@ def logit_rows_all_to_all(
     rows = x.shape[0]
     if a2a is None or rows % a2a.n:
         return None
-    bv = method.block(rows, x, head.weight, kernel.a2a_out_rows(rows))
+    out_rows = kernel.a2a_out_rows(rows)
+    if tile_rows is None:
+        bv = method.block(rows, x, head.weight, out_rows)
+    else:
+        bv = method.block(tile_rows, x, head.weight)
+        if bv is not None and not method.fits(rows, x, head.weight, bv, out_rows):
+            bv = None
     if bv is None:
         return None
     out = a2a.ops[bv](x.contiguous(), head.weight, a2a.rank)
@@ -154,12 +166,26 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
     ) -> int | None:
         """The weight tile of a ``rows``-row call, or None when the call keeps
         the XLA matmul (too many rows, not bf16, or no tile fits VMEM)."""
-        if not (
-            0 < rows <= kernel.MAX_ROWS
-            and x.dtype == weight.dtype == torch.bfloat16
-        ):
+        if not self._streams(rows, x, weight):
             return None
         return kernel.block_v(rows, weight.shape[1], self.vmem_budget, out_rows)
+
+    def fits(
+        self,
+        rows: int,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bv: int,
+        out_rows: int,
+    ) -> bool:
+        """Whether a ``rows``-row call streams at weight tile ``bv``."""
+        return self._streams(rows, x, weight) and kernel.tile_fits(
+            rows, weight.shape[1], bv, self.vmem_budget, out_rows
+        )
+
+    @staticmethod
+    def _streams(rows: int, x: torch.Tensor, weight: torch.Tensor) -> bool:
+        return 0 < rows <= kernel.MAX_ROWS and x.dtype == weight.dtype == torch.bfloat16
 
     def apply(
         self,
