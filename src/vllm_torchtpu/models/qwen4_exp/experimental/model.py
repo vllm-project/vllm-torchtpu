@@ -882,8 +882,9 @@ class Qwen4ExpBackbone(nn.Module):
         self._step_plan_layer = next(
             (
                 i
-                for i in self.stage
-                for layer in (cast(Qwen4ExpDecoderLayer, self.layers[i]),)
+                for i, layer in enumerate(
+                    cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
+                )
                 if getattr(layer, "layer_type", None) == "full_attention"
                 and getattr(layer.self_attn, "step_plan_enabled", False)
             ),
