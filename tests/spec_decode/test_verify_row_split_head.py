@@ -153,12 +153,16 @@ def _rows_run(batch, fault=None):
     return outs
 
 
+@pytest.mark.parametrize("onehot", [False, True], ids=["gather", "onehot"])
 @pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
-def test_keyed_rows_match_unsplit(monkeypatch, synthetic, seed):
+def test_keyed_rows_match_unsplit(monkeypatch, synthetic, seed, onehot):
+    """Also with TPU_SAMPLER_ONEHOT_ROW_PARAMS, against the unsplit keyed
+    verify's indexed gathers."""
     monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
     batch = _batch(seed, synthetic)
     expected, counter = rs._random_rejection_sample_keyed_impl(**batch)
+    monkeypatch.setenv("TPU_SAMPLER_ONEHOT_ROW_PARAMS", str(int(onehot)))
     for out, out_counter in _rows_run(batch):
         assert torch.equal(out, expected)
         assert torch.equal(out_counter, counter)
