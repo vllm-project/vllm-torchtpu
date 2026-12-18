@@ -55,6 +55,7 @@ _PATCHED = (
 def _unpatch(monkeypatch):
     # Start from upstream. The same-step hit patch, if another test in this
     # process installed it, would hide every hit since no `schedule()` runs.
+    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
     for owner, name in (
         *_PATCHED,
         (BlockPool, "get_cached_block"),
@@ -70,7 +71,6 @@ def patched(monkeypatch):
     monkeypatch.delenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", raising=False)
     mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
     yield
-    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
 
 
 def _manager(num_speculative_blocks: int = 0) -> KVCacheManager:
@@ -238,15 +238,12 @@ def test_pin_hit_checkpoint_alone_activates_patch(monkeypatch):
     monkeypatch.delenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", raising=False)
     monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", "1")
     before = [getattr(owner, name) for owner, name in _PATCHED]
-    try:
-        mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
-        assert [getattr(owner, name) for owner, name in _PATCHED] != before
-        assert mamba_checkpoint_retention._pin_hit_checkpoint is True
-        checkpoint, kv, queue, held = _resumed_order(_manager())
-        assert held
-        assert all(queue.index(checkpoint.block_id) > queue.index(k) for k in kv)
-    finally:
-        monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
+    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    assert [getattr(owner, name) for owner, name in _PATCHED] != before
+    assert mamba_checkpoint_retention._pin_hit_checkpoint is True
+    checkpoint, kv, queue, held = _resumed_order(_manager())
+    assert held
+    assert all(queue.index(checkpoint.block_id) > queue.index(k) for k in kv)
 
 
 def test_patch_is_idempotent(patched):
@@ -265,8 +262,6 @@ def pinned_hit(monkeypatch):
     monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", "1")
     mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
     yield
-    # The flag is read at install time; leave the module as the default sets it.
-    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
 
 
 # A producer turn: prefill only. The next turn ends in the same 16-token block,
@@ -339,7 +334,6 @@ def test_flag_changes_nothing_for_a_request_without_a_resumed_checkpoint(monkeyp
         _run(manager, request, num_decode=30)
         _finish(manager, request)
         queues.append(_free_queue_ids(manager))
-    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
     assert queues[0] == queues[1]
 
 

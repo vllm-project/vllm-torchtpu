@@ -211,6 +211,9 @@ def patch_mamba_checkpoint_retention() -> None:
     def _remove_blocks_in_range(
         self, request_id: str, first_block: int, last_block: int
     ) -> None:
+        # Mirrors vllm/v1/core/single_type_kv_cache_manager.py
+        # MambaManager._remove_blocks_in_range (vLLM v0.34.0), routing freed
+        # align-mode blocks through _release so retained checkpoints stay pinned.
         if self.mamba_cache_mode != "align":
             return original_remove_range(self, request_id, first_block, last_block)
         blocks = self.req_to_blocks.get(request_id, [])
@@ -242,8 +245,9 @@ def patch_mamba_checkpoint_retention() -> None:
         SingleTypeKVCacheManager.remove_skipped_blocks(
             self, request_id, processed_computed_tokens, num_prompt_tokens
         )
-        # Upstream: the block written two steps ago seeded the previous one
-        # and is no longer the running state.
+        # Mirrors vllm/v1/core/single_type_kv_cache_manager.py
+        # MambaManager.remove_skipped_blocks (vLLM v0.34.0): the block written
+        # two steps ago seeded the previous one and is no longer running state.
         last = self.last_state_block_idx.get(request_id)
         if (
             last is not None
