@@ -2166,12 +2166,12 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         )
     if (
         vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.method != "ngram"
+        and vllm_config.speculative_config.method not in ("ngram", "mtp")
     ):
         raise NotImplementedError(
             "tpu_dense_sequence_parallel does not support speculative "
-            f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
-            "which uses no draft model or auxiliary hidden states, is "
+            f"method {vllm_config.speculative_config.method!r} (only 'ngram' "
+            "and 'mtp', which consume no auxiliary hidden states, are "
             "compatible)."
         )
 

@@ -197,6 +197,16 @@ def _patched_layer_init(
         quant_config=quant_config,
         prefix=prefix,
     )
+    cur_cfg = get_current_vllm_config_or_none()
+    is_draft = bool(
+        (cur_cfg is not None
+         and cur_cfg.compilation_config.inductor_compile_config.get("_vllm_model_tag") == "eagle_head")
+        or prefix.startswith("mtp.")
+    )
+    if is_draft:
+        cast("Any", self)._tpu_dense_sp_skip = True
+        return
+    cast("Any", self)._tpu_dense_sp_skip = False
     _configure_layer(self, num_hidden_layers=config.num_hidden_layers)
 
 
@@ -345,6 +355,15 @@ def _dense_sequence_parallel_forward(
     per_layer_input: torch.Tensor | None = None,
     **kwargs: object,
 ) -> tuple[torch.Tensor, _CarriedSublayerTail | torch.Tensor | None]:
+    if getattr(self, "_tpu_dense_sp_skip", False):
+        return _orig_layer_forward(
+            self,
+            positions,
+            hidden_states,
+            cast("Any", residual),
+            per_layer_input=per_layer_input,
+            **kwargs,
+        )
     num_tokens = positions.shape[0]
     if dense_sequence_parallel.use_sequence_parallel(
         num_tokens, self.mlp.down_proj.tp_size
