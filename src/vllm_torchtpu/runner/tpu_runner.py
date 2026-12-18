@@ -5458,7 +5458,7 @@ class TPUModelRunner(GPUModelRunner):
         if not (
             envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL
             and self._verify_head_split
-            and self.vocab_size % 128 == 0
+            and self.model.logits_processor.org_vocab_size % 128 == 0
         ):
             return False
         from vllm_torchtpu.layers.adapter.sample import top_p_sample

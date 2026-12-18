@@ -110,7 +110,7 @@ def test_rows_reach_their_rank(vocab, head):
                 assert torch.equal(bonus, rows[bonus_idx].view(TP, -1, vocab)[r])
 
 
-def _rows_run(batch, fault=None):
+def _rows_run(batch, fault=None, apply_top_k=True, topp_kernel=False):
     """Every rank's (tokens, counter) on its blocks, each all-gather emulated
     in two passes (record each rank's blocks in call order, then hand every
     rank their rank-ordered concatenation)."""
@@ -144,9 +144,10 @@ def _rows_run(batch, fault=None):
                         bonus_rows=bonus.view(TP, -1, bonus.shape[-1])[bonus_block],
                         topk_candidates=0,
                         apply_topk_topp=True,
-                        apply_top_k=True,
+                        apply_top_k=apply_top_k,
                         row_split_rank=torch.tensor([r], dtype=torch.int32),
                         row_split_tp=TP,
+                        topp_kernel=topp_kernel,
                         **args,
                     )
                 )
@@ -207,3 +208,45 @@ def test_split_head_gate_is_the_samplers(
     assert sampler.row_split_applies(rows) == applies
     assert fits(runner, rows, 64) == applies
     assert not fits(runner, 32, 12)  # bonus rows that do not divide
+
+
+@pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_topp_kernel_matches_xla_words(monkeypatch, synthetic, seed):
+    """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL through the torch bridge
+    (`top_p_sample.verify_rows`: 8-row chunks, a ragged last one) and the
+    split sampler, with the kernel in interpret mode: the same tokens as the
+    XLA words on these rows (the sums run in another order, so a top-p
+    boundary could differ in general). No request sets top-k."""
+    jnp = pytest.importorskip("jax.numpy")
+    import numpy as np
+
+    from vllm_torchtpu.kernels import top_p_sample as kernel
+    from vllm_torchtpu.layers.adapter.sample import top_p_sample
+
+    def op(logits, keys, params, draft):
+        out = kernel.top_p_rows(
+            jnp.asarray(logits.float().numpy()).astype(jnp.bfloat16),
+            jnp.asarray(keys.numpy()),
+            jnp.asarray(params.numpy()),
+            jnp.asarray(draft.numpy()),
+            interpret=True,
+            verify=True,
+        )
+        return torch.from_numpy(np.asarray(out).copy())
+
+    monkeypatch.setattr(top_p_sample, "_get_verify_op", lambda: op)
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _batch(seed, synthetic)
+    batch["req_top_k"] = torch.zeros_like(batch["req_top_k"])
+    # 12 rows per rank: one full 8-row call and a ragged 4-row one.
+    for k in ("target_logits", "draft_token_ids", "segment_ids", "group_indices"):
+        batch[k] = torch.cat([batch[k], batch[k][:64]])[:96]
+    # Padding slots: past every request's drafts, so no slot is valid.
+    batch["segment_ids"][32:] = 6  # 2 drafts
+    batch["group_indices"][32:] = 5
+    batch["draft_token_ids"][32:] = 0
+    xla = _rows_run(batch, apply_top_k=False)
+    kern = _rows_run(batch, apply_top_k=False, topp_kernel=True)
+    for (a, _), (b, _) in zip(xla, kern):
+        assert torch.equal(a, b)
