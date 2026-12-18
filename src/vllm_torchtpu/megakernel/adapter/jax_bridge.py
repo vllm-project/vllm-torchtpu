@@ -213,16 +213,30 @@ _TORCH_TO_JAX_DTYPE: dict[torch.dtype, Any] = {
 }
 if _F4X2 is not None:
     _TORCH_TO_JAX_DTYPE[_F4X2] = jnp.float4_e2m1fn
-_JAX_TO_TORCH_DTYPE = {jnp.dtype(j): t for t, j in _TORCH_TO_JAX_DTYPE.items()}
+# Packed FP4 (`float4_e2m1fn_x2`) is input-only (static weight operands); JAX
+# outputs must not advertise an unpacked `float4_e2m1fn` -> `float4_e2m1fn_x2`
+# mapping that would mismatch output shapes on fake/CPU execution.
+_JAX_TO_TORCH_DTYPE = {
+    jnp.dtype(j): t for t, j in _TORCH_TO_JAX_DTYPE.items() if t != _F4X2
+}
 # The dtypes whose 64-bit elements JAX narrows to 32 bits unless
 # `jax_enable_x64` is on.
 _X64_DTYPES = frozenset({torch.int64, torch.uint64, torch.float64, torch.complex128})
 
 
+def _torch_dtype_for_jax(dt: Any) -> torch.dtype:
+    key = jnp.dtype(dt)
+    if key not in _JAX_TO_TORCH_DTYPE:
+        raise NotImplementedError(
+            f"jax_bridge: JAX output dtype {key} is not supported "
+            "(packed float4_e2m1fn_x2 is input-only)"
+        )
+    return _JAX_TO_TORCH_DTYPE[key]
+
+
 def _jax_to_torch(a: jax.Array) -> torch.Tensor:
     """A CPU `torch.Tensor` of `a`'s own dtype (bit-exact for bf16 / fp8)."""
-    dtype = _JAX_TO_TORCH_DTYPE[jnp.dtype(a.dtype)]
-    return jax_to_torch_cpu(a, torch.empty((), dtype=dtype))
+    return jax_to_torch_cpu(a, torch.empty((), dtype=_torch_dtype_for_jax(a.dtype)))
 
 
 def _out_structs(
@@ -377,9 +391,7 @@ def build_jax_step_op(
             out_specs=outs_specs,
         )
         return [
-            torch.empty(
-                s.shape, dtype=_JAX_TO_TORCH_DTYPE[jnp.dtype(s.dtype)], device=dev
-            )
+            torch.empty(s.shape, dtype=_torch_dtype_for_jax(s.dtype), device=dev)
             for s in structs
         ]
 
