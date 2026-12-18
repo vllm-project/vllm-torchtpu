@@ -1785,3 +1785,154 @@ def test_moe_e7_tunables_in_pallas(
     np.testing.assert_allclose(got[:n_valid], ref[:n_valid], atol=2e-2, rtol=2e-2)
     if skip_pad:
         np.testing.assert_array_equal(got[n_valid:B], 0.0)
+
+
+def test_moe_row_bucket_mb48_multichunk_matches_dense_pipe_ep():
+    """Numerical Pallas test for `row_bucket=True` at `MB=48` exercising both
+    multi-chunk (>=17 noncontiguous rows) and single-chunk (<=16 rows) experts."""
+    H, IR, E, TOPK, B = 256, 128, 128, 2, 48
+    base_tiles = dataclasses.replace(
+        TINY_TILES, bank=512 << 10, ebank=32 << 10, nbe=6, mb8=0
+    )
+    g = FakeGeometry(
+        L=1,
+        att_every=1,
+        H=H,
+        NH=2,
+        NKV=1,
+        HD=128,
+        E=E,
+        TOPK=TOPK,
+        I=IR,
+        IS=128,
+        moe_tp=False,
+        e_slots=0,
+    )
+    moe = MoEModule(moe_tp=False, e_slots=0)
+    ms = ModelSpec("moe_rb48", config=g, layer_type=LayerType("lt", slots=(moe,)))
+
+    mt_rb = MoETunables(pipe=False, pipe_ep=True, row_bucket=True)
+    ex_rb = ExecSpec(
+        B=B,
+        T=1,
+        R=1,
+        ctx=128,
+        stack_e=True,
+        tiles=dataclasses.replace(base_tiles, modules={"moe": mt_rb}),
+        interpret=True,
+    )
+    assert ex_rb.MB == 48
+    cp_rb, _ = _build_moe_test_scratch(ms, ex_rb)
+    mp_rb = cp_rb.module("moe")
+    assert mp_rb.PIPE_EP is True and mp_rb.RB is True and mp_rb.rb_chunk == 16
+
+    p = cp_rb.plan
+    wsh = planner.weight_shapes(ms, ex_rb, p)
+    keys = jax.random.split(jax.random.PRNGKey(4743), 6)
+    hid = jax.random.normal(keys[0], (ex_rb.M, H), dtype=F32) * 0.4
+    # Force deterministic routing: expert 0 gets 17 noncontiguous rows (multi-chunk
+    # > 16), expert 1 gets 10 noncontiguous rows (single-chunk <= 16), and every
+    # row also selects expert 2 (plus expert 3 for remaining rows) for TOPK=2.
+    rows_e0 = [2 * i for i in range(17)]  # 0, 2, ..., 32 -> 17 rows
+    rows_e1 = [2 * i + 1 for i in range(10)]  # 1, 3, ..., 19 -> 10 rows
+    rows_e3 = [r for r in range(B) if r not in rows_e0 and r not in rows_e1]
+    hid = hid.at[:, :4].set(0.0)
+    hid = hid.at[jnp.array(rows_e0), 0].set(8.0)
+    hid = hid.at[jnp.array(rows_e1), 1].set(8.0)
+    hid = hid.at[:B, 2].set(6.0)
+    hid = hid.at[jnp.array(rows_e3), 3].set(8.0)
+    hid = hid.astype(BF16)
+
+    router = jnp.zeros((1, H, E), dtype=BF16)
+    router = router.at[0, 0, 0].set(4.0)
+    router = router.at[0, 1, 1].set(4.0)
+    router = router.at[0, 2, 2].set(3.0)
+    router = router.at[0, 3, 3].set(4.0)
+
+    # Confirm forced routing counts match expectations before kernel execution.
+    x_norm = rmsnorm(
+        hid[:B].astype(F32), jnp.full((H,), 0.1, F32), g.eps, zero_centered=True
+    )
+    top2 = np.asarray(jax.lax.top_k(x_norm @ router[0].astype(F32), TOPK)[1])
+    assert int(np.sum(top2 == 0)) == 17
+    assert int(np.sum(top2 == 1)) == 10
+    assert int(np.sum(top2 == 2)) == B
+
+    e13 = (jax.random.normal(keys[1], (1, E, H, 2 * IR), dtype=F32) * 0.3).astype(FP8)
+    e2 = (jax.random.normal(keys[2], (1, E, IR, H), dtype=F32) * 0.3).astype(FP8)
+    e13_s = jax.random.uniform(
+        keys[3], (1, E, 2 * IR), dtype=F32, minval=0.1, maxval=0.3
+    )
+    e2_s = jax.random.uniform(keys[4], (1, E, H), dtype=F32, minval=0.1, maxval=0.3)
+    sm = jnp.zeros((1, 1, p.smalls_width), dtype=F32)
+    o_pn, w_pn = p.smalls_layout["post_norm"]
+    sm = sm.at[:, 0, o_pn : o_pn + w_pn].set(0.1)
+
+    w_by_name = {k: jnp.zeros(wsh[k][0], dtype=wsh[k][1]) for k in p.w_names}
+    w_by_name["router"] = router.reshape(wsh["router"][0])
+    w_by_name["e13"] = e13.reshape(wsh["e13"][0])
+    w_by_name["e2"] = e2.reshape(wsh["e2"][0])
+    w_by_name["smalls"] = sm
+    w_by_name["es"] = jnp.concatenate([e13_s, e2_s], axis=-1).reshape(wsh["es"][0])
+
+    def _run(mt_v: MoETunables) -> jax.Array:
+        ex_v = dataclasses.replace(
+            ex_rb, tiles=dataclasses.replace(base_tiles, modules={"moe": mt_v})
+        )
+        cp_v, scr_v = _build_moe_test_scratch(ms, ex_v)
+        p_v = cp_v.plan
+        s_names_v = list(scr_v.keys())
+
+        def body(pos_ref, hid_ref, *rest):
+            n_w, n_o = len(p_v.w_names), len(p_v.o_names)
+            W = dict(zip(p_v.w_names, rest[:n_w]))
+            out_refs = dict(zip(p_v.o_names, rest[n_w : n_w + n_o]))
+            scr = dict(zip(s_names_v, rest[n_w + n_o :]))
+            ring = _FakeMoEStream(cp_v.stream, W, scr)
+            ctx = MiniCtx(
+                g=g,
+                ex=ex_v,
+                core_plan=cp_v,
+                pos_ref=pos_ref,
+                W=W,
+                ST={},
+                O=out_refs,
+                scr=scr,
+                me=jnp.int32(0),
+                stream=ring,
+                comm=None,
+            )
+            pltpu.make_async_copy(
+                W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
+            ).start()
+            moe.prologue(ctx)
+            scr["res"][...] = hid_ref[: ex_v.MB].astype(F32)
+            scr["mix"][...] = jnp.zeros(scr["mix"].shape, F32)
+            moe.init_buffers(ctx)
+            pltpu.make_async_copy(
+                W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
+            ).wait()
+            moe.on_layer_start(ctx, jnp.int32(0), jnp.int32(0))
+            ctx.apply_input_norm(moe.input_norm, jnp.int32(0))
+            part = moe.emit(ctx, jnp.int32(0), jnp.int32(0))
+            out_refs["hidden"][: ex_v.MB] = part.astype(BF16)
+
+        call = pl.pallas_call(
+            body,
+            out_shape=[jax.ShapeDtypeStruct((ex_v.M, H), BF16)],
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+            ]
+            + [pl.BlockSpec(memory_space=pltpu.HBM) for _ in p_v.w_names],
+            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+            scratch_shapes=[scr_v[k] for k in s_names_v],
+            interpret=pltpu.InterpretParams(),
+        )
+        pos = jnp.zeros((B,), dtype=I32)
+        return jax.jit(call)(pos, hid, *[w_by_name[k] for k in p_v.w_names])[0][:B]
+
+    ref = _run(MoETunables(pipe=False, pipe_ep=True, row_bucket=False)).astype(F32)
+    got = _run(mt_rb).astype(F32)
+    assert float(jnp.max(jnp.abs(ref))) >= 0.05
+    np.testing.assert_allclose(got, ref, atol=2e-2, rtol=2e-2)
