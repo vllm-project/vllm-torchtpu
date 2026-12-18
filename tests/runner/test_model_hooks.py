@@ -219,7 +219,7 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
 
 def _forward_runner(hooks):
     model = MagicMock(return_value=torch.ones(2, 3))
-    runner = NS(model=model, model_hooks=hooks, _megakernel=None)
+    runner = NS(model=model, model_hooks=hooks, _megakernel=None, _token_lookback=None)
     runner._forward_model_with_kwargs = (
         TPUModelRunner._forward_model_with_kwargs.__get__(runner)
     )
@@ -602,6 +602,7 @@ def test_load_model_ends_with_on_load(monkeypatch):
         _resolve_bf16_moe_skip_policy=lambda: None,
         _prompt_logprobs_unsupported_reason=lambda: None,
         _resolve_static_pooler=lambda: events.append("pooler"),
+        _init_token_lookback=lambda: None,
         _initialize_pallas_kernels=lambda: events.append("kernels"),
         _install_model_all_reduce=lambda: events.append("all_reduce"),
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
