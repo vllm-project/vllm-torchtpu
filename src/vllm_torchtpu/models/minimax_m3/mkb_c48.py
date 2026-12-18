@@ -293,6 +293,8 @@ def arm(inner: Any, layers: list, armed: Any, world: int, t0: float):
         nxt = layers[i + 1] if i + 1 < len(layers) else ly
         sites.append(mb.LayerSite(i, ly, "ep", int(ly.self_attn.scale_row0), 0, nxt, ()))
         mkb_c32_ep.persist_f32_scales(ly)
+        # the bf16 router copy: without it the served T128 / T192 calls went 0.3-0.5 MiB over the 60 MiB cap
+        mkb_c32_ep.persist_bf16_router(ly)
     ly0 = layers[first]
     moe = ly0.block_sparse_moe
     routed = moe.experts.routed_experts
