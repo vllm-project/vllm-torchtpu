@@ -2923,7 +2923,7 @@ class TPUModelRunner(GPUModelRunner):
             self._pre_async_results.next_tokens_tpu,
         )
 
-    def _flush_disjoint_async_results(self) -> None:
+    def _flush_disjoint_async_results(self, sampling_follows: bool) -> None:
         if self._pre_async_results is None:
             return
         current_req_ids = set(self.input_batch.req_ids[: self.input_batch.num_reqs])
@@ -2939,6 +2939,14 @@ class TPUModelRunner(GPUModelRunner):
         if not previous_req_ids or any(
             req_id in current_req_ids for req_id in previous_req_ids
         ):
+            return
+        if sampling_follows:
+            # No request of this step takes a token from the previous one, so
+            # its forward needs nothing from those results. Unmap them and
+            # leave the wait and the roll-back to sample_tokens(), as for an
+            # empty map, rather than holding the forward behind the previous
+            # step's copy.
+            self._pre_async_results.req_id_to_index_copy = {}
             return
         self._modify_prev_results()
         self._pre_async_results = None
@@ -3704,10 +3712,11 @@ class TPUModelRunner(GPUModelRunner):
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
         # per-request rejected count on-device, keyed by req position.
-        # req_id_to_index_copy is empty for zero-token results that
+        # req_id_to_index_copy is empty for results that
         # _flush_disjoint_async_results() keeps until sample_tokens() waits on
-        # their copy. Nothing maps then, and under PCP the full-size index arrays
-        # below would not match this rank's shard of position_ids.
+        # their copy (zero-token, or disjoint from this step). Nothing maps
+        # then, and under PCP the full-size index arrays below would not match
+        # this rank's shard of position_ids.
         if (
             self.scheduler_config.async_scheduling
             and self.speculative_config
@@ -4375,7 +4384,9 @@ class TPUModelRunner(GPUModelRunner):
         # Update cached state
         self._update_states(scheduler_output)
         if self.scheduler_config.async_scheduling:
-            self._flush_disjoint_async_results()
+            self._flush_disjoint_async_results(
+                sampling_follows=scheduler_output.total_num_scheduled_tokens > 0
+            )
         if scheduler_output.total_num_scheduled_tokens == 0:
             if self._token_copy_handoff is not None:
                 self._token_copy_handoff.finish_step()

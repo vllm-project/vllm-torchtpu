@@ -3401,7 +3401,7 @@ def test_flush_keeps_zero_token_async_results_until_waited():
     del copy_state  # The runner now holds the only reference.
 
     # execute_model(): neither wait on the copy nor free it.
-    TPUModelRunner._flush_disjoint_async_results(runner)
+    TPUModelRunner._flush_disjoint_async_results(runner, sampling_follows=True)
     assert events == []
 
     # sample_tokens(): wait on the copy before the results are replaced.
@@ -3410,16 +3410,56 @@ def test_flush_keeps_zero_token_async_results_until_waited():
 
 
 def test_flush_disjoint_async_results_still_flushes_nonempty_prev_batch():
-    """A disjoint previous batch that sampled tokens must still be rolled back."""
+    """A disjoint previous batch that sampled tokens is rolled back now when no
+    sample_tokens() follows this step (a zero-token step)."""
     runner = SimpleNamespace(
         input_batch=SimpleNamespace(num_reqs=1, req_ids=["req-new"]),
         _pre_async_results=SimpleNamespace(req_id_to_index_copy={"req-old": 0}),
         _modify_prev_results=MagicMock(),
     )
 
-    TPUModelRunner._flush_disjoint_async_results(runner)
+    TPUModelRunner._flush_disjoint_async_results(runner, sampling_follows=False)
     runner._modify_prev_results.assert_called_once()
     assert runner._pre_async_results is None
+
+
+def test_flush_defers_disjoint_async_results_to_sample_tokens():
+    """A step that shares no request with the previous one must not wait on the
+    previous copy before its forward: the results are unmapped (nothing in this
+    batch substitutes from them) and kept, and sample_tokens() waits on the
+    copy and rolls the tokens back in _modify_prev_results()."""
+    events = []
+
+    class FakeCopyState:
+        sampled_token_ids_cpu = torch.tensor([[7]], dtype=torch.int32)
+
+        def wait(self):
+            events.append("wait")
+
+    req_state = SimpleNamespace(output_token_ids=[0])
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            num_reqs=1, req_ids=["req-new"], req_id_to_index={"req-new": 0}
+        ),
+        _pre_async_results=AsyncPreResults(
+            req_ids=["req-old"],
+            next_tokens_tpu=torch.tensor([7], dtype=torch.int32),
+            request_seq_lens=[(0, req_state, 4, "req-old")],
+            discard_sampled_tokens_req_indices=[],
+            req_id_to_index_copy={"req-old": 0},
+            copy_state=FakeCopyState(),
+        ),
+    )
+    previous = runner._pre_async_results
+
+    TPUModelRunner._flush_disjoint_async_results(runner, sampling_follows=True)
+    assert events == []
+    assert runner._pre_async_results is previous
+    assert previous.req_id_to_index_copy == {}
+
+    TPUModelRunner._modify_prev_results(runner)
+    assert events == ["wait"]
+    assert req_state.output_token_ids == [7]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
