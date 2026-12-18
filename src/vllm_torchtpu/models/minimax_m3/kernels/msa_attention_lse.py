@@ -2052,9 +2052,10 @@ def _kernel(
         jax.lax.fori_loop(block_start_ref[b], block_start_ref[b + 1], loop, 0)
         return
     scale_row0 = None  # `scale_rows_only`: a KV head's K scale row
+    offset_rows = isinstance(fp4_rows, tuple) and isinstance(fp4_rows[0], str)
     if scale_rows_only and fp4_rows == "head":
         scale_row0 = lambda h: 2 * h  # noqa: E731
-    elif scale_rows_only and isinstance(fp4_rows, tuple) and isinstance(fp4_rows[0], str):
+    elif scale_rows_only and offset_rows:
         scale_row0 = lambda h, row0=fp4_rows[1]: row0 + 2 * h  # noqa: E731
     _pair_loop(
         group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
@@ -2093,9 +2094,10 @@ def _pair_loop(
     bound, ~2.5 ops per bundle); the set's rows fill whole packed output
     tiles, so they store at once instead of each merging into a shared one.
     Other steps run their groups one by one. Pages stream through a ring of
-    ``2 * n_par`` group slots, group ``g`` in slot ``g % (2 * n_par)``: before
-    the groups ``[w, w + n_par)`` run, groups ``w + n_par .. w + 2 * n_par -
-    1`` start (`n_par` groups in flight ahead of the running ones).
+    ``depth * n_par`` group slots (`sem_ref`'s), group ``g`` in slot ``g %
+    ring``: before the groups ``[w, w + n_par)`` run, groups ``w + ahead ..
+    w + ahead + n_par - 1`` start (``ahead = (depth - 1) * n_par`` groups in
+    flight ahead of the running ones; depth 3 only with `starts_in_body`).
 
     With `rows` ``(copy_rows, wait_rows, row_page, window_ref, row_slots)``
     (`_kernel`'s table-row ring; the table is not in SMEM), group ``g``'s
@@ -2113,7 +2115,9 @@ def _pair_loop(
     rows come from `b` (`steps_per_head` grid steps a KV head in one-call
     calls), not from divisions of their tiles; without `rows`, a set starts
     the next set's page copies in one straight-line body at that set's width
-    (`start_set`), and waits for its own in each width body.
+    (`start_set`), and waits for its own in each width body. With
+    `starts_in_body` those copies start at the end of the width body instead
+    (`run_set`).
 
     `q_ready()` (`_attention_call` `q_manual`) waits for the grid step's
     query block, after the call's first page copies start."""
@@ -2808,7 +2812,10 @@ def _attention_call(
             lean=lean,
             lse_heads=lse_heads,
             starts_in_body=starts_in_body,
-            scale_rows_only=fp4 and lean and num_tokens >= _DECODE_SCALE_ROWS_MIN_TOKENS,
+            scale_rows_only=(
+                fp4 and lean and pair_ids
+                and num_tokens >= _DECODE_SCALE_ROWS_MIN_TOKENS
+            ),
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,

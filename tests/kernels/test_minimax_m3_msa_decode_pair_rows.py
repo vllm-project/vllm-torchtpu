@@ -298,7 +298,6 @@ def test_pair_ids_lean_starts_same_bits(served, reqs, pool):
     _same(off, on)
 
 
-
 def _run_ids(args, reqs, rows, monkeypatch):
     """The served paired one-call call on a work list carrying its pages."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
