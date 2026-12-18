@@ -38,6 +38,9 @@ LOAD_ATTR = "_tpu_expert_load"
 # registration order. The layers own the buffers; this only lists them.
 _REGISTERED: list[tuple[str, torch.nn.Module]] = []
 _STATE: dict = {"steps": 0}
+# Its own global rather than a `_STATE` key: traced forwards read it, and
+# `_STATE` changes every step.
+_PADDED_ROWS_MASKED = False
 
 
 def enabled() -> bool:
@@ -82,12 +85,13 @@ def set_padded_rows_masked(masked: bool) -> None:
     the counts (TPUModelRunner.padded_rows_reach_expert_load() is False), and
     so samples partly filled steps. Set before the model's programs are
     traced."""
-    _STATE["padded_rows_masked"] = masked
+    global _PADDED_ROWS_MASKED
+    _PADDED_ROWS_MASKED = masked
 
 
 def padded_rows_masked() -> bool:
     """What `set_padded_rows_masked` recorded."""
-    return bool(_STATE.get("padded_rows_masked", False))
+    return _PADDED_ROWS_MASKED
 
 
 def counts_leave_out_masked_rows() -> bool:

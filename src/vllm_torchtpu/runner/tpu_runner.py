@@ -7522,9 +7522,7 @@ class TPUModelRunner(GPUModelRunner):
         whose counted padded rows then get no mask warns while tracing
         (token_padding.local_padding_rows)."""
         expert_load.set_padded_rows_masked(
-            expert_load.enabled()
-            and envs.TPU_MOE_EPLB_MODE != expert_relayout.EplbMode.OFF
-            and not self.padded_rows_reach_expert_load()
+            expert_load.enabled() and not self.padded_rows_reach_expert_load()
         )
 
     def _token_padding_update(self, num_tokens_padded: int) -> None:

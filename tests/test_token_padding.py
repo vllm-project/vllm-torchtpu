@@ -439,25 +439,49 @@ def test_masked_counted_forwards_do_not_warn(monkeypatch):
     assert warnings == []
 
 
-@pytest.mark.parametrize("counted", [False, True])
-def test_fused_ep_router_says_whether_its_rows_are_counted(monkeypatch, counted):
+@pytest.mark.parametrize("has_accumulator", [False, True])
+def test_fused_moe_ep_counts_the_rows_of_a_layer_with_an_accumulator(
+    monkeypatch, has_accumulator
+):
+    """`fused_moe_ep` asks for the padding mask as counted exactly when the
+    layer hands it an expert-load accumulator, and masks the padded rows."""
     from vllm_torchtpu.layers.adapter import fused_moe_ep
 
-    seen = []
+    seen, logits_in = [], []
 
     def spy(num_rows, *, counted=False):
         seen.append((num_rows, counted))
         return torch.tensor([False, True])
 
+    def op(hidden, w1, w2, s1, s2, router_logits, rank_buffer, *extra):
+        logits_in.append(router_logits)
+        return (hidden, extra[0] + 1) if extra else hidden
+
     monkeypatch.setattr(fused_moe_ep.token_padding, "local_padding_rows", spy)
-    logits = fused_moe_ep._route_padded_rows_nowhere(torch.zeros(2, 3), counted=counted)
-    assert seen == [(2, counted)]
-    assert torch.isinf(logits[1]).all() and not torch.isinf(logits[0]).any()
+    owner = SimpleNamespace(**{fused_moe_ep.FUSED_MOE_EP_OP_ATTR: op})
+    load = torch.zeros(4, dtype=torch.int32) if has_accumulator else None
+    hidden = torch.ones(2, 8)
+    out = fused_moe_ep.fused_moe_ep(
+        owner,
+        hidden,
+        torch.zeros(4, 8, 8),
+        torch.zeros(4, 8, 8),
+        torch.ones(4, 8),
+        torch.ones(4, 8),
+        torch.zeros(2, 4),
+        expert_load=load,
+    )
+
+    assert out is hidden
+    assert seen == [(2, has_accumulator)]
+    assert torch.isinf(logits_in[0][1]).all() and not torch.isinf(logits_in[0][0]).any()
+    if has_accumulator:
+        assert load.tolist() == [1, 1, 1, 1]
 
 
 def test_the_warning_compiles_with_a_dynamic_row_count(monkeypatch):
     """vLLM traces with a symbolic token count; the warning must not break the
-    graph or fail to convert its arguments."""
+    graph or fail to convert its arguments, and it fires during the trace."""
     token_padding.set_padding_state(None)
     warnings = _eplb_dropped_fill_rule(monkeypatch, True)
     _forward_context(monkeypatch, _unmarked_draft_context())

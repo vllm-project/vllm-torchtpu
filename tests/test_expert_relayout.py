@@ -1030,21 +1030,11 @@ def test_runner_says_padded_rows_reach_the_counts_when_they_are_not_masked(
 def test_runner_records_whether_padded_rows_are_masked_before_tracing(
     monkeypatch, enabled, reach, masked
 ):
-    monkeypatch.setattr(expert_load, "_STATE", {"steps": 0})
+    monkeypatch.setattr(expert_load, "_PADDED_ROWS_MASKED", not masked)
     monkeypatch.setattr(expert_load, "enabled", lambda: enabled)
-    monkeypatch.setattr(envs, "TPU_MOE_EPLB_MODE", "decode_only")
     runner = SimpleNamespace(padded_rows_reach_expert_load=lambda: reach)
     TPUModelRunner._record_padded_rows_masked(runner)
     assert expert_load.padded_rows_masked() is masked
-
-
-def test_runner_records_no_masking_when_the_eplb_mode_is_off(monkeypatch):
-    monkeypatch.setattr(expert_load, "_STATE", {"steps": 0})
-    monkeypatch.setattr(expert_load, "enabled", lambda: True)
-    monkeypatch.setattr(envs, "TPU_MOE_EPLB_MODE", "off")
-    runner = SimpleNamespace(padded_rows_reach_expert_load=lambda: False)
-    TPUModelRunner._record_padded_rows_masked(runner)
-    assert expert_load.padded_rows_masked() is False
 
 
 def _armed_moe_layer():

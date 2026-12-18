@@ -163,9 +163,11 @@ def _warn_padded_rows_counted(reason: str) -> None:
     """Warn while tracing a forward whose padded rows reach the expert-load
     counts unmasked, when dynamic EPLB treats padded rows as masked and so
     has dropped its 80% fill rule (expert_load.padded_rows_masked). Those
-    rows then count as real rows in the steps it samples. Runs at trace time
-    only, once per reason. Takes only constants: the traced row count is
-    symbolic, and `assume_constant_result` cannot take it."""
+    rows then count as real rows in the steps it samples. Runs only when
+    Dynamo traces the forward, so a start that loads the compiled forward
+    from a cache does not warn; once per reason. Takes only constants: the
+    traced row count is symbolic, and `assume_constant_result` cannot take
+    it."""
     logger.warning_once(
         "MoE forward gets no padding mask (%s): dynamic EPLB dropped its fill "
         "rule because padded rows should be masked, but this forward's padded "
