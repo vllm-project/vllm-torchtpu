@@ -2068,10 +2068,9 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/oncall@example.com", oncall_stage1.uploads[-1][1])
         for _, content, _ in (*oncall_full.uploads[1:], *oncall_stage1.uploads):
             self.assertNotIn('build.env("NIGHTLY")', content)
-        # A nightly-suite PR build is tied to a PR, so it fails fast like any
-        # other: its first failure already answers whether the change is OK.
-        self.assertIn("upload-stages --fail-fast ", oncall_full.uploads[0][1])
-        self._assert_fails_fast([*oncall_full.uploads[1:], *oncall_stage1.uploads])
+        # A nightly-suite PR build reports every failure: it is asked for to see
+        # the whole nightly picture, not just whether the change is OK.
+        self._assert_no_fail_fast([*oncall_full.uploads, *oncall_stage1.uploads])
 
     def test_wheel_smoke_test_runs_only_on_a_build_that_runs_tpu(self) -> None:
         # The step is in stage 0, which every suite with the wheel lane uploads,
@@ -2458,8 +2457,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/alice@example.com", ci_run_by_lane[_TESTS[0]])
         self._assert_fails_fast(ci_run.uploads)
 
-        # /ci run nightly-suite also runs in one stage and fails fast: a build
-        # tied to a PR stops at its first failure whatever its suite.
+        # /ci run nightly-suite also runs in one stage, but reports every
+        # failure, as every nightly-suite build does.
         ci_full = self._run_bootstrap(
             {
                 "CI_RUN_TPU": "1",
@@ -2474,11 +2473,11 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn(
             ": /ci run: the CPU checks, test wheels and TPU lanes", ci_full_note
         )
-        self.assertTrue(ci_full_note.endswith("the build stops at the first failure"))
+        self.assertTrue(ci_full_note.endswith("; every step runs to the end"))
         ci_full_lanes = [u[0] for u in ci_full.uploads]
         self.assertNotIn("upload_stages", ci_full_lanes)
         self.assertIn(_PERF[0], ci_full_lanes)
-        self._assert_fails_fast(ci_full.uploads)
+        self._assert_no_fail_fast(ci_full.uploads)
 
         # CI_PRECHECK=1 runs pr+cpu-only even on [skip ci] / docs-only.
         pre = self._run_bootstrap(
@@ -2553,18 +2552,17 @@ class TestBootstrapUnits(unittest.TestCase):
             mq_marker=(("precheck-only",), "alice", None),
         )
         self.assertEqual(mq_rel.mq_extras_calls, [])
-        # Like every queue build, it runs in one stage and fails fast: the merge
-        # gate needs its first failure, not a full report.
+        # Like every queue build, it runs in one stage. As a nightly-suite build
+        # it reports every failure rather than stopping at the first.
         self.assertEqual(
             mq_rel.annotations[0][2],
             "CI suite: pr+nightly-suite [NIGHTLY=1]: merge queue: the CPU checks, "
-            "test wheels and TPU lanes start together; the build stops at the first "
-            "failure",
+            "test wheels and TPU lanes start together; every step runs to the end",
         )
         mq_rel_lanes = [u[0] for u in mq_rel.uploads]
         self.assertNotIn("upload_stages", mq_rel_lanes)
         self.assertIn(_PERF[0], mq_rel_lanes)
-        self._assert_fails_fast(mq_rel.uploads)
+        self._assert_no_fail_fast(mq_rel.uploads)
 
         # Merge queue without BUILDKITE_MERGE_QUEUE_BASE_COMMIT falls back to
         # fetching the base branch ref, and with precheck-only marker runs pr+cpu-only.

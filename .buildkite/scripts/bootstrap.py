@@ -1840,20 +1840,26 @@ def run_bootstrap(
     # ask for one without the other.
     heavy_perf = nightly if suite.heavy_perf is None else suite.heavy_perf
     # A build tied to a PR (a push, `/ci run`, `/ci precheck` or a merge-queue
-    # build) fails fast whatever its suite: its first failure already answers
-    # whether the change is OK. A build not tied to a PR (post-merge, scheduled,
-    # release, canary) reports every failure, as does a build that names a TPU
-    # generation extra: v6e steps do not pass yet and are not soft_fail, so
-    # failing fast would cancel the v7x steps too.
-    fail_fast = (ctx.is_pr or ctx.is_ci_command or ctx.is_merge_queue) and not (
-        ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
+    # build) fails fast: its first failure already answers whether the change
+    # is OK. Other builds report every failure:
+    # - a build not tied to a PR (post-merge, scheduled, release, canary);
+    # - a nightly-suite build, PR-tied or not: it is asked for to see every
+    #   nightly failure, `main`'s nightly often fails on its own, and the
+    #   nightly model and feature steps (upload_models_and_features.sh) are
+    #   uploaded at run time without fail-fast anyway;
+    # - a build that names a TPU generation extra: v6e steps do not pass yet and
+    #   are not soft_fail, so failing fast would cancel the v7x steps too.
+    fail_fast = (
+        (ctx.is_pr or ctx.is_ci_command or ctx.is_merge_queue)
+        and not nightly
+        and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
     )
     # A merge-queue or `/ci run` build starts its TPU lanes with the CPU checks
     # (all of the suite's lanes in one stage, as a post-merge build does) rather
     # than waiting for the CPU checks to pass: someone asked for these TPU
     # results, a push already ran the CPU checks, the queue's check timeout (360
-    # min at most) covers the whole build, and failing fast still ends the build
-    # at the first CPU failure. Only a PR push that runs TPU waits for the CPU
+    # min at most) covers the whole build, and a fail-fast build still ends at
+    # the first CPU failure. Only a PR push that runs TPU waits for the CPU
     # checks: pushes are frequent and often broken.
     start_tpu_with_cpu = len(suite.stages) > 1 and (
         ctx.is_merge_queue or ctx.ci_run_tpu
@@ -1867,6 +1873,8 @@ def run_bootstrap(
         about = f"{build}: the CPU checks, test wheels and TPU lanes start together"
         if fail_fast:
             about += "; the build stops at the first failure"
+        else:
+            about += "; every step runs to the end"
     suite_note = f"CI suite: {suite.name}{nightly_tag}: {about}"
     print(f"--- :pipeline: Suite {suite.name}{nightly_tag} (priority {job_priority})")
     print(suite_note)

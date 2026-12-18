@@ -87,17 +87,26 @@ uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 builds, the CPU checks and the test wheels) passes. A `/ci run` or merge-queue
 build uploads all of its lanes in one stage (below).
 
-Every build tied to a PR stops early, whatever its suite: a push, `/ci run`,
-`/ci precheck` and a merge-queue build. As soon as one step fails, Buildkite
-cancels its other steps, running or still waiting (`cancel_on_build_failing`),
-and each unit-test shard stops at its first failing test (`pytest -x`). So they
-show the first failure, not all of them. A build not tied to a PR (post-merge,
-scheduled, release, canary) runs every test, and so does a build that names
-`tpu-all` or `tpu-v6e`, since its v6e steps do not pass yet. Retrying a failed
-stage-0 step in Buildkite releases the `wait` once the retry passes and runs
-the uploader step. On a PR build that is not enough: the failure also
-cancelled the other steps, and the `wait` does not run past a cancelled step.
-Rebuild it instead (push again, or **Rebuild** in Buildkite).
+A build tied to a PR stops early: a push, `/ci run`, `/ci precheck` and a
+merge-queue build. As soon as one step fails, Buildkite cancels its other
+steps, running or still waiting (`cancel_on_build_failing`), and each unit-test
+shard stops at its first failing test (`pytest -x`). So they show the first
+failure, not all of them. These builds run every test instead:
+
+- a build not tied to a PR (post-merge, scheduled, release, canary);
+- a nightly-suite build, PR-tied or not (`run-full-ci`, `/ci run nightly-suite`,
+  `/ci merge nightly-suite`). It exists to show every nightly failure, and
+  `main`'s nightly often has failures of its own. The nightly model and feature
+  steps, which `upload_models_and_features.sh` uploads at run time, have no
+  fail-fast in any build;
+- a build that names `tpu-all` or `tpu-v6e`, since its v6e steps do not pass
+  yet.
+
+Retrying a failed stage-0 step in Buildkite releases the `wait` once the retry
+passes and runs the uploader step. On a two-stage PR push that stops early,
+that is not enough: the failure also cancelled the other steps, and the `wait`
+does not run past a cancelled step. Rebuild it instead (push again, or
+**Rebuild** in Buildkite).
 
 The `oncall-fix` label raises job and Kueue workload
 priority without changing the suite. A `NIGHTLY=1` build on `main` runs at the
@@ -123,7 +132,9 @@ unless the build uses another vLLM (upstream HEAD in the
 runs beside the image build in every suite but `perf` and `performance`. No step of another lane
 depends on it. On a build with two stages the TPU lanes still go up only after
 every stage-0 step passes, this lane included; on a one-stage build a failed
-wheel step fails the build and holds back no TPU step. In the
+wheel step fails the build and holds back no TPU step, and a one-stage build
+that stops early (a merge-queue or `/ci run` build without the nightly suite)
+cancels the TPU steps already running. In the
 `vllm-torchtpu-canary-vllm` pipeline the LKG promotion runs after a `wait`, so
 it needs this lane to pass too. The files are artifacts of the build and are
 uploaded nowhere else: their version, `0.0.0+g<commit>`, is a local version,
@@ -232,7 +243,7 @@ the same PR suites. A merge-queue or `/ci run` build runs all of its suite's
 lanes in one stage, as a post-merge build does, so the TPU lanes start with the
 CPU checks instead of after them: someone asked for these TPU results, a push
 already ran the CPU checks, the queue's check timeout (360 minutes at most)
-covers the whole build, and stopping early (above) still ends the build at the
+covers the whole build, and a build that stops early (above) still ends at the
 first CPU failure. Only a PR push that runs TPU keeps the CPU gate, since
 pushes are frequent and often broken.
 Merge-queue builds run at `post-merge` priority
