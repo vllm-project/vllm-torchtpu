@@ -109,6 +109,9 @@ from vllm.model_executor.models import qwen3_next, qwen3_next_mtp
 from vllm.sequence import IntermediateTensors
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
+    adaptive_fused_moe_supported,
+)
 from vllm_torchtpu.layers.adapter import (
     fused_moe_ep,
     fused_moe_ep_v3,
@@ -121,6 +124,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     WEIGHT_FLIPPED_ATTR,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen3_5 import hooks as qwen3_5_hooks
 from vllm_torchtpu.models.qwen3_5 import settings as qwen3_5_settings
@@ -908,19 +912,31 @@ def patched_sparse_moe_forward(
         hidden_states=hidden_states,
         router_logits=router_logits,
     )
-    # When Fused EP (v3 or v2) owns dispatch (`USE_MOE_FUSED_EP_KERNEL=1`),
-    # `self.experts(...)` already returns `final_hidden_states` reduced across
-    # EP/TP (`_apply_owning_dispatch_v3` or `fused_moe_ep` v2). When
-    # `USE_MOE_FUSED_EP_KERNEL=0` and `se_is_replicated=False`,
-    # `skip_final_all_reduce=True` leaves `final_hidden_states` unreduced across
-    # EP/TP so it can be all-reduced together with `shared_output`.
+    # When a kernel that owns dispatch and combine is armed on this layer --
+    # fused EP v3 or v2 (`USE_MOE_FUSED_EP_KERNEL=1`), the adaptive fused MoE,
+    # or routing_moe (`TPU_USE_ROUTING_MOE=1`) -- `self.experts(...)` already
+    # returns `final_hidden_states` reduced across EP/TP. These kernels arm
+    # at weight load, before `_clear_moe_experts_internal_se_and_gate` sets
+    # `skip_final_all_reduce`, so the flag does not stop them (the same set
+    # `moe_runner._fused_output_is_reduced` asks about). Otherwise, with
+    # `se_is_replicated=False`, `skip_final_all_reduce=True` leaves
+    # `final_hidden_states` unreduced across EP/TP so it can be all-reduced
+    # together with `shared_output`.
     routed_experts = getattr(self.experts, "routed_experts", self.experts)
     qm = getattr(routed_experts, "quant_method", None)
-    fused_ep_owns_combine = envs.USE_MOE_FUSED_EP_KERNEL and (
-        fused_moe_ep_v3.fused_moe_ep_supported(routed_experts)
-        or fused_moe_ep_v3.fused_moe_ep_supported(qm)
-        or fused_moe_ep.fused_moe_ep_supported(routed_experts)
-        or fused_moe_ep.fused_moe_ep_supported(qm)
+    fused_ep_owns_combine = (
+        envs.USE_MOE_FUSED_EP_KERNEL
+        and (
+            fused_moe_ep_v3.fused_moe_ep_supported(routed_experts)
+            or fused_moe_ep_v3.fused_moe_ep_supported(qm)
+            or fused_moe_ep.fused_moe_ep_supported(routed_experts)
+            or fused_moe_ep.fused_moe_ep_supported(qm)
+        )
+    ) or (
+        adaptive_fused_moe_supported(routed_experts)
+        or adaptive_fused_moe_supported(qm)
+        or routing_moe_supported(routed_experts)
+        or routing_moe_supported(qm)
     )
     se_is_replicated = bool(
         getattr(self, "_fused_se_is_replicated", False)

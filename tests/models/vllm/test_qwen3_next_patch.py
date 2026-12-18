@@ -1674,6 +1674,115 @@ def test_patched_sparse_moe_forward_v2_owns_combine_no_double_all_reduce(monkeyp
     torch.testing.assert_close(out, routed_out + shared_partial * tp)
 
 
+@pytest.mark.parametrize("on_quant_method", [True, False], ids=["qm", "experts"])
+@pytest.mark.parametrize("kernel", ["adaptive", "routing_moe"])
+def test_patched_sparse_moe_forward_owning_kernels_without_fused_ep_flag(
+    monkeypatch, kernel, on_quant_method
+):
+    """The adaptive fused MoE and routing_moe return the routed output already
+    reduced across EP/TP, like fused EP. They arm at weight load whatever
+    `USE_MOE_FUSED_EP_KERNEL` says (routing_moe is `TPU_USE_ROUTING_MOE`), so
+    with TP > 1, SP off and the shared expert TP-partial only the shared output
+    is all-reduced: reducing the routed output again multiplies it by tp."""
+    from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
+        vllm_adapter as adaptive_moe,
+    )
+    from vllm_torchtpu.layers.adapter import routing_moe
+
+    tp = 2
+    all_reduced: list[torch.Tensor] = []
+    _fake_tp_collectives(monkeypatch, tp, all_reduced=all_reduced)
+    monkeypatch.setattr(patch_mod.sequence_parallel, "is_active", lambda: False)
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+
+    hidden_dim = 64
+    tokens = 4
+    x = torch.ones(tokens, hidden_dim, dtype=torch.bfloat16)
+    routed_out = torch.full((tokens, hidden_dim), 2.0, dtype=torch.bfloat16)
+    shared_partial = torch.full((tokens, hidden_dim), 0.25, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        patch_mod,
+        "compute_fused_gate_and_shared_expert",
+        lambda _moe, _h: (torch.zeros(tokens, 8), shared_partial),
+    )
+
+    attr = (
+        adaptive_moe.FUSED_MOE_EP_OP_ATTR
+        if kernel == "adaptive"
+        else routing_moe.ROUTING_MOE_OP_ATTR
+    )
+    qm = SimpleNamespace()
+    routed_experts = SimpleNamespace(quant_method=qm)
+    setattr(qm if on_quant_method else routed_experts, attr, object())
+    moe = SimpleNamespace(
+        _fused_gate_se_checked=True,
+        _fused_gate_se_weight=torch.ones(1),
+        _fused_se_is_replicated=False,
+        replicate_shared_expert=False,
+        is_sequence_parallel=False,
+        tp_size=tp,
+        experts=type(
+            "_E",
+            (),
+            {
+                "routed_experts": routed_experts,
+                "__call__": lambda self, hidden_states, router_logits: routed_out,
+            },
+        )(),
+    )
+
+    out = patched_sparse_moe_forward(moe, x)
+    assert len(all_reduced) == 1
+    torch.testing.assert_close(all_reduced[0], shared_partial)
+    torch.testing.assert_close(out, routed_out + shared_partial * tp)
+
+
+def test_patched_sparse_moe_forward_reduces_routed_and_shared_when_nothing_owns(
+    monkeypatch,
+):
+    """With no owning kernel armed (`skip_final_all_reduce` leaves the routed
+    output unreduced), the routed and shared outputs are summed and reduced
+    once, together."""
+    tp = 2
+    all_reduced: list[torch.Tensor] = []
+    _fake_tp_collectives(monkeypatch, tp, all_reduced=all_reduced)
+    monkeypatch.setattr(patch_mod.sequence_parallel, "is_active", lambda: False)
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+
+    hidden_dim = 64
+    tokens = 4
+    x = torch.ones(tokens, hidden_dim, dtype=torch.bfloat16)
+    routed_partial = torch.full((tokens, hidden_dim), 1.0, dtype=torch.bfloat16)
+    shared_partial = torch.full((tokens, hidden_dim), 0.25, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        patch_mod,
+        "compute_fused_gate_and_shared_expert",
+        lambda _moe, _h: (torch.zeros(tokens, 8), shared_partial),
+    )
+    routed_experts = SimpleNamespace(quant_method=SimpleNamespace())
+    moe = SimpleNamespace(
+        _fused_gate_se_checked=True,
+        _fused_gate_se_weight=torch.ones(1),
+        _fused_se_is_replicated=False,
+        replicate_shared_expert=False,
+        is_sequence_parallel=False,
+        tp_size=tp,
+        experts=type(
+            "_E",
+            (),
+            {
+                "routed_experts": routed_experts,
+                "__call__": lambda self, hidden_states, router_logits: routed_partial,
+            },
+        )(),
+    )
+
+    out = patched_sparse_moe_forward(moe, x)
+    assert len(all_reduced) == 1
+    torch.testing.assert_close(all_reduced[0], routed_partial + shared_partial)
+    torch.testing.assert_close(out, (routed_partial + shared_partial) * tp)
+
+
 def test_sp_row_decision_inside_and_outside_shape_variant_warmup(monkeypatch):
     """A trace outside shape_variants.warmup() takes the caller's
     sequence-parallel decision; inside it, the trace compares its own token
