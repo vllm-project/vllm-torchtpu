@@ -138,11 +138,11 @@ def kv_cache_layer_buckets(kv_cache_spec: dict) -> list[list[str]]:
 
     same_type_layers = defaultdict(list)
     for layer_name, layer_spec in kv_cache_spec.items():
-        same_type_layers[layer_spec].append(layer_name)
+        tag = getattr(layer_spec, "kv_cache_bucket", None)
+        same_type_layers[(tag, layer_spec)].append(layer_name)
     layer_buckets: list[list[str]] = []
     spec_buckets: list[list] = []
-    for layer_spec, layer_names in same_type_layers.items():
-        tag = getattr(layer_spec, "kv_cache_bucket", None)
+    for (tag, layer_spec), layer_names in same_type_layers.items():
         for names, specs in zip(layer_buckets, spec_buckets):
             if getattr(specs[0], "kv_cache_bucket", None) != tag:
                 continue
