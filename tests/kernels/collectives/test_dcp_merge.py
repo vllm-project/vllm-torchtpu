@@ -165,7 +165,7 @@ def _row_err(got, want):
     return np.abs(got - want).max(-1) / scale
 
 
-@pytest.mark.parametrize("t", [8, 64])
+@pytest.mark.parametrize("t", [64, 128])
 def test_exchange_merge_matches_oracle_and_xla_path(mesh, t):
     xs = _inputs(t, t)
     got = _pallas_merge(mesh, xs)
@@ -182,13 +182,11 @@ def test_exchange_merge_matches_oracle_and_xla_path(mesh, t):
     assert _row_err(old, want).max() <= 2.0**-6
 
 
-@pytest.mark.parametrize(
-    "t,n_valid", [(64, 4), (64, 36), (64, 0), (8, 0), (8, 5), (12, 7)]
-)
+@pytest.mark.parametrize("t,n_valid", [(64, 4), (64, 36), (64, 0), (128, 68)])
 def test_exchange_merge_valid_rows(mesh, t, n_valid):
     """With the step's token count, the valid rows match the oracle and the
-    padding rows are zero: partial buckets, a one-case bucket (8), a bucket
-    that is not a multiple of 8 (moves whole) and no valid row."""
+    padding rows are zero: partial buckets of the 64- and 128-token buckets
+    and no valid row."""
     xs = _inputs(t, n_valid + t)
     nv = jnp.full((LANES, DCP, 1), n_valid, jnp.int32)
 
@@ -210,11 +208,17 @@ def test_exchange_merge_valid_rows(mesh, t, n_valid):
     np.testing.assert_array_equal(got[:, :, n_valid:], 0.0)
 
 
+def test_exchange_merge_rejects_unaligned_rows(mesh):
+    """The merge's lane layout needs a multiple of 128 rows."""
+    with pytest.raises(ValueError, match="multiple of 128"):
+        _pallas_merge(mesh, _inputs(8, 2))
+
+
 def test_exchange_merge_catches_head_order(mesh):
     """Positive control: partials whose head axis is read rank-minor (heads
     [h0 of every rank, h1 of every rank]) instead of rank-major fail the
     oracle."""
-    xs = _inputs(8, 1)
+    xs = _inputs(64, 1)
     ctx_out = xs[0]
     shape = ctx_out.shape
     swapped = ctx_out.reshape(*shape[:3], H, DCP, D).swapaxes(3, 4).reshape(shape)

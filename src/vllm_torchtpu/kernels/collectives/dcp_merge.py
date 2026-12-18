@@ -17,14 +17,18 @@ remote DMAs: the query-head all-gather and the merge of the ranks' partials.
 At decode sizes every XLA collective of the GQA DCP attention is latency bound
 (f32 LSE all-gather of 32 KiB, reduce-scatter of 1 MiB). Here the merge is one
 exchange (`axis_all_to_all`) of each rank's bf16 partial and LSEs for the
-destination's heads, then a local merge, instead of an LSE all-gather, an f32
-weighting and a reduce-scatter.
-"""
+destination's heads, then a local merge in one Pallas call, instead of an LSE
+all-gather, an f32 weighting and a reduce-scatter.
 
-import functools
+Partials cross and merge as [rows, D] matrices, a row per (token, head): the
+[T, H, D] form with H = 2 packs two rows per vreg tile, which made the XLA
+merge 4x slower than its bytes.
+"""
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.collectives import (
     axis_all_gather,
@@ -32,11 +36,42 @@ from vllm_torchtpu.kernels.collectives import (
     valid_rows,
 )
 
+# Rows (tokens x heads) the VMEM-resident merge takes: its partials are
+# R x rows x D bf16 (4 MiB at DCP8, D=256, 1024 rows) plus f32 temporaries.
+MAX_MERGE_ROWS = 1024
 
-def _lane_width(head_dim: int) -> int:
-    """Lanes an LSE is broadcast across so the merge stays lane-dense: a whole
-    vreg row when the head dim fills whole rows, else the head dim."""
-    return 128 if head_dim % 128 == 0 else head_dim
+
+def _merge_kernel(meta_ref, out_ref, lse_ref, new_out_ref, new_lse_ref, merged_ref):
+    """LSE-weighted merge of R cache partials and the new-token partial.
+
+    meta_ref: [n_valid rows]; out_ref [R, rows, D] bf16 (block r: rank r's
+    partial); lse_ref [R, rows] f32; new_out_ref [rows, D]; new_lse_ref
+    [1, rows] f32; merged_ref [rows, D]. Rows >= n_valid are zero.
+    """
+    num_ranks, rows, head_dim = out_ref.shape
+    lses = jnp.concatenate([lse_ref[...], new_lse_ref[...]], axis=0)  # [R + 1, rows]
+    finite = jnp.isfinite(lses)
+    shift = jnp.max(jnp.where(finite, lses, -jnp.inf), axis=0, keepdims=True)
+    shift = jnp.where(jnp.isfinite(shift), shift, 0.0)
+    weights = jnp.where(finite, jnp.exp(lses - shift), 0.0)
+    norm = jnp.sum(weights, axis=0, keepdims=True)
+    weights = weights / jnp.where(norm > 0, norm, 1.0)
+    # Rows to sublanes: one weight column per partial.
+    pad = (-(num_ranks + 1)) % 8
+    if pad:
+        weights = jnp.concatenate([weights, jnp.zeros((pad, rows), jnp.float32)])
+    columns = weights.T  # [rows, R + 1 + pad]
+
+    def term(i, part):
+        w = columns[:, i : i + 1]
+        # where, not *: a zero-weight partial may be NaN (NaN * 0 = NaN).
+        return jnp.where(w > 0, w * part.astype(jnp.float32), 0.0)
+
+    acc = term(num_ranks, new_out_ref[...])
+    for r in range(num_ranks):
+        acc = acc + term(r, out_ref[r])
+    row = jax.lax.broadcasted_iota(jnp.int32, (rows, head_dim), 0)
+    merged_ref[...] = jnp.where(row < meta_ref[0], acc, 0.0).astype(merged_ref.dtype)
 
 
 def merge_exchanged_partials(
@@ -44,59 +79,46 @@ def merge_exchanged_partials(
     ctx_lse: jax.Array,
     new_out: jax.Array,
     new_lse: jax.Array,
+    n_valid_rows: jax.Array,
+    *,
+    interpret: bool = False,
 ) -> jax.Array:
     """LSE-weighted merge of every DCP rank's cache partial and the new-token
     partial for this rank's heads, in f32, rounded once.
 
     Args:
-        ctx_out: [R, T, H, D], block r is rank r's cache-pass partial.
-        ctx_lse: [R, T, H], their log-sum-exps.
-        new_out: [T, H, D], the new-token pass.
-        new_lse: [T, H], its log-sum-exps.
+        ctx_out: [R, rows, D], block r is rank r's cache-pass partial.
+        ctx_lse: [R, rows] f32, their log-sum-exps.
+        new_out: [rows, D], the new-token pass.
+        new_lse: [1, rows] f32, its log-sum-exps.
+        n_valid_rows: int32, one element: rows at and past it come out zero.
     Returns:
-        [T, H, D] in new_out.dtype.
+        [rows, D] in new_out.dtype.
     """
-    num_ranks, num_tokens, heads, head_dim = ctx_out.shape
-    lanes = _lane_width(head_dim)
-
-    def lane_dense(lse):  # [..., T, H] -> f32 [..., T, H, L], every lane equal
-        return jnp.broadcast_to(lse.astype(jnp.float32)[..., None], (*lse.shape, lanes))
-
-    # One broadcast of every rank's LSEs: per rank it measured slower.
-    ctx_lses = lane_dense(ctx_lse)
-    lses = [ctx_lses[r] for r in range(num_ranks)] + [lane_dense(new_lse)]
-    parts = [ctx_out[r] for r in range(num_ranks)] + [new_out]
-
-    shift = functools.reduce(
-        jnp.maximum, [jnp.where(jnp.isfinite(x), x, -jnp.inf) for x in lses]
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _merge_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1, in_specs=[vmem] * 4, out_specs=vmem
+        ),
+        out_shape=jax.ShapeDtypeStruct(new_out.shape, new_out.dtype),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="dcp_merge_partials",
+    )(
+        jnp.asarray(n_valid_rows, jnp.int32).reshape(1),
+        ctx_out,
+        ctx_lse,
+        new_out,
+        new_lse,
     )
-    shift = jnp.where(jnp.isfinite(shift), shift, 0.0)
-    weights = [jnp.where(jnp.isfinite(x), jnp.exp(x - shift), 0.0) for x in lses]
-    norm = functools.reduce(jnp.add, weights)
-    norm = jnp.where(norm > 0, norm, 1.0)
-
-    # Per lane block of the head dim, so every operand stays [T, H, L] with
-    # the LSE lanes lined up against the partial's. Unrolled multiply-adds: a
-    # multiply-then-sum over the partial axis lowers to a dot that rounds its
-    # f32 operands to bf16. `where`, not `*`: a zero-weight partial may be NaN
-    # (NaN * 0 = NaN).
-    blocks = []
-    for c in range(0, head_dim, lanes):
-        acc = None
-        for w, part in zip(weights, parts):
-            part = part[..., c : c + lanes].astype(jnp.float32)
-            term = jnp.where(w > 0, w * part, 0.0)
-            acc = term if acc is None else acc + term
-        blocks.append(acc / norm)
-    return jnp.concatenate(blocks, axis=-1).astype(new_out.dtype)
 
 
-def _row_spec(axes, num_tokens: int) -> valid_rows.RowSpec | None:
+def _row_spec(axes, num_rows: int, granule: int) -> valid_rows.RowSpec | None:
     """Rows of a bucket that splits into whole granules move only while
     valid; other buckets move whole."""
-    if num_tokens % valid_rows.GRANULE:
+    if num_rows % granule:
         return None
-    return valid_rows.RowSpec(axes=axes, total=num_tokens)
+    return valid_rows.RowSpec(axes=axes, total=num_rows, granule=granule)
 
 
 def dcp_gather_heads(
@@ -115,7 +137,7 @@ def dcp_gather_heads(
     one element) only the valid rows move; the padding rows of the result are
     unwritten (the RPA passes read no padding row)."""
     num_tokens = query.shape[0]
-    rows = None if n_valid is None else _row_spec((0,), num_tokens)
+    rows = None if n_valid is None else _row_spec((0,), num_tokens, valid_rows.GRANULE)
     (gathered,) = axis_all_gather.all_gather(
         [query],
         jnp.full((1,), rank, jnp.int32),
@@ -146,41 +168,60 @@ def dcp_exchange_merge(
     ``ctx_lse`` [T, R * H]) and its new-token pass (``new_out``, ``new_lse``).
 
     Each rank sends head block d of its partial and LSEs to rank d in one
-    exchange, then merges the R partials and the new-token one locally: the
-    result `cp_lse_ag_out_rs` + `merge_attn_results` compute, summed in
-    another order and rounded to bf16 once instead of twice. Both cross
-    rank-major, so each copy is one contiguous block (strided blocks and
-    lane-broadcast LSEs measured slower). With `n_valid` (the step's token
-    count) only the partials' valid rows move (the LSEs are a few hundred
-    bytes and move whole), and the output's padding rows are zero.
+    exchange, then merges the R partials and the new-token one locally
+    (`merge_exchanged_partials`): the result `cp_lse_ag_out_rs` +
+    `merge_attn_results` compute, summed in another order and rounded to bf16
+    once instead of twice. Both cross rank-major, so each copy is one
+    contiguous block. With `n_valid` (the step's token count) only the
+    partials' valid rows move (the LSEs are a few hundred bytes and move
+    whole), and the output's padding rows are zero.
     """
     num_tokens, all_heads, head_dim = ctx_out.shape
     num_ranks = jax.lax.axis_size(axis)
     heads = all_heads // num_ranks
-    out_blocks = ctx_out.reshape(num_tokens, num_ranks, heads, head_dim).transpose(
-        1, 0, 2, 3
+    rows = num_tokens * heads
+    if rows % 128 or rows > MAX_MERGE_ROWS:
+        # The merge keeps the rows' LSEs on lanes and every operand in VMEM.
+        raise ValueError(
+            f"{num_tokens} tokens x {heads} heads: the merge needs a multiple "
+            f"of 128 rows, at most {MAX_MERGE_ROWS}"
+        )
+    out_blocks = (
+        ctx_out.reshape(num_tokens, num_ranks, heads, head_dim)
+        .transpose(1, 0, 2, 3)
+        .reshape(num_ranks, rows, head_dim)
     )
     lse_blocks = (
         ctx_lse.astype(jnp.float32)
         .reshape(num_tokens, num_ranks, heads)
         .transpose(1, 0, 2)
-        .reshape(num_ranks, num_tokens * heads)
+        .reshape(num_ranks, rows)
     )
-    rows = None if n_valid is None else _row_spec((1, None), num_tokens)
+    spec = (
+        None
+        if n_valid is None
+        else _row_spec((1, None), rows, valid_rows.GRANULE * heads)
+    )
+    n_valid_rows = (
+        jnp.full((1,), rows, jnp.int32)
+        if n_valid is None
+        else jnp.asarray(n_valid, jnp.int32).reshape(1) * heads
+    )
     out_blocks, lse_blocks = axis_all_to_all.all_to_all(
         [out_blocks, lse_blocks],
         jnp.full((1,), rank, jnp.int32),
         axis,
         axes=[0, 0],
-        rows=rows,
-        n_valid=None if rows is None else n_valid,
+        rows=spec,
+        n_valid=None if spec is None else n_valid_rows,
         interpret=interpret,
     )
-    lse_blocks = lse_blocks.reshape(num_ranks, num_tokens, heads)
-    merged = merge_exchanged_partials(out_blocks, lse_blocks, new_out, new_lse)
-    if n_valid is None:
-        return merged
-    # The unwritten rows of the exchanged partials hold stale bytes.
-    row = jax.lax.broadcasted_iota(jnp.int32, merged.shape, 0)
-    valid = row < jnp.asarray(n_valid, jnp.int32).reshape(())
-    return jnp.where(valid, merged, jnp.zeros_like(merged))
+    merged = merge_exchanged_partials(
+        out_blocks,
+        lse_blocks,
+        new_out.reshape(rows, head_dim),
+        new_lse.astype(jnp.float32).reshape(1, rows),
+        n_valid_rows,
+        interpret=interpret,
+    )
+    return merged.reshape(num_tokens, heads, head_dim)

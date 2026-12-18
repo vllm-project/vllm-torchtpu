@@ -37,6 +37,7 @@ from vllm_torchtpu.distributed.dcp import (
 )
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.collectives.dcp_merge import (
+    MAX_MERGE_ROWS,
     dcp_exchange_merge,
     dcp_gather_heads,
 )
@@ -349,20 +350,24 @@ def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
     return gather, merge
 
 
-def _use_remote_dma_dcp(num_tokens) -> bool:
+def _use_remote_dma_dcp(num_tokens, heads: int) -> bool:
     """Whether this step takes the remote-DMA ops
     (TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS).
 
     The token count is compared at trace time, so only the backbone, traced
     per bucket group, may compare it; the MTP drafter is traced once for every
     bucket and keeps the XLA collectives. `model_tag` is checked first so the
-    drafter never compares it.
+    drafter never compares it. The merge kernel keeps a row per (token, head)
+    on lanes and every operand in VMEM, so their count must fill whole
+    128-lane rows and stay within `MAX_MERGE_ROWS`.
     """
     limit = envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS
     return (
         limit > 0
         and vllm_compilation_backends.model_tag == "backbone"
         and num_tokens <= limit
+        and (num_tokens * heads) % 128 == 0
+        and num_tokens * heads <= MAX_MERGE_ROWS
     )
 
 
@@ -425,11 +430,15 @@ def forward_with_dcp(
         decode_query_size=decode_query_size,
     )
 
-    remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(query.shape[0])
+    remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(
+        query.shape[0], query.shape[1]
+    )
     if remote_dma:
         gather_heads, exchange_merge = remote_dma_ops
         # The step's token count (padded entries repeat the last offset): the
-        # remote DMAs move only the valid rows.
+        # remote DMAs move only the valid rows, so the gathered query's padding
+        # rows are unwritten; only the RPA passes, which read no padding row,
+        # may consume it.
         num_valid = attn_metadata.query_start_loc[-1:]
         query_across_dcp = gather_heads(query.contiguous(), num_valid)
     else:

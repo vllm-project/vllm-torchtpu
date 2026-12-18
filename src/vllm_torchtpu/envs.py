@@ -493,7 +493,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
     # GQA DCP attention (`cp_attention.forward_with_dcp`), backbone steps of at
-    # most this many tokens: the query-head all-gather and the merge's
+    # most this many tokens (and tokens x per-rank heads a multiple of 128,
+    # see `_use_remote_dma_dcp`): the query-head all-gather and the merge's
     # exchange run as one-round Pallas remote DMAs within the DCP group
     # (kernels/collectives), and the merge is local. 0 = XLA's all-gather,
     # LSE all-gather and reduce-scatter at every size.
