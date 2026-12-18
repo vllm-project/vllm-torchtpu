@@ -46,7 +46,6 @@ from collections.abc import Iterable
 
 import torch
 from vllm.distributed import (
-    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
     model_parallel_is_initialized,
@@ -294,25 +293,6 @@ def reset_microbatch() -> None:
     _microbatch_decision = None
 
 
-def maybe_default_fold_align() -> None:
-    """Default-enable ``VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN=1`` when both
-    ``VLLM_TPU_SP_MICROBATCH_OVERLAP`` and ``VLLM_TPU_MAMBA_TAIL_FOLD`` are on
-    and ``VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN`` was not explicitly configured.
-
-    Aligning crossing requests in half B to the GDN prefill tile grid produces
-    bitwise-identical GDN outputs and checkpoints (when SSM state is float32)
-    instead of silently disabling ``VLLM_TPU_SP_MICROBATCH_OVERLAP``.
-    """
-    if not (envs.VLLM_TPU_SP_MICROBATCH_OVERLAP and envs.VLLM_TPU_MAMBA_TAIL_FOLD):
-        return
-    if (
-        "VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN" not in os.environ
-        and "VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN" not in envs.__dict__
-    ):
-        os.environ["VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN"] = "1"
-        envs.__dict__.pop("VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN", None)
-
-
 def microbatch_enabled() -> bool:
     """VLLM_TPU_SP_MICROBATCH_OVERLAP, unless it cannot help or cannot run here.
 
@@ -450,92 +430,9 @@ def heads_to_token_owners(x: torch.Tensor) -> torch.Tensor:
     )
 
 
-# Per-process 1-D int32 device tensor holding this rank's TP index, read as a
-# runtime graph input so Dynamo traces an identical rank-agnostic graph on all
-# TP ranks and peer_replay can reuse SP prefill compilations across ranks.
-_TP_RANK_BUFFER: torch.Tensor | None = None
-_TP_RANK_BUFFER_RANK: int | None = None
-
-
-def tp_rank() -> int:
-    if not model_parallel_is_initialized():
-        return 0
-    return int(get_tensor_model_parallel_rank())
-
-
-def _device_matches(buf_device: torch.device, target: torch.device) -> bool:
-    if buf_device.type != target.type:
-        return False
-    if buf_device.type == "cpu" or target.index is None:
-        return True
-    return buf_device.index == target.index
-
-
-def init_tp_rank_buffer(device: torch.device | str) -> torch.Tensor:
-    """Eagerly initialize the per-rank index buffer on ``device`` before
-    ``torch.compile`` tracing.
-
-    Must run outside Dynamo so the traced FX graph lifts ``_TP_RANK_BUFFER`` as
-    a runtime placeholder input rather than baking ``torch.tensor([rank])`` as
-    a rank-specific constant into the compiled graph.
-    """
-    global _TP_RANK_BUFFER, _TP_RANK_BUFFER_RANK
-    target = torch.device(device)
-    rank = tp_rank()
-    if (
-        _TP_RANK_BUFFER is None
-        or not _device_matches(_TP_RANK_BUFFER.device, target)
-        or rank != _TP_RANK_BUFFER_RANK
-    ):
-        _TP_RANK_BUFFER = torch.tensor([rank], dtype=torch.int32, device=target)
-        _TP_RANK_BUFFER_RANK = rank
-    return _TP_RANK_BUFFER
-
-
-def reset_tp_rank_buffer() -> None:
-    """Clear the cached TP rank buffer (tests)."""
-    global _TP_RANK_BUFFER, _TP_RANK_BUFFER_RANK
-    _TP_RANK_BUFFER = None
-    _TP_RANK_BUFFER_RANK = None
-
-
-def _get_tp_rank_buffer(device: torch.device) -> torch.Tensor:
-    rank = tp_rank()
-    if (
-        _TP_RANK_BUFFER is not None
-        and _device_matches(_TP_RANK_BUFFER.device, device)
-        and rank == _TP_RANK_BUFFER_RANK
-    ):
-        return _TP_RANK_BUFFER
-    if torch.compiler.is_compiling():
-        raise RuntimeError(
-            "sequence_parallel._TP_RANK_BUFFER must be initialized eagerly via "
-            "init_tp_rank_buffer(device) before torch.compile tracing; lazy "
-            "creation inside Dynamo would bake tp_rank as a constant and break "
-            "cross-rank peer_replay."
-        )
-    return init_tp_rank_buffer(device)
-
-
 def chunk_rows(x: torch.Tensor) -> torch.Tensor:
-    """This rank's contiguous rows of a replicated tensor.
-
-    Slices via a runtime per-rank index buffer instead of vLLM's
-    ``sequence_parallel_chunk`` custom op (which bakes ``tp_rank * chunk`` into
-    the lowered HLO and forces ``rank_dependent=True``), enabling cross-rank
-    ``peer_replay`` for all SP prefill buckets.
-    """
-    tp_size = tp_world_size()
-    if tp_size <= 1:
-        return x
-    rows = x.shape[0]
-    if rows % tp_size != 0:
-        return sequence_parallel_chunk(x)
-    chunk = rows // tp_size
-    rank_buf = _get_tp_rank_buffer(x.device)
-    return torch.index_select(
-        x.reshape(tp_size, chunk, *x.shape[1:]), 0, rank_buf
-    ).squeeze(0)
+    """This rank's contiguous rows of a replicated tensor."""
+    return sequence_parallel_chunk(x)
 
 
 def shard(x: torch.Tensor) -> torch.Tensor:
