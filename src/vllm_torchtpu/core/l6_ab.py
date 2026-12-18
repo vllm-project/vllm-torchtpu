@@ -180,9 +180,9 @@ def _resolve() -> None:
     WINDOWED = any(c is not None for _, c in _cfg.values())
     CONFIRM = envs.VLLM_TPU_L6_AB_CONFIRM
     CHECK_STEPS = envs.VLLM_TPU_L6_CHECK_STEPS
-    if STEPS and not 1 <= CONFIRM < STEPS:
+    if STEPS and not 2 <= CONFIRM < STEPS:
         raise ValueError(
-            "VLLM_TPU_L6_AB_CONFIRM must satisfy 1 <= D < VLLM_TPU_L6_AB_STEPS"
+            "VLLM_TPU_L6_AB_CONFIRM must satisfy 2 <= D < VLLM_TPU_L6_AB_STEPS"
         )
     if WINDOWED and PERIOD_MS == 0 and STEPS == 0:
         raise ValueError(
@@ -258,9 +258,7 @@ def _sync_disable(st: dict[str, Any], why: str) -> None:
     )
 
 
-def _lockstep(
-    st: dict[str, Any], j: int, fp_fn: Callable[[], str] | None
-) -> None:
+def _lockstep(st: dict[str, Any], j: int, fp_fn: Callable[[], str] | None) -> None:
     """Write this rank's fingerprint for window k at step k*S - D; confirm
     window k at step k*S - 1."""
     rank, world = st["rank_world"]
@@ -349,12 +347,7 @@ def begin_step(role: str = "worker", fp_fn: Callable[[], str] | None = None) -> 
     if st["rank_world"] is None:
         st["rank_world"] = _rank_world() if (STEPS > 0 and WINDOWED) else (0, 1)
     st["j"] += 1
-    if (
-        STEPS > 0
-        and WINDOWED
-        and st["rank_world"][1] > 1
-        and not st["sync_off"]
-    ):
+    if STEPS > 0 and WINDOWED and st["rank_world"][1] > 1 and not st["sync_off"]:
         _lockstep(st, st["j"], fp_fn)
     k, cls = _window(st, time.time_ns())
     if st["win"] is None:

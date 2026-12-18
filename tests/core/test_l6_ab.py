@@ -172,6 +172,39 @@ def test_lockstep_confirms_equal_ranks(monkeypatch, tmp_path):
     assert l6_ab._state["confirmed"] == 2
 
 
+def test_lockstep_rejects_confirm_1_and_staggered_two_ranks_agree(
+    monkeypatch, tmp_path
+):
+    """CONFIRM=1 would write and read on the same step k*S - 1 and race across
+    ranks; requiring CONFIRM >= 2 ensures staggered ranks write before confirming."""
+    with pytest.raises(ValueError, match="2 <= D <"):
+        _resolve(
+            monkeypatch,
+            VLLM_TPU_L6_FENCE_SKIP="ab:1",
+            VLLM_TPU_L6_AB_STEPS="4",
+            VLLM_TPU_L6_AB_CONFIRM="1",
+            VLLM_TPU_L6_AB_DIR=str(tmp_path),
+        )
+
+    _resolve(
+        monkeypatch,
+        VLLM_TPU_L6_FENCE_SKIP="ab:1",
+        VLLM_TPU_L6_AB_STEPS="4",
+        VLLM_TPU_L6_AB_CONFIRM="2",
+        VLLM_TPU_L6_AB_DIR=str(tmp_path),
+    )
+    fp = l6_ab.sched_fingerprint(_so([("a", 4)]))
+    states = [l6_ab._empty_state("worker"), l6_ab._empty_state("worker")]
+    for rank, st in enumerate(states):
+        st["rank_world"] = (rank, 2)
+        st["store"] = str(tmp_path)
+    # Staggered steps across 2 ranks: both write at j=2, both confirm at j=3.
+    for j in range(1, 5):
+        for st in states:
+            l6_ab._lockstep(st, j, lambda: fp)
+    assert all(not st["sync_off"] and st["confirmed"] == 1 for st in states)
+
+
 def test_lockstep_disables_on_mismatch(monkeypatch, tmp_path, caplog):
     _resolve(
         monkeypatch,
