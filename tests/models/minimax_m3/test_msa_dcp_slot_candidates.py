@@ -166,6 +166,22 @@ def test_stream_candidates_bitwise(num_rows, num_cols, crowd, rank, dcp):
     np.testing.assert_array_equal(got, _reference(scores, pos, **kw))
 
 
+@pytest.mark.parametrize("topk", [8, 32])
+def test_stream_candidates_other_topk(topk):
+    """A `topk` below a chunk's columns per stream (sorted, then cut) and
+    above it (inserted one at a time): the gathered path's picks bit for
+    bit, over three chunks."""
+    scores, pos = _inputs(200, 384, dcp=4, seed=31 + topk, crowd=True)
+    s, p = jnp.asarray(scores[:, None, :]), jnp.asarray(pos)
+    kw = dict(block_size=BLOCK_SIZE, topk=topk, init_blocks=1, local_blocks=2,
+              rank=1, dcp=4, interpret=True)  # fmt: skip
+    got = msa_dcp.decode_candidates_packed(s, p, depth=6, stream=True, **kw)
+    base = msa_dcp.pack_candidates(*msa_dcp.local_candidates(s, p, **kw))
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint32), np.asarray(base).view(np.uint32)
+    )
+
+
 def test_stream_candidates_live_rows():
     """Live row blocks of a padded decode tile (the served `_tile_candidates`
     call): the picked blocks' rows equal the slot kernel's."""

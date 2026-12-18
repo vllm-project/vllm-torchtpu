@@ -1517,6 +1517,58 @@ def _beats(av, ac, bv, bc):
     return (av > bv) | ((av == bv) & (ac < bc))
 
 
+# A stream's columns of one 128-column chunk.
+_CHUNK_STREAM = _SLOT_CHUNK // _STREAMS
+
+
+def _sort_bitonic(v: list, c: list) -> None:
+    """A bitonic list of vregs ``v`` / ``c`` (a power-of-2 count) sorted in
+    place by `_beats`, best first."""
+    dist = len(v) // 2
+    while dist:
+        for i in range(len(v)):
+            if i & dist:
+                continue
+            k = i + dist
+            win = _beats(v[i], c[i], v[k], c[k])
+            v[i], v[k] = jnp.where(win, v[i], v[k]), jnp.where(win, v[k], v[i])
+            c[i], c[k] = jnp.where(win, c[i], c[k]), jnp.where(win, c[k], c[i])
+        dist //= 2
+
+
+def _merge_exchange_pairs(lo: int, hi: int, r: int):
+    """Batcher's odd-even merge of the sorted halves of ``[lo, hi]`` (inclusive)
+    at stride `r`: compare-exchange index pairs, the lower index first."""
+    step = 2 * r
+    if step < hi - lo:
+        yield from _merge_exchange_pairs(lo, hi, step)
+        yield from _merge_exchange_pairs(lo + r, hi, step)
+        yield from ((i, i + r) for i in range(lo + r, hi - r, step))
+    else:
+        yield (lo, lo + r)
+
+
+def _sort_pairs(lo: int, hi: int):
+    """Batcher's odd-even merge sort network of ``[lo, hi]`` (inclusive, a
+    power-of-2 count): 63 compare-exchanges for 16 entries."""
+    if hi > lo:
+        mid = (lo + hi) // 2
+        yield from _sort_pairs(lo, mid)
+        yield from _sort_pairs(mid + 1, hi)
+        yield from _merge_exchange_pairs(lo, hi, 1)
+
+
+def _network_sort(vals: list, cols: list) -> tuple[list, list]:
+    """A power-of-2 count of score vregs and their columns, sorted
+    elementwise by `_beats` (best first)."""
+    v, c = list(vals), list(cols)
+    for i, k in _sort_pairs(0, len(v) - 1):
+        win = _beats(v[i], c[i], v[k], c[k])
+        v[i], v[k] = jnp.where(win, v[i], v[k]), jnp.where(win, v[k], v[i])
+        c[i], c[k] = jnp.where(win, c[i], c[k]), jnp.where(win, c[k], c[i])
+    return v, c
+
+
 def _stream_candidates_kernel(
     rank_ref,
     live_ref,
@@ -1540,11 +1592,15 @@ def _stream_candidates_kernel(
     reductions: each block of `_SLOT_ROWS` rows (lanes) copies and masks the
     128-column chunks its rows see, as there; column ``c`` then streams
     through sublane ``c % 8``, which keeps its stream's `topk` best scores as
-    a sorted list, one vreg per level (columns arrive in increasing order, so
-    a strictly greater score goes first). The 8 lists of a row merge in 3
-    bitonic rounds across sublanes (a top-`topk` of two sorted lists, then a
-    sort of that bitonic list), each round against the lists `d` sublanes
-    on. The same picks bit for bit.
+    a sorted list, one vreg per level. A chunk's `_CHUNK_STREAM` columns of a
+    stream are sorted by a sorting network and merged into the list (a
+    top-`topk` of two sorted lists, then a sort of that bitonic list); with
+    `topk` above `_CHUNK_STREAM` they are inserted one at a time instead
+    (columns arrive in increasing order, so a strictly greater score goes
+    first). The 8 lists of a row merge in 3 such rounds across sublanes,
+    each against the lists `d` sublanes on. Every step orders by `_beats`
+    (score descending, ties to the lower column): the same picks bit for
+    bit.
 
     `group` blocks pick together (their insertion chains interleave), each
     with its own raw chunks (``raw_ref [group, chunks, rows, columns]``).
@@ -1614,30 +1670,24 @@ def _stream_candidates_kernel(
             new_cols.append(c)
         return new_vals, new_cols
 
-    def merge(vals, cols, d):
-        """Each sublane's list merged with the list `d` sublanes on."""
-        # Rolled by 8 - d: sublane s holds sublane (s + d) % 8's list.
-        ov = [pltpu.roll(v, _STREAMS - d, 0) for v in vals]
-        oc = [pltpu.roll(c, _STREAMS - d, 0) for c in cols]
-        # The top `topk` of both, as a bitonic list: level i against the
-        # other list's level topk - 1 - i.
+    def top_of_both(vals, cols, ov, oc):
+        """The top `topk` of two sorted lists, sorted: level i against the
+        other list's level topk - 1 - i (a bitonic list), then its sort."""
         v, c = [], []
         for i in range(topk):
             j = topk - 1 - i
             win = _beats(vals[i], cols[i], ov[j], oc[j])
             v.append(jnp.where(win, vals[i], ov[j]))
             c.append(jnp.where(win, cols[i], oc[j]))
-        dist = topk // 2
-        while dist:
-            for i in range(topk):
-                if i & dist:
-                    continue
-                k = i + dist
-                win = _beats(v[i], c[i], v[k], c[k])
-                v[i], v[k] = jnp.where(win, v[i], v[k]), jnp.where(win, v[k], v[i])
-                c[i], c[k] = jnp.where(win, c[i], c[k]), jnp.where(win, c[k], c[i])
-            dist //= 2
+        _sort_bitonic(v, c)
         return v, c
+
+    def merge(vals, cols, d):
+        """Each sublane's list merged with the list `d` sublanes on."""
+        # Rolled by 8 - d: sublane s holds sublane (s + d) % 8's list.
+        ov = [pltpu.roll(v, _STREAMS - d, 0) for v in vals]
+        oc = [pltpu.roll(c, _STREAMS - d, 0) for c in cols]
+        return top_of_both(vals, cols, ov, oc)
 
     empty = (
         [jnp.full((_STREAMS, _SLOT_ROWS), _NEG_INF, jnp.float32)] * topk,
@@ -1662,20 +1712,55 @@ def _stream_candidates_kernel(
             for b in blocks
         ]
 
-        def chunk(j, lists):
-            lists = list(lists)
-            scores = []
+        def chunk_columns(j):
+            """Each block's chunk ``j``: ``_CHUNK_STREAM`` masked score vregs
+            and their columns, in column order."""
+            out = []
             for slot, b in enumerate(blocks):
                 copy(b, slot, j).wait()
-                scores.append(raw_ref[slot, j].T)  # [columns, rows]
-            for g in range(_SLOT_CHUNK // _STREAMS):
-                col = sub + (j * _SLOT_CHUNK + g * _STREAMS)
-                for slot in range(group):
-                    s = scores[slot][g * _STREAMS : (g + 1) * _STREAMS]
-                    lists[slot] = insert(lists[slot], masked(s, col, nvs[slot]), col)
+                scores = raw_ref[slot, j].T  # [columns, rows]
+                vals, cols = [], []
+                for g in range(_CHUNK_STREAM):
+                    col = sub + (j * _SLOT_CHUNK + g * _STREAMS)
+                    s = scores[g * _STREAMS : (g + 1) * _STREAMS]
+                    vals.append(masked(s, col, nvs[slot]))
+                    cols.append(col)
+                out.append((vals, cols))
+            return out
+
+        def chunk(j, lists):
+            lists = list(lists)
+            columns = chunk_columns(j)
+            for g in range(_CHUNK_STREAM):  # the blocks' chains interleave
+                for slot, (vals, cols) in enumerate(columns):
+                    lists[slot] = insert(lists[slot], vals[g], cols[g])
             return tuple(lists)
 
-        lists = jax.lax.fori_loop(0, chunks_ref[gi], chunk, (empty,) * group)
+        def sorted_chunk(j):
+            out = []
+            for vals, cols in chunk_columns(j):
+                vals, cols = _network_sort(vals, cols)
+                out.append((vals[:topk], cols[:topk]))
+            return out
+
+        def first_chunk(j, lists):
+            return tuple(sorted_chunk(j))
+
+        def next_chunk(j, lists):
+            return tuple(
+                top_of_both(vals, cols, ov, oc)
+                for (vals, cols), (ov, oc) in zip(lists, sorted_chunk(j))
+            )
+
+        num_chunks = chunks_ref[gi]
+        if topk <= _CHUNK_STREAM:
+            # A group whose rows see no column keeps the empty lists.
+            lists = jax.lax.fori_loop(
+                0, jnp.minimum(num_chunks, 1), first_chunk, (empty,) * group
+            )
+            lists = jax.lax.fori_loop(1, num_chunks, next_chunk, lists)
+        else:
+            lists = jax.lax.fori_loop(0, num_chunks, chunk, (empty,) * group)
         # The raw chunks are all read: copy the next group's meanwhile.
         if live:
             pl.when(gi + 1 < live_groups)(functools.partial(start, gi + 1))
