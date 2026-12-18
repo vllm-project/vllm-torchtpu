@@ -94,3 +94,38 @@ def get_fp4_words_op() -> Callable[[torch.Tensor], torch.Tensor]:
         )
     )
     return op
+
+
+@functools.cache
+def get_add_norm_quant_into_op(
+    eps: float, piece: int, pieces: int
+) -> Callable[..., tuple[torch.Tensor, ...]]:
+    """`sp_norm.add_norm_quant_into` of row piece ``piece`` of ``pieces`` as a
+    torch op:
+    (shard, update piece, weight, e4m3 rows, scales) -> the shard, rows and
+    scales with the piece's rows written, in their donated buffers."""
+
+    def _jax(
+        shard: jax.Array,
+        update: jax.Array,
+        weight: jax.Array,
+        q: jax.Array,
+        scale: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        return tuple(
+            sp_norm.add_norm_quant_into(
+                shard, update, weight, q, scale, eps=eps, piece=piece, pieces=pieces
+            )
+        )
+
+    name = f"pallas::minimax_m3_sp_add_norm_quant_into_e{eps!r}_p{piece}of{pieces}"
+    name = name.replace(".", "p").replace("-", "m")
+    op = pallas.jax_op(name, _jax, donate_argnums=(0, 3, 4))
+    op.register_fake(
+        lambda shard, update, weight, q, scale: (
+            torch.empty_like(shard),
+            torch.empty_like(q),
+            torch.empty_like(scale),
+        )
+    )
+    return op

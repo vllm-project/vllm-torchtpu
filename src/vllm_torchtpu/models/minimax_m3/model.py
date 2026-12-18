@@ -61,6 +61,7 @@ from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
 from vllm_torchtpu.models.minimax_m3.moe import GatherRoute, MiniMaxM3MLP, MiniMaxM3MoE
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import (
+    get_add_norm_quant_into_op,
     get_add_norm_quant_op,
     get_fp4_words_op,
 )
@@ -119,6 +120,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
             self._add_norm_quant = get_add_norm_quant_op(eps)
             self._add_norm_rows = get_add_norm_quant_op(eps, res=False)
             self._add_res = get_add_norm_quant_op(eps, rows=False)
+            # One call per row piece of a routed MoE layer's update (`_ffn_sp`).
+            pieces = envs.TPU_MINIMAX_M3_MOE_RS_PIECES
+            self._add_norm_quant_into = [
+                get_add_norm_quant_into_op(eps, i, pieces) for i in range(pieces)
+            ]
             if self.is_moe_layer:
                 self._add_norm_words = get_add_norm_quant_op(eps, words=True, res=False)
                 if envs.TPU_MINIMAX_M3_SP_FP4_GATHER:
@@ -407,11 +413,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
             if isinstance(update, tuple):
-                outs = [
-                    self._add_norm_quant(s, piece, weight)
-                    for s, piece in zip(shard.chunk(len(update)), update)
-                ]
-                shard, q, scale = (torch.cat(out) for out in zip(*outs))
+                q = shard.new_empty(shard.shape, dtype=torch.float8_e4m3fn)
+                scale = shard.new_empty((shard.shape[0], 1), dtype=torch.float32)
+                for i, piece in enumerate(update):
+                    shard, q, scale = self._add_norm_quant_into[i](
+                        shard, piece, weight, q, scale
+                    )
             else:
                 q, scale = self._add_norm_rows(shard, update, weight)
                 (shard,) = self._add_res(shard, update, weight)

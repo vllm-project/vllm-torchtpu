@@ -156,6 +156,84 @@ def add_norm_quant(
     )(shard, update, weight.reshape(1, hidden).astype(jnp.float32))
 
 
+def _into_kernel(eps, piece_ref, shard_ref, upd_ref, w_ref, q_in, scale_in, *outs):
+    del piece_ref, q_in, scale_in  # the block offset; the outputs' buffers
+    _kernel(eps, True, True, None, shard_ref, upd_ref, w_ref, *outs)
+
+
+@functools.partial(
+    jax.jit, static_argnames=("eps", "piece", "pieces", "block_rows", "interpret")
+)
+def add_norm_quant_into(
+    shard: jax.Array,
+    update: jax.Array,
+    weight: jax.Array,
+    q: jax.Array,
+    scale: jax.Array,
+    *,
+    eps: float,
+    piece: int,
+    pieces: int,
+    block_rows: int = BLOCK_ROWS,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`add_norm_quant` of row piece ``piece`` of ``pieces`` (rows ``[piece *
+    P, (piece + 1) * P)``, ``P = S / pieces``) of ``shard [S, H]`` plus that
+    piece's ``update [P, H]``,
+    written over those rows of ``shard`` (the new residual, in place) and of
+    the full-shard e4m3 rows ``q`` and scales ``scale``; every buffer is
+    aliased, so the other rows are kept and the pieces of an update fill one
+    set of outputs with no concatenation after the last. The piece's block
+    offset is an operand, so every piece runs the same kernel (same bits
+    per row as `add_norm_quant`)."""
+    p, hidden = update.shape
+    n = shard.shape[0]
+    tm = _block_rows(p, block_rows)
+    assert p % tm == 0, (p, tm)
+    assert p * pieces == n and 0 <= piece < pieces, (piece, pieces, p, n)
+    blocks = p // tm
+
+    def at(i, off_ref):
+        return (i + off_ref[0], 0)
+
+    row = pl.BlockSpec((tm, hidden), at)
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(blocks,),
+        in_specs=[
+            row,
+            pl.BlockSpec((tm, hidden), lambda i, off_ref: (i, 0)),
+            pl.BlockSpec((1, hidden), lambda i, off_ref: (0, 0)),
+            any_spec,
+            any_spec,
+        ],
+        out_specs=[row, row, pl.BlockSpec((tm, 1), at)],
+    )
+    return pl.pallas_call(
+        functools.partial(_into_kernel, eps),
+        grid_spec=grid_spec,
+        out_shape=[
+            jax.ShapeDtypeStruct((n, hidden), shard.dtype),
+            jax.ShapeDtypeStruct(q.shape, q.dtype),
+            jax.ShapeDtypeStruct(scale.shape, scale.dtype),
+        ],
+        # Operand 0 is the block offset.
+        input_output_aliases={1: 0, 4: 1, 5: 2},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",), vmem_limit_bytes=48 << 20
+        ),
+        interpret=interpret,
+    )(
+        jnp.full((1,), piece * blocks, jnp.int32),
+        shard,
+        update,
+        weight.reshape(1, hidden).astype(jnp.float32),
+        q,
+        scale,
+    )
+
+
 def _block_rows(rows: int, block_rows: int = BLOCK_ROWS) -> int:
     return min(block_rows, rows)
 

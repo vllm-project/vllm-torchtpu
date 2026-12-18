@@ -35,6 +35,7 @@ from vllm_torchtpu.distributed import pallas_all_reduce  # noqa: E402
 from vllm_torchtpu.layers.adapter import token_padding  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import attention as attn_mod  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import model as mm  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.kernels import sp_norm  # noqa: E402
 
 BIG_T = 256  # TP 4: 64-row shards, two 32-row pieces
 
@@ -204,26 +205,35 @@ def test_ffn_pieces_reduce_scatter_through_sp_rows(tp, monkeypatch, op):
 
 def test_entry_norm_takes_update_pieces(tp, monkeypatch):
     """A reduce-scattered update in row pieces (a routed MoE layer's
-    TPU_MINIMAX_M3_MOE_RS_PIECES output): one fused pass per piece, the
-    joined update's bits."""
+    TPU_MINIMAX_M3_MOE_RS_PIECES output): one fused pass per piece into one
+    set of outputs, the joined update's bits."""
     base._set_env(monkeypatch, TPU_MINIMAX_M3_SP_FUSED_NORM=True)
     layer = base._layer(1, 0, tp, fused=True)
-    rows = []
+    pieces = []
 
-    def counted(shard, update, weight):
-        rows.append(shard.shape[0])
-        return base._fused_norm_op(shard, update, weight)
+    def into(i):
+        def op(shard, piece, weight, q, scale):
+            pieces.append(i)
 
-    layer._add_norm_quant = counted
+            def fn(*args):
+                return sp_norm.add_norm_quant_into(
+                    *args, eps=base.EPS, piece=i, pieces=4, interpret=True
+                )
+
+            return base._jax_call(fn, shard, piece, weight, q, scale)
+
+        return op
+
+    layer._add_norm_quant_into = [into(i) for i in range(4)]
     shard = base._randn((512, base.H), ("shard",)).to(torch.bfloat16)
     update = base._randn((512, base.H), ("update",)).to(torch.bfloat16)
     norm = layer.input_layernorm
     want = layer._norm_gather(norm, shard, update, True, True, shard_rows=True)
-    assert rows == []
+    assert pieces == []
     got = layer._norm_gather(
         norm, shard, tuple(update.chunk(4)), True, True, shard_rows=True
     )
-    assert rows == [128] * 4
+    assert pieces == [0, 1, 2, 3]
     torch.testing.assert_close(got[0], want[0], rtol=0, atol=0)
     assert torch.equal(got[1].q.view(torch.uint8), want[1].q.view(torch.uint8))
     torch.testing.assert_close(got[1].scale, want[1].scale, rtol=0, atol=0)
