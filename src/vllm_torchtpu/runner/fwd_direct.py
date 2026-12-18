@@ -178,7 +178,7 @@ def install_runtime_wrapper_recorder() -> None:
 # --- key and sources --------------------------------------------------------
 
 _SCALARS = (int, float, str, bool, enum.Enum)
-_DEPTH = 4
+_DEPTH = 6
 _FIELDS: dict[type, tuple[str, ...]] = {}
 
 
@@ -284,10 +284,15 @@ def _walk(
     elif dataclasses.is_dataclass(obj):
         for n in _field_names(obj):
             _walk(getattr(obj, n, None), steps + ((1, n),), out, depth - 1, seen)
+    elif isinstance(getattr(obj, "__dict__", None), dict) and not isinstance(obj, (torch.nn.Module, type)):
+        # plain metadata objects (not dataclasses): their instance attributes
+        for n, v in list(vars(obj).items()):
+            if not n.startswith("__"):
+                _walk(v, steps + ((1, n),), out, depth - 1, seen)
 
 
 def _sources(kwargs: dict[str, Any], md: Any) -> dict[int, tuple]:
-    """id(tensor) -> (root, steps); root 0 = forward kwargs, 1 = attn_metadata."""
+    """id(tensor) -> (root, steps); root 0 = forward kwargs, 1 = attn_metadata, 2 = the rest of the forward context."""
     out: dict[int, tuple] = {}
     for k, v in kwargs.items():
         if isinstance(v, torch.Tensor):
@@ -296,12 +301,33 @@ def _sources(kwargs: dict[str, Any], md: Any) -> dict[int, tuple]:
     _walk(md, (), found, _DEPTH, set())
     for i, steps in found.items():
         out.setdefault(i, (1, steps))
+    # root 2: the rest of vLLM's forward context (e.g. KV connector / offload step metadata read by the model)
+    fc = _forward_context()
+    if fc is not None:
+        found = {}
+        _walk(fc, (), found, _DEPTH, {id(md)} if md is not None else set())
+        for i, steps in found.items():
+            out.setdefault(i, (2, steps))
     return out
+
+
+def _forward_context() -> Any:
+    try:
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+    except ImportError:
+        return None
+    return get_forward_context() if is_forward_context_available() else None
+
+
+def _arg_desc(x: Any) -> str:
+    if isinstance(x, torch.Tensor):
+        return f"tensor{tuple(x.shape)} {x.dtype} id {id(x) & 0xFFFFFF:06x}"
+    return f"{type(x).__name__} {str(x)[:40]}"
 
 
 def _resolve(kwargs: dict[str, Any], md: Any, src: tuple) -> Any:
     root, steps = src
-    obj = kwargs if root == 0 else md
+    obj = kwargs if root == 0 else md if root == 1 else _forward_context()
     try:
         for kind, k in steps:
             obj = obj[k] if kind == 0 else getattr(obj, k)
@@ -569,7 +595,7 @@ class _Plan:
             got = other.resolve(kwargs, md, theirs)
             for i, (a, b) in enumerate(zip(want, got)):
                 if not _same(a, b):
-                    return f"{what} {i} is another object or value"
+                    return f"{what} {i} is another object or value ({_arg_desc(a)} vs {_arg_desc(b)}, slot {mine[i][0]})"
         return None
 
 
