@@ -83,3 +83,40 @@ def test_torchrun_worker_env_in_child_prepares_only_in_the_child(monkeypatch, tm
     assert "TORCH_TPU_TOPOLOGY" not in os.environ
     # The child writes its changes only, not the whole environment.
     assert all("kept" not in path.read_text() for path in tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_isolated_test_worker_flushes_dynamo_and_gc_before_return(monkeypatch, fail):
+    """_isolated_test_worker resets Dynamo and collects cycles before exit."""
+    import gc
+    import queue
+    import weakref
+
+    resets = []
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: resets.append("reset"))
+
+    class _Node:
+        pass
+
+    ref_holder: list[weakref.ref[_Node]] = []
+
+    def target():
+        a, b = _Node(), _Node()
+        a.other = b  # type: ignore[attr-defined]
+        b.other = a  # type: ignore[attr-defined]
+        ref_holder.append(weakref.ref(a))
+        if fail:
+            raise RuntimeError("boom")
+
+    results: queue.Queue = queue.Queue()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        tpu_test_utils._isolated_test_worker(target, results)
+        assert resets == ["reset"]
+        assert ref_holder[0]() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+    status, _ = results.get_nowait()
+    assert status == ("ERROR" if fail else "OK")

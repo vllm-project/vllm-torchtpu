@@ -380,7 +380,11 @@ class MuseSparkForConditionalGeneration(
             max_tokens, self._max_audio_items, max_step_tokens
         ):
             wav = torch.zeros(bucket * tower.patch_size * tower.data_channels)
-            self._encode_audio([wav] * batch)
+            outputs = self._encode_audio([wav] * batch)
+            if outputs and outputs[0].device.type == "tpu":
+                # AutoEncoder submits with wait=False; finish compiling each shape
+                # before returning so warmup timing and cache stats include it.
+                synchronize_tensors(outputs)
 
     def _run_dp_sharded_navit(
         self,

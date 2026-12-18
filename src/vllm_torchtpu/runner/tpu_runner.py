@@ -7184,6 +7184,7 @@ class TPUModelRunner(GPUModelRunner):
             self._token_padding_state = token_padding.TokenPaddingState.create(
                 max_padded_tokens,
                 self.device,
+                retain_host=lambda host: retain_h2d_source(self, host),
                 **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
