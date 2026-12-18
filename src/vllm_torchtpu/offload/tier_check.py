@@ -185,6 +185,7 @@ class TierCheck:
             try:
                 self._digests[key] = self.digest(name, block)
             except Exception:  # a diagnostic never fails the step
+                self._digests.pop(key, None)
                 self._error(name, "store", key, block)
         for name, key, block in loads:
             if name not in self._regions:

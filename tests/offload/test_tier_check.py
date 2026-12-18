@@ -230,6 +230,25 @@ def test_check_bf16_two_byte_region_and_error_and_unknown_class(monkeypatch):
     bad.run([("gdn", b"k1", 0)], [("gdn", b"k2", 1)])
     assert bad.take_counts() == {"gdn": [0, 0, 0, 2]}
 
+    # Failed re-save readback clears stale digest (load counts missing, not mismatched).
+    fail_read = False
+
+    def _flaky_rows(reg, first, count):
+        if fail_read:
+            raise RuntimeError("transient readback error")
+        return _cpu_rows(reg, first, count)
+
+    stale = TierCheck({"gdn": [region]}, {"gdn": 4096}, 0, _flaky_rows)
+    stale.run([("gdn", b"k_resave", 0)], [])
+    assert b"k_resave" in stale._digests
+    fail_read = True
+    stale.run([("gdn", b"k_resave", 1)], [])
+    assert b"k_resave" not in stale._digests
+    assert stale.take_counts() == {"gdn": [0, 0, 0, 1]}
+    fail_read = False
+    stale.run([], [("gdn", b"k_resave", 1)])
+    assert stale.take_counts() == {"gdn": [0, 0, 1, 0]}
+
 
 def test_build_tier_check_selects_whole_storage_and_rejects_missing(monkeypatch):
     from vllm.distributed import parallel_state
@@ -243,9 +262,7 @@ def test_build_tier_check_selects_whole_storage_and_rejects_missing(monkeypatch)
     from vllm_torchtpu.offload.raiden_connector import _build_tier_check
     from vllm_torchtpu.offload.tier_classes import TierClass, TierPlan
 
-    monkeypatch.setattr(
-        parallel_state, "get_world_group", lambda: NS(rank_in_group=3)
-    )
+    monkeypatch.setattr(parallel_state, "get_world_group", lambda: NS(rank_in_group=3))
     monkeypatch.setattr(model_hooks, "_DMA_ROW_GATHER", lambda *a, **k: None)
     monkeypatch.setattr(model_hooks, "_AUTO_REGISTERED", True)
 
