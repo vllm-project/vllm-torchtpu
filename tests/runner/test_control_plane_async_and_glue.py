@@ -110,7 +110,7 @@ def test_apply_kv_cache_block_copies_vectorized_split_and_offsets():
     runner.mamba_slot_read_offsets[3] = 2
     runner.mamba_slot_read_offsets[5] = 1
     pool0 = torch.zeros((16, 4), dtype=torch.float32)
-    runner.kv_caches = [pool0]
+    runner.kv_cache_raw_tensors = [pool0]
 
     captured_copy = []
     copies = [
@@ -203,6 +203,9 @@ def test_qwen38_driver_defaults_whole_above_to_stock_for_v7x_vmem_safety(monkeyp
     """Regression guard: whole=1 defaults wholeabove to 'stock' so b96/b128
     route to stock backbone instead of compiling 96/128-row segment kernels
     that exceed TPU v7x's 63 MiB Scoped VMEM limit (67.9 MiB at 96 rows)."""
+    import inspect
+    import re
+
     from vllm_torchtpu import envs
     from vllm_torchtpu.megakernel_runtime import qwen38_driver as qdrv
 
@@ -212,7 +215,11 @@ def test_qwen38_driver_defaults_whole_above_to_stock_for_v7x_vmem_safety(monkeyp
     monkeypatch.setattr(envs, "VLLM_TPU_MK_ALLOW_FALLBACK", False, raising=False)
     monkeypatch.setattr(envs, "VLLM_TPU_MK_TRYFWD_LEAN", True, raising=False)
 
-    assert qdrv._parse_str(envs.VLLM_TPU_MEGAKERNEL, "wholeabove", "stock") == "stock"
+    m_above = re.search(
+        r'self\.whole_above\s*=\s*"([^"]+)"',
+        inspect.getsource(qdrv.Qwen38SegmentDriver.__init__),
+    )
+    assert m_above is not None and m_above.group(1) == "stock"
 
     calls = []
     drv = object.__new__(qdrv.Qwen38SegmentDriver)
@@ -220,7 +227,7 @@ def test_qwen38_driver_defaults_whole_above_to_stock_for_v7x_vmem_safety(monkeyp
         buckets=qdrv.DEFAULT_BUCKETS,
         whole=True,
         whole_max_rows=64,
-        whole_above=qdrv._parse_str(envs.VLLM_TPU_MEGAKERNEL, "wholeabove", "stock"),
+        whole_above=m_above.group(1),
         whole_cap=262144,
         whole_dry=False,
         whole_program=lambda **kw: (
@@ -374,15 +381,17 @@ def test_step_glue_and_draft_helpers_use_direct_dispatch_without_dynamo_reentry(
     assert torch.equal(bt1, bt2) and torch.equal(tt1, tt2)
 
     next_tokens = torch.tensor([[10, 11, -1, -1], [20, -1, -1, -1]], dtype=torch.int32)
-    draft_tokens = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
+    lp_bonus_idx = torch.tensor([3, 7], dtype=torch.int64)
+    draft_lengths = torch.tensor([3, 3], dtype=torch.int32)
+    final_logits_idx = torch.arange(8, dtype=torch.int64)
     r_lp, fn_lp = _region_and_callable(
         TPUModelRunner.spec_logprob_row_tokens, bind=runner
     )
-    (lp1, cnt1), (lp2, cnt2) = _assert_direct_only(
+    lp1, lp2 = _assert_direct_only(
         r_lp,
-        lambda: fn_lp(next_tokens, draft_tokens, 2, 8),
+        lambda: fn_lp(next_tokens, lp_bonus_idx, draft_lengths, final_logits_idx),
     )
-    assert torch.equal(lp1, lp2) and torch.equal(cnt1, cnt2)
+    assert torch.equal(lp1, lp2)
 
     # 2. Rejection sampler helpers
     accepted = torch.tensor([[True, False, True], [True, True, True]])
