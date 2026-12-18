@@ -28,6 +28,11 @@ logger = init_logger(__name__)
 # Resolved once, at import, so the compiled forward never reads the
 # environment.
 _ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
+# Rows up to which the bias-corrected router gathers its weights inside the
+# top-k kernel. Above it the XLA gather stays: at 8192 rows XLA offloads it to
+# the SparseCore, where it mostly overlaps the TensorCore, and the fused
+# kernel measured slower (384 experts: 58.0 vs 41.8 us).
+_SELECT_GATHER_MAX_ROWS = 256
 
 
 def _get_topk_weights_dtype(
@@ -352,7 +357,7 @@ def select_experts(
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias
-        if _ROUTER_TOPK == "rowmax":
+        if _ROUTER_TOPK == "rowmax" and scores.shape[0] <= _SELECT_GATHER_MAX_ROWS:
             topk_weights, topk_ids = rowmax_select_gather(
                 scores_for_choice, scores, topk
             )
