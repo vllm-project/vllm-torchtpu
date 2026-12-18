@@ -35,7 +35,7 @@ dependencies = [
     # torch==2.13.0 above; a mismatched pair fails at operator-registration time,
     # not at install time.
     "torchvision==0.28.0",
-    "torch_tpu==0.2.0",
+    "torch_tpu==0.3.0",
     # High-bandwidth PJRT raw-transfer / KV-cache DMA engine backing the
     # raiden KV connector (disaggregated serving) and host KV offload; the
     # import name is `tpu_sync`. The wheel bundles one extension per
@@ -43,6 +43,8 @@ dependencies = [
     # installed torch at import time. Published to PyPI as nightly .dev
     # pre-releases, so it needs no registry source below. Currently published
     # for x86_64 only.
+    # TODO(google/tpu-sync#1649): Verify this wheel against the pinned
+    # torch_tpu's XLA revision once the disagg suites pass on this pin.
     "tpu-sync-torch==0.1.2.dev20261215081910; platform_machine == 'x86_64'",
     # Imported directly by src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py and
     # qwen4_exp/, so declared here rather than leaned on as a vLLM transitive.

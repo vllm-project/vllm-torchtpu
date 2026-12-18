@@ -2800,3 +2800,66 @@ def test_dsv4_dspark_performance_greedy(
         async_scheduling=False,
         extra_kwargs=_dsv4_dspark_kwargs(),
     )
+
+
+# Kimi-K3 with its separate DSpark draft, Inferact/Kimi-K3-DSpark. The draft
+# is a K3DSparkModel checkpoint, so this is the only case that loads the TPU
+# K3 draft class through vLLM's draft-model path. The 75%-pruned target fits
+# one v7x host at tp=8 with expert parallelism. At ~443 GiB it does not fit
+# an agent's disk, so it streams from GCS through runai, as the
+# k3-pruned75 integration lane does; KIMI_K3_PRUNED75_MODEL points elsewhere
+# off CI. The draft was trained on the full model, so acceptance on the
+# pruned one is low; the test checks that the draft loads and leaves greedy
+# output unchanged.
+K3_DSPARK_MODEL = os.environ.get(
+    "KIMI_K3_PRUNED75_MODEL", "gs://tpu-commons-ci/moonshootai/kimi/k3-pruned75"
+)
+K3_DSPARK_DRAFT = "Inferact/Kimi-K3-DSpark"
+K3_DSPARK_TP_SIZE = 8
+# K as configs/kimi-k3-tp32-ep-agentx.sh deploys it.
+K3_DSPARK_NUM_SPECULATIVE_TOKENS = 7
+
+
+def _k3_dspark_kwargs() -> dict:
+    return {
+        "tensor_parallel_size": K3_DSPARK_TP_SIZE,
+        "enable_expert_parallel": True,
+        "enable_ep_weight_filter": True,
+        "trust_remote_code": True,
+        "language_model_only": True,
+        "limit_mm_per_prompt": {"image": 0, "video": 0},
+        # Both the target and the draft load through runai; the limit caps
+        # its host buffer, as in the integration lane.
+        "load_format": "runai_streamer",
+        "model_loader_extra_config": {"memory_limit": 16 * 1024**3},
+        "kv_cache_dtype": "fp8",
+        "block_size": 256,
+        "gpu_memory_utilization": 0.85,
+        "enable_prefix_caching": False,
+    }
+
+
+@pytest.mark.nightly
+@pytest.mark.multichip
+# 34 minutes on one v7x host, most of it two loads and two compiles of
+# the pruned target, one per engine.
+@pytest.mark.timeout(5400)
+def test_k3_dspark_correctness_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+    sampling_config: SamplingParams,
+):
+    """DSpark on Kimi-K3 must not change greedy output, and its separate
+    draft checkpoint must load."""
+    _require_chips_for_dp(1, K3_DSPARK_TP_SIZE)
+    _test_correctness_helper(
+        monkeypatch,
+        sampling_config,
+        K3_DSPARK_MODEL,
+        {
+            "method": "dspark",
+            "model": K3_DSPARK_DRAFT,
+            "num_speculative_tokens": K3_DSPARK_NUM_SPECULATIVE_TOKENS,
+        },
+        async_scheduling=False,
+        extra_kwargs=_k3_dspark_kwargs(),
+    )
