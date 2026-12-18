@@ -901,8 +901,21 @@ def patch_draft_tier() -> None:
         _install_tier(self, kv_cache_config)
 
     def _lookup(self, req_status, *args, **kwargs):
-        out = super(cls, self)._lookup(req_status, *args, **kwargs)
-        if draft_tier_config_indices(self):
+        draft = draft_tier_config_indices(self)
+        hidden: list = []
+        loading = self._chunks_being_loaded if draft else None
+        if loading:
+            for i in draft:
+                for key in req_status.group_states[i].offload_keys:
+                    if key in loading:
+                        loading.remove(key)
+                        hidden.append(key)
+        try:
+            out = super(cls, self)._lookup(req_status, *args, **kwargs)
+        finally:
+            if hidden and loading is not None:
+                loading.update(hidden)
+        if draft:
             req = req_status.req
             if out is None:
                 setattr(req, TIER_ATTR, None)
