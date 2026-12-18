@@ -1,0 +1,250 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Topology-staged collectives over the 32 TensorCores of a 2x2x4 tpu7x slice.
+
+A device is (core, x, y, z): two TensorCores per chip, chips on a 2x2x4 torus.
+XLA's all-gather of a decode-sized block over 32 devices is a 31-step ring; a
+one-shot kernel (every rank DMAs its block to every peer) is limited by the
+multi-hop torus traffic and sends each block across a chip boundary twice,
+once per core. Here data moves in a few stages, each over one group of axes:
+a rank exchanges what it holds with the other members of its group, so every
+stage multiplies the blocks held by the group size. With stages (z), (x, y),
+(core) the z ring moves single blocks, the four chips of an x-y plane then
+exchange theirs, and the die-to-die link takes the largest transfer.
+
+Blocks are staged in "q order", the first stage's axes varying fastest, so
+each stage sends one contiguous range of blocks per peer. Every rank of the
+EP mesh gets a table row (`layout`): its q, the mesh index of each peer of
+each stage (offset d = 1 .. g-1 in the stage's mixed-radix index) and those
+peers' q. The output is copied to mesh order when it differs from q order.
+
+Protocol: at entry every rank signals the barrier semaphore once on each peer
+and waits for as many signals before its first remote copy, so every peer is
+inside the kernel and its buffers are live; the default all-device entry
+barrier is skipped for that reason. A stage's copies land in the sender's own
+block range, each peer on its own semaphore, and a stage starts only after
+the previous stage's receives. Every send is waited before exit.
+"""
+
+import functools
+from collections.abc import Sequence
+
+import jax
+import numpy as np
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+NUM_DEVICES = 32
+AXIS_SIZES = {"core": 2, "x": 2, "y": 2, "z": 4}
+# Each stage is a tuple of axes. Chained bf16 gathers of 2 rows of 8192 per
+# device, us per call: z | x,y | core 17.2-18.5, z | y | x | core 20.1-22.0,
+# z,x,y | core 20.4-22.6, core | x | y | z 36.5-37.1, XLA's ring 42.5.
+DEFAULT_STAGES = (("z",), ("x", "y"), ("core",))
+ALL_GATHER_COLLECTIVE_ID = 7
+_MESH = pl.DeviceIdType.MESH
+_ROW_WIDTH = 64
+_VMEM_LIMIT_BYTES = 48 << 20
+# Headroom under the limit for Mosaic's own scratch.
+_VMEM_SLACK_BYTES = 8 << 20
+
+
+def _size(stage: Sequence[str]) -> int:
+    return int(np.prod([AXIS_SIZES[a] for a in stage]))
+
+
+def _q_index(c: dict[str, int], stages) -> int:
+    q, stride = 0, 1
+    for stage in stages:
+        for a in stage:
+            q += c[a] * stride
+            stride *= AXIS_SIZES[a]
+    return q
+
+
+def unsupported_reason(devices) -> str | None:
+    """Why the devices are not the 32 TensorCores of a 2x2x4 slice, or None."""
+    if len(devices) != NUM_DEVICES:
+        return f"{len(devices)} devices, not {NUM_DEVICES}"
+    if any(getattr(d, "coords", None) is None for d in devices):
+        return "the devices have no torus coordinates"
+    axes = [sorted({int(d.coords[a]) for d in devices}) for a in range(3)]
+    if tuple(map(len, axes)) != (2, 2, 4):
+        return f"chip coordinates {axes} are not a 2x2x4 torus"
+    seen = {(*map(int, d.coords), int(d.core_on_chip)) for d in devices}
+    if len(seen) != NUM_DEVICES or {c[3] for c in seen} != {0, 1}:
+        return "devices are not two TensorCores on each of 16 chips"
+    return None
+
+
+def device_coords(devices) -> list[dict[str, int]]:
+    """(core, x, y, z) of each device, 0-based, for devices that pass
+    `unsupported_reason`."""
+    if reason := unsupported_reason(devices):
+        raise ValueError(reason)
+    axes = [sorted({int(d.coords[a]) for d in devices}) for a in range(3)]
+    return [
+        dict(
+            core=int(d.core_on_chip),
+            x=axes[0].index(int(d.coords[0])),
+            y=axes[1].index(int(d.coords[1])),
+            z=axes[2].index(int(d.coords[2])),
+        )
+        for d in devices
+    ]
+
+
+def layout(coords: Sequence[dict[str, int]], stages=DEFAULT_STAGES):
+    """Per mesh index m: (int32 table [32, 64] whose row m is rank m's q, its
+    peers' mesh indices stage by stage, then those peers' q; the q of every
+    mesh index)."""
+    if sorted(a for st in stages for a in st) != sorted(AXIS_SIZES):
+        raise ValueError(f"stages {stages} must name each axis once")
+    where = {tuple(sorted(c.items())): m for m, c in enumerate(coords)}
+    npeer = sum(_size(st) - 1 for st in stages)
+    table = np.zeros((NUM_DEVICES, _ROW_WIDTH), np.int32)
+    qs = []
+    for m, c in enumerate(coords):
+        peers, peer_qs = [], []
+        for stage in stages:
+            g = _size(stage)
+            idx, stride = 0, 1
+            for a in stage:
+                idx += c[a] * stride
+                stride *= AXIS_SIZES[a]
+            for d in range(1, g):
+                j, pc = (idx + d) % g, dict(c)
+                for a in stage:
+                    pc[a], j = j % AXIS_SIZES[a], j // AXIS_SIZES[a]
+                peers.append(where[tuple(sorted(pc.items()))])
+                peer_qs.append(_q_index(pc, stages))
+        qs.append(_q_index(c, stages))
+        table[m, : 1 + 2 * npeer] = [qs[-1], *peers, *peer_qs]
+    return table, tuple(qs)
+
+
+def _stage_layout(stages):
+    """[(group size, first peer column)] and the peer count."""
+    out, col = [], 1
+    for stage in stages:
+        out.append((_size(stage), col))
+        col += _size(stage) - 1
+    return out, col - 1
+
+
+def _semaphores(stages):
+    return pltpu.SemaphoreType.DMA((len(stages), max(_size(st) for st in stages) - 1))
+
+
+def _signal_peers(row, npeer):
+    barrier = pltpu.get_barrier_semaphore()
+    for c in range(npeer):
+        pl.semaphore_signal(barrier, 1, device_id=(row[1 + c],), device_id_type=_MESH)
+    return barrier
+
+
+def _gather_stages(row, blocks, stages, send_sems, recv_sems, sends):
+    """The all-gather stages over blocks(lo, n), a ref of n blocks from lo:
+    this rank holds block row[0] on entry and every block on exit."""
+    q = row[0]
+    held = 1
+    for s, (g, col) in enumerate(_stage_layout(stages)[0]):
+        mine = blocks((q // held) * held, held)
+        for k in range(g - 1):
+            copy = pltpu.make_async_remote_copy(
+                mine,
+                mine,
+                send_sems.at[s, k],
+                recv_sems.at[s, k],
+                device_id=(row[col + k],),
+                device_id_type=_MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        for k in range(g - 1):
+            some = blocks(0, held)
+            pltpu.make_async_copy(some, some, recv_sems.at[s, k]).wait()
+        held *= g
+
+
+def _all_gather_kernel(
+    row, x_ref, o_ref, send_sems, recv_sems, *maybe_stg, stages, perm
+):
+    stg = maybe_stg[0] if maybe_stg else o_ref
+    _, npeer = _stage_layout(stages)
+    barrier = _signal_peers(row, npeer)
+    stg[row[0]] = x_ref[...]
+    pl.semaphore_wait(barrier, npeer)
+    sends = []
+    _gather_stages(
+        row, lambda lo, n: stg.at[pl.ds(lo, n)], stages, send_sems, recv_sems, sends
+    )
+    if perm is not None:
+        for m in range(NUM_DEVICES):
+            o_ref[m] = stg[perm[m]]
+    for copy in sends:
+        copy.wait_send()
+
+
+def _padded_block_bytes(shape: Sequence[int], dtype) -> int:
+    """VMEM bytes of one [r, h] block: rows to whole sublane tiles (16 for
+    bf16), lanes to 128."""
+    itemsize = np.dtype(dtype).itemsize
+    sublanes = 8 * max(1, 4 // itemsize)
+    rows = -(-shape[0] // sublanes) * sublanes
+    lanes = -(-shape[1] // 128) * 128
+    return rows * lanes * itemsize
+
+
+def all_gather_fits(shape: Sequence[int], dtype, qs: Sequence[int]) -> bool:
+    """Whether `all_gather` of a block of `shape` fits its VMEM limit: the
+    block, the gathered output and, when q order is not mesh order, the
+    staging copy all live in VMEM."""
+    copies = 1 + NUM_DEVICES * (1 if tuple(qs) == tuple(range(NUM_DEVICES)) else 2)
+    need = copies * _padded_block_bytes(shape, dtype)
+    return need <= _VMEM_LIMIT_BYTES - _VMEM_SLACK_BYTES
+
+
+def all_gather(
+    x: jax.Array,
+    row: jax.Array,
+    qs: Sequence[int],
+    *,
+    stages=DEFAULT_STAGES,
+    collective_id: int = ALL_GATHER_COLLECTIVE_ID,
+) -> jax.Array:
+    """This rank's block x ([r, h]) gathered from the 32 ranks of the mesh
+    axis -> [32, r, h] in mesh order. Call inside shard_map over that axis;
+    row: this rank's int32 row of `layout(coords, stages)`, qs its q list.
+    The block must pass `all_gather_fits`."""
+    perm = None if tuple(qs) == tuple(range(NUM_DEVICES)) else tuple(int(q) for q in qs)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    scratch = [_semaphores(stages), _semaphores(stages)]
+    if perm is not None:
+        scratch.append(pltpu.VMEM((NUM_DEVICES, *x.shape), x.dtype))
+    return pl.pallas_call(
+        functools.partial(_all_gather_kernel, stages=tuple(stages), perm=perm),
+        out_shape=jax.ShapeDtypeStruct((NUM_DEVICES, *x.shape), x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            skip_device_barrier=True,
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        ),
+        name=f"staged_all_gather-r_{x.shape[0]}-h_{x.shape[1]}",
+    )(row, x)

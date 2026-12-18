@@ -29,6 +29,7 @@ the ids it could and could not see, rather than letting a caller build a mesh
 that silently addresses the wrong device.
 """
 
+import functools
 from typing import Any
 
 import torch
@@ -367,6 +368,21 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     )
     _MESH_CACHE[cache_key] = mesh
     return mesh
+
+
+def mesh_device_attributes(mesh: Any) -> list[Any]:
+    """Each device of `mesh` (in mesh order) as its rank's PJRT client reports
+    it: id, coords, core_on_chip. `get_pallas_mesh`'s devices carry only ids.
+    Collective on the first call: call it on every rank, outside Dynamo."""
+    by_id = {int(d.id): d for d in _global_device_attributes()}
+    return [by_id[int(d.id)] for d in mesh.devices.flat]
+
+
+@functools.cache
+def _global_device_attributes() -> tuple[Any, ...]:
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    return tuple(tpu_distributed.global_device_attributes())
 
 
 def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:

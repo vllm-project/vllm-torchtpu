@@ -69,7 +69,13 @@ def _layer(experts=4, hidden=8, inter=16, **overrides):
 
 
 def _prebuild(
-    layer, *, has_mesh=True, ep_order=(0, 1), build_op=None, additional_config=None
+    layer,
+    *,
+    has_mesh=True,
+    ep_order=(0, 1),
+    build_op=None,
+    additional_config=None,
+    mesh_devices=None,
 ):
     """Call prebuild with the distributed lookups and the op build stubbed."""
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP}) if has_mesh else None
@@ -83,8 +89,21 @@ def _prebuild(
         patch.object(bridge, "ep_mesh_index", return_value=1),
         patch.object(bridge, "ep_rank_order", return_value=ep_order),
         patch.object(bridge, "_build_op", side_effect=build_op),
+        patch.object(
+            bridge, "mesh_device_attributes", return_value=list(mesh_devices or [])
+        ),
     ):
         return bridge.prebuild_routing_moe(layer, activation="silu")
+
+
+def _slice_2x2x4():
+    """The 32 TensorCores of a 2x2x4 slice, as their PJRT clients report them."""
+    return [
+        SimpleNamespace(
+            id=i, coords=((i // 2) % 2, (i // 4) % 2, i // 8), core_on_chip=i % 2
+        )
+        for i in range(32)
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -179,6 +198,37 @@ def test_sequence_parallel_builds_a_replicated_token_op(min_tokens):
         return
     assert replicated == "op1"
     assert [(args[3], args[4]) for args in seen] == [(True, False), (True, True)]
+
+
+@pytest.mark.parametrize(
+    "flag, devices, staged",
+    [(True, _slice_2x2x4(), True), (False, _slice_2x2x4(), False), (True, [], False)],
+    ids=["slice", "flag_off", "other_mesh"],
+)
+def test_replicated_op_gathers_on_staged_tp32_on_a_2x2x4_slice(flag, devices, staged):
+    """The replicated-token op's output all-gather runs on staged_tp32 only
+    with the flag and a mesh of a 2x2x4 slice's 32 TensorCores, read from the
+    devices' reported coordinates."""
+    seen = []
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    with (
+        patch.object(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 256),
+        patch.object(envs, "TPU_STAGED_TP32_COLLECTIVES", flag),
+    ):
+        _prebuild(
+            layer,
+            build_op=lambda *args, **kw: seen.append(args) or "op",
+            additional_config={"tpu_moe_remote_scatter": True},
+            mesh_devices=devices,
+        )
+    assert seen[0][5] is staged
+
+
+def test_owned_rows_config_leaves_the_output_collective_out():
+    from tokamax._src.ops.experimental.routing_moe.layer import config as tk_config
+
+    cfg = object.__new__(bridge._OwnedRowsConfig)
+    assert cfg.output_collective == tk_config.OutputCollective.NONE
 
 
 def test_replicated_tokens_run_the_replicated_op():

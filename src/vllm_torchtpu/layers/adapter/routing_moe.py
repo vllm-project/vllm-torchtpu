@@ -30,7 +30,9 @@ results, and remote scatter is refused. Under MoE SP, buckets that keep every
 token on every rank (TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS) run a second op
 built for replicated tokens, inside `replicated_tokens()`: remote scatter then
 sends each row to the rank that owns its token's shard, and the op all-gathers
-the shards.
+the shards: on the 32 TensorCores of a 2x2x4 tpu7x slice with the staged
+all-gather of kernels/collectives/staged_tp32.py (TPU_STAGED_TP32_COLLECTIVES),
+elsewhere with XLA's.
 
 The experts are picked before the op by the shared router
 (moe_routing.route). The whole layer is one op over the EP mesh that takes
@@ -38,6 +40,7 @@ this rank's tokens and returns this rank's tokens, built at weight load.
 """
 
 import contextlib
+import dataclasses
 import functools
 from collections.abc import Iterator
 from typing import Any
@@ -45,8 +48,13 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import torch
+from tokamax._src.ops.experimental.routing_moe.common import arg as tk_arg
+from tokamax._src.ops.experimental.routing_moe.common import (
+    extended_tpu_info as tk_tpu_info,
+)
 from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
+from tokamax._src.ops.experimental.routing_moe.layer import config as tk_config
 from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
@@ -63,7 +71,9 @@ from vllm_torchtpu.distributed.ep_mesh import (
     build_ep_mesh,
     ep_mesh_index,
     ep_rank_order,
+    mesh_device_attributes,
 )
+from vllm_torchtpu.kernels.collectives import staged_tp32
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
 
@@ -169,11 +179,110 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
     )
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _OwnedRowsConfig(tk_config.RoutingMoEConfig):
+    """tokamax's config with the output collective left to the caller: each
+    device returns the rows its remote scatter combined."""
+
+    @property
+    def output_collective(self) -> tk_config.OutputCollective:
+        return tk_config.OutputCollective.NONE
+
+
+# Mirrors tk_modular.routing_moe (tokamax 0.0.19.dev20261210) for replicated
+# tokens with remote scatter: the same spec, plan and shard_map around
+# _routing_moe_local, with its output collective (an all-gather) left out of
+# the config and run by staged_tp32 after it.
+def _replicated_routing_moe_staged(
+    x,
+    topk_weights,
+    topk_ids,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    ep_shard_idx,
+    *,
+    mesh,
+    spec,
+    plan,
+    gather_layout,
+):
+    """tk_modular.routing_moe for replicated tokens with remote scatter, whose
+    output all-gather runs on staged_tp32 instead of XLA's ring."""
+    moe_spec = tk_moe_spec.RoutingMoESpec.create(
+        x=tk_spec.ActivationSpec(
+            row_size=x.shape[0], col_size=x.shape[1], dtype=x.dtype, quant=None
+        ),
+        topk=topk_ids.shape[1],
+        w1=tk_arg.SingleWeightWrapper.create(
+            w1, w1_scale, None, fused_gate_up=True
+        ).spec,
+        w2=tk_arg.SingleWeightWrapper.create(w2, w2_scale, None).spec,
+        activation=spec.activation,
+        mesh=mesh,
+        ep_axis=spec.ep_axis,
+        tp_axis=spec.tp_axis,
+        use_sp=False,
+        reduce_output=True,
+    )
+    cfg = _OwnedRowsConfig(
+        spec=moe_spec,
+        plan=tk_plan.ResolvedMoEPlan.create(
+            plan,
+            spec=moe_spec,
+            tpu_info=tk_tpu_info.get_extended_tpu_info(mesh=mesh),
+        ),
+    )
+    table, qs = gather_layout
+
+    def local(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx):
+        rows = tk_modular._routing_moe_local(
+            x,
+            topk_weights,
+            topk_ids,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            None,
+            None,
+            ep_shard_idx,
+            cfg=cfg,
+        )
+        row = jnp.asarray(table)[ep_shard_idx[0]]
+        gathered = staged_tp32.all_gather(rows, row, qs)
+        return gathered.reshape(-1, rows.shape[1])
+
+    return jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(
+            moe_spec.act_pspec,
+            moe_spec.act_pspec,
+            moe_spec.act_pspec,
+            moe_spec.w1_pspec,
+            moe_spec.w2_pspec,
+            moe_spec.w1_scale_pspec,
+            moe_spec.w2_scale_pspec,
+            moe_spec.ep_shard_idx_pspec,
+        ),
+        out_specs=moe_spec.out_pspec,
+        check_vma=False,
+    )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx)
+
+
 def _moe_fn(
-    mesh, spec, remote_scatter: bool, mesh_expert_order: tuple[int, ...] | None
+    mesh,
+    spec,
+    remote_scatter: bool,
+    mesh_expert_order: tuple[int, ...] | None,
+    gather_layout=None,
 ):
     """The JAX function _build_op exports, on global operands laid out by
-    spec's partition specs."""
+    spec's partition specs. gather_layout: staged_tp32.layout of the mesh,
+    for a replicated-token op with remote scatter whose output all-gather
+    runs on staged_tp32."""
     ep = mesh.shape[EP_AXIS_NAME]
 
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
@@ -199,6 +308,24 @@ def _moe_fn(
             num_experts=w1.shape[0],
             intermediate_size=w2.shape[1],
         )
+        rows_per_rank = (x.shape[0] // ep, x.shape[1])
+        if gather_layout is not None and staged_tp32.all_gather_fits(
+            rows_per_rank, x.dtype, gather_layout[1]
+        ):
+            return _replicated_routing_moe_staged(
+                x,
+                topk_weights,
+                topk_ids,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                ep_shard_idx,
+                mesh=mesh,
+                spec=spec,
+                plan=moe_plan,
+                gather_layout=gather_layout,
+            )
         return tk_modular.routing_moe(
             x,
             topk_weights,
@@ -293,16 +420,23 @@ def _build_op(
     mesh_expert_order: tuple[int, ...] | None,
     remote_scatter: bool,
     use_sp: bool,
+    staged_gather: bool = False,
 ):
     spec = _moe_spec(mesh, activation, use_sp)
+    gather_layout = (
+        staged_tp32.layout(staged_tp32.device_coords(mesh_device_attributes(mesh)))
+        if staged_gather
+        else None
+    )
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
     # entry.
     scatter = "remote" if remote_scatter else "local"
     tokens = "sp" if use_sp else "replicated"
+    gather = "_staged" if staged_gather else ""
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}",
-        _moe_fn(mesh, spec, remote_scatter, mesh_expert_order),
+        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{gather}",
+        _moe_fn(mesh, spec, remote_scatter, mesh_expert_order, gather_layout),
         mesh=mesh,
         input_partition_specs=(
             spec.act_pspec,  # x
@@ -324,6 +458,26 @@ def _build_op(
 
     op.register_fake(_fake)
     return op
+
+
+def _staged_gather_ok(mesh) -> bool:
+    """Whether the replicated-token op's output all-gather runs on staged_tp32:
+    TPU_STAGED_TP32_COLLECTIVES and a mesh of the 32 TensorCores of a 2x2x4
+    slice. The mesh is every rank's same mesh, so the ranks decide alike. A
+    bucket whose gather does not fit the kernel's VMEM keeps XLA's
+    (`_moe_fn`)."""
+    if not envs.TPU_STAGED_TP32_COLLECTIVES:
+        return False
+    if reason := staged_tp32.unsupported_reason(mesh_device_attributes(mesh)):
+        logger.info_once(
+            "Replicated-token MoE outputs use XLA's all-gather: %s.", reason
+        )
+        return False
+    logger.info_once(
+        "Replicated-token MoE outputs are all-gathered by staged_tp32 (stages %s).",
+        staged_tp32.DEFAULT_STAGES,
+    )
+    return True
 
 
 def _refusal(reason: str) -> ValueError:
@@ -383,7 +537,10 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
                 "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS needs DP = 1, where every "
                 "rank of the EP group can hold the same tokens"
             )
-        replicated_op = _build_op(mesh, activation, order, remote_scatter, False)
+        staged = remote_scatter and _staged_gather_ok(mesh)
+        replicated_op = _build_op(
+            mesh, activation, order, remote_scatter, False, staged
+        )
     setattr(layer, ROUTING_MOE_REPLICATED_OP_ATTR, replicated_op)
 
     layer.register_buffer(

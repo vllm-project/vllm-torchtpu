@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
     TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS: int = 0
+    TPU_STAGED_TP32_COLLECTIVES: bool = True
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -764,6 +765,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS": env_nonnegative_int(
         "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 0
     ),
+    # On the 32 TensorCores of a 2x2x4 tpu7x slice, run the replicated-token
+    # routing MoE's output all-gather on the staged Pallas kernel
+    # (kernels/collectives/staged_tp32.py); 0 keeps XLA's all-gather.
+    "TPU_STAGED_TP32_COLLECTIVES": env_bool("TPU_STAGED_TP32_COLLECTIVES", True),
     # Select the blockwise owner-output kernel after the outer one-hot MoE
     # threshold has selected the TensorCore path. "off" keeps the dense
     # one-hot combine; "on" enables the kernel for every shape that passes
