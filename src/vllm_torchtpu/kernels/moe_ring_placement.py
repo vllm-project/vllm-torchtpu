@@ -65,6 +65,8 @@ MAX_TOKENS = 8192
 SPLIT_MIN_TOKENS = 1024
 # The one-hot routing's counting sort splits bucket sizes into 5-bit halves.
 ONEHOT_ROUTING_MAX_ROUTES = (1 << 10) - 1
+# Sorted rows per matmul and write-out of the one-hot routing.
+_SORTED_ROW_BLOCK = 32
 # Candidate levels of the search, on lanes: the mean plus k / _LEVELS of the
 # way to the busiest load (the last lane is the busiest: always feasible).
 _LEVELS = 128
@@ -432,12 +434,15 @@ def _onehot_routing_kernel(
     group_ref,
     ids_ref,
     weights_ref,
+    x_ref,
     sizes_ref,
-    dispatch_ref,
+    sorted_ref,
     combine_ref,
     computed_ref,
     sizes_vmem,
-    sizes_sem,
+    x_vmem,
+    sorted_vmem,
+    sems,
     *,
     groups: int,
     per_group: int,
@@ -447,6 +452,8 @@ def _onehot_routing_kernel(
     rows, topk = ids_ref.shape
     routes = rows * topk
     local_experts = per_group + replicas
+    x_copy = pltpu.make_async_copy(x_ref, x_vmem, sems.at[1])
+    x_copy.start()
     lane = lax.broadcasted_iota(jnp.int32, (1, groups * per_group), 1)
     place = _whole_expert_placer(
         _count_routes(ids_ref, lane),
@@ -472,7 +479,7 @@ def _onehot_routing_kernel(
     per_row = functools.reduce(jnp.add, hits)
     sizes = jnp.sum(per_row, axis=0, keepdims=True)
     sizes_vmem[...] = sizes[:, :local_experts]
-    sizes_copy = pltpu.make_async_copy(sizes_vmem, sizes_ref, sizes_sem)
+    sizes_copy = pltpu.make_async_copy(sizes_vmem, sizes_ref, sems.at[0])
     sizes_copy.start()
 
     def before(n: int, m: int, axis: int) -> jax.Array:
@@ -507,16 +514,51 @@ def _onehot_routing_kernel(
         sorted_here = position == route
         dispatch += sorted_here.astype(jnp.float32)
         combine += jnp.where(sorted_here, weights[:, k : k + 1], 0.0)
-    dispatch_ref[...] = dispatch.astype(dispatch_ref.dtype)
     combine_ref[...] = combine.astype(combine_ref.dtype)
     valid_routes = routes - jnp.sum(jnp.where(bucket == local_experts, sizes, 0))
     computed_ref[...] = (route < valid_routes).astype(jnp.int32)
+    # The sorted rows this rank computes (the grouped matmuls read no other
+    # row's values), a block of rows at a time through two VMEM slots, each
+    # block written out while the next is computed. Exact: one 1 per row of
+    # the one-hot dispatch.
+    dispatch = dispatch.T.astype(x_vmem.dtype)
+    x_copy.wait()
+    firsts = list(range(0, routes, _SORTED_ROW_BLOCK))
+    copies = []
+    for i, first in enumerate(firsts):
+        size = min(_SORTED_ROW_BLOCK, routes - first)
+        slot = sorted_vmem.at[i % 2, pl.ds(0, size)]
+        copies.append(
+            pltpu.make_async_copy(
+                slot, sorted_ref.at[pl.ds(first, size)], sems.at[2 + i % 2]
+            )
+        )
+
+        @pl.when(first < valid_routes)
+        def _(i=i, first=first, size=size, slot=slot):
+            if i >= 2:
+                copies[i - 2].wait()
+            slot[...] = jnp.dot(
+                dispatch[first : first + size],
+                x_vmem[...],
+                preferred_element_type=jnp.float32,
+            ).astype(sorted_vmem.dtype)
+            copies[i].start()
+
     sizes_copy.wait()
+    # The blocks whose slot no later block waited for.
+    for i, first in enumerate(firsts):
+        later = firsts[i + 2] if i + 2 < len(firsts) else routes
+
+        @pl.when((first < valid_routes) & (later >= valid_routes))
+        def _(i=i):
+            copies[i].wait()
 
 
 def ring_replica_onehot_routing(
     topk_ids: jax.Array,
     topk_weights: jax.Array,
+    hidden_states: jax.Array,
     experts_start: jax.Array,
     *,
     num_groups: int,
@@ -525,7 +567,7 @@ def ring_replica_onehot_routing(
     rows_per_expert_load: int = ROWS_PER_EXPERT_LOAD,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """This rank's routes under ring replication, as one-hot matmul operands.
+    """This rank's routes under ring replication, sorted for the one-hot path.
 
     The placement of ``ring_replica_local_ids`` (decode: whole experts move),
     then this rank's routes sorted stably by local expert, the other groups'
@@ -537,15 +579,18 @@ def ring_replica_onehot_routing(
             ``SPLIT_MIN_TOKENS`` tokens.
         topk_weights: ``[tokens, topk]`` routing weights; its dtype is that of
             ``combine``.
+        hidden_states: ``[tokens, hidden]``, the rows to sort.
         experts_start, num_groups, experts_per_group, replicas,
             rows_per_expert_load, interpret: as ``ring_replica_local_ids``.
 
     Returns:
-        ``(group_sizes, dispatch, combine, computed)``, with M = tokens * topk
-        sorted routes: int32 ``[local experts]`` routes per local expert;
-        ``[tokens, M]`` one-hot ``dispatch[t, m]``, 1 where sorted route m is
-        token t's; ``combine``, ``dispatch`` times the route's weight on this
-        rank's routes and 0 on the others; int32 ``[M]`` ``computed``, 1 on
+        ``(group_sizes, sorted_rows, combine, computed)``, with M = tokens *
+        topk sorted routes: int32 ``[local experts]`` routes per local expert;
+        ``[M, hidden]`` ``sorted_rows``, sorted route m's token's hidden state
+        (in HBM, for the grouped matmuls; rows past this rank's routes are
+        left unwritten: no grouped-matmul output row reads them);
+        ``[tokens, M]`` ``combine``, the route's weight at (its token, m) on
+        this rank's routes and 0 elsewhere; int32 ``[M]`` ``computed``, 1 on
         this rank's routes (the sorted prefix).
     """
     if not 0 < replicas <= experts_per_group:
@@ -562,6 +607,7 @@ def ring_replica_onehot_routing(
             f"One-hot ring routing sorts at most {ONEHOT_ROUTING_MAX_ROUTES} "
             f"routes of at most 256 experts each, got {tokens} x {topk}."
         )
+    hidden = hidden_states.shape[1]
     local_experts = experts_per_group + replicas
     kernel = functools.partial(
         _onehot_routing_kernel,
@@ -572,22 +618,30 @@ def ring_replica_onehot_routing(
     )
     group = lax.div(experts_start.astype(jnp.int32), experts_per_group).reshape(1)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    sizes, dispatch, combine, computed = pl.pallas_call(
+    # The grouped matmuls read the group sizes and the sorted rows from HBM:
+    # the kernel writes both there, so XLA copies neither out of VMEM.
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    sizes, sorted_rows, combine, computed = pl.pallas_call(
         kernel,
         out_shape=(
             pltpu.HBM((1, local_experts), jnp.int32),
-            jax.ShapeDtypeStruct((tokens, routes), topk_weights.dtype),
+            pltpu.HBM((routes, hidden), hidden_states.dtype),
             jax.ShapeDtypeStruct((tokens, routes), topk_weights.dtype),
             jax.ShapeDtypeStruct((1, routes), jnp.int32),
         ),
-        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), vmem, vmem],
-        # The GMMs read the group sizes from HBM: written there directly, not
-        # left in VMEM for XLA to copy out.
-        out_specs=(pl.BlockSpec(memory_space=pltpu.HBM), vmem, vmem, vmem),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            vmem,
+            vmem,
+            pl.BlockSpec(memory_space=pl.ANY),
+        ],
+        out_specs=(hbm, hbm, vmem, vmem),
         scratch_shapes=[
             pltpu.VMEM((1, local_experts), jnp.int32),
-            pltpu.SemaphoreType.DMA,
+            pltpu.VMEM((tokens, hidden), hidden_states.dtype),
+            pltpu.VMEM((2, _SORTED_ROW_BLOCK, hidden), hidden_states.dtype),
+            pltpu.SemaphoreType.DMA((4,)),
         ],
         interpret=interpret,
-    )(group, topk_ids.astype(jnp.int32), topk_weights)
-    return sizes.reshape(-1), dispatch, combine, computed.reshape(-1)
+    )(group, topk_ids.astype(jnp.int32), topk_weights, hidden_states)
+    return sizes.reshape(-1), sorted_rows, combine, computed.reshape(-1)

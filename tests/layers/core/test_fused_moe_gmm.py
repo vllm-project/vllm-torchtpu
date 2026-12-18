@@ -1750,8 +1750,8 @@ def test_ring_onehot_routing_kernel_check_catches_a_bad_mask(monkeypatch):
     routing = fused_moe_gmm.ring_replica_onehot_routing
 
     def off_by_one_mask(*args, **kwargs):
-        sizes, dispatch, combine, computed = routing(*args, **kwargs)
-        return sizes, dispatch, combine, jnp.roll(computed, 1).at[0].set(1)
+        sizes, sorted_rows, combine, computed = routing(*args, **kwargs)
+        return sizes, sorted_rows, combine, jnp.roll(computed, 1).at[0].set(1)
 
     monkeypatch.setattr(fused_moe_gmm, "ring_replica_onehot_routing", off_by_one_mask)
     fused, local_ids = _ring_moe_both_paths(_ring_onehot_inputs(32), 1)
@@ -1759,7 +1759,7 @@ def test_ring_onehot_routing_kernel_check_catches_a_bad_mask(monkeypatch):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("num_tokens", [8, 16, 32, 48])
+@pytest.mark.parametrize("num_tokens", [1, 2, 4, 8, 16, 32, 48])
 def test_ring_onehot_routing_kernel_matches_local_id_path_on_tpu(num_tokens):
     _require_tpu()
     kwargs = _ring_onehot_inputs(num_tokens)

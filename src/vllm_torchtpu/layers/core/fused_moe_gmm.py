@@ -943,19 +943,19 @@ def fused_moe_func(
         and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
         and num_tokens > max(0, _DENSE_EXPERT_THRESHOLD)
     ):
-        # The decode one-hot path with its routing operands from one kernel;
-        # the same matmuls and GMMs as the local-id path below.
+        # The decode one-hot path with its routing operands and sorted rows
+        # from one kernel; the same GMMs and combine as the local-id path
+        # below.
         num_groups, replicas = ring_replicas
-        group_sizes, dispatch, combine, computed = ring_replica_onehot_routing(
+        group_sizes, x, combine, computed = ring_replica_onehot_routing(
             topk_ids,
             topk_weights,
+            jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size))),
             experts_start,
             num_groups=num_groups,
             experts_per_group=w1.shape[0] - replicas,
             replicas=replicas,
         )
-        x = dispatch.T @ hidden_states
-        x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
         gmm2_res = _routed_gmm(
             x,
             w1,

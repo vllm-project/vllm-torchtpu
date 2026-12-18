@@ -296,11 +296,22 @@ def test_prefill_of_partial_chunks_keeps_whole_experts():
         np.testing.assert_array_equal(local[g], _reference(ids, g * PER_GROUP))
 
 
-def _onehot_routing(ids, weights, group):
+HIDDEN = 256
+
+
+def _onehot_inputs(tokens, rng, alpha=0.3):
+    ids = _routes(tokens, rng, rng.dirichlet(np.full(GROUPS * PER_GROUP, alpha)))
+    weights = jnp.asarray(rng.random(ids.shape), jnp.bfloat16)
+    hidden = jnp.asarray(rng.normal(size=(tokens, HIDDEN)), jnp.bfloat16)
+    return ids, weights, hidden
+
+
+def _onehot_routing(ids, weights, hidden, group):
     fn = jax.jit(
-        lambda i, w, start: ring_replica_onehot_routing(
+        lambda i, w, x, start: ring_replica_onehot_routing(
             i,
             w,
+            x,
             start,
             num_groups=GROUPS,
             experts_per_group=PER_GROUP,
@@ -308,12 +319,12 @@ def _onehot_routing(ids, weights, group):
             interpret=True,
         )
     )
-    out = fn(jnp.asarray(ids, jnp.int32), weights, jnp.int32(group * PER_GROUP))
+    out = fn(jnp.asarray(ids, jnp.int32), weights, hidden, jnp.int32(group * PER_GROUP))
     return [np.asarray(x) for x in out]
 
 
-def _onehot_reference(ids, weights, group, row_order=1):
-    """The one-hot operands from the reference placement in NumPy: routes
+def _onehot_reference(ids, weights, hidden, group, row_order=1):
+    """The kernel's outputs from the reference placement in NumPy: routes
     sorted stably by local expert, other groups' routes last. ``row_order=-1``
     takes an expert's rows backwards (a wrong sort)."""
     local = _reference(ids, group * PER_GROUP)
@@ -324,23 +335,24 @@ def _onehot_reference(ids, weights, group, row_order=1):
     order = np.lexsort((flat, key.ravel()))
     position = np.empty(order.size, np.int64)
     position[order] = np.arange(order.size)
-    position = position.reshape(tokens, topk)
     weights = np.where(local >= 0, np.asarray(weights.astype(jnp.float32)), 0)
-    dispatch = np.zeros((tokens, order.size), np.float32)
     combine = np.zeros((tokens, order.size), np.float32)
-    rows = np.repeat(np.arange(tokens), topk)
-    dispatch[rows, position.ravel()] = 1
-    combine[rows, position.ravel()] = weights.ravel()
+    combine[np.repeat(np.arange(tokens), topk), position] = weights.ravel()
     sizes = np.bincount(key.ravel(), minlength=experts + 1)[:experts]
     computed = np.arange(order.size) < sizes.sum()
-    return sizes, dispatch, combine, computed
+    sorted_rows = np.asarray(hidden.astype(jnp.float32))[order // topk]
+    return sizes, sorted_rows, combine, computed
 
 
 def _assert_onehot_matches(got, want):
-    sizes, dispatch, combine, computed = got
+    sizes, sorted_rows, combine, computed = got
     np.testing.assert_array_equal(sizes, want[0])
-    # The bf16 operands bit for bit (0, 1 and the bf16 weights).
-    np.testing.assert_array_equal(dispatch.astype(np.float32), want[1])
+    # Bit for bit: bf16 rows of hidden, 0 and the bf16 weights. Rows past
+    # this rank's routes are not computed (the grouped matmuls read none).
+    valid = want[0].sum()
+    np.testing.assert_array_equal(
+        sorted_rows[:valid].astype(np.float32), want[1][:valid]
+    )
     np.testing.assert_array_equal(combine.astype(np.float32), want[2])
     np.testing.assert_array_equal(computed != 0, want[3])
 
@@ -348,24 +360,39 @@ def _assert_onehot_matches(got, want):
 @pytest.mark.parametrize("tokens", [1, 8, 16, 32, 63])
 @pytest.mark.parametrize("alpha", [0.3, 50.0])
 def test_onehot_routing_matches_the_reference_exactly(tokens, alpha):
-    rng = np.random.default_rng(100 + tokens)
-    ids = _routes(tokens, rng, rng.dirichlet(np.full(GROUPS * PER_GROUP, alpha)))
-    weights = jnp.asarray(rng.random(ids.shape), jnp.bfloat16)
+    ids, weights, hidden = _onehot_inputs(
+        tokens, np.random.default_rng(100 + tokens), alpha
+    )
     for g in range(GROUPS):
-        got = _onehot_routing(ids, weights, g)
+        got = _onehot_routing(ids, weights, hidden, g)
         assert got[1].dtype == got[2].dtype == jnp.bfloat16
-        _assert_onehot_matches(got, _onehot_reference(ids, weights, g))
+        _assert_onehot_matches(got, _onehot_reference(ids, weights, hidden, g))
+
+
+def test_onehot_routing_writes_every_block_of_a_busy_rank():
+    """Routes on two groups' experts only: a rank sorts most of the 504
+    routes, so the row blocks cycle through both VMEM slots several times."""
+    rng = np.random.default_rng(11)
+    ids = np.stack([rng.choice(2 * PER_GROUP, TOPK, replace=False) for _ in range(63)])
+    weights = jnp.asarray(rng.random(ids.shape), jnp.bfloat16)
+    hidden = jnp.asarray(rng.normal(size=(63, HIDDEN)), jnp.bfloat16)
+    busiest = 0
+    for g in range(3):
+        want = _onehot_reference(ids, weights, hidden, g)
+        _assert_onehot_matches(_onehot_routing(ids, weights, hidden, g), want)
+        busiest = max(busiest, want[0].sum())
+    assert busiest > 4 * 32
 
 
 def test_onehot_routing_check_rejects_a_wrong_sort():
     """The check above sees the order of an expert's rows (hot experts take
     several), as the grouped matmul's rows do."""
-    rng = np.random.default_rng(9)
-    ids = _routes(32, rng, rng.dirichlet(np.full(GROUPS * PER_GROUP, 0.3)))
-    weights = jnp.asarray(rng.random(ids.shape), jnp.bfloat16)
-    got = _onehot_routing(ids, weights, 3)
+    ids, weights, hidden = _onehot_inputs(32, np.random.default_rng(9))
+    got = _onehot_routing(ids, weights, hidden, 3)
     with pytest.raises(AssertionError):
-        _assert_onehot_matches(got, _onehot_reference(ids, weights, 3, row_order=-1))
+        _assert_onehot_matches(
+            got, _onehot_reference(ids, weights, hidden, 3, row_order=-1)
+        )
 
 
 def test_onehot_routing_refuses_more_routes_than_it_sorts():
@@ -374,5 +401,6 @@ def test_onehot_routing_refuses_more_routes_than_it_sorts():
         _onehot_routing(
             np.zeros((tokens, TOPK), np.int32),
             jnp.zeros((tokens, TOPK), jnp.bfloat16),
+            jnp.zeros((tokens, HIDDEN), jnp.bfloat16),
             0,
         )
