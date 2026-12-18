@@ -88,10 +88,26 @@ def follows_step_form() -> bool:
     return _FOLLOWS_STEP_FORM
 
 
+def moe_dispatch_follows_step_form() -> bool:
+    """Whether every MoE dispatch and combine in use honours a replicated step
+    (`rows_are_replicated`).
+
+    vLLM's dispatch and combine on TPU (`TpuDeviceCommunicator`) and the fused
+    EP kernels do. The FP8 MoE's chunk pipeline and FP8 all-gather
+    (`pipelined_fused_moe_gmm`, armed by TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or
+    TPU_MOE_FP8_ALL_GATHER) do not: they gather a sequence-parallel layer's
+    rows over the whole EP group, which repeats replicated rows tp times, and
+    their chunk count assumes a sliced step's rows.
+    """
+    return envs.TPU_MOE_COLLECTION_CHUNK_SIZE <= 0 and not envs.TPU_MOE_FP8_ALL_GATHER
+
+
 def gates_rows() -> bool:
     """Whether steps below the layout's threshold run replicated: the model
-    follows each step's form."""
-    return _FOLLOWS_STEP_FORM
+    follows each step's form, and the MoE dispatch honours a replicated step
+    (moe_dispatch_follows_step_form). Otherwise every sequence-parallel step
+    stays sliced, as on main."""
+    return _FOLLOWS_STEP_FORM and moe_dispatch_follows_step_form()
 
 
 def min_rows(parallel_config: ParallelConfig | None = None) -> int:
