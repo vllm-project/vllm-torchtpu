@@ -1927,6 +1927,82 @@ class TestTPURunner:
         )
         assert self.runner.mrope_positions.np.dtype == np.int32
 
+    @pytest.mark.parametrize(
+        ("pp_is_last", "runner_type", "expect_tracker"),
+        [
+            (True, "generate", True),
+            (False, "generate", False),
+            (True, "pooling", False),
+        ],
+    )
+    def test_thinking_budget_tracker_init_guard(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        pp_is_last: bool,
+        runner_type: str,
+        expect_tracker: bool,
+    ):
+        """TPUModelRunner.__init__ builds ThinkingBudgetTracker only on the
+        last PP stage of a non-pooling model."""
+        from vllm_torchtpu.runner.thinking_budget_tracker import (
+            ThinkingBudgetTracker,
+        )
+        from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
+            InputBatch as GPUInputBatch,
+        )
+
+        self.runner.dtype = torch.bfloat16
+        self.runner.parallel_config = self.runner.vllm_config.parallel_config
+        self.runner.uses_mrope = False
+        self.runner.supports_mm_inputs = False
+        self.runner.vllm_config.compilation_config.compile_sizes = [16, 2048]
+        self.runner._make_buffer = GPUModelRunner._make_buffer.__get__(self.runner)
+        self.runner.input_batch = SimpleNamespace()
+        self.runner._thinking_budget = None
+        monkeypatch.setattr(self.runner.model_config, "runner_type", runner_type)
+        # Restore the class-level monkeypatch made by __init__ for pooling models.
+        monkeypatch.setattr(
+            GPUInputBatch,
+            "get_pooling_metadata",
+            GPUInputBatch.get_pooling_metadata,
+        )
+        for name in (
+            "_init_token_buckets_and_host_buffers",
+            "_backbone_token_paddings",
+        ):
+            setattr(
+                self.runner, name, getattr(TPUModelRunner, name).__get__(self.runner)
+            )
+
+        with (
+            patch.object(GPUModelRunner, "__init__", return_value=None),
+            patch(
+                "vllm_torchtpu.runner.tpu_runner._torch_tpu_wrapper",
+                side_effect=lambda: contextlib.nullcontext(),
+            ),
+            patch("vllm_torchtpu.runner.tpu_runner._validate_libtpu_version"),
+            patch(
+                "vllm_torchtpu.runner.tpu_runner.pp_rank_flags",
+                return_value=(True, pp_is_last),
+            ),
+            patch("vllm_torchtpu.runner.tpu_pooling.install_tpu_pooling_patches"),
+            patch.object(
+                TPUModelRunner, "_create_mesh_for_parallelism", return_value=MagicMock()
+            ),
+        ):
+            TPUModelRunner.__init__(
+                self.runner,
+                self.runner.vllm_config,
+                self.mock_device,
+                profiler_rank=0,
+                profiler_world_size=1,
+            )
+
+        if expect_tracker:
+            assert isinstance(self.runner._thinking_budget, ThinkingBudgetTracker)
+        else:
+            assert self.runner._thinking_budget is None
+
 
 class TestAttentionMetadataBuilder:
     """Direct tests for AttentionMetadataBuilder.build, exercising the
@@ -4193,6 +4269,9 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
         lambda: TPUModelRunner._unmap_disjoint_async_results(runner)
     )
     runner._modify_prev_results = lambda: TPUModelRunner._modify_prev_results(runner)
+    runner._settle_prev_async_results = (
+        TPUModelRunner._settle_prev_async_results.__get__(runner)
+    )
 
     with patch.object(
         tpu_runner, "has_kv_transfer_group", return_value=has_kv_transfer
@@ -4927,6 +5006,8 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
         device=torch.device("cpu"),
         _fast_token_substitution=False,
         _update_num_xla_graphs=lambda _name: None,
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
     runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
 
@@ -5414,18 +5495,17 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
     extract glue a shape the precompile warmed. The real spec-decode warmup
     pairs large token buckets with one request only (a serving run compiled
     tt_jit_sub / tt_jit_index mid-serving)."""
+    from runner_input_test_utils import _fresh_metadata_manager
+
     runner = _glue_runner()
     K = runner.speculative_config.num_speculative_tokens
     pads = runner.num_tokens_paddings
     warmed_subtract, warmed_extract = _record_glue(monkeypatch)
     TPUModelRunner._precompile_async_spec_glue(runner)
 
-    manager_runner = MagicMock()
-    manager_runner.device = torch.device("cpu")
-    manager_runner.arange_np = np.arange(pads[-1] + 1, dtype=np.int32)
-    manager_runner.num_tokens_paddings = pads
-    manager_runner.input_ids_cpu = torch.zeros(pads[-1], dtype=torch.int32)
-    manager = SpeculativeDecodingManager(manager_runner)
+    manager = _fresh_metadata_manager(
+        torch.device("cpu"), torch.zeros(pads[-1], dtype=torch.int32), pads
+    )
 
     rows = runner._async_spec_source_rows()
     chunk_reqs = runner.num_reqs_max_model_len

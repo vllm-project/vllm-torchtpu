@@ -457,7 +457,7 @@ def _substitute_placeholder_token(
 ):
     """Substitute placeholder tokens from TPU for async scheduler.
 
-    Padding scheme (set up by `_apply_async_token_substitution`):
+    Padding scheme (set up by `_pad_and_stage_substitution_indices`):
       - `token_in_tpu_cur_input_indices`: real-slot indices followed by all
         other indices in ascending order; the tail entries re-target slots
         that should keep their current values.
@@ -498,6 +498,43 @@ def _substitute_placeholder_token(
     update_values = torch.where(mask, new_token_values, original_values)
     input_ids.scatter_(0, token_in_tpu_cur_input_indices, update_values)
     return input_ids
+
+
+def _pad_and_stage_substitution_indices(
+    runner: "TPUModelRunner",
+    num_tokens: int,
+    token_in_tpu_cur_input_indices: np.ndarray,
+    token_in_tpu_pre_next_tokens_indices: np.ndarray,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad the two index arrays to `num_tokens` with the padding scheme of
+    `_substitute_placeholder_token` and upload them through `stage_h2d_upload`.
+
+    Both padded arrays are host tensors built for this call; staging keeps
+    them alive until the runner's next `_wait_input_staging_fence()`.
+    """
+    idx_pad_len = num_tokens - len(token_in_tpu_cur_input_indices)
+    _missing_mask = np.ones(num_tokens, dtype=bool)
+    _missing_mask[token_in_tpu_cur_input_indices] = False
+    missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
+    padded_token_in_tpu_cur_input_indices = np.concatenate(
+        (token_in_tpu_cur_input_indices, missing_values)
+    )
+
+    padded_token_in_tpu_pre_next_tokens_indices = np.pad(
+        token_in_tpu_pre_next_tokens_indices,
+        (0, idx_pad_len),
+        mode="constant",
+        constant_values=-1,
+    )
+
+    return (
+        stage_h2d_upload(
+            runner, torch.from_numpy(padded_token_in_tpu_cur_input_indices)
+        ),
+        stage_h2d_upload(
+            runner, torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices)
+        ),
+    )
 
 
 logger = init_logger(__name__)
@@ -1224,15 +1261,16 @@ class TPUModelRunner(GPUModelRunner):
         self._bounded_replay: bounded_replay.BoundedReplayTracker | None = (
             bounded_replay.BoundedReplayTracker()
         )
-        self._thinking_budget = thinking_budget_tracker.ThinkingBudgetTracker(
-            self.vllm_config.reasoning_config,
-            max_num_reqs=self.max_num_reqs,
-            device=self.device,
-            # Synchronous: sample_tokens() runs after the input-staging fence.
-            upload=lambda key, host: self._upload_unless_unchanged(
-                key, host, non_blocking=False
-            ),
-        )
+        if self._pp_is_last and not self.is_pooling_model:
+            self._thinking_budget = thinking_budget_tracker.ThinkingBudgetTracker(
+                self.vllm_config.reasoning_config,
+                max_num_reqs=self.max_num_reqs,
+                device=self.device,
+                # Synchronous: sample_tokens() runs after the input-staging fence.
+                upload=lambda key, host: self._upload_unless_unchanged(
+                    key, host, non_blocking=False
+                ),
+            )
         if self.model_config.enable_trace_replay:
             # _validate_tpu_runner_features rejects a speculative config here.
             self._trace_replay = trace_replay.TraceReplayTracker(
@@ -1245,7 +1283,6 @@ class TPUModelRunner(GPUModelRunner):
         self._repetition_penalty = repetition_penalty_tracker.RepetitionPenaltyTracker(
             self.vocab_size,
             self.max_num_reqs,
-            async_scheduling=bool(self.scheduler_config.async_scheduling),
             speculative_decoding=self.speculative_config is not None,
         )
         # 1 on TP rank 0, else 0; built lazily on first use by
@@ -3049,52 +3086,26 @@ class TPUModelRunner(GPUModelRunner):
                 cur_input_indices = self._cached_cur_input_indices
                 pre_next_tokens_indices = self._cached_pre_next_tokens_indices
             else:
-                idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-                _missing_mask = np.ones(len(input_ids), dtype=bool)
-                _missing_mask[token_in_tpu_cur_input_indices] = False
-                missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-                padded_token_in_tpu_cur_input_indices = np.concatenate(
-                    (token_in_tpu_cur_input_indices, missing_values)
+                cur_input_indices, pre_next_tokens_indices = (
+                    _pad_and_stage_substitution_indices(
+                        self,
+                        len(input_ids),
+                        token_in_tpu_cur_input_indices,
+                        token_in_tpu_pre_next_tokens_indices,
+                    )
                 )
-
-                padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                    token_in_tpu_pre_next_tokens_indices,
-                    (0, idx_pad_len),
-                    mode="constant",
-                    constant_values=-1,
-                )
-
-                cur_input_indices = torch.from_numpy(
-                    padded_token_in_tpu_cur_input_indices
-                ).to(self.device, non_blocking=True)
-                pre_next_tokens_indices = torch.from_numpy(
-                    padded_token_in_tpu_pre_next_tokens_indices
-                ).to(self.device, non_blocking=True)
                 self._cached_subst_key = subst_key
                 self._cached_cur_input_indices = cur_input_indices
                 self._cached_pre_next_tokens_indices = pre_next_tokens_indices
         else:
-            idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-            _missing_mask = np.ones(len(input_ids), dtype=bool)
-            _missing_mask[token_in_tpu_cur_input_indices] = False
-            missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-            padded_token_in_tpu_cur_input_indices = np.concatenate(
-                (token_in_tpu_cur_input_indices, missing_values)
+            cur_input_indices, pre_next_tokens_indices = (
+                _pad_and_stage_substitution_indices(
+                    self,
+                    len(input_ids),
+                    token_in_tpu_cur_input_indices,
+                    token_in_tpu_pre_next_tokens_indices,
+                )
             )
-
-            padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-                token_in_tpu_pre_next_tokens_indices,
-                (0, idx_pad_len),
-                mode="constant",
-                constant_values=-1,
-            )
-
-            cur_input_indices = torch.from_numpy(
-                padded_token_in_tpu_cur_input_indices
-            ).to(self.device, non_blocking=True)
-            pre_next_tokens_indices = torch.from_numpy(
-                padded_token_in_tpu_pre_next_tokens_indices
-            ).to(self.device, non_blocking=True)
 
         return _substitute_placeholder_token(
             input_ids,
@@ -3271,9 +3282,7 @@ class TPUModelRunner(GPUModelRunner):
         if self._bounded_replay is not None:
             self._bounded_replay.update(scheduler_output)
         if self._thinking_budget is not None:
-            self._thinking_budget.update_states(
-                scheduler_output, self.input_batch.req_id_to_index, self.requests
-            )
+            self._thinking_budget.update_states(scheduler_output, self.requests)
         if self._trace_replay is not None:
             self._trace_replay.update_states(scheduler_output)
         if use_page_local_copy:
@@ -3281,6 +3290,12 @@ class TPUModelRunner(GPUModelRunner):
         elif use_dense_copy:
             self._apply_dense_kv_cache_block_copies(copies)
         return result
+
+    def _settle_prev_async_results(self) -> None:
+        """Put the tokens of the previous async step in the request outputs.
+        This waits for the D2H copy of that step."""
+        self._modify_prev_results()
+        self._pre_async_results = None
 
     def _modify_prev_results(self):
         if self._pre_async_results is None:
@@ -3985,8 +4000,10 @@ class TPUModelRunner(GPUModelRunner):
             request_major_input_ids_cpu_padded.narrow(0, 0, global_num_tokens).copy_(
                 request_major_input_ids_cpu
             )
-            request_major_input_ids = request_major_input_ids_cpu_padded.to(
-                self.device, non_blocking=True
+            # A host tensor built for this step: staging keeps it alive until
+            # the next `_wait_input_staging_fence()`.
+            request_major_input_ids = stage_h2d_upload(
+                self, request_major_input_ids_cpu_padded
             )
         if zero_pad_tail:
             # Zero out to avoid spurious values from prev iteration.
@@ -4187,9 +4204,11 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 # Indices at which we sample (positions of last token in the
                 # sequence). Padded to avoid recompiling when `num_reqs` varies.
-                logits_indices = (
-                    self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
-                ).to(self.device, non_blocking=True)
+                # The subtraction makes a temporary host tensor; staging keeps
+                # it alive until the next `_wait_input_staging_fence()`.
+                logits_indices = stage_h2d_upload(
+                    self, self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
+                )
 
             if self.mamba_slot_read_offsets is None:
                 request_distribution = self._request_distribution_cpu.to(
@@ -4758,8 +4777,7 @@ class TPUModelRunner(GPUModelRunner):
                 # num_computed_tokens and num_output_tokens; results still
                 # pending then would subtract them again. No forward overlaps
                 # the wait here.
-                self._modify_prev_results()
-                self._pre_async_results = None
+                self._settle_prev_async_results()
             if not has_kv_transfer_group():
                 return EMPTY_MODEL_RUNNER_OUTPUT
             # Even for a zero-token step and if DP lockstep is enabled, we must
@@ -4992,7 +5010,7 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 # Nothing substituted this chunk, so the host drafts are real.
                 spec_decode_metadata.draft_token_ids = (
-                    spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
+                    spec_decode_metadata.upload_deferred_draft_token_ids(self)
                 )
             draft_input_ids_src = input_ids
 
@@ -5849,9 +5867,16 @@ class TPUModelRunner(GPUModelRunner):
                 # Deliberate stall: this waits for the previous step's D2H copy
                 # before any of this step's sampling is enqueued. Bounded to the
                 # few steps per request where min_tokens falls in this window.
-                self._modify_prev_results()
-                self._pre_async_results = None
+                self._settle_prev_async_results()
                 return
+
+    def _settle_in_flight_outputs(self, req_id: str) -> None:
+        """Write the previous step's async results into ``output_token_ids``
+        now if one of them belongs to ``req_id``. The thinking-budget tracker
+        calls it before it rebuilds a request's state from its outputs."""
+        pre = self._pre_async_results
+        if pre is not None and req_id in pre.req_ids:
+            self._settle_prev_async_results()
 
     def _mask_min_tokens(
         self,
@@ -5919,7 +5944,7 @@ class TPUModelRunner(GPUModelRunner):
         processors: list[chunk_processors.PlainChunkProcessor] = []
         req_ids = self.input_batch.req_ids
         if tb_step is not None:
-            tb_chunk = tb_step.plain_chunk(req_ids, start_idx, end_idx)
+            tb_chunk = tb_step.plain_chunk(start_idx, end_idx)
             if tb_chunk is not None:
                 processors.append(tb_chunk)
         if self._trace_replay:
@@ -6345,17 +6370,26 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 request_seq_lens.append((i, req_state, seq_len, req_id))
 
+        if (
+            rep_pen
+            and self._pre_async_results is not None
+            and self._repetition_penalty.has_placeholder_in_prev_async_step(
+                self.input_batch, self._pre_async_results.req_id_to_index_copy
+            )
+        ):
+            # Async scheduling: the last output id of a penalized request that
+            # the previous step sampled is still a placeholder. Put that step's
+            # tokens in before the seen-token bitmasks read the outputs. This
+            # waits for the previous step's D2H copy before any of this step's
+            # sampling is enqueued.
+            self._settle_prev_async_results()
         tb_step = None
         if not self.is_pooling_model and state.logits_list and self._thinking_budget:
-            if self._pre_async_results is not None:
-                in_flight = set(self._pre_async_results.req_ids)
-                if self._thinking_budget.needs_output_reseed(
-                    r for r in req_ids if r in in_flight
-                ):
-                    self._modify_prev_results()
-                    self._pre_async_results = None
             tb_step = self._thinking_budget.step_state(
-                req_ids, self.requests, discard_sampled_tokens_req_ids
+                req_ids,
+                self.requests,
+                discard_sampled_tokens_req_ids,
+                self._settle_in_flight_outputs,
             )
         if self.is_pooling_model:
             self._update_num_xla_graphs("pooling_step")
@@ -6382,9 +6416,7 @@ class TPUModelRunner(GPUModelRunner):
                 if md is not None:
                     spec_processors: list[chunk_processors.SpecChunkProcessor] = []
                     if tb_step is not None:
-                        tb_chunk = tb_step.spec_chunk(
-                            self.input_batch.req_ids, cur_start_idx, cur_end_idx
-                        )
+                        tb_chunk = tb_step.spec_chunk(cur_start_idx, cur_end_idx)
                         if tb_chunk is not None:
                             spec_processors.append(tb_chunk)
                     with self._stage_timing.stage("sample"):
@@ -10667,10 +10699,13 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
+        # Host tensors built for this call. Sampling runs after the step's
+        # input-staging fence is recorded, so staging keeps them alive until
+        # the next recorded fence has been waited on.
         return (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            stage_h2d_upload(self, temps_cpu.unsqueeze(1)),
+            stage_h2d_upload(self, top_k_cpu.unsqueeze(1)),
+            stage_h2d_upload(self, top_p_cpu.unsqueeze(1)),
         )
 
     def _topk_candidate_blocks(self) -> int:

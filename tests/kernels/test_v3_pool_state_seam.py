@@ -37,7 +37,7 @@ from kernels.gdn.v3.gdn_pool_state_utils import (
     write_states,
 )
 
-from vllm_torchtpu.kernels.gdn.v3 import wrapper
+from vllm_torchtpu.kernels.gdn.v3 import config, wrapper
 
 # 35B-like slice: manager block = 3 kernel blocks; ssm = 2 whole kernel
 # blocks (one contiguous 512 KB DMA per slot); the fp32 conv state starts
@@ -679,9 +679,9 @@ class TestPooledBf16Recurrent:
             self._tuple(ssm, conv.astype(jnp.bfloat16), kwargs)
 
 
-def _mgr_bytes(pool, mgr):
+def _mgr_bytes(pool, mgr, split=SPLIT):
     """Raw bytes of manager block `mgr` (all of its kernel blocks)."""
-    return np.asarray(pool[mgr * SPLIT : (mgr + 1) * SPLIT].view(jnp.int16))
+    return np.asarray(pool[mgr * split : (mgr + 1) * split].view(jnp.int16))
 
 
 def _rows(inputs, start, end):
@@ -705,6 +705,7 @@ class TestPooledPrefillCheckpoint:
         distribution,
         ckpt=None,
         ssm_dtype=jnp.float32,
+        split=SPLIT,
         **kernel_kwargs,
     ):
         extra = dict(kernel_kwargs)
@@ -714,7 +715,7 @@ class TestPooledPrefillCheckpoint:
                 prefill_ckpt_indices=jnp.asarray(ckpt[1], dtype=jnp.int32),
             )
         out_pool, out = wrapper.fused_conv1d_gdn(
-            states=_merge(jnp.copy(pool)),
+            states=_merge(jnp.copy(pool), split),
             conv_dtype=jnp.float32,
             recurrent_dtype=ssm_dtype,
             query_start_loc=jnp.asarray(qsl, dtype=jnp.int32),
@@ -1237,3 +1238,165 @@ class TestPooledCallerV3:
         np.testing.assert_allclose(
             np.asarray(pooled_out2), np.asarray(dense_out2), rtol=1e-3, atol=1e-3
         )
+
+
+# Wide value heads (d_v > 128) on the unified pool: the recurrent state stays
+# row-major in the pool and compact in VMEM, and every load and store,
+# including the internal prefill checkpoint export, is one DMA per state.
+# Two heads, so a wrong per-head checkpoint offset shows up too.
+_WIDE_N, _WIDE_D_K, _WIDE_D_V = 2, 128, 256
+_WIDE_DIM = _WIDE_N * (2 * _WIDE_D_K + _WIDE_D_V)
+# One 512-byte granule per bf16 pool token; the manager block (2 x 272
+# tokens) holds the 512 SSM granules plus the 24 fp32 conv granules.
+_WIDE_SPLIT, _WIDE_KBS, _WIDE_NUM_MGR = 2, 272, 8
+_WIDE_STATE_SHAPES = dict(
+    recurrent_shape=(_WIDE_N, _WIDE_D_K, _WIDE_D_V),
+    conv_shape=(KERNEL_SIZE - 1, _WIDE_DIM),
+)
+
+
+def _wide_inputs(seed, num_tokens):
+    rngs = iter(jax.random.split(jax.random.key(seed), 8))
+    return dict(
+        qkv=jax.random.normal(next(rngs), (num_tokens, _WIDE_DIM)),
+        b=jax.random.normal(next(rngs), (num_tokens, _WIDE_N)),
+        a=jax.random.normal(next(rngs), (num_tokens, _WIDE_N * _WIDE_D_K)),
+        conv_weight=jax.random.normal(next(rngs), (_WIDE_DIM, 1, KERNEL_SIZE)),
+        conv_bias=None,
+        a_log=jax.random.normal(next(rngs), (_WIDE_N,)),
+        dt_bias=jax.random.normal(next(rngs), (_WIDE_N, _WIDE_D_K)),
+        n_kq=_WIDE_N,
+        n_v=_WIDE_N,
+        d_k=_WIDE_D_K,
+        d_v=_WIDE_D_V,
+        kernel_size=KERNEL_SIZE,
+        attention_mode=config.AttentionMode.KDA,
+        gate_lower_bound=-5.0,
+    )
+
+
+@pytest.mark.tpu_test
+def test_wide_value_head_prefill_checkpoint_matches_two_call_split():
+    """A wide-d_v prefill checkpoint holds the state of a prefix-only prefill,
+    and exporting it changes neither the outputs nor any other block."""
+    length, offset, state_block, ckpt_block = 192, 128, 2, 5
+    rng = np.random.default_rng(70)
+    pool = jnp.asarray(
+        rng.standard_normal((_WIDE_NUM_MGR * _WIDE_SPLIT, _WIDE_KBS, 1, 2, 128)),
+        dtype=jnp.bfloat16,
+    )
+    inputs = _wide_inputs(71, length)
+
+    def run(rows, block, ckpt=None):
+        return TestPooledPrefillCheckpoint._run(
+            pool,
+            _rows(inputs, 0, rows),
+            qsl=[0, rows],
+            seq_lens=[rows],
+            state_indices=[block],
+            distribution=[0, 1, 1],
+            ckpt=ckpt,
+            split=_WIDE_SPLIT,
+        )
+
+    pool_ckpt, out_ckpt = run(length, state_block, ([offset], [ckpt_block]))
+    pool_plain, out_plain = run(length, state_block)
+    pool_split, _ = run(offset, ckpt_block)
+
+    idx = jnp.asarray([ckpt_block], dtype=jnp.int32)
+    ssm_ckpt, conv_ckpt = read_states(
+        pool_ckpt, idx, split=_WIDE_SPLIT, **_WIDE_STATE_SHAPES
+    )
+    ssm_split, conv_split = read_states(
+        pool_split, idx, split=_WIDE_SPLIT, **_WIDE_STATE_SHAPES
+    )
+    np.testing.assert_array_equal(np.asarray(conv_ckpt), np.asarray(conv_split))
+    # Both states go through store_compact_rows, so this checks the checkpoint
+    # offset and block, not the conversion itself; the tolerance only allows
+    # for the prefix-only call compiling a different tile.
+    np.testing.assert_allclose(
+        np.asarray(ssm_ckpt), np.asarray(ssm_split), rtol=1e-4, atol=1e-5
+    )
+
+    np.testing.assert_array_equal(np.asarray(out_ckpt), np.asarray(out_plain))
+    for mgr in range(_WIDE_NUM_MGR):
+        if mgr != ckpt_block:
+            np.testing.assert_array_equal(
+                _mgr_bytes(pool_ckpt, mgr, _WIDE_SPLIT),
+                _mgr_bytes(pool_plain, mgr, _WIDE_SPLIT),
+                f"block {mgr}",
+            )
+
+
+@pytest.mark.tpu_test
+def test_wide_value_head_bf16_state_matches_fp32_on_bf16_values():
+    """A wide bf16 pool state goes through the compact window like fp32.
+
+    Both runs resume from the same bf16-representable states, so the bf16 run
+    stores the fp32 run's state rounded to bf16 (within 1 ULP, or a tiny
+    absolute error near zero, since the two dtypes may pick different tiles);
+    conv state is bitwise equal and output agrees.
+    """
+    idx = jnp.asarray([1, 2, 3], dtype=jnp.int32)
+    qsl, seq_lens, distribution = [0, 1, 2, 66], [7, 9, 96], [2, 3, 3]
+    rng = np.random.default_rng(80)
+    garbage = jnp.asarray(
+        rng.standard_normal((_WIDE_NUM_MGR * _WIDE_SPLIT, _WIDE_KBS, 1, 2, 128)),
+        dtype=jnp.bfloat16,
+    )
+    keys = iter(jax.random.split(jax.random.key(81), 2))
+    recurrent_shape = _WIDE_STATE_SHAPES["recurrent_shape"]
+    ssm = 0.1 * jax.random.normal(next(keys), (idx.shape[0], *recurrent_shape))
+    ssm = ssm.astype(jnp.bfloat16)
+    conv = jax.random.normal(
+        next(keys), (idx.shape[0], *_WIDE_STATE_SHAPES["conv_shape"])
+    )
+    inputs = _wide_inputs(82, qsl[-1])
+
+    def run(ssm_dtype):
+        pool = write_states(
+            garbage,
+            ssm.astype(ssm_dtype),
+            conv,
+            idx,
+            split=_WIDE_SPLIT,
+            recurrent_dtype=ssm_dtype,
+        )
+        out_pool, out = TestPooledPrefillCheckpoint._run(
+            pool,
+            inputs,
+            qsl=qsl,
+            seq_lens=seq_lens,
+            state_indices=idx,
+            distribution=distribution,
+            ssm_dtype=ssm_dtype,
+            split=_WIDE_SPLIT,
+        )
+        new_ssm, new_conv = read_states(
+            out_pool,
+            idx,
+            split=_WIDE_SPLIT,
+            recurrent_dtype=ssm_dtype,
+            **_WIDE_STATE_SHAPES,
+        )
+        return new_ssm, new_conv, out
+
+    ssm16, conv16, out16 = run(jnp.bfloat16)
+    ssm32, conv32, out32 = run(jnp.float32)
+
+    # Per element: within 1 bf16 ULP, or a tiny absolute error near zero
+    # (where one ULP is a very small step).
+    ulps = np.abs(
+        _bits(ssm16).astype(np.int32)
+        - _bits(ssm32.astype(jnp.bfloat16)).astype(np.int32)
+    )
+    abs_err = np.abs(np.asarray(ssm16, np.float32) - np.asarray(ssm32, np.float32))
+    assert np.all((ulps <= 1) | (abs_err <= 1e-6)), int(ulps.max())
+    # The conv state does not depend on the recurrent dtype.
+    np.testing.assert_array_equal(np.asarray(conv16), np.asarray(conv32))
+    np.testing.assert_allclose(
+        np.asarray(out16, np.float32),
+        np.asarray(out32, np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
