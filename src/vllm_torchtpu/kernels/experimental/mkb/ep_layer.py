@@ -85,7 +85,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
              sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
              hier=None, interpret=False, router_prec="bf16", qkvn_late=None, scope=None, row_chunk=None,
-             ka_scope=None):
+             ka_scope=None, qkvn_form="ka"):
     """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn).
     router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
     served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
@@ -97,6 +97,8 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     bits for every set. row_chunk: the routed experts' token chunk (None / >= t: one chunk = the old block; else T a
     multiple of it, num_moves 0; per token the same bits, the weights stream once per chunk).
     ka_scope: Kernel A's phase layout (ka_scope_knobs spec for this T; None = MKB_KA_SCOPE), same bits.
+    qkvn_form (nq > 0): the next layer's norm + qkv arithmetic, mega_moe QKVN_FORMS: "ka" Kernel A's own,
+    "split_bf16" / "widen" the served c48 / c56 decode forms (serving_qkvn_form gives the bucket's).
     num_moves 0: no redundant experts (no replica-moves table; the logical ids are the slots, groups == local)."""
     assert router_prec in ("bf16", "f32"), router_prec
     assert hier is None or hier in ("full", "ag") or mk.rh_form(hier), hier  # the parent passes ar_tab
@@ -130,9 +132,27 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
                       frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True, routed=_routed_placeholder,
                       qkvn_late=bool(nq) and (os.environ.get("MKB_QKVN_LATE", "") == "1" if qkvn_late is None
                                               else bool(qkvn_late)),
-                      gate_borrow=gate_borrow, ka_scope=ka_scope_knobs(ka_scope, t))
+                      gate_borrow=gate_borrow, ka_scope=ka_scope_knobs(ka_scope, t),
+                      qkvn_form=qkvn_form if nq else "ka")
     return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset),
                  hier=hier, nchunk=t // tc)
+
+
+def serving_qkvn_form(t, nq=1536, h=6144):
+    """The served qkv_proj path at a decode bucket of T rows under the current env, as a mega_moe qkvn form:
+    "split_bf16" (FP8_SPLIT window with FP8_SPLIT_BF16), "widen" (the FP8_WIDEN_LINEARS qkv_proj plan's bucket:
+    e4m3_dot.widen_norm_matmul), else NotImplementedError (the other served paths are not mirrored)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+    from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
+    if max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS) <= t <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS:
+        if envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16 and not envs.TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM:
+            return "split_bf16"
+        raise NotImplementedError(f"served qkv at T{t}: split-e4m3 without FP8_SPLIT_BF16 / with QKV_VMEM")
+    if (oproj_stage._listed(envs.TPU_MINIMAX_M3_FP8_WIDEN_LINEARS, t, "model.layers.0.self_attn.qkv_proj")
+            and e4m3_dot.widen_norm_matmul_applies(t, h, nq)):
+        return "widen"
+    raise NotImplementedError(f"served qkv at T{t} is neither split_bf16 nor widen_norm")
 
 
 def _pscope(ep: EpMoe, ovl):
@@ -270,7 +290,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
            n, rank_axis, num_experts, local, groups, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai",
            chunk=1536, slots=3, qkv_next=None, refine=0, skip_padded=False, valid=None, hier_tab=None,
            hier_mode="full", ar=None, ar_tab=None, interpret=False, overlap=None, vmem_mib=None, qkvn_eps=1e-6,
-           scope=None, qkvn_late=None, row_chunk=None, ka_scope=None):
+           scope=None, qkvn_late=None, row_chunk=None, ka_scope=None, qkvn_form="ka"):
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
@@ -312,7 +332,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
                   gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1], qkvn_eps=qkvn_eps,
                   scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
                   hier=form, interpret=interpret, scope=scope, qkvn_late=qkvn_late, row_chunk=row_chunk,
-                  ka_scope=ka_scope)
+                  ka_scope=ka_scope, qkvn_form=qkvn_form)
     if moves.shape[1] == 0:
         moves = jnp.zeros((w13.shape[0], 2), I32)
     # valid: rows [valid, T) are padding (Kernel A zeroes their router weights; with skip_padded they take no slot)

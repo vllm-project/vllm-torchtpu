@@ -693,7 +693,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
             rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False,
-            gate_borrow=False, ka_scope=frozenset()):
+            gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka"):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -1339,7 +1339,49 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     # second all-reduce's all-gather lands (out_ref is a VMEM scratch here). Per row, RMSNorm's rsqrt is a scalar
     # factor, so it is applied after the contraction: qkv = bf16(sum_t bf16(r_t * w_t) @ wq_t * rsqrt(mean(r^2) +
     # eps)) * s, with r = bf16(moe + residual) the next residual (bitwise, the served bf16 add).
+    def _qkvn_served(wq_v, wq_cp):
+        # qkvn_form "split_bf16" / "widen" (QKVN_FORMS): the served decode path of the next layer's input instead of
+        # Kernel A's (c48 / c56: GemmaRMSNorm, ir_ops fused_add_rms_norm / quant.add_norm_deferred, then qkv_proj by
+        # FP8_SPLIT_BF16 at T <= FP8_SPLIT_MAX_ROWS, else e4m3_dot.widen_norm_matmul): r = bf16(moe + residual) as
+        # the all-gather lands; after it, per row x = bf16(r * rsqrt(mean(r^2) + eps) * w) (f32), into the second
+        # all-reduce's buffer (dead by then); then the split-e4m3 matmul (exact power-of-two row scale) or the
+        # widening kernel's column blocks (e4m3_dot._widen_kernel: dot rounded to bf16, times the bf16 scale).
+        nq = wq_v.shape[1]
+        sends_ = list(sends)
+
+        def on_chunk(t):
+            cols = pl.ds(pl.multiple_of(t * cw, cw), cw)
+            resout_ref[:, cols] = (out_ref[:, cols].astype(F32) + resout_ref[:, cols].astype(F32)).astype(BF16)
+
+        sends_ += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk)
+        # The normed rows go into the all-reduce's result buffer, which the protocol's forwarding sends (hier / rh)
+        # may still read: drain this rank's sends first.
+        _sc.enter("mk_s29_drain")
+        for c in sends_:
+            c.wait_send()
+        _sc.enter("mk_s28_qkvout")
+        nr = QKVN_NORM_ROWS if mp % QKVN_NORM_ROWS == 0 else mp
+        for r0 in range(0, mp, nr):
+            rows = pl.ds(r0, nr)
+            rf = resout_ref[rows, :].astype(F32)
+            var = jnp.mean(rf * rf, axis=-1, keepdims=True)
+            out_ref[rows, :] = ((rf * lax.rsqrt(var + qkvn_eps)) * nw2_ref[...]).astype(BF16)
+        wq_cp.wait()
+        sq = sq_ref[...]
+        if qkvn_form == "split_bf16":
+            from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+            qkv_out[...] = oproj_stage.oproj_split(out_ref[...], wq_v, sq, scale="pow2")
+        else:
+            cols_n = min(QKVN_WIDEN_COLS, nq)
+            for c0 in range(0, nq, cols_n):
+                blk = pl.ds(c0, cols_n)
+                y = jnp.dot(out_ref[...], wq_v[:, blk].astype(BF16), preferred_element_type=F32)
+                qkv_out[:, blk] = y.astype(BF16) * sq[:, c0:c0 + cols_n].astype(BF16)
+        _sc.close()
+
     def _qkvn_tail(wq_v, wq_cp):
+        if qkvn_form != "ka":
+            return _qkvn_served(wq_v, wq_cp)
         nq = wq_v.shape[1]
         cn = _chunk(nq, QKV_CN)
         st = {"ss": jnp.zeros((mp, 1), F32), "acc": [jnp.zeros((mp, cn), F32) for _ in range(nq // cn)],
@@ -1398,6 +1440,11 @@ def _scalars(kern, has_rank, has_tab, *refs, **kw):
 
 
 _N_OPS = 12  # operands per layer after the scalar prefetch
+# qkvn forms (_build qkvn_form): "ka" Kernel A's own (norm factor after the contraction); "split_bf16" / "widen" the
+# served c48 / c56 decode qkv paths (FP8_SPLIT_BF16 at T <= FP8_SPLIT_MAX_ROWS / FP8_WIDEN_LINEARS qkv_proj above).
+QKVN_FORMS = ("ka", "split_bf16", "widen")
+QKVN_NORM_ROWS = 32  # e4m3_dot._NORM_ROWS
+QKVN_WIDEN_COLS = 256  # e4m3_dot._WIDEN_COLS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1502,7 +1549,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
            wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False, routed=None, shared_stacked=False,
-           shared_offset=0, qkvn_late=False, gate_borrow=False, ka_scope=frozenset()):
+           shared_offset=0, qkvn_late=False, gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka"):
     """The Kernel A pallas_call; parts=True returns its pieces instead (StageParts) so a parent kernel (the decode
     megakernel, kernels/experimental/mkb) can run the same body on the same scratch under pl.run_scoped.
     stacked: tw / ts are [L, ...] stacks and the call takes the layer as its LAST scalar-prefetch operand; the body
@@ -1545,7 +1592,9 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         wdma_at=wdma_at,
         **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps, "qkvn_late": bool(qkvn_late)} if qkvn else {}),
         **({"routed": routed} if routed is not None else {}), **({"gate_borrow": True} if gate_borrow else {}),
-        **({"ka_scope": ka_scope} if ka_scope else {}))
+        **({"ka_scope": ka_scope} if ka_scope else {}),
+        **({"qkvn_form": qkvn_form} if qkvn_form != "ka" else {}))
+    assert qkvn_form in QKVN_FORMS and (qkvn_form == "ka" or qkvn), qkvn_form
     if qkvn:
         kern = functools.partial(_kernel_qkvn, **kern.keywords)
     outs = [jax.ShapeDtypeStruct((mp, nq) if qkvn else (mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
