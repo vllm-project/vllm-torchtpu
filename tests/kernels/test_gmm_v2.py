@@ -929,3 +929,44 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+def _block_fp8_tiling(monkeypatch, size_m, size_lhs_group):
+    """calculate_tiling for e4m3 weights with block-32 scales and a bf16 lhs,
+    as Inkling-2-Small's routed experts run (72 local expert slots)."""
+    _validation_tpu_info(monkeypatch)
+    dims = Dimensions(
+        size_m=size_m,
+        size_k=4608,
+        size_n=2304,
+        size_group=72,
+        size_lhs_group=size_lhs_group,
+        size_lhs_sublane=16,
+    )
+    rhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=32,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    lhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
+    return calculate_tiling(dims, lhs_cfgs, rhs_cfgs, int(58 * 1024 * 1024), "silu")
+
+
+@pytest.mark.parametrize(
+    ("size_m", "size_lhs_group", "bucket_base", "tile_m"),
+    [
+        (256, 72, 16, 64),
+        (72 * 24, 72, 64, 256),
+        (65536, 72, 64, 256),
+        (2048, 144, 16, 64),
+    ],
+    ids=["decode_sparse", "24_rows_per_group", "mixed", "ep_lhs_groups"],
+)
+def test_calculate_tiling_buckets_sparse_dequantized_groups_from_16_rows(
+    monkeypatch, size_m, size_lhs_group, bucket_base, tile_m
+):
+    """Under 24 rows per lhs group, groups of dequantized weights run in
+    buckets of 16 rows (16..64); denser batches keep the 64-row ladder."""
+    tiles = _block_fp8_tiling(monkeypatch, size_m, size_lhs_group)
+    assert (tiles.bucket_base, tiles.tile_m) == (bucket_base, tile_m), tiles
