@@ -13,7 +13,8 @@
 # limitations under the License.
 
 # CPU checks (full typecheck and unmarked unit tests) on the Kueue fleet's cpu
-# queue; PR builds wait for this stage to pass before uploading TPU steps.
+# queue; a PR push that runs TPU waits for this stage to pass before uploading
+# TPU steps.
 
 x-kube-plugin: &kube_plugin
   kubernetes:
