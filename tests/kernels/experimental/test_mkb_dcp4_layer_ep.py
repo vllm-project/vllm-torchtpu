@@ -205,3 +205,57 @@ def test_layer_ep_one_call_bitwise(t):
     assert np.isfinite(a[0].astype(np.float32)).all()
     bad = {n: int((_bits(x) != _bits(y)).sum()) for n, x, y in zip(names, a, b) if (_bits(x) != _bits(y)).any()}
     assert not bad, bad
+
+
+@functools.lru_cache(maxsize=None)
+def _run_nl2(t, seed=0):
+    """Two layers (scale rows 0 and 4, own caches, the same weights) in one layers_dcp4 call vs two one-layer calls,
+    the second on the first's next qkv / residual."""
+    w, meta = _inputs(t, seed)
+    w2_, _ = _inputs(t, seed + 1)
+    sl, bt, cu, dist = meta
+    rc = rc_for(t)
+    order2 = ORDER + ("kv2", "idx2")
+    w = dict(w, kv2=w2_["kv"], idx2=w2_["idx"])
+
+    def body(*a):
+        d = {nm: (x[0] if nm in ("w13", "s13", "w2", "s2") else x) for nm, x in zip(order2, a)}
+        me = d["rank"]
+        dr = jax.lax.rem(me, DCP)
+        cfg = pro.PrologueCfg(kv_cache=d["kv"], index_cache=d["idx"], dcp=DCP, dcp4=True, index_heads=G)
+        m = pro.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
+                         positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=d["cos_sin"])
+        plan = pro.prologue(m, T=t, cfg=cfg)
+        geom = dcp4_layer.Dcp4Geom(t=t, h=H)
+        moe = (d["norm_w"], d["gate_w"], d["bias"], d["sh_w1"], d["sh_s1"][0], d["sh_w2"], d["sh_s2"][0],
+               d["w13"][None], d["s13"][None], d["w2"][None], d["s2"][None])
+        nxt = (d["nw2"], d["wq"], d["sq"][0])
+        ekw = dict(n=N, rank_axis="x", num_experts=E, local=LOCAL, chunk=F, interpret=True, overlap="a,b2,d",
+                   scope=SC, row_chunk=rc if rc < t else None, ka_scope=KA)
+
+        def att(qkv, kv, idx, row0, res):
+            return dict(plan=plan, meta=(sl, bt, cu), qkv=qkv, cos_sin=d["cos_sin"], qk_tab=d["qkt"], kv=kv,
+                        idx=idx, sc=d["sc"], o_w=d["o_w"], o_s=d["o_s"], me=me, dcp_rank=dr, row0=row0,
+                        tail=dcp4_layer.ep_tail(t, res, *moe, jnp.zeros((), I32), nxt, **ekw))
+        with legacy_remote_shim():
+            one = dcp4_layer.layers_dcp4([att(d["qkv"], d["kv"], d["idx"], 0, d["res"]),
+                                          att(d["qkv"], d["kv2"], d["idx2"], 4, d["res"])], geom=geom,
+                                         interpret=True)
+            q1, r1, *c1 = layer.layers_call(geom, 1, moe=layer.ATTN_DCP4, interpret=True,
+                                            dcp4=att(d["qkv"], d["kv"], d["idx"], 0, d["res"]))
+            q2, r2, *c2 = layer.layers_call(geom, 1, moe=layer.ATTN_DCP4, interpret=True,
+                                            dcp4=att(q1, d["kv2"], d["idx2"], 4, r1))
+        return tuple(one[:2]), (q2, r2)
+
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    sp = tuple(P("x") if nm in ROWS or nm in ("w13", "s13", "w2", "s2", "kv2", "idx2") else P() for nm in order2)
+    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=sp, out_specs=((P("x"),) * 2, (P("x"),) * 2),
+                              check_vma=False))
+    a, b = f(*[w[nm] for nm in order2])
+    return [np.asarray(x) for x in a], [np.asarray(x) for x in b]
+
+
+def test_layers_dcp4_nl2_t96():
+    a, b = _run_nl2(96)
+    bad = {n: int((_bits(x) != _bits(y)).sum()) for n, x, y in zip(("qkv", "res"), a, b) if (_bits(x) != _bits(y)).any()}
+    assert not bad, bad
