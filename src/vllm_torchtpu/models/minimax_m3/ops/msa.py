@@ -2204,7 +2204,8 @@ def _get_msa_dcp_fp4_op(
                 q.shape[0], metadata.seq_lens.shape[0], decode_rows
             ):
                 q_all = gather_query_heads(q, group)
-            else:  # head-parallel step: only its decode rows take the gather
+            elif not msa_dcp_heads.hp_all_rows():
+                # Head-parallel step: only its decode rows take the gather.
                 q_dec = gather_query_heads(
                     decode_rows_q_op(
                         q.contiguous(),

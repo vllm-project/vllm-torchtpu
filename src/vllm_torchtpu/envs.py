@@ -461,6 +461,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
     TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: str = ""
+    TPU_MINIMAX_M3_DCP_HP_ALL_ROWS: bool = False
     TPU_MINIMAX_M3_PT16: bool = False
     TPU_MINIMAX_M3_INDEX_FOLD_OPT: str = ""
     TPU_MINIMAX_M3_DECODE_GLUE_K25: str = ""
@@ -3418,6 +3419,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Multiples of 8 below the static count; empty (default) = off.
     "TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS": env_str(
         "TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS", ""
+    ),
+    # MiniMax M3 head-parallel prefill steps attend every request in the
+    # head-parallel path, decode-sized ones (at most 1 + spec tokens rows)
+    # included, so the program has no decode-row DCP attention: no runtime
+    # switch over its row buckets, no decode-row query gather. For servers
+    # whose large steps hold no decode or verify rows, only the odd short
+    # prefill chunk (a disaggregated prefill server): on the prefill twin
+    # the switch alone costs ~15 us per layer of code-load wait at 8K tokens.
+    # A short request's rows then take the head-parallel kernels: the same
+    # attention, not the same bits as the DCP kernels. Default off.
+    "TPU_MINIMAX_M3_DCP_HP_ALL_ROWS": env_bool(
+        "TPU_MINIMAX_M3_DCP_HP_ALL_ROWS", default=False
     ),
     # MiniMax M3 MSA kernels read the block table from SMEM as 16-bit page
     # ids, two per 32-bit word (`models/minimax_m3/kernels/page_table.py`):

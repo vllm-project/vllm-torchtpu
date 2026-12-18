@@ -179,16 +179,21 @@ def decode_row_plan(
     distribution: jax.Array,
     max_num_seqs: int,
     decode_rows: int,
+    all_rows: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``(dcp_req, hp_req, cu_d, src_row)`` of a head-parallel step: the
     decode-sized requests, the prefill ones, the decode requests' compacted
     ``cu_q_lens`` and the step row of each of the static
-    ``max_num_seqs * decode_rows`` compacted rows."""
+    ``max_num_seqs * decode_rows`` compacted rows. `all_rows`
+    (`hp_all_rows`): every live request is a head-parallel one."""
     seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     live = (seq_idx < distribution[2]) & (q_lens > 0)
-    dcp_req = live & (q_lens <= decode_rows)
-    hp_req = live & (q_lens > decode_rows)
+    if all_rows:
+        dcp_req, hp_req = jnp.zeros_like(live), live
+    else:
+        dcp_req = live & (q_lens <= decode_rows)
+        hp_req = live & (q_lens > decode_rows)
     cu_d = jnp.concatenate(
         [jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.where(dcp_req, q_lens, 0))]
     ).astype(jnp.int32)
@@ -1752,6 +1757,26 @@ HP_DECODE_MERGE_A2A_ENV = "TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A"
 _hp_decode_merge_a2a_logged = False
 
 
+def hp_all_rows() -> bool:
+    """TPU_MINIMAX_M3_DCP_HP_ALL_ROWS, read at trace time through `envs`:
+    head-parallel steps attend decode-sized requests in the head-parallel
+    path too (no decode-row branch)."""
+    global _hp_all_rows_logged
+    from vllm_torchtpu import envs
+
+    on = bool(envs.TPU_MINIMAX_M3_DCP_HP_ALL_ROWS)
+    if on and not _hp_all_rows_logged:
+        _hp_all_rows_logged = True
+        init_logger(__name__).warning(
+            "TPU_MINIMAX_M3_DCP_HP_ALL_ROWS: head-parallel steps attend "
+            "decode-sized requests in the head-parallel path (no decode-row branch)."
+        )
+    return on
+
+
+_hp_all_rows_logged = False
+
+
 def hp_decode_merge_a2a() -> bool:
     """TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A, read at trace time through
     `envs`: head-parallel steps merge their decode rows' partials by
@@ -2880,8 +2905,9 @@ def _attend_and_merge(
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.
+    all_rows = hp_all_rows()
     _, hp_req, cu_d, src_row = decode_row_plan(
-        cu_q_lens, distribution, max_num_seqs, decode_rows
+        cu_q_lens, distribution, max_num_seqs, decode_rows, all_rows
     )
     p = jnp.arange(rows, dtype=jnp.int32)
 
@@ -2928,6 +2954,8 @@ def _attend_and_merge(
             # bucket's collectives (~46 us per layer at 8K tokens).
             return jnp.zeros(out.shape, out.dtype)
 
+        if all_rows:  # no decode rows by construction (`decode_row_plan`)
+            return no_rows(q, candidates, q_dec)
         # TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: the smallest bucket that
         # holds the step's decode rows (a lax.switch in the same program).
         index = sum((cu_d[-1] > b).astype(jnp.int32) for b in (0, *buckets))
