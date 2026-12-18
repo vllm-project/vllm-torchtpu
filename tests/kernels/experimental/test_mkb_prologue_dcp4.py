@@ -291,3 +291,35 @@ def test_prologue_dcp4_bounds():
         pro.prologue(m, T=288, cfg=pro.PrologueCfg(**sds, dcp=2, dcp4=True, index_heads=G))
     with pytest.raises(NotImplementedError, match="folded index heads"):
         pro.prologue(m, T=96, cfg=pro.PrologueCfg(**sds, dcp=DCP, index_heads=G))
+
+
+@pytest.mark.parametrize("q_len,ok", [(8, True), (64, True), (65, False)])
+def test_small_ok_flags_large_class_steps(q_len, ok):
+    """StepPlan.small_ok (dcp4): False iff a request has more than dcp4_layer.LARGE_Q_BOUND = 64 query rows (its G = 2
+    folded rows exceed the small class's block_q 128): the steps the MKB DCP 4 layer does not serve; and
+    mkb_backbone.large_q_bound gives the router that bound for attn_kind dcp4."""
+    from vllm_torchtpu.kernels.experimental.mkb import dcp4_layer
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+    T, S = 128, 48
+    meta = _step(T, S, seed=3)
+    cu = np.asarray(meta["query_start_loc"]).copy()
+    sl = np.asarray(meta["seq_lens"]).copy()
+    # request 0 takes q_len rows (a prefill tail at q_len > 64), the rest as before, shifted
+    lens = np.diff(cu)
+    lens[0] = q_len
+    tot = np.cumsum(lens)
+    keep = tot < T
+    lens = np.where(keep, lens, 0)
+    cu = np.concatenate([[0], np.cumsum(lens)]).astype(np.int32)
+    sl[0] = max(int(sl[0]), q_len)
+    nreq = int(np.sum(lens > 0))
+    meta = dict(meta, query_start_loc=jnp.asarray(cu), seq_lens=jnp.asarray(sl),
+                request_distribution=jnp.asarray([0, 0, len(lens)], jnp.int32))
+    del nreq
+    plan = _prologue(T, meta, 0)
+    assert bool(plan.small_ok) is ok
+    assert dcp4_layer.LARGE_Q_BOUND == 64
+
+    class _P:
+        mode, attn_kind = "attn", "dcp4"
+    assert mkb_backbone.large_q_bound(_P()) == 64
