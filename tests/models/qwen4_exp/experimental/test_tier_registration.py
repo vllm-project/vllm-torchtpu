@@ -11,18 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""models/qwen4_exp/experimental register(): the experimental tier is its own
-model directory and serves the Qwen4Exp architectures, registered by path."""
+"""models/qwen4_exp/experimental register(): the tier is its own model
+directory and only adds registry entries under its own names; core's Qwen4Exp
+entries stay as they are."""
 
 import dataclasses
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from transformers import Qwen4ExpConfig
+from vllm.config import ModelConfig
+from vllm.model_executor.model_loader import utils as loader_utils
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 import vllm_torchtpu.models.qwen4_exp.experimental as pkg
+from tests.models.test_model_directories import _check_import_free
 from vllm_torchtpu import model_features, models
 from vllm_torchtpu.models.qwen4_exp.experimental import plan
 from vllm_torchtpu.models.qwen4_exp.experimental.profiles import (
@@ -32,31 +37,45 @@ from vllm_torchtpu.models.qwen4_exp.experimental.profiles import (
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.runner import model_adapters
 
-_ARCHS = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+_CORE_ARCHS = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+_ARCH = "Qwen4ExpExperimentalForCausalLM"
 _EXP = "vllm_torchtpu.models.qwen4_exp.experimental"
 
 
-def test_register_serves_the_experimental_tier():
+def test_register_adds_only_the_tiers_names():
     with (
         mock.patch.object(ModelRegistry, "register_model") as register_model,
         mock.patch.dict(MODELS_CONFIG_MAP),
         mock.patch.dict(model_adapters._FACTORIES),
         mock.patch.dict(model_adapters._SETUPS),
     ):
+        hooks_before = dict(MODELS_CONFIG_MAP)
+        adapters_before = set(model_adapters._FACTORIES)
         pkg.register()
-        hooks = {arch: MODELS_CONFIG_MAP[arch] for arch in _ARCHS}
-        factories = {arch: model_adapters._FACTORIES[arch] for arch in _ARCHS}
-        setups = {arch: model_adapters._SETUPS[arch] for arch in _ARCHS}
-    # At plugin load only the MTP draft; the model waits for a model plan.
+        changed = {
+            arch
+            for arch, hook in MODELS_CONFIG_MAP.items()
+            if hooks_before.get(arch) is not hook
+        }
+        hook = MODELS_CONFIG_MAP[_ARCH]
+        new_adapters = set(model_adapters._FACTORIES) - adapters_before
+        factory = model_adapters._FACTORIES[_ARCH]
+        setup = model_adapters._SETUPS[_ARCH]
     registered = {call.args[0]: call.args[1] for call in register_model.call_args_list}
-    assert registered == {"Qwen4ExpMTP": f"{_EXP}.mtp:Qwen4ExpMTP"}
-    assert {hook.__name__ for hook in hooks.values()} == {"TPUQwen4ExpConfigHook"}
-    # The stock runner takes the tier's adapter and setup, imported on use.
-    assert set(factories.values()) == {pkg._make_adapter}
-    assert set(setups.values()) == {pkg._setup_runner}
+    assert registered == {_ARCH: f"{_EXP}.model:Qwen4ExpForCausalLM"}
+    assert changed == new_adapters == {_ARCH}
+    assert hook.__name__ == "TPUQwen4ExpExperimentalConfigHook"
+    assert factory is pkg._make_adapter
+    assert setup is pkg._setup_runner
 
 
-def _config(arch: str, additional: dict, speculative=None) -> SimpleNamespace:
+def test_register_and_shared_features_are_import_free():
+    # The model directory contract check, before a PR lists the tier.
+    res = _check_import_free("qwen4_exp.experimental")
+    assert res.returncode == 0, res.stderr[-3000:]
+
+
+def _config(arch: str, additional, speculative=None) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(architecture=arch),
         additional_config=additional,
@@ -65,21 +84,23 @@ def _config(arch: str, additional: dict, speculative=None) -> SimpleNamespace:
 
 
 _WITH_PLAN = {plan.PLAN_KEY: {"profile": DEFAULT_PROFILE}}
+_NO_PLAN = [None, {}, {"other": 1}, {plan.PLAN_KEY: None}]
+_NO_PLAN_IDS = ["no-additional-config", "empty", "no-model-plan", "model-plan-none"]
 
 
 def test_plan_key_is_the_plans():
     assert pkg._PLAN_KEY == plan.PLAN_KEY
 
 
-@pytest.mark.parametrize("arch", _ARCHS)
 @pytest.mark.parametrize(
     ("additional", "served"),
-    [({}, False), ({"other": 1}, False), (_WITH_PLAN, True)],
-    ids=["no-additional-config", "no-model-plan", "model-plan"],
+    [*((a, False) for a in _NO_PLAN), (_WITH_PLAN, True)],
+    ids=[*_NO_PLAN_IDS, "model-plan"],
 )
-def test_serves_only_with_a_model_plan(arch, additional, served):
-    assert pkg.serves(_config(arch, additional)) is served
-    assert pkg.serves(_config("OtherModel", additional)) is False
+def test_serves_only_the_tiers_architecture_with_a_model_plan(additional, served):
+    assert pkg.serves(_config(_ARCH, additional)) is served
+    for arch in (*_CORE_ARCHS, "OtherModel"):
+        assert pkg.serves(_config(arch, additional)) is False
 
 
 @pytest.fixture
@@ -96,43 +117,40 @@ def _registries():
 
 
 @pytest.mark.usefixtures("_registries")
-@pytest.mark.parametrize("arch", _ARCHS)
-def test_without_a_model_plan_core_serves_a_non_fp8_config(arch):
-    # The core config hook accepts the tiny bf16 test model (the tier's
-    # rejects any checkpoint but block128 FP8), and the core model stays.
-    from tests.models.qwen4_exp.test_qwen4_exp import (
-        _text_config,
-        _vllm_config_for_checks,
-    )
+@pytest.mark.parametrize("arch", _CORE_ARCHS)
+def test_core_architectures_keep_cores_entries(arch):
     from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
     from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
 
-    cfg = _vllm_config_for_checks(_text_config())
-    cfg.model_config.architecture = arch
-    cfg.additional_config = {}
-    with (
-        mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp,
-        mock.patch.object(
-            TPUQwen4ExpConfig,
-            "verify_and_update_config",
-            wraps=TPUQwen4ExpConfig.verify_and_update_config,
-        ) as core,
-    ):
-        MODELS_CONFIG_MAP[arch].verify_and_update_config(cfg)
-    exp.assert_not_called()
-    # Core's config hook ran (its checks and normalization), not just core's model.
-    core.assert_called_once_with(cfg)
     assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
+    assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
+    assert arch not in model_adapters._FACTORIES
+    assert arch not in model_adapters._SETUPS
 
 
 @pytest.mark.usefixtures("_registries")
-@pytest.mark.parametrize("arch", _ARCHS)
-def test_with_a_model_plan_the_tier_serves(arch):
+def test_tier_architecture_serves_the_tiers_model():
     from vllm_torchtpu.models.qwen4_exp.experimental.model import (
         Qwen4ExpForCausalLM,
     )
 
-    cfg = _config(arch, _WITH_PLAN)
+    assert ModelRegistry.models[_ARCH].load_model_cls() is Qwen4ExpForCausalLM
+
+
+@pytest.mark.usefixtures("_registries")
+@pytest.mark.parametrize("additional", _NO_PLAN, ids=_NO_PLAN_IDS)
+def test_tier_config_hook_needs_a_model_plan(additional):
+    with (
+        mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp,
+        pytest.raises(ValueError, match="needs a model plan"),
+    ):
+        MODELS_CONFIG_MAP[_ARCH].verify_and_update_config(_config(_ARCH, additional))
+    exp.assert_not_called()
+
+
+@pytest.mark.usefixtures("_registries")
+def test_tier_config_hook_runs_the_tiers_config():
+    cfg = _config(_ARCH, _WITH_PLAN)
     with (
         mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp,
         mock.patch(
@@ -140,117 +158,122 @@ def test_with_a_model_plan_the_tier_serves(arch):
             "verify_and_update_config"
         ) as core,
     ):
-        MODELS_CONFIG_MAP[arch].verify_and_update_config(cfg)
+        MODELS_CONFIG_MAP[_ARCH].verify_and_update_config(cfg)
     exp.assert_called_once_with(cfg)
     core.assert_not_called()
-    assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
 
 
 @pytest.mark.usefixtures("_registries")
-@pytest.mark.parametrize("arch", _ARCHS)
-def test_with_a_model_plan_speculative_decoding_is_rejected(arch):
-    """No draft proposer feeds the tier's MTP draft its hc_count * H wide
-    hidden state until the draft proposer hook (#3380, #3218), so a config
-    with a model plan and a speculative config fails at the config hook,
-    before the tier's model is registered."""
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
-
-    cfg = _config(arch, _WITH_PLAN, SimpleNamespace(method="mtp"))
+def test_with_a_model_plan_speculative_decoding_is_rejected():
+    """No draft proposer hands the tier's MTP draft its hc_count * H wide
+    hidden state yet, so the config hook rejects a speculative config."""
+    cfg = _config(_ARCH, _WITH_PLAN, SimpleNamespace(method="mtp"))
     with (
         mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp,
         pytest.raises(NotImplementedError, match="speculative decoding"),
     ):
-        MODELS_CONFIG_MAP[arch].verify_and_update_config(cfg)
+        MODELS_CONFIG_MAP[_ARCH].verify_and_update_config(cfg)
     exp.assert_not_called()
-    assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
 
 
 @pytest.mark.usefixtures("_registries")
-@pytest.mark.parametrize("arch", _ARCHS)
-def test_runner_hooks_only_with_a_model_plan(arch):
-    from vllm_torchtpu.models.qwen4_exp.experimental.model import (
-        Qwen4ExpForCausalLM,
-    )
+def test_runner_hooks_only_for_the_tiers_architecture():
+    for arch in _CORE_ARCHS:
+        core = _config(arch, _WITH_PLAN)
+        with mock.patch(f"{_EXP}.hooks.setup_runner") as setup:
+            model_adapters.run_model_setup(core)
+        setup.assert_not_called()
+        runner = SimpleNamespace(vllm_config=core, model_config=core.model_config)
+        assert model_adapters.select_model_adapter(runner) is None
 
-    plain = _config(arch, {})
-    with mock.patch(f"{_EXP}.hooks.setup_runner") as setup:
-        model_adapters.run_model_setup(plain)
-    setup.assert_not_called()
-    assert (
-        model_adapters.select_model_adapter(
-            SimpleNamespace(vllm_config=plain, model_config=plain.model_config)
-        )
-        is None
-    )
-    assert ModelRegistry.models[arch].load_model_cls() is not Qwen4ExpForCausalLM
-
-    served = _config(arch, _WITH_PLAN)
+    served = _config(_ARCH, _WITH_PLAN)
     with mock.patch(f"{_EXP}.hooks.setup_runner") as setup:
         model_adapters.run_model_setup(served)
     setup.assert_called_once_with(served)
-    # The worker serves the tier's model, registered before the model loads.
-    assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
-    with mock.patch(f"{_EXP}.hooks.make_adapter", return_value=None) as make:
-        runner = SimpleNamespace(vllm_config=served, model_config=served.model_config)
-        model_adapters.select_model_adapter(runner)
+    sentinel = model_adapters.ModelHooks()
+    runner = SimpleNamespace(vllm_config=served, model_config=served.model_config)
+    with mock.patch(f"{_EXP}.hooks.make_adapter", return_value=sentinel) as make:
+        assert model_adapters.select_model_adapter(runner) is sentinel
     make.assert_called_once_with(runner)
 
 
-@pytest.mark.usefixtures("_registries")
-@pytest.mark.parametrize("arch", _ARCHS)
-def test_a_config_without_a_plan_after_one_with_loads_core(arch):
-    """The registry is process-wide: an engine without a model plan that
-    follows one with a plan in the same process loads core's model, through
-    the config hook and the worker's setup alike."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.model import (
-        Qwen4ExpForCausalLM as TierModel,
+# vLLM's real ModelConfig on a tiny Qwen4Exp checkpoint: --hf-overrides
+# architectures selects the tier, and the loader's per-process model class
+# cache keys on the architectures, so both resolve in one process.
+
+
+@pytest.fixture
+def checkpoint(tmp_path):
+    Qwen4ExpConfig(
+        text_config={
+            "vocab_size": 512,
+            "hidden_size": 64,
+            "hc_count": 4,
+            "hc_lowrank": 8,
+            "num_hidden_layers": 4,
+            "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 32,
+            "shared_expert_intermediate_size": 32,
+            "mtp_num_hidden_layers": 1,
+        },
+        architectures=["Qwen4ExpForConditionalGeneration"],
+    ).save_pretrained(tmp_path)
+    return str(tmp_path)
+
+
+def _model_config(checkpoint, tier: bool) -> ModelConfig:
+    return ModelConfig(
+        model=checkpoint,
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=2048,
+        hf_overrides={"architectures": [_ARCH]} if tier else {},
     )
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
-
-    served, plain = _config(arch, _WITH_PLAN), _config(arch, {})
-    for step in ("config", "setup"):
-        with (
-            mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"),
-            mock.patch(f"{_EXP}.hooks.setup_runner"),
-        ):
-            MODELS_CONFIG_MAP[arch].verify_and_update_config(served)
-        assert ModelRegistry.models[arch].load_model_cls() is TierModel
-        if step == "config":
-            with mock.patch(
-                "vllm_torchtpu.models.qwen4_exp.config.TPUQwen4ExpConfig."
-                "verify_and_update_config"
-            ):
-                MODELS_CONFIG_MAP[arch].verify_and_update_config(plain)
-        else:
-            model_adapters.run_model_setup(plain)
-        assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
 
 
-def test_tier_model_has_the_core_model_interfaces():
-    # The config hook swaps the model class after vLLM inspected the core one
-    # for the model config; only a field nothing reads may differ.
-    from vllm.model_executor.models.registry import _ModelInfo
+@pytest.mark.usefixtures("_registries")
+def test_the_override_selects_the_tier(checkpoint):
+    core, tier = _model_config(checkpoint, False), _model_config(checkpoint, True)
+    assert core.architecture == "Qwen4ExpForConditionalGeneration"
+    assert tier.architecture == _ARCH
+    assert tier.hf_config.model_type == "qwen4_exp"
+    with_plan = {plan.PLAN_KEY: {"profile": DEFAULT_PROFILE}}
+    assert not pkg.serves(
+        SimpleNamespace(model_config=core, additional_config=with_plan)
+    )
+    assert pkg.serves(SimpleNamespace(model_config=tier, additional_config=with_plan))
 
+
+@pytest.mark.usefixtures("_registries")
+def test_get_model_cls_gives_each_architecture_its_class_in_one_process(checkpoint):
     from vllm_torchtpu.models.qwen4_exp.experimental.model import (
         Qwen4ExpForCausalLM as Tier,
     )
     from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM as Core
 
-    core = dataclasses.asdict(_ModelInfo.from_model_cls(Core))
-    tier = dataclasses.asdict(_ModelInfo.from_model_cls(Tier))
-    assert {k for k in core if core[k] != tier[k]} <= {"requires_raw_input_tokens"}
+    with mock.patch.dict(loader_utils._MODEL_ARCH_BY_HASH, clear=True):
+        for tier, want in ((False, Core), (True, Tier), (False, Core)):
+            assert loader_utils.get_model_cls(_model_config(checkpoint, tier)) is want
 
 
 def test_shared_features_is_empty_for_other_models():
-    cfg = SimpleNamespace(model_config=SimpleNamespace(architecture="OtherModel"))
-    with mock.patch(f"{_EXP}.plan.shared_features") as plan:
-        assert pkg.shared_features(cfg) == {}
-    plan.assert_not_called()
+    with mock.patch(f"{_EXP}.plan.shared_features") as plan_features:
+        for arch in ("OtherModel", *_CORE_ARCHS):
+            assert pkg.shared_features(_config(arch, {})) == {}
+    plan_features.assert_not_called()
 
 
-@pytest.mark.parametrize("arch", _ARCHS)
-def test_shared_features_asks_the_plan_for_qwen4_exp(arch):
-    cfg = _config(arch, _WITH_PLAN)
+def test_shared_features_asks_the_plan_for_the_tier():
+    cfg = _config(_ARCH, _WITH_PLAN)
     with mock.patch(
         f"{_EXP}.plan.shared_features", return_value={"asked": True}
     ) as plan_features:
@@ -258,11 +281,15 @@ def test_shared_features_asks_the_plan_for_qwen4_exp(arch):
     plan_features.assert_called_once_with(cfg)
 
 
-def _served_config(arch: str, profile: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        model_config=SimpleNamespace(architecture=arch),
-        additional_config={plan.PLAN_KEY: {"profile": profile}},
-    )
+@pytest.mark.parametrize("additional", _NO_PLAN, ids=_NO_PLAN_IDS)
+def test_shared_features_are_empty_without_a_model_plan(additional):
+    with mock.patch(f"{_EXP}.plan.shared_features") as plan_features:
+        assert pkg.shared_features(_config(_ARCH, additional)) == {}
+    plan_features.assert_not_called()
+
+
+def _served_config(profile: str) -> SimpleNamespace:
+    return _config(_ARCH, {plan.PLAN_KEY: {"profile": profile}})
 
 
 @pytest.mark.parametrize("profile", sorted(PROFILES))
@@ -270,7 +297,7 @@ def test_shared_features_are_shared_features_fields(profile):
     # model_features.configure() raises on a name SharedFeatures does not
     # define; every profile asks only for fields shared code has.
     fields = {field.name for field in dataclasses.fields(model_features.SharedFeatures)}
-    asked = pkg.shared_features(_served_config(_ARCHS[0], profile))
+    asked = pkg.shared_features(_served_config(profile))
     assert set(asked) <= fields, sorted(set(asked) - fields)
 
 
@@ -282,19 +309,11 @@ def _fresh_features():
 
 
 @pytest.mark.usefixtures("_fresh_features")
-@pytest.mark.parametrize("arch", _ARCHS)
-def test_configure_collects_the_tier_shared_features(arch, monkeypatch):
+def test_configure_collects_the_tier_shared_features(monkeypatch):
     # configure() over the listed tier, as at plugin load.
     monkeypatch.setattr(models, "MODEL_DIRECTORIES", ("qwen4_exp.experimental",))
-    cfg = _served_config(arch, DEFAULT_PROFILE)
+    cfg = _served_config(DEFAULT_PROFILE)
     model_features.configure(cfg)
     assert model_features.current() == model_features.SharedFeatures(
         **pkg.shared_features(cfg)
     )
-
-
-@pytest.mark.parametrize("arch", _ARCHS)
-def test_shared_features_are_empty_without_a_model_plan(arch):
-    with mock.patch(f"{_EXP}.plan.shared_features") as plan_features:
-        assert pkg.shared_features(_config(arch, {})) == {}
-    plan_features.assert_not_called()
