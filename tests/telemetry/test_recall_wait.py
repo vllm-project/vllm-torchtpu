@@ -56,7 +56,7 @@ def test_outermost_tier_follows_upstream_cache_hit_source_precedence():
     )
 
 
-def test_recall_tracker_measures_load_and_blocked_windows_including_deferred():
+def test_recall_tracker_measures_blocked_windows_including_deferred():
     tracker = RequestRecallWaitTracker()
 
     # Request r1: deferred load (15ms defer + 5ms submit delay + 45ms load + 15ms echo).
@@ -72,8 +72,7 @@ def test_recall_tracker_measures_load_and_blocked_windows_including_deferred():
         key_sources={"k0": ((CacheHitSource.HOST, 2), (CacheHitSource.DISK, 2))},
         now=100.020,
     )
-    load_s = tracker.on_load_finished(job_id=10, req_id="r1", success=True, now=100.065)
-    assert load_s == pytest.approx(0.045, rel=1e-6)
+    tracker.on_load_finished(job_id=10, req_id="r1", success=True)
     assert tracker.has_awaiting_reschedule() is True
 
     # Next step schedules r1 -> closes blocked window (80 ms total).
@@ -90,39 +89,27 @@ def test_recall_tracker_measures_load_and_blocked_windows_including_deferred():
         key_sources={"k1": ((CacheHitSource.P2P, 4),)},
         now=200.000,
     )
-    load_r2 = tracker.on_load_finished(
-        job_id=11, req_id="r2", success=False, now=200.120
-    )
-    assert load_r2 == pytest.approx(0.120, rel=1e-6)
+    tracker.on_load_finished(job_id=11, req_id="r2", success=False)
     # Pop closes blocked window for failed load at finish time so the
     # Prometheus blocked histogram records the failed cycle (note: upstream
     # Scheduler.finish_requests() discards kv_transfer_params on fail/abort).
     p2 = tracker.pop_request_telemetry("r2", include_payload=True, now=200.150)
     assert p2 == {
-        "recall_load_ms": 120.0,
         "recall_blocked_ms": 150.0,
-        "recall_tier": "p2p",
         "recall_outcome": "failed",
     }
 
-    # Drain load and blocked histograms (in seconds).
-    assert tracker.drain_load_samples() == [
-        ["disk", "ok", 0.045],
-        ["p2p", "failed", 0.12],
-    ]
+    # Drain blocked histogram samples (in seconds).
     assert tracker.drain_blocked_samples() == [
         ["disk", "ok", 0.08],
         ["p2p", "failed", 0.15],
     ]
-    assert tracker.drain_load_samples() == []
     assert tracker.drain_blocked_samples() == []
 
-    # Per-request OTel payload for r1.
+    # Per-request OTel payload for r1 (no rl/rt; farthest tier derived from dt/pt/st).
     p1 = tracker.pop_request_telemetry("r1", include_payload=True)
     assert p1 == {
-        "recall_load_ms": 45.0,
         "recall_blocked_ms": 80.0,
-        "recall_tier": "disk",
         "recall_outcome": "ok",
         "dram_tokens": 512,
         "ssd_tokens": 256,
@@ -142,18 +129,12 @@ def test_recall_tracker_admit_without_lookup_timestamp_starts_at_admission():
         key_sources={"k": ((CacheHitSource.HOST, 2),)},
         now=50.030,
     )
-    load_s = tracker.on_load_finished(
-        job_id=21, req_id="r-no-match", success=True, now=50.055
-    )
-    assert load_s == pytest.approx(0.025, rel=1e-6)
+    tracker.on_load_finished(job_id=21, req_id="r-no-match", success=True)
     tracker.on_requests_scheduled({"r-no-match": 64}, now=50.070)
 
-    assert tracker.drain_load_samples() == [["host", "ok", 0.025]]
     assert tracker.drain_blocked_samples() == [["host", "ok", 0.06]]
     assert tracker.pop_request_telemetry("r-no-match", include_payload=True) == {
-        "recall_load_ms": 25.0,
         "recall_blocked_ms": 60.0,
-        "recall_tier": "host",
         "recall_outcome": "ok",
         "dram_tokens": 256,
     }
@@ -167,28 +148,26 @@ def test_abort_during_inflight_load_leaves_no_orphans_or_evictions():
     tracker.record_hit_sources("rA", {CacheHitSource.HOST: 1024})
     tracker.on_load_submitted(job_id=1, req_id="rA", now=0.0)
     assert tracker.pop_request_telemetry("rA", include_payload=True) is None
-    tracker.on_load_finished(job_id=1, req_id="rA", success=True, now=0.050)
+    tracker.on_load_finished(job_id=1, req_id="rA", success=True)
     assert len(tracker._completed) == 0
     assert tracker.has_awaiting_reschedule() is False
 
     # 16,384 aborted loads must never evict a live long-running request.
     tracker.record_hit_sources("long", {CacheHitSource.HOST: 4096})
     tracker.on_load_submitted(job_id=100, req_id="long", now=0.0)
-    tracker.on_load_finished(job_id=100, req_id="long", success=True, now=0.010)
+    tracker.on_load_finished(job_id=100, req_id="long", success=True)
     tracker.on_requests_scheduled({"long": 64}, now=0.015)
 
     for i in range(1, 16_385):
         rid = f"ab{i}"
         tracker.on_load_submitted(job_id=1000 + i, req_id=rid, now=1.0)
         assert tracker.pop_request_telemetry(rid, include_payload=True) is None
-        tracker.on_load_finished(job_id=1000 + i, req_id=rid, success=True, now=1.010)
+        tracker.on_load_finished(job_id=1000 + i, req_id=rid, success=True)
 
     assert len(tracker._completed) == 1
     long_payload = tracker.pop_request_telemetry("long", include_payload=True)
     assert long_payload == {
-        "recall_load_ms": 10.0,
         "recall_blocked_ms": 15.0,
-        "recall_tier": "host",
         "recall_outcome": "ok",
         "dram_tokens": 4096,
     }
@@ -197,10 +176,10 @@ def test_abort_during_inflight_load_leaves_no_orphans_or_evictions():
 
 def test_preempted_reload_uses_job_key_sources_instead_of_stale_tier():
     """A preempted reload from HOST after an earlier DISK load records HOST on
-    its per-load histogram sample, while the request span reports outermost DISK."""
+    its per-cycle blocked histogram sample."""
     tracker = RequestRecallWaitTracker()
 
-    # Load 1: DISK (200 ms load, 210 ms blocked).
+    # Load 1: DISK (210 ms blocked).
     tracker.record_hit_sources("rB", {CacheHitSource.DISK: 2048})
     tracker.on_load_submitted(
         job_id=1,
@@ -208,32 +187,26 @@ def test_preempted_reload_uses_job_key_sources_instead_of_stale_tier():
         key_sources={"k_disk": ((CacheHitSource.DISK, 4),)},
         now=0.0,
     )
-    tracker.on_load_finished(job_id=1, req_id="rB", success=True, now=0.200)
+    tracker.on_load_finished(job_id=1, req_id="rB", success=True)
     tracker.on_requests_scheduled({"rB": 64}, now=0.210)
 
     # Preempted reload: upstream skips get_external_cache_hit_sources(), so
-    # _hit_sources still holds DISK, but key_sources says HOST.
+    # key_sources says HOST.
     tracker.on_load_submitted(
         job_id=2,
         req_id="rB",
         key_sources={"k_host": ((CacheHitSource.HOST, 4),)},
         now=1.000,
     )
-    tracker.on_load_finished(job_id=2, req_id="rB", success=True, now=1.002)
+    tracker.on_load_finished(job_id=2, req_id="rB", success=True)
     tracker.on_requests_scheduled({"rB": 64}, now=1.008)
 
-    assert tracker.drain_load_samples() == [
-        ["disk", "ok", 0.2],
-        ["host", "ok", 0.002],
-    ]
     assert tracker.drain_blocked_samples() == [
         ["disk", "ok", 0.21],
         ["host", "ok", 0.008],
     ]
     assert tracker.pop_request_telemetry("rB", include_payload=True) == {
-        "recall_load_ms": 202.0,
         "recall_blocked_ms": 218.0,
-        "recall_tier": "disk",
         "recall_outcome": "ok",
         "ssd_tokens": 2048,
     }
@@ -320,9 +293,7 @@ def test_output_processor_strips_recall_and_packs_vllm_kv(monkeypatch):
         kv_transfer_params=attach_recall_telemetry(
             {"do_remote_decode": True, "remote_host": "10.0.0.5"},
             {
-                "recall_load_ms": 92.25,
                 "recall_blocked_ms": 105.5,
-                "recall_tier": "disk",
                 "recall_outcome": "ok",
                 "dram_tokens": 4,
                 "ssd_tokens": 8,
@@ -349,12 +320,12 @@ def test_output_processor_strips_recall_and_packs_vllm_kv(monkeypatch):
         "ro=ok",
         "dt=4",
         "st=8",
-        "rl=92.25",
         "rb=105.5",
-        "rt=disk",
         "fr=stop",
     ):
         assert expected in kv
+    assert "rl=" not in kv
+    assert "rt=" not in kv
 
 
 @pytest.mark.parametrize(
@@ -454,9 +425,7 @@ def test_pop_recall_telemetry_and_kv_entry_edge_cases():
 
     entries = recall_payload_to_kv_entries(
         {
-            "recall_load_ms": 0.0,
             "recall_blocked_ms": 12.5,
-            "recall_tier": "p2p",
             "recall_outcome": "ok",
             "p2p_tokens": 256,
             "dram_tokens": 0,
@@ -466,14 +435,17 @@ def test_pop_recall_telemetry_and_kv_entry_edge_cases():
     assert entries == {
         "ro": "ok",
         "pt": 256,
-        "rl": 0.0,
         "rb": 12.5,
-        "rt": "p2p",
     }
     assert recall_payload_to_kv_entries(
         {
-            "recall_load_ms": float("inf"),
             "recall_blocked_ms": float("nan"),
+            "recall_outcome": "ok",
+        }
+    ) == {"ro": "ok"}
+    assert recall_payload_to_kv_entries(
+        {
+            "recall_blocked_ms": float("inf"),
             "recall_outcome": "ok",
         }
     ) == {"ro": "ok"}
@@ -493,9 +465,7 @@ def test_failed_initial_load_pops_hit_sources_before_preempted_reload():
         key_sources={"k": ((CacheHitSource.DISK, 16),)},
         now=10.010,
     )
-    tracker.on_load_finished(
-        job_id=101, req_id="r-fail-preempt", success=False, now=10.040
-    )
+    tracker.on_load_finished(job_id=101, req_id="r-fail-preempt", success=False)
     tracker.on_requests_scheduled({"r-fail-preempt": 128}, now=10.050)
 
     # Load 2 (preempted reload, num_preemptions > 0 -> no record_hit_sources)
@@ -508,9 +478,7 @@ def test_failed_initial_load_pops_hit_sources_before_preempted_reload():
         key_sources={"k": ((CacheHitSource.HOST, 16),)},
         now=20.010,
     )
-    tracker.on_load_finished(
-        job_id=102, req_id="r-fail-preempt", success=True, now=20.025
-    )
+    tracker.on_load_finished(job_id=102, req_id="r-fail-preempt", success=True)
     tracker.on_requests_scheduled({"r-fail-preempt": 128}, now=20.030)
 
     payload = tracker.pop_request_telemetry("r-fail-preempt", include_payload=True)
@@ -527,7 +495,7 @@ def test_partial_load_failure_retry_preserves_both_blocked_samples():
 
     tracker = RequestRecallWaitTracker()
 
-    # Load 1 (DISK) fails at t=10.050; request is NOT scheduled before retry.
+    # Load 1 (DISK) fails; request is NOT scheduled before retry.
     tracker.on_recall_matched("r-retry", now=10.000)
     tracker.on_recall_admitted("r-retry", now=10.005)
     tracker.on_load_submitted(
@@ -536,7 +504,7 @@ def test_partial_load_failure_retry_preserves_both_blocked_samples():
         key_sources={"k": ((CacheHitSource.DISK, 32),)},
         now=10.010,
     )
-    tracker.on_load_finished(job_id=201, req_id="r-retry", success=False, now=10.050)
+    tracker.on_load_finished(job_id=201, req_id="r-retry", success=False)
 
     # Load 2 (HOST retry of surviving prefix) matched at 10.060, admitted at 10.070.
     tracker.on_recall_matched("r-retry", now=10.060)
@@ -547,7 +515,7 @@ def test_partial_load_failure_retry_preserves_both_blocked_samples():
         key_sources={"k": ((CacheHitSource.HOST, 16),)},
         now=10.075,
     )
-    tracker.on_load_finished(job_id=202, req_id="r-retry", success=True, now=10.095)
+    tracker.on_load_finished(job_id=202, req_id="r-retry", success=True)
     tracker.on_requests_scheduled({"r-retry": 128}, now=10.110)
 
     blocked = tracker.drain_blocked_samples()
@@ -568,14 +536,14 @@ def test_partial_load_failure_retry_preserves_both_blocked_samples():
         key_sources={"k": ((CacheHitSource.DISK, 16),)},
         now=20.000,
     )
-    tracker.on_load_finished(job_id=301, req_id="r-direct", success=False, now=20.020)
+    tracker.on_load_finished(job_id=301, req_id="r-direct", success=False)
     tracker.on_load_submitted(
         job_id=302,
         req_id="r-direct",
         key_sources={"k": ((CacheHitSource.HOST, 16),)},
         now=20.030,
     )
-    tracker.on_load_finished(job_id=302, req_id="r-direct", success=True, now=20.045)
+    tracker.on_load_finished(job_id=302, req_id="r-direct", success=True)
     tracker.on_requests_scheduled({"r-direct": 64}, now=20.060)
 
     assert tracker.drain_blocked_samples() == [
@@ -674,9 +642,7 @@ def test_real_output_processor_recall_strip_and_worst_case_kv_size(
             kv_transfer_params=attach_recall_telemetry(
                 None,
                 {
-                    "recall_load_ms": 123.456,
                     "recall_blocked_ms": 234.567,
-                    "recall_tier": "disk",
                     "recall_outcome": "ok",
                     "dram_tokens": 512,
                     "p2p_tokens": 512,
@@ -704,9 +670,7 @@ def test_real_output_processor_recall_strip_and_worst_case_kv_size(
             "dt=512",
             "pt=512",
             "st=1024",
-            "rl=123.456",
             "rb=234.567",
-            "rt=disk",
             "kid=",
             "sp=",
             "pid=",
@@ -716,6 +680,8 @@ def test_real_output_processor_recall_strip_and_worst_case_kv_size(
             "fr=stop",
         ):
             assert expected in kv
+        assert "rl=" not in kv
+        assert "rt=" not in kv
     finally:
         vllm_hooks._HASH_KEYS = old_hash_keys
         OutputProcessor.add_request = orig_add

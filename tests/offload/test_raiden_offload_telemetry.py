@@ -632,9 +632,9 @@ class TestRaidenStatsIpcRoundTrip:
 
 
 class TestRecallWaitPromMetrics:
-    """Flag-gated recall load/blocked histograms over Raiden stats IPC."""
+    """Flag-gated recall blocked-wait histogram over Raiden stats IPC."""
 
-    def test_recall_histograms_not_registered_when_flag_off(
+    def test_recall_histogram_not_registered_when_flag_off(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("VLLM_TPU_AGENTIC_TELEMETRY", "0")
@@ -653,17 +653,13 @@ class TestRecallWaitPromMetrics:
                 {0: ["qwen3", "0"]},
             )
         assert isinstance(prom, TPURaidenOffloadingPromMetrics)
-        assert prom._histogram_recall_load_seconds is None
         assert prom._histogram_recall_blocked_seconds is None
 
     @pytest.mark.parametrize("wrap_in_multi", [False, True])
-    def test_recall_samples_round_trip_msgpack_and_observe_histograms(
+    def test_recall_samples_round_trip_msgpack_and_observe_histogram(
         self, wrap_in_multi: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from vllm_torchtpu.telemetry.recall_wait import (
-            RECALL_BLOCKED_HISTOGRAM_NAME,
-            RECALL_LOAD_HISTOGRAM_NAME,
-        )
+        from vllm_torchtpu.telemetry.recall_wait import RECALL_BLOCKED_HISTOGRAM_NAME
 
         monkeypatch.setenv("VLLM_TPU_AGENTIC_TELEMETRY", "1")
         monkeypatch.setattr(
@@ -678,7 +674,6 @@ class TestRecallWaitPromMetrics:
 
         stats = RaidenOffloadingConnectorStats.from_base_stats(
             None,
-            recall_load_samples=[["host", "ok", 0.0125], ["host", "ok", 0.0375]],
             recall_blocked_samples=[["host", "ok", 0.025], ["host", "ok", 0.075]],
         )
         assert stats is not None
@@ -733,13 +728,6 @@ class TestRecallWaitPromMetrics:
             "outcome": "ok",
         }
         assert (
-            registry.get_sample_value(f"{RECALL_LOAD_HISTOGRAM_NAME}_count", labels)
-            == 2.0
-        )
-        assert registry.get_sample_value(
-            f"{RECALL_LOAD_HISTOGRAM_NAME}_sum", labels
-        ) == pytest.approx(0.05)
-        assert (
             registry.get_sample_value(f"{RECALL_BLOCKED_HISTOGRAM_NAME}_count", labels)
             == 2.0
         )
@@ -747,14 +735,11 @@ class TestRecallWaitPromMetrics:
             f"{RECALL_BLOCKED_HISTOGRAM_NAME}_sum", labels
         ) == pytest.approx(0.10)
 
-    def test_aggregate_merges_recall_load_and_blocked_samples(
+    def test_aggregate_merges_recall_blocked_samples(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """worker_stats.aggregate(sched_stats) preserves both recall sample lists."""
-        from vllm_torchtpu.telemetry.recall_wait import (
-            RECALL_BLOCKED_HISTOGRAM_NAME,
-            RECALL_LOAD_HISTOGRAM_NAME,
-        )
+        """worker_stats.aggregate(sched_stats) preserves recall blocked samples."""
+        from vllm_torchtpu.telemetry.recall_wait import RECALL_BLOCKED_HISTOGRAM_NAME
 
         monkeypatch.setenv("VLLM_TPU_AGENTIC_TELEMETRY", "1")
 
@@ -764,12 +749,10 @@ class TestRecallWaitPromMetrics:
         )
         sched_stats_a = RaidenOffloadingConnectorStats.from_base_stats(
             None,
-            recall_load_samples=[["host", "ok", 0.015]],
             recall_blocked_samples=[["host", "ok", 0.030]],
         )
         sched_stats_b = RaidenOffloadingConnectorStats.from_base_stats(
             None,
-            recall_load_samples=[["host", "ok", 0.025], ["disk", "failed", 0.120]],
             recall_blocked_samples=[["host", "ok", 0.050], ["disk", "failed", 0.160]],
         )
         assert (
@@ -780,11 +763,6 @@ class TestRecallWaitPromMetrics:
 
         combined = worker_stats.aggregate(sched_stats_a).aggregate(sched_stats_b)
         wire = combined.to_dict()
-        assert wire["recall_load_samples"] == [
-            ["host", "ok", 0.015],
-            ["host", "ok", 0.025],
-            ["disk", "failed", 0.120],
-        ]
         assert wire["recall_blocked_samples"] == [
             ["host", "ok", 0.030],
             ["host", "ok", 0.050],
@@ -825,15 +803,6 @@ class TestRecallWaitPromMetrics:
         }
         assert (
             registry.get_sample_value(
-                f"{RECALL_LOAD_HISTOGRAM_NAME}_count", host_labels
-            )
-            == 2.0
-        )
-        assert registry.get_sample_value(
-            f"{RECALL_LOAD_HISTOGRAM_NAME}_sum", host_labels
-        ) == pytest.approx(0.04)
-        assert (
-            registry.get_sample_value(
                 f"{RECALL_BLOCKED_HISTOGRAM_NAME}_count", host_labels
             )
             == 2.0
@@ -843,7 +812,7 @@ class TestRecallWaitPromMetrics:
         ) == pytest.approx(0.08)
         assert (
             registry.get_sample_value(
-                f"{RECALL_LOAD_HISTOGRAM_NAME}_count", disk_labels
+                f"{RECALL_BLOCKED_HISTOGRAM_NAME}_count", disk_labels
             )
             == 1.0
         )

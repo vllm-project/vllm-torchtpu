@@ -100,22 +100,19 @@ Every `vllm.kv` value begins with `v=1.0;` and ends with `;end` (a missing `;end
 | `dt` | Host DRAM offload hit (`> 0`) | Host DRAM offload tokens recalled for the request. |
 | `pt` | Peer DRAM offload hit (`> 0`) | Peer DRAM offload tokens recalled via the global registry. |
 | `st` | Storage/SSD offload hit (`> 0`) | Storage/SSD offload tokens recalled for the request. |
-| `rl` | When offload recall ran | Per-request sum (ms) of step-polled offload load durations (`submit_load_job()` to `poll_finished_jobs()`). |
 | `rb` | When offload recall completed | Per-request sum (ms) of scheduler blocked durations from recall admission until next scheduled (or error termination). |
-| `rt` | When offload recall ran | Outermost offload tier (`host`, `p2p`, `disk`, or `external_unspecified`). |
 | `ph` | Error / degraded only | `nokey` when a session/parent header was sent but no usable key was loaded; `degraded` when engine ready geometry was unavailable (for example `InprocClient`). When both apply, `nokey` takes precedence (absent `iid`/`bs` already signals degraded geometry). |
 | `end` | Always last | End-of-record sentinel. |
 
 ### KV offload recall wait metrics
 
-When `VLLM_TPU_AGENTIC_TELEMETRY=1` with `TPURaidenOffloadingConnector`, two Prometheus histograms (in seconds) are also exported over vLLM's `KVConnectorStats` ZMQ channel (no `/dev/shm` files; works across single-host and multi-node DP):
+When `VLLM_TPU_AGENTIC_TELEMETRY=1` with `TPURaidenOffloadingConnector`, a Prometheus histogram (in seconds) is also exported over vLLM's `KVConnectorStats` ZMQ channel (no `/dev/shm` files; works across single-host and multi-node DP):
 
-- `vllm:tpu_kv_recall_load_seconds{tier, outcome}`: one sample per submitted recall load, measuring step-polled `submit_load_job()` to `poll_finished_jobs()` duration (rounded to scheduler step boundaries, not raw DMA kernel time; covers all submitted loads, including mid-load client aborts upon completion).
 - `vllm:tpu_kv_recall_blocked_seconds{tier, outcome}`: one sample per completed recall cycle, measuring total scheduler blocked duration from recall admission (including deferred-load wait and worker completion echo) until next scheduled (or error termination on a failed load; excludes client aborts before rescheduling and deferred-load aborts before submission).
 
 The API server opts each traced request in via `sampling_params.extra_args["_tpu_obs"] = 1` when both `VLLM_TPU_AGENTIC_TELEMETRY=1` and OTel tracing (`--otlp-traces-endpoint`) are enabled, and strips any client-supplied `_tpu_obs` otherwise. When that marker is absent, `EngineCore` omits the internal `_tpu_agentic_recall` wire key from `kv_transfer_params` so it cannot reach HTTP responses.
 
-> **Scope of per-request recall span keys (`ro`/`dt`/`pt`/`st`/`rl`/`rb`/`rt`):** Because upstream vLLM's `Scheduler` populates `kv_transfer_params` only when `EngineCore` itself finishes a request (`_free_request`), per-request recall keys appear on `llm_request` spans for `EngineCore`-terminated finishes (`stop` token / `length`). Requests terminated on the API server by a stop string, mid-decode client aborts, or `kv_load_failure_policy="fail"` omit `ro`/`dt`/`pt`/`st`/`rl`/`rb`/`rt` on the OTel span (since `EngineCore` has not called `request_finished()` yet or `Scheduler.finish_requests()` discards `kv_transfer_params`). `vllm:tpu_kv_recall_load_seconds` still captures 100% of submitted recall loads (and `vllm:tpu_kv_recall_blocked_seconds` captures all completed recall cycles reaching scheduling or load-failure termination).
+> **Scope of per-request recall span keys (`ro`/`dt`/`pt`/`st`/`rb`):** Because upstream vLLM's `Scheduler` populates `kv_transfer_params` only when `EngineCore` itself finishes a request (`_free_request`), per-request recall keys appear on `llm_request` spans for `EngineCore`-terminated finishes (`stop` token / `length`). Requests terminated on the API server by a stop string, mid-decode client aborts, or `kv_load_failure_policy="fail"` omit `ro`/`dt`/`pt`/`st`/`rb` on the OTel span (since `EngineCore` has not called `request_finished()` yet or `Scheduler.finish_requests()` discards `kv_transfer_params`). `vllm:tpu_kv_recall_blocked_seconds` still captures all completed recall cycles reaching scheduling or load-failure termination. Farthest recall tier for successful turns is derived offline from `dt`/`pt`/`st`.
 
 Aborted requests emit an `llm_request` span with `fr=abort`, `gen_ai.usage.prompt_tokens`, `gen_ai.usage.completion_tokens`, `gen_ai.request.id`, and the same four attributes above. Arrival-rejected errors emit no span, and stop-string finishes emit a single `fr=stop` span with no duplicate abort span.
 
