@@ -1423,6 +1423,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
         from vllm.v1.kv_offload.base import RequestOffloadingContext
 
+        req.block_hashes = [None] * len(keys)
         req_status = RequestOffloadState(
             config=sched.config,
             req=req,
