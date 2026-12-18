@@ -405,6 +405,172 @@ def _live_rows(
     )
 
 
+def _ragged_paged_attention_cascade(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    kv_cache: jax.Array,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    rpa_func: Callable,
+    sm_scale: float,
+    q_scale: float | None,
+    k_scale: float | None,
+    v_scale: float | None,
+    soft_cap: float | None,
+    layout_kwargs: dict[str, Any],
+    min_decode_reqs: int = 16,
+    min_shared_pages: int = 4,
+) -> tuple[jax.Array, jax.Array]:
+    """Two-pass shared-prefix cascade decode over batched_rpa, run on device.
+
+    Pass 1 attends all decode queries to the shared prefix pages once; pass 2
+    attends each request to its own suffix. The partial outputs are merged with
+    their FP32 LSEs. Runs inside shard_map (per-TP-rank local heads, replicated
+    metadata) with a single linear kv_cache donation chain and no host or
+    scheduler changes.
+    """
+    max_num_tokens = q.shape[0]
+    num_kv_heads = k.shape[1]
+    max_num_seqs = kv_lens.shape[0]
+    pages_per_seq = page_indices.shape[0] // max_num_seqs
+    kv_layout = layout_kwargs.get(
+        "kv_layout", batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
+    )
+    page_size = (
+        kv_cache.shape[4]
+        if kv_layout == batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+        else kv_cache.shape[1]
+    )
+
+    bt = page_indices.reshape(max_num_seqs, pages_per_seq)
+    num_reqs = distribution[2]
+    q_lens = cu_q_lens[1 : max_num_seqs + 1] - cu_q_lens[:max_num_seqs]
+    seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
+    # Cover contiguous [1-token decodes][spec verify windows] (q_len <= 8);
+    # stops cleanly before any prefill/mixed request (q_len > 8).
+    is_small_q = (seq_idx < num_reqs) & (q_lens <= 8)
+    decode_mask = jnp.cumprod(is_small_q.astype(jnp.int32)).astype(jnp.bool_)
+    num_decode = jnp.sum(decode_mask).astype(jnp.int32)
+    num_decode_tokens = cu_q_lens[num_decode]
+
+    matches_row0 = (bt == bt[0:1, :]) | (~decode_mask[:, None])
+    all_match = jnp.all(matches_row0, axis=0)
+    min_decode_cached = jnp.min(
+        jnp.where(decode_mask, jnp.maximum(kv_lens - q_lens, 0), jnp.int32(1 << 30))
+    )
+    max_prefix_pages = min_decode_cached // page_size
+    page_idx = jnp.arange(pages_per_seq, dtype=jnp.int32)
+    valid_prefix = all_match & (page_idx < max_prefix_pages)
+    prefix_mask = jnp.cumprod(valid_prefix.astype(jnp.int32))
+    shared_pages = jnp.sum(prefix_mask).astype(jnp.int32)
+
+    use_cascade = (num_decode >= min_decode_reqs) & (shared_pages >= min_shared_pages)
+
+    common_kwargs = dict(
+        sm_scale=sm_scale,
+        sliding_window=None,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        soft_cap=soft_cap,
+        use_causal_mask=True,
+        **layout_kwargs,
+    )
+
+    def _standard_branch(kv_cache_in):
+        return rpa_func(
+            q,
+            k,
+            v,
+            kv_cache_in,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            skip_kv_update=False,
+            return_lse=False,
+            **common_kwargs,
+        )
+
+    def _cascade_branch(kv_cache_in):
+        shared_len = shared_pages * page_size
+        cu_q_p1 = (
+            jnp.full((max_num_seqs + 1,), num_decode_tokens, dtype=jnp.int32)
+            .at[0]
+            .set(0)
+        )
+        kv_lens_p1 = (
+            jnp.zeros((max_num_seqs,), dtype=jnp.int32)
+            .at[0]
+            .set(shared_len + num_decode_tokens)
+        )
+        dist_p1 = jnp.array([0, 0, 1], dtype=jnp.int32)
+        p1_bq = min(max_num_tokens, 128)
+        p1_bq_c = min(p1_bq, 64)
+        p1_bkv = 1024 if num_kv_heads <= 2 else 512
+        pass1_blocks = batched_rpa_configs.BlockSizes(
+            bq_sz=p1_bq, bq_c_sz=p1_bq_c, bkv_sz=p1_bkv, batch_size=1
+        )
+        out1, kv_cache_mid, lse1 = rpa_func(
+            q,
+            k,
+            v,
+            kv_cache_in,
+            kv_lens_p1,
+            page_indices,
+            cu_q_p1,
+            dist_p1,
+            skip_kv_update=True,
+            attention_scope=batched_rpa_configs.AttentionScope.CACHE_ONLY,
+            return_lse=True,
+            prefill_block_sizes=pass1_blocks,
+            skip_decode_case=True,
+            **common_kwargs,
+        )
+
+        shift_idx = jnp.minimum(page_idx + shared_pages, pages_per_seq - 1)
+        bt_shifted = bt[:, shift_idx]
+        bt_p2 = jnp.where(decode_mask[:, None], bt_shifted, bt).reshape(-1)
+        kv_lens_p2 = jnp.where(decode_mask, kv_lens - shared_len, kv_lens)
+
+        out2, kv_cache_out, lse2 = rpa_func(
+            q,
+            k,
+            v,
+            kv_cache_mid,
+            kv_lens_p2,
+            bt_p2,
+            cu_q_lens,
+            distribution,
+            skip_kv_update=False,
+            attention_scope=batched_rpa_configs.AttentionScope.FULL,
+            return_lse=True,
+            **common_kwargs,
+        )
+
+        l1 = lse1.astype(jnp.float32)
+        l2 = lse2.astype(jnp.float32)
+        m = jnp.maximum(l1, l2)
+        m_safe = jnp.where(jnp.isfinite(m), m, 0.0)
+        e1 = jnp.exp(l1 - m_safe)
+        e2 = jnp.exp(l2 - m_safe)
+        denom = jnp.maximum(e1 + e2, 1e-30)
+        w1 = (e1 / denom)[..., None]
+        w2 = (e2 / denom)[..., None]
+        o1 = jnp.nan_to_num(out1.astype(jnp.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        o2 = jnp.nan_to_num(out2.astype(jnp.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        merged = (w1 * o1 + w2 * o2).astype(out2.dtype)
+        tok_is_decode = jnp.arange(max_num_tokens, dtype=jnp.int32) < num_decode_tokens
+        out = jnp.where(tok_is_decode[:, None, None], merged, out2)
+        return out, kv_cache_out
+
+    return jax.lax.cond(use_cascade, _cascade_branch, _standard_branch, kv_cache)
+
+
 def sharded_ragged_paged_attention(
     mesh: Mesh,
     q: jax.Array,
@@ -509,7 +675,45 @@ def sharded_ragged_paged_attention(
         if attention_chunk_size is not None:
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
 
+    cascade_max_tokens = envs.TPU_CASCADE_DECODE_MAX_TOKENS
+    cascade_min_tokens = envs.TPU_CASCADE_DECODE_MIN_TOKENS
+    base_func = func.func if isinstance(func, functools.partial) else func
+    use_cascade_decode = (
+        cascade_max_tokens > 0
+        and cascade_min_tokens <= q.shape[0] <= cascade_max_tokens
+        and not use_hd64
+        and base_func is rpa_batched.ragged_paged_attention
+        and not skip_kv_update
+        and attention_chunk_size is None
+        and use_causal_mask
+        and attention_sink is None
+        and not block_kwargs
+    )
+    if use_cascade_decode:
+        logger.info(
+            "Enabled 2-pass shared-prefix cascade decode for token bucket T=%d "
+            "(range=[%d, %d], min_reqs=%d, min_shared_pages=%d)",
+            q.shape[0],
+            cascade_min_tokens,
+            cascade_max_tokens,
+            envs.TPU_CASCADE_MIN_DECODE_REQS,
+            envs.TPU_CASCADE_MIN_SHARED_PAGES,
+        )
+
     def _ragged_paged_attention(*args):
+        if use_cascade_decode:
+            return _ragged_paged_attention_cascade(
+                *args,
+                rpa_func=func,
+                sm_scale=sm_scale,
+                q_scale=q_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                soft_cap=soft_cap,
+                layout_kwargs=layout_kwargs,
+                min_decode_reqs=envs.TPU_CASCADE_MIN_DECODE_REQS,
+                min_shared_pages=envs.TPU_CASCADE_MIN_SHARED_PAGES,
+            )
         return func(
             *args,
             sm_scale=sm_scale,

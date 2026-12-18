@@ -560,21 +560,43 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             ).to(runner.device)
             input_positions = ctx.position_ids_override
         else:
-            # Per-call buffer: a later chunk or draft walk must not overwrite a
-            # table whose upload is still in flight (see `stage_h2d_upload`).
-            flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
-            block_tables = flat.view(target_num_reqs, target_num_blocks)
-            # PCP currently only read block table inside pcpmetadata
-            # TODO(weiyulin): Evaluate if we want to derive split/replicated block
-            # tables for pcpmanager from md.blocktable
-            if runner.pcp_manager is None:
-                source_block_tables = block_table_obj.get_cpu_tensor()
-                block_tables[: ctx.num_reqs, :target_num_blocks] = source_block_tables[
-                    ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+            # Reuse the previous device upload when live block-table rows match
+            # (mirrors stage_block_table_uploads for single-KV-group models).
+            live_rows = (
+                block_table_obj.get_cpu_tensor()[
+                    ctx.start_index : ctx.start_index + ctx.num_reqs,
+                    :target_num_blocks,
                 ]
-            # Flatten on CPU before H2D to avoid device-side
-            # as_strided/reshape materialization on every decode step.
-            block_tables_dev = stage_h2d_upload(runner, flat)
+                if runner.pcp_manager is None
+                else None
+            )
+            reuse_key = (
+                self.kv_cache_group_id,
+                target_num_reqs,
+                target_num_blocks,
+                None if live_rows is None else live_rows.numpy().tobytes(),
+            )
+            reuse_map = getattr(runner, "_single_block_table_reuse", None)
+            if reuse_map is None:
+                reuse_map = {}
+                runner._single_block_table_reuse = reuse_map
+            prev = reuse_map.get(self.kv_cache_group_id)
+            if prev is not None and prev[0] == reuse_key:
+                block_tables_dev = prev[1]
+            else:
+                # Per-call buffer: a later chunk or draft walk must not overwrite a
+                # table whose upload is still in flight (see `stage_h2d_upload`).
+                flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
+                block_tables = flat.view(target_num_reqs, target_num_blocks)
+                # PCP currently only read block table inside pcpmetadata
+                # TODO(weiyulin): Evaluate if we want to derive split/replicated block
+                # tables for pcpmanager from md.blocktable
+                if live_rows is not None:
+                    block_tables[: ctx.num_reqs, :target_num_blocks] = live_rows
+                # Flatten on CPU before H2D to avoid device-side
+                # as_strided/reshape materialization on every decode step.
+                block_tables_dev = stage_h2d_upload(runner, flat)
+                reuse_map[self.kv_cache_group_id] = (reuse_key, block_tables_dev)
             input_positions = runner.position_ids
 
         mamba_ckpt_indices = None

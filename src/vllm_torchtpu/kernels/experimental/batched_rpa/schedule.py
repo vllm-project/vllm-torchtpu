@@ -453,12 +453,12 @@ def _compute_waits(
             o_out_tokens * o_bytes_per_token
         ) // dma_chunk_size
 
-        # LSE OUT
+        # LSE OUT (FP32 LSE buffer, 4 bytes/elem)
         lse_bytes_per_token = (
             cfgs.model.num_kv_heads
             * cfgs.aligned_num_q_heads_per_kv_head
             * 128
-            * jnp.dtype(cfgs.serve.dtype_out).itemsize
+            * jnp.dtype(jnp.float32).itemsize
         )
         schedule.total_wait_lse_out[step] = (
             o_out_tokens * lse_bytes_per_token

@@ -32,6 +32,9 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     stitch_utils,
     utils,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def strided_load_bkv(
@@ -119,9 +122,9 @@ def calculate_and_store_out(
         lse_val = batch_m + jnp.log(jnp.maximum(batch_l, 1e-9))
         lse_u32 = lse_o_vref.at[b_idx].bitcast(jnp.uint32)
         lse_ref = lse_u32.reshape(-1, lse_o_vref.shape[-1])
-        lse_val = pltpu.bitcast(
-            lse_val.astype(cfgs.serve.dtype_out), jnp.uint32
-        ).reshape(lse_ref.shape)
+        lse_val = pltpu.bitcast(lse_val.astype(jnp.float32), jnp.uint32).reshape(
+            lse_ref.shape
+        )
         utils.strided_store(lse_ref, 0, lse_ref.shape[0], 1, lse_val)
 
     if cfgs.fuse_accum:
@@ -942,6 +945,12 @@ _COMPUTE_MODES: dict[str, tuple[int, int, bool]] = {
 def _can_use_fast_rpam_b1(cfgs: configs.RpaConfigs) -> bool:
     """Static trace-time predicate selecting the optimized RPAm fast path."""
     q_per_kv = cfgs.aligned_num_q_heads_per_kv_head
+    is_v6e = pltpu.get_tpu_info().generation == 6
+    kv_dtype_ok = (
+        cfgs.serve.dtype_kv in (jnp.float8_e4m3fn, jnp.float8_e5m2)
+        if is_v6e
+        else cfgs.serve.dtype_kv == jnp.float8_e4m3fn
+    )
     return (
         cfgs.mode == configs.RpaCase.MIXED
         and cfgs.batch_size == 1
@@ -957,7 +966,7 @@ def _can_use_fast_rpam_b1(cfgs: configs.RpaConfigs) -> bool:
         and not cfgs.serve.mask_invalid_v
         and cfgs.serve.dtype_q == jnp.bfloat16
         and cfgs.serve.dtype_out == jnp.bfloat16
-        and cfgs.serve.dtype_kv == jnp.float8_e4m3fn
+        and kv_dtype_ok
         and cfgs.aligned_q_head_dim == cfgs.compute_kv_head_dim == 128
         and cfgs.aligned_kv_head_dim == 128
         and cfgs.bkv_sz == 256
@@ -1005,19 +1014,26 @@ def _unpack_kv_slot_flat(
             # Unpack 16 u32 VREGs -> [(k0, v0), (k1, v1)], each (128, 128) f8e4m3fn (4
             # VREGs)
             bkv_lst = utils.convert_to_target_bitwidth(
-                kv_u32, target_bitwidth=8, kv_dtype=jnp.float8_e4m3fn
+                kv_u32, target_bitwidth=8, kv_dtype=cfgs.serve.dtype_kv
             )
             h0 = 2 * g
             h1 = 2 * g + 1
-            k0_h, v0_h = bkv_lst[0]  # Shape: (128, 128) f8e4m3fn, Memory: Registers
-            k1_h, v1_h = bkv_lst[1]  # Shape: (128, 128) f8e4m3fn, Memory: Registers
+            k0_h, v0_h = bkv_lst[0]  # Shape: (128, 128) f8, Memory: Registers
+            k1_h, v1_h = bkv_lst[1]  # Shape: (128, 128) f8, Memory: Registers
 
             # Store: Registers -> VMEM (preserves v_stage_vref[..., 128:256] == 1.0 for
-            # V_aug)
-            k_stage_vref[h0, tok_slice, :] = k0_h
-            k_stage_vref[h1, tok_slice, :] = k1_h
-            v_stage_vref[h0, tok_slice, 0:128] = v0_h
-            v_stage_vref[h1, tok_slice, 0:128] = v1_h
+            # V_aug); upcast once per tile when staging in bf16 (TPU v6e).
+            stage_dtype = k_stage_vref.dtype
+            if stage_dtype != cfgs.serve.dtype_kv:
+                k_stage_vref[h0, tok_slice, :] = k0_h.astype(stage_dtype)
+                k_stage_vref[h1, tok_slice, :] = k1_h.astype(stage_dtype)
+                v_stage_vref[h0, tok_slice, 0:128] = v0_h.astype(stage_dtype)
+                v_stage_vref[h1, tok_slice, 0:128] = v1_h.astype(stage_dtype)
+            else:
+                k_stage_vref[h0, tok_slice, :] = k0_h
+                k_stage_vref[h1, tok_slice, :] = k1_h
+                v_stage_vref[h0, tok_slice, 0:128] = v0_h
+                v_stage_vref[h1, tok_slice, 0:128] = v1_h
 
 
 def _fast_rpam_b1_kernel(
@@ -1049,7 +1065,16 @@ def _fast_rpam_b1_kernel(
     """
     del o_kv_cache_hbm_ref, lse_hbm_ref, o_lse_hbm_ref
 
+    is_v6e = pltpu.get_tpu_info().generation == 6
     req_m_pv, req_tq, use_fp8_qk = _COMPUTE_MODES[FAST_COMPUTE_MODE]
+    if is_v6e:
+        # TPU v6e lacks a native FP8xFP8 MXU; use the BF16 MXU with 256-row PV
+        # tiles split into two K=256 passes (fills the 256x256 MXU, <=64 VREGs).
+        req_m_pv = 256
+        req_tq = 128
+        use_fp8_qk = False
+    stage_dtype = jnp.bfloat16 if is_v6e else cfgs.serve.dtype_kv
+    p_dtype = jnp.bfloat16 if is_v6e else jnp.float8_e4m3fn
     use_dyn_p_barrier = FAST_P_BARRIER == "dyn_slot"
 
     actual_steps = schedule_hbm_ref.actual_steps[
@@ -1083,9 +1108,12 @@ def _fast_rpam_b1_kernel(
         chunks_per_pv = m_pv // tq  # 4, 8, or 16
         num_pv_groups = num_chunks // chunks_per_pv  # 2 (M=1024) or 1 (M=2048)
 
+        target_head_unroll = (
+            min(_FAST_HEAD_UNROLL, num_kv_heads) if (num_kv_heads % 2 == 0) else 1
+        )
         head_unroll = (
-            _FAST_HEAD_UNROLL
-            if (_FAST_HEAD_UNROLL >= 1 and num_kv_heads % _FAST_HEAD_UNROLL == 0)
+            target_head_unroll
+            if (target_head_unroll >= 1 and num_kv_heads % target_head_unroll == 0)
             else 1
         )
         path_b_unroll = 2 if (num_kv_heads % 2 == 0) else 1
@@ -1154,10 +1182,10 @@ def _fast_rpam_b1_kernel(
                 else None
             ),  # 0 or 2.00 MiB
             k_stage_vmem=pltpu.VMEM(
-                (num_kv_heads, s512, head_dim), jnp.float8_e4m3fn
-            ),  # 0.50 MiB
+                (num_kv_heads, s512, head_dim), stage_dtype
+            ),  # 0.50 MiB (f8) or 0.25-0.50 MiB (bf16 on v6e)
             v_stage_vmem=pltpu.VMEM(
-                (num_kv_heads, s512, v_cols), jnp.float8_e4m3fn
+                (num_kv_heads, s512, v_cols), stage_dtype
             ),  # 1.00 MiB (V_aug)
             m_scratch_ref=pltpu.VMEM(
                 cfgs.lm_scratch_shape, dtype=jnp.bfloat16
@@ -1168,14 +1196,10 @@ def _fast_rpam_b1_kernel(
             acc_scratch_ref=pltpu.VMEM(
                 cfgs.acc_scratch_shape, dtype=jnp.bfloat16
             ),  # 4.00 MiB
-            # Two completely disjoint VMEM buffers for Path A FP8 P (zero false WAR
+            # Two completely disjoint VMEM buffers for Path A P (zero false WAR
             # hazard!).
-            p_buf0_vmem=pltpu.VMEM(
-                (p_buf_rows, s512), jnp.float8_e4m3fn
-            ),  # 0.56-1.06 MiB
-            p_buf1_vmem=pltpu.VMEM(
-                (p_buf_rows, s512), jnp.float8_e4m3fn
-            ),  # 0.56-1.06 MiB
+            p_buf0_vmem=pltpu.VMEM((p_buf_rows, s512), p_dtype),  # 0.25-1.06 MiB
+            p_buf1_vmem=pltpu.VMEM((p_buf_rows, s512), p_dtype),  # 0.25-1.06 MiB
             alpha_buf_vmem=pltpu.VMEM(
                 (2, m_pv, head_dim), jnp.bfloat16
             ),  # 0.50-1.00 MiB
@@ -1252,11 +1276,11 @@ def _fast_rpam_b1_kernel(
                 # Initialize columns 128:256 of v_stage_vmem to exact 1.0 ONCE per
                 # kernel call.
                 # Feeds idle MXU columns for free f32 rowsum in both Path A and Path B.
-                ones_fp8 = jnp.ones((256, 128), dtype=jnp.float32).astype(
-                    jnp.float8_e4m3fn
-                )  # Shape: (256, 128) f8e4m3fn, Memory: Registers
-                v_stage_vmem[h, 0:256, 128:256] = ones_fp8
-                v_stage_vmem[h, 256:512, 128:256] = ones_fp8
+                ones_v = jnp.ones((256, 128), dtype=jnp.float32).astype(
+                    stage_dtype
+                )  # Shape: (256, 128) stage_dtype, Memory: Registers
+                v_stage_vmem[h, 0:256, 128:256] = ones_v
+                v_stage_vmem[h, 256:512, 128:256] = ones_v
 
             _zero_flat_ref(q_dma_flat)
             _zero_flat_ref(kv_dma_flat)
@@ -1364,6 +1388,60 @@ def _fast_rpam_b1_kernel(
                 p_buf.
                 """
                 p_ref = p_bufs[pv_slot]
+                if is_v6e:
+                    # Split K=512 into two K=256 BF16 MXU passes (each (256,256) bf16 =
+                    # 32 VREGs, no spills on the 256x256 v6e MXU) and fold
+                    # acc_scratch/l_scratch between passes to keep peak VREGs <= 64.
+                    v0 = v_stage_vmem[h_ref, 0:bkv, :]
+                    if use_dyn_p_barrier:
+                        r_base = pl.multiple_of(dyn_zero, 128)
+                        p0_lhs = p_ref[pl.ds(r_base, m_pv), 0:bkv]
+                    else:
+                        p0_lhs = p_ref[0:m_pv, 0:bkv]
+                    pv0 = lax.dot(
+                        p0_lhs,
+                        v0,
+                        dimension_numbers=(([1], [0]), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    ).astype(jnp.bfloat16)
+                    for sub in range(chunks_per_pv):
+                        r0 = sub * tq
+                        r1 = r0 + tq
+                        q_sl = slice(q_base_row + r0, q_base_row + r1)
+                        alpha_sub = alpha_buf_vmem[pv_slot, r0:r1, :]
+                        acc_prev = acc_scratch_ref[h_ref, q_sl, :]
+                        acc_scratch_ref[h_ref, q_sl, :] = (
+                            alpha_sub * acc_prev + pv0[r0:r1, 0:128]
+                        )
+                        l_prev = l_scratch_ref[h_ref, q_sl, :]
+                        l_scratch_ref[h_ref, q_sl, :] = (
+                            alpha_sub * l_prev + pv0[r0:r1, 128:256]
+                        )
+
+                    v1 = v_stage_vmem[h_ref, bkv:s512, :]
+                    if use_dyn_p_barrier:
+                        r_base = pl.multiple_of(dyn_zero, 128)
+                        p1_lhs = p_ref[pl.ds(r_base, m_pv), bkv:s512]
+                    else:
+                        p1_lhs = p_ref[0:m_pv, bkv:s512]
+                    pv1 = lax.dot(
+                        p1_lhs,
+                        v1,
+                        dimension_numbers=(([1], [0]), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    ).astype(jnp.bfloat16)
+                    for sub in range(chunks_per_pv):
+                        r0 = sub * tq
+                        r1 = r0 + tq
+                        q_sl = slice(q_base_row + r0, q_base_row + r1)
+                        acc_scratch_ref[h_ref, q_sl, :] = (
+                            acc_scratch_ref[h_ref, q_sl, :] + pv1[r0:r1, 0:128]
+                        )
+                        l_scratch_ref[h_ref, q_sl, :] = (
+                            l_scratch_ref[h_ref, q_sl, :] + pv1[r0:r1, 128:256]
+                        )
+                    return
+
                 # Load: VMEM -> Registers, Shape: (512, 256) f8e4m3fn (32 VREGs; cols
                 # 128:256 == 1.0)
                 v_mat = v_stage_vmem[h_ref, 0:s512, :]
@@ -1508,16 +1586,18 @@ def _fast_rpam_b1_kernel(
                                         # Shape: (128, 128) bf16 (8 VREGs) -> (128, 128)
                                         # f8 (4 VREGs)
                                         p_col_bf16 = jnp.exp2(qk_col - m_shift)
-                                        p_col_fp8 = p_col_bf16.astype(jnp.float8_e4m3fn)
-                                        # Store: Registers -> VMEM (4 clean 4x-packed f8
-                                        # VSTs!)
+                                        p_col_store = (
+                                            p_col_bf16
+                                            if p_dtype == jnp.bfloat16
+                                            else p_col_bf16.astype(p_dtype)
+                                        )
                                         if use_dyn_p_barrier:
                                             p_cur_ref[
                                                 pl.ds(r_dyn, 128), c0 : c0 + 128
-                                            ] = p_col_fp8
+                                            ] = p_col_store
                                         else:
                                             p_cur_ref[buf_r0:buf_r1, c0 : c0 + 128] = (
-                                                p_col_fp8
+                                                p_col_store
                                             )
                                 else:
                                     for col_idx, qk_col in enumerate(
@@ -1527,28 +1607,26 @@ def _fast_rpam_b1_kernel(
                                         for h_idx in range(2):
                                             hr0 = h_idx * 128
                                             hr1 = hr0 + 128
-                                            # Shape: (128, 128) bf16 (8 VREGs) -> (128,
-                                            # 128) f8 (4 VREGs)
                                             p_half_bf16 = jnp.exp2(
                                                 qk_col[hr0:hr1, :] - m_shift[hr0:hr1, :]
                                             )
-                                            p_half_fp8 = p_half_bf16.astype(
-                                                jnp.float8_e4m3fn
+                                            p_half_store = (
+                                                p_half_bf16
+                                                if p_dtype == jnp.bfloat16
+                                                else p_half_bf16.astype(p_dtype)
                                             )
-                                            # Store: Registers -> VMEM (4 clean
-                                            # 4x-packed f8 VSTs!)
                                             if use_dyn_p_barrier:
                                                 r_dyn = pl.multiple_of(
                                                     dyn_zero + buf_r0 + hr0, 128
                                                 )
                                                 p_cur_ref[
                                                     pl.ds(r_dyn, 128), c0 : c0 + 128
-                                                ] = p_half_fp8
+                                                ] = p_half_store
                                             else:
                                                 p_cur_ref[
                                                     buf_r0 + hr0 : buf_r0 + hr1,
                                                     c0 : c0 + 128,
-                                                ] = p_half_fp8
+                                                ] = p_half_store
 
                                 # 4. Fire previous group's PV AFTER sub==0 softmax (0
                                 # live QK/P VREGs!).
@@ -2016,6 +2094,13 @@ def _fill_vmem_2d(ref_2d: jax.Ref, val: int | float):
 
 def _can_use_fast_rpam_b2(cfgs: configs.RpaConfigs) -> bool:
     """Static predicate selecting the optimized TP=2 (batch_size=2) RPAm path."""
+    is_v6e = pltpu.get_tpu_info().generation == 6
+    kv_dtype_ok = (
+        cfgs.serve.dtype_kv in (jnp.float8_e4m3fn, jnp.float8_e5m2)
+        if is_v6e
+        else cfgs.serve.dtype_kv == jnp.float8_e4m3fn
+    )
+    bkv_ok = (cfgs.bkv_sz == 256) if is_v6e else (cfgs.bkv_sz % 128 == 0)
     return (
         cfgs.mode == configs.RpaCase.MIXED
         and cfgs.serve.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
@@ -2029,11 +2114,11 @@ def _can_use_fast_rpam_b2(cfgs: configs.RpaConfigs) -> bool:
         and not cfgs.serve.mask_invalid_v
         and cfgs.serve.dtype_q == jnp.bfloat16
         and cfgs.serve.dtype_out == jnp.bfloat16
-        and cfgs.serve.dtype_kv == jnp.float8_e4m3fn
+        and kv_dtype_ok
         and cfgs.model.num_kv_heads % 2 == 0
         and cfgs.serve.packing_kv == 4
         and cfgs.serve.packing_q == 2
-        and cfgs.bkv_sz % 128 == 0
+        and bkv_ok
         and cfgs.bq_sz % 32 == 0
         and cfgs.aligned_q_head_dim == cfgs.compute_kv_head_dim == 128
         and cfgs.aligned_kv_head_dim == 128
@@ -2055,21 +2140,28 @@ def _acc_update_bf16(
 
 
 def _stage_kv_work(
-    kv_in_vref: jax.Ref,  # Shape: (2, 256, 3, 4, 128) f8e4m3fn, Memory: VMEM
-    k_work_vmem: jax.Ref,  # Shape: (4, 128, 128) u32 (packed 512 f8 rows), Memory: VMEM
-    v_work_vmem: jax.Ref,  # Shape: (4, 128, 128) u32 (packed 512 f8 rows), Memory: VMEM
+    kv_in_vref: jax.Ref,  # Shape: (2, 256, 3, 4, 128) f8, Memory: VMEM
+    k_work_vmem: jax.Ref,  # Shape: (H, 2*bkv/work_pack, 128) u32, Memory: VMEM
+    v_work_vmem: jax.Ref,  # Shape: (H, 2*bkv/work_pack, 128) u32, Memory: VMEM
     *,
     cfgs: configs.RpaConfigs,
+    work_dtype: jnp.dtype | None = None,
 ):
     """Zero-spill, zero-transpose @pl.loop(0, 4) 128-token KV staging.
 
     Processes 128 tokens (16 uint32 VREGs -> ~36 peak VREGs < 64) per iteration,
     eliminating Iter 3's 123 staging spills and storing both K and V directly as
     zero-cost packed uint32 views for balanced LATCH3 P @ V (0 XLU transposes).
+    On TPU v6e (work_dtype=bf16), upcasts f8 -> bf16 once per tile to avoid
+    8x repeated VPU emulation across Q chunks.
     """
-    num_kv_heads = cfgs.model.num_kv_heads  # 4
-    kv_dtype = cfgs.serve.dtype_kv  # f8e4m3fn
+    num_kv_heads = cfgs.model.num_kv_heads  # 4 or 2
+    kv_dtype = cfgs.serve.dtype_kv  # f8e4m3fn or f8e5m2
+    if work_dtype is None:
+        work_dtype = kv_dtype
+    work_packing = 2 if work_dtype == jnp.bfloat16 else 4
     sub_tokens = 128
+    sub_u32_rows = sub_tokens // work_packing  # 32 (f8) or 64 (bf16)
     num_sub_blocks = (2 * cfgs.bkv_sz) // sub_tokens  # 4
     sub_rows = sub_tokens * cfgs.bkv_stride  # 384 (divisible by 8)
     bitwidth = jax.dtypes.itemsize_bits(kv_dtype)  # 8
@@ -2086,7 +2178,7 @@ def _stage_kv_work(
         kv_sub = kv_flat.at[
             pl.ds(sub_base, sub_rows), :
         ]  # Shape: (384, 128) u32, Memory: VMEM
-        k_row_off = pl.multiple_of(b_sub * 32, 32)  # 128 f8 tokens = 32 u32 rows
+        k_row_off = pl.multiple_of(b_sub * sub_u32_rows, sub_u32_rows)
 
         for kv_head_start in range(0, num_kv_heads, 2):
             start_u32 = kv_head_start // 2  # Compile-time static offset: 0 or 1
@@ -2099,15 +2191,15 @@ def _stage_kv_work(
             )
             for h_off in range(2):
                 kv_head = kv_head_start + h_off
-                k_h, v_h = pair[
-                    h_off
-                ]  # Each Shape: (128, 128) f8e4m3fn, Memory: Registers
-                # Zero-cost bitcast (128, 128) f8 -> (32, 128) u32; Store: Registers ->
-                # VMEM
-                k_work_vmem[kv_head, pl.ds(k_row_off, 32), :] = pltpu.bitcast(
+                k_h, v_h = pair[h_off]  # Each Shape: (128, 128) f8, Memory: Registers
+                if work_dtype != kv_dtype:
+                    k_h = k_h.astype(work_dtype)
+                    v_h = v_h.astype(work_dtype)
+                # Zero-cost bitcast -> u32; Store: Registers -> VMEM
+                k_work_vmem[kv_head, pl.ds(k_row_off, sub_u32_rows), :] = pltpu.bitcast(
                     k_h, jnp.uint32
                 )
-                v_work_vmem[kv_head, pl.ds(k_row_off, 32), :] = pltpu.bitcast(
+                v_work_vmem[kv_head, pl.ds(k_row_off, sub_u32_rows), :] = pltpu.bitcast(
                     v_h, jnp.uint32
                 )
 
@@ -2200,6 +2292,8 @@ def _rpa_body_fast_rpam(
     cfgs: configs.RpaConfigs,
     start_next_fetch: Callable[[], None],
     start_kv_writeback: Callable[[], None],
+    work_dtype: jnp.dtype | None = None,
+    is_v6e: bool = False,
 ):
     """Balanced LATCH3 P@V RPAm body with pre-scaled Q, 0-spill KV staging, and 3-way
     cold
@@ -2232,15 +2326,20 @@ def _rpa_body_fast_rpam(
     causal_offset_1 = k_id_1 - (q_idx_1 * cfgs.bq_sz + q_off_1)
 
     # Static geometry & compile-time folded scales
-    num_kv_heads = cfgs.model.num_kv_heads  # 4
+    num_kv_heads = cfgs.model.num_kv_heads  # 4 or 2
     g = cfgs.aligned_num_q_heads_per_kv_head  # 8
     q_p = g // cfgs.serve.packing_q  # 4
-    bq_c_sz = _hot_bq_c_sz()  # 32 (head_pipe_u4/u2) or 16 (batched_4h)
+    schedule_mode = "head_pipe_u2" if (is_v6e or num_kv_heads == 2) else SCHEDULE_MODE
+    pv_mode = "split_acc" if (is_v6e or num_kv_heads == 2) else PV_MODE
+    bq_c_sz = 16 if schedule_mode == "batched_4h" else 32
     tq = bq_c_sz * g  # 256 or 128
     chunk_qp = bq_c_sz * q_p  # 128 or 64
     n_chunks = cfgs.bq_sz // bq_c_sz  # 8 or 16
-    kv_u32_rows = cfgs.bkv_sz // 4  # 64 u32 rows = 256 f8e4m3fn tokens
-    kv_dtype = cfgs.serve.dtype_kv  # f8e4m3fn
+    kv_dtype = cfgs.serve.dtype_kv  # f8e4m3fn or f8e5m2
+    if work_dtype is None:
+        work_dtype = kv_dtype
+    work_packing = 2 if work_dtype == jnp.bfloat16 else 4
+    kv_u32_rows = cfgs.bkv_sz // work_packing  # 64 (f8) or 128 (bf16)
     q_dtype = cfgs.serve.dtype_q  # bf16
     scratch_dtype = m_scratch_ref.dtype  # bf16
 
@@ -2251,7 +2350,9 @@ def _rpa_body_fast_rpam(
     v_scale_val = 1.0 if v_scale_raw is None else float(v_scale_raw)
 
     # Zero-spill, zero-transpose @pl.loop(0, 4) 128-token KV staging into k_work/v_work
-    _stage_kv_work(kv_in_vref, k_work_vmem, v_work_vmem, cfgs=cfgs)
+    _stage_kv_work(
+        kv_in_vref, k_work_vmem, v_work_vmem, cfgs=cfgs, work_dtype=work_dtype
+    )
 
     # Hot-path predicate (>91% of prefill steps): same Q block AND 100% causally visible
     is_same_q = jnp.logical_and(
@@ -2278,7 +2379,7 @@ def _rpa_body_fast_rpam(
             """
             m_s = c * tq
             m_e = (c + 1) * tq
-            if PV_MODE == "split_acc":
+            if pv_mode == "split_acc":
                 qk0_bf16, qk1_bf16 = (
                     qk_obj  # Each Shape: (tq, 256) bf16, Memory: Registers
                 )
@@ -2332,10 +2433,10 @@ def _rpa_body_fast_rpam(
             q_c = pltpu.bitcast(
                 q0_u32[kv_head, q_s:q_e, :], q_dtype
             )  # Shape: (tq, 128) bf16, Load: VMEM -> Registers
-            if PV_MODE == "split_acc":
+            if pv_mode == "split_acc":
                 k0 = pltpu.bitcast(
-                    k_work_vmem[kv_head, 0:kv_u32_rows, :], kv_dtype
-                )  # Shape: (256, 128) f8e4m3fn, Load: VMEM -> Registers
+                    k_work_vmem[kv_head, 0:kv_u32_rows, :], work_dtype
+                )  # Shape: (256, 128) work_dtype, Load: VMEM -> Registers
                 qk0_f32 = lax.dot_general(
                     q_c,
                     k0,
@@ -2347,8 +2448,8 @@ def _rpa_body_fast_rpam(
                 ).astype(jnp.bfloat16)  # Shape: (tq, 256) bf16
 
                 k1 = pltpu.bitcast(
-                    k_work_vmem[kv_head, kv_u32_rows : 2 * kv_u32_rows, :], kv_dtype
-                )  # Shape: (256, 128) f8e4m3fn, Load: VMEM -> Registers
+                    k_work_vmem[kv_head, kv_u32_rows : 2 * kv_u32_rows, :], work_dtype
+                )  # Shape: (256, 128) work_dtype, Load: VMEM -> Registers
                 qk1_f32 = lax.dot_general(
                     q_c,
                     k1,
@@ -2361,8 +2462,8 @@ def _rpa_body_fast_rpam(
                 return (qk0_bf16, qk1_bf16)
 
             k_h = pltpu.bitcast(
-                k_work_vmem[kv_head, :, :], kv_dtype
-            )  # Shape: (512, 128) f8e4m3fn, Load: VMEM -> Registers
+                k_work_vmem[kv_head, :, :], work_dtype
+            )  # Shape: (512, 128) work_dtype, Load: VMEM -> Registers
             qk_f32 = lax.dot_general(
                 q_c,
                 k_h,
@@ -2377,11 +2478,11 @@ def _rpa_body_fast_rpam(
             """Compute PV epilogue for (kv_head, c) and update acc_scratch JIT."""
             m_s = c * tq
             m_e = (c + 1) * tq
-            if PV_MODE == "split_acc":
+            if pv_mode == "split_acc":
                 p0, p1 = p_obj
                 v0 = pltpu.bitcast(
-                    v_work_vmem[kv_head, 0:kv_u32_rows, :], kv_dtype
-                )  # Shape: (256, 128) f8e4m3fn, Load: VMEM -> Registers
+                    v_work_vmem[kv_head, 0:kv_u32_rows, :], work_dtype
+                )  # Shape: (256, 128) work_dtype, Load: VMEM -> Registers
                 pv0 = lax.dot_general(
                     p0,
                     v0,
@@ -2398,8 +2499,8 @@ def _rpa_body_fast_rpam(
                     utils.broadcast_minor(alpha, acc_prev.shape) * acc_prev + pv0_bf16
                 )  # Shape: (tq, 128) bf16; alpha and pv0 die before PV1!
                 v1 = pltpu.bitcast(
-                    v_work_vmem[kv_head, kv_u32_rows : 2 * kv_u32_rows, :], kv_dtype
-                )  # Shape: (256, 128) f8e4m3fn, Load: VMEM -> Registers
+                    v_work_vmem[kv_head, kv_u32_rows : 2 * kv_u32_rows, :], work_dtype
+                )  # Shape: (256, 128) work_dtype, Load: VMEM -> Registers
                 pv1 = lax.dot_general(
                     p1,
                     v1,
@@ -2415,8 +2516,8 @@ def _rpa_body_fast_rpam(
                 return
 
             v_h = pltpu.bitcast(
-                v_work_vmem[kv_head, :, :], kv_dtype
-            )  # Shape: (512, 128) f8e4m3fn, Load: VMEM -> Registers
+                v_work_vmem[kv_head, :, :], work_dtype
+            )  # Shape: (512, 128) work_dtype, Load: VMEM -> Registers
             pv_f32 = lax.dot_general(
                 p_obj,
                 v_h,
@@ -2446,15 +2547,15 @@ def _rpa_body_fast_rpam(
                 q0_u32[curr_h, q_s:q_e, :], q_dtype
             )  # Shape: (tq, 128) bf16, Load: VMEM -> Registers
 
-            if PV_MODE == "split_acc":
+            if pv_mode == "split_acc":
                 prev_p0, prev_p1 = prev_p_obj
                 # Pair 0: PV0(prev) || QK0(curr) -> prev_p0 dies immediately
                 prev_v0 = pltpu.bitcast(
-                    v_work_vmem[prev_h, 0:kv_u32_rows, :], kv_dtype
-                )  # Shape: (256, 128) f8e4m3fn
+                    v_work_vmem[prev_h, 0:kv_u32_rows, :], work_dtype
+                )  # Shape: (256, 128) work_dtype
                 k0 = pltpu.bitcast(
-                    k_work_vmem[curr_h, 0:kv_u32_rows, :], kv_dtype
-                )  # Shape: (256, 128) f8e4m3fn
+                    k_work_vmem[curr_h, 0:kv_u32_rows, :], work_dtype
+                )  # Shape: (256, 128) work_dtype
                 pv0 = lax.dot_general(
                     prev_p0,
                     prev_v0,
@@ -2485,11 +2586,11 @@ def _rpa_body_fast_rpam(
 
                 # Pair 1: PV1(prev) || QK1(curr) -> prev_p1 and q_c die immediately
                 prev_v1 = pltpu.bitcast(
-                    v_work_vmem[prev_h, kv_u32_rows : 2 * kv_u32_rows, :], kv_dtype
-                )  # Shape: (256, 128) f8e4m3fn
+                    v_work_vmem[prev_h, kv_u32_rows : 2 * kv_u32_rows, :], work_dtype
+                )  # Shape: (256, 128) work_dtype
                 k1 = pltpu.bitcast(
-                    k_work_vmem[curr_h, kv_u32_rows : 2 * kv_u32_rows, :], kv_dtype
-                )  # Shape: (256, 128) f8e4m3fn
+                    k_work_vmem[curr_h, kv_u32_rows : 2 * kv_u32_rows, :], work_dtype
+                )  # Shape: (256, 128) work_dtype
                 pv1 = lax.dot_general(
                     prev_p1,
                     prev_v1,
@@ -2514,14 +2615,14 @@ def _rpa_body_fast_rpam(
                 )  # Store: Registers -> VMEM
                 return _softmax_512_single(curr_h, curr_c, (qk0_bf16, qk1_bf16))
 
-            # PV_MODE == "k512_pv": single K=512 PV(prev) || N=512 QK(curr) across both
+            # pv_mode == "k512_pv": single K=512 PV(prev) || N=512 QK(curr) across both
             # MXUs
             prev_v_h = pltpu.bitcast(
-                v_work_vmem[prev_h, :, :], kv_dtype
-            )  # Shape: (512, 128) f8e4m3fn
+                v_work_vmem[prev_h, :, :], work_dtype
+            )  # Shape: (512, 128) work_dtype
             k_h = pltpu.bitcast(
-                k_work_vmem[curr_h, :, :], kv_dtype
-            )  # Shape: (512, 128) f8e4m3fn
+                k_work_vmem[curr_h, :, :], work_dtype
+            )  # Shape: (512, 128) work_dtype
             pv_f32 = lax.dot_general(
                 prev_p_obj,
                 prev_v_h,
@@ -2543,7 +2644,7 @@ def _rpa_body_fast_rpam(
             )
             return _softmax_512_single(curr_h, curr_c, qk_bf16)
 
-        if SCHEDULE_MODE == "head_pipe_u4":
+        if schedule_mode == "head_pipe_u4":
             # Unbroken 32-tile QK(t) || PV(t-1) software pipeline across all 4 KV heads
             tiles = [(h, c) for h in range(num_kv_heads) for c in range(n_chunks)]
             h0, c0 = tiles[0]
@@ -2557,11 +2658,8 @@ def _rpa_body_fast_rpam(
                 prev_h, prev_c = curr_h, curr_c
             _pv_single(prev_h, prev_c, prev_p, prev_alpha)
 
-        elif SCHEDULE_MODE == "head_pipe_u2":
-            # 2-head bounded pipeline (@pl.loop(0, 2) of 16 tiles/iter): halves hot
-            # basic block
-            # & cross-tile LLO hoisting window while incurring only 1 mid-step loop
-            # boundary
+        elif schedule_mode == "head_pipe_u2":
+            # 2-head bounded pipeline (@pl.loop(0, num_kv_heads // 2) of 16 tiles/iter)
             @pl.loop(0, num_kv_heads // 2)
             def _head_pair_loop(h_pair):
                 h_base = h_pair * 2
@@ -2578,7 +2676,7 @@ def _rpa_body_fast_rpam(
                 _pv_single(prev_h, prev_c, prev_p, prev_alpha)
 
         else:
-            # SCHEDULE_MODE == "batched_4h": 4-head batched unrolled 16-chunk
+            # schedule_mode == "batched_4h": 4-head batched unrolled 16-chunk
             # (BQ_C_SZ=16)
             # fused s=512 pipeline with pre-scaled Q and early acc_mid fold / k512_pv
             def _load_kv_all_u32_to_f8(ref_u32, r_start: int, r_end: int):
@@ -2586,9 +2684,9 @@ def _rpa_body_fast_rpam(
                 raw_2d = ref_u32[:, r_start:r_end, :].reshape(
                     -1, cfgs.aligned_kv_head_dim
                 )
-                return pltpu.bitcast(raw_2d, kv_dtype).reshape(
-                    num_kv_heads, rows * 4, cfgs.aligned_kv_head_dim
-                )  # Shape: (4, rows*4, 128) f8e4m3fn
+                return pltpu.bitcast(raw_2d, work_dtype).reshape(
+                    num_kv_heads, rows * work_packing, cfgs.aligned_kv_head_dim
+                )
 
             def _load_q_all(c: int):
                 q_s = c * chunk_qp
@@ -2601,7 +2699,7 @@ def _rpa_body_fast_rpam(
             def _softmax_512_batched(c: int, qk_obj):
                 m_s = c * tq
                 m_e = (c + 1) * tq
-                if PV_MODE == "split_acc":
+                if pv_mode == "split_acc":
                     qk0_bf16, qk1_bf16 = qk_obj  # Shape: (4, 128, 256) bf16
                     m_curr = jnp.max(
                         jnp.maximum(qk0_bf16, qk1_bf16), axis=-1, keepdims=True
@@ -2636,7 +2734,7 @@ def _rpa_body_fast_rpam(
 
             def _qk_batched(c: int):
                 q_c = _load_q_all(c)  # Shape: (4, 128, 128) bf16
-                if PV_MODE == "split_acc":
+                if pv_mode == "split_acc":
                     k0 = _load_kv_all_u32_to_f8(k_work_vmem, 0, kv_u32_rows)
                     qk0_f32 = lax.dot_general(
                         q_c,
@@ -2675,7 +2773,7 @@ def _rpa_body_fast_rpam(
             def _pv_batched(c: int, p_obj, alpha):
                 m_s = c * tq
                 m_e = (c + 1) * tq
-                if PV_MODE == "split_acc":
+                if pv_mode == "split_acc":
                     p0, p1 = p_obj
                     v0 = _load_kv_all_u32_to_f8(v_work_vmem, 0, kv_u32_rows)
                     pv0 = lax.dot_general(
@@ -2796,9 +2894,7 @@ def _rpa_body_fast_rpam(
                             )  # Shape: (256, 128) bf16, Load: VMEM -> Registers
                             k_b = pltpu.bitcast(
                                 k_work_vmem[kv_head, pl.ds(k_row_off, kv_rows_c), :],
-                                kv_dtype,
-                                # Shape: (kv_toks_c, 128) f8e4m3fn, Load: VMEM ->
-                                # Registers
+                                work_dtype,
                             )
                             qk_f32 = lax.dot_general(
                                 q_c,
@@ -2848,9 +2944,7 @@ def _rpa_body_fast_rpam(
                             kv_rows_c, _ = _chunk_kv_rows(c)
                             v_b = pltpu.bitcast(
                                 v_work_vmem[kv_head, pl.ds(k_row_off, kv_rows_c), :],
-                                kv_dtype,
-                                # Shape: (kv_toks_c, 128) f8e4m3fn, Load: VMEM ->
-                                # Registers
+                                work_dtype,
                             )
                             pv_f32 = lax.dot_general(
                                 p_bf16,
@@ -3009,12 +3103,15 @@ def _fast_rpam_b2_kernel(
     qk_scale_log2 = float(cfgs.model.sm_scale) * k_scale_val * LOG2_E
     use_prescale_q = 1e-4 < abs(qk_scale_log2) < 1e4
 
-    # Single-batch Q ring: (6, 4, 256, 4, 2, 128) bf16 = 12.0 MiB VMEM
+    is_v6e = pltpu.get_tpu_info().generation == 6
+    work_dtype = jnp.bfloat16 if is_v6e else cfgs.serve.dtype_kv
+    work_packing = 2 if work_dtype == jnp.bfloat16 else 4
+    # Single-batch Q ring: (6, H, 256, 4, 2, 128) bf16
     q_ring_shape = (NUM_Q_RING_SLOTS, *cfgs.q_vmem_shape[1:])
-    # Packed K/V staging: 2 x (4, 128, 128) u32 = 0.50 MiB VMEM (0 transposes!)
+    # Packed K/V staging: (H, 2*bkv/work_packing, 128) u32 (0 transposes!)
     kv_work_shape = (
         num_kv_heads,
-        (2 * cfgs.bkv_sz) // 4,
+        (2 * cfgs.bkv_sz) // work_packing,
         cfgs.aligned_kv_head_dim,
     )
 
@@ -3219,6 +3316,8 @@ def _fast_rpam_b2_kernel(
                             cfgs=cfgs,
                             start_next_fetch=start_next_fetch,
                             start_kv_writeback=start_kv_writeback,
+                            work_dtype=work_dtype,
+                            is_v6e=is_v6e,
                         )
 
                         with jax.named_scope("wait_out_kv"):
@@ -3493,10 +3592,22 @@ def rpa_kernel(
         )
 
     if _can_use_fast_rpam_b1(cfgs):
+        logger.info(
+            "Selected _fast_rpam_b1_kernel for %s (kv=%s, heads=%d)",
+            get_kernel_name(cfgs),
+            cfgs.serve.dtype_kv,
+            cfgs.model.num_kv_heads,
+        )
         selected_kernel = functools.partial(
             _fast_rpam_b1_kernel, cfgs=cfgs, computer_cls=computer_cls
         )
     elif _can_use_fast_rpam_b2(cfgs):
+        logger.info(
+            "Selected _fast_rpam_b2_kernel for %s (kv=%s, heads=%d)",
+            get_kernel_name(cfgs),
+            cfgs.serve.dtype_kv,
+            cfgs.model.num_kv_heads,
+        )
         selected_kernel = functools.partial(
             _fast_rpam_b2_kernel, cfgs=cfgs, computer_cls=computer_cls
         )

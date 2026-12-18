@@ -22,6 +22,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
+    headmajor_mixed_prefill,
     kernel,
     schedule,
     schedule_cp,
@@ -39,6 +40,8 @@ def prepare_inputs(
     v_scale: jax.Array | None = None,
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     page_size: int = 128,
+    static_k_scale: float | None = None,
+    static_v_scale: float | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     total_q_tokens, actual_num_q_heads, actual_q_head_dim = q.shape
     _, actual_num_kv_heads, actual_kv_head_dim = k.shape
@@ -123,6 +126,16 @@ def prepare_inputs(
 
         actual_kv_head_dim += num_scale_channels
 
+    defer_quant = k.dtype != kv_dtype and k_scale is None and v_scale is None
+    if defer_quant:
+        if static_k_scale is not None and static_k_scale != 1.0:
+            k = k.astype(jnp.float32) / jnp.float32(static_k_scale)
+        if static_v_scale is not None and static_v_scale != 1.0:
+            v = v.astype(jnp.float32) / jnp.float32(static_v_scale)
+        if k.dtype != v.dtype:
+            k = k.astype(jnp.float32)
+            v = v.astype(jnp.float32)
+
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         num_lanes = pltpu.get_tpu_info().num_lanes
         align_tokens = max(num_lanes, page_size)
@@ -164,6 +177,14 @@ def prepare_inputs(
             kv_packing,
             aligned_kv_head_dim,
         )
+    if defer_quant:
+        if jnp.issubdtype(kv_dtype, jnp.floating):
+            q_info = jnp.finfo(kv_dtype)
+        else:
+            q_info = jnp.iinfo(kv_dtype)
+        new_kv_hbm = jnp.clip(
+            new_kv_hbm.astype(jnp.float32), float(q_info.min), float(q_info.max)
+        ).astype(kv_dtype)
     return o_hbm_alias_q_hbm, new_kv_hbm
 
 
@@ -302,7 +323,7 @@ def calculate_block_sizes(
 
         if serve_cfgs.return_lse:
             lse_array_size = bq_sz * aligned_num_q_heads * num_lanes
-            lse_bytes = lse_array_size * out_bytes * 2
+            lse_bytes = lse_array_size * 4 * 2
             buffer_bytes += lse_bytes
 
         # Step 2: Calculate worst case memory usage during computation.
@@ -373,6 +394,7 @@ def calculate_block_sizes(
         max_batch_size: int,
         fixed_bq_sz: int | None = None,
         max_bkv_sz: int | None = None,
+        keep_full_bq_c: bool = False,
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -441,6 +463,14 @@ def calculate_block_sizes(
             raise ValueError("Cannot find block sizes that fit within VMEM limit.")
 
         # Step 3: Given current tile size, calculate compute tile size.
+        # Optionally keep a single compute tile for small fixed (decode) bq sizes.
+        if keep_full_bq_c and fixed_bq_sz is not None and bq_sz <= 16:
+            return configs.BlockSizes(
+                bq_sz=bq_sz,
+                bq_c_sz=bq_sz,
+                bkv_sz=bkv_sz,
+                batch_size=batch_size,
+            )
 
         # Threshold value based on hardware generation and precision.
         is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
@@ -476,8 +506,11 @@ def calculate_block_sizes(
             batch_size=batch_size,
         )
 
-    # Fixed value based on experimental results.
-    decode_batch_size = 8
+    # Fixed value based on experimental results; TPU_RPAD_DECODE_BATCH_SIZE
+    # overrides it.
+    from vllm_torchtpu import envs as _rpa_envs
+
+    decode_batch_size = _rpa_envs.TPU_RPAD_DECODE_BATCH_SIZE or 8
     # A call that holds a long prefill chunk spends the VMEM of a second item on
     # 2x larger q and kv tiles instead: most of its blocks lie below the causal
     # diagonal, where larger tiles run faster. Measured on v7x (8 q heads per kv
@@ -489,17 +522,36 @@ def calculate_block_sizes(
     # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
     # case: TPU v7x with W=1024 (Gemma 4).
     decode_max_bkv_sz: int | None = None
-    if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
+    if _rpa_envs.TPU_RPAD_MAX_BKV_SZ > 0:
+        decode_max_bkv_sz = _rpa_envs.TPU_RPAD_MAX_BKV_SZ
+    elif tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
         decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         decode_max_bkv_sz = utils.align_to(
             max(decode_bkv_stride, model_cfgs.sliding_window // 2),
             decode_bkv_stride,
         )
 
+    prefill_max_bkv_sz: int | None = None
+    if (
+        tpu_info.generation == 6
+        and serve_cfgs.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
+        and jnp.dtype(serve_cfgs.dtype_kv).itemsize == 1
+        and serve_cfgs.page_size <= 256
+    ):
+        # Cap v6e 8-bit prefill KV tiles to 256 so _fast_rpam_b1/_b2 apply with
+        # no VREG spills instead of inflating to q1280-k1280 / q768-k768.
+        prefill_max_bkv_sz = 256
+
     decode_block_sizes = find_best_block_sizes(
-        decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
+        decode_batch_size,
+        decode_query_size,
+        max_bkv_sz=decode_max_bkv_sz,
+        keep_full_bq_c=bool(_rpa_envs.TPU_RPAD_FULL_BQ_C),
     )
-    prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size,
+        max_bkv_sz=prefill_max_bkv_sz,
+    )
 
     return decode_block_sizes, prefill_block_sizes
 
@@ -531,6 +583,7 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "skip_decode_case",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -576,6 +629,143 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    skip_decode_case: bool = False,
+) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
+    """Perform batched ragged paged attention.
+
+    Dispatches to the TPU v6e head-major mixed-prefill path when
+    `headmajor_mixed_prefill.can_use_headmajor_mixed_prefill` accepts the call,
+    otherwise to
+    `_ragged_paged_attention_standard`.
+    """
+    resolved_out_dtype = queries.dtype if out_dtype is None else out_dtype
+    resolved_skip_kv = (
+        skip_kv_update if update_kv_cache is None else (not update_kv_cache)
+    )
+    if headmajor_mixed_prefill.can_use_headmajor_mixed_prefill(
+        queries,
+        keys,
+        values,
+        kv_cache,
+        sliding_window=sliding_window,
+        soft_cap=soft_cap,
+        use_per_token_scale=use_per_token_scale,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        dynamic_k_scale=dynamic_k_scale,
+        dynamic_v_scale=dynamic_v_scale,
+        chunk_prefill_size=chunk_prefill_size,
+        debug_mode=debug_mode,
+        out_dtype=resolved_out_dtype,
+        use_causal_mask=use_causal_mask,
+        skip_kv_update=resolved_skip_kv,
+        kv_layout=kv_layout,
+        cp_group_size=cp_group_size,
+        attention_scope=attention_scope,
+        return_lse=return_lse,
+        prepared_inputs=prepared_inputs,
+        return_raw_output=return_raw_output,
+    ):
+        return headmajor_mixed_prefill.run_mixed_prefill_from_standard(
+            queries,
+            keys,
+            values,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            vmem_limit_bytes=vmem_limit_bytes,
+            decode_query_size=decode_query_size,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+
+    return _ragged_paged_attention_standard(
+        queries,
+        keys,
+        values,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        sliding_window=sliding_window,
+        soft_cap=soft_cap,
+        mask_value=mask_value,
+        use_per_token_scale=use_per_token_scale,
+        per_token_scale_dtype=per_token_scale_dtype,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        dynamic_k_scale=dynamic_k_scale,
+        dynamic_v_scale=dynamic_v_scale,
+        chunk_prefill_size=chunk_prefill_size,
+        decode_block_sizes=decode_block_sizes,
+        prefill_block_sizes=prefill_block_sizes,
+        vmem_limit_bytes=vmem_limit_bytes,
+        debug_mode=debug_mode,
+        out_dtype=out_dtype,
+        use_causal_mask=use_causal_mask,
+        skip_kv_update=skip_kv_update,
+        update_kv_cache=update_kv_cache,
+        kv_layout=kv_layout,
+        decode_query_size=decode_query_size,
+        cp_group_size=cp_group_size,
+        cp_rank=cp_rank,
+        attention_scope=attention_scope,
+        return_lse=return_lse,
+        mask_invalid_v=mask_invalid_v,
+        prepared_inputs=prepared_inputs,
+        return_raw_output=return_raw_output,
+        skip_decode_case=skip_decode_case,
+    )
+
+
+def _ragged_paged_attention_standard(
+    queries: jax.Array,
+    keys: jax.Array,
+    values: jax.Array,
+    kv_cache: jax.Array,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    sm_scale: float = 1.0,
+    sliding_window: int | None = None,
+    soft_cap: float | None = None,
+    mask_value: float | None = None,
+    use_per_token_scale: bool = False,
+    per_token_scale_dtype: jnp.dtype | None = None,
+    q_scale: float | None = None,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    dynamic_k_scale: jax.Array | None = None,
+    dynamic_v_scale: jax.Array | None = None,
+    chunk_prefill_size: int | None = None,
+    decode_block_sizes: configs.BlockSizes | None = None,
+    prefill_block_sizes: configs.BlockSizes | None = None,
+    vmem_limit_bytes: int | None = None,
+    debug_mode: bool = False,
+    out_dtype: jnp.dtype | None = None,
+    use_causal_mask: bool = True,
+    skip_kv_update: bool = False,
+    update_kv_cache: bool | None = None,
+    kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
+    decode_query_size: int = 1,
+    cp_group_size: int | None = None,
+    cp_rank: jax.Array | None = None,
+    attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
+    return_lse: bool = False,
+    mask_invalid_v: bool | None = None,
+    prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
+    return_raw_output: bool = False,
+    skip_decode_case: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -660,6 +850,16 @@ def ragged_paged_attention(
 
     if not use_causal_mask:
         raise ValueError("Only causal attention is supported.")
+    from vllm_torchtpu import envs as _rpa_envs
+
+    # Optionally cap the decode tile query size for 256-token calls.
+    m256_max_dq = int(_rpa_envs.TPU_RPAD_M256_MAX_DQ or 0)
+    if (
+        m256_max_dq > 0
+        and int(queries.shape[0]) == 256
+        and decode_query_size > m256_max_dq
+    ):
+        decode_query_size = m256_max_dq
     if chunk_prefill_size is not None:
         raise ValueError("Specifying chunk prefill size is not supported.")
     if debug_mode:
@@ -753,6 +953,8 @@ def ragged_paged_attention(
             v_scale_tensor,
             kv_layout=kv_layout,
             page_size=page_size,
+            static_k_scale=k_scale_config,
+            static_v_scale=v_scale_config,
         )
     else:
         # Same shapes and dtypes as prepare_inputs would return for this call;
@@ -806,16 +1008,18 @@ def ragged_paged_attention(
             num_q_heads_per_kv_head, q_packing
         )
         max_tokens = queries.shape[0]
+        # Store LSE in FP32 (packing=1): the 2-pass cascade merge computes
+        # exp(lse1 - lse2), where bf16 rounding of the LSE skews the weights.
         lse_hbm_init = jnp.full(
             [
                 num_kv_heads,
                 max_tokens,
-                aligned_num_q_heads_per_kv_head // q_packing,
-                q_packing,
+                aligned_num_q_heads_per_kv_head,
+                1,
                 num_lanes,
             ],
             -jnp.inf,
-            dtype=out_dtype,
+            dtype=jnp.float32,
         )
 
     # Compute per-sequence length parameters for the kernel.
@@ -908,9 +1112,12 @@ def ragged_paged_attention(
             lse_out = None
         return o_out, kv_out, lse_out
 
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
-    )
+    if not skip_decode_case:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
+        )
+    else:
+        o_hbm_alias_q_hbm, lse_hbm = q_hbm, lse_hbm_init
     o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
         configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
     )

@@ -519,13 +519,13 @@ class RpaConfigs:
     @property
     def lse_vmem_shape(self):
         num_lanes = pltpu.get_tpu_info().num_lanes
-        q_per_kv_packing = self.aligned_num_q_heads_per_kv_head // self.serve.packing_q
+        # LSE is stored in FP32 (32-bit, packing=1) for an accurate cascade merge.
         return (
             self.block.batch_size,
             self.model.num_kv_heads,
             self.block.bq_sz,
-            q_per_kv_packing,
-            self.serve.packing_q,
+            self.aligned_num_q_heads_per_kv_head,
+            1,
             num_lanes,
         )
 

@@ -64,6 +64,9 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as batched_rpa_configs,
 )
+from vllm_torchtpu.kernels.experimental.batched_rpa import (
+    headmajor_mixed_prefill as batched_rpa_mixed_prefill,
+)
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     PCP_STREAMING_RPA_INPUT_PARTITION_SPECS,
     PCP_STREAMING_RPA_OUTPUT_PARTITION_SPECS,
@@ -600,6 +603,42 @@ def _pallas_rpa_kernel_batched(
     )
 
 
+def _pallas_rpa_kernel_batched_headmajor(
+    kv_cache: jax.Array,
+    q_hm: jax.Array,
+    k_hm: jax.Array,
+    v_hm: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    *,
+    sm_scale: float,
+    q_scale: float | None = None,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    decode_query_size: int = 1,
+) -> tuple[jax.Array, jax.Array]:
+    """Head-major batched-RPA entry for the v6e mixed-prefill kernel (no relayout)."""
+    out_2d, new_kv_cache = batched_rpa_mixed_prefill.run_headmajor_mixed_prefill(
+        q_hm,
+        k_hm,
+        v_hm,
+        kv_cache,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        sm_scale=sm_scale,
+        vmem_limit_bytes=None,
+        decode_query_size=decode_query_size,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+    return new_kv_cache, out_2d
+
+
 # ======================================================================================
 # VLLM Attention Backend
 # ======================================================================================
@@ -996,6 +1035,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
         )
         self.rpa_kernel = None
+        self.rpa_kernel_hm = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
         # mesh from inside Dynamo's fullgraph capture.
@@ -1530,6 +1570,27 @@ class PallasAttentionBackendImpl(AttentionImpl):
             skip_kv_update=skip_kv_update,
             block_major=self._bm_kernel,
         )
+        if (
+            isinstance(self, PallasBatchedRPAAttentionBackendImpl)
+            and envs.TPU_V6E_HEADMAJOR_MIXED_PREFILL
+            and envs.TPU_V6E_FUSED_QKV_HEAD_MAJOR
+            and not skip_kv_update
+            and not self._bm_kernel
+            and self._subpage_split == 1
+            and self.kv_layout is batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
+            and self.sliding_window is None
+            and self.logits_soft_cap is None
+            and self.sinks is None
+            and self.use_causal_mask
+            and self.head_size == 128
+            and self.num_kv_heads == 4
+            and self.num_heads == 32
+            and self.kv_cache_quantized_dtype is not None
+            and (q_scale is None or float(q_scale) == 1.0)
+            and (k_scale is None or float(k_scale) == 1.0)
+            and (v_scale is None or float(v_scale) == 1.0)
+        ):
+            self.rpa_kernel_hm = self._build_rpa_kernel_hm(q_scale, k_scale, v_scale)
 
     def runs_batched_rpa_schedule(self) -> bool:
         return False
@@ -1655,19 +1716,33 @@ class PallasAttentionBackendImpl(AttentionImpl):
             query = torch.nn.functional.pad(query, (0, pad_size))
             key = torch.nn.functional.pad(key, (0, pad_size))
             value = torch.nn.functional.pad(value, (0, pad_size))
+        ctx = get_vllm_model_wrapper_context()
+        use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
+        defer_kv_quant = (
+            envs.TPU_DEFER_KV_QUANT
+            and self.kv_cache_quantized_dtype is not None
+            and self._kernel_entry is _pallas_rpa_kernel_batched
+            and self.dcp_world_size == 1
+            and not use_pcp_streaming
+            and ctx.kv_cache_bundle is None
+        )
         if self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
             v_scale_value = layer._v_scale_float
             if k_scale_value == 0.0 or v_scale_value == 0.0:
                 raise ValueError("k_scale_float and v_scale_float must be non-zero")
-            key, quantized_value = quantize_kv(
-                self.kv_cache_quantized_dtype, key, value, k_scale_value, v_scale_value
-            )
-            assert quantized_value is not None
-            value = quantized_value
+            if not defer_kv_quant:
+                key, quantized_value = quantize_kv(
+                    self.kv_cache_quantized_dtype,
+                    key,
+                    value,
+                    k_scale_value,
+                    v_scale_value,
+                )
+                assert quantized_value is not None
+                value = quantized_value
 
         sink = self.sinks
-        ctx = get_vllm_model_wrapper_context()
         vllm_config = cast("VllmConfig | None", ctx.vllm_config)
         parallel_config = None if vllm_config is None else vllm_config.parallel_config
 
@@ -1688,7 +1763,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 output.copy_(outputs)
             return outputs
 
-        use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
         pcp_configured = (
             parallel_config is not None
             and parallel_config.prefill_context_parallel_size > 1
@@ -1796,6 +1870,113 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
         # head_dim 64 is rerouted to the hd64 kernel.
         if spec is not None and self.head_size != 64:
             self.decode_query_size = spec.num_speculative_tokens + 1
+
+    def _build_rpa_kernel_hm(
+        self,
+        q_scale: float | None,
+        k_scale: float | None,
+        v_scale: float | None,
+    ):
+        registry_key = (
+            "pallas::rpa_kernel_batched_hm",
+            self.scale,
+            q_scale,
+            k_scale,
+            v_scale,
+            self.decode_query_size,
+        )
+        existing = self._kernel_registry.get(registry_key)
+        if existing is not None:
+            return existing
+
+        kernel_instance_id = self._allocate_kernel_instance_id()
+        op_name = f"pallas::rpa_kernel_batched_hm_{kernel_instance_id}"
+        wrapped_fn = functools.partial(
+            _pallas_rpa_kernel_batched_headmajor,
+            sm_scale=self.scale,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            decode_query_size=self.decode_query_size,
+        )
+        rpa_donate_argnums = None if envs.TPU_KERNEL_ITER_MODE else (0,)
+        rpa_kernel_hm_op = pallas.jax_op(
+            op_name,
+            wrapped_fn,
+            donate_argnums=rpa_donate_argnums,
+        )
+
+        def _fake_rpa_hm_op(
+            kv_cache: torch.Tensor,
+            q_hm: torch.Tensor,
+            k_hm: torch.Tensor,
+            v_hm: torch.Tensor,
+            *args,
+            **kwargs,
+        ):
+            out_2d = torch.empty(
+                (q_hm.shape[2], q_hm.shape[0] * q_hm.shape[1] * q_hm.shape[3]),
+                dtype=q_hm.dtype,
+                device=q_hm.device,
+            )
+            return torch.empty_like(kv_cache), out_2d
+
+        rpa_kernel_hm_op.register_fake(_fake_rpa_hm_op)
+
+        def rpa_kernel_hm_impl(kv_cache, *args, **kwargs):
+            new_kv_cache, output = rpa_kernel_hm_op(kv_cache, *args, **kwargs)
+            if new_kv_cache.shape != kv_cache.shape:
+                raise RuntimeError(
+                    "Head-major RPA kernel returned an incompatible KV cache shape: "
+                    f"expected {tuple(kv_cache.shape)}, "
+                    f"got {tuple(new_kv_cache.shape)}."
+                )
+            kv_cache.copy_(new_kv_cache)
+            return output
+
+        logger.info(
+            "Built TPU v6e head-major mixed-prefill RPA op %s "
+            "(decode_query_size=%d, k_scale=%s, v_scale=%s).",
+            op_name,
+            self.decode_query_size,
+            k_scale,
+            v_scale,
+        )
+        self._kernel_registry[registry_key] = rpa_kernel_hm_impl
+        return rpa_kernel_hm_impl
+
+    def forward_headmajor(
+        self,
+        layer: AttentionLayer,
+        q_hm: torch.Tensor,
+        k_hm: torch.Tensor,
+        v_hm: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+    ) -> torch.Tensor:
+        """Head-major mixed-prefill attention forward returning [M, Hq * D]."""
+        del layer
+        if kv_cache.numel() == 0 or attn_metadata is None:
+            return torch.ones(
+                (q_hm.shape[2], self.num_heads * self.head_size),
+                dtype=q_hm.dtype,
+                device=q_hm.device,
+            )
+        assert self.rpa_kernel_hm is not None
+        block_tables = cast(torch.Tensor, attn_metadata.block_tables)
+        outputs = self.rpa_kernel_hm(
+            kv_cache,
+            q_hm,
+            k_hm,
+            v_hm,
+            attn_metadata.seq_lens,
+            block_tables,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+        )
+        if not torch.compiler.is_compiling():
+            synchronize_tensors(kv_cache, wait=False)
+        return outputs
 
 
 @register_backend(AttentionBackendEnum.FLASH_ATTN_MLA)
