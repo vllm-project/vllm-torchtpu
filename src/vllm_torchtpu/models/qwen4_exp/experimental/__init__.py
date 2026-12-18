@@ -33,9 +33,14 @@ CORE_ARCHITECTURES = (
     *QWEN4_MOE_ARCHITECTURES,
 )
 ARCHITECTURES = ("Qwen4ExpExperimentalForCausalLM",)
+# vLLM's draft architecture for any qwen4_exp target
+# (`SpeculativeConfig.hf_config_override`), and the tier's own draft name.
+CORE_MTP_ARCHITECTURE = "Qwen4ExpMTP"
+MTP_ARCHITECTURE = "Qwen4ExpExperimentalMTP"
 
 _PACKAGE = "vllm_torchtpu.models.qwen4_exp.experimental"
 _MODEL = f"{_PACKAGE}.model:Qwen4ExpForCausalLM"
+_MTP_MODEL = f"{_PACKAGE}.mtp:Qwen4ExpMTP"
 # `plan.PLAN_KEY`, named here so that register() imports nothing.
 _PLAN_KEY = "model_plan"
 _SELECT = (
@@ -66,19 +71,34 @@ def _verify_and_update_config(vllm_config) -> None:
             f"{ARCHITECTURES[0]} needs a model plan: {_SELECT}. Drop the "
             "architecture override to serve core qwen4_exp."
         )
-    if vllm_config.speculative_config is not None:
-        # The tier's MTP draft reads the target's hc_count * H wide hidden
-        # state, which the shared Eagle3Proposer does not hand it.
-        raise NotImplementedError(
-            "Qwen4Exp with a model plan does not support speculative decoding "
-            "yet: its MTP draft needs this model directory's draft proposer. "
-            "Drop the speculative config or the model plan."
-        )
+    _retarget_mtp_draft(vllm_config)
     from vllm_torchtpu.models.qwen4_exp.experimental.config import (
         TPUQwen4ExpConfig,
     )
 
     TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def _retarget_mtp_draft(vllm_config) -> None:
+    """Point a draft that vLLM resolved to core's ``Qwen4ExpMTP`` at the
+    tier's ``Qwen4ExpExperimentalMTP``.
+
+    vLLM builds the draft model config from the checkpoint's model type, and a
+    dict ``--hf-overrides`` does not reach it, so the draft is always core's
+    name. `SpeculativeConfig.update_arch_` re-resolves the draft's model info
+    after the rename; the draft hf_config is its own object, so the target
+    keeps its architecture."""
+    spec = vllm_config.speculative_config
+    if spec is None or spec.draft_model_config is None:
+        return
+    draft = spec.draft_model_config
+    archs = list(draft.hf_config.architectures or [])
+    if draft is vllm_config.model_config or CORE_MTP_ARCHITECTURE not in archs:
+        return
+    draft.hf_config.architectures = [
+        MTP_ARCHITECTURE if a == CORE_MTP_ARCHITECTURE else a for a in archs
+    ]
+    spec.update_arch_()
 
 
 def _make_adapter(runner):
@@ -94,8 +114,8 @@ def _setup_runner(vllm_config) -> None:
 
 
 def register() -> None:
-    """Add the tier's architecture, config hook and model adapter; core's
-    entries stay as they are."""
+    """Add the tier's architecture, config hook, MTP draft and model adapter;
+    core's entries stay as they are."""
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import (
         MODELS_CONFIG_MAP,
@@ -113,6 +133,7 @@ def register() -> None:
     for arch in ARCHITECTURES:
         ModelRegistry.register_model(arch, _MODEL)
         MODELS_CONFIG_MAP[arch] = TPUQwen4ExpExperimentalConfigHook
+    ModelRegistry.register_model(MTP_ARCHITECTURE, _MTP_MODEL)
     register_model_adapter(ARCHITECTURES, _make_adapter, setup=_setup_runner)
     # Wraps six BlockTable mutators to count changes, only for a config the
     # tier serves.
