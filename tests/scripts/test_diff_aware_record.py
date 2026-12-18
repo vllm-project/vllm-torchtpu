@@ -579,8 +579,8 @@ class MultihostRecordingTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertFalse((off_root / "diff_aware_recordings").exists())
 
-        # On: records under host-0, stops Ray, uploads, and a failing upload
-        # never alters the step's exit code.
+        # On: records under host-0, uploads, and a failing upload never alters
+        # the step's exit code.
         ray_log = self.tmp / "mh_head_ray.log"
         uploads_log = self.tmp / "mh_head_uploads.log"
         root, env = self._make_env(
@@ -720,6 +720,9 @@ class MultihostRecordingTest(unittest.TestCase):
             pathlib.Path(ready.read_text(encoding="utf-8").strip()).resolve(),
             expected_out,
         )
+        # The TERM handler only uploads; it never stops Ray.
+        ray_calls = ray_log.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any(c.startswith("stop") for c in ray_calls), ray_calls)
         self.assertTrue(uploads_log.is_file(), stderr)
         self.assertIn(
             "artifact upload diff_aware_recordings/**/*",
