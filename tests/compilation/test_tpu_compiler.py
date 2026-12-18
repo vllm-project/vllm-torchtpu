@@ -598,6 +598,7 @@ class TestTpuCompilerCache:
             "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
             "TPU_LIBRARY_PATH",
             "TPU_VISIBLE_DEVICE_PATHS",
+            "VLLM_TPU_NUM_CHIPS",
             "LWS_WORKER_INDEX",
             "LWS_LEADER_ADDRESS",
             "TPU_WORKER_HOSTNAMES",

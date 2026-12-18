@@ -33,17 +33,17 @@ _NIC_PCI_IDS = ("0x15b3", "0xa2dc")
 
 
 @contextlib.contextmanager
-def _captured_tpu_vfio_warnings():
-    """Collect the WARNING and above messages that `tpu_vfio` logs.
+def _captured_tpu_vfio_warnings(module_name: str = tpu_vfio.__name__):
+    """Collect the WARNING and above messages that ``module_name`` logs.
 
     Not pytest's `caplog`, which can miss them: vLLM's dictConfig sets
     `propagate=False` on the `vllm` logger, so its records do not reach the
     root logger. Other modules' records are left out, so a test can assert
-    that `tpu_vfio` logged nothing.
+    that the target module logged nothing.
     """
     messages: list[str] = []
     handler = logging.Handler(logging.WARNING)
-    handler.addFilter(logging.Filter(f"vllm.{tpu_vfio.__name__}"))
+    handler.addFilter(logging.Filter(f"vllm.{module_name}"))
     handler.emit = lambda record: messages.append(record.getMessage())
     logger = logging.getLogger("vllm")
     old_level = logger.level
@@ -417,14 +417,24 @@ def test_get_num_chips_unknown_google_pci_id_warns_and_falls_back(monkeypatch):
 
 
 def test_get_num_chips_honors_vllm_tpu_num_chips_override(monkeypatch):
-    monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: [])
-    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 0)
-    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "4")
-    assert tpu_info.get_num_chips() == 4
-
-    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "")
+    # get_num_chips() also runs while vLLM resolves its platform, before
+    # vllm.distributed.parallel_state can be imported.
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", None)
     monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: ["/dev/accel0"])
     monkeypatch.setattr(tpu_info.os.path, "isdir", lambda path: False)
+    monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 2)
+    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "4")
+
+    with _captured_tpu_vfio_warnings(tpu_info.__name__) as messages:
+        assert tpu_info.get_num_chips() == 4
+        assert tpu_info.get_num_chips() == 4
+
+    assert len(messages) == 1
+    assert "VLLM_TPU_NUM_CHIPS=4" in messages[0]
+    assert "/dev/accel*" in messages[0]
+    assert "/dev/vfio*" in messages[0]
+
+    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "")
     assert tpu_info.get_num_chips() == 1
 
     monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "0")
