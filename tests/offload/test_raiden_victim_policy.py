@@ -679,3 +679,61 @@ def test_host_resident_tokens_handles_windowed_mamba_and_eagle():
     )
     sched.config = NS(kv_group_configs=(eagle_g0, g1))
     assert sched.host_resident_tokens(req, num_local_tokens=BS) == 1 * BS
+
+
+def test_sync_victim_drain_timeout_suppresses_late_completion_from_meta(monkeypatch):
+    """A synchronous victim store whose drain times out never enters upstream
+    `_jobs`; its late completion must not leak into `finished_store_job_ids`."""
+    from tests.offload.test_raiden_store_offload import (
+        FakeKVCacheStore,
+        _make_real_scheduler,
+        make_manager,
+    )
+    from vllm_torchtpu.offload.raiden_store import AdmissionOp, FinishedJob
+
+    store = FakeKVCacheStore()
+    manager = make_manager(store)
+    sched = _make_real_scheduler(manager, block_size=BS)
+    tap = victim.VictimTap()
+    sched._victim = True
+    sched._victim_tap = tap
+    sched._victim_min_age = 0
+    sched._victim_groups = {0}
+    sched._abandoned_victim_store_ids = set()
+
+    req = _request("sync_timeout", 2 * BS)
+    h0 = _hash(req, 0)
+    tap.pending.append(victim.Victim(block_id=7, block_hash=h0, freed_step=0))
+
+    submitted: list[int] = []
+    late_ready: list[FinishedJob] = []
+
+    monkeypatch.setattr(manager, "prepare_victim_store", lambda keys: list(keys))
+    monkeypatch.setattr(
+        manager,
+        "submit_store_job",
+        lambda jid, keys, blocks: submitted.append(jid),
+    )
+    # Simulate synchronous drain timeout returning no completion for this job.
+    monkeypatch.setattr(manager, "drain_jobs", lambda jids: [])
+    monkeypatch.setattr(
+        manager,
+        "poll_finished_jobs",
+        lambda: [late_ready.pop(0)] if late_ready else [],
+    )
+
+    sched._store_victims()
+    assert len(submitted) == 1
+    timed_out_id = submitted[0]
+    assert timed_out_id in sched._abandoned_victim_store_ids
+
+    # Late completion arrives on a subsequent poll; build_connector_meta must
+    # swallow it rather than echo it back to upstream `update_connector_output`.
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    late_ready.append(
+        FinishedJob(job_id=timed_out_id, op=AdmissionOp.STORE, success=True)
+    )
+    meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+    assert timed_out_id not in meta.finished_store_job_ids
+    assert timed_out_id not in sched._abandoned_victim_store_ids
