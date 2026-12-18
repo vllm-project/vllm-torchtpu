@@ -627,6 +627,25 @@ def test_comm_params_hier6_auto_war(
     assert cp.WAR is want_war
 
 
+def test_comm_params_hier4_auto_war_prefers_valid_layout() -> None:
+    """Auto `war=-1` for `hier=4` picks folded when only folded AR2D is valid."""
+    tiles = dataclasses.replace(
+        _TINY_TILES, hier=collectives.HIER_AR2D, rsag=False, war=-1, mb8=2
+    )
+    # B=16, H=2048, PC=512: MR=16 (invalid for ar2d_any16=False) vs PR=64 (valid),
+    # with equal payload MR*H == PR*PC == 32768.
+    ex = ExecSpec(B=16, T=1, R=8, ctx=128, tiles=tiles, interpret=True)
+    cp = collectives.comm_params(ex, tiles, H=2048, PC=512)
+    assert cp.WAR is False
+    assert (cp.AR_R, cp.AR_C) == (64, 512)
+
+    # B=64, H=2048, PC=256: only wide AR2D (MR=64, H=2048) is valid.
+    ex_wide = ExecSpec(B=64, T=1, R=8, ctx=128, tiles=tiles, interpret=True)
+    cp_wide = collectives.comm_params(ex_wide, tiles, H=2048, PC=256)
+    assert cp_wide.WAR is True
+    assert (cp_wide.AR_R, cp_wide.AR_C) == (64, 2048)
+
+
 @pytest.mark.parametrize(
     "R,hier,rsag,war,H,PR,PC,match",
     [

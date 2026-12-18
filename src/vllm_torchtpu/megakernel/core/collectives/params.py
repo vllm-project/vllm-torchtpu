@@ -114,21 +114,22 @@ def comm_params(
     hier6_div = 8 if R <= 16 else R
     hier6_align = hier6_div * 128
     ar2d_any16 = bool(tiles.ar2d_any16)
-    WAR = (
-        (
-            ex.WIDE
-            or MR * H <= PR * PC
-            or (RSAG and (PC // R) % 128 != 0)
-            or (
-                HIER == HIER_AR2D
-                and (PC % 512 != 0 or not ar2d_rows_ok(PR, ar2d_any16))
+    ar2d_wide_ok = H % 512 == 0 and ar2d_rows_ok(MR, ar2d_any16)
+    ar2d_fold_ok = PC % 512 == 0 and ar2d_rows_ok(PR, ar2d_any16)
+    if tiles.war < 0:
+        if HIER == HIER_AR2D and ar2d_wide_ok != ar2d_fold_ok:
+            WAR = ar2d_wide_ok
+        else:
+            WAR = (
+                ex.WIDE
+                or MR * H <= PR * PC
+                or (RSAG and (PC // R) % 128 != 0)
+                or (HIER == HIER_AR2D and not ar2d_fold_ok)
+                or (HIER == HIER_EXACT_WIDTH and (PC % 128 != 0 or PC // 128 < R))
+                or (HIER == 6 and (PC <= 0 or PC % hier6_align != 0))
             )
-            or (HIER == HIER_EXACT_WIDTH and (PC % 128 != 0 or PC // 128 < R))
-            or (HIER == 6 and (PC <= 0 or PC % hier6_align != 0))
-        )
-        if tiles.war < 0
-        else bool(tiles.war)
-    )
+    else:
+        WAR = bool(tiles.war)
     AR_R = MR if WAR else PR
     AR_C = H if WAR else PC
     HC2 = AR_C // 2
