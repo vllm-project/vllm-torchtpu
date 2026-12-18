@@ -266,8 +266,12 @@ def calculate_block_sizes(
         num_scale_channels = serve_cfgs.scale_channels
         base_dim = physical_kv_head_dim + num_scale_channels
         aligned_kv_head_dim_val = utils.align_to(base_dim, num_sublanes * packing_kv)
+        compute_kv_head_dim = utils.align_to(
+            model_cfgs.head_dim, num_sublanes * packing_kv
+        )
     else:
         aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
+        compute_kv_head_dim = aligned_kv_head_dim_val
 
     def calculate_vmem_usage(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
         """Given tile size, calculate VMEM usage of the kernel."""
@@ -318,7 +322,8 @@ def calculate_block_sizes(
         loaded_bq_bytes = loaded_bq_size * q_bytes
         compute_kv_bytes = kv_bytes
         loaded_bkv_bytes = loaded_bkv_size * compute_kv_bytes
-        qk_bytes = qk_size * out_bytes
+        acc_bytes = jax.dtypes.itemsize_bits(serve_cfgs.dtype_acc) / 8
+        qk_bytes = qk_size * acc_bytes
 
         # Calculate VMEM contribution of active unpacked scale arrays during
         # compute. Note: since flash_attention consumes quantized k/v directly
@@ -351,8 +356,11 @@ def calculate_block_sizes(
         acc_array_size = (
             model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
         )
-        # m and l scratches share the same shape.
-        scratch_bytes = (2 * lm_array_size + acc_array_size) * out_bytes
+        # m and l scratches share the same shape (with num_lanes minor dim);
+        # acc scratch has compute_kv_head_dim minor dim. All are in dtype_acc (fp32).
+        scratch_bytes = (
+            2 * lm_array_size * num_lanes + acc_array_size * compute_kv_head_dim
+        ) * acc_bytes
         total_bytes += scratch_bytes
 
         return total_bytes
@@ -411,30 +419,43 @@ def calculate_block_sizes(
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
-        while (
-            calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
-            and bkv_sz <= max_seq_len
-            and bkv_sz <= 4096  # TEMP PATCH
+
+        def _sweep_tiles(b: int) -> tuple[int, int]:
+            cur_bkv = bkv_default
+            cur_bq = cur_bkv if fixed_bq_sz is None else fixed_bq_sz
+            while (
+                calculate_vmem_usage(b, cur_bq, cur_bkv) < capped_vmem_limit_bytes
+                and cur_bkv <= max_seq_len
+                and cur_bkv <= 4096  # TEMP PATCH
+            ):
+                cur_bkv += bkv_stride
+                cur_bq += bq_stride
+            if cur_bkv > bkv_stride:
+                cur_bkv -= bkv_stride
+                if fixed_bq_sz is None:
+                    cur_bq -= bq_stride
+            if max_bkv_sz is not None and cur_bkv > max_bkv_sz:
+                cur_bkv = max_bkv_sz
+                if fixed_bq_sz is None:
+                    cur_bq = max_bkv_sz
+            return cur_bq, cur_bkv
+
+        bq_sz, bkv_sz = _sweep_tiles(batch_size)
+
+        # For long prefill (total_q_tokens >= 2048), prefer dropping batch_size to 1
+        # when it unlocks a strictly larger (bq_sz, bkv_sz) tile (up to 1024) under
+        # exact FP32 VMEM accounting.
+        if (
+            fixed_bq_sz is None
+            and batch_size > 1
+            and serve_cfgs.total_q_tokens >= 2048
+            and bq_sz < 1024
         ):
-            # Unless bq is a fixed value, we want to ensure bq size is the same as bkv
-            # size. When using causal masking, if bq size is larger than bkv size,
-            # entire kv tile can be masked out for some query tokens. Similarly, if
-            # bkv size is larger than bq size, entire query tile can be masked out for
-            # some kv tokens.
-            bkv_sz += bkv_stride
-            bq_sz += bq_stride
-
-        # Rollback one step since the last attempted value triggered OOM.
-        if bkv_sz > bkv_stride:
-            bkv_sz -= bkv_stride
-            if fixed_bq_sz is None:
-                bq_sz -= bq_stride
-
-        # Apply the caller's cap after rollback (a multiple of bkv_stride).
-        if max_bkv_sz is not None and bkv_sz > max_bkv_sz:
-            bkv_sz = max_bkv_sz
-            if fixed_bq_sz is None:
-                bq_sz = max_bkv_sz
+            b1_bq, b1_bkv = _sweep_tiles(1)
+            b1_bq, b1_bkv = min(b1_bq, 1024), min(b1_bkv, 1024)
+            if (b1_bq, b1_bkv) > (bq_sz, bkv_sz):
+                batch_size = 1
+                bq_sz, bkv_sz = b1_bq, b1_bkv
 
         # Indicates OOM was triggered from the starting bkv size.
         if bkv_sz == 0:
