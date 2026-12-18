@@ -656,6 +656,12 @@ class PallasAttentionBackend(AttentionBackend):
     def get_impl_cls() -> type["PallasAttentionBackendImpl"]:
         return PallasAttentionBackendImpl
 
+    @classmethod
+    def supports_head_size_v(cls, head_size: int, head_size_v: int) -> bool:
+        # A narrower V is zero-padded to head_size in the layer-major paths
+        # (see PallasAttentionBackendImpl.forward), so K and V share one page.
+        return head_size_v <= head_size
+
     @staticmethod
     def get_kv_cache_shape(
         num_blocks: int,
@@ -1707,6 +1713,23 @@ class PallasAttentionBackendImpl(AttentionImpl):
     def runs_batched_rpa_schedule(self) -> bool:
         return False
 
+    def _v_head_size(
+        self, value: torch.Tensor | None, output: torch.Tensor | None
+    ) -> int:
+        """V's head width, from the tensors vLLM passes: value is
+        [tokens, num_kv_heads, head_size_v] (or flattened), output
+        [tokens, num_heads, head_size_v] (or flattened). A KV-sharing layer
+        gets no value."""
+        if value is not None:
+            if value.dim() == 3:
+                return value.shape[-1]
+            return value.shape[-1] // self.num_kv_heads
+        if output is not None:
+            if output.dim() == 3:
+                return output.shape[-1]
+            return output.shape[-1] // self.num_heads
+        return self.head_size
+
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         """Process sinks after model loading - convert to float32 as required
         by RPA kernel."""
@@ -1751,7 +1774,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             output: buffer written in place, shape
                 = [num_tokens, num_heads, head_size_v]
         Returns:
-            shape = [num_tokens, num_heads, head_size]
+            shape = [num_tokens, num_heads, head_size_v]
         """
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError(
@@ -1772,13 +1795,23 @@ class PallasAttentionBackendImpl(AttentionImpl):
         else:
             q_len, q_compute_dim = query.shape
 
+        # A V head narrower than K's (head_size_v < head_size) is zero-padded to
+        # head_size: K and V then share the kernel's page layout, the padded
+        # columns of the output are zero, and they are sliced off below.
+        head_size_v = self._v_head_size(value, output)
+        if head_size_v > self.head_size:
+            raise NotImplementedError(
+                f"head_size_v ({head_size_v}) > head_size ({self.head_size}) is "
+                "not supported by the Pallas attention backend."
+            )
+
         if key is None:
             # KV-shared layers get no K/V from vLLM. The kernel runs with
             # skip_kv_update and reads all K/V from the target layer's cache,
             # so zeros only fill the operand slots.
             assert value is None and self.kv_sharing_target_layer_name is not None
             key = query.new_zeros(q_len, self.num_kv_heads * self.head_size)
-            value = key
+            value = query.new_zeros(q_len, self.num_kv_heads * head_size_v)
 
         if key.dim() == 3:
             k_len = key.shape[0]
@@ -1791,7 +1824,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
 
         query = query.view(q_len, self.num_heads, self.head_size)
         key = key.view(k_len, self.num_kv_heads, self.head_size)
-        value = value.view(k_len, self.num_kv_heads, self.head_size)
+        value = value.view(k_len, self.num_kv_heads, head_size_v)
+        if head_size_v < self.head_size:
+            if self.dcp_world_size > 1:
+                raise NotImplementedError(
+                    "head_size_v != head_size is not supported with DCP."
+                )
+            value = torch.nn.functional.pad(value, (0, self.head_size - head_size_v))
         assert key.shape == value.shape
         if self.sharded_draft_dcp is not None:
             # The drafter's implementation reads its sharded cache (rows of
@@ -1955,9 +1994,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 sink,
             )
 
-        # Drop the padding added above so callers see the layer's own width.
-        if outputs.shape[-1] > self.head_size:
-            outputs = outputs[..., : self.head_size]
+        # Drop the padding added above so callers see the layer's own V width.
+        if outputs.shape[-1] > head_size_v:
+            outputs = outputs[..., :head_size_v]
         # TODO: ideally we don't want this
         if not torch.compiler.is_compiling():
             synchronize_tensors(
@@ -1966,7 +2005,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             )
 
         if query_dim == 2:
-            outputs = outputs.reshape(q_len, self.num_heads * self.head_size)
+            outputs = outputs.reshape(q_len, self.num_heads * head_size_v)
 
         if output is not None:
             output.copy_(outputs)

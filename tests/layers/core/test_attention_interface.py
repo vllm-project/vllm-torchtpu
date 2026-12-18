@@ -224,11 +224,11 @@ class ShardedRaggedPagedAttentionValidationTest(parameterized.TestCase):
     """Argument checks in `sharded_ragged_paged_attention` that fail fast,
     before the function builds the sharded kernel call."""
 
-    def test_attention_sink_requires_hd64(self):
-        """Attention sinks are only implemented in the head_dim=64 kernel
-        variant. Passing one with any other head size must raise a clear
-        `NotImplementedError` rather than a confusing kernel failure. The
-        check happens before `mesh` or `kv_cache` are read, so both can be
+    def test_attention_sink_refused_by_batched_rpa(self):
+        """Attention sinks are implemented in RPA v3 and the head_dim=64
+        kernel, not in batched RPA. Passing one to batched RPA must raise a
+        clear `NotImplementedError` rather than a confusing kernel failure.
+        The check happens before `mesh` or `kv_cache` are read, so both can be
         placeholders here."""
         head_dim = 32  # != 64, so use_hd64 is False
         q = jnp.zeros((4, 2, head_dim))
@@ -238,7 +238,7 @@ class ShardedRaggedPagedAttentionValidationTest(parameterized.TestCase):
         distribution = jnp.zeros((3,), jnp.int32)
         attention_sink = jnp.zeros((2,))
 
-        with self.assertRaisesRegex(NotImplementedError, "head_dim==64"):
+        with self.assertRaisesRegex(NotImplementedError, "batched RPA"):
             attention_interface.sharded_ragged_paged_attention(
                 None,  # mesh: unused before the raise
                 q,
@@ -251,6 +251,7 @@ class ShardedRaggedPagedAttentionValidationTest(parameterized.TestCase):
                 distribution,
                 attention_sink,
                 sm_scale=1.0,
+                rpa_func=attention_interface.ragged_paged_attention_batched,
             )
 
 
