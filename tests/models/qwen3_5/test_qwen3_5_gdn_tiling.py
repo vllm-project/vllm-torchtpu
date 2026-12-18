@@ -741,6 +741,7 @@ def test_the_spec_window_cap_counts_the_output_dtype(monkeypatch):
         num_buffers=2,
         # 40 sequences at a 2-byte output, 39 at a 4-byte one.
         vmem_budget=4 * 40 * 2_750_464,
+        rec_state_bytes=4,
     )
 
     def expected(out_bytes):
@@ -751,8 +752,15 @@ def test_the_spec_window_cap_counts_the_output_dtype(monkeypatch):
         )
         return ((4 * 40 * 2_750_464 // 2) // 2) // per_seq
 
-    assert real(**kwargs) == expected(2) == 40
+    assert real(**kwargs, act_out_bytes=2) == expected(2) == 40
     assert real(**kwargs, act_out_bytes=4) == expected(4) == 39
+    # Both widths are required, so a caller cannot undercount an f32 output
+    # or state by leaving one out.
+    with pytest.raises(TypeError, match="act_out_bytes"):
+        real(**kwargs)
+    without_state = {k: v for k, v in kwargs.items() if k != "rec_state_bytes"}
+    with pytest.raises(TypeError, match="rec_state_bytes"):
+        real(**without_state, act_out_bytes=2)
 
 
 def test_the_solves_reject_a_block_that_does_not_divide_the_chunk():

@@ -45,8 +45,14 @@ DECODE_TILE_SIZES = (16, 8, 4, 2, 1)
 MIXED_TILE_SIZES = (128, 64, 32, 16, 8, 4, 2, 1)
 
 # Decode tile target balances fixed per-grid-step overhead against per-slot
-# work; the VMEM estimate acts as a feasibility ceiling. Constants are
-# device-time fits from gdn_attention_benchmark_test on the Qwen3.5 shapes.
+# work; the VMEM estimate acts as a feasibility ceiling. The three constants
+# are device-time fits at the Qwen3.5 shapes (n_v 8, 32 and 64) that came
+# with this tiler from its development tree; the benchmark they were fitted
+# with and its measurements are not in this repository. With them the
+# balance point is sqrt(2 * N * 0.31 / (0.26 + 0.0168 * n_v)) sequences: at
+# N = 64, 10.0, 7.1 and 5.5 for n_v 8, 32 and 64, so targets of 8, 8 and 4
+# before the VMEM and verify-window caps. test_qwen3_5_397b_tile_selection
+# pins the resulting picks.
 _STEP_OVERHEAD_US = 0.31
 _DECODE_BASE_US_PER_SEQ = 0.26
 _DECODE_US_PER_SEQ_PER_HEAD = 0.0168
@@ -534,8 +540,8 @@ def spec_window_tile_cap(
     aligned_num_v_heads: int,
     num_buffers: int,
     vmem_budget: int,
-    rec_state_bytes: int = 4,
-    act_out_bytes: int = 2,
+    rec_state_bytes: int,
+    act_out_bytes: int,
 ) -> int:
     """Sequences per BATCHED tile whose state windows fit half the scoped VMEM.
 
