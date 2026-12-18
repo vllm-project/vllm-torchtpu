@@ -966,7 +966,9 @@ def find_passthrough_head_owner(
 
     Qwen3.5's wrapper keeps both on ``language_model``. A model is refused
     when ``compute_logits`` performs pre- or post-processing beyond
-    ``logits_processor(lm_head, hidden_states, lm_head.bias)``. Also called
+    ``logits_processor(lm_head, hidden_states, lm_head.bias)``, or when its
+    LM head has added vocabulary (``num_embeddings > org_num_embeddings``).
+    Also called
     from ``runner/distributed_sampling.py``, so ``TPU_GREEDY_TOP_TOKENS`` and
     ``tpu_vocab_parallel_sampling`` admit the same models.
     """
@@ -991,6 +993,13 @@ def find_passthrough_head_owner(
     assert processor is not None and head is not None
     if processor.scale <= 0.0:
         return None, f"non-positive logit scale {processor.scale}"
+    # VocabParallelEmbedding stores added vocabulary after each shard's
+    # padding, but the argmax and the top-32 candidates read a shard as its
+    # original vocabulary and padding only. The count is the whole head's, so
+    # every rank gives the same answer.
+    num_added = getattr(head, "num_added_embeddings", 0)
+    if num_added > 0:
+        return None, f"lm_head has {num_added} added vocabulary rows"
     if not _verify_passthrough_compute_logits(model, module):
         return None, (
             f"{type(model).__name__}.compute_logits performs custom pre- or "
