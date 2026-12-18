@@ -766,9 +766,10 @@ class Inkling2DecoderLayer(nn.Module):
                 list(norm(x, dtype).chunk(num_parts))
                 for norm, x in zip(norms, inputs, strict=True)
             )
-        # planes: the visit's conv states, read once by the key/value convs.
+        # planes: the visit's conv states, read once by the key/value convs
+        # and written once by the MoE-output conv.
         a_parts, planes = self.attn(xq, xk, xv, None if self.is_local else tau, caches)
-        a_parts = caches.conv_state.conv_rows(
+        a_parts, planes = caches.conv_state.conv_rows(
             a_parts, self.attn_taps, ConvStream.ATTN_OUT, planes
         )
 
@@ -807,9 +808,10 @@ class Inkling2DecoderLayer(nn.Module):
                 mlp_x = gates["mlp"](mlp_x, messages[3])
             mlp_parts = list(self.mlp_norm(mlp_x, dtype).chunk(num_parts))
         parts = self.mlp(mlp_parts)
-        parts = caches.conv_state.conv_rows(
+        parts, planes = caches.conv_state.conv_rows(
             parts, self.mlp_taps, ConvStream.MLP_OUT, planes
         )
+        assert planes is None, "the MoE-output conv writes the visit's conv state"
         return [
             [*residual, a_part, out]
             for residual, a_part, out in zip(residuals, a_parts, parts, strict=True)

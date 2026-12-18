@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import functools
-import itertools
 import math
 from dataclasses import dataclass
 
@@ -41,6 +40,7 @@ from vllm_torchtpu.models.inkling2_mini import model as model_mod
 from vllm_torchtpu.models.inkling2_mini.kernels import (
     attn_res_mix,
     rel_sink_attention,
+    short_conv_planes,
     short_conv_rows,
     short_conv_step,
 )
@@ -817,9 +817,9 @@ def test_planes_path_matches_per_stream_kernels(
     reqs: list[Req], num_tokens: int
 ) -> None:
     """A visit's convs on the planes path (the key/value call reads every
-    stream's windows, the later calls take them from its planes) give bitwise
-    the ys and pools of one state read per stream, a dynamic-tap visit
-    included."""
+    stream's windows, the later calls take them from its planes, the last
+    writes every stream's new windows) give bitwise the ys and pools of one
+    state read and write per stream, a dynamic-tap visit included."""
     rng = np.random.default_rng(5)
     widths = (128, 128, 256, 256)  # key, value, attention output, MoE output
     offsets = [int(o) for o in np.cumsum((0, *widths))]
@@ -836,8 +836,6 @@ def test_planes_path_matches_per_stream_kernels(
     xs = [[_bf16(rng, (num_tokens, w)) for w in widths] for _ in range(num_visits)]
     taps = [[_bf16(rng, (_KERNEL, w)) for w in widths] for _ in range(num_visits)]
     dyns = [None, tuple(_bf16(rng, (num_tokens, 1, _KERNEL)) for _ in range(2))]
-    # The planes kernels at every size they take, whatever on_planes_path picks.
-    on_path = num_tokens <= sconv.PLANES_MAX_TOKENS
 
     def per_stream(pools):
         ys = []
@@ -854,17 +852,19 @@ def test_planes_path_matches_per_stream_kernels(
     def planes_path(pools):
         ys = []
         for v in range(num_visits):
-            (k, vv), planes, pools[v] = sconv._planes_kv(
+            (k, vv), planes, kv_rows, table, pools[v] = sconv._planes_read(
                 pools[v], tuple(xs[v][:2]), tuple(taps[v][:2]), dyns[v],
-                metadata, on_path=on_path, interpret=True,
+                metadata, interpret=True,
             )  # fmt: skip
-            ys += [k, vv]
-            for i in (2, 3):
-                y, pools[v] = sconv._planes_conv(
-                    pools[v], xs[v][i], taps[v][i], planes, metadata,
-                    chan_offset=offsets[i], interpret=True,
-                )  # fmt: skip
-                ys.append(y)
+            y_a = short_conv_planes.planes_conv_step(
+                xs[v][2], taps[v][2], planes, table, chan_offset=offsets[2],
+                interpret=True,
+            )  # fmt: skip
+            y_m, pools[v] = short_conv_planes.planes_write_step(
+                xs[v][3], taps[v][3], xs[v][2], kv_rows, planes, pools[v], table,
+                chan_offset=offsets[3], interpret=True,
+            )  # fmt: skip
+            ys += [k, vv, y_a, y_m]
         return ys, pools
 
     ys_a, pools_a = jax.jit(per_stream)(list(pools))
@@ -1327,17 +1327,19 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
         pool = torch.empty(5, _KERNEL, 128, dtype=torch.bfloat16)
         conv_meta = (torch.empty(seqs, dtype=torch.int32), *meta.values())
         dyn = torch.empty(t, 1, _KERNEL)
-        for on_path, dyn_taps in itertools.product((False, True), (None, (dyn, dyn))):
+        for dyn_taps in (None, (dyn, dyn)):
             k, v, planes = sconv.planes_kv_convs(
-                pool, (x, x), (torch.empty(_KERNEL, 32),) * 2, dyn_taps,
-                conv_meta, on_path,
-            )  # fmt: skip
-            assert k.shape == v.shape == x.shape
-            assert [p.shape for p in planes] == [(t if on_path else 0, 128)] * 2
-            assert all(p.dtype == torch.int32 for p in planes)
-            y = sconv.planes_conv(
-                pool, x, torch.empty(_KERNEL, 32), planes, conv_meta, 64
+                pool, (x, x), (torch.empty(_KERNEL, 32),) * 2, dyn_taps, conv_meta
             )
+            assert k.shape == v.shape == x.shape
+            assert [p.shape for p in planes[:2]] == [(t, 128)] * 2
+            assert planes.kv_rows.shape == (2, seqs, 64)
+            assert planes.table.shape == (8 * seqs,)
+            assert all(p.dtype == torch.int32 for p in planes[:4])
+            y, planes = sconv.planes_conv(x, torch.empty(_KERNEL, 32), planes, 64)
+            assert y.shape == x.shape
+            assert planes.carried is x
+            y = sconv.planes_write(pool, x, torch.empty(_KERNEL, 32), planes, 96)
             assert y.shape == x.shape
 
         h = torch.empty(t, 256, dtype=torch.bfloat16)

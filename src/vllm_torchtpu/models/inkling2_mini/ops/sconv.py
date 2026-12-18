@@ -46,8 +46,11 @@ from vllm_torchtpu.models.inkling2_mini.kernels.scatter_row_pairs import (
     scatter_row_pairs,
 )
 from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_planes import (
+    planes_conv_step,
     planes_fit,
-    short_conv_planes_step,
+    planes_read_step,
+    planes_write_step,
+    scalar_table,
 )
 from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_rows import (
     rows_fit,
@@ -64,8 +67,9 @@ from vllm_torchtpu.models.inkling2_mini.kernels.short_conv_step import (
 _STEP_KERNEL_MAX_TOKENS = 128
 # On steps of more than PLANES_MIN_TOKENS and up to PLANES_MAX_TOKENS tokens
 # (the 32-token decode bucket) a layer visit's first conv reads every stream's
-# state and its later convs take it from there (``planes_kv_convs``); other
-# steps read state per stream. The 16-token bucket stays per stream: in that
+# state, its later convs take it from there and its last writes every
+# stream's new state (``planes_kv_convs``); other steps read and write state
+# per stream. The 16-token bucket stays per stream: in that
 # program the planes made the MoE routing fusion and all-reduces slower than
 # the conv kernels they saved.
 PLANES_MIN_TOKENS = 16
@@ -479,93 +483,64 @@ def _merge_heads(
 def on_planes_path(
     num_tokens: int, pool: jax.Array | torch.Tensor, kernel_size: int, num_seqs: int
 ) -> bool:
-    """Whether a step's visits share one state read per visit (the planes
-    path). Only the token count may be symbolic (in a trace), so it is
-    compared last and only against a constant: anything else would
-    specialize the traced bucket."""
+    """Whether a step's visits share one state read and one state write per
+    visit (the planes path). Only the token count may be symbolic (in a
+    trace), so it is compared last and only against a constant: anything else
+    would specialize the traced bucket."""
     return (
         kernel_size == 4
         and tuple(pool.shape[1:2]) == (4,)
         and str(pool.dtype).endswith("bfloat16")
-        and planes_fit(PLANES_MAX_TOKENS, pool.shape[2], pool.shape[2], num_seqs)
+        and planes_fit(PLANES_MAX_TOKENS, pool.shape[2], num_seqs)
         and PLANES_MIN_TOKENS < num_tokens <= PLANES_MAX_TOKENS
     )
 
 
-def _planes_kv(
+def _planes_read(
     pool: jax.Array,
     xs: tuple[jax.Array, jax.Array],
     taps: tuple[jax.Array, jax.Array],
     dyn_taps: tuple[jax.Array, jax.Array] | None,
     metadata: tuple[jax.Array, ...],
     *,
-    on_path: bool,
     interpret: bool = False,
-) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, jax.Array], jax.Array]:
-    """``(ys, planes, pool)`` of a visit's key and value convs (the pool's
-    first channels); on the planes path also every request's whole window as
-    planes for the visit's later convs, else empty planes."""
-    if not on_path:
-        ys, pool = ragged_short_convs(
-            xs, pool, taps, dyn_taps, *metadata, chan_offset=0, interpret=interpret
-        )
-        empty = jnp.zeros((0, pool.shape[2]), jnp.uint32)
-        return ys, (empty, empty), pool
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, jax.Array], jax.Array, jax.Array]:
+    """``(ys, planes, kv_rows, table)`` of a planes-path visit's key and
+    value convs (the pool's first channels): every request's window as
+    planes, the two streams' new windows and the step's scalar table, which
+    the visit's later convs take (``planes_read_step``)."""
     slots = _request_slots(xs[0].shape[0], pool.shape[0], *metadata)
-    ys, planes, pool = short_conv_planes_step(
+    table = scalar_table(
+        slots.qsl[:-1],
+        slots.query_lens,
+        slots.read_slots,
+        slots.write_slots,
+        slots.total_tokens,
+    )
+    ys, planes, kv_rows, pool = planes_read_step(
         xs,
         pool,
         _step_weights(xs, taps, dyn_taps),
-        None,
-        slots.qsl[:-1],
-        slots.query_lens,
-        slots.read_slots,
-        slots.write_slots,
-        slots.total_tokens,
+        table,
         num_tap_sets=1 if dyn_taps is None else 2,
-        chan_offset=0,
         interpret=interpret,
     )
-    assert planes is not None
-    return ys, planes, pool
+    return ys, planes, kv_rows, table, pool
 
 
-def _planes_conv(
-    pool: jax.Array,
-    x: jax.Array,
-    taps: jax.Array,
-    planes: tuple[jax.Array, jax.Array],
-    metadata: tuple[jax.Array, ...],
-    *,
-    chan_offset: int,
-    interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
-    """``(y, pool)`` of a static-tap stream after its visit's
-    ``_planes_kv``: from the planes on the planes path, else read per
-    stream."""
-    # Per stream when the visit's key/value call was off the planes path
-    # (0-row planes) or x is a row block of a big step (conv_rows).
-    if planes[0].shape[0] != x.shape[0]:
-        return ragged_short_conv(
-            x, pool, taps, None, *metadata, chan_offset=chan_offset,
-            interpret=interpret,
-        )  # fmt: skip
-    slots = _request_slots(x.shape[0], pool.shape[0], *metadata)
-    (y,), _, pool = short_conv_planes_step(
-        [x],
-        pool,
-        [taps],
-        planes,
-        slots.qsl[:-1],
-        slots.query_lens,
-        slots.read_slots,
-        slots.write_slots,
-        slots.total_tokens,
-        num_tap_sets=1,
-        chan_offset=chan_offset,
-        interpret=interpret,
-    )
-    return y, pool
+class ConvPlanes(NamedTuple):
+    """What a planes-path visit's convs hand on (``planes_kv_convs``):
+    every request's window per token as two ``[T, D]`` planes, the key and
+    value streams' new windows ``[2, S, C_kv]`` and the scalar table (all
+    int32 across the torch boundary, the kernels' uint32 bits), and, after
+    the attention-output conv, its input, whose new windows the visit's last
+    conv writes."""
+
+    even: torch.Tensor
+    odd: torch.Tensor
+    kv_rows: torch.Tensor
+    table: torch.Tensor
+    carried: torch.Tensor | None = None
 
 
 def inkling2_short_conv(
@@ -723,59 +698,66 @@ def _dynamic_conv_pair_op(
     return pool, *ys
 
 
-# A visit's state windows per token, as two int32 planes (the 32-bit row
-# pairs of short_conv_planes; int32 across the torch boundary, same bits).
-ConvPlanes = tuple[torch.Tensor, torch.Tensor]
-
-
 def planes_kv_convs(
     pool: torch.Tensor,
     xs: tuple[torch.Tensor, torch.Tensor],
     taps: tuple[torch.Tensor, torch.Tensor],
     dyn_taps: tuple[torch.Tensor, torch.Tensor] | None,
     metadata: tuple[torch.Tensor, ...],
-    on_path: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, ConvPlanes]:
-    """A visit's key and value convs; returns ``(y_k, y_v, planes)``, the
-    planes empty off the planes path (``on_planes_path``). Updates ``pool``
-    in place."""
+    """A planes-path visit's key and value convs (``on_planes_path``);
+    returns ``(y_k, y_v, planes)``. Reads ``pool`` only: the visit's last
+    conv (``planes_write``) writes these streams' new state."""
     if dyn_taps is None:
-        new_pool, y_k, y_v, even, odd = _planes_kv_op(
-            pool, *xs, *taps, *metadata, on_path
-        )
+        outs = _planes_read_op(pool, *xs, *taps, *metadata)
     else:
-        new_pool, y_k, y_v, even, odd = _planes_kv_dyn_op(
-            pool, *xs, *taps, *dyn_taps, *metadata, on_path
-        )
+        outs = _planes_read_dyn_op(pool, *xs, *taps, *dyn_taps, *metadata)
+    new_pool, y_k, y_v, *planes = outs
+    # The read call writes nothing; the alias keeps the pool's in-place
+    # chain through the visit's three calls.
     pool.copy_(new_pool)
-    return y_k, y_v, (even, odd)
+    return y_k, y_v, ConvPlanes(*planes)
 
 
 def planes_conv(
+    x: torch.Tensor, taps: torch.Tensor, planes: ConvPlanes, chan_offset: int
+) -> tuple[torch.Tensor, ConvPlanes]:
+    """A static-tap stream after its visit's ``planes_kv_convs``, not the
+    visit's last: returns ``(y, planes)`` with ``x`` carried on to the last
+    conv, which writes this stream's new state."""
+    assert planes.carried is None
+    y = _planes_conv_op(x, taps, planes.even, planes.odd, planes.table, chan_offset)
+    return y, ConvPlanes(planes.even, planes.odd, planes.kv_rows, planes.table, x)
+
+
+def planes_write(
     pool: torch.Tensor,
     x: torch.Tensor,
     taps: torch.Tensor,
     planes: ConvPlanes,
-    metadata: tuple[torch.Tensor, ...],
     chan_offset: int,
 ) -> torch.Tensor:
-    """A static-tap stream after its visit's ``planes_kv_convs``; updates
-    ``pool`` in place."""
-    new_pool, y = _planes_conv_op(pool, x, taps, *planes, *metadata, chan_offset)
+    """The visit's last static-tap stream after ``planes_conv``; writes every
+    stream's new state into ``pool`` in place."""
+    assert planes.carried is not None
+    new_pool, y = _planes_write_op(
+        pool, x, taps, planes.carried, planes.kv_rows, planes.even, planes.odd,
+        planes.table, chan_offset,
+    )  # fmt: skip
     pool.copy_(new_pool)
     return y
 
 
-def _to_torch(planes: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, ...]:
-    return tuple(jax.lax.bitcast_convert_type(p, jnp.int32) for p in planes)
+def _to_torch(*words: jax.Array) -> tuple[jax.Array, ...]:
+    return tuple(jax.lax.bitcast_convert_type(w, jnp.int32) for w in words)
 
 
-def _from_torch(even: jax.Array, odd: jax.Array) -> tuple[jax.Array, jax.Array]:
-    return tuple(jax.lax.bitcast_convert_type(p, jnp.uint32) for p in (even, odd))
+def _from_torch(*words: jax.Array) -> tuple[jax.Array, ...]:
+    return tuple(jax.lax.bitcast_convert_type(w, jnp.uint32) for w in words)
 
 
-@pallas.jax_op("pallas::inkling2_mini_planes_kv", donate_argnums=(0,))
-def _planes_kv_op(
+@pallas.jax_op("pallas::inkling2_mini_planes_read", donate_argnums=(0,))
+def _planes_read_op(
     pool: jax.Array,
     x0: jax.Array,
     x1: jax.Array,
@@ -785,17 +767,16 @@ def _planes_kv_op(
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
     seq_lens: jax.Array,
-    on_path: bool,
 ) -> tuple[jax.Array, ...]:
     metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
-    (y0, y1), planes, pool = _planes_kv(
-        pool, (x0, x1), (taps0, taps1), None, metadata, on_path=on_path
+    (y0, y1), planes, kv_rows, table, pool = _planes_read(
+        pool, (x0, x1), (taps0, taps1), None, metadata
     )
-    return pool, y0, y1, *_to_torch(planes)
+    return pool, y0, y1, *_to_torch(*planes, kv_rows), table
 
 
-@pallas.jax_op("pallas::inkling2_mini_planes_kv_dyn", donate_argnums=(0,))
-def _planes_kv_dyn_op(
+@pallas.jax_op("pallas::inkling2_mini_planes_read_dyn", donate_argnums=(0,))
+def _planes_read_dyn_op(
     pool: jax.Array,
     x0: jax.Array,
     x1: jax.Array,
@@ -807,33 +788,45 @@ def _planes_kv_dyn_op(
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
     seq_lens: jax.Array,
-    on_path: bool,
 ) -> tuple[jax.Array, ...]:
     metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
-    (y0, y1), planes, pool = _planes_kv(
-        pool, (x0, x1), (taps0, taps1), (dyn_taps0, dyn_taps1), metadata,
-        on_path=on_path,
-    )  # fmt: skip
-    return pool, y0, y1, *_to_torch(planes)
+    (y0, y1), planes, kv_rows, table, pool = _planes_read(
+        pool, (x0, x1), (taps0, taps1), (dyn_taps0, dyn_taps1), metadata
+    )
+    return pool, y0, y1, *_to_torch(*planes, kv_rows), table
 
 
-@pallas.jax_op("pallas::inkling2_mini_planes_conv", donate_argnums=(0,))
+@pallas.jax_op("pallas::inkling2_mini_planes_conv")
 def _planes_conv_op(
-    pool: jax.Array,
     x: jax.Array,
     taps: jax.Array,
     even: jax.Array,
     odd: jax.Array,
-    state_indices: jax.Array,
-    query_start_loc: jax.Array,
-    request_distribution: jax.Array,
-    seq_lens: jax.Array,
+    table: jax.Array,
+    chan_offset: int,
+) -> jax.Array:
+    return planes_conv_step(
+        x, taps, _from_torch(even, odd), table, chan_offset=chan_offset
+    )
+
+
+@pallas.jax_op("pallas::inkling2_mini_planes_write", donate_argnums=(0,))
+def _planes_write_op(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    carried: jax.Array,
+    kv_rows: jax.Array,
+    even: jax.Array,
+    odd: jax.Array,
+    table: jax.Array,
     chan_offset: int,
 ) -> tuple[jax.Array, jax.Array]:
-    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
-    y, pool = _planes_conv(
-        pool, x, taps, _from_torch(even, odd), metadata, chan_offset=chan_offset
-    )
+    (kv_rows,) = _from_torch(kv_rows)
+    y, pool = planes_write_step(
+        x, taps, carried, kv_rows, _from_torch(even, odd), pool, table,
+        chan_offset=chan_offset,
+    )  # fmt: skip
     return pool, y
 
 
@@ -851,19 +844,36 @@ def _fake_conv_pair(
     return torch.empty_like(pool), torch.empty_like(x0), torch.empty_like(x1)
 
 
-def _fake_planes_kv(
+def _fake_planes_conv(x: torch.Tensor, *args: object) -> torch.Tensor:
+    del args
+    return torch.empty_like(x)
+
+
+def _fake_planes_read(
     pool: torch.Tensor, x0: torch.Tensor, x1: torch.Tensor, *args: object
 ) -> tuple[torch.Tensor, ...]:
-    # The last argument is on_path.
-    shape = (x0.shape[0] if args[-1] else 0, pool.shape[2])
-    planes = [pool.new_empty(shape, dtype=torch.int32) for _ in range(2)]
-    return torch.empty_like(pool), torch.empty_like(x0), torch.empty_like(x1), *planes
+    # The trailing metadata starts with state_indices [S].
+    num_seqs = args[-4].shape[0]
+    plane = (x0.shape[0], pool.shape[2])
+    kv_rows = (2, num_seqs, x0.shape[1] + x1.shape[1])
+    words = [
+        pool.new_empty(shape, dtype=torch.int32) for shape in (plane, plane, kv_rows)
+    ]
+    table = pool.new_empty((8 * num_seqs,), dtype=torch.int32)
+    return (
+        torch.empty_like(pool),
+        torch.empty_like(x0),
+        torch.empty_like(x1),
+        *words,
+        table,
+    )
 
 
 _static_conv_op.register_fake(_fake_conv)
 _dynamic_conv_op.register_fake(_fake_conv)
 _static_conv_pair_op.register_fake(_fake_conv_pair)
 _dynamic_conv_pair_op.register_fake(_fake_conv_pair)
-_planes_kv_op.register_fake(_fake_planes_kv)
-_planes_kv_dyn_op.register_fake(_fake_planes_kv)
-_planes_conv_op.register_fake(_fake_conv)
+_planes_read_op.register_fake(_fake_planes_read)
+_planes_read_dyn_op.register_fake(_fake_planes_read)
+_planes_conv_op.register_fake(_fake_planes_conv)
+_planes_write_op.register_fake(_fake_conv)
