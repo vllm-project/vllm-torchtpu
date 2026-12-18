@@ -624,6 +624,9 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
         from vllm_torchtpu.models.qwen4_exp.experimental.collectives import moe_ar_h8
 
         factors.update(moe_ar_h8.compile_factors())
+    fp4 = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
+    if fp4:
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4
     for name in (
         "VLLM_TPU_QSA_STEP_PLAN",
         "VLLM_TPU_QSA_UNION_META_FIRST",
