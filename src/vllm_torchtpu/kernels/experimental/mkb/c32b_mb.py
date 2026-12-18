@@ -12,6 +12,7 @@ residual, caches); moe_out carries into the next call's residual (keeps every st
      --pairs mkb_c32_ep_seq:mkb_c32_ep --tokens 32,48,64,96
 """
 
+import dataclasses
 import functools
 import os
 
@@ -282,10 +283,16 @@ def front_xla(out, res, nw2, wq, sq, eps=1e-6):
     return split_e4m3_matmul(x, wq, sq), r
 
 
-def _front32(name, t, cfg, body, compare=("residual",), gate_bf16=False):
+def _front32(name, t, cfg, body, compare=("residual",), gate_bf16=False, real=False):
     from vllm_torchtpu.kernels.experimental.mkb.tools import c32b_cases as S
     g = S.geom(cfg)
     ops = S.operands(t, cfg, g)
+    if real and SERVED and g.h == 6144:
+        # served placement + recorded routing (as ep32_operands): the served replica-moves table of served layer
+        # C32Q_LAYER and the router bias +1 on the slots one real decode step hit at this T bucket (per-rank skew)
+        mv, bias = served_moves(C32Q_LAYER, cfg.n), served_bias(t, C32Q_LAYER)
+        rep = {"bias_00": bias, "ep_rx_moves_00": mv}
+        ops = [dataclasses.replace(o, init=rep[o.name]) if rep.get(o.name) is not None else o for o in ops]
     if gate_bf16:  # the bf16 router-weight copy (served MKB: WS_GATE_BF16 / gate_bf16), cast at load time
         gw = next(o for o in ops if o.name == "gate_w_00")
         ops = ops + [C.Operand("gate_bf16_00", gw.shape, jnp.bfloat16, gw.sharded, weight=True,
@@ -359,6 +366,8 @@ def mkb_ep_c32_form_qkvn(t, cfg):
 #   mkb_c32q_o.a+b2+d_sc.x+a+g+r+p_s3, mkb_c32q_o.a+b2+d_sc.x+a+g+r+p+c768_s5. Outputs (qkv, residual): pair with
 #   served_ep_c32_front (served EP MoE + XLA front) for rel-L2, with each other for bits.
 _C32Q_PREFIX = "mkb_c32q_"
+# the served layer whose replica-moves table / recorded routing the c32q arms use (MKB_C32Q_LAYER, an EP layer)
+C32Q_LAYER = int(os.environ.get("MKB_C32Q_LAYER", "31"))
 
 
 def mkb_c32q(t, cfg, *, ovl, scope, slots, name):
@@ -373,7 +382,7 @@ def mkb_c32q(t, cfg, *, ovl, scope, slots, name):
                                skip_padded=True, slots=slots, qkv_next=(o["nw2_00"], o["wq_00"], o["sq_00"]), ar=ar,
                                ar_tab=tab, interpret=cfg.interpret, overlap=ovl, chunk=g.chunk, scope=scope,
                                qkvn_late=True)
-    return _front32(name, t, cfg, body, compare=("qkv", "residual"), gate_bf16=True)
+    return _front32(name, t, cfg, body, compare=("qkv", "residual"), gate_bf16=True, real=True)
 
 
 def served_ep_c32_front_q(t, cfg):
@@ -382,7 +391,7 @@ def served_ep_c32_front_q(t, cfg):
         out, res = S.served_ep_c32_fn(o["xa"], o["residual"], *[o[f"{nm}_00"] for nm in S.W_NAMES], t=t,
                                       valid=None, g=g, interpret=cfg.interpret)
         return front_xla(out, res, o["nw2_00"], o["wq_00"], o["sq_00"])
-    return _front32("served_ep_c32_front_q", t, cfg, body, compare=("qkv", "residual"))
+    return _front32("served_ep_c32_front_q", t, cfg, body, compare=("qkv", "residual"), gate_bf16=True, real=True)
 
 
 def _c32q(attr):
