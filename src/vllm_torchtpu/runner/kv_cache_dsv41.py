@@ -455,24 +455,23 @@ class DsV41KVCacheAllocator:
             max(_TARGET_ROWS_PER_BLOCK, max_swa_rows, max_state_rows)
         )
 
-        mla_packable: list[tuple[str, int]] = []
+        mla_packable = [(name, _mla_nope_rows(spec)) for name, spec in mla_layers]
         mla_spec_by_name = dict(mla_layers)
-        for name, spec in mla_layers:
-            nope_rows = _mla_nope_rows(spec)
-            if nope_rows > raw_max_sc_rows:
-                req_gib = (num_blocks * nope_rows * ROW_BYTES) / (1 << 30)
+        if mla_packable:
+            widest_name, widest_nope_rows = max(mla_packable, key=lambda item: item[1])
+            if widest_nope_rows > raw_max_sc_rows:
+                req_gib = (num_blocks * widest_nope_rows * ROW_BYTES) / (1 << 30)
                 max_legal_blocks = SPARSECORE_MAX_TENSOR_BYTES // (
-                    nope_rows * ROW_BYTES
+                    widest_nope_rows * ROW_BYTES
                 )
                 raise ValueError(
-                    f"MLA layer {name!r} requires {req_gib:.2f} GiB "
-                    f"({num_blocks} blocks x {nope_rows} rows), exceeding the "
+                    f"MLA layer {widest_name!r} requires {req_gib:.2f} GiB "
+                    f"({num_blocks} blocks x {widest_nope_rows} rows), exceeding the "
                     f"16 GiB single-bank SparseCore limit "
                     f"(max_sc_rows={raw_max_sc_rows}); "
                     f"largest legal num_blocks is {max_legal_blocks} "
                     f"(pass --num-gpu-blocks-override={max_legal_blocks} or lower)"
                 )
-            mla_packable.append((name, nope_rows))
 
         mla_bins = _pack_homogeneous_bins(mla_packable, max_mla_rows_per_block)
         idx_spec_by_name = dict(idx_layers)

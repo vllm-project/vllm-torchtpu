@@ -325,7 +325,10 @@ def _encode_write_smem_meta(
     # into the opaque pallas_call operand, XLA treats a prior read and this donated
     # write as unordered and keeps a full-pool HBM copy instead of mutating in-place.
     if after is not None and after.size > 0:
-        first_after_elem = after.reshape(-1)[0]
+        # Wrap `after` with optimization_barrier before slicing index 0 so XLA
+        # cannot constant-fold a leading-padded zero element (e.g., padded SWA
+        # prefix rows) and drop the read-before-write scheduling edge.
+        first_after_elem = jax.lax.optimization_barrier(after).reshape(-1)[0]
         dependency_word = (
             first_after_elem
             if first_after_elem.dtype == jnp.int32

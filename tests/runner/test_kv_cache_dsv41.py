@@ -1356,6 +1356,50 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
     ):
         allocator_over.initialize_kv_cache(over_cfg, lambda n: prepared[n], {})
 
+    # Also verify that when num_blocks exceeds BOTH a narrower earlier MLA layer
+    # (32 rows, limit 1,048,576) and a wider later MLA layer (64 rows, limit 524,288),
+    # max_legal_blocks is reported from the widest layer (524,288, not 1,048,576).
+    mixed_specs: dict[str, KVCacheSpec] = {
+        "model.layers.2.attn": MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            tokens_per_state=2,
+        ),
+        "model.layers.20.attn": MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            tokens_per_state=1,
+        ),
+    }
+    mixed_groups = kcu.get_kv_cache_groups(vcfg, mixed_specs.copy())
+    mixed_bpb = (
+        kcu.get_kv_cache_config_from_groups(vcfg, mixed_groups, GIB_BYTES)
+        .kv_cache_tensors[0]
+        .block_stride
+    )
+    mixed_cfg = kcu.get_kv_cache_config_from_groups(vcfg, mixed_groups, mixed_bpb * 4)
+    l2_max_blocks = SPARSECORE_CAP_BYTES // (32 * 512)
+    over_both_cfg = dataclasses.replace(mixed_cfg, num_blocks=l2_max_blocks + 1)
+    with (
+        FakeTensorMode(),
+        pytest.raises(
+            ValueError,
+            match=(
+                f"MLA layer 'model\\.layers\\.20\\.attn'.*"
+                f"16 GiB single-bank SparseCore limit.*"
+                f"largest legal num_blocks is {MAX_L20_SINGLE_BANK_BLOCKS}.*"
+                f"--num-gpu-blocks-override={MAX_L20_SINGLE_BANK_BLOCKS}"
+            ),
+        ),
+    ):
+        DsV41KVCacheAllocator(
+            cast(TPUModelRunner, _make_manager_runner(vcfg, {}))
+        ).initialize_kv_cache(over_both_cfg, lambda n: mixed_specs[n], {})
+
     # Regression: when allocated bytes/block exceed vLLM's budgeted block_stride
     # (e.g. unbudgeted overflow pools), fail fast instead of oversubscribing HBM.
     tight_tensor = dataclasses.replace(
