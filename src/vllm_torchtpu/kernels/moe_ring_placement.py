@@ -100,27 +100,25 @@ def _group_work(
     the lanes' groups, which lanes are replicated, their movable work, each
     group's load and movable total, and each lane's movable work before it in
     its group."""
-    experts = groups * per_group
     work = counts + jnp.where(counts > 0, rows_per_expert_load, 0)
     lane_group = _group_of(lane, groups, per_group)
-    replica_lane = lane - lane_group * per_group >= per_group - replicas
+    offset = lane - lane_group * per_group
+    replica_lane = offset >= per_group - replicas
     movable = jnp.where(replica_lane, work, 0)
     load = [jnp.sum(jnp.where(lane_group == g, work, 0)) for g in range(groups)]
     group_movable = [
         jnp.sum(jnp.where(lane_group == g, movable, 0)) for g in range(groups)
     ]
-    # Running sum of the movable work over lanes, less the groups before.
+    # Running sum of the movable work over its group's lanes: a scan within
+    # each group, over a window as wide as the replicated lanes (the only
+    # lanes with movable work).
     running_movable = movable
     shift = 1
-    while shift < experts:
+    while shift < replicas:
         rolled = pltpu.roll(running_movable, shift, axis=1)
-        running_movable += jnp.where(lane >= shift, rolled, 0)
+        running_movable += jnp.where(offset >= shift, rolled, 0)
         shift *= 2
-    before, earlier = [], jnp.int32(0)
-    for g in range(groups):
-        before.append(earlier)
-        earlier = earlier + group_movable[g]
-    passed = running_movable - movable - _select(lane_group, before)
+    passed = running_movable - movable
     return lane_group, replica_lane, movable, load, group_movable, passed
 
 
