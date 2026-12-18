@@ -187,6 +187,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD",
     # Eviction order of freed prefix-cache blocks only.
     "VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD",
+    "VLLM_TPU_PREFIX_REFRESH_MIN_LOAD",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

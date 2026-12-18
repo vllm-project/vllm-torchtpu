@@ -54,7 +54,9 @@ off. From the smoothed load ``VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD`` on, the same
 load also pauses the kept SWA tails of prefix hits (core/prefix_swa_tail.py),
 and from ``VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD`` on, a finished request's
 cached output blocks are evicted before any prompt block
-(core/decode_first_eviction.py).
+(core/decode_first_eviction.py). From ``VLLM_TPU_PREFIX_REFRESH_MIN_LOAD``
+on, the cached prefix of every waiting request is kept at the most recently
+used end of the free queue (core/waiting_prefix_refresh.py).
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
@@ -71,7 +73,12 @@ from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core import decode_first_eviction, dp_load_budget, prefix_swa_tail
+from vllm_torchtpu.core import (
+    decode_first_eviction,
+    dp_load_budget,
+    prefix_swa_tail,
+    waiting_prefix_refresh,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -133,6 +140,14 @@ class SrptPrefillScheduler(AsyncScheduler):
             else 0.0
         )
         self._decode_first = False
+        self._prefix_refresh_min_load = (
+            envs.VLLM_TPU_PREFIX_REFRESH_MIN_LOAD
+            if self._load_budget is not None and self.cache_config.enable_prefix_caching
+            else 0.0
+        )
+        # Waiting request id -> monotonic time its cached prefix was last
+        # refreshed; empty while the refresh is off.
+        self._prefix_refreshed_at: dict[str, float] | None = None
         # Steps per token budget since the last log line.
         self._budget_steps: Counter[int] = Counter()
         self._budget_log_at = 0.0
@@ -229,6 +244,58 @@ class SrptPrefillScheduler(AsyncScheduler):
                 load,
             )
 
+    def _gate_prefix_refresh(self) -> None:
+        """Keep waiting requests' cached prefixes recent from the smoothed load
+        VLLM_TPU_PREFIX_REFRESH_MIN_LOAD on, until it falls below HYSTERESIS
+        times that. Read after this step's budget() call."""
+        limit = self._prefix_refresh_min_load
+        if not limit:
+            return
+        assert self._load_budget is not None, "the gate reads the load board"
+        load = self._load_budget.smoothed_load
+        if load >= limit:
+            on = True
+        elif load < dp_load_budget.HYSTERESIS * limit:
+            on = False
+        else:
+            return
+        if on != (self._prefix_refreshed_at is not None):
+            self._prefix_refreshed_at = {} if on else None
+            logger.info(
+                "SrptPrefillScheduler: waiting requests' cached prefixes kept "
+                "recent %s at server-wide load %.1f (smoothed)",
+                "from now" if on else "no more",
+                load,
+            )
+
+    def _refresh_waiting_prefixes(self) -> None:
+        """Move the cached prefix of each waiting request not refreshed in the
+        last REFRESH_INTERVAL_S to the tail of the free queue. Looked up
+        without the side effects of get_computed_blocks (SWA-tail adoption
+        counts, KV cache events); runs after the step's admissions."""
+        if self._prefix_refreshed_at is None:
+            return
+        now = time.monotonic()
+        last = self._prefix_refreshed_at
+        refreshed: dict[str, float] = {}
+        manager = self.kv_cache_manager
+        for request in chain(self.kv_holding_waiting, self.waiting):
+            at = last.get(request.request_id)
+            if at is not None and now - at < waiting_prefix_refresh.REFRESH_INTERVAL_S:
+                refreshed[request.request_id] = at
+                continue
+            if (
+                request.num_computed_tokens == 0
+                and request.block_hashes
+                and manager.prefix_cache_lookup_enabled(request)
+            ):
+                blocks = manager.coordinator.find_longest_cache_hit(
+                    request.block_hashes, request.num_tokens - 1
+                )[0]
+                waiting_prefix_refresh.refresh(manager.block_pool, blocks)
+            refreshed[request.request_id] = now
+        self._prefix_refreshed_at = refreshed
+
     def _log_budget(self, tokens: int) -> None:
         self._budget_steps[tokens] += 1
         now = time.monotonic()
@@ -272,16 +339,19 @@ class SrptPrefillScheduler(AsyncScheduler):
         budget = self._step_budget()
         self._gate_swa_tails()
         self._gate_decode_first()
+        self._gate_prefix_refresh()
         if budget is not None:
             self.max_num_scheduled_tokens = min(tokens, budget)
             self.scheduler_config.max_num_batched_tokens = min(inputs, budget)
         try:
-            return self._schedule(throttle_prefills)
+            output = self._schedule(throttle_prefills)
         finally:
             self.max_num_scheduled_tokens = tokens
             self.scheduler_config.max_num_batched_tokens = inputs
             if self._load_budget is not None:
                 self._log_budget(min(inputs, budget) if budget is not None else inputs)
+        self._refresh_waiting_prefixes()
+        return output
 
     def _schedule(self, throttle_prefills: bool) -> SchedulerOutput:
         held: list[Request] = []

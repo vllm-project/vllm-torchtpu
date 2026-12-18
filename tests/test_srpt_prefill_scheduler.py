@@ -39,6 +39,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.compilation import tpu_compiler
+from vllm_torchtpu.core import waiting_prefix_refresh
 from vllm_torchtpu.core.dp_load_budget import Level, LoadBudget
 from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import SrptPrefillScheduler
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
@@ -730,3 +731,84 @@ def test_decode_first_min_load_env_var(shared_model_config, monkeypatch, tmp_pat
     assert (
         "VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     )
+
+
+def test_waiting_prefixes_kept_recent_from_high_load(shared_model_config, monkeypatch):
+    calls = []
+    refresh = waiting_prefix_refresh.refresh
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.waiting_prefix_refresh.refresh",
+        lambda pool, blocks: (
+            calls.append([b.block_id for b in blocks[0]]) or refresh(pool, blocks)
+        ),
+    )
+    clock = [1000.0]
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.experimental.srpt_prefill_scheduler.time.monotonic",
+        lambda: clock[0],
+    )
+    scheduler, hasher = _build_real_scheduler(shared_model_config, max_num_seqs=1)
+    # Off without a load board.
+    assert scheduler._prefix_refresh_min_load == 0.0
+    scheduler._load_budget = _HeldLoad()
+    scheduler._prefix_refresh_min_load = 128.0
+
+    # A finished turn leaves its prompt cached; another request takes the
+    # only running slot, so the conversation's next turn waits.
+    first = _make_real_request("first", 48, hasher, seed=1)
+    scheduler.add_request(first)
+    scheduler.schedule()
+    prefix = list(first.prompt_token_ids)
+    scheduler.finish_requests("first", RequestStatus.FINISHED_ABORTED)
+    scheduler.add_request(_make_real_request("busy", 16, hasher, seed=2))
+    scheduler.schedule()
+    scheduler.add_request(
+        _make_real_request("next", 64, hasher, seed=3, shared_prefix=prefix)
+    )
+
+    def queue_tail(n):
+        queue = scheduler.kv_cache_manager.block_pool.free_block_queue
+        return [b.block_id for b in queue.get_all_free_blocks()][-n:]
+
+    states = []
+    for load, now in ((10.0, 1000.0), (128.0, 1001.0), (200.0, 1020.0)):
+        scheduler._load_budget.smoothed_load = load
+        clock[0] = now
+        scheduler.schedule()
+        states.append(scheduler._prefix_refreshed_at is not None)
+    # On from 128; refreshed once on entering, not again within 30 s.
+    assert states == [False, True, True]
+    assert len(calls) == 1
+    assert calls[0] and queue_tail(len(calls[0])) == calls[0][::-1]
+
+    clock[0] = 1031.5
+    scheduler.schedule()
+    assert len(calls) == 2
+    # Left alone between, off below 96 and forgotten.
+    for load in (100.0, 95.9):
+        scheduler._load_budget.smoothed_load = load
+        clock[0] += 31.0
+        scheduler.schedule()
+    assert len(calls) == 3
+    assert scheduler._prefix_refreshed_at is None
+    assert scheduler.requests["next"].status == RequestStatus.WAITING
+
+
+def test_prefix_refresh_min_load_env_var(shared_model_config, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.dp_load_budget.block_path",
+        lambda pc: str(tmp_path / "board"),
+    )
+
+    def build():
+        dp = ParallelConfig(
+            data_parallel_size=2, data_parallel_size_local=2, data_parallel_rank_local=0
+        )
+        return _build_real_scheduler(
+            shared_model_config, parallel_config=dp, expert_parallel=True
+        )[0]
+
+    assert build()._prefix_refresh_min_load == 128.0
+    monkeypatch.setenv("VLLM_TPU_PREFIX_REFRESH_MIN_LOAD", "0")
+    assert build()._prefix_refresh_min_load == 0.0
+    assert "VLLM_TPU_PREFIX_REFRESH_MIN_LOAD" in tpu_compiler._TPU_COMPILE_ENV_IGNORED

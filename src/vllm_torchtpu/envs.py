@@ -260,6 +260,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = True
     VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD: float = 32.0
     VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD: float = 32.0
+    VLLM_TPU_PREFIX_REFRESH_MIN_LOAD: float = 128.0
     VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD: bool = False
 
 
@@ -1741,6 +1742,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # concurrency 64.
     "VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD": env_nonnegative_float(
         "VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD", 32.0
+    ),
+    # SrptPrefillScheduler with its step budget by load and prefix caching:
+    # from this smoothed server-wide request load on, the cached prefix of
+    # every waiting request is moved to the most recently used end of the free
+    # queue when it arrives and every 30 s while it waits, so requests admitted
+    # ahead of it do not evict it, until the load falls below 3/4 of it
+    # (core/waiting_prefix_refresh.py); 0 never moves it. Where requests queue
+    # longer than cached blocks survive: on DeepSeek-V4.1 AgentX, DP8 on one
+    # 2x2x1 host, from client concurrency 256.
+    "VLLM_TPU_PREFIX_REFRESH_MIN_LOAD": env_nonnegative_float(
+        "VLLM_TPU_PREFIX_REFRESH_MIN_LOAD", 128.0
     ),
 }
 
