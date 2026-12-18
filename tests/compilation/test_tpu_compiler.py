@@ -591,6 +591,8 @@ class TestTpuCompilerCache:
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_SHARDED_LOAD_SYNC_EVERY",
             "RUNAI_STREAMER_MEMORY_LIMIT",
+            "OPENCV_FFMPEG_THREADS",
+            "VLLM_TPU_ONE_PASS_VIDEO_DECODE",
             "VLLM_TPU_DEBUG_PCP_LAYOUT",
             "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
             "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
