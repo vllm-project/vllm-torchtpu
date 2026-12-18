@@ -2,17 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused persistent TensorCore + SparseCore FP8 dense indexer on TPU v7x.
 
-Runs a single persistent TensorCore FP8 paged MQA scorer concurrently with a
+Runs a persistent TensorCore FP8 paged MQA scorer concurrently with a
 persistent SparseCore block top-k & candidate publisher over a bounded shared
-HBM ring (`<= 512 MiB`), eliminating multi-wave host/XLA dispatch overhead while
-preserving bit-exact selection and candidate publication parity.
+HBM ring (``<= 512 MiB``), preserving bit-exact selection and publication parity.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import replace
-from typing import cast
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -32,121 +31,136 @@ from .fp8.common import _dma_rows
 from .fp8.tuned import PACKED_FP8_MQA_CONFIG
 from .publication import BLOCK_RADIX_BUCKETS, Radix
 
-# Same 512 MiB cap as selection._INDEX_UNTILED_SCORE_ELEMENTS.
-_FUSED_SCORE_ELEMENTS = 1 << 27
-# Sentinel written to ack[subcore] once a subcore has finished all its rows.
+_FUSED_SCORE_ELEMENTS = 1 << 27  # 512 MiB cap, matching selection.py
 _ACK_DONE_SENTINEL = 0x3FFFFFFF
-# Read-first exponential backoff (1 -> 16 us) on TC/SC polling misses so 32 SC
-# subcores stay instant on 16K without saturating HBM3e on 1M contexts.
 _POLL_DELAY_NS = 1000
 _POLL_MAX_REPS = 16
+
+_VMEM, _SMEM, _DMA = pltpu.VMEM, pltpu.SMEM, pltpu.SemaphoreType.DMA
+_ds, _dma, _acopy = pl.ds, pltpu.make_async_copy, pltpu.async_copy
+_i32, _f32 = jnp.int32, jnp.float32
+
+
+class _ScPlan(NamedTuple):
+    bw: int
+    blocks: int
+    flim: int
+    fblk: int
+    resident: bool
+    buffers: int
+    bkeys: int
+    fetched_words: int
+    saved_hist_words: int
+    keys_words: int
+    limit_words: int
+    fixed_words: int
+
+
+class _Plan(NamedTuple):
+    info: pltpu.TpuInfo
+    sc: Any
+    tile: int
+    key_tile: int
+    plan: list[Any]
+    capacity: int
+    stride: int
+    ring_rows: int
+    wrap: bool
+    given: bool
+    sel_block: int
+    max_block: int
+    sp: _ScPlan
+
+
+def _v(n: int, dt=_i32):
+    return _VMEM((n,), dt)
+
+
+def _s(n: int):
+    return _SMEM((n,), _i32)
+
+
+def _align(n: Any, a: int) -> Any:
+    return pl.cdiv(n, a) * a
 
 
 def _pad_1d(x: jax.Array, align: int, fill: int = 0) -> jax.Array:
     n = x.shape[0]
-    padded = pl.cdiv(max(n, 1), align) * align
+    padded = _align(max(n, 1), align)
     return x if padded == n else jnp.pad(x, (0, padded - n), constant_values=fill)
 
 
 def _default_blocks(k: int, lanes: int) -> int:
-    return pl.cdiv(k + 1, lanes) * lanes
-
-
-def _length_words(rows: int) -> int:
-    lanes = pltpu.get_tpu_info().num_lanes
-    return pl.cdiv(rows, lanes) * lanes
+    return _align(k + 1, lanes)
 
 
 def _chunk_size(width: int) -> int:
     return math.gcd(width, 8192)
 
 
-def _fetch_batch_keys(
-    candidates: int, fetch_block: int, alignment: int, lanes: int
-) -> int:
-    unit = math.lcm(alignment, lanes * fetch_block)
-    target = max(unit, 2048 // unit * unit)
-    return min(pl.cdiv(candidates, unit) * unit, target)
+def _poll_until(read_fn, target, init_reps, *, strict: bool = False):
+    """Read-first exponential backoff poll (1 -> 16 us) until condition holds."""
+    cond = (lambda s: s[0] <= target) if strict else (lambda s: s[0] < target)
+
+    def step(s):
+        pl.loop(0, s[1])(lambda _: pl.delay(_POLL_DELAY_NS))
+        return read_fn(), jnp.minimum(s[1] * 2, _POLL_MAX_REPS)
+
+    return lax.while_loop(cond, step, (read_fn(), init_reps))[0]
 
 
-def _sc_selection_plan(
+def _sc_plan(
+    info: pltpu.TpuInfo,
     rows: int,
     width: int,
     k: int,
-    block_size: int,
-    maxima_block: int | None,
-    publish_fine: int,
-    *,
+    bsz: int,
+    mblk: int | None,
+    pub_fine: int,
     publish: int = 0,
-    use_ring_wrap: bool = False,
-):
+    wrap: bool = False,
+) -> _ScPlan | None:
     """Plan SparseCore VMEM layout for resident, given-maxima, or folded selection."""
-    if jax.default_backend() != "tpu":
+    sc, align = info.sparse_core, info.num_lanes
+    if sc is None or min(rows, bsz) < 1 or not 0 < k < width:
         return None
-    info = pltpu.get_tpu_info()
-    sc = info.sparse_core
-    alignment = info.num_lanes
-    if (
-        sc is None
-        or rows < 1
-        or block_size < 1
-        or sc.num_lanes % block_size
-        or width % alignment
-        or k % alignment
-        or not 0 < k < width
-        or publish % sc.num_lanes
-        or publish_fine % sc.num_lanes
-    ):
+    lanes = sc.num_lanes
+    if lanes % bsz or width % align or k % align or publish % lanes or pub_fine % lanes:
         return None
-    block_width = pl.cdiv(pl.cdiv(width, block_size), alignment) * alignment
-    fetch_limit = _default_blocks(k, sc.num_lanes)
-    blocks, fetch_block = fetch_limit, block_size
-    chunk = _chunk_size(width)
-    if maxima_block is not None:
-        fold = block_size // maxima_block
-        if block_size % maxima_block or fold & (fold - 1):
+    bw = _align(pl.cdiv(width, bsz), align)
+    flim = _default_blocks(k, lanes)
+    blocks, fblk, chunk = flim, bsz, _chunk_size(width)
+    if mblk is not None:
+        fold = bsz // mblk
+        if bsz % mblk or fold & (fold - 1):
             return None
         if fold > 1:
-            if fold * _chunk_size(block_width) > 2 * chunk:
+            if fold * _chunk_size(bw) > 2 * chunk:
                 return None
-            if publish_fine:
-                if fold > maxima_block:
+            if pub_fine:
+                if fold > mblk:
                     return None
-                blocks, fetch_block = max(publish_fine, fetch_limit), maxima_block
-    if blocks * fetch_block >= width:
+                blocks, fblk = max(pub_fine, flim), mblk
+    if blocks * fblk >= width:
         return None
-    candidates = fetch_limit * fetch_block
-    fine = fetch_block != block_size
-    batch_keys = _fetch_batch_keys(candidates, fetch_block, alignment, sc.num_lanes)
-    fetched = max(2 * batch_keys, blocks * (block_size // fetch_block) if fine else 0)
-    saved_hist = BLOCK_RADIX_BUCKETS if publish else sc.num_lanes
-    keys_words = max(
-        blocks,
-        candidates,
-        pl.cdiv(blocks, alignment) * alignment + publish
-        if (fine and publish and publish < fetch_limit)
-        else publish,
-    )
-    ctrl_words = 2 * alignment if use_ring_wrap else alignment
-    fixed_words = (
-        BLOCK_RADIX_BUCKETS
-        + saved_hist
-        + blocks
-        + keys_words
-        + k
-        + _length_words(rows)
-        + ctrl_words
-    )
-    for resident in (True, False) if maxima_block is None else (False,):
-        if not resident and chunk % (sc.num_lanes * block_size):
+    cands, fine = flim * fblk, fblk != bsz
+    unit = math.lcm(align, lanes * fblk)
+    bkeys = min(_align(cands, unit), max(unit, 2048 // unit * unit))
+    fetched = max(2 * bkeys, blocks * (bsz // fblk) if fine else 0)
+    saved = BLOCK_RADIX_BUCKETS if publish else lanes
+    pub_k = _align(blocks, align) + publish if fine and 0 < publish < flim else publish
+    kwords, lwords = max(blocks, cands, pub_k), _align(rows, align)
+    ctrl = 2 * align if wrap else align
+    fixed = BLOCK_RADIX_BUCKETS + saved + blocks + kwords + k + lwords + ctrl
+    for res in (True, False) if mblk is None else (False,):
+        if not res and chunk % (lanes * bsz):
             continue
-        for buffers in (2, 1):
-            score_words = (
-                buffers * width + sc.num_lanes if resident else 2 * chunk + fetched
-            )
-            words = fixed_words + buffers * block_width + score_words
-            if 4 * words <= sc.vmem_capacity_bytes:
-                return block_width, blocks, fetch_limit, fetch_block, resident, buffers
+        for bufs in (2, 1):
+            swords = bufs * width + lanes if res else 2 * chunk + fetched
+            if 4 * (fixed + bufs * bw + swords) <= sc.vmem_capacity_bytes:
+                fw = lanes if res else fetched
+                a = (bw, blocks, flim, fblk, res, bufs)
+                return _ScPlan(*a, bkeys, fw, saved, kwords, lwords, fixed)
     return None
 
 
@@ -171,111 +185,58 @@ def _selection_and_ring_plan(
     publish: int,
     query_size: int,
     layout: PackedFP8Layout,
-):
+) -> _Plan | None:
     """Validate fused TC+SC support and compute shared ring & kernel geometry."""
     if jax.default_backend() != "tpu":
         return None
     info = pltpu.get_tpu_info()
     sc = info.sparse_core
-    if (
-        info.generation != 7
-        or sc is None
-        or tokens < 1
-        or width < 1
-        or layout.page_size % PAGE_RECORDS
-        or maxima_block < 1
-        or maxima_block & (maxima_block - 1)
-        or PAGE_RECORDS % maxima_block
-    ):
+    if info.generation != 7 or sc is None or min(tokens, width, maxima_block) < 1:
+        return None
+    if layout.page_size % PAGE_RECORDS or maxima_block & (maxima_block - 1):
+        return None
+    if PAGE_RECORDS % maxima_block:
         return None
 
-    # Validate dense scorer geometry (matching fp8/dense_logits_v2.py).
     tile = tuned.paged_mqa_query_tile(query_size, 32)
-    if tile > 1 and tile % 2:
-        tile += 1
-    key_tile = tuned.paged_mqa_key_tile(
+    tile += int(tile > 1 and tile % 2)
+    kt = tuned.paged_mqa_key_tile(
         width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
     )
-    slots = info.mxu_column_size // 32
-    inner = max(0, 2 * tile - slots)
-    packed_shape = (info.generation, info.mxu_column_size, info.num_sublanes) == (
-        7,
-        256,
-        8,
-    )
-    group = dense_logits_v2._GROUP
-    aligned = key_tile % (group * info.mxu_column_size) == 0
-    plan = []
-    if packed_shape and aligned and (tile == 1 or tile % 2 == 0) and 2 * inner <= slots:
-        plan = [
-            (p, tile, slice(inner, tile))
-            for p in zip(dense_logits_v2._OUTER, dense_logits_v2._INNER)
-        ]
+    mxu, sub = info.mxu_column_size, info.num_sublanes
+    slots, ok, inner = mxu // 32, (mxu, sub) == (256, 8), max(0, 2 * tile - mxu // 32)
+    aligned = kt % (dense_logits_v2._GROUP * mxu) == 0
+    plan: list[Any] = []
+    if ok and aligned and (tile == 1 or tile % 2 == 0) and 2 * inner <= slots:
+        pairs = zip(dense_logits_v2._OUTER, dense_logits_v2._INNER)
+        plan = [(p, tile, slice(inner, tile)) for p in pairs]
         if inner:
             plan.append((dense_logits_v2._INNER, inner, slice(0, inner)))
-    direct = packed_shape and aligned and not plan and tile == slots
-    if not (plan or direct):
+    if not (plan or (ok and aligned and tile == slots)):
         return None
 
-    capacity = pl.cdiv(width, key_tile) * key_tile
-    stride, ring_rows, use_ring_wrap = _ring_geometry(
-        tokens, capacity, sc.num_cores, sc.num_subcores
-    )
-    if ring_rows == 0:
+    cap = _align(width, kt)
+    stride, ring, wrap = _ring_geometry(tokens, cap, sc.num_cores, sc.num_subcores)
+    if ring == 0:
         return None
 
-    # Prefer resident scoring in SparseCore VMEM; otherwise have TC emit block maxima.
-    res_plan = _sc_selection_plan(
-        tokens,
-        capacity,
-        topk,
-        maxima_block,
-        None,
-        0,
-        publish=publish,
-        use_ring_wrap=use_ring_wrap,
-    )
-    resident = res_plan is not None and res_plan[-2]
-    sc_plan, selection_block = (res_plan, maxima_block) if resident else (None, None)
-    if not resident:
-        for size in (maxima_block, 2 * maxima_block):
-            cand = _sc_selection_plan(
-                tokens,
-                capacity,
-                topk,
-                size,
-                maxima_block,
-                publish,
-                publish=publish,
-                use_ring_wrap=use_ring_wrap,
-            )
+    def try_plan(bsz, mblk, pf):
+        return _sc_plan(info, tokens, cap, topk, bsz, mblk, pf, publish, wrap)
+
+    res = try_plan(maxima_block, None, 0)
+    if res is not None and res.resident:
+        sp, sblk, given = res, maxima_block, False
+    else:
+        sp, sblk, given = None, 0, True
+        for sz in (maxima_block, 2 * maxima_block):
+            cand = try_plan(sz, maxima_block, publish)
             if cand is not None:
-                selection_block, sc_plan = size, cand
+                sp, sblk = cand, sz
                 break
-    if selection_block is None or sc_plan is None:
-        return None
-
-    given = not resident
-    if given and key_tile % (maxima_block * info.num_lanes) != 0:
-        return None
-
-    return dict(
-        info=info,
-        sc=sc,
-        tile=tile,
-        key_tile=key_tile,
-        plan=plan,
-        capacity=capacity,
-        sc_num_cores=sc.num_cores,
-        stride=stride,
-        ring_rows=ring_rows,
-        use_ring_wrap=use_ring_wrap,
-        resident=resident,
-        given=given,
-        selection_block=selection_block,
-        maxima_block=maxima_block,
-        sc_plan=sc_plan,
-    )
+        if sp is None or kt % (maxima_block * info.num_lanes) != 0:
+            return None
+    a = (info, sc, tile, kt, plan, cap, stride)
+    return _Plan(*a, ring, wrap, given, sblk, maxima_block, sp)
 
 
 def is_supported(
@@ -301,79 +262,62 @@ def is_supported(
 # ---------------------------------------------------------------------------
 
 
+def _lane_grid(rows: int) -> jax.Array:
+    return jnp.broadcast_to(jnp.arange(PAGE_RECORDS), (rows, PAGE_RECORDS))
+
+
 def _gather_lanes(values, indices):
-    """Gather along axis 1 of a 2D [rows, lanes] vector, including rows == 1."""
+    dnums = lax.GatherDimensionNumbers(
+        (), (1,), (1,), operand_batching_dims=(0,), start_indices_batching_dims=(0,)
+    )
     return lax.gather(
         values,
         indices[..., None],
-        dimension_numbers=lax.GatherDimensionNumbers(
-            offset_dims=(),
-            collapsed_slice_dims=(1,),
-            start_index_map=(1,),
-            operand_batching_dims=(0,),
-            start_indices_batching_dims=(0,),
-        ),
-        slice_sizes=(1, 1),
+        dnums,
+        (1, 1),
         mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS,
     )
 
 
-def _merge_pair(a, b, lanes, half):
-    even = (lanes & half) == 0
-    other = _gather_lanes(jnp.where(even, b, a), lanes ^ half)
-    return jnp.maximum(jnp.where(even, a, b), other)
-
-
-def _store_maxima(k, slot, page, step):
-    """Reduce score pages in pairs, encoding the source page in the low lane bits."""
-    block = k.block
-    lanes = jnp.broadcast_to(jnp.arange(PAGE_RECORDS), (k.q_tile, PAGE_RECORDS))
-
-    def merge(p, size):
-        if size == 1:
-            return k.scores[slot, :, pl.ds(p * PAGE_RECORDS, PAGE_RECORDS)]
-        half = size // 2
-        return _merge_pair(merge(p, half), merge(p + half, half), lanes, half)
-
-    values = merge(page, step)
-    for bit in range(step.bit_length() - 1, block.bit_length() - 1):
-        values = jnp.maximum(values, pltpu.roll(values, 1 << bit, axis=1))
-    count = PAGE_RECORDS // block
-    ends = lanes % count * block + block - step + lanes // count % step
-    window = pl.ds(page // block * PAGE_RECORDS, PAGE_RECORDS)
-    mask = lanes // (step * count) == page % block // step
-    pltpu.store(k.maxima.at[slot, :, window], _gather_lanes(values, ends), mask=mask)
-
-
-def _stage_merge_pairs(pairs, even, idx):
+def _stage_merge(pairs, even, idx):
     stays = [jnp.where(even, a, b) for a, b in pairs]
     perms = [_gather_lanes(jnp.where(even, b, a), idx) for a, b in pairs]
     return [jnp.maximum(s, p) for s, p in zip(stays, perms, strict=True)]
 
 
+def _store_maxima(k, slot, page, step):
+    blk, lanes = k.block, _lane_grid(k.q_tile)
+
+    def merge(p, size):
+        if size == 1:
+            return k.scores[slot, :, _ds(p * PAGE_RECORDS, PAGE_RECORDS)]
+        h = size // 2
+        return _stage_merge(
+            [(merge(p, h), merge(p + h, h))], (lanes & h) == 0, lanes ^ h
+        )[0]
+
+    vals = merge(page, step)
+    for bit in range(step.bit_length() - 1, blk.bit_length() - 1):
+        vals = jnp.maximum(vals, pltpu.roll(vals, 1 << bit, axis=1))
+    cnt = PAGE_RECORDS // blk
+    ends = lanes % cnt * blk + blk - step + lanes // cnt % step
+    mask = lanes // (step * cnt) == page % blk // step
+    dst = k.maxima.at[slot, :, _ds(page // blk * PAGE_RECORDS, PAGE_RECORDS)]
+    pltpu.store(dst, _gather_lanes(vals, ends), mask=mask)
+
+
 def _reduce_maxima_block8(parts, lanes):
     """Reduce 8 score pages (1024 keys) in stage-batched 4->2->2 XLU order."""
-    even1, idx1 = (lanes & 1) == 0, lanes ^ 1
-    even2, idx2 = (lanes & 2) == 0, lanes ^ 2
+    cnt = PAGE_RECORDS // 8
+    idx_x = (lanes % cnt) * 8 + (lanes // cnt)
+    r1 = _stage_merge(
+        [(parts[i], parts[i + 1]) for i in range(0, 8, 2)], (lanes & 1) == 0, lanes ^ 1
+    )
+    r2 = _stage_merge([(r1[0], r1[1]), (r1[2], r1[3])], (lanes & 2) == 0, lanes ^ 2)
     even4 = (lanes & 4) == 0
-    count = PAGE_RECORDS // 8
-    idx_x = (lanes % count) * 8 + (lanes // count)
-    r1 = _stage_merge_pairs(
-        [(parts[p], parts[p + 1]) for p in range(0, 8, 2)], even1, idx1
-    )
-    r2 = _stage_merge_pairs([(r1[0], r1[1]), (r1[2], r1[3])], even2, idx2)
-    x, y = jnp.where(even4, r2[0], r2[1]), jnp.where(even4, r2[1], r2[0])
-    return jnp.maximum(_gather_lanes(x, idx_x), _gather_lanes(y, idx_x ^ 4))
-
-
-def _store_maxima_block8(k, slot, page):
-    lanes = jnp.broadcast_to(jnp.arange(PAGE_RECORDS), (k.q_tile, PAGE_RECORDS))
-    parts = tuple(
-        k.scores[slot, :, pl.ds((page + i) * PAGE_RECORDS, PAGE_RECORDS)]
-        for i in range(8)
-    )
-    k.maxima[slot, :, pl.ds(page // 8 * PAGE_RECORDS, PAGE_RECORDS)] = (
-        _reduce_maxima_block8(parts, lanes)
+    return jnp.maximum(
+        _gather_lanes(jnp.where(even4, r2[0], r2[1]), idx_x),
+        _gather_lanes(jnp.where(even4, r2[1], r2[0]), idx_x ^ 4),
     )
 
 
@@ -385,446 +329,289 @@ def _store_maxima_block8(k, slot, page):
 class _FusedDenseKernel(dense_logits_v2._DenseKernel):
     """Persistent packed FP8 scorer writing into a shared HBM ring for SparseCore."""
 
-    def __init__(
-        self,
-        smem,
-        inputs,
-        refs,
-        config,
-        info,
-        layout,
-        block,
-        plan,
-        row_shift,
-        *,
-        tokens,
-        num_reqs,
-        ring_rows,
-        stride,
-        use_ring_wrap,
-        ready_hbm,
-        ready_smem,
-        ready_sem,
-        ack_hbm=None,
-        ack_vmem=None,
-        ack_sem=None,
-        skip_short_threshold=0,
-    ):
-        super().__init__(
-            smem,
-            inputs,
-            refs,
-            config,
-            info,
-            layout,
-            (plan, True),
-            row_shift,
-            block=block,
-        )
-        self.num_reqs = num_reqs
-        self.ring_rows = ring_rows
-        self.stride = stride
-        self.ring_waves = ring_rows // stride
-        self.use_ring_wrap = use_ring_wrap
-        self.ready_hbm, self.ready_smem, self.ready_sem = (
-            ready_hbm,
-            ready_smem,
-            ready_sem,
-        )
-        self.ack_hbm, self.ack_vmem, self.ack_sem = ack_hbm, ack_vmem, ack_sem
-        self.skip_short_threshold = skip_short_threshold
-        self.begin = jnp.int32(0)
-        self.end = jnp.int32(tokens)
+    def __init__(self, smem, inputs, refs, meta, ready, ack):
+        tiling, p, layout, block, row_shift, tokens, num_reqs, skip_short = meta
+        bargs = (smem, inputs, refs, tiling, p.info, layout, (p.plan, True), row_shift)
+        super().__init__(*bargs, block=block)
+        self.num_reqs, self.ring_rows, self.stride = num_reqs, p.ring_rows, p.stride
+        self.ring_waves, self.wrap = p.ring_rows // p.stride, p.wrap
+        self.skip_short = skip_short
+        self.rdy_h, self.rdy_s, self.rdy_sem = ready
+        self.ack_h, self.ack_v, self.ack_sem = ack
+        self.begin, self.end = _i32(0), _i32(tokens)
         self.query_bounds = smem[0], self.q_tile, self.end
         if block and len(self.transfers) == 1:
             self.transfers.append((self.maxima, self.maxima_out, self.maxima_sem))
 
     def output_width(self, buf, fragments):
         keys = fragments * self.mxu_size
-        if buf is self.scores:
-            return keys
-        return pl.cdiv(keys, self.block * self.lanes) * self.lanes
+        return (
+            keys
+            if buf is self.scores
+            else _align(pl.cdiv(keys, self.block), self.lanes)
+        )
 
     def row_length(self, row):
         raw = self.lengths[row]
-        if self.skip_short_threshold > 0:
-            return jnp.where(raw <= self.skip_short_threshold, 0, raw)
-        return raw
+        return jnp.where(raw <= self.skip_short, 0, raw) if self.skip_short > 0 else raw
 
     def next_query(self, query):
         offsets, tile_size, end = self.query_bounds
         start = query.start + query.count
-        request = lax.while_loop(
+        req = lax.while_loop(
             lambda r: (r < self.num_reqs - 1) & (start >= offsets[r + 1]),
             lambda r: r + 1,
             query.page_row,
         )
-        return common.QueryTile(
-            start,
-            jnp.minimum(tile_size, jnp.minimum(offsets[request + 1], end) - start),
-            request,
-        )
+        cnt = jnp.minimum(tile_size, jnp.minimum(offsets[req + 1], end) - start)
+        return common.QueryTile(start, cnt, req)
 
     def drain_q_slot(self, q_slot):
         for s in (2 * q_slot, 2 * q_slot + 1):
             self.wait_slot(s, self.counts[s])
-            self.counts[s] = jnp.int32(0)
+            self.counts[s] = _i32(0)
 
-    def publish_ready(self, ready_count, ready_inflight, *, wait=False):
-        copy = pltpu.make_async_copy(self.ready_smem, self.ready_hbm, self.ready_sem)
-        pl.when(ready_inflight)(copy.wait)
-        self.ready_smem[0] = ready_count
-        copy.start()
+    def publish_ready(self, ready_count, inflight, *, wait: bool = False):
+        cp = _dma(self.rdy_s, self.rdy_h, self.rdy_sem)
+        pl.when(inflight)(cp.wait)
+        self.rdy_s[0] = ready_count
+        cp.start()
         if wait:
-            copy.wait()
-            return jnp.bool_(False)
-        return jnp.bool_(True)
+            cp.wait()
+        return jnp.bool_(not wait)
 
-    def wait_ring_space(self, query, prev_q_slot, ready_inflight, min_ack_wave):
-        """When ring wraps, wait until SparseCore frees slots overwritten by `query`."""
-        if not self.use_ring_wrap:
-            return ready_inflight, min_ack_wave
+    def wait_ring_space(self, query, prev_q, ready_in, min_ack):
+        if not self.wrap:
+            return ready_in, min_ack
         assert (
-            self.ack_hbm is not None
-            and self.ack_vmem is not None
+            self.ack_h is not None
+            and self.ack_v is not None
             and self.ack_sem is not None
         )
-        need_wave = ((query.start + query.count - 1) // self.stride) - self.ring_waves
-        need_wave = need_wave + 1
-        must_wait = (query.count > 0) & (need_wave > min_ack_wave)
+        need = ((query.start + query.count - 1) // self.stride) - self.ring_waves + 1
 
         def do_wait(state):
             inflight, _ = state
 
             def read_ack():
-                pltpu.async_copy(self.ack_hbm, self.ack_vmem, self.ack_sem).wait()
-                return jnp.min(self.ack_vmem[:, 0])
+                _acopy(self.ack_h, self.ack_v, self.ack_sem).wait()
+                return jnp.min(self.ack_v[:, 0])
 
-            first_ack = read_ack()
+            first = read_ack()
 
-            def drain_and_poll(cur_inflight):
-                # Flush prior rows and publish ready before blocking so SC cannot stall.
-                self.drain_q_slot(prev_q_slot)
-                cur_inflight = self.publish_ready(query.start, cur_inflight, wait=True)
-
-                def poll_exp(loop_state):
-                    _, reps = loop_state
-                    pl.loop(0, reps)(lambda _: pl.delay(_POLL_DELAY_NS))
-                    return read_ack(), jnp.minimum(reps * 2, _POLL_MAX_REPS)
-
-                acked, _ = lax.while_loop(
-                    lambda s: s[0] < need_wave, poll_exp, (read_ack(), jnp.int32(1))
-                )
-                return cur_inflight, acked
+            def drain_and_poll(cur):
+                self.drain_q_slot(prev_q)
+                cur = self.publish_ready(query.start, cur, wait=True)
+                return cur, _poll_until(read_ack, need, _i32(1))
 
             return lax.cond(
-                first_ack >= need_wave,
-                lambda cur: (cur, first_ack),
-                drain_and_poll,
-                inflight,
+                first >= need, lambda c: (c, first), drain_and_poll, inflight
             )
 
         return lax.cond(
-            must_wait, do_wait, lambda state: state, (ready_inflight, min_ack_wave)
+            (query.count > 0) & (need > min_ack),
+            do_wait,
+            lambda s: s,
+            (ready_in, min_ack),
         )
 
     def run(self):
-        zero = jnp.int32(0)
-        query = self.next_query(common.QueryTile(self.begin, zero, zero))
-        following = self.next_query(query)
-        groups = (query, following, self.next_query(following))
-        for slot in range(self.counts.shape[0]):
-            self.counts[slot] = zero
+        z = _i32(0)
+        q0 = self.next_query(common.QueryTile(self.begin, z, z))
+        q1 = self.next_query(q0)
+        groups = (q0, q1, self.next_query(q1))
+        for s in range(self.counts.shape[0]):
+            self.counts[s] = z
         if self.sanitize_buf is not None:
-            self.sanitize_buf[0] = jnp.zeros(
-                self.sanitize_buf.shape[1:], self.sanitize_buf.dtype
-            )
+            sb = self.sanitize_buf
+            sb[0] = jnp.zeros(sb.shape[1:], sb.dtype)
         if self.tiles == 1:
-            self.resident = dense_logits_v2._detect_resident(
+            dargs = (
                 self.query_bounds[0],
                 self.lengths,
                 self.begin,
                 self.end,
                 self.q_tile,
-                num_reqs=self.num_reqs,
-                min_active_len=self.skip_short_threshold,
             )
-        self.copy_queries(query, 0)
-        state = (
-            *groups,
-            tuple(map(self.limit, groups)),
-            zero,
-            zero,
-            zero,
-            jnp.bool_(False),
-            zero,
-        )
-        final_state = lax.while_loop(
+            self.resident = dense_logits_v2._detect_resident(
+                *dargs, num_reqs=self.num_reqs, min_active_len=self.skip_short
+            )
+        self.copy_queries(q0, 0)
+        state = (*groups, tuple(map(self.limit, groups)), z, z, z, jnp.bool_(False), z)
+        final = lax.while_loop(
             lambda s: s[0].start < self.end,
             lambda s: _FusedQueryBlock(self, s[:-2]).run_fused(s[-2], s[-1]),
             state,
         )
-        pl.loop(0, 4)(lambda slot: self.wait_slot(slot, self.counts[slot]))
-        self.publish_ready(self.end, final_state[-2], wait=True)
+        pl.loop(0, 4)(lambda s: self.wait_slot(s, self.counts[s]))
+        self.publish_ready(self.end, final[-2], wait=True)
 
 
 class _FusedQueryBlock(dense_logits_v2._QueryBlock):
     """Add block-maxima emission, modulo ring publish, and ready/ack handshakes."""
 
+    @property
+    def _fk(self) -> _FusedDenseKernel:
+        return cast(_FusedDenseKernel, self.k)
+
     def _recompute_maxima_group(self, slot, first_part):
-        k = cast(_FusedDenseKernel, self.k)
+        k = self._fk
         if k.block == 8 and k.group_parts == 8:
-            _store_maxima_block8(k, slot, first_part)
+            parts = tuple(
+                k.scores[slot, :, _ds((first_part + i) * PAGE_RECORDS, PAGE_RECORDS)]
+                for i in range(8)
+            )
+            dst = k.maxima.at[
+                slot, :, _ds(first_part // 8 * PAGE_RECORDS, PAGE_RECORDS)
+            ]
+            dst[...] = _reduce_maxima_block8(parts, _lane_grid(k.q_tile))
         else:
             step = min(k.block, k.group_parts, 4)
             for i in range(0, k.group_parts, step):
                 _store_maxima(k, slot, first_part + i, step)
 
     def _on_store_complete(self, slot, first):
-        k = cast(_FusedDenseKernel, self.k)
-        first_part = (
-            self.column // PAGE_RECORDS + first // k.group_parts * k.group_parts
+        gp = self._fk.group_parts
+        self._recompute_maxima_group(
+            slot, self.column // PAGE_RECORDS + first // gp * gp
         )
-        self._recompute_maxima_group(slot, first_part)
 
     def _on_mask_invalid_page(self, output, base):
-        k = cast(_FusedDenseKernel, self.k)
+        k = self._fk
         if k.block:
-            first_grp = (base // k.group_parts) * k.group_parts
+            fg = (base // k.group_parts) * k.group_parts
             for off in range(0, max(k.parts, k.group_parts), k.group_parts):
-                self._recompute_maxima_group(output, first_grp + off)
+                self._recompute_maxima_group(output, fg + off)
 
     def _on_mask_tail_group(self, output, g, base, masked):
-        k = cast(_FusedDenseKernel, self.k)
+        k = self._fk
         if k.block:
             if k.block == 8 and k.group_parts == 8:
-                lanes = jnp.broadcast_to(
-                    jnp.arange(PAGE_RECORDS), (k.q_tile, PAGE_RECORDS)
-                )
-                k.maxima[output, :, pl.ds(g * PAGE_RECORDS, PAGE_RECORDS)] = (
-                    _reduce_maxima_block8(masked, lanes)
+                k.maxima[output, :, _ds(g * PAGE_RECORDS, PAGE_RECORDS)] = (
+                    _reduce_maxima_block8(masked, _lane_grid(k.q_tile))
                 )
             else:
                 self._recompute_maxima_group(output, base)
 
     def publish(self, tile, _=None, *, padding=False, fragments=None):
         del padding
-        k = cast(_FusedDenseKernel, self.k)
-        slot = self.output_slot(tile)
+        k, slot = self._fk, self.output_slot(tile)
         if fragments is not None:
             k.counts[4 + slot] = fragments
-        start_row, count = self.groups[0].start, self.groups[0].count
-        if not k.use_ring_wrap:
+        if not k.wrap:
             super().publish(tile, fragments=fragments)
             return
-        slot_start = start_row % k.ring_rows
-        contiguous = slot_start + count <= k.ring_rows
+        srow, cnt = self.groups[0].start, self.groups[0].count
+        s0, contig = srow % k.ring_rows, (srow % k.ring_rows) + cnt <= k.ring_rows
         for buf, out, writes in k.transfers:
             sem = writes.at[slot]
-            size = k.output_width(buf, fragments) if fragments is not None else None
-            src = buf.at[slot]
-            dst = out.at[:, pl.ds(tile * src.shape[-1], src.shape[-1])]
-            cols = slice(None) if size is None else pl.ds(0, size)
+            sz = k.output_width(buf, fragments) if fragments is not None else None
+            src, dst = buf.at[slot], out.at[:, _ds(tile * buf.shape[-1], buf.shape[-1])]
+            cols = slice(None) if sz is None else _ds(0, sz)
 
-            def copy_contiguous(src=src, dst=dst, sem=sem, size=size):
+            def cp_contig(src=src, dst=dst, sem=sem, sz=sz):
                 _dma_rows(
-                    src,
-                    dst,
-                    sem,
-                    count,
-                    dst_start=slot_start,
-                    size=size,
-                    block_rows=k.sublanes,
+                    src, dst, sem, cnt, dst_start=s0, size=sz, block_rows=k.sublanes
                 )
 
-            def copy_wrapped(src=src, dst=dst, sem=sem, cols=cols):
-                for local in range(k.q_tile):
+            def cp_wrap(src=src, dst=dst, sem=sem, cols=cols):
+                for loc in range(k.q_tile):
 
-                    @pl.when(local < count)
-                    def copy_one(local=local):
-                        dst_row = (start_row + local) % k.ring_rows
-                        pltpu.make_async_copy(
-                            src.at[pl.ds(local, 1), cols],
-                            dst.at[pl.ds(dst_row, 1), cols],
-                            sem,
+                    @pl.when(loc < cnt)
+                    def _(loc=loc):
+                        r = (srow + loc) % k.ring_rows
+                        _dma(
+                            src.at[_ds(loc, 1), cols], dst.at[_ds(r, 1), cols], sem
                         ).start()
 
-            lax.cond(contiguous, copy_contiguous, copy_wrapped)
+            lax.cond(contig, cp_contig, cp_wrap)
 
-    def run_fused(self, ready_inflight, min_ack_wave):
-        k = cast(_FusedDenseKernel, self.k)
-        prev_q_slot = 1 - self.q_slot
-        ready_inflight, min_ack_wave = k.wait_ring_space(
-            self.groups[0], prev_q_slot, ready_inflight, min_ack_wave
+    def run_fused(self, ready_in, min_ack):
+        k, prev_q = self._fk, 1 - self.q_slot
+        ready_in, min_ack = k.wait_ring_space(self.groups[0], prev_q, ready_in, min_ack)
+        next_base = super().run()
+
+        def pub_prev(cur):
+            k.drain_q_slot(prev_q)
+            return k.publish_ready(self.groups[0].start, cur, wait=False)
+
+        return (
+            *next_base,
+            lax.cond(self.step > 0, pub_prev, lambda x: x, ready_in),
+            min_ack,
         )
-        next_base_state = super().run()
-
-        def publish_prev(inflight):
-            k.drain_q_slot(prev_q_slot)
-            return k.publish_ready(self.groups[0].start, inflight, wait=False)
-
-        ready_inflight = lax.cond(
-            self.step > 0, publish_prev, lambda inflight: inflight, ready_inflight
-        )
-        return *next_base_state, ready_inflight, min_ack_wave
 
 
-def _build_tc_kernel(
-    *,
-    plan_info: dict,
-    layout: PackedFP8Layout,
-    tokens: int,
-    num_reqs: int,
-    num_banks: int,
-    table_shape: tuple[int, ...],
-    q_dtype,
-    row_shift: int,
-    offsets_padded_len: int,
-    lengths_padded_len: int,
-    valid_pages_padded_len: int,
-    weights_padded_rows: int,
-    skip_short_threshold: int = 0,
-):
-    info: pltpu.TpuInfo = plan_info["info"]
-    tile: int = plan_info["tile"]
-    key_tile: int = plan_info["key_tile"]
-    plan = plan_info["plan"]
-    given: bool = plan_info["given"]
-    block: int = plan_info["maxima_block"] if given else 0
-    ring_rows: int = plan_info["ring_rows"]
-    stride: int = plan_info["stride"]
-    use_ring_wrap: bool = plan_info["use_ring_wrap"]
-
-    lanes = info.num_lanes
-    config = PACKED_FP8_MQA_CONFIG
+def _build_tc_kernel(p: _Plan, layout: PackedFP8Layout, shapes, skip_short: int):
+    tokens, num_reqs, num_banks, page_cnt, q_dt, rshift, slens, w_rows = shapes
+    info, tile, kt, lanes = p.info, p.tile, p.key_tile, p.info.num_lanes
+    block, cfg = (p.max_block if p.given else 0), PACKED_FP8_MQA_CONFIG
     # Keep PACKED_FP8_MQA_CONFIG.issue_depth (10) rather than reading env vars here.
-    tiling = replace(config, key_tile=key_tile, query_tile=tile)
-    tile_pages = key_tile // layout.page_size
-    page_count = table_shape[-1]
-    maxima_tile = pl.cdiv(key_tile, block * lanes) * lanes if block else 0
-
-    dense_bufs = [
-        pltpu.VMEM((2 * tile, 32, 128), q_dtype),
-        pltpu.VMEM((config.key_buffers, tile_pages * layout.page_rows, 128), jnp.int32),
-        pltpu.VMEM((4, tile, key_tile), jnp.float32),
-        pltpu.SMEM((8,), jnp.int32),
-        pltpu.SMEM((4 * page_count,), jnp.int32),
+    tiling = replace(cfg, key_tile=kt, query_tile=tile)
+    k_rows = (kt // layout.page_size) * layout.page_rows
+    dbufs = [
+        _VMEM((2 * tile, 32, 128), q_dt),
+        _VMEM((cfg.key_buffers, k_rows, 128), _i32),
+        _VMEM((4, tile, kt), _f32),
+        _s(8),
+        _s(4 * page_cnt),
     ]
-    dense_sems = [(config.key_buffers,), (4,), (2,), (4,)]
+    dsems = [(cfg.key_buffers,), (4,), (2,), (4,)]
     if block:
-        dense_bufs.append(pltpu.VMEM((4, tile, maxima_tile), jnp.float32))
-        dense_sems.append((4,))
-    if plan:
-        key_rows = (PAGE_ROWS - 1) * (layout.page_size // PAGE_RECORDS)
-        dense_bufs.append(pltpu.VMEM((2, key_rows, 128), jnp.int32))
-        dense_sems.append((1,))
-
-    scratch_types = {
-        "dense_bufs": tuple(dense_bufs),
-        "dense_sems": tuple(map(pltpu.SemaphoreType.DMA, dense_sems)),
-        "weights_vmem": pltpu.VMEM((weights_padded_rows, 32), jnp.float32),
-        "offsets_smem": pltpu.SMEM((offsets_padded_len,), jnp.int32),
-        "lengths_smem": pltpu.SMEM((lengths_padded_len,), jnp.int32),
-        "valid_pages_smem": pltpu.SMEM((valid_pages_padded_len,), jnp.int32),
-        "ready_smem": pltpu.SMEM((lanes,), jnp.int32),
-        "init_sem": pltpu.SemaphoreType.DMA,
-        "ready_sem": pltpu.SemaphoreType.DMA,
+        dbufs.append(_VMEM((4, tile, _align(pl.cdiv(kt, block), lanes)), _f32))
+        dsems.append((4,))
+    if p.plan:
+        p_rows = (PAGE_ROWS - 1) * (layout.page_size // PAGE_RECORDS)
+        dbufs.append(_VMEM((2, p_rows, 128), _i32))
+        dsems.append((1,))
+    tc_bufs = (_VMEM((w_rows, 32), _f32), *map(_s, (*slens, lanes)))
+    scratch: dict[str, Any] = {
+        "dbufs": tuple(dbufs),
+        "dsems": tuple(map(_DMA, dsems)),
+        "sems": (_DMA, _DMA),
+        "bufs": tc_bufs,
     }
-    if use_ring_wrap:
-        scratch_types["ack_vmem"] = pltpu.VMEM((stride, lanes), jnp.int32)
-        scratch_types["ack_sem"] = pltpu.SemaphoreType.DMA
+    if p.wrap:
+        scratch["ack"] = (_VMEM((p.stride, lanes), _i32), _DMA)
+    meta = (tiling, p, layout, block, rshift, tokens, num_reqs, skip_short)
 
-    def tc_body(
-        q_ref,
-        weights_hbm_ref,
-        *rest,
-        dense_bufs,
-        dense_sems,
-        weights_vmem,
-        offsets_smem,
-        lengths_smem,
-        valid_pages_smem,
-        ready_smem,
-        init_sem,
-        ready_sem,
-        ack_vmem=None,
-        ack_sem=None,
-    ):
-        idx = 0
-        banks = rest[idx : idx + num_banks]
-        idx += num_banks
-        table_ref, offsets_hbm, lengths_hbm, valid_hbm, scores_ring = rest[
-            idx : idx + 5
-        ]
-        idx += 5
-        maxima_ring = rest[idx] if block else None
-        if block:
-            idx += 1
-        ready_hbm = rest[idx]
-        idx += 1
-        ack_hbm = rest[idx] if use_ring_wrap else None
-        if use_ring_wrap:
-            idx += 1
-        dummy_out = rest[idx]
-
-        inits = [
-            pltpu.make_async_copy(offsets_hbm, offsets_smem, init_sem),
-            pltpu.make_async_copy(lengths_hbm, lengths_smem, init_sem),
-            pltpu.make_async_copy(valid_hbm, valid_pages_smem, init_sem),
-            pltpu.make_async_copy(weights_hbm_ref, weights_vmem, init_sem),
-        ]
+    def tc_body(q_ref, w_hbm, *rest, dbufs, dsems, bufs, sems, ack=None):
+        w_v, off_s, len_s, val_s, rdy_s = bufs
+        init_sem, rdy_sem = sems
+        ack_v, ack_sem = ack if ack is not None else (None, None)
+        banks, tail = rest[:num_banks], list(rest[num_banks:])
+        tbl, off_h, len_h, val_h, s_ring = tail[:5]
+        del tail[:5]
+        m_ring = tail.pop(0) if block else None
+        rdy_h = tail.pop(0)
+        ack_h = tail.pop(0) if p.wrap else None
+        dummy_out = tail.pop(0)
+        pairs = ((off_h, off_s), (len_h, len_s), (val_h, val_s), (w_hbm, w_v))
+        inits = [_dma(s, d, init_sem) for s, d in pairs]
         for c in inits:
             c.start()
         for c in inits:
             c.wait()
+        refs = (s_ring, m_ring, (dbufs, dsems)) if block else (s_ring, (dbufs, dsems))
+        smem, inp = (off_s, len_s, _i32(0), val_s), (q_ref, w_v, banks, tbl)
+        rdy, ack_t = (rdy_h, rdy_s, rdy_sem), (ack_h, ack_v, ack_sem)
+        _FusedDenseKernel(smem, inp, refs, meta, rdy, ack_t).run()
+        # Write a deterministic zero so the caller can anchor this pure kernel via
+        # data dependency instead of has_side_effects=True (rejected by SPMD when
+        # exported without a device mesh).
+        rdy_s[0] = _i32(0)
+        _acopy(rdy_s, dummy_out, rdy_sem).wait()
 
-        smem = (offsets_smem, lengths_smem, jnp.int32(0), valid_pages_smem)
-        refs = (
-            (scores_ring, maxima_ring, (dense_bufs, dense_sems))
-            if block
-            else (scores_ring, (dense_bufs, dense_sems))
-        )
-        _FusedDenseKernel(
-            smem,
-            (q_ref, weights_vmem, banks, table_ref),
-            refs,
-            tiling,
-            info,
-            layout,
-            block,
-            plan,
-            row_shift,
-            tokens=tokens,
-            num_reqs=num_reqs,
-            ring_rows=ring_rows,
-            stride=stride,
-            use_ring_wrap=use_ring_wrap,
-            ready_hbm=ready_hbm,
-            ready_smem=ready_smem,
-            ready_sem=ready_sem,
-            ack_hbm=ack_hbm,
-            ack_vmem=ack_vmem,
-            ack_sem=ack_sem,
-            skip_short_threshold=skip_short_threshold,
-        ).run()
-        # Emit a deterministic zero into dummy_out so fused_score_and_block_topk
-        # can keep tc_call live via a lossless data dependency instead of
-        # has_side_effects=True (XLA's SPMD partitioner rejects unsharded
-        # side-effecting custom-calls in 1-device-exported StableHLO).
-        ready_smem[0] = jnp.int32(0)
-        pltpu.async_copy(ready_smem, dummy_out, ready_sem).wait()
-
+    cp = pltpu.CompilerParams(
+        has_side_effects=False,
+        vmem_limit_bytes=info.vmem_capacity_bytes,
+        disable_bounds_checks=True,
+    )
+    out_t = (jax.ShapeDtypeStruct((lanes,), _i32),)
+    mesh = pltpu.create_tensorcore_mesh("tc")
+    name = "fp8_paged_mqa_logits_dense_v2_fused"
     return pl.kernel(
-        tc_body,
-        out_type=(jax.ShapeDtypeStruct((lanes,), jnp.int32),),
-        mesh=pltpu.create_tensorcore_mesh("tc"),
-        scratch_types=scratch_types,
-        compiler_params=pltpu.CompilerParams(
-            has_side_effects=False,
-            vmem_limit_bytes=info.vmem_capacity_bytes,
-            disable_bounds_checks=True,
-        ),
-        name="fp8_paged_mqa_logits_dense_v2_fused",
+        tc_body, out_t, mesh=mesh, scratch_types=scratch, compiler_params=cp, name=name
     )
 
 
@@ -833,752 +620,561 @@ def _build_tc_kernel(
 # ---------------------------------------------------------------------------
 
 
-def _build_sc_kernel(
-    *,
-    plan_info: dict,
-    rows: int,
-    k: int,
-    publish: int,
-    skip_short_rows: bool,
-):
-    info: pltpu.TpuInfo = plan_info["info"]
-    sc = plan_info["sc"]
-    lanes = sc.num_lanes
-    alignment = info.num_lanes
-    width: int = plan_info["capacity"]
-    given: bool = plan_info["given"]
-    block_size: int = plan_info["selection_block"]
-    maxima_block: int = plan_info["maxima_block"]
-    block_width, blocks, fetch_limit, fetch_block, resident, buffers = plan_info[
-        "sc_plan"
-    ]
-    stride: int = plan_info["stride"]
-    ring_rows: int = plan_info["ring_rows"]
-    use_ring_wrap: bool = plan_info["use_ring_wrap"]
+class _ScKernel:
+    """Persistent SparseCore block top-k and candidate publication consumer."""
 
-    fold = block_size // maxima_block
-    fine = fetch_block != block_size
-    skip_short = skip_short_rows and (not publish or pl.cdiv(k, fetch_block) <= publish)
-    cache_live_scores = fine or (given and fold == 1 and not publish)
-    candidates = fetch_limit * fetch_block
+    def __init__(self, meta, s_ref, l_ref, refs, bufs, sems, dyn, ack):
+        p, rows, k, pub, skip, cache, s_words, cap, fslots, fchunk, nsub = meta
+        sp = p.sp
+        self.lanes, self.align = p.sc.num_lanes, p.info.num_lanes
+        self.width = p.capacity
+        self.given, self.bsz, self.mblk = p.given, p.sel_block, p.max_block
+        self.bw, self.blocks, self.flim, self.fblk = sp.bw, sp.blocks, sp.flim, sp.fblk
+        self.res, self.buffers, self.bkeys = sp.resident, sp.buffers, sp.bkeys
+        self.bblks = sp.bkeys // sp.fblk
+        self.stride, self.ring, self.wrap = p.stride, p.ring_rows, p.wrap
+        self.fold, self.fine = self.bsz // self.mblk, self.fblk != self.bsz
+        self.rows, self.k, self.pub, self.skip, self.cache = rows, k, pub, skip, cache
+        self.cap, self.fslots, self.fchunk = cap, fslots, fchunk
+        self.span, self.pf_max = self.lanes * self.bsz, self.given and self.fold == 1
+        self.wstep = self.align // math.gcd(self.align, self.fblk)
+        self.wunit = self.wstep * self.fblk
 
-    limit_words = _length_words(rows)
-    maxima_chunk = _chunk_size(block_width)
-    staged = fold * maxima_chunk if fold > 1 else lanes
-    score_words = buffers * width if resident else staged
-    batch_keys = _fetch_batch_keys(candidates, fetch_block, alignment, lanes)
-    batch_blocks = batch_keys // fetch_block
-    fetched_words = (
-        lanes if resident else max(2 * batch_keys, blocks * fold if fine else 0)
-    )
-    saved_hist_words = BLOCK_RADIX_BUCKETS if publish else lanes
-    keys_words = max(
-        candidates,
-        pl.cdiv(blocks, alignment) * alignment + publish
-        if (fine and publish and publish < fetch_limit)
-        else publish,
-    )
-    fixed = (
-        BLOCK_RADIX_BUCKETS
-        + saved_hist_words
-        + blocks
-        + keys_words
-        + k
-        + limit_words
-        + (2 * alignment if use_ring_wrap else alignment)
-    )
-    available = sc.vmem_capacity_bytes // 4 - fixed - alignment * lanes
-    units = min(
-        width // alignment, available // (alignment + alignment // maxima_block)
-    )
-    capacity = units * alignment if cache_live_scores else 0
-    fine_slots = pl.cdiv(capacity // maxima_block, alignment) * alignment
-    arena_words = (
-        max(block_width + score_words + fetched_words, capacity + fine_slots)
-        if cache_live_scores
-        else 0
-    )
-    if fine and capacity + fine_slots >= block_width + 2 * staged + fetched_words:
-        score_words = 2 * staged
-    fold_chunk = max(
-        alignment, min(staged, maxima_chunk * (score_words // (2 * maxima_chunk)))
-    )
+        tail = list(refs)
+        self.s_ref, self.l_ref = s_ref, l_ref
+        self.m_ref = tail.pop(0) if self.given else None
+        self.rdy_ref = tail.pop(0)
+        self.ack_ref = tail.pop(0) if self.wrap else None
+        self.out_ref, self.pub_ref = tail[0], (tail[1] if pub else None)
+        self.hist, self.saved, self.bids, self.keys = bufs[:4]
+        self.out, self.lims, self.rdy_v = bufs[4:]
+        self.s_sems, self.m_sem, self.o_sem, self.l_sem = sems[:4]
+        self.p_sem, self.f_sems, self.r_sem = sems[4:]
+        if cache:
+            (ar,) = dyn
+            self.arena, self.maxm = ar, ar.at[_ds(0, self.bw)]
+            self.sbufs = ar.at[_ds(self.bw, s_words)]
+            self.fetch = ar.at[_ds(self.bw + s_words, sp.fetched_words)]
+        else:
+            self.arena = None
+            self.sbufs, self.maxm, self.fetch = dyn
+        self.ack_v, self.ack_sem = ack if ack is not None else (None, None)
+        self.radix = Radix(self.hist, self.lanes)
+        self.first = lax.axis_index("core") * nsub + lax.axis_index("subcore")
 
-    scratch_types: dict = {
-        "histogram": pltpu.VMEM((BLOCK_RADIX_BUCKETS,), jnp.int32),
-        "saved_hist": pltpu.VMEM((saved_hist_words,), jnp.int32),
-        "block_ids": pltpu.VMEM((blocks,), jnp.int32),
-        "keys": pltpu.VMEM((keys_words,), jnp.int32),
-        "output": pltpu.VMEM((k,), jnp.int32),
-        "limits": pltpu.VMEM((limit_words,), jnp.int32),
-        "ready_vmem": pltpu.VMEM((alignment,), jnp.int32),
-        "score_sems": pltpu.SemaphoreType.DMA((2,)),
-        "maxima_sem": pltpu.SemaphoreType.DMA,
-        "output_sem": pltpu.SemaphoreType.DMA,
-        "length_sem": pltpu.SemaphoreType.DMA,
-        "publish_sem": pltpu.SemaphoreType.DMA,
-        "fetch_sems": pltpu.SemaphoreType.DMA((2,)),
-        "ready_sem": pltpu.SemaphoreType.DMA,
-    }
-    if cache_live_scores:
-        scratch_types["arena"] = pltpu.VMEM((arena_words,), jnp.float32)
+    def rslot(self, r):
+        return r % self.ring if self.wrap else r
+
+    def scalar(self, ref, idx):
+        return plsc.load_gather(ref, [jnp.full(self.lanes, idx, _i32)])[0]
+
+    def block_max(self, win, size):
+        offs = self.radix.lane_ids * size
+        vals = plsc.load_gather(win, [offs])
+        for j in range(1, size):
+            vals = jnp.maximum(vals, plsc.load_gather(win, [offs + j]))
+        return vals
+
+    def read_ready(self):
+        _acopy(self.rdy_ref, self.rdy_v, self.r_sem).wait()
+        return self.rdy_v[_ds(0, self.lanes)][0]
+
+    def wait_ready(self, target, seen, tokens):
+        reps = jnp.clip(tokens >> 16, 1, _POLL_MAX_REPS)
+        return lax.cond(
+            seen > target,
+            lambda c: c,
+            lambda _: _poll_until(self.read_ready, target, reps, strict=True),
+            seen,
+        )
+
+    def send_ack(self, val, inflight, *, wait: bool = False):
+        if not self.wrap:
+            return jnp.bool_(False)
+        assert (
+            self.ack_v is not None
+            and self.ack_ref is not None
+            and self.ack_sem is not None
+        )
+        cp = _dma(self.ack_v, self.ack_ref.at[self.first], self.ack_sem)
+        pl.when(inflight)(cp.wait)
+        for s in range(0, self.align, self.lanes):
+            self.ack_v[_ds(s, self.lanes)] = jnp.full((self.lanes,), val, _i32)
+        cp.start()
+        if wait:
+            cp.wait()
+        return jnp.bool_(not wait)
+
+    def copy_blk(self, rs, dst, dslot, blk, sem):
+        fb = self.fblk
+        return _dma(
+            self.s_ref.at[rs, _ds(blk * fb, fb)], dst.at[_ds(dslot * fb, fb)], sem
+        )
+
+    def issue_batch(self, rs, dst, start, count, sem):
+        ln, full = self.lanes, (count // self.lanes) * self.lanes
+
+        @pl.loop(0, full, step=ln)
+        def _(off):
+            ids = self.bids[_ds(start + off, ln)]
+            for j in range(ln):
+                self.copy_blk(rs, dst, off + j, ids[j], sem).start()
+
+        pl.loop(full, count)(
+            lambda off: self.copy_blk(
+                rs, dst, off, self.scalar(self.bids, start + off), sem
+            ).start()
+        )
+
+    def wait_batch(self, rs, dst, count, sem):
+        ag = count // self.wstep
+        aligned, words = ag * self.wstep, ag * self.wunit
+        pl.when(aligned > 0)(
+            lambda: _dma(
+                self.s_ref.at[rs, _ds(0, words)], dst.at[_ds(0, words)], sem
+            ).wait()
+        )
+        pl.loop(aligned, count)(lambda _: self.copy_blk(rs, dst, 0, 0, sem).wait())
+
+    def expand_ids(self, parents, size, i):
+        sh = size.bit_length() - 1
+        par = plsc.load_gather(
+            parents, [i * (self.lanes >> sh) + (self.radix.lane_ids >> sh)]
+        )
+        return par, (par << sh) | (self.radix.lane_ids & (size - 1))
+
+    def row_cp(self, rs, slot):
+        return _dma(
+            self.s_ref.at[rs],
+            self.sbufs.at[_ds(slot * self.width, self.width)],
+            self.s_sems.at[slot],
+        )
+
+    def max_cp(self, rs, tok):
+        assert self.m_ref is not None
+        sz = _align(pl.cdiv(tok, self.bsz), self.align)
+        return _dma(self.m_ref.at[rs, _ds(0, sz)], self.maxm.at[_ds(0, sz)], self.m_sem)
+
+    def _maybe_pf(self, enabled, nr, seen, need_fn, start_fn):
+        if not enabled:
+            return jnp.bool_(False)
+
+        def do_pf():
+            nt = self.scalar(self.lims, nr)
+            need = need_fn(nt)
+            pl.when(need)(lambda: start_fn(self.rslot(nr), nt))
+            return need
+
+        return lax.cond((nr < self.rows) & (seen > nr), do_pf, lambda: jnp.bool_(False))
+
+    def pf_row(self, nr, slot, seen):
+        need = (lambda nt: nt > self.k) if self.skip else (lambda _: jnp.bool_(True))
+        return self._maybe_pf(
+            self.res, nr, seen, need, lambda rs, _: self.row_cp(rs, slot).start()
+        )
+
+    def pf_maxima(self, nr, seen):
+        def need(nt):
+            ok = nt > 0
+            if self.skip:
+                ok = ok & (nt > self.k)
+            return ok & (nt > self.cap) if self.cache else ok
+
+        return self._maybe_pf(
+            self.pf_max, nr, seen, need, lambda rs, nt: self.max_cp(rs, nt).start()
+        )
+
+    def patch_last(self, ref, live, force_last):
+        ln = self.lanes
+
+        @pl.when(live > 0)
+        def _():
+            last = pl.cdiv(live, ln) - 1
+            pos, win = self.radix.positions(last), _ds(last * ln, ln)
+            vals = (
+                jnp.where(pos == live - 1, jnp.inf, ref[win])
+                if force_last
+                else ref[win]
+            )
+            ref[win] = jnp.where(pos < live, vals, -jnp.inf)
+
+    def stream_folded(self, rs, elements):
+        assert self.m_ref is not None
+        fc, ln, fold = self.fchunk, self.lanes, self.fold
+        reads, span_l = pl.cdiv(elements, fc), ln * fold
+
+        def rd(c, s):
+            return _dma(
+                self.m_ref.at[rs, _ds(c * fc, fc)],
+                self.sbufs.at[_ds(s * fc, fc)],
+                self.s_sems.at[s],
+            )
+
+        pl.when(reads > 0)(lambda: rd(0, 0).start())
+
+        @pl.loop(0, reads)
+        def _(c):
+            s = c % 2
+            rd(c, s).wait()
+            pl.when(c + 1 < reads)(lambda: rd(c + 1, 1 - s).start())
+
+            @plsc.parallel_loop(0, fc // span_l, unroll=8)
+            def _(i):
+                win = self.sbufs.at[_ds(s * fc + i * span_l, span_l)]
+                self.maxm[_ds(c * (fc // fold) + i * ln, ln)] = self.block_max(
+                    win, fold
+                )
+
+    def select_fine(self, row_id, rs, tokens, parents, count):
+        assert self.m_ref is not None and self.pub_ref is not None
+        ln, bw, flim, pub = self.lanes, self.bw, self.flim, self.pub
+        live, c_chunks = pl.cdiv(tokens, self.mblk), pl.cdiv(count * self.fold, ln)
+
+        def child_ids(i):
+            return self.expand_ids(parents, self.fold, i)[1]
+
+        @pl.loop(0, pl.cdiv(live, bw))
+        def _(c):
+            start = c * bw
+            sz = _align(jnp.minimum(live - start, bw), self.align)
+            _acopy(
+                self.m_ref.at[rs, _ds(start, sz)], self.maxm.at[_ds(0, sz)], self.m_sem
+            ).wait()
+
+            @plsc.parallel_loop(0, c_chunks, unroll=4)
+            def _(i):
+                ids = child_ids(i)
+                off = ids - start
+                vals = plsc.load_gather(self.maxm, [jnp.clip(off, 0, sz - 1)])
+                valid = (off >= 0) & (off < bw) & (ids < live)
+                vals = jnp.where(ids == live - 1, jnp.inf, vals)
+                win = _ds(i * ln, ln)
+                self.fetch[win] = jnp.where(
+                    valid, vals, jnp.where(c == 0, -jnp.inf, self.fetch[win])
+                )
+
+        self.radix.prepare(
+            self.fetch, c_chunks, lambda i: self.fetch[_ds(i * ln, ln)], unroll=8
+        )
+        if pub < flim:
+            pbuf = self.keys.at[_ds(_align(self.blocks, self.align), pub)]
+            self.radix.select(
+                self.fetch, c_chunks, pbuf, child_ids, saved_histogram=self.saved
+            )
+            pcp = _acopy(pbuf, self.pub_ref.at[row_id], self.p_sem)
+            count = self.radix.select(self.fetch, c_chunks, self.bids, child_ids)
+            pcp.wait()
+        else:
+            sh = self.saved if flim < pub else None
+            count = self.radix.select(
+                self.fetch, c_chunks, self.bids, child_ids, saved_histogram=sh
+            )
+            _acopy(self.bids, self.pub_ref.at[row_id], self.p_sem).wait()
+            if flim < pub:
+
+                @pl.when(count > flim)
+                def _():
+                    dst = self.bids.at[_ds(0, flim)]
+                    self.radix.select(self.fetch, c_chunks, dst, child_ids)
+
+        return jnp.minimum(count, flim)
+
+    def publish_ids(self, values, chunks, row_id):
+        assert self.pub_ref is not None
+        pbuf = self.keys.at[_ds(0, self.pub)]
+        self.radix.select(values, chunks, pbuf, saved_histogram=self.saved)
+        return _acopy(pbuf, self.pub_ref.at[row_id], self.p_sem)
+
+    def fill_iota(self, dst, count, limit, dst_hbm, sem):
+        ln = self.lanes
+
+        @plsc.parallel_loop(0, count // ln, unroll=8)
+        def _(i):
+            ids = self.radix.positions(i)
+            dst[_ds(i * ln, ln)] = jnp.where(ids < limit, ids, -1)
+
+        return _acopy(dst, dst_hbm, sem)
+
+    def wait_prev_out(self, row_id):
+        pl.when(row_id > self.first)(
+            lambda: _dma(
+                self.out, self.out_ref.at[row_id - self.stride], self.o_sem
+            ).wait()
+        )
+
+    def shortlist_blocks(self, row_id, rs, tokens, base, pf, cur, next_pf):
+        ln = self.lanes
+        live_b = pl.cdiv(tokens, self.bsz)
+        b_chunks = pl.cdiv(live_b, ln)
+        if self.pf_max:
+
+            @pl.when(tokens > 0)
+            def _():
+                pl.when(jnp.logical_not(pf))(lambda: self.max_cp(rs, tokens).start())
+                self.max_cp(rs, tokens).wait()
+        elif self.given:
+            self.stream_folded(rs, pl.cdiv(tokens, self.mblk))
+
+        if self.res:
+
+            def b_vals(i):
+                pos = self.radix.positions(i)
+                v = self.block_max(
+                    self.sbufs.at[_ds(base + i * self.span, self.span)], self.bsz
+                )
+                if self.pub:
+                    v = jnp.where(pos == live_b - 1, jnp.inf, v)
+                return jnp.where(pos < live_b, v, -jnp.inf)
+
+            self.radix.prepare(self.maxm, b_chunks, b_vals, unroll=8)
+        else:
+            self.patch_last(self.maxm, live_b, bool(self.pub))
+            self.radix.prepare(
+                self.maxm, b_chunks, lambda i: self.maxm[_ds(i * ln, ln)], unroll=8
+            )
+        pcp = (
+            self.publish_ids(self.maxm, b_chunks, row_id)
+            if (self.pub and not self.fine)
+            else None
+        )
+        dst = self.keys.at[_ds(0, self.blocks)] if self.fine else self.bids
+        chosen = self.radix.select(self.maxm, b_chunks, dst)
+        if self.fine:
+            chosen = self.select_fine(row_id, rs, tokens, dst, chosen)
+        pf_after = self.pf_maxima(row_id + self.stride, cur) if self.pf_max else next_pf
+        if pcp is not None:
+            pcp.wait()
+        return chosen, pf_after
+
+    def shortlist_resident(self, row_id, rs, tokens, next_pf):
+        assert self.m_ref is not None and self.arena is not None
+        ln = self.lanes
+        live_b = pl.cdiv(tokens, self.mblk)
+        chunks = pl.cdiv(live_b, ln)
+        s_sz, m_sz = _align(tokens, self.align), _align(live_b, self.align)
+        rd = _dma(
+            self.s_ref.at[rs, _ds(0, s_sz)],
+            self.arena.at[_ds(self.fslots, s_sz)],
+            self.s_sems.at[0],
+        )
+
+        @pl.when(tokens > 0)
+        def _():
+            rd.start()
+            _acopy(
+                self.m_ref.at[rs, _ds(0, m_sz)], self.arena.at[_ds(0, m_sz)], self.m_sem
+            ).wait()
+
+        smax = self.arena.at[_ds(0, self.fslots)]
+        self.patch_last(smax, live_b, bool(self.pub))
+        self.radix.prepare(smax, chunks, lambda i: smax[_ds(i * ln, ln)], unroll=8)
+        pcp = self.publish_ids(smax, chunks, row_id) if self.pub else None
+        chosen = self.radix.select(smax, chunks, self.bids.at[_ds(0, self.flim)])
+        if pcp is not None:
+            pcp.wait()
+        pl.when(tokens > 0)(rd.wait)
+        return chosen, next_pf
+
+    def fetch_and_prepare(self, rs, tokens, chosen):
+        ln, fb, bkeys, bblks = self.lanes, self.fblk, self.bkeys, self.bblks
+        self.radix.clear()
+        batches = pl.cdiv(chosen, bblks)
+        sh = fb.bit_length() - 1
+        loff, lblk, sc = (
+            self.radix.lane_ids & (fb - 1),
+            self.radix.lane_ids >> sh,
+            bkeys // ln,
+        )
+
+        def buf_for(s):
+            return self.fetch.at[_ds(s * bkeys, bkeys)]
+
+        def b_cnt(b):
+            return jnp.minimum(bblks, chosen - b * bblks)
+
+        @pl.when(batches > 0)
+        def _():
+            self.issue_batch(rs, buf_for(0), 0, b_cnt(0), self.f_sems.at[0])
+
+            @pl.loop(0, batches)
+            def _(b):
+                s, start, cnt, nb = b % 2, b * bblks, b_cnt(b), b + 1
+                pl.when(nb < batches)(
+                    lambda: self.issue_batch(
+                        rs, buf_for(1 - s), nb * bblks, b_cnt(nb), self.f_sems.at[1 - s]
+                    )
+                )
+                buf = buf_for(s)
+                self.wait_batch(rs, buf, cnt, self.f_sems.at[s])
+                n_keys = cnt * fb
+                n_chunks = pl.cdiv(n_keys, ln)
+
+                @pl.when(nb == batches)
+                def _():
+                    lc = n_chunks - 1
+                    in_b = lc * ln + self.radix.lane_ids < n_keys
+                    slot = jnp.where(in_b, start + lc * (ln >> sh) + lblk, 0)
+                    owner = plsc.load_gather(self.bids, [slot])
+                    win = _ds(lc * ln, ln)
+                    valid = in_b & (owner >= 0) & (((owner << sh) | loff) < tokens)
+                    buf[win] = jnp.where(valid, buf[win], -jnp.inf)
+
+                rd = lambda i: buf[_ds(i * ln, ln)]  # noqa: E731
+                self.radix.stage_chunks(self.keys, b * sc, n_chunks, rd, unroll=8)
+
+    def gather_from(self, src, offset, tokens):
+        def _vals(i):
+            owner, ids = self.expand_ids(self.bids, self.fblk, i)
+            valid = (owner >= 0) & (ids < tokens)
+            val = plsc.load_gather(src, [offset + jnp.where(valid, ids, 0)])
+            return jnp.where(valid, val, -jnp.inf)
+
+        return _vals
+
+    def _emit_short(self, row_id, nr, wave, seen, ack_in, tokens):
+        if self.res and self.buffers == 1:
+            next_pf = self.pf_row(nr, 0, seen)
+        else:
+            next_pf = self.pf_maxima(nr, seen)
+        next_ack = self.send_ack(wave + 1, ack_in)
+        pcp = None
+        if self.pub:
+            assert self.pub_ref is not None
+            nb = pl.cdiv(tokens, self.fblk)
+            pbuf, pr = self.keys.at[_ds(0, self.pub)], self.pub_ref.at[row_id]
+            pcp = self.fill_iota(pbuf, self.pub, nb, pr, self.p_sem)
+        self.wait_prev_out(row_id)
+        self.fill_iota(self.out, self.k, tokens, self.out_ref.at[row_id], self.o_sem)
+        if pcp is not None:
+            pcp.wait()
+        return seen, next_pf, next_ack
+
+    def _select_long(self, row_id, nr, wave, seen, pf, ack_in, slot, rs, tokens):
+        rdx, base = self.radix, slot * self.width
+        cur = self.wait_ready(row_id, seen, tokens)
+        if self.res:
+            pl.when(jnp.logical_not(pf))(lambda: self.row_cp(rs, slot).start())
+            self.row_cp(rs, slot).wait()
+        if self.res and self.buffers == 2:
+            npf = self.pf_row(nr, 1 - slot, cur)
+        else:
+            npf = jnp.bool_(False)
+        fits = tokens <= self.cap
+        if self.cache:
+            chosen, npf = lax.cond(
+                fits,
+                lambda: self.shortlist_resident(row_id, rs, tokens, npf),
+                lambda: self.shortlist_blocks(row_id, rs, tokens, base, pf, cur, npf),
+            )
+        else:
+            chosen, npf = self.shortlist_blocks(row_id, rs, tokens, base, pf, cur, npf)
+        kc = pl.cdiv(chosen * self.fblk, self.lanes)
+        if self.cache:
+            assert self.arena is not None
+
+            def prep_res():
+                g = self.gather_from(self.arena, self.fslots, tokens)
+                rdx.prepare(self.keys, kc, g, unroll=4)
+                return self.pf_maxima(nr, cur)
+
+            def prep_fetch():
+                self.fetch_and_prepare(rs, tokens, chosen)
+                return npf
+
+            npf = lax.cond(fits, prep_res, prep_fetch)
+        elif self.res:
+            g = self.gather_from(self.sbufs, base, tokens)
+            rdx.prepare(self.keys, kc, g, unroll=4)
+        else:
+            self.fetch_and_prepare(rs, tokens, chosen)
+
+        next_ack = self.send_ack(wave + 1, ack_in)
+        if self.res and self.buffers == 1:
+            need = (nr < self.rows) & (cur <= nr)
+            cur = lax.cond(need, lambda _: self.read_ready(), lambda c: c, cur)
+            npf = self.pf_row(nr, 0, cur)
+        sel = rdx.threshold(self.keys, kc, self.k)
+        self.wait_prev_out(row_id)
+        emit_ids = lambda i: self.expand_ids(self.bids, self.fblk, i)[1]  # noqa: E731
+        rdx.emit(self.keys, kc, self.k, sel, self.out, emit_ids)
+        _acopy(self.out, self.out_ref.at[row_id], self.o_sem)
+        return cur, npf, next_ack
+
+    def step_row(self, state):
+        row_id, wave, seen, pf, ack_in = state
+        slot, rs = wave % self.buffers, self.rslot(row_id)
+        tokens, nr = self.scalar(self.lims, row_id), row_id + self.stride
+        long_args = (row_id, nr, wave, seen, pf, ack_in, slot, rs, tokens)
+        if self.skip:
+            short_args = (row_id, nr, wave, seen, ack_in, tokens)
+            res = lax.cond(
+                tokens <= self.k,
+                lambda: self._emit_short(*short_args),
+                lambda: self._select_long(*long_args),
+            )
+        else:
+            res = self._select_long(*long_args)
+        return nr, wave + 1, *res
+
+    def run(self):
+        _acopy(self.l_ref, self.lims, self.l_sem).wait()
+        init = (self.first, _i32(0), _i32(0), jnp.bool_(False), jnp.bool_(False))
+        _, _, _, _, ack_in = lax.while_loop(
+            lambda s: s[0] < self.rows, self.step_row, init
+        )
+        last = self.first + ((self.rows - 1 - self.first) // self.stride) * self.stride
+        pl.when(self.first < self.rows)(
+            lambda: _dma(self.out, self.out_ref.at[last], self.o_sem).wait()
+        )
+        if self.wrap:
+            self.send_ack(_i32(_ACK_DONE_SENTINEL), ack_in, wait=True)
+
+
+def _build_sc_kernel(p: _Plan, rows: int, k: int, publish: int, skip_short: bool):
+    sc, lanes, align, sp = p.sc, p.sc.num_lanes, p.info.num_lanes, p.sp
+    fold, fine = p.sel_block // p.max_block, sp.fblk != p.sel_block
+    skip = skip_short and (not publish or pl.cdiv(k, sp.fblk) <= publish)
+    cache = fine or (p.given and fold == 1 and not publish)
+    mchunk = _chunk_size(sp.bw)
+    staged = fold * mchunk if fold > 1 else lanes
+    s_words = sp.buffers * p.capacity if sp.resident else staged
+    avail = sc.vmem_capacity_bytes // 4 - sp.fixed_words - align * lanes
+    units = min(p.capacity // align, avail // (align + align // p.max_block))
+    cap = units * align if cache else 0
+    fslots = _align(cap // p.max_block, align)
+    awords = max(sp.bw + s_words + sp.fetched_words, cap + fslots) if cache else 0
+    if fine and cap + fslots >= sp.bw + 2 * staged + sp.fetched_words:
+        s_words = 2 * staged
+    fchunk = max(align, min(staged, mchunk * (s_words // (2 * mchunk))))
+
+    lens = (BLOCK_RADIX_BUCKETS, sp.saved_hist_words, sp.blocks, sp.keys_words)
+    sc_bufs = (*map(_v, (*lens, k, sp.limit_words, align)),)
+    if cache:
+        sc_dyn: tuple[Any, ...] = (_v(awords, _f32),)
     else:
-        scratch_types["score_buffers"] = pltpu.VMEM((score_words,), jnp.float32)
-        scratch_types["maxima"] = pltpu.VMEM((block_width,), jnp.float32)
-        scratch_types["fetched"] = pltpu.VMEM((fetched_words,), jnp.float32)
-    if use_ring_wrap:
-        scratch_types["ack_vmem"] = pltpu.VMEM((alignment,), jnp.int32)
-        scratch_types["ack_sem"] = pltpu.SemaphoreType.DMA
-
-    out_types = [jax.ShapeDtypeStruct((rows, k), jnp.int32)]
-    if publish:
-        out_types.append(jax.ShapeDtypeStruct((rows, publish), jnp.int32))
+        sc_dyn = (_v(s_words, _f32), _v(sp.bw, _f32), _v(sp.fetched_words, _f32))
+    sems = (_DMA((2,)), _DMA, _DMA, _DMA, _DMA, _DMA((2,)), _DMA)
+    scratch: dict[str, Any] = {"bufs": sc_bufs, "sems": sems, "dyn": sc_dyn}
+    if p.wrap:
+        scratch["ack"] = (_v(align), _DMA)
+    sds = jax.ShapeDtypeStruct
+    out_t = (sds((rows, k), _i32), *((sds((rows, publish), _i32),) if publish else ()))
     mesh = plsc.VectorSubcoreMesh(
-        core_axis_name="core",
-        subcore_axis_name="subcore",
-        num_cores=plan_info["sc_num_cores"],
+        core_axis_name="core", subcore_axis_name="subcore", num_cores=sc.num_cores
     )
+    m0 = (p, rows, k, publish, skip, cache)
+    meta = (*m0, s_words, cap, fslots, fchunk, mesh.num_subcores)
 
-    def sc_body(
-        score_ref,
-        length_ref,
-        *refs,
-        histogram,
-        saved_hist,
-        block_ids,
-        keys,
-        output,
-        limits,
-        ready_vmem,
-        score_sems,
-        maxima_sem,
-        output_sem,
-        length_sem,
-        publish_sem,
-        fetch_sems,
-        ready_sem,
-        arena=None,
-        score_buffers=None,
-        maxima=None,
-        fetched=None,
-        ack_vmem=None,
-        ack_sem=None,
-    ):
-        idx = 0
-        maxima_ref = refs[idx] if given else None
-        idx += int(given)
-        ready_ref = refs[idx]
-        idx += 1
-        ack_ref = refs[idx] if use_ring_wrap else None
-        idx += int(use_ring_wrap)
-        out_ref, publish_refs = refs[idx], refs[idx + 1 :]
+    def sc_body(s_ref, l_ref, *refs, bufs, sems, dyn, ack=None):
+        _ScKernel(meta, s_ref, l_ref, refs, bufs, sems, dyn, ack).run()
 
-        if cache_live_scores:
-            assert arena is not None
-            maxima = arena.at[pl.ds(0, block_width)]
-            score_buffers = arena.at[pl.ds(block_width, score_words)]
-            fetched = arena.at[pl.ds(block_width + score_words, fetched_words)]
-        assert maxima is not None and score_buffers is not None and fetched is not None
-
-        radix = Radix(histogram, lanes)
-        first = jax.lax.axis_index("core") * mesh.num_subcores + jax.lax.axis_index(
-            "subcore"
-        )
-        span = lanes * block_size
-        prefetch_maxima = given and fold == 1
-        wait_step = alignment // math.gcd(alignment, fetch_block)
-        wait_words_unit = wait_step * fetch_block
-
-        def ring_slot(row_id):
-            return row_id % ring_rows if use_ring_wrap else row_id
-
-        def block_max(window, size):
-            offsets = radix.lane_ids * size
-            vals = plsc.load_gather(window, [offsets])
-            for j in range(1, size):
-                vals = jnp.maximum(vals, plsc.load_gather(window, [offsets + j]))
-            return vals
-
-        def scalar(ref, index):
-            return plsc.load_gather(ref, [jnp.full(lanes, index, jnp.int32)])[0]
-
-        def read_ready():
-            pltpu.async_copy(ready_ref, ready_vmem, ready_sem).wait()
-            return ready_vmem[pl.ds(0, lanes)][0]
-
-        def wait_row_ready(target_row, seen_ready, row_tokens):
-            def do_poll(_):
-                init_reps = jnp.clip(row_tokens >> 16, 1, _POLL_MAX_REPS)
-
-                def poll_exp(loop_state):
-                    _, reps = loop_state
-                    pl.loop(0, reps)(lambda _: pl.delay(_POLL_DELAY_NS))
-                    return read_ready(), jnp.minimum(reps * 2, _POLL_MAX_REPS)
-
-                val, _ = lax.while_loop(
-                    lambda s: s[0] <= target_row, poll_exp, (read_ready(), init_reps)
-                )
-                return val
-
-            return lax.cond(
-                seen_ready > target_row, lambda cur: cur, do_poll, seen_ready
-            )
-
-        def refresh_ready(next_row, seen_ready):
-            need = (next_row < rows) & (seen_ready <= next_row)
-            return lax.cond(need, lambda _: read_ready(), lambda cur: cur, seen_ready)
-
-        def send_ack(val, ack_inflight, *, wait=False):
-            if not use_ring_wrap:
-                return jnp.bool_(False)
-            assert ack_vmem is not None and ack_ref is not None and ack_sem is not None
-            copy = pltpu.make_async_copy(ack_vmem, ack_ref.at[first], ack_sem)
-            pl.when(ack_inflight)(copy.wait)
-            for start in range(0, alignment, lanes):
-                ack_vmem[pl.ds(start, lanes)] = jnp.full((lanes,), val, jnp.int32)
-            copy.start()
-            if wait:
-                copy.wait()
-                return jnp.bool_(False)
-            return jnp.bool_(True)
-
-        def copy_fetch_block(r_slot, dst, dst_slot, block, sem):
-            return pltpu.make_async_copy(
-                score_ref.at[r_slot, pl.ds(block * fetch_block, fetch_block)],
-                dst.at[pl.ds(dst_slot * fetch_block, fetch_block)],
-                sem,
-            )
-
-        def issue_fetch_batch(r_slot, dst, start, count, sem):
-            full = (count // lanes) * lanes
-
-            @pl.loop(0, full, step=lanes)
-            def issue_vec(offset):
-                ids_vec = block_ids[pl.ds(start + offset, lanes)]
-                for j in range(lanes):
-                    copy_fetch_block(r_slot, dst, offset + j, ids_vec[j], sem).start()
-
-            @pl.loop(full, count)
-            def issue_tail(offset):
-                copy_fetch_block(
-                    r_slot, dst, offset, scalar(block_ids, start + offset), sem
-                ).start()
-
-        def wait_fetch_batch(r_slot, dst, count, sem):
-            aligned_groups = count // wait_step
-            aligned = aligned_groups * wait_step
-            words = aligned_groups * wait_words_unit
-            pl.when(aligned > 0)(
-                lambda: pltpu.make_async_copy(
-                    score_ref.at[r_slot, pl.ds(0, words)],
-                    dst.at[pl.ds(0, words)],
-                    sem,
-                ).wait()
-            )
-            pl.loop(aligned, count)(
-                lambda _: copy_fetch_block(r_slot, dst, 0, 0, sem).wait()
-            )
-
-        def expand_block_ids(parents, size, i):
-            shift = size.bit_length() - 1
-            parent = plsc.load_gather(
-                parents, [i * (lanes >> shift) + (radix.lane_ids >> shift)]
-            )
-            return parent, (parent << shift) | (radix.lane_ids & (size - 1))
-
-        def row_copy(r_slot, buf_slot):
-            return pltpu.make_async_copy(
-                score_ref.at[r_slot],
-                score_buffers.at[pl.ds(buf_slot * width, width)],
-                score_sems.at[buf_slot],
-            )
-
-        def maybe_prefetch_row(next_row, buf_slot, seen_ready):
-            if not resident:
-                return jnp.bool_(False)
-
-            def do_pf():
-                next_tok = scalar(limits, next_row)
-                do_copy = next_tok > k if skip_short else jnp.bool_(True)
-                pl.when(do_copy)(
-                    lambda: row_copy(ring_slot(next_row), buf_slot).start()
-                )
-                return do_copy
-
-            return lax.cond(
-                (next_row < rows) & (seen_ready > next_row),
-                do_pf,
-                lambda: jnp.bool_(False),
-            )
-
-        def maxima_copy(r_slot, tok):
-            assert maxima_ref is not None
-            size = pl.cdiv(pl.cdiv(tok, block_size), alignment) * alignment
-            return pltpu.make_async_copy(
-                maxima_ref.at[r_slot, pl.ds(0, size)],
-                maxima.at[pl.ds(0, size)],
-                maxima_sem,
-            )
-
-        def maybe_prefetch_maxima(next_row, seen_ready):
-            if not prefetch_maxima:
-                return jnp.bool_(False)
-
-            def do_pf():
-                next_tok = scalar(limits, next_row)
-                need = next_tok > 0
-                if skip_short:
-                    need = need & (next_tok > k)
-                if cache_live_scores:
-                    need = need & (next_tok > capacity)
-                pl.when(need)(
-                    lambda: maxima_copy(ring_slot(next_row), next_tok).start()
-                )
-                return need
-
-            return lax.cond(
-                (next_row < rows) & (seen_ready > next_row),
-                do_pf,
-                lambda: jnp.bool_(False),
-            )
-
-        def patch_last_block_chunk(ref, live_blocks, force_last):
-            @pl.when(live_blocks > 0)
-            def patch():
-                last = pl.cdiv(live_blocks, lanes) - 1
-                pos = radix.positions(last)
-                window = pl.ds(last * lanes, lanes)
-                vals = ref[window]
-                if force_last:
-                    vals = jnp.where(pos == live_blocks - 1, jnp.inf, vals)
-                ref[window] = jnp.where(pos < live_blocks, vals, -jnp.inf)
-
-        def stream_folded_maxima(r_slot, elements):
-            assert maxima_ref is not None
-            reads = pl.cdiv(elements, fold_chunk)
-
-            def read(c, s):
-                return pltpu.make_async_copy(
-                    maxima_ref.at[r_slot, pl.ds(c * fold_chunk, fold_chunk)],
-                    score_buffers.at[pl.ds(s * fold_chunk, fold_chunk)],
-                    score_sems.at[s],
-                )
-
-            pl.when(reads > 0)(lambda: read(0, 0).start())
-
-            @pl.loop(0, reads)
-            def reduce_chunk(c):
-                s = c % 2
-                read(c, s).wait()
-                pl.when(c + 1 < reads)(lambda: read(c + 1, 1 - s).start())
-                span_local = lanes * fold
-
-                @plsc.parallel_loop(0, fold_chunk // span_local, unroll=8)
-                def reduce_vec(i):
-                    window = score_buffers.at[
-                        pl.ds(s * fold_chunk + i * span_local, span_local)
-                    ]
-                    maxima[pl.ds(c * (fold_chunk // fold) + i * lanes, lanes)] = (
-                        block_max(window, fold)
-                    )
-
-        def select_and_publish_fine(row_id, r_slot, tokens, parents, count):
-            assert maxima_ref is not None
-            live = pl.cdiv(tokens, maxima_block)
-            child_chunks = pl.cdiv(count * fold, lanes)
-
-            def child_ids(i):
-                return expand_block_ids(parents, fold, i)[1]
-
-            @pl.loop(0, pl.cdiv(live, block_width))
-            def read_slice(c):
-                start = c * block_width
-                size = (
-                    pl.cdiv(jnp.minimum(live - start, block_width), alignment)
-                    * alignment
-                )
-                pltpu.async_copy(
-                    maxima_ref.at[r_slot, pl.ds(start, size)],
-                    maxima.at[pl.ds(0, size)],
-                    maxima_sem,
-                ).wait()
-
-                @plsc.parallel_loop(0, child_chunks, unroll=4)
-                def gather(i):
-                    ids = child_ids(i)
-                    offset = ids - start
-                    values = plsc.load_gather(maxima, [jnp.clip(offset, 0, size - 1)])
-                    valid = (offset >= 0) & (offset < block_width) & (ids < live)
-                    values = jnp.where(ids == live - 1, jnp.inf, values)
-                    window = pl.ds(i * lanes, lanes)
-                    prev = jnp.where(c == 0, -jnp.inf, fetched[window])
-                    fetched[window] = jnp.where(valid, values, prev)
-
-            radix.prepare(
-                fetched,
-                child_chunks,
-                lambda i: fetched[pl.ds(i * lanes, lanes)],
-                unroll=8,
-            )
-            (publish_ref,) = publish_refs
-            if publish < fetch_limit:
-                published = keys.at[
-                    pl.ds(pl.cdiv(blocks, alignment) * alignment, publish)
-                ]
-                radix.select(
-                    fetched,
-                    child_chunks,
-                    published,
-                    child_ids,
-                    saved_histogram=saved_hist,
-                )
-                pub_copy = pltpu.async_copy(
-                    published, publish_ref.at[row_id], publish_sem
-                )
-                count = radix.select(fetched, child_chunks, block_ids, child_ids)
-                pub_copy.wait()
-            else:
-                count = radix.select(
-                    fetched,
-                    child_chunks,
-                    block_ids,
-                    child_ids,
-                    saved_histogram=saved_hist if fetch_limit < publish else None,
-                )
-                pltpu.async_copy(block_ids, publish_ref.at[row_id], publish_sem).wait()
-                if fetch_limit < publish:
-
-                    @pl.when(count > fetch_limit)
-                    def _trim_fine_blocks():
-                        radix.select(
-                            fetched,
-                            child_chunks,
-                            block_ids.at[pl.ds(0, fetch_limit)],
-                            child_ids,
-                        )
-
-            return jnp.minimum(count, fetch_limit)
-
-        def publish_ids(values, chunks, row_id):
-            published = keys.at[pl.ds(0, publish)]
-            radix.select(values, chunks, published, saved_histogram=saved_hist)
-            return pltpu.async_copy(published, publish_refs[0].at[row_id], publish_sem)
-
-        def wait_prev_out(row_id):
-            pl.when(row_id > first)(
-                lambda: pltpu.make_async_copy(
-                    output, out_ref.at[row_id - stride], output_sem
-                ).wait()
-            )
-
-        pltpu.async_copy(length_ref, limits, length_sem).wait()
-
-        def step_row(state):
-            row_id, wave, seen_ready, prefetched, ack_inflight = state
-            slot = wave % buffers
-            r_slot = ring_slot(row_id)
-            tokens = scalar(limits, row_id)
-            base = slot * width
-
-            def emit_short_row():
-                next_pf = (
-                    maybe_prefetch_row(row_id + stride, 0, seen_ready)
-                    if (resident and buffers == 1)
-                    else maybe_prefetch_maxima(row_id + stride, seen_ready)
-                )
-                next_ack = send_ack(wave + 1, ack_inflight)
-                publish_copy = None
-                if publish:
-                    live_blocks = pl.cdiv(tokens, fetch_block)
-                    published = keys.at[pl.ds(0, publish)]
-
-                    @plsc.parallel_loop(0, publish // lanes, unroll=8)
-                    def fill_published(i):
-                        ids = radix.positions(i)
-                        published[pl.ds(i * lanes, lanes)] = jnp.where(
-                            ids < live_blocks, ids, -1
-                        )
-
-                    publish_copy = pltpu.async_copy(
-                        published, publish_refs[0].at[row_id], publish_sem
-                    )
-                wait_prev_out(row_id)
-
-                @plsc.parallel_loop(0, k // lanes, unroll=8)
-                def fill_output(i):
-                    ids = radix.positions(i)
-                    output[pl.ds(i * lanes, lanes)] = jnp.where(ids < tokens, ids, -1)
-
-                pltpu.async_copy(output, out_ref.at[row_id], output_sem)
-                if publish_copy is not None:
-                    publish_copy.wait()
-                return seen_ready, next_pf, next_ack
-
-            def select_long_row():
-                cur_ready = wait_row_ready(row_id, seen_ready, tokens)
-                if resident:
-                    pl.when(jnp.logical_not(prefetched))(
-                        lambda: row_copy(r_slot, slot).start()
-                    )
-                    row_copy(r_slot, slot).wait()
-                next_pf = (
-                    maybe_prefetch_row(row_id + stride, 1 - slot, cur_ready)
-                    if (resident and buffers == 2)
-                    else jnp.bool_(False)
-                )
-
-                def shortlist_blocks():
-                    live_blocks = pl.cdiv(tokens, block_size)
-                    block_chunks = pl.cdiv(live_blocks, lanes)
-                    if prefetch_maxima:
-
-                        @pl.when(tokens > 0)
-                        def ensure_maxima():
-                            pl.when(jnp.logical_not(prefetched))(
-                                lambda: maxima_copy(r_slot, tokens).start()
-                            )
-                            maxima_copy(r_slot, tokens).wait()
-
-                    elif given:
-                        stream_folded_maxima(r_slot, pl.cdiv(tokens, maxima_block))
-
-                    if resident:
-
-                        def block_values(i):
-                            positions = radix.positions(i)
-                            values = block_max(
-                                score_buffers.at[pl.ds(base + i * span, span)],
-                                block_size,
-                            )
-                            if publish:
-                                values = jnp.where(
-                                    positions == live_blocks - 1, jnp.inf, values
-                                )
-                            return jnp.where(positions < live_blocks, values, -jnp.inf)
-
-                        radix.prepare(maxima, block_chunks, block_values, unroll=8)
-                    else:
-                        patch_last_block_chunk(maxima, live_blocks, bool(publish))
-                        radix.prepare(
-                            maxima,
-                            block_chunks,
-                            lambda i: maxima[pl.ds(i * lanes, lanes)],
-                            unroll=8,
-                        )
-                    publish_copy = (
-                        publish_ids(maxima, block_chunks, row_id)
-                        if (publish and not fine)
-                        else None
-                    )
-                    parents = keys.at[pl.ds(0, blocks)] if fine else block_ids
-                    chosen = radix.select(maxima, block_chunks, parents)
-                    if fine:
-                        chosen = select_and_publish_fine(
-                            row_id, r_slot, tokens, parents, chosen
-                        )
-                    pf_after = (
-                        maybe_prefetch_maxima(row_id + stride, cur_ready)
-                        if prefetch_maxima
-                        else next_pf
-                    )
-                    if publish_copy is not None:
-                        publish_copy.wait()
-                    return chosen, pf_after
-
-                def shortlist_resident():
-                    assert maxima_ref is not None and arena is not None
-                    live_blocks = pl.cdiv(tokens, maxima_block)
-                    chunks = pl.cdiv(live_blocks, lanes)
-                    scores_size = pl.cdiv(tokens, alignment) * alignment
-                    maxima_size = pl.cdiv(live_blocks, alignment) * alignment
-                    read = pltpu.make_async_copy(
-                        score_ref.at[r_slot, pl.ds(0, scores_size)],
-                        arena.at[pl.ds(fine_slots, scores_size)],
-                        score_sems.at[0],
-                    )
-
-                    @pl.when(tokens > 0)
-                    def preload():
-                        read.start()
-                        pltpu.async_copy(
-                            maxima_ref.at[r_slot, pl.ds(0, maxima_size)],
-                            arena.at[pl.ds(0, maxima_size)],
-                            maxima_sem,
-                        ).wait()
-
-                    staged_max = arena.at[pl.ds(0, fine_slots)]
-                    patch_last_block_chunk(staged_max, live_blocks, bool(publish))
-                    radix.prepare(
-                        staged_max,
-                        chunks,
-                        lambda i: staged_max[pl.ds(i * lanes, lanes)],
-                        unroll=8,
-                    )
-                    publish_copy = (
-                        publish_ids(staged_max, chunks, row_id) if publish else None
-                    )
-                    chosen = radix.select(
-                        staged_max, chunks, block_ids.at[pl.ds(0, fetch_limit)]
-                    )
-                    if publish_copy is not None:
-                        publish_copy.wait()
-                    pl.when(tokens > 0)(read.wait)
-                    return chosen, next_pf
-
-                fits = tokens <= capacity
-                chosen_blocks, next_pf = (
-                    jax.lax.cond(fits, shortlist_resident, shortlist_blocks)
-                    if cache_live_scores
-                    else shortlist_blocks()
-                )
-
-                def owners(i):
-                    return expand_block_ids(block_ids, fetch_block, i)
-
-                key_chunks = pl.cdiv(chosen_blocks * fetch_block, lanes)
-
-                def fetch_and_prepare():
-                    radix.clear()
-                    batches = pl.cdiv(chosen_blocks, batch_blocks)
-                    shift = fetch_block.bit_length() - 1
-                    lane_off = radix.lane_ids & (fetch_block - 1)
-                    lane_blk = radix.lane_ids >> shift
-                    batch_chunk_stride = batch_keys // lanes
-
-                    def buf_for(s):
-                        return fetched.at[pl.ds(s * batch_keys, batch_keys)]
-
-                    def batch_count(b):
-                        return jnp.minimum(
-                            batch_blocks, chosen_blocks - b * batch_blocks
-                        )
-
-                    @pl.when(batches > 0)
-                    def run():
-                        issue_fetch_batch(
-                            r_slot, buf_for(0), 0, batch_count(0), fetch_sems.at[0]
-                        )
-
-                        @pl.loop(0, batches)
-                        def step(b):
-                            s, start, count = b % 2, b * batch_blocks, batch_count(b)
-                            next_b = b + 1
-                            pl.when(next_b < batches)(
-                                lambda: issue_fetch_batch(
-                                    r_slot,
-                                    buf_for(1 - s),
-                                    next_b * batch_blocks,
-                                    batch_count(next_b),
-                                    fetch_sems.at[1 - s],
-                                )
-                            )
-                            buf = buf_for(s)
-                            wait_fetch_batch(r_slot, buf, count, fetch_sems.at[s])
-                            n_keys = count * fetch_block
-                            n_chunks = pl.cdiv(n_keys, lanes)
-
-                            @pl.when(next_b == batches)
-                            def mask_tail():
-                                last_c = n_chunks - 1
-                                local_pos = last_c * lanes + radix.lane_ids
-                                in_batch = local_pos < n_keys
-                                blk_slot = start + last_c * (lanes >> shift) + lane_blk
-                                owner = plsc.load_gather(
-                                    block_ids, [jnp.where(in_batch, blk_slot, 0)]
-                                )
-                                ids = (owner << shift) | lane_off
-                                valid = in_batch & (owner >= 0) & (ids < tokens)
-                                window = pl.ds(last_c * lanes, lanes)
-                                buf[window] = jnp.where(valid, buf[window], -jnp.inf)
-
-                            radix.stage_chunks(
-                                keys,
-                                b * batch_chunk_stride,
-                                n_chunks,
-                                lambda i: buf[pl.ds(i * lanes, lanes)],
-                                unroll=8,
-                            )
-
-                def gather_from(src_buf, offset):
-                    def _vals(i):
-                        owner, ids = owners(i)
-                        valid = (owner >= 0) & (ids < tokens)
-                        vals = plsc.load_gather(
-                            src_buf, [offset + jnp.where(valid, ids, 0)]
-                        )
-                        return jnp.where(valid, vals, -jnp.inf)
-
-                    return _vals
-
-                if cache_live_scores:
-                    assert arena is not None
-                    next_pf = jax.lax.cond(
-                        fits,
-                        lambda: (
-                            radix.prepare(
-                                keys,
-                                key_chunks,
-                                gather_from(arena, fine_slots),
-                                unroll=4,
-                            ),
-                            maybe_prefetch_maxima(row_id + stride, cur_ready),
-                        )[1],
-                        lambda: (fetch_and_prepare(), next_pf)[1],
-                    )
-                elif resident:
-                    radix.prepare(
-                        keys, key_chunks, gather_from(score_buffers, base), unroll=4
-                    )
-                else:
-                    fetch_and_prepare()
-
-                next_ack = send_ack(wave + 1, ack_inflight)
-                if resident and buffers == 1:
-                    cur_ready = refresh_ready(row_id + stride, cur_ready)
-                    next_pf = maybe_prefetch_row(row_id + stride, 0, cur_ready)
-
-                selection = radix.threshold(keys, key_chunks, k)
-                wait_prev_out(row_id)
-                radix.emit(
-                    keys, key_chunks, k, selection, output, lambda i: owners(i)[1]
-                )
-                pltpu.async_copy(output, out_ref.at[row_id], output_sem)
-                return cur_ready, next_pf, next_ack
-
-            res = (
-                jax.lax.cond(tokens <= k, emit_short_row, select_long_row)
-                if skip_short
-                else select_long_row()
-            )
-            return row_id + stride, wave + 1, *res
-
-        init_state = (
-            first,
-            jnp.int32(0),
-            jnp.int32(0),
-            jnp.bool_(False),
-            jnp.bool_(False),
-        )
-        _, _, _, _, ack_inflight = lax.while_loop(
-            lambda s: s[0] < rows, step_row, init_state
-        )
-
-        @pl.when(first < rows)
-        def drain_output():
-            last_row = first + ((rows - 1 - first) // stride) * stride
-            pltpu.make_async_copy(output, out_ref.at[last_row], output_sem).wait()
-
-        if use_ring_wrap:
-            send_ack(jnp.int32(_ACK_DONE_SENTINEL), ack_inflight, wait=True)
-
+    cp = pltpu.CompilerParams(has_side_effects=False, needs_layout_passes=False)
     return pl.kernel(
         sc_body,
-        out_type=tuple(out_types),
+        out_t,
         mesh=mesh,
-        scratch_types=scratch_types,
-        compiler_params=pltpu.CompilerParams(
-            has_side_effects=False, needs_layout_passes=False
-        ),
+        scratch_types=scratch,
+        compiler_params=cp,
         name="block_topk",
     )
 
@@ -1609,141 +1205,78 @@ def fused_score_and_block_topk(
     tokens = q.shape[0]
     banks = kv_cache if isinstance(kv_cache, tuple) else (kv_cache,)
     layout.validate(tuple(b.shape[0] for b in banks))
-    plan_info = _selection_and_ring_plan(
+    p = _selection_and_ring_plan(
         tokens, width, topk, maxima_block, publish, query_size, layout
     )
-    if plan_info is None:
+    if p is None:
         raise ValueError(
             "Unsupported fused_score_and_block_topk shapes: "
             f"tokens={tokens}, width={width}, topk={topk}, publish={publish}"
         )
 
-    info: pltpu.TpuInfo = plan_info["info"]
-    lanes = info.num_lanes
-    key_tile: int = plan_info["key_tile"]
-    capacity: int = plan_info["capacity"]
-    ring_rows: int = plan_info["ring_rows"]
-    stride: int = plan_info["stride"]
-    use_ring_wrap: bool = plan_info["use_ring_wrap"]
-    given: bool = plan_info["given"]
-    block_width, _, _, fetch_block, _, _ = plan_info["sc_plan"]
-    fold = plan_info["selection_block"] // maxima_block
-    effective_skip_short = skip_short_rows and (
-        not publish or pl.cdiv(topk, fetch_block) <= publish
-    )
-
+    lanes, cap, wrap = p.info.num_lanes, p.capacity, p.wrap
+    eff_skip = skip_short_rows and (not publish or pl.cdiv(topk, p.sp.fblk) <= publish)
     row_shift = 4 if max(b.shape[0] for b in banks) <= 1 << 27 else 2
     table, valid_pages = common._dense_page_table(
-        page_table, layout, banks[0].shape[0], capacity, key_tile, lanes, row_shift
+        page_table, layout, banks[0].shape[0], cap, p.key_tile, lanes, row_shift
     )
-    sc_lengths = jnp.clip(lengths.astype(jnp.int32), 0, capacity)
-    sc_token_lengths = jnp.pad(sc_lengths, (0, _length_words(tokens) - tokens))
-    offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens).at[-1].set(tokens)
-    offsets_padded = _pad_1d(offsets, lanes, fill=tokens)
-    valid_pages_padded = _pad_1d(valid_pages.astype(jnp.int32), lanes, fill=0)
+    sc_lens = _pad_1d(jnp.clip(lengths.astype(_i32), 0, cap), lanes)
+    offsets = _pad_1d(
+        jnp.minimum(query_start_loc.astype(_i32), tokens).at[-1].set(tokens),
+        lanes,
+        fill=tokens,
+    )
+    valid_pad = _pad_1d(valid_pages.astype(_i32), lanes)
+    w_f32, w_rows = weights.astype(_f32), _align(tokens, p.info.num_sublanes)
+    if w_rows > tokens:
+        w_f32 = jnp.pad(w_f32, ((0, w_rows - tokens), (0, 0)))
 
-    weights_f32 = weights.astype(jnp.float32)
-    weights_padded_rows = pl.cdiv(tokens, info.num_sublanes) * info.num_sublanes
-    if weights_padded_rows > tokens:
-        weights_f32 = jnp.pad(weights_f32, ((0, weights_padded_rows - tokens), (0, 0)))
-
+    slens = (offsets.shape[0], sc_lens.shape[0], valid_pad.shape[0])
+    s0 = (tokens, page_table.shape[0], len(banks), table.shape[-1])
     tc_call = _build_tc_kernel(
-        plan_info=plan_info,
-        layout=layout,
-        tokens=tokens,
-        num_reqs=page_table.shape[0],
-        num_banks=len(banks),
-        table_shape=table.shape,
-        q_dtype=q.dtype,
-        row_shift=row_shift,
-        offsets_padded_len=offsets_padded.shape[0],
-        lengths_padded_len=sc_token_lengths.shape[0],
-        valid_pages_padded_len=valid_pages_padded.shape[0],
-        weights_padded_rows=weights_padded_rows,
-        skip_short_threshold=topk if effective_skip_short else 0,
+        p, layout, (*s0, q.dtype, row_shift, slens, w_rows), topk if eff_skip else 0
     )
-    sc_call = _build_sc_kernel(
-        plan_info=plan_info,
-        rows=tokens,
-        k=topk,
-        publish=publish,
-        skip_short_rows=effective_skip_short,
+    sc_call = _build_sc_kernel(p, tokens, topk, publish, eff_skip)
+
+    scores_ring = lax.empty((p.ring_rows, cap), _f32)
+    mcols = 0
+    if p.given:
+        mcols = max(cap // maxima_block, (p.sel_block // maxima_block) * p.sp.bw)
+    maxima_ring = lax.empty((p.ring_rows, mcols), _f32) if p.given else None
+    sds = jax.ShapeDtypeStruct
+    out_t = (
+        sds((tokens, topk), _i32),
+        *((sds((tokens, publish), _i32),) if publish else ()),
     )
 
-    scores_ring = lax.empty((ring_rows, capacity), jnp.float32)
-    maxima_cols = max(capacity // maxima_block, fold * block_width) if given else 0
-    maxima_ring = lax.empty((ring_rows, maxima_cols), jnp.float32) if given else None
-
-    sc_out_shapes = (jax.ShapeDtypeStruct((tokens, topk), jnp.int32),)
-    if publish:
-        sc_out_shapes += (jax.ShapeDtypeStruct((tokens, publish), jnp.int32),)
-
-    # Tie the single-iteration while_loop predicate to all inputs and the
-    # pre-allocated ring buffers so XLA cannot fold the loop away (its body
-    # isolates per-invocation ready_h/ack_h zeroing from LICM/CSE across layers
-    # or lax.scan) or hoist either kernel ahead of input producers.
-    barrier_inputs = (
-        jnp.bool_(True),
-        q,
-        weights_f32,
-        banks,
-        table,
-        offsets_padded,
-        valid_pages_padded,
-        sc_token_lengths,
-        scores_ring,
-        *((maxima_ring,) if maxima_ring is not None else ()),
-    )
-    start = lax.optimization_barrier(barrier_inputs)[0]
+    # Tie the single-iteration while_loop predicate to all inputs and ring buffers
+    # so XLA cannot fold the loop away (its body isolates ready_h/ack_h zeroing
+    # from LICM/CSE across layers or lax.scan) or hoist kernels past producers.
+    opt_max = (maxima_ring,) if maxima_ring is not None else ()
+    b0 = (jnp.bool_(True), q, w_f32, banks, table, offsets)
+    start = lax.optimization_barrier((*b0, valid_pad, sc_lens, scores_ring, *opt_max))[
+        0
+    ]
 
     def launch(loop_state):
         def pin(x):
             return pltpu.with_memory_space_constraint(x, pltpu.HBM)
 
-        # Anchor zeroed handshake buffers inside the loop body so XLA cannot CSE
-        # or LICM-hoist them across layers, lax.scan, or outer benchmark loops.
-        zero_i32 = lax.optimization_barrier(
-            (jnp.int32(0), loop_state[0], q, sc_token_lengths)
-        )[0]
-        scores_h = pin(scores_ring)
-        lengths_h = pin(sc_token_lengths)
+        zero_i32 = lax.optimization_barrier((_i32(0), loop_state[0], q, sc_lens))[0]
+        scores_h, lens_h = pin(scores_ring), pin(sc_lens)
         ready_h = pin(jnp.broadcast_to(zero_i32, (lanes,)))
-        maxima_h = pin(maxima_ring) if maxima_ring is not None else None
-        ack_h = (
-            pin(jnp.broadcast_to(zero_i32, (stride, lanes))) if use_ring_wrap else None
-        )
-
-        sc_args = [
-            scores_h,
-            lengths_h,
-            *((maxima_h,) if maxima_h is not None else ()),
-            ready_h,
-            *((ack_h,) if ack_h is not None else ()),
-        ]
-        tc_args = [
-            pin(q),
-            pin(weights_f32),
-            *(pin(b) for b in banks),
-            pin(table),
-            pin(offsets_padded),
-            lengths_h,
-            pin(valid_pages_padded),
-            scores_h,
-            *((maxima_h,) if maxima_h is not None else ()),
-            ready_h,
-            *((ack_h,) if ack_h is not None else ()),
-        ]
-
-        group_id = str(streamindex_config.reserve_scheduling_group_ids(1))
-        with set_xla_metadata(_scheduling_group_id=group_id):
-            sc_out = sc_call(*sc_args)
-            (tc_dummy,) = tc_call(*tc_args)
+        max_opt = (pin(maxima_ring),) if maxima_ring is not None else ()
+        ack_opt = (pin(jnp.broadcast_to(zero_i32, (p.stride, lanes))),) if wrap else ()
+        shared = (scores_h, *max_opt, ready_h, *ack_opt)
+        tc_head = tuple(map(pin, (q, w_f32, *banks, table, offsets)))
+        gid = str(streamindex_config.reserve_scheduling_group_ids(1))
+        with set_xla_metadata(_scheduling_group_id=gid):
+            sc_out = sc_call(scores_h, lens_h, *max_opt, ready_h, *ack_opt)
+            (tc_dummy,) = tc_call(*tc_head, lens_h, pin(valid_pad), *shared)
         # Bind tc_dummy[0] (always 0) into sc_out[0] via an in-place update so
-        # XLA cannot DCE the pure tc_call (optimization_barrier alone is
-        # stripped before late HloDCE).
-        sc_out = (sc_out[0].at[0, 0].add(tc_dummy[0]), *sc_out[1:])
-        return False, sc_out
+        # XLA cannot DCE the pure tc_call.
+        return False, (sc_out[0].at[0, 0].add(tc_dummy[0]), *sc_out[1:])
 
-    init_sc_out = tuple(lax.empty(s.shape, s.dtype) for s in sc_out_shapes)
-    _, sc_out = lax.while_loop(lambda state: state[0], launch, (start, init_sc_out))
+    init_out = tuple(lax.empty(s.shape, s.dtype) for s in out_t)
+    _, sc_out = lax.while_loop(lambda s: s[0], launch, (start, init_out))
     return sc_out if publish else sc_out[0]
