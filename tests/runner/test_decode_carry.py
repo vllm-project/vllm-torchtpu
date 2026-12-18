@@ -98,23 +98,39 @@ def test_off_never_carries_records_or_tags():
     assert res.decode_carry_seq is None
 
 
+def _mrope_buffer(cpu):
+    """The host side of a CpuGpuBuffer built with_numpy, as _make_buffer
+    builds the runner's mrope positions: ``.np`` shares ``.cpu``'s memory."""
+    return types.SimpleNamespace(cpu=cpu, np=cpu.numpy())
+
+
 def test_carry_fast_positions_match():
-    """The cached mrope position view returns the same values as the torch
-    slice, follows in-place updates and refreshes on a replaced buffer."""
-    buf = torch.arange(3 * 16, dtype=torch.int64).reshape(3, 16)
-    runner = types.SimpleNamespace(
-        uses_mrope=True,
-        mrope_positions=types.SimpleNamespace(cpu=buf),
-        _mrope_np_view=None,
-    )
+    """The mrope positions read through the buffer's numpy view are the torch
+    slice's values as int64, follow in-place updates of the CPU tensor and
+    follow a replaced buffer (the context-parallel layout grows it by
+    building a new one)."""
+    buf = torch.arange(3 * 16, dtype=torch.int32).reshape(3, 16)
+    runner = types.SimpleNamespace(uses_mrope=True, mrope_positions=_mrope_buffer(buf))
     ref = np.asarray(buf[:, :5].numpy(), dtype=np.int64)
     fast = dc._host_positions(runner, 5)
     assert fast.dtype == ref.dtype == np.int64 and np.array_equal(fast, ref)
-    buf[1, 2] = 999  # the cached view sees in-place updates
+    buf[1, 2] = 999  # the numpy view sees in-place updates
     assert dc._host_positions(runner, 5)[1, 2] == 999
-    new = torch.zeros(3, 16, dtype=torch.int64)
-    runner.mrope_positions.cpu = new  # a replaced buffer refreshes the view
+    runner.mrope_positions = _mrope_buffer(torch.zeros(3, 32, dtype=torch.int32))
     assert dc._host_positions(runner, 5).sum() == 0
+
+
+def test_the_runners_mrope_buffer_has_a_numpy_view_of_its_cpu_tensor():
+    """_host_positions reads ``mrope_positions.np``: the buffer the runner's
+    _make_buffer builds (the M-RoPE override in __init__ and the
+    context-parallel layout's growth) has one, sharing the CPU tensor."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    owner = types.SimpleNamespace(device=torch.device("cpu"))
+    buf = TPUModelRunner._make_buffer(owner, 3, 9, dtype=torch.int32)
+    buf.cpu[2, 7] = 5
+    assert buf.np.shape == (3, 9) and buf.np[2, 7] == 5
+    assert np.shares_memory(buf.np, buf.cpu.numpy())
 
 
 def _indices(num_reqs, target, padded_total):
@@ -258,7 +274,6 @@ def _runner(req_ids, target=4):
     r._decode_carry_enabled = True
     r._decode_carry_state = None
     r._decode_carry_rej = None
-    r._mrope_np_view = None
     r.input_batch = types.SimpleNamespace(req_ids=list(req_ids), num_reqs=len(req_ids))
     r.seq_lens_np = np.zeros(16, dtype=np.int32)
     r.seq_lens_np[len(req_ids) : target] = 77  # stale padding
@@ -463,7 +478,6 @@ def _prepare_runner(carry_on, token_paddings, uses_mrope=False, room=0):
     runner._decode_carry_enabled = carry_on
     runner._decode_carry_state = None
     runner._decode_carry_rej = None
-    runner._mrope_np_view = None
     runner._fused_async_subst_done = False
     runner._prepare_async_token_substitution_indices = types.MethodType(
         TPUModelRunner._prepare_async_token_substitution_indices, runner

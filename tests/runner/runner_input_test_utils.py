@@ -249,7 +249,8 @@ def _make_runner(
     if uses_mrope:
 
         def make_buffer(rows, cols, *, dtype):
-            return SimpleNamespace(cpu=torch.zeros((rows, cols), dtype=dtype))
+            cpu = torch.zeros((rows, cols), dtype=dtype)
+            return SimpleNamespace(cpu=cpu, np=cpu.numpy())
 
         runner._make_buffer = make_buffer
         runner.mrope_positions = make_buffer(3, max_num_tokens + 1, dtype=torch.int32)

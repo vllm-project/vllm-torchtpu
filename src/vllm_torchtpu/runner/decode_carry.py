@@ -149,16 +149,11 @@ def clear(runner: TPUModelRunner) -> None:
 
 def _host_positions(runner: TPUModelRunner, total: int) -> np.ndarray:
     """The host positions of the step's first `total` tokens as int64. The
-    mrope position buffer is read through a cached numpy view of the whole CPU
-    tensor instead of a torch slice per call: same values, same dtype."""
+    mrope position buffer is read through its numpy view (a CpuGpuBuffer's
+    ``.np``, which shares the CPU tensor's memory) instead of a torch slice
+    per call: same values, same dtype."""
     if runner.uses_mrope:
-        cpu = runner.mrope_positions.cpu
-        cached = runner._mrope_np_view
-        key = (id(cpu), cpu.data_ptr(), tuple(cpu.shape), cpu.dtype)
-        if cached is None or cached[0] != key:
-            cached = (key, cpu.numpy())
-            runner._mrope_np_view = cached
-        return np.asarray(cached[1][:, :total], dtype=np.int64)
+        return np.asarray(runner.mrope_positions.np[:, :total], dtype=np.int64)
     return np.asarray(runner.positions_np[:total], dtype=np.int64)
 
 

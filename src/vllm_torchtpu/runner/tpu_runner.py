@@ -1178,12 +1178,10 @@ class TPUModelRunner(GPUModelRunner):
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
     # The decode carry (runner/decode_carry.py): whether its rule holds (set in
-    # __init__), the carried state, the last rejected counts read back, and the
-    # cached numpy view of the mrope positions.
+    # __init__), the carried state and the last rejected counts read back.
     _decode_carry_enabled: bool = False
     _decode_carry_state: _decode_carry.CarryState | None = None
     _decode_carry_rej: tuple[int | None, dict[str, int]] | None = None
-    _mrope_np_view: tuple[tuple[Any, ...], np.ndarray] | None = None
     # Whether this chunk's _prepare_inputs already substituted the async tokens
     # and extracted the drafts, in the decode carry's program.
     _fused_async_subst_done: bool = False
