@@ -406,6 +406,49 @@ def test_fused_markov_replaces_the_chain():
     assert len(p.draft_model.fused_calls) == 1
 
 
+class _FakeHeadFusingDraft(_FakeShardDraft):
+    """`_FakeShardDraft` whose LM head fuses into the chain op (the MiniMax
+    draft's `markov_draft_fused_hidden`), unless ``fits`` is False."""
+
+    def __init__(self):
+        super().__init__()
+        self.hidden_calls = []
+        self.fits = True
+
+    def markov_draft_fused_hidden(self, hidden_rows, prev):
+        self.hidden_calls.append((hidden_rows.shape, prev.tolist()))
+        if not self.fits:
+            return None
+        return torch.full((prev.shape[0], 3), 13, dtype=torch.int64)
+
+
+def test_fused_markov_takes_the_lm_head_into_the_chain():
+    from vllm_torchtpu.models.minimax_m3.dspark import MiniMaxM3DSparkForCausalLM
+
+    # The served MiniMax draft is the ForCausalLM that defines the method.
+    assert callable(MiniMaxM3DSparkForCausalLM.markov_draft_fused_hidden)
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        num_speculative_tokens=3,
+    )
+    p.draft_model = _FakeHeadFusingDraft()
+    p._vocab_parallel_markov = True
+    p._fused_markov = True
+    forward = DSparkProposer._dflash_forward_and_sample.__wrapped__
+    input_ids = torch.tensor([5, 7, 7, 9, 7, 7])
+    positions = torch.zeros(6, dtype=torch.int32)
+    drafts, _ = forward(p, input_ids, positions, 3)
+    assert drafts.tolist() == [[13, 13, 13], [13, 13, 13]]
+    # Request-major [rows * k, hidden] rows and the anchors; no separate head.
+    assert p.draft_model.hidden_calls == [(torch.Size([6, 2]), [5, 9])]
+    assert p.draft_model.fused_calls == []
+    # A head that does not fit the fused op leaves the logits to the chain op.
+    p.draft_model.fits = False
+    drafts, _ = forward(p, input_ids, positions, 3)
+    assert drafts.tolist() == [[11, 11, 11], [11, 11, 11]]
+    assert p.draft_model.fused_calls == [(torch.Size([2, 3, 16]), [5, 9])]
+
+
 def test_minimax_m3_dspark_model_allows_mesh_rank_buffer_registration():
     from vllm_torchtpu.models.minimax_m3.dspark import MiniMaxM3DSparkModel
 
