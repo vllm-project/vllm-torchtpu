@@ -122,12 +122,14 @@ def _prepare_shard_logits(
     return logits, vocab_start, greedy_pair, int(head.tp_size)
 
 
-def _pad_to_blocks(logits: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Pads ``[B, V]`` with ``-inf`` to ``block_size`` as ``[B, N, block_size]``."""
+def _pad_to_blocks(
+    logits: torch.Tensor, block_size: int, value: float = float("-inf")
+) -> torch.Tensor:
+    """Pads ``[B, V]`` with ``value`` to ``block_size`` as ``[B, N, block_size]``."""
     rows, width = logits.shape
     tail = width % block_size
     if tail:
-        logits = F.pad(logits, (0, block_size - tail), value=float("-inf"))
+        logits = F.pad(logits, (0, block_size - tail), value=value)
     return logits.reshape(rows, -1, block_size)
 
 
@@ -150,7 +152,11 @@ def _extract_candidates(
         vals, idx = torch.topk(logits, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
         return vals, idx.to(torch.int32) + vocab_start
 
-    blocks = _pad_to_blocks(logits, _STAGE1_BLOCK)
+    # On TPU, torch.gather over a -inf returns NaN in nearly every gathered
+    # element of its row, so masked vocab padding and the block padding enter
+    # the gather below as the lowest finite value instead.
+    lowest = torch.finfo(logits.dtype).min
+    blocks = _pad_to_blocks(logits.clamp_min(lowest), _STAGE1_BLOCK, lowest)
     block_max = blocks.amax(dim=-1)
     top_blocks = torch.topk(
         block_max, CANDIDATES_PER_SHARD, dim=-1, sorted=False

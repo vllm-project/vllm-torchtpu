@@ -425,6 +425,43 @@ def test_two_stage_extraction_exact_when_all_top_k_cluster_in_one_lane():
     assert {i + 1000 for i in contig_ids}.issubset(set(ids[1].tolist()))
 
 
+def _one_hot_gather(src: torch.Tensor, dim: int, index: torch.Tensor) -> torch.Tensor:
+    """torch.gather as TPU computes it for a float operand: a -inf anywhere in
+    the gathered row turns the row's outputs into NaN (0 x -inf)."""
+    assert dim == 1 and src.dim() == 3
+    one_hot = index[..., 0].unsqueeze(-1) == torch.arange(src.shape[1])
+    return torch.einsum("bkn,bnc->bkc", one_hot.to(src.dtype), src)
+
+
+def test_two_stage_extraction_keeps_inf_out_of_the_block_gather(monkeypatch):
+    """A shard that is not a multiple of the stage-1 block (Qwen3.8 at TP32:
+    248320 / 32 = 7760 columns) with masked vocab padding: the candidates stay
+    exact under a gather that turns -inf into NaN."""
+    shard_vocab, num_pad = 7760, 40
+    gen = torch.Generator().manual_seed(0)
+    logits = (3 * torch.randn((4, shard_vocab), generator=gen)).to(torch.bfloat16)
+    logits = distributed_sampling_ops._mask_shard_padding(
+        logits, torch.tensor(num_pad, dtype=torch.int32)
+    )
+    float_gather = torch.gather
+
+    def gather(src, dim, index):
+        if src.is_floating_point():
+            return _one_hot_gather(src, dim, index)
+        return float_gather(src, dim, index)
+
+    monkeypatch.setattr(distributed_sampling_ops.torch, "gather", gather)
+    vals, ids = distributed_sampling_ops._extract_candidates(
+        logits, torch.tensor(0, dtype=torch.int32)
+    )
+    k = distributed_sampling_ops.CANDIDATES_PER_SHARD
+    ref_vals = torch.topk(logits.float(), k, dim=-1).values
+    assert torch.isfinite(vals.float()).all()
+    assert torch.equal(torch.sort(vals.float(), dim=-1).values, ref_vals.flip(-1))
+    assert torch.equal(logits.float().gather(1, ids.long()), vals.float())
+    assert (ids < shard_vocab - num_pad).all()
+
+
 @pytest.mark.parametrize("tp_size", [2, 4, 8])
 @pytest.mark.parametrize("soft_cap", [None, 30.0])
 def test_distributed_sampling_modes_lockstep_padding_and_ties(
