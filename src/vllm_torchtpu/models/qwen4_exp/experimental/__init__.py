@@ -44,9 +44,13 @@ def _has_plan(vllm_config) -> bool:
 
 
 def serves(vllm_config) -> bool:
-    """The tier's architecture with a model plan."""
-    return vllm_config.model_config.architecture in ARCHITECTURES and _has_plan(
-        vllm_config
+    """The tier's architecture with a model plan. False for a VllmConfig with
+    no model (`patch_registry` platform activation can pass one)."""
+    model_config = vllm_config.model_config
+    return (
+        model_config is not None
+        and model_config.architecture in ARCHITECTURES
+        and _has_plan(vllm_config)
     )
 
 
