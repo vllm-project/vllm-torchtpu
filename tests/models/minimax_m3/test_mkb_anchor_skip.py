@@ -138,3 +138,50 @@ def test_anchor_skip_plus_separator(monkeypatch):
 
     monkeypatch.setenv("TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP", "a.weight+ b.*,c")
     assert mkb_backbone.anchor_skip_patterns() == ("a.weight", "b.*", "c")
+
+
+# --- the served form: the anchor list is built inside the compiled forward -------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _forget_primed():
+    mb._ANCHOR_SKIP_NAMES.clear()
+    yield
+    mb._ANCHOR_SKIP_NAMES.clear()
+
+
+class _Group:
+    ranks = [0]
+
+
+_GROUP = _Group()
+
+
+def _compiled_count(m, plan):
+    import vllm.distributed
+
+    vllm.distributed.get_tp_group = lambda: _GROUP  # (the fixture's per-call type() is not traceable)
+    torch._dynamo.reset()
+    f = torch.compile(lambda x: x + len(mb._anchor_operands(m, plan)), backend="eager", fullgraph=True,
+                      dynamic=False)
+    return int(f(torch.zeros(1)).item())
+
+
+def test_skip_traces_under_dynamo_after_prime(inner, monkeypatch):
+    """fnmatch cannot be traced (object() in fnmatch.translate): arm primes the matched names, the traced anchor
+    only tests membership; same list as eager."""
+    m, plan, layers = inner
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP", "*_layernorm.weight+b")
+    assert mb.prime_anchor_skip(plan.sites) == frozenset({"input_layernorm.weight", "post_attention_layernorm.weight",
+                                                          "b"})
+    eager = mb._anchor_operands(m, plan)
+    assert _compiled_count(m, plan) == len(eager)
+    monkeypatch.delenv("TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP")
+    assert _compiled_count(m, plan) == len(eager) + 9
+
+
+def test_unprimed_skip_fails_loud_under_dynamo(inner, monkeypatch):
+    m, plan, layers = inner
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP", "b")
+    with pytest.raises(Exception, match="not primed"):
+        _compiled_count(m, plan)

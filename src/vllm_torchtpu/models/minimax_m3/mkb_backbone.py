@@ -1380,6 +1380,7 @@ def _arm_main(inner: Any, layers: list, armed: Any, world: int, t0: float) -> in
         return nl
     plan = _arm_full(inner, layers, armed, world, t0)
     inner.__dict__[PLAN_ATTR] = plan
+    prime_anchor_skip(plan.sites)
     return len(plan.sites)
 
 
@@ -1593,6 +1594,7 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
             plan.ops[key] = _build_layer_op(plan, s, key, 0)
     plan.by_layer = {s.layer.self_attn.layer_id: s for s in sites}
     inner.__dict__[PLAN_ATTR] = plan
+    prime_anchor_skip(plan.sites)
     logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode attn: attention of layers %d..%d as MKB calls (%d layer "
                    "ops, stacks %s), decode T <= %d (T %% 8 == 0); armed in %.1f s", sites[0].idx, sites[-1].idx,
                    len(plan.ops), list(stack) or "-", MAX_TOKENS, time.perf_counter() - t0)
@@ -1730,14 +1732,14 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
     # model reads stay out of the anchor, so they are no graph input at all (each input is one PJRT argument per
     # call). Every trace builds the same list. A skipped tensor some trace does read becomes an input at its first
     # use in that trace only: the input lists differ and shape_variants raises at warmup (never a wrong program).
-    skip = anchor_skip_patterns()
+    skip = _anchor_skip_names(sites)
     for s in sites:
         ly, attn = s.layer, s.layer.self_attn
         for n, t in ly.named_parameters():
-            if not _skipped(n, skip):
+            if n not in skip:
                 add(t)
         for n, t in ly.named_buffers():
-            if id(t) not in stacked and not _skipped(n, skip):
+            if id(t) not in stacked and n not in skip:
                 add(t)
         add(attn.kv_cache.kv_cache)
         add(attn.index_cache.kv_cache)
@@ -1773,6 +1775,36 @@ def _skipped(name: str, patterns: tuple[str, ...]) -> bool:
     import fnmatch
 
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+# ANCHOR_SKIP patterns -> the per-layer parameter / buffer names they match. Filled outside the trace (arm, or the
+# first eager call): fnmatch builds its regex with object() / re, which Dynamo cannot trace, so the traced anchor only
+# tests membership in this frozenset.
+_ANCHOR_SKIP_NAMES: dict[tuple[str, ...], frozenset] = {}
+
+
+def prime_anchor_skip(sites) -> frozenset:
+    """The names the ANCHOR_SKIP patterns match among the sites' layers' parameters and buffers (cached per pattern
+    tuple). Call outside torch.compile (arm)."""
+    pats = anchor_skip_patterns()
+    if not pats:
+        return frozenset()
+    names = frozenset(n for s in sites for n, _ in (*s.layer.named_parameters(), *s.layer.named_buffers())
+                      if _skipped(n, pats))
+    _ANCHOR_SKIP_NAMES[pats] = _ANCHOR_SKIP_NAMES.get(pats, frozenset()) | names
+    return _ANCHOR_SKIP_NAMES[pats]
+
+
+def _anchor_skip_names(sites) -> frozenset:
+    pats = anchor_skip_patterns()
+    if not pats:
+        return frozenset()
+    got = _ANCHOR_SKIP_NAMES.get(pats)
+    if got is None:
+        if torch.compiler.is_compiling():
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP: patterns not primed at arm (prime_anchor_skip)")
+        got = prime_anchor_skip(sites)
+    return got
 
 
 # torch op schemas take at most 64 arguments: the anchor is one op per chunk of operands
@@ -2819,6 +2851,7 @@ def _arm_attn_c32(inner: Any, layers: list, armed: Any, n: int, t0: float) -> in
 
         mkb_c32_ep.arm(plan, layers, armed, n)  # TPU_MINIMAX_M3_MK_BACKBONE_C32_EP (no-op when empty)
     inner.__dict__[PLAN_ATTR] = plan
+    prime_anchor_skip(plan.sites)
     logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode attn kind %s: attention of layers %d..%d as c32 MKB "
                    "calls (%d layer ops), decode T %d..%d skip %s; armed in %.1f s", kind, sites[0].idx,
                    sites[-1].idx, len(plan.ops), MIN_TOKENS, MAX_TOKENS, sorted(SKIP_TOKENS) or "-",
