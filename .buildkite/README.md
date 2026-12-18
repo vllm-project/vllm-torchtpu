@@ -12,7 +12,7 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 | `vllm-torchtpu-nightly` | Daily 02:00 PT (pending: once `vllm-torchtpu-nightly-image` is renamed) | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` and `prod` digests, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
 | `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`, and `KUBE_OWNS_NIGHTLY=1` for the scheduled run only) | CPU checks, test wheels, unit, integration, verify, and light perf |
 | `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`) | Light and heavy perf/eval |
-| `vllm-torchtpu-canary-vllm` | Daily 16:00 PT | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
+| `vllm-torchtpu-canary-vllm` | Daily 16:00 PT; triggered by `vllm-torchtpu-nightly` after a promotion | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
 | `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `torch-tpu` leg (auto-selected by slug); the schedule and the nightly's trigger add `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
 | `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `tpu-sync` leg (auto-selected by slug) | Daily and on-demand `tpu-sync-torch` wheel canary |
 | `vllm-torchtpu-release` | Scheduled `main` (nightly images) and manual `releases/vX.Y.Z` branches (TPU Release cluster) | `release/pipeline.yml` | Publishes nightly `ci`/`dev`/`prod` images on `main` and cuts official releases on `releases/vX.Y.Z` |
@@ -304,6 +304,10 @@ it upload `pipeline_nightly_publish.yml`, which:
   is always `vllm/vllm-torchtpu`, so a CI build can't point the release token
   elsewhere;
 - builds the experimental `rvllm` image from the promoted `dev` digest;
+- triggers the vLLM canary at the promoted commit (it builds its own image
+  with upstream vLLM `HEAD`, so it takes no base image), with
+  `LKG_PROMOTE_ENABLED=false`: a pin pushed on top of `origin/main` would land
+  on merges this canary did not test;
 - triggers the torch-tpu and tpu-sync canaries at the promoted commit with
   `BASE_IMAGE_OVERRIDE` set to that digest, so their pipeline files and base
   image agree (the torch-tpu one with `NIGHTLY=1`, as its schedule runs it);
@@ -315,11 +319,12 @@ rename makes `vllm-torchtpu-nightly-image`'s `main` schedule the new nightly's
 `vllm-torchtpu-release` (it pushes untested images over the qualified ones)
 and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci` (it also runs
 the nightly suites and, with `KUBE_OWNS_NIGHTLY=1`, pushes the support
-matrices). Turn off the daily schedules of `vllm-torchtpu-canary-torchtpu` and
-`vllm-torchtpu-canary-tpu-sync` too, since the nightly now triggers both after
-each promotion; otherwise their TPU time doubles. (tpu-sync's API trigger from
-the `tpu-sync` golden workflow stays. A night that doesn't promote runs no
-canary; start one by hand if needed.)
+matrices). Turn off the daily schedules of `vllm-torchtpu-canary-vllm`,
+`vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync` too, since
+the nightly now triggers all three after each promotion; otherwise their TPU
+time doubles. (tpu-sync's API trigger from the `tpu-sync` golden workflow
+stays. A night that doesn't promote runs no canary; start one by hand if
+needed.)
 
 Each nightly and release image carries the commit it was built from in the
 `org.opencontainers.image.revision` label, which maps a tag that names no
