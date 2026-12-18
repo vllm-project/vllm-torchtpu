@@ -1304,6 +1304,38 @@ class TestBootstrapUnits(unittest.TestCase):
                 (),
                 "pr+cpu-only",
             ),
+            # Release-branch PR pushes keep TPU when CI_PR_PUSH_CPU_ONLY=1
+            # (releases/* stay off the merge queue during the main trial).
+            (
+                {
+                    "BUILDKITE_PULL_REQUEST": "10",
+                    "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "releases/v0.34.0",
+                    "CI_PR_PUSH_CPU_ONLY": "1",
+                },
+                (),
+                "pr",
+            ),
+            # /ci precheck still overrides to CPU-only on a release-branch PR.
+            (
+                {
+                    "BUILDKITE_PULL_REQUEST": "10",
+                    "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "releases/v0.34.0",
+                    "CI_PR_PUSH_CPU_ONLY": "1",
+                    "CI_PRECHECK": "1",
+                },
+                (),
+                "pr+cpu-only",
+            ),
+            # Non-semver releases/* branch names are not treated as release branches.
+            (
+                {
+                    "BUILDKITE_PULL_REQUEST": "10",
+                    "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "releases/foo",
+                    "CI_PR_PUSH_CPU_ONLY": "1",
+                },
+                (),
+                "pr+cpu-only",
+            ),
             (
                 {
                     "BUILDKITE_PULL_REQUEST": "10",
