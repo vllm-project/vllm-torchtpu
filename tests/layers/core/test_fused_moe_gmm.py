@@ -1721,7 +1721,11 @@ def _fake_gmm(lhs, rhs, rhs_scale, rhs_bias, group_sizes, group_offset, **kwargs
 
 
 def _interpret_ring_kernels(monkeypatch):
-    for name in ("ring_replica_local_ids", "ring_replica_onehot_routing"):
+    for name in (
+        "ring_replica_local_ids",
+        "ring_replica_onehot_routing",
+        "ring_replica_onehot_combine",
+    ):
         kernel = getattr(fused_moe_gmm, name)
         monkeypatch.setattr(
             fused_moe_gmm, name, functools.partial(kernel, interpret=True)

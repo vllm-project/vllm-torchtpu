@@ -25,6 +25,7 @@ from vllm_torchtpu.kernels.moe_ring_placement import (
     ROWS_PER_EXPERT_LOAD,
     SPLIT_MIN_TOKENS,
     ring_replica_local_ids,
+    ring_replica_onehot_combine,
     ring_replica_onehot_routing,
 )
 
@@ -404,3 +405,79 @@ def test_onehot_routing_refuses_more_routes_than_it_sorts():
             jnp.zeros((tokens, HIDDEN), jnp.bfloat16),
             0,
         )
+
+
+def _combine_case(tokens, valid, rng, hidden=HIDDEN):
+    """A sorted prefix of ``valid`` routes, each weighted into one token, and
+    rows past it as the grouped matmuls leave them: stale, NaN among them."""
+    routes = tokens * TOPK
+    rows = rng.normal(size=(routes, hidden)).astype(np.float32)
+    rows[valid:] = 1e4
+    rows[valid : valid + 3] = np.nan
+    combine = np.zeros((tokens, routes), np.float32)
+    combine[rng.integers(0, tokens, valid), np.arange(valid)] = rng.random(valid)
+    computed = (np.arange(routes) < valid).astype(np.int32)
+    return (
+        jnp.asarray(combine, jnp.bfloat16),
+        jnp.asarray(computed),
+        jnp.asarray(rows, jnp.bfloat16),
+    )
+
+
+def _xla_combine(combine, computed, rows):
+    """The combine as fused_moe_gmm wrote it before the kernel."""
+    return (combine @ jnp.where(computed[:, None] != 0, rows, 0)).astype(rows.dtype)
+
+
+def _kernel_combine(combine, computed, rows):
+    fn = jax.jit(
+        lambda c, k, r: ring_replica_onehot_combine(
+            c, k, r, num_groups=GROUPS, interpret=True
+        )
+    )
+    return fn(combine, computed, rows)
+
+
+@pytest.mark.parametrize(
+    "tokens, valid",
+    [
+        (32, 0),
+        (32, 1),
+        (32, 16),
+        (32, 17),
+        (32, 35),
+        (32, 47),
+        (32, 71),
+        (32, 256),
+        (16, 15),
+        (16, 23),
+        (16, 41),
+        (16, 128),
+        (3, 7),
+        (3, 24),
+    ],
+)
+def test_onehot_combine_matches_the_masked_matmul_exactly(tokens, valid):
+    """Only the prefix's row blocks are read; the rest of the last block is
+    zeroed, so the stale NaN rows past the prefix reach no token. Prefixes
+    past ``2 * routes / GROUPS`` rows (71, 41) take the blocks copied on the
+    prefix length."""
+    args = _combine_case(tokens, valid, np.random.default_rng(tokens * 1000 + valid))
+    got = np.asarray(_kernel_combine(*args))
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(
+        got.view(np.uint16), np.asarray(_xla_combine(*args)).view(np.uint16)
+    )
+
+
+def test_onehot_combine_check_catches_an_unmasked_block():
+    """The check above sees a combine that reads the prefix's whole last
+    block without zeroing its rows past the prefix (their NaN reaches every
+    token through the matmul)."""
+    combine, computed, rows = _combine_case(32, 35, np.random.default_rng(5))
+    end = 48  # the prefix rounded up to whole 16-row blocks
+    unmasked = (combine[:, :end] @ rows[:end]).astype(rows.dtype)
+    want = np.asarray(_kernel_combine(combine, computed, rows))
+    assert not np.array_equal(
+        np.asarray(unmasked).view(np.uint16), want.view(np.uint16)
+    )

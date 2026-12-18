@@ -35,6 +35,7 @@ from vllm_torchtpu.kernels.megablox.moe_range_unpermute import (
 from vllm_torchtpu.kernels.moe_ring_placement import (
     ONEHOT_ROUTING_MAX_ROUTES,
     ring_replica_local_ids,
+    ring_replica_onehot_combine,
     ring_replica_onehot_routing,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
@@ -968,9 +969,10 @@ def fused_moe_func(
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
         )
-        # Zero the rows the GMMs leave unwritten, as moe_gmm does.
-        gmm2_res = jnp.where(computed[:, None] != 0, gmm2_res, 0)
-        return (combine @ gmm2_res).astype(x.dtype)[:, :hidden_size]
+        # Reads only this rank's rows: the GMMs leave the rest unwritten.
+        return ring_replica_onehot_combine(
+            combine, computed, gmm2_res, num_groups=num_groups
+        )[:, :hidden_size]
     if use_ep and experts_start is not None:
         if ring_replicas is None:
             local_ids = topk_ids - experts_start

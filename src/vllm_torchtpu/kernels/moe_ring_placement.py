@@ -645,3 +645,120 @@ def ring_replica_onehot_routing(
         interpret=interpret,
     )(group, topk_ids.astype(jnp.int32), topk_weights, hidden_states)
     return sizes.reshape(-1), sorted_rows, combine, computed.reshape(-1)
+
+
+# Rows per copy of the combine's prefix: one bf16 sublane tile.
+_COMBINE_ROW_BLOCK = 16
+# The combine's matmul contracts the prefix rounded up to this many rows: one
+# program per 16-row prefix length made the kernel 3.2x larger at 256 routes
+# for the same device time.
+_COMBINE_STEP_ROWS = 64
+
+
+def _onehot_combine_kernel(
+    computed_ref, combine_ref, rows_hbm, out_ref, rows_vmem, sem, *, eager_blocks: int
+):
+    routes = rows_hbm.shape[0]
+    firsts = list(range(0, routes, _COMBINE_ROW_BLOCK))
+    copies = [
+        pltpu.make_async_copy(
+            rows_hbm.at[pl.ds(first, size)], rows_vmem.at[pl.ds(first, size)], sem
+        )
+        for first in firsts
+        for size in [min(_COMBINE_ROW_BLOCK, routes - first)]
+    ]
+    # The copies are latency-bound: the blocks a rank usually needs start
+    # before the prefix length is known.
+    for copy in copies[:eager_blocks]:
+        copy.start()
+    valid = jnp.sum((computed_ref[...] != 0).astype(jnp.int32))
+    blocks = pl.cdiv(valid, _COMBINE_ROW_BLOCK)
+    for i, copy in enumerate(copies[eager_blocks:], eager_blocks):
+        pl.when(i < blocks)(copy.start)
+    for copy in copies[:eager_blocks]:
+        copy.wait()
+    for i, copy in enumerate(copies[eager_blocks:], eager_blocks):
+        pl.when(i < blocks)(copy.wait)
+
+    @pl.when(valid == 0)
+    def _():
+        out_ref[...] = jnp.zeros_like(out_ref)
+
+    # One matmul per prefix length in whole steps: it contracts the prefix in
+    # one pass, as XLA's matmul over all the rows does, where the rows past
+    # the prefix add exact zeros.
+    lengths = sorted(
+        {
+            min(pl.cdiv(first + 1, _COMBINE_STEP_ROWS) * _COMBINE_STEP_ROWS, routes)
+            for first in firsts
+        }
+    )
+    for lo, size in zip([0, *lengths], lengths):
+
+        @pl.when((valid > lo) & (valid <= size))
+        def _(size=size):
+            rows = rows_vmem[:size]
+            row = lax.broadcasted_iota(jnp.int32, rows.shape, 0)
+            # A select, not a product: rows the grouped matmuls left unwritten,
+            # and rows not copied in this call, may hold NaN, and 0 * NaN is NaN.
+            rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
+            out_ref[...] = jnp.dot(
+                combine_ref[:, :size], rows, preferred_element_type=jnp.float32
+            ).astype(out_ref.dtype)
+
+
+def ring_replica_onehot_combine(
+    combine: jax.Array,
+    computed: jax.Array,
+    rows: jax.Array,
+    *,
+    num_groups: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """``combine @ where(computed, rows, 0)``, reading only the computed rows.
+
+    The combine of the decode one-hot path, from ``ring_replica_onehot_routing``'s
+    ``combine`` and ``computed``: ``rows`` (``[M, hidden]``, the grouped
+    matmuls' output, in HBM) is valid on the sorted prefix that ``computed``
+    marks and unwritten past it, so only the prefix's row blocks are copied
+    in. Bit-identical to the XLA matmul over all the rows.
+
+    Args:
+        combine: ``[tokens, M]``, as ``ring_replica_onehot_routing`` returns.
+        computed: int ``[M]``, nonzero on a prefix.
+        rows: ``[M, hidden]``, valid on that prefix.
+        num_groups: expert groups on the ring: a rank's prefix is about
+            ``M / num_groups`` rows, and twice that is copied without waiting
+            for the prefix length. The levelled placement keeps a rank within
+            that (17-47 rows at a mean of 32, Dirichlet-skewed routing over 8
+            groups); a longer prefix costs one more copy latency.
+        interpret: run the kernel on the host, for tests without a TPU.
+
+    Returns:
+        ``[tokens, hidden]`` in ``rows.dtype``.
+    """
+    tokens, routes = combine.shape
+    if computed.shape != (routes,) or rows.shape[0] != routes:
+        raise ValueError(
+            f"combine {combine.shape}, computed {computed.shape} and rows "
+            f"{rows.shape} disagree on the routes."
+        )
+    hidden = rows.shape[1]
+    eager_blocks = max(1, pl.cdiv(2 * routes // num_groups, _COMBINE_ROW_BLOCK))
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        functools.partial(_onehot_combine_kernel, eager_blocks=eager_blocks),
+        out_shape=jax.ShapeDtypeStruct((tokens, hidden), rows.dtype),
+        in_specs=[vmem, vmem, pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=vmem,
+        scratch_shapes=[
+            pltpu.VMEM((routes, hidden), rows.dtype),
+            pltpu.SemaphoreType.DMA(()),
+        ],
+        interpret=interpret,
+    )(
+        computed.reshape(1, routes).astype(jnp.int32),
+        combine,
+        # Left in HBM: XLA would otherwise copy every row into VMEM first.
+        pltpu.with_memory_space_constraint(rows, pltpu.HBM),
+    )
