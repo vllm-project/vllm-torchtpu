@@ -481,13 +481,6 @@ def compiled_extract_draft_token_ids(
     return fn(input_ids, logits_indices, target_logits_indices)
 
 
-# Earlier names of the two helpers above, for later PRs of this stack: #3481
-# imports and calls both, and #3115's tests look up the first one by name.
-# TODO: remove these once #3115 and #3481 use the names above.
-_compiled_subtract_num_rejected_tokens = compiled_subtract_num_rejected_tokens
-_compiled_extract_draft_token_ids = compiled_extract_draft_token_ids
-
-
 # The decode carry's program (runner/decode_carry.py). It runs only on the
 # carried steps of an engine whose `tpu_draft_path.decode_carry` holds; every
 # other step, and every other engine, takes the unfused subtraction above and
