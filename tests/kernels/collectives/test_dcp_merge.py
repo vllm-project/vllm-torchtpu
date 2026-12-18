@@ -182,6 +182,34 @@ def test_exchange_merge_matches_oracle_and_xla_path(mesh, t):
     assert _row_err(old, want).max() <= 2.0**-6
 
 
+@pytest.mark.parametrize(
+    "t,n_valid", [(64, 4), (64, 36), (64, 0), (8, 0), (8, 5), (12, 7)]
+)
+def test_exchange_merge_valid_rows(mesh, t, n_valid):
+    """With the step's token count, the valid rows match the oracle and the
+    padding rows are zero: partial buckets, a one-case bucket (8), a bucket
+    that is not a multiple of 8 (moves whole) and no valid row."""
+    xs = _inputs(t, n_valid + t)
+    nv = jnp.full((LANES, DCP, 1), n_valid, jnp.int32)
+
+    def fn(rank, *xs):
+        *xs, nv = xs
+        branches = [
+            lambda *a, r=r: dcp_merge.dcp_exchange_merge(
+                *a[:4], rank=r, axis="dcp", n_valid=a[4], interpret=True
+            )
+            for r in range(DCP)
+        ]
+        return jax.lax.switch(rank, branches, *xs, nv)
+
+    got = _run(mesh, [*xs, nv], fn)
+    want = _oracle(xs)
+    assert np.all(np.isfinite(got))
+    if n_valid:
+        assert _ulps(got[:, :, :n_valid], want[:, :, :n_valid]).max() <= 0.51
+    np.testing.assert_array_equal(got[:, :, n_valid:], 0.0)
+
+
 def test_exchange_merge_catches_head_order(mesh):
     """Positive control: partials whose head axis is read rank-minor (heads
     [h0 of every rank, h1 of every rank]) instead of rank-major fail the
@@ -211,3 +239,27 @@ def test_gather_heads_matches_xla(mesh):
         mesh, [q], lambda rank, q: jax.lax.all_gather(q, "dcp", axis=1, tiled=True)
     )
     assert np.array_equal(got, want)
+
+
+@pytest.mark.parametrize("n_valid", [3, 40])
+def test_gather_heads_valid_rows(mesh, n_valid):
+    """With the step's token count, the valid rows equal XLA's gather."""
+    t = 64
+    rng = np.random.default_rng(n_valid)
+    q = jnp.asarray(rng.standard_normal((LANES, DCP, t, H, D)), BF16)
+    nv = jnp.full((LANES, DCP, 1), n_valid, jnp.int32)
+
+    def pallas(rank, q, nv):
+        branches = [
+            lambda q, nv, r=r: dcp_merge.dcp_gather_heads(
+                q, r, "dcp", n_valid=nv, interpret=True
+            )
+            for r in range(DCP)
+        ]
+        return jax.lax.switch(rank, branches, q, nv)
+
+    got = _run(mesh, [q, nv], pallas)
+    want = _run(
+        mesh, [q], lambda rank, q: jax.lax.all_gather(q, "dcp", axis=1, tiled=True)
+    )
+    assert np.array_equal(got[:, :, :n_valid], want[:, :, :n_valid])

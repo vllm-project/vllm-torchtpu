@@ -286,47 +286,65 @@ def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
     fixed."""
     mesh = get_or_create_dcp_mesh()
     rank_local = P(DCP_AXIS_NAME)
+    replicated = P()
 
-    def gather_fn(query: jax.Array) -> jax.Array:
+    def gather_fn(query: jax.Array, n_valid: jax.Array) -> jax.Array:
         return jax.shard_map(
             functools.partial(dcp_gather_heads, rank=dcp_rank, axis=DCP_AXIS_NAME),
             mesh=mesh,
-            in_specs=rank_local,
+            in_specs=(rank_local, replicated),
             out_specs=rank_local,
             check_vma=False,
-        )(query)
+        )(query, n_valid=n_valid)
 
     gather = pallas.jax_op(
         "pallas::dcp_gather_heads",
         gather_fn,
         mesh=mesh,
-        input_partition_specs=(rank_local,),
+        input_partition_specs=(rank_local, replicated),
         output_partition_specs=(rank_local,),
     )
     gather.register_fake(
-        lambda q: q.new_empty((q.shape[0], q.shape[1] * dcp_world_size, q.shape[2]))
+        lambda q, n_valid: q.new_empty(
+            (q.shape[0], q.shape[1] * dcp_world_size, q.shape[2])
+        )
     )
 
     def merge_fn(
-        ctx_out: jax.Array, ctx_lse: jax.Array, new_out: jax.Array, new_lse: jax.Array
+        ctx_out: jax.Array,
+        ctx_lse: jax.Array,
+        new_out: jax.Array,
+        new_lse: jax.Array,
+        n_valid: jax.Array,
     ) -> jax.Array:
+        def local(ctx_out, ctx_lse, new_out, new_lse, n_valid):
+            return dcp_exchange_merge(
+                ctx_out,
+                ctx_lse,
+                new_out,
+                new_lse,
+                rank=dcp_rank,
+                axis=DCP_AXIS_NAME,
+                n_valid=n_valid,
+            )
+
         return jax.shard_map(
-            functools.partial(dcp_exchange_merge, rank=dcp_rank, axis=DCP_AXIS_NAME),
+            local,
             mesh=mesh,
-            in_specs=(rank_local,) * 4,
+            in_specs=(*(rank_local,) * 4, replicated),
             out_specs=rank_local,
             check_vma=False,
-        )(ctx_out, ctx_lse, new_out, new_lse)
+        )(ctx_out, ctx_lse, new_out, new_lse, n_valid)
 
     merge = pallas.jax_op(
         "pallas::dcp_exchange_merge",
         merge_fn,
         mesh=mesh,
-        input_partition_specs=(rank_local,) * 4,
+        input_partition_specs=(*(rank_local,) * 4, replicated),
         output_partition_specs=(rank_local,),
     )
     merge.register_fake(
-        lambda ctx_out, ctx_lse, new_out, new_lse: torch.empty_like(new_out)
+        lambda ctx_out, ctx_lse, new_out, new_lse, n_valid: torch.empty_like(new_out)
     )
     return gather, merge
 
@@ -410,7 +428,10 @@ def forward_with_dcp(
     remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(query.shape[0])
     if remote_dma:
         gather_heads, exchange_merge = remote_dma_ops
-        query_across_dcp = gather_heads(query.contiguous())
+        # The step's token count (padded entries repeat the last offset): the
+        # remote DMAs move only the valid rows.
+        num_valid = attn_metadata.query_start_loc[-1:]
+        query_across_dcp = gather_heads(query.contiguous(), num_valid)
     else:
         query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
 
@@ -430,7 +451,7 @@ def forward_with_dcp(
 
     if remote_dma:
         new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
-        output = exchange_merge(ctx_output, ctx_lse, new_output, new_lse)
+        output = exchange_merge(ctx_output, ctx_lse, new_output, new_lse, num_valid)
     else:
         ctx_output, ctx_lse = cp_lse_ag_out_rs(
             ctx_output, ctx_lse, dcp_group, return_lse=True

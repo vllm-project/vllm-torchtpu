@@ -119,10 +119,12 @@ def mutated_module():
 
     with open(kernel.__file__) as f:
         src = f.read()
-    old = "slot(o_refs[i], part, me),\n                    send_sem"
+    old = "slot(o_refs[i], i, me, n_rows),\n                        send_sem"
     assert src.count(old) == 1
     src = src.replace(
-        old, "slot(o_refs[i], part, lax.rem(me + 1, n)),\n                    send_sem"
+        old,
+        "slot(o_refs[i], i, lax.rem(me + 1, n), n_rows),\n"
+        "                        send_sem",
     )
     mod = types.ModuleType("axis_all_gather_mutated")
     exec(compile(src, "axis_all_gather_mutated", "exec"), mod.__dict__)

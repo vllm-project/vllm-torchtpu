@@ -28,6 +28,7 @@ from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
 from vllm_torchtpu.kernels.collectives import axis_all_to_all as kernel  # noqa: E402
+from vllm_torchtpu.kernels.collectives import valid_rows  # noqa: E402
 
 LANES, DCP = 2, 4
 H, D = 2, 256
@@ -91,6 +92,31 @@ def test_matches_xla_all_to_all(mesh, t):
         assert np.array_equal(g.view(np.uint8), w.view(np.uint8))
 
 
+@pytest.mark.parametrize("n_valid", [1, 20, 64])
+def test_valid_rows_match_xla_all_to_all(mesh, n_valid):
+    """With a row spec, the first n_valid rows (rounded up to 8) of every
+    partial block equal XLA's exchange; the LSEs (no row axis) move whole."""
+    t = 64
+    xs, axes = _merge_parts(t, np.random.default_rng(n_valid))
+    rows = valid_rows.RowSpec(axes=(0, None), total=t, granule=8)
+    nv = jnp.full((LANES, DCP, 1), n_valid, jnp.int32)
+
+    def fn(rank, xs):
+        out, lse, nv = xs
+        return kernel.all_to_all(
+            [out, lse], rank, "dcp", axes=axes, rows=rows, n_valid=nv, interpret=True
+        ) + [nv]
+
+    got = _run(mesh, [*xs, nv], fn)
+    want = _run(mesh, xs, _xla(axes))
+    moved = -(-n_valid // 8) * 8
+    np.testing.assert_array_equal(
+        got[0][:, :, :moved].view(np.uint16),
+        want[0][:, :, :moved].view(np.uint16),
+    )
+    np.testing.assert_array_equal(got[1], want[1])
+
+
 def test_exchanges_within_each_lane(mesh):
     """Lane l's rank r receives block r of each of lane l's ranks, in rank
     order."""
@@ -113,9 +139,9 @@ def mutated_module():
 
     with open(kernel.__file__) as f:
         src = f.read()
-    old = "block(x_refs[i], part, target),"
+    old = "block(x_refs[i], i, target, n_rows),"
     assert src.count(old) == 1
-    src = src.replace(old, "block(x_refs[i], part, me),")
+    src = src.replace(old, "block(x_refs[i], i, me, n_rows),")
     mod = types.ModuleType("axis_all_to_all_mutated")
     exec(compile(src, "axis_all_to_all_mutated", "exec"), mod.__dict__)
     return mod

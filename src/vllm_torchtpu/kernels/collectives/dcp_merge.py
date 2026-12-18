@@ -26,7 +26,11 @@ import functools
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.kernels.collectives import axis_all_gather, axis_all_to_all
+from vllm_torchtpu.kernels.collectives import (
+    axis_all_gather,
+    axis_all_to_all,
+    valid_rows,
+)
 
 
 def _lane_width(head_dim: int) -> int:
@@ -87,20 +91,39 @@ def merge_exchanged_partials(
     return jnp.concatenate(blocks, axis=-1).astype(new_out.dtype)
 
 
+def _row_spec(axes, num_tokens: int) -> valid_rows.RowSpec | None:
+    """Rows of a bucket that splits into whole granules move only while
+    valid; other buckets move whole."""
+    if num_tokens % valid_rows.GRANULE:
+        return None
+    return valid_rows.RowSpec(axes=axes, total=num_tokens)
+
+
 def dcp_gather_heads(
-    query: jax.Array, rank: int, axis: str, *, interpret: bool = False
+    query: jax.Array,
+    rank: int,
+    axis: str,
+    *,
+    n_valid: jax.Array | None = None,
+    interpret: bool = False,
 ) -> jax.Array:
     """Inside ``shard_map``: ``query`` [T, H, D] of every rank of `axis` ->
     [T, R * H, D] in rank order, as ``lax.all_gather(.., axis=1, tiled=True)``.
 
     Gathered as [T, R, H, D] (whole [H, D] tiles per copy), the layout the RPA
-    kernel reads the query in."""
+    kernel reads the query in. With `n_valid` (the step's token count, int32,
+    one element) only the valid rows move; the padding rows of the result are
+    unwritten (the RPA passes read no padding row)."""
+    num_tokens = query.shape[0]
+    rows = None if n_valid is None else _row_spec((0,), num_tokens)
     (gathered,) = axis_all_gather.all_gather(
         [query],
         jnp.full((1,), rank, jnp.int32),
         axis,
         axes=[1],
         tiled=[False],
+        rows=rows,
+        n_valid=None if rows is None else n_valid,
         interpret=interpret,
     )
     num_tokens, num_ranks, heads, head_dim = gathered.shape
@@ -115,6 +138,7 @@ def dcp_exchange_merge(
     rank: int,
     axis: str,
     *,
+    n_valid: jax.Array | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Inside ``shard_map``: this rank's attention output [T, H, D] from its
@@ -126,7 +150,9 @@ def dcp_exchange_merge(
     result `cp_lse_ag_out_rs` + `merge_attn_results` compute, summed in
     another order and rounded to bf16 once instead of twice. Both cross
     rank-major, so each copy is one contiguous block (strided blocks and
-    lane-broadcast LSEs measured slower).
+    lane-broadcast LSEs measured slower). With `n_valid` (the step's token
+    count) only the partials' valid rows move (the LSEs are a few hundred
+    bytes and move whole), and the output's padding rows are zero.
     """
     num_tokens, all_heads, head_dim = ctx_out.shape
     num_ranks = jax.lax.axis_size(axis)
@@ -140,12 +166,21 @@ def dcp_exchange_merge(
         .transpose(1, 0, 2)
         .reshape(num_ranks, num_tokens * heads)
     )
+    rows = None if n_valid is None else _row_spec((1, None), num_tokens)
     out_blocks, lse_blocks = axis_all_to_all.all_to_all(
         [out_blocks, lse_blocks],
         jnp.full((1,), rank, jnp.int32),
         axis,
         axes=[0, 0],
+        rows=rows,
+        n_valid=None if rows is None else n_valid,
         interpret=interpret,
     )
     lse_blocks = lse_blocks.reshape(num_ranks, num_tokens, heads)
-    return merge_exchanged_partials(out_blocks, lse_blocks, new_out, new_lse)
+    merged = merge_exchanged_partials(out_blocks, lse_blocks, new_out, new_lse)
+    if n_valid is None:
+        return merged
+    # The unwritten rows of the exchanged partials hold stale bytes.
+    row = jax.lax.broadcasted_iota(jnp.int32, merged.shape, 0)
+    valid = row < jnp.asarray(n_valid, jnp.int32).reshape(())
+    return jnp.where(valid, merged, jnp.zeros_like(merged))

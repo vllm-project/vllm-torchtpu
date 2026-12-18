@@ -39,6 +39,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives import valid_rows
+
 COLLECTIVE_ID = 7
 _MESH = pl.DeviceIdType.MESH
 
@@ -50,23 +52,28 @@ def _out_shape(shape: tuple[int, ...], n: int, axis: int, tiled: bool):
 
 
 @functools.cache
-def _call(mesh_axis: str, n: int, parts: tuple, interpret: bool):
-    """parts: ((shape, dtype, axis, tiled), ...) of the arrays one rank sends."""
+def _call(mesh_axis: str, n: int, parts: tuple, rows, interpret: bool):
+    """parts: ((shape, dtype, axis, tiled), ...) of the arrays one rank sends;
+    rows: a `valid_rows.RowSpec` over them (and their slots), or None."""
     k = len(parts)
 
-    def slot(ref, part, r):
-        shape, _, axis, tiled = part
+    def slot(ref, i, r, n_rows):
+        shape, _, axis, tiled = parts[i]
         if tiled:
             size = shape[axis]
             index = pl.ds(pl.multiple_of(r * size, size), size)
         else:
             index = r
-        return ref.at[(slice(None),) * axis + (index,)]
+        view = ref.at[(slice(None),) * axis + (index,)]
+        return valid_rows.view(view, rows and rows.axes[i], n_rows)
 
-    def kernel(rank_ref, *refs):
+    def source(ref, i, n_rows):
+        return valid_rows.view(ref, rows and rows.axes[i], n_rows)
+
+    def kernel(meta_ref, *refs):
         x_refs, o_refs = refs[:k], refs[k : 2 * k]
         send_sem, recv_sem, local_sem = refs[2 * k :]
-        me = rank_ref[0]
+        me = meta_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(n):
             pl.semaphore_signal(
@@ -74,38 +81,44 @@ def _call(mesh_axis: str, n: int, parts: tuple, interpret: bool):
             )
         # Every peer has entered the call: its outputs are live.
         pl.semaphore_wait(barrier, n)
-        sends = []
-        for step in range(1, n):
-            # Rank r's step-th copies go to rank (r + step) % n: no two ranks'
-            # step-th copies share a target.
-            target = lax.rem(me + step, n)
-            for i, part in enumerate(parts):
-                copy = pltpu.make_async_remote_copy(
-                    x_refs[i],
-                    slot(o_refs[i], part, me),
-                    send_sem.at[i, step],
-                    recv_sem.at[i, me],
-                    device_id={mesh_axis: target},
-                    device_id_type=_MESH,
+
+        def gather(n_rows):
+            sends = []
+            for step in range(1, n):
+                # Rank r's step-th copies go to rank (r + step) % n: no two
+                # ranks' step-th copies share a target.
+                target = lax.rem(me + step, n)
+                for i in range(k):
+                    copy = pltpu.make_async_remote_copy(
+                        source(x_refs[i], i, n_rows),
+                        slot(o_refs[i], i, me, n_rows),
+                        send_sem.at[i, step],
+                        recv_sem.at[i, me],
+                        device_id={mesh_axis: target},
+                        device_id_type=_MESH,
+                    )
+                    copy.start()
+                    sends.append(copy)
+            local = []
+            for i in range(k):
+                copy = pltpu.make_async_copy(
+                    source(x_refs[i], i, n_rows),
+                    slot(o_refs[i], i, me, n_rows),
+                    local_sem.at[i],
                 )
                 copy.start()
-                sends.append(copy)
-        local = []
-        for i, part in enumerate(parts):
-            copy = pltpu.make_async_copy(
-                x_refs[i], slot(o_refs[i], part, me), local_sem.at[i]
-            )
-            copy.start()
-            local.append(copy)
-        for copy in local:
-            copy.wait()
-        for step in range(1, n):
-            src = lax.rem(me + n - step, n)
-            for i, part in enumerate(parts):
-                dst = slot(o_refs[i], part, src)
-                pltpu.make_async_copy(dst, dst, recv_sem.at[i, src]).wait_recv()
-        for copy in sends:
-            copy.wait_send()
+                local.append(copy)
+            for copy in local:
+                copy.wait()
+            for step in range(1, n):
+                src = lax.rem(me + n - step, n)
+                for i in range(k):
+                    dst = slot(o_refs[i], i, src, n_rows)
+                    pltpu.make_async_copy(dst, dst, recv_sem.at[i, src]).wait_recv()
+            for copy in sends:
+                copy.wait_send()
+
+        valid_rows.for_valid_rows(rows, meta_ref[1], gather)
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     out_shape = tuple(
@@ -143,19 +156,31 @@ def all_gather(
     *,
     axes,
     tiled,
+    rows: valid_rows.RowSpec | None = None,
+    n_valid: jax.Array | None = None,
     interpret: bool = False,
 ):
     """``[jax.lax.all_gather(x, mesh_axis, axis=a, tiled=t) for x, a, t in
     zip(xs, axes, tiled)]`` in one Pallas call. Call under a ``shard_map``
     over a mesh with axis `mesh_axis`; ``rank`` (int32, any shape of one
-    element) is this device's index along it."""
+    element) is this device's index along it.
+
+    With `rows` and `n_valid` (int32, one element, the same on every rank),
+    only the first `n_valid` rows (rounded up, `valid_rows`) of each array
+    move; the rest of each slot is unwritten."""
     xs = tuple(xs)
     n = jax.lax.axis_size(mesh_axis)
     parts = tuple(
         (tuple(x.shape), x.dtype, int(a), bool(t)) for x, a, t in zip(xs, axes, tiled)
     )
-    return list(
-        _call(mesh_axis, n, parts, interpret)(
-            rank.reshape(1).astype(jax.numpy.int32), *xs
-        )
+    if (rows is None) != (n_valid is None):
+        raise ValueError("pass rows and n_valid together")
+    meta = jax.numpy.stack(
+        [
+            jax.numpy.asarray(rank, jax.numpy.int32).reshape(()),
+            jax.numpy.zeros((), jax.numpy.int32)
+            if n_valid is None
+            else jax.numpy.asarray(n_valid, jax.numpy.int32).reshape(()),
+        ]
     )
+    return list(_call(mesh_axis, n, parts, rows, interpret)(meta, *xs))
