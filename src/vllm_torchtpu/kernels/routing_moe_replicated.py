@@ -56,6 +56,8 @@ _DIGIT = 256
 
 # Lane tiles of experts `_exclusive_prefix` stacks on one vreg's sublanes.
 _MAX_EXPERT_TILES = 8
+# Bounds the kernel's [tokens, tokens] and [tokens, experts] temporaries.
+_MAX_TOKENS = 256
 
 
 def supported(num_tokens: int, topk: int, num_experts: int, ep_size: int) -> bool:
@@ -73,6 +75,7 @@ def supported(num_tokens: int, topk: int, num_experts: int, ep_size: int) -> boo
         rest == 0
         and picks % LANES == 0
         and num_experts <= picks <= 2560
+        and num_tokens <= _MAX_TOKENS
         and pl.cdiv(num_experts + 1, LANES) <= _MAX_EXPERT_TILES
         and tokens_per_rank * (topk + 2) <= LANES
     )
@@ -187,11 +190,11 @@ def _kernel(
     # each, and a -0.0 weight keeps its sign bit): a dynamic row slice need
     # not be tile-aligned.
     w_bits = pltpu.bitcast(w, jnp.int32)
-    token = jax.lax.broadcasted_iota(jnp.int32, w.shape, 0)
+    w_token = jax.lax.broadcasted_iota(jnp.int32, w.shape, 0)
     first = shard_ref[0] * tokens_per_rank
     own = jnp.concatenate(
         [
-            jnp.sum(jnp.where(token == first + t, w_bits, 0), axis=0, keepdims=True)
+            jnp.sum(jnp.where(w_token == first + t, w_bits, 0), axis=0, keepdims=True)
             for t in range(tokens_per_rank)
         ],
         axis=0,
@@ -204,14 +207,14 @@ def _kernel(
     k_lo = jnp.where(span > 0, k_lo, 0)
     bits = _bf16_bits(own)
     packed = jax.lax.shift_left(bits, 16) | bits
-    lane = jax.lax.broadcasted_iota(jnp.int32, (1, LANES), 1)
+    word = jax.lax.broadcasted_iota(jnp.int32, (1, LANES), 1)
     words = jnp.zeros((1, LANES), jnp.int32)
     for t in range(tokens_per_rank):
         base = t * record
-        words = jnp.where(lane == base, k_lo[t : t + 1], words)
-        words = jnp.where(lane == base + 1, span[t : t + 1], words)
+        words = jnp.where(word == base, k_lo[t : t + 1], words)
+        words = jnp.where(word == base + 1, span[t : t + 1], words)
         for k in range(topk):
-            words = jnp.where(lane == base + 2 + k, packed[t : t + 1, k : k + 1], words)
+            words = jnp.where(word == base + 2 + k, packed[t : t + 1, k : k + 1], words)
     records_ref[...] = words
 
 
