@@ -8100,12 +8100,23 @@ class TestStage3TransferGroupsAndRegisterAhead:
             meta_term = TPUConnectorMetadata()
             meta_term.reqs_to_send["r-term"] = _send(104, ahead=False)
             worker.process_send_load(meta_term)
+            expected_term_groups = worker._stage3_registered_sends[
+                "r-term"
+            ].group_block_ids
+            assert expected_term_groups
             worker._stage3_registered_sends["r-term"] = dataclasses.replace(
                 worker._stage3_registered_sends["r-term"], finish_pending=False
             )
             worker._raiden_transfer_engine.poll_results = [(["r-term"], [], [])]
             assert worker.get_finished() == ({"r-term"}, set())
             assert "r-term" in worker._stage3_terminal_sends
+            assert (
+                worker._stage3_terminal_sends["r-term"].group_block_ids
+                == expected_term_groups
+            )
+            meta_term_same = TPUConnectorMetadata()
+            meta_term_same.reqs_to_send["r-term"] = _send(104, ahead=False)
+            worker.process_send_load(meta_term_same)
             meta_term_alt = TPUConnectorMetadata()
             meta_term_alt.reqs_to_send["r-term"] = SendMeta(
                 uuid=104,
