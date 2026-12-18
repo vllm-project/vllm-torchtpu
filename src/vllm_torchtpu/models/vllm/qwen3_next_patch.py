@@ -1294,7 +1294,13 @@ def patched_decoder_layer_forward(
     # slices them after attention; every later layer takes this rank's slice.
     input_is_sliced = sp and residual is not None
 
-    # Rank tensors enter every layer's graph, so all layers trace alike.
+    # Rank tensors enter every layer's graph, so all layers trace alike. A
+    # linear-attention layer never reads `positions` again, and the add stays
+    # anyway: Dynamo lifts the rank as a graph input from this read whether
+    # or not its result is used, and dead-code elimination never removes a
+    # graph input. So layer 0, whose rank only the sliced form reads
+    # (`_sp_chunk`), takes the same inputs in both step forms, as the
+    # warmup's bucket hand-over requires.
     sp_rank: Any = getattr(self, "_tpu_sp_rank", None)
     if isinstance(sp_rank, torch.Tensor):
         positions = positions + (sp_rank * 0)[0]
