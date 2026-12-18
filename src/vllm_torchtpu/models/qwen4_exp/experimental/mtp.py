@@ -440,8 +440,11 @@ class Qwen4ExpMTP(nn.Module):
         # bucket can pin that bucket's trace (compilation/shape_variants.py).
         if envs.VLLM_TPU_MTP_DRAFT_DECODE_ROWS:
             max_tokens += 1
+        from vllm_torchtpu.models.qwen4_exp.experimental import hixglue as _hxg
+
+        alloc = _hxg.sink_alloc_width(width)
         sink = torch.full(
-            (max_tokens, width), -1, dtype=torch.int32, device=target.rope_cache.device
+            (max_tokens, alloc), -1, dtype=torch.int32, device=target.rope_cache.device
         )
         target.register_buffer("_selection_sink", sink, persistent=False)
         for attention in drafts:
@@ -449,6 +452,14 @@ class Qwen4ExpMTP(nn.Module):
             attention.register_buffer("_selection_source", sink, persistent=False)
             attention.register_buffer(
                 "_selection_rows", torch.full_like(sink, -1), persistent=False
+            )
+        if alloc != width:
+            _hxg.bind_line(
+                "VLLM_TPU_HXG_SINK_LAYOUT",
+                _hxg.rank_of(target),
+                f"shared-selection sink + {len(drafts)} draft carried-rows buffer(s) "
+                f"[{max_tokens}, {alloc}] int32 (logical width {width}, "
+                f"{alloc - width} pad columns of -1, never read)",
             )
         return True
 

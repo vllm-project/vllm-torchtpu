@@ -27,12 +27,14 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
-from ..blocks.gdn import GDNBlock
-from ..exec_spec import ExecSpec
-from ..ops import BF16, F32, rup
-from ..spec import ModelSpec
-from . import qwen35
-from .qwen38 import SEGMENT_LAYERS, Qwen38Geometry
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule as GDNBlock
+from vllm_torchtpu.megakernel.core.ops import BF16, F32
+from vllm_torchtpu.megakernel.core.ops import round_up as rup
+from vllm_torchtpu.megakernel.core.spec import ModelSpec
+from vllm_torchtpu.megakernel.core.weights.spec_inputs import random_spec_inputs
+
+from .qwen38 import SEGMENT_LAYERS, Qwen38Geometry, inner_spec
 from .qwen38_pack import pack_weights
 
 
@@ -79,7 +81,7 @@ def random_segment_inputs(
     """
     R, B = ex.R, ex.B
     keys = jax.random.split(key, 7)
-    pos, _, w_l, st_l = qwen35.random_logical_inputs(keys[0], g.inner(R, L, head), ex)
+    pos, _, w_l, st_l = random_spec_inputs(keys[0], inner_spec(g.inner(R, L, head)), ex)
     gains = {"e2_s": 2000.0 * gain, "sh2_s": 400.0 * gain, "lin_out_s": 50.0 * gain}
     # `zero` silences a sublayer kind ("gdn", "moe") to isolate the others.
     for k in (

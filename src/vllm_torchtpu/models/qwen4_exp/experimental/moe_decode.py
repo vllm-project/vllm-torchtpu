@@ -141,6 +141,43 @@ def is_armed(quant_method: Any) -> bool:
     return getattr(quant_method, _OP_ATTR, None) is not None
 
 
+# VLLM_TPU_HXS_LEAN_DRAFT: set on the quant method of an armed draft layer.
+_LEAN_DRAFT_ATTR = "_q38_hxs_lean_draft"
+
+
+def zero_rows_routing(x: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+    """Top-k weights of all-zero input rows set to 0.
+
+    The drafter zeroes its pad rows before the MoE, so experts reached only by
+    pad rows leave the kernel's active set (no weight DMA, no matmul). A live
+    row keeps its weights and the kernel visits the remaining experts in the
+    same order, so its output is unchanged (an expert dropped here added +0.0
+    to it). Pad rows get the shared expert only; their outputs are unused.
+    """
+    keep = (x != 0).any(dim=-1, keepdim=True)
+    return torch.where(keep, topk_weights, torch.zeros_like(topk_weights))
+
+
+def mark_lean_draft(draft: torch.nn.Module) -> int:
+    """Mark the draft's armed MoE layers for `zero_rows_routing`; returns how
+    many (read at trace time by `fused_moe_decode_forward`)."""
+    from . import hxsmall
+
+    marked: set[int] = set()
+    for module in draft.modules():
+        method = getattr(module, "quant_method", None)
+        if method is not None and is_armed(method) and id(method) not in marked:
+            setattr(method, _LEAN_DRAFT_ATTR, True)
+            marked.add(id(method))
+    if marked:
+        hxsmall.engage(
+            "VLLM_TPU_HXS_LEAN_DRAFT",
+            f"draft MoE: {len(marked)} armed layer(s) route all-zero (pad) rows "
+            "nowhere",
+        )
+    return len(marked)
+
+
 def fused_moe_decode_masks_padding(quant_method: Any) -> bool:
     """Whether the armed op zeroes padded rows' route weights itself
     (FUSED_MOE_DECODE_KERNEL_PADDING_MASK)."""
@@ -978,4 +1015,6 @@ def fused_moe_decode_forward(
         topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
             topk_ids, topk_weights, is_local_tensor=False
         )
+    if getattr(method, _LEAN_DRAFT_ATTR, False):
+        topk_weights = zero_rows_routing(x, topk_weights)
     return _run_armed(method, layer, x, topk_weights, topk_ids)

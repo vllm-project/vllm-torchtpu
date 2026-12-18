@@ -22,16 +22,20 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import RESIDUAL_OUT
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.modules.hc import RESIDUAL_OUT
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (  # noqa: E501
     pack_segment,
     random_segment_inputs,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import shard_step_inputs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import segment_reference
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import (
+    shard_step_inputs,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import (  # noqa: E501
+    segment_reference,
+)
 
 G = qwen38.TINY
 TILES = Tiles(bank=1 << 20, nbd=10, nbe=8, ebank=512 << 10, vmem_mib=64)
@@ -64,11 +68,11 @@ def _encode(raw: np.ndarray, m: int, ssm: np.ndarray, conv: np.ndarray) -> None:
 
 @pytest.mark.parametrize("fresh", [False, True])
 def test_pool_gdn_segment_matches_reference(fresh: bool):
-    R, L, T, NS = 2, qwen38.SEGMENT_LAYERS, 4, 2
-    B, NL = NS * T, L - 1
+    R, L, T, NS = 2, qwen38.SEGMENT_LAYERS - 1, 4, 2
+    B, NL = NS * T, L
     ex = ExecSpec(R=R, B=B, T=T, ctx=128, interpret=True, tiles=TILES)
-    spec = qwen38.segment_spec(G, R, L=L, pool_gdn=True)
-    inp = random_segment_inputs(jax.random.PRNGKey(9), G, ex, L, gain=0.25)
+    spec = qwen38.segment_spec(G, R, L=L, head=True, pool_gdn=True)
+    inp = random_segment_inputs(jax.random.PRNGKey(9), G, ex, L, gain=0.25, head=True)
     rng = np.random.default_rng(1)
     nmb = 1 + NL * NS
     rb = 1 + np.arange(NL * NS, dtype=np.int32).reshape(NL, NS)
@@ -92,10 +96,10 @@ def test_pool_gdn_segment_matches_reference(fresh: bool):
         "rec": jnp.asarray(rec0).astype(jnp.bfloat16),
     }
     ref, ref_states = segment_reference(
-        G, ex, inp.x, inp.hc, inp.w_l, inp.st_l, inp.attn, inp.o_proj, L=L
+        G, ex, inp.x, inp.hc, inp.w_l, inp.st_l, L=L, head=True
     )
 
-    w_mk, _, attn = pack_segment(spec, G, ex, inp)
+    w_mk, _, _ = pack_segment(spec, G, ex, inp, head=True)
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     pos, hid, w_mk, st = shard_step_inputs(mesh, ex, inp.pos, inp.x, w_mk, {})
     tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
@@ -103,7 +107,6 @@ def test_pool_gdn_segment_matches_reference(fresh: bool):
         [jax.lax.bitcast_convert_type(jnp.asarray(r), jnp.float8_e4m3fn) for r in raws]
     )
     extras = (
-        jax.device_put(kernel.fold(attn), tp),
         jax.device_put(pool, tp),
         jax.device_put(jnp.asarray(rb), rep),
         jax.device_put(jnp.full((NL, NS), 0 if fresh else 1, jnp.int32), rep),
@@ -116,43 +119,50 @@ def test_pool_gdn_segment_matches_reference(fresh: bool):
     for r in range(R):
         assert float(np.abs(res[r] - refn).mean()) < 1e-2 * scale
     rec_mk = np.asarray(outs["rec_ckpt"], np.float32).reshape(R, NL, NS, T, 6, 128, 128)
-    for l in range(NL):
-        rec_ref = np.asarray(ref_states[l]["rec_ckpt"], np.float32).reshape(R, NS, T, 6, 128, 128)
-        np.testing.assert_allclose(rec_mk[:, l], rec_ref, atol=2e-2, rtol=2e-2)
+    for li in range(NL):
+        rec_ref = np.asarray(ref_states[li]["rec_ckpt"], np.float32).reshape(
+            R, NS, T, 6, 128, 128
+        )
+        np.testing.assert_allclose(rec_mk[:, li], rec_ref, atol=2e-2, rtol=2e-2)
 
 
 def _wide_pool_step(
     monkeypatch, chunk_gather: str, has_state: np.ndarray, state_prefetch: bool = True
 ):
     """Residual and checkpoints of a WIDE (chunked-state) pool segment step."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38_gdn_pool
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+        qwen38_gdn_pool,
+    )
 
     monkeypatch.setattr(qwen38_gdn_pool, "CHUNK_GATHER", chunk_gather)
-    R, L, T, NS = 2, qwen38.SEGMENT_LAYERS, 4, 6
-    B, NL = NS * T, L - 1
+    R, L, T, NS = 2, qwen38.SEGMENT_LAYERS - 1, 4, 6
+    B, NL = NS * T, L
     ex = ExecSpec(R=R, B=B, T=T, ctx=128, interpret=True, tiles=TILES)
     assert ex.WIDE
-    spec = qwen38.segment_spec(G, R, L=L, pool_gdn=True, gdn_prefetch=state_prefetch)
-    inp = random_segment_inputs(jax.random.PRNGKey(5), G, ex, L, gain=0.25)
+    spec = qwen38.segment_spec(
+        G, R, L=L, head=True, pool_gdn=True, gdn_prefetch=state_prefetch
+    )
+    inp = random_segment_inputs(jax.random.PRNGKey(5), G, ex, L, gain=0.25, head=True)
     rng = np.random.default_rng(3)
     nmb = 1 + NL * NS
     rb = 1 + rng.permutation(NL * NS).astype(np.int32).reshape(NL, NS)
     raws = []
     for _ in range(R):
         raw = np.zeros((nmb * 4, 128, 1, 4, LANES), np.uint8)
-        for l in range(NL):
+        for li in range(NL):
             for s in range(NS):
                 ssm = rng.standard_normal((6, 128, 128)).astype(np.float32) * 0.05
                 conv = rng.standard_normal((3, 1280)).astype(np.float32) * 0.05
-                _encode(raw, rb[l, s], ssm, conv)
+                _encode(raw, rb[li, s], ssm, conv)
         raws.append(raw)
-    w_mk, _, attn = pack_segment(spec, G, ex, inp)
+    w_mk, _, _ = pack_segment(spec, G, ex, inp, head=True)
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     pos, hid, w_mk, st = shard_step_inputs(mesh, ex, inp.pos, inp.x, w_mk, {})
     tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
-    pool = jnp.concatenate([jax.lax.bitcast_convert_type(jnp.asarray(r), jnp.float8_e4m3fn) for r in raws])
+    pool = jnp.concatenate(
+        [jax.lax.bitcast_convert_type(jnp.asarray(r), jnp.float8_e4m3fn) for r in raws]
+    )
     extras = (
-        jax.device_put(kernel.fold(attn), tp),
         jax.device_put(pool, tp),
         jax.device_put(jnp.asarray(rb), rep),
         jax.device_put(jnp.asarray(has_state, jnp.int32), rep),
@@ -174,8 +184,10 @@ def test_pool_gdn_chunk_gather_is_exact(monkeypatch):
 
 
 def test_pool_gdn_state_prefetch_is_exact(monkeypatch):
-    """The whole-state gather's requests' copies started before the HC mix (one per staging
-    buffer, `Qwen38PoolGDN.prefetch`) == started in the gather, bitwise, over 6 requests."""
+    """The whole-state gather's requests' copies started before the HC mix (one per
+    staging
+    buffer, `Qwen38PoolGDN.prefetch`) == started in the gather, bitwise, over 6
+    requests."""
     NL, NS = qwen38.SEGMENT_LAYERS - 1, 6
     has_state = (np.arange(NL * NS).reshape(NL, NS) % 3 != 1).astype(np.int32)
     late = _wide_pool_step(monkeypatch, "0", has_state, state_prefetch=False)
@@ -186,10 +198,14 @@ def test_pool_gdn_state_prefetch_is_exact(monkeypatch):
 
 @pytest.mark.parametrize("chunk_gather", ["0", "1"])
 def test_pool_gdn_staging_refill_is_exact(monkeypatch, chunk_gather):
-    """Fewer staging buffers than requests (each refilled once its request is read out), with
-    the copies started before the HC mix == no prefetch, bitwise, over 6 requests, for the
+    """Fewer staging buffers than requests (each refilled once its request is read out),
+    with
+    the copies started before the HC mix == no prefetch, bitwise, over 6 requests, for
+    the
     whole-state and the chunk gather."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38_gdn_pool
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+        qwen38_gdn_pool,
+    )
 
     NL, NS = qwen38.SEGMENT_LAYERS - 1, 6
     has_state = (np.arange(NL * NS).reshape(NL, NS) % 3 != 1).astype(np.int32)
@@ -199,3 +215,79 @@ def test_pool_gdn_staging_refill_is_exact(monkeypatch, chunk_gather):
     early = _wide_pool_step(monkeypatch, chunk_gather, has_state, state_prefetch=True)
     for k in late:
         np.testing.assert_array_equal(early[k], late[k], err_msg=k)
+
+
+def _live_pool_step(monkeypatch, NS: int, n_live: int, live_rows: int, chunk="0"):
+    """(live rows' residual and checkpoints, pad rows' residual) of a pool segment
+    verify step whose last `NS - n_live` requests are pads (null read block, no
+    prior state), with or without the live-row mask (`ExecSpec.live_rows`)."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+        qwen38_gdn_pool,
+    )
+
+    monkeypatch.setattr(qwen38_gdn_pool, "CHUNK_GATHER", chunk)
+    R, L, T = 2, qwen38.SEGMENT_LAYERS - 1, 4
+    B, NL = NS * T, L
+    ex = ExecSpec(
+        R=R, B=B, T=T, ctx=128, interpret=True, tiles=TILES, live_rows=live_rows
+    )
+    spec = qwen38.segment_spec(G, R, L=L, head=True, pool_gdn=True, gdn_prefetch=True)
+    inp = random_segment_inputs(jax.random.PRNGKey(13), G, ex, L, gain=0.25, head=True)
+    rng = np.random.default_rng(6)
+    rb = np.zeros((NL, NS), np.int32)
+    rb[:, :n_live] = 1 + np.arange(NL * n_live, dtype=np.int32).reshape(NL, n_live)
+    has_state = (rb > 0).astype(np.int32)
+    raws = []
+    for _ in range(R):
+        raw = np.zeros(((1 + NL * n_live) * 4, 128, 1, 4, LANES), np.uint8)
+        for li in range(NL):
+            for s in range(n_live):
+                ssm = rng.standard_normal((6, 128, 128)).astype(np.float32) * 0.05
+                conv = rng.standard_normal((3, 1280)).astype(np.float32) * 0.05
+                _encode(raw, rb[li, s], ssm, conv)
+        raws.append(raw)
+    w_mk, _, _ = pack_segment(spec, G, ex, inp, head=True)
+    mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
+    pos, hid, w_mk, st = shard_step_inputs(mesh, ex, inp.pos, inp.x, w_mk, {})
+    tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
+    pool = jnp.concatenate(
+        [jax.lax.bitcast_convert_type(jnp.asarray(r), jnp.float8_e4m3fn) for r in raws]
+    )
+    extras = [
+        jax.device_put(pool, tp),
+        jax.device_put(jnp.asarray(rb), rep),
+        jax.device_put(jnp.asarray(has_state), rep),
+    ]
+    if live_rows:
+        live = np.repeat((np.arange(NS) < n_live).astype(np.int32), T)
+        extras.append(jax.device_put(jnp.asarray(live), rep))
+    step, _ = kernel.make_step(mesh, spec, ex)
+    _, outs = step(pos, hid, w_mk, st, *extras)
+    rows = n_live * T
+    res = np.asarray(outs[RESIDUAL_OUT]).reshape(R, ex.M, -1)
+    rec = np.asarray(outs["rec_ckpt"]).reshape(R, NL, NS, -1)[:, :, :n_live]
+    conv = np.asarray(outs["conv_ckpt"]).reshape(R, NL, NS, -1)[:, :, :n_live]
+    live = {"res": res[:, :rows], "rec_ckpt": rec, "conv_ckpt": conv}
+    return live, res[:, rows:B]
+
+
+@pytest.mark.parametrize(
+    ("NS", "n_live", "chunk"),
+    [(2, 1, "0"), (6, 4, "1")],
+    ids=["whole_state_b8", "chunk_gather_b24"],
+)
+def test_pool_gdn_live_rows_keep_live_rows_bitwise(monkeypatch, NS, n_live, chunk):
+    """X-K-LIVE: pad requests skip their pool copies and pad rows add no routed
+    experts; the live rows' residual and checkpoints are bitwise unchanged."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel._core_compat import (
+        EXEC_SPEC_HAS_LIVE_ROWS,
+    )
+
+    if not EXEC_SPEC_HAS_LIVE_ROWS:
+        pytest.skip("requires #4030 megakernel core ExecSpec.live_rows")
+    off, off_pad = _live_pool_step(monkeypatch, NS, n_live, 0, chunk)
+    on, on_pad = _live_pool_step(monkeypatch, NS, n_live, 1, chunk)
+    for k in off:
+        np.testing.assert_array_equal(on[k], off[k], err_msg=k)
+    # The mask engaged: experts only pad rows picked are no longer computed.
+    assert not np.array_equal(on_pad, off_pad)

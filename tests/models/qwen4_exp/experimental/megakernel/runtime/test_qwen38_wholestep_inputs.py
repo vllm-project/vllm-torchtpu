@@ -28,8 +28,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_wholestep_inputs as wsi
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_inputs import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+    qwen38_wholestep_inputs as wsi,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_inputs import (  # noqa: E501
     carrier_pages_per_block,
     qsa_step_inputs,
 )
@@ -51,7 +53,8 @@ def test_compressed_pages_match_stock_expand(block_tokens, slot, monkeypatch):
         wsi,
         "read_ring_and_tags",
         lambda pool, ids, n, m: (
-            jnp.zeros((len(ids), n), jnp.bfloat16), jnp.zeros((len(ids), m), jnp.int32)
+            jnp.zeros((len(ids), n), jnp.bfloat16),
+            jnp.zeros((len(ids), m), jnp.int32),
         ),
     )
     pool = jnp.zeros((64, block_tokens, 1, 4, 256), jnp.float8_e4m3fn)
@@ -93,13 +96,16 @@ def test_long_request_tables_match_stock_selection_addressing(monkeypatch):
     second short request. Every visible group's kernel page in the whole-step table is
     the one
     the stock selection reads (its expand_pages of the same block table)."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import compressed_kernel_pages
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
+        compressed_kernel_pages,
+    )
 
     monkeypatch.setattr(
         wsi,
         "read_ring_and_tags",
         lambda pool, ids, n, m: (
-            jnp.zeros((len(ids), n), jnp.bfloat16), jnp.zeros((len(ids), m), jnp.int32)
+            jnp.zeros((len(ids), n), jnp.bfloat16),
+            jnp.zeros((len(ids), m), jnp.int32),
         ),
     )
     pool = jnp.zeros((4096, 512, 1, 4, 256), jnp.float8_e4m3fn)
@@ -144,7 +150,9 @@ def test_long_request_tables_match_stock_selection_addressing(monkeypatch):
 def test_shared_addressing_is_the_former_inline_stock_formula():
     """compressed_kernel_pages is byte-for-byte select_blocks' former inline
     expand_pages."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import compressed_kernel_pages
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
+        compressed_kernel_pages,
+    )
 
     for shape in ((16, 512, 1, 4, 256), (16, 128, 1, 4, 256)):
         pool = jnp.zeros(shape, jnp.float8_e4m3fn)
@@ -166,7 +174,10 @@ def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch)
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 
     def fake_read(pool, ids, n, m):  # ring rows that name the page they were read from
-        rows = ids.astype(jnp.float32)[:, None] + jnp.arange(n, dtype=jnp.float32)[None] / n
+        rows = (
+            ids.astype(jnp.float32)[:, None]
+            + jnp.arange(n, dtype=jnp.float32)[None] / n
+        )
         return rows.astype(jnp.bfloat16), jnp.tile(ids[:, None], (1, m))
 
     monkeypatch.setattr(wsi, "read_ring_and_tags", fake_read)
@@ -192,8 +203,13 @@ def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch)
         starts,
         jnp.asarray([3000, 100, 0], jnp.int32),  # request 2 fresh (no ring yet)
     )
-    kw = dict(M=nreq * T, T=T, pages_per_seq=64, max_groups=max_groups,
-              layer_major_tables=layer_major)
+    kw = dict(
+        M=nreq * T,
+        T=T,
+        pages_per_seq=64,
+        max_groups=max_groups,
+        layer_major_tables=layer_major,
+    )
     monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", False, raising=False)
     want = qsa_step_inputs(*args, **kw)
     monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", True, raising=False)
@@ -211,12 +227,16 @@ def test_layer_batched_gdn_blocks_match_the_per_layer_loop(n_blocks, monkeypatch
     """VLLM_TPU_MK_WHOLE_BATCHED_INPUTS: gdn_blocks' vmapped pass equals the per-layer
     loop, padding / idle / negative / out-of-range ids included."""
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import gdn_blocks
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (  # noqa: E501
+        gdn_blocks,
+    )
 
     rng = np.random.default_rng(3)
     n, NS, slots = 3, 4, 9
     meta = []
-    off = jnp.asarray(rng.integers(0, 5, size=slots), jnp.int32)  # the runner's one table
+    off = jnp.asarray(
+        rng.integers(0, 5, size=slots), jnp.int32
+    )  # the runner's one table
     for _ in range(6):
         meta += [
             jnp.asarray(rng.integers(-1, slots, size=n), jnp.int32),  # state indices
@@ -226,9 +246,13 @@ def test_layer_batched_gdn_blocks_match_the_per_layer_loop(n_blocks, monkeypatch
             jnp.asarray(rng.integers(0, 9, size=n), jnp.int32),  # seq lens
         ]
     for write in (True, False):
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", False, raising=False)
+        monkeypatch.setattr(
+            envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", False, raising=False
+        )
         want = gdn_blocks(meta, NS, write, n_blocks)
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", True, raising=False)
+        monkeypatch.setattr(
+            envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", True, raising=False
+        )
         got = gdn_blocks(meta, NS, write, n_blocks)
         for a, b in zip(want, got, strict=True):
             assert a.shape == b.shape and a.dtype == b.dtype
@@ -238,19 +262,26 @@ def test_layer_batched_gdn_blocks_match_the_per_layer_loop(n_blocks, monkeypatch
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("mp", [2, 4])
 def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypatch):
-    """`wholekeymp=N` (manager_pages): entry m of a request's key table addresses kernel pages
-    [N m, N m + N), and expanding it gives exactly the per-page table (512-token blocks, both
-    compressed slots, two layers, a 100K and a short context, either table builder). N = 8
+    """`wholekeymp=N` (manager_pages): entry m of a request's key table addresses kernel
+    pages
+    [N m, N m + N), and expanding it gives exactly the per-page table (512-token blocks,
+    both
+    compressed slots, two layers, a 100K and a short context, either table builder). N =
+    8
     spans two block columns, which are not adjacent: refused."""
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 
     monkeypatch.setattr(
-        wsi, "read_ring_and_tags",
+        wsi,
+        "read_ring_and_tags",
         lambda pool, ids, n, m: (
-            jnp.zeros((len(ids), n), jnp.bfloat16), jnp.zeros((len(ids), m), jnp.int32)
+            jnp.zeros((len(ids), n), jnp.bfloat16),
+            jnp.zeros((len(ids), m), jnp.int32),
         ),
     )
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False)
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False
+    )
     pool = jnp.zeros((4096, 512, 1, 4, 256), jnp.float8_e4m3fn)
     nreq, T, max_groups = 2, 4, 32768
     ctx = np.array([100_000, 3_000], np.int32)
@@ -260,16 +291,32 @@ def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypat
         comp = np.zeros((nreq, 260), np.int32)
         for q, b in enumerate(-(-ctx // 512)):
             comp[q, :b] = rng.choice(np.arange(1, 4096), size=b, replace=False)
-        tables.append((jnp.ones((nreq, 1), jnp.int32), jnp.ones((nreq, 1024), jnp.int32),
-                       jnp.asarray(comp)))
+        tables.append(
+            (
+                jnp.ones((nreq, 1), jnp.int32),
+                jnp.ones((nreq, 1024), jnp.int32),
+                jnp.asarray(comp),
+            )
+        )
 
     def run(n):
-        return np.asarray(qsa_step_inputs(
-            pool, tables, [(0, 1), (1, 0)], jnp.zeros((200_000, 128), jnp.float32),
-            jnp.arange(nreq * T, dtype=jnp.int32), jnp.arange(0, nreq * T + 1, T, dtype=jnp.int32),
-            jnp.asarray(ctx), M=nreq * T, T=T, pages_per_seq=1024, max_groups=max_groups,
-            layer_major_tables=True, manager_pages=n,
-        )["qsa_cktab"])
+        return np.asarray(
+            qsa_step_inputs(
+                pool,
+                tables,
+                [(0, 1), (1, 0)],
+                jnp.zeros((200_000, 128), jnp.float32),
+                jnp.arange(nreq * T, dtype=jnp.int32),
+                jnp.arange(0, nreq * T + 1, T, dtype=jnp.int32),
+                jnp.asarray(ctx),
+                M=nreq * T,
+                T=T,
+                pages_per_seq=1024,
+                max_groups=max_groups,
+                layer_major_tables=True,
+                manager_pages=n,
+            )["qsa_cktab"]
+        )
 
     per_page, managed = run(0), run(mp)
     assert managed.shape[-1] * mp == per_page.shape[-1]
@@ -279,13 +326,25 @@ def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypat
         run(8)
 
 
-def test_key_slots_auto_by_bucket(monkeypatch):
-    """`wholekeyslots=auto`: 4 key-ring slots up to 48 rows, 3 at 64 (b64 under DCP-2 has no
-    VMEM for a fourth 512 KiB slot), 2 without a bucket; a fixed count passes through."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_wholestep_call as wsc
-
-    monkeypatch.setattr(wsc, "KEY_SLOTS", wsc.KEY_SLOTS_AUTO)
-    assert [wsc.key_slots_for(b) for b in (4, 8, 16, 24, 32, 48, 64)] == [4] * 6 + [3]
-    assert wsc.key_slots_for(None) == 2
-    monkeypatch.setattr(wsc, "KEY_SLOTS", 3)
-    assert wsc.key_slots_for(16) == 3 and wsc.key_slots_for(None) == 3
+@pytest.mark.parametrize("mp", [2, 4])
+def test_idx_manager_table_aligns_and_divides(mp):
+    """`idx_manager_table` shrinks a contiguous per-kernel-page table by `mp` when every
+    run of `mp` kernel pages is contiguous and aligned, and rejects misaligned runs."""
+    pool = jnp.zeros((64, 512, 1, 4, 256), jnp.float8_e4m3fn)
+    nreq, max_groups = 3, 1024
+    n_ck = max_groups // 32
+    n_mgr = n_ck // mp
+    mgr = np.arange(1, 1 + nreq * n_mgr, dtype=np.int32).reshape(nreq, n_mgr)
+    cktab = (mgr[..., None] * mp + np.arange(mp, dtype=np.int32)).reshape(nreq, n_ck)
+    got = np.asarray(
+        wsi.idx_manager_table(
+            jnp.asarray(cktab), pool, [(0, 0), (1, 1)], max_groups, mp
+        )
+    )
+    np.testing.assert_array_equal(got, mgr)
+    with pytest.raises(AssertionError):
+        wsi.idx_manager_table(
+            jnp.asarray(cktab[:, :-1]), pool, [(0, 0)], max_groups, mp
+        )
+    with pytest.raises(AssertionError):
+        wsi.idx_manager_table(jnp.asarray(cktab), pool, [(0, 0)], max_groups, 8)

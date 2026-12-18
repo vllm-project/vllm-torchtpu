@@ -40,10 +40,20 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ..blocks.qsa_attn.block import SLOTS, TILE, attend_row
-from ..exec_spec import ExecSpec
-from ..ops import BF16, F32, I32, rmsnorm, rnd
-from ..spec import Block, ExtraInput, ScratchReq, SmallField, StateDecl, WeightDecl
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import SLOTS, TILE, attend_row
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32, rmsnorm
+from vllm_torchtpu.megakernel.core.ops import round_bf16 as rnd
+from vllm_torchtpu.megakernel.core.spec import (
+    ExtraInput,
+    ScratchReq,
+    SmallField,
+    StateDecl,
+    WeightDecl,
+)
+from vllm_torchtpu.megakernel.core.spec import (
+    Module as Block,
+)
 
 POOL = "qsa_pool"
 PAGES = "qsa_pages"
@@ -127,7 +137,9 @@ class QSAFullBlock(Block):
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
         nh, f8 = self.nh(g, ex), jnp.float8_e4m3fn
         return [
-            ScratchReq("qf_ring", pltpu.VMEM((self.slots, TILE, 1, 4, 256), f8)),
+            ScratchReq(
+                "qf_ring", pltpu.VMEM((self.slots, TILE, 1, 4, 256), f8), packed=True
+            ),
             ScratchReq("qf_ring_sem", pltpu.SemaphoreType.DMA((self.slots,))),
             # F32 (BF16-valued): rows are written by static single-row stores, which a
             # packed
@@ -167,15 +179,13 @@ class QSAFullBlock(Block):
             ):  # head-major -> [MB, nh, HD] by static single-row stores
                 scr["qf_q"][r, h : h + 1, :] = q[r : r + 1]
                 scr["qf_g"][r, h : h + 1, :] = gt[r : r + 1]
-            if "qf_gh" in scr:  # head-major gates (`_dcp_combine`)
-                scr["qf_gh"][h] = gt
         k0 = 2 * nh * hd
         k = rmsnorm(y[:, k0 : k0 + hd], kn, g.eps, zero_centered=True)
         scr["qf_kv"][:, :hd] = main_rope(k, cos, sin, rot).astype(BF16)
         scr["qf_kv"][:, hd:] = y[:, k0 + hd : k0 + 2 * hd].astype(BF16)
         if "qf_kr" in scr:  # the un-normed key projection, for the stock cache writer
             scr["qf_kr"][...] = y[:, k0 : k0 + hd].astype(BF16)
-        o = ctx.stream.sp.block_ord(l, self.name)
+        o = ctx.stream.sp.module_ord(l, self.name)
         kv = pltpu.make_async_copy(
             scr["qf_kv"], ctx.O[KV_NEW].at[o, pl.ds(0, ex.MB)], scr["qf_sem"].at[1]
         )

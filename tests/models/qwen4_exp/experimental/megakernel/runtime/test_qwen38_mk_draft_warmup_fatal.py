@@ -14,7 +14,7 @@
 """An MK draft program failure in the spec-decode warmup is fatal unless
 VLLM_TPU_MK_ALLOW_FALLBACK=1.
 
-exos j-5ac1be1f: qwen38_mk_draft_t1 failed to compile (partitionId), the warmup logged
+bench: qwen38_mk_draft_t1 failed to compile (partitionId), the warmup logged
 "failed; continuing", and the server then failed every request.
 """
 
@@ -24,9 +24,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import MegakernelConfigError, MegakernelSetupError
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_driver as drv
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+    qwen38_driver as drv,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.driver import (
+    MegakernelSetupError,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import Qwen38Runner
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3
 
@@ -77,14 +82,18 @@ def _runner(exc):
     r.__dict__.update(
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
         kv_cache_config=SimpleNamespace(num_blocks=64, kv_cache_groups=[group]),
-        max_model_len=256, vllm_config=None, cleaned=[],
+        max_model_len=256,
+        vllm_config=None,
+        cleaned=[],
     )
     r.execute_model = _boom(exc)
     r._warmup_spec_decode_cleanup = r.cleaned.append
     return r
 
 
-@pytest.mark.parametrize("exc", [MegakernelSetupError("mk"), MegakernelConfigError("vmem")])
+@pytest.mark.parametrize(
+    "exc", [MegakernelSetupError("mk"), MegakernelConfigError("vmem")]
+)
 def test_warmup_reraises_mk_failure(fallback, exc):
     r = _runner(exc)
     for quiet in (True, False):

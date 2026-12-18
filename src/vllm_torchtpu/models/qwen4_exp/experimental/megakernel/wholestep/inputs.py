@@ -29,13 +29,25 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from .. import kernel
-from ..blocks.gdn import GDNBlock
-from ..blocks.gdn.reference import gdn_reference
-from ..blocks.hc.reference import hc_combine, hc_mix
-from ..blocks.moe.reference import moe_reference
-from ..blocks.qsa_attn.block import MICRO, reference_rows
-from ..exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule as GDNBlock
+from vllm_torchtpu.megakernel.core.modules.gdn.reference import gdn_reference
+from vllm_torchtpu.megakernel.core.modules.hc.reference import hc_combine, hc_mix
+from vllm_torchtpu.megakernel.core.modules.moe.reference import moe_reference
+from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import MICRO, reference_rows
+from vllm_torchtpu.megakernel.core.ops import (
+    BF16,
+    F32,
+    rmsnorm,
+)
+from vllm_torchtpu.megakernel.core.ops import (
+    round_bf16 as rnd,
+)
+from vllm_torchtpu.megakernel.core.ops import (
+    round_up as rup,
+)
+
 from ..models.qwen38 import Qwen38Geometry
 from ..models.qwen38_inputs import (
     _hc_params,
@@ -45,7 +57,6 @@ from ..models.qwen38_inputs import (
     random_segment_inputs,
 )
 from ..models.qwen38_pack import pack_weights
-from ..ops import BF16, F32, rmsnorm, rnd, rup
 from .qsa_full import project_reference, qkvg_width
 
 EXTRA_NAMES = [
@@ -279,7 +290,11 @@ def _hc_fp8(weights: dict, smalls: dict, name: str, g: Any, rows: Any, L: int) -
 
 
 def pack_wholestep(
-    spec: Any, g: Qwen38Geometry, ex: ExecSpec, d: dict[str, Any], L: int,
+    spec: Any,
+    g: Qwen38Geometry,
+    ex: ExecSpec,
+    d: dict[str, Any],
+    L: int,
     hc_fp8: bool = False,
 ) -> tuple[dict, dict]:
     """`(weights, states)` per-rank operands (leading `R`, not yet folded).
@@ -536,11 +551,15 @@ def extras_b(d: dict[str, Any], mesh: Mesh, R: int) -> tuple:
     tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
     pl_ = d.get("per_layer")
     car = d.get("carrier")
-    if car is not None and car.ndim == 4:  # per-rank carriers (compressed-key DCP) are [R, ...]
+    if (
+        car is not None and car.ndim == 4
+    ):  # per-rank carriers (compressed-key DCP) are [R, ...]
         car = _rep(car, R)
     ck = (
-        (jax.device_put(kernel.fold(car), tp),
-         jax.device_put(_flat(d["cktab"]) if pl_ else d["cktab"], rep))
+        (
+            jax.device_put(kernel.fold(car), tp),
+            jax.device_put(_flat(d["cktab"]) if pl_ else d["cktab"], rep),
+        )
         if "carrier" in d
         else (jax.device_put(kernel.fold(_rep(d["ck"], R)), tp),)
     )
@@ -549,7 +568,7 @@ def extras_b(d: dict[str, Any], mesh: Mesh, R: int) -> tuple:
     if d.get(
         "hbm_tables"
     ):  # [layers, requests, cols] per-rank HBM extras (`hbm_tables=True`)
-        nreq = d["nvis"].shape[0] // 4
+        nreq = d["ctxq"].shape[0] if "ctxq" in d else d["mtab"].shape[-2]
 
         def lay(t):
             t = jnp.asarray(t)

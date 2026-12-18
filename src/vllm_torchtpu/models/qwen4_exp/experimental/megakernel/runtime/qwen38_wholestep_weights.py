@@ -37,18 +37,19 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import planner
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.gdn import GDNBlock
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import Qwen38Geometry
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.spec import ModelSpec
+from vllm_torchtpu.megakernel.adapter.expert_views import pack_expert_views_layer
+from vllm_torchtpu.megakernel.core import planner
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule as GDNBlock
+from vllm_torchtpu.megakernel.core.spec import ModelSpec
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
+    Qwen38Geometry,
+)
 
 from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
-from .weight_collector import get_routed_experts, pack_expert_views_layer
 
 
 def own_operand(t: torch.Tensor) -> torch.Tensor:
@@ -102,15 +103,33 @@ def _fp8_columns(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return (wf / scale.unsqueeze(-2)).to(torch.float8_e4m3fn), scale
 
 
-def _hc_fp8(w: dict, row: Any, prefix: str, nhc: int, layer_js: list[int]) -> None:
-    """Quantize `<prefix>_hdn` / `<prefix>_hup<b>` in `w` (FP8 HC weights, target layers)."""
+def _hc_fp8(
+    w: dict,
+    row: Any,
+    prefix: str,
+    nhc: int,
+    layer_js: list[int],
+    *,
+    paired: bool = False,
+) -> None:
+    """Quantize `<prefix>_hdn` / `<prefix>_hup<b>` in `w` (FP8 HC weights, target
+    layers)."""
     q, s = _fp8_columns(w[f"{prefix}_hdn"])
     w[f"{prefix}_hdn"] = q
     ups = []
+    qbs = []
     for b in range(nhc):
         qb, sb = _fp8_columns(w[f"{prefix}_hup{b}"])
         w[f"{prefix}_hup{b}"] = qb
+        qbs.append(qb)
         ups.append(sb)
+    if paired:
+        for b in range(nhc):
+            w.pop(f"{prefix}_hup{b}", None)
+        for p_idx in range(nhc // 2):
+            w[f"{prefix}_hup_p{p_idx}"] = torch.cat(
+                [qbs[2 * p_idx], qbs[2 * p_idx + 1]], dim=-1
+            ).contiguous()
     up_s = torch.cat(ups, dim=-1)
     for i, j in enumerate(layer_js):
         row(f"{prefix}_hdn_s", j, s[i])
@@ -125,7 +144,10 @@ def pack_tail_operands(
     bank-sized column blocks (`tail.vocab_chunks`, the last padded), both BF16 as
     loaded; `fp8`: `lm_head` as FP8 with per-column scales. Returns `(weights,
     tail_hcn row, tail_lm_s row or None)`."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import vocab_chunk_width, vocab_chunks
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        vocab_chunk_width,
+        vocab_chunks,
+    )
 
     hdn, ups = _hc_mix_operands(hc, g)
     w = {"tail_hdn": hdn[None]}
@@ -141,47 +163,6 @@ def pack_tail_operands(
             scales.append(s)
         w[name] = blk[None]
     return w, hc.hc_norm.weight.data, torch.cat(scales) if fp8 else None
-
-
-def _gather_ranks(t: torch.Tensor) -> torch.Tensor:
-    """`[R * n, ...]`: every TP rank's `t` `[n, ...]`, in rank order (FP8 as bytes)."""
-    from vllm.distributed import tensor_model_parallel_all_gather
-
-    if t.dtype == torch.float8_e4m3fn:
-        return _gather_ranks(t.view(torch.uint8)).view(torch.float8_e4m3fn)
-    return tensor_model_parallel_all_gather(t.contiguous(), dim=0)
-
-
-def expert_copy_operands(
-    mlps: list[Any], gi: Any, ex: ExecSpec, copies: int, es_own: list[torch.Tensor]
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """This rank's `copies` copy slots per layer, placed as `default_eplb_cores` places
-    them: slot `k` of rank `r` in layer `j` holds expert `(j + k) % ER` of rank
-    `(r + 1 + k % (R - 1)) % R`. Returns `e13x` (one `[copies, H, 2 IR]` per layer),
-    `e2x` (one `[copies, IR, H]` per layer), `esx` `[L * copies, 1, 2 IR + H]` (the 3-D
-    operand form) and the `ecopy` rows `[L, E]`. Every rank sends its experts
-    `(j + k) % ER`, `k < copies`, in one all-gather per layer and keeps its slots'.
-    The big copies stay per layer: one stacked tensor would hold them twice while
-    it is built."""
-    import dataclasses
-
-    from vllm.distributed.parallel_state import get_tp_group
-
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen35 import encode_eplb_ecopy
-
-    R, ER = ex.R, gi.E // ex.R
-    me = get_tp_group().rank_in_group
-    k = torch.arange(copies)
-    keep = [((me + 1 + i % (R - 1)) % R) * copies + i for i in range(copies)]
-    e13x, e2x, esx = [], [], []
-    for j, (mlp, es) in enumerate(zip(mlps, es_own, strict=True)):
-        experts = get_routed_experts(mlp)
-        send = ((j + k) % ER).to(es.device)
-        for out, w in ((e13x, experts.w13_weight), (e2x, experts.w2_weight), (esx, es)):
-            out.append(_gather_ranks(w.data[send])[keep])
-    gl = dataclasses.replace(gi, L=len(mlps), e_slots=ER + copies)
-    ecopy = torch.tensor(np.asarray(encode_eplb_ecopy(gl, R)))
-    return tuple(e13x), tuple(e2x), torch.cat(esx), ecopy
 
 
 def pack_wholestep_operands(
@@ -290,13 +271,6 @@ def pack_wholestep_operands(
         e2.append(b_)
         es.append(c)
     w["e13"], w["e2"], w["es"] = tuple(e13), tuple(e2), torch.stack(es)
-    if "e13x" in p.weight_decls:  # spec expert_slots: copies of other ranks' experts
-        copies = p.weight_decls["e13x"].lead_dims[0]
-        w["e13x"], w["e2x"], w["esx"], ecopy = expert_copy_operands(
-            [layer.mlp for layer in layers], gi, ex, copies, es
-        )
-        for j in range(L):
-            row("ecopy", j, ecopy[j].to(dev))
     for j, layer in enumerate(layers):
         row("moe_hcn", j, layer.mlp_hyper_connection.hc_norm.weight.data)
         row("sh_gate", j, layer.mlp.shared_expert_gate.weight.data)
@@ -304,7 +278,9 @@ def pack_wholestep_operands(
         row("sh2_s", j, torch.ones(g.H, device=dev))
 
     if tail is not None:  # final HC mixer (last layer's slot) + lm_head [H, V shard]
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import LM_SCALE
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (  # noqa: E501
+            LM_SCALE,
+        )
 
         fp8_head = LM_SCALE in p.smalls_layout  # GreedyHead(fp8=True)
         tw, hcn, lm_s = pack_tail_operands(*tail, g, ex, fp8=fp8_head)
@@ -317,7 +293,14 @@ def pack_wholestep_operands(
         _hc_fp8(w, row, "qsa_full", g.NHC, att)
         if gdn_j:
             _hc_fp8(w, row, "gdn", g.NHC, gdn_j)
-        _hc_fp8(w, row, "moe", g.NHC, list(range(L)))
+        _hc_fp8(
+            w,
+            row,
+            "moe",
+            g.NHC,
+            list(range(L)),
+            paired="moe_hup_p0" in p.weight_decls,
+        )
 
     smalls = torch.zeros((L, 1, p.smalls_width), dtype=torch.float32, device=dev)
     for name, val in sm.items():
@@ -329,14 +312,12 @@ def pack_wholestep_operands(
             out.append(smalls.reshape(-1, 128).cpu().to(dev) if flat_smalls else smalls)
         elif name == "final_norm":
             out.append(torch.zeros((1, g.NHC * g.H), dtype=torch.float32, device=dev))
-        elif name in ("e13", "e2", "e13x", "e2x"):
+        elif name in ("e13", "e2"):
             out.extend(w[name])
         elif (
             name == "es"
         ):  # [L, EW, 1, X] -> 3-D [L*EW, 1, X]; the call reshapes it back
             out.append(w[name].reshape(-1, *w[name].shape[2:]))
-        elif name == "esx":  # already 3-D [L * copies, 1, X]
-            out.append(w[name])
         else:
             nt, tk = p.nt[name], p.tk[name]
             t = w[name]

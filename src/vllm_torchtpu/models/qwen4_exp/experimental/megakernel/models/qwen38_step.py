@@ -28,10 +28,10 @@ from typing import Any
 
 from jax.sharding import PartitionSpec as P
 
-from .. import kernel
-from ..blocks.hc import RESIDUAL_OUT
-from ..exec_spec import ExecSpec
-from ..spec import ModelSpec
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.hc import RESIDUAL_OUT
+from vllm_torchtpu.megakernel.core.spec import ModelSpec
 
 GDN_STATES = ("conv", "rec")
 GDN_CKPTS = ("conv_ckpt", "rec_ckpt")

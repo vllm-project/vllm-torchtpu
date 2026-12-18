@@ -40,12 +40,11 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ..blocks.hc import HCSublayer
-from ..exec_spec import ExecSpec
-from ..models.qwen38 import QWEN38_SEGMENT, Qwen38Geometry, Qwen38ResidualGeometry
-from ..ops import BF16, F32, FP8, I32
-from ..spec import (
-    Block,
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.module import Module as Block
+from vllm_torchtpu.megakernel.core.modules.hc import HCSublayer
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, I32
+from vllm_torchtpu.megakernel.core.spec import (
     LayerType,
     ModelSpec,
     ScratchReq,
@@ -53,6 +52,8 @@ from ..spec import (
     StateDecl,
     WeightDecl,
 )
+
+from ..models.qwen38 import QWEN38_SEGMENT, Qwen38Geometry, Qwen38ResidualGeometry
 
 TOP = "tail_top"
 LM_HEAD = "lm_head"
@@ -66,7 +67,9 @@ def vocab_chunk_width(ex: ExecSpec) -> int:
     return max(128, min(VOCAB_CHUNK, ex.tiles.bank // (128 * 2) // 128 * 128))
 
 
-def vocab_chunks(vocab_shard: int, chunk: int = VOCAB_CHUNK) -> list[tuple[str, int, int]]:
+def vocab_chunks(
+    vocab_shard: int, chunk: int = VOCAB_CHUNK
+) -> list[tuple[str, int, int]]:
     """`[(weight name, first column, width)]` of the lm_head column blocks: widths are
     128-multiples, the last one padded past `vocab_shard` (those columns are masked).
     One block keeps the name `lm_head`; more are `lm_head`, `lm_head1`, ..."""
@@ -105,7 +108,11 @@ class GreedyHead(Block):
 
     def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
         # The dense accumulator holds one lm_head column block's logits.
-        return {"acc": max(w for _, _, w in vocab_chunks(self.vocab_shard, vocab_chunk_width(ex)))}
+        return {
+            "acc": max(
+                w for _, _, w in vocab_chunks(self.vocab_shard, vocab_chunk_width(ex))
+            )
+        }
 
     def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
         return [StateDecl(TOP, (ex.M, 128), F32, "w", per_layer=False)]
@@ -186,7 +193,7 @@ def mesh_greedy_tokens(mesh: Any) -> Any:
     `[R*M, 128]` (tp-sharded): `greedy_tokens` inside the mesh, so each rank
     all-gathers the pairs and takes the first maximal rank (ties to the lower rank).
     Outside shard_map the rank split of the pairs lowers to a partition id, which the
-    served SPMD compile refuses (exos j-760b499c: "partitionId instruction is not
+    served SPMD compile refuses (bench: "partitionId instruction is not
     supported for SPMD partitioning")."""
     from jax.sharding import PartitionSpec as P
 
@@ -207,7 +214,7 @@ def tail_reference(
     """`(tokens [B], logits [B, R*V])` of the stock tail; `lm_head [R, H, V]` per
     rank.
     """
-    from ..blocks.hc.reference import hc_mix
+    from vllm_torchtpu.megakernel.core.modules.hc.reference import hc_mix
 
     mixed, _ = hc_mix(x, p, nhc=nhc, eps=eps)
     logits = jnp.concatenate(

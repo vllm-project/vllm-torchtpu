@@ -35,18 +35,22 @@ from typing import Any
 import torch
 from torch import nn
 
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.mamba_slots import (
     mamba_ckpt_of,
     mamba_state_of,
 )
-from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import UNION_STATS_REQS
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (  # noqa: E501
+    UNION_STATS_REQS,
+)
 
+from .qwen38_l47fold import l47f_on, l47f_options, sink_width, write_sink
 from .qwen38_segment_call import T_VERIFY
 from .qwen38_wholestep_cache import QSALayerCache
 from .qwen38_wholestep_call import (
-    expert_slots,
+    expand_gdn_meta,
+    gdn_meta_shared,
     indexed_options,
     union_stats_on,
     wholestep_tiles,
@@ -60,7 +64,9 @@ L_WHOLE = LAST_LAYER - FIRST_LAYER
 
 def stacked_mamba_operands() -> bool:
     """VLLM_TPU_MK_STACKED_MAMBA_OPERANDS (needs the staged walk's stacks)."""
-    return bool(envs.VLLM_TPU_MK_STACKED_MAMBA_OPERANDS and envs.VLLM_TPU_STAGED_WALK_STACKED)
+    return bool(
+        envs.VLLM_TPU_MK_STACKED_MAMBA_OPERANDS and envs.VLLM_TPU_STAGED_WALK_STACKED
+    )
 
 
 def qsa_layer_cache(attn: Any) -> QSALayerCache:
@@ -108,6 +114,12 @@ class _WholeKind:
         )
         self._calls: dict[int, Any] = {}
         self.tag = tag
+        self.gdn_shared = gdn_meta_shared() and not self.kw["stacked_meta"]
+        self.n_gdn = 0
+        self.l47f = l47f_on()
+        assert not (self.l47f and union_stats_on()), (
+            "q38 L1-L47F: the sink export and wholestats share the call's third output"
+        )
         name = f"qwen4_exp::q38mk_{tag}"
 
         @torch.library.custom_op(name, mutates_args=())
@@ -123,6 +135,13 @@ class _WholeKind:
                 # copy, [11, 16, 1, 128] -> [88, 16, 1, 128]); bucket-independent.
                 shape = (len(qsa) - int(tail), UNION_STATS_REQS, 1, 128)
                 out.append(hidden.new_empty(shape, dtype=torch.int32))
+            if self.l47f:
+                out.append(
+                    hidden.new_empty(
+                        (hidden.shape[0], sink_width(int(self.kw["budget"]))),
+                        dtype=torch.int32,
+                    )
+                )
             return out
 
         self.op = op
@@ -130,8 +149,15 @@ class _WholeKind:
 
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
-            from .exported_bridge import make_typed_step_wrapper, sharded_jax_callable
-            from .qwen38_wholestep_call import build_wholestep_call
+            assert (gdn_meta_shared() and not self.kw["stacked_meta"]) == (
+                self.gdn_shared
+            ), "VLLM_TPU_MK_GDN_META_DEDUP changed after bind"
+            from vllm_torchtpu.megakernel.adapter.jax_bridge import sharded_jax_callable
+
+            from . import make_typed_step_wrapper
+            from .qwen38_l47fold import (
+                build_wholestep_call_l47f as build_wholestep_call,
+            )
 
             full, in_specs, outs, donate = build_wholestep_call(
                 self.mesh,
@@ -144,17 +170,38 @@ class _WholeKind:
                 tail=self.tail,
                 **self.kw,
             )
-            typed = make_typed_step_wrapper(
-                f"qwen38_mk_whole_b{B}", full, len(in_specs), len(outs)
-            )
             # Program names carry the tag: the write-free shadow and the served program
             # of one bucket are different programs and must never share a name.
-            typed = make_typed_step_wrapper(f"qwen38_mk_{self.tag}_b{B}", full, len(in_specs), len(outs))
+            typed = make_typed_step_wrapper(
+                f"qwen38_mk_{self.tag}_b{B}", full, len(in_specs), len(outs)
+            )
             self._calls[B] = sharded_jax_callable(
-                f"qwen4_exp::q38mk_{self.tag}_b{B}", typed, mesh=self.mesh,
-                input_partition_specs=in_specs, output_partition_specs=outs,
+                f"qwen4_exp::q38mk_{self.tag}_b{B}",
+                typed,
+                mesh=self.mesh,
+                input_partition_specs=in_specs,
+                output_partition_specs=outs,
                 donate_argnums=donate,
             )
+            if self.gdn_shared and not gdn_meta_shared(B):
+                assert self.n_gdn > 0 and self.pool_index >= 0, (
+                    self.n_gdn,
+                    self.pool_index,
+                )
+                inner, k, n = self._calls[B], self.pool_index + 1, self.n_gdn
+
+                def expanded(hidden: Any, *args: Any) -> Any:
+                    return inner(hidden, *expand_gdn_meta(args, k, n))
+
+                self._calls[B] = expanded
+                logger.info(
+                    "q38 whole-step (%s) b%d: flag-off GDN program "
+                    "(VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS=%d), expanding shared "
+                    "operands on host",
+                    self.tag,
+                    B,
+                    int(envs.VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS),
+                )
         return self._calls[B]
 
 
@@ -178,25 +225,30 @@ class Qwen38WholeStep(nn.Module):
         tail: bool | None = None,
     ) -> None:
         super().__init__()
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
+        from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (  # noqa: E501
+            wholestep_spec,
+        )
 
         from .qwen38_wholestep_weights import pack_wholestep_operands
 
         self.g, self.mesh, self.buckets = g, mesh, buckets
         self.layers = list(model.model.layers)  # plain list: the model owns its layers
         ids = list(range(FIRST_LAYER, LAST_LAYER))
-        # `tail` (VLLM_TPU_MK_WHOLE_L47): model layer LAST_LAYER (the last QSA layer) as a
+        # `tail` (VLLM_TPU_MK_WHOLE_L47): model layer LAST_LAYER (the last QSA layer) as
+        # a
         # one-layer kernel in the same call; its operands follow the main kernel's.
         self.tail = envs.VLLM_TPU_MK_WHOLE_L47 if tail is None else tail
-        # VLLM_TPU_MK_WHOLE_L45: layer LAST_LAYER in the main kernel itself (L = 45, a
-        # partial last cycle of its QSA layer) instead of a second one-layer kernel.
-        # `tail` keeps meaning "L47 ran in the call" (the model skips its stock path).
-        self.fused = bool(envs.VLLM_TPU_MK_WHOLE_L45)
+        # VLLM_TPU_MK_WHOLE_L45 / VLLM_TPU_MK_L47_FOLD: layer LAST_LAYER in the main
+        # kernel itself (L = 45, a partial last cycle of its QSA layer) instead of a
+        # second one-layer kernel. `l47f` additionally exports layer 47's selection
+        # into the MTP draft shared-selection sink.
+        self.l47f = l47f_on()
+        self.fused = bool(envs.VLLM_TPU_MK_WHOLE_L45) or self.l47f
         self.tail = self.tail or self.fused
         if self.tail:
             assert self.layers[LAST_LAYER].layer_type == "full_attention", LAST_LAYER
-            assert LAST_LAYER == len(self.layers) - 1, (LAST_LAYER, len(self.layers))
+            assert len(self.layers) - 1 == LAST_LAYER, (LAST_LAYER, len(self.layers))
         if self.fused:
             ids = ids + [LAST_LAYER]
         tail_ids = [LAST_LAYER] if self.tail and not self.fused else []
@@ -206,9 +258,26 @@ class Qwen38WholeStep(nn.Module):
         self.gdn_ids = [
             i for i in ids if self.layers[i].layer_type == "linear_attention"
         ]
+        if self.l47f:
+            assert not union_stats_on(), (
+                "q38 L1-L47F: the sink export and wholestats share the call's third "
+                "output"
+            )
+            logger.info(
+                "q38 L1-L47F whole step: model layers %d..%d in one kernel (L %d: "
+                "%d QSA + %d GDN layers); stock layer %d skipped, its sink written "
+                "from the kernel's last QSA layer",
+                ids[0],
+                ids[-1],
+                len(ids),
+                len(self.qsa_ids),
+                len(self.gdn_ids),
+                ids[-1],
+            )
         R = mesh.size
         n_att = len(self.qsa_ids) - len(tail_ids)
         pps = max_groups * 4 // 128
+        self.L = len(ids)
 
         def spec_for(layers: int, n_layers: int) -> Any:
             return wholestep_spec(
@@ -225,13 +294,12 @@ class Qwen38WholeStep(nn.Module):
                     carrier="fp8",
                     n_layers=n_layers,
                     **indexed_options(),
+                    **(l47f_options(layers, g.att_every) if layers == self.L else {}),
                 ),
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
-                # the main kernel only (a one-layer tail kernel keeps E / R slots)
-                expert_slots=expert_slots(g, R) if layers > 1 else 0,
+                hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,
             )
 
-        self.L = len(ids)
         spec = spec_for(self.L, n_att)
         ex = ExecSpec(
             R=R,
@@ -241,14 +309,18 @@ class Qwen38WholeStep(nn.Module):
             tiles=wholestep_tiles(buckets[0], max_groups),
         )
         ops = pack_wholestep_operands(model, g, spec, ex, ids)
-        if self.tail and not self.fused:  # L45 packs LAST_LAYER in the main kernel (no tail kernel)
+        if (
+            self.tail and not self.fused
+        ):  # L45 packs LAST_LAYER in the main kernel (no tail kernel)
             ops += pack_wholestep_operands(model, g, spec_for(1, 1), ex, tail_ids)
         if envs.VLLM_TPU_MK_HC_FP8:
             logger.info(
                 "Qwen3.8 whole-step: VLLM_TPU_MK_HC_FP8 converts the HC mix weights of "
                 "target layers %d..%d (attn/linear-attn HC + MLP HC) to FP8 E4M3 with "
                 "per-column scales; the draft (MTP) HC and layers outside the kernel "
-                "stay BF16", FIRST_LAYER, LAST_LAYER - 1 + int(bool(self.tail)),
+                "stay BF16",
+                FIRST_LAYER,
+                LAST_LAYER - 1 + int(bool(self.tail)),
             )
         # Host round-trip of the small packed operands (operand_hold): w08r c1's
         # whole-step
@@ -290,16 +362,51 @@ class Qwen38WholeStep(nn.Module):
         )
         self.pool: torch.Tensor | None = None
         self.kind: _WholeKind | None = None
+        _rank = int(getattr(attn0, "tp_rank", -1))
+        from .qwen38_k8 import k8_bind_line
+        from .qwen38_kern import kern_bind_line
+        from .qwen38_live_rows import live_rows_construct_line
+
+        kern_bind_line(_rank)
+        k8_bind_line(_rank)
+        live_rows_construct_line(tag, buckets)
 
     def bind_pool(self, pool: torch.Tensor, layout: Any) -> None:
         self.pool = pool
+        self.gdn_shared = gdn_meta_shared() and not stacked_mamba_operands()
+        if self.gdn_shared:
+            logger.info(
+                "Qwen3.8 whole-step (%s): GDN metadata shared "
+                "(VLLM_TPU_MK_GDN_META_DEDUP): %d GDN layers -> 3 shared + %d "
+                "per-layer id operands (was %d)",
+                self.tag,
+                len(self.gdn_ids),
+                2 * len(self.gdn_ids),
+                5 * len(self.gdn_ids),
+            )
+        from vllm_torchtpu.models.qwen4_exp.experimental import hixglue as _hxg
+
+        if _hxg.on("VLLM_TPU_HXG_GDN_META"):
+            from .qwen38_wholestep_call import gm_bind_line
+
+            gm_bind_line(
+                int(getattr(self.layers[self.qsa_ids[0]].self_attn, "tp_rank", -1)),
+                self.tag,
+                self.gdn_shared,
+                self.buckets,
+            )
         # Union stats land here inside the compiled call (in place, like the pool); the
         # driver
         # reads them outside it (`log_union_stats`). Room for the largest bucket's
         # requests.
         self.union_stats = (
             torch.zeros(
-                (len(self.qsa_ids) - int(self.tail and not self.fused), UNION_STATS_REQS, 1, 128),
+                (
+                    len(self.qsa_ids) - int(self.tail and not self.fused),
+                    UNION_STATS_REQS,
+                    1,
+                    128,
+                ),
                 dtype=torch.int32,
                 device=pool.device,
             )
@@ -321,6 +428,7 @@ class Qwen38WholeStep(nn.Module):
             L=self.L,
         )
         self.kind.pool_index = self.n_w
+        self.kind.n_gdn = len(self.gdn_ids)
 
     def forward(
         self,
@@ -354,6 +462,8 @@ class Qwen38WholeStep(nn.Module):
                 m0.query_start_loc.to(torch.int32),
                 m0.seq_lens.to(torch.int32),
             ]
+        elif getattr(self, "gdn_shared", False):
+            meta = self._gdn_meta_shared(md)
         for i in self.gdn_ids if not meta else ():
             m = md[self.layers[i].linear_attn.prefix]
             meta += [
@@ -374,20 +484,65 @@ class Qwen38WholeStep(nn.Module):
             ]
             norms += [a.k_norm.weight, a.indexer.k_layernorm.weight]
         rope = self.layers[self.qsa_ids[0]].self_attn.rope_cache
-        w = self._ops if self.hold == "list" else [getattr(self, f"w_{i}") for i in range(self.n_w)]
-        args = [*w, self.pool, *meta, *tables, positions.to(torch.int32),
-                query_start_loc.to(torch.int32), context_lens.to(torch.int32), rope, *norms]
+        w = (
+            self._ops
+            if self.hold == "list"
+            else [getattr(self, f"w_{i}") for i in range(self.n_w)]
+        )
+        args = [
+            *w,
+            self.pool,
+            *meta,
+            *tables,
+            positions.to(torch.int32),
+            query_start_loc.to(torch.int32),
+            context_lens.to(torch.int32),
+            rope,
+            *norms,
+        ]
         if getattr(self.layers[self.qsa_ids[0]].self_attn, "main_kv_dcp", 1) > 1:
-            args.append(self.layers[self.qsa_ids[0]].self_attn.dcp_rank)  # main-KV DCP pair rank
+            args.append(
+                self.layers[self.qsa_ids[0]].self_attn.dcp_rank
+            )  # main-KV DCP pair rank
         outs = self.kind.op(hidden, args)
         res, pool = outs[0], outs[1]
         self.pool.copy_(pool)
         if len(outs) > 2 and self.union_stats is not None:
             # Python control flow or a host read here would be traced into the compiled
-            # program (w06g j-b1a76c09: ShapeSpecializationError at bucket 32); only
+            # program (bench: ShapeSpecializationError at bucket 32); only
             # copy.
             self.union_stats.copy_(outs[2])
+        if self.l47f and self.write:
+            write_sink(self.layers[self.qsa_ids[-1]].self_attn, outs[2])
         return res
+
+    GDN_SHARED_FIELDS = ("mamba_slot_read_offsets", "query_start_loc", "seq_lens")
+
+    def _gdn_meta_shared(self, md: Any) -> list[torch.Tensor]:
+        """`off, qsl, seq` of the first GDN layer, then every layer's state and ckpt
+        ids."""
+        ms = [md[self.layers[i].linear_attn.prefix] for i in self.gdn_ids]
+        meta = [getattr(ms[0], f).to(torch.int32) for f in self.GDN_SHARED_FIELDS]
+        meta += [mamba_state_of(m).to(torch.int32) for m in ms]
+        meta += [mamba_ckpt_of(m).to(torch.int32) for m in ms]
+        return meta
+
+    def check_gdn_meta_shared(self) -> None:
+        """Host-side check that all GDN layers share `off`/`qsl`/`seq` tensors."""
+        if not getattr(self, "gdn_shared", False):
+            return
+        from vllm.forward_context import get_forward_context
+
+        md: Any = get_forward_context().attn_metadata
+        ms = [md[self.layers[i].linear_attn.prefix] for i in self.gdn_ids]
+        for i, m in zip(self.gdn_ids[1:], ms[1:], strict=True):
+            for f in self.GDN_SHARED_FIELDS:
+                if getattr(m, f) is not getattr(ms[0], f):
+                    raise RuntimeError(
+                        f"VLLM_TPU_MK_GDN_META_DEDUP: GDN layer {i} has its own {f} "
+                        f"(not layer {self.gdn_ids[0]}'s tensor); shared operand list "
+                        "would be wrong"
+                    )
 
     def log_union_stats(self, calls: int) -> None:
         """How much a request's verify rows share (rank 0's rows; the selection is

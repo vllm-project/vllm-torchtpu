@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Model specifications and reference oracles built on the TPU megakernel library."""
+"""Qwen3.8 model specifications and reference oracles on the TPU megakernel."""
 
-from . import qwen35, qwen35_candidate30, qwen35_profile
+from . import qwen38
 
-__all__ = ["qwen35", "qwen35_candidate30", "qwen35_profile"]
+__all__ = ["qwen38"]

@@ -11,59 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PyTorch/vLLM runtime bridge, weight collector, and driver for `megakernel`."""
+"""PyTorch/vLLM runtime driver for the Qwen3.8 megakernel."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 _DRIVER_EXPORTS = frozenset(
     {
-        "MKABCalibrator",
         "MegakernelDriver",
-        "Qwen35Megakernel",
-        "parse_megakernel_config",
-        "parse_mk_buckets",
-        "parse_mk_verify_buckets",
-        "prepare_step_inputs_eager",
-        "prepare_step_metadata",
+        "MegakernelSetupError",
         "register_megakernel_driver",
-        "select_bucket",
-    }
-)
-
-_BRIDGE_EXPORTS = frozenset(
-    {
-        "MegakernelConfigError",
-        "PooledStepExport",
-        "build_pooled_step_op",
-        "execute_pooled_step_inplace",
-        "export_pooled_step",
-        "make_typed_step_wrapper",
-        "sharded_jax_callable",
-        "verify_pooled_step_hlo",
-        "verify_torchtpu_compiled_step_ir",
-    }
-)
-
-_COLLECTOR_EXPORTS = frozenset(
-    {
-        "apply_tp_moe_flags",
-        "extract_ecopy_layer",
-        "extract_kn_fp8_weight",
-        "find_backbone",
-        "get_routed_experts",
-        "pack_att_in_layer",
-        "pack_att_out_layer",
-        "pack_expert_views_layer",
-        "pack_lin_in_layer",
-        "pack_lin_out_layer",
-        "pack_router_and_shared_layer",
-        "pack_smalls_layer",
-        "pack_weights",
-        "quantize_ba_weight",
-        "reshard_experts_ep_to_tp_local",
-        "reshard_layer_experts_ep_to_tp",
     }
 )
 
@@ -122,57 +81,43 @@ def maybe_create(runner: Any) -> Any:
     return _driver_maybe_create(runner)
 
 
+def make_typed_step_wrapper(
+    fn_name: str,
+    step_fn: Callable[..., Any],
+    num_inputs: int,
+    num_outputs: int,
+) -> Callable[..., Any]:
+    """Synthesize a fixed-arity `jax.Array`-annotated wrapper for `JaxCallable`."""
+    import jax
+
+    args = [f"x{i}" for i in range(num_inputs)]
+    ret = "tuple[" + ", ".join(["jax.Array"] * num_outputs) + "]"
+    src = (
+        f"def {fn_name}({', '.join(a + ': jax.Array' for a in args)}) -> {ret}:\n"
+        f"    return _step_fn({', '.join(args)})\n"
+    )
+    ns: dict[str, Any] = {"jax": jax, "_step_fn": step_fn}
+    exec(compile(src, f"<{fn_name}>", "exec"), ns)  # noqa: S102
+    return ns[fn_name]
+
+
 def __getattr__(name: str) -> Any:
     if name in _DRIVER_EXPORTS:
         from . import driver
 
         return getattr(driver, name)
-    if name in _BRIDGE_EXPORTS:
-        from . import exported_bridge
+    if name == "sharded_jax_callable":
+        from vllm_torchtpu.megakernel.adapter.jax_bridge import sharded_jax_callable
 
-        return getattr(exported_bridge, name)
-    if name in _COLLECTOR_EXPORTS:
-        from . import weight_collector
-
-        return getattr(weight_collector, name)
+        return sharded_jax_callable
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
-    "MKABCalibrator",
-    "MegakernelConfigError",
     "MegakernelDriver",
-    "PooledStepExport",
-    "Qwen35Megakernel",
-    "apply_tp_moe_flags",
-    "build_pooled_step_op",
-    "execute_pooled_step_inplace",
-    "export_pooled_step",
-    "extract_ecopy_layer",
-    "extract_kn_fp8_weight",
-    "find_backbone",
-    "get_routed_experts",
+    "MegakernelSetupError",
     "make_typed_step_wrapper",
     "maybe_create",
-    "pack_att_in_layer",
-    "pack_att_out_layer",
-    "pack_expert_views_layer",
-    "pack_lin_in_layer",
-    "pack_lin_out_layer",
-    "pack_router_and_shared_layer",
-    "pack_smalls_layer",
-    "pack_weights",
-    "parse_megakernel_config",
-    "parse_mk_buckets",
-    "parse_mk_verify_buckets",
-    "prepare_step_inputs_eager",
-    "prepare_step_metadata",
-    "quantize_ba_weight",
     "register_megakernel_driver",
-    "reshard_experts_ep_to_tp_local",
-    "reshard_layer_experts_ep_to_tp",
-    "select_bucket",
     "sharded_jax_callable",
-    "verify_pooled_step_hlo",
-    "verify_torchtpu_compiled_step_ir",
 ]

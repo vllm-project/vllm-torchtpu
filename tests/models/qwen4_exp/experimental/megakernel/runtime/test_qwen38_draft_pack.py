@@ -49,12 +49,18 @@ def cpu_vllm_config(monkeypatch):
 @pytest.mark.parametrize("use_combine", [False, True])
 def test_tail_operands_from_served_mixer(use_combine):
     from tests.models.qwen4_exp.experimental.qwen38_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import vocab_chunk_width, vocab_chunks
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_weights import (
+
+    from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+    from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import (
+        GatedResidual,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_weights import (  # noqa: E501
         pack_tail_operands,
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import GatedResidual
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        vocab_chunk_width,
+        vocab_chunks,
+    )
     from vllm_torchtpu.models.qwen4_exp.experimental.model import hc_config
 
     H, NHC, LR, V = 256, 4, 16, 640
@@ -68,8 +74,14 @@ def test_tail_operands_from_served_mixer(use_combine):
     assert hasattr(mixer, "block_inject_weight") == use_combine
     lm = NS(weight=torch.randn(V, H).to(torch.bfloat16))  # [vocab shard, H] as loaded
     g = NS(NHC=NHC, H=H, LOWRANK=LR)
-    ex = ExecSpec(R=1, B=4, T=1, ctx=128, interpret=True,
-                  tiles=Tiles(bank=128 * 256 * 2, nbd=10, nbe=8, ebank=512 << 10))
+    ex = ExecSpec(
+        R=1,
+        B=4,
+        T=1,
+        ctx=128,
+        interpret=True,
+        tiles=Tiles(bank=128 * 256 * 2, nbd=10, nbe=8, ebank=512 << 10),
+    )
     w, hcn, lm_s = pack_tail_operands(mixer, lm, V, g, ex)
     assert lm_s is None
 
@@ -102,12 +114,18 @@ def test_tail_operands_fp8_head():
     """`fp8=True`: `lm_head` blocks as FP8 E4M3 with one f32 scale per
     packed column; dequantized, they are the loaded head (padded columns zero)."""
     from tests.models.qwen4_exp.experimental.qwen38_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import vocab_chunk_width, vocab_chunks
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_weights import (
+
+    from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+    from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import (
+        GatedResidual,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_weights import (  # noqa: E501
         pack_tail_operands,
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import GatedResidual
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        vocab_chunk_width,
+        vocab_chunks,
+    )
     from vllm_torchtpu.models.qwen4_exp.experimental.model import hc_config
 
     H, NHC, LR, V = 256, 4, 16, 640
@@ -118,8 +136,14 @@ def test_tail_operands_fp8_head():
         mixer = GatedResidual(hc_config(text), use_combine=False)
     lm = NS(weight=torch.randn(V, H).to(torch.bfloat16))
     g = NS(NHC=NHC, H=H, LOWRANK=LR)
-    ex = ExecSpec(R=1, B=4, T=1, ctx=128, interpret=True,
-                  tiles=Tiles(bank=128 * 256 * 2, nbd=10, nbe=8, ebank=512 << 10))
+    ex = ExecSpec(
+        R=1,
+        B=4,
+        T=1,
+        ctx=128,
+        interpret=True,
+        tiles=Tiles(bank=128 * 256 * 2, nbd=10, nbe=8, ebank=512 << 10),
+    )
     w, _, lm_s = pack_tail_operands(mixer, lm, V, g, ex, fp8=True)
     chunks = vocab_chunks(V, vocab_chunk_width(ex))
     assert lm_s is not None and lm_s.dtype == torch.float32

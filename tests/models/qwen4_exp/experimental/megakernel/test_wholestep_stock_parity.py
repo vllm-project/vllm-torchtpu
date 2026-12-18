@@ -29,9 +29,12 @@ import ml_dtypes
 import numpy as np
 import pytest
 
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, rmsnorm
+from vllm_torchtpu.megakernel.core.ops import round_bf16 as rnd
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa import _indexer_updates
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import BF16, F32, rmsnorm, rnd
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.indexer import index_rope
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.indexer import (
+    index_rope,
+)
 
 ROT, RATIO, T, D, EPS, THETA = 64, 4, 4, 128, 1e-6, 10_000_000.0
 
