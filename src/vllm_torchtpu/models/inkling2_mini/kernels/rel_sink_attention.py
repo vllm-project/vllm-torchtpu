@@ -593,20 +593,23 @@ def _kernel(
             q, aux = (bq_x2_ref[buf, kv_head, i].reshape(rows, 128) for i in range(2))
         return q.astype(kv_dtype), aux
 
-    def bias_tile(rel_states, q0, k0):
-        """``rel_states[r] @ rel_proj[:, q0 + t(r) - k0 - j]`` as ``[rows,
-        bkv_c]``, zero for distances outside ``[0, E)``."""
+    def bias_window(q0, k0):
+        """The bias table's window of a tile: lane u holds distance
+        q0 - k0 + bq - 1 - u."""
         top = rel_extent - 1 + table_pad  # distance at table lane 0
-        # Window lane u holds distance q0 - k0 + bq - 1 - u; windows that
-        # would leave the table lie in its zero padding, so clamp.
+        # Windows that would leave the table lie in its zero padding: clamp.
         y0 = jnp.clip(top - (q0 - k0 + bq - 1), 0, table_lanes - width)
         # Rotated in fp32: rotating the bf16 table gave wrong windows on
         # tpu7x (an fp32 rotation and a bf16 cast of the window do not).
         window = pltpu.roll(rel_ref[...], (table_lanes - y0) % table_lanes, 1)
+        return window[:, :width].astype(jnp.bfloat16)
+
+    def bias_tile(rel_states, window):
+        """``rel_states[r] @ rel_proj[:, q0 + t(r) - k0 - j]`` as ``[rows,
+        bkv_c]`` for rows of whole heads, zero for distances outside
+        ``[0, E)``."""
         g = jnp.dot(
-            rel_states.astype(jnp.bfloat16),
-            window[:, :width].astype(jnp.bfloat16),
-            preferred_element_type=jnp.float32,
+            rel_states.astype(jnp.bfloat16), window, preferred_element_type=jnp.float32
         )
         if bq > 1:
             # Row t of each head needs lanes j + bq - 1 - t: roll it by t - bq + 1.
@@ -619,14 +622,22 @@ def _kernel(
                         stride=1,
                         stride_axis=0,
                     )
-                    for h in range(group)
+                    for h in range(g.shape[0] // bq)
                 ],
                 axis=0,
             )
         return g[:, :bkv_c]
 
-    def attend_tile(q, aux, k, v, kv_head, *, q0, k0, kv_end, near):
-        """Online-softmax update of one (query block, KV tile)."""
+    # Wide blocks attend head by head: every head's scores first, then each
+    # head's softmax and PV, so the MXU computes the next heads' scores
+    # while the VPU and XLU work on one head's (one chain of the whole block
+    # left every unit under half busy). Smaller buckets keep one chain:
+    # their mixed call is mostly empty and a larger body costs every call.
+    heads_per_chain = 1 if num_tokens >= WIDE_MIXED_MIN_TOKENS else group
+
+    def scores_tile(q, aux, k, window, *, q0, k0, kv_end):
+        """Scores, with bias (``window`` of near tiles) and masks, of rows of
+        whole heads."""
         s = lax.dot_general(
             q, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
@@ -634,30 +645,46 @@ def _kernel(
         if table_masks:
             # Far tiles hold no masked key; near ones mask through the bias:
             # the sink's lane, replaced by ones, meets the table's mask row.
-            if near:
+            if window is not None:
                 lanes = lax.broadcasted_iota(jnp.int32, aux.shape, 1)
                 ones = jnp.where(lanes == num_rel, 1.0, aux)
-                s = s + bias_tile(ones[:, : num_rel + 1], q0, k0)
+                s = s + bias_tile(ones[:, : num_rel + 1], window)
         else:
-            if near:
-                s = s + bias_tile(aux[:, :num_rel], q0, k0)
+            if window is not None:
+                s = s + bias_tile(aux[:, :num_rel], window)
             q_pos = q0 + lax.broadcasted_iota(jnp.int32, s.shape, 0) % bq
             k_pos = k0 + lax.broadcasted_iota(jnp.int32, s.shape, 1)
             mask = (k_pos <= q_pos) & (k_pos < kv_end)
             if sliding_window is not None:
                 mask &= k_pos > q_pos - sliding_window
             s = jnp.where(mask, s, _NEG)
-        m_prev = m_ref[kv_head]
-        m_curr = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
-        p = jnp.exp(s - m_curr[:, :1])
-        alpha = jnp.exp(m_prev - m_curr)
-        m_ref[kv_head] = m_curr
-        l_ref[kv_head] = alpha * l_ref[kv_head] + jnp.sum(p, axis=1, keepdims=True)
+        return s
+
+    def attend_tile(q, aux, k, v, kv_head, *, q0, k0, kv_end, near):
+        """Online-softmax update of one (query block, KV tile)."""
+        window = bias_window(q0, k0) if near else None
+        n = heads_per_chain * bq
+        scores = [
+            scores_tile(
+                q[r : r + n], aux[r : r + n], k, window, q0=q0, k0=k0, kv_end=kv_end
+            )
+            for r in range(0, rows, n)
+        ]
         if not table_masks:
             v_pos = k0 + lax.broadcasted_iota(jnp.int32, v.shape, 0)
             v = jnp.where(v_pos < kv_end, v, jnp.zeros_like(v))
-        pv = jnp.dot(p.astype(v.dtype), v, preferred_element_type=jnp.float32)
-        acc_ref[kv_head] = alpha[:, :1] * acc_ref[kv_head] + pv
+        for i, s in enumerate(scores):
+            r = pl.ds(i * n, n)
+            m_prev = m_ref[kv_head, r]
+            m_curr = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
+            p = jnp.exp(s - m_curr[:, :1])
+            alpha = jnp.exp(m_prev - m_curr)
+            m_ref[kv_head, r] = m_curr
+            l_ref[kv_head, r] = alpha * l_ref[kv_head, r] + jnp.sum(
+                p, axis=1, keepdims=True
+            )
+            pv = jnp.dot(p.astype(v.dtype), v, preferred_element_type=jnp.float32)
+            acc_ref[kv_head, r] = alpha[:, :1] * acc_ref[kv_head, r] + pv
 
     def process_seq(seq):
         q_start, q_len, kv_len, ctx = seq_info(seq)
