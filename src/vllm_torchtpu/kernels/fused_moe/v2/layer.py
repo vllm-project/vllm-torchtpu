@@ -84,14 +84,21 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
 SCORING_FNS = ("softmax", "sigmoid", "sqrtsoftplus")
 
 
-def _unwritten(shape, dtype):
-    """A device buffer no op writes, for a caller that writes every element."""
+def _unwritten(shape, dtype, owner):
+    """A device buffer no op writes, for a caller that writes every element.
+
+    `owner` (any array of the caller's, never read) makes each call distinct:
+    identical operand-less calls are merged into one buffer across layers,
+    and every layer's in-place writes into it after the first then cost a copy
+    of the whole buffer.
+    """
     return pl.pallas_call(
-        lambda out: None,
+        lambda owner_ref, out: None,
         out_shape=jax.ShapeDtypeStruct(shape, dtype),
+        in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
         out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
         name="unwritten",
-    )()
+    )(owner)
 
 
 def _apply_scoring_fn(logits, scoring_fn, *, specialize_softplus=False):
@@ -1367,7 +1374,9 @@ def fused_ep_moe_v2(
                 # it lands. The buffer is never initialized (every row is
                 # written), and a concatenate instead would be one more copy
                 # of all of them after the last gather.
-                q_g = _unwritten((ep * t_local,) + q_l[0].shape[1:], q_l[0].dtype)
+                q_g = _unwritten(
+                    (ep * t_local,) + q_l[0].shape[1:], q_l[0].dtype, q_l[0]
+                )
                 for c, q in enumerate(q_l):
                     q_g = lax.dynamic_update_slice_in_dim(
                         q_g,
