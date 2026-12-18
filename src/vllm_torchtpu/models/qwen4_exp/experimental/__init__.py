@@ -96,6 +96,7 @@ def register() -> None:
         VerifyAndUpdateConfig,
     )
 
+    from vllm_torchtpu import patch_registry
     from vllm_torchtpu.runner.model_adapters import register_model_adapter
 
     class TPUQwen4ExpExperimentalConfigHook(VerifyAndUpdateConfig):
@@ -107,6 +108,18 @@ def register() -> None:
         ModelRegistry.register_model(arch, _MODEL)
         MODELS_CONFIG_MAP[arch] = TPUQwen4ExpExperimentalConfigHook
     register_model_adapter(ARCHITECTURES, _make_adapter, setup=_setup_runner)
+    # Wraps six BlockTable mutators to count changes, only for a config the
+    # tier serves.
+    # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5150): remove
+    # once the in-tree BlockTable (runner/vllm_v1/worker/block_table.py) keeps
+    # a per-table version.
+    patch_registry.register_patch(
+        patch_registry.Patch(
+            f"{_PACKAGE}.patch:maybe_patch_block_table_version",
+            ("platform_activation", "model_load"),
+            vllm_config=True,
+        )
+    )
 
 
 def shared_features(vllm_config) -> dict:
