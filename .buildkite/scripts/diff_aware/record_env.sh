@@ -54,3 +54,30 @@ diff_aware_upload_recordings() {
       || echo "WARNING: could not upload the diff-aware recordings" >&2
   fi
 }
+
+# diff_aware_run <command> [args...]: run the command while recording and
+# return its exit code, for the multi-pod scripts. It runs in the background so
+# a SIGTERM (JobSet tearing a peer pod down once the head succeeds) runs the
+# trap at once. fnrec writes each record as it happens, so the trap only
+# uploads; Kubernetes then kills the rest of the pod. The trap is installed
+# before the command starts and cleared as soon as it ends. Without job
+# control, bash starts a background command with SIGINT and SIGQUIT ignored,
+# so the subshell restores them first.
+diff_aware_run() {
+  local rc=0
+  trap _diff_aware_on_term TERM
+  (
+    trap - INT QUIT
+    "$@"
+  ) &
+  wait "$!" || rc=$?
+  trap - TERM
+  return "$rc"
+}
+
+# shellcheck disable=SC2317  # invoked via the TERM trap
+_diff_aware_on_term() {
+  trap - TERM
+  diff_aware_upload_recordings
+  exit 143
+}

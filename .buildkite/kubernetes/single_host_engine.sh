@@ -85,28 +85,8 @@ if [[ -z "${diff_aware_upload}" ]]; then
   exec "$@"
 fi
 
-# Background and wait so a SIGTERM (JobSet tearing a peer pod down once the
-# head succeeds) runs the trap at once. The recorder writes each record as it
-# happens, so a pod torn down mid-run already holds everything it ran: the
-# trap only uploads, and Kubernetes then kills the rest of the pod. Installed
-# before the child starts so an early SIGTERM cannot race past it.
-# shellcheck disable=SC2317  # invoked via the TERM trap
-_da_on_term() {
-  trap - TERM
-  if [[ -n "$stream_pid" ]]; then
-    kill "$stream_pid" 2>/dev/null || true
-  fi
-  diff_aware_upload_recordings
-  exit 143
-}
-trap _da_on_term TERM
-
-"$@" &
-_da_child=$!
-
 _da_rc=0
-wait "$_da_child" || _da_rc=$?
-trap - TERM
+diff_aware_run "$@" || _da_rc=$?
 if [[ -n "$stream_pid" ]]; then
   kill "$stream_pid" 2>/dev/null || true
 fi

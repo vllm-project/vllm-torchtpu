@@ -150,27 +150,10 @@ run_head() {
   return "$rc"
 }
 
-# While recording, the work runs in the background so a SIGTERM (JobSet tearing
-# the workers down once index 0 succeeds) runs this trap at once. The recorder
-# writes each record as it happens, so the trap only uploads, and Kubernetes
-# then kills the rest of the pod. The trap is cleared as soon as the work ends,
-# so a SIGTERM during publish_results is ignored as it is when not recording.
-if [ -n "$diff_aware_upload" ]; then
-  # shellcheck disable=SC2317  # invoked via the TERM trap
-  _da_on_term() {
-    trap - TERM
-    diff_aware_upload_recordings
-    exit 143
-  }
-  trap _da_on_term TERM
-fi
-
 if [ "$INDEX" = "0" ]; then
   if [ -n "$diff_aware_upload" ]; then
-    run_head "$@" &
     rc=0
-    wait "$!" || rc=$?
-    trap - TERM
+    diff_aware_run run_head "$@" || rc=$?
   else
     run_head "$@"
     rc=$?
@@ -182,10 +165,8 @@ if [ "$INDEX" = "0" ]; then
   fi
 else
   if [ -n "$diff_aware_upload" ]; then
-    run_worker &
     rc=0
-    wait "$!" || rc=$?
-    trap - TERM
+    diff_aware_run run_worker || rc=$?
   else
     run_worker
     rc=$?
