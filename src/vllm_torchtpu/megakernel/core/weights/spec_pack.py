@@ -30,6 +30,11 @@ from ..spec import ModelSpec, SwitchSlot
 from .eplb import resolve_mapping_ecopy
 
 
+def _as_dtype(arr: jax.Array, dt: Any) -> jax.Array:
+    target = jnp.dtype(dt)
+    return arr if arr.dtype == target else arr.astype(target)
+
+
 def _hbm_tail_ndim(sh: tuple[int, ...], wd: Any) -> int:
     if len(sh) >= len(wd.lead_dims) + 2 and (
         sh[-(len(wd.lead_dims) + 2) :] == (*wd.lead_dims, wd.K, wd.N)
@@ -176,7 +181,7 @@ def pack_spec_logical_weights(
                     if raw.ndim == 1 + len(wd.lead_dims) + 2:
                         sh = (R, *raw.shape)
                         raw = jnp.broadcast_to(raw[None, ...], sh)
-                    weights_mk[wd.name] = tile_w(raw.astype(wd.dtype), wd.name)
+                    weights_mk[wd.name] = tile_w(_as_dtype(raw, wd.dtype), wd.name)
                 else:
                     if isinstance(raw, (tuple, list)):
                         src = list(raw)
@@ -188,7 +193,7 @@ def pack_spec_logical_weights(
                     for x in src:
                         if x.ndim == len(wd.lead_dims) + 2:
                             x = jnp.broadcast_to(x[None, ...], (R, *x.shape))
-                        per_l.append(tile_w(x.astype(wd.dtype), wd.name))
+                        per_l.append(tile_w(_as_dtype(x, wd.dtype), wd.name))
                     weights_mk[wd.name] = tuple(per_l)
             else:
                 tail_sh = (
@@ -210,7 +215,7 @@ def pack_spec_logical_weights(
                         if x.ndim == len(wd.lead_dims) + _hbm_tail_ndim(x.shape, wd):
                             x = jnp.broadcast_to(x[None, ...], (R, *x.shape))
                         per_l.append(
-                            x.reshape((R, *wd.lead_dims, *tail_sh)).astype(wd.dtype)
+                            _as_dtype(x.reshape((R, *wd.lead_dims, *tail_sh)), wd.dtype)
                         )
                     weights_mk[wd.name] = tuple(per_l)
                 else:
@@ -228,7 +233,7 @@ def pack_spec_logical_weights(
                     ):
                         raw = jnp.broadcast_to(raw[None, ...], (R, *raw.shape))
                     sh = (R, n_layers, *wd.lead_dims, *tail_sh)
-                    weights_mk[wd.name] = raw.reshape(sh).astype(wd.dtype)
+                    weights_mk[wd.name] = _as_dtype(raw.reshape(sh), wd.dtype)
 
     if "smalls" in p.w_names:
         weights_mk["smalls"] = sm
