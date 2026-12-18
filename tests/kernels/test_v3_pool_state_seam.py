@@ -24,7 +24,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from kernels.gdn.v3.gdn_pool_state_utils import (
+
+from tests.kernels.gdn.v3.gdn_pool_state_utils import (
     GRANULE,
     WORDS_PER_GRANULE,
     on_cpu,
@@ -36,7 +37,6 @@ from kernels.gdn.v3.gdn_pool_state_utils import (
     words_to_pool,
     write_states,
 )
-
 from vllm_torchtpu.kernels.gdn.v3 import config, wrapper
 
 # 35B-like slice: manager block = 3 kernel blocks; ssm = 2 whole kernel
