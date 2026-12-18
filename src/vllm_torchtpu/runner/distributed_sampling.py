@@ -231,6 +231,10 @@ def select_chunk_mode(
     non_greedy = input_batch.temperature_cpu_tensor[start:end] > SAMPLING_EPS
     if not bool(non_greedy.any()):
         return DistributedSamplingMode.TOPK_TOPP
+    if input_batch.no_top_k and input_batch.no_top_p:
+        # No request of the batch sets top-k or top-p: skips the per-row checks
+        # below, which run on every decode step.
+        return DistributedSamplingMode.PURE_TEMP
     top_k = input_batch.top_k_cpu_tensor[start:end][non_greedy]
     top_p = input_batch.top_p_cpu_tensor[start:end][non_greedy]
     has_top_k = (top_k >= 1) & (top_k < vocab_size)
