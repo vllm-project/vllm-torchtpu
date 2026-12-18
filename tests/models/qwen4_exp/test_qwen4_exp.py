@@ -163,6 +163,7 @@ def _vllm_config_for_checks(
         cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
+            enable_eplb=False,
             ubatch_size=1,
             tensor_parallel_size=tensor_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
@@ -280,6 +281,7 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
     model_config = _real_model_config(text_config)
     parallel_config = SimpleNamespace(
         enable_dbo=False,
+        enable_eplb=False,
         ubatch_size=1,
         tensor_parallel_size=2,
         pipeline_parallel_size=1,
