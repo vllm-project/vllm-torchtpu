@@ -569,6 +569,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
     TPU_MINIMAX_M3_MK_PRECAST_SMALL: bool = False
     TPU_MINIMAX_M3_MK_SMALL_STACKS: bool = False
+    TPU_MINIMAX_M3_MK_ANCHOR_DEDUP: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS: int = 0
@@ -4169,6 +4170,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (oproj_s / sh_gu_s / sh_dn_s, read at the layer row in-kernel) instead of one f32 copy per layer: 3 x 57 fewer
     # backbone graph inputs (the anchor list), same values.
     "TPU_MINIMAX_M3_MK_SMALL_STACKS": env_bool("TPU_MINIMAX_M3_MK_SMALL_STACKS", default=False),
+    # MKB: fewer backbone graph inputs with no program change: every MoE layer's routed experts share one
+    # _experts_start tensor (same value on every layer: Dynamo lifts it once), and the anchor leaves out the f32
+    # router weight of a layer whose bf16 router copy is what every trace reads.
+    "TPU_MINIMAX_M3_MK_ANCHOR_DEDUP": env_bool("TPU_MINIMAX_M3_MK_ANCHOR_DEDUP", default=False),
     # Profiling only: each stage of the RH all-reduce kernels (barrier, reduce-scatter levels, all-gather, drain) in
     # its own named scope (Mosaic trace regions with libtpu --xla_enable_custom_call_region_trace=true).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES": env_bool("TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES", default=False),

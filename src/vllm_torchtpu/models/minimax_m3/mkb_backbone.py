@@ -1430,6 +1430,9 @@ def _arm_full(inner: Any, layers: list, armed: Any, world: int, t0: float) -> Pl
     # builds are MKB-only copies laid out for its program (scales not f32); a single-plan MODE=full keeps them empty
     if envs.TPU_MINIMAX_M3_MK_SMALL_STACKS and _SCOPE["spec"] is None:
         build_small_stacks(layers[first:])
+    if envs.TPU_MINIMAX_M3_MK_ANCHOR_DEDUP:
+        n = share_experts_start(layers[first:])
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_ANCHOR_DEDUP: %d MoE layers share one _experts_start", n)
     stack = () if _SCOPE["spec"] is not None else tuple(n for n, g in _XLA_STACK.items() if mkb_layout.has(g))
     for n in stack:
         if n in ("o_s", "s1", "s2") and mkb_layout.stack(_XLA_STACK[n]).dtype != torch.float32:
@@ -1739,10 +1742,12 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
     # call). Every trace builds the same list. A skipped tensor some trace does read becomes an input at its first
     # use in that trace only: the input lists differ and shape_variants raises at warmup (never a wrong program).
     skip = _anchor_skip_names(sites)
+    dedup = envs.TPU_MINIMAX_M3_MK_ANCHOR_DEDUP
     for s in sites:
         ly, attn = s.layer, s.layer.self_attn
+        unread_id = id(_router_f32_unread(ly)) if dedup else id(None)
         for n, t in ly.named_parameters():
-            if n not in skip:
+            if n not in skip and id(t) != unread_id:
                 add(t)
         for n, t in ly.named_buffers():
             if id(t) not in stacked and n not in skip:
@@ -2259,6 +2264,43 @@ def build_small_stacks(mkb_layers: list) -> int:
             m.__dict__.setdefault(SMALL_ROWS, {})[g] = r
         n += 1
     return n
+
+
+def share_experts_start(mkb_layers: list) -> int:
+    """TPU_MINIMAX_M3_MK_ANCHOR_DEDUP: register the first MoE layer's routed-expert ``_experts_start`` (rank *
+    slots_total, an int32 scalar) on every layer whose own one has the same dtype, shape, device and value (every
+    layer under the restacked layout: one slots_total), so the graphs lift one input instead of one per layer
+    (Dynamo lifts a tensor reached through several modules once). Same values, the readers unchanged. Returns the
+    number of layers sharing it (0: no MoE layer carries one)."""
+    first, n = None, 0
+    for ly in mkb_layers:
+        moe = getattr(ly, "block_sparse_moe", None)
+        routed = getattr(getattr(moe, "experts", None), "routed_experts", None)
+        t = None if routed is None else routed._buffers.get("_experts_start")
+        if t is None:
+            continue
+        if first is None:
+            first, n = t, 1
+            continue
+        if t is first:
+            n += 1
+        elif t.dtype == first.dtype and t.shape == first.shape and t.device == first.device and bool(
+                torch.equal(t, first)):
+            routed._buffers["_experts_start"] = first
+            n += 1
+    return n
+
+
+def _router_f32_unread(ly: Any) -> torch.Tensor | None:
+    """TPU_MINIMAX_M3_MK_ANCHOR_DEDUP: the layer's f32 router weight when its gate carries the bf16 router copy (then
+    the served router, moe.py _router_logits, and Kernel A, mega_moe.router_weight, read the copy and no trace reads
+    the f32 weight), else None."""
+    from vllm_torchtpu.models.minimax_m3.moe import ROUTER_BF16
+
+    gate = getattr(getattr(ly, "block_sparse_moe", None), "gate", None)
+    if gate is None or gate._buffers.get(ROUTER_BF16) is None:
+        return None
+    return gate._parameters.get("weight")
 
 
 def _stack_row(mod: Any, group: str) -> int | None:
