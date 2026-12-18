@@ -21,13 +21,22 @@ import jax.numpy as jnp
 from .cache import gather_csa2_kv_sc
 from .csa2 import csa2
 
-# Tuned chunk sizes for compiled buckets; other buckets > 512 default to 128.
-_GATHER_CHUNKS = {288: 96, 2048: 2048}
+# Measured v7x TP1, 64 heads, page 64, bq 6: the decode bucket of DSpark with
+# 5 draft tokens, 48 x 6 queries, takes 257 us in 96-row chunks against 285 us
+# in one chunk, with bitwise-equal results. 144-, 72- and 48-row chunks were all slower
+# than one chunk, so other small buckets keep a single chunk until measured.
+_SMALL_CHUNKS = {288: 96}
 
 
 def csa2_gather_chunk_size(num_tokens: int) -> int:
     """Select a static chunk size from the adapter's compiled query shape."""
-    return _GATHER_CHUNKS.get(num_tokens, num_tokens if num_tokens <= 512 else 128)
+    # On v7x TP1 with 64 heads, 128-row chunks overlap SC gather with TC
+    # attention while retaining full gathered KV for subsequent layers.
+    # Up to 512 queries, one gather and one attention is the default; see
+    # `_SMALL_CHUNKS` for the measured exceptions.
+    if num_tokens > 512:
+        return 128
+    return _SMALL_CHUNKS.get(num_tokens, num_tokens)
 
 
 @functools.partial(
@@ -37,6 +46,7 @@ def csa2_gather_chunk_size(num_tokens: int) -> int:
         "bq",
         "scale",
         "compress_ratio",
+        "deep_gather",
     ),
 )
 def csa2_pipeline(
@@ -57,11 +67,13 @@ def csa2_pipeline(
     bq: int,
     scale: float,
     compress_ratio: int,
+    deep_gather: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Overlap SparseCore KV gathers with chunked CSA2 attention.
 
     Writes output and gathered KV rows in place into whole-T owners so later
-    layers reuse contiguous KV without per-chunk joins.
+    layers reuse contiguous KV without per-chunk joins. ``deep_gather``
+    selects ``gather_csa2_kv_sc(deep=True)``.
     """
     if chunk_size < 1 or not q.shape[0]:
         raise ValueError("CSA2 pipeline requires nonempty queries and positive chunks")
@@ -75,7 +87,9 @@ def csa2_pipeline(
         bq=bq,
     )
     if q.shape[0] <= chunk_size:
-        gathered_words, gathered_scales = gather_csa2_kv_sc(words, scales, records)
+        gathered_words, gathered_scales = gather_csa2_kv_sc(
+            words, scales, records, deep=deep_gather
+        )
         output = csa2(
             q,
             gathered_words,
@@ -97,7 +111,7 @@ def csa2_pipeline(
     # the two in-place writers stay disjoint.
     owners = None
     previous = None
-    current = gather_csa2_kv_sc(words, scales, records[:chunk_size])
+    current = gather_csa2_kv_sc(words, scales, records[:chunk_size], deep=deep_gather)
     for offset in range(0, q.shape[0], chunk_size):
         end = min(offset + chunk_size, q.shape[0])
         next_ids = records[end : end + chunk_size]
@@ -114,7 +128,9 @@ def csa2_pipeline(
             # earlier, it competes with the Q projection for HBM bandwidth.
             current, next_ids, q = jax.lax.optimization_barrier((current, next_ids, q))
         following = (
-            gather_csa2_kv_sc(words, scales, next_ids) if end < q.shape[0] else None
+            gather_csa2_kv_sc(words, scales, next_ids, deep=deep_gather)
+            if end < q.shape[0]
+            else None
         )
         chunk_words, chunk_scales = current
         scale_chunks.append(chunk_scales)
