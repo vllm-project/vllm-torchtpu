@@ -627,27 +627,60 @@ def test_gathered_logits_signed_heads_and_split_windows(monkeypatch, resident):
     _require_tpu_v7()
     rng = np.random.default_rng(173)
     block, capacity = 8, 4096
+    num_groups, num_queries = 7, 13
     layout = PackedFP8Layout(capacity // 128)
-    keys = jnp.asarray(rng.normal(size=(3, capacity, 128)), jnp.bfloat16)
-    pool, decoded = _pack(keys.reshape(-1, 128), PackedFP8Layout(3 * layout.pages))
-    # Two live pairs and a singleton. Row zero has a gap before its shared
-    # segment: exclusive blocks 20..36 precede shared blocks 0..14.
-    logical = np.full((5, 256), -1, np.int32)
+    keys = jnp.asarray(rng.normal(size=(num_groups, capacity, 128)), jnp.bfloat16)
+    pool, decoded = _pack(
+        keys.reshape(-1, 128), PackedFP8Layout(num_groups * layout.pages)
+    )
+    # Six live pairs and a singleton (7 groups > 4 prologue-prefetched groups,
+    # exercising loop key prefetch and key_buffers wraparound). Row zero has a
+    # gap before its shared segment: exclusive blocks 20..36 precede 0..14.
+    logical = np.full((num_queries, 256), -1, np.int32)
     logical[0, :32] = [*range(20, 37), *range(15)]
-    # Both pairs extend beyond token 1280, so the later MXU fragments
-    # and the weighted head reduction contribute to visible scores.
+    # Early pairs extend beyond token 1280 so later MXU fragments and the
+    # weighted head reduction contribute to visible scores.
     logical[1, :215] = [*range(15), *range(37, 237)]
     logical[2, :204] = np.arange(204)
     logical[3, :212] = np.arange(8, 220)
-    logical[4, :12] = np.arange(12)
-    spans = np.array([[0, 17], [17, 15], [0, 8], [8, 196], [0, 12]], np.int32)
-    lengths = np.array([285, 1891, 1629, 1757, 91], np.int32)
+    logical[4, :96] = np.arange(96)
+    logical[5, :112] = np.arange(16, 128)
+    logical[6, :64] = np.arange(64)
+    logical[7, :80] = np.arange(12, 92)
+    logical[8, :140] = np.arange(140)
+    logical[9, :160] = np.arange(20, 180)
+    logical[10, :180] = np.arange(180)
+    logical[11, :190] = np.arange(10, 200)
+    logical[12, :12] = np.arange(12)
+    spans = np.array(
+        [
+            [0, 17],
+            [17, 15],
+            [0, 8],
+            [8, 196],
+            [0, 16],
+            [16, 80],
+            [0, 12],
+            [12, 52],
+            [0, 20],
+            [20, 120],
+            [0, 10],
+            [10, 170],
+            [0, 12],
+        ],
+        np.int32,
+    )
+    lengths = np.array(
+        [285, 1891, 1629, 1757, 763, 1019, 507, 731, 1115, 1435, 1437, 1595, 91],
+        np.int32,
+    )
     windows = sparse_logits.candidate_windows(
         jnp.asarray(logical), jnp.asarray(spans), jnp.asarray(lengths), block
     )
     np.testing.assert_array_equal(windows[0], [0, 136, 125, 256])
-    q = jnp.asarray(rng.normal(size=(5, 32, 128)), jnp.float8_e4m3fn)
-    weights = rng.uniform(-0.15, 0.15, (5, 32)).astype(np.float32)
+    q = jnp.asarray(rng.normal(size=(num_queries, 32, 128)), jnp.float8_e4m3fn)
+    weights = rng.uniform(-0.15, 0.15, (num_queries, 32)).astype(np.float32)
+    query_start_loc = jnp.array([0, 2, 4, 6, 8, 10, 12, 13], jnp.int32)
     # The query residency decision is made at trace time.
     if not resident:
         monkeypatch.setattr(sparse_logits, "_RESIDENT_QUERY_BYTES", 0)
@@ -661,15 +694,29 @@ def test_gathered_logits_signed_heads_and_split_windows(monkeypatch, resident):
                 jnp.asarray(pool),
                 jnp.asarray(weights),
                 windows,
-                query_start_loc=jnp.array([0, 2, 4, 5], jnp.int32),
+                query_start_loc=query_start_loc,
                 output_width=2048,
+            )
+        )
+        # Non-zero query_start and partial query_count starting and ending
+        # mid-pair exercise src_start/dst_start in finish.
+        sub = np.asarray(
+            scorer(
+                q,
+                jnp.asarray(pool),
+                jnp.asarray(weights),
+                windows,
+                query_start_loc=query_start_loc,
+                output_width=2048,
+                query_start=jnp.int32(1),
+                query_count=4,
             )
         )
     finally:
         scorer.clear_cache()
-    expected = np.full((5, 2048), -np.inf, np.float32)
-    dequant = np.asarray(decoded).reshape(3, capacity, 128)
-    for row, group in enumerate((0, 0, 1, 1, 2)):
+    expected = np.full((num_queries, 2048), -np.inf, np.float32)
+    dequant = np.asarray(decoded).reshape(num_groups, capacity, 128)
+    for row, group in enumerate((0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6)):
         cols = np.arange(2048)
         ids = logical[row, cols // block]
         live = (ids >= 0) & (ids * block + cols % block < lengths[row])
@@ -678,3 +725,5 @@ def test_gathered_logits_signed_heads_and_split_windows(monkeypatch, resident):
         expected[row, live] = weights[row] @ np.maximum(dots, 0)
     np.testing.assert_array_equal(np.isneginf(got), np.isneginf(expected))
     np.testing.assert_allclose(got, expected, atol=0.08, rtol=0.02)
+    np.testing.assert_array_equal(np.isneginf(sub), np.isneginf(expected[1:5]))
+    np.testing.assert_allclose(sub, expected[1:5], atol=0.08, rtol=0.02)
