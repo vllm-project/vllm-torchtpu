@@ -14,8 +14,9 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, cast
 
 import jax
 import torch
@@ -49,26 +50,19 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 )
 
 
-@runtime_checkable
-class _HasKVCacheConfig(Protocol):
-    """Runner object exposing an initialized `kv_cache_config`."""
-
-    @property
-    def kv_cache_config(self) -> Any: ...
-
-
 def _resolve_kv_group(
     runner: object,
     kv_cache_group_id: int,
     fallback_spec: KVCacheLayerEntry,
 ) -> KVCacheGroupEntry | KVCacheLayerEntry:
-    kv_cache_config = (
-        runner.kv_cache_config if isinstance(runner, _HasKVCacheConfig) else None
-    )
-    if kv_cache_config is not None and kv_cache_group_id < len(
-        kv_cache_config.kv_cache_groups
+    kv_cache_config = getattr(runner, "kv_cache_config", None)
+    kv_cache_groups = getattr(kv_cache_config, "kv_cache_groups", None)
+    if isinstance(kv_cache_groups, Sequence) and kv_cache_group_id < len(
+        kv_cache_groups
     ):
-        return kv_cache_config.kv_cache_groups[kv_cache_group_id]
+        group = kv_cache_groups[kv_cache_group_id]
+        if group is not None:
+            return cast(KVCacheGroupEntry | KVCacheLayerEntry, group)
     return fallback_spec
 
 
