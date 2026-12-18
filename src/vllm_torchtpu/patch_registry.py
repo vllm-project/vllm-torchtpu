@@ -263,6 +263,16 @@ PATCHES = (
         ("platform_activation", "model_load"),
         model_config=True,
     ),
+    # Wraps six BlockTable mutators to count changes, only for a config the
+    # Qwen4Exp experimental tier serves.
+    # TODO: remove once the in-tree BlockTable
+    # (runner/vllm_v1/worker/block_table.py) keeps a per-table version.
+    Patch(
+        "vllm_torchtpu.models.qwen4_exp.experimental.patch:"
+        "maybe_patch_block_table_version",
+        ("platform_activation", "model_load"),
+        vllm_config=True,
+    ),
 )
 
 _applied: set[str] = set()
