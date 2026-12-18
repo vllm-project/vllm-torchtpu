@@ -307,31 +307,42 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         need("runs")
         stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
                   lead=tuple(runs_s))
-        # 4.
-        sc.enter("mk_s04_gather_finish")
-        if "nogather" not in _PROBE:
-            gpart.finish(me_s, gat_v, grecv, gsends)
-        # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
-        # served K25 one-hot (one product per row: exact), f32, zero padding rows.
-        sc.enter("mk_s05_qrows")
-        rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
-        w_src.wait()
-        onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
-        qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
-        qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+        idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
 
-        # 6. + 7. indexer (resident scores, scoped) and the folded rows' score-row gather
+        def gather_qrows(idx_bufs):
+            # 4.
+            sc.enter("mk_s04_gather_finish")
+            if "nogather" not in _PROBE:
+                gpart.finish(me_s, gat_v, grecv, gsends)
+            # the indexer's first page groups (they read the index cache: after the write), under the q rows
+            indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
+            # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
+            # served K25 one-hot (one product per row: exact), f32, zero padding rows.
+            sc.enter("mk_s05_qrows")
+            rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
+            w_src.wait()
+            onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
+            qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
+            qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+
+        # 6. + 7. indexer (resident scores, scoped) and the folded rows' score-row gather. Steps 4 and 5 run inside its
+        # scope, between the two halves of its prologue (ws_period's WS_IDX_EARLY): the table-run copies start before
+        # the gather finish, the first page groups after it.
         def idx_region(out_v, *scr):
-            indexer_loop.block_scores_loop_body(work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab, out_v,
-                                                *scr, block_q=plan.block_q, **v3)
+            sc.enter("mk_s03b_idx_runs")
+            indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
+            gather_qrows((out_v, *scr))
+            sc.enter("mk_s06_indexer")
+            indexer_loop.block_scores_loop_body(*idx_ops, out_v, *scr, block_q=plan.block_q, prologue=False, **v3)
 
             def row(i, carry):
                 scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                 return carry
             lax.fori_loop(0, nrows, row, 0)
-        sc.enter("mk_s06_indexer")
+            sc.close()  # the scopes opened in the region close in it
         need("idx")
         need("col")
+        sc.close()
         pl.run_scoped(idx_region, idx_out, *idx_scratch)
         if oproj_at == "idx":
             for c in pf:
