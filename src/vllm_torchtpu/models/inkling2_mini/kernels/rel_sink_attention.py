@@ -853,11 +853,17 @@ def _kernel(
                                 aux_row[:, h * R : (h + 1) * R].astype(g.bias_dtype)
                                 for h in hs
                             ],
-                            sink=stack(
-                                [
-                                    aux_row[:, sink_col + h : sink_col + h + 1]
-                                    for h in hs
-                                ]
+                            # Lane-replicated from the start, so that the max
+                            # and the denominator need no lane broadcast on
+                            # the softmax's critical path.
+                            sink=jnp.broadcast_to(
+                                stack(
+                                    [
+                                        aux_row[:, sink_col + h : sink_col + h + 1]
+                                        for h in hs
+                                    ]
+                                ),
+                                (rows, _LANES),
                             ),
                         )
                     )
@@ -890,7 +896,7 @@ def _kernel(
                     mask &= row > block_kv - 1 - g.window
                 s = jnp.where(mask, w["s"] * g.sm_scale + w["bias"], _NEG)
                 m = jnp.maximum(w["sink"], jnp.max(s, axis=1, keepdims=True))
-                w["prob"] = jnp.exp(s - m)
+                w["prob"] = jnp.exp(s - m[:, :1])
                 w["denom"] = jnp.exp(w["sink"] - m) + jnp.sum(
                     w["prob"], axis=1, keepdims=True
                 )
@@ -901,7 +907,7 @@ def _kernel(
                     w["v"],
                     preferred_element_type=jnp.float32,
                 )
-                outs[w["p"]][w["kh"]] = pv / w["denom"]
+                outs[w["p"]][w["kh"]] = pv / w["denom"][:, :1]
             return outs
 
         def run_group(j, gslot):
