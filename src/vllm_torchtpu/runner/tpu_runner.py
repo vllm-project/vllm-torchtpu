@@ -3099,12 +3099,42 @@ class TPUModelRunner(GPUModelRunner):
         col_stride = self._mamba_state_block_size * cp_world_size
         num_computed = self.input_batch.num_computed_tokens_cpu
         req_ids = self.input_batch.req_ids
-        crossings: list[tuple[int, int, int]] = []
         previous = (
             self._pre_async_results
             if self.scheduler_config.async_scheduling and self.speculative_config
             else None
         )
+        # Fast path for interior steady-decode steps: when every request's
+        # [computed - 1 - max_drafts, computed + max_scheduled - 1] window lies
+        # strictly inside a single `col_stride` block and its tracked block
+        # index already matches, neither async rejection rollback nor block
+        # crossing can trigger.
+        if (
+            num_reqs > 0
+            and col_stride > 0
+            and getattr(
+                getattr(self, "_attn_metadata_builder_ctx", None), "steady_hit", False
+            )
+        ):
+            max_drafts = int(
+                getattr(self.speculative_config, "num_speculative_tokens", 0) or 0
+            )
+            max_sched = 1 + max_drafts
+            comp_slice = np.asarray(num_computed[start_index : start_index + num_reqs])
+            if comp_slice.shape[0] == num_reqs and int(comp_slice.min()) > max_drafts:
+                blk_lo = (comp_slice - 1 - max_drafts) // col_stride
+                blk_hi = (comp_slice + max_sched - 1) // col_stride
+                if np.array_equal(blk_lo, blk_hi):
+                    pos_map = self._mamba_state_pos
+                    sched_map = scheduler_output.num_scheduled_tokens
+                    if all(
+                        (rid := req_ids[start_index + i]) is not None
+                        and sched_map.get(rid, 0) <= max_sched
+                        and pos_map.get(rid) == int(blk_lo[i])
+                        for i in range(num_reqs)
+                    ):
+                        return
+        crossings: list[tuple[int, int, int]] = []
         sampled_cpu: torch.Tensor | None = None
         for i in range(num_reqs):
             row = start_index + i
@@ -6140,20 +6170,26 @@ class TPUModelRunner(GPUModelRunner):
             if seed_late:
                 self._stage_seed_copies_late(scheduler_output, start_index, num_reqs)
                 host_phases.mark("seed_copies_late")
-            trace_name = f"ModelForward: {num_reqs} reqs, {num_tokens_padded} toks"
-            if "min_kv_len" in trace_kwargs:
-                trace_name += (
-                    f", kv_len min={trace_kwargs['min_kv_len']} "
-                    f"avg={trace_kwargs['avg_kv_len']} "
-                    f"max={trace_kwargs['max_kv_len']}"
+            if TraceAnnotation.is_enabled():
+                trace_name = (
+                    f"ModelForward: {num_reqs} reqs, {num_tokens_padded} toks"
                 )
-
-            with (
-                TraceAnnotation(
+                if "min_kv_len" in trace_kwargs:
+                    trace_name += (
+                        f", kv_len min={trace_kwargs['min_kv_len']} "
+                        f"avg={trace_kwargs['avg_kv_len']} "
+                        f"max={trace_kwargs['max_kv_len']}"
+                    )
+                trace_ctx: Any = TraceAnnotation(
                     name=trace_name,
                     num_reqs=num_reqs,
                     **trace_kwargs,
-                ),
+                )
+            else:
+                trace_ctx = contextlib.nullcontext()
+
+            with (
+                trace_ctx,
                 set_forward_context(
                     attn_metadata,
                     self.vllm_config,
@@ -6589,6 +6625,19 @@ class TPUModelRunner(GPUModelRunner):
         """
         if self.mamba_slot_read_offsets is None:
             return
+        req_ids = self.input_batch.req_ids
+        if self._mamba_offset_seeded and not self._mamba_offset_seeded.issubset(
+            self.requests
+        ):
+            self._mamba_offset_seeded.intersection_update(self.requests)
+        bound = min(num_reqs, max(0, len(req_ids) - start_index))
+        if not self._dp_lockstep_enabled():
+            seeded = self._mamba_offset_seeded
+            if all(
+                (rid := req_ids[start_index + i]) is None or rid in seeded
+                for i in range(bound)
+            ):
+                return
         groups = self._mamba_state_index_groups()
         if not groups:
             return
@@ -6597,8 +6646,6 @@ class TPUModelRunner(GPUModelRunner):
             # VLLM_TPU_STAGED_WALK_STACKED: already [G, width] per class.
             stacks = groups
             groups = [g[0] if g.ndim == 2 else g for g in groups[:1]]
-        req_ids = self.input_batch.req_ids
-        self._mamba_offset_seeded.intersection_update(self.requests)
 
         width = groups[0].shape[0]
         keep, keep_dev, null = self._read_offset_reset_scratch(width, groups[0].device)

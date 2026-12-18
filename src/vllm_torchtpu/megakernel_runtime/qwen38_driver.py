@@ -893,7 +893,10 @@ class Qwen38SegmentDriver:
         # by row, ~0.25 ms per row: it loses to the segment / stock path at high
         # concurrency).
         self.whole_max_rows = 16
-        self.whole_above = "stock"  # `wholeabove=stock|seg`: steps above `wholerows`
+        # Steps above `wholerows` (e.g. c32 b96/b128) run the fused segment
+        # megakernel by default rather than silently falling back to stock.
+        # `wholeabove=stock` remains an explicit diagnostic override.
+        self.whole_above = "seg"  # `wholeabove=stock|seg`: steps above `wholerows`
         self.whole_program: Any = None
         self.whole_calls = 0
         self.whole_dry = False  # `wholedry=1`: decide and count as whole=1, run stock (AL control)
@@ -1057,7 +1060,12 @@ class Qwen38SegmentDriver:
             drv.whole_max_rows = rows_max
         for part in raw.split(","):
             if part.startswith("wholeabove="):
-                drv.whole_above = part[len("wholeabove=") :]
+                value = part[len("wholeabove=") :]
+                if value not in ("stock", "seg", "segment"):
+                    raise ValueError(
+                        f"wholeabove must be 'stock' or 'seg', got {value!r}"
+                    )
+                drv.whole_above = "seg" if value == "segment" else value
         for part in raw.split(","):
             if part.startswith("wholehold="):
                 drv.whole_hold = part[len("wholehold=") :]
@@ -1104,9 +1112,32 @@ class Qwen38SegmentDriver:
         cfg = copy.copy(runner.vllm_config)
         cc = copy.copy(runner.vllm_config.compilation_config)
         paddings = set(int(x) for x in (cc.compile_sizes or []))
-        cc.compile_sizes = sorted(
+        sizes = sorted(
             b for b in self.buckets if not paddings or b in paddings
         )
+        max_len = int(
+            getattr(getattr(cfg, "model_config", None), "max_model_len", 0) or 0
+        )
+        if (
+            self.whole
+            and self.whole_above != "stock"
+            and not self.whole_dry
+            and self.check_left <= 0
+            and self.wholecheck_left <= 0
+            and getattr(self, "segx_left", 0) <= 0
+            and getattr(self, "h0check_left", 0) <= 0
+            and not envs.VLLM_TPU_MK_ALLOW_FALLBACK
+            and max_len > 0
+            and self.whole_cap >= max_len
+        ):
+            # All buckets <= whole_max are unconditionally served by `whole_program`
+            # when `whole_cap >= max_model_len`; prune `Qwen4ExpSegmentModel`
+            # compile_sizes to buckets strictly above `whole_max` (e.g. [96, 128] at c32).
+            whole_max = min(WHOLE_MAX_ROWS, self.whole_max_rows)
+            above_sizes = [b for b in sizes if b > whole_max]
+            if above_sizes:
+                sizes = above_sizes
+        cc.compile_sizes = sizes
         object.__setattr__(cfg, "compilation_config", cc)
         return cfg
 
@@ -2217,6 +2248,14 @@ class Qwen38SegmentDriver:
         except Exception:
             return False
 
+    def _whole_route(self, runner: Any, n_req: int, rows: int) -> str:
+        """Choose the fused whole-step, segment, or explicit stock route."""
+        if self._whole_eligible(runner, n_req, rows):
+            return "whole"
+        if self.whole_above == "stock":
+            return "stock"
+        return "segment"
+
     def _detach_draft_kernels(self, runner: Any) -> None:
         """Drop the MTP tail / MK draft from the draft model: they must not run once the
         target megakernel is off."""
@@ -2688,6 +2727,8 @@ class Qwen38SegmentDriver:
                 ):
                     self.whole_module.log_union_stats(self.whole_calls)
             else:
+                if self.whole_program is not None:
+                    self._note(f"seg_b{rows}")
                 with self._serve_contexts(runner):
                     out = self.program(input_ids=input_ids, positions=positions, **kw)
         except Exception as exc:
