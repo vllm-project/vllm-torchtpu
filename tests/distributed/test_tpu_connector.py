@@ -7975,9 +7975,17 @@ class TestStage3TransferGroupsAndRegisterAhead:
         assert send.registered_ahead is True
         assert send.group_block_ids == [[10], [20]]
 
-    def test_grouped_worker_register_ahead_release_replace_and_dsv4_conflict(self):
+    @pytest.mark.parametrize("pp_size", [1, 2])
+    def test_grouped_worker_register_ahead_release_replace_and_dsv4_conflict(
+        self, pp_size
+    ):
         worker = _make_raiden_worker(
-            tp_rank=0, tp_size=1, is_producer=True, dp_size=8, block_size=1024
+            tp_rank=0,
+            tp_size=1,
+            pp_size=pp_size,
+            is_producer=True,
+            dp_size=8,
+            block_size=1024,
         )
         plan, _ = _dsv4_worker_plan(worker)
         worker._stage3_dsv4_plan = plan
@@ -8017,6 +8025,10 @@ class TestStage3TransferGroupsAndRegisterAhead:
             ),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", True, create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1, create=True),
+            patch(
+                "vllm.distributed.parallel_state.get_pp_group",
+                return_value=SimpleNamespace(rank_in_group=0),
+            ),
         ):
             # 1. Ahead registration starts finish_pending with infinite TTL.
             meta_ahead = TPUConnectorMetadata()
@@ -8034,16 +8046,23 @@ class TestStage3TransferGroupsAndRegisterAhead:
             meta_replace = TPUConnectorMetadata()
             meta_replace.reqs_to_send["r-ahead"] = _send(102, ahead=False)
             worker.process_send_load(meta_replace)
-            assert worker._stage3_registered_sends["r-ahead"].uuid == 102
+            reg_final = worker._stage3_registered_sends["r-ahead"]
+            assert reg_final.uuid == 102
+            assert reg_final.registered_ahead is False
+            assert reg_final.finish_pending is (pp_size > 1)
             assert ("r-ahead", 101) in [
                 (c["req_id"], c["uuid"]) for c in facade.release_request_blocks_calls
             ]
 
-            # 3. Non-ahead duplicate with different uuid still raises.
+            # 3. Non-ahead duplicate with different uuid still raises (even in
+            # pipeline mode) and does not release uuid 102.
             meta_conflict = TPUConnectorMetadata()
             meta_conflict.reqs_to_send["r-ahead"] = _send(103, ahead=False)
             with pytest.raises(ValueError, match="Conflicting duplicate"):
                 worker.process_send_load(meta_conflict)
+            assert ("r-ahead", 102) not in [
+                (c["req_id"], c["uuid"]) for c in facade.release_request_blocks_calls
+            ]
 
             # 4. reqs_to_release retires a matching registration.
             meta_release = TPUConnectorMetadata()
@@ -8053,3 +8072,78 @@ class TestStage3TransferGroupsAndRegisterAhead:
             assert ("r-ahead", 102) in [
                 (c["req_id"], c["uuid"]) for c in facade.release_request_blocks_calls
             ]
+
+    def test_grouped_prefix_load_records_only_suffix_local_block_ids(self):
+        consumer = _make_raiden_scheduler(
+            is_producer=False, block_size=16, enable_prefix_caching=True
+        )
+        consumer._stage3_grouped_prefix_loads = True
+        consumer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(
+                cache_group_index=1, page_tokens=16, request_state=True
+            ),
+        )
+        req = MagicMock()
+        req.request_id = "grp-pfx"
+        req.num_prompt_tokens = 32
+        req.num_computed_tokens = 0
+        req.prompt_token_ids = list(range(32))
+        req.kv_transfer_params = {
+            "req_id": "grp-pfx-src",
+            "uuid": 501,
+            "num_tokens": 32,
+            "src_controller_address": "prefill-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "producer-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 1,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([10, 11], [20])
+
+        consumer.update_state_after_alloc(req, blocks, 16)
+        load = consumer.reqs_to_load["grp-pfx"]
+        assert load.skip_tokens == 16
+        assert load.group_block_ids == [[10, 11], [20]]
+        assert load.local_block_ids == [11]
+
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, block_size=16
+        )
+        worker._record_stage3_load_failure("grp-pfx", load.local_block_ids)
+        assert worker.get_block_ids_with_load_errors() == {11}
+
+    def test_single_request_state_group_consumer_matches_producer(self):
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=16)
+        consumer._stage3_transfer_groups = (
+            _Stage3TransferGroup(
+                cache_group_index=0, page_tokens=16, request_state=True
+            ),
+        )
+        req = MagicMock()
+        req.request_id = "single-state"
+        req.num_prompt_tokens = 32
+        req.num_computed_tokens = 0
+        req.prompt_token_ids = list(range(32))
+        req.kv_transfer_params = {
+            "req_id": "single-state-src",
+            "uuid": 502,
+            "num_tokens": 32,
+            "src_controller_address": "prefill-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "producer-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 1,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([20],)
+
+        consumer.update_state_after_alloc(req, blocks, 32)
+        load = consumer.reqs_to_load["single-state"]
+        assert load.local_block_ids == [20]
+        assert load.group_block_ids == [[20]]

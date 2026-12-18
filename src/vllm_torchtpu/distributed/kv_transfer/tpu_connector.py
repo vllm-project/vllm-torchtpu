@@ -1398,6 +1398,7 @@ class TPURaidenConnectorScheduler:
             group.request_state for group in self._stage3_transfer_groups
         )
         multi_group = len(self._stage3_transfer_groups) > 1
+        grouped = multi_group or request_state_groups
         external_tokens = int(num_external_tokens)
         # A grouped prefix-aware load (see _stage3_grouped_prefix_loads): the
         # decode-local prefix cache holds the first num_tokens - external
@@ -1419,7 +1420,7 @@ class TPURaidenConnectorScheduler:
             return
         primary_group = (
             self._stage3_transfer_groups[0]
-            if multi_group
+            if grouped
             else _Stage3TransferGroup(self._stage3_fa_group_index, logical_block_tokens)
         )
 
@@ -1449,7 +1450,7 @@ class TPURaidenConnectorScheduler:
                 list(grouped_block_ids[group.cache_group_index]), num_tokens
             )
 
-        primary_ids = _destination(primary_group) if multi_group else local_block_ids
+        primary_ids = _destination(primary_group) if grouped else local_block_ids
         if primary_ids is None:
             self._fail_load(
                 request,
@@ -1465,7 +1466,7 @@ class TPURaidenConnectorScheduler:
             self._fail_load(request, local_block_ids, reason)
             return
         group_block_ids: list[list[int]] | None = None
-        if multi_group:
+        if grouped:
             group_block_ids = []
             for group in self._stage3_transfer_groups:
                 ids = _destination(group)
@@ -1509,11 +1510,18 @@ class TPURaidenConnectorScheduler:
                 )
                 return
             # group_block_ids keep the full tables (the model's worker repacks
-            # by absolute token position); skip_tokens names the local prefix.
+            # by absolute token position); local_block_ids records only the
+            # transferred suffix pages so load failures never invalidate shared
+            # local prefix blocks.
+            suffix_local_block_ids = (
+                local_block_ids[skip_tokens // primary_group.page_tokens :]
+                if not primary_group.request_state
+                else local_block_ids
+            )
             self.reqs_to_load[request.request_id] = LoadMeta(
                 uuid=uuid,
                 source_req_id=source_req_id,
-                local_block_ids=local_block_ids,
+                local_block_ids=suffix_local_block_ids,
                 num_tokens=num_tokens,
                 src_controller_address=src_controller_address,
                 src_job_name=params["src_job_name"],
@@ -1542,7 +1550,7 @@ class TPURaidenConnectorScheduler:
         # none of those.
         skip_tokens = (
             num_tokens - external_tokens
-            if (self._stage3_prefix_aware_load_enabled and not multi_group)
+            if (self._stage3_prefix_aware_load_enabled and not grouped)
             else 0
         )
         if skip_tokens:
@@ -4402,7 +4410,8 @@ class TPURaidenConnectorWorker:
                         f"registration for req_id={req_id}"
                     )
                 continue
-            registered_ahead = pipeline or req_meta.registered_ahead is True
+            is_ahead = req_meta.registered_ahead is True
+            finish_pending = pipeline or is_ahead
             existing = self._stage3_registered_sends.get(req_id)
             if (
                 existing is not None
@@ -4471,9 +4480,9 @@ class TPURaidenConnectorWorker:
                 uuid=uuid,
                 local_block_ids=registered_ids,
                 num_tokens=num_tokens,
-                expiration_time=(float("inf") if registered_ahead else expiration_time),
-                finish_pending=registered_ahead,
-                registered_ahead=registered_ahead,
+                expiration_time=(float("inf") if finish_pending else expiration_time),
+                finish_pending=finish_pending,
+                registered_ahead=is_ahead,
                 group_block_ids=group_ids,
             )
             if not owned_spans:
