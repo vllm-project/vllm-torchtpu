@@ -45,7 +45,10 @@ DEFAULT_FORMS = {
     288: ("rh_bf16@4", 2, 2, 96, "o+a+y"),
 }
 META = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "positions", "dcp_rank",
-        "cos_sin_cache", "is_padding")
+        "cos_sin_cache", "is_padding", "tp_rank")
+# tp_rank: this rank on the rank-ordered TP mesh (pallas_all_reduce.armed_rank, i32 [1, 1]) as an operand: a
+# lax.axis_index in the op body outside a kernel lowers to an HLO partition-id, which the served GSPMD graph cannot
+# partition (XLA "partitionId instruction is not supported for SPMD partitioning")
 PER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2",
        "w13", "s13", "w2", "s2", "nw2", "wq", "sq")
 
@@ -111,14 +114,14 @@ def group_body(c: C48Cfg, tabs: Mapping[str, Any] | None = None):
     tabs = dict(tabs or {})
     nl = len(c.row0s)
 
-    def body(sl, bt, cu, dist, positions, dr, csc, is_padding, qkv, res, flat):
+    def body(sl, bt, cu, dist, positions, dr, csc, is_padding, tp_rank, qkv, res, flat):
         flat = list(flat)
         t = int(qkv.shape[0])
         if t not in fm:
             raise ValueError(f"mkb dcp4 op traced at T={t}: no form (buckets {sorted(fm)})")
         f = fm[t]
         per = [dict(zip(PER, flat[i * len(PER):(i + 1) * len(PER)])) for i in range(nl)]
-        me = lax.axis_index(c.axis).reshape(1).astype(I32)
+        me = (lax.axis_index(c.axis) if c.interpret else tp_rank).reshape(1).astype(I32)
         dcp_rank = dr.reshape(-1)[:1].astype(I32)
         cfg = pro.PrologueCfg(kv_cache=per[0]["kv"], index_cache=per[0]["idx"], dcp=4, topk=c.topk,
                               decode_rows=c.decode_rows, dcp4=True, index_heads=2)
@@ -279,6 +282,10 @@ def arm(inner: Any, layers: list, armed: Any, world: int, t0: float):
     if any(f.ar.startswith("rh_") for f in fm.values()):
         tabs["rh"] = pallas_all_reduce._rh_table(armed.mesh, world)
     tp_rank = int(get_tp_group().rank_in_group)
+    rank_t = pallas_all_reduce.armed_rank(get_tp_group().ranks)
+    if rank_t is None:
+        raise RuntimeError("ATTN_KIND=dcp4: the Pallas TP all-reduce is not armed on a rank-ordered mesh (the layer op "
+                           "reads this rank from pallas_all_reduce.armed_rank)")
     aux = set(getattr(inner, "aux_hidden_state_layers", ()) or ())
     sites = []
     for i in range(first, len(layers)):
@@ -298,6 +305,7 @@ def arm(inner: Any, layers: list, armed: Any, world: int, t0: float):
     spec = gds.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
     plan = mb.Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=world, mode="full",
                    stack=(), aux=tuple(sorted(aux)), attn_kind=KIND)
+    plan.tp_rank = rank_t
     base = dict(axis=plan.axis, n=world, num_experts=e, local=local,
                 topk_e=int(getattr(routed, "top_k", 4)), routed_scale=float(routed.routed_scaling_factor),
                 eps=float(ly0.post_attention_layernorm.variance_epsilon),
@@ -366,7 +374,7 @@ def forward(inner: Any, plan: Any, positions: torch.Tensor, hidden_states: torch
     attn0 = s0.layer.self_attn
     md = get_forward_context().attn_metadata[attn0.kv_cache.prefix]
     meta = [md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions, attn0.dcp_rank,
-            attn0.rotary_emb._match_cos_sin_cache_dtype(qkv), mega_moe._padding(t, positions.device)]
+            attn0.rotary_emb._match_cos_sin_cache_dtype(qkv), mega_moe._padding(t, positions.device), plan.tp_rank]
     for g in plan.groups:
         op = plan.ops[group_key(plan, g)]
         flat = [x for s in g for x in site_operands(s)]

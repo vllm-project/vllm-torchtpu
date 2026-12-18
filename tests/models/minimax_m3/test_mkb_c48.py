@@ -72,7 +72,7 @@ def _sds(shape, dt):
 
 def _meta(t):
     return [((S,), I32), ((S * PPS,), I32), ((S + 1,), I32), ((3,), I32), ((t,), I32), ((1,), I32),
-            ((1 << 20, 64), BF16), ((t + 128,), jnp.bool_)]
+            ((1 << 20, 64), BF16), ((t + 128,), jnp.bool_), ((1, 1), I32)]
 
 
 def _per(oproj_rep):
@@ -102,6 +102,11 @@ def test_group_body_traces_at_served_shapes(t, nl, rep):
                               check_vma=False))
     q, r = jax.eval_shape(f, *args)
     assert q.shape == (t * N, NQ) and q.dtype == BF16 and r.shape == (t * N, H) and r.dtype == BF16
+    if nl == 1:
+        # no partition-id outside the kernels: the served GSPMD graph cannot partition one (the rank is the
+        # tp_rank operand)
+        jaxpr = str(jax.make_jaxpr(f)(*args))
+        assert "axis_index" not in jaxpr.split("pallas_call")[0]
 
 
 def test_forms_defaults_and_override():
