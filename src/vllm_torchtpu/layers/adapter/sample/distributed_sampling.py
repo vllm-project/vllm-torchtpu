@@ -29,6 +29,9 @@ TP:
   the winning shard is drawn with ``argmax(shard_lse + Gumbel)``. All ranks
   share the in-shard uniform columns because only the winning shard's draw is
   observed and the cross-shard draw is independent, keeping the marginal exact.
+
+Both modes carry each rank's greedy ``(max, global id)`` pair for greedy rows;
+``greedy_tokens`` exchanges that pair alone.
 """
 
 from __future__ import annotations
@@ -175,10 +178,29 @@ def _gather_with_greedy(
     gathered = tensor_model_parallel_all_gather(packed, dim=-1).reshape(
         rows, tp_size, width
     )
+    return gathered[:, :, :-2], _decode_greedy(gathered)
+
+
+def _decode_greedy(gathered: torch.Tensor) -> torch.Tensor:
+    """``[B, 1]`` int64 greedy tokens from all-gathered ``[B, tp, width]`` rows
+    whose last two columns hold each rank's greedy pair."""
     shard_max = gathered[:, :, -2].view(torch.float32)
     shard_argmax = gathered[:, :, -1]
-    greedy = _select_column(shard_argmax, torch.argmax(shard_max, dim=-1, keepdim=True))
-    return gathered[:, :, :-2], greedy
+    return _select_column(shard_argmax, torch.argmax(shard_max, dim=-1, keepdim=True))
+
+
+def greedy_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """The greedy token of each row over the whole vocabulary, ``[B, 1]`` int64
+    like ``torch.argmax(logits, dim=-1, keepdim=True)``, all-gathering only
+    each rank's greedy pair. Ties resolve to the lowest token id: the local
+    max keeps the first index of the shard and the cross-rank argmax the first
+    rank, which owns the lower ids."""
+    _, _, greedy_pair, tp_size = _prepare_shard_logits(owner, hidden_states)
+    rows = greedy_pair.shape[0]
+    gathered = tensor_model_parallel_all_gather(greedy_pair, dim=-1).reshape(
+        rows, tp_size, 2
+    )
+    return _decode_greedy(gathered)
 
 
 def _safe_temperatures(temperatures: torch.Tensor) -> torch.Tensor:
