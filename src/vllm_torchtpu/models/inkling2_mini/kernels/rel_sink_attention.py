@@ -1203,9 +1203,31 @@ def _call(
     or a new output."""
     num_kv_heads, group, num_tokens, head_dim = q.shape
     scalars = [kv_lens, page_indices, cu_q_lens, seq_range]
+    kernel_fn = _decode_kernel if bs.decode else _kernel
+    scratch = _scratch(q, kv_cache, bs, sliding_window)
+    body = functools.partial(
+        kernel_fn,
+        sm_scale=sm_scale,
+        sliding_window=sliding_window,
+        rel_extent=rel_extent,
+        table_pad=table_pad,
+        table_masks=table_masks,
+        bs=bs,
+        interpret=bool(interpret),
+    )
+    name = f"inkling2_rel_sink_attn_{'d' if bs.decode else 'm'}_bkv{bs.bkv}"
+    vmem = None if interpret else _vmem_limit(scratch, bs, group)
+    inputs = [q, aux, kv, kv_cache, rel]
+    return _pallas(
+        body, name, scalars, inputs, out, scratch, vmem, sliding_window, interpret
+    )
+
+
+def _scratch(q, kv_cache, bs: BlockSizes, sliding_window):
+    """Scratch shapes of one kernel (``_decode_kernel`` or ``_kernel``)."""
+    num_kv_heads, group, num_tokens, head_dim = q.shape
     if bs.decode:
         heads = _align(group, 8)
-        kernel_fn = _decode_kernel
         scratch = [
             pltpu.VMEM((2, bs.seqs, bs.bkv, *kv_cache.shape[2:]), kv_cache.dtype),
             pltpu.VMEM((2, bs.seqs, num_kv_heads, 2, heads, 128), q.dtype),
@@ -1214,7 +1236,6 @@ def _call(
             pltpu.SemaphoreType.DMA((4, 2)),
         ]
     else:
-        kernel_fn = _kernel
         exact_start = exact_window_start(num_tokens, sliding_window)
         rows = group * bs.bq
         scratch = [
@@ -1230,17 +1251,15 @@ def _call(
             pltpu.SMEM((4,), jnp.int32),
             pltpu.SMEM((8,), jnp.int32),
         ]
-    body = functools.partial(
-        kernel_fn,
-        sm_scale=sm_scale,
-        sliding_window=sliding_window,
-        rel_extent=rel_extent,
-        table_pad=table_pad,
-        table_masks=table_masks,
-        bs=bs,
-        interpret=bool(interpret),
-    )
-    inputs = [q, aux, kv, kv_cache, rel]
+    return scratch
+
+
+def _pallas(
+    body, name, scalars, inputs, out, scratch, vmem_limit, sliding_window, interpret
+):
+    """The ``pallas_call`` of a kernel body."""
+    q, kv_cache = inputs[0], inputs[3]
+    num_kv_heads, group, num_tokens, head_dim = q.shape
     aliases = {len(scalars) + 3: 1}
     if out is not None:
         # The previous call's output, aliased to this one's; the body never reads it.
@@ -1249,7 +1268,6 @@ def _call(
         body = functools.partial(_drop_ref, body, len(scalars) + len(inputs) - 1)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     in_specs = [hbm, hbm, hbm, hbm, pl.BlockSpec(memory_space=pltpu.VMEM)]
-    name = f"inkling2_rel_sink_attn_{'d' if bs.decode else 'm'}_bkv{bs.bkv}"
     if sliding_window is not None:
         name += f"_sw{sliding_window}"
     kernel = pl.pallas_call(
@@ -1264,7 +1282,7 @@ def _call(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
-            vmem_limit_bytes=None if interpret else _vmem_limit(scratch, bs, group),
+            vmem_limit_bytes=vmem_limit,
         ),
         out_shape=[
             jax.ShapeDtypeStruct((num_kv_heads, group, num_tokens, head_dim), q.dtype),
@@ -1275,6 +1293,60 @@ def _call(
         interpret=interpret,
     )
     return kernel(*scalars, *inputs)
+
+
+def _merged_kernel(n_dscratch, decode_body, mixed_body, *refs):
+    """``_decode_kernel`` then ``_kernel`` in one call. Scalars: kv_lens,
+    page_indices, cu_q_lens, then each kernel's sequence range; the inputs and
+    outputs are shared, the scratch is the decode kernel's then the mixed one's."""
+    shared, range_d, range_m = refs[:3], refs[3], refs[4]
+    io, scratch = refs[5:12], refs[12:]
+    decode_body(*shared, range_d, *io, *scratch[:n_dscratch])
+    mixed_body(*shared, range_m, *io, *scratch[n_dscratch:])
+
+
+def _call_merged(
+    q,
+    aux,
+    kv,
+    kv_cache,
+    rel,
+    kv_lens,
+    page_indices,
+    cu_q_lens,
+    range_d,
+    range_m,
+    *,
+    decode_bs: BlockSizes,
+    mixed_bs: BlockSizes,
+    interpret=False,
+    **kw,
+):
+    """The decode and the mixed kernel as one call. In a decode bucket the
+    mixed kernel's sequence range is nearly always empty, and as a call of its
+    own it still paid a call's fixed time (~0.8 us) per attention layer."""
+    kw = dict(kw, interpret=bool(interpret))
+    dscratch = _scratch(q, kv_cache, decode_bs, kw["sliding_window"])
+    mscratch = _scratch(q, kv_cache, mixed_bs, kw["sliding_window"])
+    body = functools.partial(
+        _merged_kernel,
+        len(dscratch),
+        functools.partial(_decode_kernel, bs=decode_bs, **kw),
+        functools.partial(_kernel, bs=mixed_bs, **kw),
+    )
+    scratch = dscratch + mscratch
+    vmem = None if interpret else _vmem_limit(scratch, decode_bs, q.shape[1])
+    return _pallas(
+        body,
+        f"inkling2_rel_sink_attn_dm_bkv{decode_bs.bkv}",
+        [kv_lens, page_indices, cu_q_lens, range_d, range_m],
+        [q, aux, kv, kv_cache, rel],
+        None,
+        scratch,
+        vmem,
+        kw["sliding_window"],
+        interpret,
+    )
 
 
 # Room for the kernel's own temporaries (score and bias tiles) beyond its scratch.
@@ -1385,6 +1457,30 @@ def rel_sink_ragged_paged_attention(
     # Heads major, each written once: a stacked operand cost one more f32 pass.
     q_hm, aux_hm = heads_major(q.astype(jnp.float32)), heads_major(aux)
     out = None
+    if len(calls) == 2 and num_tokens < WIDE_MIXED_MIN_TOKENS:
+        # A decode bucket: both kernels in one call (``_call_merged``).
+        (_, range_d), (_, range_m) = calls
+        calls = ()
+        out, kv_cache = _call_merged(
+            q_hm,
+            aux_hm,
+            kv,
+            kv_cache,
+            table,
+            seq_lens,
+            page_indices,
+            cu_q_lens,
+            range_d,
+            range_m,
+            decode_bs=decode_bs,
+            mixed_bs=mixed_bs,
+            interpret=interpret,
+            sm_scale=sm_scale,
+            sliding_window=sliding_window,
+            rel_extent=rel_proj.shape[1],
+            table_pad=table_pad,
+            table_masks=masks,
+        )
     for bs, seq_range in calls:
         out, kv_cache = _call(
             q_hm,
