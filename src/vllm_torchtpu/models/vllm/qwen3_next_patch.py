@@ -677,22 +677,12 @@ def _clear_moe_experts_internal_se_and_gate(moe: Any) -> None:
         if hasattr(experts, "_select_forward") and callable(experts._select_forward):
             experts._forward_entry = experts._select_forward()
         moe_cfg = getattr(experts, "moe_config", None)
-        if moe_cfg is not None:
-            if hasattr(moe_cfg, "skip_final_all_reduce") and not getattr(
-                moe, "_fused_se_is_replicated", False
-            ):
-                moe_cfg.skip_final_all_reduce = True
-            if not envs.TPU_MOE_SEQUENCE_PARALLEL:
-                sp_prop = getattr(type(moe_cfg), "is_sequence_parallel", None)
-                if isinstance(sp_prop, property):
-                    if sp_prop.fset is not None:
-                        moe_cfg.is_sequence_parallel = False
-                    else:
-                        p_cfg = getattr(moe_cfg, "moe_parallel_config", None)
-                        if p_cfg is not None and hasattr(p_cfg, "sp_size"):
-                            p_cfg.sp_size = 1
-                elif hasattr(moe_cfg, "is_sequence_parallel"):
-                    moe_cfg.is_sequence_parallel = False
+        if (
+            moe_cfg is not None
+            and hasattr(moe_cfg, "skip_final_all_reduce")
+            and not getattr(moe, "_fused_se_is_replicated", False)
+        ):
+            moe_cfg.skip_final_all_reduce = True
 
 
 def maybe_setup_fused_gate_se(moe: Any) -> bool:
