@@ -92,9 +92,9 @@ def test_matches_reference(tokens, kind):
 
 @pytest.mark.parametrize("kind", ["uniform", "all_local"])
 def test_small_chunks_match_reference(kind):
-    # 32-tile chunks: an all-local block spans several chunks, a uniform one
-    # contracts its last chunk at a smaller size.
-    out, ref = _case(512, kind, seed=2, chunk_tiles=32)
+    # 16-tile chunks: a uniform block (~31 tiles) and an all-local one (~130)
+    # both span several chunks, the last one partial.
+    out, ref = _case(512, kind, seed=2, chunk_tiles=16)
     assert np.isfinite(out).all()
     np.testing.assert_allclose(out, ref, rtol=2**-7, atol=1e-6 * np.abs(ref).max())
 
