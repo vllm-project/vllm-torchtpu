@@ -406,11 +406,23 @@ def test_sequence_parallel_moe_admission(monkeypatch):
     )
     assert not ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp1)
 
-    # EP=True, TP=8, DP=2 -> False
-    cfg_dp2 = Mock(
+    # EP=True, TP=4, DP=2 -> True
+    cfg_tp4_dp2 = Mock(
+        enable_expert_parallel=True, tensor_parallel_size=4, data_parallel_size=2
+    )
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp4_dp2)
+
+    # EP=True, TP=8, DP=2 -> True
+    cfg_tp8_dp2 = Mock(
         enable_expert_parallel=True, tensor_parallel_size=8, data_parallel_size=2
     )
-    assert not ParallelConfig.use_sequence_parallel_moe.fget(cfg_dp2)
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp8_dp2)
+
+    # EP=True, TP=4, DP=4 -> True
+    cfg_tp4_dp4 = Mock(
+        enable_expert_parallel=True, tensor_parallel_size=4, data_parallel_size=4
+    )
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp4_dp4)
 
     # EP=True, TP=8, DP=1 -> True
     cfg_sp = Mock(
