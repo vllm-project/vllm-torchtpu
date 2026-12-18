@@ -68,7 +68,10 @@ def test_register_adds_only_the_tiers_names():
         factory = model_adapters._FACTORIES[_ARCH]
         setup = model_adapters._SETUPS[_ARCH]
     registered = {call.args[0]: call.args[1] for call in register_model.call_args_list}
-    assert registered == {_ARCH: f"{_EXP}.model:Qwen4ExpForCausalLM"}
+    assert registered == {
+        _ARCH: f"{_EXP}.model:Qwen4ExpForCausalLM",
+        "Qwen4ExpExperimentalMTP": f"{_EXP}.mtp:Qwen4ExpMTP",
+    }
     assert changed == new_adapters == {_ARCH}
     assert hook.__name__ == "TPUQwen4ExpExperimentalConfigHook"
     assert factory is pkg._make_adapter
@@ -144,8 +147,13 @@ def test_tier_architecture_serves_the_tiers_model():
     from vllm_torchtpu.models.qwen4_exp.experimental.model import (
         Qwen4ExpForCausalLM,
     )
+    from vllm_torchtpu.models.qwen4_exp.experimental.mtp import Qwen4ExpMTP
 
     assert ModelRegistry.models[_ARCH].load_model_cls() is Qwen4ExpForCausalLM
+    assert ModelRegistry.models[pkg.MTP_ARCHITECTURE].load_model_cls() is Qwen4ExpMTP
+    assert ModelRegistry.models[pkg.CORE_MTP_ARCHITECTURE].load_model_cls() is not (
+        Qwen4ExpMTP
+    )
     # Block size, the unified pool and PCP read the GDN layout by name.
     assert _ARCH in POOLED_GDN_ARCHITECTURES
 
@@ -177,16 +185,23 @@ def test_tier_config_hook_runs_the_tiers_config():
 
 
 @pytest.mark.usefixtures("_registries")
-def test_with_a_model_plan_speculative_decoding_is_rejected():
-    """No draft proposer hands the tier's MTP draft its hc_count * H wide
-    hidden state yet, so the config hook rejects a speculative config."""
-    cfg = _config(_ARCH, _WITH_PLAN, SimpleNamespace(method="mtp"))
-    with (
-        mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp,
-        pytest.raises(NotImplementedError, match="speculative decoding"),
-    ):
+def test_tier_config_hook_retargets_the_mtp_draft():
+    draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=["Qwen4ExpMTP"]))
+    spec = SimpleNamespace(draft_model_config=draft, update_arch_=mock.Mock())
+    cfg = _config(_ARCH, _WITH_PLAN, spec)
+    with mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"):
         MODELS_CONFIG_MAP[_ARCH].verify_and_update_config(cfg)
-    exp.assert_not_called()
+    assert draft.hf_config.architectures == ["Qwen4ExpExperimentalMTP"]
+    spec.update_arch_.assert_called_once_with()
+
+
+def test_retarget_leaves_other_drafts_alone():
+    for archs in (["SomeEagle3"], ["Qwen4ExpExperimentalMTP"]):
+        draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=list(archs)))
+        spec = SimpleNamespace(draft_model_config=draft, update_arch_=mock.Mock())
+        pkg._retarget_mtp_draft(_config(_ARCH, _WITH_PLAN, spec))
+        assert draft.hf_config.architectures == archs
+        spec.update_arch_.assert_not_called()
 
 
 @pytest.mark.usefixtures("_registries")
@@ -323,6 +338,48 @@ def test_register_layers_keeps_cores_entries(arch):
         assert MODELS_CONFIG_MAP[_ARCH].__name__ == (
             "TPUQwen4ExpExperimentalConfigHook"
         )
+
+
+@pytest.mark.usefixtures("_registries")
+def test_vllm_config_retargets_the_tiers_mtp_draft(checkpoint):
+    """vLLM's real SpeculativeConfig names core's draft for any qwen4_exp
+    target; the tier's config hook, run by VllmConfig, renames it to the
+    tier's draft, which the folder proposer is keyed on."""
+    from vllm.config import DeviceConfig, ParallelConfig, SpeculativeConfig, VllmConfig
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import hooks
+    from vllm_torchtpu.models.qwen4_exp.experimental.mtp import Qwen4ExpMTP
+    from vllm_torchtpu.spec_decode import proposer_registry
+
+    target = _model_config(checkpoint, True)
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=1,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+    assert spec.draft_model_config.architecture == pkg.CORE_MTP_ARCHITECTURE
+    with (
+        mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"),
+        mock.patch.dict(proposer_registry._FACTORIES, clear=True),
+    ):
+        cfg = VllmConfig(
+            model_config=target,
+            device_config=DeviceConfig(device="cpu"),
+            speculative_config=spec,
+            additional_config=_WITH_PLAN,
+        )
+        proposer_registry.register_draft_proposer(
+            hooks.MTP_DRAFT_ARCHITECTURES, hooks.make_draft_proposer
+        )
+        selected = proposer_registry.select_draft_proposer(cfg)
+    draft = cfg.speculative_config.draft_model_config
+    assert draft.architecture == pkg.MTP_ARCHITECTURE
+    assert ModelRegistry.resolve_model_cls(draft.architectures, draft)[0] is (
+        Qwen4ExpMTP
+    )
+    assert cfg.model_config.architecture == _ARCH
+    assert selected is hooks.make_draft_proposer
 
 
 def test_shared_features_is_empty_for_other_models():
