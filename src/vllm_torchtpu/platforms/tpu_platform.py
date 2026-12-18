@@ -705,6 +705,33 @@ class TpuPlatform(Platform):
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
         "TPU_SP_PREFILL_MIN_TOKENS",
+        "TPU_SP_INT8_MIN_TOKENS",
+        "TPU_V6E_FUSED_INT8_PREFILL",
+        "TPU_V6E_FUSED_SWIGLU_DOWN",
+        "TPU_STREAMING_INT8_LOAD",
+        "TPU_DEFER_KV_QUANT",
+        "TPU_CASCADE_DECODE_MIN_TOKENS",
+        "TPU_CASCADE_DECODE_MAX_TOKENS",
+        "TPU_RPAD_MAX_BKV_SZ",
+        "TPU_RPAD_DECODE_BATCH_SIZE",
+        "TPU_RPAD_FULL_BQ_C",
+        "TPU_RPAD_M256_MAX_DQ",
+        "TPU_SHARDED_STRUCTURED_GREEDY_PALLAS",
+        "TPU_SHARDED_STRUCTURED_GREEDY_PALLAS_SINGLE_COPY",
+        "TPU_V6E_VISION_FLASH_V2",
+        "TPU_V6E_VISION_BACKBONE_FUSION",
+        "TPU_VIT_ASYNC_CHUNK_GATHER",
+        "TPU_VIT_SP_LOCAL_HALO",
+        "TPU_XGRAMMAR_SUFFIX_EXPECTED_DP",
+        "TPU_XGRAMMAR_SUFFIX_PER_SCHEMA",
+        "TPU_V6E_FUSED_QKV_HEAD_MAJOR",
+        "TPU_WORKER_CPU_PIN",
+        "TPU_WORKER_CPU_PIN_SKIP",
+        "TPU_AOT_SKIP_GUARD_CHECK",
+        "TPU_HOST_GREEDY_SPEC_VERIFY",
+        "TPU_COMPILED_TEXT_EMBED",
+        "TPU_ZERO_DEEPSTACK_DECODE_CACHE",
+        "TPU_TRANSIENT_DEEPSTACK",
         "TPU_SP_VISION",
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
@@ -1447,12 +1474,16 @@ class TpuPlatform(Platform):
                             for _ in range(dp_size // 2)
                         ),
                     )
-                if parallel_config.enable_expert_parallel:
+                if (
+                    parallel_config.enable_expert_parallel
+                    or "v6e" in (hardware.get_tpu_device_name() or "").lower()
+                ):
                     # EP's expert-combine collective genuinely spans every
-                    # DP*TP worker, so torch_tpu needs one shared slice
-                    # across all of them; the worker spawn shim exposes a
-                    # DP-adjusted chip ordinal to TorchTPU for physical
-                    # binding.
+                    # DP*TP worker, and libtpu on v6e rejects separate
+                    # per-engine sessions over the chips of one host, so
+                    # torch_tpu needs one shared slice across all of them;
+                    # the worker spawn shim exposes a DP-adjusted chip
+                    # ordinal to TorchTPU for physical binding.
                     cls.device_control_env_var = (
                         "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
                     )

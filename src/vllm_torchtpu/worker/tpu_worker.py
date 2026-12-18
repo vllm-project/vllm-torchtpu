@@ -291,9 +291,15 @@ class TPUWorker(WorkerBase):
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
 
+            from torch_tpu._internal.utils import hardware as _wk_tpu_hw
+
+            _use_unified_dp_slice = (
+                pc.enable_expert_parallel
+                or "v6e" in (_wk_tpu_hw.get_tpu_device_name() or "").lower()
+            )
             # TorchTPU uses independent per-engine tpu_dist worlds unless EP
-            # needs a unified DP*TP world for expert collectives.
-            if pc.enable_expert_parallel:
+            # or v6e requires a unified DP*TP PjRt slice.
+            if _use_unified_dp_slice:
                 pc.data_parallel_size = dp_size
                 pc.data_parallel_rank = dp_rank
                 if pc.data_parallel_rank_local is None:
@@ -315,7 +321,7 @@ class TPUWorker(WorkerBase):
             os.environ["MASTER_ADDR"] = str(master_addr)
             os.environ["MASTER_PORT"] = str(master_port)
 
-            if pc.enable_expert_parallel:
+            if _use_unified_dp_slice:
                 # Setting data_parallel_size above puts
                 # init_distributed_environment() on its DP path, where it
                 # discards the rank and the init method it was handed and

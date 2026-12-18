@@ -254,6 +254,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    "TPU_WORKER_CPU_PIN",
+    "TPU_WORKER_CPU_PIN_SKIP",
+    "TPU_AOT_SKIP_GUARD_CHECK",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -560,6 +563,34 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+def _inline_int_placeholders(graph: fx.GraphModule, example_inputs: list[Any]) -> bool:
+    """Substitute concrete `int` inputs for every use of their placeholder.
+
+    Prevents aot_autograd (with ShapeEnv live for cache serialization) from
+    re-wrapping static bucket int placeholders into fresh SymInts that leak
+    into downstream `torch.empty` calls in `fx_to_mlir` (`SymIntArrayRef`).
+    Placeholders and metadata remain untouched so calling convention,
+    `shape_variants.graph_signature`, and peer replay stay unchanged.
+    """
+    placeholders = graph.graph.find_nodes(op="placeholder")
+    modified = False
+    for node, arg in zip(placeholders, example_inputs, strict=False):
+        if type(arg) is not int or not node.users:
+            continue
+        for user in list(node.users):
+            user.args = fx.map_arg(
+                user.args, lambda n, a=arg, nd=node: a if n is nd else n
+            )
+            user.kwargs = fx.map_arg(
+                user.kwargs, lambda n, a=arg, nd=node: a if n is nd else n
+            )
+        modified = True
+    if modified:
+        graph.graph.lint()
+        graph.recompile()
+    return modified
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -627,6 +658,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         )
         if fake_mode is not None and fake_mode.shape_env is None:
             fake_mode.shape_env = ShapeEnv()
+        _inline_int_placeholders(graph, example_inputs)
         tracing_ctx = (
             torch._guards.TracingContext(fake_mode) if fake_mode is not None else None
         )
@@ -1090,6 +1122,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         # moves, so the placeholder signature is unaffected.
         orig_graph = graph
         graph = copy.deepcopy(orig_graph)
+        if size is not None:
+            _inline_int_placeholders(graph, example_inputs)
         graph, was_wrapped = _ensure_tuple_output(graph)
 
         save_path = (
@@ -1217,6 +1251,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         # artifact is checked against is shaped the way it was when saved.
         orig_graph = graph
         graph = copy.deepcopy(orig_graph)
+        if size is not None:
+            _inline_int_placeholders(graph, example_inputs)
         graph, was_wrapped = _ensure_tuple_output(graph)
 
         compiled_fn = self._replay(path, graph, was_wrapped)

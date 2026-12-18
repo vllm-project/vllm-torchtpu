@@ -425,9 +425,10 @@ def _patch_vllm_compile_all_ranges() -> None:
 
     from vllm.compilation.piecewise_backend import (
         PiecewiseBackend,
-        create_concrete_args,
         get_fake_args_from_graph,
     )
+
+    from vllm_torchtpu.compilation import shape_variants
 
     def host_slot() -> tuple[int, int] | None:
         """(ranks splitting the ranges on this host, this rank's slot among
@@ -464,7 +465,7 @@ def _patch_vllm_compile_all_ranges() -> None:
         self._log_compile_start(range_entry.compile_range)
 
         if range_entry.compile_range.is_single_size():
-            args_list = create_concrete_args(
+            args_list = shape_variants.create_concrete_args(
                 self.graph, range_entry.compile_range.start
             )
         else:
@@ -1624,7 +1625,12 @@ def _patch_vllm_piecewise_backend() -> None:
     one bucket was compiled and asserts when several were.
     """
     import torch
+    from vllm.compilation import piecewise_backend as piecewise_backend_mod
     from vllm.compilation.piecewise_backend import PiecewiseBackend
+
+    from vllm_torchtpu.compilation import shape_variants
+
+    piecewise_backend_mod.create_concrete_args = shape_variants.create_concrete_args
 
     original_call = PiecewiseBackend.__call__
     if getattr(original_call, "_tpu_piecewise_backend_patch", False):
@@ -1632,7 +1638,10 @@ def _patch_vllm_piecewise_backend() -> None:
 
     def patched_call(self, *args, **kwargs):
         if self.sym_shape_indices:
-            runtime_shape = args[self.sym_shape_indices[0]]
+            if len(self.sym_shape_indices) == 1:
+                runtime_shape = args[self.sym_shape_indices[0]]
+            else:
+                runtime_shape = max(args[i] for i in self.sym_shape_indices)
             range_entry = self._find_range_for_shape(runtime_shape)
             assert range_entry is not None, (
                 f"Shape: {runtime_shape} out of considered ranges: "
@@ -2109,4 +2118,374 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
     logger.info(
         "Applied TPU patch: register shard index bounds as buffers in "
         "VocabParallelEmbedding"
+    )
+
+
+def _patch_vllm_xgrammar_jump_spec() -> None:
+    """In-process xgrammar jump-forward drafts and batched spec bitmask fill.
+
+    Proposes draft tokens inside the EngineCore scheduler
+    (`Scheduler.update_draft_token_ids`), with no IPC to a drafter: the
+    grammar's forced continuation from
+    `xgrammar.GrammarMatcher.find_jump_forward_string()`, extended from an
+    n-gram suffix cache of completed responses (TPU_XGRAMMAR_SUFFIX_TRIE) when
+    the forced part is shorter than K. Used with `--speculative-config
+    method=ngram`; the target model verifies every draft, so greedy output is
+    unchanged. Also fills the speculative grammar bitmask with
+    `xgrammar.BatchGrammarMatcher(max_threads=4)`.
+    """
+    if not envs.TPU_XGRAMMAR_JUMP_SPEC:
+        return
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    if getattr(Scheduler, "_tpu_xgrammar_jump_spec_patch", False):
+        return
+
+    orig_update = Scheduler.update_draft_token_ids
+
+    def _patched_update_draft_token_ids(self, draft_token_ids):
+        if not envs.TPU_XGRAMMAR_JUMP_SPEC:
+            return orig_update(self, draft_token_ids)
+        proposer = getattr(self, "_tpu_xgrammar_jump_proposer", None)
+        if proposer is None:
+            from vllm.tokenizers import cached_tokenizer_from_config
+
+            from vllm_torchtpu.structured_decoding.xgrammar_jump import (
+                XgrammarJumpSpecProposer,
+            )
+
+            tok = cached_tokenizer_from_config(self.vllm_config.model_config)
+            max_k = self.vllm_config.num_speculative_tokens
+            proposer = XgrammarJumpSpecProposer(
+                encode_fn=lambda s: tok.encode(s, add_special_tokens=False),
+                decode_token_fn=lambda tid: tok.decode([tid]),
+                eos_token_id=getattr(tok, "eos_token_id", None),
+                max_spec_tokens=max_k,
+                enable_suffix_fallback=bool(envs.TPU_XGRAMMAR_SUFFIX_TRIE),
+                suffix_expected_dp=bool(envs.TPU_XGRAMMAR_SUFFIX_EXPECTED_DP),
+                suffix_per_schema=bool(envs.TPU_XGRAMMAR_SUFFIX_PER_SCHEMA),
+                suffix_max_ngram=int(envs.TPU_XGRAMMAR_SUFFIX_MAX_NGRAM),
+                suffix_min_prob=float(envs.TPU_XGRAMMAR_SUFFIX_MIN_PROB),
+                suffix_min_count=int(envs.TPU_XGRAMMAR_SUFFIX_MIN_COUNT),
+                suffix_max_cached_responses=int(envs.TPU_XGRAMMAR_SUFFIX_CACHE_SIZE),
+            )
+            self._tpu_xgrammar_jump_proposer = proposer
+
+        max_k = self.vllm_config.num_speculative_tokens
+        step_k = max_k
+        if envs.TPU_XGRAMMAR_ADAPTIVE_K:
+            n_running = len(self.running)
+            if n_running > 0:
+                decode_cap = int(envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS or 256)
+                m256_max_dq = int(envs.TPU_RPAD_M256_MAX_DQ or 0)
+                has_pending_prefill = any(
+                    getattr(r, "is_prefill_chunk", False)
+                    or getattr(r, "num_computed_tokens", 0)
+                    < getattr(r, "num_prompt_tokens", 0)
+                    for r in self.running
+                )
+                if n_running <= 16 and not has_pending_prefill:
+                    # Low-concurrency pure decode: fit inside M<=128, so
+                    # 12 reqs -> K=9 (120<=128), 13..14 -> K=8, 15..16 -> K=7.
+                    target_cap = min(128, decode_cap)
+                    step_k = min(max_k, max(1, (target_cap // n_running) - 1))
+                else:
+                    step_k = min(max_k, max(1, (decode_cap // n_running) - 1))
+                    if m256_max_dq > 1:
+                        step_k = min(step_k, m256_max_dq - 1)
+        for req_id in draft_token_ids.req_ids:
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                continue
+            if request.is_prefill_chunk:
+                request.spec_token_ids = []
+                continue
+            if not request.use_structured_output:
+                request.spec_token_ids = []
+                continue
+            sreq = request.structured_output_request
+            grammar = sreq.grammar if sreq is not None else None
+            matcher = getattr(grammar, "matcher", None)
+            if matcher is None:
+                request.spec_token_ids = []
+                continue
+            rem = (
+                request.max_tokens - len(request.output_token_ids) - 1
+                if request.max_tokens is not None
+                else step_k
+            )
+            budget = min(step_k, max(0, rem))
+            if budget <= 0:
+                request.spec_token_ids = []
+                continue
+            schema_key = None
+            if proposer.suffix_per_schema and sreq is not None:
+                try:
+                    schema_key = sreq.structured_output_key
+                except Exception:
+                    schema_key = None
+            assert grammar is not None
+            request.spec_token_ids = proposer.propose_for_request(
+                matcher,
+                grammar.validate_tokens,
+                request.output_token_ids,
+                budget=budget,
+                schema_key=schema_key,
+            )
+
+    Scheduler.update_draft_token_ids = _patched_update_draft_token_ids
+    Scheduler._tpu_xgrammar_jump_spec_patch = True
+
+    if envs.TPU_XGRAMMAR_SUFFIX_TRIE:
+        orig_update_from_output = Scheduler.update_from_output
+
+        def _patched_update_from_output(self, scheduler_output, model_runner_output):
+            active = None
+            proposer = getattr(self, "_tpu_xgrammar_jump_proposer", None)
+            if proposer is not None:
+                sched_toks = getattr(scheduler_output, "num_scheduled_tokens", None)
+                if sched_toks:
+                    active = [
+                        req
+                        for rid in sched_toks
+                        if (req := self.requests.get(rid)) is not None
+                        and not req.is_finished()
+                    ]
+            outputs = orig_update_from_output(
+                self, scheduler_output, model_runner_output
+            )
+            if active and proposer is not None:
+                for req in active:
+                    if req.is_finished() and req.output_token_ids:
+                        skey = None
+                        if proposer.suffix_per_schema:
+                            sreq = getattr(req, "structured_output_request", None)
+                            if sreq is not None:
+                                try:
+                                    skey = sreq.structured_output_key
+                                except Exception:
+                                    skey = None
+                        proposer.record_completed(req.output_token_ids, schema_key=skey)
+            return outputs
+
+        Scheduler.update_from_output = _patched_update_from_output
+
+    from vllm.v1.engine.core import EngineCore
+    from vllm.v1.outputs import DraftTokenIds
+
+    orig_post_step = EngineCore.post_step
+
+    def _patched_post_step(self, model_executed: bool) -> None:
+        if (
+            envs.TPU_XGRAMMAR_JUMP_SPEC
+            and getattr(self, "check_for_draft_tokens", False)
+            and not getattr(self, "async_scheduling", False)
+            and model_executed
+        ):
+            self.scheduler.update_draft_token_ids(
+                DraftTokenIds([r.request_id for r in self.scheduler.running], [])
+            )
+            return
+        return orig_post_step(self, model_executed)
+
+    EngineCore.post_step = _patched_post_step
+
+    orig_grammar_bitmask = StructuredOutputManager.grammar_bitmask
+
+    def _patched_grammar_bitmask(
+        self,
+        requests,
+        structured_output_request_ids,
+        scheduled_spec_decode_tokens,
+    ):
+        if (
+            not envs.TPU_XGRAMMAR_JUMP_SPEC
+            or not structured_output_request_ids
+            or self.vllm_config.num_speculative_tokens <= 0
+            or self.vllm_config.model_config.is_diffusion
+        ):
+            return orig_grammar_bitmask(
+                self,
+                requests,
+                structured_output_request_ids,
+                scheduled_spec_decode_tokens,
+            )
+
+        max_num_spec_tokens = self.vllm_config.num_speculative_tokens
+        mask_stride = max_num_spec_tokens + 1
+        if self._grammar_bitmask is None:
+            assert self.backend is not None
+            max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
+            self._grammar_bitmask = self.backend.allocate_token_bitmask(
+                max_batch_size * mask_stride
+            )
+
+        matchers = []
+        draft_tokens_list = []
+        row_offsets = []
+        for idx, req_id in enumerate(structured_output_request_ids):
+            request = requests[req_id]
+            sreq = request.structured_output_request
+            grammar = sreq.grammar if sreq is not None else None
+            matcher = getattr(grammar, "matcher", None)
+            if matcher is None:
+                return orig_grammar_bitmask(
+                    self,
+                    requests,
+                    structured_output_request_ids,
+                    scheduled_spec_decode_tokens,
+                )
+            req_tokens = scheduled_spec_decode_tokens.get(req_id, ())
+            if any(t == -1 for t in req_tokens):
+                return orig_grammar_bitmask(
+                    self,
+                    requests,
+                    structured_output_request_ids,
+                    scheduled_spec_decode_tokens,
+                )
+            grammar_start, constraint_start = self._get_constraint_bounds(
+                request, req_tokens
+            )
+            if grammar_start != 0 or constraint_start != 0:
+                return orig_grammar_bitmask(
+                    self,
+                    requests,
+                    structured_output_request_ids,
+                    scheduled_spec_decode_tokens,
+                )
+            matchers.append(matcher)
+            draft_tokens_list.append(req_tokens)
+            row_offsets.append(idx * mask_stride)
+
+        batch_matcher = getattr(self, "_tpu_batch_matcher", None)
+        if batch_matcher is None:
+            try:
+                # pyrefly: ignore[missing-import]
+                import xgrammar as xgr
+
+                batch_matcher = xgr.BatchGrammarMatcher(max_threads=4)
+            except Exception:
+                batch_matcher = False
+            self._tpu_batch_matcher = batch_matcher
+
+        from vllm_torchtpu.structured_decoding.xgrammar_jump import (
+            fill_spec_bitmasks_batched,
+        )
+
+        fill_spec_bitmasks_batched(
+            matchers,
+            draft_tokens_list,
+            self._grammar_bitmask,
+            row_offsets,
+            batch_matcher=batch_matcher if batch_matcher is not False else None,
+            batch_threshold=32,
+        )
+        bitmask_tensor = self._grammar_bitmask
+        num_masks = len(structured_output_request_ids) * mask_stride
+        if num_masks < bitmask_tensor.shape[0]:
+            bitmask_tensor = bitmask_tensor[:num_masks]
+        return bitmask_tensor.numpy()
+
+    StructuredOutputManager.grammar_bitmask = _patched_grammar_bitmask
+    logger.info(
+        "Applied TPU patch: zero-IPC xgrammar jump-forward speculative decoding "
+        "+ batched speculative bitmask fill (TPU_XGRAMMAR_JUMP_SPEC=1)."
+    )
+
+
+def _patch_vllm_dp_prefill_lb() -> None:
+    """Prefill-backlog-aware DP routing wrapper on DPLBAsyncMPClient.
+
+    Wraps `DPLBAsyncMPClient.get_core_engine_for_request` and, during engine
+    selection only (restored in `finally`), adds a penalty to each engine's
+    running count in `lb_engines`: twice its outstanding long-prefill backlog
+    (prompts >= 1024 tokens or multimodal), plus a superlinear term once its
+    estimated KV usage exceeds 80%. Keeps back-to-back long video prefills
+    from piling onto one DP replica.
+    """
+    if not envs.TPU_DP_PREFILL_LB:
+        return
+    from collections import Counter
+
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+    if getattr(DPLBAsyncMPClient, "_tpu_dp_prefill_lb_patch", False):
+        return
+
+    orig_get_engine = DPLBAsyncMPClient.get_core_engine_for_request
+    orig_process = DPLBAsyncMPClient.process_engine_outputs
+
+    def _patched_get_core_engine_for_request(self, request):
+        prefill_reqs = getattr(self, "_tpu_prefill_reqs", None)
+        if prefill_reqs is None:
+            prefill_reqs = {}
+            self._tpu_prefill_reqs = prefill_reqs
+            self._tpu_engine_prefill = Counter()
+        engine_prefill = self._tpu_engine_prefill
+
+        lb_engines = getattr(self, "lb_engines", None)
+        bonuses: list[int] | None = None
+        if lb_engines and len(lb_engines) == len(self.core_engines):
+            client_count = getattr(self, "client_count", 1)
+            engine_inflight = getattr(self, "engine_inflight", None)
+            bonuses = []
+            for idx, eng in enumerate(self.core_engines):
+                entry = lb_engines[idx]
+                waiting = entry[0]
+                running = entry[1]
+                prefill_backlog = client_count * engine_prefill[eng]
+                bonus = int(prefill_backlog * 2)
+                if len(entry) >= 3:
+                    kv_usage = float(entry[2])
+                    if kv_usage > 0.0:
+                        inflight_est = (
+                            client_count * engine_inflight.get(eng, 0)
+                            if engine_inflight is not None
+                            else 0
+                        )
+                        eff_reqs = max(inflight_est, waiting + running)
+                        est_kv = (
+                            kv_usage * (eff_reqs / running) if running > 0 else kv_usage
+                        )
+                        if est_kv > 0.80:
+                            excess = est_kv - 0.80
+                            bonus += int(excess * 100.0 + (excess * excess) * 1600.0)
+                bonuses.append(bonus)
+                entry[1] = running + bonus
+        try:
+            chosen_engine = orig_get_engine(self, request)
+        finally:
+            if bonuses is not None and lb_engines is not None:
+                for idx, bonus in enumerate(bonuses):
+                    lb_engines[idx][1] -= bonus
+
+        req_id = getattr(request, "request_id", None)
+        if req_id is not None and req_id not in prefill_reqs:
+            prompt_ids = getattr(request, "prompt_token_ids", None)
+            prompt_len = len(prompt_ids) if prompt_ids is not None else 0
+            if prompt_len >= 1024 or bool(getattr(request, "mm_features", None)):
+                prefill_reqs[req_id] = chosen_engine
+                engine_prefill[chosen_engine] += 1
+        return chosen_engine
+
+    @staticmethod
+    async def _patched_process_engine_outputs(self, outputs):
+        prefill_reqs = getattr(self, "_tpu_prefill_reqs", None)
+        if prefill_reqs:
+            engine_prefill = self._tpu_engine_prefill
+            for out in getattr(outputs, "outputs", None) or ():
+                if (eng := prefill_reqs.pop(out.request_id, None)) is not None:
+                    engine_prefill[eng] -= 1
+            for req_id in getattr(outputs, "finished_requests", None) or ():
+                if (eng := prefill_reqs.pop(req_id, None)) is not None:
+                    engine_prefill[eng] -= 1
+        await orig_process(self, outputs)
+
+    DPLBAsyncMPClient.get_core_engine_for_request = _patched_get_core_engine_for_request
+    DPLBAsyncMPClient.process_engine_outputs = _patched_process_engine_outputs
+    DPLBAsyncMPClient._tpu_dp_prefill_lb_patch = True
+    logger.info(
+        "Applied TPU patch: prefill-backlog-aware DP load balancer "
+        "(TPU_DP_PREFILL_LB=1)."
     )

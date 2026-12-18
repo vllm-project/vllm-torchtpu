@@ -226,7 +226,12 @@ def get_tpu_worker_binding(
 
     rank = int(rank)
     local_rank = int(local_rank)
-    if dp_size > 1 and parallel_config.enable_expert_parallel:
+    from torch_tpu._internal.utils import hardware as _rb_tpu_hw
+
+    _v6e_unified_dp = (
+        dp_size > 1 and "v6e" in (_rb_tpu_hw.get_tpu_device_name() or "").lower()
+    )
+    if dp_size > 1 and (parallel_config.enable_expert_parallel or _v6e_unified_dp):
         dp_rank = parallel_config.data_parallel_index
         assert dp_rank is not None, (
             "ParallelConfig.data_parallel_index must be resolved when "

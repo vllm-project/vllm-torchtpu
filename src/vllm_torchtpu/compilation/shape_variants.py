@@ -114,15 +114,117 @@ def _holds_at(expr: sympy.Expr, substitution: dict) -> bool | None:
     return bool(value) if isinstance(value, sympy.logic.boolalg.BooleanAtom) else None
 
 
+def _symbol_divisors(shape_env: Any) -> dict[Any, int]:
+    """Return integer divisor ``max_val // val`` (> 1) for SP-sharded symbols.
+
+    When a trace receives full-sequence tensors (e.g. ``positions`` of length
+    ``T``) alongside sequence-parallel pre-sharded tensors (e.g.
+    ``inputs_embeds`` of length ``T // tp`` under ``TPU_VIT_SP_LOCAL_HALO=1``),
+    Dynamo assigns a distinct symbol to each length and records their traced
+    values in ``shape_env.var_to_val``. Returns ``{}`` when all symbols share
+    the same traced size (or ``var_to_val`` is absent), keeping upstream
+    substitution unchanged.
+    """
+    if shape_env is None:
+        return {}
+    symbols = set(shape_env.var_to_range)
+    if len(symbols) < 2:
+        return {}
+    var_to_val = getattr(shape_env, "var_to_val", None) or {}
+    vals: dict[Any, int] = {}
+    for sym in symbols:
+        raw = var_to_val.get(sym)
+        if raw is None:
+            continue
+        try:
+            v = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            vals[sym] = v
+    if len(vals) < 2:
+        return {}
+    max_val = max(vals.values())
+    return {
+        sym: max_val // v for sym, v in vals.items() if v < max_val and max_val % v == 0
+    }
+
+
+def symbol_substitution(shape_env: Any, size: int) -> dict[Any, int]:
+    """Map every symbol of ``shape_env`` to its concrete value for ``size``.
+
+    Full-sequence symbols take ``size``; sequence-parallel pre-sharded symbols
+    with integer divisor ``d`` take ``size // d`` when ``size % d == 0``.
+    """
+    if shape_env is None:
+        return {}
+    symbols = set(shape_env.var_to_range)
+    if not symbols:
+        return {}
+    divisors = _symbol_divisors(shape_env)
+    return {
+        sym: (
+            size // divisors[sym]
+            if sym in divisors and size % divisors[sym] == 0
+            else size
+        )
+        for sym in symbols
+    }
+
+
+def create_concrete_args(graph: fx.GraphModule, size: int) -> list[Any]:
+    """Create Fake example inputs with each symbol replaced by its bucket size.
+
+    Extends vLLM's ``create_concrete_args`` with :func:`symbol_substitution`
+    so SP-sharded symbols (e.g. ``T // 2`` under ``TPU_VIT_SP_LOCAL_HALO=1``)
+    concretize to ``size // d`` while full-sequence symbols concretize to
+    ``size``. Identical to upstream when every symbol shares the full size.
+    """
+    from torch._prims_common import compute_required_storage_length
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv, is_symbolic
+
+    substitution = symbol_substitution(trace_shape_env(graph), size)
+
+    def concretize(sym_val: Any) -> int:
+        if not is_symbolic(sym_val):
+            return int(sym_val)
+        expr = sym_val.node.expr
+        return int(expr.subs({s: substitution.get(s, size) for s in expr.free_symbols}))
+
+    fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+    args: list[Any] = []
+    with fake_mode:
+        for node in graph.graph.nodes:
+            if node.op != "placeholder":
+                break
+            val = node.meta["example_value"]
+            if isinstance(val, torch.SymInt):
+                args.append(concretize(val))
+            elif isinstance(val, torch.Tensor):
+                new_shape = tuple(concretize(d) for d in val.shape)
+                new_strides = tuple(concretize(s) for s in val.stride())
+                new_storage_offset = concretize(val.storage_offset())
+                needed_size = compute_required_storage_length(
+                    new_shape, new_strides, new_storage_offset
+                )
+                t = torch.empty(needed_size, dtype=val.dtype, device=val.device)
+                t = t.as_strided(new_shape, new_strides, new_storage_offset)
+                args.append(t)
+            else:
+                args.append(val)
+    return args
+
+
 def unsupported_reason(shape_env: Any, size: int) -> str | None:
     """Why a trace cannot serve ``size`` tokens, or None if it can.
 
-    Every symbol of the trace takes the bucket size, which is the substitution
-    vLLM itself performs to build the inputs this compilation will run on
-    (``create_concrete_args``). Reading the trace's symbols rather than one
-    subgraph's placeholders keeps the verdict identical for every subgraph of
-    the same trace. An expression that stays symbolic is treated as satisfied:
-    this only ever refuses a bucket it can prove wrong.
+    Full-sequence symbols take ``size`` and SP-sharded symbols with integer
+    divisor ``d`` take ``size // d``, matching :func:`create_concrete_args`.
+    Reading the trace's symbols rather than one subgraph's placeholders keeps
+    the verdict identical for every subgraph of the same trace. An expression
+    that stays symbolic is treated as satisfied: this only ever refuses a
+    bucket it can prove wrong.
     """
     if shape_env is None:
         return None
@@ -130,18 +232,24 @@ def unsupported_reason(shape_env: Any, size: int) -> str | None:
     if not symbols:
         return None
 
+    divisors = _symbol_divisors(shape_env)
+    substitution: dict[Any, int] = {}
     for symbol in symbols:
+        div = divisors.get(symbol, 1)
+        if div > 1 and size % div != 0:
+            return f"{symbol} == size // {div} (size {size} not divisible by {div})"
+        sym_size = size // div
+        substitution[symbol] = sym_size
         value_range = shape_env.var_to_range[symbol]
         lower, upper = _finite(value_range.lower), _finite(value_range.upper)
         # A backed size is guarded >= 2 only to dodge 0/1 specialization;
         # upstream discounts that same bound when it evaluates guards
         # (vllm/compilation/backends.py, evaluate_guards branch).
-        if lower is not None and lower > 2 and size < lower:
+        if lower is not None and lower > 2 and sym_size < lower:
             return f"{symbol} >= {lower}"
-        if upper is not None and size > upper:
+        if upper is not None and sym_size > upper:
             return f"{symbol} <= {upper}"
 
-    substitution = {symbol: size for symbol in symbols}
     for guard in shape_env.guards:
         expr = guard.expr
         if _holds_at(expr, substitution) is False:
@@ -577,8 +685,16 @@ def _placeholder_runnable(
 
     def for_size(size: int | None) -> Callable[..., Any]:
         def run(*args: Any) -> Any:
-            tokens = int(args[sym_shape_indices[0]]) if sym_shape_indices else size
-            substitution = {symbol: tokens for symbol in symbols}
+            tokens = (
+                max(int(args[i]) for i in sym_shape_indices)
+                if sym_shape_indices
+                else size
+            )
+            substitution = (
+                symbol_substitution(shape_env, tokens)
+                if shape_env is not None and tokens is not None
+                else {symbol: tokens for symbol in symbols}
+            )
             device = next(
                 (arg.device for arg in args if isinstance(arg, torch.Tensor)), None
             )

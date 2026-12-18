@@ -205,13 +205,17 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # Kernels must not import torch, torch_tpu or vLLM directly. Adapter files
-# bridge a kernel to torch. The three files listed after them already import
+# bridge a kernel to torch. The files listed after them already import
 # torch or vLLM and have not been split yet.
 "!src/vllm_torchtpu/{kernels,megakernel/core}/**" = ["TID251"]
 "src/vllm_torchtpu/kernels/**/vllm_adapter.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/mla/kv_cache_utils.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/partial_kv_update.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/pool_adapters.py" = ["TID251"]
+"src/vllm_torchtpu/kernels/flash_attention/v6e_vision_backbone_kernels.py" = ["TID251"]
+"src/vllm_torchtpu/kernels/v6e_fused_add_rmsnorm_quant.py" = ["TID251"]
+"src/vllm_torchtpu/kernels/v6e_lm_head_grammar_kernel.py" = ["TID251"]
+"src/vllm_torchtpu/kernels/v6e_qk_norm_neox_rope.py" = ["TID251"]
 
 # Pallas runs a kernel closure the moment it is defined: `pl.when` and
 # `pl.loop` trace the body during the decorator call, inside the iteration

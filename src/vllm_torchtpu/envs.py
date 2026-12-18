@@ -79,6 +79,43 @@ if TYPE_CHECKING:
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
     TPU_SP_PREFILL_MIN_TOKENS: int = 0
+    TPU_SP_INT8_MIN_TOKENS: int = 0
+    TPU_SP_INT8_RING_V2: bool = False
+    TPU_CASCADE_DECODE_MAX_TOKENS: int = 0
+    TPU_CASCADE_DECODE_MIN_TOKENS: int = 0
+    TPU_CASCADE_MIN_DECODE_REQS: int = 16
+    TPU_CASCADE_MIN_SHARED_PAGES: int = 4
+    TPU_V6E_FUSED_INT8_PREFILL: bool = False
+    TPU_V6E_FUSED_SWIGLU_DOWN: bool = False
+    TPU_V6E_FUSED_INT8_MLP_V2: bool = False
+    TPU_V6E_SPLIT_RING_MLP: bool = False
+    TPU_V6E_FUSED_QKV_HEAD_MAJOR: bool = False
+    TPU_V6E_FUSED_QK_NORM_ROPE: bool = False
+    TPU_V6E_FUSED_NORM_QUANT: bool = False
+    TPU_STREAMING_INT8_LOAD: bool = False
+    TPU_LOCAL_VIT_NO_COLLECTIVES: bool = False
+    TPU_CHUNK_PARALLEL_VIT: bool = False
+    TPU_VIT_ASYNC_CHUNK_GATHER: bool = False
+    TPU_VIT_SP_LOCAL_HALO: bool = False
+    TPU_XGRAMMAR_JUMP_SPEC: bool = False
+    TPU_XGRAMMAR_SUFFIX_TRIE: bool = False
+    TPU_XGRAMMAR_SUFFIX_EXPECTED_DP: bool = False
+    TPU_XGRAMMAR_SUFFIX_PER_SCHEMA: bool = False
+    TPU_XGRAMMAR_SUFFIX_MAX_NGRAM: int = 6
+    TPU_XGRAMMAR_ADAPTIVE_K: bool = False
+    TPU_XGRAMMAR_SUFFIX_MIN_PROB: float = 0.50
+    TPU_XGRAMMAR_SUFFIX_MIN_COUNT: int = 2
+    TPU_XGRAMMAR_SUFFIX_CACHE_SIZE: int = 64
+    TPU_V6E_VISION_FLASH_1024: bool = False
+    TPU_V6E_VISION_FLASH_V2: bool = False
+    TPU_V6E_VISION_BACKBONE_FUSION: bool = False
+    TPU_DP_PREFILL_LB: bool = False
+    TPU_DEFER_KV_QUANT: bool = False
+    TPU_RPAD_MAX_BKV_SZ: int = 0
+    TPU_RPAD_DECODE_BATCH_SIZE: int = 0
+    TPU_RPAD_FULL_BQ_C: bool = False
+    TPU_RPAD_M256_MAX_DQ: int = 0
+    TPU_V6E_HEADMAJOR_MIXED_PREFILL: bool = False
     TPU_SP_VISION: bool = False
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
@@ -92,6 +129,11 @@ if TYPE_CHECKING:
     TPU_KERNEL_ITER_MODE: bool = False
     TPU_KERNEL_RELOAD_MODULES: str = ""
     TPU_GREEDY_TOP_TOKENS: bool = False
+    TPU_SHARDED_STRUCTURED_GREEDY: bool = False
+    TPU_SHARDED_STRUCTURED_GREEDY_PALLAS: bool = False
+    TPU_SHARDED_STRUCTURED_GREEDY_PALLAS_SINGLE_COPY: bool = True
+    TPU_V6E_FUSED_ADD3_NORM_QUANT: bool = False
+    TPU_V6E_FUSED_QKV_QK_NORM_ROPE: bool = False
     TPU_DP_VOCAB_PARALLEL: bool = False
     DP_SCHED_ENABLED: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
@@ -210,6 +252,13 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    TPU_WORKER_CPU_PIN: bool = False
+    TPU_WORKER_CPU_PIN_SKIP: int = 2
+    TPU_AOT_SKIP_GUARD_CHECK: bool = False
+    TPU_HOST_GREEDY_SPEC_VERIFY: bool = False
+    TPU_COMPILED_TEXT_EMBED: bool = False
+    TPU_ZERO_DEEPSTACK_DECODE_CACHE: bool = False
+    TPU_TRANSIENT_DEEPSTACK: bool = False
 
 
 def env_with_choices(
@@ -738,6 +787,124 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # off. 1024 is the measured v7x-8 TP=8 crossover; env_vars.md has the data
     # behind it, the costs and the limits.
     "TPU_SP_PREFILL_MIN_TOKENS": env_nonnegative_int("TPU_SP_PREFILL_MIN_TOKENS", 0),
+    # Prefill-only INT8 Sequence Parallelism without weight replication:
+    # ReduceScatter(BF16) -> local (M/TP) RMSNorm + INT8 quant ->
+    # AllGather(int8 + f32 scale). Applies to buckets >= this many tokens.
+    "TPU_SP_INT8_MIN_TOKENS": env_nonnegative_int("TPU_SP_INT8_MIN_TOKENS", 0),
+    # Ring-exchange collectives overlapped with GEMMs for TP=2 INT8 SP prefill.
+    "TPU_SP_INT8_RING_V2": env_bool("TPU_SP_INT8_RING_V2", default=False),
+    # 2-pass shared-prefix cascade decode for token buckets in [MIN, MAX]
+    # (MAX=0 disables it).
+    "TPU_CASCADE_DECODE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_CASCADE_DECODE_MAX_TOKENS", 0
+    ),
+    "TPU_CASCADE_DECODE_MIN_TOKENS": env_nonnegative_int(
+        "TPU_CASCADE_DECODE_MIN_TOKENS", 0
+    ),
+    "TPU_CASCADE_MIN_DECODE_REQS": env_nonnegative_int(
+        "TPU_CASCADE_MIN_DECODE_REQS", 16
+    ),
+    "TPU_CASCADE_MIN_SHARED_PAGES": env_nonnegative_int(
+        "TPU_CASCADE_MIN_SHARED_PAGES", 4
+    ),
+    # Enable shape-gated single-K fused-quant INT8 Pallas prefill kernel on TPU v6e.
+    "TPU_V6E_FUSED_INT8_PREFILL": env_bool("TPU_V6E_FUSED_INT8_PREFILL", default=False),
+    # Fused SwiGLU + INT8 quant + W-pinned down_proj Pallas kernel on TPU v6e.
+    "TPU_V6E_FUSED_SWIGLU_DOWN": env_bool("TPU_V6E_FUSED_SWIGLU_DOWN", default=False),
+    # Quantize weights to INT8 on the host while loading (no BF16 copy in HBM).
+    "TPU_STREAMING_INT8_LOAD": env_bool("TPU_STREAMING_INT8_LOAD", default=False),
+    # Build Qwen3-VL vision tower with disable_tp=True (0 TPU collectives in ViT)
+    # while keeping mm_encoder_tp_mode=weights (layout_free=True, full local ViT).
+    "TPU_LOCAL_VIT_NO_COLLECTIVES": env_bool(
+        "TPU_LOCAL_VIT_NO_COLLECTIVES", default=False
+    ),
+    # Shard equal-sized video chunks across TP ranks when TPU_LOCAL_VIT_NO_COLLECTIVES=1
+    # and all-gather the outputs once across the TP group.
+    "TPU_CHUNK_PARALLEL_VIT": env_bool("TPU_CHUNK_PARALLEL_VIT", default=False),
+    # Use non-blocking synchronize_tensors(local_cat, wait=False) before TP all_gather
+    # in chunk-parallel ViT so host input preparation overlaps ViT execution.
+    "TPU_VIT_ASYNC_CHUNK_GATHER": env_bool("TPU_VIT_ASYNC_CHUNK_GATHER", default=False),
+    # Keep chunk-parallel ViT video embeddings TP-sharded during SP prefill,
+    # exchanging only a 256-row boundary halo instead of a full all-gather.
+    "TPU_VIT_SP_LOCAL_HALO": env_bool("TPU_VIT_SP_LOCAL_HALO", default=False),
+    # Draft speculative tokens in the EngineCore scheduler from
+    # xgrammar.find_jump_forward_string() (use with --speculative-config
+    # method=ngram); drafts are verified by the target model.
+    "TPU_XGRAMMAR_JUMP_SPEC": env_bool("TPU_XGRAMMAR_JUMP_SPEC", default=False),
+    # Fill the rest of the draft from an n-gram cache over recently completed
+    # responses (OnlineSuffixTrie) when the jump-forward string is short.
+    "TPU_XGRAMMAR_SUFFIX_TRIE": env_bool("TPU_XGRAMMAR_SUFFIX_TRIE", default=False),
+    # Select the observed continuation maximizing expected accepted tokens (prefix DP)
+    # in OnlineSuffixTrie with O(1) cached best-path lookup.
+    "TPU_XGRAMMAR_SUFFIX_EXPECTED_DP": env_bool(
+        "TPU_XGRAMMAR_SUFFIX_EXPECTED_DP", default=False
+    ),
+    # Partition OnlineSuffixTrie ring buffer by structured_output_key so distinct JSON
+    # schemas do not evict or pollute each other.
+    "TPU_XGRAMMAR_SUFFIX_PER_SCHEMA": env_bool(
+        "TPU_XGRAMMAR_SUFFIX_PER_SCHEMA", default=False
+    ),
+    # Maximum n-gram context length for OnlineSuffixTrie.
+    "TPU_XGRAMMAR_SUFFIX_MAX_NGRAM": env_nonnegative_int(
+        "TPU_XGRAMMAR_SUFFIX_MAX_NGRAM", 6
+    ),
+    # Dynamically cap per-step speculative K so n_running * (step_k + 1) stays within
+    # TPU_FP8_LINEAR_W8A16_MAX_ROWS (M<=128 at low concurrency, M<=256 otherwise).
+    "TPU_XGRAMMAR_ADAPTIVE_K": env_bool("TPU_XGRAMMAR_ADAPTIVE_K", default=False),
+    # Minimum empirical continuation probability for OnlineSuffixTrie drafting.
+    "TPU_XGRAMMAR_SUFFIX_MIN_PROB": env_float("TPU_XGRAMMAR_SUFFIX_MIN_PROB", 0.50),
+    # Minimum n-gram observation count for OnlineSuffixTrie drafting.
+    "TPU_XGRAMMAR_SUFFIX_MIN_COUNT": env_nonnegative_int(
+        "TPU_XGRAMMAR_SUFFIX_MIN_COUNT", 2
+    ),
+    # Maximum number of recent completed responses kept in OnlineSuffixTrie ring buffer.
+    "TPU_XGRAMMAR_SUFFIX_CACHE_SIZE": env_nonnegative_int(
+        "TPU_XGRAMMAR_SUFFIX_CACHE_SIZE", 64
+    ),
+    # 1024x1024-tile segment-masked vision flash attention on TPU v6e for ViT
+    # budgets >= 2048 patches; fully padded blocks skip DMA and compute.
+    "TPU_V6E_VISION_FLASH_1024": env_bool("TPU_V6E_VISION_FLASH_1024", default=False),
+    # Per-frame two-head BF16 vision flash attention on TPU v6e for equal-length
+    # frames, falling back to the segment-masked kernel otherwise.
+    "TPU_V6E_VISION_FLASH_V2": env_bool("TPU_V6E_VISION_FLASH_V2", default=False),
+    # Replace each Qwen3-VL ViT block with two fused Pallas ops on TPU v6e
+    # (LN+QKV+RoPE+attention+proj+residual, and LN+fc1+GELU+fc2+residual).
+    "TPU_V6E_VISION_BACKBONE_FUSION": env_bool(
+        "TPU_V6E_VISION_BACKBONE_FUSION", default=False
+    ),
+    # Enable prefill-backlog-aware DP routing on DPLBAsyncMPClient to prevent
+    # back-to-back long-prompt prefill pile-ups on one DP replica.
+    "TPU_DP_PREFILL_LB": env_bool("TPU_DP_PREFILL_LB", default=False),
+    # Defer FP8 KV quantization until after batched_rpa concat/pad/reshape in BF16.
+    "TPU_DEFER_KV_QUANT": env_bool("TPU_DEFER_KV_QUANT", default=False),
+    # Optional RPAd decode max bkv_sz cap (0 = default heuristic).
+    "TPU_RPAD_MAX_BKV_SZ": env_nonnegative_int("TPU_RPAD_MAX_BKV_SZ", 0),
+    # Optional RPAd decode batch_size override (0 = default 8).
+    "TPU_RPAD_DECODE_BATCH_SIZE": env_nonnegative_int("TPU_RPAD_DECODE_BATCH_SIZE", 0),
+    # Keep RPAd decode compute tile bq_c_sz == bq_sz (single pass over each KV tile).
+    "TPU_RPAD_FULL_BQ_C": env_bool("TPU_RPAD_FULL_BQ_C", default=False),
+    # Optional RPAd decode_query_size cap specifically on the M=256 bucket (0 = no cap;
+    # e.g. 6 keeps M=256 decode tiles at dq=6 while smaller buckets are unchanged).
+    "TPU_RPAD_M256_MAX_DQ": env_nonnegative_int("TPU_RPAD_M256_MAX_DQ", 0),
+    # Head-major mixed-batch prefill on TPU v6e: decode RPA + causal GQA flash
+    # attention + Pallas FP8 KV scatter for one long prefill (M >= 11520).
+    "TPU_V6E_HEADMAJOR_MIXED_PREFILL": env_bool(
+        "TPU_V6E_HEADMAJOR_MIXED_PREFILL", default=False
+    ),
+    # Fuse QKV split + per-head QK RMSNorm + NeoX M-RoPE in SP prefill.
+    "TPU_V6E_FUSED_QK_NORM_ROPE": env_bool("TPU_V6E_FUSED_QK_NORM_ROPE", default=False),
+    # Two-kernel INT8 MLP on TPU v6e: gate_up + SwiGLU + per-1280-group INT8
+    # quant, then a W-pinned down_proj (bm=384).
+    "TPU_V6E_FUSED_INT8_MLP_V2": env_bool("TPU_V6E_FUSED_INT8_MLP_V2", default=False),
+    # Split gate_up/down INT8 MLP for the TP=2 ring prefill at M=5760 per rank
+    # (each weight streamed twice per layer, double-buffered in VMEM).
+    "TPU_V6E_SPLIT_RING_MLP": env_bool("TPU_V6E_SPLIT_RING_MLP", default=False),
+    # Emit head-major (num_kv_heads, heads_per_kv, M, head_dim) Q and
+    # (num_kv_heads, M, head_dim) K/V directly from v6e_qk_norm_neox_rope
+    # with P_256 full-MXU NeoX swap for zero-copy prefill FlashAttention.
+    "TPU_V6E_FUSED_QKV_HEAD_MAJOR": env_bool("TPU_V6E_FUSED_QKV_HEAD_MAJOR"),
+    # Fuse residual add + RMSNorm + per-row INT8 quantization in SP prefill.
+    "TPU_V6E_FUSED_NORM_QUANT": env_bool("TPU_V6E_FUSED_NORM_QUANT", default=False),
     # Run the Qwen3-VL vision tower sequence parallel with replicated
     # projection weights (models/vllm/sp_vision.py). Costs (tp - 1) times each
     # rank's vision weight shard in HBM.
@@ -813,6 +980,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Greedy steps without logprobs or grammar take the vocabulary-parallel
     # argmax (runner/greedy_top_tokens.py) instead of gathering the logits.
     "TPU_GREEDY_TOP_TOKENS": env_bool("TPU_GREEDY_TOP_TOKENS"),
+    # All-greedy steps (including structured-output and speculative verify steps)
+    # keep lm_head shard-local, apply the 1/TP packed bitmask via a 2-stage
+    # (rows, W_local, 32) masked argmax, and all-gather only [2, rows] int32
+    # winners across TP (structured_decoding/sharded_greedy.py).
+    "TPU_SHARDED_STRUCTURED_GREEDY": env_bool("TPU_SHARDED_STRUCTURED_GREEDY"),
+    # Fused K-major Pallas W8A16 lm_head + grammar bitmask + argmax (rows <= 256).
+    "TPU_SHARDED_STRUCTURED_GREEDY_PALLAS": env_bool(
+        "TPU_SHARDED_STRUCTURED_GREEDY_PALLAS", default=False
+    ),
+    # Free the duplicate (K, V_local) lm_head.weight after building K-major w_kmaj so
+    # the Pallas path keeps a single weight copy (other paths read w_kmaj).
+    "TPU_SHARDED_STRUCTURED_GREEDY_PALLAS_SINGLE_COPY": env_bool(
+        "TPU_SHARDED_STRUCTURED_GREEDY_PALLAS_SINGLE_COPY", default=True
+    ),
+    # Fuse 3-input (a + b) + residual + RMSNorm + INT8 quantization in SP prefill,
+    # eliminating separate o_for_own + o_recv and dn_own + dn_recv HBM trips.
+    "TPU_V6E_FUSED_ADD3_NORM_QUANT": env_bool("TPU_V6E_FUSED_ADD3_NORM_QUANT"),
+    # Fuse qkv_proj INT8 GEMM + zero-concat rank ordering + QK-Norm + MXU NeoX
+    # M-RoPE into two input-output-aliased Pallas passes in TP=2 SP prefill.
+    "TPU_V6E_FUSED_QKV_QK_NORM_ROPE": env_bool("TPU_V6E_FUSED_QKV_QK_NORM_ROPE"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
     # ignored with PP, context parallelism, speculative decoding, LoRA, pooling
@@ -1340,6 +1527,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Pin each TPU worker thread to its own physical CPU core.
+    "TPU_WORKER_CPU_PIN": env_bool("TPU_WORKER_CPU_PIN", False),
+    # Number of initial physical cores skipped before assigning worker CPU pins.
+    "TPU_WORKER_CPU_PIN_SKIP": env_nonnegative_int("TPU_WORKER_CPU_PIN_SKIP", 2),
+    # Disable Python guard checks on AOT compiled forwards once warmup completes.
+    "TPU_AOT_SKIP_GUARD_CHECK": env_bool("TPU_AOT_SKIP_GUARD_CHECK", False),
+    # Perform greedy speculative-decode token verification on CPU for sync
+    # sharded-structured-greedy steps (skips most SpecDecodeMetadata uploads
+    # and the on-device rejection sampler).
+    "TPU_HOST_GREEDY_SPEC_VERIFY": env_bool("TPU_HOST_GREEDY_SPEC_VERIFY", False),
+    # Compile language_model.embed_input_ids for steady decode buckets (<= 256)
+    # to eliminate per-step eager VocabParallelEmbedding LazyTensor tracing.
+    "TPU_COMPILED_TEXT_EMBED": env_bool("TPU_COMPILED_TEXT_EMBED", False),
+    # Cache zero deepstack IntermediateTensors slices on steady decode (T <= 256).
+    "TPU_ZERO_DEEPSTACK_DECODE_CACHE": env_bool(
+        "TPU_ZERO_DEEPSTACK_DECODE_CACHE", False
+    ),
+    # Shrink persistent Qwen3-VL deepstack_input_embeds scratch buffer from
+    # [max_num_batched_tokens, H] x 3 to [256, H] x 3 and keep prefill deepstack
+    # embeddings only between embed_input_ids and forward.
+    "TPU_TRANSIENT_DEEPSTACK": env_bool("TPU_TRANSIENT_DEEPSTACK", False),
 }
 
 

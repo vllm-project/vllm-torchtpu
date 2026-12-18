@@ -7,3 +7,4 @@ src/vllm_torchtpu/kernels/experimental/adaptive_fused_moe/kernel.py: 13
 src/vllm_torchtpu/kernels/fused_moe/v2/kernel.py: 13
 src/vllm_torchtpu/kernels/kimi_k3/collectives.py: 107
 src/vllm_torchtpu/kernels/sparse_core/ragged_gather_reduce_v3.py: 2
+src/vllm_torchtpu/kernels/v6e_lm_head_grammar_kernel.py: 2
