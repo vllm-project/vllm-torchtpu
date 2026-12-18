@@ -833,14 +833,13 @@ def test_synthetic_verify_on_top_tokens_matches_full_logits(monkeypatch, seed):
     assert torch.equal(top, full)
 
 
-@pytest.mark.parametrize(("synthetic", "seed"), [(False, 0), (True, 0), (True, 3)])
-def test_fused_greedy_verify_matches_the_unfused_path(monkeypatch, synthetic, seed):
-    # On TPU, _sample_spec_verify_chunk runs the greedy verify as one program
-    # from the logits or from the top tokens; same tokens as the two-step path.
-    from vllm_torchtpu.runner import tpu_runner
-
+def _fused_greedy_verifies_and_unfused(monkeypatch, synthetic, seed, device):
+    """Both fused greedy verifies run on `device` (from the logits, then from
+    the top tokens) and the unfused two-step path on CPU, on _verify_chunk's
+    three requests, as token lists."""
     runner, logits, tokens, md = _verify_chunk(monkeypatch, synthetic=synthetic)
     sampler = runner.rejection_sampler
+    # The draws the unfused path takes from its generator at `seed`.
     accept_u = (
         torch.rand(
             md.draft_token_ids.shape, generator=torch.Generator().manual_seed(seed)
@@ -848,25 +847,58 @@ def test_fused_greedy_verify_matches_the_unfused_path(monkeypatch, synthetic, se
         if synthetic
         else None
     )
+
+    def on_device(t):
+        return None if t is None else t.to(device)
+
     args = (
-        md.bonus_logits_indices,
-        md.target_logits_indices,
-        md.draft_token_ids,
-        md.draft_lengths,
-        md.segment_ids,
-        md.group_indices,
+        on_device(md.bonus_logits_indices),
+        on_device(md.target_logits_indices),
+        on_device(md.draft_token_ids),
+        on_device(md.draft_lengths),
+        on_device(md.segment_ids),
+        on_device(md.group_indices),
         K,
-        accept_u,
-        sampler.synthetic_conditional_rates,
+        on_device(accept_u),
+        on_device(sampler.synthetic_conditional_rates),
         sampler.synthetic_mode,
     )
-    with torch.compiler.set_stance("force_eager"):
-        from_logits = tpu_runner._fused_greedy_verify_from_logits(logits, *args)
-        from_tokens = tpu_runner._fused_greedy_verify_from_top_tokens(tokens, *args)
-
+    from_logits = tpu_runner._fused_greedy_verify_from_logits(on_device(logits), *args)
+    from_tokens = tpu_runner._fused_greedy_verify_from_top_tokens(
+        on_device(tokens), *args
+    )
     full = _sample(runner, logits, md, top_tokens=False, seed=seed)
-    assert torch.equal(from_logits, full)
-    assert torch.equal(from_tokens, full)
+    return from_logits.cpu().tolist(), from_tokens.cpu().tolist(), full.tolist()
+
+
+@pytest.mark.parametrize(("synthetic", "seed"), [(False, 0), (True, 0), (True, 3)])
+def test_fused_greedy_verify_matches_the_unfused_path(monkeypatch, synthetic, seed):
+    # On TPU, _sample_spec_verify_chunk runs the greedy verify as one program
+    # from the logits or from the top tokens; same tokens as the two-step path.
+    with torch.compiler.set_stance("force_eager"):
+        from_logits, from_tokens, full = _fused_greedy_verifies_and_unfused(
+            monkeypatch, synthetic, seed, torch.device("cpu")
+        )
+
+    assert from_logits == full
+    assert from_tokens == full
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(("synthetic", "seed"), [(False, 0), (True, 0), (True, 3)])
+def test_fused_greedy_verifies_compiled_on_tpu_match_the_unfused_path(
+    monkeypatch, synthetic, seed
+):
+    """Both fused greedy verifies, compiled on TPU, give the unfused path's
+    tokens (eager, CPU), the exact tie row included."""
+    import torch_tpu  # noqa: F401
+
+    from_logits, from_tokens, full = _fused_greedy_verifies_and_unfused(
+        monkeypatch, synthetic, seed, torch.device("tpu")
+    )
+
+    assert from_logits == full
+    assert from_tokens == full
 
 
 def test_sampler_draws_in_graph_only_for_the_candidate_samplers_on_tpu(monkeypatch):
@@ -1344,6 +1376,28 @@ def test_topk_candidates_step_eligible():
     assert not greedy_top_tokens.topk_candidates_step_eligible(
         *_batch(top20, penalized)
     )
+
+
+def test_topk_candidates_step_eligible_bounds_every_requests_top_k():
+    """The 1 <= top_k <= 32 bound holds whatever the request id: a request
+    without top-k is refused under a "__"-prefixed id too (the runner's
+    sampled warm-ups set top_k instead, see _spec_warmup_top_k)."""
+    no_topk = SamplingParams(temperature=1.0)
+    top32 = SamplingParams(temperature=1.0, top_k=32)
+
+    def batch(params):
+        requests = {"__spec_warmup_0__": SimpleNamespace(sampling_params=params)}
+        input_batch = SimpleNamespace(
+            all_greedy=False,
+            max_num_logprobs=None,
+            logprob_token_ids={},
+            req_ids=[*requests, None],
+            req_id_to_index={r: i for i, r in enumerate(requests)},
+        )
+        return input_batch, requests
+
+    assert not greedy_top_tokens.topk_candidates_step_eligible(*batch(no_topk))
+    assert greedy_top_tokens.topk_candidates_step_eligible(*batch(top32))
 
 
 def test_log_topk_candidates_step_path_logs_each_path_once():
