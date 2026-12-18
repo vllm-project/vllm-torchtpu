@@ -46,7 +46,12 @@ import vllm_torchtpu
 from tests.runner.greedy_top_tokens_test_utils import set_greedy_top_tokens
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
-from vllm_torchtpu.runner import greedy_top_tokens, min_tokens, tpu_runner
+from vllm_torchtpu.runner import (
+    distributed_sampling,
+    greedy_top_tokens,
+    min_tokens,
+    tpu_runner,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
@@ -485,6 +490,38 @@ def test_resolve_head_owner_refuses_unsupported_models():
     with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
         greedy_top_tokens.resolve_head_owner(replaced, False)
     assert replaced.logits_processor is orig_replaced
+
+
+def test_heads_with_added_vocabulary_keep_the_full_logits():
+    """A head with added vocabulary holds it after each shard's padding: 250
+    tokens padded to 256, then the 40 added ones in rows 256 to 295. The
+    argmax and the top-32 candidates mask only the shard's last 6 rows and
+    map row r to id r, so padding rows stay live and token 250 comes back as
+    256. Neither TPU_GREEDY_TOP_TOKENS nor tpu_vocab_parallel_sampling takes
+    such a head; the same head without the added rows is taken."""
+
+    def owner(num_embeddings):
+        module = torch.nn.Module()
+        module.lm_head = vpe.ParallelLMHead(
+            num_embeddings,
+            8,
+            params_dtype=torch.float32,
+            org_num_embeddings=250,
+            padding_size=64,
+            disable_tp=True,
+        )
+        module.logits_processor = LogitsProcessor(num_embeddings, 250)
+        return module
+
+    greedy = distributed_sampling.VocabParallelSamplingConfig.GREEDY
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        added, plain = owner(290), owner(250)
+    assert added.lm_head.weight.shape[0] == 320
+    with pytest.raises(NotImplementedError, match="40 added vocabulary rows"):
+        greedy_top_tokens.resolve_head_owner(added, dp_lockstep=False)
+    assert distributed_sampling.resolve_greedy_head_owner(added, False, greedy) is None
+    assert greedy_top_tokens.resolve_head_owner(plain, dp_lockstep=False) is plain
+    assert distributed_sampling.resolve_greedy_head_owner(plain, False, greedy) is plain
 
 
 def test_resolve_head_owner_accepts_passthrough_tpu_compute_logits():
