@@ -308,6 +308,107 @@ def test_hybrid_materializes_one_attention_shaped_pool(attn_dtype):
     assert pool.shape == (4, 16, 2, 2, 8)
     assert materialized.kv_caches["model.layers.0.self_attn"] is pool
     assert materialized.kv_caches["model.layers.1.mamba"] == [pool]
+    assert materialized.owned_tensors == []
+
+
+_OWNED_LAYER = "model.layers.0.self_attn.index_cache"
+
+
+def _add_owned_group(cfg: KVCacheConfig) -> AttentionGroup:
+    """Adds the KV cache group of a model-owned cache to a hybrid config.
+
+    The cache holds one bf16 row per four tokens. Its spec's page is padded to
+    the pool page, as the runner pads it for vLLM's planner.
+    """
+    page_size = cfg.kv_cache_groups[0].kv_cache_spec.page_size_bytes
+    owned_spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+        page_size_padded=page_size,
+    )
+    cfg.kv_cache_tensors.append(
+        KVCacheTensor(
+            size=page_size * cfg.num_blocks,
+            layers=[_OWNED_LAYER],
+            layer_stride=page_size * cfg.num_blocks,
+            block_stride=page_size,
+        )
+    )
+    cfg.kv_cache_groups.append(
+        KVCacheGroupSpec(layer_names=[_OWNED_LAYER], kv_cache_spec=owned_spec)
+    )
+    return AttentionGroup(
+        backend=FakeAttentionBackend,
+        layer_names=[_OWNED_LAYER],
+        kv_cache_spec=owned_spec,
+        kv_cache_group_id=len(cfg.kv_cache_groups) - 1,
+    )
+
+
+def test_hybrid_pool_allocates_an_owned_cache_next_to_the_pool():
+    """A model-owned cache is a zeroed tensor of its own shape, with one row
+    per block ID, and leaves the attention-shaped pool as it was."""
+    num_blocks = 4
+    cfg = make_hybrid_config(num_blocks=num_blocks)
+    owned_group = _add_owned_group(cfg)
+    owned_shape = (num_blocks, 2, 2, 8)
+
+    materialized = materialize_kv_cache_tensors(
+        kv_cache_config=cfg,
+        attn_groups=[*_hybrid_groups(cfg), [owned_group]],
+        kernel_block_sizes=[16, 16, 16],
+        device=torch.device("cpu"),
+        cache_dtype="bfloat16",
+        owned_shapes={_OWNED_LAYER: owned_shape},
+    )
+
+    (pool,) = materialized.raw_tensors
+    assert pool.shape == (num_blocks, 16, 2, 2, 8)
+    assert materialized.kv_caches["model.layers.0.self_attn"] is pool
+    assert materialized.kv_caches["model.layers.1.mamba"] == [pool]
+    owned = materialized.kv_caches[_OWNED_LAYER]
+    assert isinstance(owned, torch.Tensor)
+    assert owned is not pool
+    assert owned.shape == owned_shape
+    assert owned.dtype == torch.bfloat16
+    assert not owned.any()
+    assert len(materialized.owned_tensors) == 1
+    assert materialized.owned_tensors[0] is owned
+
+
+def test_owned_cache_group_does_not_shape_the_pool():
+    """The pool takes its geometry from the first attention group, which must
+    not be a model-owned cache's group even when vLLM lists it first."""
+    cfg = make_hybrid_config()
+    owned_group = _add_owned_group(cfg)
+    attn_spec = cfg.kv_cache_groups[0].kv_cache_spec
+    owned_first = [[owned_group], *_hybrid_groups(cfg)]
+    kernel_block_sizes = {0: 16, 1: 16, 2: 16}
+
+    spec, _, _ = _pool_attention_geometry(cfg, owned_first, kernel_block_sizes)
+    assert spec is owned_group.kv_cache_spec
+    spec, _, _ = _pool_attention_geometry(
+        cfg, owned_first, kernel_block_sizes, {_OWNED_LAYER}
+    )
+    assert spec is attn_spec
+
+
+def test_owned_cache_shape_is_not_honored_without_mamba_layers():
+    """The direct attention-only path allocates from the backend's shape, so
+    the runner rejects an owned shape there before it gets this far."""
+    cfg = make_attention_only_config()
+    with pytest.raises(AssertionError, match="honored only in the attention"):
+        materialize_kv_cache_tensors(
+            kv_cache_config=cfg,
+            attn_groups=make_attention_groups(cfg),
+            kernel_block_sizes=[16],
+            device=torch.device("cpu"),
+            cache_dtype=torch.bfloat16,
+            owned_shapes={"model.layers.0.self_attn": (4, 2, 2, 8)},
+        )
 
 
 def test_hybrid_materialization_builds_raiden_logical_regions():

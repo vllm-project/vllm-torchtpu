@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -47,6 +47,9 @@ class MaterializedKVCache:
     # (see `vllm_torchtpu.block_major_pool`), in which case `raw_tensors`
     # contains only that merged pool.
     bm_pool_layout: BlockMajorPoolLayout | None = None
+    # Model-owned caches of the unified pool: tensors of their own shape next
+    # to the pool, each with one row per manager block ID.
+    owned_tensors: list[torch.Tensor] = field(default_factory=list)
 
 
 def _storage_ptr(tensor: torch.Tensor) -> int:
@@ -171,9 +174,14 @@ def _pool_attention_geometry(
     kv_cache_config: KVCacheConfig,
     attn_groups: Sequence[Sequence[AttentionGroup]],
     kernel_block_size_by_gid: dict[int, int],
+    owned_layers: Set[str] = frozenset(),
 ) -> tuple[AttentionSpec, Any, int] | None:
     """(attention spec, backend, kernel block size) of the unified pool,
-    or None when the config has no hybrid attention+mamba sharing."""
+    or None when the config has no hybrid attention+mamba sharing.
+
+    Groups of ``owned_layers`` (model-owned caches) do not shape the pool:
+    their tensors are allocated next to it.
+    """
     has_mamba = any(
         isinstance(group.kv_cache_spec, MambaSpec)
         for group in kv_cache_config.kv_cache_groups
@@ -187,6 +195,10 @@ def _pool_attention_geometry(
         if isinstance(group.kv_cache_spec, AttentionSpec)
         and not isinstance(group.kv_cache_spec, EncoderOnlyAttentionSpec)
     ]
+    if owned_layers:
+        candidates = [
+            group for group in candidates if owned_layers.isdisjoint(group.layer_names)
+        ]
     if not candidates:
         return None
 
@@ -567,12 +579,25 @@ def materialize_kv_cache_tensors(
     device: torch.device,
     cache_dtype: str | torch.dtype,
     block_major: bool = False,
+    owned_shapes: Mapping[str, tuple[int, ...]] | None = None,
 ) -> MaterializedKVCache:
+    """Allocate the KV cache tensors of the unified layout.
+
+    ``owned_shapes`` maps the layers of model-owned caches to their full
+    tensor shapes (`TpuOwnedKVCache.kv_cache_shape`, block axis first). In the
+    attention+mamba pool such a layer gets a zeroed tensor of that shape next
+    to the pool instead of a pool region.
+    """
+    owned_shapes = owned_shapes or {}
     kernel_block_size_by_gid = build_kernel_block_size_by_group_id(
         kv_cache_config=kv_cache_config,
         kernel_block_sizes=kernel_block_sizes,
     )
     if _can_allocate_attention_cache_directly(kv_cache_config):
+        assert not owned_shapes, (
+            "model-owned cache shapes are honored only in the attention+mamba pool",
+            sorted(owned_shapes),
+        )
         placements = {
             name: (tensor.offset + index * tensor.layer_stride, tensor.block_stride)
             for tensor in kv_cache_config.kv_cache_tensors
@@ -628,7 +653,7 @@ def materialize_kv_cache_tensors(
         return MaterializedKVCache(kv_caches=kv_caches, raw_tensors=[])
 
     pool_geometry = _pool_attention_geometry(
-        kv_cache_config, attn_groups, kernel_block_size_by_gid
+        kv_cache_config, attn_groups, kernel_block_size_by_gid, owned_shapes.keys()
     )
     if pool_geometry is None:
         raise ValueError("unified hybrid KV layout requires an attention pool")
@@ -640,6 +665,7 @@ def materialize_kv_cache_tensors(
         block_major=block_major,
     )
     kv_caches: dict[str, LayerKVCache] = {}
+    owned_tensors: list[torch.Tensor] = []
 
     # Every layer sharing a hybrid buffer holds the exact same pool object.
     # This preserves the native attention layout and gives torch.compile one
@@ -651,6 +677,14 @@ def materialize_kv_cache_tensors(
                 continue
             spec = group.kv_cache_spec
             for layer_name in group.layer_names:
+                if layer_name in owned_shapes:
+                    assert isinstance(spec, AttentionSpec)
+                    owned = torch.zeros(
+                        owned_shapes[layer_name], dtype=spec.dtype, device=device
+                    )
+                    kv_caches[layer_name] = owned
+                    owned_tensors.append(owned)
+                    continue
                 raw = layer_to_raw[layer_name]
                 if isinstance(spec, MambaSpec):
                     kv_caches[layer_name] = [raw]
@@ -666,4 +700,5 @@ def materialize_kv_cache_tensors(
         raw_tensors=raw_tensors,
         layer_to_raw=layer_to_raw,
         bm_pool_layout=layout,
+        owned_tensors=owned_tensors,
     )

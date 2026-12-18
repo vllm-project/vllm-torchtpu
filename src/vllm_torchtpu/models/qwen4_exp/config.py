@@ -81,6 +81,43 @@ def _verify_parallel_config(parallel_config: ParallelConfig) -> None:
         )
 
 
+def _verify_sparse_qsa_index_pool(vllm_config: VllmConfig) -> None:
+    """Rejects what the sparse QSA index pool does not support yet.
+
+    Each sparse QSA layer registers its index pool as a KV cache of its own.
+    The runner allocates such a cache next to the unified attention+GDN pool,
+    with one row per block ID.
+    """
+    model_config = vllm_config.model_config
+    has_gdn_layers = "linear_attention" in (
+        model_config.hf_text_config.layer_types or ()
+    )
+    if not has_gdn_layers:
+        raise NotImplementedError(
+            "Qwen4Exp sparse QSA without linear_attention layers is not "
+            "supported yet: its index pool is allocated next to the unified "
+            "attention+GDN KV pool."
+        )
+    if not unified_kv_layout_enabled_for_architecture(model_config.architecture):
+        raise NotImplementedError(
+            "Qwen4Exp sparse QSA needs the unified KV pool; unset "
+            "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
+        )
+    kv_transfer = vllm_config.kv_transfer_config
+    # DecodeBench fills the KV pool with synthetic data and its outputs are not
+    # meaningful, so it may run with an index pool that stays zero.
+    has_kv_connector = (
+        kv_transfer is not None and kv_transfer.kv_connector != "DecodeBenchConnector"
+    )
+    # vLLM turns --kv-offloading-size into a connector only after this check.
+    if has_kv_connector or vllm_config.cache_config.kv_offloading_size is not None:
+        raise NotImplementedError(
+            "Qwen4Exp sparse QSA keeps its index keys in tensors next to the "
+            "unified KV pool, which KV transfer and offload connectors do not "
+            "handle yet; remove --kv-transfer-config and --kv-offloading-size."
+        )
+
+
 # Architectures a Qwen4-MoE checkpoint can declare; both serve the Qwen4Exp
 # text model.
 QWEN4_MOE_ARCHITECTURES = (
@@ -281,6 +318,8 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 "Qwen4Exp PLE/QSA does not support block-major unified KV pools; "
                 "unset VLLM_TPU_BLOCK_MAJOR_KV."
             )
+        if has_sparse_qsa:
+            _verify_sparse_qsa_index_pool(vllm_config)
         # transformers (>=5.18, see pyproject.toml) labels the checkpoint's
         # full_attention (QSA) layers indexed_attention.
         unsupported_layer_types = sorted(

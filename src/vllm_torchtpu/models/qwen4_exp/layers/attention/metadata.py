@@ -30,6 +30,8 @@ class StepAttnMetadata(Protocol):
     seq_lens: torch.Tensor
     block_tables: torch.Tensor
     request_distribution: torch.Tensor
+    # int32 [num_reqs] raw-key ring slot of each request; None without sparse QSA.
+    qsa_raw_ring_indices: torch.Tensor | None
 
 
 def read_num_valid_tokens(layer_name: str) -> torch.Tensor | None:
