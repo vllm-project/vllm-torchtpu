@@ -26,7 +26,8 @@ TP=4 does 0.17.
 
 - No KV preemptions.
 - 100% of clips outputs were valid JSON.
-- Greedy outputs matched the BF16 reference on 32 stills and 32 clips.
+- Greedy outputs matched the BF16 reference within the parity gates on 32
+  stills and 32 clips (see Limits for the clips motion label).
 - Speculative decoding accepted about 3 tokens per step.
 
 ## What the stack does
@@ -102,3 +103,8 @@ The first start compiles every LM and ViT bucket, which takes about 25 min.
   Clips concurrency 27 sits at that limit: one of two full runs had a single
   KV preemption (on one replica, out of ~7,100 requests). Use concurrency 26
   or lower if zero preemptions is a hard requirement.
+- Clips `ego_motion` agreement with the BF16 reference is at the 93% gate:
+  30/32 in three runs and 29/32 in one, with the same build. Greedy outputs
+  are not bit-stable across runs (batching changes INT8 numerics), and the
+  "accelerating" label is borderline. This needs a fix before the numbers are
+  quoted as quality-neutral.
