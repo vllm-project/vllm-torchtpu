@@ -23,9 +23,15 @@ and a model plan (``--additional-config '{"model_plan": {...}}'``, see `plan`).
 named by "module:Class" path and the hooks import the tier on first use.
 """
 
+from vllm_torchtpu.models.qwen4_exp import QWEN4_MOE_ARCHITECTURES
+
 # Core's architectures (`models/vllm.register_models()`), whose checkpoints
 # the tier serves under its own name.
-CORE_ARCHITECTURES = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+CORE_ARCHITECTURES = (
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    *QWEN4_MOE_ARCHITECTURES,
+)
 ARCHITECTURES = ("Qwen4ExpExperimentalForCausalLM",)
 
 _PACKAGE = "vllm_torchtpu.models.qwen4_exp.experimental"
