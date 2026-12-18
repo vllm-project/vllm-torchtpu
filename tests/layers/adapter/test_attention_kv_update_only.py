@@ -43,6 +43,7 @@ def _impl(
     impl.kv_cache_quantized_dtype = None
     impl.kv_sharing_target_layer_name = kv_sharing_target_layer_name
     impl._bm_kernel = block_major
+    impl.sharded_draft_dcp = None
     impl.kv_update_only_requested = requested
     if kernel_entry is not None:
         impl._kernel_entry = kernel_entry
