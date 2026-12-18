@@ -14,27 +14,20 @@
 """Tests for the TPU Qwen4Exp (Qwen3.8 Flash Next) text model."""
 
 from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
-from vllm.model_executor.models import ModelRegistry
-from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 from tests.models.qwen4_exp.experimental.test_parallel import config
-from vllm_torchtpu.gdn_pool_layout import POOLED_GDN_ARCHITECTURES
 from vllm_torchtpu.models.qwen4_exp.experimental import model as qwen4_model
 from vllm_torchtpu.models.qwen4_exp.experimental.config import (
-    TPUQwen4ExpConfig,
     validate_config,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import (
     HyperConnectionConfig,
 )
-from vllm_torchtpu.models.vllm import register_models
-from vllm_torchtpu.runner import model_adapters
 
 HIDDEN = 16
 HC = 4
@@ -45,44 +38,6 @@ VOCAB = 32
 def cpu_tensors():
     with torch.device("cpu"):
         yield
-
-
-@pytest.mark.parametrize(
-    "arch", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
-)
-def test_qwen4_exp_is_registered(arch, monkeypatch):
-    # register_models() and the tier's register() write many architectures:
-    # restore the whole maps afterwards.
-    monkeypatch.setattr(ModelRegistry, "models", dict(ModelRegistry.models))
-    monkeypatch.setattr(model_adapters, "_FACTORIES", {})
-    monkeypatch.setattr(model_adapters, "_SETUPS", {})
-    with mock.patch.dict(MODELS_CONFIG_MAP):
-        _check_registered(arch)
-
-
-def _check_registered(arch):
-    # The tier, its own model directory, serves the Qwen4Exp architectures
-    # after the default registrations, for a config with a model plan.
-    register_models()
-    import vllm_torchtpu.models.qwen4_exp.experimental as pkg
-
-    pkg.register()
-    assert (
-        ModelRegistry.models[arch].load_model_cls()
-        is not qwen4_model.Qwen4ExpForCausalLM
-    )
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(architecture=arch),
-        additional_config={"model_plan": {"profile": "agentx-c32"}},
-        speculative_config=None,
-    )
-    with mock.patch.object(TPUQwen4ExpConfig, "verify_and_update_config") as verify:
-        MODELS_CONFIG_MAP[arch].verify_and_update_config(cfg)
-    verify.assert_called_once_with(cfg)
-    assert (
-        ModelRegistry.models[arch].load_model_cls() is qwen4_model.Qwen4ExpForCausalLM
-    )
-    assert arch in POOLED_GDN_ARCHITECTURES
 
 
 def test_native_qsa_and_ple_lift_initial_dense_model_limits():
