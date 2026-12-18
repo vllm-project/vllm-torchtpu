@@ -300,6 +300,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_FREEZE_PYSPY_S",
     # Host-side call path into the same compiled graphs.
     "VLLM_TPU_SPLIT_DIRECT_CALL",
+    # q38 SVGAP-3 LAND-PACE (which step names a held landed load; scheduler only)
+    # and VERIFY-ASYNC (when the landing verify's read-back is waited for and
+    # compared; the same read program): host only, every program is the same.
+    "VLLM_TPU_LAND_PACE",
+    "VLLM_TPU_VERIFY_ASYNC",
     # Picks between two nearly equal KV budgets; the KV block count it yields
     # is hashed on its own.
     "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
@@ -339,6 +344,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SERIALIZE_COPY_WAIT",
     "VLLM_TPU_SAMPLING_PARAMS_REUSE",
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT",
+    "VLLM_TPU_PD_CONSUMER_DEFER",
     "VLLM_TPU_STAGE_ENTRIES_CACHE",
     "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
     "VLLM_TPU_BLOCK_TABLE_STAGE_CHECK",

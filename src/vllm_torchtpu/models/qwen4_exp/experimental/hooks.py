@@ -86,10 +86,15 @@ def register_runtime() -> None:
     from . import envs
 
     shared_envs.register_freeze_hook(envs.freeze_reads)  # experimental-env-read: freeze
+    shared_envs.register_freeze_hook(plan.freeze_reads)  # experimental-env-read: freeze
 
     register_compile_cache_key(
         "qwen4_exp",
-        paths=("vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",),
+        paths=(
+            "vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",
+            "vllm_torchtpu/models/qwen4_exp/experimental/pd_staging.py",
+            "vllm_torchtpu/models/qwen4_exp/experimental/pd_paired.py",
+        ),
         env_factors=plan.compile_key_factors,
     )
     # VLLM_TPU_MEGAKERNEL: the megakernel knobs, which the served reference
