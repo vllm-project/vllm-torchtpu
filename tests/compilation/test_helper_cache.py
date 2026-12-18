@@ -174,9 +174,8 @@ def test_a_later_start_replays_the_saved_helper_graph(helpers):
     second = run()
 
     assert len(compiled) == 1
-    assert len(replayed) == 2
-    assert first() == replayed[0]
-    assert second() == replayed[-1]
+    assert len(replayed) == 1
+    assert first() == second() == replayed[0]
     (digest,) = os.listdir(root)
     assert len(os.listdir(root / digest / "rank_0_0" / "sample")) == 1
     assert first() is not None
@@ -211,7 +210,7 @@ def test_kv_cache_size_does_not_change_helper_digest(helpers, monkeypatch):
     run(num_gpu_blocks=128, gpu_memory_utilization=0.95)
 
     assert len(compiled) == 1
-    assert len(replayed) == 2
+    assert len(replayed) == 1
 
 
 def test_dense_dp_replicas_use_data_parallel_index(helpers):
@@ -248,7 +247,7 @@ def test_a_rank_replays_a_helper_graph_a_peer_saved(helpers, monkeypatch):
     run(rank=1)
 
     assert len(compiled) == compiled_before
-    assert len(replayed) == 2
+    assert len(replayed) == 1
     (digest,) = os.listdir(root)
     assert sorted(os.listdir(root / digest)) == ["rank_0_0", "rank_1_0"]
 
@@ -304,7 +303,7 @@ def test_helper_compile_decorator_replays_bound_method_across_starts(
     torch._dynamo.reset()
     HelperModule().add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 1
+    assert len(fake.replayed) == 0
 
     helper_cache.reset()
     helper_cache.configure(_make_config(cache_dir=custom_cache))
@@ -312,23 +311,29 @@ def test_helper_compile_decorator_replays_bound_method_across_starts(
     mod2 = HelperModule()
     mod2.add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 2
+    assert len(fake.replayed) == 1
     # A grad-mode change re-traces in Dynamo but reuses the in-process runnable
     # without calling _replay a second time.
     with torch.no_grad():
         mod2.add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 2
+    assert len(fake.replayed) == 1
     helper_cache.reset()
 
 
-def test_compile_keyed_reloads_saved_artifact_and_releases_in_process_result(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("fn_src", "expected"),
+    [
+        (lambda x: x + 1, 0),
+        (lambda x: (x + 1,), (0,)),
+    ],
+    ids=["single_output", "tuple_output"],
+)
+def test_compile_keyed_saves_without_reloading_or_gc(
+    tmp_path, monkeypatch, fn_src, expected
 ):
-    """compile_keyed replaces its in-process compile result with the replayed
-    artifact so cold helper compiles do not keep extra tensors alive."""
-    import weakref
-
+    """compile_keyed persists the artifact for future starts without replaying
+    it or invoking gc.collect() during the cold compile."""
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
     monkeypatch.setattr(
         tpu_compiler,
@@ -336,22 +341,31 @@ def test_compile_keyed_reloads_saved_artifact_and_releases_in_process_result(
         lambda config, *, include_kv=True: "tpu1",
     )
     fake = _install_fake_backend(monkeypatch)
-    real_backend = tpu_compiler._tpu_backend
-    built = []
+    gc_calls: list[int] = []
+    monkeypatch.setattr(
+        tpu_compiler.gc, "collect", lambda *args, **kwargs: gc_calls.append(1) or 0
+    )
 
-    def tracking_backend(graph, example_inputs):
-        result = real_backend(graph, example_inputs)
-        built.append(weakref.ref(result))
-        return result
-
-    monkeypatch.setattr(tpu_compiler, "_tpu_backend", tracking_backend)
+    cache_dir = str(tmp_path / "cache")
+    graph = torch.fx.symbolic_trace(fn_src)
+    inputs = [torch.zeros(4, 4)]
 
     helper_cache.reset()
-    helper_cache.configure(_make_config(cache_dir=str(tmp_path / "cache")))
-    graph = torch.fx.symbolic_trace(lambda x: x + 1)
-    fn = helper_cache.backend("sample")(graph, [torch.zeros(4, 4)])
-    assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 1
-    assert fn() == fake.replayed[0]
-    assert built[0]() is None
-    helper_cache.reset()
+    try:
+        helper_cache.configure(_make_config(cache_dir=cache_dir))
+        cold_fn = helper_cache.backend("sample")(graph, inputs)
+        assert len(fake.compiled) == 1
+        assert fake.replayed == []
+        assert gc_calls == []
+        assert cold_fn() == expected
+
+        # A subsequent start replays the persisted artifact without recompiling.
+        helper_cache.reset()
+        helper_cache.configure(_make_config(cache_dir=cache_dir))
+        warm_fn = helper_cache.backend("sample")(graph, inputs)
+        assert len(fake.compiled) == 1
+        assert fake.replayed == [0]
+        assert gc_calls == []
+        assert warm_fn() == expected
+    finally:
+        helper_cache.reset()

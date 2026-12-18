@@ -964,12 +964,13 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        reload_after_save: bool = True,
     ) -> tuple[Callable[..., Any], bool, bool]:
-        """Compile `graph`, persist its bundled entry, and replay from disk.
+        """Compile `graph`, persist its bundled entry, and optionally replay.
 
         Runs the backend inside this helper so no caller frame keeps the
-        in-process CompileAndLoad result alive once the saved artifact is
-        replayed. Returns `(compiled_fn, saved, had_entry)`.
+        in-process CompileAndLoad result alive when `reload_after_save` replays
+        the saved artifact from disk. Returns `(compiled_fn, saved, had_entry)`.
         """
         compiled_fn, entry = self._run_backend(graph, example_inputs)
         had_entry = entry is not None
@@ -980,7 +981,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 key, save_path, entry, graph, was_wrapped, fingerprint
             )
         entry = None
-        if saved:
+        if saved and reload_after_save:
             # Run the artifact just saved, not the in-process compile result:
             # the latter keeps device tensors alive once it has run, which a
             # runnable rebuilt from the artifact does not. That HBM would
@@ -1243,7 +1244,11 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         key: str,
     ) -> Callable[..., Any]:
-        """Compile or replay a graph keyed by `key` (without shape_variants)."""
+        """Compile or replay a graph keyed by `key` (without shape_variants).
+
+        Assumes callers only invoke this path after KV cache sizing is
+        finalized, so cold compiles persist to disk without reloading.
+        """
         cache_key = (self.cache_dir, key)
         cached = _KEYED_RUNNABLES.get(cache_key)
         if cached is not None:
@@ -1282,6 +1287,10 @@ class TpuCompilerAdaptor(CompilerInterface):
                 _KEYED_RUNNABLES[cache_key] = compiled_fn
                 return compiled_fn
 
+        # Keyed helper graphs compile after KV cache sizing is locked, so
+        # reloading from disk brings no HBM-sizing benefit and would otherwise
+        # keep duplicate Tier-1 and deserialized host copies plus repeated
+        # gc.collect() cycles across hundreds of helper graphs per rank.
         compiled_fn, saved, _ = self._compile_and_save(
             key=key,
             save_path=save_path,
@@ -1289,6 +1298,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             example_inputs=example_inputs,
             was_wrapped=was_wrapped,
             fingerprint=fingerprint,
+            reload_after_save=False,
         )
         if was_wrapped:
             compiled_fn = self._unwrap_compiled_fn(compiled_fn)
