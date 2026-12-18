@@ -29,9 +29,11 @@ logger = init_logger(__name__)
 # environment.
 _ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
 # Rows up to which the bias-corrected router gathers its weights inside the
-# top-k kernel. Above it the XLA gather stays: at 8192 rows XLA offloads it to
-# the SparseCore, where it mostly overlaps the TensorCore, and the fused
-# kernel measured slower (384 experts: 58.0 vs 41.8 us).
+# top-k kernel: the decode buckets (up to 256 rows). Measured at 384 experts on
+# tpu7x only at its ends: faster at 16 and 32 rows, slower at 8192, where XLA
+# offloads the gather to the SparseCore and it mostly overlaps the TensorCore
+# (58.0 vs 41.8 us). Expert counts off the 128-lane tile keep select + gather:
+# the kernel transposes its block, untested on device for them.
 _SELECT_GATHER_MAX_ROWS = 256
 
 
@@ -357,7 +359,11 @@ def select_experts(
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias
-        if _ROUTER_TOPK == "rowmax" and scores.shape[0] <= _SELECT_GATHER_MAX_ROWS:
+        if (
+            _ROUTER_TOPK == "rowmax"
+            and scores.shape[0] <= _SELECT_GATHER_MAX_ROWS
+            and scores.shape[-1] % 128 == 0
+        ):
             topk_weights, topk_ids = rowmax_select_gather(
                 scores_for_choice, scores, topk
             )

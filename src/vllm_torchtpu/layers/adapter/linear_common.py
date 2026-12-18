@@ -37,7 +37,9 @@ logger = init_logger(__name__)
 # its own `__init__`. That runs during model construction, before any
 # `process_weights_after_loading`, so it is set by the time the layout decision
 # is made -- and it moves with the code if a layer is renamed, which a
-# name-matched list would not.
+# name-matched list would not. A model also sets it where XLA fuses the matmul
+# into a form that reads the weight `[n_out, n_in]`, so the flipped layout would
+# cost a relayout of the whole weight per call.
 KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 
 # Idempotence guard, set by the linear method once it has flipped a weight.
