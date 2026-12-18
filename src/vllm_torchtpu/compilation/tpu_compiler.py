@@ -377,12 +377,15 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Still listed: on this base `pp_shift.py` is a second caller, so the
     # module stays even though the fused EP op no longer needs it.
     "vllm_torchtpu/distributed/sharded_jax_op.py",
+    # Pipeline-stage shift op (`jax_op`).
+    "vllm_torchtpu/distributed/pp_shift.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
+    "vllm_torchtpu/distributed/pallas_all_reduce.py",
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
@@ -390,9 +393,13 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # `resolve_subpage_packing_block_size` decides whether the RPA op is built
     # with a `subpage_split`, which scales its block tables.
     "vllm_torchtpu/kv_cache_spec_normalizer.py",
+    "vllm_torchtpu/layers/adapter/dense_fp4_dual.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
+    "vllm_torchtpu/layers/adapter/lm_head_e4m3.py",
+    "vllm_torchtpu/layers/adapter/moe_redundant.py",
+    "vllm_torchtpu/layers/adapter/moe_tp_dense.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
-    "vllm_torchtpu/layers/adapter/sample/rejection_sampler.py",
+    "vllm_torchtpu/layers/adapter/sample",
     "vllm_torchtpu/layers/adapter/quantization",
     "vllm_torchtpu/layers/adapter/vision_attention.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
@@ -414,7 +421,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # The RH all-reduce + norm ops' JAX bodies (kernel or fallback by static
     # rows) and the widening ops' bodies they share.
     "vllm_torchtpu/models/minimax_m3/ar_norm.py",
+    "vllm_torchtpu/models/minimax_m3/fp8_split.py",
+    "vllm_torchtpu/models/minimax_m3/mega_moe.py",
     "vllm_torchtpu/models/minimax_m3/quant.py",
+    "vllm_torchtpu/models/minimax_m3/residual_ar.py",
     # The DSpark draft all-reduce + norm + MLP and + qkv ops' routing and XLA
     # bodies, and the DSpark context fc's RH gather op and its row gate.
     "vllm_torchtpu/models/minimax_m3/dspark_ar_mlp.py",

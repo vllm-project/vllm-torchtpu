@@ -1055,7 +1055,12 @@ def _verify_rows_block(
     )
     argmax = torch.argmax(logits, dim=-1).to(torch.int32)
     probs = _target_probs(
-        logits, temps, row_top_k, row_top_p, topk_candidates, apply_topk_topp,
+        logits,
+        temps,
+        row_top_k,
+        row_top_p,
+        topk_candidates,
+        apply_topk_topp,
         apply_top_k,
     )
     draft_probs = probs.gather(-1, draft.clamp(min=0).unsqueeze(-1)).squeeze(-1)
@@ -1206,7 +1211,7 @@ def _synthetic_sample_and_assemble_impl(
     )
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("synthetic_sample_rows_and_assemble")
 def synthetic_sample_rows_and_assemble(
     logit_rows: torch.Tensor,
     rank: torch.Tensor,
@@ -1308,12 +1313,12 @@ def _assemble_synthetic(
     return selected_tokens
 
 
-synthetic_verify_rows = torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
+synthetic_verify_rows = helper_compile("synthetic_verify_rows")(
     _synthetic_verify_rows_impl
 )
-synthetic_sample_and_assemble = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
-)(_synthetic_sample_and_assemble_impl)
+synthetic_sample_and_assemble = helper_compile("synthetic_sample_and_assemble")(
+    _synthetic_sample_and_assemble_impl
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1437,12 +1442,12 @@ def _synthetic_sample_and_assemble_rng_impl(
     return out, rng_counter + 1
 
 
-synthetic_verify_rows_rng = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
-)(_synthetic_verify_rows_rng_impl)
-synthetic_sample_and_assemble_rng = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
-)(_synthetic_sample_and_assemble_rng_impl)
+synthetic_verify_rows_rng = helper_compile("synthetic_verify_rows_rng")(
+    _synthetic_verify_rows_rng_impl
+)
+synthetic_sample_and_assemble_rng = helper_compile("synthetic_sample_and_assemble_rng")(
+    _synthetic_sample_and_assemble_rng_impl
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1560,8 +1565,8 @@ def _synthetic_sample_and_assemble_keyed_impl(
     return out, rng_counter + 1
 
 
-synthetic_sample_and_assemble_keyed = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
+synthetic_sample_and_assemble_keyed = helper_compile(
+    "synthetic_sample_and_assemble_keyed"
 )(_synthetic_sample_and_assemble_keyed_impl)
 
 
@@ -1686,8 +1691,8 @@ def _synthetic_sample_rows_and_assemble_keyed_impl(
     return out, rng_counter + 1
 
 
-synthetic_sample_rows_and_assemble_keyed = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
+synthetic_sample_rows_and_assemble_keyed = helper_compile(
+    "synthetic_sample_rows_and_assemble_keyed"
 )(_synthetic_sample_rows_and_assemble_keyed_impl)
 
 
@@ -1756,12 +1761,12 @@ def _synthetic_sample_shards_and_assemble_impl(
     return out, rng_counter + 1
 
 
-synthetic_sample_shards_and_assemble = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
+synthetic_sample_shards_and_assemble = helper_compile(
+    "synthetic_sample_shards_and_assemble"
 )(_synthetic_sample_shards_and_assemble_impl)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("synthetic_sample_rows_shards_and_assemble")
 def synthetic_sample_rows_shards_and_assemble(
     logit_rows: torch.Tensor,
     rank: torch.Tensor,
@@ -1936,6 +1941,6 @@ def _random_rejection_sample_keyed_impl(
     return out, rng_counter + 1
 
 
-random_rejection_sample_keyed = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
-)(_random_rejection_sample_keyed_impl)
+random_rejection_sample_keyed = helper_compile("random_rejection_sample_keyed")(
+    _random_rejection_sample_keyed_impl
+)

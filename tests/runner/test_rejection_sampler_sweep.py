@@ -39,9 +39,12 @@ class _Sampler:
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
+        self.do_sampling_calls: list[bool] = []
+        self.verify_row_split = None
 
     def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
         self.calls.append((draft_token_ids.shape[0], num_draft_tokens.shape[0]))
+        self.do_sampling_calls.append(bool(kwargs.get("do_sampling", False)))
         return draft_token_ids
 
 
@@ -311,6 +314,156 @@ def test_check_flags_a_traced_collective(tmp_path):
     finally:
         if owns_group:
             torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("keyed_rng", [True, False])
+def test_keyed_rng_skips_unreachable_unkeyed_non_greedy_warmup(monkeypatch, keyed_rng):
+    """When TPU_SAMPLER_KEYED_RNG is enabled, serving routes non-greedy verify
+    to `_sample_real_verify_keyed`, so precompile must skip the unkeyed
+    `do_sampling=True` rejection_sampler calls while still warming the prelude
+    and keyed verify paths."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.setenv("TPU_SAMPLER_KEYED_RNG", "1" if keyed_rng else "0")
+
+    runner, _ = _runner()
+    gather_calls: list[tuple[int, int]] = []
+    keyed_calls: list[tuple[int, int]] = []
+    row_scoped_calls: list[tuple[int, int]] = []
+
+    def record_gather(dummy_logits, bonus_logits_indices, target_logits_indices):
+        gather_calls.append((dummy_logits.shape[0], bonus_logits_indices.shape[0]))
+        return bonus_logits_indices, dummy_logits
+
+    def record_keyed(
+        dummy_logits,
+        target_logits,
+        draft_token_ids,
+        segment_ids,
+        group_indices,
+        draft_lengths,
+    ):
+        keyed_calls.append((draft_token_ids.shape[0], draft_lengths.shape[0]))
+
+    def record_row_scoped(
+        dummy_logits,
+        draft_token_ids,
+        target_logits_indices,
+        segment_ids,
+        group_indices,
+        draft_lengths,
+        bonus_logits_indices,
+    ):
+        row_scoped_calls.append((draft_token_ids.shape[0], draft_lengths.shape[0]))
+
+    runner.spec_gather_bonus_and_target_logits = record_gather
+    runner._precompile_real_verify_keyed = record_keyed
+    runner._precompile_verify_row_scoped = record_row_scoped
+    runner._topk_candidate_blocks = lambda: 4
+
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+
+    assert gather_calls == PAIRS
+    greedy_count = sum(not flag for flag in runner.rejection_sampler.do_sampling_calls)
+    unkeyed_non_greedy_count = sum(
+        flag for flag in runner.rejection_sampler.do_sampling_calls
+    )
+    assert greedy_count == len(PAIRS)
+    if keyed_rng:
+        assert unkeyed_non_greedy_count == 0
+        assert keyed_calls == PAIRS
+        assert row_scoped_calls == PAIRS
+    else:
+        assert unkeyed_non_greedy_count == 4 * len(PAIRS)
+        assert keyed_calls == []
+        assert row_scoped_calls == []
+
+
+@pytest.mark.parametrize("keyed_rng", [True, False])
+@pytest.mark.parametrize("with_grammar", [False, True])
+@pytest.mark.parametrize("with_min_tokens", [False, True])
+def test_keyed_rng_serving_verify_routes_all_non_greedy_paths(
+    monkeypatch, keyed_rng, with_grammar, with_min_tokens
+):
+    """Under TPU_SAMPLER_KEYED_RNG=1, `_sample_spec_verify_chunk` must route
+    every non-greedy real verify (including grammar and min_tokens) to
+    `_sample_real_verify_keyed`, never to unkeyed
+    `rejection_sampler(..., do_sampling=True)`."""
+    monkeypatch.setenv("TPU_SAMPLER_KEYED_RNG", "1" if keyed_rng else "0")
+
+    sampler = _Sampler()
+    keyed_verify_calls: list[bool] = []
+    logits = torch.zeros((4, 8), dtype=torch.float32)
+    md = SimpleNamespace(
+        draft_token_ids=torch.zeros((4,), dtype=torch.int32),
+        draft_lengths=torch.tensor([2, 2], dtype=torch.int32),
+        draft_lengths_cpu=torch.tensor([2, 2], dtype=torch.int32),
+        bonus_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
+        target_logits_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        segment_ids=torch.tensor([0, 0, 1, 1], dtype=torch.int32),
+        group_indices=torch.tensor([0, 2], dtype=torch.int32),
+        synthetic_output=None,
+        synthetic_verify=None,
+        row_scoped_bonus_logits=None,
+    )
+
+    def fake_keyed(
+        bonus_logits, target_logits, md_arg, grammar_arg, start_idx, end_idx
+    ):
+        keyed_verify_calls.append(grammar_arg is not None)
+        return torch.zeros((2, 1 + K), dtype=torch.int32)
+
+    runner = SimpleNamespace(
+        rejection_sampler=sampler,
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        spec_gather_bonus_and_target_logits=lambda x, b, t: (
+            torch.zeros((2, 8)),
+            torch.zeros((4, 8)),
+        ),
+        structured_decoding_manager=SimpleNamespace(
+            mask_spec_logits=lambda tl, bl, *args: (tl, bl)
+        ),
+        _mask_min_tokens=lambda x, rows, min_toks: x,
+        _sample_real_verify_keyed=fake_keyed,
+        _build_padded_sampling_params=lambda s, e, bl: (
+            torch.ones((2, 1)),
+            torch.zeros((2, 1), dtype=torch.int32),
+            torch.ones((2, 1)),
+        ),
+        _sampler_topk_candidates=lambda s, e, g: 0,
+        _sampler_applies_topk_topp=lambda: True,
+        _sampler_applies_top_k=lambda: True,
+        sample_from_logits_func=lambda bl, *args, **kwargs: torch.zeros(
+            (2, 1), dtype=torch.int32
+        ),
+    )
+    runner._keyed_real_verify = functools.partial(
+        TPUModelRunner._keyed_real_verify, runner
+    )
+
+    grammar_output = SimpleNamespace() if with_grammar else None
+    scheduler_output = SimpleNamespace(scheduled_spec_decode_tokens={})
+    min_toks = {0: (0, frozenset({1}))} if with_min_tokens else None
+
+    TPUModelRunner._sample_spec_verify_chunk(
+        runner,  # type: ignore[arg-type]
+        logits=logits,
+        md=md,  # type: ignore[arg-type]
+        grammar_output=grammar_output,  # type: ignore[arg-type]
+        scheduler_output=scheduler_output,  # type: ignore[arg-type]
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=False,
+        sampling_generator=None,
+        min_toks=min_toks,
+    )
+
+    if keyed_rng:
+        assert keyed_verify_calls == [with_grammar]
+        assert sampler.do_sampling_calls == []
+    else:
+        assert keyed_verify_calls == []
+        assert sampler.do_sampling_calls == [True]
 
 
 def test_check_flags_an_op_outside_aten():

@@ -129,6 +129,12 @@ from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
     copy_mamba_state_rows,
     copy_pool_blocks,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.row_gather_op import (
+    build_row_gather_op as _build_row_gather_op,
+)
+from vllm_torchtpu.layers.adapter.custom_ops.row_gather_op import (
+    spec_row_gather_op as _spec_row_gather_op,
+)
 from vllm_torchtpu.layers.adapter.quantization import get_tpu_quantization_config
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import validate_online_fp8
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
@@ -379,7 +385,7 @@ def _spec_logprob_row_tokens(
     return out[:num_rows, None]
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("fit_verify_rows")
 def _fit_verify_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
     """`t` with its leading (verify row) dim zero-padded or cut to ``rows``
     (TPU_SPEC_VERIFY_COARSE_PAD)."""
@@ -527,32 +533,6 @@ def _substitute_placeholder_token(
 logger = init_logger(__name__)
 
 
-@functools.cache
-def _spec_row_gather_op():
-    """`spec_gather_bonus_and_target_logits` as one JAX op: ``logits[idx]``
-    gathers with in-bounds indices (the padded rows use index 0). torch's
-    index_select lowers to an out-of-bounds-filling gather that rebuilds the
-    [rows, vocab] output in vocab chunks (pad + maximum): 30 -> 6 us at 8
-    rows, 54 -> 9 us at 48 (exos microbench, same values)."""
-    from torch_tpu._internal import pallas
-
-    def _gather(
-        logits: jax.Array, bonus_idx: jax.Array, target_idx: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
-        return logits[bonus_idx], logits[target_idx]
-
-    op = pallas.jax_op("pallas::spec_row_gather_in_bounds", _gather)
-
-    def _fake(logits, bonus_idx, target_idx):
-        return (
-            logits.new_empty((bonus_idx.shape[0], logits.shape[1])),
-            logits.new_empty((target_idx.shape[0], logits.shape[1])),
-        )
-
-    op.register_fake(_fake)
-    return op
-
-
 # Built by `_arm_row_gather` (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS), eagerly: Dynamo
 # cannot build a jax_op inside a traced function, and it traces through a
 # functools.cache wrapper rather than reading its cache.
@@ -565,14 +545,7 @@ def _arm_row_gather() -> None:
     global _ROW_GATHER_OP
     if _ROW_GATHER_OP is not None:
         return
-    from torch_tpu._internal import pallas
-
-    def _gather(x: jax.Array, idx: jax.Array) -> jax.Array:
-        return x[idx]
-
-    op = pallas.jax_op("pallas::row_gather_in_bounds", _gather)
-    op.register_fake(lambda x, idx: x.new_empty((idx.shape[0], *x.shape[1:])))
-    _ROW_GATHER_OP = op
+    _ROW_GATHER_OP = _build_row_gather_op()
 
 
 def _pp_step[**P, R](
@@ -3268,7 +3241,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         return self._tpu_pin_drafts_to_rank0(drafts, self._tp_rank0_mask)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("tpu_pin_drafts_to_rank0")
     def _tpu_pin_drafts_to_rank0(
         self, drafts: torch.Tensor, rank0_mask: torch.Tensor
     ) -> torch.Tensor:
@@ -8290,91 +8263,11 @@ class TPUModelRunner(GPUModelRunner):
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
-                warm_temps = torch.zeros(
-                    (num_tokens, 1),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
-                    self.device
-                )
-                warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
-                    self.device
-                )
-                warm_recover_u = torch.zeros(
-                    (num_tokens, self.vocab_size),
-                    dtype=torch.float32,
-                ).to(self.device)
-                out = self.rejection_sampler(
-                    draft_token_ids=draft_token_ids,
-                    num_draft_tokens=draft_lengths,
-                    target_logits=target_logits_ng,
-                    bonus_token_ids=bonus_token_ids,
-                    segment_ids=segment_ids,
-                    group_indices=group_indices,
-                    max_draft_tokens=k,
-                    temperatures=warm_temps,
-                    top_k=warm_top_k,
-                    top_p=warm_top_p,
-                    accept_u=warm_accept_u,
-                    recover_u=warm_recover_u,
-                    do_sampling=True,
-                )
-                synchronize_tensors(out)
-                # Same path without top-k/top-p (no request sets them).
-                out = self.rejection_sampler(
-                    draft_token_ids=draft_token_ids,
-                    num_draft_tokens=draft_lengths,
-                    target_logits=target_logits_ng,
-                    bonus_token_ids=bonus_token_ids,
-                    segment_ids=segment_ids,
-                    group_indices=group_indices,
-                    max_draft_tokens=k,
-                    temperatures=warm_temps,
-                    top_k=warm_top_k,
-                    top_p=warm_top_p,
-                    accept_u=warm_accept_u,
-                    recover_u=warm_recover_u,
-                    do_sampling=True,
-                    apply_topk_topp=False,
-                )
-                synchronize_tensors(out)
-                # Same path with top-p only (no request sets top-k).
-                out = self.rejection_sampler(
-                    draft_token_ids=draft_token_ids,
-                    num_draft_tokens=draft_lengths,
-                    target_logits=target_logits_ng,
-                    bonus_token_ids=bonus_token_ids,
-                    segment_ids=segment_ids,
-                    group_indices=group_indices,
-                    max_draft_tokens=k,
-                    temperatures=warm_temps,
-                    top_k=warm_top_k,
-                    top_p=warm_top_p,
-                    accept_u=warm_accept_u,
-                    recover_u=warm_recover_u,
-                    do_sampling=True,
-                    apply_top_k=False,
-                )
-                synchronize_tensors(out)
-                if blocks := self._topk_candidate_blocks():
-                    out = self.rejection_sampler(
-                        draft_token_ids=draft_token_ids,
-                        num_draft_tokens=draft_lengths,
-                        target_logits=target_logits_ng,
-                        bonus_token_ids=bonus_token_ids,
-                        segment_ids=segment_ids,
-                        group_indices=group_indices,
-                        max_draft_tokens=k,
-                        temperatures=warm_temps,
-                        top_k=warm_top_k,
-                        top_p=warm_top_p,
-                        accept_u=warm_accept_u,
-                        recover_u=warm_recover_u,
-                        do_sampling=True,
-                        topk_candidates=blocks,
-                    )
-                    synchronize_tensors(out)
                 if envs.TPU_SAMPLER_KEYED_RNG:
+                    # For non-synthetic steps, `_sample_spec_verify_chunk`
+                    # routes non-greedy verify to `_sample_real_verify_keyed`
+                    # when TPU_SAMPLER_KEYED_RNG is set, so the unkeyed
+                    # `do_sampling=True` path is unreachable at serving time.
                     self._precompile_real_verify_keyed(
                         dummy_logits,
                         target_logits_ng,
@@ -8392,6 +8285,91 @@ class TPUModelRunner(GPUModelRunner):
                         draft_lengths,
                         bonus_logits_indices,
                     )
+                else:
+                    warm_temps = torch.zeros(
+                        (num_tokens, 1),
+                        dtype=self._hidden_states_dtype,
+                    ).to(self.device)
+                    warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
+                        self.device
+                    )
+                    warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
+                        self.device
+                    )
+                    warm_recover_u = torch.zeros(
+                        (num_tokens, self.vocab_size),
+                        dtype=torch.float32,
+                    ).to(self.device)
+                    out = self.rejection_sampler(
+                        draft_token_ids=draft_token_ids,
+                        num_draft_tokens=draft_lengths,
+                        target_logits=target_logits_ng,
+                        bonus_token_ids=bonus_token_ids,
+                        segment_ids=segment_ids,
+                        group_indices=group_indices,
+                        max_draft_tokens=k,
+                        temperatures=warm_temps,
+                        top_k=warm_top_k,
+                        top_p=warm_top_p,
+                        accept_u=warm_accept_u,
+                        recover_u=warm_recover_u,
+                        do_sampling=True,
+                    )
+                    synchronize_tensors(out)
+                    # Same path without top-k/top-p (no request sets them).
+                    out = self.rejection_sampler(
+                        draft_token_ids=draft_token_ids,
+                        num_draft_tokens=draft_lengths,
+                        target_logits=target_logits_ng,
+                        bonus_token_ids=bonus_token_ids,
+                        segment_ids=segment_ids,
+                        group_indices=group_indices,
+                        max_draft_tokens=k,
+                        temperatures=warm_temps,
+                        top_k=warm_top_k,
+                        top_p=warm_top_p,
+                        accept_u=warm_accept_u,
+                        recover_u=warm_recover_u,
+                        do_sampling=True,
+                        apply_topk_topp=False,
+                    )
+                    synchronize_tensors(out)
+                    # Same path with top-p only (no request sets top-k).
+                    out = self.rejection_sampler(
+                        draft_token_ids=draft_token_ids,
+                        num_draft_tokens=draft_lengths,
+                        target_logits=target_logits_ng,
+                        bonus_token_ids=bonus_token_ids,
+                        segment_ids=segment_ids,
+                        group_indices=group_indices,
+                        max_draft_tokens=k,
+                        temperatures=warm_temps,
+                        top_k=warm_top_k,
+                        top_p=warm_top_p,
+                        accept_u=warm_accept_u,
+                        recover_u=warm_recover_u,
+                        do_sampling=True,
+                        apply_top_k=False,
+                    )
+                    synchronize_tensors(out)
+                    if blocks := self._topk_candidate_blocks():
+                        out = self.rejection_sampler(
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            target_logits=target_logits_ng,
+                            bonus_token_ids=bonus_token_ids,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            temperatures=warm_temps,
+                            top_k=warm_top_k,
+                            top_p=warm_top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            do_sampling=True,
+                            topk_candidates=blocks,
+                        )
+                        synchronize_tensors(out)
                 if (
                     envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
                     and self.rejection_sampler.synthetic_mode
@@ -10743,7 +10721,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         return self.model.compute_logits(selected)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_selected_logit_rows")
     def compute_selected_logit_rows(
         self,
         hidden_states: torch.Tensor,
@@ -10796,7 +10774,7 @@ class TPUModelRunner(GPUModelRunner):
 
         return lm_head_stream.logit_rows_all_to_all(head, selected, pad_lanes)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_selected_logits_shards")
     def compute_selected_logits_shards(
         self,
         hidden_states: torch.Tensor,
@@ -10816,7 +10794,7 @@ class TPUModelRunner(GPUModelRunner):
         num_rows, lanes = shard.shape
         return tensor_model_parallel_all_gather(shard, 0).view(-1, num_rows, lanes)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_selected_logit_rows_shards")
     def compute_selected_logit_rows_shards(
         self,
         hidden_states: torch.Tensor,
@@ -10839,7 +10817,7 @@ class TPUModelRunner(GPUModelRunner):
         num_rows, lanes = shard.shape
         return _tp_all_to_all(shard.reshape(tp, num_rows // tp, lanes))
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_verify_logit_rows")
     def compute_verify_logit_rows(
         self,
         hidden_states: torch.Tensor,
@@ -10881,7 +10859,7 @@ class TPUModelRunner(GPUModelRunner):
         logits = logits[:, : self.model.logits_processor.org_vocab_size]
         return logits[:per_rank], logits[per_rank:]
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("synthetic_verify_head")
     def synthetic_verify_head(
         self,
         hidden_states: torch.Tensor,
@@ -10941,7 +10919,7 @@ class TPUModelRunner(GPUModelRunner):
             apply_top_k,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("synthetic_verify_head_rows")
     def synthetic_verify_head_rows(
         self,
         hidden_states: torch.Tensor,
