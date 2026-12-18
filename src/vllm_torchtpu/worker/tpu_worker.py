@@ -1172,7 +1172,7 @@ class TPUWorker(WorkerBase):
     def get_supported_tasks(self):
         return self.model_runner.get_supported_tasks()
 
-    def get_kv_cache_spec(self):
+    def get_kv_cache_spec(self) -> Any:
         return self.model_runner.get_kv_cache_spec()
 
     def get_kv_cache_layer_configs(self):

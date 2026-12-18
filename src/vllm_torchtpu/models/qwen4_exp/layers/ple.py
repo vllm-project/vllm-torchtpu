@@ -626,7 +626,7 @@ class PLEStateCache(nn.Module, MambaBase):
         return self._state_spec_layer[0].get_kv_cache_spec(vllm_config)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> object:
-        return self._state_spec_layer[0].get_kv_cache_config(vllm_config)
+        return getattr(self._state_spec_layer[0], "get_kv_cache_config")(vllm_config)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self._state_spec_layer[0].get_attn_backend()

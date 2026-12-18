@@ -1458,7 +1458,9 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         with set_current_vllm_config(self._vllm_config):
             for name, layer in named_layers:
                 spec = get_layer_kv_cache_entry(layer, self._vllm_config)
-                if not (is_full_attention_entry(spec) or is_sliding_window_entry(spec)):
+                if spec is None or not (
+                    is_full_attention_entry(spec) or is_sliding_window_entry(spec)
+                ):
                     return []
                 specs[name] = spec
             specs = normalize_kv_cache_specs_for_tpu(
