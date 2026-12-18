@@ -262,7 +262,9 @@ Merge-queue builds run at `post-merge` priority
 extras from the PR's `/ci merge` bot marker bound to the PR head SHA (and
 fail if they can't read it), and always run the `pr+nightly-suite` gate on
 `releases/vX.Y.Z` branches. `/ci precheck` builds (`CI_PRECHECK=1`) and PR
-pushes when `CI_PR_PUSH_CPU_ONLY=1` select `pr+cpu-only` (stage 0 only, no TPU).
+pushes when `CI_PR_PUSH_CPU_ONLY=1` (except PRs targeting `releases/vX.Y.Z`,
+which keep running TPU on push while off the merge queue) select `pr+cpu-only`
+(stage 0 only, no TPU).
 Merge-queue and `/ci` builds ignore PR labels. Once `CI_PR_PUSH_CPU_ONLY=1`,
 PR pushes and post-merge builds ignore them too.
 

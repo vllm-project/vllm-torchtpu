@@ -372,8 +372,13 @@ class BuildContext:
             return True
         if "skip-tpu-ci" in self.labels:
             return False
-        # after cutover, PR pushes are CPU-only
-        return not (self.is_pr and self.ci_pr_push_cpu_only)
+        # after cutover, PR pushes are CPU-only except on releases/vX.Y.Z
+        # (which stay off the merge queue during the main trial).
+        return not (
+            self.is_pr
+            and self.ci_pr_push_cpu_only
+            and not _RELEASE_BRANCH_RE.match(self.pr_base_branch)
+        )
 
     # Whether this build runs pre-commit itself (pipeline_precommit.yml), so the
     # required Buildkite status covers it: always in the queue, and on PR and /ci
