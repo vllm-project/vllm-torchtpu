@@ -47,8 +47,13 @@ TOKEN_BLOCK = 256
 _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 # Output pass: columns per MXU product / store (routed and shared products).
 SHARED_N_CHUNK = 256
-# Blocks of up to this many chunks take the straight-line (unrolled) path.
+# Blocks of up to this many chunks take the straight-line (unrolled) path;
+# longer ones loop over chunks with an f32 accumulator in VMEM, far slower.
 _FUSED_MAX_CHUNKS = 2
+# The same for the routed-only kernel's 512-token blocks: ~31 tiles each at
+# uniform EP routing, and more on a rank with more than its share of the
+# routes, so two chunks (32 tiles) would leave most blocks on the loop.
+_WIDE_FUSED_MAX_CHUNKS = 3
 # Shared expert's product computed before the block's tile wait (overlaps the
 # tile DMAs; one more bf16 [TB, H] scratch). TPU_MOE_TC_COMBINE_SHARED_EARLY.
 _SHARED_EARLY = os.environ.get("TPU_MOE_TC_COMBINE_SHARED_EARLY", "0") == "1"
@@ -80,16 +85,41 @@ def shapes_supported(
     return tiles * TILE_ROWS < 2**14  # buffer rows pass the MXU as 2 x 7 bits
 
 
+def _routed_vmem_bytes(
+    token_block: int, hidden: int, topk: int, num_experts: int
+) -> int:
+    tiles = max_tiles(token_block, topk, num_experts)
+    return (
+        2 * tiles * TILE_ROWS * hidden * 2  # double-buffered tiles
+        + token_block * hidden * 4  # f32 accumulator
+        + 2 * token_block * hidden * 2  # output blocks
+    )
+
+
 def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) -> bool:
     if not shapes_supported(num_tokens, hidden, topk, num_experts, dtype):
         return False
-    tiles = max_tiles(TOKEN_BLOCK, topk, num_experts)
-    vmem = (
-        2 * tiles * TILE_ROWS * hidden * 2  # double-buffered tiles
-        + TOKEN_BLOCK * hidden * 4  # f32 accumulator
-        + 2 * TOKEN_BLOCK * hidden * 2  # output blocks
-    )
+    vmem = _routed_vmem_bytes(TOKEN_BLOCK, hidden, topk, num_experts)
     return vmem <= _VMEM_LIMIT_BYTES - 8 * 1024 * 1024
+
+
+def _routed_token_block(
+    num_tokens: int, hidden: int, topk: int, num_experts: int
+) -> int:
+    """Tokens per grid step of the routed-only kernel: twice TOKEN_BLOCK where
+    the tokens split into such blocks and their buffers fit. Per token, a wider
+    block loads fewer x tiles (each expert's range is longer, so its partial
+    edge tiles are shared by more tokens) and pays the per-block work (DMA
+    issue, route split, edge masking) half as often."""
+    wide = 2 * TOKEN_BLOCK
+    if (
+        num_tokens % wide
+        or max_tiles(wide, topk, num_experts) * TILE_ROWS >= 2**14
+        or _routed_vmem_bytes(wide, hidden, topk, num_experts)
+        > _VMEM_LIMIT_BYTES - 8 * 1024 * 1024
+    ):
+        return TOKEN_BLOCK
+    return wide
 
 
 def supported_shared(
@@ -238,6 +268,7 @@ def _kernel(
     convert_w: bool = False,
     x_cols: tuple[int, int] | None = None,
     w_cols: tuple[int, int] | None = None,
+    fused_max_chunks: int = _FUSED_MAX_CHUNKS,
 ):
     # x_cols / w_cols: (first, count) of the block's columns in x / in the
     # shared weight, for a call that writes one column block of the output.
@@ -456,10 +487,10 @@ def _kernel(
                 out_ref.dtype
             )
 
-    # Blocks of one or two chunks (the common case) run as one straight-line
-    # region per output column slice, so the scheduler overlaps the weight
-    # matrices' construction and the epilogue with the MXU products.
-    for nc in range(1, _FUSED_MAX_CHUNKS + 1):
+    # Blocks of up to fused_max_chunks chunks (the common case) run as one
+    # straight-line region per output column slice, so the scheduler overlaps
+    # the weight matrices' construction and the epilogue with the MXU products.
+    for nc in range(1, fused_max_chunks + 1):
 
         @pl.when(n_chunks == nc)
         def _(*, nc=nc):
@@ -474,7 +505,7 @@ def _kernel(
 
             output_pass(routed)
 
-    @pl.when((n_chunks == 0) | (n_chunks > _FUSED_MAX_CHUNKS))
+    @pl.when((n_chunks == 0) | (n_chunks > fused_max_chunks))
     def _():
         lax.fori_loop(n, n_chunks * _TILES_PER_CHUNK, zero_tile, 0)
 
@@ -621,7 +652,11 @@ def _tc_combine(
         raise ValueError(f"x has {x.shape[1]} columns for block {col_block}")
     x_cols = (j * hidden, hidden) if x.shape[1] != hidden else None
     num_experts = group_sizes.shape[0]
-    token_block = TOKEN_BLOCK
+    token_block = (
+        TOKEN_BLOCK
+        if shared is not None
+        else _routed_token_block(num_tokens, hidden, topk, num_experts)
+    )
     nb = num_tokens // token_block
     maxt = max_tiles(token_block, topk, num_experts)
     tiles, counts, rows = _plan(
@@ -647,6 +682,8 @@ def _tc_combine(
     operands = [tiles, counts, valid_rows, rows, w, x]
     vmem_limit = _VMEM_LIMIT_BYTES
     kernel_kw = {"maxt": maxt, "topk": topk, "x_cols": x_cols}
+    if token_block != TOKEN_BLOCK:
+        kernel_kw["fused_max_chunks"] = _WIDE_FUSED_MAX_CHUNKS
     if shared is not None:
         act, ws, wscale, routed_scale, early = shared
         shared_k = act.shape[1]

@@ -178,6 +178,34 @@ def test_routed_only_column_blocks_are_bitwise_the_whole_call(narrow_x):
     )
 
 
+@pytest.mark.parametrize("t,local", [(1024, 16), (2048, 16), (1024, 36)])
+def test_routed_only_wide_token_block_is_bitwise_the_narrow_one(t, local):
+    """A token count of whole 2 * TOKEN_BLOCK blocks takes the wide routed
+    block; its bits are those of TOKEN_BLOCK-token row pieces (narrow
+    blocks: one piece is a single block). The cases give wide blocks of 2
+    and 3 chunks (straight-line path) and of 5 (chunk loop)."""
+    y, pos, w, valid, gs = _inputs(t, local, 512, 384, seed=t + local)[:5]
+    assert K._routed_token_block(t, 512, TOPK, local) == 2 * K.TOKEN_BLOCK
+    common = dict(topk=TOPK, fallback=False, interpret=True)
+    whole = K.tc_combine(y, pos, w, valid, gs, **common)
+    tb, k = K.TOKEN_BLOCK, TOPK
+    pieces = [
+        K.tc_combine(
+            y,
+            pos[i * tb * k : (i + 1) * tb * k],
+            w[i * tb * k : (i + 1) * tb * k],
+            valid[i * tb * k : (i + 1) * tb * k],
+            gs,
+            **common,
+        )
+        for i in range(t // tb)
+    ]
+    np.testing.assert_array_equal(
+        np.asarray(jnp.concatenate(pieces)).view(np.uint16),
+        np.asarray(whole).view(np.uint16),
+    )
+
+
 def test_column_block_rejects_bad_split():
     args = _inputs(512, 16, 1024, 384, seed=6)
     with pytest.raises(ValueError):
