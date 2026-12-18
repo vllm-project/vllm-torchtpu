@@ -417,13 +417,19 @@ def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
 def test_initialize_from_config_updates_num_gpu_blocks():
     worker = TPUWorker.__new__(TPUWorker)
     worker.cache_config = MagicMock(num_gpu_blocks=None)
-    worker.vllm_config = MagicMock()
+    worker.vllm_config = MagicMock(additional_config={})
     worker.model_runner = MagicMock()
     kv_cache_config = MagicMock(num_blocks=2048)
 
-    with patch("vllm_torchtpu.worker.tpu_worker.ensure_kv_transfer_initialized"):
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.ensure_kv_transfer_initialized"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.helper_cache.configure_if_enabled"
+        ) as configure_helper,
+    ):
         worker.initialize_from_config(kv_cache_config)
 
+    configure_helper.assert_called_once_with(worker.vllm_config)
     assert worker.cache_config.num_gpu_blocks == 2048
     worker.model_runner.initialize_kv_cache.assert_called_once_with(kv_cache_config)
 
@@ -463,7 +469,9 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     worker = TPUWorker.__new__(TPUWorker)
     worker.cache_config = SimpleNamespace(
-        kv_cache_memory_bytes=None, gpu_memory_utilization=0.9
+        kv_cache_memory_bytes=None,
+        gpu_memory_utilization=0.9,
+        num_gpu_blocks_override=None,
     )
     worker.parallel_config = SimpleNamespace(
         data_parallel_size=1, enable_expert_parallel=expert_parallel
@@ -491,6 +499,29 @@ def test_determine_available_memory_is_min_across_ep_dp(
     worker = _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer)
 
     assert worker.determine_available_memory() == (peer if coupled else local)
+
+
+def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=utils.GBYTES, peer=0
+    )
+
+    assert worker.determine_available_memory() == utils.GBYTES
+    worker.model_runner.profile_run.assert_called_once_with(
+        worker.model_runner.max_num_tokens
+    )
+
+
+def test_determine_available_memory_skips_profiling_a_pinned_kv_cache(monkeypatch):
+    """With num_gpu_blocks_override already set (e.g. --num-gpu-blocks-override),
+    vLLM ignores the profiled budget, so skip profile_run."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=utils.GBYTES, peer=0
+    )
+    worker.cache_config.num_gpu_blocks_override = 49965
+
+    assert worker.determine_available_memory() == utils.GBYTES
+    worker.model_runner.profile_run.assert_not_called()
 
 
 def test_determine_available_memory_fails_on_every_ep_dp_engine(monkeypatch):

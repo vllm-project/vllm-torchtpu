@@ -40,7 +40,9 @@ from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_world_group,
     init_distributed_environment,
+    model_parallel_is_initialized,
 )
 from vllm.lora.request import LoRARequest
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
@@ -51,6 +53,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu.compilation import helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
@@ -61,6 +64,20 @@ from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
 logger = init_logger(__name__)
+
+
+def _world_cpu_group() -> Any:
+    """Return the world CPU process group when multi-rank groups are ready."""
+    dist = torch.distributed
+    if (
+        dist.is_available()
+        and dist.is_initialized()
+        and model_parallel_is_initialized()
+    ):
+        world = get_world_group()
+        if world.world_size > 1:
+            return world.cpu_group
+    return None
 
 
 def _get_kv_connector_handshake_metadata_key(metadata=None) -> tuple[int, int]:
@@ -561,10 +578,24 @@ class TPUWorker(WorkerBase):
         # f"hbm={utils.hbm_usage_gb(self.devices)}GiB")
         vllm_utils.report_usage_stats(self.vllm_config)
 
+    def _kv_cache_size_pinned(self) -> bool:
+        """Whether every rank's KV block count is already fixed by
+        `num_gpu_blocks_override` (set by the user or hybrid sizing in
+        `get_kv_cache_spec`), agreed (MIN) across the world group."""
+        pinned = int(self.cache_config.num_gpu_blocks_override is not None)
+        if (cpu_group := _world_cpu_group()) is not None:
+            pinned = utils.min_over_group(pinned, cpu_group)
+        return bool(pinned)
+
     def determine_available_memory(self) -> int:
         # To determine a reasonable kv_cache_memory_bytes for a specific vllm
         # setup, users can run vllm without this flag, and collect the
-        # total_hbm_avail_gb value logged later in this function.
+        # total_hbm_avail_gb value logged later in this function -- only from
+        # a run whose log says profile_run=ran. With profile_run=skipped (the
+        # KV size was pinned first, by --num-gpu-blocks-override) that value
+        # was measured before any activation memory was allocated, so it
+        # over-sizes the KV cache: pin --num-gpu-blocks-override from the
+        # "TPU KV cache size" line instead.
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             msg = (
                 "kv_cache_memory_bytes in cache_config is specified."
@@ -579,8 +610,16 @@ class TPUWorker(WorkerBase):
             logger.info(msg)
             return kv_cache_memory_bytes
 
-        # VLLM directive of the percentage of HBM memory the model executor can use
-        self.model_runner.profile_run(self.model_runner.max_num_tokens)
+        profile_skipped = self._kv_cache_size_pinned()
+        if profile_skipped:
+            logger.info(
+                "Skipping the profile run: the KV cache size is pinned "
+                "(num_gpu_blocks_override=%d) before memory profiling.",
+                self.cache_config.num_gpu_blocks_override,
+            )
+        else:
+            # VLLM directive of the percentage of HBM memory the model executor can use
+            self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
         gpu_memory_utilization = self.cache_config.gpu_memory_utilization
         budget = utils.compute_hbm_budget(self.devices, gpu_memory_utilization)
@@ -612,7 +651,8 @@ class TPUWorker(WorkerBase):
             "kv_connector_hbm_reserve_gb=%rGiB | "
             "lora_slot_write_hbm_gb=%rGiB | "
             "pp_handoff_hbm_reserve_gb=%rGiB | "
-            "total_hbm_avail_gb=%rGiB",
+            "total_hbm_avail_gb=%rGiB | "
+            "profile_run=%s",
             total_hbm_limit_gb,
             total_hbm_limit_cap_gb,
             total_hbm_used_gb,
@@ -620,6 +660,7 @@ class TPUWorker(WorkerBase):
             lora_slot_write_hbm_gb,
             pp_handoff_hbm_reserve_gb,
             total_hbm_avail_gb,
+            "skipped" if profile_skipped else "ran",
         )
 
         if available <= 0:
@@ -985,6 +1026,10 @@ class TPUWorker(WorkerBase):
         self.model_runner.prewarm_kv_offload_shape(p)
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        # Configure helper cache after profile_run so unpinned-KV startup
+        # keeps profile_run's helper sweep on the plain backend; pinned-KV runs
+        # skip profile_run and cache all helper compiles in capture_model.
+        helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)

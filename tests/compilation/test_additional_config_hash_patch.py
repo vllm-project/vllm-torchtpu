@@ -28,6 +28,7 @@ from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
 from vllm_torchtpu.runner.utils import (
     DP_PREFIX_AFFINITY_KEY,
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
+    HELPER_COMPILE_CACHE_KEY,
     PAW_EXTERNAL_WEIGHT_KEY,
     PAW_MAX_INFLIGHT_LOADS_KEY,
     PAW_MAX_WAIT_S_KEY,
@@ -205,6 +206,14 @@ def test_patch_is_idempotent(patched_compute_hash):
     assert VllmConfig.compute_hash is patched_compute_hash
 
 
+def test_helper_compile_cache_flag_does_not_change_hash(patched_compute_hash):
+    baseline = patched_compute_hash(_StubVllmConfig())
+    assert (
+        patched_compute_hash(_StubVllmConfig({HELPER_COMPILE_CACHE_KEY: True}))
+        == baseline
+    )
+
+
 def test_ignored_keys_match_the_keys_the_runner_reads():
     assert {
         KEY,
@@ -215,4 +224,5 @@ def test_ignored_keys_match_the_keys_the_runner_reads():
         PAW_EXTERNAL_WEIGHT_KEY,
         PAW_MAX_INFLIGHT_LOADS_KEY,
         PAW_SRPT_AGING_FLOOR_KEY,
+        HELPER_COMPILE_CACHE_KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS

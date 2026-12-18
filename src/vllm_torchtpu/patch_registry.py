@@ -70,6 +70,11 @@ PATCHES = (
     ),
     Patch("vllm_torchtpu.layers.adapter.custom_ops:_register_custom_ops", _ACTIVE),
     # Compilation and cache keys.
+    Patch(
+        "vllm_torchtpu.compilation.aot_autograd_save_patch:"
+        "patch_torchtpu_skip_unread_aot_autograd_save",
+        _ACTIVE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_prefix_isolation", _ACTIVE),

@@ -60,6 +60,22 @@ class TestTpuCompilerCache:
         assert base != different_batch
         assert base != different_kv
 
+    def test_tpu_hash_include_kv_false_ignores_kv_blocks(self):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            base = compute_tpu_compilation_hash(
+                self._config(num_gpu_blocks=1024), include_kv=False
+            )
+            different_kv = compute_tpu_compilation_hash(
+                self._config(num_gpu_blocks=2048), include_kv=False
+            )
+
+        assert base == different_kv
+
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
@@ -229,10 +245,14 @@ class TestTpuCompilerCache:
             if path in excluded_files or path.startswith(excluded_dirs)
         }
         assert {
+            "vllm_torchtpu/gdn_pool_layout.py",
             "vllm_torchtpu/kernels/quantized_matmul/blockwise_kernel.py",
             "vllm_torchtpu/kernels/pool_adapters.py",
+            "vllm_torchtpu/kv_cache_spec_normalizer.py",
+            "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
             "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
             "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
+            "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
         } <= hashed
 
     def test_runtime_hash_excluded_kernels_stay_omni_only(self):
@@ -281,6 +301,7 @@ class TestTpuCompilerCache:
             "TPU_KV_COORD_EXECUTOR_MAX_WORKERS",
             "TPU_KV_LATENCY_LOG_INTERVAL",
             "TPU_KV_PIN_SHM",
+            "TPU_KV_RESHARD_TRANSPORT",
             "TPU_KV_SHM_POOL_GB",
             "TPU_KV_STAGE_WAITER_POOL_SIZE",
             "TPU_KV_STAGE_WAIT_TIMEOUT_SECS",
@@ -290,18 +311,21 @@ class TestTpuCompilerCache:
             "TPU_KV_WARMUP_ENABLED",
             "TPU_NODE_ID",
             "TPU_P2P_WAIT_PULL_TIMEOUT",
+            "TPU_RAIDEN_ADVERTISE_HOST",
             "TPU_RAIDEN_FLUSH_REAL_REUSE",
             "TPU_RAIDEN_INLINE_LOAD",
             "TPU_RAIDEN_LOSS_TRACE",
             "TPU_RAIDEN_LRU_REFRESH",
             "TPU_RAIDEN_OFFLOAD_STATS",
             "TPU_RAIDEN_POOL_STAGING_LEASES",
+            "TPU_RAIDEN_RESHARD_PORT_BASE",
             "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
             "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
             "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
             "TPU_RAIDEN_STAGED_RESCUE",
             "TPU_RAIDEN_STAGED_RESCUE_SPLIT",
             "TPU_RAIDEN_STAGING_STORE_RESERVE",
+            "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
             "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
             "TPU_RAIDEN_TRANSFER_NUM_SLOTS",
             "TPU_RAIDEN_WB_DROP_COVERED",
@@ -342,6 +366,35 @@ class TestTpuCompilerCache:
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
         assert not serving_only & set(_tpu_compile_env_factors())
+
+    def test_tpu_hash_ignores_raiden_advertise_host_and_ports(self):
+        """Per-pod Raiden advertise IPs and port bases must not bust the cache."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            with patch.dict(
+                os.environ,
+                {
+                    "TPU_RAIDEN_ADVERTISE_HOST": "10.0.0.1",
+                    "TPU_RAIDEN_RESHARD_PORT_BASE": "27000",
+                    "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE": "27100",
+                },
+            ):
+                pod_a = compute_tpu_compilation_hash(self._config())
+            with patch.dict(
+                os.environ,
+                {
+                    "TPU_RAIDEN_ADVERTISE_HOST": "10.0.0.2",
+                    "TPU_RAIDEN_RESHARD_PORT_BASE": "28000",
+                    "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE": "28100",
+                },
+            ):
+                pod_b = compute_tpu_compilation_hash(self._config())
+
+        assert pod_a == pod_b
 
     def test_every_registry_entry_is_hashed_or_deliberately_ignored(self):
         """The two sets must partition the registry, so a new entry forces a
@@ -695,7 +748,8 @@ class TestTpuCompilerCache:
         fn, handle = compile(b)
 
         assert compiled == [0]
-        assert replayed == ["entry-from-rank-0"]
+        # Rank 0 reloads its own saved artifact; rank 1 replays it from rank 0.
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
         assert fn() == "entry-from-rank-0"
         key, path, _ = handle
         assert path == os.path.join(b.cache_dir, key)
@@ -717,7 +771,8 @@ class TestTpuCompilerCache:
         compile(b, torch.fx.symbolic_trace(lambda x: x * 2 + 2))
 
         assert compiled == [0, 1]
-        assert replayed == []
+        # Each compiling rank also reloads the artifact it saved.
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-1"]
         assert not os.path.samefile(
             os.path.join(a.cache_dir, "artifact_bucket"),
             os.path.join(b.cache_dir, "artifact_bucket"),
@@ -761,7 +816,107 @@ class TestTpuCompilerCache:
         with wait_for_peer_artifact(0.05):
             compile(b)
         assert compiled == [1]
+        assert replayed == ["entry-from-rank-1"]
+
+    def test_compile_reloads_saved_artifact_and_releases_in_process_result(
+        self, tmp_path, monkeypatch
+    ):
+        """A compiling rank replaces its in-process result with a replay of
+        the saved artifact so cold and warm boots hold identical HBM."""
+        import weakref
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        (a,), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=1, peer_replay="0"
+        )
+        built = []
+        real_backend = tpu_compiler._tpu_backend
+
+        def backend(graph, example_inputs):
+            result = real_backend(graph, example_inputs)
+            built.append(weakref.ref(result))
+            return result
+
+        monkeypatch.setattr(tpu_compiler, "_tpu_backend", backend)
+        fn, handle = compile(a)
+
+        assert compiled == [0]
+        assert replayed == ["entry-from-rank-0"]
+        assert fn() == "entry-from-rank-0"
+        assert handle is not None
+        assert built[0]() is None
+
+    def test_load_self_heal_reloads_saved_artifact(self, tmp_path, monkeypatch):
+        """Self-heal recompiles inside `load()` also reload from disk and drop
+        the in-process compile result."""
+        import weakref
+
+        import torch
+        from vllm.config.compilation import Range
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        (a,), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=1, peer_replay="0"
+        )
+        _, handle = compile(a)
+        assert handle is not None
+        _, path, _ = handle
+        with open(path, "wb") as f:
+            f.write(b"corrupt")
+
+        built = []
+        real_backend = tpu_compiler._tpu_backend
+
+        def backend(graph, example_inputs):
+            result = real_backend(graph, example_inputs)
+            built.append(weakref.ref(result))
+            return result
+
+        monkeypatch.setattr(tpu_compiler, "_tpu_backend", backend)
+        fn = a.load(
+            handle,
+            torch.fx.symbolic_trace(lambda x: x * 2 + 1),
+            [],
+            0,
+            Range(start=1, end=4096),
+        )
+
+        assert compiled == [0, 0]
+        assert fn() == "entry-from-rank-0"
+        assert replayed[-1] == "entry-from-rank-0"
+        assert built[0]() is None
+
+    def test_the_in_process_result_is_kept_when_the_reload_fails(
+        self, tmp_path, monkeypatch
+    ):
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        (a,), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=1, peer_replay="0"
+        )
+        monkeypatch.setattr(TpuCompilerAdaptor, "_replay", lambda *args, **kw: None)
+        fn, handle = compile(a)
+
+        assert compiled == [0]
         assert replayed == []
+        assert fn() == 0
+        assert handle is not None
+
+    def test_nothing_is_reloaded_without_a_saved_artifact(self, tmp_path, monkeypatch):
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        (a,), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=1, peer_replay="0"
+        )
+        monkeypatch.setattr(TpuCompilerAdaptor, "_save_handle", lambda *a, **k: False)
+        fn, handle = compile(a)
+
+        assert compiled == [0]
+        assert replayed == []
+        assert fn() == 0
+        assert handle is None
 
     def test_a_rank_stops_waiting_when_the_owner_cannot_save(
         self, tmp_path, monkeypatch
@@ -921,7 +1076,8 @@ class TestTpuCompilerCache:
             _, handle = compile(b)
 
         assert compiled == [0, 1]
-        assert replayed == []
+        # Each compiling rank reloads the artifact it saved.
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-1"]
         key, path, _ = handle
         assert not os.path.samefile(path, os.path.join(a.cache_dir, key))
         with open(path, "rb") as f:

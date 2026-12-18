@@ -63,6 +63,10 @@ PAW_SRPT_AGING_FLOOR_KEY = "paw_srpt_aging_floor"
 PAW_RESCUE_WAIT_S_KEY = "paw_rescue_wait_s"
 PAW_RESCUE_PERMILLE_KEY = "paw_rescue_permille"
 
+# Persistent compile cache for the runner's helper graphs
+# (vllm_torchtpu.compilation.helper_cache).
+HELPER_COMPILE_CACHE_KEY = "helper_compile_cache"
+
 # Knobs that steer profiling or request routing and never change the compiled
 # graph, so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the
 # TPU compile cache key.
@@ -78,6 +82,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PAW_SRPT_AGING_FLOOR_KEY,
         PAW_RESCUE_WAIT_S_KEY,
         PAW_RESCUE_PERMILLE_KEY,
+        HELPER_COMPILE_CACHE_KEY,
     }
 )
 
