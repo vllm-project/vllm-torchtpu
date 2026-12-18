@@ -283,6 +283,18 @@ def has_quantized_experts(model: torch.nn.Module) -> bool:
     return any(_is_quantized_experts(m) for m in model.modules())
 
 
+def staged_fp4_expert_bytes(model: torch.nn.Module) -> int:
+    """Bytes of the FP4 routed-expert weights the Raiden weight sync stages
+    (one uint8 buffer of the same bytes per weight)."""
+    return sum(
+        param.numel() * param.element_size()
+        for mod in model.modules()
+        if _is_quantized_experts(mod)
+        for leaf, param in mod.named_parameters(recurse=False)
+        if leaf in _QUANTIZED_EXPERT_WEIGHTS and param.dtype == FP4_PACKED_DTYPE
+    )
+
+
 def _quantized_expert_param_names(model: torch.nn.Module) -> set[str]:
     """Names of the weights and scales of requantized routed experts."""
     names: set[str] = set()
