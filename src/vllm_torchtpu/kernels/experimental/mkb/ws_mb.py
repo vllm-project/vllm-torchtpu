@@ -150,6 +150,9 @@ def ws_seq_fn(o, cfg, nl, moe="ep"):
     ar, tab = _form(t, cfg)
     alias = cfg.interpret
     qkv, res, sc = o["qkv"], o["residual"], o[sn]
+    from vllm_torchtpu.kernels.experimental.mkb import ws_period
+    # TPU_MKB_WS_VALID_MASK (a padded step): Kernel A's row mask = the step's real rows, as the program's
+    valid = o["cu_q_lens"][-1] if ws_period.valid_mask_on() else None
     kvs, idxs = [], []
     for l in range(nl):
         w = lambda nm: o[f"{nm}_{l:02d}"]  # noqa: E731
@@ -163,7 +166,7 @@ def ws_seq_fn(o, cfg, nl, moe="ep"):
             qkv, res = ws_ka.ka_moe(
                 xa, res, w("norm_w"), w("gate_w").astype(BF16), w("bias"), w("sh_w1"), w("sh_s1"), w("sh_w2"),
                 w("sh_s2"), w("tw")[None], w("ts")[None], jnp.zeros((), I32), n=cfg.n, rank_axis="x", qkv_next=nxt,
-                ar=ar, ar_tab=tab, interpret=cfg.interpret)
+                ar=ar, ar_tab=tab, interpret=cfg.interpret, valid=valid)
         elif moe == "tp":
             qkv, res = ws_tp_tail.tp_moe(
                 xa, res, w("norm_w"), w("gate_w"), w("bias"), w("sh_w1"), w("sh_s1"), w("sh_w2"), w("sh_s2"),
@@ -174,7 +177,7 @@ def ws_seq_fn(o, cfg, nl, moe="ep"):
                 xa, res, w("norm_w"), w("gate_w"), w("bias"), w("sh_w1"), w("sh_s1"), w("sh_w2"), w("sh_s2"),
                 w("ep_w13")[None], w("ep_s13")[None], w("ep_w2")[None], w("ep_s2")[None], w("ep_rx_moves"),
                 jnp.zeros((), I32), n=cfg.n, rank_axis="x", qkv_next=nxt, ar=ar, ar_tab=tab,
-                interpret=cfg.interpret, **_ep_kw(t))
+                interpret=cfg.interpret, valid=valid, **_ep_kw(t))
         kvs.append(kv)
         idxs.append(idx)
     out = {"qkv": qkv, "residual": res, sn: sc}

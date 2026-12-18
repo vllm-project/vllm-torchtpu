@@ -264,3 +264,86 @@ def test_ka_remote_scratch_layouts():
     sig = lambda p, ix: [(tuple(p.scratch[i].shape), str(getattr(p.scratch[i], "dtype", p.scratch[i]))) for i in ix]  # noqa: E731
     assert sig(ka.parts, ki) == sig(ep.ka_parts, ei)
     assert len(ka.parts.scratch) == len(ep.ka_parts.scratch) + 7
+
+
+@pytest.mark.parametrize("fill", [False, True], ids=["zeros", "real"])
+@pytest.mark.parametrize("src,dst", [(24, 32), (8, 16)], ids=["pad24_32", "pad8_16"])
+def test_ws_pad_ka_valid_rows_match_chain(served_interp, monkeypatch, src, dst, fill):
+    """TPU_MINIMAX_M3_MK_WS_PAD + TPU_MKB_WS_VALID_MASK with the KA segment: a src-T step (the src operands, cu_q_lens
+    ending at src) on the dst-T mixed program (KA + EP layers) over padded rows equals the per-layer chain of the
+    same padded step (zero rows: the model's pad op; the src-T chain itself cannot run, the c32 prologue takes
+    T % 16 == 0 only) on the valid rows (qkv carry, residual) and on every cache, bitwise. fill="real": the
+    program's padding rows hold real data instead of zeros and the bits still equal the zero-padded chain: Kernel A
+    (both kinds) masks rows >= cu_q_lens[-1] (zero router weights), so padding rows change no real row, no real
+    row's routing and no cache entry (test_ka_valid_mask_zeroes_padding_routes: their routes are all zero)."""
+    from vllm_torchtpu.kernels.experimental.mkb import ws_pad_mb
+
+    cfg = _small(monkeypatch)
+    monkeypatch.setattr(ws_pad_mb, "DST", dst)
+    monkeypatch.setenv("TPU_MKB_WS_VALID_MASK", "1")
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pool = harness.Pool(mesh, seed=0)
+    def padded_case(base, f):
+        def fn(o):
+            r = base.fn(ws_pad_mb.padded(o, f))
+            return {k: (v[:src] if k in ("qkv", "residual") else v) for k, v in r.items()}
+        return C.Case(base.name + "_pad", src, base.cfg, base.operands, fn, base.outputs, base.carry,
+                      compare=base.compare, family=base.family, meta=base.meta)
+
+    ref = _run(padded_case(ws_mb.ws_seq_ka(src, cfg, nl=NL), False), mesh, pool)
+    got = _run(padded_case(ws_mb.ws_period(src, cfg, nl=NL, moe="mix", bskip=True, pre=True), fill), mesh, pool)
+    sn = C._scale_name(ws_mb._cfg(cfg), 0)
+    for k in ("qkv", "residual"):
+        assert np.isfinite(np.asarray(ref[k], np.float32)).all()
+        assert np.array_equal(_bits(ref[k]), _bits(got[k])), k
+    nsc = -(-NL // 4)
+    scs = np.asarray(got[f"{sn}_stk"]).reshape(N, nsc, -1)
+    assert np.array_equal(_bits(np.asarray(ref[sn]).reshape(N, -1)), _bits(scs[:, -1])), sn
+    kv, idx = np.asarray(got["kv_stk"]), np.asarray(got["idx_stk"])
+    for l in range(NL):
+        assert np.array_equal(_bits(kv.reshape(N, NL, -1)[:, l]),
+                              _bits(np.asarray(ref[f"kv_{l:02d}"]).reshape(N, -1))), l
+        assert np.array_equal(_bits(idx.reshape(N, NL, -1)[:, l]),
+                              _bits(np.asarray(ref[f"idx_{l:02d}"]).reshape(N, -1))), l
+
+
+@pytest.mark.parametrize("src,dst", [(24, 32), (8, 16)])
+def test_ka_valid_mask_zeroes_padding_routes(served_interp, src, dst):
+    """Kernel A's TP-dense body (the KA segment's) with the valid mask of a padded step: the routing table's padding
+    rows are all zero (no expert picked for them, so the TP-dense hit list is the src step's) and the real rows'
+    outputs equal the src-T call bitwise."""
+    from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
+
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    h, e, fs, is_ = 1024, 128, 256, 128
+    rows, srows = h + (h // (2 * fs)) * fs, h // 128 + (h // (2 * fs)) * (fs // 128)
+    ks = iter(jax.random.split(jax.random.PRNGKey(dst), 16))
+    nrm = lambda shp, s=1.0: (s * jax.random.normal(next(ks), shp)).astype(jnp.float32)  # noqa: E731
+    xa = nrm((N, dst, h)).astype(jnp.bfloat16)
+    res = nrm((N, dst, h)).astype(jnp.bfloat16)
+    nw = 1.0 + nrm((h,), 0.1)
+    gate = nrm((e, h), 0.05).astype(jnp.bfloat16)
+    bias = nrm((e,), 0.01)
+    w1 = (64.0 * nrm((N * h, 2 * is_))).astype(jnp.float8_e4m3fn)
+    s1 = jnp.full((N * 2 * is_,), 2.0 ** -10, jnp.float32)
+    w2 = (64.0 * nrm((N * is_, h))).astype(jnp.float8_e4m3fn)
+    s2 = jnp.full((N * h,), 2.0 ** -10, jnp.float32)
+    tw = (2.0 * nrm((N * e, rows, 2 * fs))).astype(jnp.float4_e2m1fn)
+    ts = jax.random.uniform(next(ks), (N * e, srows, 2 * fs), jnp.float32, 0.002, 0.008)
+
+    def call(t, mask):
+        def f(xa, res, w1, s1, w2, s2, tw, ts):
+            rm = None if mask is None else (jnp.arange(t) < src).astype(jnp.int32)
+            return mk.mega_moe(xa[0, :t], res[0, :t], nw, gate, bias, w1, s1, w2, s2, tw, ts, jnp.int32(0), rm, n=N,
+                               rank_axis="x", wdma=True, debug=True, interpret=pltpu.InterpretParams())
+        sm = jax.shard_map(f, mesh=mesh, in_specs=(P("x"),) * 8, out_specs=P("x"), check_vma=False)
+        return jax.jit(sm)(xa.reshape(N * dst, h).reshape(N, dst, h), res, w1, s1, w2, s2, tw, ts)
+
+    out_s, res_s, dbg_s = call(src, None)
+    out_p, res_p, dbg_p = call(dst, True)
+    g_p = np.asarray(dbg_p[1]).reshape(N, dst, e)
+    assert not g_p[:, src:].any(), "padding rows picked experts"
+    assert g_p[:, :src].any()
+    for a, b in ((out_s, out_p), (res_s, res_p)):
+        a, b = np.asarray(a).reshape(N, src, h), np.asarray(b).reshape(N, dst, h)[:, :src]
+        assert np.array_equal(_bits(a), _bits(b))

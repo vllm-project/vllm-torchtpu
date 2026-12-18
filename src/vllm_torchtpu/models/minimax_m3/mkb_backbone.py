@@ -1073,7 +1073,10 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
         hi = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32") or 32)
         s_lo = max(1, int(env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", "0") or 0))
         s_hi = int(env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "0") or 0)
-        if kind == "c32split" and (not s_lo <= max(lo, 1) or hi > s_hi):
+        lo_run = max(lo, 1)
+        if mode_ == "ws":  # TPU_MINIMAX_M3_MK_WS_PAD: padded WS buckets below the split run the c32 path at dst rows
+            lo_run = ws_split_lo(env, lo_run, s_lo)
+        if kind == "c32split" and (not s_lo <= lo_run or hi > s_hi):
             out.append(f"ATTN_KIND=c32split needs the served split window (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS "
                        f"= {s_lo}..{s_hi}) to cover MIN..MAX_TOKENS = {lo}..{hi}")
         if kind == "c32ns":
@@ -1206,6 +1209,106 @@ def ws_env_refusals(env: Mapping[str, str]) -> list[str]:
     except ValueError as e:
         return out + [str(e)]
     out += ws_pad_refusals(pad, buckets)
+    out += ws_ka_refusals(env)
+    return out
+
+
+def ws_split_lo(env: Mapping[str, str], lo: int, split_lo: int) -> int:
+    """The lowest step rows the c32 split path sees under MODE=ws: split_lo when MIN (lo) and every WS bucket in
+    [lo, split_lo) are TPU_MINIMAX_M3_MK_WS_PAD srcs padded to >= split_lo (e.g. 8:16 with a T16 split; those steps
+    run the c32 prologue / Tier A at dst rows), else lo (the plain check). A compile bucket in [lo, split_lo) that is
+    not a WS bucket is refused at arm (ws_split_pad_refusals: the paddings are known there)."""
+    if lo >= split_lo:
+        return lo
+    try:
+        pad = ws_pad_map(env.get("TPU_MINIMAX_M3_MK_WS_PAD", "") or "")
+        buckets = {int(x) for x in str(env.get("TPU_MINIMAX_M3_MK_WS_BUCKETS", "32,64,96")).replace("+", ",").split(",")
+                   if x.strip()}
+    except ValueError:
+        return lo  # ws_env_refusals reports the spec
+    low = [b for b in buckets if lo <= b < split_lo]
+    if lo not in buckets or any(pad.get(b, 0) < split_lo for b in low):
+        return lo
+    return split_lo
+
+
+def ws_split_pad_refusals(paddings, min_tokens: int, split_lo: int) -> list[str]:
+    """Arm time (MODE=ws): every compile bucket in [MIN_TOKENS, split_lo) must be a TPU_MINIMAX_M3_MK_WS_PAD src padded
+    to >= split_lo (the c32 split path takes T % 16 == 0 and the split window only from split_lo); empty = OK."""
+    pad = ws_pad_map()
+    return [f"MODE=ws: compile bucket {b} is below the index split ({split_lo}) and not padded to it "
+            f"(TPU_MINIMAX_M3_MK_WS_PAD {b}:<dst >= {split_lo}>)"
+            for b in sorted(int(p) for p in paddings) if min_tokens <= b < split_lo and pad.get(b, 0) < split_lo]
+
+
+def ws_ka_layers(spec: str | None = None) -> tuple[int, int] | None:
+    """TPU_MINIMAX_M3_MK_WS_KA_LAYERS ("4-25", inclusive decoder ids) -> (lo, hi) or None (empty: off)."""
+    spec = envs.TPU_MINIMAX_M3_MK_WS_KA_LAYERS if spec is None else spec
+    spec = str(spec or "").strip()
+    if not spec:
+        return None
+    a, sep, b = spec.partition("-")
+    try:
+        if not sep:
+            raise ValueError(spec)
+        lo, hi = int(a), int(b)
+    except ValueError as e:
+        raise ValueError(f"TPU_MINIMAX_M3_MK_WS_KA_LAYERS={spec!r}: '<lo>-<hi>' decoder layer ids (e.g. 4-25)") from e
+    if hi < lo:
+        raise ValueError(f"TPU_MINIMAX_M3_MK_WS_KA_LAYERS={spec!r}: hi < lo")
+    return lo, hi
+
+
+def ws_ka_buckets(spec: str | None = None) -> tuple:
+    """TPU_MINIMAX_M3_MK_WS_KA_BUCKETS ("16"): the WS program buckets whose program carries the KA segment."""
+    spec = envs.TPU_MINIMAX_M3_MK_WS_KA_BUCKETS if spec is None else spec
+    try:
+        return tuple(sorted({int(x) for x in str(spec or "").replace("+", ",").split(",") if x.strip()}))
+    except ValueError as e:
+        raise ValueError(f"TPU_MINIMAX_M3_MK_WS_KA_BUCKETS={spec!r}: WS bucket list (e.g. 16 or 16+32)") from e
+
+
+def ws_ka_refusals(env: Mapping[str, str]) -> list[str]:
+    """The KA segment of the whole-step program (TPU_MINIMAX_M3_MK_WS_KA_LAYERS): the EP tail (no dual), program
+    layers only, every one with the TP-dense copy (TPU_MOE_TP_DENSE_FP4_LAYERS / _MAX_TOKENS build the ka_tw / ka_ts
+    stacks it reads). TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS is deliberately not checked: it gates the served Kernel A op
+    (and LOCAL_Q's qkvn x index-split refusal, c16e keeps 8), which the program does not use."""
+    try:
+        ka = ws_ka_layers(env.get("TPU_MINIMAX_M3_MK_WS_KA_LAYERS", "") or "")
+    except ValueError as e:
+        return [str(e)]
+    if ka is None:
+        return []
+    out, (lo, hi) = [], ka
+    try:
+        kb = ws_ka_buckets(env.get("TPU_MINIMAX_M3_MK_WS_KA_BUCKETS", "16"))
+        wb = {int(x) for x in str(env.get("TPU_MINIMAX_M3_MK_WS_BUCKETS", "32,64,96")).replace("+", ",").split(",")
+              if x.strip()}
+        pad = ws_pad_map(env.get("TPU_MINIMAX_M3_MK_WS_PAD", "") or "")
+    except ValueError as e:
+        return [str(e)]
+    if not kb:
+        out.append("TPU_MINIMAX_M3_MK_WS_KA_BUCKETS is empty (unset TPU_MINIMAX_M3_MK_WS_KA_LAYERS instead)")
+    for b in kb:
+        if b not in wb or b in pad:
+            out.append(f"TPU_MINIMAX_M3_MK_WS_KA_BUCKETS: {b} must be a WS bucket with its own program "
+                       f"(TPU_MINIMAX_M3_MK_WS_BUCKETS {sorted(wb)}, not a TPU_MINIMAX_M3_MK_WS_PAD src)")
+    if (env.get("TPU_MOE_EXPERT_LAYOUT", "") or "ep").strip().lower() != "ep":
+        out.append("TPU_MINIMAX_M3_MK_WS_KA_LAYERS needs TPU_MOE_EXPERT_LAYOUT=ep (the KA segment sits next to the EP "
+                   "tail)")
+    if lo < WS_FIRST:
+        out.append(f"TPU_MINIMAX_M3_MK_WS_KA_LAYERS {lo}-{hi}: the program starts at layer {WS_FIRST}")
+    try:
+        dense_max = int(env.get("TPU_MOE_TP_DENSE_FP4_MAX_TOKENS", "") or 0)
+        from vllm_torchtpu.layers.adapter import moe_tp_dense
+        dense = moe_tp_dense.parse_layers(env.get("TPU_MOE_TP_DENSE_FP4_LAYERS", "") or "")
+    except ValueError as e:
+        return out + [f"TPU_MINIMAX_M3_MK_WS_KA_LAYERS: {e}"]
+    if dense_max <= 0:
+        out.append("TPU_MINIMAX_M3_MK_WS_KA_LAYERS needs TPU_MOE_TP_DENSE_FP4_MAX_TOKENS > 0 (the TP-dense copy)")
+    if dense is not None and not (dense[0] <= lo and hi < dense[1]):
+        out.append(f"TPU_MINIMAX_M3_MK_WS_KA_LAYERS {lo}-{hi} outside TPU_MOE_TP_DENSE_FP4_LAYERS {dense[0]}:{dense[1]} "
+                   "(layers without the TP-dense copy)")
     return out
 
 
@@ -2590,7 +2693,11 @@ def _c32_step_refusals(n: int, kind: str = "c32split") -> list[str]:
     smax = int(envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS)
     buckets = [t for t in range(16, hi + 1, 16) if t >= lo]
     if kind == "c32split":
-        if not smax or smin > max(lo, 1) or hi > smax:
+        lo_run = max(lo, 1)
+        if mode() == "ws":  # padded WS buckets below the split run the c32 path at dst rows (ws_split_lo, 8:16)
+            lo_run = ws_split_lo({"TPU_MINIMAX_M3_MK_WS_PAD": envs.TPU_MINIMAX_M3_MK_WS_PAD,
+                                  "TPU_MINIMAX_M3_MK_WS_BUCKETS": envs.TPU_MINIMAX_M3_MK_WS_BUCKETS}, lo_run, smin)
+        if not smax or smin > lo_run or hi > smax:
             out.append(f"the served index split (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS {smin}..{smax}) does "
                        f"not cover {lo}..{hi}")
         no_ip = [t for t in buckets if not msa_dcp_fused.takes_parts(t)]

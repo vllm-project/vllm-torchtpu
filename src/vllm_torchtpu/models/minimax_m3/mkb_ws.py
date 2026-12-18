@@ -38,8 +38,12 @@ WS_ARGS = ("qkv0", "res0", "sl", "bt", "cu", "kv", "idx", "sc", "qkt", "o_w", "o
 WS_ARGS_EP = WS_ARGS[:WS_ARGS.index("tw1")] + ("w13", "s13", "w2", "s2e", "moves") + WS_ARGS[WS_ARGS.index("wq"):]
 
 
-def ws_args(moe: str) -> tuple:
-    return WS_ARGS_EP if moe == "ep" else WS_ARGS
+# TPU_MINIMAX_M3_MK_WS_KA_LAYERS: the KA segment's TP-dense stacks (mkb_layout ka_tw / ka_ts), after the EP tail's
+WS_ARGS_KA = ("ka_tw", "ka_ts")
+
+
+def ws_args(moe: str, ka: bool = False) -> tuple:
+    return (WS_ARGS_EP if moe == "ep" else WS_ARGS) + (WS_ARGS_KA if ka else ())
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,6 +67,7 @@ class WsCfg:
     interpret: bool = False
     moe: str = "tp"           # "tp" (dual: v5 over the TP stacks) | "ep" (EP routed over the EP stacks)
     ep: tuple = ()            # moe ep: (num_experts, local, groups, refine, skip_padded, chunk, slots)
+    ka: tuple = ()            # KA segment (TPU_MINIMAX_M3_MK_WS_KA_LAYERS): (lo, hi exclusive, Kernel A copts); () off
 
 
 def _fit_rows(name: str, rows: list, first: int, hi=None) -> tuple:
@@ -171,6 +176,37 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
                   bool(envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS)
                   or ws_period.valid_mask_on(),
                   int(spec[0]) if spec else 1536)
+    # ---- WS_PAD below the index split (optional 8:16): every compile bucket there must pad to >= the split
+    split_lo = max(1, int(envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS or 0))
+    bad = mb.ws_split_pad_refusals(mb.PADDINGS["p"], mb.MIN_TOKENS, split_lo)
+    if bad:
+        raise RuntimeError("; ".join(bad))
+    # ---- KA segment (TPU_MINIMAX_M3_MK_WS_KA_LAYERS): Kernel A's own TP-dense experts on layers lo..hi
+    ka_cfg, ka_buckets = (), ()
+    ka_rng = mb.ws_ka_layers()
+    if ka_rng is not None:
+        lo, hi = ka_rng
+        if moe_kind != "ep":
+            raise RuntimeError("MODE=ws TPU_MINIMAX_M3_MK_WS_KA_LAYERS: the KA segment needs the EP tail (no dual)")
+        if not (first <= lo <= hi < first + nl):
+            raise RuntimeError(f"MODE=ws TPU_MINIMAX_M3_MK_WS_KA_LAYERS {lo}-{hi}: outside the program layers "
+                               f"{first}..{first + nl - 1}")
+        if not (mkb_layout.has("ka_tw") and mkb_layout.has("ka_ts")):
+            raise RuntimeError("MODE=ws TPU_MINIMAX_M3_MK_WS_KA_LAYERS: no ka_tw / ka_ts stacks (TP-dense copy, "
+                               "TPU_MOE_TP_DENSE_FP4_LAYERS / _MAX_TOKENS)")
+        ka_r = [mkb_layout.ka_row(r) for r in routed[lo - first:hi - first + 1]]
+        if any(x is None for x in ka_r):
+            raise RuntimeError(f"MODE=ws TPU_MINIMAX_M3_MK_WS_KA_LAYERS {lo}-{hi}: a layer has no TP-dense row ({ka_r})")
+        if len(ka_r) == 1:  # _fit_rows needs two points: one layer, stride 1
+            offs += [(nm, int(ka_r[0]) - lo, 1, None) for nm in ("tw", "ts")]
+        else:
+            offs += [_fit_rows(nm, ka_r, lo) for nm in ("tw", "ts")]
+        mopts = {o.strip() for o in envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.replace(",", "+").split("+") if o.strip()}
+        ka_cfg = (lo, hi + 1, tuple(sorted(mopts & {"sdb", "dsc", "dbc"})))
+        ka_buckets = mb.ws_ka_buckets()
+        bad = [b for b in ka_buckets if b not in mb.ws_program_buckets()]
+        if bad:
+            raise RuntimeError(f"MODE=ws TPU_MINIMAX_M3_MK_WS_KA_BUCKETS {bad}: not WS programs {mb.ws_program_buckets()}")
     # ---- per-bucket ops
     aux = tuple(a - 1 for a in plan.aux if first <= a - 1 < first + nl)
     ar_map = _ar_forms()
@@ -178,13 +214,22 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
         c = WsCfg(t=t, axis=plan.axis, n=n, dcp=st["dcp"], hq=st["q_heads"], d=int(a0.head_dim), topk=st["topk"],
                   decode_rows=st["decode_rows"], eps=float(a0.q_norm.variance_epsilon), first=first, layers=nl,
                   rows0=rows0, sc_share=share, offs=tuple(offs), aux_rows=aux, ar=ar_map.get(t), moe=moe_kind,
-                  ep=ep_geo + ((EP_SLOTS.get(t, 3),) if ep_geo else ()))
+                  ep=ep_geo + ((EP_SLOTS.get(t, 3),) if ep_geo else ()),
+                  ka=program_ka(t, ka_cfg, ka_buckets))
         plan.ws_ops[t] = build_ws_op(plan.mesh, c, f"pallas::minimax_m3_mkb_ws_t{t}")
-    plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind}
+    plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind,
+                   "ka_programs": tuple(b for b in ka_buckets if b in plan.ws_ops) if ka_cfg else ()}
     plan.ws_pad_ops = build_pad_ops(plan.mesh, plan.axis, sorted(set(mb.ws_pad_map().values())))
-    logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s)", first,
-                   first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs)
+    logger.warning("[mkb] MODE=ws: layers %d..%d in one program per T %s (aux after %s, AR %s, offs %s, KA segment %s)",
+                   first, first + nl - 1, sorted(plan.ws_ops), aux, ar_map, offs,
+                   f"{ka_cfg[0]}..{ka_cfg[1] - 1} in T{list(plan.ws_cfg['ka_programs'])}" if ka_cfg else "off")
     return nl
+
+
+def program_ka(t: int, ka_cfg: tuple, ka_buckets) -> tuple:
+    """WsCfg.ka of the T program: the KA segment only in TPU_MINIMAX_M3_MK_WS_KA_BUCKETS' programs, () elsewhere (the
+    program is then the flag-off one: WsCfg equal, op body equal)."""
+    return ka_cfg if (ka_cfg and t in ka_buckets) else ()
 
 
 # EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits): T96 needs 2 next to the program (AOT 12-16)
@@ -219,7 +264,7 @@ def ws_body(c: WsCfg):
     def body(*args):
         it = iter(args)
         p = {nm: next(it) for nm in mb.C32_PLAN_OUT}
-        o = {nm: next(it) for nm in ws_args(c.moe)}
+        o = {nm: next(it) for nm in ws_args(c.moe, bool(c.ka))}
         qkv0, res0 = o["qkv0"], o["res0"]
         t, h = res0.shape
         kv, idx, sc = o["kv"], o["idx"], o["sc"]
@@ -262,13 +307,22 @@ def ws_body(c: WsCfg):
                                      gate_dtype=gate.dtype, sw_dtype=w1s.dtype, hier=form, interpret=c.interpret)
             ep_ops = dict(small, tw1=o["tw1"], ts1=o["ts1"], tw2=o["tw2"], ts2=o["ts2"])
         nxt_ops = dict(nw2=r3(o["norms"]), wq=o["wq"], sq=r3(o["sq"]))
+        kseg = {}
+        if c.ka:  # the KA segment: Kernel A's own TP-dense experts on layers c.ka[0] .. c.ka[1] - 1 (ws_ka)
+            from vllm_torchtpu.kernels.experimental.mkb import ws_ka
+            tw, ts = o["ka_tw"], o["ka_ts"]
+            ka = ws_ka.ka_stage(n=c.n, t=t, h=h, e=int(gate.shape[1]), is2=int(w1s.shape[-1]), rows=int(tw.shape[-2]),
+                                srows=int(ts.shape[-2]), f2=int(tw.shape[-1]), lo=c.ka[0], hi=c.ka[1],
+                                rank_axis=c.axis, nq=int(qkv0.shape[1]), gate_dtype=gate.dtype, w_dtype=tw.dtype,
+                                sw_dtype=w1s.dtype, hier=form, copts=frozenset(c.ka[2]), interpret=c.interpret)
+            kseg = dict(ka=ka, ka_ops=dict(tw=tw, ts=ts))
         period = ws_period.Period(nl=4, n=c.layers // 4, rows0=c.rows0, base=c.first, sc_share=c.sc_share,
                                   offs=c.offs)
         res = ws_period.ws_period_call(
             plan, (o["sl"], o["bt"], o["cu"]), qkv0, res0, cos_sin, o["qkt"], kv, idx, sc, o_w, r3(o["o_s"]),
             _s_table(c.interpret), me, ep_ops, nxt_ops, period=period, geom=geom, ep=tm, ar_tab=tab,
             interpret=c.interpret, alias_caches=c.interpret, ka_barrier_skip=True, ka_pre=True,
-            aux_rows=c.aux_rows)
+            aux_rows=c.aux_rows, **kseg)
         qkv, resid = res[0], res[1]
         aux = res[-1] if c.aux_rows else jnp.zeros((1, t, h), BF16)
         return qkv, resid, aux
@@ -287,7 +341,7 @@ def _ar_tab(ar: str | None):
 def build_ws_op(mesh, c: WsCfg, name: str):
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
-    args = mb.C32_PLAN_OUT + ws_args(c.moe)
+    args = mb.C32_PLAN_OUT + ws_args(c.moe, bool(c.ka))
     iq, ir = args.index("qkv0"), args.index("res0")
     na = max(1, len(c.aux_rows))
 
@@ -339,7 +393,7 @@ def unpad_rows_body(y, like):
     return y[:like.shape[0]]
 
 
-def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.Tensor) -> list:
+def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.Tensor, ka: bool = False) -> list:
     """The op's inputs for this step (the served stacks + the step's prologue tables / meta)."""
     from vllm.forward_context import get_forward_context
 
@@ -361,10 +415,11 @@ def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.
     else:
         experts = list(mkb_layout.tp_operands(routed0))
     p = step["p"]
+    ka = [S["ka_tw"], S["ka_ts"]] if ka else []
     return [*[p[nm] for nm in mb.C32_PLAN_OUT], qkv0, res0, md.seq_lens, md.block_tables, md.query_start_loc,
             attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache, norm_hoist._STACKS[qk_key],
             S["oproj_w"], S["oproj_s"], norm_hoist._STACKS[n_key], S["ep_bias"], S["sh_gu_s"], S["sh_dn_s"],
-            S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"], S["qkv_s"]]
+            S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"], S["qkv_s"], *ka]
 
 
 def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, residual: torch.Tensor,
@@ -377,11 +432,12 @@ def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, resi
     t = hidden_states.shape[0]
     qkv0, res0 = mb._front(inner.layers[first], hidden_states, residual, t)
     # the op by window (bound comparisons): plan.ws_ops[t] would hash the symbolic T and pin the token dim
-    op = None
+    op, prog = None, None
     for (lo, hi), b in zip(mb.ws_windows(), mb.ws_buckets()):
         if lo < t < hi:
-            op = plan.ws_ops[b]
-    _, resid, aux = op(*operands(inner, plan, step, qkv0, res0))
+            prog = mb.ws_pad_map().get(b, b)
+            op = plan.ws_ops[prog]
+    _, resid, aux = op(*operands(inner, plan, step, qkv0, res0, ka=prog in plan.ws_cfg.get("ka_programs", ())))
     for k, _ in enumerate(plan.ws_cfg["aux"]):
         aux_hidden_states.append(aux[k])
     # the last layer's qkv is a stand-in; the stream is the residual (the served final norm adds nothing)

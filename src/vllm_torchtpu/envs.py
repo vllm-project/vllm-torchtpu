@@ -496,6 +496,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
     TPU_MINIMAX_M3_MK_WS_BUCKETS: str = "32,64,96"
     TPU_MINIMAX_M3_MK_WS_PAD: str = ""
+    TPU_MINIMAX_M3_MK_WS_KA_LAYERS: str = ""
+    TPU_MINIMAX_M3_MK_WS_KA_BUCKETS: str = "16"
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
@@ -4200,6 +4202,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the backbone (layers 0..59 + final norm) to dst rows and slices the hidden / aux outputs back, so the drafter,
     # LM head and sampler stay at src. Empty (default): every WS bucket has its own program.
     "TPU_MINIMAX_M3_MK_WS_PAD": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_PAD", ""),
+    # MODE=ws (EP tail): "<lo>-<hi>" decoder layer ids (inclusive) whose MoE block runs Kernel A with its own TP-dense
+    # fp4 experts inside the whole-step program (mkb/ws_ka.py; c16 lean: 4-25), the other program layers the EP tail.
+    # The layers need the TP-dense copy (TPU_MOE_TP_DENSE_FP4_LAYERS / _MAX_TOKENS: the ka_tw / ka_ts stacks);
+    # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS is not read (the served Kernel A op and the non-WS paths keep their own).
+    # Empty (default): every program layer runs the EP tail.
+    "TPU_MINIMAX_M3_MK_WS_KA_LAYERS": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_KA_LAYERS", ""),
+    # The WS programs (buckets with their own program, not TPU_MINIMAX_M3_MK_WS_PAD srcs) that carry the KA segment when
+    # TPU_MINIMAX_M3_MK_WS_KA_LAYERS is set ("+" / "," separated; default "16": KA wins only at T <= 16, mb j-f5fd1c18).
+    # A padded src (24:32, 8:16) runs its dst's program, so it gets KA iff the dst is listed.
+    "TPU_MINIMAX_M3_MK_WS_KA_BUCKETS": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_KA_BUCKETS", "16"),
 }
 
 

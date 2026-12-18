@@ -82,13 +82,14 @@ def _parent(l0_s, *refs, ka, qkvn):
 
 def ka_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, layer, *, n, rank_axis, topk=4,
            routed_scale=2.0, eps=1e-6, slots=3, qkv_next=None, qkvn_eps=1e-6, ar=None, ar_tab=None, copts=frozenset(),
-           interpret=False, qkvn_late=False):
+           interpret=False, qkvn_late=False, valid=None):
     """One KA layer's MoE block per rank under shard_map over the 1-D TP mesh (the period program's per-layer
     reference). xa [T, H] bf16 (o_proj partial), residual [T, H] bf16; norm_w [H], gate_w [E, H] (bf16: the c16
     gate_bf16 router), bias [E]; shared expert sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is], sh_w2 [Is, H] e4m3, sh_s2 [H];
     tw [L, E, rows, f2] fp4, ts [L, E, srows, f2] f32 stacks read at layer (traced ok); qkv_next = (nw2 [H],
     wq [H, Nq] e4m3, sq [Nq]). ar: "flat" / None or a hier / rh form with ar_tab (as ep_layer.ep_moe).
     qkvn_late False (default): the MODE=full KA build (the qkv weight in Kernel A's own scratch).
+    valid: rows [valid, T) are padding (Kernel A's row mask zeroes their router weights; TPU_MKB_WS_VALID_MASK).
     Returns (next layer's qkv [T, Nq], next residual [T, H])."""
     assert qkv_next is not None, "ka_moe: qkvn only (the period program's KA layers carry the next qkv)"
     form, tab = None, None
@@ -103,7 +104,7 @@ def ka_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, t
                   hi=1, rank_axis=rank_axis, topk=topk, routed_scale=routed_scale, eps=eps, slots=slots, nq=nq,
                   qkvn_eps=qkvn_eps, gate_dtype=gate_w.dtype, w_dtype=tw.dtype, sw_dtype=sh_w1.dtype, hier=form,
                   copts=copts, interpret=interpret, qkvn_late=qkvn_late)
-    mask = jnp.ones((t, 1), F32)
+    mask = jnp.ones((t, 1), F32) if valid is None else (jnp.arange(t)[:, None] < valid).astype(F32)
     ops = (xa, residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
            sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts,
            nw2.reshape(1, h).astype(F32), wq, sq.reshape(1, nq).astype(F32))
