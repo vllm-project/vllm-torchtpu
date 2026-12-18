@@ -36,6 +36,9 @@ def test_collect_mamba_state_seed_copies_uses_numpy_and_matches_tensor_fallback(
 
     def _run(numpy_only: bool):
         runner = object.__new__(TPUModelRunner)
+        runner.device = torch.device("cpu")
+        runner._registered_h2d_sources = set()
+        runner._unfenced_h2d_sources = []
         runner._mamba_state_block_size = 128
         runner._mamba_ckpt_window = 3
         runner._pool_block_split = 1
@@ -91,6 +94,8 @@ def test_plan_spec_boundary_copies_uses_numpy_and_matches_tensor_fallback():
     def _run(numpy_only: bool):
         runner = object.__new__(TPUModelRunner)
         runner.device = torch.device("cpu")
+        runner._registered_h2d_sources = set()
+        runner._unfenced_h2d_sources = []
         runner.max_num_reqs = 4
         runner._mamba_ckpt_window = 2
         runner._mamba_copy_plan = [(1, []), (2, [])]
