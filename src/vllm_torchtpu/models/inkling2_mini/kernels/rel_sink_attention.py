@@ -1322,7 +1322,8 @@ def _call_merged(
     interpret=False,
     **kw,
 ):
-    """The decode and the mixed kernel as one call. In a decode bucket the
+    """The decode and the mixed kernel as one call, for buckets of fewer than
+    ``WIDE_MIXED_MIN_TOKENS`` tokens. In the decode buckets among them the
     mixed kernel's sequence range is nearly always empty, and as a call of its
     own it still paid a call's fixed time (~0.8 us) per attention layer."""
     kw = dict(kw, interpret=bool(interpret))
@@ -1335,7 +1336,7 @@ def _call_merged(
         functools.partial(_kernel, bs=mixed_bs, **kw),
     )
     scratch = dscratch + mscratch
-    vmem = None if interpret else _vmem_limit(scratch, decode_bs, q.shape[1])
+    vmem = None if interpret else _vmem_limit(scratch, decode_bs, q.shape[1], mixed_bs)
     return _pallas(
         body,
         f"inkling2_rel_sink_attn_dm_bkv{decode_bs.bkv}",
@@ -1353,20 +1354,23 @@ def _call_merged(
 _VMEM_TEMP_BYTES = 8 << 20
 
 
-def _vmem_limit(scratch, bs: BlockSizes, group: int) -> int:
-    """The scoped VMEM a call reserves: its scratch plus temporaries. Not the
-    whole VMEM: that would also evict what XLA keeps resident across the call
-    (the short-conv states, which then ran from HBM ~45% slower per access)."""
+def _vmem_limit(scratch, bs: BlockSizes, group: int, *more: BlockSizes) -> int:
+    """The scoped VMEM a call reserves: its scratch plus the temporaries of its
+    kernel (of the largest one, for a call that runs the kernels of ``bs`` and
+    ``more`` in turn). Not the whole VMEM: that would also evict what XLA keeps
+    resident across the call (the short-conv states, which then ran from HBM
+    ~45% slower per access)."""
     used = sum(
         math.prod(buf.shape) * jnp.dtype(buf.dtype).itemsize
         for buf in scratch
         if buf.memory_space == pltpu.VMEM
     )
     temps = _VMEM_TEMP_BYTES
-    if not bs.decode:
-        # A few fp32 tiles of query rows x bias width (scores, bias, weights):
-        # ~14 MiB at the wide blocks of the TP8 shard (3 query heads).
-        temps = max(temps, 3 * group * bs.bq * _bias_width(bs) * 4)
+    for b in (bs, *more):
+        if not b.decode:
+            # A few fp32 tiles of query rows x bias width (scores, bias,
+            # weights): ~14 MiB at the wide blocks of the TP8 shard (3 heads).
+            temps = max(temps, 3 * group * b.bq * _bias_width(b) * 4)
     limit = _align(used + temps, 1 << 20)
     return min(limit, pltpu.get_tpu_info().vmem_capacity_bytes)
 
@@ -1458,7 +1462,7 @@ def rel_sink_ragged_paged_attention(
     q_hm, aux_hm = heads_major(q.astype(jnp.float32)), heads_major(aux)
     out = None
     if len(calls) == 2 and num_tokens < WIDE_MIXED_MIN_TOKENS:
-        # A decode bucket: both kernels in one call (``_call_merged``).
+        # Below the wide buckets: both kernels in one call (``_call_merged``).
         (_, range_d), (_, range_m) = calls
         calls = ()
         out, kv_cache = _call_merged(
