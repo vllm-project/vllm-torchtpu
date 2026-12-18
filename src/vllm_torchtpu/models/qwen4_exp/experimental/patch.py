@@ -13,10 +13,15 @@
 # limitations under the License.
 """The experimental tier's `patch_registry` callbacks."""
 
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 
-def maybe_patch_block_table_version(vllm_config: Any = None) -> bool | None:
+def maybe_patch_block_table_version(
+    vllm_config: "VllmConfig | None" = None,
+) -> bool | None:
     """Count `BlockTable` mutations (`runner.metadata._install_block_table_version`)
     for a config the tier serves: its metadata walk skips re-packing tables
     whose version did not change. False (try again at the next stage) for
