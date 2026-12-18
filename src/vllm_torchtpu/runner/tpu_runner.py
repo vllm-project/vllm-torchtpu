@@ -396,36 +396,6 @@ def _pad_lanes_128(x: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(x, (0, pad)) if pad else x
 
 
-def _verify_rows_send(
-    shard: torch.Tensor,
-    target_logits_indices: torch.Tensor,
-    bonus_logits_indices: torch.Tensor,
-    tp: int,
-) -> torch.Tensor:
-    """``[tp, (targets + bonuses) / tp, shard width]``: block ``d`` is TP rank
-    ``d``'s block of the target rows, then of the bonus rows, of this rank's
-    vocab shard of the verify logits (`compute_verify_logit_rows`)."""
-    width = shard.shape[1]
-    return torch.cat(
-        [
-            shard.index_select(0, idx).view(tp, idx.shape[0] // tp, width)
-            for idx in (target_logits_indices, bonus_logits_indices)
-        ],
-        dim=1,
-    )
-
-
-def _verify_rows_recv(
-    recv: torch.Tensor, target_rows: int, vocab: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """This rank's (bonus, target) logits rows, full vocabulary, from the
-    all-to-all of `_verify_rows_send` (block ``s`` from TP rank ``s``)."""
-    tp, rows, _ = recv.shape
-    logits = recv.permute(1, 0, 2).reshape(rows, -1)[:, :vocab]
-    target_per_rank = target_rows // tp
-    return logits[target_per_rank:], logits[:target_per_rank]
-
-
 def _tp_all_to_all(x: torch.Tensor) -> torch.Tensor:
     """``all_to_all_single`` of ``x [tp, ...]`` over the TP group: the armed
     Pallas all-to-all (`pallas_all_reduce.tp_all_to_all`) when it takes x,
@@ -10910,26 +10880,20 @@ class TPUModelRunner(GPUModelRunner):
         """This rank's blocks of a verify chunk's bonus and target logits
         rows (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD), full vocabulary: the
         ``compute_selected_logits`` rows that `spec_gather_bonus_and_target_
-        logits` would gather and the row-split sampler would slice. The LM
-        head runs on the same rows; one all-to-all sends each rank its rows'
-        vocab shards, 1/tp of the rows of the full logits' all-gather."""
-        from vllm.distributed import get_tp_group
-
-        selected = row_sharded_hidden.select_rows(
-            hidden_states, final_logits_indices, row_shards
+        logits` would gather and the row-split sampler would slice, each set
+        from `_selected_logit_rows` (the LM head with its row-block
+        all-to-all fused in), 1/tp of the full logits' all-gather."""
+        bonus = self._selected_logit_rows(
+            hidden_states,
+            final_logits_indices.index_select(0, bonus_logits_indices),
+            row_shards,
         )
-        shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
-        send = _verify_rows_send(
-            shard,
-            target_logits_indices,
-            bonus_logits_indices,
-            get_tp_group().world_size,
+        target = self._selected_logit_rows(
+            hidden_states,
+            final_logits_indices.index_select(0, target_logits_indices),
+            row_shards,
         )
-        return _verify_rows_recv(
-            _tp_all_to_all(send),
-            target_logits_indices.shape[0],
-            self.model.logits_processor.org_vocab_size,
-        )
+        return bonus, target
 
     def _fused_logit_rows_all_to_all(
         self, selected: torch.Tensor, pad_lanes: bool

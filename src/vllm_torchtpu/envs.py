@@ -2301,12 +2301,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE", default=False
     ),
     # With TPU_SAMPLER_KEYED_ROW_SPLIT on a decode-only non-greedy verify:
-    # the LM head's vocab shards of the verify rows go to the rank that
-    # samples them (an all-to-all of each rank's target and bonus row blocks)
-    # instead of an all-gather of every row's full-vocabulary logits followed
-    # by the bonus/target row gathers; the bonus rows are sampled split too.
-    # The head runs on the same rows as before and every value is only moved:
-    # same tokens.
+    # the LM head's vocab shards of the target and the bonus rows go to the
+    # rank that samples them (the head's row-block all-to-all, fused in when
+    # TPU_LM_HEAD_STREAM_A2A is armed) instead of an all-gather of every
+    # row's full-vocabulary logits followed by the bonus/target row gathers;
+    # the bonus rows are sampled split too. Same tokens.
     "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD", default=True
     ),

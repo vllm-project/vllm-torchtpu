@@ -17,6 +17,8 @@ target and bonus rows, and the keyed verify on those blocks
 (`random_rejection_sample_keyed_rows`) gives the unsplit keyed tokens bit for
 bit."""
 
+from functools import partial
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -25,42 +27,79 @@ import torch
 from tests.spec_decode.test_keyed_row_split import TP, _batch
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
-from vllm_torchtpu.runner.tpu_runner import _verify_rows_recv, _verify_rows_send
+from vllm_torchtpu.runner import tpu_runner
 
 
 def _verify_indices(counts, padded_rows, padded_reqs):
-    """`get_spec_decode_metadata`'s padded target and bonus rows."""
-    target, bonus, start = [], [], 0
+    """`get_spec_decode_metadata`'s padded logits, target and bonus rows."""
+    final, target, bonus, start = [], [], [], 0
     for n in counts:
-        target += range(start, start + n)
-        bonus.append(start + n)
-        start += n + 1
+        final += range(start, start + n + 1)
+        target += range(len(final) - n - 1, len(final) - 1)
+        bonus.append(len(final) - 1)
+        start += n + 1 + 2  # a gap: logits rows are a subset of the hidden rows
+    final += [0] * (padded_rows - len(final))
     target += [0] * (padded_rows - len(target))
     bonus += [0] * (padded_reqs - len(bonus))
-    return (
-        torch.tensor(target, dtype=torch.int32),
-        torch.tensor(bonus, dtype=torch.int32),
-    )
+    return [torch.tensor(x, dtype=torch.int32) for x in (final, target, bonus)]
 
 
-@pytest.mark.parametrize("vocab", [8 * 48, 8 * 48 - 5])
+@pytest.mark.parametrize("vocab", [TP * 48, TP * 48 - 5])
 def test_rows_reach_their_rank(vocab):
+    """`compute_verify_logit_rows` on 8 simulated ranks (the head's unfused
+    all-to-all, emulated in two passes) gives each rank its blocks of the
+    gathered bonus and target rows of the full logits."""
     counts = [7, 7, 3, 7, 0, 7, 7, 1, 7]
-    target_idx, bonus_idx = _verify_indices(counts, 64, 16)
+    final, target_idx, bonus_idx = _verify_indices(counts, 64, 16)
     width = -(-vocab // TP)
-    logits = torch.randn(64, TP * width).to(torch.bfloat16)
-    sends = [
-        _verify_rows_send(
-            logits[:, s * width : (s + 1) * width], target_idx, bonus_idx, TP
-        )
-        for s in range(TP)
-    ]
-    for r in range(TP):
-        recv = torch.stack([sends[s][r] for s in range(TP)])  # the all-to-all
-        bonus, target = _verify_rows_recv(recv, target_idx.shape[0], vocab)
-        full = logits[:, :vocab]
-        assert torch.equal(target, full[target_idx].view(TP, -1, vocab)[r])
-        assert torch.equal(bonus, full[bonus_idx].view(TP, -1, vocab)[r])
+    hidden = torch.randn(96, 32)
+    weight = torch.randn(TP * width, 32)
+    full = (hidden @ weight.T)[:, :vocab]
+    sends: dict[tuple[int, int], torch.Tensor] = {}
+    current = {}
+
+    def record(x):
+        sends[(current["rank"], current["call"])] = x.clone()
+        current["call"] += 1
+        return x
+
+    def exchange(x):
+        call = current["call"]
+        current["call"] += 1
+        return torch.stack([sends[(s, call)][current["rank"]] for s in range(TP)])
+
+    compute = getattr(
+        tpu_runner.TPUModelRunner.compute_verify_logit_rows,
+        "__wrapped__",
+        tpu_runner.TPUModelRunner.compute_verify_logit_rows,
+    )
+    for a2a in (record, exchange):
+        for r in range(TP):
+            current.update(rank=r, call=0)
+            model = SimpleNamespace(
+                compute_logits_shard=lambda x, r=r: x
+                @ weight[r * width : (r + 1) * width].T,
+                logits_processor=SimpleNamespace(org_vocab_size=vocab),
+            )
+            runner = SimpleNamespace(
+                model=model,
+                _fused_logit_rows_all_to_all=lambda x, pad_lanes: None,
+            )
+            runner._selected_logit_rows = partial(
+                tpu_runner.TPUModelRunner._selected_logit_rows, runner
+            )
+            with (
+                mock.patch.object(tpu_runner, "_tp_all_to_all", a2a),
+                mock.patch(
+                    "vllm.distributed.get_tp_group",
+                    return_value=SimpleNamespace(world_size=TP),
+                ),
+            ):
+                bonus, target = compute(runner, hidden, final, target_idx, bonus_idx)
+            if a2a is exchange:
+                rows = full[final]
+                assert torch.equal(target, rows[target_idx].view(TP, -1, vocab)[r])
+                assert torch.equal(bonus, rows[bonus_idx].view(TP, -1, vocab)[r])
 
 
 def _rows_run(batch, fault=None):
