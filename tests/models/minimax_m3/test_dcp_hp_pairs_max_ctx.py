@@ -77,9 +77,20 @@ _SCRIPT = textwrap.dedent(
             jnp.arange(dcp, dtype=jnp.int32), q_r, cat(0, caches), cat(2, caches),
             jnp.concatenate(list(cands)), *meta, dist)
 
+    # The page-major kernel now gives the tile kernel's bits on these
+    # selections, so the gate runs tell the branches apart by a poisoned
+    # page-major kernel (its output rows set to 7).
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_prefill_pairs as MP
+    real = MP.msa_sparse_attention_lse_pairs
+
+    def poisoned(*a, **k):
+        o, l = real(*a, **k)
+        return o * 0 + 7.0, l
+
     res = {}
     for name, pairs, limit in (("tiles", "", ""), ("pairs", "0.01", ""),
                                ("gate_on", "0.01", "1"), ("gate_off", "0.01", "1000000000")):
+        MP.msa_sparse_attention_lse_pairs = poisoned if name.startswith("gate") else real
         os.environ["TPU_MINIMAX_M3_MSA_PREFILL_PAIRS"] = pairs
         os.environ["TPU_MINIMAX_M3_DCP_HP_PAIRS_MAX_CTX"] = limit
         jax.clear_caches()  # both flags are read when the program is traced
@@ -88,12 +99,13 @@ _SCRIPT = textwrap.dedent(
     rows = sum(t.Q_LENS)
     a, p = res["tiles"][:rows], res["pairs"][:rows]
     assert np.all(np.isfinite(a)) and np.abs(a).sum() > 0
-    assert not np.array_equal(a, p), "the page-major kernel did not run"
     rel = float(np.linalg.norm(a - p) / np.linalg.norm(a))
     print("tiles vs pairs rel", rel, flush=True)
     assert rel < 2e-2, rel
+    # Below the limit the tile kernel runs (the poisoned page-major one does not).
     assert np.array_equal(res["gate_on"], res["tiles"]), float(np.abs(res["gate_on"] - res["tiles"]).max())
-    assert np.array_equal(res["gate_off"], res["pairs"]), float(np.abs(res["gate_off"] - res["pairs"]).max())
+    # Above it the page-major kernel runs (its poisoned rows show).
+    assert not np.array_equal(res["gate_off"], res["tiles"]), "the page-major kernel did not run"
     print("OK", int(seq_lens.max()))
     """
 )
