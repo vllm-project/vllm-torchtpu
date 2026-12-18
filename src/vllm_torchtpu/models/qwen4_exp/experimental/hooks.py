@@ -52,19 +52,6 @@ def register_runtime() -> None:
     """
     from vllm_torchtpu.compilation.tpu_compiler import register_compile_cache_key
 
-    # The adapter (`make_adapter`) and this setup are registered by the model
-    # directory's `register()`.
-    # The adapter's metadata walk re-packs block tables by BlockTable version.
-    from .runner.metadata import _install_block_table_version
-
-    _install_block_table_version()
-
-    # No draft proposer is registered here: registering this directory's
-    # copy needs the draft proposer hook (#3380), and #3218 adds that
-    # registration on top of it. Until then the config hook rejects
-    # speculative decoding for a model plan (the shared Eagle3Proposer does
-    # not feed the tier's MTP draft its hc_count * H wide hidden state).
-
     # kernels/ and ops/ are hashed by the shared rule; the pooled cache layout
     # changes graph argument extents, and the model plan (every feature,
     # megakernel options included) changes graphs.
