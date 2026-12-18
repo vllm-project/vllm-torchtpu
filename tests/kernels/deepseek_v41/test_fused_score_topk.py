@@ -60,7 +60,7 @@ def _expected_topk(values, count):
 
 
 def test_ring_geometry_bounds_hbm_footprint():
-    """Ring geometry stays unwrapped when <=512 MiB and caps to 4 waves on 1M."""
+    """Ring geometry stays unwrapped when <=512 MiB and caps to 3 waves on 1M."""
     # 288 rows * 16384 <= 128M elements -> no wrap.
     assert fused_score_topk._ring_geometry(288, 16384, 2, 16) == (32, 288, False)
     # 288 rows * 100352 <= 128M elements -> no wrap.

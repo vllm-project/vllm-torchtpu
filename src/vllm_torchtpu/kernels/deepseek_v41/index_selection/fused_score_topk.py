@@ -78,6 +78,7 @@ def _sc_selection_plan(
     publish_fine: int,
     *,
     publish: int = 0,
+    use_ring_wrap: bool = False,
 ):
     """Plan SparseCore VMEM layout for resident, given-maxima, or folded selection."""
     if jax.default_backend() != "tpu":
@@ -118,7 +119,7 @@ def _sc_selection_plan(
     fine = fetch_block != block_size
     batch_keys = _fetch_batch_keys(candidates, fetch_block, alignment, sc.num_lanes)
     fetched = max(2 * batch_keys, blocks * (block_size // fetch_block) if fine else 0)
-    saved_hist = BLOCK_RADIX_BUCKETS if publish else 0
+    saved_hist = BLOCK_RADIX_BUCKETS if publish else sc.num_lanes
     keys_words = max(
         blocks,
         candidates,
@@ -126,14 +127,23 @@ def _sc_selection_plan(
         if (fine and publish and publish < fetch_limit)
         else publish,
     )
+    ctrl_words = 2 * alignment if use_ring_wrap else alignment
     fixed_words = (
-        BLOCK_RADIX_BUCKETS + saved_hist + blocks + keys_words + k + _length_words(rows)
+        BLOCK_RADIX_BUCKETS
+        + saved_hist
+        + blocks
+        + keys_words
+        + k
+        + _length_words(rows)
+        + ctrl_words
     )
     for resident in (True, False) if maxima_block is None else (False,):
         if not resident and chunk % (sc.num_lanes * block_size):
             continue
         for buffers in (2, 1):
-            score_words = buffers * width if resident else 2 * chunk + fetched
+            score_words = (
+                buffers * width + sc.num_lanes if resident else 2 * chunk + fetched
+            )
             words = fixed_words + buffers * block_width + score_words
             if 4 * words <= sc.vmem_capacity_bytes:
                 return block_width, blocks, fetch_limit, fetch_block, resident, buffers
@@ -216,14 +226,28 @@ def _selection_and_ring_plan(
 
     # Prefer resident scoring in SparseCore VMEM; otherwise have TC emit block maxima.
     res_plan = _sc_selection_plan(
-        tokens, capacity, topk, maxima_block, None, 0, publish=publish
+        tokens,
+        capacity,
+        topk,
+        maxima_block,
+        None,
+        0,
+        publish=publish,
+        use_ring_wrap=use_ring_wrap,
     )
     resident = res_plan is not None and res_plan[-2]
     sc_plan, selection_block = (res_plan, maxima_block) if resident else (None, None)
     if not resident:
         for size in (maxima_block, 2 * maxima_block):
             cand = _sc_selection_plan(
-                tokens, capacity, topk, size, maxima_block, publish, publish=publish
+                tokens,
+                capacity,
+                topk,
+                size,
+                maxima_block,
+                publish,
+                publish=publish,
+                use_ring_wrap=use_ring_wrap,
             )
             if cand is not None:
                 selection_block, sc_plan = size, cand
@@ -673,6 +697,7 @@ def _build_tc_kernel(
 
     lanes = info.num_lanes
     config = PACKED_FP8_MQA_CONFIG
+    # Keep PACKED_FP8_MQA_CONFIG.issue_depth (10) rather than reading env vars here.
     tiling = replace(config, key_tile=key_tile, query_tile=tile)
     tile_pages = key_tile // layout.page_size
     page_count = table_shape[-1]
@@ -738,6 +763,9 @@ def _build_tc_kernel(
         ready_hbm = rest[idx]
         idx += 1
         ack_hbm = rest[idx] if use_ring_wrap else None
+        if use_ring_wrap:
+            idx += 1
+        dummy_out = rest[idx]
 
         inits = [
             pltpu.make_async_copy(offsets_hbm, offsets_smem, init_sem),
@@ -779,6 +807,12 @@ def _build_tc_kernel(
             ack_sem=ack_sem,
             skip_short_threshold=skip_short_threshold,
         ).run()
+        # Emit a deterministic zero into dummy_out so fused_score_and_block_topk
+        # can keep tc_call live via a lossless data dependency instead of
+        # has_side_effects=True (XLA's SPMD partitioner rejects unsharded
+        # side-effecting custom-calls in 1-device-exported StableHLO).
+        ready_smem[0] = jnp.int32(0)
+        pltpu.async_copy(ready_smem, dummy_out, ready_sem).wait()
 
     return pl.kernel(
         tc_body,
@@ -786,7 +820,7 @@ def _build_tc_kernel(
         mesh=pltpu.create_tensorcore_mesh("tc"),
         scratch_types=scratch_types,
         compiler_params=pltpu.CompilerParams(
-            has_side_effects=True,
+            has_side_effects=False,
             vmem_limit_bytes=info.vmem_capacity_bytes,
             disable_bounds_checks=True,
         ),
@@ -1543,7 +1577,7 @@ def _build_sc_kernel(
         mesh=mesh,
         scratch_types=scratch_types,
         compiler_params=pltpu.CompilerParams(
-            has_side_effects=True, needs_layout_passes=False
+            has_side_effects=False, needs_layout_passes=False
         ),
         name="block_topk",
     )
@@ -1643,8 +1677,11 @@ def fused_score_and_block_topk(
     sc_out_shapes = (jax.ShapeDtypeStruct((tokens, topk), jnp.int32),)
     if publish:
         sc_out_shapes += (jax.ShapeDtypeStruct((tokens, publish), jnp.int32),)
-    tc_dummy_shape = jax.ShapeDtypeStruct((lanes,), jnp.int32)
 
+    # Tie the single-iteration while_loop predicate to all inputs and the
+    # pre-allocated ring buffers so XLA cannot fold the loop away (its body
+    # isolates per-invocation ready_h/ack_h zeroing from LICM/CSE across layers
+    # or lax.scan) or hoist either kernel ahead of input producers.
     barrier_inputs = (
         jnp.bool_(True),
         q,
@@ -1701,11 +1738,12 @@ def fused_score_and_block_topk(
         with set_xla_metadata(_scheduling_group_id=group_id):
             sc_out = sc_call(*sc_args)
             (tc_dummy,) = tc_call(*tc_args)
-        return False, sc_out, tc_dummy
+        # Bind tc_dummy[0] (always 0) into sc_out[0] via an in-place update so
+        # XLA cannot DCE the pure tc_call (optimization_barrier alone is
+        # stripped before late HloDCE).
+        sc_out = (sc_out[0].at[0, 0].add(tc_dummy[0]), *sc_out[1:])
+        return False, sc_out
 
     init_sc_out = tuple(lax.empty(s.shape, s.dtype) for s in sc_out_shapes)
-    init_tc_dummy = lax.empty(tc_dummy_shape.shape, tc_dummy_shape.dtype)
-    _, sc_out, _ = lax.while_loop(
-        lambda state: state[0], launch, (start, init_sc_out, init_tc_dummy)
-    )
+    _, sc_out = lax.while_loop(lambda state: state[0], launch, (start, init_sc_out))
     return sc_out if publish else sc_out[0]

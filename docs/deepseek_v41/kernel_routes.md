@@ -50,7 +50,8 @@ are functional paths, not redundant implementations.
 Run kernel correctness tests before full serving:
 
 ```bash
-python -m pytest tests/kernels/deepseek_v41/test_fp8_paged_mqa_logits.py \
+python -m pytest tests/kernels/deepseek_v41/test_fused_score_topk.py \
+  tests/kernels/deepseek_v41/test_fp8_paged_mqa_logits.py \
   tests/kernels/deepseek_v41/test_fp8_indexer_select.py \
   tests/models/vllm/test_dsv41_v2_decode_indexer.py
 ```
