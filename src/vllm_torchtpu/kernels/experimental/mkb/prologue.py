@@ -113,6 +113,10 @@ class StepPlan:
     # candidates' positions (jnp.tile(pos, G) padded to whole 128-row blocks with -page), i32[1, lanes]
     fold_src: jax.Array | None = None
     cand_pos: jax.Array | None = None
+    # bool[]: no request of the step in the indexer's large class (cfg.dcp4: more than block_q / G = 64 query rows).
+    # The MKB DCP 4 layer scores the small class only, so it serves exactly the steps where this holds; the caller
+    # routes the others to the served path (TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE, mkb_backbone.large_q_bound).
+    small_ok: jax.Array | None = None
     # statics
     num_tokens: int = dataclasses.field(metadata=dict(static=True), default=0)
     max_runs: int = dataclasses.field(metadata=dict(static=True), default=0)
@@ -272,7 +276,7 @@ def prologue(meta: StepMeta, *, T: int, cfg: PrologueCfg) -> StepPlan:
         work=ip.work, tile_info=ip.tile_info, seq_pages=ip.seq_pages, nwork=ip.nwork, col=ip.col, table=ip.table,
         sp=sp, words=words, attn_pos=attn_pos, attn_table=attn_table, ka_valid=ka_valid,
         local_page=stage[0], local_limit=stage[1], base=stage[2], col_rows=col_rows, fold_src=fold_src,
-        cand_pos=cand_pos, idx_opts=tuple(sorted(dict(ip.v3_options).items())) if ip.v3_options else (),
+        cand_pos=cand_pos, small_ok=jnp.logical_not(jnp.any(plan.is_large)) if cfg.dcp4 else None, idx_opts=tuple(sorted(dict(ip.v3_options).items())) if ip.v3_options else (),
         idx_slots=int(ip.slots or 0),
         num_tokens=num_tokens, max_runs=max_runs if fp4w else 0, max_tiles=small["max_tiles"],
         block_q=small["block_q"], q_pad=plan.small.keywords.get("q_pad", small["block_q"]), write_fp4=fp4w,

@@ -55,6 +55,12 @@ F32, BF16, I32, E4M3 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.float8_e4m3fn
 # [Hl, T, D]; merged attention output bf16 [T, Hl D].
 DEBUG_OUTPUTS = ("q", "kg", "vg", "iqg", "qrows", "scores", "cand", "qrot", "attn")
 # Stages in order; `upto` stops after one (the later outputs stay zero): stage-by-stage bring-up and AOT.
+# The layer scores the indexer's small class only: requests of at most block_q (128) folded rows = 64 query rows at
+# G = 2 index heads (decode requests: 8). A step holding a longer request (a prefill tail in a mixed step) takes the
+# served large branch there; the layer has no in-op fallback, so its caller routes such steps off the MKB buckets
+# (TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE with mkb_backbone.large_q_bound = LARGE_Q_BOUND; StepPlan.small_ok is the
+# per-step flag). attn_layer(check_small=True) turns the output of a step that breaks it into NaN (a loud failure, debug).
+LARGE_Q_BOUND = 128 // 2
 # AOT only: the parent's vmem_limit_bytes in MiB (bisection to Mosaic's real need; default: the estimate, cap 60).
 VMEM_LIMIT_ENV = "MKB_DCP4_VMEM_LIMIT_MIB"
 STAGES = ("rope", "kvag", "write", "idx", "cands", "attn", "oproj")
@@ -128,6 +134,33 @@ def kv_gather(dr_s, srcs, dsts, send, recv, axis, *, dcp, reps, interpret):
     return finish
 
 
+def qrows_body(iqg_v, src_v, src_s, qrows_v, hmat, *, onehot):
+    """Stage 4: the indexer's f32 query rows [G T + q_pad, D] from the gathered index q iqg_v [G, T, D] (bf16):
+    each head rotated as msa_fp4.rotate_queries (bf16), in head-major rows h T + t, then the served fold
+    (msa.fold_index_heads) by the prologue's fold_src (head-major source row of each folded row): the K25 one-hot
+    matmul (onehot: one product per row, exact; its columns permuted to the head-major rows = the same single product)
+    from src_v [G T, 1] i32 (VMEM), else the row gather (the rows staged in the pad rows' f32 space) from src_s [G T]
+    (SMEM); zero pad rows."""
+    gh, t, d = iqg_v.shape
+    nrows = gh * t
+    q_pad = qrows_v.shape[0] - nrows
+    rot = jnp.concatenate([rotate_stage.rotate_rows(iqg_v[hh], hmat) for hh in range(gh)], axis=0)
+    if onehot:
+        oh = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
+        qrows_v[pl.ds(0, nrows), :] = jnp.dot(oh, rot, preferred_element_type=F32)
+    else:
+        if q_pad < nrows:
+            raise NotImplementedError("gather fold: q_pad < G T")
+        stash = qrows_v.at[pl.ds(nrows, nrows)]
+        stash[...] = rot.astype(F32)
+
+        def grow(i, carry):
+            qrows_v[pl.ds(i, 1), :] = stash[pl.ds(src_s[i], 1), :]
+            return carry
+        lax.fori_loop(0, nrows, grow, 0)
+    qrows_v[pl.ds(nrows, q_pad), :] = jnp.zeros((q_pad, d), F32)
+
+
 def lane_barrier(sem, me, axis, dcp, interpret):
     """One barrier round over this rank's lane (the other dcp - 1 ranks) on `sem` (REGULAR, this stage's own).
     The CPU interpreter runs the ranks in lockstep and has no remote signal: no round there."""
@@ -140,13 +173,16 @@ def lane_barrier(sem, me, axis, dcp, interpret):
 
 
 def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_rank, *, row0, geom,
-               interpret=False, alias_caches=None, debug=False):
+               interpret=False, alias_caches=None, debug=False, tail=None, check_small=False, _parts=False, _share_aparts=False):
     """One c48 / c56 attention layer + o_proj per rank: plan = prologue.StepPlan (PrologueCfg dcp4, index_heads
     G), meta = (seq_lens, block_tables, cu_q_lens) for the stage parts' statics, qkv [T, nq] bf16, cos_sin [T, 64]
     bf16, qk_tab [11, D] f32, the layer's kv / index / scale caches, o_w e4m3 [Hl D, H], o_s [H] / [1, H] (power of
     two), me i32[1] this TP rank, dcp_rank i32[1] (me % dcp); row0: the layer's static scale row ->
     (xa bf16 [T, H], kv, idx, sc[, *DEBUG_OUTPUTS]). Write-through caches (alias_caches False, the TPU default):
-    the returned caches are the inputs, written in place (tie later readers to xa: optimization_barrier)."""
+    the returned caches are the inputs, written in place (tie later readers to xa: optimization_barrier).
+    tail (an EpTail, ep_tail): the EP MoE block after the o_proj in the same call (xa lands in HBM, the attention
+    phase's VMEM scope closes first); returns (*tail.out_shapes, kv, idx, sc[, debug]) = (next layer's qkv [T, nq],
+    next residual [T, H], ...)."""
     g = geom
     t, d, hl, dcp, gh = g.t, g.d, g.nq_heads, g.dcp, g.g
     nrows = gh * t
@@ -193,25 +229,62 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
     staged = [qkv, cos_sin, partner, factors, qk_tab.astype(F32), plan.fold_src.reshape(-1, 1).astype(I32),
               plan.cand_pos, plan.local_page, plan.local_limit, plan.base]
     any_ops = [*staged, plan.table, plan.attn_table, *hbm_caches((kv, idx, sc), alias), o_w, o_s_op]
-    n_sp, n_staged = len(smem_ops), len(staged)
-    cache_at = n_sp + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
+    n_staged = len(staged)
+    cache_at = len(smem_ops) + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
+    if tail is not None:
+        cache_at += len(tail.smem)
+        smem_ops += list(tail.smem)
+        any_ops += list(tail.operands)
+    n_sp = len(smem_ops)
+
+    R = []
+
+    def body(sm, ins, outs, scr, chain=None, aparts=None):
+        """The layer on its refs (scalar prefetch, inputs, outputs, scratch lists). chain = (qkv ref, residual ref):
+        this layer's qkv / tail residual come from the previous layer's outputs (layers_dcp4), not its operands."""
+        def taker(refs):
+            it = iter(refs)
+            return lambda k: [next(it) for _ in range(k)]
+        tsm, tin, tout, tscr = taker(sm), taker(ins), taker(outs), taker(scr)
+        me_s, dr_s = tsm(2)
+        runs_s = tsm(5)
+        work_s, tinfo_s, spages_s, nwork_s, col_s, src_s = tsm(6)
+        tail_smem = tsm(len(tail.smem)) if tail is not None else ()
+        staged_h = tin(n_staged)
+        itab, atab, kv_in, idx_in, sc_in, ow_h, os_h = tin(7)
+        tail_in = tin(len(tail.operands)) if tail is not None else ()
+        if chain is not None:
+            staged_h = [chain[0], *staged_h[1:]]
+            tail_in = [chain[1], *tail_in[1:]]
+        (xa_out,) = tout(1)
+        tail_out = tout(len(tail.out_shapes)) if tail is not None else ()
+        kv_r, idx_r, sc_r = tout(3) if alias else (kv_in, idx_in, sc_in)
+        dbg_out = tout(len(DEBUG_OUTPUTS)) if debug else []
+        (aparts_v,) = tout(1) if aparts is None else (aparts,)  # the stage's attention out (VMEM output: out_specs)
+        ssem, psem, gsend, grecv, bar, osem = tscr(6)
+        stage_bufs = tscr(len(stage_scr))
+        take = tscr
+        R[:] = [me_s, dr_s, runs_s, work_s, tinfo_s, spages_s, nwork_s, col_s, src_s, staged_h, itab, atab, kv_r,
+                idx_r, sc_r, ow_h, os_h, xa_out, dbg_out, aparts_v, ssem, psem, gsend, grecv, bar, osem, stage_bufs]
+        if scoped_attn:  # the attention phase's VMEM in one scope, closed before the tail (peak = max, not sum)
+            pl.run_scoped(attn_phase, *attn_vmem)
+        else:
+            attn_phase(*take(len(attn_vmem)))
+        if tail is not None:  # the EP MoE block on the o_proj partial (xa_out: HBM), then the next layer's qkv
+            tail.run(xa_out, tail_smem, tail_in, tail_out, bar.at[2])
+        return tail_out, aparts_v
 
     def parent(*refs):
-        it = iter(refs)
-        take = lambda k: [next(it) for _ in range(k)]  # noqa: E731
-        me_s, dr_s = take(2)
-        runs_s = take(5)
-        work_s, tinfo_s, spages_s, nwork_s, col_s, src_s = take(6)
-        staged_h = take(n_staged)
-        itab, atab, kv_in, idx_in, sc_in, ow_h, os_h = take(7)
-        (xa_out,) = take(1)
-        kv_r, idx_r, sc_r = take(3) if alias else (kv_in, idx_in, sc_in)
-        dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
-        (aparts_v,) = take(1)  # the stage's attention out (a VMEM output: see the out_specs)
-        (qkv_v, cs_v, pa_v, fa_v, qt_v, src_v, cpos_v, lp_v, ll_v, base_v, ssem) = take(n_staged + 1)
+        n_out = len(t_out)
+        body(refs[:n_sp], refs[n_sp:n_sp + len(any_ops)], refs[n_sp + len(any_ops):n_sp + len(any_ops) + n_out],
+             refs[n_sp + len(any_ops) + n_out:])
+
+    def attn_phase(*bufs):
+        (qkv_v, cs_v, pa_v, fa_v, qt_v, src_v, cpos_v, lp_v, ll_v, base_v) = bufs[:n_staged]
         (q_v, k_v, v_v, iq_v, ik_v, kg_v, vg_v, iqg_v, kw_v, vw_v, scores_v, cand_v, qrot_v, attn_v, had_v, xa_v,
-         ow_v, os_v, psem, gsend, grecv, bar, osem) = take(23)
-        stage_bufs = take(len(stage_scr))
+         ow_v, os_v) = bufs[n_staged:]
+        (me_s, dr_s, runs_s, work_s, tinfo_s, spages_s, nwork_s, col_s, src_s, staged_h, itab, atab, kv_r, idx_r,
+         sc_r, ow_h, os_h, xa_out, dbg_out, aparts_v, ssem, psem, gsend, grecv, bar, osem, stage_bufs) = R
         axis.me_ref = me_s
         st = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(zip(
             staged_h, (qkv_v, cs_v, pa_v, fa_v, qt_v, src_v, cpos_v, lp_v, ll_v, base_v)))]
@@ -251,27 +324,8 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
         if upto >= 3:
             # 4. - 6. q rows, indexer (resident scores, scoped together) and the folded rows' score-row gather
             def idx_region(qrows_v, out_v, *scr):
-                # index q per head, rotated (bf16, as msa_fp4.rotate_queries), head-major rows h T + t
-                rot = jnp.concatenate([rotate_stage.rotate_rows(iqg_v[hh], hmat) for hh in range(gh)], axis=0)
-                if onehot:
-                    # the served K25 one-hot matmul (one product per row: exact; the columns permuted to the
-                    # head-major rows, the same single product)
-                    w_src.wait()
-                    oh = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
-                    qrows_v[pl.ds(0, nrows), :] = jnp.dot(oh, rot, preferred_element_type=F32)
-                else:
-                    # the served row gather: rot staged in the q rows' f32 tail, then row by row
-                    w_src.wait()
-                    tail = qrows_v.at[pl.ds(nrows, nrows)] if plan.q_pad >= nrows else None
-                    if tail is None:
-                        raise NotImplementedError("gather fold: q_pad < G T")
-                    tail[...] = rot.astype(F32)
-
-                    def grow(i, carry):
-                        qrows_v[pl.ds(i, 1), :] = tail[pl.ds(src_s[i], 1), :]
-                        return carry
-                    lax.fori_loop(0, nrows, grow, 0)
-                qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+                w_src.wait()
+                qrows_body(iqg_v, src_v, src_s, qrows_v, hmat, onehot=onehot)
                 if debug:
                     dbg["qrows"] = qrows_v
                     cpq = pltpu.make_async_copy(qrows_v, dbg_out[DEBUG_OUTPUTS.index("qrows")], osem.at[1])
@@ -332,7 +386,7 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
         for c in cps:
             c.wait()
 
-    staged_scratch = [pltpu.VMEM(tuple(x.shape), x.dtype) for x in staged] + [pltpu.SemaphoreType.DMA((n_staged,))]
+    staged_scratch = [pltpu.VMEM(tuple(x.shape), x.dtype) for x in staged]
     persist = [
         pltpu.VMEM((hl, t, d), BF16),                      # q
         *[pltpu.VMEM((t, d), BF16)] * 4,                   # k, v, iq, ik
@@ -345,14 +399,20 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
         pltpu.VMEM((d, d), BF16),                          # hadamard (the stage's unrotation)
         pltpu.VMEM((t, g.h), BF16),                        # o_proj out
         pltpu.VMEM(tuple(o_w.shape), o_w.dtype), pltpu.VMEM(tuple(o_s_op.shape), o_s_op.dtype),
-        pltpu.SemaphoreType.DMA((2,)),
+    ]
+    sems = [
+        pltpu.SemaphoreType.DMA((n_staged,)), pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((3, dcp)), pltpu.SemaphoreType.DMA((3, dcp)),  # kv gather send / recv
-        pltpu.SemaphoreType.REGULAR((2,)),                 # barrier rounds: kv gather, stage
+        pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: kv gather, stage, Kernel A (tail)
         pltpu.SemaphoreType.DMA((2,)),
     ]
+    attn_vmem = staged_scratch + persist
+    # TPU: the attention phase is one scope (its buffers free for the tail); the interpreter: parent scratch (its
+    # run_scoped discharge refuses some of the stages' scratch writes, and VMEM does not matter there).
+    scoped_attn = not interpret
     lse_shape = pltpu.VMEM(tuple(sp.out_shape[2].shape), sp.out_shape[2].dtype)
     stage_scr = [lse_shape, *stage.shapes([], [], sp.scratch)] if interpret else []
-    scratch = staged_scratch + persist + stage_scr
+    scratch = sems + stage_scr + ([] if scoped_attn else attn_vmem)
     persist_bytes = _bytes(staged) + _bytes(persist)
     idx_bytes = indexer_loop.scratch_shapes(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype,
                                             block_q=plan.block_q, pages_per_step=plan.pages_per_step,
@@ -360,12 +420,17 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
         + _bytes([idx_out, qrows_shape])
     stage_bytes = sp.vmem_bytes
     cand_bytes = cp["vmem_bytes"]
-    vmem = min(persist_bytes + max(idx_bytes, stage_bytes, cand_bytes) + (8 << 20), 60 << 20)
+    vmem = persist_bytes + max(idx_bytes, stage_bytes, cand_bytes) + (8 << 20)
+    if tail is not None:
+        vmem = max(vmem, tail.vmem + (8 << 20))
+    vmem = min(vmem, 60 << 20)
     if os.environ.get(VMEM_LIMIT_ENV):  # AOT VMEM bisection only: the smallest limit that compiles
         vmem = int(float(os.environ[VMEM_LIMIT_ENV]) * (1 << 20))
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
-    t_out = [jax.ShapeDtypeStruct((t, g.h), BF16)]
+    t_out = [jax.ShapeDtypeStruct((t, g.h), BF16)]  # xa (with a tail: its HBM staging, not returned)
+    if tail is not None:
+        t_out += list(tail.out_shapes)
     cache_out = len(t_out)
     if alias:
         t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
@@ -377,8 +442,13 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
     # The stage's attention output [G Hg, T, D] bf16 (unused after the stage): a VMEM output, not scratch. The served
     # attention body stores 8-row tiles at dynamic offsets, which Mosaic proves aligned in an operand's layout but
     # not in a scratch buffer's (bf16 scratch takes (16, 128) tiles); the standalone stage has it as an output too.
-    t_out.append(sp.out_shape[1])
+    if not _share_aparts:
+        t_out.append(sp.out_shape[1])
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+    if _parts:  # layers_dcp4: this layer's pieces for a multi-layer parent
+        return dict(smem=smem_ops, ops=any_ops, outs=t_out, scratch=scratch, body=body, vmem=vmem, alias=alias,
+                    cache_at=cache_at, cache_out=cache_out, nt=0 if tail is None else len(tail.out_shapes),
+                    caches=(kv, idx, sc), debug=debug, name=f"t{t}")
     call = pl.pallas_call(
         parent,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -386,13 +456,24 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
             out_specs=[anyspec] * (len(t_out) - 1) + [vmem_spec], scratch_shapes=scratch),
         out_shape=t_out,
         input_output_aliases={cache_at + i: cache_out + i for i in range(3)} if alias else {},
-        # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
+        # Every barrier round has its own REGULAR semaphore (the lane rounds and Kernel A's 8-rank round of the tail
+        # never share one: layer.barrier), so no collective id.
         compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=vmem,
                                              disable_bounds_checks=True, disable_semaphore_checks=True),
         interpret=True if interpret else False,
         name=f"mkb_dcp4_attn-t{t}",
     )
-    res = call(*smem_ops, *any_ops)[:-1]
+    res = list(call(*smem_ops, *any_ops)[:-1])
+    if check_small:  # LARGE_Q_BOUND: a step the layer does not serve reads as NaN, never as plausible numbers
+        k = 1 if tail is not None else 0
+        res[k] = jnp.where(plan.small_ok, res[k], jnp.asarray(jnp.nan, res[k].dtype))
+    if tail is not None:
+        nt = len(tail.out_shapes)
+        res = res[1:]
+        xa, rest = tuple(res[:nt]), list(res[nt:])
+        caches = rest[:3] if alias else [kv, idx, sc]
+        dbg = rest[3:] if alias else rest
+        return (*xa, *caches, *dbg)
     xa, rest = res[0], list(res[1:])
     caches = rest[:3] if alias else [kv, idx, sc]
     dbg = rest[3:] if alias else rest
@@ -410,3 +491,136 @@ class _IdxPlan:
         self.pages_per_step = plan.pages_per_step
         self.slots = plan.idx_slots
 
+
+
+@dataclasses.dataclass(frozen=True)
+class EpTail:
+    """The EP MoE block (mkb.ep_layer.ep_moe's body) as the tail of attn_layer's call: smem (layer [1] i32,
+    [the AR layout table]), operands (ep_moe's 15 ANY operands after xa, then the qkvn triple), out_shapes (next qkv,
+    next residual). run() is ep_layer._parent on the staged o_proj partial (HBM: KA scope o reads it there)."""
+    ep: object
+    smem: tuple
+    operands: tuple
+    out_shapes: tuple
+    ovl: frozenset
+    vmem: int
+    collective_id: object
+
+    def run(self, xa_hbm, smem, ins, outs, bar_sem):
+        from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
+        from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+        from vllm_torchtpu.kernels.experimental.mkb.layer import barrier
+        l0_s, tab = smem[0], list(smem[1:])
+        with barrier(mk, bar_sem):  # Kernel A's entry round on its own REGULAR semaphore
+            ep_layer._parent(l0_s, *tab, xa_hbm, *ins, *outs, ep=self.ep, qkvn=True, ovl=self.ovl)
+
+
+def ep_tail(t, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, layer, qkv_next, *,
+            n, rank_axis="x", num_experts, local, topk=4, routed_scale=2.0, eps=1e-6, chunk=1536, slots=3,
+            skip_padded=True, valid=None, ar=None, ar_tab=None, interpret=False, overlap=None, scope=None,
+            row_chunk=None, ka_scope="o+a+y", qkvn_form=None, qkvn_eps=1e-6, qkvn_late=None):
+    """The EpTail of one c48 / c56 layer: ep_layer.ep_moe's arguments (no redundant experts: groups == local,
+    moves none; ar / ar_tab its AR form) with qkv_next = (nw2 [H], wq [H, Nq] e4m3, sq [Nq]); qkvn_form default the
+    bucket's served qkv path (ep_layer.serving_qkvn_form)."""
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    from vllm_torchtpu.kernels.experimental.mkb import ep_routed as epr
+    h = residual.shape[1]
+    e = gate_w.shape[0]
+    form, tab = None, None
+    if ar not in (None, "flat"):
+        assert ar_tab is not None, f"ep_tail: ar={ar!r} needs ar_tab"
+        form, tab = (ar[5:] if ar.startswith("hier_") else ar), jnp.asarray(ar_tab, I32)
+    if qkvn_form is None:
+        qkvn_form = ep_layer.serving_qkvn_form(t, qkv_next[1].shape[1], h)
+    ep = ep_layer.ep_stage(n=n, t=t, h=h, f=w2.shape[2], e=e, is2=sh_w1.shape[1], num_experts=num_experts,
+                           local=local, groups=local, num_moves=0, rank_axis=rank_axis, topk=topk,
+                           routed_scale=routed_scale, eps=eps, chunk=chunk, slots=slots, gate_dtype=gate_w.dtype,
+                           sw_dtype=sh_w1.dtype, nq=qkv_next[1].shape[1], qkvn_eps=qkvn_eps,
+                           scale_pairs=s13.dtype == I32, refine=0, skip_padded=skip_padded, hier=form,
+                           interpret=interpret, scope=scope, qkvn_late=qkvn_late, row_chunk=row_chunk,
+                           ka_scope=ka_scope, qkvn_form=qkvn_form)
+    mask = jnp.ones((t, 1), F32) if valid is None else (jnp.arange(t)[:, None] < valid).astype(F32)
+    moves = jnp.zeros((w13.shape[0], 2), I32)
+    nw2, wq, sq = qkv_next
+    nq = wq.shape[1]
+    ops = (residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
+           sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, w13, s13, w2, s2,
+           moves, nw2.reshape(1, h).astype(F32), wq, sq.reshape(1, nq).astype(F32))
+    smem = (jnp.reshape(layer, (1,)).astype(I32),) + (() if tab is None else (tab,))
+    outs = (jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, h), BF16))
+    vmem = ep.ka_parts.vmem_used + ep.sparts["vmem_bytes"]
+    return EpTail(ep=ep, smem=smem, operands=ops, out_shapes=outs, ovl=epr.overlap_knobs(overlap, t), vmem=int(vmem),
+                  collective_id=ep.ka_parts.collective_id)
+
+
+def layers_dcp4(layer_args, *, geom, interpret=False):
+    """nl consecutive c48 / c56 layers (attention + EP tail + next qkv each) in ONE call: layer_args = per layer the
+    attn_layer arguments as a dict (plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_rank, row0,
+    tail; the layers' own weights / caches / EP tails). Layer i + 1 reads layer i's next qkv and next residual
+    (HBM outputs of the call) in place of its own qkv / residual operands (layer 0's are the call's inputs; the
+    others' are ignored). Statically unrolled; every layer's scratch is the same set (the layers share shapes), each
+    layer's attention phase is its own scope. Returns (qkv after the last layer, residual, per-layer caches...)."""
+    assert all(a.get("tail") is not None for a in layer_args), "layers_dcp4: every layer with its EP tail"
+    nl = len(layer_args)
+    Ls = []
+    for i, a in enumerate(layer_args):
+        a = dict(a)
+        if i:  # its qkv / residual operands are replaced by the chain: stand in layer 0's (no new operands)
+            a["qkv"] = layer_args[0]["qkv"]
+        args = [a.pop(n) for n in ("plan", "meta", "qkv", "cos_sin", "qk_tab", "kv", "idx", "sc", "o_w", "o_s", "me",
+                                   "dcp_rank")]
+        # the stage's attention-out VMEM output: layer 0's, shared by the others (one XLA VMEM buffer, not nl)
+        Ls.append(attn_layer(*args, geom=geom, interpret=interpret, _parts=True, _share_aparts=i > 0, **a))
+    L0 = Ls[0]
+    assert all(len(L["scratch"]) == len(L0["scratch"]) for L in Ls)
+    n_sm = [len(L["smem"]) for L in Ls]
+    n_in = [len(L["ops"]) for L in Ls]
+    n_out = [len(L["outs"]) for L in Ls]
+    smem = [x for L in Ls for x in L["smem"]]
+    ops = [x for L in Ls for x in L["ops"]]
+    outs = [x for L in Ls for x in L["outs"]]
+    nsm, nin, nout = sum(n_sm), sum(n_in), sum(n_out)
+
+    def parent(*refs):
+        sm, ins, os_, scr = refs[:nsm], refs[nsm:nsm + nin], refs[nsm + nin:nsm + nin + nout], refs[nsm + nin + nout:]
+        a = b = c = 0
+        chain = aparts = None
+        for i, L in enumerate(Ls):
+            tail_out, aparts = L["body"](sm[a:a + n_sm[i]], ins[b:b + n_in[i]], os_[c:c + n_out[i]], scr,
+                                         chain=chain, aparts=aparts)
+            chain = (tail_out[0], tail_out[1])
+            a, b, c = a + n_sm[i], b + n_in[i], c + n_out[i]
+
+    out_specs = []
+    for i, L in enumerate(Ls):
+        out_specs += [pl.BlockSpec(memory_space=pl.ANY)] * (len(L["outs"]) - (i == 0))
+        if i == 0:
+            out_specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
+    aliases = {}
+    if L0["alias"]:
+        off_in, off_out = 0, 0
+        for i, L in enumerate(Ls):
+            for j in range(3):
+                aliases[sum(n_sm) + off_in + (L["cache_at"] - n_sm[i]) + j] = off_out + L["cache_out"] + j
+            off_in += n_in[i]
+            off_out += n_out[i]
+    call = pl.pallas_call(
+        parent,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=nsm, grid=(1,), in_specs=[pl.BlockSpec(memory_space=pl.ANY)] * nin,
+            out_specs=out_specs, scratch_shapes=L0["scratch"]),
+        out_shape=outs, input_output_aliases=aliases,
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=max(L["vmem"] for L in Ls),
+                                             disable_bounds_checks=True, disable_semaphore_checks=True),
+        interpret=True if interpret else False,
+        name=f"mkb_dcp4_layers-l{nl}-{L0['name']}",
+    )
+    res = call(*smem, *ops)
+    c = 0
+    caches = []
+    for i, L in enumerate(Ls):
+        r = res[c:c + n_out[i]]
+        caches += list(r[1 + L["nt"]:1 + L["nt"] + 3]) if L["alias"] else list(L["caches"])
+        last = r[1:1 + L["nt"]]
+        c += n_out[i]
+    return (*last, *caches)

@@ -818,6 +818,9 @@ def large_q_bound(plan: Any) -> int | None:
     kind = getattr(plan, "attn_kind", None)
     if kind == "c32ns":
         return LARGE_CLASS_ROWS
+    if kind == "dcp4":  # the c48 / c56 DCP 4 layer (mkb.dcp4_layer): G = 2 index heads folded per request
+        from vllm_torchtpu.kernels.experimental.mkb import dcp4_layer
+        return dcp4_layer.LARGE_Q_BOUND
     if kind != "c32split":
         return None
     lanes = next((k[1].lanes for k in getattr(plan, "ops", {}) if isinstance(k, tuple) and len(k) == 2

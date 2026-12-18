@@ -814,3 +814,99 @@ def mkb_attn_dcp4(t, cfg):
                   family="dcp4_mkb_attn", meta=meta)
     return case
 
+
+
+# ---- MKB c48 / c56 full layer: DCP 4 attention + EP MoE block + next qkv in one call (S6) ----------------------
+# Served per-rank geometry: H 6144, F 3072 (EP: 16 local experts of 128, no redundant experts), shared slice 384,
+# bf16 router copy, bf16-pair expert scales, qkv Nq 1536. EP block config (da's c48 mb, 12-18): MKB_KA_SCOPE o+y at
+# T96 / T128 / T192, o+a+y at T256 / T288; MKB_EP_SCOPE x+a+g+r+p+k (stream chunk 1536: no c768); routed row chunks of
+# 96 (128 where 96 does not divide T); slots 3; AR rh_bf16@4; overlap a+b2+d; qkvn late; the bucket's served qkv
+# form. Env overrides (AOT sweeps): MKB_L_KA, MKB_L_SCOPE, MKB_L_SLOTS, MKB_L_AR, MKB_L_RC ("<T>=<n>;*=<n>").
+KA_SCOPE_C48 = "96=o+y;128=o+y;192=o+y;*=o+a+y"
+EP_SCOPE_C48 = "x+a+g+r+p+k"
+EP_E, EP_LOCAL, EP_F, EP_IS, NQ = 128, 16, 3072, 384, 1536
+
+
+def _per_t(spec, t, default):
+    if not spec:
+        return default
+    if "=" not in spec:
+        return spec
+    table = dict(x.split("=", 1) for x in spec.split(";") if x)
+    return table.get(str(t), table.get("*", default))
+
+
+def rc_for(t):
+    return 96 if t % 96 == 0 else 128
+
+
+def mkb_layer_dcp4(t, cfg):
+    import os
+    case = mkb_attn_dcp4(t, cfg)
+    cfg = case.cfg
+    n = cfg.n
+    h, f, e, loc, is_ = H_MODEL, EP_F, EP_E, EP_LOCAL, EP_IS
+    FP4, E4M3 = jnp.float4_e2m1fn, jnp.float8_e4m3fn
+    ops = list(case.operands) + [
+        C.Operand("res", (t, h), BF16, True, C.normal(1.0)),
+        C.Operand("norm_w", (h,), F32, False, C.normal(0.1, 1.0)),
+        C.Operand("gate_w", (e, h), BF16, False, C.normal(0.05), weight=True),
+        C.Operand("bias", (e,), F32, False, C.normal(0.01)),
+        C.Operand("sh_w1", (h, 2 * is_), E4M3, True, C.normal(1.0), weight=True),
+        C.Operand("sh_s1", (2 * is_,), BF16, False, C.const(2.0 ** -10)),
+        C.Operand("sh_w2", (is_, h), E4M3, True, C.normal(1.0), weight=True),
+        C.Operand("sh_s2", (h,), BF16, False, C.const(2.0 ** -10)),
+        C.Operand("w13", (loc, h, 2 * f), FP4, True, C.normal(1.0), weight=True),
+        C.Operand("s13", (loc, h // 128, 1, f), I32, True, C.const(0), weight=True),
+        C.Operand("w2", (loc, f, h), FP4, True, C.normal(1.0), weight=True),
+        C.Operand("s2", (loc, f // 128, 1, h // 2), I32, True, C.const(0), weight=True),
+        C.Operand("nw2", (h,), F32, False, C.normal(0.1, 1.0)),
+        C.Operand("wq", (h, NQ), E4M3, True, C.normal(1.0), weight=True),
+        C.Operand("sq", (NQ,), F32, False, C.const(2.0 ** -10))]
+    ka = _per_t(os.environ.get("MKB_L_KA", ""), t, _per_t(KA_SCOPE_C48, t, ""))
+    scope = _per_t(os.environ.get("MKB_L_SCOPE", ""), t, EP_SCOPE_C48)
+    slots = int(_per_t(os.environ.get("MKB_L_SLOTS", ""), t, "3"))
+    ar = _per_t(os.environ.get("MKB_L_AR", ""), t, "rh_bf16@4")
+    rc = int(_per_t(os.environ.get("MKB_L_RC", ""), t, str(rc_for(t))))
+    attn_fn = case.fn
+    upto = case.meta["upto"]
+
+    def fn(o):
+        from vllm_torchtpu.kernels.experimental.mkb import c32b_mb_tab, dcp4_layer, layer
+        from vllm_torchtpu.kernels.experimental.mkb import prologue as pro
+        sl, bt, cu, dist = _meta(o)
+        me = lax.axis_index("x").reshape(1).astype(I32)
+        dr = lax.rem(me, DCP)
+        kv, idx, sc = o["kv_00"], o["idx_00"], o[_scale(0)]
+        pcfg = pro.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=DCP, dcp4=True, index_heads=G,
+                               decode_rows=cfg.decode_rows)
+        m = pro.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
+                         positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=o["cos_sin"])
+        plan = pro.prologue(m, T=t, cfg=pcfg)
+        nl = int(os.environ.get("MKB_L_NL", "1"))
+        mk_tail = lambda: dcp4_layer.ep_tail(  # noqa: E731
+            t, o["res"], o["norm_w"], o["gate_w"], o["bias"], o["sh_w1"], o["sh_s1"], o["sh_w2"], o["sh_s2"],
+            o["w13"][None], o["s13"][None], o["w2"][None], o["s2"][None], jnp.zeros((), I32),
+            (o["nw2"], o["wq"], o["sq"]), n=n, rank_axis="x", num_experts=e, local=loc, chunk=1536, slots=slots,
+            ar=ar, ar_tab=None if ar == "flat" else c32b_mb_tab.canonical_tab(ar, n), interpret=cfg.interpret,
+            overlap="a,b2,d", scope=scope, row_chunk=rc if rc < t else None, ka_scope=ka, qkvn_late=True)
+        if nl > 1:  # NL layers in one call (the same weights / caches per layer: a VMEM / compile check)
+            la = [dict(plan=plan, meta=(sl, bt, cu), qkv=o["qkv"], cos_sin=o["cos_sin"], qk_tab=o["qkt_00"], kv=kv,
+                       idx=idx, sc=sc, o_w=o["wo_00"], o_s=o["so_00"], me=me, dcp_rank=dr, row0=_row0(i),
+                       tail=mk_tail()) for i in range(nl)]
+            q2, r2, *cs = dcp4_layer.layers_dcp4(la, geom=dcp4_layer.Dcp4Geom(t=t, h=h, upto=upto),
+                                                 interpret=cfg.interpret)
+            q2, r2, kv, idx, sc = lax.optimization_barrier((q2, r2, *cs[:3]))
+            return {"o": q2, "res_next": r2, "kv_00": kv, "idx_00": idx, _scale(0): sc}
+        tail = mk_tail()
+        q2, r2, kv, idx, sc = layer.layers_call(
+            dcp4_layer.Dcp4Geom(t=t, h=h, upto=upto), 1, moe=layer.ATTN_DCP4, interpret=cfg.interpret,
+            dcp4=dict(plan=plan, meta=(sl, bt, cu), qkv=o["qkv"], cos_sin=o["cos_sin"], qk_tab=o["qkt_00"], kv=kv,
+                      idx=idx, sc=sc, o_w=o["wo_00"], o_s=o["so_00"], me=me, dcp_rank=dr, row0=_row0(0), tail=tail))
+        q2, r2, kv, idx, sc = lax.optimization_barrier((q2, r2, kv, idx, sc))
+        return {"o": q2, "res_next": r2, "kv_00": kv, "idx_00": idx, _scale(0): sc}
+
+    del attn_fn
+    meta = dict(case.meta, variant="mkb_layer", ka=ka, scope=scope, slots=slots, ar=ar, rc=rc)
+    return C.Case("mkb_layer_dcp4", t, cfg, ops, fn, ("o", "res_next", "kv_00", "idx_00", _scale(0)), {},
+                  compare=("o",), family="dcp4_mkb_layer", meta=meta)
