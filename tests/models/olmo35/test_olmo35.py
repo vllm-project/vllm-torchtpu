@@ -398,20 +398,14 @@ def test_tpu_config_keeps_prefix_caching_only_with_the_unified_pool(
     ],
     ids=["speculative", "kv_connector", "context_parallel"],
 )
-def test_tpu_config_rejects_unsupported_features(monkeypatch, overrides, match):
-    monkeypatch.setattr(
-        gdn_pool_layout, "unified_kv_layout_enabled_for_architecture", lambda a: False
-    )
+def test_tpu_config_rejects_unsupported_features(overrides, match):
     with pytest.raises(NotImplementedError, match=match):
         config_mod.TPUOlmo35Config.verify_and_update_config(
             _tpu_config_vllm_config(**overrides)
         )
 
 
-def test_tpu_config_allows_the_decode_bench_connector(monkeypatch):
-    monkeypatch.setattr(
-        gdn_pool_layout, "unified_kv_layout_enabled_for_architecture", lambda a: False
-    )
+def test_tpu_config_allows_the_decode_bench_connector():
     config_mod.TPUOlmo35Config.verify_and_update_config(
         _tpu_config_vllm_config(
             kv_transfer_config=SimpleNamespace(kv_connector="DecodeBenchConnector")
