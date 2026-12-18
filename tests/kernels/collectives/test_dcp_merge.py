@@ -267,3 +267,36 @@ def test_gather_heads_valid_rows(mesh, n_valid):
         mesh, [q], lambda rank, q: jax.lax.all_gather(q, "dcp", axis=1, tiled=True)
     )
     assert np.array_equal(got[:, :, :n_valid], want[:, :, :n_valid])
+
+
+def test_sharded_forms_run_as_jax_op_bodies():
+    """The global-form functions the jax_ops wrap, called positionally with
+    their annotated signature, on a mesh whose DCP axis has one rank (a
+    static rank per process, as the ops build it): shapes and the identity
+    merge of one rank."""
+    import inspect
+
+    if len(jax.devices()) < 8:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    mesh = Mesh(np.array(jax.devices()[:8]).reshape(8, 1), ("lane", "dcp"))
+    gather = dcp_merge.sharded_gather_heads(mesh, 0, "dcp", interpret=True)
+    merge = dcp_merge.sharded_exchange_merge(mesh, 0, "dcp", interpret=True)
+    for fn in (gather, merge):
+        sig = inspect.signature(fn)
+        assert all(p.annotation is jax.Array for p in sig.parameters.values())
+        assert sig.return_annotation is jax.Array
+    t = 64
+    rng = np.random.default_rng(3)
+    q = jnp.asarray(rng.standard_normal((t, H, D)), BF16)
+    nv = jnp.array([40], jnp.int32)
+    got = jax.jit(gather)(q, nv)
+    assert got.shape == (t, H, D)
+    assert np.array_equal(np.asarray(got)[:40], np.asarray(q)[:40])
+    ctx_out = jnp.asarray(rng.standard_normal((t, H, D)), BF16)
+    ctx_lse = jnp.zeros((t, H), BF16)
+    new_out = jnp.asarray(rng.standard_normal((t, H, D)), BF16)
+    new_lse = jnp.full((t, H), -jnp.inf, BF16)
+    out = np.asarray(jax.jit(merge)(ctx_out, ctx_lse, new_out, new_lse, nv))
+    assert out.shape == (t, H, D)
+    np.testing.assert_array_equal(out[:40], np.asarray(ctx_out)[:40])
+    np.testing.assert_array_equal(out[40:], 0.0)

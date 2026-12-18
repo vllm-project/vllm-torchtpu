@@ -38,8 +38,8 @@ from vllm_torchtpu.distributed.dcp import (
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.collectives.dcp_merge import (
     MAX_MERGE_ROWS,
-    dcp_exchange_merge,
-    dcp_gather_heads,
+    sharded_exchange_merge,
+    sharded_gather_heads,
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as _batched_rpa_configs,
@@ -288,19 +288,9 @@ def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
     mesh = get_or_create_dcp_mesh()
     rank_local = P(DCP_AXIS_NAME)
     replicated = P()
-
-    def gather_fn(query: jax.Array, n_valid: jax.Array) -> jax.Array:
-        return jax.shard_map(
-            functools.partial(dcp_gather_heads, rank=dcp_rank, axis=DCP_AXIS_NAME),
-            mesh=mesh,
-            in_specs=(rank_local, replicated),
-            out_specs=rank_local,
-            check_vma=False,
-        )(query, n_valid=n_valid)
-
     gather = pallas.jax_op(
         "pallas::dcp_gather_heads",
-        gather_fn,
+        sharded_gather_heads(mesh, dcp_rank, DCP_AXIS_NAME),
         mesh=mesh,
         input_partition_specs=(rank_local, replicated),
         output_partition_specs=(rank_local,),
@@ -310,36 +300,9 @@ def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
             (q.shape[0], q.shape[1] * dcp_world_size, q.shape[2])
         )
     )
-
-    def merge_fn(
-        ctx_out: jax.Array,
-        ctx_lse: jax.Array,
-        new_out: jax.Array,
-        new_lse: jax.Array,
-        n_valid: jax.Array,
-    ) -> jax.Array:
-        def local(ctx_out, ctx_lse, new_out, new_lse, n_valid):
-            return dcp_exchange_merge(
-                ctx_out,
-                ctx_lse,
-                new_out,
-                new_lse,
-                rank=dcp_rank,
-                axis=DCP_AXIS_NAME,
-                n_valid=n_valid,
-            )
-
-        return jax.shard_map(
-            local,
-            mesh=mesh,
-            in_specs=(*(rank_local,) * 4, replicated),
-            out_specs=rank_local,
-            check_vma=False,
-        )(ctx_out, ctx_lse, new_out, new_lse, n_valid)
-
     merge = pallas.jax_op(
         "pallas::dcp_exchange_merge",
-        merge_fn,
+        sharded_exchange_merge(mesh, dcp_rank, DCP_AXIS_NAME),
         mesh=mesh,
         input_partition_specs=(*(rank_local,) * 4, replicated),
         output_partition_specs=(rank_local,),

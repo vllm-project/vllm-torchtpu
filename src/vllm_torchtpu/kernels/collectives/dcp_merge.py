@@ -29,6 +29,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.collectives import (
     axis_all_gather,
@@ -225,3 +226,49 @@ def dcp_exchange_merge(
         interpret=interpret,
     )
     return merged.reshape(num_tokens, heads, head_dim)
+
+
+def sharded_gather_heads(mesh, rank: int, axis: str, *, interpret: bool = False):
+    """`dcp_gather_heads` over `mesh`, in the global form a jax_op runs:
+    ``query`` [R * T, H, D] holds each rank's block along `axis`, ``n_valid``
+    int32 [1] is replicated; returns [R * T, R * H, D]."""
+    local, replicated = P(axis), P()
+
+    def fn(query: jax.Array, n_valid: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            lambda q, nv: dcp_gather_heads(
+                q, rank, axis, n_valid=nv, interpret=interpret
+            ),
+            mesh=mesh,
+            in_specs=(local, replicated),
+            out_specs=local,
+            check_vma=False,
+        )(query, n_valid)
+
+    return fn
+
+
+def sharded_exchange_merge(mesh, rank: int, axis: str, *, interpret: bool = False):
+    """`dcp_exchange_merge` over `mesh`, in the global form a jax_op runs:
+    the four partial operands hold each rank's block along `axis`,
+    ``n_valid`` int32 [1] is replicated; returns [R * T, H, D]."""
+    local, replicated = P(axis), P()
+
+    def fn(
+        ctx_out: jax.Array,
+        ctx_lse: jax.Array,
+        new_out: jax.Array,
+        new_lse: jax.Array,
+        n_valid: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            lambda co, cl, no, nl, nv: dcp_exchange_merge(
+                co, cl, no, nl, rank, axis, n_valid=nv, interpret=interpret
+            ),
+            mesh=mesh,
+            in_specs=(local, local, local, local, replicated),
+            out_specs=local,
+            check_vma=False,
+        )(ctx_out, ctx_lse, new_out, new_lse, n_valid)
+
+    return fn
