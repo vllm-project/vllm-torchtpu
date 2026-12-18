@@ -352,6 +352,36 @@ def test_a_biased_draft_head_keeps_the_per_tp_group_head(monkeypatch):
     )
 
 
+def test_a_lora_draft_head_keeps_the_per_tp_group_head(monkeypatch):
+    """top_tokens keeps an lm_head LoRA delta by taking the argmax of the LoRA
+    processor's own logits; behind the slices' processor the call would reach
+    the base layer's head and drop it. So a draft whose logits processor is
+    vLLM's LoRA wrapper keeps the per-TP-group head on every rank of a layout
+    that would otherwise take the slices, and its greedy tokens are the
+    wrapper's argmax."""
+    from unittest.mock import MagicMock
+
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
+    shards = _tp_shards(torch.randn(64, 8).to(torch.bfloat16), 2, 4)
+    lora = _Owner(shards[0])
+    logits = torch.zeros(3, shards[0].weight.shape[0])
+    logits[torch.arange(3), torch.tensor([5, 0, 9])] = 1.0
+    # Specced on the wrapper class, which has no get_top_tokens of its own: a
+    # call to it would raise instead of reaching a base layer.
+    processor = MagicMock(spec=LogitsProcessorWithLoRA, return_value=logits)
+    lora.logits_processor = processor
+    warnings = []
+    monkeypatch.setattr(gtt.logger, "warning", lambda msg, *a: warnings.append(msg % a))
+    for d in range(4):
+        _patch_groups(monkeypatch, 4, 2, d, 0, None, None)
+        assert gtt.vocab_parallel_draft_owner(lora) is lora
+    assert len(warnings) == 4 and all("LoRA" in w for w in warnings)
+
+    hidden = torch.randn(3, 8).to(torch.bfloat16)
+    assert gtt.top_tokens(lora, hidden).tolist() == [[5], [0], [9]]
+
+
 def test_the_proxy_processor_owns_the_vocab_parallel_argmax(monkeypatch):
     """The draft reaches the vocab-parallel argmax through its owner proxy's
     processor; the patched LogitsProcessor.get_top_tokens, which every model

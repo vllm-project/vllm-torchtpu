@@ -1069,7 +1069,8 @@ def _vocab_parallel_draft_top_tokens(
 def vocab_parallel_draft_owner(owner: torch.nn.Module) -> torch.nn.Module:
     """``owner`` with its BF16 head replaced by a ``_VocabParallelDraftHead``
     when the DP / EP / TP group sizes allow it (EP group = DP x TP, TP shard
-    divisible by DP); ``owner`` unchanged otherwise. The EP group must order
+    divisible by DP) and the head has no bias and no LoRA logits processor;
+    ``owner`` unchanged otherwise. The EP group must order
     its ranks ``dp * tp_size + tp``, or it raises. The caller decides that the
     draft runs under EP-DP lockstep with a TP-sharded head."""
     from vllm.distributed.parallel_state import (
@@ -1089,7 +1090,11 @@ def vocab_parallel_draft_owner(owner: torch.nn.Module) -> torch.nn.Module:
     dp, ep, tp = get_dp_group(), get_ep_group(), get_tp_group()
     dp_size, tp_size = int(dp.world_size), int(tp.world_size)
     reason = None
-    if getattr(head, "bias", None) is not None:
+    if isinstance(owner.logits_processor, LogitsProcessorWithLoRA):
+        # top_tokens keeps the lm_head LoRA delta only for the LoRA processor
+        # itself; the slices' processor would reach the base layer's head.
+        reason = "the lm_head has a LoRA logits processor"
+    elif getattr(head, "bias", None) is not None:
         # The slices carry the weight only; top_tokens passes the head's bias,
         # which the per-TP-group head applies and the slices would drop.
         reason = "the head has a bias"
