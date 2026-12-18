@@ -20,6 +20,7 @@ import pytest
 from vllm_torchtpu.distributed.kv_transfer import connector_options
 from vllm_torchtpu.distributed.kv_transfer.connector_options import (
     CONNECTOR_OPTIONS,
+    MultiConnectorOptions,
     RaidenOffloadingOptions,
     RaidenTransferOptions,
     option_names,
@@ -46,6 +47,9 @@ def test_set_options_are_read():
     assert read_options(
         RaidenOffloadingOptions, {"max_async_loads": 0}
     ) == RaidenOffloadingOptions(max_async_loads=0)
+    assert read_options(
+        MultiConnectorOptions, {"producer_divergent_hits": True, "connectors": []}
+    ) == MultiConnectorOptions(producer_divergent_hits=True)
 
 
 @pytest.mark.parametrize("option", ["async_complete", "async_register", "late_poll"])
@@ -66,6 +70,8 @@ def test_an_int_option_must_be_a_non_negative_integer(value):
     [
         (RaidenOffloadingOptions, "late_poll", "TPURaidenConnector"),
         (RaidenTransferOptions, "host_tier_recency", "TPURaidenOffloadingConnector"),
+        (RaidenTransferOptions, "producer_divergent_hits", "TPUMultiConnector"),
+        (MultiConnectorOptions, "max_async_loads", "TPURaidenOffloadingConnector"),
     ],
 )
 def test_another_connectors_option_is_refused(options_cls, key, owner):

@@ -19,7 +19,7 @@ connector's hook with ``isinstance`` on these runtime-checkable Protocols, so
 the two see the same hooks.
 """
 
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -32,3 +32,15 @@ class TransferPoller(Protocol):
     None; ``idle`` says that no request is running."""
 
     def poll_and_complete_transfers(self, idle: bool) -> KVConnectorOutput | None: ...
+
+
+@runtime_checkable
+class DivergentHitResolver(Protocol):
+    """A KV connector that decides how much of a diverged local hybrid hit to
+    keep: None keeps the reconciled hit, otherwise the number of local tokens
+    to keep (the TPU multi-connector and the Raiden offloading
+    connector)."""
+
+    def resolve_divergent_local_hit_tokens(
+        self, request: Any, num_local: int, num_reconciled: int, block_size: int
+    ) -> int | None: ...

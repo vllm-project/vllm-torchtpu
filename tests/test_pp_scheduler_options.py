@@ -48,6 +48,7 @@ from vllm_torchtpu.core.pp_chunk_scheduler import (
 from vllm_torchtpu.core.pp_chunks import StepCostModel, step_limit
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 from vllm_torchtpu.models import qwen3_5
+from vllm_torchtpu.offload import raiden_connector
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 BUCKETS = [4096, 8192, 12288, 16384]
@@ -109,6 +110,7 @@ def _sched(cost=None, running=(), waiting=(), **attrs) -> TpuPipelineChunkSchedu
     s._paw_aging_tok_per_s = 0.0
     s._step_wall_time = None
     s._transfer_poller = None
+    s._hit_resolver = None
     s.kv_cache_manager = SimpleNamespace(enable_caching=False)
     s.connector = None
     s._is_kv_consumer = False
@@ -441,14 +443,40 @@ class _HookedConnector:
     def poll_and_complete_transfers(self, idle):
         return None
 
+    def resolve_divergent_local_hit_tokens(
+        self, request, num_local, num_reconciled, block_size
+    ):
+        return None
+
+
+class _PollerOnly:
+    def poll_and_complete_transfers(self, idle):
+        return None
+
+
+class _ResolverOnly:
+    def resolve_divergent_local_hit_tokens(
+        self, request, num_local, num_reconciled, block_size
+    ):
+        return None
+
 
 def test_the_connector_hooks_are_read_through_named_interfaces():
     connector = _HookedConnector()
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=connector)
     assert s._transfer_poller is connector
+    assert s._hit_resolver is connector
     # A connector without the hooks gets none of them.
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
     assert s._transfer_poller is None
+    assert s._hit_resolver is None
+    # Each hook is read on its own: a connector with one gets only that one.
+    poller = _PollerOnly()
+    s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=poller)
+    assert (s._transfer_poller, s._hit_resolver) == (poller, None)
+    resolver = _ResolverOnly()
+    s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=resolver)
+    assert (s._transfer_poller, s._hit_resolver) == (None, resolver)
 
 
 _RETAIN = {"tpu_pp_scheduler": {"hybrid_state_retention": True}}
@@ -617,6 +645,7 @@ def test_without_options_schedule_runs_none_of_the_prefix_aware_steps():
     polls, packs = [], []
     connector = SimpleNamespace(
         poll_and_complete_transfers=lambda idle: polls.append(idle),
+        supports_divergent_local_hybrid_hits=False,
     )
     deep = _req(163840, 163840 + 3800, "deep")
     shallow = _req(0, 4096, "shallow")
@@ -714,23 +743,224 @@ def test_without_prefix_aware_the_local_hit_is_the_base_schedulers():
         seen.append(max_cache_hit_length)
         return "blocks", 4096, 0, True
 
+    resolve = []
+    connector = SimpleNamespace(
+        supports_divergent_local_hybrid_hits=True,
+        resolve_divergent_local_hit_tokens=lambda *a: resolve.append(a) or 0,
+    )
     request = _req(0, 8192)
     with (
         patch.object(Scheduler, "_get_local_prefix_cache_hit", base),
         patch.object(
             pp_chunk_scheduler,
             "memo_local_prefix_cache_hit",
-            lambda *a: pytest.fail("memo consulted"),
+            side_effect=AssertionError("the memo runs without prefix_aware"),
         ),
     ):
+        s = _sched(connector=connector, _hit_resolver=connector)
         # vLLM passes the cap positionally.
-        assert _sched()._get_local_prefix_cache_hit(request, 2048) == (
+        assert s._get_local_prefix_cache_hit(request, 2048) == (
             "blocks",
             4096,
             0,
             True,
         )
-        assert seen == [2048]
+        assert seen == [2048] and resolve == []
+        assert not hasattr(request, "_tpu_local_hit_tokens")
+
+
+def test_prefix_aware_keeps_a_hit_that_is_not_divergent():
+    """A hit every group agrees on (hit_diverged False) stays vLLM's:
+    neither the reconciled lookup nor the resolver runs, and the scheduler
+    records the hit."""
+
+    def base(self, request, max_cache_hit_length=None):
+        return "blocks", 8192, 0, False
+
+    kvm = SimpleNamespace(
+        get_computed_blocks=lambda *a: pytest.fail("reconciled lookup"),
+        enable_kv_cache_events=False,
+    )
+    connector = SimpleNamespace(
+        supports_divergent_local_hybrid_hits=True,
+        resolve_divergent_local_hit_tokens=lambda *a: pytest.fail("resolver asked"),
+    )
+    request = _req(0, 16384)
+    with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
+        s = _sched(
+            connector=connector,
+            _hit_resolver=connector,
+            _prefix_aware=True,
+            kv_cache_manager=kvm,
+        )
+        assert s._get_local_prefix_cache_hit(request, 12288) == (
+            "blocks",
+            8192,
+            0,
+            False,
+        )
+    assert request._tpu_local_hit_tokens == 8192
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "local_hit"),
+    [
+        # Truncated to the connector's answer: the host tier loads the rest.
+        (4096, ("blocks[:4096]", 4096, 0, True), 4096),
+        # No host-tier hit past the reconciled hit: the hit every group
+        # agrees on, which no longer diverges.
+        (None, ("reconciled", 2048, 777, False), 2048),
+        # Nothing to keep: empty blocks at the reconciled boundary.
+        (0, ("empty", 0, 777, False), 0),
+        # The whole local hit (or more) to keep: the base hit, unchanged.
+        (8192, ("blocks", 8192, 0, True), 8192),
+        (12288, ("blocks", 8192, 0, True), 8192),
+    ],
+)
+def test_prefix_aware_resolves_a_divergent_hit_through_the_connector(
+    answer, expected, local_hit
+):
+    seen = []
+    caps = []
+    asked = []
+
+    def base(self, request, max_cache_hit_length=None):
+        seen.append(max_cache_hit_length)
+        return "blocks", 8192, 0, True
+
+    kvm = SimpleNamespace(
+        get_computed_blocks=lambda request, cap: caps.append(cap)
+        or ("reconciled", 2048, 777),
+        truncate_computed_blocks=lambda blocks, n: f"{blocks}[:{n}]",
+        empty_kv_cache_blocks="empty",
+        enable_kv_cache_events=False,
+    )
+    # The resolver's probes read the recorded hit as their partial-tail
+    # floor: they see the reconciled hit, not a hit an earlier step recorded.
+    connector = SimpleNamespace(
+        supports_divergent_local_hybrid_hits=True,
+        resolve_divergent_local_hit_tokens=lambda req, n, rec, bs: asked.append(
+            (n, rec, bs, req._tpu_local_hit_tokens)
+        )
+        or answer,
+    )
+    request = _req(0, 16384)
+    request._tpu_local_hit_tokens = 8192
+    with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
+        s = _sched(
+            connector=connector,
+            _hit_resolver=connector,
+            _prefix_aware=True,
+            kv_cache_manager=kvm,
+        )
+        s._get_block_size = lambda: 2048
+        got = s._get_local_prefix_cache_hit(request, 12288)
+    assert got == expected
+    assert asked == [(8192, 2048, 2048, 2048)]
+    assert caps == [12288]
+    assert request._tpu_local_hit_tokens == local_hit
+    # The Raiden offloading connector reads the hit under the same name.
+    assert raiden_connector._local_hit_tokens(request) == local_hit
+    assert seen == [12288]
+
+
+@pytest.mark.parametrize(
+    ("events", "mode", "resolved"),
+    [
+        (True, "full", False),
+        (True, "incremental", True),
+        (False, "full", True),
+    ],
+)
+def test_a_full_kv_event_report_keeps_vllms_divergent_hit(events, mode, resolved):
+    """get_computed_blocks emits the reused blocks' KV events for a request in
+    "full" report mode, and vLLM looks the reconciled hit up only when nothing
+    loads. With KV events on, such a request keeps vLLM's diverged hit and is
+    not resolved, so its events are not emitted an extra time."""
+    caps = []
+
+    def base(self, request, max_cache_hit_length=None):
+        return "blocks", 8192, 0, True
+
+    kvm = SimpleNamespace(
+        get_computed_blocks=lambda request, cap: caps.append(cap)
+        or ("reconciled", 2048, 777),
+        enable_kv_cache_events=events,
+    )
+    connector = SimpleNamespace(
+        supports_divergent_local_hybrid_hits=True,
+        resolve_divergent_local_hit_tokens=lambda *a: None,
+    )
+    request = _req(0, 16384)
+    request.kv_cache_report_mode = mode
+    with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
+        s = _sched(
+            connector=connector,
+            _hit_resolver=connector,
+            _prefix_aware=True,
+            kv_cache_manager=kvm,
+        )
+        s._get_block_size = lambda: 2048
+        got = s._get_local_prefix_cache_hit(request, 12288)
+    if resolved:
+        assert got == ("reconciled", 2048, 777, False) and caps == [12288]
+    else:
+        assert got == ("blocks", 8192, 0, True) and caps == []
+        assert request._tpu_local_hit_tokens == 8192
+
+
+@pytest.mark.parametrize(
+    ("kv_role", "asked"),
+    [("kv_consumer", False), ("kv_producer", True), ("kv_both", True)],
+)
+def test_a_decode_leg_keeps_a_divergent_hit_for_its_transfer_connector(
+    kv_role, asked, caplog
+):
+    """A decode leg's (kv_consumer's) transfer connector loads a diverged
+    hit's suffix (Stage-3), which the resolver, a host-tier decision, knows
+    nothing of: the scheduler does not take the resolver there, and the base
+    hit stands. Every other engine (kv_both has neither role) asks it; here
+    it answers None, which cuts the hit to the reconciled one."""
+    asked_with = []
+
+    class Resolver(_HookedConnector):
+        def resolve_divergent_local_hit_tokens(self, *args):
+            asked_with.append(args[1:])
+            return None
+
+    connector = Resolver()
+    with caplog.at_level("WARNING"):
+        built, _ = _built(
+            {"tpu_pp_scheduler": {"prefix_aware": True}},
+            kv_role=kv_role,
+            connector=connector,
+        )
+    assert built._hit_resolver is (connector if asked else None)
+    assert "has no" not in caplog.text
+
+    def base(self, request, max_cache_hit_length=None):
+        return "blocks", 8192, 0, True
+
+    kvm = SimpleNamespace(
+        get_computed_blocks=lambda request, cap: ("reconciled", 2048, 777),
+        enable_kv_cache_events=False,
+    )
+    request = _req(0, 16384)
+    with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
+        s = _sched(
+            connector=SimpleNamespace(supports_divergent_local_hybrid_hits=True),
+            _hit_resolver=built._hit_resolver,
+            _prefix_aware=True,
+            kv_cache_manager=kvm,
+        )
+        s._get_block_size = lambda: 2048
+        got = s._get_local_prefix_cache_hit(request, 12288)
+    if asked:
+        assert asked_with == [(8192, 2048, 2048)]
+        assert got == ("reconciled", 2048, 777, False)
+    else:
+        assert asked_with == []
+        assert got == ("blocks", 8192, 0, True)
 
 
 def test_prefix_aware_answers_the_admission_lookup_from_the_memo():
@@ -751,8 +981,10 @@ def test_prefix_aware_answers_the_admission_lookup_from_the_memo():
     ):
         s = _sched(_prefix_aware=True)
         assert s._get_local_prefix_cache_hit(request, 12288) == ("memo", 8192, 0, False)
+        assert request._tpu_local_hit_tokens == 8192
         # No still-exact memo: the base scheduler's lookup.
         assert s._get_local_prefix_cache_hit(request, 2048) == ("base", 4096, 0, True)
+        assert request._tpu_local_hit_tokens == 4096
     assert memo == [12288, 2048]
 
 

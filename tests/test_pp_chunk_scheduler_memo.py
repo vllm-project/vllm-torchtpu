@@ -22,7 +22,9 @@ the registry's prefix-cache epoch and change log), and restores the classes
 afterwards.
 """
 
+import importlib.util
 import inspect
+import pathlib
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -428,6 +430,84 @@ def test_ranking_a_failed_async_load_counts_no_prefix_hit(engine_block_pool):
     assert kw["total_computed_tokens"] == kw["num_local_computed_tokens"] == 8
 
 
+def test_a_divergent_hit_is_cut_by_vllms_own_manager(engine_block_pool):
+    """The divergent-hit path on a real hybrid KVCacheManager, with no stand-in
+    for the manager: the Mamba groups lose their deepest cached state, so the
+    full-attention hit runs deeper than the recurrent one and vLLM's connector
+    lookup reports it diverged. The connector keeps one block, and the hit is
+    cut with vLLM's own KVCacheManager.truncate_computed_blocks."""
+    kvm = _manager()
+    prompt = _cached_prompt(kvm)
+    request = _request("diverged", prompt + [91, 92, 93, 94])
+    per_group, _ = kvm.coordinator.find_longest_cache_hit_per_group(
+        request.block_hashes, request.num_tokens - 1
+    )
+    # The Mamba groups' deepest state blocks leave the cache (block pressure).
+    kvm.block_pool.evict_blocks({blocks[-1].block_id for blocks in per_group[1:]})
+    scheduler = _scheduler(kvm, {"prefix_aware": True}, retention=False)
+    scheduler.block_size = BS
+    asked = []
+
+    class Resolver:
+        supports_divergent_local_hybrid_hits = True
+
+        def resolve_divergent_local_hit_tokens(
+            self, request, num_local, num_reconciled, block_size
+        ):
+            asked.append((num_local, num_reconciled, block_size))
+            return BS
+
+    scheduler.connector = scheduler._hit_resolver = Resolver()
+    base_blocks, base_hit, _, diverged = Scheduler._get_local_prefix_cache_hit(
+        scheduler, request
+    )
+    assert diverged and base_hit > BS
+    blocks, num_local, _, still_diverged = scheduler._get_local_prefix_cache_hit(
+        request
+    )
+    (seen,) = asked
+    assert seen[0] == base_hit and seen[1] < base_hit and seen[2] == BS
+    assert num_local == BS and request._tpu_local_hit_tokens == BS
+    assert still_diverged
+    # Full attention keeps its first block; each group keeps a prefix of the
+    # blocks vLLM's lookup found.
+    assert len(blocks.blocks[0]) == 1
+    for kept, found in zip(blocks.blocks, base_blocks.blocks, strict=True):
+        assert list(kept) == list(found[: len(kept)])
+
+
+def test_the_host_time_benchmark_times_the_divergent_hit_lookups(engine_block_pool):
+    """scripts/benchmark_pp_chunk_scheduler_host_time.py's divergent
+    configuration times the waiting loop's local-hit lookups through the
+    resolver: on one step over the whole waiting queue, the hit of every
+    request whose conversation prefix is cached diverges and is resolved by
+    the Raiden offloading scheduler, whose probes look the host tier up.
+    Without a connector (entries) nothing is resolved, so the timing cannot
+    leave the path out unnoticed. Eight waiting requests keep the test
+    short."""
+    path = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "benchmark_pp_chunk_scheduler_host_time.py"
+    )
+    spec = importlib.util.spec_from_file_location("pp_host_time_benchmark", path)
+    assert spec is not None and spec.loader is not None
+    benchmark = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(benchmark)
+    init_none_hash(sha256)
+    waiting = 8
+    divergent = benchmark.run("divergent", waiting, steps=1, examined=waiting)
+    # Each cached conversation prefix starts two of the waiting requests, and
+    # the divergent configuration leaves each of them a full-attention hit
+    # deeper than its recurrent one: every one of them is resolved.
+    assert divergent["cached_prefixes"] >= 1
+    assert divergent["resolved_per_step"] == 2 * divergent["cached_prefixes"]
+    # Each resolution probes the host tier at least once.
+    assert divergent["store_lookups_per_step"] >= divergent["resolved_per_step"]
+    entries = benchmark.run("entries", waiting, steps=1, examined=waiting)
+    assert entries["resolved_per_step"] == entries["store_lookups_per_step"] == 0
+
+
 def test_a_prefix_cache_reset_clears_the_memo_with_retention_on(engine_block_pool):
     kvm = _manager()
     scheduler = _scheduler(kvm, {"prefix_aware": True})
@@ -482,6 +562,7 @@ def test_the_prefix_aware_lookup_answers_from_the_memo_as_vllm_does(
     assert scheduler._memo_computes == computes
     assert hit == expected_hit > 0 and not diverged
     assert blocks.get_block_ids() == expected_blocks.get_block_ids()
+    assert returning._tpu_local_hit_tokens == hit
 
 
 def _model(granularity: int = 4) -> StepCostModel:
