@@ -626,12 +626,15 @@ class Eagle3Proposer:
             or not envs.VLLM_TPU_FUSED_DRAFT_LOOP
             or self.speculative_config.method != "mtp"
             or self._share_mtp_indices
-            or not self.advance_draft_positions
             or getattr(draft_model, "draft_id_to_target_id", None) is not None
         ):
             return
         draft_dims = getattr(draft_model, "_dynamic_arg_dims", None)
         if draft_dims is None:
+            logger.warning(
+                "VLLM_TPU_FUSED_DRAFT_LOOP=1 skipped: %s has no _dynamic_arg_dims.",
+                type(draft_model).__name__,
+            )
             return
         K = self.speculative_config.num_speculative_tokens
         if K < 2:
@@ -646,12 +649,29 @@ class Eagle3Proposer:
                 ),
                 set_current_vllm_config(self.draft_vllm_config),
             ):
+                # Restrict fused-loop compile_sizes to loop buckets (<= max_loop_bucket)
+                # so we never compile prefill-sized [16384, vocab] draft lm_heads.
+                loop_cfg = copy.copy(self.draft_vllm_config)
+                loop_cc = copy.copy(self.draft_vllm_config.compilation_config)
+                max_lb = self._max_loop_bucket()
+                orig_cs = loop_cc.compile_sizes or []
+                kept_cs = [s for s in orig_cs if isinstance(s, int) and 0 < s <= max_lb]
+                if kept_cs:
+                    loop_cc.compile_sizes = kept_cs
+                    loop_cc.compile_ranges_endpoints = []
+                loop_cc.inductor_compile_config = {
+                    k: v
+                    for k, v in dict(loop_cc.inductor_compile_config or {}).items()
+                    if k != "pre_grad_custom_pass"
+                }
+                object.__setattr__(loop_cfg, "compilation_config", loop_cc)
                 self._mtp_fused_loop = build_mtp_fused_loop(
-                    vllm_config=self.draft_vllm_config,
+                    vllm_config=loop_cfg,
                     prefix=f"mtp_fused_loop_k{K}",
                     mtp=draft_model,
                     num_steps=K - 1,
                     dynamic_arg_dims=draft_dims,
+                    advance_positions=self.advance_draft_positions,
                 )
         except Exception:
             logger.warning(
@@ -681,11 +701,13 @@ class Eagle3Proposer:
         K-1 tokens, or None when this chunk's metadata doesn't fit the
         program (the caller then runs the per-step loop).
         """
+        advance = self.advance_draft_positions
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
             step_idx=1,
-            seq_lens_delta=1,
+            seq_lens_delta=(1 if advance else 0),
             num_rejected_np=num_rejected_np,
+            num_tokens_padded=int(input_ids.shape[0]),
             num_rejected_dev=num_rejected_dev,
             loop_query_start_loc=loop_query_start_loc,
             loop_request_distribution=loop_request_distribution,
@@ -695,9 +717,9 @@ class Eagle3Proposer:
         # (base + 1 - rejected), so nothing else holds it -- except the
         # loop-step metadata cache, which only steps >= 2 read.
         seq_lens_set = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
-        if len(seq_lens_set) != 1:
+        if not seq_lens_set or (advance and len(seq_lens_set) != 1):
             return None
-        (seq_lens,) = seq_lens_set.values()
+        seq_lens = next(iter(seq_lens_set.values()))
         assert self._mtp_fused_loop is not None
         self._draft_md_cache.pop(id(chunk), None)
 
@@ -719,10 +741,16 @@ class Eagle3Proposer:
                 # program's, its outputs can carry symbolic sizes, so run it
                 # again compiled. The repeat rewrites the same KV entries;
                 # seq_lens is put back first because the program advanced it.
-                seq_lens_step1 = seq_lens.clone()
+                seq_lens_step1 = seq_lens.clone() if advance else None
                 self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
-                seq_lens.copy_(seq_lens_step1)
+                if seq_lens_step1 is not None:
+                    seq_lens.copy_(seq_lens_step1)
                 self._mtp_fused_loop_warm = True
+                logger.info(
+                    "MTP fused draft loop warmed (advance_positions=%s, n=%d).",
+                    advance,
+                    num_tokens,
+                )
             return self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
 
     def _max_loop_bucket(self) -> int:
@@ -1516,7 +1544,11 @@ class Eagle3Proposer:
                     fused = self._run_mtp_fused_loop(
                         chunk=chunk,
                         input_ids=draft_tokens_per_chunk[ci][-1],
-                        positions=loop_positions[ci] + 1,
+                        positions=(
+                            loop_positions[ci] + 1
+                            if self.advance_draft_positions
+                            else loop_positions[ci]
+                        ),
                         hidden_states=loop_hidden[ci],
                         num_rejected_np=rejected_np_per_chunk[ci],
                         num_rejected_dev=rejected_dev_per_chunk[ci],

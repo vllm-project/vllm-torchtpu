@@ -30,12 +30,13 @@ This lives outside eagle3.py because that module uses postponed annotations,
 which ``support_torch_compile`` cannot read.
 """
 
+import inspect
 from typing import Any, Protocol
 
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.sequence import IntermediateTensors
 
 
@@ -56,12 +57,14 @@ class _MtpFusedLoop(nn.Module):
         prefix: str = "",
         mtp: MtpDraftModel,
         num_steps: int,
+        advance_positions: bool = True,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
         self.prefix = prefix
         self.mtp = mtp
         self.num_steps = num_steps
+        self.advance_positions = advance_positions
 
     def forward(
         self,
@@ -76,18 +79,27 @@ class _MtpFusedLoop(nn.Module):
         tokens, one [p] int32 tensor per step."""
         tokens = []
         for i in range(self.num_steps):
-            if i > 0:
+            if i > 0 and self.advance_positions:
                 positions = positions + 1
                 seq_lens.add_(1)
-            out = type(self.mtp).forward(
-                self.mtp,
-                input_ids,
-                positions,
-                hidden_states,
-                intermediate_tensors,
-                inputs_embeds,
-                spec_step_idx=i + 1,
-            )
+            if intermediate_tensors is None and inputs_embeds is None:
+                out = type(self.mtp).forward(
+                    self.mtp,
+                    input_ids=input_ids,
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    spec_step_idx=i + 1,
+                )
+            else:
+                out = type(self.mtp).forward(
+                    self.mtp,
+                    input_ids,
+                    positions,
+                    hidden_states,
+                    intermediate_tensors,
+                    inputs_embeds,
+                    spec_step_idx=i + 1,
+                )
             # Same normalisation as EagleProposer._unwrap_model_out.
             if isinstance(out, (list, tuple)) and len(out) == 1:
                 out = out[0]
@@ -109,11 +121,21 @@ def build_mtp_fused_loop(
     mtp: MtpDraftModel,
     num_steps: int,
     dynamic_arg_dims: dict,
+    advance_positions: bool = True,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
     token dimension the same way."""
-    cls = support_torch_compile(dynamic_arg_dims=dict(dynamic_arg_dims))(
+    loop_args = inspect.signature(_MtpFusedLoop.forward).parameters
+    dims = {k: v for k, v in dict(dynamic_arg_dims).items() if k in loop_args}
+    cls = support_torch_compile(dynamic_arg_dims=dims)(
         type("MtpFusedLoop", (_MtpFusedLoop,), {})
     )
-    return cls(vllm_config=vllm_config, prefix=prefix, mtp=mtp, num_steps=num_steps)
+    with set_current_vllm_config(vllm_config):
+        return cls(
+            vllm_config=vllm_config,
+            prefix=prefix,
+            mtp=mtp,
+            num_steps=num_steps,
+            advance_positions=advance_positions,
+        )
