@@ -278,9 +278,10 @@ def build_dcp_kernels(
 
 
 @functools.cache
-def _dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
-    """The (gather_heads, exchange_merge) jax_ops on the full-world DCP mesh,
-    built on first use; see `dcp_gather_heads` and `dcp_exchange_merge`.
+def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
+    """The (gather_heads, exchange_merge) jax_ops on the full-world DCP mesh;
+    see `dcp_gather_heads` and `dcp_exchange_merge`. Build them before
+    torch.compile traces the model (the mesh cannot be built while tracing).
     A process is one DCP rank, so this builds once and the op names are
     fixed."""
     mesh = get_or_create_dcp_mesh()
@@ -331,7 +332,7 @@ def _dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
 
 
 def _use_remote_dma_dcp(num_tokens) -> bool:
-    """Whether this step takes `_dcp_remote_dma_ops`
+    """Whether this step takes the remote-DMA ops
     (TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS).
 
     The token count is compared at trace time, so only the backbone, traced
@@ -370,6 +371,7 @@ def forward_with_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    remote_dma_ops: tuple | None = None,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
@@ -378,8 +380,9 @@ def forward_with_dcp(
         full local K/V for this step), so this rank's own heads attend
             directly; no gather/combine needed.
 
-    Backbone steps of at most TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS tokens take
-    the gather and the merge as one-round Pallas remote DMAs instead
+    With `remote_dma_ops` (`build_dcp_remote_dma_ops`), backbone steps of at
+    most TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS tokens take the gather and the
+    merge as one-round Pallas remote DMAs instead
     (`kernels/collectives/dcp_merge.py`): the merge exchanges the cache-pass
     partials and folds the new-token partial into the same local merge.
     """
@@ -404,9 +407,9 @@ def forward_with_dcp(
         decode_query_size=decode_query_size,
     )
 
-    remote_dma = _use_remote_dma_dcp(query.shape[0])
+    remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(query.shape[0])
     if remote_dma:
-        gather_heads, exchange_merge = _dcp_remote_dma_ops(dcp_rank, dcp_world_size)
+        gather_heads, exchange_merge = remote_dma_ops
         query_across_dcp = gather_heads(query.contiguous())
     else:
         query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)

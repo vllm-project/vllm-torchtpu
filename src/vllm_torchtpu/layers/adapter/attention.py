@@ -91,6 +91,9 @@ from vllm_torchtpu.layers.adapter.cp_attention import (
     build_dcp_kernels as _build_dcp_kernels,
 )
 from vllm_torchtpu.layers.adapter.cp_attention import (
+    build_dcp_remote_dma_ops as _build_dcp_remote_dma_ops,
+)
+from vllm_torchtpu.layers.adapter.cp_attention import (
     forward_with_dcp as _forward_with_dcp,
 )
 from vllm_torchtpu.layers.adapter.cp_mla_attention import (
@@ -1047,6 +1050,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # when decode_context_parallel_size > 1.
         self.dcp_world_size = 1
         self.dcp_rank = 0
+        # The remote-DMA gather and merge ops (TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS),
+        # built by initialize_kernel(): their mesh cannot be built while tracing.
+        self.dcp_remote_dma_ops: tuple | None = None
         # Set before initialize_kernel() to keep this layer's KV whole on every
         # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
         # attends like a non-DCP layer, over pages of block_size * dcp tokens
@@ -1383,6 +1389,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             dcp_rank=self.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
+            remote_dma_ops=self.dcp_remote_dma_ops,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1631,6 +1638,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
                 )
+                if envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS > 0:
+                    self.dcp_remote_dma_ops = _build_dcp_remote_dma_ops(
+                        self.dcp_rank, self.dcp_world_size
+                    )
             return
 
         self.rpa_kernel = self._build_rpa_kernel(
