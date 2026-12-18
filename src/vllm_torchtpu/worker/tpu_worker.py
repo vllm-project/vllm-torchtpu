@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2025 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,6 +22,7 @@ import gc
 import os
 import time
 import types
+from fnmatch import filter as fnmatch_filter
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
@@ -50,6 +52,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.lora.request import LoRARequest
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
+from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -68,6 +71,11 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.tpu_info import pci_ordered_device
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
+from vllm_torchtpu.worker.sleep_mode import (
+    SleepState,
+    record_sleep_state,
+    release_sleep_state,
+)
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
 if TYPE_CHECKING:
@@ -344,6 +352,7 @@ class TPUWorker(WorkerBase):
         self._dp_rank: int = 0
         self._dp_size: int = 1
         self.weight_transfer_engine = None
+        self._sleep_state: SleepState | None = None
 
     def set_kv_cache_layout(
         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
@@ -1247,6 +1256,159 @@ class TPUWorker(WorkerBase):
     def get_model(self):
         return self.model_runner.get_model()
 
+    def get_draft_model(self) -> torch.nn.Module | None:
+        return self.model_runner.get_draft_model()
+
+    def _get_sleep_parameters(
+        self, model: torch.nn.Module
+    ) -> dict[str, torch.nn.Parameter]:
+        # Ported from vllm/v1/worker/gpu_worker.py (Worker._get_sleep_parameters,
+        # vLLM v0.34.0).
+        parameters = dict(model.named_parameters())
+        draft = self.get_draft_model()
+        if draft is not None:
+            shared = {id(parameter) for parameter in parameters.values()}
+            parameters.update(
+                (f"draft.{name}", parameter)
+                for name, parameter in draft.named_parameters()
+                if id(parameter) not in shared
+            )
+        return parameters
+
+    def _discardable_parameters(self, model: torch.nn.Module) -> set[int]:
+        """Storage of the parameters the weight update rewrites.
+
+        Ported from ``vllm/v1/worker/gpu_worker.py``
+        (``Worker._discardable_parameters``, vLLM v0.34.0).
+        """
+        storage = {
+            name: parameter.untyped_storage().data_ptr()
+            for name, parameter in self._get_sleep_parameters(model).items()
+        }
+        preserved: set[int] = set()
+        for pattern in self.model_config.sleep_preserve_parameter_names:
+            matches = fnmatch_filter(storage, pattern)
+            if not matches and pattern != "draft.*":
+                raise ValueError(f"No parameter matches sleep retention: {pattern}")
+            preserved.update(storage[name] for name in matches)
+        draft_names = fnmatch_filter(storage, "draft.*")
+        patterns = self.model_config.sleep_preserve_parameter_names
+        if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
+            logger.warning_once(
+                "Level 2 sleep discards draft model weights; reload_weights "
+                "restores only the target. Unless the draft is updated "
+                "separately, set --sleep-preserve-parameter-names 'draft.*' "
+                "to keep them."
+            )
+        return set(storage.values()) - preserved
+
+    def sleep(self, level: int = 1) -> None:
+        """Release model weights and KV cache HBM for sleep mode.
+
+        Ported from ``vllm/v1/worker/gpu_worker.py`` (``Worker.sleep``,
+        vLLM v0.34.0) with these TPU-specific differences:
+        - Returns early with ``warning_once`` when ``enable_sleep_mode`` is off
+          (matching GPU's free-nothing outcome without running the swap path).
+        - Returns early with a warning when already sleeping (matching
+          ``CuMemAllocator.sleep``'s per-allocation ``is_asleep`` guard).
+        - Swaps tensor ``.data`` to zero-element storage for model and draft
+          tensors on the worker's device (leaving ``meta`` placeholders, empty
+          tensors, and host-resident tensors untouched) and KV caches, storing
+          ``SleepState`` for wake-up instead of unmapping virtual memory.
+        - Logs a TPU weight-swap breakdown (total, CPU backup, discarded)
+          directly in ``sleep()`` (paralleling ``CuMemAllocator.sleep``).
+        - Logs a warning instead of asserting when memory stats report negative
+          freed bytes, so a negative reading does not fail a release that
+          already happened.
+        - Omits ``torch.accelerator.empty_cache()`` because cache emptying is a
+          no-op on TPU (matching the shim in ``vllm_torchtpu/runner/tpu_runner.py``).
+        - Omits KV-connector ``unregister_kv_caches`` calls because TPU KV
+          connectors do not support sleep mode.
+        - Omits ``extensible_kv_cache.release_physical()`` (unsupported on
+          non-CUDA/ROCm platforms) and the ROCm-only post-sleep memory-polling
+          retry loop.
+        - Ignores ``sleep_mode_backend``.
+        - Accepts ``enable_nccl_comm_suspend`` with ``warning_once`` and
+          continues (TPU has no NCCL communicator pool to suspend).
+        """
+        if not self.model_config.enable_sleep_mode:
+            logger.warning_once(
+                "Sleep mode is not enabled (--enable-sleep-mode is off); "
+                "skipping sleep."
+            )
+            return
+        if self._sleep_state is not None:
+            logger.warning("TPUWorker is already sleeping; ignoring sleep().")
+            return
+
+        model = self.get_model()
+        draft_model = self.get_draft_model()
+        device_type = self.model_runner.device.type
+        # Whole-device barrier: synchronize device work before reading HBM.
+        utils.synchronize_device()
+        free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
+
+        # Level 2 keeps everything the weight update doesn't rewrite. No
+        # per-tensor sync is needed before this: backups read preserved weights
+        # via .to("cpu"), and set(storage.values()) - preserved fails safe on
+        # any shared or zero pointer (keeps more rather than discarding a
+        # preserved parameter or buffer).
+        discardable = self._discardable_parameters(model) if level == 2 else set()
+
+        state = record_sleep_state(
+            model,
+            draft_model,
+            self.model_runner.get_kv_cache_tensors(),
+            discardable=discardable,
+            device_type=device_type,
+        )
+        self._sleep_state = state
+        release_sleep_state(state)
+
+        if self.model_config.enable_nccl_comm_suspend:
+            logger.warning_once(
+                "enable_nccl_comm_suspend is ignored on TPU: TPU collectives "
+                "have no NCCL communicator pool to suspend."
+            )
+
+        # Whole-device barrier: get_memory_info() is device-wide (matches
+        # gpu_worker.Worker.sleep).
+        utils.synchronize_device()
+        free_bytes_after_sleep, total = torch.accelerator.get_memory_info()
+        freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
+        used_bytes = total - free_bytes_after_sleep
+        weight_bytes, backup_bytes = state.weight_bytes()
+        logger.info(
+            "TPU sleep swapped out %s GiB of weights (%s GiB backed up in CPU, "
+            "%s GiB discarded).",
+            format_gib(weight_bytes),
+            format_gib(backup_bytes),
+            format_gib(weight_bytes - backup_bytes),
+        )
+        if freed_bytes < 0:
+            # Warn rather than assert (unlike gpu_worker.Worker): a negative
+            # reading must not fail a release that already happened.
+            logger.warning(
+                "Sleep mode observed negative freed memory (%s GiB); "
+                "%s GiB memory is still in use.",
+                format_gib(freed_bytes),
+                format_gib(used_bytes),
+            )
+        else:
+            logger.info(
+                "Sleep mode freed %s GiB memory, %s GiB memory is still in use.",
+                format_gib(freed_bytes),
+                format_gib(used_bytes),
+            )
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        if self._sleep_state is None:
+            return
+        # TODO: Restore SleepState weights and KV caches when wake-up lands.
+        raise NotImplementedError(
+            "TPUWorker.wake_up() is not implemented yet for sleeping workers."
+        )
+
     def get_supported_tasks(self):
         return self.model_runner.get_supported_tasks()
 
@@ -1470,6 +1632,7 @@ class TPUWorker(WorkerBase):
     def shutdown(self) -> None:
         engine = self.weight_transfer_engine
         self.weight_transfer_engine = None
+        self._sleep_state = None
         try:
             if engine is not None:
                 engine.shutdown()
