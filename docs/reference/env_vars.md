@@ -183,6 +183,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_KIMIK3_ADMISSION` | `False` | Enables the Raiden Stage-3 hybrid-pool admission path for Kimi-K3 models. |
 | `TPU_RAIDEN_GLM_ADMISSION` | `False` | Enables the Raiden Stage-3 admission path for GLM models. |
 | `TPU_RAIDEN_DSV4_ADMISSION` | `False` | Enables the Raiden Stage-3 multi-group admission path for DeepSeek-V4 models (CSA, indexer, HCA, SWA, and compressor states). |
+| `TPU_RAIDEN_GEMMA4_ADMISSION` | `False` | Enables the Raiden Stage-3 pure-attention HMA admission path for Gemma 4 models (matching-TP, NHD or HND layout, full-attention and sliding-window groups over shared 4D packed-row pools). |
+| `TPU_RAIDEN_OFFLOAD_SUBPAGE_PACKING` | `False` | Opt-in: allows HMA sub-page packing (e.g. `subpage_split=2` on Gemma 4 `TP=2`) alongside `TPURaidenOffloadingConnector` (alone or inside `TPUMultiConnector` with Gemma 4 Stage-3 PD). |
+| `TPU_HMA_SUBPAGE_PACKING_HND` | `False` | Opt-in: allows pure-attention HMA sub-page packing under `VLLM_KV_CACHE_LAYOUT=HND` (`LBHNC` / `SEQ_ALONG_LANE`), e.g. Gemma 4 `TP=4` with `--block-size 128`. |
+| `TPU_HMA_SUBPAGE_PACKING_SPEC` | `False` | Opt-in: allows pure-attention HMA sub-page packing with speculative decoding when `draft_tensor_parallel_size == tensor_parallel_size`. |
 | `TPU_RAIDEN_CONTROLLER_ADDRESS` | `""` | Address (`host:port`) of the Raiden P/D coordinator (`run_raiden_controller.py`). |
 | `TPU_RAIDEN_JOB_NAME` | `""` | Role name (`"prefill"` or `"decode"`) registered with the Raiden controller. |
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Engine replica identifier for Raiden KV transfer. |

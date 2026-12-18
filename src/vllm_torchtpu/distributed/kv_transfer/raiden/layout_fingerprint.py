@@ -62,6 +62,7 @@ FA_LAYOUT_FINGERPRINT_SCHEMA = "qwen35-fa-raw-layout-fingerprint-v1"
 GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA = "glm-mla-raw-layout-fingerprint-v1"
 KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
+GEMMA4_LAYOUT_FINGERPRINT_SCHEMA = "gemma4-hma-raw-layout-fingerprint-v1"
 
 
 def canonical_layout_fingerprint(value: str | Mapping[str, Any]) -> str:
@@ -217,6 +218,7 @@ __all__ = [
     "EXPECTED_FA_MINOR_TO_MAJOR",
     "EXPECTED_FA_TILES",
     "FA_LAYOUT_FINGERPRINT_SCHEMA",
+    "GEMMA4_LAYOUT_FINGERPRINT_SCHEMA",
     "GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA",
     "KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA",
     "canonical_layout_fingerprint",
@@ -224,6 +226,7 @@ __all__ = [
     "fa_page_tokens",
     "measured_dsv4_layout_fingerprint",
     "measured_fa_layout_fingerprint",
+    "measured_gemma4_layout_fingerprint",
     "measured_glm_layout_fingerprint",
     "measured_kimi_k3_layout_fingerprint",
 ]
@@ -352,6 +355,52 @@ def measured_dsv4_layout_fingerprint(
         "layouts": layouts,
         "rope_in_graph": rope_in_graph,
     }
+    return canonical_layout_fingerprint(payload), payload
+
+
+def measured_gemma4_layout_fingerprint(
+    manifest: PoolManifest,
+    *,
+    tp_size: int,
+    rope_in_graph: bool,
+    seq_on_lane: bool = False,
+    layout_getter: Callable[[Any], Any] | None = None,
+    package_version: Callable[[str], str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Fingerprint of an admitted Gemma 4 pure-attention HMA cache layout.
+
+    Records per-tag physical layout, dtype, live bytes per block, ``tp_size``,
+    and ``rope_in_graph`` so peers with mismatched TP, dtype, or sub-page
+    packing fail closed at plan time while sizing ``num_blocks`` independently.
+    """
+    if tp_size <= 0:
+        raise ValueError("tp_size must be positive")
+    layouts = _measure_packed_row_layouts(
+        manifest, page_tokens=None, layout_getter=layout_getter, include_page_shape=True
+    )
+    geometry = manifest.geometry_by_tag()
+    dtype_by_tag: dict[str, str] = {}
+    for pool in manifest.pools:
+        tag = class_tag(pool.tag)
+        known = dtype_by_tag.setdefault(tag, pool.dtype_tag)
+        if known != pool.dtype_tag:
+            raise RuntimeError(
+                f"admitted {tag} pools disagree on dtype: {known} vs {pool.dtype_tag}"
+            )
+    for tag, entry in layouts.items():
+        entry["live_bytes_per_block"] = int(geometry[tag]["live_bytes_per_block"])
+        entry["dtype"] = dtype_by_tag[tag]
+    version = package_version or importlib.metadata.version
+    payload = {
+        "schema": GEMMA4_LAYOUT_FINGERPRINT_SCHEMA,
+        "torch_tpu": version("torch_tpu"),
+        "libtpu": libtpu_key(package_version),
+        "tp_size": int(tp_size),
+        "layouts": layouts,
+        "rope_in_graph": rope_in_graph,
+    }
+    if seq_on_lane:
+        payload["kv_layout"] = "SEQ_ALONG_LANE"
     return canonical_layout_fingerprint(payload), payload
 
 

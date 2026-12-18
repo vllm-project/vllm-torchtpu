@@ -506,8 +506,9 @@ class TPUWorker(WorkerBase):
                 # chips. Both TPU_VISIBLE_CHIPS and TPU_VISIBLE_DEVICES must
                 # be set -- TorchTPU only honors the chip pin under the
                 # RANK/WORLD_SIZE distributed bootstrap when both agree.
-                os.environ["TPU_VISIBLE_CHIPS"] = str(binding.native_local_rank)
-                os.environ["TPU_VISIBLE_DEVICES"] = str(binding.native_local_rank)
+                chip_index = binding.local_rank_offset + binding.native_local_rank
+                os.environ["TPU_VISIBLE_CHIPS"] = str(chip_index)
+                os.environ["TPU_VISIBLE_DEVICES"] = str(chip_index)
                 os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
                 init_rank = binding.init_rank
                 init_world = binding.init_world_size

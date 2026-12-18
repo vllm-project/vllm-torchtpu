@@ -32,6 +32,7 @@ For large models such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, `
 > | Kimi-K3 | `TPU_RAIDEN_KIMIK3_ADMISSION=1` |
 > | GLM | `TPU_RAIDEN_GLM_ADMISSION=1` |
 > | DeepSeek-V4 | `TPU_RAIDEN_DSV4_ADMISSION=1` |
+> | Gemma 4 (matching-TP, HMA, NHD) | `TPU_RAIDEN_GEMMA4_ADMISSION=1` |
 >
 > `TpuPlatform.check_and_update_config` rejects the configuration before model
 > load if the cache manager is disabled, no admission flag is set, or more than one

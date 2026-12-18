@@ -48,8 +48,9 @@ Core mechanisms:
 
 from __future__ import annotations
 
+import inspect
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -94,6 +95,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
@@ -110,6 +112,10 @@ from vllm_torchtpu.offload.raiden_store import (
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
+)
+from vllm_torchtpu.offload.raiden_write_back import (
+    WriteBackPolicy,
+    WriteBackScheduler,
 )
 
 if TYPE_CHECKING:
@@ -218,6 +224,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     via RaidenOffloadingManager.
     """
 
+    _write_back: WriteBackScheduler | None = None
+
     def __init__(
         self,
         spec: TPURaidenStoreOffloadingSpec,
@@ -233,6 +241,81 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        self._write_back: WriteBackScheduler | None = None
+        policy = WriteBackPolicy.from_extra_config(spec.extra_config or {})
+        if policy is not None:
+            if any(
+                isinstance(gc.kv_cache_spec, MambaSpec)
+                for gc in self.config.kv_group_configs
+            ):
+                raise NotImplementedError(
+                    "TPURaidenOffloadingConnector: store_policy write_back does "
+                    "not support offloaded Mamba KV cache groups"
+                )
+            sw_keep_by_group: dict[int, int] = {}
+            if self._sliding_window_groups:
+                if policy.late_store:
+                    raise NotImplementedError(
+                        "TPURaidenOffloadingConnector: store_policy write_back "
+                        "late_store does not support sliding-window KV groups "
+                        "(use window_blocks with late_store=false)"
+                    )
+                max_tpc = max(
+                    int(gc.tokens_per_chunk) for gc in self.config.kv_group_configs
+                )
+                for gi in self._sliding_window_groups:
+                    gc = self.config.kv_group_configs[gi]
+                    sw_chunks = int(gc.sliding_window_size_in_chunks or 0)
+                    align_chunks = -(-max_tpc // int(gc.tokens_per_chunk))
+                    sw_keep_by_group[gi] = sw_chunks + align_chunks + 1
+            self._write_back = WriteBackScheduler(
+                policy,
+                self._req_status,
+                self._raiden_manager,
+                self.config.blocks_per_chunk,
+                self._finished_storable_chunks,
+                sw_keep_by_group=sw_keep_by_group,
+            )
+            logger.info(
+                "TPURaidenOffloadingConnector: write-back enabled policy=%s "
+                "sw_keep_by_group=%s",
+                policy,
+                sw_keep_by_group,
+            )
+
+    def _finished_storable_chunks(self, req_status: Any) -> list[int]:
+        """Per KV group, the chunks the base `_build_store_jobs` stores for
+        this finished request, with its token clamp."""
+        req = req_status.req
+        if req.status is RequestStatus.FINISHED_ABORTED:
+            num_tokens = req.num_computed_tokens
+        else:
+            num_tokens = min(
+                req.num_computed_tokens,
+                max(req.num_prompt_tokens, req.num_tokens - 1),
+            )
+        num_offloadable = self._calc_num_offloadable_tokens(req_status, num_tokens)
+        takes_eagle = len(inspect.signature(req_status.storable_chunks).parameters) >= 4
+        apply_eagle_drop = not getattr(self, "use_lookahead_block_hashes", False)
+        return [
+            (
+                req_status.storable_chunks(
+                    group_config, group_state, num_offloadable, apply_eagle_drop
+                )
+                if takes_eagle
+                else req_status.storable_chunks(
+                    group_config, group_state, num_offloadable
+                )
+            )
+            for group_config, group_state in zip(
+                self.config.kv_group_configs, req_status.group_states
+            )
+        ]
+
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        """Bind vLLM's scheduler block pool so write-back reads its free queue."""
+        if self._write_back is not None:
+            self._write_back.bind_block_pool(gpu_block_pool)
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
@@ -283,13 +366,23 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
-        meta = super().build_connector_meta(scheduler_output)
+        write_back = self._write_back
+        urgent_reqs: Set[str] = frozenset()
+        if write_back is None:
+            meta = super().build_connector_meta(scheduler_output)
+        else:
+            scheduler_output = write_back.scheduler_output(
+                scheduler_output, self._current_batch_allocated_block_ids
+            )
+            meta = write_back.build(scheduler_output, super().build_connector_meta)
+            urgent_reqs = write_back.take_urgent()
         assert isinstance(meta, OffloadingConnectorMetadata)
 
         manager = self._raiden_manager
 
         # Park new store jobs: wait for all ranks to complete device fence.
         new_fence_ids: set[int] = set()
+        late_ids: set[int] = set()
         for job_id, job in meta.store_jobs.items():
             src_spec, dst_spec = job.src_spec, job.dst_spec
             assert isinstance(src_spec, GPULoadStoreSpec)
@@ -299,10 +392,20 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 len(device_block_ids),
                 len(dst_spec.keys),
             )
+            if job.req_id in urgent_reqs:
+                manager.submit_store_job(job_id, dst_spec.keys, device_block_ids)
+                late_ids.add(job_id)
+                assert self._write_back is not None
+                self._write_back.counters["late_store_jobs"] += 1
+                continue
             self._fence_pending[job_id] = _ParkedStore(
                 keys=dst_spec.keys, device_block_ids=device_block_ids
             )
             new_fence_ids.add(job_id)
+
+        # Drain any late stores before submitting loads that may reuse them.
+        late_launched = {j for j in late_ids if manager.is_job_launched(j)}
+        late_drained = manager.drain_jobs(late_launched) if late_launched else []
 
         # Submit load jobs immediately: destination HBM blocks are freshly
         # allocated and safe to write into.
@@ -344,12 +447,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     "store job %d (source blocks reused)",
                     job_id,
                 )
-            elif manager.is_job_launched(job_id):
+            elif job_id not in late_launched and manager.is_job_launched(job_id):
                 launched_flush_ids.add(job_id)
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
 
         # Collect completed/drained jobs for the worker echo channel.
-        for finished_job in list(drained) + manager.poll_finished_jobs():
+        for finished_job in [*late_drained, *drained, *manager.poll_finished_jobs()]:
             if finished_job.op == AdmissionOp.STORE:
                 finished_store_ids.append(finished_job.job_id)
             else:
@@ -510,6 +613,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self.connector_scheduler is not None:
             return self.connector_scheduler.take_events()
         return []
+
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        """Forward vLLM's scheduler block pool to the scheduler side."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
 
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(

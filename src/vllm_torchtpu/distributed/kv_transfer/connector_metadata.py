@@ -81,6 +81,12 @@ class LoadMeta:
     # suffix pages; the source store clips its plan at
     # skip_tokens * token_bytes of the FA global destination byte space.
     skip_tokens: int = 0
+    # Per-group count of leading kept (post-SWA-window-trim) pages already
+    # satisfied by the decode-local prefix cache, in Stage-3 transfer-plan
+    # order. Allows divergent pure-attention HMA hits (e.g. FA cached while
+    # SWA misses a trimmed pre-window block under sub-page packing) without
+    # overwriting any adopted cached block.
+    group_skip_pages: list[int] | None = None
     # Full local hit: nothing to transfer; the worker only releases the
     # producer's request-block registration instead of pulling.
     release_only: bool = False

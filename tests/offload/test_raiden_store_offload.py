@@ -2918,6 +2918,67 @@ class TestHybridGeometry(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self._resolve([self._mamba_spec()])
 
+    def test_pure_attention_hma_gemma4_sp1_and_sp2(self):
+        import torch
+        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        def _make_g4(fa_block_size: int):
+            swa = MagicMock(spec=SlidingWindowSpec)
+            swa.block_size = 256
+            swa.num_kv_heads = 8
+            swa.head_size = 256
+            swa.dtype = torch.float8_e4m3fn
+            swa.page_size_bytes = 1048576
+            swa.real_page_size_bytes = 1048576
+            swa.sliding_window = 1024
+            fa = MagicMock(spec=FullAttentionSpec)
+            fa.block_size = fa_block_size
+            fa.num_kv_heads = 2
+            fa.head_size = 512
+            fa.dtype = torch.float8_e4m3fn
+            fa.page_size_bytes = 1048576
+            fa.real_page_size_bytes = fa_block_size * 4 * 512
+            fa.sliding_window = None
+            return [swa, fa]
+
+        backend = MagicMock()
+        backend.is_ssm.return_value = False
+        backend.get_kv_cache_shape.side_effect = (
+            lambda num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str: (
+                num_blocks,
+                block_size,
+                (num_kv_heads * 2) // 4,
+                4,
+                head_size,
+            )
+        )
+        for fa_bs in (256, 512):
+            groups = _make_g4(fa_bs)
+            cfg = SimpleNamespace(
+                kv_cache_groups=[SimpleNamespace(kv_cache_spec=s) for s in groups]
+            )
+            with (
+                patch.object(rs, "_all_ranks_leaf_kv_cache_specs", tuple(groups)),
+                patch(
+                    "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
+                    "_find_dense_attention_backend",
+                    return_value=backend,
+                ),
+                patch(
+                    "vllm_torchtpu.platforms.tpu_block_size_utils."
+                    "unified_kv_layout_enabled",
+                    return_value=False,
+                ),
+            ):
+                kernel, shape, dtype, dev_blk = rs.resolve_kernel_geometry(
+                    MagicMock(), cfg
+                )
+            self.assertEqual((kernel, dev_blk), (256, 256))
+            self.assertEqual(shape, (256, 4, 4, 256))
+            self.assertEqual(dtype, torch.float8_e4m3fn)
+
     def test_plain_attention_layer_shapes_behind_mla_first_backend(self):
         # A model-owned MLA cache registers first; a drafter adds a plain
         # `Attention` layer. The per-block shape takes the drafter's backend.

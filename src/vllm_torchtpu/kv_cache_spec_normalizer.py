@@ -174,16 +174,65 @@ def _subpage_packing_blocker(
     if envs.VLLM_TPU_BLOCK_MAJOR_KV:
         return "VLLM_TPU_BLOCK_MAJOR_KV=1"
     if vllm_config.speculative_config is not None:
-        return "speculative decoding"
+        draft_tp = getattr(
+            vllm_config.speculative_config, "draft_tensor_parallel_size", None
+        )
+        # Replicated draft_tp=1 under tp>1 switches to _pallas_rpa_kernel_local,
+        # which does not accept subpage_split; require matching draft TP.
+        spec_ok = bool(
+            envs.TPU_HMA_SUBPAGE_PACKING_SPEC
+            and draft_tp is not None
+            and int(draft_tp) == int(parallel_config.tensor_parallel_size)
+        )
+        if not spec_ok:
+            return "speculative decoding"
     if vllm_config.kv_transfer_config is not None:
-        return "KV transfer"
+        from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+            RAIDEN_PD_CONNECTOR_NAMES,
+        )
+
+        # Gemma 4 Stage-3 PD tracks per-group page_tokens and derives each
+        # group's live rows from spec.block_size, so sub-page packing is safe.
+        # TPURaidenOffloadingConnector transfers whole shared scheduler pages
+        # (1:1 with num_blocks) and may also opt in via
+        # TPU_RAIDEN_OFFLOAD_SUBPAGE_PACKING=1.
+        kv_cfg = vllm_config.kv_transfer_config
+        conn = kv_cfg.kv_connector
+        gemma4_pd_on = bool(
+            envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER and envs.TPU_RAIDEN_GEMMA4_ADMISSION
+        )
+        offload_sp_on = bool(envs.TPU_RAIDEN_OFFLOAD_SUBPAGE_PACKING)
+        allowed = (gemma4_pd_on and conn in RAIDEN_PD_CONNECTOR_NAMES) or (
+            offload_sp_on and conn == "TPURaidenOffloadingConnector"
+        )
+        if not allowed and conn == "TPUMultiConnector" and offload_sp_on:
+            children = (kv_cfg.kv_connector_extra_config or {}).get("connectors") or ()
+            allowed = bool(children) and all(
+                (
+                    isinstance(c, dict)
+                    and c.get("kv_connector") == "TPURaidenOffloadingConnector"
+                )
+                or (
+                    gemma4_pd_on
+                    and isinstance(c, dict)
+                    and c.get("kv_connector") in RAIDEN_PD_CONNECTOR_NAMES
+                )
+                for c in children
+            )
+        if not allowed:
+            return "KV transfer"
     if (
         parallel_config.prefill_context_parallel_size > 1
         or parallel_config.decode_context_parallel_size > 1
     ):
         return "PCP/DCP > 1"
     resolved_layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    if resolved_layout != VllmKVCacheLayout.LBNHC:
+    allowed_layouts = (
+        (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.LBHNC)
+        if envs.TPU_HMA_SUBPAGE_PACKING_HND
+        else (VllmKVCacheLayout.LBNHC,)
+    )
+    if resolved_layout not in allowed_layouts:
         return f"the {resolved_layout.value} KV cache layout"
     return None
 

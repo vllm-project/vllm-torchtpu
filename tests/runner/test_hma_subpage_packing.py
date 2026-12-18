@@ -159,6 +159,8 @@ def _vllm_cfg_and_chip_cache(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "v7x-8")
     monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "0")
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    monkeypatch.delenv("TPU_HMA_SUBPAGE_PACKING_HND", raising=False)
+    monkeypatch.delenv("TPU_HMA_SUBPAGE_PACKING_SPEC", raising=False)
     get_chip_version.cache_clear()
     with set_current_vllm_config(_build_vllm_cfg()):
         yield
@@ -416,6 +418,83 @@ def test_guards_keep_specs_pinned(case: str, monkeypatch: pytest.MonkeyPatch):
         )
         groups = get_kv_cache_groups(mgr.runner.vllm_config, specs)
         assert all(g.kv_cache_spec.block_size == 256 for g in groups)
+
+
+def test_opt_in_hnd_subpage_packing_tp4_fp8(monkeypatch: pytest.MonkeyPatch):
+    """TPU_HMA_SUBPAGE_PACKING_HND=1 packs Gemma 4 TP=4 HND (128/256)."""
+    monkeypatch.setenv("TPU_HMA_SUBPAGE_PACKING_HND", "1")
+    layers = _layers(
+        {"num_kv_heads": 4, "head_size": 256, "sliding_window": 1024},
+        {"num_kv_heads": 1, "head_size": 512},
+    )
+    mgr = _make_manager(
+        block_size=128,
+        user_specified_block_size=True,
+        max_model_len=262144,
+        max_num_reqs=64,
+        kv_layout=VllmKVCacheLayout.LBHNC,
+        kv_cache_dtype=torch.float8_e4m3fn,
+    )
+    kbs = resolve_subpage_packing_block_size(
+        cast(Any, layers),
+        mgr.runner.vllm_config,
+        torch.float8_e4m3fn,
+        BACKEND,
+        128,
+    )
+    assert kbs == 128
+    with set_current_vllm_config(mgr.runner.vllm_config):
+        specs = _kv_cache_spec(mgr, layers, backend=BACKEND)
+        groups = get_kv_cache_groups(mgr.runner.vllm_config, specs)
+        assert sorted({g.kv_cache_spec.block_size for g in groups}) == [128, 256]
+        assert {g.kv_cache_spec.page_size_bytes for g in groups} == {262144}
+        assert BACKEND.get_shared_pool_shape(8, 128, 4, 512, [256, 512]) == (
+            8,
+            512,
+            4,
+            128,
+        )
+
+
+def test_opt_in_spec_subpage_packing_requires_matching_draft_tp(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """TPU_HMA_SUBPAGE_PACKING_SPEC=1 allows only draft_tp == tp."""
+    monkeypatch.setenv("TPU_HMA_SUBPAGE_PACKING_SPEC", "1")
+    layers = _layers()
+    # Matching draft_tp == tp=4 is allowed.
+    mgr_ok = _make_manager(
+        speculative_config=SimpleNamespace(method="mtp", draft_tensor_parallel_size=4)
+    )
+    mgr_ok.runner.vllm_config.parallel_config.tensor_parallel_size = 4
+    assert (
+        resolve_subpage_packing_block_size(
+            cast(Any, layers),
+            mgr_ok.runner.vllm_config,
+            mgr_ok.runner.kv_cache_dtype,
+            BACKEND,
+            256,
+        )
+        == 128
+    )
+    # Replicated draft_tp=1 under tp=4 (or missing draft_tp) stays blocked.
+    for draft_tp in (1, None):
+        mgr_bad = _make_manager(
+            speculative_config=SimpleNamespace(
+                method="mtp", draft_tensor_parallel_size=draft_tp
+            )
+        )
+        mgr_bad.runner.vllm_config.parallel_config.tensor_parallel_size = 4
+        assert (
+            resolve_subpage_packing_block_size(
+                cast(Any, layers),
+                mgr_bad.runner.vllm_config,
+                mgr_bad.runner.kv_cache_dtype,
+                BACKEND,
+                256,
+            )
+            is None
+        )
 
 
 def test_resolve_runs_backend_helpers_under_the_given_config(

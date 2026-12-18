@@ -31,6 +31,7 @@ RAIDEN_PD_ADMISSION_FLAGS: tuple[str, ...] = (
     "TPU_RAIDEN_KIMIK3_ADMISSION",
     "TPU_RAIDEN_GLM_ADMISSION",
     "TPU_RAIDEN_DSV4_ADMISSION",
+    "TPU_RAIDEN_GEMMA4_ADMISSION",
 )
 
 KIMI_ARCHITECTURES: tuple[str, ...] = (
@@ -197,6 +198,55 @@ def raiden_qwen35_admission_topology(
     return f"dp{dp_size}_decode"
 
 
+def raiden_gemma4_admission_topology(
+    vllm_config: Any,
+    *,
+    is_producer: bool,
+    tp_size_fallback: int = 1,
+    seq_on_lane: bool | None = None,
+) -> str:
+    """Validate and return the Gemma 4 Raiden Stage-3 admission topology name.
+
+    Supports matching-TP pure-attention HMA (``dp{M}tp{K} -> dp{N}tp{K}``)
+    without PCP, DCP, or PP, using either the NHD (``LBNHC``) or HND
+    (``LBHNC`` / ``SEQ_ALONG_LANE``) shared rank-4 packed-row pool layout so
+    each TP rank ships its own head shard directly.
+    """
+    del seq_on_lane
+    parallel_config = vllm_config.parallel_config
+    pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
+    dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+    pp_size = int(parallel_config.pipeline_parallel_size or 1)
+    tp_size = int(parallel_config.tensor_parallel_size or tp_size_fallback)
+    dp_size = int(parallel_config.data_parallel_size or 1)
+    if pcp_size != 1 or dcp_size != 1 or pp_size != 1 or tp_size < 1 or dp_size < 1:
+        raise ValueError(
+            "TPU_RAIDEN_GEMMA4_ADMISSION supports matching-TP dp{N}tp{K} "
+            "without PCP, DCP, or PP; got "
+            f"tensor_parallel_size={tp_size}, data_parallel_size={dp_size}, "
+            f"prefill_context_parallel_size={pcp_size}, "
+            f"decode_context_parallel_size={dcp_size}, "
+            f"pipeline_parallel_size={pp_size}"
+        )
+    configured_dst_shards = tpu_envs.TPU_RAIDEN_DST_SHARDS
+    dst_shards = 1 if configured_dst_shards is None else int(configured_dst_shards)
+    if dst_shards != tp_size:
+        raise ValueError(
+            "TPU_RAIDEN_GEMMA4_ADMISSION requires matching TP on prefill and "
+            f"decode: set TPU_RAIDEN_DST_SHARDS={tp_size} (got "
+            f"{configured_dst_shards!r})"
+        )
+    transfer_parallelism = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+    if transfer_parallelism != tp_size:
+        raise ValueError(
+            "TPU_RAIDEN_GEMMA4_ADMISSION requires "
+            f"TPU_RAIDEN_TRANSFER_PARALLELISM={tp_size} to match "
+            f"tensor_parallel_size (got {transfer_parallelism})"
+        )
+    role = "prefill" if is_producer else "decode"
+    return f"dp{dp_size}tp{tp_size}_{role}"
+
+
 def validate_raiden_pd_config(
     vllm_config: Any,
     *,
@@ -271,5 +321,18 @@ def validate_raiden_pd_config(
             tp_size_fallback=tp_size_fallback,
             seq_on_lane=seq_on_lane,
         )
+    if admission == "TPU_RAIDEN_GEMMA4_ADMISSION":
+        if tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER:
+            raise ValueError(
+                "TPU_RAIDEN_GEMMA4_ADMISSION does not support "
+                "TPU_RAIDEN_POOL_TAGS_PER_LAYER"
+            )
+        if parallel_config is not None and kv_transfer_config is not None:
+            raiden_gemma4_admission_topology(
+                vllm_config,
+                is_producer=bool(kv_transfer_config.is_kv_producer),
+                tp_size_fallback=tp_size_fallback,
+                seq_on_lane=seq_on_lane,
+            )
 
     return admission

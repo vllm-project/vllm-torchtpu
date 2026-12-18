@@ -76,6 +76,7 @@ See `raiden_connector.py` for connector wiring, device fencing, and echo channel
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import hashlib
 import itertools
@@ -85,8 +86,9 @@ import socket
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
@@ -457,6 +459,22 @@ class RaidenOffloadingManager(OffloadingManager):
     vLLM's manager contract onto it and owns the failure-aware job finalizer
     (`poll_finished_jobs`).
     """
+
+    # Request id -> the only keys `prepare_store` offers for that request,
+    # while `only_store_keys` is active (write-back per block).
+    _store_keys_by_req: Mapping[str, Set[OffloadKey]] = MappingProxyType({})
+
+    @contextlib.contextmanager
+    def only_store_keys(
+        self, keys_by_req: Mapping[str, Set[OffloadKey]]
+    ) -> Iterator[None]:
+        """Within the block, `prepare_store` for a request in `keys_by_req`
+        stores only the keys listed for it."""
+        self._store_keys_by_req = keys_by_req
+        try:
+            yield
+        finally:
+            self._store_keys_by_req = MappingProxyType({})
 
     def __init__(
         self,
@@ -971,6 +989,9 @@ class RaidenOffloadingManager(OffloadingManager):
         # or whose recall found no host room. The save puts it back in host
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
+        only = self._store_keys_by_req.get(req_context.req_id)
+        if only is not None:
+            keys = [key for key in keys if key in only]
         keys_to_store: list[OffloadKey] = []
         resident_statuses = (
             self._block_status.HOST,
@@ -1935,7 +1956,13 @@ def resolve_attention_geometry(
       common row unit, allowing the dense sub-hash expansion to apply uniformly.
     Multi-kv-shape models are handled by `resolve_kernel_geometry`.
     """
-    from vllm.v1.kv_cache_interface import AttentionSpec
+    import math
+
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        MLAAttentionSpec,
+        SlidingWindowMLASpec,
+    )
 
     from vllm_torchtpu.kv_cache_materializer import compresses_rows
 
@@ -1949,22 +1976,38 @@ def resolve_attention_geometry(
             "page stores block_size // tokens_per_state rows"
         )
 
+    model_config = vllm_config.model_config
     if len(groups) == 1:
         spec0 = groups[0].kv_cache_spec
         assert isinstance(spec0, FullAttentionSpec), (
             "TPURaidenOffloadingConnector: single-group models must be full-attention; "
             f"got {type(spec0).__name__}"
         )
+        override_kernel_block_size: int | None = None
     else:
-        # In hybrid models, group 0 may be a Mamba layer; filter for attention groups.
         from vllm_torchtpu.platforms.tpu_block_size_utils import (
             unified_kv_layout_enabled,
         )
 
-        assert unified_kv_layout_enabled(vllm_config), (
-            "TPURaidenOffloadingConnector: hybrid models require the unified "
-            "block pool (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1)"
+        # Multi-group models are either:
+        # 1. Pure-attention non-MLA HMA (e.g. Gemma 4 sliding + full attention),
+        #    which shares 4D packed-row pages via materialize_shared_attention_cache
+        #    padded to a common page_size_bytes (with equal block_size, or
+        #    integer-multiple block_size under HMA sub-page packing).
+        # 2. Hybrid (Attention + Mamba) or MLA+drafter layouts, which require
+        #    the TPU unified block pool and identical attention geometry.
+        mla_family = (MLAAttentionSpec, SlidingWindowMLASpec)
+        is_pure_attention_hma = all(
+            isinstance(g.kv_cache_spec, AttentionSpec)
+            and not isinstance(g.kv_cache_spec, mla_family)
+            for g in groups
         )
+        unified = unified_kv_layout_enabled(vllm_config)
+        if not is_pure_attention_hma:
+            assert unified, (
+                "TPURaidenOffloadingConnector: hybrid models require the unified "
+                "block pool (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1)"
+            )
         attn_specs = [
             g.kv_cache_spec
             for g in groups
@@ -1973,28 +2016,93 @@ def resolve_attention_geometry(
         assert attn_specs, (
             "TPURaidenOffloadingConnector: hybrid model has no attention KV group"
         )
-        spec0 = attn_specs[0]
-        assert all(
-            _attention_geometry_key(s) == _attention_geometry_key(spec0)
-            for s in attn_specs
-        ), "TPURaidenOffloadingConnector: attention groups disagree on geometry"
-        # Ensure all groups share the unified pool's padded page size.
-        assert all(
-            g.kv_cache_spec.page_size_bytes == spec0.page_size_bytes for g in groups
-        ), (
-            "TPURaidenOffloadingConnector: unified pool groups must share one "
-            "padded page size"
-        )
+        if is_pure_attention_hma:
+            min_block_size = min(s.block_size for s in attn_specs)
+            first = attn_specs[0]
+            assert all(
+                s.dtype == first.dtype
+                and s.page_size_bytes == first.page_size_bytes
+                and s.block_size % min_block_size == 0
+                for s in attn_specs
+            ), (
+                "TPURaidenOffloadingConnector: pure-attention HMA groups must "
+                "share dtype and padded page_size_bytes with block_size a "
+                "multiple of the smallest group block_size"
+            )
+
+            def _spec_page_rank(s: AttentionSpec) -> tuple[int, int, int]:
+                real_bytes = getattr(s, "real_page_size_bytes", None)
+                if not isinstance(real_bytes, int):
+                    real_bytes = int(s.num_kv_heads) * int(s.head_size)
+                k_override = s.block_size if not unified else None
+                try:
+                    k_blk, shape = _attention_backend_page(
+                        vllm_config,
+                        s,
+                        selector_head_size=s.head_size,
+                        use_mla=False,
+                        has_sliding_window=getattr(s, "sliding_window", None)
+                        is not None,
+                        kernel_block_size=k_override,
+                    )
+                    itemsize = getattr(s.dtype, "itemsize", 2)
+                    if not isinstance(itemsize, int):
+                        itemsize = 2
+                    backend_bytes = (
+                        math.prod(shape) * itemsize * (s.block_size // k_blk)
+                    )
+                except Exception:
+                    logger.warning(
+                        "TPURaidenOffloadingConnector: backend page-size probe "
+                        "failed for spec (num_kv_heads=%s, head_size=%s, "
+                        "dtype=%s, block_size=%s); falling back to "
+                        "real_page_size_bytes=%s.",
+                        s.num_kv_heads,
+                        s.head_size,
+                        s.dtype,
+                        s.block_size,
+                        real_bytes,
+                        exc_info=True,
+                    )
+                    backend_bytes = real_bytes
+                # Prefer the spec filling the shared padded page; tie-break on
+                # the smallest block_size (so subpage_split=2 selects the base
+                # 256-token page and keeps device_block_size_factor == 1).
+                return (backend_bytes, -int(s.block_size), real_bytes)
+
+            spec0 = max(attn_specs, key=_spec_page_rank)
+            # Non-unified pure-attention HMA allocates TPU base buffers with
+            # leading dim num_blocks and page size spec0.page_size_bytes;
+            # UnpackTorchTensor requires tensor.size(0) == base_ref.dims()[0].
+            override_kernel_block_size = spec0.block_size if not unified else None
+        else:
+            spec0 = attn_specs[0]
+            assert all(
+                _attention_geometry_key(s) == _attention_geometry_key(spec0)
+                for s in attn_specs
+            ), "TPURaidenOffloadingConnector: attention groups disagree on geometry"
+            # Ensure all groups share the unified pool's padded page size.
+            assert all(
+                g.kv_cache_spec.page_size_bytes == spec0.page_size_bytes for g in groups
+            ), (
+                "TPURaidenOffloadingConnector: unified pool groups must share one "
+                "padded page size"
+            )
+            override_kernel_block_size = None
 
     # Shape spec0 with the backend that lays out the plain `Attention` caches,
     # as the runner does (the first backend when there are none).
-    model_config = vllm_config.model_config
     kernel_block_size, per_block_shape = _attention_backend_page(
         vllm_config,
         spec0,
-        selector_head_size=model_config.get_head_size(),
+        selector_head_size=(
+            spec0.head_size
+            if override_kernel_block_size is not None
+            else model_config.get_head_size()
+        ),
         use_mla=model_config.use_mla,
         has_sliding_window=False,
+        kernel_block_size=override_kernel_block_size,
     )
     return spec0, kernel_block_size, per_block_shape
 

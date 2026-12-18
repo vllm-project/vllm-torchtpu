@@ -22,6 +22,11 @@ one is a coupled two-repo protocol change, not a refactor.
 from collections.abc import Callable
 
 TAG_FA = "fa"
+# Pure-attention HMA sliding-window groups (e.g. Gemma 4). Shares the ``fa``
+# prefix so bounded host staging treats it as a paged attention pool, and
+# carries a ``.g{index}`` suffix (``dsv4_group_tag``) to separate overlaid
+# cache groups sharing one 4D backing tensor.
+TAG_FA_SWA = "fa.swa"
 TAG_GDN_CONV = "gdn.conv"
 TAG_GDN_SSM = "gdn.ssm"
 TAG_DSA_IDX = "dsa.idx"

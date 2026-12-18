@@ -667,6 +667,7 @@ def lower_dsv4_row_spans(
     live_bytes_per_block: int,
     row_bytes: int,
     block_ids: Sequence[int],
+    whole_tail_page: bool = False,
 ) -> PoolSpanRegistration:
     """Lower one DeepSeek-V4 cache class to round-robin per-page byte spans."""
     if not tag:
@@ -698,12 +699,12 @@ def lower_dsv4_row_spans(
             f"{num_tokens} tokens at {page_tokens} per page"
         )
     tail_tokens = num_tokens - (num_pages - 1) * page_tokens
-    # The SAL indexer cache puts tokens along the lane axis and spreads each
-    # token's head-dim + scale across all 33 rows, so a partial page still
-    # needs every row.
+    # SEQ_ALONG_LANE (HND) caches (and the SAL indexer) put tokens along the
+    # lane axis and spread each token's heads/head-dim across every row, so a
+    # partial tail page must transfer all live rows.
     tail_rows = (
         rows_per_page
-        if tag.startswith("dsv4.idx")
+        if (whole_tail_page or tag.startswith("dsv4.idx"))
         else -(-tail_tokens * rows_per_page // page_tokens)
     )
     tail_bytes = tail_rows * row_bytes
@@ -724,4 +725,50 @@ def lower_dsv4_row_spans(
         spans=spans,
         declared_bytes=sum(span.size_bytes for span in spans),
         dst_space_version=1,
+    )
+
+
+def lower_tp_identity_row_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    tp_rank: int,
+    tp_size: int,
+    page_tokens: int,
+    live_bytes_per_block: int,
+    row_bytes: int,
+    block_ids: Sequence[int],
+    whole_tail_page: bool = False,
+) -> PoolSpanRegistration:
+    """Lower one TP rank's packed-row cache to the same TP rank on decode.
+
+    Producer and consumer share ``tp_size`` and per-page geometry, so rank
+    ``tp_rank`` ships every live page (with the final page trimmed to whole
+    packed rows unless ``whole_tail_page`` is set for ``SEQ_ALONG_LANE``)
+    straight to destination unit ``tp_rank``.
+    """
+    if tp_size <= 0 or not 0 <= tp_rank < tp_size:
+        raise ValueError(
+            f"tp_rank must be in [0, tp_size) with tp_size > 0, got "
+            f"tp_rank={tp_rank}, tp_size={tp_size}"
+        )
+    registration = lower_dsv4_row_spans(
+        tag=tag,
+        num_tokens=num_tokens,
+        transfer_rank=0,
+        parallelism=1,
+        page_tokens=page_tokens,
+        live_bytes_per_block=live_bytes_per_block,
+        row_bytes=row_bytes,
+        block_ids=block_ids,
+        whole_tail_page=whole_tail_page,
+    )
+    if tp_size == 1:
+        return registration
+    return dataclasses.replace(
+        registration,
+        spans=tuple(
+            dataclasses.replace(span, dst_unit_ordinal=tp_rank)
+            for span in registration.spans
+        ),
     )

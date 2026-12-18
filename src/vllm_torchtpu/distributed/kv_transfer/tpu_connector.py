@@ -23,6 +23,7 @@ path, and workers report send-completion metadata back to the scheduler.
 import dataclasses
 import importlib
 import json
+import math
 import queue
 import threading
 import time
@@ -80,6 +81,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     is_kimi_architecture,
+    raiden_gemma4_admission_topology,
     raiden_qwen35_admission_topology,
     validate_raiden_pd_config,
 )
@@ -327,11 +329,11 @@ def _stage3_transfer_groups(
         )
     if multi_group and len(groups) < 2:
         raise ValueError(
-            "Stage-3 DSv4 resharding expects several KV cache groups paging "
-            "at different sizes, got "
-            f"{[group.cache_group_index for group in groups]}. A model with "
-            "one group does not need DSv4 admission; run it without "
-            "TPU_RAIDEN_DSV4_ADMISSION=1"
+            "Stage-3 multi-group resharding expects several KV cache groups, "
+            f"got {[group.cache_group_index for group in groups]}. Run "
+            "without TPU_RAIDEN_DSV4_ADMISSION=1 or "
+            "TPU_RAIDEN_GEMMA4_ADMISSION=1 (and do not pass "
+            "--disable-hybrid-kv-cache-manager for Gemma 4)"
         )
     return groups
 
@@ -364,6 +366,7 @@ class _Stage3Dsv4GroupPages:
 
     pages: list[int]
     num_tokens: int
+    dropped_pages: int = 0
 
 
 @dataclass
@@ -629,6 +632,32 @@ def _use_raiden_dsv4_admission() -> bool:
     )
 
 
+def _use_raiden_gemma4_admission() -> bool:
+    return bool(
+        tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+        and tpu_envs.TPU_RAIDEN_GEMMA4_ADMISSION
+    )
+
+
+def _use_raiden_multi_group_admission() -> bool:
+    return _use_raiden_dsv4_admission() or _use_raiden_gemma4_admission()
+
+
+def _raiden_dp_rank(parallel_config: Any) -> int:
+    """Replica-global DP index for Raiden store ports and work-unit IDs.
+
+    Dense (non-EP) DP collapses ``data_parallel_rank`` to 0 inside each
+    engine/worker while preserving ``data_parallel_index`` (see
+    ``TPUWorker.init_device`` and ``offload/raiden_store.py``).
+    """
+    if parallel_config is None:
+        return 0
+    dp_index = parallel_config.data_parallel_index
+    if isinstance(dp_index, int) and not isinstance(dp_index, bool):
+        return dp_index
+    return int(parallel_config.data_parallel_rank or 0)
+
+
 def _is_kimi(vllm_config: VllmConfig) -> bool:
     return is_kimi_architecture(vllm_config)
 
@@ -694,7 +723,13 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
-        """Stage-3 suffix loads also restore the committed Mamba state."""
+        """Stage-3 suffix loads restore lagging Mamba or SWA groups.
+
+        Gemma 4 pure-attention HMA tracks per-group ``group_skip_pages`` from
+        each group's actual adopted cached blocks (via ``bind_kv_cache_manager``)
+        so full-attention hits are preserved even when a sliding-window group
+        misses a trimmed pre-window block under sub-page packing.
+        """
         return (
             not self._kv_transfer_config.is_kv_producer and _prefix_aware_load_enabled()
         )
@@ -713,7 +748,7 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = (
             _stage3_transfer_groups(
                 kv_cache_config.kv_cache_groups,
-                multi_group=_use_raiden_dsv4_admission(),
+                multi_group=_use_raiden_multi_group_admission(),
             )
         )
         self._stage3_fa_group_index = self._stage3_transfer_groups[0].cache_group_index
@@ -801,15 +836,16 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
                 )
         group_block_ids = None
         if len(self._stage3_transfer_groups) > 1:
-            if not _use_raiden_dsv4_admission():
-                # Only DSv4 admission lowers per-group spans; anything
+            if not _use_raiden_multi_group_admission():
+                # Only multi-group admissions lower per-group spans; anything
                 # else would silently transfer the first group alone.
                 raise NotImplementedError(
                     "Stage-3 transfers a single KV cache group's pages "
                     "per request; this model has "
                     f"{len(self._stage3_transfer_groups)} "
                     f"({[g.cache_group_index for g in self._stage3_transfer_groups]}) "  # noqa: E501
-                    "and needs TPU_RAIDEN_DSV4_ADMISSION=1"
+                    "and needs TPU_RAIDEN_DSV4_ADMISSION=1 or "
+                    "TPU_RAIDEN_GEMMA4_ADMISSION=1"
                 )
             group_block_ids = [
                 list(block_ids[group.cache_group_index])
@@ -832,6 +868,11 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             mamba_block_ids=mamba_block_ids,
             group_block_ids=group_block_ids,
         )
+
+    def bind_kv_cache_manager(self, kv_cache_manager: Any) -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 
     def get_finished_count(self) -> int:
         assert self.connector_scheduler is not None
@@ -950,6 +991,8 @@ TPUConnector = TPURaidenConnector
 class TPURaidenConnectorScheduler:
     """Scheduler half for the Raiden Stage-3 transfer backend."""
 
+    _kv_cache_manager: Any = None
+
     def __init__(self, vllm_config: "VllmConfig"):
         self.vllm_config = vllm_config
         assert vllm_config.kv_transfer_config is not None
@@ -999,6 +1042,113 @@ class TPURaidenConnectorScheduler:
         self._stage3_block_tables: dict[str, list[list[int]]] = {}
         self._stage3_early_sends: dict[str, int] = {}
         self.reqs_to_release: dict[ReqId, int] = {}
+        self._kv_cache_manager: Any = None
+
+    def bind_kv_cache_manager(self, kv_cache_manager: Any) -> None:
+        """Bind vLLM's KVCacheManager and enable divergent FA/SWA local hits
+        for Gemma 4 prefix-aware Stage-3 decode.
+
+        Upstream ``KVCacheManager.get_computed_blocks_for_connector`` only
+        runs per-group lookup when ``has_mamba_layers`` is True. On Gemma 4
+        with sub-page packing (e.g. SWA=256, FA=512), decode never receives
+        pre-window SWA blocks, so a turn whose predecessor ended with
+        ``num_tokens % 512 >= 255`` misses SWA at the 512-aligned boundary
+        and would otherwise collapse the entire FA local hit to 0.
+        """
+        self._kv_cache_manager = kv_cache_manager
+        if not (
+            self._stage3_prefix_aware_load_enabled and _use_raiden_gemma4_admission()
+        ):
+            return
+        if getattr(kv_cache_manager, "_tpu_raiden_gemma4_divergent_bound", False):
+            return
+        coordinator = getattr(kv_cache_manager, "coordinator", None)
+        kv_cfg = getattr(kv_cache_manager, "kv_cache_config", None)
+        fa_gid = getattr(coordinator, "full_attention_group_id", None)
+        if (
+            coordinator is None
+            or kv_cfg is None
+            or getattr(kv_cfg, "has_mamba_layers", False)
+            or fa_gid is None
+            or not hasattr(coordinator, "find_longest_cache_hit_per_group")
+        ):
+            return
+        orig = kv_cache_manager.get_computed_blocks_for_connector
+        fa_bs = int(coordinator.single_type_managers[fa_gid].block_size)
+        align_step = math.lcm(
+            fa_bs, *(int(g.page_tokens) for g in self._stage3_transfer_groups)
+        )
+
+        def _get_computed_blocks_for_connector(
+            request: "Request", max_cache_hit_length: int | None = None
+        ):
+            params = request.kv_transfer_params
+            if (
+                not params
+                or params.get("_remote_kv_processed")
+                or not self._admit_kv_transfer_params(request)
+                or not kv_cache_manager.prefix_cache_lookup_enabled(request)
+            ):
+                return orig(request, max_cache_hit_length)
+            max_len = (
+                request.num_tokens - 1
+                if max_cache_hit_length is None
+                else max_cache_hit_length
+            )
+            computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
+                request.block_hashes, max_len
+            )
+            num_local = int(per_group_hits[fa_gid])
+            if any(int(hit) > num_local for hit in per_group_hits):
+                return (
+                    *kv_cache_manager.get_computed_blocks(
+                        request, max_cache_hit_length
+                    ),
+                    False,
+                )
+            diverged = min(int(h) for h in per_group_hits) < num_local
+            remote_tokens = params.get("num_tokens")
+            remote_len = (
+                min(max_len, int(remote_tokens))
+                if isinstance(remote_tokens, int) and remote_tokens > 0
+                else max_len
+            )
+            if diverged and num_local >= remote_len:
+                # Keep num_external_computed_tokens > 0 so vLLM's scheduler
+                # pulls the missing SWA window from P instead of reconciling
+                # to 0 and prefilling locally without re-querying the connector.
+                backed_off = ((remote_len - 1) // align_step) * align_step
+                if backed_off <= 0:
+                    return (
+                        *kv_cache_manager.get_computed_blocks(
+                            request, max_cache_hit_length
+                        ),
+                        False,
+                    )
+                comp_list = list(computed)
+                comp_list[fa_gid] = comp_list[fa_gid][: backed_off // fa_bs]
+                for gid, hit in enumerate(per_group_hits):
+                    if gid != fa_gid and int(hit) > backed_off:
+                        comp_list[gid] = []
+                computed = tuple(comp_list)
+                num_local = backed_off
+            return (
+                kv_cache_manager.create_kv_cache_blocks(computed),
+                num_local,
+                0,
+                diverged,
+            )
+
+        kv_cache_manager.get_computed_blocks_for_connector = (
+            _get_computed_blocks_for_connector
+        )
+        kv_cache_manager._tpu_raiden_gemma4_divergent_bound = True
+        logger.info(
+            "TPURaidenConnectorScheduler: enabled divergent FA/SWA local "
+            "prefix-cache hits for Gemma 4 (fa_group=%d, align_step=%d)",
+            fa_gid,
+            align_step,
+        )
 
     def _maybe_truncate_prompt_for_handoff(self, request: "Request") -> None:
         """P-side: drop the last prompt token so P stops where the handoff does.
@@ -1059,7 +1209,7 @@ class TPURaidenConnectorScheduler:
         return (
             self.is_producer
             and not _use_raiden_glm_admission()
-            and not _use_raiden_dsv4_admission()
+            and not _use_raiden_multi_group_admission()
             and not _uses_tp_stage3_source(self.vllm_config)
             and (
                 _engine_is_pipeline(self.vllm_config)
@@ -1339,36 +1489,106 @@ class TPURaidenConnectorScheduler:
                 f"external={external_tokens}, num_tokens={num_tokens}",
             )
             return
-        # TODO: turn on prefix-aware loads for DSv4. The current path assumes
-        # an `fa` pool tag, one page size, and one block table, and DSv4 has
-        # none of those.
-        skip_tokens = (
-            num_tokens - external_tokens
-            if (self._stage3_prefix_aware_load_enabled and not multi_group)
-            else 0
+        # Gemma 4 computes per-tag dst_skip_bytes (accounting for each group's
+        # page_tokens, live_bytes_per_block, and SWA window trim); DSv4 stays
+        # on full-payload loads until its multi-tag clip is validated.
+        allow_prefix_skip = self._stage3_prefix_aware_load_enabled and (
+            not multi_group or _use_raiden_gemma4_admission()
         )
+        skip_tokens = num_tokens - external_tokens if allow_prefix_skip else 0
+        group_skip_pages: list[int] | None = None
         if skip_tokens:
             # Partial local prefix hit: pull only the suffix, and only into
             # the trailing (newly allocated) pages — the leading adopted
             # cache pages are shared and must never be transfer targets.
-            prefix_pages = skip_tokens // logical_block_tokens
-            suffix_pages = (
-                external_tokens + logical_block_tokens - 1
-            ) // logical_block_tokens
-            if (
-                skip_tokens % logical_block_tokens != 0
-                or prefix_pages + suffix_pages != expected_pages
-            ):
-                self._fail_load(
-                    request,
-                    local_block_ids,
-                    "Prefix hits must be destination-page aligned: "
-                    f"skip_tokens={skip_tokens}, page_tokens={logical_block_tokens}, "
-                    f"prefix_pages={prefix_pages}, suffix_pages={suffix_pages}, "
-                    f"expected_pages={expected_pages}",
+            if multi_group:
+                group_skip_pages = []
+                kcm = self._kv_cache_manager
+                raw_groups = getattr(blocks, "blocks", None)
+                for group in self._stage3_transfer_groups:
+                    gp_tokens = int(group.page_tokens)
+                    gp_prefix = skip_tokens // gp_tokens
+                    gp_suffix = (external_tokens + gp_tokens - 1) // gp_tokens
+                    gp_expected = (num_tokens + gp_tokens - 1) // gp_tokens
+                    if (
+                        skip_tokens % gp_tokens != 0
+                        or gp_prefix + gp_suffix != gp_expected
+                    ):
+                        self._fail_load(
+                            request,
+                            local_block_ids,
+                            "Prefix hits must be aligned to every group's "
+                            f"destination page: group={group.cache_group_index}, "
+                            f"skip_tokens={skip_tokens}, page_tokens={gp_tokens}, "
+                            f"prefix_pages={gp_prefix}, suffix_pages={gp_suffix}, "
+                            f"expected_pages={gp_expected}",
+                        )
+                        return
+                    dropped = _stage3_skipped_window_pages(
+                        num_tokens=num_tokens,
+                        page_tokens=gp_tokens,
+                        window_tokens=group.window_tokens,
+                    )
+                    if kcm is not None:
+                        mgr = kcm.coordinator.single_type_managers[
+                            group.cache_group_index
+                        ]
+                        num_cached = int(
+                            mgr.num_cached_block.get(request.request_id, dropped)
+                        )
+                        skip_kept = max(0, min(num_cached, gp_prefix) - dropped)
+                    else:
+                        skip_kept = max(0, gp_prefix - dropped)
+                    if raw_groups is not None and group.cache_group_index < len(
+                        raw_groups
+                    ):
+                        target_blks = raw_groups[group.cache_group_index][
+                            dropped + skip_kept : gp_expected
+                        ]
+                        if any(
+                            getattr(b, "block_hash", None) is not None
+                            for b in target_blks
+                        ):
+                            self._fail_load(
+                                request,
+                                local_block_ids,
+                                "Stage-3 suffix load would overwrite a cached "
+                                f"block in group={group.cache_group_index} "
+                                f"(dropped={dropped}, skip_kept={skip_kept}, "
+                                f"expected={gp_expected})",
+                            )
+                            return
+                    group_skip_pages.append(skip_kept)
+                # Keep group_block_ids untrimmed so _stage3_dsv4_group_blocks
+                # trims the same leading SWA null blocks as the producer;
+                # _stage3_load_wire_args slices each tag's kept suffix.
+                p0 = self._stage3_transfer_groups[0]
+                p0_dropped = _stage3_skipped_window_pages(
+                    num_tokens=num_tokens,
+                    page_tokens=int(p0.page_tokens),
+                    window_tokens=p0.window_tokens,
                 )
-                return
-            local_block_ids = local_block_ids[prefix_pages:]
+                local_block_ids = local_block_ids[p0_dropped + group_skip_pages[0] :]
+            else:
+                prefix_pages = skip_tokens // logical_block_tokens
+                suffix_pages = (
+                    external_tokens + logical_block_tokens - 1
+                ) // logical_block_tokens
+                if (
+                    skip_tokens % logical_block_tokens != 0
+                    or prefix_pages + suffix_pages != expected_pages
+                ):
+                    self._fail_load(
+                        request,
+                        local_block_ids,
+                        "Prefix hits must be destination-page aligned: "
+                        f"skip_tokens={skip_tokens}, "
+                        f"page_tokens={logical_block_tokens}, "
+                        f"prefix_pages={prefix_pages}, suffix_pages={suffix_pages}, "
+                        f"expected_pages={expected_pages}",
+                    )
+                    return
+                local_block_ids = local_block_ids[prefix_pages:]
         mamba_state_block_ids: list[int] | None = None
         if self._stage3_mamba_group_indices:
             mamba_block_ids: list[list[int]] = []
@@ -1399,12 +1619,13 @@ class TPURaidenConnectorScheduler:
             mamba_state_block_ids=mamba_state_block_ids,
             group_block_ids=group_block_ids,
             skip_tokens=skip_tokens,
+            group_skip_pages=group_skip_pages,
         )
         params["_remote_kv_processed"] = True
         logger.info(
             "TPURaidenConnectorScheduler Stage-3 load req_id=%s "
             "source_req_id=%s uuid=%d num_tokens=%d skip_tokens=%d "
-            "destination_pages=%d source_controller=%s",
+            "destination_pages=%d source_controller=%s group_skip_pages=%s",
             request.request_id,
             source_req_id,
             uuid,
@@ -1412,6 +1633,7 @@ class TPURaidenConnectorScheduler:
             skip_tokens,
             len(local_block_ids),
             src_controller_address,
+            group_skip_pages,
         )
 
     def _raiden_engine_id(self) -> str:
@@ -1718,7 +1940,7 @@ class TPURaidenConnectorScheduler:
         pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
         if (
             not _uses_tp_stage3_source(self.vllm_config)
-            and not _use_raiden_dsv4_admission()
+            and not _use_raiden_multi_group_admission()
             and not self._stage3_mamba_group_indices
             and pcp_size > 1
         ):
@@ -1826,11 +2048,7 @@ class TPURaidenConnectorScheduler:
                 )
                 return False, {}
 
-        producer_dp_rank = (
-            self.vllm_config.parallel_config.data_parallel_rank
-            if self.vllm_config.parallel_config
-            else 0
-        )
+        producer_dp_rank = _raiden_dp_rank(self.vllm_config.parallel_config)
         controller_address = _resolved_reshard_controller_address(producer_dp_rank)
         if not controller_address:
             raise ValueError(
@@ -1841,7 +2059,7 @@ class TPURaidenConnectorScheduler:
         src_engine_id = self._raiden_engine_id()
         src_parallelism = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
         parallel_config = self.vllm_config.parallel_config
-        src_data_replica_idx = int(parallel_config.data_parallel_rank or 0)
+        src_data_replica_idx = producer_dp_rank
         if not src_engine_id:
             raise ValueError("TPU_RAIDEN_ENGINE_ID must not be empty")
         if src_parallelism <= 0:
@@ -2021,11 +2239,7 @@ class TPURaidenConnectorWorker:
         self.runner: TPUModelRunner | None = None
         self.tp_rank: int = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
-        self.dp_rank: int = (
-            vllm_config.parallel_config.data_parallel_rank
-            if vllm_config.parallel_config
-            else 0
-        )
+        self.dp_rank: int = _raiden_dp_rank(vllm_config.parallel_config)
         self.kv_transfer_port = int(dist_utils.get_kv_transfer_port()) + (
             2 * self.dp_rank * self.tp_size
         )
@@ -2137,10 +2351,15 @@ class TPURaidenConnectorWorker:
         # Block ids of failed loads, drained by get_block_ids_with_load_errors().
         self._failed_block_ids: set[int] = set()
         kv_transfer_config = vllm_config.kv_transfer_config
+        # vLLM 0.34+ Scheduler._handle_invalid_blocks raises RuntimeError when a
+        # multi-group (HMA) model receives block-level invalid_block_ids; let
+        # Gemma 4 uncertain RPCs resolve via failed_recving at native terminal
+        # or _stage3_pending_controller_failures deadline instead.
         self._stage3_fail_uncertain_loads_early = (
             kv_transfer_config is not None
             and getattr(kv_transfer_config, "kv_load_failure_policy", None) == "fail"
             and not dist_utils.get_raiden_inline_load()
+            and not _use_raiden_gemma4_admission()
         )
         self.transfer_stats = TpuKVConnectorStats()
         self._raiden_telemetry_backends = dist_utils.get_raiden_telemetry_backends(
@@ -2214,6 +2433,9 @@ class TPURaidenConnectorWorker:
             return
         if admission == "TPU_RAIDEN_GLM_ADMISSION":
             self._admit_raiden_glm_kv_cache(runner)
+            return
+        if admission == "TPU_RAIDEN_GEMMA4_ADMISSION":
+            self._admit_raiden_gemma4_kv_cache(runner)
             return
         assert admission == "TPU_RAIDEN_DSV4_ADMISSION"
         self._admit_raiden_dsv4_kv_cache(runner)
@@ -2720,6 +2942,106 @@ class TPURaidenConnectorWorker:
                 counts[pool.tag],
             )
 
+    def _admit_raiden_gemma4_kv_cache(self, runner: TPUModelRunner) -> None:
+        """Construct the Raiden engine over Gemma 4's pure-attention HMA pools.
+
+        Uses bounded host staging (``_register_raiden_pools``) with
+        window-aware per-group block hints so multi-worker hosts do not
+        allocate a full-HBM host mirror, and reuses the multi-group
+        ``_stage3_dsv4_plan`` / sliding-window trimming machinery.
+        """
+        if self._raiden_transfer_engine is not None:
+            return
+        controller_address = self._require_reshard_controller_address()
+
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+        topology = raiden_gemma4_admission_topology(
+            self.vllm_config,
+            is_producer=self.is_producer,
+            tp_size_fallback=self.tp_size,
+            seq_on_lane=_raiden_seq_on_lane_layout(),
+        )
+        role = "kv_producer" if self.is_producer else "kv_consumer"
+        named_kv_caches = self.named_kv_caches
+        if not named_kv_caches:
+            raise ValueError(
+                "Raiden pool admission requires "
+                "register_kv_caches() before register_runner()"
+            )
+        assert runner.kv_cache_config is not None
+        kv_cache_groups = tuple(runner.kv_cache_config.kv_cache_groups or ())
+        raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
+
+        manifest = rpm.build_gemma4_pool_manifest(
+            named_kv_caches=named_kv_caches,
+            kv_cache_groups=kv_cache_groups,
+            raw_tensors=raw_tensors,
+            seq_on_lane=_raiden_seq_on_lane_layout(),
+            skip_layers=tuple(getattr(runner, "shared_kv_cache_layers", ()) or ()),
+        )
+        rpm.verify_storage_binding(
+            manifest=manifest,
+            named_kv_caches=named_kv_caches,
+            raw_tensors=raw_tensors,
+        )
+        rpm.materialize_storages(manifest)
+
+        engine = self._construct_raiden_transfer_engine(list(manifest.storages))
+        summary = self._register_raiden_pools(engine, manifest, kv_cache_groups)
+        registration = self._register_raiden_stage3_work_unit(
+            engine=engine,
+            manifest=manifest,
+            controller_address=controller_address,
+        )
+        summary["stage3_registration"] = registration
+
+        self._raiden_transfer_engine = engine
+        self._raiden_manifest = manifest
+        self._stage3_dsv4_plan = self._measure_dsv4_pool_plan(manifest, kv_cache_groups)
+
+        counts = manifest.tag_counts()
+        geometry = manifest.geometry_by_tag()
+        summary.update(
+            {
+                "topology": topology,
+                "model_server_role": role,
+                "binding": manifest.binding,
+                "tag_counts": dict(counts),
+                "geometry": {tag: dict(geo) for tag, geo in geometry.items()},
+            }
+        )
+        self._raiden_admission_summary = dict(summary)
+        logger.info(
+            "Raiden Gemma4 pool admission complete topology=%s role=%s "
+            "dp_rank=%d tp_rank=%d/%d binding=%s pools=%d storages=%d tags=%d",
+            topology,
+            role,
+            self.dp_rank,
+            self.tp_rank,
+            self.tp_size,
+            manifest.binding,
+            len(manifest.pools),
+            len(manifest.storages),
+            len(counts),
+        )
+        for pool in self._stage3_dsv4_plan:
+            group = self._stage3_dsv4_transfer_groups[pool.plan_position]
+            logger.info(
+                "Raiden Gemma4 pool tag=%s plan_position=%d page_tokens=%d "
+                "window_tokens=%s num_blocks=%d block_stride_bytes=%d "
+                "live_bytes_per_block=%d row_bytes=%d pools=%d",
+                pool.tag,
+                pool.plan_position,
+                pool.page_tokens,
+                group.window_tokens,
+                int(geometry[pool.tag]["num_blocks"]),
+                int(geometry[pool.tag]["block_stride_bytes"]),
+                pool.live_bytes_per_block,
+                pool.row_bytes,
+                counts[pool.tag],
+            )
+
     def _measure_dsv4_pool_plan(
         self, manifest: Any, kv_cache_groups: Sequence[Any]
     ) -> tuple[_Stage3Dsv4Pool, ...]:
@@ -2824,6 +3146,19 @@ class TPURaidenConnectorWorker:
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
         """Layout identity and page geometry of the admitted model."""
         rope_in_graph = rope_in_graph_flag.in_graph_enabled(self.vllm_config)
+        if _use_raiden_gemma4_admission():
+            from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (  # noqa: E501
+                measured_gemma4_layout_fingerprint,
+            )
+
+            fingerprint, payload = measured_gemma4_layout_fingerprint(
+                manifest,
+                tp_size=int(self.tp_size),
+                rope_in_graph=rope_in_graph,
+                seq_on_lane=_raiden_seq_on_lane_layout(),
+            )
+            page_tokens = int(self.vllm_config.cache_config.block_size)
+            return fingerprint, payload, page_tokens
         if _use_raiden_dsv4_admission():
             fingerprint, payload = self._measure_raiden_dsv4_layout(
                 manifest, rope_in_graph=rope_in_graph
@@ -3005,6 +3340,8 @@ class TPURaidenConnectorWorker:
         if _use_raiden_dsv4_admission():
             # DP attention: one transfer rank per engine.
             return 0
+        if _use_raiden_gemma4_admission():
+            return int(self.tp_rank)
         # The chunk whose KV this worker holds is the one its kernels computed,
         # so this is the kernels' partition index. That index is the position
         # of this worker's device in the PCP mesh, and the mesh is built in
@@ -3122,7 +3459,7 @@ class TPURaidenConnectorWorker:
         ):
             return page_tokens
         parallel_config = self.vllm_config.parallel_config
-        if self._stage3_kimi:
+        if self._stage3_kimi or _use_raiden_gemma4_admission():
             return page_tokens
         interleave_tokens = int(parallel_config.cp_kv_cache_interleave_size or 0)
         if interleave_tokens <= 0:
@@ -3405,7 +3742,7 @@ class TPURaidenConnectorWorker:
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-            if _use_raiden_dsv4_admission():
+            if _use_raiden_multi_group_admission():
                 self._register_stage3_request_blocks_dsv4(metadata)
             elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
                 self.vllm_config
@@ -4022,6 +4359,7 @@ class TPURaidenConnectorWorker:
                 _Stage3Dsv4GroupPages(
                     pages=pages,
                     num_tokens=int(num_tokens) - dropped * int(group.page_tokens),
+                    dropped_pages=dropped,
                 )
             )
         return trimmed
@@ -4037,7 +4375,10 @@ class TPURaidenConnectorWorker:
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
             lower_dsv4_row_spans,
+            lower_tp_identity_row_spans,
         )
+
+        is_gemma4 = _use_raiden_gemma4_admission()
 
         facade, _ = self._require_stage3_controller()
         if self._raiden_work_unit is None:
@@ -4071,8 +4412,20 @@ class TPURaidenConnectorWorker:
             pool_spans = []
             for pool in self._stage3_dsv4_plan:
                 group = group_blocks[pool.plan_position]
-                pool_spans.append(
-                    lower_dsv4_row_spans(
+                if is_gemma4:
+                    reg = lower_tp_identity_row_spans(
+                        tag=pool.tag,
+                        num_tokens=group.num_tokens,
+                        tp_rank=transfer_rank,
+                        tp_size=parallelism,
+                        page_tokens=pool.page_tokens,
+                        live_bytes_per_block=pool.live_bytes_per_block,
+                        row_bytes=pool.row_bytes,
+                        block_ids=group.pages,
+                        whole_tail_page=_raiden_seq_on_lane_layout(),
+                    )
+                else:
+                    reg = lower_dsv4_row_spans(
                         tag=pool.tag,
                         num_tokens=group.num_tokens,
                         transfer_rank=transfer_rank,
@@ -4082,7 +4435,7 @@ class TPURaidenConnectorWorker:
                         row_bytes=pool.row_bytes,
                         block_ids=group.pages,
                     )
-                )
+                pool_spans.append(reg)
             owned_spans = sum(len(reg.spans) for reg in pool_spans)
             # The controller keys D5 on one block list per request, so the
             # per-tag pages ride in the span registrations and this list is
@@ -4155,7 +4508,11 @@ class TPURaidenConnectorWorker:
                 "%s",
                 json.dumps(
                     {
-                        "event": "raiden_stage3_dsv4_request_blocks_registered",
+                        "event": (
+                            "raiden_stage3_gemma4_request_blocks_registered"
+                            if is_gemma4
+                            else "raiden_stage3_dsv4_request_blocks_registered"
+                        ),
                         "req_id": req_id,
                         "uuid": uuid,
                         "num_tokens": num_tokens,
@@ -4213,7 +4570,10 @@ class TPURaidenConnectorWorker:
     def _record_stage3_load_failure(self, req_id: str, block_ids: list[int]) -> None:
         self._load_block_ids.setdefault(req_id, list(block_ids))
         self._failed_recving.add(req_id)
-        self._failed_block_ids.update(block_ids)
+        drop_null = _use_raiden_gemma4_admission()
+        self._failed_block_ids.update(
+            b for b in block_ids if not (drop_null and b == _STAGE3_NULL_BLOCK_ID)
+        )
         self._stage3_terminal_loads.add(req_id)
 
     def _stage3_fa_token_bytes(self, page_tokens: int) -> int:
@@ -5021,16 +5381,49 @@ class TPURaidenConnectorWorker:
         # ONE transfer carries every replicated cache class; tag order fixes
         # the H2D order ranks executor-side (the first tag = group 0 uploads
         # first). Each tag replays over the same destination pages.
-        if _use_raiden_dsv4_admission():
-            # Each DSv4 tag replays over its own group's pages rather than
-            # one shared list. Disjoint block IDs are the only thing
+        skip_tokens = int(req_meta.skip_tokens)
+        per_tag_skip_bytes: list[int] | None = None
+        if _use_raiden_multi_group_admission():
+            # Each DSv4 / Gemma 4 tag replays over its own group's pages rather
+            # than one shared list. Disjoint block IDs are the only thing
             # separating the caches that alias one array.
             group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
             transfer_tags: list[str] = []
             dst_blocks: list[int] = []
             dst_counts: list[int] = []
+            if skip_tokens > 0:
+                per_tag_skip_bytes = []
             for pool in self._stage3_dsv4_plan:
-                pages = group_blocks[pool.plan_position].pages
+                gp = group_blocks[pool.plan_position]
+                pages = gp.pages
+                if per_tag_skip_bytes is not None:
+                    page_tokens = int(pool.page_tokens)
+                    if skip_tokens % page_tokens != 0:
+                        raise ValueError(
+                            f"Stage-3 prefix skip_tokens={skip_tokens} is not "
+                            f"aligned to tag {pool.tag} page_tokens={page_tokens}"
+                        )
+                    # Producer trimmed gp.dropped_pages dead SWA pages from the
+                    # front of this tag's global byte space; clip only the
+                    # locally-cached pages that remain inside the kept window
+                    # (using per-group counts when FA/SWA local hits diverged).
+                    gsp = getattr(req_meta, "group_skip_pages", None)
+                    if gsp is not None:
+                        skip_kept = int(gsp[pool.plan_position])
+                    else:
+                        skip_kept = max(
+                            0, (skip_tokens // page_tokens) - gp.dropped_pages
+                        )
+                    if skip_kept < 0 or skip_kept >= len(pages):
+                        raise ValueError(
+                            f"Stage-3 prefix skip removes entire tag {pool.tag}: "
+                            f"skip_kept={skip_kept}, kept_pages={len(pages)}, "
+                            f"skip_tokens={skip_tokens}, num_tokens={num_tokens}"
+                        )
+                    pages = pages[skip_kept:]
+                    per_tag_skip_bytes.append(
+                        skip_kept * int(pool.live_bytes_per_block)
+                    )
                 transfer_tags.append(pool.tag)
                 dst_blocks.extend(pages)
                 dst_counts.append(len(pages))
@@ -5061,14 +5454,20 @@ class TPURaidenConnectorWorker:
         # prefix-decomposable and always transfer whole (skip 0). Omit the
         # kwarg entirely when there is no clip so skip-free requests stay
         # byte-identical on the wire.
-        skip_tokens = int(req_meta.skip_tokens)
         fa_skip_bytes = 0
         clip_kwargs: dict[str, Any] = {}
         if skip_tokens > 0:
-            fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-            clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
-                len(transfer_tags) - fa_tag_count
-            )
+            if per_tag_skip_bytes is not None:
+                fa_skip_bytes = sum(per_tag_skip_bytes)
+                if fa_skip_bytes > 0:
+                    clip_kwargs["dst_skip_bytes"] = per_tag_skip_bytes + [0] * (
+                        len(transfer_tags) - fa_tag_count
+                    )
+            else:
+                fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
+                clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
+                    len(transfer_tags) - fa_tag_count
+                )
         # Bounded-staging window: a request with more FA pages than one lease
         # holds is pulled as a chain of sub-transfers (the source controller
         # slices every paged tag identically; state tags ride whole in the
@@ -5758,10 +6157,12 @@ class TPURaidenConnectorWorker:
         self._suppress_done_recving.difference_update(recv_finished)
         self._reported_recving.update(done_recving)
         self._pending_failed_recving = self._failed_recving & done_recving
+        drop_null = _use_raiden_gemma4_admission()
         self._pending_failed_block_ids = {
             block_id
             for req_id in self._pending_failed_recving
             for block_id in self._load_block_ids.get(req_id, ())
+            if not (drop_null and block_id == _STAGE3_NULL_BLOCK_ID)
         }
         if done_recving:
             logger.debug(
@@ -5970,10 +6371,13 @@ class TPURaidenConnectorWorker:
         self._failed_recving.update(failed_recving)
         # Stage the affected device blocks so get_block_ids_with_load_errors()
         # can report them no later than the pass that reports the req finished.
+        drop_null = _use_raiden_gemma4_admission()
         for req_id in newly_failed:
             blocks = self._load_block_ids.get(req_id)
             if blocks:
-                self._failed_block_ids.update(blocks)
+                self._failed_block_ids.update(
+                    b for b in blocks if not (drop_null and b == _STAGE3_NULL_BLOCK_ID)
+                )
         if failed_recving:
             logger.error(
                 "TPURaidenConnectorWorker rank%d --> failed_recving=%s",
@@ -6211,6 +6615,7 @@ class TPURaidenConnectorWorker:
         import socket
 
         host, port_str = address.rsplit(":", 1)
+        host = host.strip("[]")
         port = int(port_str)
         deadline = time.time() + timeout_s
         while True:
@@ -6279,10 +6684,12 @@ class TPURaidenConnectorWorker:
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
         group_of_layer: dict[str, int] = {}
-        for index, group in enumerate(kv_cache_groups or ()):
+        group_list = tuple(kv_cache_groups or ())
+        for index, group in enumerate(group_list):
             for layer_name in getattr(group, "layer_names", ()):
                 group_of_layer[str(layer_name)] = index
         fa_pages = int(self._max_request_blocks())
+        max_model_len = int(self.vllm_config.model_config.max_model_len)
         # A consumer under a staging budget leases one sub-transfer window
         # of FA pages instead of a whole max-length request.
         window = self._raiden_fa_window_blocks(manifest, kv_cache_groups)
@@ -6294,8 +6701,29 @@ class TPURaidenConnectorWorker:
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
+            layer_name = str(pool.layer_name)
+            group_idx = group_of_layer.get(layer_name)
             if tag.startswith(rpm.TAG_FA):
                 blocks = fa_pages
+                if (
+                    tag.startswith(rpm.TAG_FA_SWA)
+                    or (tag.startswith(f"{rpm.TAG_FA}.g") and window == 0)
+                ) and group_idx is not None:
+                    spec = group_list[group_idx].kv_cache_spec
+                    page_tokens = int(spec.block_size)
+                    win_tokens = _stage3_group_window_tokens(spec)
+                    group_pages = max(
+                        1, (max_model_len + page_tokens - 1) // page_tokens
+                    )
+                    if win_tokens:
+                        # Tight upper bound on kept pages after
+                        # _stage3_skipped_window_pages: ceil((W - 1) / p) + 1.
+                        live_cap = (
+                            (win_tokens - 1 + page_tokens - 1) // page_tokens
+                        ) + 1
+                        blocks = min(group_pages, live_cap)
+                    else:
+                        blocks = group_pages
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
                 blocks = 1
             else:
@@ -6303,8 +6731,7 @@ class TPURaidenConnectorWorker:
                 continue
             # Layers of one kv-cache group share a block table; a layer
             # outside every group is its own table.
-            layer_name = str(pool.layer_name)
-            table = group_of_layer.get(layer_name, layer_name)
+            table = group_idx if group_idx is not None else layer_name
             tables = tables_by_storage.setdefault(storage, {})
             tables[table] = max(tables.get(table, 0), blocks)
         hints: list[int] = []
@@ -6340,15 +6767,21 @@ class TPURaidenConnectorWorker:
         if explicit <= 0 and budget_bytes <= 0:
             self._stage3_fa_window_blocks = 0
             return 0
-        if _use_per_layer_pool_tags():
+        if _use_per_layer_pool_tags() or _use_raiden_gemma4_admission():
             # Per-layer FA tags replay one destination list, and the source
             # controller does not window a tag whose destination ids another
             # tag also names: it would plan the request whole, which an arena
             # sized for the window then refuses. Keep whole-request leases.
+            reason = (
+                "TPU_RAIDEN_GEMMA4_ADMISSION=1"
+                if _use_raiden_gemma4_admission()
+                else "TPU_RAIDEN_POOL_TAGS_PER_LAYER=1"
+            )
             logger.warning(
-                "Raiden pool staging budget/window requested under "
-                "TPU_RAIDEN_POOL_TAGS_PER_LAYER=1, which the source controller "
-                "does not window; keeping whole-request staging leases"
+                "Raiden pool staging budget/window requested under %s, "
+                "which does not support sub-transfer windowing; keeping "
+                "whole-request staging leases",
+                reason,
             )
             self._stage3_fa_window_blocks = 0
             return 0

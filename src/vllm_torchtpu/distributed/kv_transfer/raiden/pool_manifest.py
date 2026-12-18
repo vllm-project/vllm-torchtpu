@@ -72,6 +72,7 @@ from .tags import (
     TAG_DSV4_STATE_IDX,
     TAG_DSV4_SWA,
     TAG_FA,
+    TAG_FA_SWA,
     TAG_GDN_CONV,
     TAG_GDN_SSM,
     TAG_MLA_NOPE,
@@ -1748,4 +1749,211 @@ def build_dsv4_pool_manifest(
     if len(block_counts) != 1:
         raise ManifestError(f"pools disagree on num_blocks: {sorted(block_counts)}")
     manifest.geometry_by_tag()  # raises on per-tag geometry divergence
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# Pure-attention HMA (Gemma 4).
+# ---------------------------------------------------------------------------
+
+_GEMMA4_POOL_DTYPE_TAGS = frozenset({"bfloat16", "float8_e4m3fn"})
+_TPU_HEAD_LANE_ALIGNMENT = 128
+_TPU_SUBLANE_COUNT = 8
+
+
+def _native_attention_block_bytes(
+    spec: Any,
+    *,
+    packing: int,
+    itemsize: int,
+    layer_name: str,
+    seq_on_lane: bool = False,
+) -> int:
+    """Native Pallas page bytes for one attention layer's scheduler block.
+
+    Mirrors ``PallasAttentionBackend.get_kv_cache_shape`` (NHD) and
+    ``batched_rpa.wrapper.get_kv_cache_shape`` (HND / ``SEQ_ALONG_LANE``)
+    without importing the TPU backend so this module remains deviceless.
+    """
+    block_size = _dsv4_spec_field(spec, "block_size", layer_name)
+    num_kv_heads = _dsv4_spec_field(spec, "num_kv_heads", layer_name)
+    head_size = _dsv4_spec_field(spec, "head_size", layer_name)
+    if block_size <= 0 or num_kv_heads <= 0 or head_size <= 0:
+        raise ManifestError(
+            f"Gemma 4 layer {layer_name} has non-positive spec geometry: "
+            f"block_size={block_size}, num_kv_heads={num_kv_heads}, "
+            f"head_size={head_size}"
+        )
+    if seq_on_lane:
+        if head_size == 64:
+            raise ManifestError(
+                f"Gemma 4 layer {layer_name} has head_size=64, unsupported "
+                "under SEQ_ALONG_LANE (VLLM_KV_CACHE_LAYOUT=HND)"
+            )
+        sublane_align = _TPU_SUBLANE_COUNT * packing
+        padded_head = ((head_size + sublane_align - 1) // sublane_align) * sublane_align
+        return block_size * (num_kv_heads * 2) * padded_head * itemsize
+    padded_head = (
+        (head_size + _TPU_HEAD_LANE_ALIGNMENT - 1) // _TPU_HEAD_LANE_ALIGNMENT
+    ) * _TPU_HEAD_LANE_ALIGNMENT
+    kv_heads_x2 = num_kv_heads if head_size == 64 else num_kv_heads * 2
+    padded_kv_heads_x2 = ((kv_heads_x2 + packing - 1) // packing) * packing
+    return block_size * padded_kv_heads_x2 * padded_head * itemsize
+
+
+def build_gemma4_pool_manifest(
+    *,
+    named_kv_caches: Mapping[str, Any],
+    kv_cache_groups: Sequence[Any],
+    raw_tensors: Sequence[Any],
+    seq_on_lane: bool = False,
+    skip_layers: Sequence[str] = (),
+) -> PoolManifest:
+    """Build the PoolManifest for pure-attention HMA models (Gemma 4).
+
+    Under default HMA and NHD (``LBNHC``), ``materialize_shared_attention_cache``
+    overlays full-attention and sliding-window groups onto shared rank-4
+    ``[num_blocks, rows, packing, width]`` tensors. Each group gets its own
+    ``.g{group_index}`` tag (``fa.g{i}`` or ``fa.swa.g{i}``) because only the
+    scheduler's disjoint per-group block IDs separate overlaid groups. When a
+    smaller-page layer (such as Gemma 4's global attention at TP=2) occupies
+    only the leading native sub-page of a padded shared page
+    (``block_tables * table_scale``), only those leading ``live_rows`` are
+    declared in its region so unused padding is not transferred.
+    """
+    if not named_kv_caches:
+        raise ManifestError("named_kv_caches is empty")
+    if len(kv_cache_groups) < 2:
+        raise ManifestError(
+            "Gemma 4 HMA admission requires at least two KV cache groups "
+            "(do not pass --disable-hybrid-kv-cache-manager)"
+        )
+
+    skipped = frozenset(skip_layers)
+    flat: list[tuple[str, str, int, Any, Any]] = []
+    for group_index, group in enumerate(kv_cache_groups):
+        for layer_name in group.layer_names:
+            # Skip KV-sharing layers (e.g. Gemma 4 MTP draft layers sharing
+            # the target's last SWA/FA cache with skip_kv_update=True) so
+            # decode-only MTP keeps an identical manifest to the producer.
+            if layer_name in skipped:
+                continue
+            cache = named_kv_caches.get(layer_name)
+            if cache is None:
+                raise ManifestError(
+                    f"Gemma 4 layer {layer_name} has no allocated KV cache"
+                )
+            if isinstance(cache, list | tuple):
+                raise ManifestError(
+                    f"Gemma 4 layer {layer_name} must bind a single attention "
+                    f"cache tensor, got {type(cache).__name__}"
+                )
+            spec = _dsv4_layer_spec(group.kv_cache_spec, layer_name)
+            window = getattr(spec, "sliding_window", None)
+            tag_base = TAG_FA_SWA if window else TAG_FA
+            flat.append((tag_base, layer_name, group_index, spec, cache))
+
+    binding, _ = _binding_for(
+        [(layer_name, array) for _, layer_name, _, _, array in flat], raw_tensors
+    )
+    if binding != BINDING_PRIVATE_TYPED:
+        raise ManifestError(
+            "Gemma 4 HMA admission requires private typed cache tensors "
+            "(leave TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL unset); got "
+            f"binding {binding!r}"
+        )
+
+    storages = _StorageTable()
+    pools: list[PoolEntry] = []
+    claimed_by_group: dict[tuple[int, int], str] = {}
+    for tag_base, layer_name, group_index, spec, array in flat:
+        dtype_tag = _dtype_tag(array)
+        if dtype_tag not in _GEMMA4_POOL_DTYPE_TAGS:
+            raise ManifestError(
+                f"Gemma 4 cache {layer_name} must be bf16 or fp8; got {dtype_tag}"
+            )
+        shape = tuple(int(dim) for dim in getattr(array, "shape", ()))
+        if len(shape) != 4:
+            raise ManifestError(
+                f"Gemma 4 HMA cache {layer_name} must be a shared rank-4 "
+                f"[blocks, rows, packing, width] tensor; got shape {shape}"
+            )
+        num_blocks, rows, packing, width = shape
+        itemsize = _element_size(array)
+        nbytes = _nbytes(array)
+        if min(shape) <= 0 or nbytes % num_blocks != 0:
+            raise ManifestError(
+                f"Gemma 4 cache {layer_name} has invalid shape {shape} or "
+                f"nbytes {nbytes}"
+            )
+        if packing * itemsize != 4:
+            raise ManifestError(
+                f"Gemma 4 cache {layer_name} packing {packing} does not fill "
+                f"one 32-bit word at itemsize {itemsize}"
+            )
+        if width % _TPU_HEAD_LANE_ALIGNMENT:
+            raise ManifestError(
+                f"Gemma 4 cache {layer_name} width {width} is not "
+                f"{_TPU_HEAD_LANE_ALIGNMENT}-lane aligned"
+            )
+        row_bytes = packing * width * itemsize
+        block_stride = nbytes // num_blocks
+        if block_stride != rows * row_bytes:
+            raise ManifestError(
+                f"Gemma 4 cache {layer_name} block stride {block_stride} does "
+                f"not match {rows} rows of {row_bytes} bytes"
+            )
+        native_bytes = _native_attention_block_bytes(
+            spec,
+            packing=packing,
+            itemsize=itemsize,
+            layer_name=layer_name,
+            seq_on_lane=seq_on_lane,
+        )
+        if (
+            native_bytes > block_stride
+            or block_stride % native_bytes != 0
+            or native_bytes % row_bytes != 0
+        ):
+            raise ManifestError(
+                f"Gemma 4 cache {layer_name} native block bytes {native_bytes} "
+                f"must divide shared block stride {block_stride} and be a "
+                f"whole multiple of row_bytes {row_bytes}"
+            )
+        live_rows = native_bytes // row_bytes
+        storage_index = storages.index_for(array)
+        claim = (group_index, storage_index)
+        if claim in claimed_by_group:
+            raise ManifestError(
+                f"Gemma 4 layers {claimed_by_group[claim]} and {layer_name} "
+                f"share an array inside kv cache group {group_index}"
+            )
+        claimed_by_group[claim] = layer_name
+        pools.append(
+            PoolEntry(
+                tag=dsv4_group_tag(tag_base, group_index),
+                layer_name=layer_name,
+                storage_index=storage_index,
+                base_offset_bytes=0,
+                block_stride_bytes=block_stride,
+                num_blocks=num_blocks,
+                regions=(
+                    RegionSpec(
+                        name="fa_rows",
+                        offset_bytes=0,
+                        stride_bytes=row_bytes,
+                        unit_bytes=row_bytes,
+                        num_units=live_rows,
+                        units_per_stride=1,
+                    ),
+                ),
+                dtype_tag=dtype_tag,
+            )
+        )
+
+    manifest = PoolManifest(binding=binding, storages=storages.storages, pools=pools)
+    block_counts = {pool.num_blocks for pool in manifest.pools}
+    if len(block_counts) != 1:
+        raise ManifestError(f"pools disagree on num_blocks: {sorted(block_counts)}")
+    manifest.geometry_by_tag()
     return manifest

@@ -260,6 +260,7 @@ def _make_vllm_config(
         linear_attn_config={"num_heads": 96}
     )
     cfg.parallel_config.data_parallel_rank = dp_rank
+    cfg.parallel_config.data_parallel_index = dp_rank
     cfg.parallel_config.data_parallel_size = dp_size
     cfg.parallel_config.tensor_parallel_size = tp_size
     cfg.parallel_config.prefill_context_parallel_size = pcp_size

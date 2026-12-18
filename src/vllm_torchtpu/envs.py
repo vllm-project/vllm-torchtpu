@@ -65,6 +65,10 @@ if TYPE_CHECKING:
     TPU_RAIDEN_KIMIK3_ADMISSION: bool = False
     TPU_RAIDEN_GLM_ADMISSION: bool = False
     TPU_RAIDEN_DSV4_ADMISSION: bool = False
+    TPU_RAIDEN_GEMMA4_ADMISSION: bool = False
+    TPU_RAIDEN_OFFLOAD_SUBPAGE_PACKING: bool = False
+    TPU_HMA_SUBPAGE_PACKING_HND: bool = False
+    TPU_HMA_SUBPAGE_PACKING_SPEC: bool = False
     TPU_KV_RESHARD_TRANSPORT: str = "raiden"
     TPU_RAIDEN_CONTROLLER_ADDRESS: str = ""
     TPU_RAIDEN_JOB_NAME: str = ""
@@ -715,6 +719,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # indexer, HCA, SWA and the compressor states. Every other model here has
     # exactly one.
     "TPU_RAIDEN_DSV4_ADMISSION": env_bool("TPU_RAIDEN_DSV4_ADMISSION"),
+    # Pure-attention HMA (Gemma 4) Stage-3 admission for matching-TP P/D
+    # over shared 4D packed-row full-attention and sliding-window pools.
+    "TPU_RAIDEN_GEMMA4_ADMISSION": env_bool("TPU_RAIDEN_GEMMA4_ADMISSION"),
+    # Opt-in: keep HMA sub-page packing enabled when using
+    # TPURaidenOffloadingConnector (alone or inside TPUMultiConnector with
+    # Gemma 4 Stage-3 PD), doubling global-attention KV capacity on TP=2.
+    "TPU_RAIDEN_OFFLOAD_SUBPAGE_PACKING": env_bool(
+        "TPU_RAIDEN_OFFLOAD_SUBPAGE_PACKING"
+    ),
+    # Opt-in: allow pure-attention HMA sub-page packing under
+    # VLLM_KV_CACHE_LAYOUT=HND (LBHNC / SEQ_ALONG_LANE), e.g. Gemma 4 TP=4
+    # bs=128 (SWA=128, global=256, kernel_block_size=128).
+    "TPU_HMA_SUBPAGE_PACKING_HND": env_bool("TPU_HMA_SUBPAGE_PACKING_HND"),
+    # Opt-in: allow pure-attention HMA sub-page packing with speculative
+    # decoding when draft_tensor_parallel_size == tensor_parallel_size (so
+    # draft attention stays on the batched-RPA kernel, not the local tp=1
+    # kernel which lacks subpage_split).
+    "TPU_HMA_SUBPAGE_PACKING_SPEC": env_bool("TPU_HMA_SUBPAGE_PACKING_SPEC"),
     # Deprecated: retained only for external launch configs that still export
     # TPU_KV_RESHARD_TRANSPORT=raiden; new deployments do not need to set it.
     # Remove once external callers drop the export.
