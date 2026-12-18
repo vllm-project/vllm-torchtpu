@@ -939,13 +939,15 @@ class Qwen4ExpBackbone(nn.Module):
             or envs.VLLM_TPU_GDN_STEP_KERNEL_METADATA
             else None
         )
+        positions64 = positions.to(torch.int64)
+        ids64 = input_ids.to(torch.int64)
         for index, layer in enumerate(self.layers):
             if ple_token is not None and index == self.host_ple_index:
                 ple_raw_embeddings = ple.lookup_finish(ple_token, ple_inputs, hidden)
             hidden = layer(
                 hidden,
-                positions.to(torch.int64),
-                input_ids.to(torch.int64),
+                positions64,
+                ids64,
                 query_start_loc,
                 ngram_context,
                 state_slots,

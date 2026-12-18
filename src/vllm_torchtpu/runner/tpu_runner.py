@@ -3172,19 +3172,29 @@ class TPUModelRunner(GPUModelRunner):
         # the request's new state block.
         offset_pairs: list[tuple[int, int]] = []
         spec_dsts: list[int] = []
+        new_owners = (
+            {
+                row: req_ids[row] not in self._mamba_offset_seeded
+                for row, _, _ in crossings
+            }
+            if spec_seed
+            else {}
+        )
         for gid, raws in self._mamba_copy_plan:
-            bt = self.input_batch.block_table[gid].get_cpu_tensor()
-            row_width = bt.shape[1]
+            bt_obj = self.input_batch.block_table[gid]
+            get_np = getattr(bt_obj, "get_numpy_array", None)
+            bt_np = get_np() if get_np is not None else bt_obj.get_cpu_tensor().numpy()
+            row_width = bt_np.shape[1]
             pairs: list[tuple[int, int]] = []
             spec_rows: list[list[int]] = []
             for row, prev, curr in crossings:
-                src = int(bt[row, prev])
-                dst = int(bt[row, curr])
+                src = int(bt_np[row, prev])
+                dst = int(bt_np[row, curr])
                 if src == dst or src == 0 or dst == 0:
                     continue
                 pairs.append((src, dst))
                 if spec_seed:
-                    new_owner = req_ids[row] not in self._mamba_offset_seeded
+                    new_owner = new_owners[row]
                     # The pre-crossing group's checkpoint blocks. A column
                     # the manager has not filled reads past the row or lands
                     # on the null block; either way fall back to the state
@@ -3194,7 +3204,7 @@ class TPUModelRunner(GPUModelRunner):
                     row_ckpts = []
                     for t in range(window):
                         col = prev + t
-                        ckpt = int(bt[row, col]) if col < row_width else 0
+                        ckpt = int(bt_np[row, col]) if col < row_width else 0
                         row_ckpts.append(ckpt if ckpt != 0 else src)
                     spec_rows.append([src, int(new_owner), 1, dst, *row_ckpts])
             if not pairs:
@@ -3374,15 +3384,20 @@ class TPUModelRunner(GPUModelRunner):
         host = torch.zeros(
             (padded, 3 + len(self._mamba_copy_plan) * width), dtype=torch.int32
         )
-        host[:n, :3] = torch.tensor(candidates, dtype=torch.int32)
+        host_np = host.numpy()
+        host_np[:n, :3] = np.asarray(candidates, dtype=np.int32)
         for g, (gid, _) in enumerate(self._mamba_copy_plan):
-            bt = self.input_batch.block_table[gid].get_cpu_tensor()
-            row_width = bt.shape[1]
+            bt_obj = self.input_batch.block_table[gid]
+            get_np = getattr(bt_obj, "get_numpy_array", None)
+            bt_np = get_np() if get_np is not None else bt_obj.get_cpu_tensor().numpy()
+            row_width = bt_np.shape[1]
             base = 3 + g * width
             for e, (i, boundary, _) in enumerate(candidates):
                 first = boundary // block_size - 1
                 last = min(first + width, row_width)
-                host[e, base : base + last - first] = bt[start_index + i, first:last]
+                host_np[e, base : base + last - first] = bt_np[
+                    start_index + i, first:last
+                ]
         entries = stage_h2d_upload(self, host)
         rows = entries[:, 0].long()
         return SpecBoundaryPlan(
@@ -5521,14 +5536,15 @@ class TPUModelRunner(GPUModelRunner):
         torch.distributed.all_reduce(
             t, op=torch.distributed.ReduceOp.MAX, group=get_dp_group().cpu_group
         )
-        bucket = _get_padded_token_len(self.num_tokens_paddings, int(t[0].item()))
+        t0, t1, t2, t3 = t.tolist()
+        bucket = _get_padded_token_len(self.num_tokens_paddings, int(t0))
         # Spec-decode draft forwards size themselves off the step's DP-wide
         # max per-chunk request count (see DFlashProposer), riding this same
         # all-reduce instead of paying the theoretical max bucket or a
         # second collective.
-        self._dp_step_max_reqs = int(t[2].item())
-        self._dp_step_has_encoder_inputs = bool(t[3].item())
-        return bucket, int(t[1].item())
+        self._dp_step_max_reqs = int(t2)
+        self._dp_step_has_encoder_inputs = bool(t3)
+        return bucket, int(t1)
 
     def _execute_dp_mm_encoder(
         self, scheduler_output: "SchedulerOutput | None" = None
