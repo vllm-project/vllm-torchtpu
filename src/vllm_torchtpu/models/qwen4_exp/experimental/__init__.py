@@ -23,6 +23,9 @@ and a model plan (``--additional-config '{"model_plan": {...}}'``, see `plan`).
 named by "module:Class" path and the hooks import the tier on first use.
 """
 
+# Core's architectures (`models/vllm.register_models()`), whose checkpoints
+# the tier serves under its own name.
+CORE_ARCHITECTURES = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
 ARCHITECTURES = ("Qwen4ExpExperimentalForCausalLM",)
 
 _PACKAGE = "vllm_torchtpu.models.qwen4_exp.experimental"
@@ -104,7 +107,16 @@ def register() -> None:
 
 def shared_features(vllm_config) -> dict:
     """The default-off shared features (`vllm_torchtpu.model_features`) the
-    plan's profile turns on, for a config the tier serves."""
+    plan's profile turns on, for a config the tier serves.
+
+    `model_features.configure` calls it for every served config, so it also
+    rejects a model plan on core's architecture, which core would ignore."""
+    arch = vllm_config.model_config.architecture
+    if arch in CORE_ARCHITECTURES and _has_plan(vllm_config):
+        raise ValueError(
+            f"{arch} ignores {_PLAN_KEY}: core qwen4_exp serves it. Select the "
+            f"experimental tier with {_SELECT}."
+        )
     if not serves(vllm_config):
         return {}
     from vllm_torchtpu.models.qwen4_exp.experimental.plan import (
