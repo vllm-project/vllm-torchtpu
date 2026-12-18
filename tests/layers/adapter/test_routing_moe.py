@@ -399,6 +399,19 @@ def test_gmm_plan_sizes_row_buckets_to_the_rows_per_expert(
 
 
 @pytest.mark.parametrize(
+    ("num_tokens", "want_tile_m", "want_bucket"),
+    [(64, 64, 32), (128, 64, 32), (2048, 64, 64)],
+)
+def test_gmm_plan_stops_slice_tiles_at_the_width_floor(
+    num_tokens, want_tile_m, want_bucket
+):
+    """1024-wide halves: a 2048-token chunk's 40 rows per slice fit one
+    64-row tile."""
+    plan = _plan(num_tokens, inter=1024, split=2)
+    assert (plan.tile_m, plan.bucket_base) == (want_tile_m, want_bucket)
+
+
+@pytest.mark.parametrize(
     ("num_tokens", "inter", "remote_scatter", "split", "want_k2"),
     [
         (64, 2048, True, 1, 256),

@@ -461,8 +461,10 @@ def _gmm_plan(
     32/64-row buckets when experts expect under 16 rows (decode: one 32-row
     bucket covers the Poisson tail of a few rows), 64/128 up to 64 rows (a
     2048-token chunk with top-10 of 512 experts expects 40), so an expert of up to
-    128 rows still streams its weights once. Above that tokamax's own
-    multi-bucket tiling applies. Measured on 2048-wide FP8 experts on tpu7x.
+    128 rows still streams its weights once (a slice's tiles stop at 64 rows
+    for 1024-wide slices: see below). Above that tokamax's own multi-bucket
+    tiling applies. Measured on 2048-wide FP8 experts and their 1024-wide
+    halves on tpu7x.
     """
     rows_per_expert = num_tokens * topk / num_experts
     fields = {}
@@ -471,6 +473,10 @@ def _gmm_plan(
         # Whole pairs of 8-row sublanes, and at least 32 rows: below that
         # tokamax switches the down projection's input to bf16.
         tile_m = min(2 * bucket, max(32, -(-num_tokens // 16) * 16))
+        if split > 1:
+            # A slice streams fewer weight bytes per tile, so its tiles stop
+            # at tokamax's floor of the intermediate width / 16 rows.
+            tile_m = min(tile_m, max(bucket, intermediate_size // 16))
         fields = dict(tile_m=tile_m, bucket_base=min(bucket, tile_m))
     # Measured on 2048-wide experts and on their 1024-wide halves (expert
     # slices); other widths keep tokamax's choice.
