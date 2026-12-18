@@ -692,12 +692,18 @@ class Qwen38SegmentDriver:
         buckets: tuple[int, ...],
         head: bool = True,
         whole: bool = False,
+        whole_only: bool | None = None,
     ) -> None:
         self.buckets = buckets
         self.g = qwen38.FULL
         self.mesh = _pallas_tp_mesh(runner)
         self.segments = Qwen38Segments(
-            runner.model, self.g, self.mesh, buckets, head=head, whole_only=whole
+            runner.model,
+            self.g,
+            self.mesh,
+            buckets,
+            head=head,
+            whole_only=whole if whole_only is None else whole_only,
         )
         self.program: Any = None
         self.check_left = 0
@@ -809,12 +815,18 @@ class Qwen38SegmentDriver:
                 e, d = part[len("rings=") :].split(":")
                 qwen38_segment_call.DEFAULT_RINGS = (int(e), int(d))
         whole = _parse_flag(raw, "whole", False)
+        whole_above = "stock"
+        for part in raw.split(","):
+            if part.startswith("wholeabove="):
+                whole_above = part[len("wholeabove=") :]
         drv = cls(
             runner,
             _parse_buckets(raw),
             head=_parse_flag(raw, "head", True),
             whole=whole,
+            whole_only=whole and whole_above != "seg",
         )
+        drv.whole_above = whole_above
         drv.check_left = _parse_check(raw)
         # `checkrows=16:24`: check=N compares only these buckets. Checks count real
         # steps
@@ -927,9 +939,6 @@ class Qwen38SegmentDriver:
         rows_max = _parse_int(raw, "wholerows")
         if rows_max is not None:
             drv.whole_max_rows = rows_max
-        for part in raw.split(","):
-            if part.startswith("wholeabove="):
-                drv.whole_above = part[len("wholeabove=") :]
         for part in raw.split(","):
             if part.startswith("wholehold="):
                 drv.whole_hold = part[len("wholehold=") :]
