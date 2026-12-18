@@ -1200,8 +1200,13 @@ def fused_attend_and_merge(
     parts: bool = False,
     layer: jax.Array | int | None = None,
     scale_share: int | None = None,
+    no_pair: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """`layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
+    """`no_pair`: the step runs without "pair" (and its "pes"), the rest of
+    `effective_opt` as is (same values: pair mode only schedules two tiles'
+    bodies together).
+
+    `layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
     at row `layer` in place, and `scale_cache` (or its `SharedScales` view,
     static row0 as for that layer alone) an ``[L / scale_share, ...]`` stack
     read at row ``layer // scale_share`` (`scale_share` default
@@ -1256,6 +1261,8 @@ def fused_attend_and_merge(
     local_limit = pos % block_size + 1
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
     opt = effective_opt(num_tokens)
+    if no_pair:  # "pes" rides on "pair"; the items pair mode dropped stay off
+        opt = opt - {"pair", "pes"}
     pages_per_step, step_widths = _groups(opt)
     tiles, _, _, length = _layout(num_tokens, topk, pages_per_step)
     _, rows_per_page, packing, _ = kv_cache.shape
