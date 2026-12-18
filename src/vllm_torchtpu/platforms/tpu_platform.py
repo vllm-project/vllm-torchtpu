@@ -847,6 +847,7 @@ class TpuPlatform(Platform):
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
+        "TPU_DENSE_SP_HIER_RS",
     ]
 
     @classmethod
@@ -2115,9 +2116,16 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
-    if not additional_config_flags.additional_config_bool(
+    enabled = additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-    ):
+    )
+    # Inline check avoids importing dense_sequence_parallel during platform init.
+    if envs.TPU_DENSE_SP_HIER_RS != "off" and not enabled:
+        raise ValueError(
+            "TPU_DENSE_SP_HIER_RS requires "
+            "additional_config['tpu_dense_sequence_parallel'] = True"
+        )
+    if not enabled:
         return
     if vllm_config.model_config is None:
         return

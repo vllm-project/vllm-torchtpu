@@ -55,6 +55,7 @@ from vllm_torchtpu.compilation.graph_fingerprint import (
     graph_is_rank_dependent,
 )
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
+from vllm_torchtpu.distributed.tp_mesh import tp_device_placement_key
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
 
@@ -322,6 +323,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
+    # Owns the device-ordered TP mesh DeviceAssignment for dense SP custom ops.
+    "vllm_torchtpu/distributed/tp_mesh.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
     "vllm_torchtpu/gdn_pool_layout.py",
@@ -577,6 +580,7 @@ def compute_tpu_compilation_hash(
             ),
         },
         "ep_device_placement": ep_device_placement_key(),
+        "tp_device_placement": tp_device_placement_key(),
         # The GDN op traces with prefill checkpoint operands or with constant
         # None inputs depending on this gate. Its inputs (prefix_match_unit,
         # mamba_cache_mode, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT)
