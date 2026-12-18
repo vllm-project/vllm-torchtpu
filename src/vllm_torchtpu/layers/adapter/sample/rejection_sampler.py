@@ -20,6 +20,7 @@ import torch
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.structured_decoding.gaad import DRAFT_FLAG_GRAMMAR
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
@@ -160,9 +161,10 @@ class RejectionSampler:
             treats the draft as one-hot (greedy drafting). Used by the
             non-greedy path; the greedy and synthetic decisions ignore it.
           draft_flags: int32 per-draft-token provenance, shaped like
-            draft_token_ids (0 EMPTY, 1 MODEL, 2 GRAMMAR). A GRAMMAR draft is
-            accepted without comparing it with the target; a rejected draft
-            ahead of it still rejects it. None treats every draft as MODEL.
+            draft_token_ids (the DRAFT_FLAG_* values in
+            structured_decoding/gaad.py). A GRAMMAR draft is accepted without
+            comparing it with the target; a rejected draft ahead of it still
+            rejects it. None treats every draft as MODEL.
 
         Returns:
           A tensor of shape [batch_size, max_draft_tokens + 1] containing the
@@ -398,7 +400,9 @@ def _greedy_rejection_sample(
             # A -1 (grammar-invalidated) draft never equals an argmax token.
             accepted = draft_token_ids == target_logits_argmax
         if draft_flags is not None:
-            is_grammar = (draft_flags.to(device) == 2) & (draft_token_ids >= 0)
+            is_grammar = (draft_flags.to(device) == DRAFT_FLAG_GRAMMAR) & (
+                draft_token_ids >= 0
+            )
             accepted = is_grammar | accepted
         mismatch_indices = torch.where(
             valid_slot_mask & ~accepted,
@@ -576,7 +580,7 @@ def _random_rejection_sample_with_segment(
             random_accept,
         )
     if draft_flags is not None:
-        is_grammar = draft_flags.to(device) == 2
+        is_grammar = draft_flags.to(device) == DRAFT_FLAG_GRAMMAR
         accepted = is_grammar | accepted
     accepted = accepted & valid_draft_token_ids
 
