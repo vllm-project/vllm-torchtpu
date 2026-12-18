@@ -310,6 +310,29 @@ class TestTPUMultiConnectorSchedulerHooks:
         idle_multi = self._multi(SimpleNamespace(), nothing)
         assert idle_multi.poll_and_complete_transfers(False) is None
 
+    def test_a_store_only_poll_is_returned_with_the_callers_idle_flag(self):
+        """A child whose poll finished only stores (no request finished
+        receiving) still has its metadata returned in its slot, and each
+        child is asked with the caller's idle flag."""
+        store_meta = object()
+        stores = SimpleNamespace(
+            poll_and_complete_transfers=MagicMock(
+                return_value=KVConnectorOutput(
+                    finished_recving=set(), kv_connector_worker_meta=store_meta
+                )
+            )
+        )
+        nothing = SimpleNamespace(
+            poll_and_complete_transfers=MagicMock(return_value=None)
+        )
+
+        output = self._multi(nothing, stores).poll_and_complete_transfers(False)
+        assert output is not None
+        assert output.finished_recving == set()
+        assert output.kv_connector_worker_meta.metadata == (None, store_meta)
+        nothing.poll_and_complete_transfers.assert_called_once_with(False)
+        stores.poll_and_complete_transfers.assert_called_once_with(False)
+
     def test_the_merged_poll_reaches_each_child_as_the_echo_does(self):
         """Applied through upstream's MultiConnector.update_connector_output,
         the scheduler's single call, each child gets its own metadata."""
