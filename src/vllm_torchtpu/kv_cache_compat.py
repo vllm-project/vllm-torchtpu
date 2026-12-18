@@ -164,22 +164,6 @@ class KVCacheGroupLike(Protocol):
 
 
 @runtime_checkable
-class _LayerInstanceWithKVCacheConfig(Protocol):
-    """Layer instance implementing RFC #42449 part 2 `get_kv_cache_config`."""
-
-    def get_kv_cache_config(
-        self, vllm_config: VllmConfig
-    ) -> KVCacheLayerEntry | None: ...
-
-
-@runtime_checkable
-class _RunnerWithLayerConfigs(Protocol):
-    """Runner/worker/adapter implementing `get_kv_cache_layer_configs`."""
-
-    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerEntry]: ...
-
-
-@runtime_checkable
 class SpecWrapperLike(Protocol):
     """Structural contract for legacy objects wrapping a `kv_cache_spec`."""
 
@@ -345,15 +329,19 @@ def get_layer_kv_cache_entry(
     layer: object, vllm_config: VllmConfig
 ) -> KVCacheLayerEntry | None:
     """Fetch a layer's `KVCacheLayerConfig` (new API) or `KVCacheSpec` (old API)."""
-    if HAS_KV_CACHE_LAYER_CONFIG and isinstance(layer, _LayerInstanceWithKVCacheConfig):
-        return layer.get_kv_cache_config(vllm_config)
+    if HAS_KV_CACHE_LAYER_CONFIG:
+        getter = getattr(layer, "get_kv_cache_config", None)
+        if callable(getter):
+            return cast(KVCacheLayerEntry | None, getter(vllm_config))
     return cast(Any, layer).get_kv_cache_spec(vllm_config)
 
 
 def get_runner_kv_cache_entries(runner: object) -> dict[str, KVCacheLayerEntry]:
     """Fetch per-layer KV cache entries from a runner or worker."""
-    if HAS_KV_CACHE_LAYER_CONFIG and isinstance(runner, _RunnerWithLayerConfigs):
-        return runner.get_kv_cache_layer_configs()
+    if HAS_KV_CACHE_LAYER_CONFIG:
+        getter = getattr(runner, "get_kv_cache_layer_configs", None)
+        if callable(getter):
+            return cast(dict[str, KVCacheLayerEntry], getter())
     return cast(Any, runner).get_kv_cache_spec()
 
 
