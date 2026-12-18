@@ -131,6 +131,12 @@ def _refuse_what_slices_do_not_run(vllm_config: Any) -> None:
             "KV transfer connectors yet, KV offloading included. Drop "
             "--kv-transfer-config and --kv-offloading-size."
         )
+    if envs.TPU_PP_HANDOFF != "buffered":
+        raise NotImplementedError(
+            f"A pipeline over several TPU slices (pp_slices) does not support "
+            f"TPU_PP_HANDOFF={envs.TPU_PP_HANDOFF!r}; only 'buffered' uses the "
+            "cross-slice bridge. Unset TPU_PP_HANDOFF or set it to 'buffered'."
+        )
     if vllm_config.speculative_config is not None:
         # A pipeline drafts only as prefill-only MTP on a KV producer, which
         # needs the KV connector refused above.

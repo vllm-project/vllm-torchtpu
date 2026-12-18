@@ -397,6 +397,20 @@ def test_a_pipeline_over_slices_rejects_speculative_decoding(mp_backend):
         )
 
 
+@pytest.mark.parametrize("handoff", ["wave", "ring"])
+def test_a_pipeline_over_slices_rejects_non_buffered_handoff(
+    monkeypatch, mp_backend, handoff
+):
+    monkeypatch.setenv("TPU_PP_HANDOFF", handoff)
+    with pytest.raises(
+        NotImplementedError,
+        match=rf"TPU_PP_HANDOFF='{handoff}'; only 'buffered'",
+    ):
+        validate_pipeline_parallel_config(_config(pp=2, nnodes=2, slices=[1, 1]))
+    # The same handoff on a single-slice pipeline stays admitted.
+    validate_pipeline_parallel_config(_config(pp=2, nnodes=2))
+
+
 @pytest.fixture
 def ring(monkeypatch):
     monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
