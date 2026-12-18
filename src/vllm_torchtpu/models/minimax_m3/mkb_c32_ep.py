@@ -411,6 +411,18 @@ def persist_f32_scales(layer: Any) -> None:
             lin.register_buffer(SCALE_F32, s.detach().to(torch.float32), persistent=False)
 
 
+def persist_bf16_router(layer: Any) -> None:
+    """Register mega_moe's bf16 router copy (gate_bf16) when Kernel A did not (no TPU_MINIMAX_M3_MEGA_MOE_OPTS
+    gate_bf16, e.g. c32). The router reads bf16(gate) either way (same bits); with the f32 weight the op holds a
+    3 MiB gate plus its bf16 cast in VMEM and MKB_EP_SCOPE k (gate_borrow) is a no-op, unlike the AOT / mb cases."""
+    from vllm_torchtpu.models.minimax_m3 import mega_moe
+    from vllm_torchtpu.models.minimax_m3.moe import ROUTER_BF16
+
+    moe = layer.block_sparse_moe
+    if moe.gate._buffers.get(ROUTER_BF16) is None:
+        mega_moe.persist_bf16_router(moe)
+
+
 def shared_scale(lin: Any) -> torch.Tensor:
     """The scale operand the op takes for a shared linear: the f32 copy when armed, else weight_scale."""
     s = lin._buffers.get(SCALE_F32)
@@ -467,6 +479,7 @@ def arm(plan: Any, layers: list, armed: Any, n: int) -> int:
             raise RuntimeError(f"{name}: layer {i} experts_start {int(start)} != rank {tp_rank} x {c.groups} slots (the "
                                "op takes rank x slots from its mesh index)")
         persist_f32_scales(ly)
+        persist_bf16_router(ly)
         key = ("c32ep", c)
         if key not in plan.ops:
             plan.ops[key] = build_op(plan.mesh, c, tabs, f"pallas::minimax_m3_mkb_c32ep_{len(plan.ops)}")

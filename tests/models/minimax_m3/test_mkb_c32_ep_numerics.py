@@ -186,6 +186,16 @@ def test_c32_ep_op_f32_shared_scales_same_bits():
     assert np.array_equal(mo2, mo) and np.array_equal(res2, res)
 
 
+def test_c32_ep_op_bf16_router_same_bits():
+    """arm's bf16 router copy (mkb_c32_ep.persist_bf16_router): the same bits as the f32 router weight (the op routes
+    on bf16(gate) either way)."""
+    t, valid = 48, 45
+    o, (mo, res), _ = _pair(t, valid, seed=t)
+    o16 = dict(o, gate_w=o["gate_w"].astype(jnp.bfloat16))
+    mo2, res2 = _run_mkb(o16, t, valid)
+    assert np.array_equal(mo2, mo) and np.array_equal(res2, res)
+
+
 def test_negative_controls():
     t, valid = 48, 45
     o, (mo, _), (smo, _) = _pair(t, valid, seed=t)

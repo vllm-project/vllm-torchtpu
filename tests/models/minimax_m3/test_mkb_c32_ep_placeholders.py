@@ -30,6 +30,7 @@ import torch
 from torch import nn
 
 from tests.utils.placeholder_signature import assert_same_placeholders
+from vllm_torchtpu.models.minimax_m3.moe import ROUTER_BF16
 
 mb = pytest.importorskip("vllm_torchtpu.models.minimax_m3.mkb_backbone")
 ep = pytest.importorskip("vllm_torchtpu.models.minimax_m3.mkb_c32_ep")
@@ -268,9 +269,10 @@ def _inner(norm_hoist, ep_buckets=EP_BUCKETS):
         plan.ep_buckets = tuple(ep_buckets)
         plan.ep_windows = ep.windows(ep_buckets, NUM_TOKENS)  # arm: the runner's compile buckets
         plan.ep_by_attn = {ly.self_attn.layer_id: ("c32ep", "cfg") for ly in inner.layers if ly.is_moe_layer}
-        for ly in inner.layers:  # arm's per-layer step: f32 shared-scale copies (read via the anchor list)
+        for ly in inner.layers:  # arm's per-layer step: f32 shared-scale + bf16 router copies (via the anchor list)
             if ly.is_moe_layer:
                 ep.persist_f32_scales(ly)
+                ep.persist_bf16_router(ly)
     inner.__dict__[mb.PLAN_ATTR] = plan
     return inner, plan
 
@@ -360,6 +362,14 @@ def test_c32_ep_f32_shared_scales(env):
         assert ops[4] is ep.shared_scale(sh.gate_up_proj) and ops[6] is ep.shared_scale(sh.down_proj)
     assert n > 0
     ep.persist_f32_scales(inner.layers[-1])  # idempotent
+    for ly in inner.layers:  # arm's bf16 router copy: the op's router operand (the served router reads it too)
+        if ly.is_moe_layer:
+            g16 = ly.block_sparse_moe.gate._buffers[ROUTER_BF16]
+            assert g16.dtype == torch.bfloat16 and torch.equal(g16, ly.block_sparse_moe.gate.weight.bfloat16())
+            assert ep.operands_of(ly)[1] is g16
+    g16 = inner.layers[-1].block_sparse_moe.gate._buffers[ROUTER_BF16]
+    ep.persist_bf16_router(inner.layers[-1])  # idempotent
+    assert inner.layers[-1].block_sparse_moe.gate._buffers[ROUTER_BF16] is g16
 
 
 def test_c32_ep_off_is_unchanged(env):
