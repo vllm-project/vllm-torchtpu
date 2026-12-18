@@ -885,18 +885,22 @@ def test_the_digest_tells_tensors_apart(dtype):
 
 
 def _verify_lines(records):
-    """{(kind, rank, transfer): digest} from the verify log lines."""
+    """{(kind, link, transfer): digest} from the verify log lines."""
     out = {}
     for msg in records:
         if not msg.startswith("PP ring verify ") or "digest failed" in msg:
             continue
         parts = msg.split()
-        kind, rank, transfer = parts[3], int(parts[5]), int(parts[7])
-        out[kind, rank, transfer] = parts[11]
+        kind, link, transfer = parts[3], parts[7], int(parts[9])
+        key = (kind, link, transfer)
+        assert key not in out, f"duplicate verify key {key}"
+        out[key] = parts[13]
     return out
 
 
-def _run_verified(monkeypatch, stages, verify, mutant=-1, period=2, return_rings=False):
+def _run_verified(
+    monkeypatch, stages, verify, mutant=-1, period=2, columns=1, return_rings=False
+):
     monkeypatch.setenv("TPU_PP_RING_VERIFY", str(verify))
     monkeypatch.setenv("TPU_PP_RING_VERIFY_MUTANT", str(mutant))
     monkeypatch.setattr(pp_ring, "_VERIFY_PERIOD", period)
@@ -909,7 +913,7 @@ def _run_verified(monkeypatch, stages, verify, mutant=-1, period=2, return_rings
         return real_info(fmt, *args, **kwargs)
 
     monkeypatch.setattr(pp_ring.logger, "info", info)
-    transport, rings = _build(monkeypatch, stages)
+    transport, rings = _build(monkeypatch, stages, columns=columns)
     # A device reads a received tensor only once its data has landed (the
     # runtime orders the read after the copy); the fake transport's receive
     # returns at once, so the digest waits as the device would.
@@ -933,45 +937,57 @@ def _run_verified(monkeypatch, stages, verify, mutant=-1, period=2, return_rings
         ([8], False),
     ]
     results = _run(rings, transport, steps)
-    _check(results, steps, stages - 1)
+    _check(results, steps, stages - 1, columns=columns)
     parsed = _verify_lines(lines)
     return (parsed, rings) if return_rings else parsed
 
 
-def _pairs(lines, stages):
-    """Per link (r, r+1): matching and mismatching sampled transfers."""
+def _pairs(lines):
+    """Per directed global link ``src->dst``: matching and mismatching transfers."""
     links = {}
-    for (kind, rank, transfer), digest in lines.items():
+    for (kind, link, transfer), digest in lines.items():
         if kind != "send":
             continue
-        recv = lines.get(("recv", rank + 1, transfer))
-        assert recv is not None, f"transfer {transfer} logged by sender {rank} only"
-        ok, bad = links.get(rank, (0, 0))
-        links[rank] = (ok + (recv == digest), bad + (recv != digest))
+        recv = lines.get(("recv", link, transfer))
+        assert recv is not None, f"transfer {transfer} logged by sender {link} only"
+        ok, bad = links.get(link, (0, 0))
+        links[link] = (ok + (recv == digest), bad + (recv != digest))
     return links
 
 
 def test_verify_pairs_every_sampled_transfer_and_they_match(monkeypatch):
     lines = _run_verified(monkeypatch, stages=3, verify=3)
-    links = _pairs(lines, 3)
+    links = _pairs(lines)
     # transfers 2, 4, 6 (period 2, three checks per end) on both links
-    assert links == {0: (3, 0), 1: (3, 0)}
+    assert links == {"0->1": (3, 0), "1->2": (3, 0)}
     assert {t for (_, _, t) in lines} == {2, 4, 6}
+
+
+def test_verify_pairs_distinct_links_across_pcp_columns(monkeypatch):
+    lines = _run_verified(monkeypatch, stages=3, columns=2, verify=3)
+    assert _pairs(lines) == {
+        "0->2": (3, 0),
+        "2->4": (3, 0),
+        "1->3": (3, 0),
+        "3->5": (3, 0),
+    }
+    # Distinct columns carry different data on the same stage and transfer.
+    assert lines["send", "0->2", 2] != lines["send", "1->3", 2]
 
 
 @pytest.mark.parametrize(
     "mutant,expected",
     [
-        # Last stage (recv only): link 1 mismatches while link 0 matches.
-        (2, {0: (3, 0), 1: (0, 3)}),
-        # Intermediate stage (both recv and send): only recv flips, so link 0
-        # mismatches while outgoing link 1 still matches.
-        (1, {0: (0, 3), 1: (3, 0)}),
+        # Last stage (recv only): link 1->2 mismatches while link 0->1 matches.
+        (2, {"0->1": (3, 0), "1->2": (0, 3)}),
+        # Intermediate stage (both recv and send): only recv flips, so link 0->1
+        # mismatches while outgoing link 1->2 still matches.
+        (1, {"0->1": (0, 3), "1->2": (3, 0)}),
     ],
 )
 def test_verify_mutant_fails_only_its_incoming_link(monkeypatch, mutant, expected):
     lines = _run_verified(monkeypatch, stages=3, verify=3, mutant=mutant)
-    assert _pairs(lines, 3) == expected
+    assert _pairs(lines) == expected
 
 
 def test_verify_off_logs_nothing(monkeypatch):
