@@ -78,10 +78,6 @@ def rule_holds(scheduler_config: SchedulerConfig, vllm_config: VllmConfig) -> bo
     )
 
 
-def enabled(runner: TPUModelRunner) -> bool:
-    return runner._decode_carry_enabled
-
-
 def token_buckets(runner: TPUModelRunner) -> list[int]:
     """The token buckets of the steps the carry runs: one request
     (max_num_seqs == 1) scheduling its bonus token and 1 to K drafts, padded to
@@ -131,7 +127,7 @@ class CarryState:
 def tag_results(runner: TPUModelRunner, results: AsyncPreResults) -> None:
     """Number each AsyncPreResults, so a carry can tell which step's rejections
     it saw."""
-    if enabled(runner):
+    if runner._decode_carry_enabled:
         results.decode_carry_seq = next(_SEQ)
 
 
@@ -175,7 +171,7 @@ def check(
     layout_plan: SequenceLayoutPlan | None,
 ) -> CarryState | None:
     """The carried state if this step may skip the uploads, else None."""
-    if not enabled(runner):
+    if not runner._decode_carry_enabled:
         return None
     return _check(
         runner,
@@ -267,7 +263,7 @@ def record(
 ) -> bool:
     """After a draft-token step (carried or not): keep its corrected device
     tensors for the next step."""
-    if not enabled(runner):
+    if not runner._decode_carry_enabled:
         return False
     pre = runner._pre_async_results
     src_seq = pre.decode_carry_seq if pre is not None else None

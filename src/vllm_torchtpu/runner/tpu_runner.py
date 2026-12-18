@@ -4183,7 +4183,7 @@ class TPUModelRunner(GPUModelRunner):
         max_model_len_cap = token_ids_cpu.shape[1]
         pre_next_np = pre_next_tokens_cpu.numpy()
 
-        carry_rej = {} if _decode_carry.enabled(self) else None
+        carry_rej = {} if self._decode_carry_enabled else None
         for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
             sampled_ids = valid_sampled_token_ids[pre_req_idx]
             if not sampled_ids:
