@@ -515,8 +515,8 @@ def test_spec_verify_chunk_processors_run_after_grammar_and_min_tokens(
 
 
 class _TpuTopTokens:
-    """Greedy top tokens whose device reads as TPU, so the TPU-only fused
-    verify branch is the one under test."""
+    """Greedy top tokens (or logits) whose device reads as TPU, so the
+    TPU-only fused verify branch is the one under test."""
 
     def __init__(self, values: torch.Tensor):
         self.values = values
@@ -560,6 +560,51 @@ def test_spec_verify_chunk_top_tokens_with_processors_skips_the_fused_verify(
     fused.side_effect = None
     fused.return_value = sentinel = torch.zeros((4, 3), dtype=torch.int64)
     assert runner._sample_spec_verify_chunk(tokens, *args) is sentinel
+
+
+def test_spec_verify_chunk_greedy_logits_with_processors_skips_the_fused_verify(
+    monkeypatch,
+) -> None:
+    """On TPU, an all-greedy chunk on the logits (no top tokens) runs the
+    fused greedy verify from the logits; with processors it verifies on the
+    gathered logits instead, after the processors' prepare_logits."""
+    runner = _runner(spec_k=2)
+    fused = MagicMock(side_effect=AssertionError("fused verify with processors"))
+    monkeypatch.setattr(tpu_runner, "_fused_greedy_verify_from_logits", fused)
+    gather = runner.spec_gather_bonus_and_target_logits
+    runner.spec_gather_bonus_and_target_logits = lambda logits, *args: gather(
+        logits.values, *args
+    )
+    logits = torch.full((4, 128), -20.0)
+    for row, tok in enumerate((30, 31, 32)):
+        logits[row, tok] = 6.0
+    tpu_logits = _TpuTopTokens(logits)
+    args = (
+        _verify_md([30, 31]),
+        None,
+        SimpleNamespace(scheduled_spec_decode_tokens={}),
+        0,
+        1,
+        True,
+        torch.Generator().manual_seed(0),
+        False,
+        {},
+    )
+    events: list[str] = []
+
+    out = runner._sample_spec_verify_chunk(
+        tpu_logits, *args, [_SpecRecorder("p1", events, bonus=33)]
+    )
+
+    assert out[0].tolist() == [30, 31, 33]
+    assert events == ["p1.prepare_logits", "p1.finish:[30, 31, 33]"]
+    # Without processors the same TPU chunk takes the fused verify, on the
+    # chunk's logits.
+    fused.side_effect = None
+    fused.return_value = sentinel = torch.zeros((4, 3), dtype=torch.int64)
+    assert runner._sample_spec_verify_chunk(tpu_logits, *args) is sentinel
+    fused.assert_called_once()
+    assert fused.call_args.args[0] is tpu_logits
 
 
 class _ReachedGather(Exception):
