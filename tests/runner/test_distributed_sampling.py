@@ -955,6 +955,11 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner.select_mixed_distributed_tokens = lambda tk, topk_t, pure_t: torch.where(
         tk > 0, topk_t, pure_t
     )
+    if mode is Mode.PURE_TEMP:
+        # PURE_TEMP reads no top-k / top-p, so none is staged or uploaded.
+        runner._build_padded_sampling_params = lambda *a, **k: pytest.fail(
+            "PURE_TEMP built top-k / top-p"
+        )
     out = runner._sample_distributed(
         torch.zeros((4, 8), dtype=torch.bfloat16), mode, 0, 2, None
     )
