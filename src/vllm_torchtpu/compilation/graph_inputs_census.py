@@ -55,6 +55,7 @@ def census(graph: torch.fx.GraphModule, example_inputs: list[Any] | None = None)
     nodes = [n for n in graph.graph.nodes if n.op == "placeholder"]
     kinds: collections.Counter = collections.Counter()
     groups: dict[str, list] = {}
+    sources: dict[str, str] = {}
     for i, node in enumerate(nodes):
         name = node.name
         kind = _kind(name)
@@ -67,11 +68,25 @@ def census(graph: torch.fx.GraphModule, example_inputs: list[Any] | None = None)
         group = _LAYER_INDEX.sub("N", name)
         g = groups.setdefault(group, [group, kind, 0, _desc(value), 0])
         g[2] += 1
+        if group not in sources:
+            sources[group] = _source(node)
         if _anchor_only(node):
             g[4] += 1
             kinds["anchor_only"] += 1
     ordered = sorted(groups.values(), key=lambda g: (-g[2], g[0]))
-    return {"total": len(nodes), "kinds": kinds, "groups": [tuple(g) for g in ordered]}
+    return {"total": len(nodes), "kinds": kinds, "groups": [tuple(g) for g in ordered], "sources": sources}
+
+
+def _source(node: Any) -> str:
+    """Dynamo's source of the placeholder (e.g. ``L['self']._modules['layers']._modules['N']._buffers['_rx_copies']``,
+    layer indices as N): the real attribute names, which the placeholder name loses (leading underscores dropped).
+    '' when the graph carries no Dynamo metadata."""
+    ga = node.meta.get("grapharg")
+    src = getattr(ga, "source", None)
+    name = getattr(src, "name", None)
+    if callable(name):
+        name = name()
+    return re.sub(r"(?<=\[')\d+(?='\])|(?<=\[)\d+(?=\])", "N", name) if isinstance(name, str) else ""
 
 
 def _anchor_only(node: Any) -> bool:
@@ -109,12 +124,13 @@ def log_census(
     )
     for group, kind, count, example, anchor_only in c["groups"][:top]:
         logger.info(
-            "TPU_HOST_LOG_GRAPH_INPUTS %s group %4d x %-10s anchor-only %4d %s %s",
+            "TPU_HOST_LOG_GRAPH_INPUTS %s group %4d x %-10s anchor-only %4d %s %s src %s",
             tag,
             count,
             kind,
             anchor_only,
             example,
             group[:200],
+            c["sources"].get(group, "")[-160:],
         )
     return c

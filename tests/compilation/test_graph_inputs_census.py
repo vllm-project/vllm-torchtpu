@@ -138,3 +138,32 @@ def test_host_only_envs_leave_the_compile_cache_key(monkeypatch):
     # Control: a graph-affecting flag does change the factors.
     monkeypatch.setenv("TPU_MINIMAX_M3_NORM_STACK", "0" if base.get("TPU_MINIMAX_M3_NORM_STACK") else "1")
     assert _tpu_compile_env_factors() != base
+
+
+def test_source_keeps_real_attribute_names():
+    """The placeholder name drops a buffer's leading underscore; the source (for ANCHOR_SKIP patterns) keeps it."""
+    from vllm_torchtpu.compilation import graph_inputs_census as gic
+
+    class _M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList(torch.nn.Module() for _ in range(2))
+            for ly in self.layers:
+                ly.register_buffer("_rx_copies", torch.ones(3))
+
+        def forward(self, x):
+            return x + self.layers[0]._rx_copies + self.layers[1]._rx_copies
+
+    seen = []
+
+    def backend(gm, ex):
+        seen.append(gic.census(gm, ex))
+        return gm.forward
+
+    torch._dynamo.reset()
+    torch.compile(_M(), backend=backend, fullgraph=True)(torch.zeros(3))
+    c = seen[0]
+    (group,) = [g[0] for g in c["groups"] if "rx_copies" in g[0]]
+    assert "__rx_copies" not in group  # Dynamo's name lost the underscore
+    assert c["sources"][group].endswith("._buffers['_rx_copies']")
+    assert "['N']" in c["sources"][group]
