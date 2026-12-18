@@ -24,6 +24,11 @@ import numpy as np
 import pytest
 import torch
 
+from tests.runner.test_async_spec_warmups import (  # noqa: F401 (fresh_dynamo)
+    _count_compiles,
+    _inside_execute_model,
+    fresh_dynamo,
+)
 from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.runner import decode_carry as dc
 from vllm_torchtpu.runner.tpu_runner import (
@@ -946,6 +951,88 @@ def test_lockstep_carry_warmup_runs_the_real_program_at_every_bucket(uses_mrope)
             runner, runner._async_spec_source_rows(), zeros
         )
     assert dc.token_buckets(runner) == [2, 4, 8]
+
+
+@pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("uses_mrope", [False, True])
+def test_the_warmed_decode_carry_serves_a_carried_step_without_compiling(
+    monkeypatch, uses_mrope
+):
+    """The real carry program, compiled whole with static shapes and owned
+    arguments as on TPU, warmed by _precompile_async_spec_glue, then called
+    from inside execute_model as _prepare_inputs calls it on a carried step,
+    at every (token bucket, chunk request count) a carried step serves: no
+    call compiles. The carried seq_lens, positions and input ids are the
+    previous step's tensors, which a model forward stamped dynamic; the
+    final and target logits indices are two tensors. A warm-up in another
+    grad mode, with one tensor for both indices, or with [N] positions under
+    M-RoPE, leaves a carried step to compile while serving."""
+    import vllm_torchtpu.runner.tpu_runner as tpu_runner
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    compiles = _count_compiles(
+        monkeypatch,
+        tpu_runner,
+        "compiled_carry_subtract_and_substitute_draft_token_ids",
+    )
+    for name in (
+        "compiled_subtract_num_rejected_tokens",
+        "compiled_subtract_rejected_packed",
+        "compiled_extract_draft_token_ids",
+    ):
+        monkeypatch.setattr(tpu_runner, name, lambda *a: (a[0], a[0]))
+    runner = _warmup_runner(
+        carry_on=True, paddings=[2, 4, 16, 32], uses_mrope=uses_mrope
+    )
+    TPUModelRunner._precompile_async_spec_glue(runner)
+    served = [(t, c) for t in (2, 4) for c in (8, 4)]
+    warmed = len(compiles)
+    assert warmed == len(served)
+    rows = runner._async_spec_source_rows()
+
+    def zeros(*shape):
+        return torch.zeros(shape, dtype=torch.int32)
+
+    for num_tokens, chunk_reqs in served:
+        seq_lens = zeros(chunk_reqs)
+        positions = zeros(3, num_tokens) if uses_mrope else zeros(num_tokens)
+        input_ids = zeros(num_tokens)
+        for carried in (seq_lens, positions, input_ids):
+            torch._dynamo.mark_dynamic(carried, carried.ndim - 1)
+        indices = torch.from_numpy(
+            np.stack(
+                (
+                    np.zeros(num_tokens, dtype=np.int32),
+                    np.full(num_tokens, -1, dtype=np.int32),
+                )
+            )
+        )
+
+        def carried_step(
+            seq_lens=seq_lens,
+            positions=positions,
+            input_ids=input_ids,
+            indices=indices,
+            num_tokens=num_tokens,
+            chunk_reqs=chunk_reqs,
+        ):
+            tpu_runner.compiled_carry_subtract_and_substitute_draft_token_ids(
+                seq_lens,
+                positions,
+                1 + K,
+                zeros(rows),
+                zeros(chunk_reqs),
+                zeros(num_tokens),
+                input_ids,
+                indices,
+                zeros(rows * (1 + K)),
+                # Final and target logits indices: two tensors of the metadata.
+                zeros(num_tokens),
+                zeros(num_tokens),
+            )
+
+        _inside_execute_model(carried_step)
+    assert len(compiles) == warmed, compiles[warmed:]
 
 
 @pytest.mark.parametrize("uses_mrope", [False, True])
