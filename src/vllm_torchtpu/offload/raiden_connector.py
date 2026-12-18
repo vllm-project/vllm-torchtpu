@@ -1052,11 +1052,23 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     else:
                         by_kind.setdefault(kind, []).append(k)
                 keys = rest
+                waiting_kinds = {
+                    k_kind
+                    for _, d_keys, _, _, _ in (
+                        self.__dict__.get("_fp4_deferred_loads") or ()
+                    )
+                    for k_kind in (manager.fp4_kind_of(dk) for dk in d_keys)
+                    if k_kind is not None
+                }
                 for kind, ks4 in by_kind.items():
                     sfx = "" if kind == "main" else f"_{kind}"
                     job4 = self._generate_job_id()
                     blocks4 = [source[k] for k in ks4]
-                    slots = manager.fp4_bind_store(job4, ks4)
+                    slots = (
+                        None
+                        if kind in waiting_kinds
+                        else manager.fp4_bind_store(job4, ks4)
+                    )
                     if slots is None:
                         manager.on_store_job_cancelled(ks4)
                         name = "fp4_victim_no_slot" + sfx
@@ -1317,6 +1329,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     job.req_id,
                     pinned=src_spec.pinned,
                 )
+
         def flush() -> None:
             nonlocal drained
             # Handle jobs_to_flush (source blocks are about to be recycled):

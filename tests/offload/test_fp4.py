@@ -180,6 +180,72 @@ def test_slot_pool():
         pool.give([0])
 
 
+def test_fp4_victim_stores_yield_slots_to_deferred_loads(monkeypatch):
+    from vllm_torchtpu.offload import victim
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+    from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
+
+    monkeypatch.setattr(victim, "select_victims", lambda items, *_a: (items, {}))
+
+    class _StubManager(TieredOffloadingManager):
+        def __init__(self):
+            self.bound_kinds: list[str] = []
+            self.cancelled: list[list[bytes]] = []
+            self.submitted_loads: list[int] = []
+
+        def prepare_victim_store(self, keys):
+            return list(keys)
+
+        def fp4_kind_of(self, key):
+            return "main" if key.startswith(b"m") else "gdn"
+
+        def fp4_bind_store(self, job_id, keys):
+            kind = self.fp4_kind_of(keys[0])
+            self.bound_kinds.append(kind)
+            return list(range(len(keys)))
+
+        def on_store_job_cancelled(self, keys):
+            self.cancelled.append(list(keys))
+
+        def submit_load_job(self, job_id, keys, block_ids, req_id, pinned=False):
+            self.submitted_loads.append(job_id)
+
+    mgr = _StubManager()
+    sched = object.__new__(TPURaidenOffloadingScheduler)
+    sched._raiden_manager = mgr
+    sched._fp4 = True
+    sched._fp4_busy = set()
+    sched._fp4_step_quant = []
+    sched._fp4_step_victims = []
+    sched._fp4_deferred_loads = [(10, [b"m_load0", b"m_load1"], [1, 2], "r1", True)]
+    sched._victim_tap = NS(
+        take=lambda: [(b"m_vic0", 3), (b"g_vic0", 4)], step=1, advance=lambda: None
+    )
+    sched._victim_min_age = 0
+    sched._victim_groups = None
+    sched._job_counter = 100
+    sched._generate_job_id = lambda: 101
+    sched._telemetry = {}
+    sched._fp4_slots_fit = lambda keys: True
+
+    # Step 1: deferred load waits on "main" -> main victim yields slots while gdn
+    # victim (different pool) still binds.
+    sched._store_victims()
+    assert mgr.bound_kinds == ["gdn"]
+    assert mgr.cancelled == [[b"m_vic0"]]
+    assert sched.telemetry["fp4_victim_no_slot"] == 1
+    assert sched.telemetry["fp4_victim_keys_gdn"] == 1
+
+    # Step 2: once deferred load drains, main victim binds normally.
+    sched._submit_fp4_deferred_loads()
+    assert mgr.submitted_loads == [10]
+    assert sched._fp4_deferred_loads == []
+    sched._victim_tap = NS(take=lambda: [(b"m_vic1", 5)], step=2, advance=lambda: None)
+    sched._store_victims()
+    assert mgr.bound_kinds == ["gdn", "main"]
+    assert sched.telemetry["fp4_victim_keys"] == 1
+
+
 @pytest.mark.tpu_test
 def test_pallas_page_dma_helpers():
     rng = np.random.default_rng(7)
