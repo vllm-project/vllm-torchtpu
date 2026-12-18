@@ -56,7 +56,9 @@ and the spawn wrapper (the spawned workers of a single engine and of
 expert-parallel data parallel) and ``TPUWorker.init_device`` (dense data
 parallel, and a single engine's worker in the engine's own process) set
 ``TPU_VISIBLE_CHIPS`` from it. A binding the executor assigned
-(``TORCH_TPU_SLICE_*``) names no chip. A worker placed by
+(``TORCH_TPU_SLICE_*``) names no chip, and neither does the binding of a
+one-rank engine whose environment names its chip already
+(``TpuWorkerBinding.chip_inherited``). A worker placed by
 ``DEBUG_TPU_LOCAL_RANK_OFFSET`` takes the chip at the position that offset
 gives it, in the same order (``init_device``). That is about which chips form
 a slice libtpu will start on, not about the ring, and ``LOCAL_RANK`` itself is
@@ -89,6 +91,10 @@ _SLICE_BINDING_ENV_VARS = (
     SLICE_LOCAL_WORLD_SIZE_ENV,
 )
 
+# The variables that name the physical chip a worker opens, to TorchTPU and
+# libtpu.
+_CHIP_ENV_VARS = ("TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES")
+
 
 def _get_int_env(env: Mapping[str, str], name: str, default: int) -> int:
     try:
@@ -116,8 +122,11 @@ class TpuWorkerBinding:
     # worker pins its own chip; for a single engine, and for the replicas of
     # expert-parallel DP, set only when the slice takes its chips in PCI
     # address order (tpu_info.pci_ordered_device). Never set for a binding the
-    # executor assigned (TORCH_TPU_SLICE_*).
+    # executor assigned (TORCH_TPU_SLICE_*), nor when `chip_inherited`.
     chip: int | None = None
+    # Whether the environment already names the chip of a one-rank engine
+    # (TPU_VISIBLE_CHIPS or TPU_VISIBLE_DEVICES), which the worker keeps.
+    chip_inherited: bool = False
 
     def __post_init__(self) -> None:
         if self.slice_local_world_size <= 0:
@@ -397,6 +406,7 @@ def get_tpu_worker_binding(
         else _get_int_env(env, "LOCAL_WORLD_SIZE", parallel_config.local_world_size)
     )
     local_world_size = local_rank_offset + local_chip_count
+    chip_inherited = False
     if dp_size > 1:
         # A dense DP replica names its own slice of local_chip_count chips, so
         # it takes its chips in PCI address order as a single engine does.
@@ -415,9 +425,20 @@ def get_tpu_worker_binding(
             local_world_size, local_rank_offset + host_dp_world
         )
     else:
-        chip = pci_ordered_device(
-            position=local_rank_offset + tpu_local_rank, slice_size=local_chip_count
+        # A one-rank engine runs its worker in the engine's own process, so a
+        # chip its environment names already is one the server was started
+        # with: a user who puts several one-chip servers on a host pins each
+        # to its own chip that way. The worker keeps it. In an engine of
+        # several ranks the variables hold the chip the spawn wrapper named.
+        chip_inherited = parallel_config.world_size == 1 and any(
+            env.get(name) for name in _CHIP_ENV_VARS
         )
+        chip = None
+        if not chip_inherited:
+            chip = pci_ordered_device(
+                position=local_rank_offset + tpu_local_rank,
+                slice_size=local_chip_count,
+            )
         slice_local_world_size = local_world_size
     # A slice of a sliced pipeline is a torch.distributed world of its own,
     # ranked from 0 (pp_slices).
@@ -438,4 +459,5 @@ def get_tpu_worker_binding(
         local_rank_offset=local_rank_offset,
         slice_local_world_size=slice_local_world_size,
         chip=chip,
+        chip_inherited=chip_inherited,
     )

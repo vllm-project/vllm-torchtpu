@@ -612,14 +612,16 @@ class TPUWorker(WorkerBase):
                 # server placed by that offset maps its position to a chip as
                 # every other server on the host does. The spawn wrapper has
                 # set a spawned worker's chip already; a worker in the
-                # engine's own process gets it here. VLLM_TPU_DEVICE_ORDER,
+                # engine's own process gets it here, unless its environment
+                # names a chip already (TpuWorkerBinding.chip_inherited): that
+                # one is kept, at any offset. VLLM_TPU_DEVICE_ORDER,
                 # when set, leaves the chip alone: the spawn wrapper applies
                 # it to a spawned worker, and nothing reads it for a worker in
                 # the engine's own process, which keeps the chip of its
                 # LOCAL_RANK.
                 position = binding.local_rank
                 chip = binding.chip
-                if debug_local_rank_offset:
+                if debug_local_rank_offset and not binding.chip_inherited:
                     position = tpu_local_rank_env
                     chip = pci_ordered_device(
                         position=position,

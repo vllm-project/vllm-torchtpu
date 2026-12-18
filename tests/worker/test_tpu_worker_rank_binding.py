@@ -370,6 +370,66 @@ def test_dense_dp_replicas_elsewhere_name_their_native_chip(monkeypatch):
     assert _dense_dp_chips(dp_size=2, tp_size=4) == [[0, 1, 2, 3], [4, 5, 6, 7]]
 
 
+def _single_engine(tp_size):
+    return _parallel_config(
+        world_size=tp_size,
+        local_world_size=tp_size,
+        prefill_context_parallel_size=1,
+        data_parallel_size=1,
+    )
+
+
+@pytest.mark.parametrize("name", ["TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES"])
+def test_a_one_rank_engine_keeps_the_chip_its_environment_names(monkeypatch, name):
+    """Two TP1 servers a user started on chips 5 and 6 of the 8-chip v6e host:
+    the binding names no chip for either, so neither moves to the chip at
+    position 0 of the PCI address order, where the two would meet."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 6, 4, 5, 0, 7)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    for started_on in ("5", "6"):
+        b = binding.get_tpu_worker_binding(
+            _single_engine(1), rank=0, local_rank=0, env={name: started_on}
+        )
+        assert b.chip is None
+        assert b.chip_inherited
+
+    # Unset, or set to nothing: the engine takes the chip at its position.
+    for env in ({}, {name: ""}):
+        b = binding.get_tpu_worker_binding(
+            _single_engine(1), rank=0, local_rank=0, env=env
+        )
+        assert b.chip == 2
+        assert not b.chip_inherited
+
+
+def test_an_engine_of_several_ranks_resolves_the_chip_its_environment_names(
+    monkeypatch,
+):
+    """A spawned worker's environment holds the chip the spawn wrapper named
+    for it, which is no chip the server was started on: the binding resolves
+    each rank's chip in PCI address order as before."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 6, 4, 5, 0, 7)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    bindings = [
+        binding.get_tpu_worker_binding(
+            _single_engine(4),
+            rank=rank,
+            local_rank=rank,
+            env={"TPU_VISIBLE_CHIPS": "5", "TPU_VISIBLE_DEVICES": "5"},
+        )
+        for rank in range(4)
+    ]
+
+    assert [b.chip for b in bindings] == [2, 1, 3, 6]
+    assert not any(b.chip_inherited for b in bindings)
+
+
 def _ep_dp_chips(dp_size, tp_size, env=None):
     """The chip each (replica, TP rank) of an expert-parallel DP deployment on
     one host names."""

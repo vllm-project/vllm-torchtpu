@@ -277,8 +277,11 @@ def get_num_chips() -> int:
 # takes its chip in this order too, though one chip is a slice whichever chip
 # it is: servers that share a host each take a range of positions, and two
 # ranges share no chip only when every server maps a position to its chip the
-# same way. VLLM_TPU_DEVICE_ORDER, when set, is used as given. This applies on
-# v6e only, the generation the abort is known on; other generations keep chip r.
+# same way. VLLM_TPU_DEVICE_ORDER, when set, is used as given, and so is a chip
+# the environment of a one-rank engine names already (TPU_VISIBLE_CHIPS or
+# TPU_VISIBLE_DEVICES): its worker runs in the engine's own process, so that
+# chip is one the server was started with. This applies on v6e only, the
+# generation the abort is known on; other generations keep chip r.
 
 # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4657): this rule
 # works around a libtpu defect, and the fix belongs in libtpu. Delete it (the

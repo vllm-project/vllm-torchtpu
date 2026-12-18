@@ -424,6 +424,38 @@ def test_init_device_leaves_the_chip_to_a_set_device_order(monkeypatch):
     assert "TPU_VISIBLE_DEVICES" not in os.environ
 
 
+@pytest.mark.parametrize("name", ["TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES"])
+@pytest.mark.parametrize("offset", [None, 2])
+def test_init_device_keeps_the_chip_a_one_rank_engine_was_started_with(
+    monkeypatch, name, offset
+):
+    """A TP1 server started with its chip named, as a user does to put several
+    one-chip servers on a host: init_device leaves that chip as it is, at any
+    DEBUG_TPU_LOCAL_RANK_OFFSET, rather than move the server to the chip at
+    its position of the PCI address order, where two such servers would
+    meet."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_CHIP_0_ON_TRAY_1_ORDER
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setenv(name, "5")
+    if offset is not None:
+        monkeypatch.setenv("DEBUG_TPU_LOCAL_RANK_OFFSET", str(offset))
+
+    _init_device(ParallelConfig(tensor_parallel_size=1, numa_bind=False))
+
+    chip_env = {
+        chip_name: os.environ.get(chip_name)
+        for chip_name in ("TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES")
+    }
+    assert chip_env == {
+        "TPU_VISIBLE_CHIPS": None,
+        "TPU_VISIBLE_DEVICES": None,
+        name: "5",
+    }
+
+
 def test_init_device_keeps_the_chip_the_spawn_named_for_an_ep_dp_worker(monkeypatch):
     """Expert-parallel DP: the spawn wrapper names the worker's chip before
     torch_tpu is imported, and init_device leaves it as it is."""
