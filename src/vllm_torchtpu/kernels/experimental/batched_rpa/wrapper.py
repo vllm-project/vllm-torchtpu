@@ -460,10 +460,22 @@ def calculate_block_sizes(
         last_valid_bq_c_sz = bq_c_sz = bq_sz
         bq_c_rem = 0
 
+        # `bq_c_sz` chunks large prefill query tiles across the unrolled QK/PV
+        # loop. For small fixed decode/spec-verify tiles, splitting a composite
+        # `bq_sz` (e.g. q=4, 6, 8 -> bq_c_sz=2) repeats K/V MXU loads and mask/
+        # softmax work while `calculate_vmem_usage` already budgets the full
+        # `bq_sz` QK tile. Keep `bq_c_sz == bq_sz` when `tq <= 128`.
+        skip_decode_q_split = (
+            fixed_bq_sz is not None and bq_sz * aligned_num_q_heads_per_kv_head <= 128
+        )
         while (
-            calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_sz) > threshold
-            or bq_c_rem != 0
-        ) and num_bq_c < bq_sz:
+            not skip_decode_q_split
+            and (
+                calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_sz) > threshold
+                or bq_c_rem != 0
+            )
+            and num_bq_c < bq_sz
+        ):
             if bq_c_rem == 0:
                 last_valid_bq_c_sz = bq_c_sz
             num_bq_c += 1
@@ -526,6 +538,7 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "decode_only",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -571,6 +584,7 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    decode_only: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -641,6 +655,9 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        decode_only: If True, caller guarantees every sequence is in the
+            DECODE segment (distribution[0] == distribution[2]); omit the
+            MIXED kernel and its schedule.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -908,9 +925,10 @@ def ragged_paged_attention(
     o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
         configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
     )
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
-    )
+    if not decode_only:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
+        )
 
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
     if return_raw_output:

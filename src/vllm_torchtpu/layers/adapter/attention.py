@@ -591,6 +591,7 @@ def _pallas_rpa_kernel_batched(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout,
     decode_query_size: int = 1,
+    decode_only: bool = False,
     block_major: bool = False,
     subpage_split: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
@@ -614,9 +615,15 @@ def _pallas_rpa_kernel_batched(
         skip_kv_update=skip_kv_update,
         rpa_func=(
             functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
+                ragged_paged_attention_batched,
+                **(
+                    {"decode_query_size": decode_query_size}
+                    if decode_query_size > 1
+                    else {}
+                ),
+                **({"decode_only": True} if decode_only else {}),
             )
-            if decode_query_size > 1
+            if (decode_query_size > 1 or decode_only)
             else ragged_paged_attention_batched
         ),
         sm_scale=sm_scale,
@@ -956,6 +963,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
     )
     _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
     decode_query_size: int = 1
+    # Omit the batched-RPA MIXED stage when a caller guarantees every sequence
+    # runs in DECODE (e.g. 1-token-per-request KV-shared draft layers).
+    decode_only: bool = False
     # Query tokens per request in RPA v3's fixed-length PREFILL stage. Set by a
     # speculative drafter whose forward holds exactly this many queries per
     # request (DFlash: one draft block). None leaves the stage out of the
@@ -1149,6 +1159,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             max_model_len,
             pcp_kv_layout,
             self.decode_query_size,
+            self.decode_only,
             block_major,
             self._subpage_split,
             # The requested size: the size the kernel gets follows from it, the
@@ -1200,6 +1211,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.use_causal_mask,
             pcp_kv_layout,
             self.decode_query_size,
+            self.decode_only,
             block_major,
             self._subpage_split,
             chunk_prefill_size,
@@ -1242,6 +1254,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
+            if self.decode_only and "decode_only" in entry_params:
+                entry_kwargs["decode_only"] = True
             if chunk_prefill_size is not None:
                 entry_kwargs["chunk_prefill_size"] = chunk_prefill_size
             if block_major:
