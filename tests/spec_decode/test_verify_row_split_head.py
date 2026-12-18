@@ -43,11 +43,13 @@ def _verify_indices(counts, padded_rows, padded_reqs):
     return [torch.tensor(x, dtype=torch.int32) for x in (final, target, bonus)]
 
 
+@pytest.mark.parametrize("head", ["unfused", "merged", "per_set"])
 @pytest.mark.parametrize("vocab", [TP * 48, TP * 48 - 5])
-def test_rows_reach_their_rank(vocab):
-    """`compute_verify_logit_rows` on 8 simulated ranks (an unfused head, its
-    all-to-all emulated in two passes) gives each rank its blocks of the
-    gathered bonus and target rows of the full logits."""
+def test_rows_reach_their_rank(vocab, head):
+    """`compute_verify_logit_rows` on 8 simulated ranks gives each rank its
+    blocks of the gathered bonus and target rows of the full logits, whether
+    the head is unfused, fused for both row sets at once, or fused once per
+    set (each all-to-all emulated in two passes)."""
     counts = [7, 7, 3, 7, 0, 7, 7, 1, 7]
     final, target_idx, bonus_idx = _verify_indices(counts, 64, 16)
     width = -(-vocab // TP)
@@ -67,6 +69,10 @@ def test_rows_reach_their_rank(vocab):
         current["call"] += 1
         return torch.stack([sends[(s, call)][current["rank"]] for s in range(TP)])
 
+    def fits(rows, x, tile_rows):
+        assert tile_rows == final.shape[0]  # the gathered call's tile
+        return head == "merged" or (head == "per_set" and rows == tile_rows)
+
     compute = getattr(
         tpu_runner.TPUModelRunner.compute_verify_logit_rows,
         "__wrapped__",
@@ -75,14 +81,20 @@ def test_rows_reach_their_rank(vocab):
     for a2a in (record, exchange):
         for r in range(TP):
             current.update(rank=r, call=0)
+
+            def shard(x, r=r):
+                return x @ weight[r * width : (r + 1) * width].T
+
             model = SimpleNamespace(
-                compute_logits_shard=lambda x, r=r: x
-                @ weight[r * width : (r + 1) * width].T,
+                compute_logits_shard=shard,
                 logits_processor=SimpleNamespace(org_vocab_size=vocab),
             )
             runner = SimpleNamespace(
                 model=model,
-                _fused_logit_rows_fit=lambda rows, x, tile_rows: False,
+                _fused_logit_rows_fit=fits,
+                _fused_logit_rows_all_to_all=lambda x, pad, tile, s=shard, a=a2a: a(
+                    s(x).view(TP, -1, width)
+                ),
             )
             with (
                 mock.patch.object(tpu_runner, "_tp_all_to_all", a2a),

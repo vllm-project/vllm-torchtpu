@@ -10895,9 +10895,11 @@ class TPUModelRunner(GPUModelRunner):
         all-to-all hands them over, 1/tp of the full logits' all-gather.
 
         The fused head (`_fused_logit_rows_all_to_all`) runs at the weight
-        tile of ``compute_selected_logits``' call, so its logits are that
-        call's: one call for both row sets when it fits, else one per set.
-        A head it does not take runs that call itself and moves its rows."""
+        tile of ``compute_selected_logits``' call: one call for both row sets
+        when that tile fits them, else one call per set at that call's row
+        count too (the bonus set padded), which gives that call's logits bit
+        for bit. A head it does not take runs that call itself and moves its
+        rows."""
         from vllm.distributed import get_tp_group
 
         tp = get_tp_group().world_size
@@ -10916,19 +10918,28 @@ class TPUModelRunner(GPUModelRunner):
             recv = self._fused_logit_rows_all_to_all(
                 selected.index_select(0, both), False, num_rows
             )
-        elif self._fused_logit_rows_fit(
-            target_logits_indices.shape[0], selected, num_rows
-        ) and self._fused_logit_rows_fit(
-            bonus_logits_indices.shape[0], selected, num_rows
+        elif bonus_logits_indices.shape[0] <= num_rows and self._fused_logit_rows_fit(
+            num_rows, selected, num_rows
         ):
+            # As many target rows as the call's. Each rank's bonus block is
+            # padded with row 0 to the call's per-rank rows: a 64-row call at
+            # the same tile differed in the last bits (c384 twin, R480/R512).
+            bonus_per_rank = bonus_logits_indices.shape[0] // tp
+            bonus_rows = torch.nn.functional.pad(
+                bonus_logits_indices.view(tp, -1),
+                (0, num_rows // tp - bonus_per_rank),
+            ).view(-1)
             target = self._fused_logit_rows_all_to_all(
                 selected.index_select(0, target_logits_indices), False, num_rows
             )
             bonus = self._fused_logit_rows_all_to_all(
-                selected.index_select(0, bonus_logits_indices), False, num_rows
+                selected.index_select(0, bonus_rows), False, num_rows
             )
             assert target is not None and bonus is not None
-            return _rank_logit_rows(bonus, vocab), _rank_logit_rows(target, vocab)
+            return (
+                _rank_logit_rows(bonus[:, :bonus_per_rank], vocab),
+                _rank_logit_rows(target, vocab),
+            )
         else:
             shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
             recv = _tp_all_to_all(
