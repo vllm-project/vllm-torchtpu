@@ -43,17 +43,22 @@ def configure_sp_moe():
 
 
 @pytest.mark.parametrize(
-    "tp,original,expected",
+    ("tp", "dp", "original", "expected"),
     [
-        (8, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
-        (4, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
-        (2, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
+        (8, 1, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
+        (4, 1, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
+        (2, 1, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
+        # DP > 1 topologies retain TP-based compile-size filtering.
+        (4, 2, [4, 8, 16, 24, 32, 8192], [8, 16, 32, 8192]),
+        (8, 2, [8, 16, 32, 48, 64, 8192], [16, 32, 64, 8192]),
+        (4, 4, [4, 8, 16, 32, 8192], [8, 16, 32, 8192]),
     ],
 )
-def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, original, expected):
+def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, dp, original, expected):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
         tensor_parallel_size=tp,
+        data_parallel_size=dp,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
     )
@@ -146,39 +151,6 @@ def test_sequence_parallel_admits_mtp(configure_sp_moe):
     )
     configure_sp_moe(vllm_config)
     assert vllm_config.compilation_config.compile_sizes == [16, 32, 64]
-
-
-@pytest.mark.parametrize(
-    ("tp", "dp", "dcp", "original", "expected"),
-    [
-        # TP=4, DP=2, DCP=1
-        (4, 2, 1, [4, 8, 16, 24, 32, 8192], [8, 16, 32, 8192]),
-        # TP=8, DP=2, DCP=2
-        (8, 2, 2, [8, 16, 32, 48, 64, 8192], [16, 32, 64, 8192]),
-        # TP=4, DP=4, DCP=1
-        (4, 4, 1, [4, 8, 16, 32, 8192], [8, 16, 32, 8192]),
-    ],
-)
-def test_sequence_parallel_admits_dp_and_dcp_configs(
-    configure_sp_moe, tp, dp, dcp, original, expected
-):
-    parallel_config = SimpleNamespace(
-        use_sequence_parallel_moe=True,
-        tensor_parallel_size=tp,
-        data_parallel_size=dp,
-        decode_context_parallel_size=dcp,
-        pipeline_parallel_size=1,
-        prefill_context_parallel_size=1,
-    )
-    model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
-    vllm_config = SimpleNamespace(
-        parallel_config=parallel_config,
-        model_config=model_config,
-        compilation_config=SimpleNamespace(compile_sizes=list(original)),
-        speculative_config=SimpleNamespace(method="mtp"),
-    )
-    configure_sp_moe(vllm_config)
-    assert vllm_config.compilation_config.compile_sizes == expected
 
 
 @pytest.mark.parametrize("method", ["eagle", "ngram"])

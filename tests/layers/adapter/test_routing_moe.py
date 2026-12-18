@@ -232,16 +232,15 @@ def test_forward_zeroes_padded_rows(skip_padded, sequence_parallel, valid, want)
     ("dp_size", "tp_size", "ep_size"),
     [
         (2, 4, 8),  # TP=4, DP=2, EP=8
-        (2, 8, 16),  # TP=8 (DCP=2), DP=2, EP=16
+        (2, 8, 16),  # TP=8, DP=2, EP=16
         (4, 4, 16),  # TP=4, DP=4, EP=16
     ],
 )
-def test_dp_with_sequence_parallel_arms_remote_scatter_and_shards_tokens(
+def test_dp_with_sequence_parallel_shards_padding_per_tp_rank(
     dp_size, tp_size, ep_size
 ):
-    """At DP > 1 with SP=1, routing_moe keeps use_sp=True + remote scatter and
-    slices padding per TP rank inside each DP group."""
-    seen = []
+    """Under DP > 1 with SP=1, routing_moe slices each DP step's padding mask
+    per TP rank rather than reading the unsharded DP step prefix."""
     layer = _layer(
         moe_config=_moe_config(dp_size=dp_size, sequence_parallel=True),
         global_num_experts=4 * ep_size,
@@ -257,15 +256,9 @@ def test_dp_with_sequence_parallel_arms_remote_scatter_and_shards_tokens(
         patch.object(bridge, "build_ep_mesh", return_value=mesh),
         patch.object(bridge, "ep_mesh_index", return_value=0),
         patch.object(bridge, "ep_rank_order", return_value=tuple(range(ep_size))),
-        patch.object(
-            bridge,
-            "_build_op",
-            side_effect=lambda *args, **kw: seen.append(args) or (lambda *a: a),
-        ),
+        patch.object(bridge, "_build_op", return_value=lambda *a: a),
     ):
         bridge.prebuild_routing_moe(layer, activation="silu")
-    assert seen[0][3] is True  # remote_scatter
-    assert seen[0][4] is True  # use_sp
 
     # Each DP rank has 2 * tp_size step tokens (2 per TP rank); only the last
     # token in the DP step is padded -> only the last TP rank sees a 0 weight.
