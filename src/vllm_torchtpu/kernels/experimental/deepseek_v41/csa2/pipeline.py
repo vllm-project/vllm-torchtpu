@@ -21,8 +21,7 @@ import jax.numpy as jnp
 from .cache import gather_csa2_kv_sc
 from .csa2 import csa2
 
-# DSv4.1 v7x TP1: pipeline the 48 x 6 verify bucket in three chunks.
-# For the 2K bucket, one gather returns the reusable KV directly.
+# Tuned chunk sizes for compiled buckets; other buckets > 512 default to 128.
 _GATHER_CHUNKS = {288: 96, 2048: 2048}
 
 
@@ -38,7 +37,6 @@ def csa2_gather_chunk_size(num_tokens: int) -> int:
         "bq",
         "scale",
         "compress_ratio",
-        "deep_gather",
     ),
 )
 def csa2_pipeline(
@@ -59,24 +57,11 @@ def csa2_pipeline(
     bq: int,
     scale: float,
     compress_ratio: int,
-    deep_gather: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Return attention and contiguous gathered KV for subsequent layer reuse.
+    """Overlap SparseCore KV gathers with chunked CSA2 attention.
 
-    Gather i+1 and attention i have independent inputs. A dependency through
-    attention i-1 bounds the prefetch distance without placing either operation
-    behind the other. Gather into independent arrays; a shared destination
-    would serialize its writer with the preceding chunk's attention reader.
-    Each attention chunk writes its output rows and copies its staged KV rows
-    in place into two whole-T owners, so later layers reuse contiguous KV with
-    one persistent attention launch, without a per-chunk output update or a
-    KV-word concatenation after the pipeline. Only the small FP32 scale
-    chunks are still joined.
-    Only query boundaries become chunk-relative; SWA metadata and noncausal
-    bounds retain their absolute positions, including future draft tokens.
-
-    ``deep_gather`` selects the three-slot SparseCore gather
-    (``gather_csa2_kv_sc(deep=True)``).
+    Writes output and gathered KV rows in place into whole-T owners so later
+    layers reuse contiguous KV without per-chunk joins.
     """
     if chunk_size < 1 or not q.shape[0]:
         raise ValueError("CSA2 pipeline requires nonempty queries and positive chunks")
@@ -90,9 +75,7 @@ def csa2_pipeline(
         bq=bq,
     )
     if q.shape[0] <= chunk_size:
-        gathered_words, gathered_scales = gather_csa2_kv_sc(
-            words, scales, records, deep=deep_gather
-        )
+        gathered_words, gathered_scales = gather_csa2_kv_sc(words, scales, records)
         output = csa2(
             q,
             gathered_words,
@@ -114,7 +97,7 @@ def csa2_pipeline(
     # the two in-place writers stay disjoint.
     owners = None
     previous = None
-    current = gather_csa2_kv_sc(words, scales, records[:chunk_size], deep=deep_gather)
+    current = gather_csa2_kv_sc(words, scales, records[:chunk_size])
     for offset in range(0, q.shape[0], chunk_size):
         end = min(offset + chunk_size, q.shape[0])
         next_ids = records[end : end + chunk_size]
@@ -131,9 +114,7 @@ def csa2_pipeline(
             # earlier, it competes with the Q projection for HBM bandwidth.
             current, next_ids, q = jax.lax.optimization_barrier((current, next_ids, q))
         following = (
-            gather_csa2_kv_sc(words, scales, next_ids, deep=deep_gather)
-            if end < q.shape[0]
-            else None
+            gather_csa2_kv_sc(words, scales, next_ids) if end < q.shape[0] else None
         )
         chunk_words, chunk_scales = current
         scale_chunks.append(chunk_scales)

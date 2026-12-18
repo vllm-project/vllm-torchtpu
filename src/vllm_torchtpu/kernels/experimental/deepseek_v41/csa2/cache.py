@@ -11,12 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CSA2 cache encoding, publication, gathering and address preparation.
-
-This is a distinct quantization policy from the epic NoPE/FP32-scale-periodic
-plus BF16 RoPE cache. Callers must opt into that policy, not reinterpret an
-existing native cache as these words.
-"""
+"""CSA2 cache encoding, publication, gathering and address preparation."""
 
 import functools
 from collections.abc import Callable
@@ -25,15 +20,16 @@ from typing import Any, cast
 import jax
 import jax.numpy as jnp
 
+from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation as prep
+
 MIN_KV_AMAX = 1e-4
 
 
 @jax.jit
 def encode_csa2_kv(latent: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Post-RoPE BF16 [N,512] -> INT32 [N,128], FP32 [N] scales.
+    """Encode post-RoPE BF16 [N,512] into packed FP8 INT32 [N,128] and FP32 [N] scales.
 
-    Byte g of word lane encodes feature g*128+lane. Quantize the unique
-    compressed records once, before publishing them, not after query gather.
+    Byte g of word lane stores feature g*128+lane under one per-record scale.
     """
     if latent.ndim != 2 or latent.shape[1] != 512 or latent.dtype != jnp.bfloat16:
         raise ValueError("CSA2 latents must be BF16 [N,512]")
@@ -49,19 +45,13 @@ def encode_csa2_kv(latent: jax.Array) -> tuple[jax.Array, jax.Array]:
     return jax.lax.bitcast_convert_type(words, jnp.int32), scales
 
 
-@functools.partial(jax.jit, static_argnames=("deep",))
+@jax.jit
 def gather_csa2_kv_sc(
     words: jax.Array | tuple[jax.Array, jax.Array],
     scales: jax.Array | tuple[jax.Array, jax.Array],
     records: jax.Array,
-    *,
-    deep: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """SparseCore producer; invalid rows are zeroed once before any reuse.
-
-    ``deep`` keeps three staging slots in flight and zeroes invalid rows with
-    a masked DMA instead of clearing every slot with vector stores.
-    """
+    """Gather packed KV words and scales on SparseCore; out-of-range IDs zero-fill."""
     banks = words if isinstance(words, tuple) else (words,)
     scale_banks = scales if isinstance(scales, tuple) else (scales,)
     if len(banks) not in (1, 2) or len(banks) != len(scale_banks):
@@ -81,17 +71,11 @@ def gather_csa2_kv_sc(
         return jnp.zeros((*records.shape, 128), jnp.int32), jnp.zeros(
             records.shape, jnp.float32
         )
-    if deep:
-        return _gather_sc_banked_deep(banks, scale_banks, records)
     return _gather_sc_banked(banks, scale_banks, records)
 
 
 def _gather_sc_banked(words, scales, records):
-    """Masked DMA into shared VMEM; no concatenated HBM cache.
-
-    Two streams follow the latest epic banked gather's v7x DMA concurrency
-    bound. Complementary bank masks fill disjoint rows of each staging slot.
-    """
+    """Masked SparseCore gather across one or two banks without HBM concatenation."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     from jax.experimental.pallas import tpu_sc as plsc
@@ -125,6 +109,7 @@ def _gather_sc_banked(words, scales, records):
     ):
         core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
         split = word_refs[0].shape[0]
+        total = split + (word_refs[1].shape[0] if len(words) == 2 else 0)
         steps = subchunks // streams
 
         def outer(ids):
@@ -138,8 +123,10 @@ def _gather_sc_banked(words, scales, records):
                         word_buf[slot, stream] = jnp.zeros((lanes, 128), jnp.int32)
                         scale_buf[slot, stream] = jnp.zeros((lanes,), jnp.float32)
                     for bank in range(len(words)):
-                        own = (selected >= 0) & (
-                            selected >= split if bank else selected < split
+                        own = (
+                            (selected >= split) & (selected < total)
+                            if bank
+                            else (selected >= 0) & (selected < split)
                         )
                         local = selected - split if bank else selected
                         indexed = plsc.Indices(
@@ -226,190 +213,6 @@ def _gather_sc_banked(words, scales, records):
     )
 
 
-def _gather_sc_banked_deep(words, scales, records):
-    """``_gather_sc_banked`` with three slots and DMA-zeroed invalid rows.
-
-    The gather for step i + 2 is issued while step i's rows are written, so
-    two gathers are in flight instead of one. Each 16-id stream is filled by
-    one masked gather per bank plus a masked gather of a zero row for negative
-    ids, so every staged row has exactly one writer and no slot is cleared.
-    Copies of one slot and stream share a semaphore; with one semaphore per
-    source, kind and slot, three- and four-slot versions hung on v7x.
-    """
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-    from jax.experimental.pallas import tpu_sc as plsc
-
-    info = pltpu.get_tpu_info().sparse_core
-    assert info is not None
-    lanes = info.num_lanes
-    cores = info.num_cores * info.num_subcores
-    streams, slots = (4 if len(words) == 1 else 2), 3
-    # A smaller per-subcore strip covers the 48-row decode chunk without
-    # scheduling pad-only stripes through the sparse DMA and the HBM stores.
-    strip_rows = 512
-    if records.shape[0] == 48:
-        while (
-            records.size % (cores * strip_rows)
-            and strip_rows // 2 >= 2 * streams * lanes
-        ):
-            strip_rows //= 2
-    subchunks = strip_rows // lanes
-    block = cores * lanes * subchunks
-    count = records.size
-    padding = -count % block
-    indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
-    zero_rows = cores * streams * lanes
-    zero_words = jnp.zeros((zero_rows, 128), jnp.int32)
-    zero_scales = jnp.zeros((zero_rows,), jnp.float32)
-    mesh = plsc.VectorSubcoreMesh(
-        num_cores=info.num_cores,
-        num_subcores=info.num_subcores,
-        core_axis_name="core",
-        subcore_axis_name="subcore",
-    )
-
-    def kernel(
-        word_refs,
-        scale_refs,
-        zero_word_ref,
-        zero_scale_ref,
-        ids_ref,
-        word_out,
-        scale_out,
-        word_buf,
-        scale_buf,
-        read_sem,
-        write_sem,
-    ):
-        core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
-        split = word_refs[0].shape[0]
-        steps = subchunks // streams
-
-        def outer(ids):
-            base = (pl.program_id(0) * cores + core) * subchunks * lanes
-
-            def gather(step, wait=False):
-                slot = step % slots
-                for stream in range(streams):
-                    selected = ids[pl.ds((step * streams + stream) * lanes, lanes)]
-                    targets = []
-                    for bank in range(len(words)):
-                        own = (selected >= 0) & (
-                            selected >= split if bank else selected < split
-                        )
-                        local = selected - split if bank else selected
-                        targets.append(
-                            (
-                                word_refs[bank],
-                                scale_refs[bank],
-                                jnp.where(own, local, -1),
-                            )
-                        )
-                    # Distinct zero-source rows avoid routing every masked
-                    # lane through a single physical DMA address.
-                    zero_ids = (core * streams + stream) * lanes + jnp.arange(
-                        lanes, dtype=jnp.int32
-                    )
-                    targets.append(
-                        (
-                            zero_word_ref,
-                            zero_scale_ref,
-                            jnp.where(selected < 0, zero_ids, -1),
-                        )
-                    )
-                    for word_src, scale_src, rows in targets:
-                        indexed = plsc.Indices(rows, ignored_value=-1)
-                        for kind, (src, dst) in enumerate(
-                            ((word_src, word_buf), (scale_src, scale_buf))
-                        ):
-                            copy = pltpu.make_async_copy(
-                                src.at[indexed],
-                                dst.at[slot, stream],
-                                read_sem.at[slot, stream],
-                            )
-                            if wait:
-                                copy.wait()
-                            else:
-                                copy.start()
-
-            def write(step, wait=False):
-                slot = step % slots
-                for stream in range(streams):
-                    offset = base + (step * streams + stream) * lanes
-                    for kind, (src, dst) in enumerate(
-                        ((word_buf, word_out), (scale_buf, scale_out))
-                    ):
-                        copy = pltpu.make_async_copy(
-                            src.at[slot, stream],
-                            dst.at[pl.ds(offset, lanes)],
-                            write_sem.at[slot, stream],
-                        )
-                        if wait:
-                            copy.wait()
-                        else:
-                            copy.start()
-
-            gather(jnp.int32(0))
-            gather(jnp.int32(1))
-
-            def step(index, _):
-                gather(index, wait=True)
-
-                # Slot (index + 2) % 3 last held step index - 1, whose writes
-                # were waited at the end of that step.
-                @pl.when(index + 2 < steps)
-                def prefetch():
-                    gather(index + 2)
-
-                write(index)
-                write(index, wait=True)
-
-            jax.lax.fori_loop(0, steps, step, None)
-
-        pltpu.emit_pipeline(
-            outer,
-            grid=((count + padding) // block,),
-            in_specs=(
-                pl.BlockSpec((lanes * subchunks,), lambda b: (b * cores + core,)),
-            ),
-        )(ids_ref)
-
-    out, scale_out = cast(
-        tuple[jax.Array, jax.Array],
-        pl.kernel(
-            kernel,
-            out_type=(
-                jax.ShapeDtypeStruct((count + padding, 128), jnp.int32),
-                jax.ShapeDtypeStruct((count + padding,), jnp.float32),
-            ),
-            scratch_types=(
-                pltpu.VMEM((slots, streams, lanes, 128), jnp.int32),
-                pltpu.VMEM((slots, streams, lanes), jnp.float32),
-                pltpu.SemaphoreType.DMA((slots, streams)),
-                pltpu.SemaphoreType.DMA((slots, streams)),
-            ),
-            compiler_params=pltpu.CompilerParams(
-                use_tc_tiling_on_sc=False,
-                needs_layout_passes=True,
-                disable_bounds_checks=True,
-            ),
-            mesh=mesh,
-            name="csa2_banked_word_scale_gather",
-        )(
-            words,
-            # pyrefly: ignore[bad-argument-count]
-            scales,
-            zero_words,
-            zero_scales,
-            indices,
-        ),
-    )
-    return out[:count].reshape(*records.shape, 128), scale_out[:count].reshape(
-        records.shape
-    )
-
-
 @functools.partial(jax.jit, donate_argnums=(0, 1))
 def publish_csa2_kv(
     words: jax.Array | tuple[jax.Array, jax.Array],
@@ -420,13 +223,10 @@ def publish_csa2_kv(
 ) -> tuple[
     jax.Array | tuple[jax.Array, jax.Array], jax.Array | tuple[jax.Array, jax.Array]
 ]:
-    """Publish ``encode_csa2_kv``-format words plus scalar scales per record.
+    """Scatter packed KV words and FP32 scales in place across one or two banks.
 
-    The fused compressor encodes each new record once, in its kernel. A pair
-    of banks has concatenated record addressing. Negative records skip both
-    stores. Valid record IDs must be unique and in range. Arrays retain their
-    shared owner's physical row geometry; no full-cache concatenation or
-    intermediate expanded KV is produced.
+    Two banks use concatenated record addressing; negative or out-of-range IDs
+    are skipped and valid IDs must be unique.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -532,27 +332,6 @@ def publish_csa2_kv(
     return (out_words, out_scales) if banked else (out_words[0], out_scales[0])
 
 
-def _requests(starts: jax.Array, tokens: int, *, onehot: bool) -> jax.Array:
-    """Request of each of ``tokens`` rows under contiguous ``starts`` [R + 1],
-    padded with the last request past ``starts[-1]`` as ``jnp.repeat`` pads.
-
-    ``onehot`` compares every row against all request ends in one vector op;
-    the repeat lowers to a gather from a short table, which XLA:TPU expands
-    into a select chain over scalar operands.
-    """
-    requests = starts.shape[0] - 1
-    if not onehot:
-        return jnp.repeat(
-            jnp.arange(requests, dtype=jnp.int32),
-            starts[1:] - starts[:-1],
-            total_repeat_length=tokens,
-        )
-    ends = starts[1:] - starts[0]
-    rows = jnp.arange(tokens, dtype=ends.dtype)
-    count = jnp.sum(ends[None, :] <= rows[:, None], axis=1, dtype=jnp.int32)
-    return jnp.minimum(count, requests - 1)
-
-
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -560,7 +339,6 @@ def _requests(starts: jax.Array, tokens: int, *, onehot: bool) -> jax.Array:
         "page_stride",
         "row_offset",
         "non_causal",
-        "onehot_requests",
     ),
 )
 def prepare_swa_metadata(
@@ -573,16 +351,11 @@ def prepare_swa_metadata(
     page_stride: int,
     row_offset: int,
     non_causal: bool = False,
-    onehot_requests: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Return request page metadata, explicit bounds, and physical write records.
+    """Return SWA page metadata [B,2+C], explicit bounds [B,2], and write records [T].
 
-    Block table entries are allocator block IDs. Stride/offset are in BF16
-    512-feature record units and must preserve whole BF16 pages. Starts and
-    positions obey csa2's contiguous-request contract; noncausal requests have
-    at most 64 queries. Minimum visibility carries replay/window-start state.
-    Bounds are passed to csa2 ONLY for noncausal calls; causal visibility stays
-    query-dependent. Padding records are -1. Empty requests have empty bounds.
+    Stride and offset are whole-page multiples in BF16 record units; padding
+    records past ``starts[-1]`` are -1.
     """
     tokens = positions.shape[0]
     requests = block_table.shape[0]
@@ -625,7 +398,7 @@ def prepare_swa_metadata(
         ),
         axis=1,
     ).astype(jnp.int32)
-    req = _requests(starts, tokens, onehot=onehot_requests)
+    req = prep.token_request_ids(starts, tokens)
     current_blocks = block_table[
         req, jnp.minimum(positions // page_size, block_table.shape[1] - 1)
     ]
@@ -634,27 +407,18 @@ def prepare_swa_metadata(
     return metadata, jnp.stack((left, right), axis=1), records.astype(jnp.int32)
 
 
-@functools.partial(jax.jit, static_argnames=("page_size", "onehot_requests"))
+@functools.partial(jax.jit, static_argnames=("page_size", "fusion_mode"))
 def prepare_main_records(
     selected: jax.Array,
     physical_pages: jax.Array,
     starts: jax.Array,
     *,
     page_size: int,
-    onehot_requests: bool = False,
+    fusion_mode: str | prep.FusionMode = prep.FusionMode.AUTO,
 ) -> tuple[jax.Array, jax.Array]:
-    """Resolve already-compacted logical selections; preserve stage gather reuse.
-
-    Page IDs address contiguous records in concatenated physical banks. Caller
-    guarantees all nonnegative selections are in range and form a valid prefix.
-    Returns fixed [T,512] physical IDs and authoritative [T] valid-prefix counts.
-    This operation belongs to the first gather for a source/index group only.
-    """
+    """Map logical selections to [T,512] physical record IDs and [T] counts."""
     if selected.ndim != 2 or selected.shape[1] > 512 or page_size < 1:
         raise ValueError("CSA2 main selection width must be at most 512")
-    from vllm_torchtpu.kernels.experimental.deepseek_v41 import (
-        decode_preparation as prep,
-    )
 
     if prep.admit(
         "main_records",
@@ -672,18 +436,19 @@ def prepare_main_records(
         ),
         tokens=(selected.shape[0], physical_pages.shape[0]),
         buckets=prep.MAIN_RECORD_BATCHES,
+        mode=fusion_mode,
     ):
         inputs = (selected, physical_pages, starts)
         return prep.main_records_call(inputs, page_size=page_size)(*inputs)
     tokens, width = selected.shape
-    req = _requests(starts, tokens, onehot=onehot_requests)
+    req = prep.token_request_ids(starts, tokens)
     valid = (selected >= 0) & (jnp.arange(tokens)[:, None] < starts[-1])
     logical = jnp.maximum(selected, 0)
     if jax.default_backend() == "tpu":
         from vllm_torchtpu.kernels.deepseek_v4.core_attention import sparse_mla
 
-        # Preserve the epic optimized page lookup. Ordinary JAX indexing is
-        # especially expensive for single-request, long-context prefill.
+        # Use the fused page-table gather to avoid expensive generic JAX
+        # indexing on single-request, long-context prefill.
         padded = jnp.pad(logical, ((0, 0), (0, 512 - width)))
         pages = sparse_mla.gather_page_ids(
             physical_pages.reshape(-1),

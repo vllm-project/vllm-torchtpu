@@ -164,10 +164,14 @@ def _make_paged_decode_inputs(
     )
 
 
-def _numpy_paged_reference(inputs, token_ids):
+def _numpy_paged_reference(inputs, token_ids, seq_ids=None):
     result = []
-    for token in token_ids:
-        seq = np.searchsorted(inputs["starts"], token, side="right") - 1
+    for idx, token in enumerate(token_ids):
+        seq = (
+            int(seq_ids[idx])
+            if seq_ids is not None
+            else int(np.searchsorted(inputs["starts"], token, side="right") - 1)
+        )
         words = inputs["main_kv"][token].view(np.uint32)
         bits = np.stack([(words >> (8 * g)).astype(np.uint8) for g in range(4)], 1)
         main = bits.view(ml_dtypes.float8_e4m3fn).astype(np.float32).reshape(512, 512)
@@ -481,6 +485,69 @@ def test_prefill_warmup_with_mostly_padding_traces(tokens, requests):
     assert traced.out_avals[0].shape == (tokens, 64, 512)
 
 
+def test_swa_only_accepts_compress_ratio_zero_traces():
+    args, kwargs = _decode_inputs(2, 8, 64)
+    swa_kwargs = {
+        k: v for k, v in kwargs.items() if k not in ("main_lengths", "compress_ratio")
+    }
+    with jax.sharding.use_abstract_mesh(_tpu7x_abstract_mesh()):
+        traced = jax.make_jaxpr(
+            lambda q, swa, starts, pos, sink, rope: csa2(
+                q,
+                None,
+                None,
+                swa,
+                starts,
+                pos,
+                sink,
+                rope,
+                compress_ratio=0,
+                **swa_kwargs,
+            )
+        )(args[0], *args[3:])
+    assert traced.out_avals[0].shape == args[0].shape
+
+
+def test_compress_ratio_zero_validation():
+    args, kwargs = _decode_inputs(2, 8, 64)
+    swa_kwargs = {
+        k: v for k, v in kwargs.items() if k not in ("main_lengths", "compress_ratio")
+    }
+    with jax.sharding.use_abstract_mesh(_tpu7x_abstract_mesh()):
+        with pytest.raises(ValueError, match="compress_ratio"):
+            csa2(*args, **{**kwargs, "compress_ratio": 0})
+        empty_out = csa2(
+            args[0][:0],
+            None,
+            None,
+            args[3],
+            jnp.zeros_like(args[4]),
+            args[5][:0],
+            args[6],
+            args[7][:0],
+            compress_ratio=0,
+            **swa_kwargs,
+        )
+    assert empty_out.shape == (0, 8, 512)
+
+
+def test_csa2_rejects_non_tpu7x_device():
+    args, kwargs = _decode_inputs(1, 8, 64)
+    if jax.default_backend() != "tpu":
+        with pytest.raises(RuntimeError, match="requires TPU7x"):
+            csa2(*args, **kwargs)
+    tpu6e_mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("core",),
+        abstract_device=jax.sharding.AbstractDevice("TPU v6 lite", 1, "tpu"),
+    )
+    with (
+        jax.sharding.use_abstract_mesh(tpu6e_mesh),
+        pytest.raises(RuntimeError, match="requires TPU7x"),
+    ):
+        jax.make_jaxpr(lambda *x: csa2(*x, **kwargs))(*args)
+
+
 @pytest.mark.parametrize("non_causal", [False, True])
 @pytest.mark.parametrize("valid_tokens", [0, 17])
 def test_prefill_reference_preserves_trailing_padding(non_causal, valid_tokens):
@@ -530,6 +597,8 @@ def test_decode_matches_ragged_reference_with_authoritative_counts(
 @pytest.mark.tpu_test
 def test_decode_gather_and_reuse_preserve_valid_counts():
     if jax.default_backend() != "tpu":
+        pytest.skip("Decode gather requires TPU SparseCore")
+    if pltpu.get_tpu_info().sparse_core is None:
         pytest.skip("Decode gather requires TPU SparseCore")
     args, kwargs = _decode_inputs(2, 8, 64)
     q, words, scales, swa, starts, positions, sink, rope = args
@@ -760,7 +829,7 @@ def test_swa_only_matches_reference(batch):
     inputs = dict(host, main_kv=None, main_kv_scale=None)
     del inputs["main_lengths"]
     expected = _numpy_paged_reference(host, range(batch * 6))
-    actual = csa2(**jax.device_put(inputs), bq=6)
+    actual = csa2(**jax.device_put(inputs), bq=6, compress_ratio=0)
     np.testing.assert_allclose(actual, expected, atol=3e-3, rtol=3e-2)
 
 
@@ -794,6 +863,8 @@ def test_row_packed_swa_matches_native(page_size, banked):
 def test_published_word_pool_attention(banked):
     if jax.default_backend() != "tpu":
         pytest.skip("Async MXU and SparseCore operations require TPU")
+    if pltpu.get_tpu_info().sparse_core is None:
+        pytest.skip("Word pool publication requires TPU SparseCore")
     page_size = 32
     host = _serving_verify_inputs(2, page_size, 8192, page_size * 2)
     expected = _numpy_paged_reference(host, range(12))
@@ -980,22 +1051,27 @@ def test_prefill_streams_metadata_larger_than_vmem(ragged):
     valid_end = int(starts[-1])
     if ragged:
         np.testing.assert_array_equal(output[valid_end:], 0)
-    sample = [0, 7, 8, 9, 15, tokens // 2, valid_end - 9, valid_end - 1]
-    host = dict(
-        q=np.asarray(q),
-        main_kv=np.asarray(words),
-        main_kv_scale=np.asarray(scales),
-        swa_kv=np.asarray(swa),
-        starts=np.asarray(starts),
-        positions=np.asarray(positions),
-        sink=np.asarray(sink),
-        rope_cache=np.asarray(rope),
-        swa_metadata=np.asarray(metadata),
-        main_lengths=np.asarray(lengths),
+    sample = np.asarray(
+        [0, 7, 8, 9, 15, tokens // 2, valid_end - 9, valid_end - 1], dtype=np.int32
     )
-    expected = _numpy_paged_reference(host, sample)
+    sample_idx = jnp.asarray(sample)
+    starts_np = np.asarray(starts)
+    sample_seqs = np.searchsorted(starts_np, sample, side="right") - 1
+    host = dict(
+        q=np.asarray(q[sample_idx]),
+        main_kv=np.asarray(words[sample_idx]),
+        main_kv_scale=np.asarray(scales[sample_idx]),
+        swa_kv=np.asarray(swa),
+        starts=starts_np,
+        positions=np.asarray(positions[sample_idx]),
+        sink=np.asarray(sink),
+        rope_cache=np.asarray(rope[sample_idx]),
+        swa_metadata=np.asarray(metadata),
+        main_lengths=np.asarray(lengths[sample_idx]),
+    )
+    expected = _numpy_paged_reference(host, range(len(sample)), seq_ids=sample_seqs)
     np.testing.assert_allclose(
-        np.asarray(output[jnp.asarray(sample)], np.float32),
+        np.asarray(output[sample_idx], np.float32),
         expected,
         atol=3e-3,
         rtol=3e-2,

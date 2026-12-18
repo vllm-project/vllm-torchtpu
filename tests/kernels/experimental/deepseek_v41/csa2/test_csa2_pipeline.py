@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
@@ -25,6 +26,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation as prep
 from vllm_torchtpu.kernels.experimental.deepseek_v41.csa2.cache import (
     encode_csa2_kv,
+    gather_csa2_kv_sc,
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
@@ -97,9 +99,8 @@ def test_gather_chunk_size_for_compiled_query_buckets():
         assert csa2_gather_chunk_size(tokens) == 128
 
 
-@pytest.mark.parametrize("onehot", [False, True])
 @pytest.mark.parametrize("non_causal", [False, True])
-def test_swa_metadata_strided_pages_and_empty_request(onehot, non_causal):
+def test_swa_metadata_strided_pages_and_empty_request(non_causal):
     # First request straddles pages 4/5. At position 159, one extra
     # noncausal history token brings page 0 back into the window.
     metadata, bounds, records = prepare_swa_metadata(
@@ -111,7 +112,6 @@ def test_swa_metadata_strided_pages_and_empty_request(onehot, non_causal):
         page_stride=64,
         row_offset=32,
         non_causal=non_causal,
-        onehot_requests=onehot,
     )
     first = [0, 72, 3, 5, 7, 9, 11, 13] if non_causal else [32, 72, 5, 7, 9, 11, 13, 0]
     np.testing.assert_array_equal(metadata, [first, [0] * 8, [0, 0, 27, 0, 0, 0, 0, 0]])
@@ -121,48 +121,83 @@ def test_swa_metadata_strided_pages_and_empty_request(onehot, non_causal):
     np.testing.assert_array_equal(records, [383, 416, 417, 864, 865, -1, -1])
 
 
-@pytest.mark.parametrize("onehot", [False, True])
+def test_encode_csa2_kv_round_trip_and_attention_error():
+    """Bound per-record FP8 quantization error against BF16 latents and attention."""
+    rng = np.random.default_rng(42)
+    latents = jnp.asarray(rng.standard_normal((1024, 512)) * 0.5, jnp.bfloat16)
+    words, scales = encode_csa2_kv(latents)
+    w = np.asarray(words).view(np.uint32)
+    planes = np.stack([(w >> (8 * g)).astype(np.uint8) for g in range(4)], axis=1)
+    decoded = (
+        planes.view(ml_dtypes.float8_e4m3fn).astype(np.float32).reshape(-1, 512)
+        * np.asarray(scales)[:, None]
+    )
+    ref = np.asarray(latents, np.float32)
+    rel_l2 = np.linalg.norm(decoded - ref, axis=1) / np.linalg.norm(ref, axis=1)
+    assert float(rel_l2.mean()) < 0.03
+    assert float(rel_l2.max()) < 0.04
+
+    tokens, heads, kv_len = 16, 64, 512
+    q_f32 = np.asarray(
+        jnp.asarray(rng.standard_normal((tokens, heads, 512)) * 0.2, jnp.bfloat16),
+        np.float32,
+    )
+    kv_bf16 = jnp.asarray(
+        rng.standard_normal((tokens, kv_len, 512)) * 0.2, jnp.bfloat16
+    )
+    w_kv, s_kv = encode_csa2_kv(kv_bf16.reshape(-1, 512))
+    w_np = np.asarray(w_kv).view(np.uint32)
+    kv_planes = np.stack([(w_np >> (8 * g)).astype(np.uint8) for g in range(4)], axis=1)
+    kv_deq = kv_planes.view(ml_dtypes.float8_e4m3fn).astype(np.float32).reshape(
+        tokens, kv_len, 512
+    ) * np.asarray(s_kv).reshape(tokens, kv_len, 1)
+    sink = np.linspace(-1.0, 1.0, heads, dtype=np.float32)
+
+    def attend(kv):
+        logits = np.einsum("thd,tkd->thk", q_f32, kv) / np.sqrt(512.0)
+        m = np.maximum(logits.max(axis=-1), sink[None, :])
+        p = np.exp(logits - m[..., None])
+        p /= (p.sum(axis=-1) + np.exp(sink[None, :] - m))[..., None]
+        return np.einsum("thk,tkd->thd", p, kv)
+
+    out_ref = attend(np.asarray(kv_bf16, np.float32))
+    out_fp8 = attend(kv_deq)
+    attn_rel_l2 = np.linalg.norm(out_fp8 - out_ref) / np.linalg.norm(out_ref)
+    assert float(attn_rel_l2) < 0.035
+
+
 @pytest.mark.parametrize("width", [64, 512])
-def test_prepare_main_records_native_matches_numpy_reference(width, onehot):
-    _check_main_records(width, onehot, np.array([0, 0, 5, 11, 12], np.int32), 15)
+def test_prepare_main_records_native_matches_numpy_reference(width):
+    _check_main_records(width, np.array([0, 0, 5, 11, 12], np.int32), 15)
 
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    "fused,onehot,page_size",
-    [(False, False, 128), (False, True, 128), (True, False, 128), (True, False, 64)],
+    "fused,page_size",
+    [(False, 128), (True, 128), (True, 64)],
 )
-def test_prepare_main_records_tpu(
-    sparsecore_device, fused, onehot, page_size, monkeypatch
-):
+def test_prepare_main_records_tpu(sparsecore_device, fused, page_size):
     if problem := prep.tpu_version_problem():
         pytest.skip(problem)
     from vllm_torchtpu.kernels.deepseek_v4.core_attention import sparse_mla
 
-    monkeypatch.setattr(
-        prep, "_mode", prep.FusionMode.REQUIRE if fused else prep.FusionMode.OFF
-    )
     starts = np.arange(17, dtype=np.int32) * 6
     starts[-1] -= 3
-    # Force a fresh trace so the policy is read even if this shape was cached.
-    prepare_main_records.clear_cache()
-    try:
-        with (
-            patch.object(
-                prep, "main_records_call", wraps=prep.main_records_call
-            ) as matrix,
-            patch.object(
-                sparse_mla, "gather_page_ids", wraps=sparse_mla.gather_page_ids
-            ) as gather,
-        ):
-            _check_main_records(512, onehot, starts, 96, page_size)
-            assert matrix.called == fused
-            assert gather.called != fused
-    finally:
-        prepare_main_records.clear_cache()
+    mode = prep.FusionMode.REQUIRE if fused else prep.FusionMode.OFF
+    with (
+        patch.object(prep, "main_records_call", wraps=prep.main_records_call) as matrix,
+        patch.object(
+            sparse_mla, "gather_page_ids", wraps=sparse_mla.gather_page_ids
+        ) as gather,
+    ):
+        _check_main_records(512, starts, 96, page_size, fusion_mode=mode)
+        assert matrix.called == fused
+        assert gather.called != fused
 
 
-def _check_main_records(width, onehot, starts, tokens, page_size=128):
+def _check_main_records(
+    width, starts, tokens, page_size=128, fusion_mode=prep.FusionMode.AUTO
+):
     rng = np.random.default_rng(19)
     requests, cols = len(starts) - 1, prep.MAIN_RECORD_MAX_COLUMNS
     physical_pages = rng.integers(1, 1 << 23, (requests, cols), dtype=np.int32)
@@ -182,7 +217,7 @@ def _check_main_records(width, onehot, starts, tokens, page_size=128):
         jnp.asarray(physical_pages),
         jnp.asarray(starts),
         page_size=page_size,
-        onehot_requests=onehot,
+        fusion_mode=fusion_mode,
     )
     expected_records = np.full((tokens, 512), -1, dtype=np.int32)
     expected_counts = np.zeros(tokens, dtype=np.int32)
@@ -309,8 +344,16 @@ def test_publish_csa2_kv_matches_numpy_reference(sparsecore_device, banked):
         words_in = (words_in[:bank0_rows], words_in[bank0_rows:])
         scales_in = (scales_in[:bank0_rows], scales_in[bank0_rows:])
 
-    out_words, out_scales = publish_csa2_kv(
-        words_in, scales_in, jnp.asarray(records), enc_words, enc_scales
+    records_dev = jnp.asarray(records)
+    compiled = publish_csa2_kv.lower(
+        words_in, scales_in, records_dev, enc_words, enc_scales
+    ).compile()
+    memory = compiled.memory_analysis()
+    pool_bytes = orig_words.nbytes + orig_scales.nbytes
+    assert memory.alias_size_in_bytes == pool_bytes
+    assert memory.temp_size_in_bytes < pool_bytes
+    out_words, out_scales = compiled(
+        words_in, scales_in, records_dev, enc_words, enc_scales
     )
     got_words = (
         np.concatenate(jax.device_get(out_words)) if banked else np.asarray(out_words)
@@ -320,6 +363,37 @@ def test_publish_csa2_kv_matches_numpy_reference(sparsecore_device, banked):
     )
     np.testing.assert_array_equal(got_words, expected_words)
     np.testing.assert_array_equal(got_scales, expected_scales)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("banked", [False, True])
+def test_gather_csa2_kv_sc_zeroes_out_of_range_ids(sparsecore_device, banked):
+    """Out-of-range record IDs (>= total rows or < 0) zero-fill without OOB DMA."""
+    rng = np.random.default_rng(57)
+    bank0_rows, bank1_rows = 113, 97
+    total_rows = bank0_rows + bank1_rows if banked else bank0_rows
+    words_np = rng.integers(-(1 << 31), 1 << 31, (total_rows, 128), dtype=np.int32)
+    scales_np = rng.uniform(0.1, 2.0, (total_rows,)).astype(np.float32)
+
+    records_np = rng.integers(0, total_rows, (4, 512), dtype=np.int32)
+    records_np[0, :6] = [-5, -1, 0, total_rows - 1, total_rows, total_rows + 17]
+    records_np[1, 10:14] = [bank0_rows - 1, bank0_rows, total_rows, 100000]
+
+    words_dev = jax.device_put(words_np)
+    scales_dev = jax.device_put(scales_np)
+    if banked:
+        words_dev = (words_dev[:bank0_rows], words_dev[bank0_rows:])
+        scales_dev = (scales_dev[:bank0_rows], scales_dev[bank0_rows:])
+
+    got_words, got_scales = gather_csa2_kv_sc(
+        words_dev, scales_dev, jnp.asarray(records_np)
+    )
+    in_bounds = (records_np >= 0) & (records_np < total_rows)
+    safe_ids = np.where(in_bounds, records_np, 0)
+    expected_words = np.where(in_bounds[..., None], words_np[safe_ids], 0)
+    expected_scales = np.where(in_bounds, scales_np[safe_ids], 0.0)
+    np.testing.assert_array_equal(np.asarray(got_words), expected_words)
+    np.testing.assert_array_equal(np.asarray(got_scales), expected_scales)
 
 
 @pytest.mark.tpu_test
@@ -471,7 +545,7 @@ def test_chunked_attention_preserves_requests_and_reusable_kv(
         jnp.take_along_axis(expected_scales, order, axis=1),
     )
 
-    def pipeline(chunk, deep_gather=False):
+    def pipeline(chunk):
         return csa2_pipeline(
             q,
             word_banks,
@@ -486,15 +560,14 @@ def test_chunked_attention_preserves_requests_and_reusable_kv(
             bounds if non_causal else None,
             counts,
             chunk_size=chunk,
-            deep_gather=deep_gather,
             **kwargs,
         )
 
     output, gathered_words, gathered_scales = pipeline(chunk_size)
-    for chunk in (48, chunk_size, tokens):
-        reference = pipeline(chunk)
-        for variant, default in zip(pipeline(chunk, deep_gather=True), reference):
-            np.testing.assert_array_equal(variant, default)
+    single_out, single_words, single_scales = pipeline(tokens)
+    np.testing.assert_array_equal(single_words, gathered_words)
+    np.testing.assert_array_equal(single_scales, gathered_scales)
+    np.testing.assert_allclose(single_out, output, atol=2e-3, rtol=2e-2)
     np.testing.assert_allclose(output, expected, atol=2e-3, rtol=2e-2)
     np.testing.assert_array_equal(output[155:], 0)
     np.testing.assert_array_equal(gathered_words, expected_words)
@@ -559,27 +632,33 @@ def _offset_inputs(ragged):
 def test_offset_attention_requires_matching_owners():
     inputs, random = _offset_inputs(False)
     q = random((96, 8, 512))
-    with pytest.raises(ValueError, match="require out and kv_out"):
-        csa2(q, **inputs, query_offset=24)
-    with pytest.raises(ValueError, match="together"):
-        csa2(q, **inputs, query_offset=24, out=q)
-    with pytest.raises(ValueError, match="excludes"):
-        csa2(
-            q,
-            **inputs,
-            query_offset=24,
-            out=q,
-            kv_out=jnp.zeros((96, 512, 128), jnp.int32),
-            new_owners=True,
-        )
-    with pytest.raises(ValueError, match="within q"):
-        csa2(
-            q,
-            **inputs,
-            query_offset=60,
-            out=q,
-            kv_out=jnp.zeros((96, 512, 128), jnp.int32),
-        )
+    mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("core",),
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    with jax.sharding.use_abstract_mesh(mesh):
+        with pytest.raises(ValueError, match="require out and kv_out"):
+            csa2(q, **inputs, query_offset=24)
+        with pytest.raises(ValueError, match="together"):
+            csa2(q, **inputs, query_offset=24, out=q)
+        with pytest.raises(ValueError, match="excludes"):
+            csa2(
+                q,
+                **inputs,
+                query_offset=24,
+                out=q,
+                kv_out=jnp.zeros((96, 512, 128), jnp.int32),
+                new_owners=True,
+            )
+        with pytest.raises(ValueError, match="within q"):
+            csa2(
+                q,
+                **inputs,
+                query_offset=60,
+                out=q,
+                kv_out=jnp.zeros((96, 512, 128), jnp.int32),
+            )
 
 
 @pytest.mark.tpu_test

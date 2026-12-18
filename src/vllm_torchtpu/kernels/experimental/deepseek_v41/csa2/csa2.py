@@ -615,9 +615,7 @@ def _csa2_kernel_impl(
                 denominator = jnp.exp2(sink - maximum) + jnp.sum(
                     exponentials, axis=1, keepdims=True
                 )
-                # One reciprocal per row: a per-element divide costs 9 us/call
-                # here (62 vs 71 us); the full form keeps its divide (measured
-                # slower with the reciprocal).
+                # One reciprocal per row avoids a per-element divide here.
                 swa_p_ref[r] = (exponentials * (1.0 / denominator)).astype(jnp.bfloat16)
             swa_pv(indices)
             if not first_tile:
@@ -814,6 +812,31 @@ def _csa2_kernel(
     lax.cond(uniform, lambda: run(True), lambda: run(False))
 
 
+def _check_tpu7x(func_name: str) -> pltpu.TpuInfo:
+    if (
+        jax.default_backend() != "tpu"
+        and jax.sharding.get_abstract_mesh().abstract_device is None
+    ):
+        raise RuntimeError(
+            f"{func_name} requires TPU7x, got backend={jax.default_backend()!r}."
+        )
+    tpu_info = pltpu.get_tpu_info()
+    if (
+        tpu_info.generation != 7
+        or tpu_info.num_lanes != 128
+        or tpu_info.num_sublanes != 8
+        or tpu_info.mxu_column_size != 256
+        or tpu_info.num_accumulators is None
+    ):
+        raise RuntimeError(
+            f"{func_name} requires TPU7x (8x128 lanes, 256-col MXU with ACC), got "
+            f"generation={tpu_info.generation}, num_lanes={tpu_info.num_lanes}, "
+            f"num_sublanes={tpu_info.num_sublanes}, "
+            f"mxu_column_size={tpu_info.mxu_column_size}."
+        )
+    return tpu_info
+
+
 @functools.partial(
     jax.jit,
     static_argnames=("scale", "compress_ratio", "bq", "query_offset", "new_owners"),
@@ -839,28 +862,13 @@ def csa2(
     kv_out: jax.Array | None = None,
     new_owners: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
+    """Ragged CSA2 attention over packed FP8 main KV and paged SWA word/BF16 KV.
 
-    Main KV is query-local packed FP8 [T,512,128], scales are FP32 [T,512].
-    SWA accepts BF16 [pages,tokens,512] or shared INT32 [pages,word_rows,128]
-    owners. Four 128-word rows hold a pair of tokens; each word packs the same
-    feature from adjacent token rows in its low/high halves. Physical page
-    geometry stays identical to the main word pool. starts [B+1] describes requests;
-    repeated boundaries and output padding are supported.
-    Explicit swa_bounds selects visibility independently of model layer stage.
-
-    The T queries are rows [query_offset, query_offset + T) of q [T',H,512].
-    With ``out`` [T',H,512] and ``kv_out`` [T',512,128] (both or neither),
-    attention and main KV are written in place to those rows of the two
-    owners and ``(out, kv_out)`` is returned, so a chunked caller needs no
-    output update or gathered-KV concatenation. ``new_owners`` instead
-    returns two newly allocated owners of those shapes; only this call's rows
-    are written.
-
-    ``main_kv=None`` (with ``main_kv_scale=None``) is SWA-only attention, the
-    layers whose compress ratio is 0: the window is the whole key set and the
-    kernel moves and computes no main KV.
+    ``main_kv=None`` runs SWA-only attention (compress ratio 0). Optional
+    ``out``/``kv_out`` or ``new_owners`` write ``[query_offset, query_offset+T)``
+    in place into whole-T owners.
     """
+    tpu_info = _check_tpu7x("csa2")
     has_main = main_kv is not None
     if has_main != (main_kv_scale is not None):
         raise ValueError("CSA2 main KV and its scales are given together")
@@ -895,7 +903,7 @@ def csa2(
         raise ValueError("CSA2 requires H divisible by 8, in [8,128]")
     if type(bq) is not int or not 1 <= bq <= 16:
         raise ValueError("CSA2 bq must be a static integer in [1,16]")
-    if type(compress_ratio) is not int or compress_ratio < 1:
+    if has_main and (type(compress_ratio) is not int or compress_ratio < 1):
         raise ValueError("compress_ratio must be a positive static integer")
     if starts.ndim != 1 or starts.shape[0] < 2:
         raise ValueError("starts must be INT32 [B+1], B >= 1")
@@ -964,7 +972,8 @@ def csa2(
         if out is not None and kv_out is not None:
             return out, kv_out
         return jnp.zeros_like(q)
-    bq = min(bq, tokens, 128 // (pl.cdiv(heads, 16) * 4))
+    assert tpu_info.num_accumulators is not None
+    bq = min(bq, tokens, tpu_info.num_accumulators // (pl.cdiv(heads, 16) * 4))
     fixed_tiles = batch == 1 and tokens % bq == 0
     tile_capacity = (
         tokens // bq if fixed_tiles else min(tokens, pl.cdiv(tokens, bq) + batch)
