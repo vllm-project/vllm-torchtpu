@@ -1117,8 +1117,10 @@ def _kernel(
                 if not lean:
                     guard = jnp.isfinite(key)
                     key = jnp.where(guard & written if boundary else guard, key, 0)
-                guard = jnp.isfinite(value)
-                value = jnp.where(guard & written if boundary else guard, value, 0)
+                    guard = jnp.isfinite(value)
+                    value = jnp.where(guard & written if boundary else guard, value, 0)
+                elif boundary:
+                    value = jnp.where(written, value, 0)
             elif boundary:
                 key = jnp.where(written, key, 0)
                 value = jnp.where(written, value, 0)
