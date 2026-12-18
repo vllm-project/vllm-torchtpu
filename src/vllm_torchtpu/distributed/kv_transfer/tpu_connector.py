@@ -5526,8 +5526,8 @@ class TPURaidenConnectorWorker:
                 self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
             elif state == "uncertain":
                 self._stage3_controller_accepted.add(req_id)
-                self._stage3_pending_controller_failures[req_id] = (
-                    time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
+                self._stage3_pending_controller_failures[req_id] = time.time() + float(
+                    dist_utils.get_p2p_wait_pull_timeout()
                 )
             else:
                 self._mark_stage3_load_accepted(req_id)
